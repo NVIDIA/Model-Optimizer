@@ -28,6 +28,7 @@ from _test_utils.torch.speculative.solospec import (
     MASK_ID,
     SEQ_LEN,
     TINY_FAMILY_MODELS,
+    get_tiny_solospec_qwen3,
     true_rows,
 )
 from packaging.version import Version
@@ -69,7 +70,12 @@ def test_causal_draft_reproduces_verifier(model, input_ids, attn_implementation)
     # Anchor 13 is in both sequences.
     anchors, sequence = torch.tensor([*ANCHORS, 4, 13, 20]), torch.tensor([0, 0, 0, 0, 1, 1, 1])
     lengths = torch.tensor([len(s) for s in sequences])
+    calls = []
+    hook = model.get_decoder().register_forward_pre_hook(lambda *_: calls.append(1))
     ctx = clean_pass(model, batch, anchors, None, sequence, lengths)
+    hook.remove()
+    # One forward, unless recurrent states are read at the anchors.
+    assert (len(calls) > 1) == bool(ctx.recurrent)
     rows = model.get_input_embeddings()(
         batch[sequence[:, None], anchors[:, None] + torch.arange(BLOCK_LEN)]
     )
@@ -118,8 +124,12 @@ def test_draft_forward_refuses_attention_without_arbitrary_masks(input_ids):
         draft_forward(model, ctx, rows)
 
 
-def test_clean_pass_refuses_hub_kernels(model, input_ids, monkeypatch):
-    """Checked on every call: kernelizing the model can follow convert."""
+def test_clean_pass_refuses_a_cast_rope_or_hub_kernels(input_ids, monkeypatch):
+    """Checked on every call: casting the model or kernelizing it can follow convert."""
+    model = get_tiny_solospec_qwen3().to(torch.bfloat16)
+    with pytest.raises(ValueError, match="RoPE frequencies"):
+        clean_pass(model, input_ids, torch.tensor(ANCHORS))
+    model = get_tiny_solospec_qwen3()
     monkeypatch.setattr(type(model), "use_kernels", property(lambda self: True))
     with pytest.raises(ValueError, match="use_kernels"):
         clean_pass(model, input_ids, torch.tensor(ANCHORS))

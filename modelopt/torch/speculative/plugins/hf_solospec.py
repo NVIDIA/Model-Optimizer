@@ -45,7 +45,7 @@ from .solospec_draft import (
     draft_forward,
     recurrent_mixers,
 )
-from .solospec_families import family_of
+from .solospec_families import FAMILY_FIELDS, family_of
 from .solospec_lora import (
     _adapter_rank_alpha,
     inject_lora,
@@ -275,6 +275,10 @@ class HFSoloSpecModel(SoloSpecModel):
             raise ValueError(
                 f"solospec_mask_token_id {mask} is no token of {type(model).__name__}."
             )
+        # A field that only other families read would go unused.
+        for name in sorted(FAMILY_FIELDS - family.config_defaults.keys()):
+            if getattr(config, name) is not None:
+                raise ValueError(f"{name} does not apply to {model.config.model_type}: unset it.")
         if config.solospec_init_adapter:
             # Also refuses an adapter without its weights or with options SoloSpec's LoRA lacks.
             _adapter_rank_alpha(config.solospec_init_adapter)

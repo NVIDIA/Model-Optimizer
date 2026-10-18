@@ -29,7 +29,14 @@ from torch import nn
 
 from modelopt.torch.models import get_spec, get_specs
 
-__all__ = ["RecurrentMixer", "SoloSpecFamily", "family_of", "overriding", "register_modeling"]
+__all__ = [
+    "FAMILY_FIELDS",
+    "RecurrentMixer",
+    "SoloSpecFamily",
+    "family_of",
+    "overriding",
+    "register_modeling",
+]
 
 
 @contextmanager
@@ -153,6 +160,14 @@ def family_of(config) -> SoloSpecFamily:
         draft_shared_topk=_DRAFT_SHARED_TOPK.get(model_type),
     )
 
+
+# Config fields that some family reads alone; every other family refuses a value for them.
+FAMILY_FIELDS = frozenset(
+    name
+    for spec in get_specs()
+    if spec.solospec_spec is not None
+    for name, _ in spec.solospec_spec.config_defaults
+)
 
 # The model types with a modeling_solospec.py. Model-specific behaviour registers itself on import,
 # so it is imported once register_modeling exists.
