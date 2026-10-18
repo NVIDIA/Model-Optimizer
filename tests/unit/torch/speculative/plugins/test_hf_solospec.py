@@ -30,6 +30,7 @@ from _test_utils.torch.speculative.solospec import (
     SEQ_LEN,
     TINY_FAMILY_MODELS,
     get_tiny_hybrid_nemotron_h,
+    get_tiny_solospec_qwen3,
 )
 from packaging.version import Version
 from peft.tuners.lora import LoraLayer
@@ -671,6 +672,7 @@ class _RemoteCodeNemotronH(NemotronHForCausalLM):
             ("alpha_pattern", ValueError, "plain LoRA"),
             ("alora_invocation_tokens", ValueError, "plain LoRA"),
             ("old_transformers", RuntimeError, f"needs transformers>={MIN_TRANSFORMERS_VERSION}"),
+            ("dt_limit_on_qwen3", ValueError, "solospec_serving_dt_limit"),
             ("nvfp4_odd_width", NotImplementedError, r"\{'layers.1.extra': 24\}"),
         ]
     ],
@@ -689,6 +691,9 @@ def test_refusals_leave_the_model_as_it_was(tmp_path, monkeypatch, case, error, 
         config["solospec_init_adapter"] = str(tmp_path)
     elif case == "old_transformers":
         monkeypatch.setattr(transformers, "__version__", "5.17.0")
+    elif case == "dt_limit_on_qwen3":
+        model = get_tiny_solospec_qwen3()
+        config["solospec_serving_dt_limit"] = False
     elif case == "nvfp4_odd_width":
         model.model.layers[1].extra = torch.nn.Linear(24, 8)
         config["solospec_draft_weight_quant"] = "nvfp4"
