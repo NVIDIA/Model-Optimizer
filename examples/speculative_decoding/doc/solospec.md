@@ -192,6 +192,10 @@ behaviour for every model type that shares its `solospec_spec`.
 | Family (`model_type`) | Adapter on | MASK | Validated |
 |---|---|---|---|
 | NemotronH (`nemotron_h`) | attention q/k/v/o, Mamba in/out projections | 18 | `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4@cc84af2f` dequantized to BF16, with the recipe above; the BF16 release is not validated |
+| Qwen3 (`qwen3`) | attention q/k/v/o | `<\|fim_pad\|>` (151662): the tokenizer has no mask token | |
+
+A corpus must render prompts as its generation did: Qwen3 generated with `enable_thinking=False`
+reads an empty think block after the generation prompt, which pre-tokenized records keep.
 
 ## Limitations
 

@@ -15,7 +15,7 @@
 
 """Qwen3 (dense) specs (HF model type ``qwen3``)."""
 
-from ..specs import ExportSpec, ModelSpec, register
+from ..specs import ExportSpec, ModelSpec, SoloSpecSpec, register
 
 __all__: list[str] = []
 
@@ -30,5 +30,7 @@ register(
                 (("Qwen3MLP",), "up_proj", "down_proj"),
             ),
         ),
+        # The attention's q/k/v/o, as the SoloSpec authors' Qwen3-8B adapter.
+        solospec_spec=SoloSpecSpec(lora_target_modules=r".*\.self_attn\.[qkvo]_proj$"),
     )
 )

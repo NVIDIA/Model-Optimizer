@@ -16,7 +16,7 @@
 """Tiny models and test geometry shared by the SoloSpec unit tests."""
 
 import torch
-from _test_utils.torch.transformers_models import get_tiny_nemotron_h
+from _test_utils.torch.transformers_models import get_tiny_nemotron_h, get_tiny_qwen3
 
 SEQ_LEN = 40
 BLOCK_LEN = 6
@@ -37,9 +37,28 @@ def get_tiny_hybrid_nemotron_h(dtype=torch.float32):
     return model.eval()
 
 
+def get_tiny_solospec_qwen3(dtype=torch.float32, **config):
+    """A tiny Qwen3 in eval mode, with weights as large as the NemotronH's."""
+    model = get_tiny_qwen3(
+        dtype=dtype,
+        num_hidden_layers=3,
+        hidden_size=64,
+        intermediate_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        vocab_size=64,
+        max_position_embeddings=64,
+        initializer_range=0.1,
+        **config,
+    )
+    return model.eval()
+
+
 # A tiny model of every SoloSpec family, by model type.
 TINY_FAMILY_MODELS = {
     "nemotron_h": get_tiny_hybrid_nemotron_h,
+    "qwen3": get_tiny_solospec_qwen3,
 }
 
 

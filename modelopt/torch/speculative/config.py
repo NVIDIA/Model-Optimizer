@@ -842,9 +842,9 @@ class SoloSpecConfig(ModeloptBaseConfig):
     )
     solospec_mask_token_id: int | None = ModeloptField(
         default=None,
-        description="Token id of the MASK rows (18 for Nemotron-3.5), which the drafter never "
-        "proposes; no completion token a record trains on may be it, a prompt token may. "
-        "Unset, main.py takes tokenizer.mask_token_id.",
+        description="Token id of the MASK rows (18 for Nemotron-3.5, <|fim_pad|> for Qwen3), which "
+        "the drafter never proposes; no completion token a record trains on may be it, a prompt "
+        "token may. Unset, main.py takes tokenizer.mask_token_id.",
     )
     solospec_carry_topk: int = ModeloptField(
         default=8, ge=1, description="Verifier top-k kept in the soft-carry rows."

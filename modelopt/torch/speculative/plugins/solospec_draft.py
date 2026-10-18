@@ -85,12 +85,18 @@ def check_draftable(config):
 
 
 def _check_runtime(model):
-    """Refuse a model that no longer computes like the served verifier."""
+    """Refuse a model that no longer computes like the served verifier, as a cast can make it."""
     if model.use_kernels:
         raise ValueError(
             "SoloSpec drives transformers' own modules, which hub kernels replace: load the model "
             "without use_kernels."
         )
+    for name, buffer in model.named_buffers():
+        if name.endswith("inv_freq") and buffer.dtype != torch.float32:
+            raise ValueError(
+                f"{name} is {buffer.dtype}: casting the model rounded its RoPE frequencies, which "
+                "moves every position. Load it with dtype= instead of casting it with .to()."
+            )
 
 
 @dataclass
