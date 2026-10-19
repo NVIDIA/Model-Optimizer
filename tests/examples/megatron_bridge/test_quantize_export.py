@@ -68,6 +68,7 @@ def _command(script, num_gpus, options, *, snippet=None):
         "quantize_parallelism",
         "export_parallelism",
         "fakequant_export_parallelism",
+        "quantized_weight",
     ),
     [
         # The former README smoke reuses this test's checkpoint/export assertions.
@@ -79,19 +80,23 @@ def _command(script, num_gpus, options, *, snippet=None):
             "tp_size",
             "pp_size",
             None,
+            None,
             id="readme",
         ),
         # MoE: routed experts used to be dropped silently from the export. Calibrates with context
-        # parallelism.
+        # parallelism. The recipe quantizes the attention output projection by its Hugging Face
+        # name `o_proj`, which reaches Megatron's `linear_proj` only once quantize.py translates
+        # the recipe.
         (
             create_tiny_qwen3_moe_dir,
             _DENSE_KWARGS,
-            {"recipe": "general/ptq/nvfp4_default-kv_fp8"},
+            {"recipe": "general/ptq/nvfp4_omlp_only-kv_fp8"},
             False,
             "cp_size",
             "pp_size",
             # Per-expert HF names, each EP rank owning some of them.
             "ep_size",
+            "self_attn.o_proj",
         ),
         # Dense VLM: only the language model is quantized, vision is copied through. Keeps the
         # FP8 script-to-checkpoint coverage. No KV cache, so the full-VLM checkpoint exports through
@@ -104,6 +109,7 @@ def _command(script, num_gpus, options, *, snippet=None):
             "tp_size",
             "pp_size",
             "tp_size",
+            None,
         ),
         # Mamba hybrid + MoE with grouped-GEMM experts: exported with its experts sharded
         # across ranks (EP), resharded from the TP-quantized checkpoint. No KV cache, so the
@@ -117,6 +123,7 @@ def _command(script, num_gpus, options, *, snippet=None):
             "tp_size",
             "ep_size",
             "pp_size",
+            None,
         ),
     ],
     ids=["readme", "qwen3_moe", "qwen3vl", "nemotron_h"],
@@ -132,6 +139,7 @@ def test_quantize_and_export(
     quantize_parallelism,
     export_parallelism,
     fakequant_export_parallelism,
+    quantized_weight,
     fake_hub_checkpoint,
 ):
     """Quantize a tiny model and export it to a unified HF checkpoint.
@@ -208,6 +216,11 @@ def test_quantize_and_export(
     )
     if fake_hub_checkpoint.active:
         assert (hf_export_path / fake_hub_checkpoint.marker).exists()
+    if quantized_weight:
+        exported = load_safetensors_dir(hf_export_path)
+        assert any(key.endswith(f"{quantized_weight}.weight_scale") for key in exported), (
+            f"{quantized_weight} was exported unquantized"
+        )
 
     # The exported unified checkpoint should be loadable and runnable by vLLM. The deployment check below
     # is disabled because it takes too long in CI (likely because of first run)
