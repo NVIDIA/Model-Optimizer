@@ -20,6 +20,7 @@ and divides the gradient once by the global number of (window, pass) units, whic
 after the update's last forward.
 """
 
+import gc
 import json
 import os
 import time
@@ -156,6 +157,8 @@ class SoloSpecTrainer(Trainer):
         # HF's printer or progress bar would print every log again, rounded.
         self.remove_callback(PrinterCallback if args.disable_tqdm else DEFAULT_PROGRESS_CALLBACK)
         self.add_callback(_SoloSpecRowPrinter)
+        self._gc_freezer = _FreezeGarbageCollector()
+        self.add_callback(self._gc_freezer)
 
     @staticmethod
     def check_args(args: TrainingArguments) -> None:
@@ -164,6 +167,13 @@ class SoloSpecTrainer(Trainer):
         Building the Trainer checks them too; a launcher can check them before it loads the model.
         """
         _check_setup(args)
+
+    def train(self, *args, **kwargs):
+        """HF's training, after which the garbage collector is unfrozen, also if it raised."""
+        try:
+            return super().train(*args, **kwargs)
+        finally:
+            self._gc_freezer.unfreeze()
 
     def _get_train_sampler(self, train_dataset=None):
         """Records in proportion to their anchor positions, each draw with the id of its anchors.
@@ -253,6 +263,35 @@ class SoloSpecTrainer(Trainer):
         state = mto.modelopt_state(self.accelerator.unwrap_model(self.model))
         modes = {name: mode["config"] for name, mode in state["modelopt_state_dict"]}
         return run_identity(self.train_dataset, modes, self.args)
+
+
+class _FreezeGarbageCollector(TrainerCallback):
+    """After the first update, move the objects alive then out of the garbage collector's reach.
+
+    These are the model, the optimizer and any CUDA graphs. A full collection otherwise pauses a
+    process every few dozen steps, at a random step on each process, and every process waits for
+    the one that pauses. :meth:`SoloSpecTrainer.train` unfreezes them however training ends.
+    """
+
+    def __init__(self):
+        self.frozen = False
+
+    def on_step_end(self, args, state, control, **kwargs):
+        """Freeze once, after the first update of this run (or of this resume)."""
+        if not self.frozen:
+            gc.collect()
+            gc.freeze()
+            self.frozen = True
+
+    def unfreeze(self):
+        """Give the frozen objects back to the collector, if :meth:`on_step_end` froze them.
+
+        This also unfreezes objects frozen before, such as those Python 3.12 starts with: later
+        collections only scan them again.
+        """
+        if self.frozen:
+            gc.unfreeze()
+            self.frozen = False
 
 
 class _SoloSpecRowPrinter(TrainerCallback):
