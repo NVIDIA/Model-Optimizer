@@ -15,6 +15,7 @@
 
 """CPU tests for SoloSpecTrainer on a tiny NemotronH."""
 
+import gc
 import json
 import shutil
 from types import SimpleNamespace
@@ -41,6 +42,7 @@ from _test_utils.torch.speculative.solospec_trainer import (
 )
 from _test_utils.torch.transformers_models import get_tiny_tokenizer
 from packaging.version import Version
+from transformers import TrainerCallback
 
 from modelopt.torch.speculative.config import SoloSpecConfig
 from modelopt.torch.speculative.plugins.hf_solospec import UNITS, metrics_row
@@ -137,6 +139,25 @@ def test_batches_of_two_train_as_two_accumulation_steps(workspace, straight_run,
     for step in (3, 4):
         want = without_timings(straight_run.rows[step])
         assert without_timings(rows[step]) == pytest.approx(want, rel=1e-6), step
+
+
+def test_garbage_collector_is_frozen_while_training(workspace, tmp_path):
+    """From the first update until training ends, also by an error: a full collection would pause
+    the process."""
+    # Python 3.12 keeps some objects frozen, and freezes them again in every full collection.
+    gc.collect()
+    before = gc.get_freeze_count()
+
+    class _Probe(TrainerCallback):
+        def on_step_end(self, args, state, control, **kwargs):
+            assert gc.get_freeze_count() > before
+            raise RuntimeError("update 1 failed")
+
+    trainer = solospec_trainer(workspace, tmp_path, gradient_accumulation_steps=1)
+    trainer.add_callback(_Probe)
+    with pytest.raises(RuntimeError, match="update 1"):
+        trainer.train()
+    assert gc.get_freeze_count() == 0
 
 
 def test_resume_refuses_another_run(workspace, straight_run, tmp_path):
