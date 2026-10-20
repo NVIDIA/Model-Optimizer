@@ -55,6 +55,7 @@ from modelopt.torch.opt.plugins.mcore_dist_checkpointing import (
     _refuse_partly_restored,
     forget_megatron_checkpoint_layout,
 )
+from modelopt.torch.quantization.hf_to_megatron import ModuleMapping, module_mappings_from_registry
 from modelopt.torch.utils import print_rank_0, warn_rank_0
 from modelopt.torch.utils.plugins.megatron_layer_specs import (
     hybrid_stack_spec_grouped_mlp,
@@ -76,6 +77,7 @@ __all__ = [
     "is_vlm_config",
     "load_mbridge_model_from_hf",
     "load_modelopt_megatron_checkpoint",
+    "module_mappings_from_bridge",
     "read_megatron_checkpoint_layout",
     "resolve_modelopt_megatron_checkpoint",
     "set_moe_expert_layout",
@@ -264,6 +266,15 @@ def load_mbridge_model_from_hf(
     tokenizer.padding_side = "left"  # better for calibration
 
     return bridge, provider, model, unwrapped_model, tokenizer
+
+
+def module_mappings_from_bridge(bridge: AutoBridge) -> list[ModuleMapping]:
+    """Module-level Hugging Face to Megatron mappings of ``bridge``'s architecture.
+
+    These feed :func:`~modelopt.torch.quantization.hf_to_megatron.translate_quant_cfg_to_megatron`.
+    """
+    # AutoBridge has no public accessor for the architecture's mapping registry.
+    return module_mappings_from_registry(bridge._model_bridge.mapping_registry())
 
 
 def _checkpoint_keys(checkpoint_path: str) -> list[str]:
