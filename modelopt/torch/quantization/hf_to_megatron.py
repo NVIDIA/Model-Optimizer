@@ -41,6 +41,7 @@ _KV_SUFFIXES = ("q_bmm_quantizer", "k_bmm_quantizer", "v_bmm_quantizer")
 # two and three digit indices, so a glob that picks experts by position selects some of them but
 # not all; ``_expert_indices`` adds the numbers a glob names experts with.
 _EXPERT_INDICES = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 99, 100, 255, 1000)
+_NUMBER_SPELLING = re.compile(r"(?:\d|\[[^\]]+\]|\?)+")
 # Only the language-model decoder's layer index is enumerated; modules indexed by another layer
 # container (vision towers, MTP layers) are left to the original entries.
 _DECODER_LAYERS = re.compile(r"^(?:language_model\.)?decoder\.layers\.\*")
@@ -121,14 +122,24 @@ def _fill(template: str, indices: Sequence[int]) -> str:
     return template
 
 
+def _numbers_named_by(glob: str) -> set[int]:
+    """The numbers a glob spells; of a character class or ``?`` (``[34][56]``) the first and last."""
+    numbers: set[int] = set()
+    for spelling in _NUMBER_SPELLING.findall(glob):
+        if spelling.isdigit():
+            numbers.add(int(spelling))
+        else:
+            spelled = [n for n in range(10_000) if fnmatch.fnmatchcase(str(n), spelling)]
+            numbers.update(spelled[:1] + spelled[-1:])
+    return numbers
+
+
 def _expert_indices(entries: Sequence[QuantizerCfgEntry]) -> list[int]:
     """The expert indices to enumerate: the usual spread plus the numbers globs name experts with."""
-    named = {
-        int(number)
-        for entry in entries
-        if entry.get("parent_class") is None and "expert" in entry["quantizer_name"]
-        for number in re.findall(r"\d+", entry["quantizer_name"])
-    }
+    named: set[int] = set()
+    for entry in entries:
+        if entry.get("parent_class") is None and "expert" in entry["quantizer_name"]:
+            named |= _numbers_named_by(entry["quantizer_name"])
     return sorted({*_EXPERT_INDICES, *named})
 
 

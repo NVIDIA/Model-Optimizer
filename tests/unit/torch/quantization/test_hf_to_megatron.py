@@ -254,6 +254,11 @@ def _entry(glob, **kwargs):
             _names(FC1, LINEAR[:1]) | _names(FC2, LINEAR[:1]) | _names(PROJ, LINEAR[:1]),
             id="already_matching_or_megatron_spelled",
         ),
+        pytest.param(
+            [_entry("*experts.[0-9]*.down_proj*")],
+            _names(FC2, LINEAR),
+            id="class_spelling_all_experts",
+        ),
         # A piece configured alone is fine when a later entry settles the fused module as a whole.
         pytest.param([_entry("*q_proj*"), DISABLE_ALL], set(), id="piece_then_disable_all"),
         pytest.param(
@@ -330,6 +335,7 @@ def test_packed_experts_parameter_maps_onto_either_experts_layout(fc1):
         ([_entry("*experts.2.down_proj*")], "linear_fc2"),
         ([_entry("*experts.[01].down_proj*")], "linear_fc2"),
         ([_entry("*experts.37.down_proj*")], "linear_fc2"),
+        ([_entry("*experts.[34][56].down_proj*")], "linear_fc2"),
     ],
     ids=[
         "gate_without_up",
@@ -339,6 +345,7 @@ def test_packed_experts_parameter_maps_onto_either_experts_layout(fc1):
         "third_expert",
         "first_two_experts",
         "expert_beyond_the_enumerated_ones",
+        "character_class_beyond_the_enumerated_ones",
     ],
 )
 def test_entries_a_megatron_module_cannot_express_raise(entries, megatron_module):
