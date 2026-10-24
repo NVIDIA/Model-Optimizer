@@ -22,6 +22,7 @@ Changelog
 - ``mtq.auto_quantize``'s weight search now runs on a model whose routed experts are sharded expert-parallel: each rank scores its own share of the calibration data, and every rank picks the same formats. In our tests those matched one process scoring the same batches, except where floating-point order tipped a near tie. On a model ``load_pretrained`` distributes over several ranks, replicated, FSDP2-sharded or expert-parallel, a search now refuses a format whose activation quantizers use a static bias, which calibration would load on each rank from its own data, or not at all, and, on an expert-parallel model, GPTQ candidates on the routed experts and a static scale of their inputs kept per token or in static blocks, whose shape routing changes; use a dynamic bias, and per-tensor or fixed-size dynamic-block scales for the experts' inputs.
 
 - FSDP2 weight access accepts opt-in ``rollback=True`` to isolate staged aliases and coordinate recoverable local failures; callers retain backups to restore any values already published.
+- Add ``python -m modelopt.torch.quantization.utils.scale_compare`` to diff the quantization scales of two exported checkpoints within a tolerance, e.g. to check how reproducible a PTQ run is across repeats or parallel layouts.
 
 *Quantization - QAT / QAD*
 
