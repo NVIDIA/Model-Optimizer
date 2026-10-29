@@ -105,6 +105,7 @@ Changelog
 - A KV-cache AutoQuantize search after a weight search no longer fails when a selected weight format pads its blocks, i.e. its block size does not divide a weight's width.
 - A distributed KV-cache AutoQuantize search no longer refuses a valid run in which a quantizer of the stage before it, with per-token or per-channel scales set by block sizes such as ``FP8_PER_CHANNEL_PER_TOKEN_CFG``'s inputs, saw no tokens on one rank, e.g. on experts that routing sent none.
 - Fix ``examples/vllm_serve/vllm_serve_fakequant.py`` calibration failing with a CUDA illegal memory access on vLLM 0.34.0 and later by committing extensible KV-cache blocks before executing calibration steps.
+- The ``c4``, ``wikipedia`` and ``pile`` calibration datasets load again; they now use ``allenai/c4``, ``wikimedia/wikipedia`` (``20231101.en``) and ``monology/pile-uncopyrighted``. The ``pg19`` entry is removed; pass ``--dataset emozilla/pg19`` or a local copy instead.
 
 
 *ONNX*
