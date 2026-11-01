@@ -193,6 +193,7 @@ Changelog
 
 - Restoring PEFT LoRA layers from a ModelOpt state now refuses a ``lora_a_init`` / ``lora_b_init`` initializer name outside ``torch.nn.init`` before importing it, so a crafted checkpoint can no longer make ModelOpt import arbitrary modules.
 - ``load_multimodal_components`` (used by Megatron export of vision-language models) now refuses a shard name in ``model.safetensors.index.json``, or a link, that resolves outside the checkpoint, and the deprecated ``copy_non_safetensor_files_from_ckpt`` skips such links with a warning, so a crafted checkpoint can no longer read host files into an export.
+- A legacy dict-format ``quant_cfg`` entry scoped to a module class, such as ``{"nn.Linear": {"*weight_quantizer": [{...}, {...}]}}``, now keeps a list of attribute dicts as the sequential quantizer config, as the unscoped form and 0.43 do. The list was read as key-value pairs, so ``mtq.quantize`` built a single quantizer with wrong attributes (for example ``num_bits='axis'``) without an error.
 
 0.49.0 (2026-12-09)
 ^^^^^^^^^^^^^^^^^^^
