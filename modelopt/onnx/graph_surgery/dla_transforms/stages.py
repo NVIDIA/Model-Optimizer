@@ -14,16 +14,26 @@
 # limitations under the License.
 """Keep fixed rule batches and direct IR passes in their required phase order."""
 
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 
 from onnxscript import ir
+from onnxscript.rewriter import pattern
 
 from . import cleanup as _cleanup
 from .context import DlaGraph
+from .layout import passes as layout_passes
+from .layout import rules as layout_rules
 from .preprocessing import passes as preprocessing_passes
 from .preprocessing import rules as preprocessing_rules
 
 __all__ = []
+
+
+def apply_rules(
+    graph: DlaGraph, definitions: Sequence[type[pattern.RewriteRuleClassBase]], **options
+) -> int:
+    """Bind per-run state to one fixed SDK rule batch without discovering operators."""
+    return graph.apply_patterns([definition.rule(graph, **options) for definition in definitions])
 
 
 def preprocessing(graph: DlaGraph, *, quantized_dtypes=None, remove_all_qdq=False) -> int:
@@ -58,6 +68,24 @@ def preprocessing(graph: DlaGraph, *, quantized_dtypes=None, remove_all_qdq=Fals
     )
     graph.apply_pass(ir.passes.common.RemoveUnusedNodesPass())
     return count
+
+
+def layout(graph: DlaGraph) -> int:
+    """Apply coordinated layout rules and commit shared control/public boundaries."""
+    graph.begin_layout()
+    try:
+        count = apply_rules(graph, layout_rules.SHAPE_RULES, controls={})
+        count += apply_rules(graph, layout_rules.INDEXING_RULES, controls={}, views={})
+        count += apply_rules(graph, layout_rules.AXIS_RULES)
+        split = layout_passes.SplitAxisLayout(graph)
+        graph.apply_pass(split)
+        count += split.transformed_nodes
+        count += apply_rules(graph, layout_rules.RANK_ADAPTER_RULES)
+        boundaries = layout_passes.LayoutBoundaryCommit(graph)
+        graph.apply_pass(boundaries)
+        return count + boundaries.adapter_count
+    finally:
+        graph.end_layout()
 
 
 def cleanup(graph: DlaGraph, *, preserve_identities: Collection[ir.Node] | None = None) -> int:
