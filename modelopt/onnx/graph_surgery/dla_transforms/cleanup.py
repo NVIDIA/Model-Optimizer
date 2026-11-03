@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from .context import DlaGraph
 
 __all__ = [
+    "DeduplicateInitializers",
     "IdentityReshape",
     "InternalIdentity",
     "ReshapeChain",
@@ -141,6 +142,15 @@ class RestoreValueNames(ir.passes.InPlacePass):
         for value, name in self.names.items():
             value.name = name
         return ir.passes.PassResult(model, modified=modified)
+
+
+class DeduplicateInitializers(ir.passes.InPlacePass):
+    """Merge exact fixed payloads with bounded reads, preserving public initializers."""
+
+    def call(self, model: ir.Model) -> ir.passes.PassResult:
+        """Deduplicate fixed initializer payloads and expose the removed initializer count."""
+        self.removed_count = deduplicate_initializers(model)
+        return ir.passes.PassResult(model, modified=self.removed_count > 0)
 
 
 def _fixed_reshape(source, value, controls):
