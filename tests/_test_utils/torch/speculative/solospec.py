@@ -16,7 +16,8 @@
 """Tiny models and test geometry shared by the SoloSpec unit tests."""
 
 import torch
-from _test_utils.torch.transformers_models import get_tiny_nemotron_h, get_tiny_qwen3
+from _test_utils.torch.misc import set_seed
+from _test_utils.torch.transformers_models import SEED, get_tiny_nemotron_h, get_tiny_qwen3
 
 SEQ_LEN = 40
 BLOCK_LEN = 6
@@ -55,10 +56,55 @@ def get_tiny_solospec_qwen3(dtype=torch.float32, **config):
     return model.eval()
 
 
+def get_tiny_solospec_qwen3_5(dtype=torch.float32):
+    """A tiny Qwen3.5 vision-language wrapper in eval mode, Gated DeltaNet around attention."""
+    # Qwen3.5 needs a newer transformers than the oldest one CI imports this module with.
+    from transformers import AutoModelForImageTextToText, Qwen3_5Config
+
+    set_seed(SEED)
+    text_config = {
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_hidden_layers": 3,
+        "layer_types": ["linear_attention", "full_attention", "linear_attention"],
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "linear_num_key_heads": 2,
+        "linear_num_value_heads": 4,
+        "linear_key_head_dim": 16,
+        "linear_value_head_dim": 16,
+        "linear_conv_kernel_dim": 4,
+        "vocab_size": 64,
+        "max_position_embeddings": 64,
+        "initializer_range": 0.1,
+    }
+    vision_config = {
+        "hidden_size": 16,
+        "intermediate_size": 16,
+        "depth": 1,
+        "num_heads": 2,
+        "out_hidden_size": 64,
+        "deepstack_visual_indexes": [],
+    }
+    config = Qwen3_5Config(
+        text_config=text_config,
+        vision_config=vision_config,
+        initializer_range=0.1,
+        # Vision tokens, which text-only tests never feed.
+        image_token_id=60,
+        video_token_id=61,
+        vision_start_token_id=62,
+        vision_end_token_id=63,
+    )
+    return AutoModelForImageTextToText.from_config(config, dtype=dtype).eval()
+
+
 # A tiny model of every SoloSpec family, by model type.
 TINY_FAMILY_MODELS = {
     "nemotron_h": get_tiny_hybrid_nemotron_h,
     "qwen3": get_tiny_solospec_qwen3,
+    "qwen3_5": get_tiny_solospec_qwen3_5,
 }
 
 
