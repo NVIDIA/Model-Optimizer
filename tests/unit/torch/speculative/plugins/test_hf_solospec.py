@@ -33,6 +33,7 @@ from _test_utils.torch.speculative.solospec import (
     SEQ_LEN,
     TINY_FAMILY_MODELS,
     get_tiny_hybrid_nemotron_h,
+    get_tiny_solospec_gemma4,
     get_tiny_solospec_qwen3,
 )
 from packaging.version import Version
@@ -516,11 +517,11 @@ def test_passes_restate_the_authors_chain(family_model, input_ids, monkeypatch):
 
 def _routers(model):
     """The MoE routers of a tiny model; each returns (logits, weights, experts)."""
-    names = ("NemotronHTopkRouter",)
+    names = ("NemotronHTopkRouter", "Gemma4TextRouter")
     return [m for m in model.modules() if type(m).__name__ in names]
 
 
-@pytest.mark.parametrize("family", ["nemotron_h"])
+@pytest.mark.parametrize("family", ["nemotron_h", "gemma4"])
 def test_draft_routes_each_token_to_fewer_experts(family, input_ids):
     """solospec_draft_moe_topk holds in the draft passes only, and is undone after them."""
     model = _convert(TINY_FAMILY_MODELS[family](), solospec_draft_moe_topk=1)
@@ -558,9 +559,9 @@ def test_nvfp4_fake_quant_is_the_authors():
 
 
 def test_draft_reads_fake_quantized_weights_and_the_verifier_its_own(input_ids):
-    """The decoder's linear layers and the output head get draft weights that the draft passes
-    read and the verifier does not; the LoRA keeps its own."""
-    model = _convert(get_tiny_hybrid_nemotron_h(), solospec_draft_weight_quant="nvfp4")
+    """The decoder's linear layers and the output head, softcapped, get draft weights that the
+    draft passes read and the verifier does not; the LoRA keeps its own."""
+    model = _convert(get_tiny_solospec_gemma4(), solospec_draft_weight_quant="nvfp4")
     head = model.get_output_embeddings()
     lora = {
         id(m)
@@ -583,9 +584,11 @@ def test_draft_reads_fake_quantized_weights_and_the_verifier_its_own(input_ids):
         weight = module.solospec_draft_weight if drafting else module.weight
         torch.testing.assert_close(output, torch.nn.functional.linear(args[0], weight, module.bias))
     draft_head = hf_solospec._fp32_logits_fn(model, draft=True)(torch.eye(head.in_features))
-    torch.testing.assert_close(draft_head, head.solospec_draft_weight.float().T)
+    softcap = model.config.get_text_config(decoder=True).final_logit_softcapping
+    expected = torch.tanh(head.solospec_draft_weight.float().T / softcap) * softcap
+    torch.testing.assert_close(draft_head, expected)
     # Restoring converts a fresh model, here with other weights, and then loads the saved ones.
-    fresh = get_tiny_hybrid_nemotron_h()
+    fresh = get_tiny_solospec_gemma4()
     with torch.no_grad():
         for p in fresh.parameters():
             p.zero_()
@@ -681,7 +684,7 @@ def test_recipes_convert_a_model_of_their_family(recipe, family, tiny_config, lo
     assert len(_lora_layers(model)) == lora_layers
 
 
-@pytest.mark.parametrize("family", ["qwen3_5"])
+@pytest.mark.parametrize("family", ["qwen3_5", "gemma4"])
 def test_a_text_only_model_is_of_its_family(family, input_ids, tmp_path):
     """Loaded without its vision tower, a model has the text model type and the same LoRA, which
     stock PEFT also finds by the adapter's target modules."""
@@ -718,7 +721,13 @@ class _RemoteCodeNemotronH(NemotronHForCausalLM):
             ("alpha_pattern", ValueError, "plain LoRA"),
             ("alora_invocation_tokens", ValueError, "plain LoRA"),
             ("old_transformers", RuntimeError, f"needs transformers>={MIN_TRANSFORMERS_VERSION}"),
+            ("attention_dropout_in_the_text_config", ValueError, "attention_dropout=0"),
+            ("bidirectional", NotImplementedError, "causal verifier"),
+            ("per_layer_embeddings", NotImplementedError, "per-layer embeddings"),
+            ("shared_kv", NotImplementedError, "reuse another layer's"),
+            ("window_under_block", NotImplementedError, "at least the 6 block rows"),
             ("dt_limit_on_qwen3", ValueError, "solospec_serving_dt_limit"),
+            ("draft_topk_above_gemma4s", ValueError, "3 exceeds the model's 2 experts per token"),
             ("nvfp4_odd_width", NotImplementedError, r"\{'layers.1.extra': 24\}"),
         ]
     ],
@@ -737,9 +746,31 @@ def test_refusals_leave_the_model_as_it_was(tmp_path, monkeypatch, case, error, 
         config["solospec_init_adapter"] = str(tmp_path)
     elif case == "old_transformers":
         monkeypatch.setattr(transformers, "__version__", "5.17.0")
+    elif case == "attention_dropout_in_the_text_config":
+        model = get_tiny_solospec_gemma4()
+        model.config.get_text_config(decoder=True).attention_dropout = 0.1
+        config["solospec_block_len"] = 6
+    elif case == "bidirectional":
+        model = get_tiny_solospec_gemma4(use_bidirectional_attention="all")
+    elif case == "per_layer_embeddings":
+        model = get_tiny_solospec_gemma4(
+            hidden_size_per_layer_input=8, vocab_size_per_layer_input=64
+        )
+    elif case == "shared_kv":
+        model = get_tiny_solospec_gemma4(
+            num_hidden_layers=4,
+            layer_types=["sliding_attention", "full_attention"] * 2,
+            num_kv_shared_layers=2,
+        )
+    elif case == "window_under_block":
+        model = get_tiny_solospec_gemma4(sliding_window=4)
+        config["solospec_block_len"] = 6
     elif case == "dt_limit_on_qwen3":
         model = get_tiny_solospec_qwen3()
         config["solospec_serving_dt_limit"] = False
+    elif case == "draft_topk_above_gemma4s":
+        model = get_tiny_solospec_gemma4()
+        config.update(solospec_block_len=6, solospec_draft_moe_topk=3)
     elif case == "nvfp4_odd_width":
         model.model.layers[1].extra = torch.nn.Linear(24, 8)
         config["solospec_draft_weight_quant"] = "nvfp4"

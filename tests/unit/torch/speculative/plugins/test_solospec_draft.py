@@ -15,7 +15,7 @@
 
 """CPU tests for the SoloSpec draft engine on a tiny model of every family."""
 
-import dataclasses
+from dataclasses import replace
 
 import pytest
 import torch
@@ -28,6 +28,7 @@ from _test_utils.torch.speculative.solospec import (
     MASK_ID,
     SEQ_LEN,
     TINY_FAMILY_MODELS,
+    get_tiny_solospec_gemma4,
     get_tiny_solospec_qwen3,
     true_rows,
 )
@@ -103,6 +104,26 @@ def test_rows_past_the_sequence_stay_invisible(model, input_ids):
     assert unmasked[1, :2].abs().max() > 1e-4
 
 
+def test_sliding_window_layers_read_their_part_of_the_prefix(input_ids):
+    """Draft rows read the sliding-window layers' prefix keys up to sliding_window back."""
+    model = get_tiny_solospec_gemma4()
+    config = model.config.get_text_config(decoder=True)
+    span, anchor = config.sliding_window, ANCHORS[2]
+    ctx = clean_pass(model, input_ids, torch.tensor([anchor]))
+    rows = true_rows(model, input_ids, ctx.anchors)
+
+    def reads(position):
+        keys = dict(ctx.keys)
+        for i, layer_type in enumerate(config.layer_types):
+            if layer_type == "sliding_attention":
+                keys[i] = keys[i].clone()
+                keys[i][..., position, :] += 1.0
+        moved = draft_forward(model, replace(ctx, keys=keys), rows)
+        return not torch.allclose(moved, draft_forward(model, ctx, rows))
+
+    assert reads(anchor - span) and not reads(anchor - span - 1)
+
+
 def test_draft_forward_refuses_a_recurrent_layer_without_its_state(input_ids):
     """A fresh state would draft the layer as if its prefix were empty."""
     model = TINY_FAMILY_MODELS["nemotron_h"]()
@@ -111,12 +132,13 @@ def test_draft_forward_refuses_a_recurrent_layer_without_its_state(input_ids):
     for i in ctx.conv:
         conv = {j: state for j, state in ctx.conv.items() if j != i}
         with pytest.raises(ValueError, match=f"no recurrent state of layer {i}"):
-            draft_forward(model, dataclasses.replace(ctx, conv=conv), rows)
+            draft_forward(model, replace(ctx, conv=conv), rows)
 
 
 def test_draft_forward_refuses_attention_without_arbitrary_masks(input_ids):
     """Checked on every call: the attention implementation can change after convert."""
-    model = TINY_FAMILY_MODELS["nemotron_h"]()
+    # The wrapper's model config is not the text config, which the check must read.
+    model = get_tiny_solospec_gemma4()
     ctx = clean_pass(model, input_ids, torch.tensor(ANCHORS))
     model.config.get_text_config(decoder=True)._attn_implementation = "flash_attention_2"
     rows = model.get_input_embeddings()(torch.full((len(ANCHORS), BLOCK_LEN), MASK_ID))
