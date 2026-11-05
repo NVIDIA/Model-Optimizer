@@ -56,6 +56,7 @@ Changelog
 - Native DeepSeek-V4 Pro MTP checkpoints can now initialize offline boosting through ``create_native_mtp_boost_model``, loading BF16 MTP weights and frozen target components without the backbone.
 - External draft training on a dumped teacher policy can hold out an eval set with ``data.sparse_eval_fraction`` (with ``training.eval_strategy=steps``), which logs ``eval_loss``. Evaluation in ``examples/speculative_decoding/main.py``, which previously failed at the first eval step, now runs.
 - Add SoloSpec training, in which a model drafts for itself with a LoRA adapter, through ``examples/speculative_decoding/main.py`` with a ``speculative_solospec`` recipe; the first recipe trains NVIDIA Nemotron 3.5 Lightning 30B-A3B. See ``examples/speculative_decoding/doc/solospec.md``.
+- SoloSpec also trains Qwen3, Qwen3.5, Qwen3.5-MoE and Gemma-4 models, with recipes for Qwen3.8-27B, Qwen3.6-35B-A3B, Gemma-4-31B, Gemma-4-26B-A4B and DiffusionGemma-26B-A4B.
 
 *Megatron Framework (M-LM / M-Bridge)*
 

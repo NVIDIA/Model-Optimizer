@@ -724,6 +724,12 @@ def test_converting_qwen3_5_warns_of_gated_deltanet_kernels(fla_core, monkeypatc
     [
         # LoRA layers on the authors' targets (lora_target_modules in each family's specs.py).
         ("nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16", "nemotron_h", {}, 12),
+        ("Qwen/Qwen3.8-27B", "qwen3_5", {}, 3),
+        ("Qwen/Qwen3.6-35B-A3B", "qwen3_5_moe", {}, 14),
+        # Gemma-4's sliding window of 1024; Gemma-4-26B-A4B drafts with 4 of its 8 experts per token.
+        ("google/gemma-4-31B-it", "gemma4_dense", {"sliding_window": 1024}, 11),
+        ("google/gemma-4-26B-A4B-it", "gemma4", {"sliding_window": 1024, "top_k_experts": 8}, 11),
+        ("google/diffusiongemma-26B-A4B-it", "gemma4", {"sliding_window": 1024}, 11),
     ],
 )
 def test_recipes_convert_a_model_of_their_family(recipe, family, tiny_config, lora_layers):
