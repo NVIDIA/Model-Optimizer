@@ -65,6 +65,7 @@ Changelog
 - Add ``modelopt.torch.speculative.hlm`` to train a hierarchical LM head for an existing draft: the draft's LM head stays frozen and a small router picks which vocabulary clusters to score each step. Exports a draft checkpoint that vLLM serves; validated on NemotronH MTP (Nemotron-3.5-Lightning). See `examples/speculative_decoding/hlm <https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/speculative_decoding/hlm>`_.
 - An EAGLE-3 draft may now set ``eagle_architecture_config.hidden_size`` to a width other than the base model's (previously ignored), if it trains its own ``lm_head``. See "Draft Width" in ``examples/speculative_decoding/README.md``.
 - Add SoloSpec training, in which a model drafts for itself with a LoRA adapter, through ``examples/speculative_decoding/main.py`` with a ``speculative_solospec`` recipe; the first recipe trains NVIDIA Nemotron 3.5 Lightning 30B-A3B. See ``examples/speculative_decoding/doc/solospec.md``.
+- SoloSpec also trains Qwen3, Qwen3.5, Qwen3.5-MoE and Gemma-4 models, with recipes for Qwen3.8-27B, Qwen3.6-35B-A3B, Gemma-4-31B, Gemma-4-26B-A4B and DiffusionGemma-26B-A4B.
 
 *Megatron Framework (M-LM / M-Bridge)*
 
