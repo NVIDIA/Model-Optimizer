@@ -126,6 +126,7 @@ from . import (  # isort: skip
     qwen3,
     qwen3_5,
     qwen3_5_moe,
+    qwen3_5_moe_text,
     qwen3_5_text,
     qwen3_moe,
     qwen3_next,
