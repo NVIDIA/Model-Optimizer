@@ -43,8 +43,9 @@ chat-template options, such as thinking on for some prompts, must be pre-tokeniz
 one kind of record:
 
 - **Pre-tokenized** (recommended): `prompt_ids`, the prompt as fed to the model, and
-  `completion_ids`, its greedy continuation without the terminal EOS, both as the engine returned
-  them. Other fields are ignored.
+  `completion_ids`, its greedy continuation, both as the engine returned them; whether the
+  completion keeps the stop token that ended it depends on the family (see
+  [Model families](#model-families)). Other fields are ignored.
 
   ```json
   {"prompt_ids": [10, 25708, ...], "completion_ids": [1010, 11, ...]}
@@ -134,7 +135,7 @@ before it loads the base model, so such a launch fails within seconds.
 | `solospec_tv_pos_decay`, `solospec_ce_pos_decay` | 0, 0 | block row r weighs exp(-gamma * r) in a window's TV and CE means |
 | `solospec_pool_windows` | false | pools a pass's TV and CE means over the rows of a forward's windows, as the authors' online trainer pools the blocks of one forward; EL stays per window. The pool spans `training.per_device_train_batch_size` sequences, which a resumed run must keep |
 | `solospec_anchor_weight` | 0 | weight of the anchor terms on row 0, the pending token: its TV to the verifier's distribution over that token plus its CE on it (the authors' online trainer: 0.1) |
-| `solospec_draft_moe_topk`, `solospec_draft_moe_shared_topk` | | draft-only MoE routing: each token to its top k experts, or each block to the k experts of its pooled router probabilities; the verifier routes as the model does. NemotronH supports `solospec_draft_moe_topk` |
+| `solospec_draft_moe_topk`, `solospec_draft_moe_shared_topk` | | draft-only MoE routing: each token to its top k experts, or each block to the k experts of its pooled router probabilities; the verifier routes as the model does. NemotronH and Gemma-4 support `solospec_draft_moe_topk` |
 | `solospec_draft_weight_quant` | | `nvfp4` drafts from NVFP4 fake-quantized copies of the decoder's linear weights and the output head, as a drafter served from quantized copies reads them; converting refuses a linear layer whose input width 16 does not divide. Fused MoE experts (3-D parameters, such as NemotronH's) are read as loaded, so they draft at NVFP4 only from a base whose experts hold NVFP4 values, such as a dequantized NVFP4 checkpoint |
 | `solospec_serving_dt_limit` | false | NemotronH only: true (the default) drops transformers' Mamba `dt >= time_step_min` clamp, which vLLM and SGLang do not apply |
 
@@ -194,18 +195,25 @@ behaviour for every model type that shares its `solospec_spec`.
 | NemotronH (`nemotron_h`) | attention q/k/v/o, Mamba in/out projections | 18 | `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4@cc84af2f` dequantized to BF16, with the recipe above; the BF16 release is not validated |
 | Qwen3 (`qwen3`) | attention q/k/v/o | `<\|fim_pad\|>` (151662): the tokenizer has no mask token | |
 | Qwen3.5 (`qwen3_5`, `qwen3_5_text`) | attention o, Gated DeltaNet out | `<\|fim_pad\|>` (248063) | |
+| Gemma-4 (`gemma4`, `gemma4_text`) | attention q/k/v/o | `<mask>` (4), the tokenizer's mask token | |
 
 A corpus must render prompts as its generation did: Qwen3 and Qwen3.5 generated with
 `enable_thinking=False` read an empty think block after the generation prompt, which pre-tokenized
-records keep. Qwen3.5 checkpoints train as their text-only causal LM (`qwen3_5_text`), the class
-`AutoModelForCausalLM` loads.
+records keep. Pre-tokenized completions leave out the stop token that ended them, except on
+Gemma-4, whose completions keep it as their last token: a target like the others, unless
+`data.max_completion_tokens` cuts the completion. A chat record's completion never holds the stop
+token, so write a Gemma-4 corpus pre-tokenized to train on it. Qwen3.5 checkpoints train as their
+text-only causal LM (`qwen3_5_text`), the class `AutoModelForCausalLM` loads; Gemma-4 checkpoints
+load as the vision-language class it gives them, with the adapter in the language model.
 
 ## Limitations
 
 - The families above, loaded as transformers' own classes (`trust_remote_code: false`) without hub
-  kernels (`use_kernels`), with full-attention, recurrent (NemotronH's Mamba, Qwen3.5's Gated
-  DeltaNet), MoE and MLP layers; no sliding-window attention, and SDPA or eager attention only, as a
-  draft takes an arbitrary mask.
+  kernels (`use_kernels`), with full- and sliding-window attention, recurrent (NemotronH's Mamba,
+  Qwen3.5's Gated DeltaNet), MoE and MLP layers, and SDPA or eager attention only, as a draft takes
+  an arbitrary mask. A sliding window must be at least `solospec_block_len`. Per-layer embeddings
+  and K/V shared across layers (as on Gemma-4 E2B and E4B) are refused, and so is bidirectional
+  attention over text (`use_bidirectional_attention: all`); Gemma-4's `vision` keeps text causal.
 - Qwen3.5 is validated with transformers' torch reference of its Gated DeltaNet layers. With
   `flash-linear-attention` installed, transformers runs its kernels instead, which are faster but
   not yet validated for SoloSpec.
