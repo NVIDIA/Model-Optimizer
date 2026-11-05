@@ -28,6 +28,8 @@ from torch import nn
 
 from modelopt.torch.models import get_spec, get_specs, import_model_modules
 
+from .solospec_draft import replay_advance
+
 __all__ = [
     "FAMILY_FIELDS",
     "RecurrentMixer",
@@ -75,7 +77,8 @@ class SoloSpecFamily:
     lora_target_modules: str
     # The mixer of the recurrent layers; None for a family without them.
     recurrent: RecurrentMixer | None = None
-    # Makes transformers' modules compute like the served verifier; run once when converting.
+    # Makes transformers' modules compute like the served verifier, or warns of numerics SoloSpec
+    # is not validated with; run once when converting.
     match_serving_numerics: Callable[[nn.Module], None] | None = None
     # (model) -> context under which transformers' module-level code computes like the served
     # verifier; every forward of the converted model runs in it.
@@ -112,11 +115,10 @@ def register_modeling(
 ):
     """Register the behaviour of ``model_type`` that SoloSpec's generic code lacks.
 
-    ``advance`` advances the states of the model's recurrent layers, which SoloSpec cannot draft
-    through without one; ``anchor_states`` lets the clean pass run in one forward (see
-    :class:`RecurrentMixer`); ``match_serving_numerics`` runs once when converting and
-    ``serving_context`` around every forward; ``draft_topk`` and ``draft_shared_topk`` route the
-    draft pass's MoE layers (see :class:`SoloSpecFamily`).
+    ``advance`` replaces :func:`replay_advance` for the model's recurrent layers; ``anchor_states``
+    lets the clean pass run in one forward (see :class:`RecurrentMixer`); ``match_serving_numerics``
+    runs once when converting and ``serving_context`` around every forward; ``draft_topk`` and
+    ``draft_shared_topk`` route the draft pass's MoE layers (see :class:`SoloSpecFamily`).
     """
     for registry, value in (
         (_ADVANCE, advance),
@@ -144,8 +146,8 @@ def family_of(config) -> SoloSpecFamily:
         )
     data = spec.solospec_spec
     recurrent = None
-    advance = _ADVANCE.get(model_type)
-    if data.recurrent_mixer is not None and advance is not None:
+    if data.recurrent_mixer is not None:
+        advance = _ADVANCE.get(model_type, replay_advance)
         recurrent = RecurrentMixer(
             attr=data.recurrent_mixer, advance=advance, anchor_states=_ANCHOR_STATES.get(model_type)
         )
