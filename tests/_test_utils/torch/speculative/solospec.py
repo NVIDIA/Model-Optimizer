@@ -15,6 +15,8 @@
 
 """Tiny models and test geometry shared by the SoloSpec unit tests."""
 
+from functools import partial
+
 import torch
 from _test_utils.torch.misc import set_seed
 from _test_utils.torch.transformers_models import SEED, get_tiny_nemotron_h, get_tiny_qwen3
@@ -100,11 +102,76 @@ def get_tiny_solospec_qwen3_5(dtype=torch.float32):
     return AutoModelForImageTextToText.from_config(config, dtype=dtype).eval()
 
 
-# A tiny model of every SoloSpec family, by model type.
+def get_tiny_solospec_gemma4(dtype=torch.float32, **text_config):
+    """A tiny Gemma-4 vision-language wrapper in eval mode, as Gemma-4-26B-A4B: its sliding window
+    of 8, before a global layer with K = V, is shorter than the prefixes of the later anchors."""
+    from transformers import AutoModelForImageTextToText, Gemma4Config
+
+    set_seed(SEED)
+    text_config = {
+        "vocab_size": 64,
+        "hidden_size": 64,
+        "intermediate_size": 48,
+        "num_hidden_layers": 3,
+        "layer_types": ["sliding_attention", "sliding_attention", "full_attention"],
+        "sliding_window": 8,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "global_head_dim": 32,
+        "num_global_key_value_heads": 1,
+        "attention_k_eq_v": True,
+        "enable_moe_block": True,
+        "num_experts": 8,
+        "top_k_experts": 2,
+        "moe_intermediate_size": 16,
+        "hidden_size_per_layer_input": 0,
+        "num_kv_shared_layers": 0,
+        "final_logit_softcapping": 30.0,
+        "use_bidirectional_attention": "vision",
+        "max_position_embeddings": 64,
+        "initializer_range": 0.1,
+        "rope_parameters": {
+            "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0},
+            "full_attention": {
+                "rope_type": "proportional",
+                "partial_rotary_factor": 0.25,
+                "rope_theta": 1000000.0,
+            },
+        },
+        **text_config,
+    }
+    vision_config = {
+        "hidden_size": 32,
+        "intermediate_size": 48,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "patch_size": 4,
+        "pooling_kernel_size": 2,
+        "position_embedding_size": 64,
+    }
+    config = Gemma4Config(
+        text_config=text_config, vision_config=vision_config, initializer_range=0.1
+    )
+    return AutoModelForImageTextToText.from_config(config, dtype=dtype).eval()
+
+
+# A tiny model of every SoloSpec family, by model type, and the dense Gemma-4.
 TINY_FAMILY_MODELS = {
     "nemotron_h": get_tiny_hybrid_nemotron_h,
     "qwen3": get_tiny_solospec_qwen3,
     "qwen3_5": get_tiny_solospec_qwen3_5,
+    "gemma4": get_tiny_solospec_gemma4,
+    # As Gemma-4-31B: the MLP alone, without the MoE next to it.
+    "gemma4_dense": partial(
+        get_tiny_solospec_gemma4,
+        enable_moe_block=False,
+        num_experts=None,
+        top_k_experts=None,
+        moe_intermediate_size=None,
+    ),
 }
 
 
