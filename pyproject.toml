@@ -90,6 +90,7 @@ hf = [
     # modelopt/torch/__init__.py and noxfile.py.
     "transformers>=5.5,<5.24",
     "wonderwords>=2.2.0",
+    "zstandard", # reads the zstd-compressed pile calibration dataset (monology/pile-uncopyrighted)
 ]
 
 puzzletron = [ # Dependedencies for modelopt.torch.puzzletron subpackage
