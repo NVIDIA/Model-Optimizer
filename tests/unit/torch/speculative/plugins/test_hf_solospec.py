@@ -22,6 +22,7 @@ import math
 import shutil
 import sys
 import warnings
+from functools import partial
 
 import pytest
 import torch
@@ -32,9 +33,11 @@ import transformers
 from _test_utils.torch.speculative.solospec import (
     SEQ_LEN,
     TINY_FAMILY_MODELS,
+    authors_shared_experts,
     get_tiny_hybrid_nemotron_h,
     get_tiny_solospec_gemma4,
     get_tiny_solospec_qwen3,
+    get_tiny_solospec_qwen3_5_moe,
 )
 from packaging.version import Version
 from peft import PeftModel
@@ -516,18 +519,41 @@ def test_passes_restate_the_authors_chain(family_model, input_ids, monkeypatch):
 
 
 def _routers(model):
-    """The MoE routers of a tiny model; each returns (logits, weights, experts)."""
-    names = ("NemotronHTopkRouter", "Gemma4TextRouter")
+    """The MoE routers of a tiny NemotronH, Gemma-4 or Qwen3.5-MoE; each returns (logits, weights,
+    experts)."""
+    names = ("NemotronHTopkRouter", "Gemma4TextRouter", "Qwen3_5MoeTopKRouter")
     return [m for m in model.modules() if type(m).__name__ in names]
 
 
-@pytest.mark.parametrize("family", ["nemotron_h", "gemma4"])
+@pytest.mark.parametrize("family", ["nemotron_h", "gemma4", "qwen3_5_moe"])
 def test_draft_routes_each_token_to_fewer_experts(family, input_ids):
     """solospec_draft_moe_topk holds in the draft passes only, and is undone after them."""
     model = _convert(TINY_FAMILY_MODELS[family](), solospec_draft_moe_topk=1)
     calls = _record_calls(model, _routers(model), input_ids, [8, 16])
     assert {out[2].shape[-1] for _, drafting, _, out in calls if drafting} == {1}
     assert {out[2].shape[-1] for _, drafting, _, out in calls if not drafting} == {2}
+
+
+def test_draft_blocks_share_their_experts(input_ids):
+    """A draft block routes to the 3 experts of the authors' vote over its rows inside the sequence,
+    the verifier each token to its own 2; a router's own forward, as hook libraries set it, is back."""
+    model = get_tiny_solospec_qwen3_5_moe()
+    routers = _routers(model)
+    own_forward = routers[0].forward = partial(type(routers[0]).forward, routers[0])
+    _convert(model, solospec_draft_moe_shared_topk=3)
+    # The second window holds 3 rows of the sequence; its other rows must not vote.
+    calls = _record_calls(model, routers, input_ids, [8, SEQ_LEN - 3])
+    assert all(c[3][2].shape[-1] == 2 for c in calls if not c[1])
+    pass0 = [c for c in calls if c[1]][: len(routers)]
+    for router, _, args, (_, weights, experts) in pass0:
+        probs = torch.softmax(args[0].reshape(-1, router.hidden_dim) @ router.weight.T, -1)
+        probs, experts, weights = (x.view(2, 6, -1) for x in (probs, experts, weights))
+        shared = authors_shared_experts(probs, 3, torch.tensor([6, 3]))
+        assert torch.equal(experts, shared[:, None].expand_as(experts))
+        own = probs.gather(-1, experts)
+        torch.testing.assert_close(weights, own / own.sum(-1, keepdim=True))
+    assert vars(routers[0])["forward"] is own_forward
+    assert all("forward" not in vars(r) for r in routers[1:])
 
 
 def _authors_nvfp4(weight):
@@ -684,7 +710,7 @@ def test_recipes_convert_a_model_of_their_family(recipe, family, tiny_config, lo
     assert len(_lora_layers(model)) == lora_layers
 
 
-@pytest.mark.parametrize("family", ["qwen3_5", "gemma4"])
+@pytest.mark.parametrize("family", ["qwen3_5", "qwen3_5_moe", "gemma4"])
 def test_a_text_only_model_is_of_its_family(family, input_ids, tmp_path):
     """Loaded without its vision tower, a model has the text model type and the same LoRA, which
     stock PEFT also finds by the adapter's target modules."""
