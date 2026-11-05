@@ -190,6 +190,6 @@ FAMILY_FIELDS = frozenset(
 
 # The model types with a modeling_solospec.py. Model-specific behaviour registers itself on import,
 # so it is imported once register_modeling exists.
-_MODELING_MODEL_TYPES = ("gemma4", "nemotron_h", "qwen3_5")
+_MODELING_MODEL_TYPES = ("gemma4", "nemotron_h", "qwen3_5", "qwen3_5_moe")
 for _model_type in _MODELING_MODEL_TYPES:
     importlib.import_module(f"modelopt.torch.models.{_model_type}.modeling_solospec")
