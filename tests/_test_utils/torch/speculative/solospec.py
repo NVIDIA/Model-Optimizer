@@ -61,7 +61,27 @@ def get_tiny_solospec_qwen3(dtype=torch.float32, **config):
 def get_tiny_solospec_qwen3_5(dtype=torch.float32):
     """A tiny Qwen3.5 vision-language wrapper in eval mode, Gated DeltaNet around attention."""
     # Qwen3.5 needs a newer transformers than the oldest one CI imports this module with.
-    from transformers import AutoModelForImageTextToText, Qwen3_5Config
+    from transformers import Qwen3_5Config
+
+    return _tiny_qwen3_5(Qwen3_5Config, dtype)
+
+
+def get_tiny_solospec_qwen3_5_moe(dtype=torch.float32):
+    """A tiny Qwen3.5-MoE wrapper in eval mode: Qwen3.5 with MoE MLPs, as Qwen3.6-35B-A3B."""
+    from transformers import Qwen3_5MoeConfig
+
+    return _tiny_qwen3_5(
+        Qwen3_5MoeConfig,
+        dtype,
+        num_experts=8,
+        num_experts_per_tok=2,
+        moe_intermediate_size=16,
+        shared_expert_intermediate_size=16,
+    )
+
+
+def _tiny_qwen3_5(config_class, dtype, **text_config):
+    from transformers import AutoModelForImageTextToText
 
     set_seed(SEED)
     text_config = {
@@ -80,6 +100,7 @@ def get_tiny_solospec_qwen3_5(dtype=torch.float32):
         "vocab_size": 64,
         "max_position_embeddings": 64,
         "initializer_range": 0.1,
+        **text_config,
     }
     vision_config = {
         "hidden_size": 16,
@@ -89,7 +110,7 @@ def get_tiny_solospec_qwen3_5(dtype=torch.float32):
         "out_hidden_size": 64,
         "deepstack_visual_indexes": [],
     }
-    config = Qwen3_5Config(
+    config = config_class(
         text_config=text_config,
         vision_config=vision_config,
         initializer_range=0.1,
@@ -163,6 +184,7 @@ TINY_FAMILY_MODELS = {
     "nemotron_h": get_tiny_hybrid_nemotron_h,
     "qwen3": get_tiny_solospec_qwen3,
     "qwen3_5": get_tiny_solospec_qwen3_5,
+    "qwen3_5_moe": get_tiny_solospec_qwen3_5_moe,
     "gemma4": get_tiny_solospec_gemma4,
     # As Gemma-4-31B: the MLP alone, without the MoE next to it.
     "gemma4_dense": partial(
@@ -179,3 +201,20 @@ def true_rows(model, input_ids, anchors):
     """The block rows of each window holding the corpus tokens, as the verifier reads them."""
     embed = model.get_input_embeddings()
     return torch.stack([embed(input_ids[0, a : a + BLOCK_LEN]) for a in anchors.tolist()])
+
+
+def authors_shared_experts(probs, k, valid_rows):
+    """The SoloSpec authors' block-shared expert vote [W, k] of router ``probs`` [W, rows, E].
+
+    Rows after the pending one vote with the Nemotron row weights, the last one past the end; rows
+    past ``valid_rows`` [W] are left out. Ties go to the lower id.
+    """
+    row_weights = [10, 8, 7, 6, 5, 4, 3, 2.5, 2, 1.5] + [1] * 10 + [0.5] * 12
+    experts = []
+    for w in range(probs.shape[0]):
+        rows = range(1, int(valid_rows[w]))
+        weights = [row_weights[min(r - 1, len(row_weights) - 1)] for r in rows]
+        pooled = sum(wt * probs[w, r] for wt, r in zip(weights, rows)) / sum(weights)
+        order = sorted(range(pooled.numel()), key=lambda e: (-pooled[e].item(), e))
+        experts.append(order[:k])
+    return torch.tensor(experts)

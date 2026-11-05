@@ -926,7 +926,8 @@ class SoloSpecConfig(ModeloptBaseConfig):
         default=None,
         ge=1,
         description="Experts that all rows of a draft block share, those with the highest router "
-        "probabilities pooled over the block's rows; None routes every row on its own.",
+        "probabilities pooled over the block's rows with the authors' row weights; None routes "
+        "every row on its own.",
     )
     solospec_draft_weight_quant: Literal["nvfp4"] | None = ModeloptField(
         default=None,
