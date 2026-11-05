@@ -84,8 +84,10 @@ on top of the generic ones in the vLLM plugin modules
 
 ## SoloSpec modeling
 
-SoloSpec code that only one model needs (NemotronH's closed-form Mamba state advance and served
-numerics) lives in `<model_type>/modeling_solospec.py` and registers itself on import with
+SoloSpec code that only one model needs, such as NemotronH's Mamba state advance and serving
+numerics, the draft pass's expert routing on Gemma-4 and Qwen3.5-MoE, or Qwen3.5's warning about
+flash-linear-attention's kernels, lives in
+`<model_type>/modeling_solospec.py` and registers itself on import with
 `register_modeling` from `modelopt/torch/speculative/plugins/solospec_families.py`, which imports
 every `modeling_solospec` with `import_model_modules`, as the PTQ plugins do `modeling_ptq`.
 Register the behaviour for every model type that shares the model's `solospec_spec`, such as its
