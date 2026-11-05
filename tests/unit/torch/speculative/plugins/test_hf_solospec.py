@@ -16,10 +16,12 @@
 """CPU tests for the SoloSpec objective and the ``solospec`` mode on tiny models."""
 
 import copy
+import importlib.util
 import json
 import math
 import shutil
 import sys
+import warnings
 
 import pytest
 import torch
@@ -34,9 +36,10 @@ from _test_utils.torch.speculative.solospec import (
     get_tiny_solospec_qwen3,
 )
 from packaging.version import Version
+from peft import PeftModel
 from peft.tuners.lora import LoraLayer
 from safetensors.torch import load_file, save_file
-from transformers import NemotronHForCausalLM
+from transformers import AutoModelForCausalLM, NemotronHForCausalLM
 from transformers.models.nemotron_h import modeling_nemotron_h
 
 import modelopt.torch.opt as mto
@@ -665,6 +668,25 @@ def test_solospec_mode_convert_export_and_restore(model, tmp_path):
         assert (replaced.solospec_lora_rank, replaced.solospec_lora_alpha) == (4, 8.0)
 
 
+@pytest.mark.parametrize("fla_core", [False, True])
+def test_converting_qwen3_5_warns_of_gated_deltanet_kernels(fla_core, monkeypatch):
+    """Once if transformers would run fla-core's gated delta rule kernels, which SoloSpec is not
+    validated with; never with flash-linear-attention's layers or causal-conv1d alone."""
+    for name in ("fla.ops", "fla.ops.gated_delta_rule"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    installed = ["fla", "causal_conv1d"]  # an fla without fla.ops: flash-linear-attention's layers
+    if fla_core:
+        installed.append("fla.ops.gated_delta_rule")
+    for name in installed:
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, None))
+        monkeypatch.setitem(sys.modules, name, module)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _convert(TINY_FAMILY_MODELS["qwen3_5"]())
+    warned = [w for w in caught if "flash-linear-attention" in str(w.message)]
+    assert len(warned) == int(fla_core)
+
+
 @pytest.mark.parametrize(
     ("recipe", "family", "tiny_config", "lora_layers"),
     [
@@ -679,6 +701,29 @@ def test_recipes_convert_a_model_of_their_family(recipe, family, tiny_config, lo
     model = TINY_FAMILY_MODELS[family](**tiny_config)
     mtsp.convert(model, [("solospec", {**section, **CONFIG})])
     assert len(_lora_layers(model)) == lora_layers
+
+
+@pytest.mark.parametrize("family", ["qwen3_5"])
+def test_a_text_only_model_is_of_its_family(family, input_ids, tmp_path):
+    """Loaded without its vision tower, a model has the text model type and the same LoRA, which
+    stock PEFT also finds by the adapter's target modules."""
+    wrapper = _convert(TINY_FAMILY_MODELS[family]())
+    model = _convert(AutoModelForCausalLM.from_config(wrapper.config.text_config)).train()
+    assert model.config.model_type == f"{family}_text"
+    lora = {n for n, m in model.named_modules() if isinstance(m, LoraLayer)}
+    assert lora == {
+        n.replace("model.language_model.", "model.")
+        for n, m in wrapper.named_modules()
+        if isinstance(m, LoraLayer)
+    }
+    _objective(model, input_ids, [8, 16])[0].backward()
+    model.save_adapter(tmp_path)
+    peft_model = PeftModel.from_pretrained(
+        AutoModelForCausalLM.from_config(wrapper.config.text_config), tmp_path
+    )
+    assert {n for n, m in peft_model.named_modules() if isinstance(m, LoraLayer)} == {
+        f"base_model.model.{n}" for n in lora
+    }
 
 
 class _RemoteCodeNemotronH(NemotronHForCausalLM):
