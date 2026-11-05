@@ -19,10 +19,10 @@ Training runs through `examples/speculative_decoding/main.py` with the recipe
 ## Environment
 
 SoloSpec needs `peft` and transformers 5.18, whose decoders take a mask per layer type and whose
-recurrent mixers (NemotronH's Mamba) scan a block of rows from a cached state. Converting refuses an
-older transformers, and a newer one is not validated, as draft mode relies on transformers
-internals. Install `requirements-solospec.txt` (transformers 5.18.x) on top of ModelOpt instead of
-`requirements.txt`, which pins an older transformers:
+recurrent mixers (NemotronH's Mamba, Qwen3.5's Gated DeltaNet) scan a block of rows from a cached
+state. Converting refuses an older transformers, and a newer one is not validated, as draft mode
+relies on transformers internals. Install `requirements-solospec.txt` (transformers 5.18.x) on top
+of ModelOpt instead of `requirements.txt`, which pins an older transformers:
 
 ```bash
 cd examples/speculative_decoding
@@ -180,9 +180,9 @@ the untrained adapter.
 SoloSpec knows each model family by its `model_type`, and refuses other models before converting
 them. What it knows about a model is the `solospec_spec` section of the model's spec in
 `modelopt/torch/models/<model_type>/specs.py`: where the adapter goes and which mixer the recurrent
-layers have. A model with recurrent layers also needs a `modeling_solospec.py` that registers how
-they advance their state, as NemotronH's does. That file also registers how the draft pass routes
-the MoE layers, if the model supports `solospec_draft_moe_topk` or
+layers have. Recurrent layers advance their state by replaying their mixer, unless the model's
+`modeling_solospec.py` registers its own advance, as NemotronH's does. That file also registers how
+the draft pass routes the MoE layers, if the model supports `solospec_draft_moe_topk` or
 `solospec_draft_moe_shared_topk`, and the numerics that every forward of the converted model runs
 under, such as NemotronH's FP32 Mamba step size. List its model type in `_MODELING_MODEL_TYPES` in
 `modelopt/torch/speculative/plugins/solospec_families.py`, which imports every
@@ -193,15 +193,22 @@ behaviour for every model type that shares its `solospec_spec`.
 |---|---|---|---|
 | NemotronH (`nemotron_h`) | attention q/k/v/o, Mamba in/out projections | 18 | `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4@cc84af2f` dequantized to BF16, with the recipe above; the BF16 release is not validated |
 | Qwen3 (`qwen3`) | attention q/k/v/o | `<\|fim_pad\|>` (151662): the tokenizer has no mask token | |
+| Qwen3.5 (`qwen3_5`, `qwen3_5_text`) | attention o, Gated DeltaNet out | `<\|fim_pad\|>` (248063) | |
 
-A corpus must render prompts as its generation did: Qwen3 generated with `enable_thinking=False`
-reads an empty think block after the generation prompt, which pre-tokenized records keep.
+A corpus must render prompts as its generation did: Qwen3 and Qwen3.5 generated with
+`enable_thinking=False` read an empty think block after the generation prompt, which pre-tokenized
+records keep. Qwen3.5 checkpoints train as their text-only causal LM (`qwen3_5_text`), the class
+`AutoModelForCausalLM` loads.
 
 ## Limitations
 
 - The families above, loaded as transformers' own classes (`trust_remote_code: false`) without hub
-  kernels (`use_kernels`), with full-attention, recurrent (NemotronH's Mamba), MoE and MLP layers;
-  no sliding-window attention, and SDPA or eager attention only, as a draft takes an arbitrary mask.
+  kernels (`use_kernels`), with full-attention, recurrent (NemotronH's Mamba, Qwen3.5's Gated
+  DeltaNet), MoE and MLP layers; no sliding-window attention, and SDPA or eager attention only, as a
+  draft takes an arbitrary mask.
+- Qwen3.5 is validated with transformers' torch reference of its Gated DeltaNet layers. With
+  `flash-linear-attention` installed, transformers runs its kernels instead, which are faster but
+  not yet validated for SoloSpec.
 - No attention dropout, which would make the verifier's passes random: a model whose
   `attention_dropout` is above 0 is refused; load it with `attention_dropout: 0` in
   `model.config_overrides`.
