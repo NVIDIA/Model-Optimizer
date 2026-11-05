@@ -36,13 +36,13 @@ __all__ = [
     "RecurrentMixer",
     "SoloSpecFamily",
     "family_of",
-    "overriding",
     "register_modeling",
+    "route_topk",
 ]
 
 
 @contextmanager
-def overriding(objects: Iterable, name: str, value):
+def _overriding(objects: Iterable, name: str, value):
     """Set attribute ``name`` of every object to ``value``, and back to its own on exit."""
     objects = list(objects)
     saved = [getattr(o, name) for o in objects]
@@ -53,6 +53,23 @@ def overriding(objects: Iterable, name: str, value):
     finally:
         for o, v in zip(objects, saved):
             setattr(o, name, v)
+
+
+def route_topk(objects: Iterable, attr: str, k: int, what: str) -> AbstractContextManager:
+    """Context under which ``objects`` route each token to its top ``k`` experts: a ``draft_topk``.
+
+    ``objects`` are a ``what`` model's MoE routers, or the configs they read, whose ``attr`` is the
+    number of experts per token. Refuses a model without them, or a larger ``k``, changing nothing.
+    """
+    objects = list(objects)
+    if not objects:
+        raise NotImplementedError(f"This {what} has no MoE layers to route.")
+    native = min(getattr(o, attr) for o in objects)
+    if k > native:
+        raise ValueError(
+            f"solospec_draft_moe_topk {k} exceeds the model's {native} experts per token."
+        )
+    return _overriding(objects, attr, k)
 
 
 @dataclass(frozen=True)
@@ -173,6 +190,6 @@ FAMILY_FIELDS = frozenset(
 
 # The model types with a modeling_solospec.py. Model-specific behaviour registers itself on import,
 # so it is imported once register_modeling exists.
-_MODELING_MODEL_TYPES = ("nemotron_h", "qwen3_5")
+_MODELING_MODEL_TYPES = ("gemma4", "nemotron_h", "qwen3_5")
 for _model_type in _MODELING_MODEL_TYPES:
     importlib.import_module(f"modelopt.torch.models.{_model_type}.modeling_solospec")
