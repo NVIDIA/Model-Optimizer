@@ -91,8 +91,10 @@ forward, plus a `NativeMTPAdapter` registered on import for `create_native_mtp_b
 find. The speculative plugins import every package's `modeling_<speculator type>` with
 `import_model_modules`, as the quantization plugins do for `modeling_ptq`.
 
-SoloSpec code that only one model needs (NemotronH's closed-form Mamba state advance and served
-numerics) lives in `<model_type>/modeling_solospec.py` and registers itself on import with
+SoloSpec code that only one model needs, such as NemotronH's Mamba state advance and serving
+numerics, the draft pass's expert routing on Gemma-4 and Qwen3.5-MoE, or Qwen3.5's warning about
+flash-linear-attention's kernels, lives in
+`<model_type>/modeling_solospec.py` and registers itself on import with
 `register_modeling` from `modelopt/torch/speculative/plugins/solospec_families.py`, which imports
 every `modeling_solospec`. Register the behaviour for every model type that shares the model's
 `solospec_spec`, such as its text sub-model type; `test_solospec_families.py` checks this. As with

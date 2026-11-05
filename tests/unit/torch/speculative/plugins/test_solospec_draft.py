@@ -163,7 +163,6 @@ def test_clean_pass_refuses_unsupported_runtime(model, input_ids, monkeypatch, r
         clean_pass(model, input_ids, torch.tensor(ANCHORS))
 
 
-
 def test_clean_pass_refuses_cast_rope(input_ids):
     """Casting RoPE frequencies to BF16 loses precision needed by the draft pass."""
     model = get_tiny_solospec_qwen3().to(torch.bfloat16)
