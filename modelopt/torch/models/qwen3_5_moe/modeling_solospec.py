@@ -54,7 +54,8 @@ _ROW_VOTES = (10.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.5, 2.0, 1.5) + (1.0,) * 10 +
 def _row_votes(block_len: int, device: torch.device) -> torch.Tensor:
     """[block_len] vote weights, none for the pending row 0.
 
-    Cached: one tensor per device instead of a host-to-device copy on every router call.
+    Cached: one tensor per device instead of a host-to-device copy on every router call, which a
+    captured forward could not make.
     """
     rows = torch.arange(block_len - 1).clamp(max=len(_ROW_VOTES) - 1)
     return torch.cat([torch.zeros(1), torch.tensor(_ROW_VOTES)[rows]]).to(device)

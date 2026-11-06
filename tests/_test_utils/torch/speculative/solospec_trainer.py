@@ -114,7 +114,7 @@ def solospec_trainer(workspace, output_dir, solospec=None, data=None, **training
 
 
 def without_timings(row):
-    return {k: v for k, v in row.items() if not k.startswith("sec")}
+    return {k: v for k, v in row.items() if not k.startswith(("sec", "mem_gib"))}
 
 
 class StopAfterUpdate(TrainerCallback):

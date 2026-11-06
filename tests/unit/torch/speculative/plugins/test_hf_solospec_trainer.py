@@ -162,11 +162,11 @@ def test_garbage_collector_is_frozen_while_training(workspace, tmp_path):
 
 def test_resume_refuses_another_run(workspace, straight_run, tmp_path):
     """A resume with another corpus, cap or seed, objective field, micro-batch of pooled windows or
-    update rule is refused, naming every key."""
+    update rule is refused, naming every key; the CUDA graph setting, run-only, may change."""
     trainer = solospec_trainer(
         workspace,
         tmp_path,
-        {"solospec_tv_weight": 1.0, "solospec_pool_windows": True},
+        {"solospec_tv_weight": 1.0, "solospec_pool_windows": True, "solospec_cuda_graphs": False},
         {"sample_size": 100, "max_completion_tokens": 48},
         seed=SEED + 1,
         gradient_accumulation_steps=4,
