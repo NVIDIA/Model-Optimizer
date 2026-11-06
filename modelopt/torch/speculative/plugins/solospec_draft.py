@@ -29,9 +29,11 @@ scanning a block of rows from a cached state and finding their cache layer by ``
 config._attn_implementation.
 """
 
+from collections.abc import Collection
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
+from typing import Literal
 
 import torch
 import torch.nn.functional as F
@@ -347,14 +349,24 @@ class _PackedPlan:
 
 
 def _packed_plan(
-    ctx: CleanContext, block_len: int, valid_rows: torch.Tensor, causal: bool
+    ctx: CleanContext,
+    block_len: int,
+    valid_rows: torch.Tensor,
+    causal: bool,
+    total_rows: int | None = None,
+    max_k: int | None = None,
 ) -> _PackedPlan:
-    """The :class:`_PackedPlan` of ``ctx``'s windows."""
+    """The :class:`_PackedPlan` of ``ctx``'s windows.
+
+    ``total_rows`` (at least the windows' keys) and ``max_k`` (at least a window's) fix the sizes,
+    so that a CUDA graph can capture the plan; else one device sync takes the exact sizes.
+    """
     anchors, sequence = ctx.anchors, ctx.sequence
     num_windows, device = len(anchors), anchors.device
     valid = valid_rows.long()
     k_len = anchors + valid
-    total_rows, max_k = torch.stack([k_len.sum(), k_len.max()]).tolist()
+    if total_rows is None or max_k is None:
+        total_rows, max_k = torch.stack([k_len.sum(), k_len.max()]).tolist()
     cu_q, cu_k = F.pad(valid.cumsum(0), (1, 0)), F.pad(k_len.cumsum(0), (1, 0))
     rows = torch.arange(block_len, device=device)
     live = (rows[None, :] < valid[:, None]).flatten()
@@ -541,31 +553,27 @@ def drafting_rows(valid_rows: torch.Tensor):
         _VALID_ROWS[0] = saved
 
 
-def draft_forward(
+def _run_decoder(
     model,
     ctx: CleanContext,
     inputs_embeds: torch.Tensor,
-    causal: bool = False,
-    valid_rows: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Run block rows ``inputs_embeds`` [W, block_len, hidden] in draft mode.
+    causal: bool,
+    valid_rows: torch.Tensor,
+    packed_types: Collection[str],
+    plan: _PackedPlan | None,
+    record: dict[int, nn.Module] | None,
+    params: dict[str, torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
+    """The decoder's forward in draft mode, eager or in a CUDA graph capture.
 
-    Returns the final (post-norm) hidden states [W, block_len, hidden]. LoRA state is the caller's
-    choice; SoloSpec drafts with LoRA on.
+    The attention layer types in ``packed_types`` read ``plan``, the others their masks. Returns the
+    final hidden states and the input rows of the ``record`` mixers. ``params`` replace the
+    decoder's parameters of the same names.
     """
     config = model.config.get_text_config(decoder=True)
-    # Checked on every call: the attention implementation can change after convert.
     attn_impl = config._attn_implementation
-    if attn_impl not in ("sdpa", "eager"):
-        raise ValueError(f"draft_forward needs an arbitrary attention mask; got {attn_impl!r}.")
     anchors = ctx.anchors
-    num_windows, block_len, _ = inputs_embeds.shape
-    if num_windows != len(anchors):
-        raise ValueError(f"{num_windows} block rows for {len(anchors)} windows.")
-    if valid_rows is None:
-        valid_rows = anchors.new_full((num_windows,), block_len)
-    packed_types = _packed_types(config, attn_impl, ctx, inputs_embeds)
-    packed = frozenset(i for i in ctx.keys if config.layer_types[i] in packed_types)
+    block_len = inputs_embeds.shape[1]
     ctx_len = next(iter(ctx.keys.values())).shape[-2]
 
     def layer_mask(span=None):
@@ -579,7 +587,6 @@ def draft_forward(
             ~mask, torch.finfo(inputs_embeds.dtype).min
         )
 
-    plan = _packed_plan(ctx, block_len, valid_rows, causal) if packed else None
     masks = {"linear_attention": None}
     for layer_type in _ATTENTION:
         if layer_type in packed_types:
@@ -587,16 +594,67 @@ def draft_forward(
         elif layer_type in config.layer_types:
             sliding = layer_type == "sliding_attention"
             masks[layer_type] = layer_mask(config.sliding_window if sliding else None)
+    packed = frozenset(i for i in ctx.keys if config.layer_types[i] in packed_types)
+    kwargs = {
+        "inputs_embeds": inputs_embeds,
+        "attention_mask": masks,
+        "past_key_values": _SoloSpecDraftCache(config, ctx, packed=packed),
+        "position_ids": anchors[:, None] + torch.arange(block_len, device=anchors.device),
+        "use_cache": True,
+    }
     implementation = "solospec_packed" if packed else None
-    with drafting_rows(valid_rows), _attention_implementation(config, implementation):
-        out = model.get_decoder()(
-            inputs_embeds=inputs_embeds,
-            attention_mask=masks,
-            past_key_values=_SoloSpecDraftCache(config, ctx, packed=packed),
-            position_ids=anchors[:, None] + torch.arange(block_len, device=anchors.device),
-            use_cache=True,
+    decoder = model.get_decoder()
+    with (
+        drafting_rows(valid_rows),
+        _attention_implementation(config, implementation),
+        MixerInputRecorder(record or {}) as recorder,
+    ):
+        if params:
+            out = torch.func.functional_call(decoder, params, (), kwargs)
+        else:
+            out = decoder(**kwargs)
+    return out.last_hidden_state, recorder.inputs
+
+
+def draft_forward(
+    model,
+    ctx: CleanContext,
+    inputs_embeds: torch.Tensor,
+    causal: bool = False,
+    valid_rows: torch.Tensor | None = None,
+    graph_slot: int | Literal["verify"] | None = None,
+    record: dict[int, nn.Module] | None = None,
+):
+    """Run block rows ``inputs_embeds`` [W, block_len, hidden] in draft mode.
+
+    Returns the final (post-norm) hidden states [W, block_len, hidden] and, given the mixers
+    ``record`` by layer index, their input rows [W, block_len, hidden] by layer index as well. LoRA
+    state is the caller's choice; SoloSpec drafts with LoRA on. With CUDA graphs enabled on the
+    model, ``graph_slot`` names the pass whose graphs replay (see
+    :class:`~.solospec_graphs.DraftGraphs`); None runs eagerly.
+    """
+    config = model.config.get_text_config(decoder=True)
+    # Checked on every call: the attention implementation can change after convert.
+    attn_impl = config._attn_implementation
+    if attn_impl not in ("sdpa", "eager"):
+        raise ValueError(f"draft_forward needs an arbitrary attention mask; got {attn_impl!r}.")
+    num_windows, block_len, _ = inputs_embeds.shape
+    if num_windows != len(ctx.anchors):
+        raise ValueError(f"{num_windows} block rows for {len(ctx.anchors)} windows.")
+    if valid_rows is None:
+        valid_rows = ctx.anchors.new_full((num_windows,), block_len)
+    packed_types = _packed_types(config, attn_impl, ctx, inputs_embeds)
+    out = None
+    graphs = model._solospec_graphs if graph_slot is not None else None
+    if graphs is not None:
+        out = graphs.run(graph_slot, ctx, inputs_embeds, causal, valid_rows, record, packed_types)
+    if out is None:
+        plan = _packed_plan(ctx, block_len, valid_rows, causal) if packed_types else None
+        out = _run_decoder(
+            model, ctx, inputs_embeds, causal, valid_rows, packed_types, plan, record
         )
-    return out.last_hidden_state
+    hidden, inputs = out
+    return hidden if record is None else (hidden, inputs)
 
 
 def recurrent_mixers(model, attr: str) -> dict[int, torch.nn.Module]:
