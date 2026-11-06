@@ -161,6 +161,10 @@ before it loads the base model, so such a launch fails within seconds.
   process's `per_device_train_batch_size` sequences together. The summed gradient is divided by the
   global number of (window, pass) units. `training.ddp_broadcast_buffers` defaults to false: no
   buffer changes in training, and the NVFP4 draft-weight copies are buffers as large as the weights.
+- **Attention.** With SDPA attention, on a GPU with flash attention (sm80 or later), the draft and
+  verify passes run packed flash attention on the attention layers it takes (a BF16 or FP16 base,
+  head dims of at most 256 and a multiple of 8) and masks on the others, such as Gemma-4's global
+  layers.
 - **Schedule.** `training.max_steps` is the length of the schedule, a linear warmup over
   `training.warmup_steps` and then a cosine to 0. `training.stop_step` ends a job earlier with a
   checkpoint.
