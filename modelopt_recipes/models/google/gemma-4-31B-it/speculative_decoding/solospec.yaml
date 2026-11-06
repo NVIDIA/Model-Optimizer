@@ -73,5 +73,6 @@ solospec:
   solospec_out_k:  # null
   solospec_tv_pos_decay: 0.043
   solospec_ce_pos_decay: 0.043
-  # Draft attention takes the masked path, whose memory grows with the windows and the sequence.
+  # The global layers' head dim of 512 keeps their draft attention on the masked path, whose
+  # memory grows with the windows and the sequence; four windows fit one GB300 at 6144 tokens.
   solospec_windows_per_seq: 4

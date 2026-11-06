@@ -38,7 +38,9 @@ import torch.nn.functional as F
 import transformers
 from packaging.version import Version
 from torch import nn
+from transformers import AttentionInterface
 from transformers.cache_utils import Cache, DynamicCache, DynamicLayer, LinearAttentionLayer
+from transformers.integrations.sdpa_attention import sdpa_attention_forward
 
 from modelopt.torch.quantization.qtensor.nvfp4_tensor import NVFP4QTensor
 
@@ -232,15 +234,20 @@ def clean_pass(
 
 
 class _PrefixLayer(DynamicLayer):
-    """Attention cache view: the verifier K/V of the prefix, never extended."""
+    """Attention cache view: the verifier K/V of the prefix, never extended.
 
-    def __init__(self, keys: torch.Tensor, values: torch.Tensor):
+    With ``packed``, the attention reads the prefix from its plan, and gets the block's own K/V.
+    """
+
+    def __init__(self, keys: torch.Tensor, values: torch.Tensor, packed: bool = False):
         super().__init__()
-        self.keys, self.values = keys, values
+        self.keys, self.values, self.packed = keys, values, packed
         self.dtype, self.device = keys.dtype, keys.device
         self.is_initialized = True
 
     def update(self, key_states, value_states, *args, **kwargs):
+        if self.packed:
+            return key_states, value_states
         return (
             torch.cat([self.keys, key_states], dim=-2),
             torch.cat([self.values, value_states], dim=-2),
@@ -282,12 +289,17 @@ class _SoloSpecDraftCache(Cache):
     K/V of their own sequences.
     """
 
-    def __init__(self, config, ctx: CleanContext):
-        """Build the per-layer views of ``ctx`` for the layers of the text config ``config``."""
+    def __init__(self, config, ctx: CleanContext, packed: frozenset[int] = frozenset()):
+        """Build the per-layer views of ``ctx`` for the layers of the text config ``config``.
+
+        The attention layers in ``packed`` read their prefix from a :class:`_PackedPlan`.
+        """
         num_windows = len(ctx.anchors)
         layers = []
         for i in range(len(config.layer_types)):
-            if i in ctx.keys:
+            if i in packed:
+                layers.append(_PrefixLayer(ctx.keys[i], ctx.values[i], packed=True))
+            elif i in ctx.keys:
                 keys, values = ctx.keys[i], ctx.values[i]
                 if keys.shape[0] == 1:  # windows of one sequence share its K/V without a copy
                     keys = keys.expand(num_windows, -1, -1, -1)
@@ -304,6 +316,173 @@ class _SoloSpecDraftCache(Cache):
                 # MoE/MLP layers keep no state; DynamicCache uses the same placeholder for them.
                 layers.append(LinearAttentionLayer())
         super().__init__(layers=layers)
+
+
+@dataclass
+class _PackedPlan:
+    """Every window's visible keys back to back, for varlen flash attention.
+
+    Window ``w`` queries with its first ``valid_rows[w]`` block rows and sees its sequence's prefix
+    before its anchor, then those block rows. Positions keep their offsets, so flash attention's
+    bottom-right causal alignment and sliding windows match the draft masks. The attention layers of
+    a draft call share one plan.
+
+    Flash attention leaves the outputs and gradients of the rows it does not use unwritten: the
+    padding query rows, and the keys of block rows past a sequence's end, which go to a last spare
+    row. They are masked out, never multiplied by zero.
+    """
+
+    ctx: CleanContext
+    causal: bool
+    q_index: torch.Tensor  # [W * L] the block rows, valid ones first in packed order
+    q_live: torch.Tensor  # [W * L] the packed query rows in use
+    key_src: torch.Tensor  # [total_k] the prefix row each packed key copies (any, if none)
+    block_live: torch.Tensor  # [W * L] the block rows whose keys are packed
+    block_dst: torch.Tensor  # [W * L] their packed positions
+    cu_q: torch.Tensor  # [W + 1] int32
+    cu_k: torch.Tensor  # [W + 1] int32
+    max_q: int
+    max_k: int
+    total_k: int  # rows of the packed keys
+
+
+def _packed_plan(
+    ctx: CleanContext, block_len: int, valid_rows: torch.Tensor, causal: bool
+) -> _PackedPlan:
+    """The :class:`_PackedPlan` of ``ctx``'s windows."""
+    anchors, sequence = ctx.anchors, ctx.sequence
+    num_windows, device = len(anchors), anchors.device
+    valid = valid_rows.long()
+    k_len = anchors + valid
+    total_rows, max_k = torch.stack([k_len.sum(), k_len.max()]).tolist()
+    cu_q, cu_k = F.pad(valid.cumsum(0), (1, 0)), F.pad(k_len.cumsum(0), (1, 0))
+    rows = torch.arange(block_len, device=device)
+    live = (rows[None, :] < valid[:, None]).flatten()
+    flat = torch.arange(num_windows * block_len, device=device)
+    # Sorting puts each valid row at its packed position, the rest after them.
+    order = torch.where(live, (cu_q[:-1, None] + rows).flatten(), len(flat) + flat)
+    block_dst = (cu_k[:-1, None] + anchors[:, None] + rows).flatten()
+    packed = torch.arange(total_rows + 1, device=device)
+    window = torch.searchsorted(cu_k[1:], packed, right=True).clamp(max=num_windows - 1)
+    position = packed - cu_k[window]
+    in_prefix = (packed < cu_k[-1]) & (position < anchors[window])
+    seq_len = next(iter(ctx.keys.values())).shape[-2]
+    return _PackedPlan(
+        ctx=ctx,
+        causal=causal,
+        q_index=order.argsort(),
+        q_live=flat < cu_q[-1],
+        key_src=torch.where(in_prefix, sequence[window] * seq_len + position, 0),
+        block_live=live,
+        block_dst=torch.where(live, block_dst, total_rows),
+        cu_q=cu_q.int(),
+        cu_k=cu_k.int(),
+        max_q=block_len,
+        max_k=max_k,
+        total_k=total_rows + 1,
+    )
+
+
+def _packed_attention(
+    module,
+    query,
+    key,
+    value,
+    attention_mask,
+    dropout=0.0,
+    scaling=None,
+    sliding_window=None,
+    **kwargs,
+):
+    """Draft attention of a :class:`_PackedPlan`, passed as the mask: transformers' "solospec_packed".
+
+    Keeps the KV heads as they are, and computes no masked-out key. A layer type past flash
+    attention's head dims gets its boolean mask instead, which SDPA takes.
+    """
+    if not isinstance(attention_mask, _PackedPlan):
+        # The mask holds the sliding window.
+        return sdpa_attention_forward(
+            module, query, key, value, attention_mask, dropout=dropout, scaling=scaling, **kwargs
+        )
+    plan = attention_mask
+    num_windows, heads, rows, dim = query.shape
+    kv_heads = key.shape[1]
+    flat_rows = num_windows * rows
+    q = query.transpose(1, 2).reshape(flat_rows, heads, dim).index_select(0, plan.q_index)
+    q = torch.where(plan.q_live[:, None, None], q, 0)
+
+    def pack(prefix, block):
+        # Every packed row takes a prefix row, the block rows then overwrite theirs.
+        prefix = prefix.transpose(1, 2).reshape(-1, kv_heads, dim)
+        block = block.transpose(1, 2).reshape(flat_rows, kv_heads, dim)
+        block = torch.where(plan.block_live[:, None, None], block, 0)
+        return prefix.index_select(0, plan.key_src).index_copy(0, plan.block_dst, block)
+
+    k = pack(plan.ctx.keys[module.layer_idx], key)
+    v = pack(plan.ctx.values[module.layer_idx], value)
+    # Sliding windows as in draft_attention_mask: draft rows see one more prefix key than verify rows.
+    left, right = -1, -1
+    if sliding_window is not None:
+        left, right = (sliding_window - 1, 0) if plan.causal else (sliding_window, -1)
+    out = torch.ops.aten._flash_attention_forward(
+        q,
+        k,
+        v,
+        plan.cu_q,
+        plan.cu_k,
+        plan.max_q,
+        plan.max_k,
+        dropout,
+        plan.causal,
+        return_debug_mask=False,
+        scale=scaling,
+        window_size_left=left,
+        window_size_right=right,
+    )[0]
+    out = torch.where(plan.q_live[:, None, None], out, 0)
+    full = out.new_zeros(flat_rows, heads, dim).index_copy(0, plan.q_index, out)
+    return full.view(num_windows, rows, heads, dim), None
+
+
+AttentionInterface.register("solospec_packed", _packed_attention)
+# Flash attention's kernels are built for head dims up to this.
+_FLASH_MAX_HEAD_DIM = 256
+
+
+def _packed_types(config, attn_impl: str, ctx: CleanContext, inputs_embeds) -> frozenset[str]:
+    """The attention layer types whose draft attention takes the packed flash path.
+
+    The others take masks, with SDPA or eager. Gemma-4's global layers have a head dim of 512, past
+    flash attention's 256, and its sliding layers 256.
+    """
+    # Flash attention needs its kernels in the torch build and an sm80 or later GPU to run them.
+    if not (
+        attn_impl == "sdpa"
+        and inputs_embeds.is_cuda
+        and torch.backends.cuda.is_flash_attention_available()
+        and torch.cuda.get_device_capability(inputs_embeds.device) >= (8, 0)
+    ):
+        return frozenset()
+    fits: dict[str, bool] = {}
+    for i, k in ctx.keys.items():
+        ok = k.dtype in (torch.bfloat16, torch.float16) and k.shape[-1] % 8 == 0
+        layer_type = config.layer_types[i]
+        fits[layer_type] = fits.get(layer_type, True) and ok and k.shape[-1] <= _FLASH_MAX_HEAD_DIM
+    return frozenset(t for t, ok in fits.items() if ok)
+
+
+@contextmanager
+def _attention_implementation(config, name: str | None):
+    """Run the attention layers of ``config`` with implementation ``name`` (None: unchanged)."""
+    if name is None:
+        yield
+        return
+    before = config._attn_implementation
+    config._attn_implementation = name
+    try:
+        yield
+    finally:
+        config._attn_implementation = before
 
 
 def draft_attention_mask(
@@ -383,6 +562,10 @@ def draft_forward(
     num_windows, block_len, _ = inputs_embeds.shape
     if num_windows != len(anchors):
         raise ValueError(f"{num_windows} block rows for {len(anchors)} windows.")
+    if valid_rows is None:
+        valid_rows = anchors.new_full((num_windows,), block_len)
+    packed_types = _packed_types(config, attn_impl, ctx, inputs_embeds)
+    packed = frozenset(i for i in ctx.keys if config.layer_types[i] in packed_types)
     ctx_len = next(iter(ctx.keys.values())).shape[-2]
 
     def layer_mask(span=None):
@@ -396,15 +579,20 @@ def draft_forward(
             ~mask, torch.finfo(inputs_embeds.dtype).min
         )
 
-    masks = {"full_attention": layer_mask(), "linear_attention": None}
-    if "sliding_attention" in config.layer_types:
-        masks["sliding_attention"] = layer_mask(config.sliding_window)
-    rows = valid_rows if valid_rows is not None else anchors.new_full((num_windows,), block_len)
-    with drafting_rows(rows):
+    plan = _packed_plan(ctx, block_len, valid_rows, causal) if packed else None
+    masks = {"linear_attention": None}
+    for layer_type in _ATTENTION:
+        if layer_type in packed_types:
+            masks[layer_type] = plan
+        elif layer_type in config.layer_types:
+            sliding = layer_type == "sliding_attention"
+            masks[layer_type] = layer_mask(config.sliding_window if sliding else None)
+    implementation = "solospec_packed" if packed else None
+    with drafting_rows(valid_rows), _attention_implementation(config, implementation):
         out = model.get_decoder()(
             inputs_embeds=inputs_embeds,
             attention_mask=masks,
-            past_key_values=_SoloSpecDraftCache(config, ctx),
+            past_key_values=_SoloSpecDraftCache(config, ctx, packed=packed),
             position_ids=anchors[:, None] + torch.arange(block_len, device=anchors.device),
             use_cache=True,
         )
