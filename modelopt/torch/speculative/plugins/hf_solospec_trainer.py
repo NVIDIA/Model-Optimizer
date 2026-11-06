@@ -146,7 +146,8 @@ class SoloSpecTrainer(Trainer):
         super().__init__(model=model, args=args, train_dataset=train_dataset, **kwargs)
         # training_step normalizes; this keeps HF on its plain division by G.
         self.model_accepts_loss_kwargs = False
-        self._passes = self.accelerator.unwrap_model(self.model).solospec_passes
+        solospec = self.accelerator.unwrap_model(self.model)
+        self._passes = solospec.solospec_passes
         # Metric sums of this process's update and of all since the last log.
         self._step_sums = torch.zeros(
             len(metric_names(self._passes)), dtype=torch.float64, device=self.args.device
@@ -159,6 +160,8 @@ class SoloSpecTrainer(Trainer):
         self.add_callback(_SoloSpecRowPrinter)
         self._gc_freezer = _FreezeGarbageCollector()
         self.add_callback(self._gc_freezer)
+        if solospec.solospec_cuda_graphs and self.args.device.type == "cuda":
+            solospec.use_cuda_graphs(train_dataset.max_length)
 
     @staticmethod
     def check_args(args: TrainingArguments) -> None:
@@ -261,7 +264,12 @@ class SoloSpecTrainer(Trainer):
     def _run_identity(self) -> dict:
         """This run's :func:`run_identity`."""
         state = mto.modelopt_state(self.accelerator.unwrap_model(self.model))
-        modes = {name: mode["config"] for name, mode in state["modelopt_state_dict"]}
+        modes = {
+            name: {
+                k: v for k, v in mode["config"].items() if k not in SoloSpecConfig.RUN_ONLY_FIELDS
+            }
+            for name, mode in state["modelopt_state_dict"]
+        }
         return run_identity(self.train_dataset, modes, self.args)
 
 
