@@ -176,8 +176,12 @@ class SoloSpecDataset(torch.utils.data.Dataset):
         if max_completion_tokens is not None:
             lengths = np.minimum(lengths, max_completion_tokens)
         positions = np.maximum(lengths - min_remaining + 1, 0)
+        prompts = _list_lengths(records, "prompt_ids")
         # An anchor is a position after the first, which the clean pass reads before it.
-        self.anchor_positions = np.where(_list_lengths(records, "prompt_ids") > 0, positions, 0)
+        self.anchor_positions = np.where(prompts > 0, positions, 0)
+        drawn = self.anchor_positions > 0
+        # The longest sequence a draw can make.
+        self.max_length = int((prompts + lengths)[drawn].max()) if drawn.any() else 0
 
     def __len__(self) -> int:
         return len(self.records)

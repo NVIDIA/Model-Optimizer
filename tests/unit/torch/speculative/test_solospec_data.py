@@ -139,6 +139,11 @@ def test_items_hold_the_windows_of_their_draw(corpus):
             assert start <= anchors[0] and anchors[-1] + MIN_REMAINING <= len(ids)
             assert item["input_ids"].tolist() == ids[: anchors[-1] + REACH]
             assert item["input_ids"].dtype == item["anchors"].dtype == torch.long
+            assert len(item["input_ids"]) <= dataset.max_length
+    drawn = [r for r, n in zip(corpus.records, dataset.anchor_positions) if n]
+    assert dataset.max_length == max(
+        len(r["prompt_ids"]) + min(len(r["completion_ids"]), CAP) for r in drawn
+    )
 
 
 def test_a_draw_fixes_its_anchors_uniformly(corpus):

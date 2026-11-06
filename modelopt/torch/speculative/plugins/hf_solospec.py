@@ -38,7 +38,6 @@ from ..solospec.conversion import SoloSpecDMRegistry
 from ..solospec.solospec_model import SoloSpecModel
 from .solospec_draft import (
     DraftWeights,
-    MixerInputRecorder,
     _check_transformers,
     check_draftable,
     clean_pass,
@@ -46,6 +45,7 @@ from .solospec_draft import (
     recurrent_mixers,
 )
 from .solospec_families import FAMILY_FIELDS, family_of
+from .solospec_graphs import DraftGraphs
 from .solospec_lora import (
     _adapter_rank_alpha,
     inject_lora,
@@ -314,6 +314,7 @@ class HFSoloSpecModel(SoloSpecModel):
         super().modify(config)
         self._solospec_family = family
         self._solospec_draft_weights = None
+        self._solospec_graphs = None
         if self.solospec_draft_weight_quant:
             # Before the LoRA: its own layers stay exact.
             self._solospec_draft_weights = DraftWeights(
@@ -420,7 +421,7 @@ class HFSoloSpecModel(SoloSpecModel):
             # [W] block rows inside the sequence
             valid_rows = (seq_len - ctx.anchors).clamp(max=self.solospec_block_len)
             unit_loss, unit_tv, unit_ce, accepted, block = self._draft_pass(
-                input_ids, seq_len, valid_rows, ctx, carry, to_logits, to_draft_logits
+                t, input_ids, seq_len, valid_rows, ctx, carry, to_logits, to_draft_logits
             )
             pass_loss = unit_loss.sum()
             loss = pass_loss if loss is None else loss + pass_loss
@@ -440,8 +441,10 @@ class HFSoloSpecModel(SoloSpecModel):
 
         return loss, torch.cat([sums, pass_fields.flatten()])
 
-    def _draft_pass(self, input_ids, seq_len, valid_rows, ctx, carry, to_logits, to_draft_logits):
-        """Draft every window's block with the LoRA and score it against the verifier.
+    def _draft_pass(
+        self, t, input_ids, seq_len, valid_rows, ctx, carry, to_logits, to_draft_logits
+    ):
+        """Draft every window's block of pass ``t`` with the LoRA and score it against the verifier.
 
         Row 0 of a block holds the pending corpus token at the window's anchor, the other rows MASK
         or, where ``carry`` uses them, the soft rows of the last verify. ``seq_len`` [W] is the
@@ -470,7 +473,7 @@ class HFSoloSpecModel(SoloSpecModel):
 
         set_lora_enabled(self, True)
         with self._draft_mode():
-            hidden = draft_forward(self, ctx, rows, valid_rows=valid_rows)
+            hidden = draft_forward(self, ctx, rows, valid_rows=valid_rows, graph_slot=t)
         # MASK is never proposed and gets no gradient; the teacher keeps its MASK logit.
         vocab = self.get_output_embeddings().weight.shape[0]
         mask_col = torch.arange(vocab, device=s.device) == self.solospec_mask_token_id
@@ -522,10 +525,15 @@ class HFSoloSpecModel(SoloSpecModel):
         recurrent = self._solospec_family.recurrent
         mixers = recurrent_mixers(self, recurrent.attr) if recurrent else {}
         set_lora_enabled(self, False)
-        with MixerInputRecorder(mixers) as recorder:
-            hidden = draft_forward(
-                self, ctx, self.get_input_embeddings()(block), causal=True, valid_rows=valid_rows
-            )
+        hidden, inputs = draft_forward(
+            self,
+            ctx,
+            self.get_input_embeddings()(block),
+            causal=True,
+            valid_rows=valid_rows,
+            graph_slot="verify",
+            record=mixers,
+        )
         # Row r predicts s + r + 1.
         logits = to_logits(hidden) / self.solospec_temperature
         top_logits, top_ids = logits.topk(self.solospec_carry_topk, dim=-1)
@@ -533,9 +541,7 @@ class HFSoloSpecModel(SoloSpecModel):
         top_p = top_p / top_p.sum(-1, keepdim=True).clamp(min=1e-12)
         conv, states = ctx.conv, ctx.recurrent  # empty without recurrent layers
         if recurrent:
-            conv, states = recurrent.advance(
-                mixers, ctx.conv, ctx.recurrent, recorder.inputs, committed
-            )
+            conv, states = recurrent.advance(mixers, ctx.conv, ctx.recurrent, inputs, committed)
 
         # Next row j (position next_s + j) takes verify row committed - 1 + j; the last verify row
         # and rows past the corpus end stay MASK.
@@ -575,6 +581,13 @@ class HFSoloSpecModel(SoloSpecModel):
             if self._solospec_draft_weights is not None:
                 stack.enter_context(self._solospec_draft_weights.active())
             yield
+
+    def use_cuda_graphs(self, max_length: int):
+        """Replay the draft and verify passes from CUDA graphs, for sequences of up to ``max_length``.
+
+        Each pass captures its graphs on first use.
+        """
+        self._solospec_graphs = DraftGraphs(self, self.solospec_windows_per_seq, max_length)
 
     def load_adapter_weights(self, adapter_dir):
         """Load an adapter written by :meth:`save_adapter` into this model's LoRA, in place.
