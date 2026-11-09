@@ -23,7 +23,7 @@ Changelog
 
 - FSDP2 weight access accepts opt-in ``rollback=True`` to isolate staged aliases and coordinate recoverable local failures; callers retain backups to restore any values already published.
 - Add ``python -m modelopt.torch.quantization.utils.scale_compare`` to diff the quantization scales of two exported checkpoints within a tolerance, e.g. to check how reproducible a PTQ run is across repeats or parallel layouts.
-- Add ``--deterministic`` to ``examples/hf_ptq/hf_ptq.py`` for best-effort reproducible PTQ: it seeds every random number generator and selects deterministic torch kernels, and requires an explicit ``--batch_size`` because the default probes it from free GPU memory.
+- Add ``--deterministic`` to ``examples/hf_ptq/hf_ptq.py`` for reproducible PTQ: it calibrates with eager attention, feeds the samples in an order fixed by their content, seeds every random number generator and selects deterministic torch kernels, so the scales no longer depend on the order of the calibration data or on the batch size.
 
 *Quantization - QAT / QAD*
 
