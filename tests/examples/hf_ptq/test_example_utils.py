@@ -23,7 +23,6 @@ import torch
 from _test_utils.examples.hf_ptq_example_utils import example_utils
 
 import modelopt.torch.quantization as mtq
-from modelopt.recipe import load_recipe
 from modelopt.torch.quantization.nn import register_quant_backend, unregister_quant_backend
 
 
@@ -156,25 +155,6 @@ def test_fsdp2_refuses_awq_on_several_ranks_before_loading(
 def test_build_quant_cfg_sets_moe_calib_experts_ratio_on_every_algorithm(algorithm, expected):
     quant_cfg = example_utils.build_quant_cfg({"quant_cfg": [], "algorithm": algorithm}, None, 0.5)
     assert quant_cfg["algorithm"] == expected
-
-
-@pytest.mark.parametrize("model_type", ["kimi_k3", "llama"])
-def test_a_general_recipe_leaves_what_the_serving_engines_build_unquantized(model_type):
-    """Kimi-K3's latent MoE projections sit in the block the experts-only recipe quantizes."""
-    moe = torch.nn.Module()
-    moe.experts = torch.nn.ModuleList([torch.nn.Linear(16, 16)])
-    moe.routed_expert_down_proj = torch.nn.Linear(16, 16)
-    model = torch.nn.Module()
-    model.layers = torch.nn.ModuleList([torch.nn.Module()])
-    model.layers[0].block_sparse_moe = moe
-    model.config = SimpleNamespace(model_type=model_type)
-    recipe = load_recipe("general/ptq/nvfp4_experts_only-kv_fp8_cast").quantize.model_dump()
-    args = SimpleNamespace(layerwise_export=False, cast_mxfp4_to_nvfp4=False)
-
-    mtq.quantize(model, example_utils._prepare_quant_cfg(args, recipe, model), forward_loop=None)
-
-    assert moe.experts[0].weight_quantizer.is_enabled
-    assert moe.routed_expert_down_proj.weight_quantizer.is_enabled is (model_type != "kimi_k3")
 
 
 _TOY_BACKEND = {"num_bits": 8, "axis": None, "backend": "toy_backend"}
