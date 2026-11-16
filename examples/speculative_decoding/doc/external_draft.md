@@ -217,6 +217,112 @@ script rejects it. The training output is the artifact.
 directories. Ship `config.json`, `generation_config.json`, the weights and the tokenizer
 files.
 
+## Evaluation: offline acceptance length
+
+[`scripts/evaluate_external_draft.py`](../scripts/evaluate_external_draft.py) measures the acceptance length (AL) of a
+standalone draft without serving it. This is how the acceptance lengths for the `Qwen/Qwen3.8-27B` standalone drafts
+were measured. It needs no serving backend for the draft, so it also works for tracking checkpoints during training.
+
+It only works for standalone drafts, which see nothing but the token ids. Drafts conditioned on the target's hidden
+states (EAGLE, MTP heads) cannot be scored this way, see [Why standalone drafts only](#why-standalone-drafts-only). The
+draft must use the target's vocabulary, so a draft from another model family needs the vocabulary swap above first.
+
+### Usage
+
+The prompts come from SPEED-Bench, prepared with SpecDec Bench (see
+[`examples/specdec_bench`](../../specdec_bench/README.md)):
+
+```bash
+cd examples/specdec_bench
+python3 prepare_data.py --dataset speed --config qualitative
+```
+
+Then sample the target once with vLLM. This saves the generated tokens and each token's logprob under the target's
+sampling distribution after temperature, top-k and top-p:
+
+```bash
+cd examples/speculative_decoding
+python3 scripts/evaluate_external_draft.py trace \
+    --target Qwen/Qwen3.8-27B \
+    --dataset_path ../specdec_bench/data/speed/qualitative \
+    --output qwen38_qualitative.jsonl \
+    --temperature 1.0 --top_k 20 --top_p 0.95 \
+    --max_tokens 4096 --tp_size 8
+```
+
+Then score any number of drafts on that trace. One draft forward pass per sequence gives the AL at every draft length,
+and `inf` is unbounded drafting. The draft's sampling settings should match how it is served:
+
+```bash
+python3 scripts/evaluate_external_draft.py score \
+    --draft nvidia/Llama-3.2-1B-Qwen3.8-27B-Draft \
+    --trace qwen38_qualitative.jsonl \
+    --top_k 20 --top_p 0.95 \
+    --draft_lengths 7,11,16,inf \
+    --output llama1b.json
+```
+
+The published Qwen3.8-27B numbers used these `score` settings: draft temperature 1.0, top-k 20, top-p 0.95, draft
+lengths 7, 11, 16 and unbounded. The trace was all 880 conversations of the SPEED-Bench qualitative split, first turn
+only, sampled from the target at temperature 1.0, top-k 20, top-p 0.95 with outputs capped at 4,096 tokens. That trace
+was recorded during the live MTP-head run used as the baseline, so both sides saw the same target outputs. Any trace
+sampled from the target at the same settings is equivalent, because speculative decoding does not change the target's
+output distribution.
+
+### What is computed
+
+For each generated token $x_i$ the script has the target's logprob $\log p(x_i \mid x_{<i})$ from the trace and the
+draft's $\log q(x_i \mid x_{<i})$ from one teacher-forced pass, both under their own temperature, top-k and top-p. A token
+the draft's top-k or top-p removes has $q = 0$.
+
+- **Per token:** the probability the token was an accepted draft proposal is $a_i = \min(1, q(x_i)/p(x_i))$, and it was a
+  rejection followed by a resample from the residual with probability $1 - a_i$.
+- **Rounds:** a verification round ends at a rejection, or, at draft length $k$, after $k$ accepted proposals, when the
+  target adds its bonus token. Either way the next round starts drafting from the token after it, which is the next
+  token of the trace. The last token of each output always ends a round. Outputs end at the target's EOS token, which is
+  scored like any other token, or at `--max_tokens`.
+- **Unbounded:** no limit on accepted proposals, so a round ends only at a rejection or at the end of the output.
+- **AL:** the expected number of rounds for each output is computed exactly from the $a_i$ with a linear-time
+  recursion. Within a category, AL is the total number of generated tokens divided by the total expected rounds,
+  pooled over the category's outputs, so it counts the bonus token and a draft that is always rejected scores 1.
+- **Reported:** AL per category, the mean of the category ALs (the figure quoted for Qwen3.8-27B), and AL pooled over all
+  tokens.
+
+### Why the result is exact
+
+Under rejection sampling, the token at position $i$ is an accepted draft proposal with probability mass
+$\min(p, q)(x_i)$, or a resample from the residual with mass $p(x_i) - \min(p, q)(x_i)$. The two add up to $p(x_i)$, which
+is why speculative decoding is lossless. So given the sequence, position $i$ was an accepted proposal with probability
+
+$$a_i = \frac{\min(p(x_i), q(x_i))}{p(x_i)} = \min\left(1, \frac{q(x_i \mid x_{<i})}{p(x_i \mid x_{<i})}\right).$$
+
+Each proposal uses fresh randomness, so given the sequence these events are independent, and the expected number of
+rounds follows exactly from them. The trace has the distribution of what live speculative decoding would output, and
+the draft's own randomness is integrated out in closed form rather than sampled. So the only uncertainty is which
+prompts and target samples are in the trace, as in a live run, and for the same trace length the variance is lower.
+
+What has to match deployment:
+
+- $p$ must be the distribution the verifier samples from. `trace` records it with vLLM's `processed_logprobs`.
+- $q$ must be the distribution the draft is served with. Set `--temperature`, `--top_k` and `--top_p` on `score` to the
+  draft's serving settings.
+- The draft is teacher-forced in one prefill while the target logprobs come from decoding, so the kernels differ.
+  Scoring a model against its own trace accepts about 99.4% of tokens rather than 100%, from bf16 differences in the
+  tails.
+- Every generated token counts as drafted, including the first one, which a live run gets from the prefill. This only
+  matters for very short outputs.
+
+### Why standalone drafts only
+
+The method needs $q(x_i \mid x_{<i})$ to be fixed by the sequence alone. A standalone draft conditions only on the
+token ids, and after a rejection it continues from the same ids it sees offline, so its proposal at position $i$ does
+not depend on where verification rounds start or end.
+
+A draft conditioned on the target's hidden states does not have this property. EAGLE and MTP heads read the target's
+hidden state at the start of a round and then their own features for later positions in the round, so the proposal
+for a given token changes with its position in the round. Scoring such a draft needs a simulation of the rounds rather
+than a single teacher-forced pass, so use the live [SpecDec Bench](../../specdec_bench/README.md) for those.
+
 ## Reference Configuration (Llama-3.2-1B drafting for Qwen3.8-27B)
 
 A cross-tokenizer draft: Llama-3.2-1B-Instruct re-indexed onto Qwen3.8-27B's
