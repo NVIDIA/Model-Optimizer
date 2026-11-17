@@ -104,7 +104,8 @@ def load_lora_weights(model, adapter_dir: str | Path):
     """Load a SoloSpec PEFT adapter into the model's LoRA, which must match its rank and alpha.
 
     Keys look like ``base_model.model.<module>.lora_{A,B}.weight`` and must cover the model's LoRA
-    tensors exactly.
+    tensors exactly. An adapter saved from the checkpoint's other class, vision-language or
+    text-only, also loads: its keys name the decoder layers under that class's decoder.
     """
     from peft.tuners.lora import LoraLayer
 
@@ -128,6 +129,12 @@ def load_lora_weights(model, adapter_dir: str | Path):
         state[f"{match[1]}.lora_{match[2]}.default.weight"] = tensor
     params = dict(model.named_parameters())
     expected = {n for n in params if "lora_" in n}
+    prefixes = {n.partition(".layers.")[0] for n in state}
+    # Only a single decoder prefix is renamed: renaming several onto one could merge tensors.
+    if set(state) != expected and len(prefixes) == 1:
+        decoder = next(n for n, m in model.named_modules() if m is model.get_decoder())
+        (prefix,) = prefixes
+        state = {decoder + n.removeprefix(prefix): tensor for n, tensor in state.items()}
     if set(state) != expected:
         raise ValueError(
             f"adapter covers {len(state)} tensors, model has {len(expected)} LoRA tensors; "
