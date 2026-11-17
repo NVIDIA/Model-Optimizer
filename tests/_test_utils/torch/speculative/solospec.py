@@ -20,6 +20,7 @@ from functools import partial
 import torch
 from _test_utils.torch.misc import set_seed
 from _test_utils.torch.transformers_models import SEED, get_tiny_nemotron_h, get_tiny_qwen3
+from transformers import AutoModelForCausalLM
 
 SEQ_LEN = 40
 BLOCK_LEN = 6
@@ -123,6 +124,14 @@ def _tiny_qwen3_5(config_class, dtype, **text_config):
     return AutoModelForImageTextToText.from_config(config, dtype=dtype).eval()
 
 
+def text_only_causal_lm(model):
+    """The text-only causal LM of a vision-language ``model``, with its language model and head."""
+    text = AutoModelForCausalLM.from_config(model.config.text_config, dtype=model.dtype)
+    text.get_decoder().load_state_dict(model.get_decoder().state_dict())
+    text.get_output_embeddings().load_state_dict(model.get_output_embeddings().state_dict())
+    return text.eval()
+
+
 def get_tiny_solospec_gemma4(dtype=torch.float32, **text_config):
     """A tiny Gemma-4 vision-language wrapper in eval mode, as Gemma-4-26B-A4B: its sliding window
     of 8, before a global layer with K = V, is shorter than the prefixes of the later anchors."""
@@ -183,8 +192,9 @@ def get_tiny_solospec_gemma4(dtype=torch.float32, **text_config):
 TINY_FAMILY_MODELS = {
     "nemotron_h": get_tiny_hybrid_nemotron_h,
     "qwen3": get_tiny_solospec_qwen3,
-    "qwen3_5": get_tiny_solospec_qwen3_5,
-    "qwen3_5_moe": get_tiny_solospec_qwen3_5_moe,
+    # main.py trains a Qwen3.5 checkpoint as its text-only causal LM.
+    "qwen3_5": lambda **kwargs: text_only_causal_lm(get_tiny_solospec_qwen3_5(**kwargs)),
+    "qwen3_5_moe": lambda **kwargs: text_only_causal_lm(get_tiny_solospec_qwen3_5_moe(**kwargs)),
     "gemma4": get_tiny_solospec_gemma4,
     # As Gemma-4-31B: the MLP alone, without the MoE next to it.
     "gemma4_dense": partial(

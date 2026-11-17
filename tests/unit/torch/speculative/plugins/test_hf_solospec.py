@@ -36,12 +36,15 @@ from _test_utils.torch.speculative.solospec import (
     get_tiny_hybrid_nemotron_h,
     get_tiny_solospec_gemma4,
     get_tiny_solospec_qwen3,
+    get_tiny_solospec_qwen3_5,
     get_tiny_solospec_qwen3_5_moe,
+    text_only_causal_lm,
 )
 from packaging.version import Version
 from peft import PeftModel
 from peft.tuners.lora import LoraLayer
-from transformers import AutoModelForCausalLM, NemotronHForCausalLM
+from safetensors.torch import load_file, save_file
+from transformers import NemotronHForCausalLM
 from transformers.models.nemotron_h import modeling_nemotron_h
 
 import modelopt.torch.opt as mto
@@ -51,6 +54,7 @@ from modelopt.torch.speculative.config import SoloSpecConfig
 from modelopt.torch.speculative.plugins import hf_solospec, solospec_draft
 from modelopt.torch.speculative.plugins.hf_solospec import metric_names, metrics_row
 from modelopt.torch.speculative.plugins.solospec_draft import MIN_TRANSFORMERS_VERSION
+from modelopt.torch.speculative.plugins.solospec_lora import set_lora_enabled
 from modelopt.torch.speculative.solospec.data import collate_solospec
 
 pytestmark = pytest.mark.skipif(
@@ -535,7 +539,7 @@ def test_draft_routes_each_token_to_fewer_experts(family, input_ids):
 def test_draft_blocks_share_their_experts(input_ids):
     """A draft block routes to the 3 experts of the authors' vote over its rows inside the sequence,
     the verifier each token to its own 2; a router's own forward, as hook libraries set it, is back."""
-    model = get_tiny_solospec_qwen3_5_moe()
+    model = TINY_FAMILY_MODELS["qwen3_5_moe"]()
     routers = _routers(model)
     own_forward = routers[0].forward = partial(type(routers[0]).forward, routers[0])
     _convert(model, solospec_draft_moe_shared_topk=3)
@@ -681,27 +685,51 @@ def test_recipes_convert_a_model_of_their_family(recipe, family, tiny_config, lo
     assert len(_lora_layers(model)) == lora_layers
 
 
-@pytest.mark.parametrize("family", ["qwen3_5", "qwen3_5_moe", "gemma4"])
-def test_a_text_only_model_is_of_its_family(family, input_ids, tmp_path):
-    """Loaded without its vision tower, a model has the text model type and the same LoRA, which
-    stock PEFT also finds by the adapter's target modules."""
-    wrapper = _convert(TINY_FAMILY_MODELS[family]())
-    model = _convert(AutoModelForCausalLM.from_config(wrapper.config.text_config)).train()
-    assert model.config.model_type == f"{family}_text"
-    lora = {n for n, m in model.named_modules() if isinstance(m, LoraLayer)}
-    assert lora == {
-        n.replace("model.language_model.", "model.")
-        for n, m in wrapper.named_modules()
-        if isinstance(m, LoraLayer)
-    }
-    _objective(model, input_ids, [8, 16])[0].backward()
-    model.save_adapter(tmp_path)
-    peft_model = PeftModel.from_pretrained(
-        AutoModelForCausalLM.from_config(wrapper.config.text_config), tmp_path
+@pytest.mark.parametrize(
+    "vision_language",
+    [get_tiny_solospec_qwen3_5, get_tiny_solospec_qwen3_5_moe, get_tiny_solospec_gemma4],
+)
+def test_either_class_starts_from_the_others_adapter(vision_language, input_ids, tmp_path):
+    """Either class's adapter starts the other's LoRA exactly, which trains alike, and stock PEFT
+    rebuilds either drafter from its adapter, the LoRA in the language model only."""
+    init = {**CONFIG, "solospec_block_len": 6}
+    wrapper = _convert(vision_language())
+    wrapper.save_adapter(tmp_path / "wrapper")
+    model = text_only_causal_lm(vision_language())
+    mtsp.convert(
+        model, [("solospec", {**init, "solospec_init_adapter": str(tmp_path / "wrapper")})]
     )
-    assert {n for n, m in peft_model.named_modules() if isinstance(m, LoraLayer)} == {
-        f"base_model.model.{n}" for n in lora
-    }
+    assert model.config.model_type == f"{wrapper.config.model_type}_text"
+    losses = [_objective(m, input_ids, [8, 16])[0] for m in (wrapper, model)]
+    for loss in losses:
+        loss.backward()
+    assert torch.equal(*losses)
+    for a, b in zip(_lora_params(wrapper), _lora_params(model), strict=True):
+        assert torch.equal(a, b) and torch.equal(a.grad, b.grad)
+
+    model.save_adapter(tmp_path / "text")
+    restarted = vision_language()
+    mtsp.convert(
+        restarted, [("solospec", {**init, "solospec_init_adapter": str(tmp_path / "text")})]
+    )
+    for a, b in zip(_lora_params(wrapper), _lora_params(restarted), strict=True):
+        assert torch.equal(a, b)
+    for drafter, base, adapter in [
+        (wrapper, vision_language(), "wrapper"),
+        (model, text_only_causal_lm(vision_language()), "text"),
+    ]:
+        peft_model = PeftModel.from_pretrained(base, tmp_path / adapter)
+        lora = {n for n, m in drafter.named_modules() if isinstance(m, LoraLayer)}
+        assert {n for n, m in peft_model.named_modules() if isinstance(m, LoraLayer)} == {
+            f"base_model.model.{n}" for n in lora
+        }
+        set_lora_enabled(drafter, True)
+        with torch.no_grad():
+            torch.testing.assert_close(peft_model(input_ids).logits, drafter(input_ids).logits)
+    weights = load_file(tmp_path / "text" / "adapter_model.safetensors")
+    save_file(dict(list(weights.items())[1:]), tmp_path / "text" / "adapter_model.safetensors")
+    with pytest.raises(ValueError, match=f"covers {len(weights) - 1} tensors, model has"):
+        restarted.load_adapter_weights(tmp_path / "text")
 
 
 class _RemoteCodeNemotronH(NemotronHForCausalLM):
