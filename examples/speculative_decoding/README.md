@@ -552,6 +552,8 @@ Training writes the drafter, a LoRA adapter in PEFT's file format, to `training.
 every checkpoint. There is no export step, and `scripts/ar_validate.py`,
 `scripts/export_hf_checkpoint.py` and `scripts/merge_lora.py` do not apply; in particular the
 adapter must stay unmerged, since the base model without it is the verifier.
+`solospec_tools/measure_acceptance.py` measures the adapter's acceptance length by SoloSpec decoding
+in PyTorch ([doc/solospec.md](doc/solospec.md#measuring-acceptance-length)).
 
 See [doc/solospec.md](doc/solospec.md) for the corpus format and sampling, how each recipe's base
 and corpus are built, the training setup, checkpoints, the model families and recipes, and
