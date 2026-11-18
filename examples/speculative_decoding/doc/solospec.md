@@ -117,7 +117,9 @@ The other four train bases derived from published checkpoints, as the authors di
   `model.language_model.`, and each `model.language_model.<k>` from `model.decoder.<k>` of
   `google/diffusiongemma-26B-A4B-it@0f28bc42`; the decoder's `self_conditioning` tensors are
   dropped. SoloSpec refuses the `diffusion_gemma` checkpoint itself, by its model type, so rewrap
-  it first.
+  it first: `python solospec_tools/rewrap_diffusiongemma.py --gemma4 <gemma-4-26B-A4B-it>
+  --diffusiongemma <diffusiongemma-26B-A4B-it> --output <dir>` rebuilds the validated base tensor
+  for tensor.
 
 The recipes' corpora were decoded greedily (temperature 0) from prompts that the base's chat
 template rendered with the generation prompt, passed to the engine as token ids; each record holds
