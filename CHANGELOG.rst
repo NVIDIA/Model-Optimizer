@@ -45,6 +45,7 @@ Changelog
 *Speculative Decoding*
 
 - Offline training of the plain DFlash draft now supports context parallelism (``training.cp_size > 1``); other DFlash-family setups with ``cp_size > 1`` now raise an error.
+- Add an experimental vLLM streaming dataset for Megatron-LM EAGLE3 and support pre-normalization teacher features in the Megatron EAGLE offline forward pass.
 
 *Megatron Framework (M-LM / M-Bridge)*
 
