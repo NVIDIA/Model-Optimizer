@@ -462,18 +462,8 @@ class HFSoloSpecModel(SoloSpecModel):
         with torch.no_grad():
             teacher = to_logits(ctx.hidden[sequence[:, None], torch.minimum(positions - 1, last)])
 
-        embed = self.get_input_embeddings()
         pending = input_ids[sequence, s]
-        ids = torch.full((len(s), bl), self.solospec_mask_token_id, device=s.device)
-        ids[:, 0] = pending
-        rows = embed(ids)
-        if carry is not None:
-            carry_ids, carry_probs, use = carry
-            rows = torch.where(use[..., None], _soft_rows(embed, carry_ids, carry_probs), rows)
-
-        set_lora_enabled(self, True)
-        with self._draft_mode():
-            hidden = draft_forward(self, ctx, rows, valid_rows=valid_rows, graph_slot=t)
+        hidden = self._draft(ctx, pending, carry, valid_rows, graph_slot=t)
         # MASK is never proposed and gets no gradient; the teacher keeps its MASK logit.
         vocab = self.get_output_embeddings().weight.shape[0]
         mask_col = torch.arange(vocab, device=s.device) == self.solospec_mask_token_id
@@ -512,20 +502,39 @@ class HFSoloSpecModel(SoloSpecModel):
             unit_loss = unit_loss + self.solospec_anchor_weight * (anchor_tv + anchor_ce)
         return unit_loss, unit_tv, unit_ce, accepted, torch.cat([pending[:, None], proposals], 1)
 
-    @torch.no_grad()
-    def _verify(self, ctx, block, valid_rows, committed, keep, seq_len, to_logits):
-        """Verify the drafted ``block`` with the LoRA off; return the next context and carry.
+    def _draft(self, ctx, pending, carry, valid_rows=None, graph_slot=None):
+        """The draft pass of ``ctx``'s windows, LoRA on: final hidden states [W, block_len, hidden].
 
-        The verifier reads the pending token and the proposals causally from the same anchor state;
-        its rows give the next carry and, up to the accepted prefix (which is the corpus), the
-        recurrent states at the next anchor, ``committed`` rows on. Only the windows to ``keep`` go
-        on.
+        Row 0 of a block holds the ``pending`` token [W], the other rows MASK or, where ``carry``
+        uses them, its soft rows (see :meth:`_next_windows`). ``valid_rows`` [W] are each window's
+        block rows inside its sequence, all of them if None.
         """
-        bl = self.solospec_block_len
+        embed = self.get_input_embeddings()
+        ids = torch.full(
+            (len(pending), self.solospec_block_len),
+            self.solospec_mask_token_id,
+            device=pending.device,
+        )
+        ids[:, 0] = pending
+        rows = embed(ids)
+        if carry is not None:
+            carry_ids, carry_probs, use = carry
+            rows = torch.where(use[..., None], _soft_rows(embed, carry_ids, carry_probs), rows)
+        set_lora_enabled(self, True)
+        with self._draft_mode():
+            return draft_forward(self, ctx, rows, valid_rows=valid_rows, graph_slot=graph_slot)
+
+    @torch.no_grad()
+    def _verify_block(self, ctx, block, valid_rows=None, block_kv=None):
+        """Verify the drafted ``block`` [W, block_len] with the LoRA off, causally from each anchor.
+
+        Returns the final hidden states and the recurrent mixers' input rows by layer index;
+        ``block_kv`` receives the attention layers' K/V of the block rows (see :func:`draft_forward`).
+        """
         recurrent = self._solospec_family.recurrent
         mixers = recurrent_mixers(self, recurrent.attr) if recurrent else {}
         set_lora_enabled(self, False)
-        hidden, inputs = draft_forward(
+        return draft_forward(
             self,
             ctx,
             self.get_input_embeddings()(block),
@@ -533,37 +542,64 @@ class HFSoloSpecModel(SoloSpecModel):
             valid_rows=valid_rows,
             graph_slot="verify",
             record=mixers,
+            block_kv=block_kv,
         )
-        # Row r predicts s + r + 1.
-        logits = to_logits(hidden) / self.solospec_temperature
+
+    @torch.no_grad()
+    def _next_windows(self, ctx, logits, inputs, committed, last=None):
+        """Each window's context and carry after it commits the first ``committed`` [W] block rows.
+
+        ``logits`` [W, block_len, vocab] are the verify's FP32 logits, row r predicting position
+        anchor + r + 1, and ``inputs`` its recurrent mixer inputs. The committed rows must be the
+        verifier's own tokens, so the recurrent states advance over them; the attention K/V are the
+        caller's. Next row j (position next anchor + j) carries the verify row that predicted it:
+        its top-k tokens, with their probabilities at the training temperature renormalized without
+        MASK. Row 0, the last verify row and rows past ``last`` [W], if given, stay MASK.
+        """
+        bl = self.solospec_block_len
+        recurrent = self._solospec_family.recurrent
+        logits = logits / self.solospec_temperature
         top_logits, top_ids = logits.topk(self.solospec_carry_topk, dim=-1)
         top_p = F.softmax(top_logits, -1) * (top_ids != self.solospec_mask_token_id)
         top_p = top_p / top_p.sum(-1, keepdim=True).clamp(min=1e-12)
         conv, states = ctx.conv, ctx.recurrent  # empty without recurrent layers
         if recurrent:
+            mixers = recurrent_mixers(self, recurrent.attr)
             conv, states = recurrent.advance(mixers, ctx.conv, ctx.recurrent, inputs, committed)
 
-        # Next row j (position next_s + j) takes verify row committed - 1 + j; the last verify row
-        # and rows past the corpus end stay MASK.
         next_s = ctx.anchors + committed
         j = torch.arange(bl, device=next_s.device)
         src = committed[:, None] - 1 + j  # [W, bl]
-        use = (src <= bl - 2) & (j >= 1) & (next_s[:, None] + j <= (seq_len - 1)[:, None])
+        use = (src <= bl - 2) & (j >= 1)
+        if last is not None:
+            use = use & (next_s[:, None] + j <= last[:, None])
         src = src.clamp(max=bl - 1)
         # A verify row whose every candidate is MASK has nothing to carry: the row stays MASK.
         use &= (top_ids != self.solospec_mask_token_id).any(-1).gather(1, src)
         src = src[..., None].expand(-1, -1, top_ids.shape[-1])
+        carry = (top_ids.gather(1, src), top_p.gather(1, src), use)
+        return replace(ctx, anchors=next_s, conv=conv, recurrent=states), carry
 
+    @torch.no_grad()
+    def _verify(self, ctx, block, valid_rows, committed, keep, seq_len, to_logits):
+        """Verify the drafted ``block`` with the LoRA off; return the next context and carry.
+
+        The verifier reads the pending token and the proposals causally from the same anchor state;
+        its rows give the next carry and, up to the accepted prefix (which is the corpus), the
+        recurrent states at the next anchor, ``committed`` rows on. Only the windows to ``keep`` go
+        on; they keep reading their sequences' clean hidden states and prefix K/V.
+        """
+        hidden, inputs = self._verify_block(ctx, block, valid_rows)
+        ctx, carry = self._next_windows(ctx, to_logits(hidden), inputs, committed, last=seq_len - 1)
         idx = keep.nonzero().squeeze(-1)
-        # The windows left keep reading their sequences' clean hidden states and prefix K/V.
         next_ctx = replace(
             ctx,
-            anchors=next_s[idx],
+            anchors=ctx.anchors[idx],
             sequence=ctx.sequence[idx],
-            conv={i: v[idx] for i, v in conv.items()},
-            recurrent={i: v[idx] for i, v in states.items()},
+            conv={i: v[idx] for i, v in ctx.conv.items()},
+            recurrent={i: v[idx] for i, v in ctx.recurrent.items()},
         )
-        return next_ctx, (top_ids.gather(1, src)[idx], top_p.gather(1, src)[idx], use[idx])
+        return next_ctx, tuple(c[idx] for c in carry)
 
     @contextmanager
     def _draft_mode(self):
