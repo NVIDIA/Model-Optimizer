@@ -534,6 +534,9 @@ MIXED_PRECISION=no ./launch_train.sh \
     training.gradient_accumulation_steps=<the recipe's sequences per update / GPUs>
 ```
 
+Make the base with `dequantize_base.py` and the corpus with `generate_corpus.py`, both in
+[solospec_tools/](solospec_tools).
+
 ### Output
 
 Training writes the drafter, a LoRA adapter in PEFT's file format, to `training.output_dir` and to
