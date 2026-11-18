@@ -123,7 +123,11 @@ The other four train bases derived from published checkpoints, as the authors di
 
 The recipes' corpora were decoded greedily (temperature 0) from prompts that the base's chat
 template rendered with the generation prompt, passed to the engine as token ids; each record holds
-`prompt_ids` and `completion_ids` as the engine returned them.
+`prompt_ids` and `completion_ids` as the engine returned them. `solospec_tools/generate_corpus.py`
+generates such a corpus with vLLM, which it needs, one process per GPU, with the thinking fraction
+and lengths that the bullets below give per recipe as its flags. Greedy decoding is not
+batch-invariant, so a rerun reproduces only some completions token for token, each still the
+base's own greedy output.
 
 - **Thinking** is off for NemotronH, Qwen3.8-27B and Gemma-4-26B-A4B, and on for half of the
   prompts of the other three, chosen by a hash of the prompt's messages, so that the choice does
