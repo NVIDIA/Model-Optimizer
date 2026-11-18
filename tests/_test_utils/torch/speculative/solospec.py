@@ -13,9 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tiny models and test geometry shared by the SoloSpec unit tests."""
+"""Tiny models, test geometry and the tool loader shared by the SoloSpec tests."""
 
+import importlib.util
 from functools import partial
+from pathlib import Path
 
 import torch
 from _test_utils.torch.misc import set_seed
@@ -26,6 +28,15 @@ SEQ_LEN = 40
 BLOCK_LEN = 6
 ANCHORS = [5, 13, 22, 30]
 MASK_ID = 3
+
+
+def load_solospec_tool(name):
+    """Import ``examples/speculative_decoding/solospec_tools/<name>.py``."""
+    path = Path(__file__).parents[4] / "examples" / "speculative_decoding" / "solospec_tools"
+    spec = importlib.util.spec_from_file_location(f"solospec_{name}", path / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def get_tiny_hybrid_nemotron_h(dtype=torch.float32):
