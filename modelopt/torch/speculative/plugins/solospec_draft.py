@@ -291,11 +291,19 @@ class _SoloSpecDraftCache(Cache):
     K/V of their own sequences.
     """
 
-    def __init__(self, config, ctx: CleanContext, packed: frozenset[int] = frozenset()):
+    def __init__(
+        self,
+        config,
+        ctx: CleanContext,
+        packed: frozenset[int] = frozenset(),
+        block_kv: dict[int, tuple[torch.Tensor, torch.Tensor]] | None = None,
+    ):
         """Build the per-layer views of ``ctx`` for the layers of the text config ``config``.
 
-        The attention layers in ``packed`` read their prefix from a :class:`_PackedPlan`.
+        The attention layers in ``packed`` read their prefix from a :class:`_PackedPlan`. A
+        ``block_kv`` dict receives each attention layer's K/V of the block rows.
         """
+        self.block_kv = block_kv
         num_windows = len(ctx.anchors)
         layers = []
         for i in range(len(config.layer_types)):
@@ -318,6 +326,11 @@ class _SoloSpecDraftCache(Cache):
                 # MoE/MLP layers keep no state; DynamicCache uses the same placeholder for them.
                 layers.append(LinearAttentionLayer())
         super().__init__(layers=layers)
+
+    def update(self, key_states, value_states, layer_idx, *args, **kwargs):
+        if self.block_kv is not None:
+            self.block_kv[layer_idx] = (key_states, value_states)
+        return super().update(key_states, value_states, layer_idx, *args, **kwargs)
 
 
 @dataclass
@@ -563,12 +576,13 @@ def _run_decoder(
     plan: _PackedPlan | None,
     record: dict[int, nn.Module] | None,
     params: dict[str, torch.Tensor] | None = None,
+    block_kv: dict[int, tuple[torch.Tensor, torch.Tensor]] | None = None,
 ) -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
     """The decoder's forward in draft mode, eager or in a CUDA graph capture.
 
     The attention layer types in ``packed_types`` read ``plan``, the others their masks. Returns the
     final hidden states and the input rows of the ``record`` mixers. ``params`` replace the
-    decoder's parameters of the same names.
+    decoder's parameters of the same names; ``block_kv`` receives the block rows' K/V.
     """
     config = model.config.get_text_config(decoder=True)
     attn_impl = config._attn_implementation
@@ -598,7 +612,7 @@ def _run_decoder(
     kwargs = {
         "inputs_embeds": inputs_embeds,
         "attention_mask": masks,
-        "past_key_values": _SoloSpecDraftCache(config, ctx, packed=packed),
+        "past_key_values": _SoloSpecDraftCache(config, ctx, packed=packed, block_kv=block_kv),
         "position_ids": anchors[:, None] + torch.arange(block_len, device=anchors.device),
         "use_cache": True,
     }
@@ -624,6 +638,7 @@ def draft_forward(
     valid_rows: torch.Tensor | None = None,
     graph_slot: int | Literal["verify"] | None = None,
     record: dict[int, nn.Module] | None = None,
+    block_kv: dict[int, tuple[torch.Tensor, torch.Tensor]] | None = None,
 ):
     """Run block rows ``inputs_embeds`` [W, block_len, hidden] in draft mode.
 
@@ -631,7 +646,9 @@ def draft_forward(
     ``record`` by layer index, their input rows [W, block_len, hidden] by layer index as well. LoRA
     state is the caller's choice; SoloSpec drafts with LoRA on. With CUDA graphs enabled on the
     model, ``graph_slot`` names the pass whose graphs replay (see
-    :class:`~.solospec_graphs.DraftGraphs`); None runs eagerly.
+    :class:`~.solospec_graphs.DraftGraphs`); None runs eagerly. A ``block_kv`` dict receives each
+    attention layer's K/V of the block rows [W, kv_heads, block_len, head_dim], by layer index; the
+    pass then runs eagerly.
     """
     config = model.config.get_text_config(decoder=True)
     # Checked on every call: the attention implementation can change after convert.
@@ -645,13 +662,22 @@ def draft_forward(
         valid_rows = ctx.anchors.new_full((num_windows,), block_len)
     packed_types = _packed_types(config, attn_impl, ctx, inputs_embeds)
     out = None
-    graphs = model._solospec_graphs if graph_slot is not None else None
+    # The graphs keep no K/V of the block rows.
+    graphs = model._solospec_graphs if graph_slot is not None and block_kv is None else None
     if graphs is not None:
         out = graphs.run(graph_slot, ctx, inputs_embeds, causal, valid_rows, record, packed_types)
     if out is None:
         plan = _packed_plan(ctx, block_len, valid_rows, causal) if packed_types else None
         out = _run_decoder(
-            model, ctx, inputs_embeds, causal, valid_rows, packed_types, plan, record
+            model,
+            ctx,
+            inputs_embeds,
+            causal,
+            valid_rows,
+            packed_types,
+            plan,
+            record,
+            block_kv=block_kv,
         )
     hidden, inputs = out
     return hidden if record is None else (hidden, inputs)

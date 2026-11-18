@@ -39,3 +39,4 @@ with import_plugin("transformers"):
     from .hf_lilicorr import *
     from .hf_medusa import *
     from .hf_solospec import *
+    from .solospec_decode import *
