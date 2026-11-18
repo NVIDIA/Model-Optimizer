@@ -243,6 +243,34 @@ passes to `mtsp.convert(model, [("solospec", {"solospec_init_adapter": <dir>, ..
 rejects it on NemotronH, because PEFT refuses LoRA on the Mamba `out_proj`. `--dry_run` writes only
 the untrained adapter.
 
+## Measuring acceptance length
+
+`solospec_tools/measure_acceptance.py` measures an adapter's acceptance length (AL) by SoloSpec
+decoding in PyTorch, one chat at a time. Each step drafts a block with the LoRA on; the verifier
+(the LoRA off) keeps the longest prefix of the proposals that it would choose itself and adds its
+own next token, which the next block starts from, its other rows carrying the verifier's top-k
+distributions as in training. So the completion is the base model's own: its greedy decode at
+temperature 0, otherwise a sample of its distribution cut by `--top_k` and `--top_p`, the drafter's
+proposals cut alike and accepted by speculative sampling. The script loads the base and the adapter
+through the recipe that trained the adapter, so the draft pass routes and quantizes as in training:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python solospec_tools/measure_acceptance.py --recipe <recipe> \
+    --adapter <run dir or checkpoint> --model <base> --prompts <chats.jsonl> --output_dir <dir> \
+    --rank 0 --world_size 4 --max_new_tokens 1024
+python solospec_tools/measure_acceptance.py --summarize <dir>
+```
+
+AL is tokens per draft-verify step, the pending token counted in its step. Pooled AL divides all
+tokens by all steps, as the authors' tables do; the mean of the chats' AL differs from it. The
+decoding is the authors' PyTorch evaluator's, not a server's: two passes per block, a chain of
+`solospec_block_len` rows rather than a tree, batch 1, eager, and no speed measured. It differs from
+that evaluator in details that real models barely feel: the verifier may choose MASK, as the base
+model does, and the carry drops MASK from the top-k after taking it, as training does; at
+temperature above 0 the first token is drawn from the cut distribution too; the stop tokens are all
+of the generation config's EOS tokens; and the adapter runs in FP32, as trained, where the evaluator
+casts it to BF16.
+
 ## Model families
 
 SoloSpec knows each model family by its `model_type`, and refuses other models before converting
@@ -285,7 +313,8 @@ warning, so rename the decoder prefix of its keys for them (`model.language_mode
 The recipes follow the SoloSpec authors' runs, and each header says what it leaves out. Each
 recipe was validated by training it, or an earlier version of it, and measuring its adapter's
 acceptance length next to that of the authors' adapter, in the authors' PyTorch evaluation
-harnesses, which are not shipped. The recipes' main settings:
+harnesses, which are not shipped; `measure_acceptance.py` decodes as they do (see
+[Measuring acceptance length](#measuring-acceptance-length)). The recipes' main settings:
 
 | | Nemotron-3.5-Lightning-30B-A3B | Qwen3.8-27B | Qwen3.6-35B-A3B | Gemma-4-31B | Gemma-4-26B-A4B | DiffusionGemma-26B-A4B |
 |---|---|---|---|---|---|---|
