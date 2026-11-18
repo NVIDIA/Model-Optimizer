@@ -27,6 +27,7 @@ Changelog
 
 - Add a `QAKTO tutorial <https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/megatron_bridge/tutorials/Qwen3.6-35B-A3B/kto/>`_
   for reducing doomed reasoning loops in NVFP4 Qwen3.6-35B-A3B, with benchmark results and NeMo RL training examples.
+- Add ``modelopt.torch.distill.bypass`` for streaming IQ scale-only repair with Lion, mixed frozen FP8/NVFP4 input gradients, native parallel ownership and exact resume. The stable Transformers 5.23 integration includes a Cascade preparation and held-out evaluation tutorial.
 
 *Quantization - Export & Deployment*
 
