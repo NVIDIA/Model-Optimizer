@@ -18,6 +18,7 @@
 import copy
 import math
 from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -32,6 +33,7 @@ from modelopt.torch.distill._bypass_capture import (
 )
 from modelopt.torch.distill._bypass_optimizer import Lion, learning_rate
 from modelopt.torch.quantization.nn import TensorQuantizer
+from modelopt.torch.distill.plugins.transformers.bypass import TransformersBypassAdapter
 
 
 @pytest.mark.parametrize("invalid_kind", ["missing", "scalar", "scalar_tuple"])
@@ -271,3 +273,50 @@ def test_rng_devices_follow_nested_offload_hook_chains():
     student._hf_hook = Chain(object(), Chain(Offload("cuda:3")))
     teacher._hf_hook = Offload(torch.device("cpu"))
     assert _rng_devices((student, teacher)) == [3]
+
+
+def test_packed_attention_refuses_backends_without_block_masks():
+    model = torch.nn.Linear(1, 1)
+    model.config = SimpleNamespace(_attn_implementation="flash_attention_2")
+    batch = {"input_ids": torch.tensor([[1, 2, 3]]), "_packed_seq_ids": torch.tensor([[1, 1, 2]])}
+    adapter = object.__new__(TransformersBypassAdapter)
+    with pytest.raises(ValueError, match="attention backend"):
+        adapter.prepare_batch(model, batch)
+
+
+@pytest.mark.parametrize("kind", ["none", "boolean", "additive"])
+def test_packed_attention_preserves_stronger_masks_and_positive_biases(kind):
+    model = torch.nn.Linear(1, 1)
+    model.config = SimpleNamespace(_attn_implementation="sdpa")
+    batch = {"input_ids": torch.tensor([[1, 2, 3]]), "_packed_seq_ids": torch.tensor([[1, 1, 2]])}
+    smallest = torch.finfo(torch.float32).min
+    expected = [[0, smallest, smallest], [0, 0, smallest], [smallest, smallest, 0]]
+    if kind == "boolean":
+        batch["attention_mask"] = torch.tensor(
+            [[[[True, True, False], [True, True, True], [False, True, True]]]]
+        )
+        expected[0][2] = expected[2][0] = float("-inf")
+    elif kind == "additive":
+        batch["attention_mask"] = torch.tensor(
+            [[[[0.5, 1, float("-inf")], [0.25, -0.5, 0], [float("-inf"), 0, 2]]]]
+        )
+        expected = [
+            [0.5, smallest, float("-inf")],
+            [0.25, -0.5, smallest],
+            [float("-inf"), smallest, 2],
+        ]
+    adapter = object.__new__(TransformersBypassAdapter)
+    actual = adapter.prepare_batch(model, batch)["attention_mask"]
+    torch.testing.assert_close(actual, torch.tensor([[expected]]), rtol=0, atol=0)
+
+
+def test_thinker_without_a_use_cache_argument_keeps_outer_hooks():
+    model = torch.nn.Module()
+    model.thinker = torch.nn.Linear(1, 1)
+    calls = []
+    model.register_forward_hook(lambda *_: calls.append(1))
+    inputs = torch.ones(2, 1)
+    adapter = object.__new__(TransformersBypassAdapter)
+    actual = adapter.forward_teacher(model, (inputs,), {})
+    torch.testing.assert_close(actual, model.thinker(inputs), rtol=0, atol=0)
+    assert calls == [1]

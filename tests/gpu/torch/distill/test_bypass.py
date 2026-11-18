@@ -207,6 +207,12 @@ def test_bypass_refuses_aliases_and_cleans_failed_replay():
                 [malformed],
                 {"num_steps": 1, "global_batch_size": 2, "sequence_length": 2},
             )
+    shared = copy.deepcopy(student)
+    shared.moe.input_quantizer = shared.mlp.input_quantizer
+    shared.mlp.input_quantizer._if_calib = True
+    with pytest.raises(ValueError):
+        mtd.bypass(shared, teacher, batches, {"num_steps": 0})
+    assert shared.mlp.input_quantizer._if_calib
     teacher.mlp.weight = nn.Parameter(student.mlp.weight.detach())
     with pytest.raises(ValueError):
         mtd.bypass(student, teacher, batches, {"num_steps": 0, "modules": ["mlp"]})
@@ -336,7 +342,8 @@ def test_bypass_validates_held_out_budgets_and_public_arguments():
             num_attention_heads=1,
         )
     )
-    with pytest.raises(ValueError, match="Transformers Bypass"):
+    # Real Transformers models select the decoder-aware adapter, which finds no IQ boundary here.
+    with pytest.raises(ValueError, match="eligible text boundaries"):
         mtd.bypass(hf, hf, batches, {"num_steps": 0})
 
 

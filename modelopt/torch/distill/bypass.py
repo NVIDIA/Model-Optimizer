@@ -65,10 +65,14 @@ def bypass(
         raise TypeError("Bypass config must be a BypassConfig, a dict, or None")
     if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
         raise ValueError("Distributed Bypass requires its native placement integration")
+    adapter: ModuleBypassAdapter
     transformers = sys.modules.get("transformers")
     if transformers is not None and isinstance(student, transformers.PreTrainedModel):
-        raise ValueError("Transformers Bypass requires its 5.23.x integration")
-    adapter = ModuleBypassAdapter()
+        from .plugins.transformers import TransformersBypassAdapter
+
+        adapter = TransformersBypassAdapter()
+    else:
+        adapter = ModuleBypassAdapter()
     units = adapter.resolve_units(student, teacher, config)
     plan = plan_iq_repair(
         [student.get_submodule(u.student_path) for u in units], root_model=student
