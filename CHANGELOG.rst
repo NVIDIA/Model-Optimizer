@@ -32,6 +32,7 @@ Changelog
 - Add a sub-4-bit AutoQuantize recipe for Qwen3.6-35B-A3B at 2.75 bits, which searches the routed experts over GGML IQ2 formats with GPTQ and imatrix, weight-only NVFP4 and FP8, and BF16. Select it under ``models/Qwen/Qwen3.6-35B-A3B/auto_quantize/``.
 - The streaming Kimi-K3 converter (``examples/kimi/kimi_k3/quantize_to_nvfp4.py``) now resolves each module's format from the recipe's ``quant_cfg`` and rejects layouts it cannot write. Add the checkpoint-mirror recipe for ``nvidia/Kimi-K3.1-Pro-NVFP4`` under ``models/moonshotai/Kimi-K3.1-Pro/ptq/``.
 - Add a sub-4-bit AutoQuantize recipe for NVIDIA Nemotron 3.5 Bolt 74B-A9B at 2.0625 expert bits, under ``models/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16/auto_quantize/``. ``examples/hf_ptq/hf_ptq.py`` now loads, searches and finalizes this checkpoint, with ``--trust_remote_code``.
+- ``general/ptq/nvfp4_default-kv_none-gptq`` now collects GPTQ's Hessians from bfloat16 inputs, with the same or lower per-weight error, and the fused NVFP4 GPTQ update (``fused: true``) runs its kernel 2-3x faster. With the fused update, GPTQ on Qwen3.8-27B took 4.3 instead of 11.2 minutes and on Qwen3-8B 20% less time; MoEs with narrow experts change little. Set ``hessian_input_dtype: float32`` for the previous Hessians.
 
 *Speculative Decoding*
 
@@ -59,6 +60,7 @@ Changelog
 - With ``mto.enable_huggingface_checkpointing()`` and transformers before 5.21, ``save_pretrained`` no longer fails on Hugging Face MoE models with quantized fused experts, and ``from_pretrained`` restores them. A Qwen3-VL-MoE checkpoint does not load on those versions, so save and restore the live model with ``mto.save`` and ``mto.restore`` instead.
 - For dense Qwen3.5 checkpoints with an LM-head size mismatch in TensorRT-LLM 1.3.0, use ``model_type/qwen3_5/auto_quantize/w4a8_awq_beta_fp8_at_6p0bits-decoder_only`` to keep the output head unquantized and outside the 6-bit decoder budget. Rerun from the original weights and omit ``--auto_quantize_checkpoint`` or give it a fresh path.
 - Fix Hugging Face exports of a model downloaded with ``huggingface_hub`` 1.32 or later into the configured Hugging Face cache (``HF_HUB_CACHE``) missing ``tokenizer.json`` and other files the Hub stores with Git LFS (e.g. ``tokenizer.model``), and the Kimi-K3 and DeepSeek-V4 NVFP4 converters failing on such a model. Copy the missing files from the source checkpoint into affected exports (or re-export them) and rerun failed conversions.
+- Calibration of a model spread over several GPUs no longer fails with an illegal memory access under ``PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True``: clearing the CUDA cache now waits for every GPU's queued work first.
 
 *ONNX*
 
