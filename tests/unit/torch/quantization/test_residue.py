@@ -22,14 +22,9 @@ from pydantic import ValidationError
 
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
-from modelopt.torch.export import export_tensorrt_llm_checkpoint
+from modelopt.torch.export import export_hf_checkpoint, export_tensorrt_llm_checkpoint
 from modelopt.torch.export.plugins.vllm_fakequant_hf import export_hf_vllm_fq_checkpoint
-from modelopt.torch.export.unified_export_hf import (
-    _export_quantized_weight,
-    _export_transformers_checkpoint,
-    export_hf_checkpoint,
-    pack_quantized_weights,
-)
+from modelopt.torch.export.unified_export_hf import _export_quantized_weight, pack_quantized_weights
 from modelopt.torch.quantization.conversion import restore_residue_model
 from modelopt.torch.quantization.nn import ResidueQuantLinear, TensorQuantizer
 from modelopt.torch.quantization.nn.modules.quant_linear import _QuantLinear
@@ -336,17 +331,16 @@ def test_fold_and_compress_rejected_without_mutation():
 
 
 @pytest.mark.parametrize("fmt", ["NVFP4", "MXFP4"])
-@pytest.mark.parametrize("exporter", [export_hf_checkpoint, _export_transformers_checkpoint])
-def test_residue_deployment_export_rejected_without_mutation(tmp_path, fmt, exporter):
+def test_unaligned_deployment_export_rejected_without_mutation(tmp_path, fmt):
     model = mtq.quantize(
-        nn.Sequential(nn.Linear(128, 32)), _config(fmt), lambda m: m(torch.ones(2, 128))
+        nn.Sequential(nn.Linear(64, 8)), _config(fmt), lambda m: m(torch.ones(2, 64))
     )
     before = deepcopy(model.state_dict())
     attributes = set(model.__dict__)
     parameter = model[0].weight
     export_dir = tmp_path / "export"
-    with pytest.raises(NotImplementedError, match="Residue deployment export"):
-        exporter(model, dtype=torch.float32, export_dir=export_dir)
+    with pytest.raises(ValueError, match="input width divisible by 128"):
+        export_hf_checkpoint(model, dtype=torch.float32, export_dir=export_dir)
     assert not export_dir.exists()
     assert set(model.__dict__) == attributes
     assert model[0].weight is parameter
