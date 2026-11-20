@@ -1387,11 +1387,14 @@ def _register_weight_input_hooks(model, names, capture, on_weight=None):
                 handles.append(module.input_quantizer.register_forward_pre_hook(_gemm_input_hook))
                 continue
 
-            def _dense_hook(linear, args):
-                if args:
-                    capture(linear.weight_quantizer, linear.weight, args[0])
+            def _dense_hook(linear, args, kwargs):
+                inputs = args[0] if args else kwargs.get("input")
+                if inputs is not None:
+                    capture(linear.weight_quantizer, linear.weight, inputs)
 
-            handles.append(module.register_forward_pre_hook(_WeightInputHook(_dense_hook)))
+            handles.append(
+                module.register_forward_pre_hook(_WeightInputHook(_dense_hook), with_kwargs=True)
+            )
         elif _is_quant_fused_experts(module):
             with enable_weight_access_and_writeback(module, model, names):
                 for weight_name, weight, quantizers, input_quantizer in _fused_expert_projections(

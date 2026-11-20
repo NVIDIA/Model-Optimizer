@@ -52,7 +52,12 @@ from modelopt.torch.quantization.utils import (
 from modelopt.torch.quantization.utils.core_utils import _weight_quantizer_container
 from modelopt.torch.utils import clear_cuda_cache, warn_rank_0
 
-from ..quantization.nn import NVFP4StaticQuantizer, SequentialQuantizer, TensorQuantizer
+from ..quantization.nn import (
+    NVFP4StaticQuantizer,
+    ResidueQuantLinear,
+    SequentialQuantizer,
+    TensorQuantizer,
+)
 from .model_utils import TiedWeightMap, get_language_model_from_vl
 from .quant_format import (
     GGML_FORMATS,
@@ -507,6 +512,17 @@ def uses_iq_quantization(module) -> bool:
         ):
             return True
     return any(uses_iq_quantization(child) for _, child in module.named_children())
+
+
+RESIDUE_EXPORT_UNSUPPORTED = (
+    "Residue deployment export is unsupported by this exporter. "
+    "Use modelopt.torch.opt.save() to save a restorable ModelOpt checkpoint."
+)
+
+
+def uses_residue_quantization(module: nn.Module) -> bool:
+    """Whether the model contains a Linear with residue channels."""
+    return any(isinstance(child, ResidueQuantLinear) for child in module.modules())
 
 
 PRQ_EXPORT_UNSUPPORTED = (
