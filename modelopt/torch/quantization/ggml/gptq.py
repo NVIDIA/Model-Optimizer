@@ -185,7 +185,7 @@ class GGMLGPTQHelper(GPTQHelper):
         self._weight_dtype = weight.dtype
         capture = _GSQ_CAPTURE.get()
         teacher = weight.detach().clone() if capture is not None else None
-        covariance = self.hessian.detach().clone() if capture is not None else None
+        covariance = self.hessian.detach() if capture is not None else None
         super()._update_weights(block_size, perc_damp, weight, device)
         if self._unrounded is not None:
             weight.data.copy_(self._unrounded.reshape(weight.shape))
