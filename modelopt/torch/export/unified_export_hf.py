@@ -159,7 +159,6 @@ from .quant_format import (
 )
 from .quant_utils import (
     PRQ_EXPORT_UNSUPPORTED,
-    RESIDUE_EXPORT_UNSUPPORTED,
     _fused_experts_formats,
     _get_kv_cache_postprocess_config,
     _get_uncalibrated_static_input_module_names,
@@ -181,6 +180,7 @@ from .quant_utils import (
     uses_residue_quantization,
 )
 from .registry import ExportContext, ExportModuleRegistry, PrepareMoEInputsRegistry
+from .residue_export import collect_residue_export_metadata
 
 __all__ = ["export_hf_checkpoint", "export_speculative_decoding"]
 
@@ -685,7 +685,10 @@ def _export_quantized_weight(
     drop; the name-based drop needs no such aliasing.
     """
     if isinstance(sub_module, ResidueQuantLinear):
-        raise NotImplementedError(RESIDUE_EXPORT_UNSUPPORTED)
+        raise NotImplementedError(
+            "Residue weights require layout metadata. Use export_hf_checkpoint() "
+            "to export weights and residue metadata together."
+        )
 
     quantization_format = get_quantization_format(sub_module)
     if quantization_format == QUANTIZATION_NONE:
@@ -1023,6 +1026,8 @@ def _process_quantized_modules(
     dtype: torch.dtype,
     is_modelopt_qlora: bool = False,
     keep_fused_experts: bool = False,
+    *,
+    allow_residue: bool = False,
 ) -> None:
     """Process all quantized modules in model, export weights in-place.
 
@@ -1034,8 +1039,10 @@ def _process_quantized_modules(
         dtype: The data type for weight conversion.
         is_modelopt_qlora: Whether the model is a modelopt-trained QLoRA model.
             If True, modules with base_layer attribute are skipped.
+        allow_residue: Whether the caller validated residue layers and will write layout metadata.
     """
-    _reject_residue_export(model)
+    if not allow_residue:
+        _reject_residue_export(model)
     # No per-module dedup cache: tied duplicates are dropped by name in postprocess_state_dict.
     # The handlers pack whatever weight they are handed, and nothing here materializes a shard --
     # FSDP2 models go through collect_export_tensors instead, which packs inside a gather window.
@@ -1272,16 +1279,54 @@ def _reject_residue_export(model, components=None):
     if any(
         isinstance(module, nn.Module) and uses_residue_quantization(module) for module in modules
     ):
-        raise NotImplementedError(RESIDUE_EXPORT_UNSUPPORTED)
+        raise NotImplementedError(
+            "Residue weights require layout metadata. Use export_hf_checkpoint() "
+            "to export weights and residue metadata together."
+        )
 
 
-def _prepare_model_for_export(model, dtype, is_modelopt_qlora):
+def _drop_stale_residue_metadata(export_dir) -> None:
+    """Remove a sidecar left by an earlier residue export into the same directory."""
+    (Path(export_dir) / "residue_kernel_metadata.json").unlink(missing_ok=True)
+
+
+def _check_residue_export(model, components=None):
+    """Validate residue deployment before export changes weights or writes files."""
+    if HAS_DIFFUSERS and is_diffusers_object(model):
+        modules = get_diffusion_components(model, components).values()
+    elif isinstance(model, nn.Module):
+        return collect_residue_export_metadata(model)
+    else:
+        return {}
+    for module in modules:
+        if isinstance(module, nn.Module) and any(
+            isinstance(child, ResidueQuantLinear) for child in module.modules()
+        ):
+            raise NotImplementedError(
+                "Residue deployment export currently requires a Hugging Face Transformers model."
+            )
+    return {}
+
+
+def _reject_residue_state_overrides(metadata, extra_state_dict):
+    if not extra_state_dict:
+        return
+    for name in metadata["layers"]:
+        prefix = f"{name}." if name else ""
+        for suffix in ("weight", "weight_scale", "weight_scale_2", "input_scale"):
+            key = prefix + suffix
+            if key in extra_state_dict:
+                raise ValueError(f"extra_state_dict cannot override residue tensor {key!r}.")
+
+
+def _prepare_model_for_export(model, dtype, is_modelopt_qlora, *, allow_residue=False):
     """Run the shared export setup. Packing the weights is a separate step.
 
     Both export paths call this so they cannot drift. Returns the dtype, the tied-weight map and
     the quant config.
     """
-    _reject_residue_export(model)
+    if not allow_residue:
+        _reject_residue_export(model)
     _check_export_offload(model, whole_state=True)
     if uses_prq_quantization(model):
         raise NotImplementedError(PRQ_EXPORT_UNSUPPORTED)
@@ -1322,7 +1367,12 @@ def _prepare_model_for_export(model, dtype, is_modelopt_qlora):
 
 
 def pack_quantized_weights(
-    model, dtype, is_modelopt_qlora: bool = False, keep_fused_experts: bool = False
+    model,
+    dtype,
+    is_modelopt_qlora: bool = False,
+    keep_fused_experts: bool = False,
+    *,
+    allow_residue: bool = False,
 ) -> None:
     """Quantize every module's weight in place, then rebuild the fused MoE linears.
 
@@ -1335,7 +1385,11 @@ def pack_quantized_weights(
     from modelopt.torch.models.step3p5.modeling_ptq import _reconstruct_fused_moe_linear
 
     _process_quantized_modules(
-        model, dtype, is_modelopt_qlora, keep_fused_experts=keep_fused_experts
+        model,
+        dtype,
+        is_modelopt_qlora,
+        keep_fused_experts=keep_fused_experts,
+        allow_residue=allow_residue,
     )
     _reconstruct_fused_moe_linear(model)
 
@@ -1389,6 +1443,8 @@ def _export_transformers_checkpoint(
     model: nn.Module,
     dtype: torch.dtype | None = None,
     is_modelopt_qlora: bool = False,
+    *,
+    allow_residue: bool = False,
     **kwargs,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Exports the torch model to the packed checkpoint with original HF naming.
@@ -1421,7 +1477,9 @@ def _export_transformers_checkpoint(
             the converters run, or a converter rebinds a weight that FSDP2 gathered for it or
             changes the weight's shape, strides or dtype.
     """
-    dtype, tied_map, quant_config = _prepare_model_for_export(model, dtype, is_modelopt_qlora)
+    dtype, tied_map, quant_config = _prepare_model_for_export(
+        model, dtype, is_modelopt_qlora, allow_residue=allow_residue
+    )
 
     if is_fsdp2_model(model):
         # Imported here rather than at module scope: the streaming exporter imports the
@@ -1434,7 +1492,7 @@ def _export_transformers_checkpoint(
             collect_export_tensors(model, dtype, is_modelopt_qlora, owner="rank0")
         )
     else:
-        pack_quantized_weights(model, dtype, is_modelopt_qlora)
+        pack_quantized_weights(model, dtype, is_modelopt_qlora, allow_residue=allow_residue)
         quantized_state_dict = model.state_dict()
 
     # We define kv cache scale as amax / 448 for both FP8 and NVFP4 KV cache quantization.
@@ -1886,6 +1944,7 @@ def _export_diffusers_checkpoint(
             with open(model_index_path, "w") as file:
                 json.dump(model_index, file, indent=4)
 
+    _drop_stale_residue_metadata(export_dir)
     print(f"Export complete. Saved to: {export_dir}")
 
 
@@ -1995,6 +2054,7 @@ def export_speculative_decoding(
 ) -> None:
     """Export speculative decoding HuggingFace model checkpoint."""
     assert has_spec_opt(model), "Model is not optimized for speculative decoding."
+    _reject_residue_export(model)
 
     exporter: SpeculativeDecodingExporter = model.get_exporter()
     exporter.export(export_dir, dtype)
@@ -2409,8 +2469,13 @@ def export_hf_checkpoint(
     """Export quantized HuggingFace model checkpoint (transformers or diffusers).
 
     This function automatically detects whether the model is from transformers
-    or diffusers and applies the appropriate export logic. For residue-quantized
-    models, use a ModelOpt checkpoint to save and restore the QDQ model.
+    or diffusers and applies the appropriate export logic.
+
+    Residue Linear layers additionally write ``residue_kernel_metadata.json`` for
+    a residue-aware runtime, using extended weights or a single weight for full-channel residue.
+    Export replaces weights in place and removes residue indices from the state dict.
+    Save a ModelOpt checkpoint and finish QDQ evaluation before calling this function;
+    the exported directory, including its metadata JSON, is for deployment runtimes.
 
     Under ``torch.distributed`` (e.g. FSDP2), all ranks participate in the
     collective state-dict gather inside ``_export_transformers_checkpoint``;
@@ -2440,7 +2505,19 @@ def export_hf_checkpoint(
             runtime compatibility; other diffusion components omit them.
             Transformers components always retain them for KV-cache scales.
     """
-    _reject_residue_export(model, components)
+    from .layerwise_export import LAYERWISE_EXPORTER_ATTR
+
+    residue_metadata = _check_residue_export(model, components)
+    exporter = getattr(model, LAYERWISE_EXPORTER_ATTR, None)
+    if residue_metadata:
+        if exporter is not None:
+            raise NotImplementedError("Residue export does not support layerwise checkpoints.")
+
+        if save_modelopt_state:
+            raise ValueError(
+                "Save a residue ModelOpt checkpoint separately before deployment export."
+            )
+        _reject_residue_state_overrides(residue_metadata, extra_state_dict)
     # Weights the model never loaded (MTP head, auxiliary tower, ...) are copied straight from the
     # source so the exported checkpoint is the complete model. Merged here, ahead of the path
     # dispatch, so the gather and no-gather writers behave identically. An explicit extra_state_dict
@@ -2513,13 +2590,13 @@ def export_hf_checkpoint(
         # fails every rank rather than leave the others waiting in the export's first collective.
         model._modelopt_carried_over_names = broadcast_from("carried weights", carried_over_names)
     else:
-        model._modelopt_carried_over_names = carried_over_names()
+        carried_names = carried_over_names()
+        if residue_metadata:
+            _reject_residue_state_overrides(residue_metadata, _carried)
+        model._modelopt_carried_over_names = carried_names
     if _writes_extra and _carried:
         extra_state_dict = {**_carried, **(extra_state_dict or {})}
 
-    from .layerwise_export import LAYERWISE_EXPORTER_ATTR
-
-    exporter = getattr(model, LAYERWISE_EXPORTER_ATTR, None)
     if exporter is not None:
         if save_modelopt_state:
             warnings.warn(
@@ -2532,6 +2609,7 @@ def export_hf_checkpoint(
         # when the recipe's layerwise.export_dir chose it.
         if _writes_extra:
             copy_off_index_safetensors(_source_checkpoint(model), exporter.export_dir)
+        _drop_stale_residue_metadata(exporter.export_dir)
         return
 
     export_dir = Path(export_dir)
@@ -2662,7 +2740,7 @@ def export_hf_checkpoint(
                 hf_quant_config = _revert_quant_config_names_best_effort(model, hf_quant_config)
         else:
             post_state_dict, hf_quant_config = _export_transformers_checkpoint(
-                model, dtype, **kwargs
+                model, dtype, allow_residue=bool(residue_metadata), **kwargs
             )
 
             # Remove hf_quantizer from model so post_state_dict can be exported.
@@ -2699,8 +2777,21 @@ def export_hf_checkpoint(
                             if key.endswith(".weight")
                         ),
                     )
+                mapped_residue_metadata = residue_metadata
+                if residue_metadata and name_mapper is not None:
+                    mapped_residue_metadata = {
+                        section: {name_mapper(name): value for name, value in entries.items()}
+                        for section, entries in residue_metadata.items()
+                    }
+                if residue_metadata:
+                    mapped_layers = mapped_residue_metadata["layers"]
+                    if len(mapped_layers) != len(residue_metadata["layers"]) or any(
+                        f"{name}.weight" not in mapped_state_dict for name in mapped_layers
+                    ):
+                        raise ValueError("Residue metadata cannot follow this weight conversion.")
                 export_state_dict = mapped_state_dict
                 hf_quant_config = mapped_quant_config
+                residue_metadata = mapped_residue_metadata
             except Exception as exc:
                 warnings.warn(
                     f"Quant-aware reverse weight conversion skipped ({exc}); all exported "
@@ -2733,6 +2824,15 @@ def export_hf_checkpoint(
 
         if rank == 0:
             _write_hf_export_config(model, hf_quant_config, export_dir)
+            # A reused directory may still hold an earlier model's sidecar, which would
+            # describe a residue layout for weights that no longer have one.
+            metadata_path = export_dir / "residue_kernel_metadata.json"
+            if residue_metadata:
+                metadata_path.write_text(
+                    json.dumps(residue_metadata, indent=2) + "\n", encoding="utf-8"
+                )
+            else:
+                _drop_stale_residue_metadata(export_dir)
             copy_off_index_safetensors(_source_checkpoint(model), export_dir)
             if not (_offloaded or is_fsdp2_sharded or use_no_gather_writer):
                 # The streaming paths and the no-gather writer already did, from
