@@ -1,6 +1,6 @@
 ---
 name: modelopt-day0-release
-description: Deterministic end-to-end driver for day-0 quantized-checkpoint releases — chains PTQ → evaluation → comparison with enforced gates between stages (the evaluation stage deploys the checkpoint itself), and returns a publish decision (ACCEPT / REGRESSION / INDETERMINATE / ANOMALOUS / INFEASIBLE). Use when the user asks to "release a model at day-0", "quantize and validate model X is within N% of baseline and tell me if it's publishable", or "run the full day-0 workflow". Do NOT use for single-stage requests — quantizing only (use modelopt-ptq), serving only (use modelopt-deployment), evaluating only (use modelopt-evaluation), or comparing two existing runs (use modelopt-compare-results).
+description: Deterministic end-to-end driver for day-0 quantized-checkpoint releases — chains PTQ → evaluation → comparison with enforced gates between stages (the evaluation stage deploys the checkpoint itself), and returns a publish decision (ACCEPT / REGRESSION / INDETERMINATE / ANOMALOUS / INFEASIBLE). Use when the user asks to "release a model at day-0", "quantize and validate model X is within N% of baseline and tell me if it's publishable", or "run the full day-0 workflow". Do NOT use for single-stage requests — quantizing only (use modelopt-ptq), serving only (use modelopt-deployment), evaluating only (use the evaluation tool's own skills), or comparing two existing runs (use modelopt-compare-results).
 license: Apache-2.0
 ---
 
@@ -235,11 +235,8 @@ decision (external sanity failures and implausible scores take precedence):
 `gate_compare.py` does not measure verbosity, so stopping after Step 5 leaves a
 hard gate unmeasured. Step 5's ACCEPT is accuracy-only — Step 6 requires both.
 
-The gate reads each side's token counts either from result directories (`--baseline`/`--candidate`; the invocation
-is in the tool's reference under `references/tools/`) or from MLflow:
-
-To read from MLflow instead of synced result trees (every supported tool exports to the same server),
-give each side a JSON file `{task: [run_id, ...]}` taken from the
+The gate reads each side's token counts from MLflow (every supported tool exports to the same server): give each
+side a JSON file `{task: [run_id, ...]}` taken from the
 handoff (one run is one benchmark of one submission, so a task can list several):
 
 ```bash
@@ -253,14 +250,13 @@ run it did not use, with the reason, under `harvest_diagnostics.runs_not_used`. 
 per tool, in its adapter (`scripts/<tool>_adapter.py`) and reference.
 
 Exit codes follow the other gates: `0` pass, `1` the gate failed, `2` it could not read its input.
-A `2` means fix the invocation, not the checkpoint — check `--baseline`/`--candidate`, `--glob`
-(`no_files_matched` names the pattern that missed), and `--exclude`. The tool's reference under
-`references/tools/` explains any other detail.
+A `2` means fix the invocation, not the checkpoint — check `--baseline-mlflow`/`--candidate-mlflow`
+and `--mlflow-uri`. The tool's reference under `references/tools/` explains any other detail.
 
 The gate is two-sided; a large drop in output length is also a change.
 
-Two filters are mandatory: same reasoning effort (pass `--exclude` explicitly — it is empty by
-default, since which tier is canonical is run-specific) and complete runs only —
+Two filters are mandatory: same reasoning effort (give the gate runs of one tier only; which tier is canonical
+is run-specific) and complete runs only —
 runs within 1% of the largest `successful_count` that **both** sides can match (exact equality
 would make one dropped sample unmeasurable). A task with no such count on both sides is
 `not_comparable`. When the matched count is below a run

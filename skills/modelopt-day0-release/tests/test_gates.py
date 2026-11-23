@@ -32,19 +32,12 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
 
 import gate_verbosity
+from _metric_util import _matches_exclude
 from gate_compare import evaluate_comparison, scores_from_run_summary
 from gate_compare import main as compare_main
 from gate_ptq import _recipe_bits, evaluate_checkpoint
 from gate_run import evaluate_run
-from gate_verbosity import (
-    _matches_exclude,
-    _task_from_metadata,
-    evaluate_verbosity,
-    harvest,
-    harvest_dirs,
-    harvest_mlflow,
-    tokens_from_mlflow_run,
-)
+from gate_verbosity import evaluate_verbosity, harvest_dirs, harvest_mlflow, tokens_from_mlflow_run
 from gate_verbosity import main as verbosity_main
 
 # ── gate_compare ──────────────────────────────────────────────────────
@@ -383,47 +376,6 @@ def test_ptq_schema_has_notes_on_every_path():
     assert "notes" in evaluate_checkpoint(_ckpt())
 
 
-def test_harvest_keys_by_task_not_harness(tmp_path):
-    """Regression: the old parser collapsed every task under a harness into one key."""
-    for name in ("simple_evals.gpqa_diamond", "simple_evals.aime.1", "ifbench"):
-        d = tmp_path / "eval_run" / "inv123" / name / "artifacts"
-        d.mkdir(parents=True)
-        (d / "eval_factory_metrics.json").write_text(
-            json.dumps({"response_stats": {"avg_completion_tokens": 100.0, "successful_count": 10}})
-        )
-    # Harness is kept: two harnesses can expose the same task name, and pooling them
-    # would average different generation conditions together.
-    assert set(harvest(str(tmp_path))) == {
-        "simple_evals.gpqa_diamond",
-        "simple_evals.aime",
-        "ifbench",
-    }
-
-
-def test_harvest_reports_what_it_dropped(tmp_path):
-    """A run silently vanishing makes the remaining pass look more complete than it is."""
-    good = tmp_path / "eval_run" / "inv" / "h.good" / "artifacts"
-    good.mkdir(parents=True)
-    good.joinpath("eval_factory_metrics.json").write_text(
-        json.dumps({"response_stats": {"avg_completion_tokens": 10.0, "successful_count": 2}})
-    )
-    bad = tmp_path / "eval_run" / "inv" / "h.notok" / "artifacts"
-    bad.mkdir(parents=True)
-    bad.joinpath("eval_factory_metrics.json").write_text(
-        json.dumps({"response_stats": {"successful_count": 2}})  # no token count
-    )
-    skipped = tmp_path / "eval_high" / "inv" / "h.excl" / "artifacts"
-    skipped.mkdir(parents=True)
-    skipped.joinpath("eval_factory_metrics.json").write_text(
-        json.dumps({"response_stats": {"avg_completion_tokens": 10.0, "successful_count": 2}})
-    )
-    diag = {}
-    out = harvest(str(tmp_path), exclude="_high", diagnostics=diag)
-    assert set(out) == {"h.good"}
-    assert diag["excluded_run_dirs"] == ["eval_high"]
-    assert any("h.notok" in m for m in diag["metrics_without_tokens"])
-
-
 def test_ptq_waiver_requires_canonical_values():
     """A JSON string "false" is truthy, and "not_mxfp4" contains "mxfp4"."""
     grew = {"output_bytes": 16_800_000_000}
@@ -433,54 +385,12 @@ def test_ptq_waiver_requires_canonical_values():
     assert evaluate_checkpoint(_ckpt(**grew, source_precision=" MXFP4 "))["pass"]
 
 
-def _write_metrics(d, tokens=100.0, count=10):
-    d.mkdir(parents=True)
-    d.joinpath("eval_factory_metrics.json").write_text(
-        json.dumps({"response_stats": {"avg_completion_tokens": tokens, "successful_count": count}})
-    )
-
-
-def test_harvest_handles_both_documented_depths(tmp_path):
-    """Repo docs put <harness>.<task>/artifacts one level under the run dir; NEL adds one."""
-    _write_metrics(tmp_path / "eval_shallow" / "h.taskA" / "artifacts")
-    _write_metrics(tmp_path / "eval_deep" / "invocation123" / "h.taskB" / "artifacts")
-    assert set(harvest(str(tmp_path))) == {"h.taskA", "h.taskB"}
-
-
-def test_harvest_reports_a_glob_miss(tmp_path):
-    """A pattern that matches nothing was the one drop with no diagnostic."""
-    diag = {}
-    assert harvest(str(tmp_path), diagnostics=diag) == {}
-    assert "no_files_matched" in diag
-
-
 def test_ptq_explicit_acceptance_is_not_capped():
     """accept_size_growth is a human override; the docs state it without a bound."""
     r = evaluate_checkpoint(_ckpt(output_bytes=32_000_000_000, accept_size_growth=True))
     assert r["pass"]
     assert "accepted explicitly" in r["notes"][0]
     assert "''" not in r["notes"][0]  # must not claim an undeclared precision
-
-
-def test_verbosity_exit_codes_match_sibling_gates(tmp_path, capsys):
-    """2 = bad invocation, 1 = the gate failed, 0 = pass -- as gate_compare/run/ptq do."""
-
-    def side(name, tokens):
-        d = tmp_path / name / "eval_x" / "inv" / "h.t" / "artifacts"
-        _write_metrics(d, tokens=tokens)
-        return str(tmp_path / name)
-
-    assert (
-        verbosity_main(
-            ["--baseline", str(tmp_path / "nope"), "--candidate", str(tmp_path / "nope2")]
-        )
-        == 2
-    )
-    b, c = side("b", 100.0), side("c", 300.0)
-    assert verbosity_main(["--baseline", b, "--candidate", c]) == 1
-    c2 = side("c2", 101.0)
-    assert verbosity_main(["--baseline", b, "--candidate", c2]) == 0
-    capsys.readouterr()
 
 
 # Emitted by a gate script but deliberately absent from the triage table. Empty today:
@@ -543,46 +453,6 @@ def test_verbosity_anchors_on_the_largest_matchable_count_not_min_of_maxes():
     assert "n=294" in t["truncated_comparison"]
 
 
-def test_harvest_prefers_the_task_name_from_metadata(tmp_path):
-    """<invocation>.<job_index> layouts collapse every task onto one key without this."""
-    for job, name in ((0, "simple_evals.gpqa"), (1, "tau2.telecom")):
-        d = tmp_path / "eval_run" / f"inv123.{job}" / "artifacts"
-        d.mkdir(parents=True)
-        (d / "metadata.yaml").write_text(f"evaluation:\n  tasks:\n    - name: {name}\n")
-        (d / "eval_factory_metrics.json").write_text(
-            json.dumps({"response_stats": {"avg_completion_tokens": 10.0, "successful_count": 2}})
-        )
-    assert set(harvest(str(tmp_path))) == {"simple_evals.gpqa", "tau2.telecom"}
-
-
-def test_harvest_flags_collapsed_task_keys(tmp_path):
-    """Without metadata, distinct dirs mapping to one key must be reported, not pooled silently."""
-    for job in (0, 1):
-        d = tmp_path / "eval_run" / f"inv123.{job}" / "artifacts"
-        d.mkdir(parents=True)
-        (d / "eval_factory_metrics.json").write_text(
-            json.dumps({"response_stats": {"avg_completion_tokens": 10.0, "successful_count": 2}})
-        )
-    diag = {}
-    harvest(str(tmp_path), diagnostics=diag)
-    assert "collapsed_keys" in diag and diag["collapsed_keys"]["inv123"] == [
-        "inv123.0",
-        "inv123.1",
-    ]
-
-
-def test_dropped_tasks_covers_the_excluded_channel(tmp_path):
-    """A task whose runs are all excluded must still be nameable in the verdict."""
-    d = tmp_path / "eval_high" / "inv" / "h.only_high" / "artifacts"
-    d.mkdir(parents=True)
-    (d / "eval_factory_metrics.json").write_text(
-        json.dumps({"response_stats": {"avg_completion_tokens": 10.0, "successful_count": 2}})
-    )
-    diag = {}
-    assert harvest(str(tmp_path), exclude="_high", diagnostics=diag) == {}
-    assert diag["excluded_tasks"] == ["h.only_high"]
-
-
 def _ckpt_fp8(**kw):
     return _ckpt(
         recipe="fp8",
@@ -619,50 +489,6 @@ _CFG_ONE = "evaluation:\n  tasks:\n  - name: {n}\n    container: x\nexport:\n  n
 _CFG_MANY = "evaluation:\n  tasks:\n  - name: task_a\n  - name: task_b\n"
 
 
-def _mk_run(root, leaf, cfg=None, meta=None):
-    d = root / "eval_run" / leaf / "artifacts"
-    d.mkdir(parents=True)
-    if cfg:
-        (d / "config.yml").write_text(cfg)
-    if meta:
-        (d / "metadata.yaml").write_text(meta)
-    (d / "eval_factory_metrics.json").write_text(
-        json.dumps({"response_stats": {"avg_completion_tokens": 10.0, "successful_count": 2}})
-    )
-    return d
-
-
-def test_task_name_read_from_config_yml_when_metadata_absent(tmp_path):
-    """The documented rsync copies config.yml but not metadata.yaml."""
-    _mk_run(tmp_path, "inv123.0", cfg=_CFG_ONE.format(n="simple_evals.gpqa"))
-    _mk_run(tmp_path, "inv123.1", cfg=_CFG_ONE.format(n="tau2.telecom"))
-    diag = {}
-    out = harvest(str(tmp_path), diagnostics=diag)
-    assert set(out) == {"simple_evals.gpqa", "tau2.telecom"}
-    assert "collapsed_keys" not in diag
-
-
-def test_multi_task_declaration_is_ambiguous_and_rearms_the_guard(tmp_path):
-    """An invocation-wide task list must not key every job onto tasks[0].name."""
-    _mk_run(tmp_path, "inv9.0", meta=_CFG_MANY)
-    _mk_run(tmp_path, "inv9.1", meta=_CFG_MANY)
-    diag = {}
-    harvest(str(tmp_path), diagnostics=diag)
-    assert diag["collapsed_keys"] == {"inv9": ["inv9.0", "inv9.1"]}
-
-
-def test_task_name_block_is_bounded_by_indentation(tmp_path):
-    """A later top-level `name:` must not be mistaken for the task name."""
-    d = _mk_run(tmp_path, "y.0", cfg=_CFG_ONE.format(n="only_this"))
-    assert _task_from_metadata(str(d)) == "only_this"
-
-
-def test_ambiguous_file_does_not_veto_an_unambiguous_later_one(tmp_path):
-    """An invocation-wide metadata.yaml must not discard a per-task config.yml."""
-    d = _mk_run(tmp_path, "z.0", cfg=_CFG_ONE.format(n="real.task"), meta=_CFG_MANY)
-    assert _task_from_metadata(str(d)) == "real.task"
-
-
 def test_verbosity_zero_baseline_mean_is_not_a_crash():
     """The pure entry point is imported directly; it must not raise ZeroDivisionError."""
     r = evaluate_verbosity({"t": [(0.0, 10)]}, {"t": [(5.0, 10)]})
@@ -676,20 +502,6 @@ def test_verbosity_zero_samples_is_an_eval_failure_not_a_config_error():
     absent = evaluate_verbosity({}, {}, found_artifacts=False)
     assert found["failure_class"] == "SAMPLE_ACCOUNTING_FAILED"
     assert absent["failure_class"] == "USER_CONFIG_ERROR"
-
-
-def test_unreadable_artifact_does_not_count_toward_collapse(tmp_path):
-    """A truncated write contributes no data, so it must not block the gate."""
-    good = _mk_run(tmp_path, "inv1.0")
-    bad = tmp_path / "eval_run" / "inv1.1" / "artifacts"
-    bad.mkdir(parents=True)
-    (bad / "eval_factory_metrics.json").write_text("{truncated")
-    assert good.exists()
-    diag = {}
-    out = harvest(str(tmp_path), diagnostics=diag)
-    assert set(out) == {"inv1"}
-    assert "collapsed_keys" not in diag
-    assert diag["unreadable_metrics"]
 
 
 def test_ptq_unknown_recipe_surfaces_the_recipe_error_not_a_size_verdict():
@@ -783,36 +595,6 @@ def test_ptq_rejection_messages_diagnose_without_leaking_the_waiver_list():
         assert "int4" not in text  # never enumerate the values that would waive
 
 
-def test_exclude_matches_whole_token_runs():
-    """Substring matching drops unrelated dirs; single-token matching makes
-    multi-token values inert, which fails open."""
-    assert _matches_exclude("eval_sglang_gpqa_high", "_high")
-    assert _matches_exclude("eval_high_effort_run", "high_effort")
-    for d, e in [
-        ("eval_highctx", "_high"),
-        ("eval_qwen_highmem", "_high"),
-        ("eval_sglang_gpqa", "_high"),
-        ("eval_sglang_gpqa", "high_effort"),
-    ]:
-        assert not _matches_exclude(d, e), (d, e)
-
-
-def test_collapse_guard_recognises_repeats_in_both_key_shapes(tmp_path):
-    """Repeats must never read as collapse -- that blocks a mandatory gate.
-
-    Dotted "<harness>.<task>" keys and bare keys with a sibling at the key name are
-    both run-indexed tasks; only indexed dirs with no such sibling are ambiguous.
-    """
-    for leaves in (["h.task.1", "h.task.2"], ["ifbench", "ifbench.1"]):
-        root = tmp_path / leaves[0].replace(".", "_")
-        for leaf in leaves:
-            _mk_run(root, leaf)
-        diag = {}
-        out = harvest(str(root), diagnostics=diag)
-        assert len(out) == 1 and len(next(iter(out.values()))) == 2, leaves
-        assert "collapsed_keys" not in diag, leaves
-
-
 # ── tool-neutral inputs: run summary, UNVERIFIED, MLflow ───────────────────────
 
 _FIXTURES = json.loads((Path(__file__).parent / "fixtures" / "mlflow_runs.json").read_text())
@@ -884,15 +666,6 @@ def test_run_summary_scores_feed_the_compare_gate(tmp_path, capsys):
     )
 
 
-def test_mlflow_nel_nemo_skills_run_uses_largest_repeat_count():
-    metrics = _FIXTURES["runs"]["nel_ifbench"]["metrics"]
-    got, why = tokens_from_mlflow_run(_fx_run("nel_ifbench"))
-    assert why is None
-    tokens, count = got
-    assert tokens == metrics["ifbench_pass_at_1_avg-of-5_answer_tokens_statistics_avg"]
-    assert count == int(metrics["ifbench_pass_at_1_avg-of-5_num_prompts"]) * 5 == 1500
-
-
 def test_mlflow_gym_run_reads_mean_output_tokens_and_scored_count():
     metrics = _FIXTURES["runs"]["gym_ifbench_bf16"]["metrics"]
     got, why = tokens_from_mlflow_run(_fx_run("gym_ifbench_bf16"))
@@ -910,18 +683,6 @@ def test_mlflow_gym_reexport_reads_the_metric_coverage_count():
     metrics = {"agent/mean/output_tokens": 100.0, "health/metric_coverage/trials": 1584}
     got, why = tokens_from_mlflow_run({"status": "FINISHED", "tags": {}, "metrics": metrics})
     assert why is None and got == (100.0, 1584)
-
-
-def test_mlflow_nel_simple_evals_falls_back_to_the_stored_artifact():
-    run = _fx_run("nel_gpqa_simple_evals")
-    assert not any("token" in k for k in run["metrics"])
-    rid = _FIXTURES["runs"]["nel_gpqa_simple_evals"]["run_id"]
-    got, why = tokens_from_mlflow_run(run, lambda path: _fx_get_artifact(rid, path))
-    stats = next(iter(_FIXTURES["artifacts"]["nel_gpqa_simple_evals"].values()))["response_stats"]
-    assert why is None and got == (stats["avg_completion_tokens"], stats["successful_count"])
-    # without an artifact loader there is nothing to read, and it says so
-    got, why = tokens_from_mlflow_run(run)
-    assert got is None and "no token metric" in why
 
 
 def test_mlflow_failed_run_is_not_used():
@@ -994,28 +755,6 @@ def test_verbosity_cli_mlflow_mode(tmp_path, monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out)["pass"] is True
 
 
-def test_verbosity_cli_rejects_mixed_or_missing_sources(tmp_path, capsys):
-    (tmp_path / "b.json").write_text("{}")
-    # directory mode and MLflow mode together
-    assert (
-        verbosity_main(
-            ["--baseline", str(tmp_path), "--candidate-mlflow", str(tmp_path / "b.json")]
-        )
-        == 2
-    )
-    # MLflow mode without a server
-    code = verbosity_main(
-        [
-            "--baseline-mlflow",
-            str(tmp_path / "b.json"),
-            "--candidate-mlflow",
-            str(tmp_path / "b.json"),
-        ]
-    )
-    assert code == 2
-    assert "no MLflow server" in capsys.readouterr().out
-
-
 def test_gate_run_classes_assigned_by_variable_have_triage_rows():
     """gate_run picks its class with ``fc = "..."``, which the literal-key scan above does not see."""
     scripts = Path(__file__).resolve().parent.parent
@@ -1051,21 +790,6 @@ def test_run_unverified_precedence_with_other_states():
         == "EVAL_JUDGE_FAILED"
     )
     assert evaluate_run(one("UNVERIFIED"))["failure_class"] == "EVAL_UNVERIFIED"
-
-
-def test_mlflow_several_nel_prefixes_are_refused():
-    run = {
-        "status": "FINISHED",
-        "tags": {},
-        "metrics": {
-            "a_pass_at_1_avg-of-2_answer_tokens_statistics_avg": 10.0,
-            "a_pass_at_1_avg-of-2_num_prompts": 5,
-            "b_pass_at_1_avg-of-3_answer_tokens_statistics_avg": 12.0,
-            "b_pass_at_1_avg-of-3_num_prompts": 5,
-        },
-    }
-    got, why = tokens_from_mlflow_run(run)
-    assert got is None and "several task prefixes" in why
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), 0, None, "12", True])
@@ -1187,7 +911,10 @@ def test_mlflow_http_builds_encoded_urls_and_sends_the_token(monkeypatch):
     assert run_headers["Authorization"] == "Bearer secret-token"
 
 
-# ── Gym result directories ────────────────────────────────────────────
+if __name__ == "__main__":
+    sys.exit(__import__("pytest").main([__file__, "-q"]))
+
+# ── gate_verbosity: Gym job directories (directory mode) ─────────────
 
 
 def _write_gym_aggregate(
@@ -1206,9 +933,9 @@ def _write_gym_aggregate(
     d.joinpath("rollouts_aggregate_metrics.json").write_text(json.dumps(entries))
 
 
-# Per-run means of the r20 release run on IFBench (4 runs per side, 300 tasks x 5 repeats each), which an agent
-# had to harvest by hand because the gate read Gym results from MLflow only.
 _R20_BASELINE = (8278.513333333334, 8811.909333333333, 8679.352666666668, 8677.431333333334)
+
+
 _R20_CANDIDATE = (7721.631333333334, 7913.992666666667, 7886.508666666667, 8077.488666666667)
 
 
@@ -1242,15 +969,52 @@ def test_gym_dirs_refuse_a_file_with_several_token_agents(tmp_path):
     assert "2 agents report output tokens" in diag["metrics_without_tokens"][0]
 
 
-def test_dirs_mode_still_reads_the_other_tool_and_names_every_pattern_on_a_miss(tmp_path):
-    _write_metrics(tmp_path / "nel" / "eval_x" / "inv" / "h.t" / "artifacts")
-    diag = {}
-    assert set(harvest_dirs(str(tmp_path / "nel"), diagnostics=diag)) == {"h.t"}
-    assert diag["adapter"] == "nel_adapter"
-    diag = {}
-    assert harvest_dirs(str(tmp_path / "empty"), diagnostics=diag) == {}
-    assert len(diag["no_files_matched"]) == 2 and diag["found_metrics_files"] is False
+def test_exclude_matches_whole_token_runs():
+    """Substring matching drops unrelated dirs; single-token matching makes
+    multi-token values inert, which fails open."""
+    assert _matches_exclude("eval_sglang_gpqa_high", "_high")
+    assert _matches_exclude("eval_high_effort_run", "high_effort")
+    for d, e in [
+        ("eval_highctx", "_high"),
+        ("eval_qwen_highmem", "_high"),
+        ("eval_sglang_gpqa", "_high"),
+        ("eval_sglang_gpqa", "high_effort"),
+    ]:
+        assert not _matches_exclude(d, e), (d, e)
 
 
-if __name__ == "__main__":
-    sys.exit(__import__("pytest").main([__file__, "-q"]))
+def test_verbosity_cli_rejects_mixed_or_missing_sources(tmp_path, capsys):
+    (tmp_path / "b.json").write_text("{}")
+    # directory mode and MLflow mode together
+    assert (
+        verbosity_main(
+            ["--baseline", str(tmp_path), "--candidate-mlflow", str(tmp_path / "b.json")]
+        )
+        == 2
+    )
+    # MLflow mode without a server
+    code = verbosity_main(
+        [
+            "--baseline-mlflow",
+            str(tmp_path / "b.json"),
+            "--candidate-mlflow",
+            str(tmp_path / "b.json"),
+        ]
+    )
+    assert code == 2
+    assert "no MLflow server" in capsys.readouterr().out
+
+
+def test_verbosity_exit_codes_match_sibling_gates(tmp_path, capsys):
+    """2 = bad invocation, 1 = the gate failed, 0 = pass -- as gate_compare/run/ptq do."""
+    assert (
+        verbosity_main(
+            ["--baseline", str(tmp_path / "nope"), "--candidate", str(tmp_path / "nope2")]
+        )
+        == 2
+    )
+    b, c = _gym_side(tmp_path / "b", [100.0]), _gym_side(tmp_path / "c", [300.0])
+    assert verbosity_main(["--baseline", b, "--candidate", c]) == 1
+    c2 = _gym_side(tmp_path / "c2", [101.0])
+    assert verbosity_main(["--baseline", b, "--candidate", c2]) == 0
+    capsys.readouterr()

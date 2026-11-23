@@ -27,7 +27,6 @@ Mitigation: Review and scan skill before deployment. <br>
 ## Reference(s): <br>
 - [NVIDIA Model Optimizer documentation](https://nvidia.github.io/Model-Optimizer) <br>
 - [Compare-results assessment](../modelopt-compare-results/references/assess-results.md) <br>
-- [Evaluation run validation](../modelopt-evaluation/references/run-validation.md) <br>
 - [PTQ checkpoint validation](../modelopt-ptq/references/checkpoint-validation.md) <br>
 
 
