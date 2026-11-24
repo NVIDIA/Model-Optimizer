@@ -48,7 +48,8 @@ def bypass(
         teacher: Separate original-weight callable with matching boundary paths.
         train_dataloader: Unique sample batches that exactly fill each global update. Dict
             batches may carry a boolean/integer ``valid_mask``, ``loss_mask`` or 2D
-            ``attention_mask``; nonzero marks a valid token.
+            ``attention_mask``; nonzero marks a valid token. The HF adapter also derives
+            default validity from ``_packed_seq_ids``, where zero denotes padding.
         config: A :class:`BypassConfig`, a dict, or None for the defaults.
         validation_dataloader: Optional held-out batches for finalized-student valid-token MSE.
 
