@@ -539,7 +539,7 @@ class EagleVllmStreamingDataset(StreamingDataset):
             _backends = nixl_backends_from_env()
             self._nixl = nixl_agent(f"hs-trainer-{pid}", nixl_agent_config(backends=_backends))
             self._nixl_pid = pid
-            self._remote_by_host: dict = {}
+            self._remote_agents: dict = {}
             self._recv = None
             self._recv_reg = None  # NIXL registration handle for self._recv
             _wi = torch.utils.data.get_worker_info()
@@ -552,10 +552,11 @@ class EagleVllmStreamingDataset(StreamingDataset):
         return self._nixl
 
     def _remote(self, host, port):
-        if host not in self._remote_by_host:
+        endpoint = (host, port)
+        if endpoint not in self._remote_agents:
             m = self._http_rdma.get(f"http://{host}:{port}/meta").json()["agent_metadata"]
-            self._remote_by_host[host] = self._nixl.add_remote_agent(base64.b64decode(m))
-        return self._remote_by_host[host]
+            self._remote_agents[endpoint] = self._nixl.add_remote_agent(base64.b64decode(m))
+        return self._remote_agents[endpoint]
 
     def _fetch(self, sample: dict) -> EagleFetchPayload | None:
         """Fetch one sample's hidden states from the server over NIXL RDMA.
@@ -653,15 +654,10 @@ class EagleVllmStreamingDataset(StreamingDataset):
             time.sleep(0.0002)
         agent.release_xfer_handle(h)
         hidden_states = view.clone()  # copy out before /done so the gen check brackets the read
-        # /done frees the slot + reports valid; valid=False -> ring lapped us mid-read, bytes
-        # stale -> resample. A failed /done can't prove staleness, so default valid=True.
-        try:
-            valid = self._http_rdma.get(
-                f"http://{host}:{port}/done", params={"req_id": rid}
-            ).json()["valid"]
-        except Exception:
-            valid = True
-        if not valid:
+        # An HTTP failure goes through the existing fetch retry policy.
+        done = self._http_rdma.get(f"http://{host}:{port}/done", params={"req_id": rid})
+        done.raise_for_status()
+        if not done.json()["valid"]:
             warn_rank_0(f"[streaming] slot lapped mid-read for {sample['cid']}; resampling")
             return None
         token_ids = torch.tensor(desc["token_ids"], dtype=torch.long)
