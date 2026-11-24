@@ -53,6 +53,12 @@ def bypass(
         config: A :class:`BypassConfig`, a dict, or None for the defaults.
         validation_dataloader: Optional held-out batches for finalized-student valid-token MSE.
 
+    For HF PTQ, use
+    :meth:`TransformersBypassAdapter.weight_patterns
+    <modelopt.torch.distill.plugins.transformers.TransformersBypassAdapter.weight_patterns>`
+    with the same selectors to obtain ordinary ModelOpt ``weight_quantizer`` globs
+    before quantizing the student. These patterns exclude frozen routing gates.
+
     Returns:
         The supplied student, finalized for ordinary ModelOpt save/export.
     """
