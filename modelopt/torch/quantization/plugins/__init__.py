@@ -24,6 +24,7 @@ write your own one. Currently, we support plugins for
 - :meth:`fairscale<modelopt.torch.quantization.plugins.fairscale>`
 - :meth:`huggingface<modelopt.torch.quantization.plugins.huggingface>`
 - :meth:`megatron<modelopt.torch.quantization.plugins.megatron>`
+- :meth:`nemo_automodel<modelopt.torch.quantization.plugins.nemo_automodel>`
 - :meth:`peft<modelopt.torch.quantization.plugins.peft>`
 - :meth:`pytorch_geometric<modelopt.torch.quantization.plugins.pytorch_geometric>`
 - :meth:`transformer_engine<modelopt.torch.quantization.plugins.transformer_engine>`
@@ -54,6 +55,9 @@ with import_plugin("huggingface"):
 with import_plugin("megatron"):
     from .megatron import *
     from .megatron_indexer import *
+
+with import_plugin("nemo_automodel"):
+    from .nemo_automodel import *
 
 with import_plugin("peft"):
     from .peft import *
