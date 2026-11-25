@@ -17,12 +17,14 @@
 
 import copy
 import os
+import warnings
 
 import pytest
 import torch
 import torch.nn.functional as F
 
 import modelopt.torch.quantization as mtq
+from modelopt.torch.quantization import _auto_quantize_shapley as shapley
 from modelopt.torch.quantization.algorithms import (
     QuantRecipe,
     _iter_tensor_quantizers,
@@ -178,8 +180,8 @@ def test_per_weight_search_invariants(method, bits, tmp_path):
 
     # I3: the ladder, and so KL selection, the KL context and the corner, ascend in resolved cost.
     assert stats["costs"] == sorted(stats["costs"])
-    assert [hparam.get_cost(r, cost_weight=1.0) for r in hparam.ladder] == sorted(
-        hparam.get_cost(r, cost_weight=1.0) for r in hparam.ladder
+    assert [hparam.get_cost(r, cost_weight=1.0) for r in hparam._cost_ladder] == sorted(
+        hparam.get_cost(r, cost_weight=1.0) for r in hparam._cost_ladder
     )
 
     # I4: an offline re-solve, and a resumed search, select what the live search selected.
@@ -312,22 +314,28 @@ def test_a_candidate_leaving_per_weight_modules_unquantized_warns():
 
 
 @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores modes")
-@pytest.mark.parametrize("saved_before_cost_versions", [False, True])
-def test_a_search_resumes_from_a_read_only_checkpoint(tmp_path, saved_before_cost_versions):
+@pytest.mark.parametrize("stale_costs", [False, True])
+def test_a_search_resumes_from_a_read_only_checkpoint(tmp_path, stale_costs):
     checkpoint = tmp_path / "scores" / "search.pth"
     _, state = _search("gradient", list(_CANDIDATES), 9.0, checkpoint=str(checkpoint))
-    if saved_before_cost_versions:  # its resume refreshes the costs, which it cannot save here
-        saved = safe_load(checkpoint)
-        del saved["cost_version"]
-        safe_save(saved, checkpoint)
+    saved = safe_load(checkpoint)
+    del saved["cost_version"]  # as saved before costs were versioned
+    if stale_costs:  # its resume refreshes the costs, which it cannot save here
+        stats = saved["candidate_stats"]["experts.quant_recipe"]
+        stats["costs"] = [cost / 2 for cost in stats["costs"]]
+    safe_save(saved, checkpoint)
     checkpoint.chmod(0o444)
     checkpoint.parent.chmod(0o555)
     try:
-        _, resumed = _search("gradient", list(_CANDIDATES), 9.0, checkpoint=str(checkpoint))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            _, resumed = _search("gradient", list(_CANDIDATES), 9.0, checkpoint=str(checkpoint))
     finally:
         checkpoint.parent.chmod(0o755)
         checkpoint.chmod(0o644)
     assert resumed["best"]["recipe"] == state["best"]["recipe"]
+    # Only changed costs are worth a copy to keep; unchanged ones need no warning.
+    assert any("read-only" in str(w.message) for w in caught) == stale_costs
 
 
 def test_path_rules_of_other_groups_leave_fixed_per_weight_modules_at_their_baseline():
@@ -421,7 +429,7 @@ def test_a_recipes_effective_bits_prices_a_named_weight_format():
         f"{name}_weight_quantizer": TensorQuantizer(QuantizerAttributeConfig(**q8_0))
         for name in ("w1", "w2")
     }
-    assert _per_weight_compression(recipe, quantizers) == 8.5 / 16
+    assert _per_weight_compression(recipe, quantizers, torch.nn.Module()) == 8.5 / 16
 
 
 def test_per_weight_modules_replay_from_fresh_quantizers_over_a_list_config_baseline():
@@ -477,3 +485,212 @@ def test_a_weight_without_a_quantizer_is_not_costed():
     experts = model[0]
     stats = state["candidate_stats"]["0.quant_recipe"]
     assert stats["uncompressed_cost"] == experts.w1.numel() + experts.w2.numel()
+
+
+def test_a_baseline_constant_amax_on_searched_per_weight_quantizers_is_refused():
+    constant = _deny(
+        {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8, "constant_amax": 1.0}}
+    )
+    with pytest.raises(ValueError, match="constant amax"):
+        mtq.auto_quantize(
+            _Model(),
+            constraints={"effective_bits": 16.0},
+            fixed_quantization_config=constant,
+            module_search_spaces=[
+                {"module_name_patterns": ["experts"], "quantization_formats": [_CANDIDATES["int8"]]}
+            ],
+            data_loader=[torch.randn(2, 4, 16) for _ in range(2)],
+            forward_step=lambda model, batch: model(batch),
+            loss_func=lambda output, batch: output.sum(),
+            num_calib_steps=2,
+            num_score_steps=2,
+        )
+
+
+class _ExpertsWithRouter(_Experts):
+    def __init__(self):
+        super().__init__()
+        self.router = torch.nn.Linear(16, 16)
+
+    def forward(self, x):
+        return super().forward(self.router(x))
+
+
+class _QuantExpertsWithRouter(_QuantExperts):
+    def forward(self, x):
+        return super().forward(self.router(x))
+
+
+def test_a_nested_fixed_group_keeps_its_baseline():
+    QuantModuleRegistry.register({_ExpertsWithRouter: "test.ExpertsWithRouter"})(
+        _QuantExpertsWithRouter
+    )
+    try:
+        model = torch.nn.Sequential(_ExpertsWithRouter())
+        data = [torch.randn(2, 4, 16) for _ in range(2)]
+        # The router stays fixed at the baseline's INT8; only the experts are searched, and
+        # quantized: their recipe's default disables (e.g. *router*) must not reach the router.
+        model, state = mtq.auto_quantize(
+            model,
+            constraints={"effective_bits": 8.0},
+            fixed_quantization_config=_deny(
+                {"quantizer_name": "*router.weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}}
+            ),
+            module_search_spaces=[
+                {"module_name_patterns": ["0"], "quantization_formats": [_CANDIDATES["int8"]]}
+            ],
+            data_loader=data,
+            forward_step=lambda model, batch: model(batch),
+            loss_func=lambda output, batch: output.sum(),
+            num_calib_steps=2,
+            num_score_steps=2,
+        )
+        replayed = mtq.quantize(
+            torch.nn.Sequential(_ExpertsWithRouter()),
+            mtq.get_auto_quantize_config(state),
+            lambda m: [m(batch) for batch in data],
+        )
+    finally:
+        QuantModuleRegistry.unregister(_ExpertsWithRouter)
+    assert model[0].router.weight_quantizer.is_enabled
+    assert _formats(replayed, ("0.router",)) == _formats(model, ("0.router",))
+
+
+def test_a_root_per_weight_module_is_refused_before_calibration():
+    experts = _Experts()
+    with pytest.raises(ValueError, match="root module"):
+        mtq.auto_quantize(
+            experts,
+            constraints={"effective_bits": 16.0},
+            quantization_formats=[(copy.deepcopy(_CANDIDATES["int8"]), "int8")],
+            data_loader=[torch.randn(2, 4, 16) for _ in range(2)],
+            forward_step=lambda model, batch: model(batch),
+            loss_func=lambda output, batch: output.sum(),
+            num_calib_steps=2,
+            num_score_steps=2,
+        )
+    assert not any(isinstance(module, QuantModule) for module in experts.modules())
+
+
+def _with_experts_fixed_at_int8(**kwargs):
+    data = [torch.randn(2, 4, 16) for _ in range(2)]
+    return mtq.auto_quantize(
+        _Model(),
+        constraints={"effective_bits": 16.0},
+        fixed_quantization_config=_deny(
+            {"quantizer_name": "*experts.w[12]_weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}}
+        ),
+        module_search_spaces=[
+            {"module_name_patterns": ["dense"], "quantization_formats": [_CANDIDATES["int8"]]}
+        ],
+        data_loader=data,
+        forward_step=lambda model, batch: model(batch),
+        loss_func=lambda output, batch: output.sum(),
+        num_calib_steps=2,
+        num_score_steps=2,
+        **kwargs,
+    )
+
+
+def test_disabled_layers_naming_quantizers_of_a_fixed_per_weight_module_are_refused():
+    # Replay would disable w2 of the fixed experts, which the search kept at the baseline's INT8.
+    with pytest.raises(ValueError, match="disabled_layers pattern"):
+        _with_experts_fixed_at_int8(disabled_layers=["*w2*"])
+
+
+def test_disabled_layers_naming_quantizers_of_a_searched_per_weight_module_replay_exactly():
+    # The searched experts' own entries follow the disable, so nothing needs refusing.
+    model, state = _search("gradient", ["int8"], 8.0, disabled_layers=["*w2*"])
+    replayed = _replayed(mtq.get_auto_quantize_config(state))
+    assert _formats(replayed, ("experts",)) == _formats(model, ("experts",))
+
+
+def test_a_dense_groups_stage_rules_leave_fixed_per_weight_stages_alone():
+    # The experts keep the baseline's two-stage weights; the dense winner disables a stage.
+    two_stages = [{"num_bits": 8, "axis": 0}, {"num_bits": 8, "axis": 0}]
+    dense = _deny(
+        {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}},
+        {"quantizer_name": "*weight_quantizer.1", "enable": False},
+    )
+    data = [torch.randn(2, 4, 16) for _ in range(2)]
+    model, state = mtq.auto_quantize(
+        _Model(),
+        constraints={"effective_bits": 16.0},
+        fixed_quantization_config=_deny(
+            {"quantizer_name": "*experts.w[12]_weight_quantizer", "cfg": two_stages}
+        ),
+        module_search_spaces=[
+            {
+                "module_name_patterns": ["dense"],
+                "quantization_formats": [dense],
+                "allow_no_quant": False,
+            }
+        ],
+        data_loader=data,
+        forward_step=lambda model, batch: model(batch),
+        loss_func=lambda output, batch: output.sum(),
+        num_calib_steps=2,
+        num_score_steps=2,
+    )
+    replayed = _replayed(mtq.get_auto_quantize_config(state))
+    assert _formats(replayed, ("experts",)) == _formats(model, ("experts",))
+
+
+@pytest.mark.parametrize("method", ["kl_div_lowest", "aumann_shapley"])
+def test_the_low_bit_context_and_corner_take_the_cheapest_resolved_format(method, monkeypatch):
+    # Nominally the full-path candidate is the 4-bit one, but it leaves the experts BF16.
+    taken = []
+    if method == "kl_div_lowest":
+        searcher = mtq.algorithms.AutoQuantizeKLDivSearcher
+        context = searcher._context_recipe
+
+        def record(self, hparam):
+            taken.append((hparam, context(self, hparam)))
+            return taken[-1][1]
+
+        monkeypatch.setattr(searcher, "_context_recipe", record)
+    else:
+        set_all = shapley._AumannShapleyScoringSession._set_all_hparams
+
+        def record(self, recipe_of):
+            taken.extend((hparam, recipe_of(hparam)) for hparam in self.hparams)
+            set_all(self, recipe_of)
+
+        monkeypatch.setattr(shapley._AumannShapleyScoringSession, "_set_all_hparams", record)
+    model, _ = _search(_METHODS[method], ["experts_path_no_op", "int8"], 16.0)
+    [hparam] = model.experts._hparams_for_scoring
+    # The reference forward runs every group unquantized; the context or corner, quantized.
+    first = next(recipe for owner, recipe in taken if owner is hparam and not recipe.is_no_quant)
+    assert "int8" in str(first).lower()
+
+
+def test_an_expert_groups_stage_rules_leave_dense_baseline_stages_alone():
+    # The experts' winner has a rule for another module's stage, a no-op in their own search;
+    # the fixed dense layer holds the baseline's two stages, which a global copy would reach.
+    two_stages = [{"num_bits": 8, "axis": 0}, {"num_bits": 8, "axis": 0}]
+    experts = _deny(
+        {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}},
+        {"quantizer_name": "*dense.weight_quantizer.1", "enable": False},
+    )
+    data = [torch.randn(2, 4, 16) for _ in range(2)]
+    model, state = mtq.auto_quantize(
+        _Model(),
+        constraints={"effective_bits": 16.0},
+        fixed_quantization_config=_deny(
+            {"quantizer_name": "*dense.weight_quantizer", "cfg": two_stages}
+        ),
+        module_search_spaces=[
+            {
+                "module_name_patterns": ["experts"],
+                "quantization_formats": [experts],
+                "allow_no_quant": False,
+            }
+        ],
+        data_loader=data,
+        forward_step=lambda model, batch: model(batch),
+        loss_func=lambda output, batch: output.sum(),
+        num_calib_steps=2,
+        num_score_steps=2,
+    )
+    replayed = _replayed(mtq.get_auto_quantize_config(state))
+    assert _formats(replayed, ("dense",)) == _formats(model, ("dense",))

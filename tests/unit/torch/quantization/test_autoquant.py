@@ -42,6 +42,7 @@ from modelopt.torch.quantization.algorithms import (
     _get_kl_div_loss,
     _get_log_prob,
     _get_quantizer_attrs,
+    _match_quantizer_cfg,
     _module_search_space_signature,
     _per_weight_compression,
     _resolve_best_recipe,
@@ -1291,10 +1292,10 @@ def test_ladder_of_a_cost_excluded_group_leads_with_its_real_low_bit_format():
         )
     finally:
         QuantModuleRegistry.unregister(_BmmExperts)
-    # KL's "lowest" context and the Shapley corner take the ladder's first format.
+    # Unweighted, the ladder leads with the experts' real low-bit format, not the excluded cost.
     [hparam] = model.experts._hparams_for_scoring
     assert hparam.cost_weight == 0
-    assert str(hparam.ladder[0]).startswith("INT8")
+    assert str(hparam._cost_ladder[0]).startswith("INT8")
 
 
 def test_uniform_sequential_weight_formats_are_one_format():
@@ -1308,6 +1309,7 @@ def test_uniform_sequential_weight_formats_are_one_format():
     compression = _per_weight_compression(
         QuantRecipe(quant_cfg=None),
         {"w1_weight_quantizer": w4a8(), "w2_weight_quantizer": w4a8()},
+        torch.nn.Module(),
     )
     assert compression == 4 / 16
 
@@ -1363,14 +1365,20 @@ def test_get_auto_quantize_config_scopes_named_overrides_like_live_matching():
         {
             "quant_cfg": [
                 {"quantizer_name": "*", "enable": False},
-                {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}},
-                {"quantizer_name": "*w[12]_weight_quantizer", "cfg": {"num_bits": 8, "axis": None}},
+                {"quantizer_name": "weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}},
+                # Ends like the dense weight_quantizer, but names only the experts' weights.
+                {"quantizer_name": "*w[12]*weight_quantizer", "cfg": {"num_bits": 8, "axis": None}},
             ],
             "algorithm": "max",
         },
         name="named_override",
     )
-    named = ["w1_weight_quantizer", "w2_weight_quantizer"]
+    named = [
+        "w1_input_quantizer",
+        "w1_weight_quantizer",
+        "w2_input_quantizer",
+        "w2_weight_quantizer",
+    ]
     search_state = {
         "best": {"recipe": {"dense.quant_recipe": recipe, "experts.quant_recipe": recipe}},
         "candidate_stats": {
@@ -1378,6 +1386,7 @@ def test_get_auto_quantize_config_scopes_named_overrides_like_live_matching():
             "experts.quant_recipe": {
                 "module_names": ["experts"],
                 "quantizer_attrs": {"experts": named},
+                "per_weight_modules": ["experts"],
             },
         },
         "disabled_layers": [],
@@ -1397,13 +1406,16 @@ def test_get_auto_quantize_config_scopes_named_overrides_like_live_matching():
 
 
 @pytest.mark.parametrize("merge", [False, True])
-def test_stale_costs_of_non_gated_experts_are_refused_offline(merge):
+@pytest.mark.parametrize("recorded", [True, False], ids=["recorded", "named_only"])
+def test_stale_costs_of_non_gated_experts_are_refused_offline(merge, recorded):
+    name = "backbone.layers.1.mixer.experts"
     stats = {
         "formats": [QuantRecipe(quant_cfg=None)],
         "scores": [0.0],
         "costs": [1.0],
-        "module_names": ["backbone.layers.1.mixer.experts"],
-        "quantizer_attrs": {"backbone.layers.1.mixer.experts": ["up_proj_weight_quantizer"]},
+        "module_names": [name],
+        # Older states may record no quantizers; the module's name then tells.
+        **({"quantizer_attrs": {name: ["up_proj_weight_quantizer"]}} if recorded else {}),
     }
     state = {"method": "gradient", "candidate_stats": {"e.quant_recipe": stats}, "best": {}}
     with pytest.raises(ValueError, match="resume the search"):
@@ -1411,6 +1423,41 @@ def test_stale_costs_of_non_gated_experts_are_refused_offline(merge):
             merge_auto_quantize_shards([state])
         else:
             mtq.get_auto_quantize_config(state, constraints={"effective_bits": 8.0})
+
+
+def test_stale_costs_excluded_from_the_budget_are_re_solved_offline():
+    name = "backbone.layers.1.mixer.experts"
+    stats = {
+        "formats": [QuantRecipe(quant_cfg=None)],
+        "scores": [0.0],
+        "costs": [0.0],
+        "cost_weight": 0.0,
+        "module_names": [name],
+        "quantizer_attrs": {name: ["up_proj_weight_quantizer"]},
+    }
+    state = {"method": "gradient", "candidate_stats": {"e.quant_recipe": stats}, "best": {}}
+    mtq.get_auto_quantize_config(state, constraints={"effective_bits": 8.0})
+
+
+def test_legacy_checkpoints_whose_experts_record_no_up_proj_are_re_solved_offline():
+    # The name alone suggests non-gated experts; their recorded quantizers show gated ones.
+    name = "backbone.layers.1.mixer.experts"
+    stats = {
+        "formats": [QuantRecipe(quant_cfg=None)],
+        "scores": [0.0],
+        "costs": [1.0],
+        "module_names": [name],
+        "quantizer_attrs": {name: ["gate_up_proj_weight_quantizer", "down_proj_weight_quantizer"]},
+    }
+    state = {"method": "gradient", "candidate_stats": {"e.quant_recipe": stats}, "best": {}}
+    mtq.get_auto_quantize_config(state, constraints={"effective_bits": 8.0})
+
+
+def test_dense_replay_keeps_path_scoped_globs():
+    # A path-scoped glob names a dense quantizer by its suffix, as replay has always read it.
+    cfg = {"num_bits": 8, "axis": 0}
+    rules = [{"quantizer_name": "*mlp[.]weight_quantizer", "cfg": cfg}]
+    assert _match_quantizer_cfg(rules, "weight_quantizer") == (cfg, True)
 
 
 def test_per_weight_quantizer_attrs_cover_every_quantized_weight():
