@@ -15,6 +15,8 @@
 
 """Tests for the quantization of NeMo AutoModel's grouped MoE experts."""
 
+import copy
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -29,6 +31,11 @@ from _test_utils.torch.automodel_models import (
 
 import modelopt.torch.quantization as mtq
 import modelopt.torch.quantization.plugins.nemo_automodel as automodel_plugin
+from modelopt.torch.quantization.plugins.nemo_automodel import (
+    export_hf_experts,
+    load_nvfp4_expert_scales,
+)
+from modelopt.torch.quantization.qtensor import NVFP4QTensor
 from modelopt.torch.quantization.tensor_quant import fake_tensor_quant
 
 
@@ -91,6 +98,66 @@ def test_backward_recomputes_fake_quantized_weights(monkeypatch):
     _, expected = saved_and_grads()
     for grad, ref in zip(grads, expected, strict=True):
         torch.testing.assert_close(grad, ref)
+
+
+def test_nvfp4_export_and_scale_load_round_trip():
+    torch.manual_seed(0)
+    experts = get_tiny_grouped_experts(dtype=torch.bfloat16)
+    unquantized = copy.deepcopy(experts)
+    inputs = get_routed_inputs(experts)
+    mtq.quantize(experts, mtq.NVFP4_DEFAULT_CFG, lambda m: m(*inputs))
+    prefix = "mlp.experts"
+    exported = export_hf_experts(experts, prefix)
+
+    gate_up, down = experts.gate_and_up_projs.detach(), experts.down_projs.detach()
+    for e in range(experts.n_routed_experts):
+        gate, up = gate_up[e].T.chunk(2)
+        amaxes = [experts.gate_up_proj_weight_quantizers[e].amax] * 2
+        amaxes.append(experts.down_proj_weight_quantizers[e].amax)
+        for name, weight, amax in zip(
+            ("gate_proj", "up_proj", "down_proj"), (gate, up, down[e].T), amaxes
+        ):
+            key = f"{prefix}.{e}.{name}."
+            # The checkpoint holds the weights the forward fake-quantizes, with gate and up at one scale.
+            packed = NVFP4QTensor(weight.shape, weight.dtype, exported[key + "weight"])
+            dequantized = packed.dequantize(
+                scale=exported[key + "weight_scale"],
+                double_scale=exported[key + "weight_scale_2"],
+                block_sizes={-1: 16},
+                dtype=weight.dtype,
+            )
+            quantized, scale, scale_2 = NVFP4QTensor.quantize(
+                weight, 16, None, amax.float() / (6 * 448)
+            )
+            expected = quantized.dequantize(
+                scale=scale, double_scale=scale_2, block_sizes={-1: 16}, dtype=weight.dtype
+            )
+            assert torch.equal(dequantized, expected)
+
+    # Loading the checkpoint's scales into the same weights exports the same checkpoint.
+    mtq.quantize(unquantized, mtq.NVFP4_DEFAULT_CFG)
+    amaxes = [q.amax for q in unquantized._quantizers()]
+    missing = {k: v for k, v in exported.items() if k != f"{prefix}.3.down_proj.input_scale"}
+    with pytest.raises(KeyError):
+        load_nvfp4_expert_scales(unquantized, missing, prefix)
+    assert all(
+        a is None if b is None else torch.equal(a, b)
+        for a, b in zip(amaxes, (q.amax for q in unquantized._quantizers()))
+    )
+    load_nvfp4_expert_scales(unquantized, exported, prefix)
+    reexported = export_hf_experts(unquantized, prefix)
+    assert reexported.keys() == exported.keys()
+    for key, tensor in exported.items():
+        assert torch.equal(reexported[key], tensor), key
+
+    # Scales load at full precision, not in the dtype the quantizers calibrated in.
+    published = {
+        k: torch.nextafter(v, torch.tensor(1.0)) if k.endswith("_scale_2") else v
+        for k, v in exported.items()
+    }
+    load_nvfp4_expert_scales(unquantized, published, prefix)
+    scale = published[f"{prefix}.0.down_proj.weight_scale_2"]
+    assert unquantized.down_proj_weight_quantizers[0].amax == scale * (6 * 448)
 
 
 @pytest.mark.parametrize(

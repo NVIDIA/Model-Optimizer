@@ -20,8 +20,12 @@ AutoModel's ``GroupedExperts`` stores each projection of its routed experts as o
 quantizer reaches. Its quantized version gives each expert a weight quantizer per projection and
 each projection an input quantizer shared by its experts, named as for Hugging Face fused experts
 so that the same configs apply. It quantizes the ``experts="torch_mm"`` backend.
+
+:func:`load_nvfp4_expert_scales` and :func:`export_hf_experts` map its quantizers from and to the
+per-expert tensors of a Hugging Face NVFP4 checkpoint.
 """
 
+from collections.abc import Mapping
 from functools import partial
 
 import torch
@@ -34,7 +38,10 @@ from ..nn import QuantModuleRegistry, TensorQuantizer
 from ..nn.modules.tensor_quantizer import _is_plain_fake_quant, _try_stacked_fake_quant
 from .custom import _QuantFunctionalMixin
 
-__all__ = []
+__all__ = ["export_hf_experts", "load_nvfp4_expert_scales"]
+
+# E2M1 max times E4M3 max: an NVFP4 global scale is the amax divided by it.
+_NVFP4_AMAX_PER_SCALE = 6.0 * 448.0
 
 
 def _quantize_expert_weights(weight: torch.Tensor, quantizers: nn.ModuleList) -> torch.Tensor:
@@ -171,3 +178,135 @@ class _QuantGroupedExperts(_QuantFunctionalMixin):
         """Yield the weight quantizers without slicing the weights, which collectives under FSDP2."""
         yield from self.gate_up_proj_weight_quantizers
         yield from self.down_proj_weight_quantizers
+
+
+def load_nvfp4_expert_scales(
+    experts: nn.Module, state_dict: Mapping[str, torch.Tensor], prefix: str = ""
+) -> None:
+    """Load the global scales of a Hugging Face NVFP4 checkpoint into quantized AutoModel experts.
+
+    Reads ``{prefix}.{expert}.{projection}.weight_scale_2`` and ``.input_scale``, as
+    :func:`export_hf_experts` writes them. Gate and up share their expert's weight quantizer, and
+    the experts share each projection's input quantizer, as in serving, so each quantizer takes the
+    largest scale it covers. Per-block weight scales are computed from the weights, as in QAT.
+    """
+    if not isinstance(experts, _QuantGroupedExperts):
+        raise TypeError(
+            f"Expected quantized AutoModel GroupedExperts, got {type(experts).__name__}."
+        )
+    if not all(_is_nvfp4(q) for q in experts._quantizers()):
+        raise ValueError(
+            f"{prefix}: every expert quantizer must be enabled NVFP4 with dynamic 16-element blocks."
+        )
+    first = ("gate_proj", "up_proj") if experts.is_gated else ("up_proj",)
+    stem = f"{prefix}." if prefix else ""
+
+    def scales(projections, name):
+        """The ``[experts, projections]`` scales called ``name``."""
+        return torch.tensor(
+            [
+                [_global_scale(state_dict, f"{stem}{e}.{p}.{name}") for p in projections]
+                for e in range(experts.n_routed_experts)
+            ]
+        )
+
+    # Read every scale before setting any.
+    amaxes = {
+        experts.gate_up_proj_input_quantizer: scales(first, "input_scale").amax(),
+        experts.down_proj_input_quantizer: scales(("down_proj",), "input_scale").amax(),
+    }
+    for quantizers, projections in (
+        (experts.gate_up_proj_weight_quantizers, first),
+        (experts.down_proj_weight_quantizers, ("down_proj",)),
+    ):
+        amaxes.update(zip(quantizers, scales(projections, "weight_scale_2").amax(1)))
+    device = experts.gate_and_up_projs.device
+    for quantizer, scale in amaxes.items():
+        # Replaced rather than copied into, which would round it to the dtype it was calibrated in.
+        quantizer.reset_amax()
+        quantizer.amax = (scale * _NVFP4_AMAX_PER_SCALE).to(device)
+
+
+def export_hf_experts(
+    experts: nn.Module, prefix: str = "", dtype: torch.dtype = torch.bfloat16
+) -> dict[str, torch.Tensor]:
+    """Export quantized AutoModel experts as the per-expert tensors of a Hugging Face checkpoint.
+
+    Returns ``{prefix}.{expert}.{projection}.{weight,weight_scale,weight_scale_2,input_scale}``, as
+    the quantizers' format has them, for ``gate_proj``, ``up_proj`` and ``down_proj`` (``up_proj``
+    and ``down_proj`` without gating). The weights are packed from ``dtype``, the dtype the forward
+    quantizes them in. Weights held as DTensors are gathered: every rank must call this in turn.
+    """
+    # Deferred: modelopt.torch.export imports modelopt.torch.quantization.
+    from modelopt.torch.export.unified_export_hf import _export_quantized_weight
+
+    if not isinstance(experts, _QuantGroupedExperts):
+        raise TypeError(
+            f"Expected quantized AutoModel GroupedExperts, got {type(experts).__name__}."
+        )
+    first = ("gate_proj", "up_proj") if experts.is_gated else ("up_proj",)
+    if experts.is_gated:
+        if experts.config.expert_activation == "quick_geglu":
+            raise NotImplementedError(
+                "quick_geglu experts interleave gate and up; cannot split them."
+            )
+        if any(
+            q.amax is not None and q.amax.numel() > 1
+            for q in experts.gate_up_proj_weight_quantizers
+        ):
+            raise NotImplementedError("Splitting gate from up needs per-tensor weight scales.")
+    gate_up = _full_tensor(experts.gate_and_up_projs).detach().to(dtype)
+    down = _full_tensor(experts.down_projs).detach().to(dtype)
+    stem = f"{prefix}." if prefix else ""
+    exported = {}
+    for e in range(experts.n_routed_experts):
+        projections = [
+            (
+                name,
+                weight,
+                experts.gate_up_proj_weight_quantizers[e],
+                experts.gate_up_proj_input_quantizer,
+            )
+            for name, weight in zip(first, gate_up[e].T.chunk(len(first)), strict=True)
+        ]
+        projections.append(
+            (
+                "down_proj",
+                down[e].T,
+                experts.down_proj_weight_quantizers[e],
+                experts.down_proj_input_quantizer,
+            )
+        )
+        for name, weight, weight_quantizer, input_quantizer in projections:
+            projection = nn.Module()
+            projection.weight = nn.Parameter(weight.contiguous(), requires_grad=False)
+            projection.weight_quantizer = weight_quantizer
+            projection.input_quantizer = input_quantizer
+            _export_quantized_weight(projection, dtype)
+            for attr in ("weight", "weight_scale", "weight_scale_2", "input_scale"):
+                tensor = getattr(projection, attr, None)
+                if tensor is not None:
+                    exported[f"{stem}{e}.{name}.{attr}"] = tensor.detach()
+    return exported
+
+
+def _is_nvfp4(quantizer: TensorQuantizer) -> bool:
+    return (
+        quantizer.is_enabled
+        and quantizer.is_nvfp4_dynamic
+        and quantizer.block_sizes.get(-1) == 16
+        and not quantizer.block_sizes.get("four_over_six")
+    )
+
+
+def _global_scale(state_dict: Mapping[str, torch.Tensor], key: str) -> float:
+    if key not in state_dict:
+        raise KeyError(f"{key} is missing from the checkpoint.")
+    scale = state_dict[key]
+    if scale.numel() != 1 or not torch.isfinite(scale).all() or not (scale > 0).all():
+        raise ValueError(f"{key} must be one finite positive scale, got {scale}.")
+    return scale.item()
+
+
+def _full_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
