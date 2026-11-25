@@ -28,6 +28,7 @@ from _test_utils.torch.automodel_models import (
 )
 
 import modelopt.torch.quantization as mtq
+import modelopt.torch.quantization.plugins.nemo_automodel as automodel_plugin
 from modelopt.torch.quantization.tensor_quant import fake_tensor_quant
 
 
@@ -63,6 +64,33 @@ def test_forward_quantizes_each_expert_like_a_linear():
         out = experts(x, token_mask, weights, indices)
         expected = reference_quantized_forward(experts, x, weights, indices, _int8_qdq)
         torch.testing.assert_close(out, expected)
+
+
+def test_backward_recomputes_fake_quantized_weights(monkeypatch):
+    torch.manual_seed(0)
+    experts = get_tiny_grouped_experts()
+    x, token_mask, weights, indices = get_routed_inputs(experts)
+    mtq.quantize(experts, mtq.INT8_DEFAULT_CFG, lambda m: m(x, token_mask, weights, indices))
+    weight_shapes = {w.shape for w in experts.parameters()}
+
+    def saved_and_grads():
+        inputs = x.clone().requires_grad_()
+        experts.zero_grad()
+        saved = []
+        with torch.autograd.graph.saved_tensors_hooks(lambda t: saved.append(t) or t, lambda t: t):
+            out = experts(inputs, token_mask, weights, indices)
+        out.square().sum().backward()
+        grads = [inputs.grad, experts.gate_and_up_projs.grad, experts.down_projs.grad]
+        return [t for t in saved if t.shape in weight_shapes], grads
+
+    saved, grads = saved_and_grads()
+    # The weights are kept for backward, not a fake-quantized copy of them.
+    assert {t.data_ptr() for t in saved} <= {w.data_ptr() for w in experts.parameters()}
+
+    monkeypatch.setattr(automodel_plugin, "_is_plain_fake_quant", lambda q: False)
+    _, expected = saved_and_grads()
+    for grad, ref in zip(grads, expected, strict=True):
+        torch.testing.assert_close(grad, ref)
 
 
 @pytest.mark.parametrize(

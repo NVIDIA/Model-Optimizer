@@ -31,7 +31,7 @@ from nemo_automodel.components.moe.experts import GroupedExperts
 from torch.distributed.tensor import DTensor
 
 from ..nn import QuantModuleRegistry, TensorQuantizer
-from ..nn.modules.tensor_quantizer import _try_stacked_fake_quant
+from ..nn.modules.tensor_quantizer import _is_plain_fake_quant, _try_stacked_fake_quant
 from .custom import _QuantFunctionalMixin
 
 __all__ = []
@@ -45,6 +45,35 @@ def _quantize_expert_weights(weight: torch.Tensor, quantizers: nn.ModuleList) ->
     if quantized is None:
         quantized = torch.stack([q(w) for q, w in zip(quantizers, transposed, strict=True)])
     return quantized.transpose(-1, -2)
+
+
+class _FakeQuantWeightGroupedMM(torch.autograd.Function):
+    """``grouped_mm(input, fake_quant(weight))`` that recomputes ``fake_quant(weight)`` in backward.
+
+    Saving it instead would keep a copy of every expert's weights alive from the forward to the
+    backward, which FSDP2 cannot free with the weights it reshards after the forward.
+    """
+
+    @staticmethod
+    def forward(ctx, input, weight, offs, quantizers, grouped_mm):
+        ctx.save_for_backward(input, weight, offs)
+        ctx.quantizers, ctx.grouped_mm = quantizers, grouped_mm
+        return grouped_mm(input, _quantize_expert_weights(weight, quantizers), offs)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        input, weight, offs = ctx.saved_tensors
+        with torch.enable_grad():
+            weight = weight.detach().requires_grad_()
+            quantized = _quantize_expert_weights(weight, ctx.quantizers)
+        grad_input = grad_weight = None
+        if ctx.needs_input_grad[0]:
+            grad_input = ctx.grouped_mm(grad_output, quantized.detach().transpose(-1, -2), offs)
+        if ctx.needs_input_grad[1]:
+            grad_quantized = ctx.grouped_mm(input.transpose(0, 1), grad_output, offs)
+            # Through the quantizers' own backward (straight-through, or clipped at the amax).
+            (grad_weight,) = torch.autograd.grad(quantized, weight, grad_quantized)
+        return grad_input, grad_weight, None, None, None
 
 
 @QuantModuleRegistry.register({GroupedExperts: "nemo_automodel_GroupedExperts"})
@@ -96,9 +125,14 @@ class _QuantGroupedExperts(_QuantFunctionalMixin):
         else:
             raise RuntimeError(f"{type(self).__name__} ran a grouped GEMM on none of its weights.")
         input = input_quantizer(input)
-        if any(q.is_enabled for q in weight_quantizers):
-            weight = _quantize_expert_weights(weight, weight_quantizers)
-        return grouped_mm(input, weight, offs)
+        if not any(q.is_enabled for q in weight_quantizers):
+            return grouped_mm(input, weight, offs)
+        # Quantizers that calibrate or run hooks must run once per forward, as they would unfused.
+        if torch.is_grad_enabled() and all(_is_plain_fake_quant(q) for q in weight_quantizers):
+            return _FakeQuantWeightGroupedMM.apply(
+                input, weight, offs, weight_quantizers, grouped_mm
+            )
+        return grouped_mm(input, _quantize_expert_weights(weight, weight_quantizers), offs)
 
     def _quantizers(self):
         yield self.gate_up_proj_input_quantizer

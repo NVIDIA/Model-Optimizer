@@ -70,3 +70,23 @@ def test_nvfp4_forward_matches_per_expert_reference(monkeypatch):
     # The grouped and per-token GEMMs round differently, which moves a few values of the down
     # projection's input across an FP4 boundary (about 2% here); blocks along the wrong axis give 25%.
     assert (out - expected).float().norm() / expected.float().norm() < 5e-2
+
+
+def test_nvfp4_recomputed_backward_matches_saved_weights(monkeypatch):
+    torch.manual_seed(0)
+    experts = get_tiny_grouped_experts(
+        num_experts=8, hidden=128, inter=64, dtype=torch.bfloat16, device="cuda"
+    )
+    x, token_mask, weights, indices = get_routed_inputs(experts, num_tokens=64)
+    mtq.quantize(experts, mtq.NVFP4_DEFAULT_CFG, lambda m: m(x, token_mask, weights, indices))
+
+    def grads():
+        inputs = x.clone().requires_grad_()
+        experts.zero_grad()
+        experts(inputs, token_mask, weights, indices).float().square().sum().backward()
+        return [inputs.grad, experts.gate_and_up_projs.grad, experts.down_projs.grad]
+
+    recomputed = grads()
+    monkeypatch.setattr(automodel_plugin, "_is_plain_fake_quant", lambda q: False)
+    for grad, expected in zip(recomputed, grads(), strict=True):
+        torch.testing.assert_close(grad, expected)
