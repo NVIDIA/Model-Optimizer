@@ -81,6 +81,8 @@ Changelog
 - Calibration of a model spread over several GPUs no longer fails with an illegal memory access under ``PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True``: clearing the CUDA cache now waits for every GPU's queued work first.
 - AutoQuantize now counts the ``up_proj`` of non-gated fused MoE experts in its cost, which counted only half of each such expert and so exceeded ``effective_bits``. A search resumed from an older checkpoint solves with recomputed costs; re-solving such a checkpoint without the model with ``get_auto_quantize_config`` warns that its costs may be stale.
 - On a tensor-parallel model from transformers 5.16, AutoQuantize now counts a sharded linear's DTensor weight once in its cost rather than once per tensor-parallel rank; such a model's earlier checkpoint is refused rather than resumed (see Backward Breaking Changes). An FSDP2 search that selects a SmoothQuant format now folds its scales into the sharded weights instead of failing at its end.
+- Detect the first-projection quantization format and block size when restoring older fused-expert wrappers whose quantizers use the legacy ``gate_up_proj_weight_quantizers`` name.
+
 - GPT-OSS expert forwards now use replacement quantizers after configuration and clear cached quantized weights and execution flags when a forward fails.
 
 
