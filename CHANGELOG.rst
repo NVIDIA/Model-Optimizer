@@ -19,7 +19,8 @@ Changelog
 - GPTQ now defaults to ``fused=True``, running the fused Triton update for static NVFP4 weights on SM89+ (4/6 scaling and other formats keep the unfused loop). Set ``fused: false`` to restore the previous behavior.
 - The fused NVFP4 GPTQ update runs its kernel 2-3x faster, with the same results.
 - GPTQ retries a Hessian that does not factor at 10x and then 100x the damping before falling back to plain rounding, so weights whose Hessian a few outlier input channels dominate are still calibrated by GPTQ.
-- Add opt-in ``rollback=True`` to ``enable_weight_access_and_writeback`` for Accelerate-offloaded weights, yielding an undo callback after exit. Restore already-resident execution values from caller-owned backups and invoke undo before any overlapping owner access.
+- Add opt-in ``rollback=True`` to ``enable_weight_access_and_writeback`` for Accelerate-offloaded weights, yielding an undo callback that can be invoked after exit. Restore already-resident execution values from caller-owned backups and invoke undo before any overlapping owner access.
+
 
 
 *Quantization - QAT / QAD*
