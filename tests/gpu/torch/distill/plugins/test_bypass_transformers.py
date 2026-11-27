@@ -856,9 +856,6 @@ def test_exact_paths_intersect_layers_and_teacher_positions_are_unique():
     ],
 )
 def test_packed_document_batching_preserves_attention_context(family, device):
-    from _test_utils.transformers_families import build_model, cases, hf_torch_kernels
-
-    from modelopt.torch.distill.plugins.transformers import TransformersBypassAdapter
 
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA document batching requires an allocated GPU")
@@ -966,7 +963,7 @@ def test_packed_document_batching_preserves_attention_context(family, device):
                     policy.close()
         if family.startswith("qwen3_5"):
             changed = ids.clone()
-            changed[0, :4] = (changed[0, :4] - 2) % 97 + 3
+            changed[0, 0] = (changed[0, 0] - 2) % 97 + 3
             perturbed = []
             adapter.teacher_microbatch(
                 teacher,
