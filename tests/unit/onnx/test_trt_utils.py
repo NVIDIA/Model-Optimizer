@@ -169,3 +169,10 @@ def test_cpu_quantization_without_cuda(tmp_path, unavailable_tensorrt, passes):
     assert session.get_providers() == ["CPUExecutionProvider"]
     assert np.isfinite(actual).all()
     assert np.linalg.norm(actual - expected) / np.linalg.norm(expected) < 0.1
+
+
+def test_get_custom_layers_without_tensorrt_says_how_to_remediate(monkeypatch):
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+
+    with pytest.raises(ImportError, match="Install or repair"):
+        trt_utils.get_custom_layers("model.onnx", [])
