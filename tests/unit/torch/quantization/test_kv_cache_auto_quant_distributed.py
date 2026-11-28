@@ -20,9 +20,11 @@ from functools import partial
 import pytest
 import torch
 import torch.distributed as dist
+from _test_utils.torch.distributed.utils import bounded_collectives
 from _test_utils.torch.transformers_models import get_tiny_llama
 
 import modelopt.torch.quantization as mtq
+from modelopt.torch.utils import safe_load, safe_save
 
 
 def _formats():
@@ -137,3 +139,54 @@ def test_distributed_kv_search_and_resume_matches_global_data(tmp_path, cpu_dist
     cpu_dist_workers.run(
         partial(_distributed_search, directory=tmp_path / "search", expected=expected)
     )
+
+
+def _resume_from_a_damaged_rank_file(rank, world_size, directory, damage):
+    torch.set_num_threads(1)
+    batches = _batches()[rank::world_size]
+    _search(batches, 2, directory)
+    if rank == 1:
+        path = directory / "rank1.pth"
+        if damage == "truncated":  # by an interrupted save
+            path.write_bytes(path.read_bytes()[:64])
+        else:  # loads, but its signature or a saved K/V scale does not parse
+            state = safe_load(path)
+            if damage == "malformed":
+                state["search_signature"]["preceding_quantizers"] = None
+            else:
+                layer = next(iter(state["quantizer_state"].values()))
+                next(iter(next(iter(layer.values())).values()))["_amax"] = b"not a tensor"
+            safe_save(state, path)
+    # Every rank raises, rank 0 naming rank 1's failure, rather than wait for rank 1 to join it.
+    error, match = (RuntimeError, "rank 1 failed to compute") if rank == 0 else (Exception, None)
+    with bounded_collectives(), pytest.raises(error, match=match):
+        _search(batches, 2, directory)
+
+
+@pytest.mark.parametrize("damage", ["truncated", "malformed", "malformed_scale"])
+def test_distributed_kv_search_refuses_a_damaged_rank_file_on_every_rank(
+    tmp_path, cpu_dist_workers, damage
+):
+    cpu_dist_workers.run(
+        partial(_resume_from_a_damaged_rank_file, directory=tmp_path, damage=damage)
+    )
+
+
+def _search_with_an_unwritable_rank_file(rank, world_size, directory):
+    torch.set_num_threads(1)
+    if rank == 1:  # a file where rank 1's checkpoint directory would be
+        (directory / "file").write_text("")
+    checkpoint = directory / "file" / "search" if rank == 1 else directory / "search"
+    error, match = (
+        (NotADirectoryError, None)
+        if rank == 1
+        else (RuntimeError, "rank 1 failed to compute KV-cache AutoQuantize checkpoint save")
+    )
+    with bounded_collectives(), pytest.raises(error, match=match):
+        _search(_batches()[rank::world_size], 2, checkpoint)
+
+
+def test_distributed_kv_search_refuses_an_unwritable_rank_file_on_every_rank(
+    tmp_path, cpu_dist_workers
+):
+    cpu_dist_workers.run(partial(_search_with_an_unwritable_rank_file, directory=tmp_path))
