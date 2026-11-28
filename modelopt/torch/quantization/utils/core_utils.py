@@ -20,6 +20,7 @@ import itertools
 import warnings
 import weakref
 from collections import namedtuple
+from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -28,8 +29,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
 from torch.distributed.fsdp._fully_shard._fsdp_param import FSDPParam
-from torch.distributed.tensor import DTensor, Replicate
+from torch.distributed.tensor import DTensor, Replicate, Shard
 
+import modelopt.torch.utils.distributed as dist
 from modelopt.torch.quantization.config import QuantizerCfgEntry
 from modelopt.torch.utils import get_unwrapped_name, print_rank_0
 from modelopt.torch.utils.network import temporarily_remove_accelerate_hook
@@ -563,16 +565,76 @@ def _fsdp2_owned_params(fsdp_module: FSDPModule, refresh: bool = False) -> dict[
         owned = {}
         for group in _fsdp2_param_groups(fsdp_module):
             for fsdp_param in group.fsdp_params:
-                # The last two exist once their state is first entered.
-                for state_param in (
-                    fsdp_param.sharded_param,
-                    getattr(fsdp_param, "_sharded_post_forward_param", None),
-                    getattr(fsdp_param, "_unsharded_param", None),
-                ):
-                    if state_param is not None:
-                        owned[id(state_param)] = weakref.ref(state_param)
+                for state_param in _fsdp2_state_params(fsdp_param):
+                    owned[id(state_param)] = weakref.ref(state_param)
         _FSDP2_OWNED_PARAMS[fsdp_module] = owned
     return owned
+
+
+def _fsdp2_state_params(fsdp_param) -> Iterator[nn.Parameter]:
+    """The parameter objects FSDP2 has registered for ``fsdp_param``, one per shard state."""
+    # The last two exist once their state is first entered.
+    for state_param in (
+        fsdp_param.sharded_param,
+        getattr(fsdp_param, "_sharded_post_forward_param", None),
+        getattr(fsdp_param, "_unsharded_param", None),
+    ):
+        if state_param is not None:
+            yield state_param
+
+
+def _group_ranks(group: dist.DistributedProcessGroup) -> list[int]:
+    """The ranks ``group`` spans, in its rank order; just this rank for a group not set."""
+    if not group.is_initialized():
+        return [dist.rank()]
+    return torch.distributed.get_process_group_ranks(group.group or torch.distributed.group.WORLD)
+
+
+def _fsdp2_sharded_alone(module: nn.Module) -> set[int]:
+    """The parameters of ``module``'s FSDP2 units that FSDP2 alone shards, by id.
+
+    Not those that were DTensors before ``fully_shard`` wrapped them, which tensor or expert
+    parallelism shards too.
+    """
+    return {
+        id(state_param)
+        for group in _fsdp2_param_groups(module)
+        for fsdp_param in group.fsdp_params
+        if not fsdp_param.is_dtensor
+        for state_param in _fsdp2_state_params(fsdp_param)
+    }
+
+
+def _expert_module_names(model: nn.Module) -> set[str]:
+    """The routed experts an expert-parallel load shards over the ranks."""
+    return {
+        name
+        for name, module in model.named_modules(remove_duplicate=False)
+        if (state := getattr(module, "_parallel_state", None)) is not None
+        and state.expert_model_parallel_group.world_size() > 1
+    }
+
+
+def _routed_expert_dtensors(model: nn.Module) -> dict[int, bool]:
+    """Each DTensor of the routed experts, by id, and whether it is laid out expert-parallel.
+
+    The expert-parallel load shards a routed expert's weights on their first dim, the experts', over
+    its module's expert-parallel group alone: the axis the all-to-all forward reads them along.
+    """
+    laid_out = {}
+    for name in _expert_module_names(model):
+        experts = model.get_submodule(name)
+        ranks = _group_ranks(experts._parallel_state.expert_model_parallel_group)
+        laid_out.update(
+            (
+                id(tensor),
+                tensor.placements == (Shard(0),)
+                and tensor.device_mesh.mesh.flatten().tolist() == ranks,
+            )
+            for tensor in (*experts.parameters(), *experts.buffers())
+            if isinstance(tensor, DTensor)
+        )
+    return laid_out
 
 
 def _fsdp2_owns(owned: dict[int, weakref.ref], param: nn.Parameter) -> bool:
