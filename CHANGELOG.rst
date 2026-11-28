@@ -19,7 +19,7 @@ Changelog
 - GPTQ now defaults to ``fused=True``, running the fused Triton update for static NVFP4 weights on SM89+ (4/6 scaling and other formats keep the unfused loop). Set ``fused: false`` to restore the previous behavior.
 - The fused NVFP4 GPTQ update runs its kernel 2-3x faster, with the same results.
 - GPTQ retries a Hessian that does not factor at 10x and then 100x the damping before falling back to plain rounding, so weights whose Hessian a few outlier input channels dominate are still calibrated by GPTQ.
-- ``mtq.auto_quantize``'s weight search now runs on a model whose routed experts are sharded expert-parallel: each rank scores its own share of the calibration data, and every rank picks the same formats. In our tests those matched one process scoring the same batches, except where floating-point order tipped a near tie. On a model ``load_pretrained`` distributes over several ranks, replicated, FSDP2-sharded or expert-parallel, a search now refuses a format whose activation quantizers use a static bias, which calibration would load on each rank from its own data, or not at all, and, on an expert-parallel model, GPTQ candidates on the routed experts and a static scale of their inputs kept per token or in static blocks, whose shape routing changes; use a dynamic bias, and per-tensor or fixed-size dynamic-block scales for the experts' inputs.
+- ``mtq.auto_quantize``'s weight and KV-cache searches now run on a model whose routed experts are sharded expert-parallel: each rank scores its own share of the calibration data, and every rank picks the same formats. In our tests those matched one process scoring the same batches, except where floating-point order tipped a near tie. On a model ``load_pretrained`` distributes over several ranks, replicated, FSDP2-sharded or expert-parallel, a search now refuses a format whose activation quantizers use a static bias, which calibration would load on each rank from its own data, or not at all, and, on an expert-parallel model, GPTQ candidates on the routed experts and a static scale of their inputs kept per token or in static blocks, whose shape routing changes; use a dynamic bias, and per-tensor or fixed-size dynamic-block scales for the experts' inputs.
 
 - FSDP2 weight access accepts opt-in ``rollback=True`` to isolate staged aliases and coordinate recoverable local failures; callers retain backups to restore any values already published.
 
@@ -88,6 +88,7 @@ Changelog
 
 - GPT-OSS expert forwards now use replacement quantizers after configuration and clear cached quantized weights and execution flags when a forward fails.
 - ``export_hf_checkpoint`` of a model saved with ``save_pretrained`` first no longer fails with ``Invalid device string: 'bfloat16'``. When every rank of a ``torch.distributed`` run exports a replicated model, rank 0 now writes the checkpoint, as ``save_pretrained`` does, and the other ranks no longer fail.
+- A KV-cache AutoQuantize search after a weight search no longer fails when a selected weight format pads its blocks, i.e. its block size does not divide a weight's width.
 
 
 *ONNX*

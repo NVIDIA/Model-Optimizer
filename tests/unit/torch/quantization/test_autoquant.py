@@ -2195,6 +2195,34 @@ def _int4_in_blocks_of(width):
     return config
 
 
+def _kv_cache_search():
+    """Each layer's K/V cast to FP8 with its calibrated scale or a constant one."""
+    return (
+        {
+            "quantization_formats": [
+                (
+                    {
+                        "quant_cfg": [
+                            {
+                                "quantizer_name": "*[kv]_bmm_quantizer",
+                                "cfg": {"num_bits": (4, 3), "constant_amax": 1.0}
+                                if cast
+                                else {"num_bits": (4, 3)},
+                            }
+                        ],
+                        "effective_bits": 8.0,
+                        "algorithm": None if cast else "max",
+                    },
+                    "cast_fp8" if cast else "calibrated_fp8",
+                )
+                for cast in (False, True)
+            ]
+        },
+        lambda model, batch: model(input_ids=batch["input_ids"], use_cache=False).logits,
+        {"effective_bits": 8.0, "cost_model": "kv_cache"},
+    )
+
+
 def _test_expert_parallel_auto_quantize(rank, size, methods):
     # model_load_utils imports transformers, which is optional here.
     from modelopt.torch.utils.plugins.model_load_utils import _seed_parallel_states
@@ -2205,7 +2233,8 @@ def _test_expert_parallel_auto_quantize(rank, size, methods):
     for _ in range(size):
         input_ids = torch.randint(0, 64, (2, 8), generator=gen)
         batches.append({"input_ids": input_ids, "labels": input_ids})
-    # INT4 in blocks of 96 pads every 128-wide weight's last block.
+    # INT4 in blocks of 96 pads every 128-wide weight's last block, a padding the KV-cache search
+    # after the weight search fingerprints with the weight quantizers before it.
     formats = [_int4_in_blocks_of(96), mtq.INT8_DEFAULT_CFG]
     searches = {
         "gradient": (
@@ -2228,6 +2257,7 @@ def _test_expert_parallel_auto_quantize(rank, size, methods):
             lambda model, batch: model(**batch).logits,
             {"effective_bits": 6.0},
         ),
+        "kl_div": _kv_cache_search(),
     }
 
     def auto_quantize(model, data_loader, method):
@@ -2247,10 +2277,30 @@ def _test_expert_parallel_auto_quantize(rank, size, methods):
     _seed_parallel_states(reference, [], ParallelState(-1), None)
     model = _sharded_like_the_expert_parallel_load(_tiny_qwen3_moe("torch_a2a"), size)
     for method in methods:
+        if method == "quantize":
+            # Weights alone, without a forward loop: nothing re-plants the experts' forwards.
+            for quantized in (reference, model):
+                mtq.quantize(quantized, mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG)
+            continue
         reference_state = auto_quantize(reference, batches, method)
         state = auto_quantize(model, batches[rank::size], method)
 
         assert state["best"]["recipe"] == reference_state["best"]["recipe"]
+        if method == "kl_div":
+            for layer, stats in reference_state["layers"].items():
+                # KL of ~3e-5 per token, summed in another order: off by ~3e-4 relative.
+                torch.testing.assert_close(
+                    torch.tensor(list(state["layers"][layer]["scores"].values())),
+                    torch.tensor(list(stats["scores"].values())),
+                    rtol=1e-2,
+                    atol=0,
+                )
+                amax = state["quantizer_state"][layer]["calibrated_fp8"]
+                for attr, buffers in reference_state["quantizer_state"][layer][
+                    "calibrated_fp8"
+                ].items():
+                    torch.testing.assert_close(amax[attr]["_amax"], buffers["_amax"])
+            continue
         # Summed in another order; the damage fit of aumann_shapley amplifies that to ~1e-3. A KL
         # also carries float32 noise of a few 1e-6 from the logits it compares, which an INT8
         # weight's KL of ~1e-6 is at: within a thousandth of the search's largest KL.
@@ -2269,19 +2319,90 @@ def _test_expert_parallel_auto_quantize(rank, size, methods):
 
 @pytest.mark.parametrize(
     "methods",
-    [("gradient",), ("kl_div_weights",), ("aumann_shapley",)],
-    ids=["gradient", "kl_div", "aumann_shapley"],
+    [
+        ("gradient", "kl_div"),
+        ("kl_div_weights",),
+        ("aumann_shapley",),
+        ("kl_div",),
+        ("quantize", "kl_div"),
+    ],
+    ids=[
+        "gradient_then_kv_cache",
+        "kl_div",
+        "aumann_shapley",
+        "kv_cache",
+        "quantize_then_kv_cache",
+    ],
 )
 def test_expert_parallel_auto_quantize_picks_one_processes_formats(cpu_dist_workers, methods):
     """Each rank scores its own batches through the experts it holds, sharded as transformers'
     expert-parallel load leaves them: DTensors over every rank, behind the all-to-all forwards that
     quantizer insertion drops. The search gives the costs, scores and formats of one process scoring
     every rank's batches, by gradient or KL divergence -- and with aumann_shapley over the experts
-    alone, whose groups hold no rank's whole data."""
+    alone, whose groups hold no rank's whole data. So does the KV-cache search, on the model as it
+    loads, after a weight search, where each rank holds the weight quantizers of its own experts
+    alone, and after mtq.quantize without a forward loop, which leaves the experts' forwards
+    dropped."""
     transformers = pytest.importorskip("transformers")
     if Version(transformers.__version__) < Version("5.16"):
         pytest.skip("transformers' expert-parallel load shards the experts as DTensors from 5.16")
     cpu_dist_workers.run(_test_expert_parallel_auto_quantize, methods=methods)
+
+
+def _test_kv_search_refuses_tensor_parallel_shards(rank, size, layout):
+    register_torch_a2a()
+    search, forward_step, constraints = _kv_cache_search()
+    model = _sharded_like_the_expert_parallel_load(_tiny_qwen3_moe("torch_a2a"), size)
+    attention = model.model.layers[0].self_attn
+    # The caller's own tensor parallelism, on a dense projection of the expert-parallel model, or on
+    # an expert projection along another axis than the experts'.
+    if layout == "expert_on_another_axis":  # on rank 0 alone, over the experts' own mesh
+        experts = model.model.layers[0].mlp.experts
+        if rank == 0:
+            down_proj = experts.down_proj
+            experts.down_proj = torch.nn.Parameter(
+                DTensor.from_local(down_proj.to_local(), down_proj.device_mesh, [Shard(1)])
+            )
+    elif layout == "inside_fsdp2":  # in an FSDP2 unit, which then owns the projection too
+        mesh = init_device_mesh("cpu", (1, size), mesh_dim_names=("dp", "tp"))
+        parallelize_module(attention.q_proj, mesh["tp"], ColwiseParallel())
+        fully_shard(attention, mesh=mesh["dp"])
+    else:
+        if layout == "beside_fsdp2":  # FSDP2 owns another layer's DTensors, not the projection
+            fully_shard(model.model.layers[1].self_attn, mesh=init_device_mesh("cpu", (size,)))
+        parallelize_module(attention.q_proj, init_device_mesh("cpu", (size,)), ColwiseParallel())
+    gen = torch.Generator().manual_seed(1)
+    # Every rank refuses before converting the model, the others told of a rank refusing alone.
+    error, match = (
+        (RuntimeError, "rank 0 failed to compute KV-cache AutoQuantize layout")
+        if layout == "expert_on_another_axis" and rank == 1
+        else (NotImplementedError, "not TP")
+    )
+    with bounded_collectives(), pytest.raises(error, match=match):
+        mtq.auto_quantize(
+            model,
+            constraints=constraints,
+            data_loader=[{"input_ids": torch.randint(0, 64, (2, 8), generator=gen)}],
+            forward_step=forward_step,
+            num_calib_steps=1,
+            num_score_steps=1,
+            method="kl_div",
+            **search,
+        )
+    assert not any(isinstance(module, TensorQuantizer) for module in model.modules())
+
+
+@pytest.mark.parametrize(
+    "layout", ["alone", "beside_fsdp2", "inside_fsdp2", "expert_on_another_axis"]
+)
+def test_expert_parallel_kv_search_refuses_tensor_parallel_shards(cpu_dist_workers, layout):
+    """Only the routed experts' DTensors on the layout the expert-parallel load gives them, and those
+    FSDP2 alone shards, are exempt from the KV-cache search's refusal of tensor parallelism, which
+    every rank makes before converting the model, also of a layout one rank alone holds."""
+    transformers = pytest.importorskip("transformers")
+    if Version(transformers.__version__) < Version("5.16"):
+        pytest.skip("transformers' expert-parallel load shards the experts as DTensors from 5.16")
+    cpu_dist_workers.run(_test_kv_search_refuses_tensor_parallel_shards, layout=layout)
 
 
 def test_a_dtensor_is_whole_over_a_group_its_mesh_holds_or_this_ranks_part():
@@ -2540,11 +2661,14 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
             DTensor.from_local(local, experts.down_proj.device_mesh, [Shard(1)], run_check=False),
             requires_grad=False,
         )
-    search = {
-        "quantization_formats": [mtq.INT8_DEFAULT_CFG],
-        "loss_func": lambda output, _: output.loss,
-    }
-    forward_step, constraints = (lambda model, batch: model(**batch)), {"effective_bits": 8.0}
+    if method == "kl_div":
+        search, forward_step, constraints = _kv_cache_search()
+    else:
+        search = {
+            "quantization_formats": [mtq.INT8_DEFAULT_CFG],
+            "loss_func": lambda output, _: output.loss,
+        }
+        forward_step, constraints = (lambda model, batch: model(**batch)), {"effective_bits": 8.0}
     input_ids = torch.randint(0, 64, (2, 8), generator=torch.Generator().manual_seed(rank))
     # The ranks' comparison refuses communicators or a plan they hold otherwise, on every rank.
     if "communicator" in fault:
@@ -2565,6 +2689,8 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
         error, match = ValueError, "expert-parallel mesh spans ranks"
     elif fault.startswith("global_expert_count"):
         error, match = ValueError, "experts on this rank, but its gate_up_proj holds"
+    elif method == "kl_div":  # the experts' DTensors refused as TP's
+        error, match = NotImplementedError, "not TP"
     else:
         error, match = (
             NotImplementedError,
@@ -2610,7 +2736,7 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
         "count_unlike_peers",
     ],
 )
-@pytest.mark.parametrize("method", ["gradient"])
+@pytest.mark.parametrize("method", ["gradient", "kl_div"])
 def test_expert_parallel_search_refused_on_one_rank_raises_on_every_rank(
     cpu_dist_workers, method, fault
 ):
@@ -2620,8 +2746,8 @@ def test_expert_parallel_search_refused_on_one_rank_raises_on_every_rank(
     experts, every rank so counting, a rank holding more experts than its peers, and ranks
     holding two layers' expert projections over two communicators the other way round, or alike
     but registered in another order, and a rank registering a layer's experts before its attention
-    or syncing an attention over another communicator, fail the weight search on every rank before
-    any converts its model."""
+    or syncing an attention over another communicator, fail the weight and the KV-cache search on
+    every rank before any converts its model."""
     transformers = pytest.importorskip("transformers")
     if Version(transformers.__version__) < Version("5.16"):
         pytest.skip("transformers' expert-parallel load shards the experts as DTensors from 5.16")
@@ -3017,6 +3143,53 @@ def test_expert_parallel_batches_unequal_on_one_rank_raise_on_every_rank(cpu_dis
     if Version(transformers.__version__) < Version("5.16"):
         pytest.skip("transformers' expert-parallel load shards the experts as DTensors from 5.16")
     cpu_dist_workers.run(_test_batches_unequal_on_one_rank)
+
+
+def _test_kv_resume_with_one_stale_expert_shard(rank, size, directory):
+    register_torch_a2a()
+    search, forward_step, constraints = _kv_cache_search()
+    gen = torch.Generator().manual_seed(1)
+    batches = [{"input_ids": torch.randint(0, 64, (2, 8), generator=gen)} for _ in range(size)]
+
+    def kv_search(stale):
+        model = _sharded_like_the_expert_parallel_load(_tiny_qwen3_moe("torch_a2a"), size)
+        mtq.quantize(model, mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG)
+        if stale:
+            # This rank's experts no longer hold the weight scales its checkpoint was taken on.
+            quantizer = next(
+                module
+                for name, module in model.named_modules()
+                if "mlp.experts" in name
+                and isinstance(module, TensorQuantizer)
+                and module.is_enabled
+            )
+            quantizer.amax = quantizer.amax * 2
+        mtq.auto_quantize(
+            model,
+            constraints=constraints,
+            data_loader=batches[rank::size],
+            forward_step=forward_step,
+            num_calib_steps=1,
+            num_score_steps=1,
+            method="kl_div",
+            checkpoint=str(directory),
+            **search,
+        )
+
+    kv_search(stale=False)
+    # No other rank compares this rank's experts' part of its checkpoint, so its verdict joins the
+    # cross-rank check: every rank refuses the resume, not this one alone with the others waiting.
+    with bounded_collectives(), pytest.raises(ValueError, match="identical search configuration"):
+        kv_search(stale=rank == 1)
+
+
+def test_expert_parallel_kv_resume_refuses_one_stale_expert_shard_on_every_rank(
+    cpu_dist_workers, tmp_path
+):
+    transformers = pytest.importorskip("transformers")
+    if Version(transformers.__version__) < Version("5.16"):
+        pytest.skip("transformers' expert-parallel load shards the experts as DTensors from 5.16")
+    cpu_dist_workers.run(_test_kv_resume_with_one_stale_expert_shard, directory=tmp_path)
 
 
 def test_score_hparam_registration_preserves_order():

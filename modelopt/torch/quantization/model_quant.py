@@ -67,6 +67,7 @@ from .config import QuantizeAlgoCfgType
 from .kv_cache_auto_quant import (
     _KV_QUANTIZER_ATTRS,
     AutoQuantizeKVSearcher,
+    _has_tensor_parallel_dtensors,
     _validate_parallel_state,
     get_kv_cache_auto_quantize_config,
 )
@@ -924,9 +925,33 @@ def _auto_quantize_kv_cache(
     fixed_quantization_config: dict[str, Any] | str | None,
 ):
     """Run the KV-cache-specific AutoQuantize validation and search lifecycle."""
-    if dist.size() > 1 and dist.is_dtensor_sharded(model) and not dist.is_fsdp2_model(model):
-        raise NotImplementedError("Distributed KV-cache AutoQuantize supports DP/FSDP2, not TP.")
-    _validate_parallel_state(model)
+    plan = dist.recorded_distribution_plan(model)
+    ep_mesh = None
+
+    def check_layout() -> None:
+        nonlocal ep_mesh
+        # Before anything converts the model: an expert-parallel plan without its mesh raises here.
+        ep_mesh = (
+            expert_parallel_mesh(model) if plan is not None and plan.is_expert_parallel else None
+        )
+        # The routed experts' DTensors on the expert-parallel load's layout and FSDP2's own are
+        # not tensor parallelism; without expert parallelism an FSDP2 model is exempt whole.
+        if (
+            dist.size() > 1
+            and (ep_mesh is not None or not dist.is_fsdp2_model(model))
+            and _has_tensor_parallel_dtensors(model)
+        ):
+            raise NotImplementedError(
+                "Distributed KV-cache AutoQuantize supports DP/FSDP2 and EP, not TP."
+            )
+        _validate_parallel_state(model)
+
+    if dist.is_distributed_run():
+        # Each rank checks its own mesh and shards in one collective: one refusing alone would
+        # leave the others waiting in the search's first collective.
+        dist.all_reduce("KV-cache AutoQuantize layout", check_layout, lambda _: None)
+    else:
+        check_layout()
     if method not in (None, "kl_div"):
         raise ValueError("cost_model='kv_cache' requires method='kl_div'.")
     if fixed_quantization_config is not None or module_search_spaces:
@@ -989,6 +1014,9 @@ def _auto_quantize_kv_cache(
     if converted_for_search:
         model = apply_mode(model, mode="auto_quantize", registry=QuantizeModeRegistry)
         set_quantizer_by_cfg(model, [{"quantizer_name": "*", "enable": False}])
+    # Quantizer insertion, this search's or an earlier one without a forward loop, dropped the
+    # routed experts' all-to-all forwards, which the search's forwards need.
+    dist.reinstall_a2a_forwards(model, ep_mesh)
     searcher = AutoQuantizeKVSearcher()
     searcher.search(
         model,
@@ -1104,8 +1132,9 @@ def auto_quantize(
             used for the effective-bits constraint and supports ``"weight"`` (default),
             ``"active_moe"``, and ``"kv_cache"``. The KV-cache cost model dispatches to isolated
             forward-KL scoring over paired K/V formats; BF16/no-quant is its scoring reference but
-            is never solver-selectable. Distributed KV search supports data parallelism and FSDP2:
-            all ranks must use the same candidates and forward-pass count. KL is reduced over all
+            is never solver-selectable. Distributed KV search supports data parallelism, FSDP2 and
+            expert parallelism, not tensor parallelism: all ranks must use the same candidates and
+            forward-pass count. KL is reduced over all
             scored tokens, and rank 0 selects the shared recipe. Additional cost-model parameters
             are provided through the nested ``cost`` dict.
 
