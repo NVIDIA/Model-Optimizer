@@ -29,7 +29,10 @@ import torch.nn as nn
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from modelopt.torch.utils.plugins.hf_checkpoint_utils import indexed_weight_map
+from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
+    indexed_weight_map,
+    resolve_checkpoint_file,
+)
 
 from ..quant_aware_conversion import revert_quant_config_names
 from .hf_spec_configs import kimik2_eagle_template_config, llama_eagle_template_config
@@ -154,13 +157,19 @@ class NativeMTPExporter(SpeculativeDecodingExporter):
         output = Path(export_dir).absolute()
         if output.exists():
             raise FileExistsError(f"Native MTP export destination already exists: {output}")
-        config = json.loads((self.training_checkpoint / "config.json").read_text())
-        if not isinstance(config.get("mtp_boost"), dict):
+        training_config_path = resolve_checkpoint_file(self.training_checkpoint, "config.json")
+        config = json.loads(training_config_path.read_text(encoding="utf-8"))
+        if not isinstance(config, dict) or not isinstance(config.get("mtp_boost"), dict):
             raise NativeMTPCheckpointError("Expected an MTP boosting training checkpoint")
+        training_config = config.get("mtp_config")
+        if not isinstance(training_config, dict):
+            raise NativeMTPCheckpointError("Expected a saved mtp_config in the training checkpoint")
+        base_config_path = resolve_checkpoint_file(self.base_model, "config.json")
         adapter = get_native_mtp_adapter(
             self.base_model, config["mtp_boost"].get("mtp_adapter", "auto")
         )
         mtp = adapter.load_mtp(self.base_model, dtype=torch.bfloat16, device="meta")
+        adapter.validate_export_config(mtp, training_config)
         expected = mtp.state_dict()
         trained_map = indexed_weight_map(self.training_checkpoint)
         trained_keys = {
@@ -176,7 +185,10 @@ class NativeMTPExporter(SpeculativeDecodingExporter):
         with ExitStack() as stack, torch.no_grad():
             handles = {
                 name: stack.enter_context(
-                    safe_open(str(self.training_checkpoint / name), framework="pt")
+                    safe_open(
+                        resolve_checkpoint_file(self.training_checkpoint, name, max_bytes=None),
+                        framework="pt",
+                    )
                 )
                 for name in {trained_map["eagle_module." + key] for key in expected}
             }
@@ -199,7 +211,7 @@ class NativeMTPExporter(SpeculativeDecodingExporter):
                 ):
                     writer.add(name, tensor.detach().cpu().contiguous())
                 writer.finalize()
-                shutil.copy2(self.base_model / "config.json", staging / "config.json")
+                shutil.copy2(base_config_path, staging / "config.json")
                 if output.exists():
                     raise FileExistsError(output)
                 staging.rename(output)

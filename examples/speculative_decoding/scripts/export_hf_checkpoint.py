@@ -16,6 +16,8 @@
 """Export a HF checkpoint (with ModelOpt state) for deployment."""
 
 import argparse
+import json
+from pathlib import Path
 
 import torch
 from transformers import PretrainedConfig
@@ -27,6 +29,7 @@ from modelopt.torch.speculative.utils import (
     load_vlm_or_llm,
     parse_config_overrides,
 )
+from modelopt.torch.utils.plugins.hf_checkpoint_utils import resolve_checkpoint_file
 
 
 def parse_args():
@@ -54,7 +57,15 @@ def parse_args():
 def main():
     """Export a trained draft, dispatching native MTP checkpoints to their adapter."""
     args = parse_args()
-    config, _ = PretrainedConfig.get_config_dict(args.model_path)
+    checkpoint = Path(args.model_path)
+    if checkpoint.is_dir():
+        config = json.loads(
+            resolve_checkpoint_file(checkpoint, "config.json").read_text(encoding="utf-8")
+        )
+    elif args.base_model:
+        raise ValueError("Native MTP export requires a local training checkpoint directory.")
+    else:
+        config, _ = PretrainedConfig.get_config_dict(args.model_path)
     if "mtp_boost" in config:
         if not args.base_model:
             raise ValueError(
