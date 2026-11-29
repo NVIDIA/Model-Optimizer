@@ -455,8 +455,8 @@ To support another model, add:
   provides an example.
 
 The shared pipeline handles training, checkpoint saving, and resume. Native MTP
-currently supports offline training with `cp_size=1`. For sharded training, use
-the recipe's FSDP2 settings: MTP auto-wrapping and `FULL_STATE_DICT` checkpoints.
+supports offline training with `cp_size=1`. Multi-process training requires FSDP2
+in the recipe, with MTP auto-wrapping and `FULL_STATE_DICT` checkpoints.
 The MTP module manages its own activation checkpointing.
 
 ### Example: DeepSeek-V4 Pro MTP Boosting
@@ -466,9 +466,10 @@ DeepSeek-V4 support. This flow was validated with Transformers 5.14.1 and Accele
 1.15.0; it requires a newer Transformers build than this example's general
 `requirements.txt` permits. Use the DSV4-compatible build instead of that pin.
 
-Prepare a directory of `.pt` records containing `input_ids`,
-`loss_mask`, native MTP states (`target_mtp_hidden_states`), and teacher LM-head
-inputs (`target_lm_head_hidden_states`), without a batch dimension.
+Prepare a directory of `.pt` records without a batch dimension. Each record contains
+`input_ids` and `loss_mask` of shape `[seq_len]`, `target_mtp_hidden_states` of shape
+`[seq_len, hc_mult, hidden_size]`, and `target_lm_head_hidden_states` of shape
+`[seq_len, hidden_size]`.
 
 The [DSV4 recipe](../../modelopt_recipes/models/deepseek-ai/DeepSeek-V4-Pro/speculative_decoding/mtp_boost.yaml)
 sets up the feature mapping, LK loss, hidden-state mixing, and FSDP2. The adapter

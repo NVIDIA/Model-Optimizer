@@ -883,13 +883,26 @@ def test_collator_batches_multiple(tmp_path):
     )
 
 
-@pytest.mark.parametrize("target", ["input_ids", "attention_mask", "loss_mask", "labels"])
-def test_offline_feature_mapping_rejects_batch_fields(target):
-    """Cached features cannot replace pipeline-derived labels, masks or tokens."""
+@pytest.mark.parametrize(
+    "target",
+    [
+        "input_ids",
+        "attention_mask",
+        "loss_mask",
+        "labels",
+        "base_hidden_prenorm",
+        "draft_hidden_states",
+    ],
+)
+def test_offline_feature_mapping_rejects_collisions(target):
+    """Cached features cannot replace another feature or pipeline-derived field."""
     with pytest.raises(ValidationError):
         DataArguments(
             offline_data_path="unused",
-            offline_feature_key_mapping={"custom_feature": target},
+            offline_feature_key_mapping={
+                "native_states": "draft_hidden_states",
+                "custom_feature": target,
+            },
         )
 
 

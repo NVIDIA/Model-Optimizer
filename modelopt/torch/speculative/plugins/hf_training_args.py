@@ -87,7 +87,9 @@ class DataArguments(BaseModel):
     @field_validator("offline_feature_key_mapping")
     @classmethod
     def _check_feature_targets(cls, value: dict[str, str] | None) -> dict[str, str] | None:
-        reserved = {"input_ids", "attention_mask", "loss_mask", "labels"}
+        reserved = {"input_ids", "attention_mask", "loss_mask", "labels", "base_hidden_prenorm"}
+        if value and len(set(value.values())) != len(value):
+            raise ValueError("offline_feature_key_mapping must have unique destinations")
         if value and (conflicts := reserved.intersection(value.values())):
             raise ValueError(
                 f"offline_feature_key_mapping cannot overwrite batch fields: {sorted(conflicts)}"

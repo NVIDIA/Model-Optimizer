@@ -39,7 +39,12 @@ from pathlib import Path
 import fsdp2_buffer_patch
 import torch
 import transformers
-from accelerate.utils import FullyShardedDataParallelPlugin, set_module_tensor_to_device
+from accelerate.utils import (
+    FullyShardedDataParallelPlugin,
+    find_tied_parameters,
+    retie_parameters,
+    set_module_tensor_to_device,
+)
 from accelerate.utils.fsdp_utils import fsdp2_prepare_auto_wrap_policy
 from eagle_utils import (
     DFlashFSDP2ShardedSDExportCallback,
@@ -53,6 +58,7 @@ from rich.pretty import pprint
 from torch.distributed.fsdp import StateDictType
 from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
 from transformers.trainer_utils import get_last_checkpoint
+from transformers.training_args import ParallelMode
 
 import modelopt.torch.opt as mto
 import modelopt.torch.speculative as mtsp
@@ -426,16 +432,22 @@ def _validate_native_mtp_fsdp(plugin, model=None):
     if plugin.auto_wrap_policy is not transformer_auto_wrap_policy:
         raise ValueError("Native MTP requires TRANSFORMER_BASED_WRAP, as in the MTP recipe.")
     if model is not None:
+        # Accelerate 1.12 resolves the model's default wrapping classes in this step.
+        plugin.set_auto_wrap_policy(model)
         policy = fsdp2_prepare_auto_wrap_policy(plugin, model)
         if {module for module in model.modules() if policy(module)} != {model.eagle_module}:
             raise ValueError("Native MTP requires auto wrapping of only the MTP module.")
 
 
-def _validate_native_mtp_resume(checkpoint, *, output_dir=None):
+def _validate_native_mtp_resume(checkpoint, *, fsdp, output_dir=None):
     """Check Trainer resume artifacts before either Trainer or Accelerate reads them."""
     root = Path(checkpoint).resolve(strict=True)
     if output_dir is not None and not root.is_relative_to(Path(output_dir).resolve()):
         raise ValueError("Automatically selected checkpoint is outside output_dir.")
+    # Trainer can restore global_step even when it skips optimizer and scheduler restoration.
+    for name in ("optimizer.bin" if fsdp else "optimizer.pt", "scheduler.pt"):
+        if not (root / name).is_file():
+            raise ValueError(f"Native MTP resume requires a regular file at {root / name}.")
     for entry in root.iterdir():
         if entry.is_dir():
             if entry.name.startswith("pytorch_model_fsdp"):
@@ -490,16 +502,15 @@ def setup_native_mtp(recipe, training_args, *, dry_run=False):
     fsdp_args = training_args.fsdp_plugin_args or {}
     if not fsdp_args and (
         (training_args.dp_shard_size or 1) > 1
+        or (not dry_run and training_args.world_size > 1)
         or os.environ.get("ACCELERATE_USE_FSDP", "false").lower() == "true"
     ):
-        raise ValueError("Configure native MTP sharding through the recipe's FSDP2 settings.")
+        raise ValueError("Multi-process native MTP training requires FSDP2 settings in the recipe.")
     if fsdp_args and fsdp_args.get("fsdp_version") != 2:
         raise ValueError("Native MTP distributed sharding requires FSDP2.")
     plugin = FullyShardedDataParallelPlugin(**fsdp_args) if fsdp_args else None
     _validate_native_mtp_fsdp(plugin)
-    empty_rank = (
-        plugin is not None and plugin.cpu_ram_efficient_loading and training_args.process_index != 0
-    )
+    empty_rank = plugin is not None and plugin.cpu_ram_efficient_loading and not is_master()
     model = mtsp.create_native_mtp_boost_model(
         recipe.model.model_name_or_path,
         device="meta" if empty_rank else "cpu",
@@ -508,11 +519,12 @@ def setup_native_mtp(recipe, training_args, *, dry_run=False):
     if empty_rank:
         # Accelerate maps optimizer parameters by storage address before FSDP2 sharding.
         # Meta parameters all have address zero; allocate distinct empty storage, retaining RoPE buffers.
+        tied = find_tied_parameters(model)
         for name, parameter in model.named_parameters():
             set_module_tensor_to_device(
                 model, name, "cpu", value=torch.empty_like(parameter, device="cpu")
             )
-        model.tie_weights()
+        retie_parameters(model, tied)
     tokenizer = transformers.AutoTokenizer.from_pretrained(
         recipe.model.model_name_or_path,
         model_max_length=training_args.training_seq_len,
@@ -539,7 +551,7 @@ def train():
         raise ValueError("Native MTP does not support context parallelism; set cp_size=1.")
 
     # Nonwriting dry-run ranks never enter FSDP preparation to receive initialized weights.
-    if dry_run and training_args.process_index != 0:
+    if dry_run and not is_master():
         return
 
     if not dry_run and recipe.data.mode in ("online", "streaming") and not recipe.data.data_path:
@@ -570,6 +582,9 @@ def train():
         if checkpoint and not dry_run:
             _validate_native_mtp_resume(
                 checkpoint,
+                fsdp=bool(training_args.fsdp_plugin_args)
+                and training_args.parallel_mode == ParallelMode.DISTRIBUTED
+                and training_args.device.type != "cpu",
                 output_dir=training_args.output_dir
                 if not training_args.resume_from_checkpoint
                 else None,

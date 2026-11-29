@@ -196,6 +196,19 @@ class _VerifyLauncherState(TrainerCallback):
         steps = {int(value["step"].item()) for value in optimizer.state.values()}
         assert steps == ({state.global_step} if state.global_step else set())
         rank = torch.distributed.get_rank()
+        if args.resume_from_checkpoint:
+            moments = optimizer.state[model.eagle_module.e_proj.weight]
+            restored = {key: moments[key].full_tensor().cpu() for key in ("exp_avg", "exp_avg_sq")}
+            if rank == 0:
+                saved = torch.load(
+                    Path(args.resume_from_checkpoint) / "optimizer.bin",
+                    map_location="cpu",
+                    weights_only=True,
+                )
+                for key, value in restored.items():
+                    torch.testing.assert_close(
+                        value, saved["state"]["eagle_module.e_proj.weight"][key], rtol=0, atol=0
+                    )
         if rank == 0:
             expected = load_file(Path(args.output_dir).parent / "initial.safetensors")
             if args.resume_from_checkpoint:
@@ -246,10 +259,14 @@ def test_native_mtp_launcher_save_resume(tmp_path):
             offline / f"{index}.pt",
         )
     output = tmp_path / "trained"
+    launch_config = tmp_path / "accelerate.json"
+    launch_config.write_text(json.dumps({"distributed_type": "MULTI_GPU", "gpu_ids": "all"}))
     command = [
         sys.executable,
         "-m",
         "accelerate.commands.launch",
+        "--config_file",
+        str(launch_config),
         "--multi_gpu",
         "--num_processes=2",
         "--num_machines=1",
@@ -289,6 +306,15 @@ def test_native_mtp_launcher_save_resume(tmp_path):
         "ACCELERATE_USE_PARALLELISM_CONFIG",
     ):
         env.pop(key, None)
+    # Torchrun expands the rank in each worker's output path, so a second writer is observable.
+    dry_output = tmp_path / "dry-run-${local_rank}"
+    run_example_command(
+        [*command, "--dry_run", f"training.output_dir={dry_output}"],
+        "speculative_decoding",
+        env=env,
+    )
+    assert (tmp_path / "dry-run-0" / "model.safetensors").is_file()
+    assert not (tmp_path / "dry-run-1").exists()
     for total_steps in (2, 4):
         overrides = [f"training.max_steps={total_steps}"]
         if total_steps == 4:
