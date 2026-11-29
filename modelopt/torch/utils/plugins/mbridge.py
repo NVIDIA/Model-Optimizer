@@ -32,7 +32,7 @@ from megatron.bridge.training.post_training.checkpointing import (
     has_modelopt_state,
     load_modelopt_state,
 )
-from megatron.bridge.training.utils.checkpoint_utils import is_checkpoint_iteration_directory
+from megatron.bridge.training.utils.checkpoint_utils import checkpoint_exists
 from megatron.bridge.utils.instantiate_utils import register_allowed_target_prefix
 from megatron.core.models.gpt import GPTModel
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
@@ -263,30 +263,33 @@ def _checkpoint_keys(checkpoint_path: str) -> list[str]:
     return list(FileSystemReader(checkpoint_path).read_metadata().state_dict_metadata)
 
 
-def _language_model_only(model: list[MegatronModule], checkpoint_keys: list[str]) -> bool:
+def _language_model_only(model: list[MegatronModule], checkpoint_path: str) -> bool:
     """Whether a VLM ``model``'s checkpoint holds its language model only, at the root."""
     # ``distill.py`` distills a VLM's language model only. Keyed off the same ``language_model.``
     # prefix ``get_language_model`` navigates, so a renamed vision tower cannot make a full-VLM
     # checkpoint look language-model-only.
     return any(get_language_model(m)[1] for m in unwrap_model(model)) and not any(
-        key.startswith("language_model.") for key in checkpoint_keys
+        key.startswith("language_model.") for key in _checkpoint_keys(checkpoint_path)
     )
 
 
-def read_megatron_checkpoint_layout(model: list[MegatronModule], megatron_path: str) -> None:
+def read_megatron_checkpoint_layout(
+    model: list[MegatronModule], megatron_path: str, ckpt_step: int | None = None
+) -> None:
     """Have quantized ``model`` plan its next load in the layout of the checkpoint at ``megatron_path``.
 
     Megatron-Bridge's and Megatron-LM's own loaders skip ModelOpt's restore for a quantized model, so
     they plan its keys in the model's own layout. Call this immediately before such a load, e.g.
-    Megatron-Bridge's resume from ``megatron_path``: each module reads the checkpoint's layout from
-    its extra state, restoring nothing, for the next ``sharded_state_dict()`` only, so no other may
-    run in between. If that load fails before building its plan, the next plan, e.g. a save's,
-    uses the checkpoint's layout instead.
+    Megatron-Bridge's resume from ``megatron_path`` (at ``ckpt_step``, as given to it): each module
+    reads the checkpoint's layout from its extra state, restoring nothing, for the next
+    ``sharded_state_dict()`` only, so no other may run in between. If that load fails before
+    building its plan, the next plan, e.g. a save's, uses the checkpoint's layout instead. Does
+    nothing if Megatron-Bridge wouldn't resume from ``megatron_path``.
     """
-    checkpoint_path = _get_modelopt_checkpoint_path(megatron_path)
-    if not is_checkpoint_iteration_directory(checkpoint_path):
+    if not checkpoint_exists(megatron_path):
         return
-    if _language_model_only(model, _checkpoint_keys(checkpoint_path)):
+    checkpoint_path = _get_modelopt_checkpoint_path(megatron_path, ckpt_step)
+    if _language_model_only(model, checkpoint_path):
         model = [get_language_model(m)[0] for m in unwrap_model(model)]
     for chunk in unwrap_model(model):
         _read_checkpoint_layout(chunk, checkpoint_path, prefix="")
@@ -314,7 +317,7 @@ def load_modelopt_megatron_checkpoint(
 
     # ``distill.py`` distills a VLM's language model only: load such a checkpoint into it.
     checkpoint_keys = _checkpoint_keys(checkpoint_path)
-    if _language_model_only(model, checkpoint_keys):
+    if _language_model_only(model, checkpoint_path):
         print_rank_0("Language-model-only checkpoint: loading into the VLM's `.language_model`.")
         model = [get_language_model(m)[0] for m in unwrap_model(model)]
 
@@ -351,9 +354,12 @@ def load_modelopt_megatron_checkpoint(
     # Restore the ModelOpt state before loading weights.
     # has_modelopt_state / load_modelopt_state resolves the latest iter_* directory
     chunks = unwrap_model(model)
+    # Already quantized (e.g. loaded into before): Megatron-Bridge's restore skips the layout read.
+    quantized = mto.ModeloptStateManager.is_converted(chunks[0]) and any(
+        hasattr(module, "modelopt_read_checkpoint_layout") for c in chunks for module in c.modules()
+    )
     try:
-        if mto.ModeloptStateManager.is_converted(chunks[0]):
-            # Already converted (e.g. loaded into before): Megatron-Bridge's restore skips the read.
+        if quantized:
             for chunk in chunks:
                 _read_checkpoint_layout(chunk, checkpoint_path, prefix="")
         elif restore_modelopt_state:

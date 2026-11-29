@@ -45,7 +45,7 @@ Changelog
 
 **Backward Breaking Changes**
 
-- A gated MLP's GGML pins saved by 0.49.0rc0 load only at the tensor-parallel size they were saved at, and with Megatron-Bridge's or Megatron-LM's own loaders only into a model that isn't quantized yet. Saving them again lifts only that restriction.
+- A gated MLP's GGML pins saved by 0.49.0rc0 load only at the tensor-parallel size they were saved at, and with Megatron-Bridge's or Megatron-LM's own loaders only into a model that isn't quantized yet. Saving such a checkpoint again with this version lifts both restrictions; the GGML reshard limits under Bug Fixes still apply.
 
 **Deprecations**
 
@@ -73,7 +73,7 @@ Changelog
 *Megatron Framework (M-LM / M-Bridge)*
 
 - Preserve model-specific hybrid stacks when selecting MoE expert layouts in Megatron-Bridge, and reject grouped GEMM when a custom factory returns sequential experts. Custom built stack ``ModuleSpec`` values are now rejected; assign a named factory function instead.
-- Megatron checkpoints with GGML pins (e.g. ``general/ptq/iq2_xs``) now load at another tensor parallelism, except padded row-parallel blocks, grouped experts at another expert TP size and weights Megatron splits by component (e.g. Mamba ``in_proj``): restoring those into a model that isn't quantized yet raises.
+- Megatron checkpoints with GGML pins (e.g. ``general/ptq/iq2_xs``) now load at another tensor parallelism through ModelOpt's and Megatron-Bridge's restores, except padded row-parallel blocks, grouped experts at another expert TP size and weights Megatron splits by component (e.g. Mamba ``in_proj``), which raise at restore (a padded source into an aligned target fails at the weight load). Megatron-LM's own restore still rejects every pin reshard but a gated ``linear_fc1``'s, i.e. effectively any TP change.
 
 *Misc*
 

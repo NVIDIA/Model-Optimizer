@@ -142,11 +142,13 @@ def _load_sharded_extra_state(
 ) -> dict[str, Any]:
     """Load the extra state of ``model``'s modules from the checkpoint, by state-dict name."""
     sharded_state_dict = model.sharded_state_dict(prefix=prefix)
-    # Whether Megatron shards each such module's weight through a factory (e.g. split by component).
+    # Tell each module that asks whether Megatron shards its weight through a factory (e.g. split by
+    # component), which its own sharded_state_dict() can't see.
     for name, module in model.named_modules():
         weight = sharded_state_dict.get(f"{prefix}{name}.weight")
-        if hasattr(module, "modelopt_read_checkpoint_layout") and weight is not None:
-            module._modelopt_weight_factory = isinstance(weight, ShardedTensorFactory)
+        note_weight_sharding = getattr(module, "modelopt_note_weight_sharding", None)
+        if callable(note_weight_sharding) and weight is not None:
+            note_weight_sharding(by_factory=isinstance(weight, ShardedTensorFactory))
     extra_sharded_state_dict = {k: v for k, v in sharded_state_dict.items() if "_extra_state" in k}
     extra_state_dict = dist_checkpointing.load(
         extra_sharded_state_dict,
@@ -213,7 +215,13 @@ def _read_checkpoint_layout(model: torch.nn.Module, checkpoint_name: str | Path,
             state = extra_state_dict.get(f"{name}._extra_state" if name else "_extra_state")
             read_layout = getattr(module, "modelopt_read_checkpoint_layout", None)
             if callable(read_layout) and isinstance(state, torch.Tensor) and state.numel():
-                state = safe_load(state.detach().cpu().numpy().tobytes())
+                payload = state.detach().cpu().numpy().tobytes()
+                # ModelOpt saves its extra state with torch.save (a zip); other extra state (e.g.
+                # Transformer Engine's FP8 metadata, saved by a model ModelOpt didn't convert) has no
+                # layout to read.
+                if not payload.startswith(b"PK\x03\x04"):
+                    continue
+                state = safe_load(payload)
                 read_layout(state, check_only=True)
                 readers.append(partial(read_layout, state))
 

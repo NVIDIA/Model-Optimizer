@@ -517,6 +517,7 @@ def megatron_replace_quant_module_hook(model: torch.nn.Module):
         if isinstance(module, in_proj_split_mixers) and hasattr(module, "in_proj"):
             # Known before any restore reads the load plan (Megatron-LM's doesn't): see
             # _MegatronParallelLinear._check_pin_reshard.
+            # Before conversion, so not through modelopt_note_weight_sharding.
             module.in_proj._modelopt_weight_factory = True
         if isinstance(module, MegatronModule):
             if "vision_model" not in name:
@@ -744,6 +745,10 @@ class _MegatronParallelLinear(_ParallelLinear):
         # rank's layout, so the next save writes the current one.
         if any(k.startswith(prefix) and not k.endswith("_extra_state") for k in state_dict):
             self.modelopt_forget_checkpoint_layout()
+
+    def modelopt_note_weight_sharding(self, by_factory: bool):
+        """Note whether Megatron shards this layer's weight through a factory (e.g. by component)."""
+        self._modelopt_weight_factory = by_factory
 
     def modelopt_forget_checkpoint_layout(self):
         """Plan keys in this module's own layout again, as once a checkpoint's tensors load."""
@@ -1122,6 +1127,9 @@ class _QuantMegatronTEGroupedLinear(_QuantTEGroupedLinear, _MegatronParallelLine
         persist and reshard to any EP. Shared, whole-linear quantizer buffers (e.g.
         ``input_quantizer``) keep the plain replicated path.
         """
+        # As _MegatronParallelLinear.sharded_state_dict, which this one skips: grouped experts' keys
+        # follow no checkpoint's layout.
+        self.modelopt_forget_checkpoint_layout()
         metadata = ensure_metadata_has_dp_cp_group(metadata)
         singleton_local_shards = bool((metadata or {}).get("singleton_local_shards", False))
 

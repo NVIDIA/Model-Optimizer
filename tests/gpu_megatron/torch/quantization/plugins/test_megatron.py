@@ -15,6 +15,7 @@
 
 import copy
 import math
+import pickle
 import re
 import sys
 import types
@@ -71,6 +72,7 @@ import modelopt
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
 import modelopt.torch.quantization.plugins.megatron as mtq_megatron
+import modelopt.torch.sparsity as mts
 from modelopt.recipe import load_recipe
 from modelopt.torch.opt.dynamic import DynamicModule
 from modelopt.torch.opt.plugins.mcore_dist_checkpointing import (
@@ -1749,6 +1751,34 @@ def _iq2_xs_config(preparation, sequential=False):
     return config
 
 
+def _test_layout_read_of_odd_extra_state(tmp_path, rank, size):
+    initialize_for_megatron(tensor_model_parallel_size=size, seed=SEED)
+    model = _gpt_model_provider(tp_size=size, hidden_size=512, activation_func="swiglu")
+    mtq.quantize(model, _iq2_xs_config("ptq"), get_forward(model))
+    save_distributed_checkpoint(tmp_path, model)
+    save_sharded_modelopt_state([model], tmp_path)
+    mcore_dist_checkpointing = sys.modules[restore_sharded_modelopt_state.__module__]
+    fetch = mcore_dist_checkpointing._load_sharded_extra_state
+
+    def with_te_extra_state(*args, **kwargs):
+        # Transformer Engine pickles its FP8 metadata (not a torch.save zip), which ModelOpt's
+        # restricted loader can't load: a module ModelOpt didn't convert saved it.
+        state = fetch(*args, **kwargs)
+        te_state = pickle.dumps({"recipe": SimpleNamespace(), "extra_fp8_variables": {}})
+        state["decoder.layers.0.mlp.linear_fc1._extra_state"] = torch.frombuffer(
+            bytearray(te_state), dtype=torch.uint8
+        )
+        return state
+
+    with patch.object(mcore_dist_checkpointing, "_load_sharded_extra_state", with_te_extra_state):
+        restore_sharded_modelopt_state([model], tmp_path)
+
+
+def test_layout_read_of_odd_extra_state(dist_workers_size_2, tmp_path):
+    """Reading a converted model's layout skips extra state ModelOpt didn't write."""
+    dist_workers_size_2.run(partial(_test_layout_read_of_odd_extra_state, tmp_path))
+
+
 def _test_ggml_payload_sharded_state_dict(tmp_path, preparation, grouped, hidden_size, rank, size):
     initialize_for_megatron(
         tensor_model_parallel_size=size,
@@ -1775,7 +1805,15 @@ def _test_ggml_payload_sharded_state_dict(tmp_path, preparation, grouped, hidden
     mtq.quantize(model_ref, config, get_forward(model_ref))
     if preparation == "ptq":
         mtq.initialize_qdq_weights(model_ref)
+    # A layout left over from a load (e.g. one that failed) clears at the next plan, grouped experts'
+    # too, so the plan records the layout it saves in.
+    linears = [m for m in model_ref.modules() if hasattr(m, "modelopt_forget_checkpoint_layout")]
+    for module in linears:
+        module._legacy_ggml_pin_layout = True
     original_keys = set(model_ref.sharded_state_dict())
+    for module in linears:
+        state = quant_module_get_extra_state(module)
+        assert not state or "modelopt_swiglu_ggml_pins" in state, type(module).__name__
     original_pins = {
         k: v.detach().clone()
         for k, v in model_ref.state_dict().items()
@@ -2098,9 +2136,16 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
         elif loader == "mbridge":
             from modelopt.torch.utils.plugins.mbridge import read_megatron_checkpoint_layout
 
-            # As distill.py does before Megatron-Bridge's own loader resumes the quantized student.
-            # With model chunks, as virtual pipeline parallelism has (here the same one twice).
-            read_megatron_checkpoint_layout([target, target], str(tmp_path / "weights"))
+            # As distill.py does before Megatron-Bridge's own loader resumes the quantized student,
+            # from a root it resumes (with a tracker file); not from one without.
+            read_megatron_checkpoint_layout([target], str(tmp_path / "weights"))
+            assert not target.decoder.layers[0].mlp.linear_fc1._legacy_ggml_pin_layout
+            # Every rank has checked the root without a tracker file before it gets one.
+            torch.distributed.barrier()
+            if rank == 0:
+                (tmp_path / "weights" / "latest_checkpointed_iteration.txt").write_text("1")
+            torch.distributed.barrier()
+            read_megatron_checkpoint_layout([target], str(tmp_path / "weights"))
             target = load_distributed_checkpoint(tmp_path / "weights" / "iter_0000001", target)
         else:
             # Into a converted model, the restore only reads the layout: it loads no state.
@@ -2115,6 +2160,12 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
         assert restored.keys() == expected.keys()
         for name, weight in expected.items():
             assert torch.equal(restored[name], weight), name
+    if loader == "mbridge":
+        # A converted model without quantizers can't take the pins without their ModelOpt state.
+        sparse = _gpt_model_provider(tp_size=size, hidden_size=512, activation_func="swiglu")
+        mts.sparsify(sparse, "sparse_magnitude")
+        with pytest.raises(RuntimeError, match="no restorable ModelOpt state"):
+            load_modelopt_megatron_checkpoint([sparse], str(tmp_path / "weights"))
     if loader == "sharded":
         # A weight load that fails after its plan is built leaves the model saving its own pins in
         # its own layout: saved right after, it loads at another TP size, e.g. TP=1 to export it.
