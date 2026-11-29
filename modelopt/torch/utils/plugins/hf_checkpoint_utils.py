@@ -608,15 +608,20 @@ def indexed_weight_map(ckpt: "str | Path") -> dict[str, str]:
 
     The indexed case, which is every sharded checkpoint, is a stdlib JSON read and needs nothing.
     Only a single-file ``model.safetensors`` needs safetensors, and only to list its keys.
+    This function validates the files it opens. Callers must resolve selected shard names before
+    opening them.
     """
-    index = Path(ckpt) / "model.safetensors.index.json"
-    if index.exists():
-        with open(index) as f:
+    ckpt = Path(ckpt)
+    index = ckpt / "model.safetensors.index.json"
+    if index.exists() or index.is_symlink():
+        with resolve_checkpoint_file(ckpt, index.name).open(encoding="utf-8") as f:
             return json.load(f).get("weight_map", {})
-    single = Path(ckpt) / "model.safetensors"
-    if single.exists():
-        with safe_open(str(single), framework="pt") as f:
-            return dict.fromkeys(f.keys(), "model.safetensors")
+    single = ckpt / "model.safetensors"
+    if single.exists() or single.is_symlink():
+        with safe_open(
+            resolve_checkpoint_file(ckpt, single.name, max_bytes=None), framework="pt"
+        ) as f:
+            return dict.fromkeys(f.keys(), single.name)
     return {}
 
 

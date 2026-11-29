@@ -37,7 +37,10 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
 from modelopt.torch.export.shard_cast_utils import dequantize_fp8_ue8m0_to_bf16
 from modelopt.torch.quantization.qtensor import MXFP4QTensor
 from modelopt.torch.quantization.utils import replace_function
-from modelopt.torch.utils.plugins.hf_checkpoint_utils import indexed_weight_map
+from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
+    indexed_weight_map,
+    resolve_checkpoint_file,
+)
 
 from ..mtp.adapter import NativeMTPAdapter, NativeMTPCheckpointError, register_native_mtp_adapter
 from .dflash_flex_attention import _tiles, build_draft_block_mask
@@ -223,7 +226,9 @@ class DeepSeekV4MTPAdapter(NativeMTPAdapter):
     def supports(cls, model_path):
         """Identify native checkpoint names using metadata only."""
         try:
-            with (Path(model_path) / "config.json").open() as stream:
+            with resolve_checkpoint_file(Path(model_path), "config.json").open(
+                encoding="utf-8"
+            ) as stream:
                 data = json.load(stream)
             return data.get(
                 "model_type"
@@ -300,7 +305,9 @@ class DeepSeekV4MTPAdapter(NativeMTPAdapter):
 
     @staticmethod
     def _native_config(model_path):
-        with (Path(model_path) / "config.json").open() as stream:
+        with resolve_checkpoint_file(Path(model_path), "config.json").open(
+            encoding="utf-8"
+        ) as stream:
             data = json.load(stream)
         if data.get("model_type") != "deepseek_v4" or data.get("num_nextn_predict_layers") != 1:
             raise NativeMTPCheckpointError("Expected DeepSeek-V4 with exactly one native MTP layer")
@@ -380,8 +387,9 @@ class DeepSeekV4MTPAdapter(NativeMTPAdapter):
                 raise NativeMTPCheckpointError(f"Missing checkpoint tensor {key}")
             shard = weight_map[key]
             if shard not in handles:
+                source = resolve_checkpoint_file(Path(model_path), shard, max_bytes=None)
                 handles[shard] = stack.enter_context(
-                    safe_open(str(Path(model_path) / shard), framework="pt", device="cpu")
+                    safe_open(source, framework="pt", device="cpu")
                 )
             return handles[shard].get_slice(key)
 

@@ -149,11 +149,22 @@ def _write_native(path, *, tied=False, sharded=True, scale_dtype=torch.float8_e8
     return expected
 
 
-@pytest.mark.parametrize(("tied", "sharded"), [(False, True), (True, False)])
+@pytest.mark.parametrize("layout", ["sharded", "single", "hub_snapshot"])
 @pytest.mark.parametrize("scale_dtype", [torch.uint8, torch.float8_e8m0fnu])
-def test_native_load_maps_weights_and_freezes_target(tmp_path, tied, sharded, scale_dtype):
-    expected = _write_native(tmp_path, tied=tied, sharded=sharded, scale_dtype=scale_dtype)
-    model = create_native_mtp_boost_model(tmp_path)
+def test_native_load_maps_weights_and_freezes_target(tmp_path, layout, scale_dtype):
+    tied = layout == "single"
+    path = tmp_path
+    if layout == "hub_snapshot":
+        path = tmp_path / "snapshots" / "abc123"
+        path.mkdir(parents=True)
+    expected = _write_native(path, tied=tied, sharded=not tied, scale_dtype=scale_dtype)
+    if layout == "hub_snapshot":
+        blobs = tmp_path / "blobs"
+        blobs.mkdir()
+        for entry in list(path.iterdir()):
+            blob = entry.rename(blobs / entry.name)
+            entry.symlink_to(blob)
+    model = create_native_mtp_boost_model(path)
     mtp = model.eagle_module
     assert model.mtp_config.mtp_adapter == "deepseek_v4"
     assert mtp.state_shape == (2, 128)
@@ -231,6 +242,26 @@ def test_native_meta_loading_keeps_rotary_buffers_real(tmp_path):
     assert all(not b.is_meta for b in meta.rotary_emb.buffers())
     for name, value in DeepSeekV4MTPAdapter._native_tensors(meta.state_dict(), meta.config):
         assert value.dtype == expected[name].dtype
+
+
+@pytest.mark.parametrize(
+    "filename",
+    ["config.json", "model.safetensors.index.json", "model.safetensors", "mtp.safetensors"],
+)
+def test_native_checkpoint_rejects_external_files(tmp_path, filename):
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    _write_native(checkpoint, sharded=filename != "model.safetensors")
+    unrelated = tmp_path / "unrelated.txt"
+    unrelated.write_text("not a checkpoint file")
+    entry = checkpoint / filename
+    entry.unlink()
+    entry.symlink_to(unrelated)
+
+    if filename != "mtp.safetensors":
+        assert not DeepSeekV4MTPAdapter.supports(checkpoint)
+    with pytest.raises(ValueError, match="outside the checkpoint directory"):
+        DeepSeekV4MTPAdapter.load_mtp(checkpoint, dtype=torch.bfloat16, device="meta")
 
 
 @pytest.mark.parametrize(
