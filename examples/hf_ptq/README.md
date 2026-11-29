@@ -736,7 +736,7 @@ torchrun \
 
 See [Recipe-based Quantization](#recipe-based-quantization) for the recipe format and built-in recipe names. The exported checkpoint can be deployed using TensorRT-LLM/ vLLM/ SGLang. For more details refer to the [deployment section](#deployment) of this document.
 
-[AutoQuantize recipes](#autoquantize) use the same `torchrun` launch. On more than one rank, with FSDP2 or not, `--batch_size` is per rank and defaults to 1; recipe `score_size` is global. Use shared checkpoint directories and restore all `rank<N>.pth` files together, with the same world size, model, recipe, and data.
+[AutoQuantize recipes](#autoquantize) use the same `torchrun` launch. With FSDP2 or on more than one rank, `--batch_size` is per rank and defaults to 1; recipe `score_size` is global. Use shared checkpoint directories and restore all `rank<N>.pth` files together, with the same world size, model, recipe, and data.
 
 Vision-language checkpoints keep their conditional-generation architecture and vision tower on this path. They calibrate on text by default; `--calib_with_images` calibrates the full model on image-text samples split across ranks, and is required for a model whose forward needs images. The vision tower is quantized only if the recipe enables it. For Qwen3.5 (`qwen3_5`, `qwen3_5_moe`) mixed-format export, linear-attention QKV/Z and B/A projections retain their separate runtime-fusion groups. Weight AutoQuantize with FSDP2 remains experimental.
 
