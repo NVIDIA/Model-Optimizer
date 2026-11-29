@@ -23,7 +23,9 @@ from pathlib import Path
 from typing import Any
 
 import torch
+import transformers
 from autoquant_utils import _auto_quantize_hands_scores_between_runs
+from packaging.version import Version
 from transformers import AutoConfig
 
 from modelopt.recipe import load_recipe
@@ -185,6 +187,20 @@ def resolve_distribution(args) -> tuple[DistributionPlan, Any]:
             f"{plan!r}: auto_quantize.finalize_algorithm, --auto_quantize_format_shard and "
             "--auto_quantize_merge_shards run in one process; launch hf_ptq without torchrun "
             "and without --use_fsdp2."
+        )
+    if (
+        plan.is_expert_parallel
+        and Version(transformers.__version__) >= Version("5.16")
+        and getattr(args, "recipe", None) is not None
+        and getattr(load_recipe(args.recipe), "auto_quantize", None) is not None
+        and _calibration_methods(args) & {"gptq", "imatrix"}
+    ):
+        # Before the load, rather than where the search refuses the experts' DTensors after it.
+        raise NotImplementedError(
+            f"{plan!r}: a GPTQ or imatrix candidate rewrites the weights it searches, which an "
+            "expert-parallel load from transformers 5.16 holds as DTensors. Set "
+            "MODELOPT_EP_DEGREE=1 MODELOPT_FSDP_SIZE=1 if the whole model fits on each GPU, or run "
+            "in a single process."
         )
     if plan.world_size > 1 and not args.use_fsdp2 and "lsq" in _calibration_methods(args):
         # Its scale calibration is the algorithm it runs first, synced or refused as that one is,
