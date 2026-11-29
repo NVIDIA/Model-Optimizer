@@ -44,6 +44,7 @@ from torch.utils.data import DataLoader
 from transformers import AutoConfig, DeepseekV3Config, LlamaConfig
 
 import modelopt.torch.utils.distributed as dist
+from modelopt.recipe import load_recipe
 from modelopt.torch.models import get_spec
 from modelopt.torch.utils.distributed import DistributionPlan, ParallelState, set_distribution_plan
 from modelopt.torch.utils.moe import _EP_MIN_TRANSFORMERS, register_torch_a2a
@@ -327,6 +328,23 @@ def test_a_weight_rewriting_recipe_is_refused_before_an_expert_parallel_load(
     monkeypatch.setattr(autoquant_utils, "load_recipe", lambda _recipe: unfinalized)
     with pytest.raises(NotImplementedError, match="GPTQ or imatrix"):
         hf_ptq.resolve_distribution(_args(torchrun(world_size=2), recipe=recipe))
+
+
+def test_a_gptq_stage_before_a_kv_cache_search_is_admitted_on_an_expert_parallel_load(
+    hf_ptq, monkeypatch, torchrun
+):
+    """Before a KV-cache search, a recipe's fixed stage runs as PTQ, so its GPTQ is admitted on an
+    expert-parallel load as a PTQ recipe's is."""
+    monkeypatch.setenv("MODELOPT_EP_DEGREE", "2")
+    _serve(monkeypatch, hf_ptq, _deepseek_v3(n_routed_experts=8))
+    recipe = "general/auto_quantize/fp8_ptq_then_kv_fp8_nvfp4_cast_kl_div_at_5p4bits"
+    gptq = load_recipe("general/ptq/nvfp4_default-kv_none-gptq").quantize
+    gptq_stage = load_recipe(recipe).model_copy(update={"quantize": gptq})
+    monkeypatch.setattr(
+        importlib.import_module("example_utils"), "load_recipe", lambda _: gptq_stage
+    )
+    plan = hf_ptq.resolve_distribution(_args(torchrun(world_size=2), recipe=recipe))[0]
+    assert plan.is_expert_parallel
 
 
 @pytest.mark.parametrize(

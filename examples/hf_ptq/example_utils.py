@@ -182,19 +182,26 @@ def resolve_distribution(args) -> tuple[DistributionPlan, Any]:
             "--auto_quantize_merge_shards run in one process; launch hf_ptq without torchrun "
             "and without --use_fsdp2."
         )
+    search = (
+        getattr(load_recipe(args.recipe), "auto_quantize", None)
+        if getattr(args, "recipe", None) is not None
+        else None
+    )
     if (
         plan.is_expert_parallel
         and Version(transformers.__version__) >= Version("5.16")
-        and getattr(args, "recipe", None) is not None
-        and getattr(load_recipe(args.recipe), "auto_quantize", None) is not None
+        # A weight search calibrates the recipe's fixed stage with its candidates. Before a KV-cache
+        # search, whose candidates use max, that stage runs as PTQ, like a PTQ recipe.
+        and search is not None
+        and search.constraints.cost_model != "kv_cache"
         and _calibration_methods(args) & {"gptq", "imatrix"}
     ):
         # Before the load, rather than where the search refuses the experts' DTensors after it.
         raise NotImplementedError(
-            f"{plan!r}: a GPTQ or imatrix candidate rewrites the weights it searches, which an "
-            "expert-parallel load from transformers 5.16 holds as DTensors. Run GPTQ with "
-            "MODELOPT_EP_DEGREE=1 MODELOPT_FSDP_SIZE=1 if the whole model fits on each GPU, and "
-            "imatrix, or a model that does not fit, in a single process."
+            f"{plan!r}: GPTQ or imatrix calibration in the weight search rewrites the weights it "
+            "searches, which an expert-parallel load from transformers 5.16 holds as DTensors. Run "
+            "GPTQ with MODELOPT_EP_DEGREE=1 MODELOPT_FSDP_SIZE=1 if the whole model fits on each "
+            "GPU, and imatrix, or a model that does not fit, in a single process."
         )
     if plan.world_size > 1 and not args.use_fsdp2 and "lsq" in _calibration_methods(args):
         # Its scale calibration is the algorithm it runs first, synced or refused as that one is,
