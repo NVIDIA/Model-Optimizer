@@ -810,7 +810,11 @@ class AutoQuantizeKVSearcher(BaseSearcher):
             else torch.device("cpu")
         )
 
-    def _validate_distributed_state(self, signature: dict[str, Any]) -> None:
+    def _validate_distributed_state(
+        self, signature: dict[str, Any], error: Exception | None = None
+    ) -> None:
+        if error is not None and size() == 1:
+            raise error
         if size() == 1:
             return
         # A rank's file holds the K/V scales and scores every rank shares, and each rank checks the
@@ -823,6 +827,8 @@ class AutoQuantizeKVSearcher(BaseSearcher):
         ep_size = plan.ep_size if plan is not None else 1
 
         def rank_state() -> tuple:
+            if error is not None:
+                raise error
             shared_signature, expert_signature = _split_expert_quantizers(signature, experts)
             shared_checkpoint, expert_checkpoint = _split_expert_quantizers(
                 self.search_signature, experts
@@ -968,14 +974,20 @@ class AutoQuantizeKVSearcher(BaseSearcher):
         self._target_bits = target_bits
         layers = _eligible_layers(self.model, self.config["disabled_layers"])
         _validate_candidate_cost_geometry(self._candidates, layers)
+        # A rank failing to fingerprint the quantizers before the K/V ones raises in the cross-rank
+        # check, with the others, rather than leave them waiting in it.
+        try:
+            preceding, error = _preceding_quantizer_signature(self.model), None
+        except (TypeError, ValueError) as e:
+            preceding, error = [], e
         signature = _search_signature(
             self._candidates,
             layers,
             self.config["num_calib_steps"],
             self.config["num_score_steps"],
-            _preceding_quantizer_signature(self.model),
+            preceding,
         )
-        self._validate_distributed_state(signature)
+        self._validate_distributed_state(signature, error)
         if self.search_signature is not None and not _checkpoint_state_is_compatible(
             self.state_dict(), signature
         ):

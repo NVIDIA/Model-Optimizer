@@ -24,6 +24,7 @@ from _test_utils.torch.distributed.utils import bounded_collectives
 from _test_utils.torch.transformers_models import get_tiny_llama
 
 import modelopt.torch.quantization as mtq
+from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.utils import safe_load, safe_save
 
 
@@ -190,3 +191,37 @@ def test_distributed_kv_search_refuses_an_unwritable_rank_file_on_every_rank(
     tmp_path, cpu_dist_workers
 ):
     cpu_dist_workers.run(partial(_search_with_an_unwritable_rank_file, directory=tmp_path))
+
+
+def _search_with_a_scale_left_on_meta(rank, world_size):
+    torch.set_num_threads(1)
+    model = get_tiny_llama(num_attention_heads=2, num_key_value_heads=1)
+    mtq.quantize(model, mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG)
+    if rank == 1:  # a weight scale before the K/V quantizers that this rank never materialized
+        quantizer = next(
+            module
+            for module in model.modules()
+            if isinstance(module, TensorQuantizer) and getattr(module, "_amax", None) is not None
+        )
+        quantizer._amax = torch.empty_like(quantizer._amax, device="meta")
+    error, match = (
+        (ValueError, "meta-device")
+        if rank == 1
+        else (RuntimeError, "rank 1 failed to compute KV-cache AutoQuantize search state")
+    )
+    with bounded_collectives(), pytest.raises(error, match=match):
+        mtq.auto_quantize(
+            model,
+            constraints={"effective_bits": 8.0, "cost_model": "kv_cache"},
+            quantization_formats=_formats(),
+            data_loader=_batches()[rank::world_size],
+            forward_step=_logits,
+            num_calib_steps=2,
+            num_score_steps=2,
+            method="kl_div",
+            verbose=False,
+        )
+
+
+def test_distributed_kv_search_refuses_a_scale_one_rank_left_on_meta(cpu_dist_workers):
+    cpu_dist_workers.run(_search_with_a_scale_left_on_meta)
