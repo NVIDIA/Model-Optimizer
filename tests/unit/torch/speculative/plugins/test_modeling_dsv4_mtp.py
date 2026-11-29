@@ -16,6 +16,9 @@
 """Native DSV4 checkpoint loading and real decoder training on small CPU tensors."""
 
 import json
+import runpy
+import sys
+from pathlib import Path
 
 import pytest
 import torch
@@ -262,6 +265,14 @@ def test_native_export_reloads_trained_mtp_without_backbone(tmp_path, sharded, s
     source = tmp_path / "native"
     source.mkdir()
     write_dsv4_mtp_checkpoint(source, tied=not sharded, sharded=sharded, scale_dtype=scale_dtype)
+    f16_key = "mtp.0.enorm.weight"
+    f16_value = 1 + 2**-10
+    if sharded:
+        index_path = source / "model.safetensors.index.json"
+        index = json.loads(index_path.read_text())
+        index["weight_map"][f16_key] = "fp16.safetensors"
+        index_path.write_text(json.dumps(index))
+        save_file({f16_key: torch.ones(128, dtype=torch.float16)}, source / "fp16.safetensors")
     model = create_native_mtp_boost_model(source, mtp_use_torch_compile=False)
     if sharded:
         # FSDP2 saves trainable master weights in FP32 and keeps frozen state in BF16.
@@ -274,6 +285,7 @@ def test_native_export_reloads_trained_mtp_without_backbone(tmp_path, sharded, s
         model.eagle_module.decoder.mlp.experts.gate_up_proj.mul_(2)
         if sharded:
             model.eagle_module.hc_head.hc_scale.add_(1e-6)
+            model.eagle_module.enorm.weight.fill_(f16_value)
     checkpoint = tmp_path / "trained"
     model.save_pretrained(checkpoint, max_shard_size="32KB" if sharded else "5GB")
     if sharded:
@@ -296,6 +308,14 @@ def test_native_export_reloads_trained_mtp_without_backbone(tmp_path, sharded, s
                 if key.endswith(".scale"):
                     assert handle.get_tensor(key).dtype == scale_dtype
     weight_map = indexed_weight_map(output)
+    if sharded:
+        with safe_open(output / weight_map[f16_key], framework="pt") as handle:
+            torch.testing.assert_close(
+                handle.get_tensor(f16_key),
+                torch.full((128,), f16_value, dtype=torch.float16),
+                rtol=0,
+                atol=0,
+            )
     scale_key = "mtp.0.hc_head_scale"
     with safe_open(output / weight_map[scale_key], framework="pt") as handle:
         torch.testing.assert_close(
@@ -324,3 +344,92 @@ def test_native_export_reloads_trained_mtp_without_backbone(tmp_path, sharded, s
             incomplete_checkpoint, base_model=source, export_dir=tmp_path / "incomplete"
         )
     assert not (tmp_path / "incomplete").exists()
+
+
+@pytest.mark.parametrize(
+    "filename",
+    ["config.json", "model.safetensors.index.json", "model.safetensors", "indexed_shard"],
+)
+def test_native_export_rejects_external_training_files(tmp_path, filename):
+    source = tmp_path / "native"
+    source.mkdir()
+    write_dsv4_mtp_checkpoint(source)
+    model = create_native_mtp_boost_model(source)
+    checkpoint = tmp_path / "training"
+    sharded = filename in {"model.safetensors.index.json", "indexed_shard"}
+    shard_size = "32KB" if sharded else "5GB"
+    model.save_pretrained(checkpoint, max_shard_size=shard_size)
+    if filename == "indexed_shard":
+        filename = indexed_weight_map(checkpoint)["eagle_module.e_proj.weight"]
+    entry = checkpoint / filename
+    unrelated = tmp_path / "unrelated.txt"
+    unrelated.write_text("not a checkpoint file")
+    entry.unlink()
+    entry.symlink_to(unrelated)
+
+    output = tmp_path / "export"
+    with pytest.raises(ValueError, match="outside the checkpoint directory"):
+        export_speculative_decoding(checkpoint, base_model=source, export_dir=output)
+    assert not output.exists()
+
+
+def test_native_export_cli_rejects_external_config(tmp_path, monkeypatch):
+    checkpoint = tmp_path / "training"
+    checkpoint.mkdir()
+    unrelated = tmp_path / "unrelated.txt"
+    unrelated.write_text("not a checkpoint file")
+    (checkpoint / "config.json").symlink_to(unrelated)
+    output = tmp_path / "export"
+    script = (
+        Path(__file__).resolve().parents[5]
+        / "examples/speculative_decoding/scripts/export_hf_checkpoint.py"
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [str(script), "--model_path", str(checkpoint), "--export_path", str(output)],
+    )
+
+    with pytest.raises(ValueError, match="outside the checkpoint directory"):
+        runpy.run_path(str(script), run_name="__main__")
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("field", ["sliding_window", "rope_parameters"])
+def test_native_export_rejects_same_shape_config_mismatch(tmp_path, field):
+    source = tmp_path / "native"
+    source.mkdir()
+    write_dsv4_mtp_checkpoint(source)
+    model = create_native_mtp_boost_model(source)
+    checkpoint = tmp_path / "training"
+    model.save_pretrained(checkpoint)
+    config_path = checkpoint / "config.json"
+    config = json.loads(config_path.read_text())
+    if field == "sliding_window":
+        config["mtp_config"][field] *= 2
+    else:
+        config["mtp_config"][field]["main"]["rope_theta"] *= 2
+    config_path.write_text(json.dumps(config))
+
+    output = tmp_path / "export"
+    with pytest.raises(NativeMTPCheckpointError, match=field):
+        export_speculative_decoding(checkpoint, base_model=source, export_dir=output)
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("value", [float("nan"), torch.finfo(torch.bfloat16).max])
+def test_native_export_rejects_nonfinite_expert_weights(tmp_path, value):
+    source = tmp_path / "native"
+    source.mkdir()
+    write_dsv4_mtp_checkpoint(source)
+    model = create_native_mtp_boost_model(source)
+    with torch.no_grad():
+        model.eagle_module.decoder.mlp.experts.gate_up_proj[0, 0, 0] = value
+    checkpoint = tmp_path / "training"
+    model.save_pretrained(checkpoint)
+
+    output = tmp_path / "export"
+    with pytest.raises(NativeMTPCheckpointError, match=r"mtp\.0\.ffn\.experts\.0\.w1\.weight"):
+        export_speculative_decoding(checkpoint, base_model=source, export_dir=output)
+    assert not output.exists()
+    assert not list(tmp_path.glob(".mtp-export-*"))
