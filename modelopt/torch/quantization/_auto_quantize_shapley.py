@@ -574,7 +574,8 @@ class AutoQuantizeAumannShapleySearcher(_AutoQuantizeBackwardScoringSearcher):
         get_score, which uses the same fallback when a score module is a plain container. A
         routed expert's DP group holds only the ranks with the same experts, and its EP ranks
         score data of their own too, so a search over the experts alone reduces over one of
-        the model's dense modules instead.
+        the model's dense modules instead. An expert-parallel model always has one: the search
+        converts every dense linear, which then carries the state load_pretrained seeded.
         """
         hparams = self._configurable_hparams()
         modules = [
