@@ -41,7 +41,7 @@ from ._auto_quantize_cost import (
     get_auto_quantize_cost_model,
     normalize_auto_quantize_constraints,
 )
-from .algorithms import _save_together
+from .algorithms import _lockstep_batches, _save_together
 from .config import QuantizeConfig, QuantizerAttributeConfig
 from .conversion import set_quantizer_by_cfg
 from .nn import TensorQuantizer
@@ -868,29 +868,16 @@ class AutoQuantizeKVSearcher(BaseSearcher):
         all_reduce("KV-cache AutoQuantize search state", rank_state, refuse_unlike)
 
     def _batches(self, num_steps: int):
-        """Keep sharded-model forward schedules identical, including iterator exhaustion."""
-        iterator = iter(self.config["data_loader"])
-        sentinel = object()
-        world_size = size()
-        availability = (
-            torch.empty((), dtype=torch.int, device=self._collective_device)
-            if world_size > 1
-            else None
-        )
-        for _ in range(num_steps):
-            data = next(iterator, sentinel)
-            available = data is not sentinel
-            if availability is not None:
-                availability.fill_(available)
-                dist.all_reduce(availability)
-                if availability.item() not in (0, world_size):
-                    raise ValueError(
-                        "Distributed KV-cache AutoQuantize requires the same number of batches "
-                        "on every rank; use a distributed sampler with equal-length shards."
-                    )
-            if not available:
-                break
-            yield data
+        """Keep sharded-model forward schedules identical, including iterator exhaustion.
+
+        On several ranks, the ranks step together (``_lockstep_batches``): a loader failing on one
+        fails every rank.
+        """
+        data_loader = self.config["data_loader"]
+        if size() > 1:
+            yield from _lockstep_batches(data_loader, num_steps, "KV-cache AutoQuantize batch")
+        else:
+            yield from (batch for _, batch in zip(range(num_steps), data_loader))
 
     @property
     def _candidate_quantizer_map(
