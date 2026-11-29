@@ -466,10 +466,16 @@ DeepSeek-V4 support. This flow was validated with Transformers 5.14.1 and Accele
 1.15.0; it requires a newer Transformers build than this example's general
 `requirements.txt` permits. Use the DSV4-compatible build instead of that pin.
 
-Prepare a directory of `.pt` records without a batch dimension. Each record contains
-`input_ids` and `loss_mask` of shape `[seq_len]`, `target_mtp_hidden_states` of shape
-`[seq_len, hc_mult, hidden_size]`, and `target_lm_head_hidden_states` of shape
-`[seq_len, hidden_size]`.
+The standard EAGLE collectors omit the multi-stream state required by DSV4 MTP.
+Save one `.pt` record per sequence with `input_ids` and `loss_mask` of shape
+`[seq_len]`. Capture both tensors from the same target-model forward pass and
+remove the batch dimension before saving.
+
+- `target_mtp_hidden_states` is the output of the final backbone decoder block,
+  just before `hc_head` combines the streams. This is the native MTP recurrent
+  input, with shape `[seq_len, hc_mult, hidden_size]`.
+- `target_lm_head_hidden_states` is the output of the final normalization after
+  `hc_head`, immediately before `lm_head`. Its shape is `[seq_len, hidden_size]`.
 
 The [DSV4 recipe](../../modelopt_recipes/models/deepseek-ai/DeepSeek-V4-Pro/speculative_decoding/mtp_boost.yaml)
 sets up the feature mapping, LK loss, hidden-state mixing, and FSDP2. The adapter

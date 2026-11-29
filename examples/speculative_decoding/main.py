@@ -444,8 +444,14 @@ def _validate_native_mtp_resume(checkpoint, *, fsdp, output_dir=None):
     root = Path(checkpoint).resolve(strict=True)
     if output_dir is not None and not root.is_relative_to(Path(output_dir).resolve()):
         raise ValueError("Automatically selected checkpoint is outside output_dir.")
+    if fsdp:
+        required = ("pytorch_model_fsdp.bin", "optimizer.bin")
+    elif _is_hf_format_checkpoint(checkpoint) or (root / "pytorch_model.bin.index.json").is_file():
+        required = ("optimizer.pt",)
+    else:
+        raise ValueError(f"Native MTP resume requires Trainer model weights in {root}.")
     # Trainer can restore global_step even when it skips optimizer and scheduler restoration.
-    for name in ("optimizer.bin" if fsdp else "optimizer.pt", "scheduler.pt"):
+    for name in (*required, "scheduler.pt", "trainer_state.json"):
         if not (root / name).is_file():
             raise ValueError(f"Native MTP resume requires a regular file at {root / name}.")
     for entry in root.iterdir():

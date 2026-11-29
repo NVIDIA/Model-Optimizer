@@ -273,22 +273,26 @@ def test_native_mtp_dry_run_has_one_global_writer(main_mod, native_setup, monkey
 
 
 @pytest.mark.parametrize(
-    "artifact",
+    ("artifact", "automatic"),
     [
-        "trainer_state.json",
-        "optimizer.pt",
-        "rng_state_1.pth",
-        "model.safetensors.index.json",
-        "index_shard",
-        "auto_directory",
-        "fsdp_shards",
-        "missing_optimizer",
-        "missing_scheduler",
-        "directory_optimizer",
+        ("trainer_state.json", False),
+        ("optimizer.pt", False),
+        ("rng_state_1.pth", False),
+        ("model.safetensors.index.json", False),
+        ("index_shard", False),
+        ("auto_directory", True),
+        ("fsdp_shards", False),
+        ("missing_optimizer.pt", True),
+        ("missing_scheduler.pt", False),
+        ("directory_optimizer.pt", False),
+        ("missing_trainer_state.json", False),
+        ("directory_trainer_state.json", True),
+        ("missing_model.safetensors", True),
+        ("directory_model.safetensors", False),
     ],
 )
 def test_native_mtp_resume_rejects_invalid_artifacts(
-    main_mod, native_setup, tmp_path, monkeypatch, artifact
+    main_mod, native_setup, tmp_path, monkeypatch, artifact, automatic
 ):
     recipe, args = native_setup
     output = tmp_path / "output"
@@ -307,17 +311,15 @@ def test_native_mtp_resume_rejects_invalid_artifacts(
         (checkpoint / "model.safetensors.index.json").write_text(
             json.dumps({"weight_map": {"weight": "../../outside"}})
         )
-    elif artifact.startswith("missing_"):
-        (checkpoint / (artifact.removeprefix("missing_") + ".pt")).unlink()
-    elif artifact == "directory_optimizer":
-        (checkpoint / "optimizer.pt").unlink()
-        (checkpoint / "optimizer.pt").mkdir()
+    elif artifact.startswith(("missing_", "directory_")):
+        kind, name = artifact.split("_", 1)
+        (checkpoint / name).unlink()
+        if kind == "directory":
+            (checkpoint / name).mkdir()
     else:
         (checkpoint / artifact).unlink(missing_ok=True)
         (checkpoint / artifact).symlink_to(outside)
-    args.resume_from_checkpoint = (
-        None if artifact in ("auto_directory", "missing_optimizer") else str(checkpoint)
-    )
+    args.resume_from_checkpoint = None if automatic else str(checkpoint)
     monkeypatch.setattr(main_mod, "_parse_cli", lambda: ("unused", False, []))
     monkeypatch.setattr(main_mod, "load_recipe", lambda *a, **kw: recipe)
     monkeypatch.setattr(main_mod, "HfTrainingArguments", lambda **kw: args)
@@ -339,12 +341,14 @@ def test_native_mtp_resume_accepts_contained_shards(main_mod, tmp_path):
     )
     (checkpoint / "optimizer.pt").touch()
     (checkpoint / "scheduler.pt").touch()
+    (checkpoint / "trainer_state.json").write_text('{"global_step": 2}')
     # Explicit resume paths need not live under the new run's output directory.
     main_mod._validate_native_mtp_resume(checkpoint, fsdp=False)
-    # FSDP restores its optimizer from a different file.
+    # FSDP requires its full model state even when HF weights are present.
+    (checkpoint / "optimizer.bin").touch()
     with pytest.raises(ValueError):
         main_mod._validate_native_mtp_resume(checkpoint, fsdp=True)
-    (checkpoint / "optimizer.bin").touch()
+    (checkpoint / "pytorch_model_fsdp.bin").touch()
     main_mod._validate_native_mtp_resume(checkpoint, fsdp=True)
 
 

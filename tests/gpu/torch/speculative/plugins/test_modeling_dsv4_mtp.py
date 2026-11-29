@@ -189,6 +189,7 @@ def test_fsdp_preserves_fp32_controls_and_expert_selection(dist_workers):
 
 class _VerifyLauncherState(TrainerCallback):
     def on_train_begin(self, args, state, control, model=None, optimizer=None, **kwargs):
+        assert model.eagle_mix_hidden_states
         # All ranks gather, including the rank that constructed only meta parameters.
         weights = get_model_state_dict(
             model, options=StateDictOptions(full_state_dict=True, cpu_offload=True)
@@ -246,14 +247,17 @@ def test_native_mtp_launcher_save_resume(tmp_path):
     offline = tmp_path / "offline"
     offline.mkdir()
     generator = torch.Generator().manual_seed(71)
+    seq_len = 257  # HSM rounds recompute activations during backward above 256 tokens.
     for index in range(8):
         torch.save(
             {
-                "input_ids": torch.randint(0, len(tokenizer), (32,), generator=generator),
-                "loss_mask": torch.ones(32, dtype=torch.long),
-                "target_mtp_hidden_states": torch.randn(32, 2, 128, generator=generator).bfloat16(),
+                "input_ids": torch.randint(0, len(tokenizer), (seq_len,), generator=generator),
+                "loss_mask": torch.ones(seq_len, dtype=torch.long),
+                "target_mtp_hidden_states": torch.randn(
+                    seq_len, 2, 128, generator=generator
+                ).bfloat16(),
                 "target_lm_head_hidden_states": torch.randn(
-                    32, 128, generator=generator
+                    seq_len, 128, generator=generator
                 ).bfloat16(),
             },
             offline / f"{index}.pt",
@@ -281,7 +285,7 @@ def test_native_mtp_launcher_save_resume(tmp_path):
         f"data.offline_data_path={offline}",
         f"training.output_dir={output}",
         "training.save_steps=2",
-        "training.training_seq_len=32",
+        f"training.training_seq_len={seq_len}",
         "training.dataloader_num_workers=0",
         "training.warmup_steps=0",
         "training.learning_rate=0.001",
