@@ -606,11 +606,22 @@ class _MegatronParallelLinear(_ParallelLinear):
             return
         saved = state.get("modelopt_quantizer_state") or {}
         names = {name for _, _, name in self._weight_quantizer_leaves()}
-        # Experts' quantizers are saved per EP rank, so another size may have experts this rank lacks.
-        experts = any(re.fullmatch(r"weight_quantizer\.\d+", name) for name in names)
+        # Grouped experts' quantizers are saved per EP rank, so another EP size may save experts this
+        # rank doesn't hold, each with a quantizer like those this rank's experts have.
+        held = {}
+        if isinstance(self.weight_quantizer, GroupedQuantizer):
+            for name in names:
+                expert = re.match(r"weight_quantizer\.(\d+)(.*)", name)
+                if expert:
+                    held.setdefault(expert[1], set()).add(expert[2])
         for name, substate in saved.items():
             if pin_names(substate) and name not in names:
-                if not (experts and re.match(r"weight_quantizer\.\d+", name)):
+                expert = re.match(r"weight_quantizer\.(\d+)(.*)", name)
+                if not (
+                    expert
+                    and expert[1] not in held
+                    and any(expert[2] in leaves for leaves in held.values())
+                ):
                     raise ValueError(
                         f"This checkpoint has GGML pins in {name}, which this quantized model "
                         "doesn't have (e.g. it was quantized with another recipe), so they wouldn't "
@@ -826,6 +837,15 @@ class _QuantMegatronMLP(_MegatronMLP):
         ):
             return False
         return super()._is_swiglu_state(key, sharded_tensor)
+
+    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
+        sharded_state_dict = super().sharded_state_dict(prefix, sharded_offsets, metadata)
+        # A checkpoint's layout plans one load: the next plan (e.g. a save after that load failed)
+        # writes the module's own state in its own layout.
+        forget = getattr(self.linear_fc1, "modelopt_forget_checkpoint_layout", None)
+        if callable(forget):
+            forget()
+        return sharded_state_dict
 
     def _forces_singleton_local_shards(self) -> bool:
         # A shared expert plans its other state as unconverted, with the caller's setting.

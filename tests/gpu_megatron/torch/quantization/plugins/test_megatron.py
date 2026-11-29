@@ -2074,7 +2074,7 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
     assert any(name.endswith("linear_fc1") for name in expected)
     target = _gpt_model_provider(tp_size=size, hidden_size=512, activation_func="swiglu")
     # Loaded twice into the same model: the second load reads the checkpoint's layout again.
-    for i in range(1 if regular else 2):
+    for i in range(1 if regular else 3 if loader == "mbridge" else 2):
         if i:
             # Cleared in place, so the checks see what the next load wrote.
             for module in target.modules():
@@ -2084,7 +2084,7 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
                         module._quantizer_cache = None
         if regular:
             target = mto.restore(target, tmp_path / f"rank{rank}.pth")
-        elif loader == "mbridge":
+        elif loader == "mbridge" and i < 2:
             from modelopt.torch.utils.plugins.mbridge import load_modelopt_megatron_checkpoint
 
             # The second load, into the converted model, loads its weights only.
@@ -2093,6 +2093,12 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
                 str(tmp_path / "weights" if i else tmp_path),
                 restore_modelopt_state=i == 0,
             )
+        elif loader == "mbridge":
+            from modelopt.torch.utils.plugins.mbridge import read_megatron_checkpoint_layout
+
+            # As distill.py does before Megatron-Bridge's own loader resumes the quantized student.
+            read_megatron_checkpoint_layout([target], str(tmp_path / "weights"))
+            target = load_distributed_checkpoint(tmp_path / "weights", target)
         else:
             # Into a converted model, the restore only reads the layout: it loads no state.
             with (
@@ -2107,26 +2113,14 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
         for name, weight in expected.items():
             assert torch.equal(restored[name], weight), name
     if loader == "sharded":
-        # A weight load that fails once the layout is read leaves a checkpoint to save whose
-        # layout marker says how its pins are written.
+        # A weight load that fails after its plan is built leaves the model saving its own pins in
+        # its own layout: saved right after, it loads at another TP size, e.g. TP=1 to export it.
         restore_sharded_modelopt_state([target], tmp_path)
         with (
             patch.object(target, "load_state_dict", side_effect=RuntimeError("weight load")),
             pytest.raises(RuntimeError, match="weight load"),
         ):
             load_distributed_checkpoint(tmp_path, target)
-        resaved = tmp_path / "resaved"
-        resaved.mkdir(exist_ok=True)
-        save_distributed_checkpoint(resaved, target)
-        save_sharded_modelopt_state([target], resaved)
-        target = _gpt_model_provider(tp_size=size, hidden_size=512, activation_func="swiglu")
-        restore_sharded_modelopt_state([target], resaved)
-        target = load_distributed_checkpoint(resaved, target)
-        restored = _pinned_effective_weights(target)
-        assert restored.keys() == expected.keys()
-        for name, weight in expected.items():
-            assert torch.equal(restored[name], weight), name
-        # Saved again, it loads at another TP size, e.g. TP=1 to export it.
         whole = _whole_pinned_effective_weights(target, size, gated=True)
         migrated = tmp_path / "migrated"
         migrated.mkdir(exist_ok=True)
@@ -2308,6 +2302,29 @@ def _test_ggml_payload_tp_reshard_rejected(tmp_path, case, rank, size):
 def test_ggml_payload_tp_reshard_rejected(dist_workers_size_2, tmp_path, case):
     """GGML pins that can't be loaded fail at restore instead of loading misplaced blocks."""
     dist_workers_size_2.run(partial(_test_ggml_payload_tp_reshard_rejected, tmp_path, case))
+
+
+def _test_ggml_pins_of_a_missing_chain_stage_rejected(rank, size):
+    initialize_for_megatron(tensor_model_parallel_size=1, seed=SEED)
+    model = _gpt_model_provider(tp_size=1)
+    config = copy.deepcopy(mtq.INT8_DEFAULT_CFG)
+    for entry in config["quant_cfg"]:
+        if entry.get("quantizer_name") == "*weight_quantizer":
+            entry["cfg"] = [entry["cfg"]]  # A one-member chain: weight_quantizer.0
+    mtq.quantize(model, config, get_forward(model))
+    linear = model.decoder.layers[0].mlp.linear_fc2
+    saved = {name: {} for _, _, name in linear._weight_quantizer_leaves()}
+    # Saved from an INT8 + GGML chain: its pins are at weight_quantizer.1, which isn't an expert.
+    pin = {"buffers": {f"{PINNED_PAYLOAD_PREFIX}iq2_xs": {"shape": (1, 1, 74)}}}
+    saved["weight_quantizer.1"] = {"_pytorch_state_metadata": pin}
+    state = {"modelopt_quantizer_state": saved, "modelopt_swiglu_ggml_pins": True}
+    with pytest.raises(ValueError, match="doesn't have"):
+        linear.modelopt_read_checkpoint_layout(state, check_only=True)
+
+
+def test_ggml_pins_of_a_missing_chain_stage_rejected(dist_workers_size_1):
+    """Pins of a chain stage a converted model lacks are rejected, not taken for another expert's."""
+    dist_workers_size_1.run(_test_ggml_pins_of_a_missing_chain_stage_rejected)
 
 
 @pytest.mark.parametrize("ep_size", [1, 2])

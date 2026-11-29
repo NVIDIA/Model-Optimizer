@@ -32,6 +32,7 @@ from megatron.bridge.training.post_training.checkpointing import (
     has_modelopt_state,
     load_modelopt_state,
 )
+from megatron.bridge.training.utils.checkpoint_utils import checkpoint_exists
 from megatron.bridge.utils.instantiate_utils import register_allowed_target_prefix
 from megatron.core.models.gpt import GPTModel
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
@@ -68,6 +69,7 @@ __all__ = [
     "is_vlm_config",
     "load_mbridge_model_from_hf",
     "load_modelopt_megatron_checkpoint",
+    "read_megatron_checkpoint_layout",
     "set_moe_expert_layout",
     "use_moe_grouped_gemm",
 ]
@@ -261,6 +263,34 @@ def _checkpoint_keys(checkpoint_path: str) -> list[str]:
     return list(FileSystemReader(checkpoint_path).read_metadata().state_dict_metadata)
 
 
+def _language_model_only(model: list[MegatronModule], checkpoint_keys: list[str]) -> bool:
+    """Whether a VLM ``model``'s checkpoint holds its language model only, at the root."""
+    # ``distill.py`` distills a VLM's language model only. Keyed off the same ``language_model.``
+    # prefix ``get_language_model`` navigates, so a renamed vision tower cannot make a full-VLM
+    # checkpoint look language-model-only.
+    return any(get_language_model(m)[1] for m in unwrap_model(model)) and not any(
+        key.startswith("language_model.") for key in checkpoint_keys
+    )
+
+
+def read_megatron_checkpoint_layout(model: list[MegatronModule], megatron_path: str) -> None:
+    """Have quantized ``model`` plan its next load in the layout of the checkpoint at ``megatron_path``.
+
+    Its modules read the layout from the checkpoint's extra state, restoring nothing, for one
+    ``sharded_state_dict()``. Megatron-Bridge's own loaders skip this read for a quantized model,
+    e.g. when resuming from ``megatron_path``, so call it before.
+    """
+    if not checkpoint_exists(megatron_path):
+        return
+    checkpoint_path = _get_modelopt_checkpoint_path(megatron_path)
+    if _language_model_only(model, _checkpoint_keys(checkpoint_path)):
+        model = [get_language_model(m)[0] for m in unwrap_model(model)]
+    chunks = unwrap_model(model)
+    if len(chunks) > 1:
+        raise ValueError("Virtual pipeline parallelism is not supported.")
+    _read_checkpoint_layout(chunks[0], checkpoint_path, prefix="")
+
+
 def load_modelopt_megatron_checkpoint(
     model: list[MegatronModule], megatron_path: str, restore_modelopt_state: bool = True
 ) -> list[MegatronModule]:
@@ -281,17 +311,11 @@ def load_modelopt_megatron_checkpoint(
     # _load_model_weights_from_checkpoint does not resolve the latest iter_* directory, so resolve it explicitly
     checkpoint_path = _get_modelopt_checkpoint_path(megatron_path)
 
-    # ``distill.py`` distills a VLM's language model only, so its checkpoint holds the language
-    # model at the root and must be loaded into ``.language_model``, not the full VLM wrapper.
-    # Keyed off the same ``language_model.`` prefix ``get_language_model`` navigates, so a renamed
-    # vision tower cannot make a full-VLM checkpoint look language-model-only.
+    # ``distill.py`` distills a VLM's language model only: load such a checkpoint into it.
     checkpoint_keys = _checkpoint_keys(checkpoint_path)
-    unwrapped_model = unwrap_model(model)
-    if any(get_language_model(m)[1] for m in unwrapped_model) and not any(
-        key.startswith("language_model.") for key in checkpoint_keys
-    ):
+    if _language_model_only(model, checkpoint_keys):
         print_rank_0("Language-model-only checkpoint: loading into the VLM's `.language_model`.")
-        model = [get_language_model(m)[0] for m in unwrapped_model]
+        model = [get_language_model(m)[0] for m in unwrap_model(model)]
 
     # The expert layout is baked into the checkpoint and the two layouts use different key names,
     # so a model built with the other one would load its experts as random init: the load is
@@ -327,12 +351,8 @@ def load_modelopt_megatron_checkpoint(
     # has_modelopt_state / load_modelopt_state resolves the latest iter_* directory
     chunks = unwrap_model(model)
     if mto.ModeloptStateManager.is_converted(chunks[0]):
-        # Already converted (e.g. loaded into before), which Megatron-Bridge's restore skips: its
-        # modules still read how this checkpoint laid out their state, restoring none of it. The
-        # layout is in the checkpoint's extra state, with or without a modelopt_state.
-        if len(chunks) > 1:
-            raise ValueError("Virtual pipeline parallelism is not supported.")
-        _read_checkpoint_layout(chunks[0], checkpoint_path, prefix="")
+        # Already converted (e.g. loaded into before), which Megatron-Bridge's restore skips.
+        read_megatron_checkpoint_layout(model, megatron_path)
     elif restore_modelopt_state:
         if has_modelopt_state(megatron_path):
             load_modelopt_state(model, megatron_path)

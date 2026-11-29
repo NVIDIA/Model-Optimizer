@@ -89,6 +89,7 @@ from modelopt.torch.utils.mlflow import Tool, masked_args
 from modelopt.torch.utils.plugins.mbridge import (
     is_vlm_config,
     load_modelopt_megatron_checkpoint,
+    read_megatron_checkpoint_layout,
     set_moe_expert_layout,
     use_moe_grouped_gemm,
 )
@@ -839,6 +840,9 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
                 # keep the quantizers across the QAD checkpoint's save / restore. Resuming from a
                 # language-model-only checkpoint already restores it there.
                 ModeloptStateManager.transfer_state_dict(student, student.language_model)
+            # Megatron-Bridge's resume from checkpoint_dir skips the layout read for the now
+            # quantized student; read it here (e.g. for a run saved before an upgrade).
+            read_megatron_checkpoint_layout([student], checkpoint_dir)
             return model_chunks
 
         distill_provider.register_pre_wrap_hook(_restore_student_hook, prepend=True)
