@@ -2346,19 +2346,32 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
     register_torch_a2a()
     model = _sharded_like_the_expert_parallel_load(_tiny_qwen3_moe("torch_a2a"), size)
     # Rank 0 alone handed the model without the mesh its experts are sharded over, with that mesh's
-    # ranks in another order or over another communicator, with its experts naming a group of rank 0
-    # alone as their expert-parallel group, or with an expert projection of the same size sharded on
-    # its second dim over the same mesh.
+    # ranks in another order or over another communicator, with an expert projection on another
+    # communicator of the same ranks, with no distribution plan recorded, with its experts naming a
+    # group of rank 0 alone as their expert-parallel group, or with an expert projection of the same
+    # size sharded on its second dim over the same mesh.
     own_group = torch.distributed.new_group(ranks=[0]) if fault == "own_ep_group" else None
     other_mesh = {
         "reordered_mesh": lambda: DeviceMesh("cpu", torch.arange(size).flip(0)),
         "mesh_over_another_communicator": lambda: DeviceMesh.from_group(
             torch.distributed.new_group(), "cpu"
         ),
+        "expert_over_another_communicator": lambda: DeviceMesh.from_group(
+            torch.distributed.new_group(), "cpu"
+        ),
     }.get(fault, lambda: None)()
     experts = model.model.layers[0].mlp.experts
     if rank == 0 and fault == "no_mesh":
         del model._device_mesh
+    elif rank == 0 and fault == "expert_over_another_communicator":
+        # The same shard on the other mesh, not wrapped in a Parameter: its detach would take
+        # DTensor's sharding cache, which keys meshes by their ranks, and hand back the model's mesh.
+        weight = experts.gate_up_proj
+        experts._parameters["gate_up_proj"] = DTensor.from_local(
+            weight.to_local(), other_mesh, weight.placements, run_check=False
+        )
+    elif rank == 0 and fault == "no_plan":
+        delattr(model, "_modelopt_distribution_plan")
     elif rank == 0 and other_mesh is not None:
         model._device_mesh = other_mesh
     elif rank == 0 and fault == "own_ep_group":
@@ -2376,8 +2389,11 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
     }
     forward_step, constraints = (lambda model, batch: model(**batch)), {"effective_bits": 8.0}
     input_ids = torch.randint(0, 64, (2, 8), generator=torch.Generator().manual_seed(rank))
-    if fault == "mesh_over_another_communicator":  # refused by the ranks' comparison, on every rank
+    # The ranks' comparison refuses a communicator or a plan of rank 0's own on every rank.
+    if fault.endswith("over_another_communicator"):
         error, match = ValueError, "different communicators"
+    elif fault == "no_plan":
+        error, match = ValueError, "different distribution plans"
     elif rank == 1:
         error, match = RuntimeError, "rank 0 failed to compute"
     elif fault == "no_mesh":
@@ -2413,6 +2429,8 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
         "no_mesh",
         "reordered_mesh",
         "mesh_over_another_communicator",
+        "expert_over_another_communicator",
+        "no_plan",
         "own_ep_group",
         "expert_on_another_dim",
     ],
@@ -2422,12 +2440,30 @@ def test_expert_parallel_search_refused_on_one_rank_raises_on_every_rank(
     cpu_dist_workers, method, fault
 ):
     """A rank whose model lacks the mesh its experts are sharded over or holds it in another rank
-    order or over another communicator, whose experts name other groups, or whose experts are
-    sharded on another dim, fails the weight search on every rank before any converts its model."""
+    order or over another communicator, holds an expert projection on another communicator, records
+    no plan, whose experts name other groups, or whose experts are sharded on another dim, fails the
+    weight search on every rank before any converts its model."""
     transformers = pytest.importorskip("transformers")
     if Version(transformers.__version__) < Version("5.16"):
         pytest.skip("transformers' expert-parallel load shards the experts as DTensors from 5.16")
     cpu_dist_workers.run(_test_search_refused_on_one_rank, method=method, fault=fault)
+
+
+def _test_aumann_shapley_totals_over_an_expert_parallel_world(rank, size):
+    # Under a recorded expert-parallel plan each rank scores a batch of its own, also when no module
+    # the search reaches carries a parallel state: the loss and token totals sum over every rank.
+    model = torch.nn.Linear(4, 4)
+    set_distribution_plan(model, DistributionPlan(size, ep_size=size))
+    searcher = AutoQuantizeAumannShapleySearcher()
+    searcher.model = model
+    total = sum(range(1, size + 1))
+    with bounded_collectives():
+        assert searcher._reduce_loss_scalar(float(rank + 1)) == total
+        assert searcher._reduce_token_count(rank + 1) == total
+
+
+def test_aumann_shapley_totals_over_an_expert_parallel_world(cpu_dist_workers):
+    cpu_dist_workers.run(_test_aumann_shapley_totals_over_an_expert_parallel_world)
 
 
 def _test_batches_unequal_on_one_rank(rank, size):
