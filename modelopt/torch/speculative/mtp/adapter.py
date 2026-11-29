@@ -82,6 +82,11 @@ class NativeMTPAdapter(ABC):
         return create_mtp_model(mtp, base_model, config)
 
     @classmethod
+    def validate_export_config(cls, mtp: nn.Module, training_config: dict) -> None:
+        """Reject training settings incompatible with the native deployment configuration."""
+        raise NotImplementedError(f"Native checkpoint export is not implemented for {cls.name}")
+
+    @classmethod
     def export_tensors(cls, model_path, mtp, state, *, device):
         """Yield native ``(name, tensor)`` pairs from lazy training-checkpoint slices.
 
