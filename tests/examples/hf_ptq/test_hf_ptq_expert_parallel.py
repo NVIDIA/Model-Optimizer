@@ -309,6 +309,26 @@ def test_an_auto_quantize_recipe_is_admitted_on_the_routes_this_script_adds(
     assert plan.is_expert_parallel == (env.get("MODELOPT_EP_DEGREE") == "2")
 
 
+def test_a_weight_rewriting_recipe_is_refused_before_an_expert_parallel_load(
+    hf_ptq, monkeypatch, torchrun
+):
+    """From transformers 5.16 the expert-parallel load holds the experts as DTensors, which a GPTQ
+    or imatrix candidate cannot rewrite, so the run refuses before the load, not after it."""
+    if Version(transformers.__version__) < Version("5.16"):
+        pytest.skip("the expert-parallel load holds the experts as DTensors from transformers 5.16")
+    monkeypatch.setenv("MODELOPT_EP_DEGREE", "2")
+    _serve(monkeypatch, hf_ptq, _deepseek_v3(n_routed_experts=8))
+    recipe = "models/Qwen/Qwen3.6-35B-A3B/auto_quantize/iq2_gptq_nvfp4_fp8_experts_at_2p75bits"
+    # Its GPTQ and imatrix candidates alone, without the finalize step a multi-rank run refuses.
+    autoquant_utils = importlib.import_module("autoquant_utils")
+    searched = autoquant_utils.load_recipe(recipe)
+    search = searched.auto_quantize.model_copy(update={"finalize_algorithm": None})
+    unfinalized = searched.model_copy(update={"auto_quantize": search})
+    monkeypatch.setattr(autoquant_utils, "load_recipe", lambda _recipe: unfinalized)
+    with pytest.raises(NotImplementedError, match="GPTQ or imatrix"):
+        hf_ptq.resolve_distribution(_args(torchrun(world_size=2), recipe=recipe))
+
+
 @pytest.mark.parametrize(
     ("world_size", "use_fsdp2"),
     [(2, False), (2, True), (1, False)],
