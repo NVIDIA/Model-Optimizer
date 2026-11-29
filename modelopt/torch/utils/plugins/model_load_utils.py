@@ -3063,7 +3063,7 @@ def load_and_prepare_ep(
     dequantizes as they load, on 5.8 or later. A refusal on any rank -- of its transformers, the
     config, the checkpoint, its GPU, or in the load -- raises on every rank. In the load that rests
     on ``from_pretrained`` running no collective, as transformers' expert-parallel load does not on
-    5.7 through 5.18.
+    5.7 through 5.23.
 
     With ``plan.dense == "fsdp"`` the dense part is FSDP2-sharded over the ``ep`` group instead,
     each rank loading only its shard: for a model whose dense part does not fit one GPU. A block-FP8
