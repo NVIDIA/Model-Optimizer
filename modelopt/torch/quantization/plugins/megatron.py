@@ -16,11 +16,12 @@
 """Support quantization for megatron linear layers."""
 
 import ast
+import importlib
 import inspect
 import re
 import textwrap
 import types
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from functools import cache, partial
 from typing import Any
 
@@ -95,6 +96,19 @@ try:
     HAS_GDN = True
 except ImportError:
     HAS_GDN = False
+
+
+def _in_proj_split_mixers() -> tuple[type, ...]:
+    """The Megatron mixers that save their ``in_proj`` weight split by component."""
+    mixers = []
+    for module, name in [
+        ("megatron.core.ssm.mamba_mixer", "MambaMixer"),
+        ("megatron.core.ssm.gated_delta_net.common", "_GDNBase"),
+        ("megatron.core.ssm.gated_delta_product", "GatedDeltaProductMixer"),
+    ]:
+        with suppress(ImportError, AttributeError):
+            mixers.append(getattr(importlib.import_module(module), name))
+    return tuple(mixers)
 
 
 __all__ = []
@@ -498,7 +512,12 @@ def megatron_replace_quant_module_hook(model: torch.nn.Module):
             if isinstance(module, Attention):
                 _configure_attention_for_kv_cache_quant(module)
 
+    in_proj_split_mixers = _in_proj_split_mixers()
     for name, module in model.named_modules():
+        if isinstance(module, in_proj_split_mixers) and hasattr(module, "in_proj"):
+            # Known before any restore reads the load plan (Megatron-LM's doesn't): see
+            # _MegatronParallelLinear._check_pin_reshard.
+            module.in_proj._modelopt_weight_factory = True
         if isinstance(module, MegatronModule):
             if "vision_model" not in name:
                 # We only enable hetereogenous_dist_checkpoint for language model, vision model is not quantized
@@ -577,11 +596,21 @@ class _MegatronParallelLinear(_ParallelLinear):
             )
         # Pins are sharded plainly, or like a gated linear_fc1's weight; not like one Megatron
         # splits by component (e.g. a Mamba or GatedDeltaNet in_proj).
-        if getattr(self, "_modelopt_weight_factory", False) and not gated_fc1:
+        weight_factory = getattr(self, "_modelopt_weight_factory", None)
+        if weight_factory and not gated_fc1:
             raise ValueError(
                 "GGML pins can't be loaded at another tensor-parallel size here: Megatron shards "
                 "this layer's weight by component. Load the checkpoint at the tensor-parallel "
                 "size it was saved at."
+            )
+        if weight_factory is None and not gated_fc1:
+            # Set by ModelOpt's restore from the load plan; another restore (e.g. Megatron-LM's)
+            # doesn't say how Megatron shards the weight.
+            raise ValueError(
+                "GGML pins can't be loaded at another tensor-parallel size through this restore, "
+                "which doesn't say how Megatron shards this layer's weight. Restore with ModelOpt's "
+                "restore_sharded_modelopt_state, or at the tensor-parallel size the checkpoint was "
+                "saved at."
             )
         for weight, quantizer in unfit:
             check_pin_blocks(quantizer, weight, sharded_blocks=self._is_row_parallel)
@@ -606,22 +635,16 @@ class _MegatronParallelLinear(_ParallelLinear):
             return
         saved = state.get("modelopt_quantizer_state") or {}
         names = {name for _, _, name in self._weight_quantizer_leaves()}
+        grouped = isinstance(self.weight_quantizer, GroupedQuantizer)
         # Grouped experts' quantizers are saved per EP rank, so another EP size may save experts this
-        # rank doesn't hold, each with a quantizer like those this rank's experts have.
-        held = {}
-        if isinstance(self.weight_quantizer, GroupedQuantizer):
-            for name in names:
-                expert = re.match(r"weight_quantizer\.(\d+)(.*)", name)
-                if expert:
-                    held.setdefault(expert[1], set()).add(expert[2])
+        # rank doesn't hold, pinned like the experts it holds.
+        experts = {n: re.match(r"weight_quantizer\.(\d+)(.*)", n) for n in saved if grouped}
+        held = {e[1] for n in names if grouped and (e := re.match(r"weight_quantizer\.(\d+)", n))}
+        held_pins = {e[2] for n, e in experts.items() if e and e[1] in held and pin_names(saved[n])}
         for name, substate in saved.items():
             if pin_names(substate) and name not in names:
-                expert = re.match(r"weight_quantizer\.(\d+)(.*)", name)
-                if not (
-                    expert
-                    and expert[1] not in held
-                    and any(expert[2] in leaves for leaves in held.values())
-                ):
+                expert = experts.get(name)
+                if not (expert and expert[1] not in held and expert[2] in held_pins):
                     raise ValueError(
                         f"This checkpoint has GGML pins in {name}, which this quantized model "
                         "doesn't have (e.g. it was quantized with another recipe), so they wouldn't "
@@ -629,8 +652,10 @@ class _MegatronParallelLinear(_ParallelLinear):
                     )
         leaves = []
         for weight, leaf, name in self._weight_quantizer_leaves():
-            # Saved per EP rank, as in quant_module_set_extra_state.
-            substate = saved.get(name, saved.get(re.sub(r"(weight_quantizer)\.\d+", r"\1.0", name)))
+            substate = saved.get(name)
+            if substate is None and grouped:
+                # Experts are alike: one this rank holds that the saved EP rank didn't, as expert 0.
+                substate = saved.get(re.sub(r"(weight_quantizer)\.\d+", r"\1.0", name))
             if substate is None:
                 continue
             # The load only fills the pins this module already has.
@@ -668,6 +693,9 @@ class _MegatronParallelLinear(_ParallelLinear):
         return False
 
     def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
+        if not getattr(self, "_modelopt_gated_fc1", False):
+            # Only a gated linear_fc1's keys follow a checkpoint's layout, in its MLP's plan.
+            self.modelopt_forget_checkpoint_layout()
         # Ensure metadata has dp_cp_group to avoid None subscript errors
         metadata = ensure_metadata_has_dp_cp_group(metadata)
 

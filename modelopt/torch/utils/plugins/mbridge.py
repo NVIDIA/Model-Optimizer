@@ -32,7 +32,7 @@ from megatron.bridge.training.post_training.checkpointing import (
     has_modelopt_state,
     load_modelopt_state,
 )
-from megatron.bridge.training.utils.checkpoint_utils import checkpoint_exists
+from megatron.bridge.training.utils.checkpoint_utils import is_checkpoint_iteration_directory
 from megatron.bridge.utils.instantiate_utils import register_allowed_target_prefix
 from megatron.core.models.gpt import GPTModel
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
@@ -276,19 +276,20 @@ def _language_model_only(model: list[MegatronModule], checkpoint_keys: list[str]
 def read_megatron_checkpoint_layout(model: list[MegatronModule], megatron_path: str) -> None:
     """Have quantized ``model`` plan its next load in the layout of the checkpoint at ``megatron_path``.
 
-    Its modules read the layout from the checkpoint's extra state, restoring nothing, for one
-    ``sharded_state_dict()``. Megatron-Bridge's own loaders skip this read for a quantized model,
-    e.g. when resuming from ``megatron_path``, so call it before.
+    Megatron-Bridge's and Megatron-LM's own loaders skip ModelOpt's restore for a quantized model, so
+    they plan its keys in the model's own layout. Call this immediately before such a load, e.g.
+    Megatron-Bridge's resume from ``megatron_path``: each module reads the checkpoint's layout from
+    its extra state, restoring nothing, for the next ``sharded_state_dict()`` only, so no other may
+    run in between. If that load fails before building its plan, the next plan, e.g. a save's,
+    uses the checkpoint's layout instead.
     """
-    if not checkpoint_exists(megatron_path):
-        return
     checkpoint_path = _get_modelopt_checkpoint_path(megatron_path)
+    if not is_checkpoint_iteration_directory(checkpoint_path):
+        return
     if _language_model_only(model, _checkpoint_keys(checkpoint_path)):
         model = [get_language_model(m)[0] for m in unwrap_model(model)]
-    chunks = unwrap_model(model)
-    if len(chunks) > 1:
-        raise ValueError("Virtual pipeline parallelism is not supported.")
-    _read_checkpoint_layout(chunks[0], checkpoint_path, prefix="")
+    for chunk in unwrap_model(model):
+        _read_checkpoint_layout(chunk, checkpoint_path, prefix="")
 
 
 def load_modelopt_megatron_checkpoint(
@@ -350,24 +351,25 @@ def load_modelopt_megatron_checkpoint(
     # Restore the ModelOpt state before loading weights.
     # has_modelopt_state / load_modelopt_state resolves the latest iter_* directory
     chunks = unwrap_model(model)
-    if mto.ModeloptStateManager.is_converted(chunks[0]):
-        # Already converted (e.g. loaded into before), which Megatron-Bridge's restore skips.
-        read_megatron_checkpoint_layout(model, megatron_path)
-    elif restore_modelopt_state:
-        if has_modelopt_state(megatron_path):
-            load_modelopt_state(model, megatron_path)
-        elif any("_quantizer." in key for key in checkpoint_keys):
-            # The quantizers cannot be rebuilt without the state, and the loader ignores the
-            # leftover amax tensors, so the model would silently load unquantized.
-            raise RuntimeError(
-                f"{megatron_path} holds quantizer tensors but no restorable ModelOpt state. "
-                "The state was dropped when the checkpoint was written -- re-run the step that "
-                "produced it."
-            )
     try:
+        if mto.ModeloptStateManager.is_converted(chunks[0]):
+            # Already converted (e.g. loaded into before): Megatron-Bridge's restore skips the read.
+            for chunk in chunks:
+                _read_checkpoint_layout(chunk, checkpoint_path, prefix="")
+        elif restore_modelopt_state:
+            if has_modelopt_state(megatron_path):
+                load_modelopt_state(model, megatron_path)
+            elif any("_quantizer." in key for key in checkpoint_keys):
+                # The quantizers cannot be rebuilt without the state, and the loader ignores the
+                # leftover amax tensors, so the model would silently load unquantized.
+                raise RuntimeError(
+                    f"{megatron_path} holds quantizer tensors but no restorable ModelOpt state. "
+                    "The state was dropped when the checkpoint was written -- re-run the step that "
+                    "produced it."
+                )
         _load_model_weights_from_checkpoint(checkpoint_path, model)
     finally:
-        # Also if the load fails: a save then writes the model's own layout, not the checkpoint's.
+        # Also if anything failed before the load's plan: a save then writes the model's own layout.
         for chunk in chunks:
             _forget_checkpoint_layout(chunk)
     return model

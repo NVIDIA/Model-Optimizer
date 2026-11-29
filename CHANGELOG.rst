@@ -45,6 +45,8 @@ Changelog
 
 **Backward Breaking Changes**
 
+- A gated MLP's GGML pins saved by 0.49.0rc0 load only at the tensor-parallel size they were saved at, and with Megatron-Bridge's or Megatron-LM's own loaders only into a model that isn't quantized yet. Saving them again lifts only that restriction.
+
 **Deprecations**
 
 **Bug Fixes**
@@ -71,7 +73,7 @@ Changelog
 *Megatron Framework (M-LM / M-Bridge)*
 
 - Preserve model-specific hybrid stacks when selecting MoE expert layouts in Megatron-Bridge, and reject grouped GEMM when a custom factory returns sequential experts. Custom built stack ``ModuleSpec`` values are now rejected; assign a named factory function instead.
-- Megatron checkpoints with GGML pins (e.g. ``general/ptq/iq2_xs``) now load at another tensor parallelism, except padded row-parallel blocks, grouped experts at another expert TP size and weights Megatron splits by component (e.g. Mamba ``in_proj``), which raise. A gated MLP's pins saved by 0.49.0rc0 also load only at their saved size (with Megatron-Bridge's or Megatron-LM's own loaders, only into a model that isn't quantized yet); saving them again lifts only that restriction.
+- Megatron checkpoints with GGML pins (e.g. ``general/ptq/iq2_xs``) now load at another tensor parallelism, except padded row-parallel blocks, grouped experts at another expert TP size and weights Megatron splits by component (e.g. Mamba ``in_proj``): restoring those into a model that isn't quantized yet raises.
 
 *Misc*
 

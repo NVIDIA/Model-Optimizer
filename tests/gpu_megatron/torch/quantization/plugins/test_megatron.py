@@ -83,6 +83,7 @@ from modelopt.torch.quantization.nn import QuantModuleRegistry, SequentialQuanti
 from modelopt.torch.quantization.nn.modules.quant_linear import RealQuantLinear
 from modelopt.torch.quantization.plugins.megatron import (
     _initialize_grouped_weight_quantizer_state,
+    _MegatronParallelLinear,
     _output_layer_extra_state_has_data,
     _output_layer_untied,
     _QuantMegatronMLP,
@@ -2068,9 +2069,10 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
             save_distributed_checkpoint(tmp_path, source)
             save_sharded_modelopt_state([source], tmp_path)
             if loader == "mbridge":
-                # The checkpoint without its modelopt_state, for a weights-only load.
-                (tmp_path / "weights").mkdir(exist_ok=True)
-                save_distributed_checkpoint(tmp_path / "weights", source)
+                # Without its modelopt_state, for a weights-only load: an iteration of a root
+                # without a tracker file.
+                (tmp_path / "weights" / "iter_0000001").mkdir(parents=True, exist_ok=True)
+                save_distributed_checkpoint(tmp_path / "weights" / "iter_0000001", source)
     assert any(name.endswith("linear_fc1") for name in expected)
     target = _gpt_model_provider(tp_size=size, hidden_size=512, activation_func="swiglu")
     # Loaded twice into the same model: the second load reads the checkpoint's layout again.
@@ -2097,8 +2099,9 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
             from modelopt.torch.utils.plugins.mbridge import read_megatron_checkpoint_layout
 
             # As distill.py does before Megatron-Bridge's own loader resumes the quantized student.
-            read_megatron_checkpoint_layout([target], str(tmp_path / "weights"))
-            target = load_distributed_checkpoint(tmp_path / "weights", target)
+            # With model chunks, as virtual pipeline parallelism has (here the same one twice).
+            read_megatron_checkpoint_layout([target, target], str(tmp_path / "weights"))
+            target = load_distributed_checkpoint(tmp_path / "weights" / "iter_0000001", target)
         else:
             # Into a converted model, the restore only reads the layout: it loads no state.
             with (
@@ -2121,6 +2124,11 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
             pytest.raises(RuntimeError, match="weight load"),
         ):
             load_distributed_checkpoint(tmp_path, target)
+        # Every module records the layout it now saves in.
+        for module in target.modules():
+            if hasattr(module, "modelopt_get_extra_state_callbacks"):
+                state = quant_module_get_extra_state(module)
+                assert not state or "modelopt_swiglu_ggml_pins" in state
         whole = _whole_pinned_effective_weights(target, size, gated=True)
         migrated = tmp_path / "migrated"
         migrated.mkdir(exist_ok=True)
@@ -2150,8 +2158,11 @@ def test_ggml_rc0_pin_layout_same_tp(dist_workers_size_2, tmp_path, loader):
 def _test_ggml_payload_tp_reshard_rejected(tmp_path, case, rank, size):
     grouped = case in ("grouped_experts", "grouped_padded_fc2", "grouped_aligned_fc2")
     rc0 = case.startswith("rc0_swiglu_pins")
-    if case == "mamba_in_proj" and not HAS_MAMBA:
+    if case.startswith("mamba_in_proj") and not HAS_MAMBA:
         pytest.skip("Mamba is not installed")
+    # Megatron-LM's own restore reaches the quantizer state of TE modules only.
+    mlm = case.endswith("_mlm")
+    transformer_impl = "transformer_engine" if grouped or mlm else "local"
     # 352 pads linear_fc2's 704 input columns per TP=2 rank (1408 at TP=1) to whole blocks; 192
     # pads its 384 per rank but not the 768 at TP=1. 64 pads the experts' 128 linear_fc2 input
     # columns per ETP=2 rank to the one 256-value block their 256 at ETP=1 fill, so the pins fit
@@ -2170,7 +2181,7 @@ def _test_ggml_payload_tp_reshard_rejected(tmp_path, case, rank, size):
     load_pp = size if case == "rc0_swiglu_pins_one_stage" else 1
 
     def create_model(tp_size, pp_size=1):
-        if case == "mamba_in_proj":
+        if case.startswith("mamba_in_proj"):
             # Megatron saves a Mamba in_proj's weight split into its components.
             return get_mcore_hybrid_model(
                 tensor_model_parallel_size=tp_size,
@@ -2180,6 +2191,7 @@ def _test_ggml_payload_tp_reshard_rejected(tmp_path, case, rank, size):
                 ffn_hidden_size=None,
                 skip_moe=True,
                 sequence_parallel=tp_size > 1,
+                **({"transformer_impl": transformer_impl} if mlm else {}),
             ).cuda()
         return _gpt_model_provider(
             tp_size=tp_size,
@@ -2189,7 +2201,7 @@ def _test_ggml_payload_tp_reshard_rejected(tmp_path, case, rank, size):
             num_moe_experts=2 if grouped else None,
             moe_grouped_gemm=grouped,
             etp_size=tp_size if grouped else None,
-            transformer_impl="transformer_engine" if grouped else "local",
+            transformer_impl=transformer_impl,
         )
 
     initialize_for_megatron(
@@ -2210,7 +2222,7 @@ def _test_ggml_payload_tp_reshard_rejected(tmp_path, case, rank, size):
             entry["quantizer_name"] = "*experts.linear_fc2.weight_quantizer"
         elif case == "rc0_swiglu_pins_one_stage":
             entry["quantizer_name"] = "*layers.0.mlp*weight_quantizer"
-        elif case == "mamba_in_proj":
+        elif case.startswith("mamba_in_proj"):
             entry["quantizer_name"] = "*in_proj.weight_quantizer"
     # A one-member SequentialQuantizer's pins are saved under weight_quantizer.0.
     sequential = case == "sequential_into_direct_converted"
@@ -2248,6 +2260,8 @@ def _test_ggml_payload_tp_reshard_rejected(tmp_path, case, rank, size):
     match = "0.49.0rc0" if rc0 else r"can't be loaded at another"
     match = {
         "mamba_in_proj": "by component",
+        "mamba_in_proj_mlm": "by component",
+        "dense_mlm": "doesn't say how",
         "unpinned_converted": "no buffers for",
         "sequential_into_direct_converted": "doesn't have",
         "undecodable_converted": "undecodable",
@@ -2264,7 +2278,15 @@ def _test_ggml_payload_tp_reshard_rejected(tmp_path, case, rank, size):
         else nullcontext(),
         pytest.raises(error if rank == 0 else (error, RuntimeError), match=match),
     ):
-        restore_sharded_modelopt_state([target], tmp_path)
+        if mlm:
+            # Megatron-LM's own restore, which doesn't read the load plan.
+            from megatron.core.post_training.modelopt.checkpointing import (
+                restore_sharded_modelopt_state as restore_like_megatron_lm,
+            )
+
+            restore_like_megatron_lm([target], str(tmp_path))
+        else:
+            restore_sharded_modelopt_state([target], tmp_path)
     if case.endswith("_converted") and case != "unpinned_converted":
         # The rejected checkpoint changed nothing: saved again, the target reloads as it is.
         expected = _pinned_effective_weights(target)
@@ -2294,6 +2316,8 @@ def _test_ggml_payload_tp_reshard_rejected(tmp_path, case, rank, size):
         "rc0_swiglu_pins_converted",
         "rc0_swiglu_pins_one_stage",
         "mamba_in_proj",
+        "mamba_in_proj_mlm",
+        "dense_mlm",
         "unpinned_converted",
         "sequential_into_direct_converted",
         "undecodable_converted",
@@ -2304,27 +2328,68 @@ def test_ggml_payload_tp_reshard_rejected(dist_workers_size_2, tmp_path, case):
     dist_workers_size_2.run(partial(_test_ggml_payload_tp_reshard_rejected, tmp_path, case))
 
 
-def _test_ggml_pins_of_a_missing_chain_stage_rejected(rank, size):
-    initialize_for_megatron(tensor_model_parallel_size=1, seed=SEED)
-    model = _gpt_model_provider(tp_size=1)
-    config = copy.deepcopy(mtq.INT8_DEFAULT_CFG)
-    for entry in config["quant_cfg"]:
-        if entry.get("quantizer_name") == "*weight_quantizer":
-            entry["cfg"] = [entry["cfg"]]  # A one-member chain: weight_quantizer.0
-    mtq.quantize(model, config, get_forward(model))
-    linear = model.decoder.layers[0].mlp.linear_fc2
-    saved = {name: {} for _, _, name in linear._weight_quantizer_leaves()}
-    # Saved from an INT8 + GGML chain: its pins are at weight_quantizer.1, which isn't an expert.
-    pin = {"buffers": {f"{PINNED_PAYLOAD_PREFIX}iq2_xs": {"shape": (1, 1, 74)}}}
-    saved["weight_quantizer.1"] = {"_pytorch_state_metadata": pin}
-    state = {"modelopt_quantizer_state": saved, "modelopt_swiglu_ggml_pins": True}
-    with pytest.raises(ValueError, match="doesn't have"):
+_PIN = f"{PINNED_PAYLOAD_PREFIX}iq2_xs"
+
+
+class _PinnedLinear(torch.nn.Module):
+    """A linear's weight quantizer leaves, pinned at one stage, to read checkpoint layouts with."""
+
+    _weight_quantizer_leaves = _MegatronParallelLinear._weight_quantizer_leaves
+    _check_pin_reshard = _MegatronParallelLinear._check_pin_reshard
+    modelopt_read_checkpoint_layout = _MegatronParallelLinear.modelopt_read_checkpoint_layout
+    _is_row_parallel = False
+
+    def __init__(self, experts=None, stages=None, pinned_stage=0):
+        super().__init__()
+
+        def quantizer():
+            leaves = [TensorQuantizer() for _ in range(stages or 1)]
+            leaves[pinned_stage].register_buffer(_PIN, torch.zeros(256, 1, 74, dtype=torch.uint8))
+            return SequentialQuantizer(*leaves) if stages else leaves[0]
+
+        self.weights = [torch.zeros(256, 256)] * (experts or 1)
+        self.weight_quantizer = (
+            mtq.nn.GroupedQuantizer(*[quantizer() for _ in range(experts)])
+            if experts
+            else quantizer()
+        )
+
+    def iter_weights_for_calibration(self):
+        if isinstance(self.weight_quantizer, mtq.nn.GroupedQuantizer):
+            yield from zip(self.weights, self.weight_quantizer)
+        else:
+            yield self.weights[0], self.weight_quantizer
+
+
+@pytest.mark.parametrize(
+    ("target", "saved", "rejected"),
+    [
+        # Pins of a chain stage a dense layer lacks aren't another expert's.
+        ({"stages": 1}, {"weight_quantizer.0": False, "weight_quantizer.1": True}, True),
+        # A dense chain's stages map one to one: a stage the checkpoint lacks isn't expert 0.
+        ({"stages": 2}, {"weight_quantizer.0": True}, False),
+        # Grouped experts at EP 1 -> 2: experts this rank doesn't hold, pinned like those it does.
+        ({"experts": 2}, {f"weight_quantizer.{i}": True for i in range(4)}, False),
+        # ... but not pinned unlike them,
+        ({"experts": 2}, {f"weight_quantizer.{i}": i > 1 for i in range(4)}, True),
+        # ... nor a stage missing inside an expert this rank holds.
+        (
+            {"experts": 2, "stages": 1},
+            {f"weight_quantizer.{i}.{j}": j == 1 for i in range(2) for j in range(2)},
+            True,
+        ),
+    ],
+)
+def test_ggml_saved_pins_need_a_quantizer(target, saved, rejected):
+    """A converted model rejects a checkpoint's GGML pins it has no quantizer for."""
+    pin = {"_pytorch_state_metadata": {"buffers": {_PIN: {"shape": (256, 1, 74)}}}}
+    state = {
+        "modelopt_quantizer_state": {name: pin if pinned else {} for name, pinned in saved.items()},
+        "modelopt_swiglu_ggml_pins": True,
+    }
+    linear = _PinnedLinear(**target)
+    with pytest.raises(ValueError, match="doesn't have") if rejected else nullcontext():
         linear.modelopt_read_checkpoint_layout(state, check_only=True)
-
-
-def test_ggml_pins_of_a_missing_chain_stage_rejected(dist_workers_size_1):
-    """Pins of a chain stage a converted model lacks are rejected, not taken for another expert's."""
-    dist_workers_size_1.run(_test_ggml_pins_of_a_missing_chain_stage_rejected)
 
 
 @pytest.mark.parametrize("ep_size", [1, 2])

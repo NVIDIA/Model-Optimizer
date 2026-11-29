@@ -840,9 +840,10 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
                 # keep the quantizers across the QAD checkpoint's save / restore. Resuming from a
                 # language-model-only checkpoint already restores it there.
                 ModeloptStateManager.transfer_state_dict(student, student.language_model)
-            # Megatron-Bridge's resume from checkpoint_dir skips the layout read for the now
-            # quantized student; read it here (e.g. for a run saved before an upgrade).
-            read_megatron_checkpoint_layout([student], checkpoint_dir)
+            if student_has_modelopt_state:
+                # Megatron-Bridge's resume from checkpoint_dir, the next load, skips the layout
+                # read for the now quantized student; read it here (e.g. a run from before an upgrade).
+                read_megatron_checkpoint_layout([student], checkpoint_dir)
             return model_chunks
 
         distill_provider.register_pre_wrap_hook(_restore_student_hook, prepend=True)
