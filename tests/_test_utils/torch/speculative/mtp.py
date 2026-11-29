@@ -112,7 +112,9 @@ def write_native_mtp_checkpoint(path, streams=1, tied=True, **config_kwargs):
     return path
 
 
-def write_dsv4_mtp_checkpoint(path, *, tied=False, sharded=True, scale_dtype=torch.float8_e8m0fnu):
+def write_dsv4_mtp_checkpoint(
+    path, *, tied=False, sharded=True, scale_dtype=torch.float8_e8m0fnu, vocab_size=16
+):
     """Write a tiny native checkpoint and return its independently decoded weights."""
     config = {
         "model_type": "deepseek_v4",
@@ -121,7 +123,7 @@ def write_dsv4_mtp_checkpoint(path, *, tied=False, sharded=True, scale_dtype=tor
         "compress_ratios": [128, 0],
         "num_hash_layers": 0,
         "hidden_size": 128,
-        "vocab_size": 16,
+        "vocab_size": vocab_size,
         "moe_intermediate_size": 96,
         "n_routed_experts": 2,
         "n_shared_experts": 1,
@@ -215,10 +217,10 @@ def write_dsv4_mtp_checkpoint(path, *, tied=False, sharded=True, scale_dtype=tor
         expected[key] = value
     endpoints = {
         key: torch.randn(shape, generator=gen).bfloat16()
-        for key, shape in [("embed.weight", (16, 128)), ("norm.weight", (128,))]
+        for key, shape in [("embed.weight", (vocab_size, 128)), ("norm.weight", (128,))]
     }
     if not tied:
-        endpoints["head.weight"] = torch.randn(16, 128, generator=gen).bfloat16()
+        endpoints["head.weight"] = torch.randn(vocab_size, 128, generator=gen).bfloat16()
     expected.update(endpoints)
     if sharded:
         save_file(native, path / "mtp.safetensors")
