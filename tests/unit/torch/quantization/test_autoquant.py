@@ -1301,9 +1301,9 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
         path = directory / f"rank{rank}.pth"
         layout = safe_load(path)["parallel_layout"]
         # Module by module, which ranks each group holds, in order, not only how many.
-        assert [groups for _, groups, _ in layout] == [(("dp", (0, 1)),)] * len(layout)
-        name, _, weights = layout[0]
-        other = ((name, (("dp", (1, 0)),), weights), *layout[1:])
+        assert [groups for _, groups in layout] == [(("dp", (0, 1)),)] * len(layout)
+        name, _ = layout[0]
+        other = ((name, (("dp", (1, 0)),)), *layout[1:])
         safe_save({**safe_load(path), "parallel_layout": other}, path)
     elif rank == 1:
         path = directory / "rank1.pth"
@@ -2299,6 +2299,11 @@ def _test_expert_parallel_weight_search_resumes(rank, size, directory, files):
     if files == "other_plan":  # as one with another expert-parallel degree or dense layout records
         path = directory / f"rank{rank}.pth"
         safe_save({**safe_load(path), "distribution_plan": (size, 1, "replicate")}, path)
+    if files == "no_weight_layouts":  # as written before each weight's own layout was recorded
+        path = directory / f"rank{rank}.pth"
+        state = safe_load(path)
+        layout = tuple((name, groups) for name, groups, *_ in state["parallel_layout"])
+        safe_save({**state, "parallel_layout": layout}, path)
     # Each rank's file holds its own experts' quantizer states, and the same scores and costs.
     with bounded_collectives():
         if files in ("swapped", "other_plan"):  # the scores agree, but not whose experts they hold
@@ -2313,13 +2318,18 @@ def _test_expert_parallel_weight_search_resumes(rank, size, directory, files):
             with pytest.raises(ValueError, match="records no parallel layout"):
                 search()
             return
+        if files == "no_weight_layouts":  # the experts' DTensor shards, unverifiable
+            with pytest.raises(ValueError, match="other parallel groups or weight shards"):
+                search()
+            return
         resumed = search()
     assert resumed["best"]["recipe"] == searched["best"]["recipe"]
     assert resumed["candidate_stats"] == searched["candidate_stats"]
 
 
 @pytest.mark.parametrize(
-    "files", ["own", "swapped", "legacy_swapped", "other_plan", "in_one_process"]
+    "files",
+    ["own", "swapped", "legacy_swapped", "other_plan", "no_weight_layouts", "in_one_process"],
 )
 def test_expert_parallel_weight_search_resumes_from_its_checkpoint(
     cpu_dist_workers, tmp_path, files
@@ -2350,7 +2360,8 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
     # communicator of the same ranks, with no distribution plan recorded, with its experts naming a
     # group of rank 0 alone as their expert-parallel group, or with an expert projection of the same
     # size sharded on its second dim over the same mesh; or both ranks holding two layers' expert
-    # projections over two communicators of the same ranks, the other way round.
+    # projections over two communicators of the same ranks, the other way round or alike with the
+    # layers registered in another order on rank 1.
     own_group = torch.distributed.new_group(ranks=[0]) if fault == "own_ep_group" else None
     fault_groups = []
 
@@ -2364,6 +2375,7 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
         "mesh_over_another_communicator": another_communicator,
         "expert_over_another_communicator": another_communicator,
         "experts_over_swapped_communicators": lambda: [another_communicator() for _ in range(2)],
+        "experts_in_another_order": lambda: [another_communicator() for _ in range(2)],
     }.get(fault, lambda: None)()
     experts = model.model.layers[0].mlp.experts
 
@@ -2378,6 +2390,13 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
     if fault == "experts_over_swapped_communicators":
         for layer, mesh in zip(model.model.layers, other_mesh if rank == 0 else other_mesh[::-1]):
             rewrap(layer.mlp.experts, mesh)
+    elif fault == "experts_in_another_order":  # each layer on one communicator, rank 1 reordered
+        for layer, mesh in zip(model.model.layers, other_mesh):
+            rewrap(layer.mlp.experts, mesh)
+        if rank == 1:
+            layers = list(model.model.layers._modules.items())
+            model.model.layers._modules.clear()
+            model.model.layers._modules.update(reversed(layers))
     elif rank == 0 and fault == "no_mesh":
         del model._device_mesh
     elif rank == 0 and fault == "expert_over_another_communicator":
@@ -2404,6 +2423,8 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
     # The ranks' comparison refuses communicators or a plan they hold otherwise, on every rank.
     if "communicator" in fault:
         error, match = ValueError, "different communicators"
+    elif fault == "experts_in_another_order":
+        error, match = ValueError, "different orders"
     elif fault == "no_plan":
         error, match = ValueError, "different distribution plans"
     elif rank == 1:
@@ -2445,6 +2466,7 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
         "mesh_over_another_communicator",
         "expert_over_another_communicator",
         "experts_over_swapped_communicators",
+        "experts_in_another_order",
         "no_plan",
         "own_ep_group",
         "expert_on_another_dim",
@@ -2457,8 +2479,9 @@ def test_expert_parallel_search_refused_on_one_rank_raises_on_every_rank(
     """A rank whose model lacks the mesh its experts are sharded over or holds it in another rank
     order or over another communicator, holds an expert projection on another communicator, records
     no plan, whose experts name other groups, or whose experts are sharded on another dim, and ranks
-    holding two layers' expert projections over two communicators the other way round, fail the
-    weight search on every rank before any converts its model."""
+    holding two layers' expert projections over two communicators the other way round, or alike
+    but registered in another order, fail the weight search on every rank before any converts its
+    model."""
     transformers = pytest.importorskip("transformers")
     if Version(transformers.__version__) < Version("5.16"):
         pytest.skip("transformers' expert-parallel load shards the experts as DTensors from 5.16")
@@ -2469,9 +2492,10 @@ def test_a_row_of_ranks_recording_no_plan_is_refused():
     """Four ranks at EP=2 whose first row records no plan, so holds no mesh: each row's meshes agree
     with themselves, so only the plans' comparison across every rank, in the setup collective,
     refuses the row. With the plan on every rank, each row on a communicator of its own passes."""
+    experts = "model.layers.0.mlp.experts"
     rows = [
-        ([0, 1], "1", {"model.layers.0.mlp.experts.gate_up_proj": "1"}),
-        ([2, 3], "2", {"model.layers.0.mlp.experts.gate_up_proj": "2"}),
+        ([0, 1], "1", [experts], {f"{experts}.gate_up_proj": "1"}),
+        ([2, 3], "2", [experts], {f"{experts}.gate_up_proj": "2"}),
     ]
     setups = [((4, 2, "replicate"), rows[rank // 2]) for rank in range(4)]
     model_quant._refuse_unlike_meshes(setups)

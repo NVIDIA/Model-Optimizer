@@ -1010,7 +1010,10 @@ def _parallel_layout(
                     else []
                 )
             )
-            layout.append((module_names.get(id(module)), groups, weights))
+            name = module_names.get(id(module))
+            # Plain weights add nothing to the module's groups, so a layout recorded before each
+            # weight's own was recorded still matches, and its checkpoints still resume.
+            layout.append((name, groups, weights) if any(weights) else (name, groups))
     return tuple(layout)
 
 
