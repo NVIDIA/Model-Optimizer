@@ -41,7 +41,11 @@ from modelopt.torch.quantization import tensor_quant
 from modelopt.torch.quantization.config import QuantizeConfig
 from modelopt.torch.utils import mlflow as mlflow_lib
 from modelopt.torch.utils import safe_load, safe_save
-from modelopt.torch.utils.distributed import DistributionPlan, set_distribution_plan
+from modelopt.torch.utils.distributed import (
+    DistributedState,
+    DistributionPlan,
+    set_distribution_plan,
+)
 from modelopt.torch.utils.mlflow import describe_run, run_tags
 
 _EXAMPLES_DIR = Path(__file__).resolve().parents[3] / "examples" / "hf_ptq"
@@ -69,6 +73,8 @@ def _parse_hf_ptq_args(monkeypatch, *args):
         else parsed_args.dataset
     )
     parsed_args.calib_size = [int(num_sample) for num_sample in parsed_args.calib_size.split(",")]
+    # As main() leaves a single-process run's args.
+    parsed_args.dist_state = DistributedState(rank=0, world_size=1, device=torch.device("cpu"))
     return hf_ptq, parsed_args
 
 
