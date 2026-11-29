@@ -927,6 +927,77 @@ def _auto_quantize_kv_cache(
     """Run the KV-cache-specific AutoQuantize validation and search lifecycle."""
     plan = dist.recorded_distribution_plan(model)
     ep_mesh = None
+    processed_kv_formats: list[tuple[dict[str, Any], str | None]] = []
+
+    def check_arguments() -> list[tuple[dict[str, Any], str | None]]:
+        # The search's inputs: a rank refusing its own alone would leave the others waiting.
+        if method not in (None, "kl_div"):
+            raise ValueError("cost_model='kv_cache' requires method='kl_div'.")
+        if fixed_quantization_config is not None or module_search_spaces:
+            raise ValueError(
+                "KV-cache AutoQuantize does not support fixed_quantization_config or "
+                "module_search_spaces."
+            )
+        if loss_func is not None or forward_backward_step is not None:
+            raise ValueError(
+                "KV-cache AutoQuantize uses forward KL and does not accept loss_func or "
+                "forward_backward_step."
+            )
+        if not quantization_formats:
+            raise ValueError(
+                "cost_model='kv_cache' requires a non-empty quantization_formats list."
+            )
+        if data_loader is None or forward_step is None:
+            raise ValueError(
+                "data_loader and forward_step must be provided for KV-cache AutoQuantize."
+            )
+
+        if is_quantized(model):
+            enabled_kv_quantizers = [
+                name
+                for name, module in model.named_modules(remove_duplicate=False)
+                if name.endswith(_KV_QUANTIZER_ATTRS) and getattr(module, "is_enabled", False)
+            ]
+            if enabled_kv_quantizers:
+                raise ValueError(
+                    "The preceding quantization stage left K/V quantizers enabled: "
+                    f"{enabled_kv_quantizers}. Disable them before running KV-cache AutoQuantize; "
+                    "clearing them now would not undo prior calibration or sensitivity measurements."
+                )
+
+        processed: list[tuple[dict[str, Any], str | None]] = []
+        for candidate in quantization_formats:
+            if isinstance(candidate, tuple):
+                raw_config, name = candidate
+                if not isinstance(name, str) or not name:
+                    raise ValueError(
+                        "KV-cache AutoQuantize candidate names must be non-empty strings."
+                    )
+            elif isinstance(candidate, str):
+                if not hasattr(mtq, candidate):
+                    raise ValueError(f"Unknown KV-cache quantization format: {candidate!r}.")
+                raw_config, name = getattr(mtq, candidate), candidate
+            elif isinstance(candidate, dict):
+                raw_config = candidate
+                name = QuantRecipe.get_auto_name_for_config(candidate)
+            else:
+                raise TypeError(
+                    "KV-cache quantization formats must be config dictionaries, preset names, "
+                    "or (config, name) tuples."
+                )
+            if not isinstance(raw_config, dict):
+                raise TypeError(
+                    "KV-cache AutoQuantize formats must resolve to config dictionaries."
+                )
+            processed.append((raw_config, name))
+
+        _validate_kv_cache_search_inputs(
+            constraints,
+            processed,
+            num_calib_steps,
+            num_score_steps,
+        )
+        return processed
 
     def check_layout() -> tuple[list[int], str] | None:
         nonlocal ep_mesh
@@ -946,73 +1017,16 @@ def _auto_quantize_kv_cache(
                 "Distributed KV-cache AutoQuantize supports DP/FSDP2 and EP, not TP."
             )
         _validate_parallel_state(model)
+        processed_kv_formats.extend(check_arguments())
         return mesh
 
     if dist.is_distributed_run():
-        # Each rank checks its own mesh and shards in one collective: one refusing alone would
-        # leave the others waiting in the search's first collective.
+        # Each rank checks its own mesh, shards and inputs in one collective: one refusing alone
+        # would leave the others waiting in the search's first collective.
         dist.all_reduce("KV-cache AutoQuantize layout", check_layout, _refuse_unlike_meshes)
     else:
         check_layout()
-    if method not in (None, "kl_div"):
-        raise ValueError("cost_model='kv_cache' requires method='kl_div'.")
-    if fixed_quantization_config is not None or module_search_spaces:
-        raise ValueError(
-            "KV-cache AutoQuantize does not support fixed_quantization_config or "
-            "module_search_spaces."
-        )
-    if loss_func is not None or forward_backward_step is not None:
-        raise ValueError(
-            "KV-cache AutoQuantize uses forward KL and does not accept loss_func or "
-            "forward_backward_step."
-        )
-    if not quantization_formats:
-        raise ValueError("cost_model='kv_cache' requires a non-empty quantization_formats list.")
-    if data_loader is None or forward_step is None:
-        raise ValueError("data_loader and forward_step must be provided for KV-cache AutoQuantize.")
-
     converted_for_search = not is_quantized(model)
-    if not converted_for_search:
-        enabled_kv_quantizers = [
-            name
-            for name, module in model.named_modules(remove_duplicate=False)
-            if name.endswith(_KV_QUANTIZER_ATTRS) and getattr(module, "is_enabled", False)
-        ]
-        if enabled_kv_quantizers:
-            raise ValueError(
-                "The preceding quantization stage left K/V quantizers enabled: "
-                f"{enabled_kv_quantizers}. Disable them before running KV-cache AutoQuantize; "
-                "clearing them now would not undo prior calibration or sensitivity measurements."
-            )
-
-    processed_kv_formats: list[tuple[dict[str, Any], str | None]] = []
-    for candidate in quantization_formats:
-        if isinstance(candidate, tuple):
-            raw_config, name = candidate
-            if not isinstance(name, str) or not name:
-                raise ValueError("KV-cache AutoQuantize candidate names must be non-empty strings.")
-        elif isinstance(candidate, str):
-            if not hasattr(mtq, candidate):
-                raise ValueError(f"Unknown KV-cache quantization format: {candidate!r}.")
-            raw_config, name = getattr(mtq, candidate), candidate
-        elif isinstance(candidate, dict):
-            raw_config = candidate
-            name = QuantRecipe.get_auto_name_for_config(candidate)
-        else:
-            raise TypeError(
-                "KV-cache quantization formats must be config dictionaries, preset names, "
-                "or (config, name) tuples."
-            )
-        if not isinstance(raw_config, dict):
-            raise TypeError("KV-cache AutoQuantize formats must resolve to config dictionaries.")
-        processed_kv_formats.append((raw_config, name))
-
-    _validate_kv_cache_search_inputs(
-        constraints,
-        processed_kv_formats,
-        num_calib_steps,
-        num_score_steps,
-    )
     if converted_for_search:
         model = apply_mode(model, mode="auto_quantize", registry=QuantizeModeRegistry)
         set_quantizer_by_cfg(model, [{"quantizer_name": "*", "enable": False}])
