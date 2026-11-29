@@ -999,7 +999,7 @@ def _auto_quantize_kv_cache(
         )
         return processed
 
-    def check_layout() -> tuple[list[int], str] | None:
+    def check_layout() -> tuple[tuple | None, tuple[list[int], str, list[str]] | None]:
         nonlocal ep_mesh
         # Before anything converts the model: an expert-parallel plan without its mesh raises here.
         ep_mesh = (
@@ -1018,7 +1018,7 @@ def _auto_quantize_kv_cache(
             )
         _validate_parallel_state(model)
         processed_kv_formats.extend(check_arguments())
-        return mesh
+        return _plan_signature(model), mesh
 
     if dist.is_distributed_run():
         # Each rank checks its own mesh, shards and inputs in one collective: one refusing alone
