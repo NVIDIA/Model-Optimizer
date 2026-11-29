@@ -26,9 +26,10 @@ import pytest
 import torch
 from _test_utils.torch.distributed.utils import bounded_collectives
 from _test_utils.torch.quantization.models import SimpleConv, SimpleConvLinear, SimpleLinear
-from torch.distributed.device_mesh import init_device_mesh
+from packaging.version import Version
+from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.fsdp import fully_shard
-from torch.distributed.tensor import Replicate
+from torch.distributed.tensor import DTensor, Replicate, Shard
 from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel, parallelize_module
 
 import modelopt.torch.opt as mto
@@ -46,15 +47,16 @@ from modelopt.torch.quantization.algorithms import (
     AutoQuantizeGradientSearcher,
     QuantRecipe,
     QuantRecipeHparam,
-    _AutoQuantizeBaseSearcher,
     _AutoQuantizeGradientScoringSession,
     _get_kl_div_loss,
     _get_log_prob,
     _module_search_space_signature,
     _save_together,
+    _whole_over,
     estimate_quant_compression,
 )
 from modelopt.torch.quantization.config import _base_disable_all, _default_disabled_quantizer_cfg
+from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.utils import safe_load, safe_save
 from modelopt.torch.utils.distributed import (
     DistributedProcessGroup,
@@ -62,6 +64,7 @@ from modelopt.torch.utils.distributed import (
     ParallelState,
     set_distribution_plan,
 )
+from modelopt.torch.utils.moe import register_torch_a2a
 
 
 class _AttentionLayer(torch.nn.Module):
@@ -320,6 +323,15 @@ def test_active_moe_cost_model_counts_fused_experts_without_weight(first_proj):
     assert _get_module_weights(fused_experts) == [
         getattr(fused_experts, first_proj),
         fused_experts.down_proj,
+    ]
+    # Non-gated fused experts, such as Nemotron-H's, name their first projection up_proj.
+    non_gated_experts = torch.nn.Module()
+    non_gated_experts._first_proj_attr = "up_proj"
+    non_gated_experts.up_proj = torch.nn.Parameter(torch.empty(2, 3, 5))
+    non_gated_experts.down_proj = torch.nn.Parameter(torch.empty(2, 5, 3))
+    assert _get_module_weights(non_gated_experts) == [
+        non_gated_experts.up_proj,
+        non_gated_experts.down_proj,
     ]
     # Routed MoE experts are scaled by the active-expert ratio; excluded modules drop to zero.
     assert cost_model.module_cost_weight(["layers.0.mlp.experts"], cost_constraints) == 0.25
@@ -1289,9 +1301,9 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
         path = directory / f"rank{rank}.pth"
         layout = safe_load(path)["parallel_layout"]
         # Module by module, which ranks each group holds, in order, not only how many.
-        assert [groups for _, groups in layout] == [(("dp", (0, 1)),)] * len(layout)
-        name, _ = layout[0]
-        other = ((name, (("dp", (1, 0)),)), *layout[1:])
+        assert [groups for _, groups, _ in layout] == [(("dp", (0, 1)),)] * len(layout)
+        name, _, weights = layout[0]
+        other = ((name, (("dp", (1, 0)),), weights), *layout[1:])
         safe_save({**safe_load(path), "parallel_layout": other}, path)
     elif rank == 1:
         path = directory / "rank1.pth"
@@ -1942,6 +1954,37 @@ def test_fsdp2_kl_div_scores_alike_on_every_rank(cpu_dist_workers):
     cpu_dist_workers.run(_test_fsdp2_kl_div_scores)
 
 
+def test_resumed_search_recounts_the_costs_it_restored(tmp_path):
+    torch.manual_seed(0)
+    data_loader = [SimpleLinear().get_input() for _ in range(2)]
+    checkpoint = tmp_path / "search.pth"
+
+    def search():
+        return mtq.auto_quantize(
+            SimpleLinear(),
+            constraints={"effective_bits": 11.0},
+            quantization_formats=[mtq.INT8_SMOOTHQUANT_CFG],
+            data_loader=data_loader,
+            forward_step=lambda model, batch: model(batch),
+            loss_func=lambda output, data: output.sum(),
+            num_calib_steps=2,
+            num_score_steps=2,
+            checkpoint=str(checkpoint),
+        )[1]
+
+    searched = search()
+    # A checkpoint whose costs an earlier release counted otherwise, as before up_proj counted.
+    state = safe_load(checkpoint)
+    for stats in state["candidate_stats"].values():
+        stats["costs"] = [cost / 2 for cost in stats["costs"]]
+        stats["uncompressed_cost"] /= 2
+    safe_save(state, checkpoint)
+    resumed = search()
+    for name, stats in searched["candidate_stats"].items():
+        assert resumed["candidate_stats"][name]["costs"] == stats["costs"]
+        assert resumed["candidate_stats"][name]["uncompressed_cost"] == stats["uncompressed_cost"]
+
+
 def _test_data_parallel_moe_score_module(rank, size):
     torch.manual_seed(1234)
     model = _ScoredMoeModel()
@@ -2002,6 +2045,415 @@ def _test_data_parallel_moe_score_module(rank, size):
 
 def test_data_parallel_moe_score_module(cpu_dist_workers):
     cpu_dist_workers.run(_test_data_parallel_moe_score_module)
+
+
+def _tiny_qwen3_moe(experts_implementation):
+    # transformers is optional here: the tests that reach this importorskip it.
+    from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
+
+    # Widths of 128, whose KV-cache KL scores stay well above float32 noise.
+    config = Qwen3MoeConfig(
+        vocab_size=64,
+        hidden_size=128,
+        intermediate_size=128,
+        moe_intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        num_experts=4,
+        num_experts_per_tok=2,
+    )
+    torch.manual_seed(0)
+    model = Qwen3MoeForCausalLM(config)
+    model.config._experts_implementation = experts_implementation
+    return model.eval()
+
+
+def _sharded_like_the_expert_parallel_load(model, size):
+    """Shard the experts over every rank as transformers' expert-parallel load does from 5.16, with
+    the torch_a2a styles the load swaps in, and seed each module's groups as the load does."""
+    # transformers is optional here, and model_load_utils imports it.
+    from transformers.distributed.tensor_parallel import apply_tensor_parallelism
+
+    from modelopt.torch.utils.plugins.model_load_utils import _seed_parallel_states
+
+    mesh = init_device_mesh("cpu", (size,))
+    model.tp_plan = {
+        "model.layers.*.mlp.gate": "torch_a2a_router",
+        "model.layers.*.mlp.experts.gate_up_proj": "grouped_gemm",
+        "model.layers.*.mlp.experts.down_proj": "grouped_gemm",
+        "model.layers.*.mlp.experts": "torch_a2a_experts",
+    }
+    apply_tensor_parallelism(model, mesh)
+    model._device_mesh = mesh
+    _seed_parallel_states(
+        model,
+        [f"model.layers.{i}.mlp.experts" for i in range(len(model.model.layers))],
+        dense_state=ParallelState(),
+        expert_state=ParallelState(-1, expert_model_parallel_group=mesh.get_group()),
+    )
+    set_distribution_plan(model, DistributionPlan(size, ep_size=size))
+    return model
+
+
+def _int4_in_blocks_of(width):
+    config = copy.deepcopy(mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG)
+    for entry in config["quant_cfg"]:
+        if entry["quantizer_name"] == "*weight_quantizer":
+            entry["cfg"]["block_sizes"][-1] = width
+    return config
+
+
+def _test_expert_parallel_auto_quantize(rank, size, methods):
+    # model_load_utils imports transformers, which is optional here.
+    from modelopt.torch.utils.plugins.model_load_utils import _seed_parallel_states
+
+    register_torch_a2a()
+    gen = torch.Generator().manual_seed(1)
+    batches = []
+    for _ in range(size):
+        input_ids = torch.randint(0, 64, (2, 8), generator=gen)
+        batches.append({"input_ids": input_ids, "labels": input_ids})
+    # INT4 in blocks of 96 pads every 128-wide weight's last block.
+    formats = [_int4_in_blocks_of(96), mtq.INT8_DEFAULT_CFG]
+    searches = {
+        "gradient": (
+            {"quantization_formats": formats, "loss_func": lambda output, _: output.loss},
+            lambda model, batch: model(**batch),
+            {"effective_bits": 6.0},
+        ),
+        "aumann_shapley": (  # the experts alone, beside a fixed format
+            {
+                "fixed_quantization_config": mtq.INT8_DEFAULT_CFG,
+                "module_search_spaces": [
+                    {"module_name_patterns": ["*mlp.experts"], "quantization_formats": formats}
+                ],
+            },
+            lambda model, batch: model(**batch).logits,
+            {"effective_bits": 7.0},
+        ),
+        "kl_div_weights": (
+            {"quantization_formats": formats, "method": "kl_div"},
+            lambda model, batch: model(**batch).logits,
+            {"effective_bits": 6.0},
+        ),
+    }
+
+    def auto_quantize(model, data_loader, method):
+        search, forward_step, constraints = searches[method]
+        return mtq.auto_quantize(
+            model,
+            constraints=constraints,
+            data_loader=data_loader,
+            forward_step=forward_step,
+            num_calib_steps=len(data_loader),
+            num_score_steps=len(data_loader),
+            **{"method": method, **search},
+        )[1]
+
+    # One process scoring every rank's batches, one per step as the ranks do: its groups unset.
+    reference = _tiny_qwen3_moe("grouped_mm")
+    _seed_parallel_states(reference, [], ParallelState(-1), None)
+    model = _sharded_like_the_expert_parallel_load(_tiny_qwen3_moe("torch_a2a"), size)
+    for method in methods:
+        reference_state = auto_quantize(reference, batches, method)
+        state = auto_quantize(model, batches[rank::size], method)
+
+        assert state["best"]["recipe"] == reference_state["best"]["recipe"]
+        # Summed in another order; the damage fit of aumann_shapley amplifies that to ~1e-3. A KL
+        # also carries float32 noise of a few 1e-6 from the logits it compares, which an INT8
+        # weight's KL of ~1e-6 is at: within a thousandth of the search's largest KL.
+        stats = reference_state["candidate_stats"].values()
+        atol = 1e-3 * max(max(s["scores"]) for s in stats) if method == "kl_div_weights" else 0
+        for name, stat in reference_state["candidate_stats"].items():
+            assert state["candidate_stats"][name]["formats"] == stat["formats"], name
+            assert state["candidate_stats"][name]["costs"] == stat["costs"], name
+            torch.testing.assert_close(
+                torch.tensor(state["candidate_stats"][name]["scores"]),
+                torch.tensor(stat["scores"]),
+                rtol=1e-2,
+                atol=atol,
+            )
+
+
+@pytest.mark.parametrize(
+    "methods",
+    [("gradient",), ("kl_div_weights",), ("aumann_shapley",)],
+    ids=["gradient", "kl_div", "aumann_shapley"],
+)
+def test_expert_parallel_auto_quantize_picks_one_processes_formats(cpu_dist_workers, methods):
+    """Each rank scores its own batches through the experts it holds, sharded as transformers'
+    expert-parallel load leaves them: DTensors over every rank, behind the all-to-all forwards that
+    quantizer insertion drops. The search gives the costs, scores and formats of one process scoring
+    every rank's batches, by gradient or KL divergence -- and with aumann_shapley over the experts
+    alone, whose groups hold no rank's whole data."""
+    transformers = pytest.importorskip("transformers")
+    if Version(transformers.__version__) < Version("5.16"):
+        pytest.skip("transformers' expert-parallel load shards the experts as DTensors from 5.16")
+    cpu_dist_workers.run(_test_expert_parallel_auto_quantize, methods=methods)
+
+
+def test_a_dtensor_is_whole_over_a_group_its_mesh_holds_or_this_ranks_part():
+    assert _whole_over({0, 1, 2, 3}, {0, 1, 2, 3})
+    assert _whole_over({0, 1, 2, 3, 4, 5}, {0, 1})  # a mesh beyond the group
+    assert not _whole_over({2}, {0, 1, 2, 3})  # this rank's own part, as a plain tensor is
+    with pytest.raises(NotImplementedError, match="holds 2 of the 4 ranks"):
+        _whole_over({0, 1}, {0, 1, 2, 3})  # half shared with another rank
+
+
+def _test_cost_counts_each_projection_by_its_own_layout(rank, size, down_proj_as):
+    register_torch_a2a()
+    model = _sharded_like_the_expert_parallel_load(_tiny_qwen3_moe("torch_a2a"), size)
+    mtq.quantize(model, mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG)
+    experts = model.model.layers[0].mlp.experts
+    whole = experts.gate_up_proj.numel() + experts.down_proj.numel()  # DTensors: the whole sizes
+    down_proj = experts.down_proj.to_local()
+    if down_proj_as == "own_rank_dtensor":  # whole over a mesh of this rank alone, not the EP group
+        own_rank = init_device_mesh("cpu", (size, 1), mesh_dim_names=("ep", "own"))["own"]
+        down_proj = DTensor.from_local(down_proj, own_rank, [Replicate()])
+    # One projection laid out otherwise than the other's DTensor over the EP group.
+    experts.down_proj = torch.nn.Parameter(down_proj)
+    hparam = QuantRecipeHparam(
+        [QuantRecipe(mtq.INT8_DEFAULT_CFG)],
+        quant_modules=[experts],
+        quant_module_names=["model.layers.0.mlp.experts"],
+    )
+    assert hparam.get_cost(QuantRecipe(quant_cfg=None)) == whole
+
+
+@pytest.mark.parametrize("down_proj_as", ["plain_shard", "own_rank_dtensor"])
+def test_expert_parallel_cost_counts_each_projection_by_its_own_layout(
+    cpu_dist_workers, down_proj_as
+):
+    """A projection is summed over the expert-parallel group unless it is a DTensor whose mesh
+    holds the group, whole already."""
+    transformers = pytest.importorskip("transformers")
+    if Version(transformers.__version__) < Version("5.16"):
+        pytest.skip("transformers' expert-parallel load shards the experts as DTensors from 5.16")
+    cpu_dist_workers.run(
+        _test_cost_counts_each_projection_by_its_own_layout, down_proj_as=down_proj_as
+    )
+
+
+def _test_tensor_parallel_cost_counts_a_dtensor_weight_once(rank, size):
+    linear = mtq.quantize(torch.nn.Linear(8, 8), mtq.INT8_DEFAULT_CFG)
+    mesh = init_device_mesh("cpu", (size,))
+    parallelize_module(linear, mesh, ColwiseParallel())  # its weight a DTensor, whole over the mesh
+    linear.parallel_state = ParallelState(-1, tensor_parallel_group=mesh.get_group())
+    hparam = QuantRecipeHparam([QuantRecipe(mtq.INT8_DEFAULT_CFG)], quant_modules=[linear])
+    assert isinstance(linear.weight, DTensor)
+    assert hparam.get_cost(QuantRecipe(quant_cfg=None)) == linear.weight.numel()
+
+
+def test_tensor_parallel_cost_counts_a_dtensor_weight_once(cpu_dist_workers):
+    """A linear sharded tensor-parallel as a DTensor, as transformers shards one from 5.16, counts
+    its whole size once, not once per rank of its tensor-parallel group."""
+    cpu_dist_workers.run(_test_tensor_parallel_cost_counts_a_dtensor_weight_once)
+
+
+def _weight_search(model, data_loader, directory):
+    return mtq.auto_quantize(
+        model,
+        constraints={"effective_bits": 6.0},
+        quantization_formats=[mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG, mtq.INT8_DEFAULT_CFG],
+        data_loader=data_loader,
+        forward_step=lambda model, batch: model(**batch),
+        loss_func=lambda output, _: output.loss,
+        num_calib_steps=1,
+        num_score_steps=1,
+        checkpoint=str(directory),
+    )[1]
+
+
+def _test_expert_parallel_weight_search_resumes(rank, size, directory, files):
+    register_torch_a2a()
+    gen = torch.Generator().manual_seed(1)
+    batches = []
+    for _ in range(size):
+        input_ids = torch.randint(0, 64, (2, 8), generator=gen)
+        batches.append({"input_ids": input_ids, "labels": input_ids})
+
+    def search(model=None):
+        model = model or _sharded_like_the_expert_parallel_load(_tiny_qwen3_moe("torch_a2a"), size)
+        return _weight_search(model, batches[rank::size], directory)
+
+    searched = search()
+    if files == "in_one_process":  # resumed by the test's own process
+        return
+    if files == "swapped" and rank == 0:  # bounded_collectives waits for it
+        first, second, spare = (directory / f"{name}.pth" for name in ("rank0", "rank1", "spare"))
+        first.rename(spare)
+        second.rename(first)
+        spare.rename(second)
+    if files == "legacy_swapped" and rank == 0:  # as written before the writer was recorded
+        paths = [directory / f"rank{r}.pth" for r in range(size)]
+        states = [safe_load(path) for path in paths]
+        for state in states:
+            for key in ("checkpoint_rank", "checkpoint_world_size", "distribution_plan"):
+                state.pop(key)
+            for key in ("parallel_layout", "search_id"):
+                state.pop(key)
+        for path, state in zip(paths, states[::-1]):
+            safe_save(state, path)
+    if files == "other_plan":  # as one with another expert-parallel degree or dense layout records
+        path = directory / f"rank{rank}.pth"
+        safe_save({**safe_load(path), "distribution_plan": (size, 1, "replicate")}, path)
+    # Each rank's file holds its own experts' quantizer states, and the same scores and costs.
+    with bounded_collectives():
+        if files in ("swapped", "other_plan"):  # the scores agree, but not whose experts they hold
+            model = _sharded_like_the_expert_parallel_load(_tiny_qwen3_moe("torch_a2a"), size)
+            match = "written by rank" if files == "swapped" else "written under"
+            with pytest.raises(ValueError, match=match):
+                search(model)
+            # Refused before converting the model, which the caller can still search afresh.
+            assert not any(isinstance(module, TensorQuantizer) for module in model.modules())
+            return
+        if files == "legacy_swapped":  # each rank's calibration of its own experts, unverifiable
+            with pytest.raises(ValueError, match="records no parallel layout"):
+                search()
+            return
+        resumed = search()
+    assert resumed["best"]["recipe"] == searched["best"]["recipe"]
+    assert resumed["candidate_stats"] == searched["candidate_stats"]
+
+
+@pytest.mark.parametrize(
+    "files", ["own", "swapped", "legacy_swapped", "other_plan", "in_one_process"]
+)
+def test_expert_parallel_weight_search_resumes_from_its_checkpoint(
+    cpu_dist_workers, tmp_path, files
+):
+    transformers = pytest.importorskip("transformers")
+    if Version(transformers.__version__) < Version("5.16"):
+        pytest.skip("transformers' expert-parallel load shards the experts as DTensors from 5.16")
+    cpu_dist_workers.run(
+        _test_expert_parallel_weight_search_resumes, directory=tmp_path, files=files
+    )
+    if files == "in_one_process":
+        # One process takes rank 0's file, whose calibration holds rank 0's experts alone: refused
+        # before the model is converted, also with no plan recorded, as Megatron records none.
+        path = tmp_path / "rank0.pth"
+        safe_save({**safe_load(path), "distribution_plan": None}, path)
+        model = _tiny_qwen3_moe("grouped_mm")
+        input_ids = torch.randint(0, 64, (2, 8))
+        with pytest.raises(ValueError, match="get_auto_quantize_config"):
+            _weight_search(model, [{"input_ids": input_ids, "labels": input_ids}], tmp_path)
+        assert not any(isinstance(module, TensorQuantizer) for module in model.modules())
+
+
+def _test_search_refused_on_one_rank(rank, size, method, fault):
+    register_torch_a2a()
+    model = _sharded_like_the_expert_parallel_load(_tiny_qwen3_moe("torch_a2a"), size)
+    # Rank 0 alone handed the model without the mesh its experts are sharded over, with that mesh's
+    # ranks in another order or over another communicator, with its experts naming a group of rank 0
+    # alone as their expert-parallel group, or with an expert projection of the same size sharded on
+    # its second dim over the same mesh.
+    own_group = torch.distributed.new_group(ranks=[0]) if fault == "own_ep_group" else None
+    other_mesh = {
+        "reordered_mesh": lambda: DeviceMesh("cpu", torch.arange(size).flip(0)),
+        "mesh_over_another_communicator": lambda: DeviceMesh.from_group(
+            torch.distributed.new_group(), "cpu"
+        ),
+    }.get(fault, lambda: None)()
+    experts = model.model.layers[0].mlp.experts
+    if rank == 0 and fault == "no_mesh":
+        del model._device_mesh
+    elif rank == 0 and other_mesh is not None:
+        model._device_mesh = other_mesh
+    elif rank == 0 and fault == "own_ep_group":
+        experts._parallel_state.expert_model_parallel_group = DistributedProcessGroup(own_group)
+    elif rank == 0:
+        num_experts, rows, columns = experts.down_proj.shape
+        local = experts.down_proj.to_local().reshape(num_experts, rows // size, columns)
+        experts.down_proj = torch.nn.Parameter(
+            DTensor.from_local(local, experts.down_proj.device_mesh, [Shard(1)], run_check=False),
+            requires_grad=False,
+        )
+    search = {
+        "quantization_formats": [mtq.INT8_DEFAULT_CFG],
+        "loss_func": lambda output, _: output.loss,
+    }
+    forward_step, constraints = (lambda model, batch: model(**batch)), {"effective_bits": 8.0}
+    input_ids = torch.randint(0, 64, (2, 8), generator=torch.Generator().manual_seed(rank))
+    if fault == "mesh_over_another_communicator":  # refused by the ranks' comparison, on every rank
+        error, match = ValueError, "different communicators"
+    elif rank == 1:
+        error, match = RuntimeError, "rank 0 failed to compute"
+    elif fault == "no_mesh":
+        error, match = RuntimeError, "carries no device mesh"
+    elif fault == "reordered_mesh":
+        error, match = ValueError, "expert-parallel mesh spans ranks"
+    else:
+        error, match = (
+            NotImplementedError,
+            "ParallelState to name" if fault == "own_ep_group" else "sharded on their first dim",
+        )
+    try:
+        with bounded_collectives(), pytest.raises(error, match=match):
+            mtq.auto_quantize(
+                model,
+                constraints=constraints,
+                data_loader=[{"input_ids": input_ids, "labels": input_ids}],
+                forward_step=forward_step,
+                num_calib_steps=1,
+                num_score_steps=1,
+                method=method,
+                **search,
+            )
+    finally:
+        if own_group is not None and rank == 0:
+            torch.distributed.destroy_process_group(own_group)
+    assert not any(isinstance(module, TensorQuantizer) for module in model.modules())
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "no_mesh",
+        "reordered_mesh",
+        "mesh_over_another_communicator",
+        "own_ep_group",
+        "expert_on_another_dim",
+    ],
+)
+@pytest.mark.parametrize("method", ["gradient"])
+def test_expert_parallel_search_refused_on_one_rank_raises_on_every_rank(
+    cpu_dist_workers, method, fault
+):
+    """A rank whose model lacks the mesh its experts are sharded over or holds it in another rank
+    order or over another communicator, whose experts name other groups, or whose experts are
+    sharded on another dim, fails the weight search on every rank before any converts its model."""
+    transformers = pytest.importorskip("transformers")
+    if Version(transformers.__version__) < Version("5.16"):
+        pytest.skip("transformers' expert-parallel load shards the experts as DTensors from 5.16")
+    cpu_dist_workers.run(_test_search_refused_on_one_rank, method=method, fault=fault)
+
+
+def _test_batches_unequal_on_one_rank(rank, size):
+    register_torch_a2a()
+    model = _sharded_like_the_expert_parallel_load(_tiny_qwen3_moe("torch_a2a"), size)
+    # Two batches on rank 0, one on rank 1, whose experts' all-to-alls would leave rank 0 waiting.
+    gen = torch.Generator().manual_seed(rank)
+    ids = [torch.randint(0, 64, (2, 8), generator=gen) for _ in range(size - rank)]
+    with bounded_collectives(), pytest.raises(ValueError, match="same number of batches"):
+        mtq.auto_quantize(
+            model,
+            constraints={"effective_bits": 8.0},
+            quantization_formats=[mtq.INT8_DEFAULT_CFG],
+            data_loader=[{"input_ids": i, "labels": i} for i in ids],
+            forward_step=lambda model, batch: model(**batch),
+            loss_func=lambda output, _: output.loss,
+            num_calib_steps=size,
+            num_score_steps=size,
+        )
+
+
+def test_expert_parallel_batches_unequal_on_one_rank_raise_on_every_rank(cpu_dist_workers):
+    transformers = pytest.importorskip("transformers")
+    if Version(transformers.__version__) < Version("5.16"):
+        pytest.skip("transformers' expert-parallel load shards the experts as DTensors from 5.16")
+    cpu_dist_workers.run(_test_batches_unequal_on_one_rank)
 
 
 def test_score_hparam_registration_preserves_order():
@@ -2246,20 +2698,11 @@ def test_gradient_scoring_restores_forward_attribute_layout(instance_override):
         assert "forward" not in module.__dict__
 
 
-def test_auto_quantize_budget_uses_no_quant_candidate_cost(monkeypatch):
+def test_auto_quantize_budget_uses_no_quant_candidate_cost():
     class _BudgetCaptureSearcher(AutoQuantizeGradientSearcher):
         def run_search_with_stats(self, max_weight_size, verbose=False):
             self.max_weight_size = max_weight_size
             return {}, True
-
-    def _raise_local_total_weight_size(modules):
-        pytest.fail("run_search should derive total weight size from candidate costs")
-
-    monkeypatch.setattr(
-        _AutoQuantizeBaseSearcher,
-        "_get_total_weight_size",
-        staticmethod(_raise_local_total_weight_size),
-    )
 
     searcher = _BudgetCaptureSearcher()
     searcher.reset_search()

@@ -30,7 +30,7 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack, nullcontext
-from typing import Any
+from typing import Any, cast
 
 import regex as re
 import torch
@@ -290,7 +290,8 @@ def _check_restorable(model: nn.Module, params: dict) -> None:
         if param.is_meta or isinstance(param, DTensor):
             raise NotImplementedError(
                 f"Weight-rewriting AutoQuantize candidates need materialized, unsharded "
-                f"weights; {name}'s are on the meta device (offloaded) or a DTensor (FSDP2)."
+                f"weights; {name}'s are on the meta device (offloaded) or a DTensor (FSDP2, or "
+                "routed experts sharded expert-parallel from transformers 5.16)."
             )
         # GPTQ and imatrix encode the stored values and the selected codes decode into their
         # dtype, so a packed or scaled weight (a native FP8 checkpoint's) is refused.
@@ -813,6 +814,42 @@ class QuantRecipeHparam(Hparam):
             total_score += score
         return total_score
 
+    def weight_layouts(self) -> list[tuple[ParallelState | None, list[tuple[int, tuple]]]]:
+        """Each quant module's parallel state, and each weight's size with the groups to sum it over.
+
+        A plain tensor is this rank's shard over the TP and EP groups, and a DTensor is whole over its
+        mesh, as for the routed experts transformers shards expert-parallel: a weight is summed over
+        the TP and EP groups its mesh leaves out. Makes no collective call.
+        """
+        layouts = []
+        for quant_module in self.quant_modules:
+            parallel_state = getattr(quant_module, "parallel_state", None)
+            groups = (
+                ()
+                if parallel_state is None
+                else (
+                    parallel_state.tensor_parallel_group,
+                    parallel_state.expert_model_parallel_group,
+                )
+            )
+            weights = (
+                _get_module_weights(quant_module)
+                if _AutoQuantizeBaseSearcher._is_auto_quantize_module(quant_module)
+                else []
+            )
+            summed_over = [
+                tuple(
+                    group
+                    for group in groups
+                    if group.is_initialized() and not _mesh_spans(weight, group)
+                )
+                for weight in weights
+            ]
+            layouts.append(
+                (parallel_state, [(w.numel(), over) for w, over in zip(weights, summed_over)])
+            )
+        return layouts
+
     def get_cost(self, recipe: QuantRecipe, cost_weight: float | None = None) -> float:
         """Get the cost for a given recipe.
 
@@ -821,31 +858,23 @@ class QuantRecipeHparam(Hparam):
         """
         cost_weight = self.cost_weight if cost_weight is None else cost_weight
         cost = 0
-        for quant_module in self.quant_modules:
-            weight_size = (
-                _AutoQuantizeBaseSearcher._get_total_weight_size([quant_module]) * cost_weight
+        for parallel_state, weights in self.weight_layouts():
+            numels: dict[tuple, int] = {}
+            for numel, groups in weights:
+                numels[groups] = numels.get(groups, 0) + numel
+            weight_size = sum(
+                DistributedProcessGroup.get_dist_syncd_obj(numel * cost_weight, list(groups), sum)
+                if groups
+                else numel * cost_weight
+                for groups, numel in numels.items()
             )
-            parallel_state = getattr(quant_module, "parallel_state", None)
-
-            if parallel_state is None:
-                cost += weight_size * recipe.compression
-                continue
-
-            weight_size = DistributedProcessGroup.get_dist_syncd_obj(
-                weight_size,
-                [
-                    parallel_state.tensor_parallel_group,
-                    parallel_state.expert_model_parallel_group,
-                ],
-                sum,
-            )
-
-            # Across data parallel groups, the weight size is the same for all the ranks.
-            weight_size = DistributedProcessGroup.get_dist_syncd_obj(
-                weight_size,
-                [parallel_state.data_parallel_group],
-                lambda a: a[0],
-            )
+            if parallel_state is not None:
+                # Across data parallel groups, the weight size is the same for all the ranks.
+                weight_size = DistributedProcessGroup.get_dist_syncd_obj(
+                    weight_size,
+                    [parallel_state.data_parallel_group],
+                    lambda a: a[0],
+                )
             cost += weight_size * recipe.compression
 
         return cost
@@ -912,6 +941,34 @@ def _comparable(value: Any) -> Any:
     return repr(value)
 
 
+def _group_name(group: DistributedProcessGroup) -> str:
+    """The name of an initialized ``group``'s communicator, which torch gives alike on its ranks."""
+    process_group = group.group or torch.distributed.group.WORLD
+    return cast("torch.distributed.ProcessGroup", process_group).group_name
+
+
+def _mesh_spans(weight: torch.Tensor, group: DistributedProcessGroup) -> bool:
+    """Whether ``weight`` is a DTensor whose mesh holds every rank of ``group``: whole over it."""
+    if not isinstance(weight, DTensor):
+        return False
+    return _whole_over(set(weight.device_mesh.mesh.flatten().tolist()), set(_group_ranks(group)))
+
+
+def _whole_over(mesh_ranks: set[int], group_ranks: set[int]) -> bool:
+    """Whether a DTensor on ``mesh_ranks`` is whole over ``group_ranks``, or this rank's part of it.
+
+    A mesh holding some of the group's ranks but not all leaves the tensor a part that other ranks
+    of the group share, which no sum over the group counts once.
+    """
+    shared = mesh_ranks & group_ranks
+    if len(shared) not in (1, len(group_ranks)):
+        raise NotImplementedError(
+            f"AutoQuantize cannot count a DTensor whose mesh holds {len(shared)} of the "
+            f"{len(group_ranks)} ranks of a group its module is sharded over."
+        )
+    return shared == group_ranks
+
+
 def _parallel_groups(parallel_state: ParallelState) -> dict[str, DistributedProcessGroup]:
     return {
         "tp": parallel_state.tensor_parallel_group,
@@ -925,14 +982,10 @@ def _parallel_layout(
 ) -> tuple:
     """Each searched module's tensor-, expert- and data-parallel groups, by their ranks in order.
 
-    Also the mesh and placements of each counted weight that is a DTensor tensor or expert
-    parallelism shards, as the same groups can shard a weight along another dim. FSDP2 calibrates
-    the weights it alone shards, by id in ``fsdp2_alone``, whole, so their placements are left out.
-    With the rank that wrote it, a file's layout tells which shard of each module's weights its
-    calibration is of. A group or mesh of one rank shards nothing and is left out, so a search in
-    one process under a one-rank process group, as a single-GPU FSDP2 load runs, matches one
-    without. Sorted by module name, so a model that registers the same modules in another order,
-    such as ``k_proj`` before ``q_proj``, matches too.
+    Also the mesh and placements of each counted weight that is a DTensor. With the rank that wrote
+    it, a file's layout tells which shard of each module's weights its calibration is of. A group or
+    mesh of one rank shards nothing and is left out, so a search in one process under a one-rank
+    process group, as a single-GPU FSDP2 load runs, matches one without.
     """
     layout = []
     for hparam in hparams:
@@ -949,9 +1002,7 @@ def _parallel_layout(
                     tuple(weight.device_mesh.mesh.flatten().tolist()),
                     tuple(map(repr, weight.placements)),
                 )
-                if isinstance(weight, DTensor)
-                and weight.device_mesh.size() > 1
-                and id(weight) not in fsdp2_alone
+                if isinstance(weight, DTensor) and weight.device_mesh.size() > 1
                 else None
                 for weight in (
                     _get_module_weights(module)
@@ -959,10 +1010,8 @@ def _parallel_layout(
                     else []
                 )
             )
-            name = module_names.get(id(module))
-            # The weights' entries only where one has a placement to record.
-            layout.append((name, groups, weights) if any(weights) else (name, groups))
-    return tuple(sorted(layout, key=lambda entry: str(entry[0])))
+            layout.append((module_names.get(id(module)), groups, weights))
+    return tuple(layout)
 
 
 def _save_together(searcher: BaseSearcher, verbose: bool, label: str) -> None:
@@ -1804,16 +1853,26 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             self.cost_denominator = denominator
         return changed
 
+    def _recount_candidate_costs(self):
+        """Count the restored candidate stats' costs again, as initialize_candidate_stats does."""
+        no_quant_recipe = QuantRecipe(quant_cfg=None)
+        for name, hparam in named_hparams(self.model, unique=True):
+            if isinstance(hparam, QuantRecipeHparam) and name in self.candidate_stats:
+                stats = self.candidate_stats[name]
+                stats["costs"] = [hparam.get_cost(recipe) for recipe in stats["formats"]]
+                stats["uncompressed_cost"] = hparam.get_cost(no_quant_recipe)
+
     # Whether the ranks step their batches together (_batches), set in before_search.
     _forwards_synchronize = False
 
     def _batches(self, num_steps: int, check_step: Callable[[], None] | None = None):
         """Up to ``num_steps`` of the data loader's batches.
 
-        Where the forwards run collectives of their own, FSDP2's gathers, a rank whose loader runs out
-        first would leave the others in them: there, the ranks step together (``_lockstep_batches``),
-        each step after ``check_step``. Elsewhere they step on their own, without it: raised on one
-        rank alone, it would leave the others in the caller's next collective.
+        Where the forwards run collectives of their own, the experts' all-to-alls under expert
+        parallelism or FSDP2's gathers, a rank whose loader runs out first would leave the others in
+        them: there, the ranks step together (``_lockstep_batches``), each step after
+        ``check_step``. Elsewhere they step on their own, without it: raised on one rank alone, it
+        would leave the others in the caller's next collective.
         """
         data_loader = self.config["data_loader"]
         if self._forwards_synchronize:
@@ -1988,7 +2047,11 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         self.disabled_layers = self.config["disabled_layers"]
         self.cost_denominator = getattr(self, "cost_denominator", None)
         self.checkpoint_rank = rank()
-        self._forwards_synchronize = is_distributed_run() and is_fsdp2_model(self.model)
+        distribution = recorded_distribution_plan(self.model)
+        self._forwards_synchronize = is_distributed_run() and (
+            (distribution is not None and distribution.is_expert_parallel)
+            or is_fsdp2_model(self.model)
+        )
         self.checkpoint_world_size = world_size
         self.distribution_plan = plan
         # Rank and plan say whose shard a file holds, not which run wrote it: a resume keeps the ID
@@ -2263,6 +2326,9 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             self.save_search_checkpoint(verbose=self.config["verbose"])
 
         if self.candidate_stats:
+            # A cost is the model's and the format's, not the scores': recount restored ones, so a
+            # search resumed from an earlier release's checkpoint solves against today's costs.
+            self._recount_candidate_costs()
             if self.config["verbose"]:
                 print_rank_0("AutoQuantize: Restored from checkpoint, skipping scoring")
             # Solve with costs from the model, not the saved ones, which an older cost model may
@@ -2284,15 +2350,6 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         effective_bits = (total_cost / total_weight_size) * 16
         print_rank_0(f"{prefix} effective bits: {effective_bits:.2f}")
         return effective_bits
-
-    @staticmethod
-    def _get_total_weight_size(modules):
-        return sum(
-            sum(weight.numel() for weight in _get_module_weights(module))
-            if _AutoQuantizeBaseSearcher._is_auto_quantize_module(module)
-            else 0
-            for module in modules
-        )
 
     @staticmethod
     def _get_total_weight_size_from_candidate_stats(candidate_stats):
