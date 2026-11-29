@@ -2352,9 +2352,12 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
     # size sharded on its second dim over the same mesh; or both ranks holding two layers' expert
     # projections over two communicators of the same ranks, the other way round.
     own_group = torch.distributed.new_group(ranks=[0]) if fault == "own_ep_group" else None
+    fault_groups = []
 
     def another_communicator():
-        return DeviceMesh.from_group(torch.distributed.new_group(), "cpu")
+        # A short timeout fails a regressed check fast, rather than at the worker job's timeout.
+        fault_groups.append(torch.distributed.new_group(timeout=timedelta(seconds=10)))
+        return DeviceMesh.from_group(fault_groups[-1], "cpu")
 
     other_mesh = {
         "reordered_mesh": lambda: DeviceMesh("cpu", torch.arange(size).flip(0)),
@@ -2429,6 +2432,8 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
     finally:
         if own_group is not None and rank == 0:
             torch.distributed.destroy_process_group(own_group)
+        for group in fault_groups:
+            torch.distributed.destroy_process_group(group)
     assert not any(isinstance(module, TensorQuantizer) for module in model.modules())
 
 
