@@ -852,15 +852,20 @@ class _QuantMegatronMLP(_MegatronMLP):
         rf".*weight_quantizer\.(\d+\.)*{PINNED_PAYLOAD_PREFIX}\w+$",
     ]
 
+    @property
+    def _quantized_fc1(self):
+        """The quantized linear_fc1, also when an adapter wraps it (e.g. Megatron-Bridge's LoRA)."""
+        return getattr(self.linear_fc1, "to_wrap", self.linear_fc1)
+
     def _setup(self):
         super()._setup()
         # Lets linear_fc1 tell 0.49.0rc0's pin layout apart (see quant_module_set_extra_state).
-        self.linear_fc1._modelopt_gated_fc1 = self.config.gated_linear_unit
+        self._quantized_fc1._modelopt_gated_fc1 = self.config.gated_linear_unit
 
     def _is_swiglu_state(self, key, sharded_tensor) -> bool:
         # 0.49.0rc0 saved a gated linear_fc1's pins like any column-parallel state.
         if PINNED_PAYLOAD_PREFIX in key and getattr(
-            self.linear_fc1, "_legacy_ggml_pin_layout", False
+            self._quantized_fc1, "_legacy_ggml_pin_layout", False
         ):
             return False
         # A shared expert is registered for its pins: its other state (e.g. LoRA's B) keeps the
@@ -875,7 +880,7 @@ class _QuantMegatronMLP(_MegatronMLP):
         sharded_state_dict = super().sharded_state_dict(prefix, sharded_offsets, metadata)
         # A checkpoint's layout plans one load: the next plan (e.g. a save after that load failed)
         # writes the module's own state in its own layout.
-        forget = getattr(self.linear_fc1, "modelopt_forget_checkpoint_layout", None)
+        forget = getattr(self._quantized_fc1, "modelopt_forget_checkpoint_layout", None)
         if callable(forget):
             forget()
         return sharded_state_dict

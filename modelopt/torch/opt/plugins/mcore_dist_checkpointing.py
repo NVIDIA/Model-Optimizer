@@ -18,6 +18,7 @@
 # TODO: Add unit tests for this plugin
 import copy
 import os
+import re
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -145,7 +146,7 @@ def _load_sharded_extra_state(
     # Tell each module that asks whether Megatron shards its weight through a factory (e.g. split by
     # component), which its own sharded_state_dict() can't see.
     for name, module in model.named_modules():
-        weight = sharded_state_dict.get(f"{prefix}{name}.weight")
+        weight = sharded_state_dict.get(f"{prefix}{_checkpoint_name(name)}.weight")
         note_weight_sharding = getattr(module, "modelopt_note_weight_sharding", None)
         if callable(note_weight_sharding) and weight is not None:
             note_weight_sharding(by_factory=isinstance(weight, ShardedTensorFactory))
@@ -205,6 +206,11 @@ def _load_extra_state_from_sharded_checkpoint(
     dist.all_reduce("ModelOpt's per-module state", set_extra_state, combine=lambda _: None)
 
 
+def _checkpoint_name(name: str) -> str:
+    """Module ``name`` as checkpoints key it: without an adapter's ``to_wrap`` (e.g. Bridge LoRA's)."""
+    return re.sub(r"\.to_wrap(?=\.|$)", "", name)
+
+
 def _read_checkpoint_layout(model: torch.nn.Module, checkpoint_name: str | Path, prefix: str):
     """Have a converted model's modules read how the checkpoint laid out their state, loading none."""
     extra_state_dict = _load_sharded_extra_state(model, checkpoint_name, prefix)
@@ -212,14 +218,16 @@ def _read_checkpoint_layout(model: torch.nn.Module, checkpoint_name: str | Path,
 
     def check_layouts():
         for name, module in model.named_modules():
+            name = _checkpoint_name(name)
             state = extra_state_dict.get(f"{name}._extra_state" if name else "_extra_state")
             read_layout = getattr(module, "modelopt_read_checkpoint_layout", None)
             if callable(read_layout) and isinstance(state, torch.Tensor) and state.numel():
                 payload = state.detach().cpu().numpy().tobytes()
-                # ModelOpt saves its extra state with torch.save (a zip); other extra state (e.g.
-                # Transformer Engine's FP8 metadata, saved by a model ModelOpt didn't convert) has no
-                # layout to read.
-                if not payload.startswith(b"PK\x03\x04"):
+                # Transformer Engine pickles its FP8 metadata (a pickle starts with b"\x80"), e.g. for
+                # a module ModelOpt didn't convert: no layout to read. Older TE saved it with
+                # torch.save in an io.BytesIO, which isn't a tensor here. ModelOpt saves its own with
+                # torch.save (a zip); anything else can't be decoded and raises on every rank.
+                if payload.startswith(b"\x80"):
                     continue
                 state = safe_load(payload)
                 read_layout(state, check_only=True)

@@ -36,6 +36,8 @@ Changelog
 
 *Megatron Framework (M-LM / M-Bridge)*
 
+- Add ``modelopt.torch.utils.plugins.mbridge.read_megatron_checkpoint_layout``: call it immediately before Megatron-Bridge's or Megatron-LM's own loader loads a checkpoint into an already quantized model, so the model plans that load in the checkpoint's layout (``examples/megatron_bridge/distill.py`` does before resuming QAD).
+
 *Misc*
 
 - Move agent skills to the repository-root ``skills/`` directory, with symlinks for agent discovery.

@@ -263,13 +263,18 @@ def _checkpoint_keys(checkpoint_path: str) -> list[str]:
     return list(FileSystemReader(checkpoint_path).read_metadata().state_dict_metadata)
 
 
-def _language_model_only(model: list[MegatronModule], checkpoint_path: str) -> bool:
+def _language_model_only(
+    model: list[MegatronModule], checkpoint_path: str, checkpoint_keys: list[str] | None = None
+) -> bool:
     """Whether a VLM ``model``'s checkpoint holds its language model only, at the root."""
     # ``distill.py`` distills a VLM's language model only. Keyed off the same ``language_model.``
     # prefix ``get_language_model`` navigates, so a renamed vision tower cannot make a full-VLM
     # checkpoint look language-model-only.
     return any(get_language_model(m)[1] for m in unwrap_model(model)) and not any(
-        key.startswith("language_model.") for key in _checkpoint_keys(checkpoint_path)
+        key.startswith("language_model.")
+        for key in (
+            _checkpoint_keys(checkpoint_path) if checkpoint_keys is None else checkpoint_keys
+        )
     )
 
 
@@ -317,7 +322,7 @@ def load_modelopt_megatron_checkpoint(
 
     # ``distill.py`` distills a VLM's language model only: load such a checkpoint into it.
     checkpoint_keys = _checkpoint_keys(checkpoint_path)
-    if _language_model_only(model, checkpoint_path):
+    if _language_model_only(model, checkpoint_path, checkpoint_keys):
         print_rank_0("Language-model-only checkpoint: loading into the VLM's `.language_model`.")
         model = [get_language_model(m)[0] for m in unwrap_model(model)]
 
@@ -358,6 +363,11 @@ def load_modelopt_megatron_checkpoint(
     quantized = mto.ModeloptStateManager.is_converted(chunks[0]) and any(
         hasattr(module, "modelopt_read_checkpoint_layout") for c in chunks for module in c.modules()
     )
+    if torch.distributed.is_initialized():
+        # Per stage, as above: a stage without a quantized linear still joins its peers' read.
+        flag = torch.tensor([int(quantized)], dtype=torch.int, device=torch.cuda.current_device())
+        torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MAX)
+        quantized = bool(flag.item())
     try:
         if quantized:
             for chunk in chunks:

@@ -52,6 +52,7 @@ from _test_utils.torch.quantization.quantize_common import (
     data_tensor_context_parallel_test_helper,
     verify_kv_cache_amax_sync,
 )
+from megatron.core import dist_checkpointing
 from megatron.core.models.common.language_module.language_module import LanguageModule
 from megatron.core.models.gpt import GPTModel
 from megatron.core.parallel_state import (
@@ -1760,22 +1761,37 @@ def _test_layout_read_of_odd_extra_state(tmp_path, rank, size):
     mcore_dist_checkpointing = sys.modules[restore_sharded_modelopt_state.__module__]
     fetch = mcore_dist_checkpointing._load_sharded_extra_state
 
-    def with_te_extra_state(*args, **kwargs):
-        # Transformer Engine pickles its FP8 metadata (not a torch.save zip), which ModelOpt's
-        # restricted loader can't load: a module ModelOpt didn't convert saved it.
-        state = fetch(*args, **kwargs)
-        te_state = pickle.dumps({"recipe": SimpleNamespace(), "extra_fp8_variables": {}})
-        state["decoder.layers.0.mlp.linear_fc1._extra_state"] = torch.frombuffer(
-            bytearray(te_state), dtype=torch.uint8
-        )
-        return state
+    def with_fc1_extra_state(payload):
+        def fetch_with_payload(*args, **kwargs):
+            state = fetch(*args, **kwargs)
+            state["decoder.layers.0.mlp.linear_fc1._extra_state"] = torch.frombuffer(
+                bytearray(payload), dtype=torch.uint8
+            )
+            return state
 
-    with patch.object(mcore_dist_checkpointing, "_load_sharded_extra_state", with_te_extra_state):
+        return patch.object(
+            mcore_dist_checkpointing, "_load_sharded_extra_state", fetch_with_payload
+        )
+
+    # Transformer Engine pickles its FP8 metadata (not a torch.save zip), which ModelOpt's
+    # restricted loader can't load: a module ModelOpt didn't convert saved it.
+    with with_fc1_extra_state(
+        pickle.dumps({"recipe": SimpleNamespace(), "extra_fp8_variables": {}})
+    ):
+        restore_sharded_modelopt_state([model], tmp_path)
+    # Extra state that is neither ModelOpt's nor a pickle, on one rank, makes every rank raise.
+    with (
+        with_fc1_extra_state(b"corrupt bytes") if rank == 0 else nullcontext(),
+        pytest.raises(
+            pickle.UnpicklingError if rank == 0 else RuntimeError, match="Weights only load failed"
+        ),
+    ):
         restore_sharded_modelopt_state([model], tmp_path)
 
 
 def test_layout_read_of_odd_extra_state(dist_workers_size_2, tmp_path):
-    """Reading a converted model's layout skips extra state ModelOpt didn't write."""
+    """Reading a converted model's layout skips Transformer Engine's pickled extra state, and a rank
+    that can't decode its other extra state makes every rank raise."""
     dist_workers_size_2.run(partial(_test_layout_read_of_odd_extra_state, tmp_path))
 
 
@@ -2093,6 +2109,16 @@ def _pinned_effective_weights(model):
     }
 
 
+def _create_rc0_target(size):
+    return _gpt_model_provider(tp_size=size, hidden_size=512, activation_func="swiglu")
+
+
+def _rc0_layout_noted(chunks):
+    """Whether every gated linear_fc1 in ``chunks`` is set to load 0.49.0rc0's pin layout."""
+    fc1s = [m.linear_fc1 for c in chunks for m in c.modules() if isinstance(m, _QuantMegatronMLP)]
+    return bool(fc1s) and all(fc1._legacy_ggml_pin_layout for fc1 in fc1s)
+
+
 def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
     regular = loader == "mto_save"
     initialize_for_megatron(tensor_model_parallel_size=size, seed=SEED)
@@ -2145,7 +2171,11 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
             if rank == 0:
                 (tmp_path / "weights" / "latest_checkpointed_iteration.txt").write_text("1")
             torch.distributed.barrier()
-            read_megatron_checkpoint_layout([target], str(tmp_path / "weights"))
+            # With model chunks, as virtual pipeline parallelism has (another loaded model as the
+            # second).
+            (other,) = load_modelopt_megatron_checkpoint([_create_rc0_target(size)], str(tmp_path))
+            read_megatron_checkpoint_layout([target, other], str(tmp_path / "weights"))
+            assert _rc0_layout_noted([target, other])
             target = load_distributed_checkpoint(tmp_path / "weights" / "iter_0000001", target)
         else:
             # Into a converted model, the restore only reads the layout: it loads no state.
@@ -2166,6 +2196,26 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
         mts.sparsify(sparse, "sparse_magnitude")
         with pytest.raises(RuntimeError, match="no restorable ModelOpt state"):
             load_modelopt_megatron_checkpoint([sparse], str(tmp_path / "weights"))
+        # Every model chunk reads the layout before the weight load, also on a rank whose chunk
+        # holds no quantized linear (as a pipeline stage might), which still joins its peers' read.
+        loader = sys.modules[load_modelopt_megatron_checkpoint.__module__]
+
+        def check_chunks(checkpoint_path, chunks):
+            assert _rc0_layout_noted(chunks)
+
+        # Neither chunk has a layout left over from the reads above.
+        for chunk in (target, other):
+            sys.modules[restore_sharded_modelopt_state.__module__]._forget_checkpoint_layout(chunk)
+        with patch.object(loader, "_load_model_weights_from_checkpoint", check_chunks):
+            load_modelopt_megatron_checkpoint([target, other], str(tmp_path / "weights"))
+        reader = _MegatronParallelLinear.modelopt_read_checkpoint_layout
+        try:
+            if rank == 1:
+                del _MegatronParallelLinear.modelopt_read_checkpoint_layout
+            with patch.object(loader, "_load_model_weights_from_checkpoint", lambda *_: None):
+                load_modelopt_megatron_checkpoint([target], str(tmp_path / "weights"))
+        finally:
+            _MegatronParallelLinear.modelopt_read_checkpoint_layout = reader
     if loader == "sharded":
         # A weight load that fails after its plan is built leaves the model saving its own pins in
         # its own layout: saved right after, it loads at another TP size, e.g. TP=1 to export it.
@@ -2204,6 +2254,36 @@ def test_ggml_rc0_pin_layout_same_tp(dist_workers_size_2, tmp_path, loader):
     if loader == "mbridge":
         pytest.importorskip("megatron.bridge")
     dist_workers_size_2.run(partial(_test_ggml_rc0_pin_layout_same_tp, tmp_path, loader))
+
+
+def _test_ggml_rc0_pins_under_bridge_lora(tmp_path, rank, size):
+    # Imported here: only this test needs Megatron-Bridge.
+    from megatron.bridge.peft.lora import LoRA
+
+    initialize_for_megatron(tensor_model_parallel_size=size, seed=SEED)
+    with _saving_like_modelopt_0_49_0rc0():
+        model = _create_rc0_target(size)
+        mtq.quantize(model, _iq2_xs_config("ptq"), get_forward(model))
+        mtq.initialize_qdq_weights(model)
+        # Megatron-Bridge's LoRA wraps the quantized linear_fc1 (as `to_wrap`).
+        model = LoRA(target_modules=["linear_fc1"], dim=8)(model, training=True)
+        save_distributed_checkpoint(tmp_path, model)
+        save_sharded_modelopt_state([model], tmp_path)
+    pins = {n: b for n, b in model.named_buffers() if PINNED_PAYLOAD_PREFIX in n}
+    assert any(".linear_fc1.to_wrap." in name for name in pins)
+    # Into the converted model: the wrapped linear_fc1 reads the checkpoint's pin layout.
+    restore_sharded_modelopt_state([model], tmp_path)
+    # Checked as loaded: the wrapper's load_state_dict doesn't map its state back to `to_wrap`.
+    loaded = dist_checkpointing.load(model.sharded_state_dict(prefix=""), str(tmp_path))
+    for name, pin in pins.items():
+        saved = loaded[re.sub(r"\.to_wrap(?=\.)", "", name)]
+        assert torch.equal(saved.view_as(pin).cpu(), pin.cpu()), name
+
+
+def test_ggml_rc0_pins_under_bridge_lora(dist_workers_size_2, tmp_path):
+    """A gated linear_fc1 wrapped by Megatron-Bridge's LoRA loads 0.49.0rc0's pin layout."""
+    pytest.importorskip("megatron.bridge")
+    dist_workers_size_2.run(partial(_test_ggml_rc0_pins_under_bridge_lora, tmp_path))
 
 
 def _test_ggml_payload_tp_reshard_rejected(tmp_path, case, rank, size):
