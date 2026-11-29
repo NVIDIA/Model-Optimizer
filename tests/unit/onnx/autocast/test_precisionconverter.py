@@ -36,6 +36,38 @@ def low_precision_onnx_type(low_precision_type_str):
     return TensorProto.FLOAT16 if low_precision_type_str == "fp16" else TensorProto.BFLOAT16
 
 
+@pytest.mark.parametrize("converter", [convert_to_f16, convert_to_mixed_precision])
+@pytest.mark.parametrize(
+    ("weight_dtype", "input_ir", "expected_ir"),
+    [(TensorProto.FLOAT4E2M1, 10, 11), (TensorProto.FLOAT, 9, 9)],
+)
+def test_autocast_tensor_type_ir(tmp_path, converter, weight_dtype, input_ir, expected_ir):
+    graph = helper.make_graph(
+        [
+            helper.make_node("Cast", ["w"], ["value"], to=TensorProto.FLOAT),
+            helper.make_node("Add", ["x", "value"], ["y"]),
+        ],
+        "weights",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2])],
+        [helper.make_tensor("w", weight_dtype, [2], [0, 1])],
+    )
+    opset = 23 if weight_dtype == TensorProto.FLOAT4E2M1 else 19
+    model = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", opset)], ir_version=input_ir
+    )
+    if converter is convert_to_f16:
+        result = converter(model)
+    else:
+        path = str(tmp_path / "weights.onnx")
+        onnx.save(model, path)
+        result = converter(path, data_max=np.inf)
+    assert result.ir_version == expected_ir
+    if weight_dtype == TensorProto.FLOAT4E2M1:
+        assert any(weight.data_type == weight_dtype for weight in result.graph.initializer)
+    onnx.checker.check_model(result)
+
+
 def setup_mappings(
     model: onnx.ModelProto, use_standalone_type_inference: bool = False
 ) -> tuple[onnx.ModelProto, dict, dict, dict]:

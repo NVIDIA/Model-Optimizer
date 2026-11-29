@@ -150,12 +150,14 @@ def convert_to_mixed_precision(
     else:
         min_opset = 22 if low_precision_type == "bf16" else 13
 
+    baseline = min(model.ir_version, LATEST_IR_VERSION_SUPPORTED_BY_ORT)
+    model.ir_version = onnx_utils.get_compatible_ir_version(model, baseline=baseline)
     graph_sanitizer = GraphSanitizer(
         model,
         min_opset,
         trt_plugins=trt_plugins,
         trt_plugins_precision=trt_plugins_precision,
-        max_ir_version=onnx_utils.get_compatible_ir_version(model),
+        max_ir_version=model.ir_version,
         onnx_path=onnx_path,
     )
     graph_sanitizer.sanitize()
@@ -294,7 +296,6 @@ def convert_to_f16(
         model,
         min_opset=min_opset,
         trt_plugins=trt_plugins,
-        max_ir_version=LATEST_IR_VERSION_SUPPORTED_BY_ORT,
     )
     sanitizer.find_custom_nodes()
     sanitizer.convert_opset()

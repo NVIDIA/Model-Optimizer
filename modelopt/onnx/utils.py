@@ -794,6 +794,13 @@ def get_variable_inputs(node: Node) -> list[Variable]:
 _DTYPE_IR_VERSIONS = {
     dtype: version
     for name, version in (
+        ("BFLOAT16", 4),
+        ("FLOAT8E4M3FN", 9),
+        ("FLOAT8E4M3FNUZ", 9),
+        ("FLOAT8E5M2", 9),
+        ("FLOAT8E5M2FNUZ", 9),
+        ("UINT4", 10),
+        ("INT4", 10),
         ("FLOAT4E2M1", 11),
         ("FLOAT8E8M0", 12),
         ("UINT2", 13),
@@ -825,11 +832,11 @@ def _tensor_element_types(message: Message) -> Iterator[int]:
                     yield from _tensor_element_types(child)
 
 
-def get_compatible_ir_version(model: onnx.ModelProto) -> int:
-    """Use IR 10 for older runtimes unless an explicit tensor type requires a newer IR."""
-    return max(
-        (_DTYPE_IR_VERSIONS.get(dtype, 10) for dtype in _tensor_element_types(model)), default=10
-    )
+def get_compatible_ir_version(model: onnx.ModelProto, *, baseline: int = 10) -> int:
+    """Return the baseline IR or the minimum required by explicit tensor types, whichever is higher."""
+    for dtype in _tensor_element_types(model):
+        baseline = max(baseline, _DTYPE_IR_VERSIONS.get(dtype, 0))
+    return baseline
 
 
 def save_onnx(model: onnx.ModelProto, onnx_path: str, save_as_external_data: bool = False):

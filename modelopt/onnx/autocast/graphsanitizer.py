@@ -225,17 +225,20 @@ class GraphSanitizer:
             )
 
     def set_ir_version(self, max_ir_version: int | None) -> None:
-        """Set the model's IR version to the maximum supported version.
+        """Apply an explicit IR cap or choose a compatible IR for the model's tensor types.
 
         Args:
-            max_ir_version: maximum IR version to use.
+            max_ir_version: upper bound supplied by the caller, if any.
 
-        The method checks the IR version and cuts it off at the maximum supported version.
         See https://onnxruntime.ai/docs/reference/compatibility.html#onnx-opset-support
         """
-        if self.custom_ops and max_ir_version is None:
-            self.max_ir_version = onnx_utils.get_compatible_ir_version(self.model)
-            max_ir_version = self.max_ir_version
+        if max_ir_version is None:
+            # Without an explicit cap, only custom ops need the older runtime compatibility path.
+            baseline = min(self.model.ir_version, 10) if self.custom_ops else self.model.ir_version
+            self.model.ir_version = onnx_utils.get_compatible_ir_version(
+                self.model, baseline=baseline
+            )
+            return
         if max_ir_version and self.model.ir_version > max_ir_version:
             try:
                 self.model.ir_version = max_ir_version
