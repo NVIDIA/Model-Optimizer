@@ -41,6 +41,7 @@ from ._auto_quantize_cost import (
     get_auto_quantize_cost_model,
     normalize_auto_quantize_constraints,
 )
+from .algorithms import _save_together
 from .config import QuantizeConfig, QuantizerAttributeConfig
 from .conversion import set_quantizer_by_cfg
 from .nn import TensorQuantizer
@@ -792,14 +793,13 @@ class AutoQuantizeKVSearcher(BaseSearcher):
         )
 
     def save_search_checkpoint(self, verbose=False) -> None:
-        """Save each rank's file in one collective, so a write failing on one rank fails every rank.
+        """Save each rank's file so a write failing on one rank fails every rank, none a file ahead.
 
         E.g. on a full disk: the other ranks would otherwise wait in the next collective.
         """
-        save = super().save_search_checkpoint
         if size() == 1:
-            return save(verbose)
-        all_reduce("KV-cache AutoQuantize checkpoint save", lambda: save(verbose), lambda _: None)
+            return super().save_search_checkpoint(verbose)
+        _save_together(self, verbose, "KV-cache AutoQuantize checkpoint save")
 
     @property
     def _collective_device(self) -> torch.device:
@@ -962,31 +962,33 @@ class AutoQuantizeKVSearcher(BaseSearcher):
     def before_search(self) -> None:
         """Resolve attention decisions and calibrate or restore candidate scales."""
         super().before_search()
-        # Also guard direct searcher use, which bypasses the public API's pre-conversion check.
-        _validate_parallel_state(self.model)
-        self.constraints = normalize_auto_quantize_constraints(self.model, self.constraints)
-        target_bits, self._candidates = _validate_search_inputs(
-            self.constraints,
-            self.config["quantization_formats"],
-            self.config["num_calib_steps"],
-            self.config["num_score_steps"],
-        )
-        self._target_bits = target_bits
-        layers = _eligible_layers(self.model, self.config["disabled_layers"])
-        _validate_candidate_cost_geometry(self._candidates, layers)
-        # A rank failing to fingerprint the quantizers before the K/V ones raises in the cross-rank
-        # check, with the others, rather than leave them waiting in it.
+        # A rank refusing its inputs, layers or the quantizers before the K/V ones raises in the
+        # cross-rank check below, with the others, rather than leave them waiting in it.
+        layers: list[tuple[str, nn.Module, int]] = []
+        signature: dict[str, Any] = {}
+        error = None
         try:
-            preceding, error = _preceding_quantizer_signature(self.model), None
-        except (TypeError, ValueError) as e:
-            preceding, error = [], e
-        signature = _search_signature(
-            self._candidates,
-            layers,
-            self.config["num_calib_steps"],
-            self.config["num_score_steps"],
-            preceding,
-        )
+            # Also guard direct searcher use, which bypasses the public API's pre-conversion check.
+            _validate_parallel_state(self.model)
+            self.constraints = normalize_auto_quantize_constraints(self.model, self.constraints)
+            target_bits, self._candidates = _validate_search_inputs(
+                self.constraints,
+                self.config["quantization_formats"],
+                self.config["num_calib_steps"],
+                self.config["num_score_steps"],
+            )
+            self._target_bits = target_bits
+            layers = _eligible_layers(self.model, self.config["disabled_layers"])
+            _validate_candidate_cost_geometry(self._candidates, layers)
+            signature = _search_signature(
+                self._candidates,
+                layers,
+                self.config["num_calib_steps"],
+                self.config["num_score_steps"],
+                _preceding_quantizer_signature(self.model),
+            )
+        except Exception as e:
+            error = e
         self._validate_distributed_state(signature, error)
         if self.search_signature is not None and not _checkpoint_state_is_compatible(
             self.state_dict(), signature

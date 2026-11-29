@@ -24,6 +24,7 @@ from _test_utils.torch.distributed.utils import bounded_collectives
 from _test_utils.torch.transformers_models import get_tiny_llama
 
 import modelopt.torch.quantization as mtq
+from modelopt.torch.quantization import kv_cache_auto_quant
 from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.utils import safe_load, safe_save
 
@@ -185,6 +186,8 @@ def _search_with_an_unwritable_rank_file(rank, world_size, directory):
     )
     with bounded_collectives(), pytest.raises(error, match=match):
         _search(_batches()[rank::world_size], 2, checkpoint)
+    # Rank 0 wrote its file but kept none: a file ahead of rank 1's would fail the next resume.
+    assert not checkpoint.exists() or not any(checkpoint.iterdir())
 
 
 def test_distributed_kv_search_refuses_an_unwritable_rank_file_on_every_rank(
@@ -225,3 +228,41 @@ def _search_with_a_scale_left_on_meta(rank, world_size):
 
 def test_distributed_kv_search_refuses_a_scale_one_rank_left_on_meta(cpu_dist_workers):
     cpu_dist_workers.run(_search_with_a_scale_left_on_meta)
+
+
+def _search_refused_on_one_rank(rank, world_size, fault):
+    torch.set_num_threads(1)
+    # Rank 1 alone asks for another method, disables every layer, or fails to fingerprint the
+    # quantizers before the K/V ones.
+    options = {}
+    if rank == 1 and fault == "method":
+        options["method"] = "gradient"
+    elif rank == 1 and fault == "no_layers":
+        options["disabled_layers"] = ["*"]
+    label = "KV-cache AutoQuantize " + ("layout" if fault == "method" else "search state")
+    error, match = (
+        (Exception, None) if rank == 1 else (RuntimeError, f"rank 1 failed to compute {label}")
+    )
+    with pytest.MonkeyPatch.context() as patch:
+        if rank == 1 and fault == "fingerprint":
+
+            def unreadable(model):
+                raise RuntimeError("an unreadable quantizer")
+
+            patch.setattr(kv_cache_auto_quant, "_preceding_quantizer_signature", unreadable)
+        with bounded_collectives(), pytest.raises(error, match=match):
+            mtq.auto_quantize(
+                get_tiny_llama(num_attention_heads=2, num_key_value_heads=1),
+                constraints={"effective_bits": 8.0, "cost_model": "kv_cache"},
+                quantization_formats=_formats(),
+                data_loader=_batches()[rank::world_size],
+                forward_step=_logits,
+                num_calib_steps=2,
+                num_score_steps=2,
+                **{"method": "kl_div", **options},
+            )
+
+
+@pytest.mark.parametrize("fault", ["method", "no_layers", "fingerprint"])
+def test_distributed_kv_search_refused_on_one_rank_raises_on_every_rank(cpu_dist_workers, fault):
+    cpu_dist_workers.run(partial(_search_refused_on_one_rank, fault=fault))
