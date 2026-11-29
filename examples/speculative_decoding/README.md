@@ -434,10 +434,19 @@ Native multi-token prediction (MTP) boosting fine-tunes a model's existing MTP
 module using target-model supervision. Only the MTP module is trained. LK lambda
 is the default loss; set `mtp_loss_type="soft_target_ce"` to use cross-entropy.
 
-The [Python API](../../modelopt/torch/speculative/mtp/adapter.py) currently requires
-a custom model adapter. When training from offline hidden-state data with Hugging
-Face Trainer, set `remove_unused_columns=False` in `TrainingArguments` so the
-collator receives the hidden-state features.
+The [Python API](../../modelopt/torch/speculative/mtp/adapter.py) supports native
+DeepSeek-V4 Pro checkpoints through the built-in adapter. It loads the MTP and
+frozen target components without loading the backbone. Other models require a
+custom adapter.
+
+```python
+from modelopt.torch.speculative import create_native_mtp_boost_model
+
+model = create_native_mtp_boost_model("/path/to/DeepSeek-V4-Pro")
+```
+
+When training from offline hidden-state data with Hugging Face Trainer, set
+`remove_unused_columns=False` so the collator receives the hidden-state features.
 
 ## Support Matrix
 

@@ -38,6 +38,8 @@ Changelog
 
 *Speculative Decoding*
 
+- Native DeepSeek-V4 Pro MTP checkpoints can now initialize offline boosting through ``create_native_mtp_boost_model``, loading BF16 MTP weights and frozen target components without the backbone.
+
 *Megatron Framework (M-LM / M-Bridge)*
 
 *Misc*
