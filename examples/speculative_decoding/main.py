@@ -31,13 +31,16 @@
 
 import argparse
 import dataclasses
+import json
 import os
 from contextlib import nullcontext
+from pathlib import Path
 
 import fsdp2_buffer_patch
 import torch
 import transformers
-from accelerate.utils import set_module_tensor_to_device
+from accelerate.utils import FullyShardedDataParallelPlugin, set_module_tensor_to_device
+from accelerate.utils.fsdp_utils import fsdp2_prepare_auto_wrap_policy
 from eagle_utils import (
     DFlashFSDP2ShardedSDExportCallback,
     EagleTrainerWithAccLog,
@@ -47,6 +50,8 @@ from eagle_utils import (
     patch_ring_attention_for_ttt,
 )
 from rich.pretty import pprint
+from torch.distributed.fsdp import StateDictType
+from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
 from transformers.trainer_utils import get_last_checkpoint
 
 import modelopt.torch.opt as mto
@@ -73,8 +78,9 @@ from modelopt.torch.speculative.plugins.master_weight_adamw import VerifyMasterW
 from modelopt.torch.speculative.plugins.modeling_fakebase import find_final_norm_path
 from modelopt.torch.speculative.utils import load_vlm_or_llm, patch_transformers5_params_loading
 from modelopt.torch.utils import print_rank_0
-from modelopt.torch.utils.distributed import is_master, local_rank
+from modelopt.torch.utils.distributed import is_master
 from modelopt.torch.utils.logging import warn_rank_0
+from modelopt.torch.utils.plugins.hf_checkpoint_utils import resolve_checkpoint_file
 
 torch.manual_seed(0)
 mto.enable_huggingface_checkpointing()
@@ -405,6 +411,55 @@ def setup_external_draft(
     return draft, tokenizer
 
 
+def _validate_native_mtp_fsdp(plugin, model=None):
+    if plugin is None:
+        return
+    if plugin.fsdp_version != 2:
+        raise ValueError("Native MTP distributed sharding requires FSDP2.")
+    if plugin.state_dict_type != StateDictType.FULL_STATE_DICT:
+        raise ValueError("Native MTP requires FULL_STATE_DICT training checkpoints.")
+    if plugin.activation_checkpointing or plugin.ignored_modules:
+        raise ValueError(
+            "Native MTP manages its own checkpointing and precision groups; "
+            "use activation_checkpointing=false and no ignored_modules."
+        )
+    if plugin.auto_wrap_policy is not transformer_auto_wrap_policy:
+        raise ValueError("Native MTP requires TRANSFORMER_BASED_WRAP, as in the MTP recipe.")
+    if model is not None:
+        policy = fsdp2_prepare_auto_wrap_policy(plugin, model)
+        if {module for module in model.modules() if policy(module)} != {model.eagle_module}:
+            raise ValueError("Native MTP requires auto wrapping of only the MTP module.")
+
+
+def _validate_native_mtp_resume(checkpoint, *, output_dir=None):
+    """Check Trainer resume artifacts before either Trainer or Accelerate reads them."""
+    root = Path(checkpoint).resolve(strict=True)
+    if output_dir is not None and not root.is_relative_to(Path(output_dir).resolve()):
+        raise ValueError("Automatically selected checkpoint is outside output_dir.")
+    for entry in root.iterdir():
+        if entry.is_dir():
+            if entry.name.startswith("pytorch_model_fsdp"):
+                raise ValueError("Native MTP resume requires a FULL_STATE_DICT checkpoint.")
+            continue
+        # Include optimizer, scheduler, RNG and Trainer state, not just model weights.
+        if entry.suffix == ".json":
+            path = resolve_checkpoint_file(root, entry.name)
+        else:
+            path = resolve_checkpoint_file(root, entry.name, max_bytes=None)
+        if entry.name in ("model.safetensors.index.json", "pytorch_model.bin.index.json"):
+            with path.open() as stream:
+                index = json.load(stream)
+            weight_map = index.get("weight_map") if isinstance(index, dict) else None
+            if (
+                not isinstance(weight_map, dict)
+                or not weight_map
+                or not all(isinstance(shard, str) for shard in weight_map.values())
+            ):
+                raise ValueError(f"Invalid checkpoint weight_map in {entry.name}.")
+            for shard in set(weight_map.values()):
+                resolve_checkpoint_file(root, shard, max_bytes=None)
+
+
 def setup_native_mtp(recipe, training_args, *, dry_run=False):
     """Reconstruct native MTP; Trainer restores training weights and optimizer on resume."""
     if not dry_run and recipe.data.mode != "offline":
@@ -433,10 +488,17 @@ def setup_native_mtp(recipe, training_args, *, dry_run=False):
     if recipe.model.model_name_or_path is None:
         raise ValueError("model.model_name_or_path must name the original native checkpoint.")
     fsdp_args = training_args.fsdp_plugin_args or {}
+    if not fsdp_args and (
+        (training_args.dp_shard_size or 1) > 1
+        or os.environ.get("ACCELERATE_USE_FSDP", "false").lower() == "true"
+    ):
+        raise ValueError("Configure native MTP sharding through the recipe's FSDP2 settings.")
     if fsdp_args and fsdp_args.get("fsdp_version") != 2:
         raise ValueError("Native MTP distributed sharding requires FSDP2.")
+    plugin = FullyShardedDataParallelPlugin(**fsdp_args) if fsdp_args else None
+    _validate_native_mtp_fsdp(plugin)
     empty_rank = (
-        fsdp_args.get("cpu_ram_efficient_loading", False) and training_args.process_index != 0
+        plugin is not None and plugin.cpu_ram_efficient_loading and training_args.process_index != 0
     )
     model = mtsp.create_native_mtp_boost_model(
         recipe.model.model_name_or_path,
@@ -476,6 +538,10 @@ def train():
     if isinstance(recipe, ModelOptMTPRecipe) and training_args.cp_size != 1:
         raise ValueError("Native MTP does not support context parallelism; set cp_size=1.")
 
+    # Nonwriting dry-run ranks never enter FSDP preparation to receive initialized weights.
+    if dry_run and training_args.process_index != 0:
+        return
+
     if not dry_run and recipe.data.mode in ("online", "streaming") and not recipe.data.data_path:
         raise ValueError(f"data.mode={recipe.data.mode!r} requires data.data_path.")
     if training_args.cp_size > 1:
@@ -501,6 +567,13 @@ def train():
     checkpoint = training_args.resume_from_checkpoint or last_checkpoint
 
     if isinstance(recipe, ModelOptMTPRecipe):
+        if checkpoint and not dry_run:
+            _validate_native_mtp_resume(
+                checkpoint,
+                output_dir=training_args.output_dir
+                if not training_args.resume_from_checkpoint
+                else None,
+            )
         model, tokenizer = setup_native_mtp(recipe, training_args, dry_run=dry_run)
     elif isinstance(recipe, ModelOptMedusaRecipe):
         model, tokenizer = setup_converted_model(recipe, training_args, checkpoint, mode="medusa")
@@ -524,16 +597,13 @@ def train():
         model.restore_draft_precision()
 
     if dry_run:
-        # is_master() is unreliable here: we return before the HF Trainer inits torch.distributed,
-        # so use local_rank() (env-based) to keep a single writer to output_dir.
-        if local_rank() == 0:
-            os.makedirs(training_args.output_dir, exist_ok=True)
-            model.save_pretrained(training_args.output_dir)
-            tokenizer.save_pretrained(training_args.output_dir)
-            print_rank_0(
-                f"[dry-run] saved ModelOpt HF checkpoint (untrained draft head) to "
-                f"{training_args.output_dir}"
-            )
+        os.makedirs(training_args.output_dir, exist_ok=True)
+        model.save_pretrained(training_args.output_dir)
+        tokenizer.save_pretrained(training_args.output_dir)
+        print_rank_0(
+            f"[dry-run] saved ModelOpt HF checkpoint (untrained draft head) to "
+            f"{training_args.output_dir}"
+        )
         return
 
     print_rank_0("Loading dataset...")
@@ -613,6 +683,9 @@ def train():
         callbacks=callbacks,
         **data_module,
     )
+
+    if isinstance(recipe, ModelOptMTPRecipe):
+        _validate_native_mtp_fsdp(getattr(trainer.accelerator.state, "fsdp_plugin", None), model)
 
     if os.environ.get("PATCH_FSDP2_BUFFERS_TF457") == "1":
         fsdp2_buffer_patch.patch_accelerator(trainer.accelerator)

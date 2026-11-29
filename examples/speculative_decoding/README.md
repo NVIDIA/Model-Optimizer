@@ -455,12 +455,18 @@ To support another model, add:
   provides an example.
 
 The shared pipeline handles training, checkpoint saving, and resume. Native MTP
-currently supports offline training with `cp_size=1`; distributed training uses FSDP2.
+currently supports offline training with `cp_size=1`. For sharded training, use
+the recipe's FSDP2 settings: MTP auto-wrapping and `FULL_STATE_DICT` checkpoints.
+The MTP module manages its own activation checkpointing.
 
 ### Example: DeepSeek-V4 Pro MTP Boosting
 
 Start with a local native DeepSeek-V4 Pro checkpoint and a Transformers build with
-DeepSeek-V4 support. Prepare a directory of `.pt` records containing `input_ids`,
+DeepSeek-V4 support. This flow was validated with Transformers 5.14.1 and Accelerate
+1.15.0; it requires a newer Transformers build than this example's general
+`requirements.txt` permits. Use the DSV4-compatible build instead of that pin.
+
+Prepare a directory of `.pt` records containing `input_ids`,
 `loss_mask`, native MTP states (`target_mtp_hidden_states`), and teacher LM-head
 inputs (`target_lm_head_hidden_states`), without a batch dimension.
 

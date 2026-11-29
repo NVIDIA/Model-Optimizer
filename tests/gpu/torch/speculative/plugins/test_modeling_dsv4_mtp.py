@@ -15,17 +15,29 @@
 
 """DSV4 sparse attention through the shared multi-round MTP training loop."""
 
+import json
+import os
+import sys
 from copy import deepcopy
+from pathlib import Path
 
 import pytest
 import torch
 import torch.distributed.fsdp as fsdp
+from safetensors.torch import load_file, save_file
+from torch.distributed.checkpoint.state_dict import StateDictOptions, get_model_state_dict
 
 pytest.importorskip("transformers.models.deepseek_v4.modeling_deepseek_v4")
+from _test_utils.examples.run_command import run_example_command
+from _test_utils.torch.distributed.utils import get_free_port
+from _test_utils.torch.speculative.mtp import write_dsv4_mtp_checkpoint
+from _test_utils.torch.transformers_models import get_tiny_tokenizer
+from transformers import TrainerCallback
 from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
 from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4PreTrainedModel
 
 from modelopt.torch.speculative.config import MTPConfig
+from modelopt.torch.speculative.mtp import create_native_mtp_boost_model
 from modelopt.torch.speculative.plugins.modeling_dsv4_mtp import DeepSeekV4MTPModule
 from modelopt.torch.speculative.plugins.modeling_fakebase import FakeBaseConfig, FakeBaseModel
 from modelopt.torch.speculative.plugins.modeling_mtp import create_mtp_model
@@ -173,3 +185,147 @@ def _fsdp_preserves_controls(rank, size):
 
 def test_fsdp_preserves_fp32_controls_and_expert_selection(dist_workers):
     dist_workers.run(_fsdp_preserves_controls)
+
+
+class _VerifyLauncherState(TrainerCallback):
+    def on_train_begin(self, args, state, control, model=None, optimizer=None, **kwargs):
+        # All ranks gather, including the rank that constructed only meta parameters.
+        weights = get_model_state_dict(
+            model, options=StateDictOptions(full_state_dict=True, cpu_offload=True)
+        )
+        steps = {int(value["step"].item()) for value in optimizer.state.values()}
+        assert steps == ({state.global_step} if state.global_step else set())
+        rank = torch.distributed.get_rank()
+        if rank == 0:
+            expected = load_file(Path(args.output_dir).parent / "initial.safetensors")
+            if args.resume_from_checkpoint:
+                expected.update(load_file(Path(args.resume_from_checkpoint) / "model.safetensors"))
+            trainable = {
+                name for name, parameter in model.named_parameters() if parameter.requires_grad
+            }
+            for key, value in expected.items():
+                # Accelerate promotes trainable parameters to FP32 master weights.
+                if key in trainable:
+                    value = value.float()
+                torch.testing.assert_close(weights[key], value, rtol=0, atol=0)
+            bias = weights["eagle_module.decoder.mlp.gate.e_score_correction_bias"]
+            assert bias.dtype == torch.float32
+            torch.testing.assert_close(bias, torch.tensor([0.1000, 0.1001]), rtol=0, atol=0)
+        (Path(args.output_dir) / f"restored-{state.global_step}-rank{rank}.json").write_text(
+            json.dumps({"step": state.global_step, "optimizer_steps": sorted(steps)})
+        )
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA devices")
+@pytest.mark.timeout(300)
+def test_native_mtp_launcher_save_resume(tmp_path):
+    """The real recipe/Trainer path broadcasts, trains, saves and restores on two ranks."""
+    root = Path(__file__).resolve().parents[5]
+    native = tmp_path / "native"
+    native.mkdir()
+    tokenizer = get_tiny_tokenizer()
+    write_dsv4_mtp_checkpoint(native, vocab_size=len(tokenizer))
+    tokenizer.save_pretrained(native)
+    model = create_native_mtp_boost_model(native, mtp_use_torch_compile=False)
+    initial = {key: value.detach().clone() for key, value in model.state_dict().items()}
+    save_file(initial, tmp_path / "initial.safetensors")
+    del model
+    offline = tmp_path / "offline"
+    offline.mkdir()
+    generator = torch.Generator().manual_seed(71)
+    for index in range(8):
+        torch.save(
+            {
+                "input_ids": torch.randint(0, len(tokenizer), (32,), generator=generator),
+                "loss_mask": torch.ones(32, dtype=torch.long),
+                "target_mtp_hidden_states": torch.randn(32, 2, 128, generator=generator).bfloat16(),
+                "target_lm_head_hidden_states": torch.randn(
+                    32, 128, generator=generator
+                ).bfloat16(),
+            },
+            offline / f"{index}.pt",
+        )
+    output = tmp_path / "trained"
+    command = [
+        sys.executable,
+        "-m",
+        "accelerate.commands.launch",
+        "--multi_gpu",
+        "--num_processes=2",
+        "--num_machines=1",
+        "--mixed_precision=bf16",
+        "--dynamo_backend=no",
+        "--main_process_port",
+        str(get_free_port()),
+        str(Path(__file__).resolve()),
+        "--config",
+        "models/deepseek-ai/DeepSeek-V4-Pro/speculative_decoding/mtp_boost",
+        f"model.model_name_or_path={native}",
+        f"data.offline_data_path={offline}",
+        f"training.output_dir={output}",
+        "training.save_steps=2",
+        "training.training_seq_len=32",
+        "training.dataloader_num_workers=0",
+        "training.warmup_steps=0",
+        "training.learning_rate=0.001",
+        "training.lr_scheduler_type=constant",
+        "training.report_to=[]",
+        "mtp.mtp_ttt_steps=3",
+        "mtp.mtp_use_torch_compile=false",
+    ]
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(
+            [str(root), str(root / "tests"), os.environ.get("PYTHONPATH", "")]
+        ),
+    }
+    # Ignore the parent's launcher/config flags; this test requests exactly two workers.
+    for key in (
+        "RANK",
+        "LOCAL_RANK",
+        "WORLD_SIZE",
+        "LOCAL_WORLD_SIZE",
+        "ACCELERATE_USE_FSDP",
+        "ACCELERATE_USE_PARALLELISM_CONFIG",
+    ):
+        env.pop(key, None)
+    for total_steps in (2, 4):
+        overrides = [f"training.max_steps={total_steps}"]
+        if total_steps == 4:
+            overrides.append(f"training.resume_from_checkpoint={output / 'checkpoint-2'}")
+        log = run_example_command(command + overrides, "speculative_decoding", env=env)
+        (tmp_path / f"launcher-{total_steps}.log").write_text(log)
+        state = json.loads(
+            (output / f"checkpoint-{total_steps}" / "trainer_state.json").read_text()
+        )
+        assert state["global_step"] == total_steps
+        for rank in (0, 1):
+            restored = json.loads(
+                (output / f"restored-{total_steps - 2}-rank{rank}.json").read_text()
+            )
+            assert restored == {
+                "step": total_steps - 2,
+                "optimizer_steps": [2] if total_steps == 4 else [],
+            }
+    first = load_file(output / "checkpoint-2" / "model.safetensors")
+    final = load_file(output / "checkpoint-4" / "model.safetensors")
+    key = "eagle_module.e_proj.weight"
+    assert not torch.equal(initial[key], first[key])
+    assert not torch.equal(first[key], final[key])
+    assert all(torch.isfinite(value).all() for value in final.values())
+    bias_key = "eagle_module.decoder.mlp.gate.e_score_correction_bias"
+    torch.testing.assert_close(final[bias_key], initial[bias_key], rtol=0, atol=0)
+
+
+if __name__ == "__main__":
+    # The example's sibling imports need its directory; pytest collection needs no example deps.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "examples/speculative_decoding"))
+    import main as training_main
+
+    class _ObservedTrainer(training_main.EagleTrainerWithAccLog):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.add_callback(_VerifyLauncherState())
+
+    training_main.EagleTrainerWithAccLog = _ObservedTrainer
+    training_main.train()
