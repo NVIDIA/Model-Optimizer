@@ -232,14 +232,23 @@ def test_distributed_kv_search_refuses_a_scale_one_rank_left_on_meta(cpu_dist_wo
 
 def _search_refused_on_one_rank(rank, world_size, fault):
     torch.set_num_threads(1)
-    # Rank 1 alone asks for another method, disables every layer, or fails to fingerprint the
-    # quantizers before the K/V ones.
+    # Rank 1 alone asks for another method, disables every layer, fails to fingerprint the
+    # quantizers before the K/V ones, or fails to read a batch.
     options = {}
+    data_loader = _batches()[rank::world_size]
     if rank == 1 and fault == "method":
         options["method"] = "gradient"
     elif rank == 1 and fault == "no_layers":
         options["disabled_layers"] = ["*"]
-    label = "KV-cache AutoQuantize " + ("layout" if fault == "method" else "search state")
+    elif rank == 1 and fault == "loader":
+
+        def unreadable():
+            raise OSError("an unreadable shard")
+
+        data_loader = (unreadable() for _ in range(2))
+    label = "KV-cache AutoQuantize " + {"method": "layout", "loader": "batch"}.get(
+        fault, "search state"
+    )
     error, match = (
         (Exception, None) if rank == 1 else (RuntimeError, f"rank 1 failed to compute {label}")
     )
@@ -255,7 +264,7 @@ def _search_refused_on_one_rank(rank, world_size, fault):
                 get_tiny_llama(num_attention_heads=2, num_key_value_heads=1),
                 constraints={"effective_bits": 8.0, "cost_model": "kv_cache"},
                 quantization_formats=_formats(),
-                data_loader=_batches()[rank::world_size],
+                data_loader=data_loader,
                 forward_step=_logits,
                 num_calib_steps=2,
                 num_score_steps=2,
@@ -263,6 +272,6 @@ def _search_refused_on_one_rank(rank, world_size, fault):
             )
 
 
-@pytest.mark.parametrize("fault", ["method", "no_layers", "fingerprint"])
+@pytest.mark.parametrize("fault", ["method", "no_layers", "fingerprint", "loader"])
 def test_distributed_kv_search_refused_on_one_rank_raises_on_every_rank(cpu_dist_workers, fault):
     cpu_dist_workers.run(partial(_search_refused_on_one_rank, fault=fault))
