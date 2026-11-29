@@ -20,17 +20,19 @@ change: the example lanes cover a fixed allowlist.
 """
 
 import importlib.util
+import json
 import sys
 import types
 from pathlib import Path
 
 import pytest
 import torch
+
+transformers = pytest.importorskip("transformers")
+
 from _test_utils.torch.speculative.dflash import get_dflash_config
 from _test_utils.torch.speculative.mtp import TinyMTPAdapter, write_native_mtp_checkpoint
 from _test_utils.torch.transformers_models import get_tiny_tokenizer
-
-transformers = pytest.importorskip("transformers")
 
 import modelopt.torch.speculative as mtsp
 from modelopt.recipe import load_recipe
@@ -146,7 +148,19 @@ def test_native_mtp_setup(main_mod, native_setup, monkeypatch, rank):
     monkeypatch.setattr(type(args), "process_index", property(lambda self: rank))
     assert recipe.training.fsdp_config["version"] == 2
     assert args.fsdp_plugin_args["fsdp_version"] == 2
+    assert args.fsdp_plugin_args["cpu_ram_efficient_loading"] is True
+    create = main_mod.mtsp.create_native_mtp_boost_model
+    constructed_on = []
+
+    def capture_construction(*a, **kwargs):
+        model = create(*a, **kwargs)
+        constructed_on.append(kwargs["device"])
+        assert all(p.is_meta == (rank != 0) for p in model.parameters())
+        return model
+
+    monkeypatch.setattr(main_mod.mtsp, "create_native_mtp_boost_model", capture_construction)
     model, tokenizer = main_mod.setup_native_mtp(recipe, args)
+    assert constructed_on == ["meta" if rank else "cpu"]
     assert model.mtp_config.mtp_adapter == TinyMTPAdapter.name
     assert len(tokenizer) == model.config.vocab_size
     assert all(p.device.type == "cpu" for p in model.parameters())
@@ -170,6 +184,14 @@ def test_native_mtp_setup(main_mod, native_setup, monkeypatch, rank):
         ("data", "offline_feature_key_mapping", {"raw": "draft_hidden_states"}),
         ("model", "model_name_or_path", None),
         ("training", "fsdp_config", {"version": 1}),
+        ("training", "fsdp_config", {"version": 2, "auto_wrap_policy": "NO_WRAP"}),
+        ("training", "fsdp_config", {"version": 2, "state_dict_type": "SHARDED_STATE_DICT"}),
+        ("training", "fsdp_config", {"version": 2, "activation_checkpointing": True}),
+        (
+            "training",
+            "fsdp_config",
+            {"version": 2, "transformer_layer_cls_to_wrap": ["Linear"]},
+        ),
     ],
 )
 def test_native_mtp_rejects_unsupported_setup(main_mod, native_setup, section, field, value):
@@ -183,7 +205,99 @@ def test_native_mtp_rejects_unsupported_setup(main_mod, native_setup, section, f
         values[field] = value
         setattr(recipe, section, type(getattr(recipe, section)).model_validate(values))
     with pytest.raises(ValueError):
+        model, _ = main_mod.setup_native_mtp(recipe, args)
+        # Wrapping is validated against the effective plugin before Trainer starts training.
+        plugin = main_mod.FullyShardedDataParallelPlugin(**args.fsdp_plugin_args)
+        main_mod._validate_native_mtp_fsdp(plugin, model)
+
+
+@pytest.mark.parametrize("external_fsdp", [False, True])
+def test_native_mtp_requires_explicit_sharding_config(
+    main_mod, native_setup, monkeypatch, external_fsdp
+):
+    recipe, args = native_setup
+    args.fsdp_plugin_args = None
+    args.dp_shard_size = 1 if external_fsdp else 2
+    monkeypatch.setenv("ACCELERATE_USE_FSDP", str(external_fsdp).lower())
+    with pytest.raises(ValueError):
         main_mod.setup_native_mtp(recipe, args)
+
+
+@pytest.mark.parametrize("rank", [0, 2])
+def test_native_mtp_dry_run_has_one_global_writer(main_mod, native_setup, monkeypatch, rank):
+    recipe, args = native_setup
+    monkeypatch.setattr(type(args), "process_index", property(lambda self: rank))
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", "4")
+    monkeypatch.setattr(main_mod, "_parse_cli", lambda: ("unused", True, []))
+    monkeypatch.setattr(main_mod, "load_recipe", lambda *a, **kw: recipe)
+    monkeypatch.setattr(main_mod, "HfTrainingArguments", lambda **kw: args)
+    if rank:
+        monkeypatch.setattr(
+            main_mod.mtsp,
+            "create_native_mtp_boost_model",
+            lambda *a, **kw: pytest.fail("Nonwriting dry-run ranks must not load a model"),
+        )
+    main_mod.train()
+    assert (Path(args.output_dir) / "model.safetensors").exists() == (rank == 0)
+
+
+@pytest.mark.parametrize(
+    "artifact",
+    [
+        "trainer_state.json",
+        "optimizer.pt",
+        "rng_state_1.pth",
+        "model.safetensors.index.json",
+        "index_shard",
+        "auto_directory",
+        "fsdp_shards",
+    ],
+)
+def test_native_mtp_resume_rejects_escaping_artifacts(
+    main_mod, native_setup, tmp_path, monkeypatch, artifact
+):
+    recipe, args = native_setup
+    output = tmp_path / "output"
+    checkpoint = output / "checkpoint-2"
+    checkpoint.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.write_text("{}")
+    if artifact == "auto_directory":
+        checkpoint.rmdir()
+        checkpoint.symlink_to(tmp_path, target_is_directory=True)
+    elif artifact == "fsdp_shards":
+        (checkpoint / "pytorch_model_fsdp_0").mkdir()
+    elif artifact == "index_shard":
+        (checkpoint / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"weight": "../../outside"}})
+        )
+    else:
+        (checkpoint / artifact).symlink_to(outside)
+    args.resume_from_checkpoint = None if artifact == "auto_directory" else str(checkpoint)
+    monkeypatch.setattr(main_mod, "_parse_cli", lambda: ("unused", False, []))
+    monkeypatch.setattr(main_mod, "load_recipe", lambda *a, **kw: recipe)
+    monkeypatch.setattr(main_mod, "HfTrainingArguments", lambda **kw: args)
+    monkeypatch.setattr(
+        main_mod.mtsp,
+        "create_native_mtp_boost_model",
+        lambda *a, **kw: pytest.fail("Resume artifacts must be checked before loading the model"),
+    )
+    with pytest.raises(ValueError):
+        main_mod.train()
+
+
+def test_native_mtp_resume_accepts_contained_shards(main_mod, tmp_path):
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    (checkpoint / "shard.safetensors").touch()
+    (checkpoint / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"weight": "shard.safetensors"}})
+    )
+    (checkpoint / "trainer_state.json").write_text('{"global_step": 2}')
+    (checkpoint / "optimizer.pt").touch()
+    # Explicit resume paths need not live under the new run's output directory.
+    main_mod._validate_native_mtp_resume(checkpoint)
 
 
 @pytest.mark.parametrize(
