@@ -19,6 +19,7 @@ import json
 
 import pytest
 import torch
+from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 from torch.nn import functional as F
 
@@ -26,8 +27,10 @@ pytest.importorskip("transformers.models.deepseek_v4.modeling_deepseek_v4")
 
 from _test_utils.torch.speculative.mtp import write_dsv4_mtp_checkpoint
 
+from modelopt.torch.export import export_speculative_decoding
 from modelopt.torch.speculative.mtp import NativeMTPCheckpointError, create_native_mtp_boost_model
 from modelopt.torch.speculative.plugins.modeling_dsv4_mtp import DeepSeekV4MTPAdapter
+from modelopt.torch.utils.plugins.hf_checkpoint_utils import indexed_weight_map
 
 
 @pytest.mark.parametrize("layout", ["sharded", "single", "hub_snapshot"])
@@ -251,3 +254,73 @@ def test_invalid_native_checkpoint_fails_before_loading(tmp_path, corruption):
     index_path.write_text(json.dumps(index))
     with pytest.raises(NativeMTPCheckpointError):
         create_native_mtp_boost_model(tmp_path)
+
+
+@pytest.mark.parametrize("sharded", [True, False])
+@pytest.mark.parametrize("scale_dtype", [torch.uint8, torch.float8_e8m0fnu])
+def test_native_export_reloads_trained_mtp_without_backbone(tmp_path, sharded, scale_dtype):
+    source = tmp_path / "native"
+    source.mkdir()
+    write_dsv4_mtp_checkpoint(source, tied=not sharded, sharded=sharded, scale_dtype=scale_dtype)
+    model = create_native_mtp_boost_model(source, mtp_use_torch_compile=False)
+    if sharded:
+        # FSDP2 saves trainable master weights in FP32 and keeps frozen state in BF16.
+        for parameter in model.parameters():
+            if parameter.requires_grad:
+                parameter.data = parameter.data.float()
+    with torch.no_grad():
+        # Representable changes exercise both FP8 and MXFP4 export without rounding ambiguity.
+        model.eagle_module.e_proj.weight.mul_(2)
+        model.eagle_module.decoder.mlp.experts.gate_up_proj.mul_(2)
+        if sharded:
+            model.eagle_module.hc_head.hc_scale.add_(1e-6)
+    checkpoint = tmp_path / "trained"
+    model.save_pretrained(checkpoint, max_shard_size="32KB" if sharded else "5GB")
+    if sharded:
+        # Export must not need frozen target tensors, even to copy or link their shards.
+        (source / "target.safetensors").unlink()
+    output = tmp_path / "export"
+    export_speculative_decoding(
+        checkpoint if sharded else str(checkpoint), base_model=source, export_dir=output
+    )
+    restored = DeepSeekV4MTPAdapter.load_mtp(output, dtype=torch.bfloat16, device="cpu")
+    for name, value in model.eagle_module.state_dict().items():
+        actual = restored.state_dict()[name]
+        torch.testing.assert_close(actual, value.to(actual.dtype), rtol=0, atol=0)
+    keys = []
+    for shard in output.glob("*.safetensors"):
+        with safe_open(shard, framework="pt") as handle:
+            shard_keys = handle.keys()
+            keys.extend(shard_keys)
+            for key in shard_keys:
+                if key.endswith(".scale"):
+                    assert handle.get_tensor(key).dtype == scale_dtype
+    weight_map = indexed_weight_map(output)
+    scale_key = "mtp.0.hc_head_scale"
+    with safe_open(output / weight_map[scale_key], framework="pt") as handle:
+        torch.testing.assert_close(
+            handle.get_tensor(scale_key),
+            model.eagle_module.hc_head.hc_scale.detach(),
+            rtol=0,
+            atol=0,
+        )
+    assert len(keys) == len(set(keys))
+    assert set(keys) == set(weight_map)
+    assert all(key.startswith("mtp.0.") for key in keys)
+    assert (output / "config.json").read_bytes() == (source / "config.json").read_bytes()
+    with pytest.raises(FileExistsError):
+        export_speculative_decoding(checkpoint, base_model=source, export_dir=output)
+    for kwargs in ({}, {"base_model": source, "dtype": torch.bfloat16}):
+        with pytest.raises(ValueError):
+            export_speculative_decoding(checkpoint, export_dir=tmp_path / "invalid", **kwargs)
+        assert not (tmp_path / "invalid").exists()
+    incomplete_checkpoint = tmp_path / "incomplete-training"
+    incomplete_checkpoint.mkdir()
+    (incomplete_checkpoint / "config.json").write_bytes((checkpoint / "config.json").read_bytes())
+    saved = {"eagle_module.e_proj.weight": model.eagle_module.e_proj.weight.detach()}
+    save_file(saved, incomplete_checkpoint / "model.safetensors")
+    with pytest.raises(NativeMTPCheckpointError):
+        export_speculative_decoding(
+            incomplete_checkpoint, base_model=source, export_dir=tmp_path / "incomplete"
+        )
+    assert not (tmp_path / "incomplete").exists()

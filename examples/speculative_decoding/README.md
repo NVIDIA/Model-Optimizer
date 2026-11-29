@@ -440,7 +440,7 @@ full target backbone is not needed during offline training.
 
 The workflow is to prepare hidden states, train with an
 [MTP recipe](../../modelopt_recipes/general/speculative_decoding/mtp_boost.yaml),
-and save the boosted MTP weights in a training checkpoint.
+and export the boosted MTP weights for use with the original target model.
 Training reuses the EAGLE flow, with LK loss by default and optional hidden-state
 mixing across prediction rounds.
 
@@ -450,8 +450,9 @@ To support another model, add:
   connects the model's MTP forward pass to the shared training flow. Reuse existing
   Transformers components where possible.
 - A [`NativeMTPAdapter`](../../modelopt/torch/speculative/mtp/adapter.py) that
-  recognizes the checkpoint and loads its MTP and frozen target components.
-  It handles any required dequantization using ModelOpt.
+  recognizes the checkpoint, loads its MTP and frozen target components, and
+  exports trained weights in the model's native format. It handles any required
+  quantization and dequantization using ModelOpt.
 - Adapter registration and a recipe mapping the model's cached features to the
   training inputs. The [DeepSeek-V4 implementation](../../modelopt/torch/speculative/plugins/modeling_dsv4_mtp.py)
   provides an example.
@@ -500,6 +501,33 @@ To resume, add `training.resume_from_checkpoint=/path/to/mtp-training/checkpoint
 to the same command, keeping the original model path and training settings.
 If a rank's random number generator (RNG) state file is missing, training can
 resume with a different sequence of hidden-state mixing samples on that rank.
+
+For deployment, export the final output or an intermediate training checkpoint
+to a new directory:
+
+```bash
+python examples/speculative_decoding/scripts/export_hf_checkpoint.py \
+  --model_path /path/to/mtp-training \
+  --base_model /path/to/DeepSeek-V4-Pro \
+  --export_path /path/to/DeepSeek-V4-Pro-MTP-boosted \
+  --device cuda
+```
+
+Export restores the native quantized format and writes only the boosted MTP
+weights and configuration. Serve this alongside the original target checkpoint,
+which supplies the backbone and tokenizer. Keep the training checkpoint for
+resuming training.
+
+With a vLLM version that supports native DSV4 MTP, use the exported directory as
+the draft model in the speculative configuration:
+
+```json
+{
+  "method": "mtp",
+  "model": "/path/to/DeepSeek-V4-Pro-MTP-boosted",
+  "num_speculative_tokens": 7
+}
+```
 
 ## Support Matrix
 

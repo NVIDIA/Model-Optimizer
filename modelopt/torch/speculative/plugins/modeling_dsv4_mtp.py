@@ -34,7 +34,10 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
     DeepseekV4RotaryEmbedding,
 )
 
-from modelopt.torch.export.shard_cast_utils import dequantize_fp8_ue8m0_to_bf16
+from modelopt.torch.export.shard_cast_utils import (
+    dequantize_fp8_ue8m0_to_bf16,
+    quantize_bf16_to_fp8_ue8m0,
+)
 from modelopt.torch.quantization.qtensor import MXFP4QTensor
 from modelopt.torch.quantization.utils import replace_function
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
@@ -493,3 +496,35 @@ class DeepSeekV4MTPAdapter(NativeMTPAdapter):
                     target.shape, target.dtype, weight.contiguous().view(torch.uint8)
                 ).dequantize(scale=scale.to(target.device), block_sizes={-1: 32})
         target.copy_(weight)
+
+    @classmethod
+    def export_tensors(cls, model_path, mtp, state, *, device):
+        """Yield trained tensors in native DSV4 layouts, including quantization scales."""
+        native_map = indexed_weight_map(model_path)
+        with ExitStack() as stack:
+            native = cls._checkpoint_tensors(
+                model_path, native_map, cls._load_targets(mtp, None, native_map), stack
+            )
+            for key, value in cls._native_tensors(state, mtp.config):
+                source_tensor, source_scale = native[key]
+                fmt = source_tensor.get_dtype()
+                # Only BF16 compute weights need rounding from Trainer's FP32 masters.
+                dtype = torch.float32 if fmt == "F32" else torch.bfloat16
+                value = value.to(device=device, dtype=dtype).contiguous()
+                if source_scale is None:
+                    encoded = value.to(
+                        {"BF16": torch.bfloat16, "F32": torch.float32, "F16": torch.float16}[fmt]
+                    )
+                elif fmt == "F8_E4M3":
+                    encoded, scale = quantize_bf16_to_fp8_ue8m0(value)
+                else:
+                    quantized, scale = MXFP4QTensor.quantize(value, block_size=32)
+                    encoded = quantized._quantized_data.view(
+                        torch.int8 if fmt == "I8" else torch.uint8
+                    )
+                yield key, encoded
+                if source_scale is not None:
+                    scale = scale.reshape(source_scale.get_shape()).view(
+                        torch.uint8 if source_scale.get_dtype() == "U8" else torch.float8_e8m0fnu
+                    )
+                    yield key.removesuffix(".weight") + ".scale", scale
