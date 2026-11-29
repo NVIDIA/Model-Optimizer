@@ -35,6 +35,7 @@ import pytest
 import torch
 from _test_utils.torch.transformers_models import get_tiny_llama, get_tiny_tokenizer
 from accelerate import Accelerator
+from pydantic import ValidationError
 from transformers import TrainingArguments
 
 import modelopt.torch.speculative as mtsp
@@ -880,6 +881,16 @@ def test_collator_batches_multiple(tmp_path):
         train_len,
         HIDDEN_SIZE,
     )
+
+
+@pytest.mark.parametrize("target", ["input_ids", "attention_mask", "loss_mask", "labels"])
+def test_offline_feature_mapping_rejects_batch_fields(target):
+    """Cached features cannot replace pipeline-derived labels, masks or tokens."""
+    with pytest.raises(ValidationError):
+        DataArguments(
+            offline_data_path="unused",
+            offline_feature_key_mapping={"custom_feature": target},
+        )
 
 
 @pytest.mark.parametrize("source", ["direct", "directory"])

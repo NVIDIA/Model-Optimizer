@@ -27,17 +27,20 @@ from pathlib import Path
 import pytest
 import torch
 from _test_utils.torch.speculative.dflash import get_dflash_config
+from _test_utils.torch.speculative.mtp import TinyMTPAdapter, write_native_mtp_checkpoint
 from _test_utils.torch.transformers_models import get_tiny_tokenizer
 
 transformers = pytest.importorskip("transformers")
 
 import modelopt.torch.speculative as mtsp
+from modelopt.recipe import load_recipe
 from modelopt.recipe.config import (
     ModelOptDFlashRecipe,
     ModelOptEagleRecipe,
     ModelOptExternalDraftRecipe,
     ModelOptMedusaRecipe,
 )
+from modelopt.torch.speculative.mtp import adapter as adapter_registry
 
 _EXAMPLE_DIR = Path(__file__).resolve().parents[3] / "examples" / "speculative_decoding"
 
@@ -111,6 +114,78 @@ def _training_args():
     return types.SimpleNamespace(training_seq_len=128, device=torch.device("cpu"), cp_size=1)
 
 
+@pytest.fixture
+def native_setup(main_mod, tmp_path, monkeypatch):
+    monkeypatch.setattr(adapter_registry, "_ADAPTERS", {TinyMTPAdapter.name: TinyMTPAdapter})
+    # HF argument normalization writes this variable; keep it local to the test.
+    monkeypatch.setenv("FSDP_CPU_RAM_EFFICIENT_LOADING", "false")
+    tokenizer = get_tiny_tokenizer()
+    source = write_native_mtp_checkpoint(tmp_path, vocab_size=len(tokenizer))
+    tokenizer.save_pretrained(source)
+    recipe = load_recipe(
+        "models/deepseek-ai/DeepSeek-V4-Pro/speculative_decoding/mtp_boost",
+        overrides=[
+            f"model.model_name_or_path={source}",
+            f"data.offline_data_path={tmp_path / 'offline'}",
+            f"training.output_dir={tmp_path / 'output'}",
+            f"mtp.mtp_adapter={TinyMTPAdapter.name}",
+            "mtp.mtp_use_torch_compile=false",
+            "training.bf16=false",
+            "training.tf32=false",
+            "training.report_to=[]",
+        ],
+    )
+    args = main_mod.HfTrainingArguments(**recipe.training.model_dump(), use_cpu=True)
+    return recipe, args
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_native_mtp_setup(main_mod, native_setup, monkeypatch, rank):
+    """Recipe FSDP2 settings load frozen targets and materialize nonzero-rank parameters."""
+    recipe, args = native_setup
+    monkeypatch.setattr(type(args), "process_index", property(lambda self: rank))
+    assert recipe.training.fsdp_config["version"] == 2
+    assert args.fsdp_plugin_args["fsdp_version"] == 2
+    model, tokenizer = main_mod.setup_native_mtp(recipe, args)
+    assert model.mtp_config.mtp_adapter == TinyMTPAdapter.name
+    assert len(tokenizer) == model.config.vocab_size
+    assert all(p.device.type == "cpu" for p in model.parameters())
+    assert all(p.requires_grad for p in model.eagle_module.parameters())
+    for module in (model.embed_tokens, model.lm_head, model.norm):
+        assert all(not p.requires_grad for p in module.parameters())
+    if rank == 0:
+        torch.testing.assert_close(model.embed_tokens.weight, model.lm_head.weight, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("section", "field", "value"),
+    [
+        ("data", "offline_data_path", None),
+        ("training", "cp_size", 2),
+        ("training", "remove_unused_columns", True),
+        ("training", "ar_validate_steps", 1),
+        ("data", "draft_vocab_cache", "unused"),
+        ("model", "config_overrides", {"hidden_size": 8}),
+        ("data", "offline_feature_key_mapping", None),
+        ("data", "offline_feature_key_mapping", {"raw": "draft_hidden_states"}),
+        ("model", "model_name_or_path", None),
+        ("training", "fsdp_config", {"version": 1}),
+    ],
+)
+def test_native_mtp_rejects_unsupported_setup(main_mod, native_setup, section, field, value):
+    recipe, args = native_setup
+    if section == "training":
+        setattr(args, field, value)
+        if field == "fsdp_config":
+            args.fsdp_plugin_args = args._process_fsdp_args()
+    else:
+        values = getattr(recipe, section).model_dump()
+        values[field] = value
+        setattr(recipe, section, type(getattr(recipe, section)).model_validate(values))
+    with pytest.raises(ValueError):
+        main_mod.setup_native_mtp(recipe, args)
+
+
 @pytest.mark.parametrize(
     ("mode", "recipe_cls", "config"),
     [
@@ -171,6 +246,11 @@ def test_resume_of_a_converted_checkpoint_does_not_reconvert(main_mod, tmp_path)
     mtsp.convert(draft, [("external", {})])
     draft.save_pretrained(tmp_path / "ckpt")
     tokenizer.save_pretrained(tmp_path / "ckpt")
+
+    restored = transformers.AutoModelForCausalLM.from_pretrained(tmp_path / "ckpt")
+    assert main_mod.ModeloptStateManager.is_converted(restored), (
+        "checkpoint did not restore as converted; this test no longer covers the bug"
+    )
 
     base = _tiny_causal_lm(vocab_size=len(tokenizer), hidden=2 * HIDDEN)
     base.save_pretrained(tmp_path / "base")
