@@ -2349,27 +2349,36 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
     # ranks in another order or over another communicator, with an expert projection on another
     # communicator of the same ranks, with no distribution plan recorded, with its experts naming a
     # group of rank 0 alone as their expert-parallel group, or with an expert projection of the same
-    # size sharded on its second dim over the same mesh.
+    # size sharded on its second dim over the same mesh; or both ranks holding two layers' expert
+    # projections over two communicators of the same ranks, the other way round.
     own_group = torch.distributed.new_group(ranks=[0]) if fault == "own_ep_group" else None
+
+    def another_communicator():
+        return DeviceMesh.from_group(torch.distributed.new_group(), "cpu")
+
     other_mesh = {
         "reordered_mesh": lambda: DeviceMesh("cpu", torch.arange(size).flip(0)),
-        "mesh_over_another_communicator": lambda: DeviceMesh.from_group(
-            torch.distributed.new_group(), "cpu"
-        ),
-        "expert_over_another_communicator": lambda: DeviceMesh.from_group(
-            torch.distributed.new_group(), "cpu"
-        ),
+        "mesh_over_another_communicator": another_communicator,
+        "expert_over_another_communicator": another_communicator,
+        "experts_over_swapped_communicators": lambda: [another_communicator() for _ in range(2)],
     }.get(fault, lambda: None)()
     experts = model.model.layers[0].mlp.experts
-    if rank == 0 and fault == "no_mesh":
-        del model._device_mesh
-    elif rank == 0 and fault == "expert_over_another_communicator":
-        # The same shard on the other mesh, not wrapped in a Parameter: its detach would take
+
+    def rewrap(experts, mesh):
+        # The same shard on another mesh, not wrapped in a Parameter: its detach would take
         # DTensor's sharding cache, which keys meshes by their ranks, and hand back the model's mesh.
         weight = experts.gate_up_proj
         experts._parameters["gate_up_proj"] = DTensor.from_local(
-            weight.to_local(), other_mesh, weight.placements, run_check=False
+            weight.to_local(), mesh, weight.placements, run_check=False
         )
+
+    if fault == "experts_over_swapped_communicators":
+        for layer, mesh in zip(model.model.layers, other_mesh if rank == 0 else other_mesh[::-1]):
+            rewrap(layer.mlp.experts, mesh)
+    elif rank == 0 and fault == "no_mesh":
+        del model._device_mesh
+    elif rank == 0 and fault == "expert_over_another_communicator":
+        rewrap(experts, other_mesh)
     elif rank == 0 and fault == "no_plan":
         delattr(model, "_modelopt_distribution_plan")
     elif rank == 0 and other_mesh is not None:
@@ -2389,8 +2398,8 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
     }
     forward_step, constraints = (lambda model, batch: model(**batch)), {"effective_bits": 8.0}
     input_ids = torch.randint(0, 64, (2, 8), generator=torch.Generator().manual_seed(rank))
-    # The ranks' comparison refuses a communicator or a plan of rank 0's own on every rank.
-    if fault.endswith("over_another_communicator"):
+    # The ranks' comparison refuses communicators or a plan they hold otherwise, on every rank.
+    if "communicator" in fault:
         error, match = ValueError, "different communicators"
     elif fault == "no_plan":
         error, match = ValueError, "different distribution plans"
@@ -2430,6 +2439,7 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
         "reordered_mesh",
         "mesh_over_another_communicator",
         "expert_over_another_communicator",
+        "experts_over_swapped_communicators",
         "no_plan",
         "own_ep_group",
         "expert_on_another_dim",
@@ -2441,12 +2451,27 @@ def test_expert_parallel_search_refused_on_one_rank_raises_on_every_rank(
 ):
     """A rank whose model lacks the mesh its experts are sharded over or holds it in another rank
     order or over another communicator, holds an expert projection on another communicator, records
-    no plan, whose experts name other groups, or whose experts are sharded on another dim, fails the
+    no plan, whose experts name other groups, or whose experts are sharded on another dim, and ranks
+    holding two layers' expert projections over two communicators the other way round, fail the
     weight search on every rank before any converts its model."""
     transformers = pytest.importorskip("transformers")
     if Version(transformers.__version__) < Version("5.16"):
         pytest.skip("transformers' expert-parallel load shards the experts as DTensors from 5.16")
     cpu_dist_workers.run(_test_search_refused_on_one_rank, method=method, fault=fault)
+
+
+def test_a_row_of_ranks_recording_no_plan_is_refused():
+    """Four ranks at EP=2 whose first row records no plan, so holds no mesh: each row's meshes agree
+    with themselves, so only the plans' comparison across every rank, in the setup collective,
+    refuses the row. With the plan on every rank, each row on a communicator of its own passes."""
+    rows = [
+        ([0, 1], "1", {"model.layers.0.mlp.experts.gate_up_proj": "1"}),
+        ([2, 3], "2", {"model.layers.0.mlp.experts.gate_up_proj": "2"}),
+    ]
+    setups = [((4, 2, "replicate"), rows[rank // 2]) for rank in range(4)]
+    model_quant._refuse_unlike_meshes(setups)
+    with pytest.raises(ValueError, match="different distribution plans"):
+        model_quant._refuse_unlike_meshes([(None, None), (None, None), *setups[2:]])
 
 
 def _test_aumann_shapley_totals_over_an_expert_parallel_world(rank, size):
