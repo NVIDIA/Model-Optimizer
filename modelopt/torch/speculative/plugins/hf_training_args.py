@@ -84,6 +84,16 @@ class DataArguments(BaseModel):
     # and the final plane must serve both roles.
     final_aux_is_base_hidden: bool = False
 
+    @field_validator("offline_feature_key_mapping")
+    @classmethod
+    def _check_feature_targets(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        reserved = {"input_ids", "attention_mask", "loss_mask", "labels"}
+        if value and (conflicts := reserved.intersection(value.values())):
+            raise ValueError(
+                f"offline_feature_key_mapping cannot overwrite batch fields: {sorted(conflicts)}"
+            )
+        return value
+
     @field_validator("sample_size")
     @classmethod
     def _check_sample_size(cls, v: int) -> int:
