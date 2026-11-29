@@ -20,6 +20,8 @@ training:
   logging_steps: 1
   save_steps: 1024
   cp_size: 1
+  # This template runs in a single process. For multi-GPU training, see the FSDP2 settings in
+  # modelopt_recipes/models/deepseek-ai/DeepSeek-V4-Pro/speculative_decoding/mtp_boost.yaml.
   dp_shard_size: 1
   ar_validate_steps: -1
   answer_only_loss: true
