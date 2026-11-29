@@ -233,10 +233,9 @@ class GraphSanitizer:
         The method checks the IR version and cuts it off at the maximum supported version.
         See https://onnxruntime.ai/docs/reference/compatibility.html#onnx-opset-support
         """
-        if self.custom_ops:
-            # Set ir_version to 10, remove it once ORT supports ir_version 11
-            self.max_ir_version = 10
-            max_ir_version = max_ir_version or self.max_ir_version
+        if self.custom_ops and max_ir_version is None:
+            self.max_ir_version = onnx_utils.get_compatible_ir_version(self.model)
+            max_ir_version = self.max_ir_version
         if max_ir_version and self.model.ir_version > max_ir_version:
             try:
                 self.model.ir_version = max_ir_version

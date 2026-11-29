@@ -155,7 +155,7 @@ def convert_to_mixed_precision(
         min_opset,
         trt_plugins=trt_plugins,
         trt_plugins_precision=trt_plugins_precision,
-        max_ir_version=LATEST_IR_VERSION_SUPPORTED_BY_ORT,
+        max_ir_version=onnx_utils.get_compatible_ir_version(model),
         onnx_path=onnx_path,
     )
     graph_sanitizer.sanitize()

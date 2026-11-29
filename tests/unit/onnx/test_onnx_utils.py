@@ -723,14 +723,86 @@ def _make_matmul_relu_model(ir_version=12):
     return model_inferred
 
 
-def test_ir_version_support(tmp_path):
-    model = _make_matmul_relu_model(ir_version=12)
+@pytest.mark.parametrize(("input_ir", "expected_ir"), [(9, 9), (12, 10)])
+def test_ir_version_support(tmp_path, input_ir, expected_ir):
+    model = _make_matmul_relu_model(ir_version=input_ir)
     model_path = os.path.join(tmp_path, "test_matmul_relu.onnx")
     onnx.save(model, model_path)
-    model_reload, _, _, _, _ = load_onnx_model(model_path, intermediate_generated_files=[])
-    assert model_reload.ir_version == 10, (
-        f"The maximum supported IR version is 10, but version {model_reload.ir_version} was detected."
+    model_reload, _, _, checked_path, _ = load_onnx_model(
+        model_path, intermediate_generated_files=[]
     )
+    assert model_reload.ir_version == expected_ir
+    if input_ir == expected_ir:
+        assert checked_path == model_path
+
+
+def test_load_onnx_model_repairs_external_fp4_ir(tmp_path):
+    dtype = onnx.TensorProto.FLOAT4E2M1
+    weight = onnx.TensorProto(name="w", data_type=dtype, dims=[4096], raw_data=b"\x21" * 2048)
+    graph = make_graph([], "weights", [], [make_tensor_value_info("w", dtype, [4096])], [weight])
+    model = make_model(graph, opset_imports=[make_opsetid("", 23)], ir_version=10)
+    path = str(tmp_path / "fp4.onnx")
+    onnx.save(model, path, save_as_external_data=True, location="weights.bin", size_threshold=0)
+
+    intermediate = []
+    loaded, _, _, checked_path, _ = load_onnx_model(
+        path, use_external_data_format=True, intermediate_generated_files=intermediate
+    )
+    assert loaded.ir_version == 11
+    assert checked_path == str(tmp_path / "fp4_ir11.onnx")
+    assert checked_path in intermediate
+    saved = onnx.load(checked_path)
+    assert saved.ir_version == 11
+    assert saved.graph.initializer[0].raw_data == weight.raw_data
+
+
+@pytest.mark.parametrize(
+    "layout", ["subgraph", "function_default", "function_value_info", "nested_type"]
+)
+def test_save_onnx_preserves_nested_dtype_ir(tmp_path, layout):
+    graph = make_graph([], "root", [], [])
+    model = make_model(graph, opset_imports=[make_opsetid("", 23)], ir_version=10)
+    fp4 = onnx.TensorProto.FLOAT4E2M1
+    if layout == "nested_type":
+        value = model.graph.input.add(name="values").type.optional_type.elem_type
+        value.sequence_type.elem_type.CopyFrom(onnx.helper.make_tensor_type_proto(fp4, [1]))
+    elif layout == "subgraph":
+        float_type = onnx.TensorProto.FLOAT
+        child = make_graph(
+            [make_node("Cast", ["w"], ["out"], to=float_type)],
+            "branch",
+            [],
+            [make_tensor_value_info("out", float_type, [2])],
+            [make_tensor("w", fp4, [2], [0, 1])],
+        )
+        model.graph.input.append(make_tensor_value_info("condition", onnx.TensorProto.BOOL, []))
+        model.graph.output.append(make_tensor_value_info("result", float_type, [2]))
+        model.graph.node.append(
+            make_node("If", ["condition"], ["result"], then_branch=child, else_branch=child)
+        )
+    else:
+        function = onnx.helper.make_function(
+            "custom",
+            "F",
+            ["x"],
+            ["y"],
+            [make_node("Identity", ["x"], ["y"])],
+            [make_opsetid("", 23)],
+        )
+        function.attribute_proto.append(
+            onnx.helper.make_attribute("w", make_tensor("w", fp4, [2], [0, 1]))
+        )
+        if layout == "function_value_info":
+            function.value_info.append(
+                make_tensor_value_info("y", onnx.TensorProto.FLOAT8E8M0, [1])
+            )
+        model.functions.append(function)
+        model.opset_import.append(make_opsetid("custom", 1))
+
+    path = str(tmp_path / "nested.onnx")
+    onnx_utils.save_onnx(model, path)
+    onnx.checker.check_model(path)
+    assert onnx.load(path).ir_version == (12 if layout == "function_value_info" else 11)
 
 
 def _make_cast_model(cast_to, output_elem_type, with_value_info=False):

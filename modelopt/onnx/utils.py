@@ -27,6 +27,7 @@ from typing import Any
 import numpy as np
 import onnx
 import onnx_graphsurgeon as gs
+from google.protobuf.message import Message
 from onnx.helper import get_attribute_value
 from onnx_graphsurgeon import Constant, Node, Variable
 from onnx_graphsurgeon.exporters.onnx_exporter import OnnxExporter
@@ -790,6 +791,47 @@ def get_variable_inputs(node: Node) -> list[Variable]:
     return var_inputs
 
 
+_DTYPE_IR_VERSIONS = {
+    dtype: version
+    for name, version in (
+        ("FLOAT4E2M1", 11),
+        ("FLOAT8E8M0", 12),
+        ("UINT2", 13),
+        ("INT2", 13),
+        ("FLOAT6E2M3", 14),
+        ("FLOAT6E3M2", 14),
+    )
+    if (dtype := getattr(onnx.TensorProto, name, None)) is not None
+}
+
+
+def _tensor_element_types(message: Message) -> Iterator[int]:
+    if isinstance(message, onnx.TensorProto):
+        yield message.data_type
+    elif isinstance(message, (onnx.TypeProto.Tensor, onnx.TypeProto.SparseTensor)):
+        yield message.elem_type
+    else:
+        if isinstance(message, onnx.TypeProto.Map):
+            yield message.key_type
+        # Only visit message fields: reading raw_data or scalar attributes can copy weights.
+        for field in message.DESCRIPTOR.fields:
+            if field.message_type is None:
+                continue
+            if field.has_presence:
+                if message.HasField(field.name):
+                    yield from _tensor_element_types(getattr(message, field.name))
+            else:
+                for child in getattr(message, field.name):
+                    yield from _tensor_element_types(child)
+
+
+def get_compatible_ir_version(model: onnx.ModelProto) -> int:
+    """Use IR 10 for older runtimes unless an explicit tensor type requires a newer IR."""
+    return max(
+        (_DTYPE_IR_VERSIONS.get(dtype, 10) for dtype in _tensor_element_types(model)), default=10
+    )
+
+
 def save_onnx(model: onnx.ModelProto, onnx_path: str, save_as_external_data: bool = False):
     """Save an ONNX model to given path. If a model is larger than 2GB, will save with external data."""
     size_threshold = 2 * (1024**3)  # 2GB
@@ -806,8 +848,7 @@ def save_onnx(model: onnx.ModelProto, onnx_path: str, save_as_external_data: boo
                 f"Model size: {model_size} bytes, using external data: {save_as_external_data}"
             )
 
-    # Set ir_version to 10, remove it once ORT supports ir_version 11
-    model.ir_version = 10
+    model.ir_version = get_compatible_ir_version(model)
     if save_as_external_data:
         external_data_name = os.path.basename(onnx_path) + "_data"
         external_data_path = os.path.join(os.path.dirname(onnx_path), external_data_name)

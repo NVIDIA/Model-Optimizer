@@ -23,6 +23,7 @@ import onnxruntime as ort
 import pytest
 from onnx import TensorProto, helper, numpy_helper
 
+from modelopt.onnx.autocast.convert import convert_to_mixed_precision
 from modelopt.onnx.export import (
     FP8QuantExporter,
     INT4QuantExporter,
@@ -43,7 +44,7 @@ from modelopt.onnx.quantization.qdq_utils import (
     replace_zero_scale_with_smallest_nonzero,
 )
 from modelopt.onnx.quantization.quant_utils import pack_float32_to_4bit_cpp_based
-from modelopt.onnx.utils import get_opset_version
+from modelopt.onnx.utils import get_opset_version, save_onnx
 
 
 def create_test_model_with_int4_dq_reshape_transpose_matmul(constant_scale: bool = False):
@@ -660,7 +661,7 @@ class TestFP4QDQTo2DQ:
     """Test suite for NVFP4QuantExporter."""
 
     @pytest.mark.parametrize("with_transpose", [False, True])
-    def test_fp4qdq_conversion(self, with_transpose):
+    def test_fp4qdq_conversion(self, with_transpose, tmp_path):
         """Test FP4QDQ to 2DQ conversion with and without Transpose node."""
         model = create_test_model_with_nvfp4_qdq(with_transpose=with_transpose)
 
@@ -693,6 +694,14 @@ class TestFP4QDQTo2DQ:
             init for init in converted_model.graph.initializer if init.name == "linear.weight_f4"
         )
         assert fp4_weight.data_type == TensorProto.FLOAT4E2M1
+        path = str(tmp_path / "nvfp4.onnx")
+        save_onnx(converted_model, path)
+        assert onnx.load(path).ir_version == 11
+        autocast_model = convert_to_mixed_precision(
+            path, data_max=np.inf, use_standalone_type_inference=True
+        )
+        assert autocast_model.ir_version == 11
+        onnx.checker.check_model(autocast_model)
 
         # Verify FP8 scale tensor has correct data type
         fp8_scale = next(

@@ -131,8 +131,9 @@ def _check_opset_version(onnx_quantizer):
     if opset_version < 19 and onnx_quantizer.weight_qType == onnx_pb.TensorProto.FLOAT8E4M3FN:
         onnx_quantizer.model.model.opset_import.remove(ai_onnx_domain[0])
         onnx_quantizer.model.model.opset_import.extend([onnx.helper.make_opsetid("", 19)])
-        # Set ir_version to 10, remove it once ORT supports ir_version 11
-        onnx_quantizer.model.model.ir_version = 10
+        onnx_quantizer.model.model.ir_version = onnx_utils.get_compatible_ir_version(
+            onnx_quantizer.model.model
+        )
         opset_version = 19
 
     onnx_quantizer.fuse_dynamic_quant = True

@@ -50,6 +50,7 @@ from modelopt.onnx.utils import (
     fold_dq_fp32_to_fp16_casts,
     fold_q_fp16_to_fp32_casts,
     fold_qdq_scale_fp16_to_fp32_casts,
+    get_compatible_ir_version,
     get_input_names,
     get_input_shapes,
     get_node_names,
@@ -693,9 +694,8 @@ def get_onnx_bytes_and_metadata(
     # TensorRT expects all scales to be postive
     onnx_opt_graph = replace_zero_scale_with_smallest_nonzero(onnx_opt_graph)
 
-    # TODO: Remove manual ir_version change once ORT supports ir_version 11
-    # Must be set after all gs.export_onnx() calls as graphsurgeon resets ir_version
-    onnx_opt_graph.ir_version = 10
+    # GraphSurgeon can reset the IR version at each export.
+    onnx_opt_graph.ir_version = get_compatible_ir_version(onnx_opt_graph)
 
     # If the onnx model contains external data store the external tensors in one file and save the onnx model
     if has_external_data(onnx_save_path):
