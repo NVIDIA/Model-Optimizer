@@ -110,6 +110,7 @@ from modelopt.torch.utils.plugins.model_load_utils import (
     _convert_keys,
     _ep_aware_caching_allocator_warmup,
     _ep_dense_meta_load,
+    _ep_kept_plan,
     _ep_plan_refusal,
     _experts_sharded_over,
     _fsdp2_shard_dense,
@@ -3358,14 +3359,18 @@ def test_a_config_the_load_cannot_take_is_refused_before_anything_loads(
 
 def test_a_post_expert_norm_replicated_under_the_experts_is_kept():
     """Muse Spark's plan (transformers 5.20+): the norm each expert's output takes is replicated,
-    summing its gradient over the expert-parallel group, so the load keeps it rather than refusing."""
+    summing its gradient over the expert-parallel group, so the load keeps it rather than refusing.
+    A dense module's of that style is dropped, as the dense part's TP styles are: its gradient
+    would sum over ranks that saw other tokens."""
     plan = {
         "layers.*.mlp.experts.gate_up_proj": "grouped_gemm",
         "layers.*.mlp.experts.down_proj": "grouped_gemm",
         "layers.*.mlp.experts.post_expert_norm": "replicated_with_grad_allreduce",
         "layers.*.mlp.experts": "ep_dispatch_experts",
+        "layers.*.self_attn.q_norm": "replicated_with_grad_allreduce",
     }
     assert _ep_plan_refusal(plan) is None
+    assert _ep_kept_plan(plan) == {k: v for k, v in plan.items() if "q_norm" not in k}
 
 
 def test_an_ep_size_that_does_not_divide_the_experts_is_refused_before_anything_loads(

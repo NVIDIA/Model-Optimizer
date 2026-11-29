@@ -21,6 +21,7 @@ replicated across ranks. Used for every expert-parallel model; a model sharded b
 with ``MODELOPT_FSDP2_EXPORT=nogather``.
 """
 
+import hashlib
 import json
 import math
 import os
@@ -555,6 +556,28 @@ def _check_expert_numbers(expected: int, numbers: list[dict]) -> None:
             )
 
 
+def _digest(tensor: torch.Tensor) -> tuple:
+    """``tensor``'s shape, dtype and a SHA-256 of its bytes, to tell whether ranks hold the same one."""
+    data = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy()
+    return tuple(tensor.shape), str(tensor.dtype), hashlib.sha256(data.tobytes()).hexdigest()
+
+
+def _check_expert_split(expected: int, results: list[tuple[dict, dict]]) -> None:
+    """Raise as :func:`_check_expert_numbers` does, or if the ranks' nested expert tensors differ.
+
+    ``results`` holds every rank's expert numbers and digests of the tensors nested under its
+    fused-experts modules, which the export writes from one rank: each must be the same on all.
+    """
+    _check_expert_numbers(expected, [numbers for numbers, _ in results])
+    held = [rank_held for _, rank_held in results]
+    differ = sorted(k for k in set().union(*held) if len({h.get(k) for h in held}) > 1)
+    if differ:
+        raise RuntimeError(
+            f"The expert-parallel export cannot write {differ[:3]}: tensors nested under a "
+            "fused-experts module differ between the ranks, and it writes one rank's copy of each."
+        )
+
+
 def _refuse_an_existing_checkpoint(export_dir: Path) -> None:
     """Raise if ``export_dir`` holds a checkpoint, which the distributed export never overwrites."""
     existing = sorted(p.name for p in export_dir.iterdir() if _CHECKPOINT_FILES.fullmatch(p.name))
@@ -895,21 +918,28 @@ def _distributed_save_hf_checkpoint_impl(
     # number, so it runs in all_reduce: every rank refuses alike, before anything is written.
     local_sd: dict = {}
 
-    def split_experts(sharded: dict, into: dict) -> dict:
+    def split_experts(sharded: dict, into: dict) -> tuple[dict, dict]:
+        held = {}
         if plan.is_expert_parallel:
             # Only the experts' own weights and scales are split by expert. Any other plain tensor
             # of a fused-experts module (a fused bias, say) is this rank's own slice under expert
             # parallelism, which the dense path would take for one tensor every rank holds whole,
-            # writing a single rank's slice with no error. A submodule's (a post-expert norm's) is
-            # whole on every rank: the load shards only the module's own tensors by expert.
-            sliced = sorted(
+            # writing a single rank's slice with no error. A submodule's (a post-expert norm's) must
+            # be whole on every rank: its digest is checked against the other ranks' below.
+            plain = [
                 k
                 for k, v in sharded.items()
-                if any(k.startswith(p) and "." not in k[len(p) :] for p in prefix_dots)
+                if k.startswith(prefix_dots)
                 and not _is_expert_key(k)
                 and "_quantizer" not in k
                 and not isinstance(v, DTensor)
+            ]
+            sliced = sorted(
+                k
+                for k in plain
+                if any(k.startswith(p) and "." not in k[len(p) :] for p in prefix_dots)
             )
+            held = {k: _digest(sharded[k]) for k in plain if k not in sliced}
             if sliced:
                 raise NotImplementedError(
                     f"The expert-parallel export cannot write {sliced[:3]}: plain tensors under a "
@@ -926,7 +956,7 @@ def _distributed_save_hf_checkpoint_impl(
                     {int(k[len(prefix) + 1 :].split(".", 1)[0]) for k in split}
                 )
                 into.update(split)
-        return numbers
+        return numbers, held
 
     expected = total_experts if plan.is_expert_parallel else 0
     # Every rank joins, one that writes no experts included, which contributes {}: a rank that
@@ -934,7 +964,7 @@ def _distributed_save_hf_checkpoint_impl(
     all_reduce(
         "expert split",
         partial(split_experts, sharded_sd, local_sd),
-        partial(_check_expert_numbers, expected),
+        partial(_check_expert_split, expected),
     )
     if write_experts:
         local_sd = postprocess_state_dict(

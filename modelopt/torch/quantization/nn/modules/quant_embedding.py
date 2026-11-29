@@ -99,7 +99,7 @@ class _QuantEmbedding(QuantModule):
         keeps that quantizer disabled regardless of what configs target it, so a
         runtime check in this hot path is unnecessary.
         """
-        # e.g. transformers 5.23+'s TP wrapper for a vocab-sharded embedding.
+        # e.g. transformers 5.21+'s TP wrapper for a vocab-sharded embedding.
         lookup = self._patched_forward() or super().forward
         if is_torch_export_mode():
             # quantize_weight()'s attribute write is not allowed under torch.export;

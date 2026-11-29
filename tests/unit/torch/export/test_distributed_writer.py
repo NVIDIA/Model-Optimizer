@@ -300,7 +300,8 @@ def _expert_numbers_job(rank, world_size, tmp_dir, count_known):
         layer.mlp.experts._parallel_state = state
         # A post-expert norm (transformers 5.20+), replicated whole on every rank.
         layer.mlp.experts.post_expert_norm = torch.nn.RMSNorm(32)
-        torch.nn.init.constant_(layer.mlp.experts.post_expert_norm.weight, i + 2.0)
+        with torch.no_grad():
+            layer.mlp.experts.post_expert_norm.weight.copy_(torch.arange(32) + 100.0 * i)
     export = tmp_dir / f"export-{count_known}"
     refused = None
     with (
@@ -328,16 +329,21 @@ def _expert_numbers_job(rank, world_size, tmp_dir, count_known):
         found = {int(m.group(1)) for k in _load_checkpoint(export) if (m := expert.search(k))}
         assert found == set(range(model.config.num_local_experts)), found
         norms = {k: v for k, v in _load_checkpoint(export).items() if "post_expert_norm" in k}
-        assert sorted(v.unique().tolist() for v in norms.values()) == [[2.0], [3.0]], norms
+        layers = {k.split(".layers.")[1].split(".")[0]: k for k in norms}
+        assert sorted(layers) == ["0", "1"] and all(
+            k.endswith(".experts.post_expert_norm.weight") for k in norms
+        ), sorted(norms)
+        for i, key in layers.items():
+            torch.testing.assert_close(norms[key], torch.arange(32.0) + 100.0 * int(i))
     else:
         assert refused is not None and "would write experts" in refused, refused
         assert not list(export.glob("*.safetensors"))
 
 
-def _sliced_bias_job(rank, world_size, tmp_dir):
+def _sliced_bias_job(rank, world_size, tmp_dir, nested):
     # Each rank holds its own two of the four experts as plain tensors, as an expert-parallel load
     # leaves them before transformers 5.16, and a fused bias over those two: a slice of the same
-    # shape on every rank.
+    # shape on every rank. Or, nested, a tensor of a submodule of the experts that differs by rank.
     model = _load(tmp_dir / "src")
     model.config.num_local_experts = 4
     set_distribution_plan(model, DistributionPlan(world_size, ep_size=world_size))
@@ -346,27 +352,34 @@ def _sliced_bias_job(rank, world_size, tmp_dir):
     state.data_parallel_group = _coordinate(0, 1)
     for layer in model.model.layers:
         layer.mlp.experts._parallel_state = state
-        layer.mlp.experts.register_buffer("gate_up_proj_bias", torch.full((2, 64), float(rank)))
+        if nested:
+            layer.mlp.experts.extra = torch.nn.Module()
+            layer.mlp.experts.extra.register_buffer("local_bias", torch.full((8,), float(rank)))
+        else:
+            layer.mlp.experts.register_buffer("gate_up_proj_bias", torch.full((2, 64), float(rank)))
     refused = None
     with bounded_collectives():
         # Not pytest.raises: when nothing is raised it fails with a BaseException, which would take
         # the shared worker down instead of failing this test alone.
         try:
             _write(model, tmp_dir / "export")
-        except NotImplementedError as e:
+        except RuntimeError as e:
             refused = str(e)
-    assert refused is not None and "gate_up_proj_bias" in refused, refused
+    name = "extra.local_bias" if nested else "gate_up_proj_bias"
+    assert refused is not None and name in refused, refused
     assert not list((tmp_dir / "export").glob("*.safetensors"))
 
 
+@pytest.mark.parametrize("nested", [False, True], ids=["fused-bias", "nested-per-rank"])
 def test_an_expert_parallel_export_refuses_a_sliced_tensor_beside_the_experts(
-    cpu_dist_workers, tmp_path
+    cpu_dist_workers, tmp_path, nested
 ):
     """A fused bias under expert parallelism is each rank's own slice, the same shape on every rank,
     which the writer does not split by expert: refused on every rank rather than written from one
-    rank alone."""
+    rank alone. So is a submodule's tensor the ranks hold different copies of; one every rank holds
+    alike, a post-expert norm's, is written once (:func:`test_the_ranks_write_every_expert_number_once`)."""
     _save(_mixtral_config(num_local_experts=2), tmp_path / "src")
-    cpu_dist_workers.run(_sliced_bias_job, tmp_dir=tmp_path)
+    cpu_dist_workers.run(_sliced_bias_job, tmp_dir=tmp_path, nested=nested)
 
 
 @pytest.mark.parametrize("count_known", [True, False], ids=["count-known", "count-unknown"])

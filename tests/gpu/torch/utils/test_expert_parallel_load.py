@@ -52,6 +52,7 @@ from transformers import (
 )
 
 import modelopt.torch.quantization as mtq
+from modelopt.torch.export.unified_export_hf import export_hf_checkpoint
 from modelopt.torch.models import _onfly_decompress
 from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.utils.distributed import (
@@ -473,23 +474,21 @@ def _save_tiny_muse_spark(ckpt_dir):
     model.save_pretrained(ckpt_dir)
 
 
-def _post_expert_norm_job(rank, size, ckpt_dir):
+def _post_expert_norm_job(rank, size, ckpt_dir, export_dir):
     device = torch.device(f"cuda:{rank}")
     with bounded_collectives(seconds=120):
         plan = DistributionPlan(size, ep_size=size)
         model = load_and_prepare_ep(ckpt_dir, plan, freeze=False)
+        set_distribution_plan(model, plan)  # loaded directly, so recorded here, for the export
         whole = transformers.AutoModelForImageTextToText.from_pretrained(
             ckpt_dir, dtype=torch.float32
         ).to(device)
         batches = _batches(size)
         mine = batches[rank].to(device)
-        out = model(mine, labels=mine)
         problems = []
         with torch.no_grad():
-            reference = whole(mine).logits.float()
-        if not torch.allclose(out.logits.float(), reference, atol=1e-3, rtol=1e-3):
-            problems.append("logits differ from the whole model's")
-        out.loss.backward()
+            if not torch.allclose(model(mine).logits, whole(mine).logits, atol=1e-3, rtol=1e-3):
+                problems.append("logits differ from the whole model's")
         # The whole model on every rank's batch: each token of the expert-parallel group passes this
         # rank's copy of the norm.
         for batch in batches:
@@ -497,12 +496,33 @@ def _post_expert_norm_job(rank, size, ckpt_dir):
         norms = [name for name, _ in model.named_parameters() if "post_expert_norm" in name]
         if len(norms) != 2:
             problems.append(f"post-expert norms: {norms}")
-        for name in norms:
-            param, reference = model.get_parameter(name), whole.get_parameter(name)
-            if not torch.equal(param.detach(), reference.detach()):
-                problems.append(f"{name} is not the whole norm")
-            if not (error := _relative_error(param.grad, reference.grad)) < 1e-3:
-                problems.append(f"{name}: gradient off by {error:.3g} (relative norm)")
+        # Twice: the gradient hooks the norm's style installs must sum each step's gradient once.
+        for step in range(2):
+            model.zero_grad(set_to_none=True)
+            model(mine, labels=mine).loss.backward()
+            for name in norms:
+                param, reference = model.get_parameter(name), whole.get_parameter(name)
+                if not torch.equal(param.detach(), reference.detach()):
+                    problems.append(f"{name} is not the whole norm")
+                if not (error := _relative_error(param.grad, reference.grad)) < 1e-3:
+                    problems.append(f"step {step}: {name}: gradient off by {error:.3g} (relative)")
+        _fail_together(problems)
+
+        # The no-gather expert-parallel export writes each norm once, as the checkpoint stores it.
+        export_hf_checkpoint(model, dtype=torch.float32, export_dir=export_dir)
+        if rank == 0:
+            stored = load_file(str(Path(ckpt_dir) / "model.safetensors"))
+            weight_map = json.loads((export_dir / "model.safetensors.index.json").read_text())
+            written = {k for k in weight_map["weight_map"] if "post_expert_norm" in k}
+            want = {k for k in stored if "post_expert_norm" in k}
+            if written != want or len(want) != 2:
+                problems.append(f"export wrote norms {sorted(written)}, not {sorted(want)}")
+            for key in written & want:
+                got = load_file(str(export_dir / weight_map["weight_map"][key]))[key]
+                if (got.dtype, got.shape) != (stored[key].dtype, stored[key].shape) or not (
+                    torch.equal(got, stored[key])
+                ):
+                    problems.append(f"{key} is written as {got.dtype} {list(got.shape)}, changed")
         _fail_together(problems)
 
 
@@ -516,8 +536,10 @@ def test_a_post_expert_norm_stays_whole_and_sums_its_gradient_over_the_experts_r
         pytest.skip("Muse Spark, with its post-expert norm, ships in later transformers")
     if NUM_EXPERTS % dist_workers.world_size:
         pytest.skip(f"{NUM_EXPERTS} experts do not shard over {dist_workers.world_size} GPUs")
-    _save_tiny_muse_spark(tmp_path)
-    dist_workers.run(_post_expert_norm_job, ckpt_dir=str(tmp_path))
+    _save_tiny_muse_spark(tmp_path / "ckpt")
+    dist_workers.run(
+        _post_expert_norm_job, ckpt_dir=str(tmp_path / "ckpt"), export_dir=tmp_path / "export"
+    )
 
 
 def _calibrated_quantizers(model):

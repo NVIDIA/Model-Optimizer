@@ -2680,9 +2680,25 @@ _EP_STYLE_SWAP = {
     # transformers 5.19+ (its own all-to-all dispatch).
     "ep_dispatch_experts": "torch_a2a_experts",
 }
-# The styles it keeps, dropping any other: these, grouped_gemm, and a norm replicated under the experts
-# that sums its gradient over the expert-parallel group (5.20+ post-expert norms, e.g. Muse Spark).
-_EP_KEPT_STYLES = frozenset({"grouped_gemm", "replicated_with_grad_allreduce", *_EP_STYLE_SWAP})
+
+
+def _ep_kept_plan(ep_plan: dict[str, str]) -> dict[str, str]:
+    """The entries of ``ep_plan`` the expert-parallel load keeps; it drops any other.
+
+    The styles it swaps, grouped_gemm, and a norm under the routed experts replicated with its
+    gradient summed over the expert-parallel group (5.20+ post-expert norms, e.g. Muse Spark's). Not
+    that style on a dense module, whose gradient would sum over ranks that saw other tokens.
+    """
+    containers = _routed_expert_keys(ep_plan)
+    return {
+        name: style
+        for name, style in ep_plan.items()
+        if style in {"grouped_gemm", *_EP_STYLE_SWAP}
+        or (
+            style == "replicated_with_grad_allreduce"
+            and any(name.startswith(key + ".") for key in containers)
+        )
+    }
 
 
 def _ep_plan_refusal(ep_plan: dict[str, str]) -> str | None:
@@ -2710,11 +2726,11 @@ def _ep_plan_refusal(ep_plan: dict[str, str]) -> str | None:
         )
     # The load drops any other style an expert weight takes, so that weight would load whole
     # beside its sharded siblings, and the grouped forward would pair slices of different experts.
-    containers = _routed_expert_keys(ep_plan)
+    containers, kept = _routed_expert_keys(ep_plan), _ep_kept_plan(ep_plan)
     dropped = sorted(
         name
-        for name, style in ep_plan.items()
-        if style not in _EP_KEPT_STYLES
+        for name in ep_plan
+        if name not in kept
         and name not in containers
         and any(name.startswith(key + ".") for key in containers)
     )
@@ -3084,7 +3100,6 @@ def load_and_prepare_ep(
         )
     world_size, ep_degree, edp = plan.world_size, plan.ep_size, plan.edp
     hub_options = dict(hub_options or {})
-    swap, kept_styles = _EP_STYLE_SWAP, _EP_KEPT_STYLES
     # Each rank checks its own transformers, the config it reads or was handed, and the plan against
     # it: one refusing fails every rank here, before the checkpoint's fetch and the meshes.
     with _refused_together("the expert-parallel load's checks", alone=False):
@@ -3324,7 +3339,7 @@ def load_and_prepare_ep(
     register_torch_a2a()  # idempotent; register the experts forward + the two styles, right before use
     # Keep expert-related entries (grouped_gemm expert params + the router/experts styles); DROP the TP
     # styles (a2a builds no TP group for them -> would shard attention across the wrong mesh).
-    swapped_plan = {k: swap.get(v, v) for k, v in ep_plan.items() if v in kept_styles}
+    swapped_plan = {k: _EP_STYLE_SWAP.get(v, v) for k, v in _ep_kept_plan(ep_plan).items()}
     # Tag every routed-experts container torch_a2a_experts, found as the plan's decision finds them:
     # some plans style only their parameters, grouped_gemm.
     swapped_plan.update(dict.fromkeys(_routed_expert_keys(ep_plan), "torch_a2a_experts"))
