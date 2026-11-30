@@ -825,8 +825,8 @@ def _experts_whole_on_their_rank_job(rank, size):
             -1, expert_model_parallel_group=torch.distributed.group.WORLD
         )
     inputs = torch.randn(4, 512, generator=torch.Generator().manual_seed(rank))
-    with bounded_collectives():
-        _search(model, inputs, [_recipe(GPTQ, "iq2_xxs")], 16.0)
+    with bounded_collectives():  # few enough bits that GPTQ's format rewrites both
+        assert _search(model, inputs, [_recipe(GPTQ, "iq2_xxs")], 3.0)["best"]["is_satisfied"]
 
 
 def test_gptq_rewrites_experts_no_expert_parallel_load_sharded(cpu_dist_workers):

@@ -254,9 +254,10 @@ def _refuse_static_bias_on_several_ranks(
     ):
         if quantizer.is_enabled and quantizer.bias is not None and quantizer.bias_type == "static":
             raise NotImplementedError(
-                f"'{recipe}' calibrates a static bias for {name}, which each rank keeps from its "
-                "own data, on a model distributed over several ranks. Use a dynamic bias for "
-                "activations, or search in a single process."
+                f"'{recipe}' uses a static bias for {name}, which calibration loads on each rank "
+                "from its own data, or, pinned to a constant amax, not at all, on a model "
+                "distributed over several ranks. Use a dynamic bias for activations, or search in a "
+                "single process."
             )
 
 
@@ -307,10 +308,10 @@ def _refuse_token_shaped_expert_scales(
     ):
         if any(name.startswith(f"{e}.") for e in experts) and _shaped_by_routed_tokens(quantizer):
             raise NotImplementedError(
-                f"'{recipe}' quantizes {name} with a static scale shaped by the tokens routing "
-                "sends the experts, which changes with each batch and rank on an expert-parallel "
-                "model. Scale the routed experts' inputs per tensor or in dynamic blocks of a "
-                "fixed size."
+                f"'{recipe}' quantizes {name} with a static scale or block layout shaped by the "
+                "tokens routing sends the experts, which changes with each batch and rank on an "
+                "expert-parallel model. Scale the routed experts' inputs per tensor or in dynamic "
+                "blocks of a fixed size."
             )
 
 
@@ -2343,10 +2344,18 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                 None,
                 parallel_layout,
             ):
+                if [e[:2] for e in restored_parallel_layout] != [e[:2] for e in parallel_layout]:
+                    raise ValueError(
+                        "The AutoQuantize checkpoint was written for other parallel groups than "
+                        "this rank's. Resume with the same tensor-, expert- and data-parallel "
+                        "groups, or use a new checkpoint path."
+                    )
                 raise ValueError(
-                    "The AutoQuantize checkpoint was written for other parallel groups or weight "
-                    "shards than this rank's. Resume with the same tensor-, expert- and "
-                    "data-parallel groups and weight placements, or use a new checkpoint path."
+                    "The AutoQuantize checkpoint records other weight shards than this rank's, or "
+                    "no layout of a DTensor weight's shards, as one written before ModelOpt 0.50, "
+                    "or under a transformers release that loads the weights as plain shards, does. "
+                    "Use a new checkpoint path, or re-solve its scores with "
+                    "get_auto_quantize_config()."
                 )
         if is_distributed_run():
             # A file that records no run (written before it was recorded) proves its calibration one

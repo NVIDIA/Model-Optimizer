@@ -19,6 +19,7 @@ import os
 import sys
 import warnings
 from contextlib import nullcontext
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest import mock
 
@@ -2029,6 +2030,8 @@ def _test_tensor_parallel_resume_of_a_file_recording_no_weight_layouts(rank, siz
         # leaves it, and its output gathered whole.
         mesh = init_device_mesh("cpu", (size,))
         parallelize_module(model.net[0], mesh, ColwiseParallel(output_layouts=Replicate()))
+        # Its tensor-parallel group, as the tensor-parallel load's linears seed it.
+        model.net[0]._parallel_state = ParallelState(-1, tensor_parallel_group=mesh.get_group())
         return model
 
     torch.manual_seed(rank)
@@ -2057,9 +2060,11 @@ def _test_tensor_parallel_resume_of_a_file_recording_no_weight_layouts(rank, siz
         safe_save({**state, "parallel_layout": layout}, path)
         torch.distributed.barrier()
         model = tensor_parallel_model()
-        with pytest.raises(ValueError, match="other parallel groups or weight shards"):
+        with pytest.raises(ValueError, match="no layout of a DTensor weight's shards"):
             search(model)
     assert not any(isinstance(module, TensorQuantizer) for module in model.modules())
+    # Its scores still re-solve offline, with the costs it stored.
+    assert mtq.get_auto_quantize_config(safe_load(path), {"effective_bits": 8.0})["quant_cfg"]
 
 
 def test_tensor_parallel_resume_of_a_file_recording_no_weight_layouts_is_refused(
@@ -2432,7 +2437,7 @@ def _test_expert_parallel_weight_search_resumes(rank, size, directory, files):
     if files == "other_plan":  # as one with another expert-parallel degree or dense layout records
         path = directory / f"rank{rank}.pth"
         safe_save({**safe_load(path), "distribution_plan": (size, 1, "replicate")}, path)
-    if files == "no_weight_layouts":  # as written before each weight's own layout was recorded
+    if files == "no_weight_layouts":  # as a search on plain shards, before transformers 5.16, does
         path = directory / f"rank{rank}.pth"
         state = safe_load(path)
         layout = tuple((name, groups) for name, groups, *_ in state["parallel_layout"])
@@ -2446,7 +2451,7 @@ def _test_expert_parallel_weight_search_resumes(rank, size, directory, files):
             # Each rank's calibration of its own experts, unverifiable.
             "legacy_swapped": "records no parallel layout",
             # The experts' DTensor shards, unverifiable.
-            "no_weight_layouts": "other parallel groups or weight shards",
+            "no_weight_layouts": "no layout of a DTensor weight's shards",
         }
         if files in refused:
             model = _sharded_like_the_expert_parallel_load(_tiny_qwen3_moe("torch_a2a"), size)
@@ -2494,8 +2499,8 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
     # communicator of the same ranks, with no distribution plan recorded, with its experts naming a
     # group of rank 0 alone as their expert-parallel group, with an expert projection of the same
     # size sharded on its second dim over the same mesh, or with its experts counting every rank's
-    # experts as their own; or rank 1 holding and counting every rank's experts; or both ranks
-    # holding two layers' expert
+    # experts as their own; or every rank counting every rank's experts; or rank 1 holding and
+    # counting every rank's experts; or both ranks holding two layers' expert
     # projections over two communicators of the same ranks, the other way round or alike with the
     # layers registered in another order on rank 1; or rank 1 registering a layer's experts before
     # its attention; or rank 0 syncing an attention over another communicator of the same ranks.
@@ -2655,7 +2660,7 @@ def test_expert_parallel_search_refused_on_one_rank_raises_on_every_rank(
     """A rank whose model lacks the mesh its experts are sharded over or holds it in another rank
     order or over another communicator, holds an expert projection on another communicator, records
     no plan, or whose experts name other groups, are sharded on another dim or count every rank's
-    experts, a rank holding more experts than its peers, and ranks
+    experts, every rank so counting, a rank holding more experts than its peers, and ranks
     holding two layers' expert projections over two communicators the other way round, or alike
     but registered in another order, and a rank registering a layer's experts before its attention
     or syncing an attention over another communicator, fail the weight search on every rank before
@@ -2739,7 +2744,15 @@ def _test_static_bias_refused(rank, size, where):
     search = (
         {"quantization_formats": [_STATIC_BIAS_INT8, mtq.INT8_DEFAULT_CFG]}
         if where == "candidate"
-        else {"quantization_formats": [_STATIC_BIAS_CONSTANT_AMAX_INT8, mtq.INT8_DEFAULT_CFG]}
+        else {  # on the routed experts alone, which the hook leaves one rank no tokens of
+            "quantization_formats": [mtq.INT8_DEFAULT_CFG],
+            "module_search_spaces": [
+                {
+                    "module_name_patterns": ["*mlp.experts"],
+                    "quantization_formats": [_STATIC_BIAS_CONSTANT_AMAX_INT8, mtq.INT8_DEFAULT_CFG],
+                }
+            ],
+        }
         if where == "constant_amax_on_an_empty_shard"
         else {
             "fixed_quantization_config": _STATIC_BIAS_INT8,
@@ -2752,7 +2765,12 @@ def _test_static_bias_refused(rank, size, where):
         }
     )
     input_ids = torch.randint(0, 64, (2, 8), generator=torch.Generator().manual_seed(rank))
-    with bounded_collectives(), pytest.raises(NotImplementedError, match="static bias"):
+    match = (
+        "static bias for model.layers.0.mlp.experts"
+        if where.startswith("constant")
+        else "static bias"
+    )
+    with bounded_collectives(), pytest.raises(NotImplementedError, match=match):
         mtq.auto_quantize(
             model,
             constraints={"effective_bits": 8.0},
