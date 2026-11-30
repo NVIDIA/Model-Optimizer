@@ -330,6 +330,7 @@ def test_a_weight_rewriting_recipe_is_refused_before_an_expert_parallel_load(
         hf_ptq.resolve_distribution(_args(torchrun(world_size=2), recipe=recipe))
 
 
+@needs_ep_transformers
 def test_a_gptq_stage_before_a_kv_cache_search_is_admitted_on_an_expert_parallel_load(
     hf_ptq, monkeypatch, torchrun
 ):

@@ -206,7 +206,7 @@ def resolve_distribution(args) -> tuple[DistributionPlan, Any]:
         raise NotImplementedError(
             f"{plan!r}: GPTQ or imatrix calibration in the weight search rewrites the weights it "
             "searches, and an expert-parallel load from transformers 5.16 holds the routed experts' "
-            "as DTensors. Before the load, hf_ptq cannot tell which weights a candidate rewrites, so "
+            "weights as DTensors. Before the load, hf_ptq cannot tell which weights a candidate rewrites, so "
             "it refuses any. Run GPTQ with MODELOPT_EP_DEGREE=1 MODELOPT_FSDP_SIZE=1 if the whole "
             "model fits on each GPU, and imatrix, or a model that does not fit, in a single process."
         )
