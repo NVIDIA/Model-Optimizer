@@ -38,13 +38,8 @@ from safetensors.torch import save_file
 from torch.distributed.checkpoint.state_dict import StateDictOptions, get_model_state_dict
 from torch.distributed.tensor import DTensor
 
-from modelopt.torch.utils.distributed import (
-    _hf_parameter_plan_lookup,
-    all_reduce,
-    distribution_plan,
-    expert_parallel_state,
-)
-from modelopt.torch.utils.moe import _num_experts_from_config
+from modelopt.torch.utils.distributed import all_reduce, distribution_plan, expert_parallel_state
+from modelopt.torch.utils.moe import EP_REPLICAS_ATTR, _num_experts_from_config
 
 from .model_utils import TiedWeightMap
 from .moe_utils import _FUSED_PROJ, _fused_experts_prefixes, _split_local_fused_module
@@ -567,24 +562,29 @@ def _digest(tensor: torch.Tensor) -> tuple:
     return tuple(tensor.shape), str(tensor.dtype), hashlib.sha256(data.tobytes()).hexdigest()
 
 
-def _replicated_by_plan(model: nn.Module, keys: list[str]) -> set[str]:
-    """The ``keys`` the model's expert-parallel plan replicates whole on every rank.
+def _recorded_replicas(model: nn.Module, sharded: dict, keys: list[str]) -> set[str]:
+    """The ``keys`` the expert-parallel load recorded as whole replicas, still at the recorded shape.
 
-    That is ``replicated_with_grad_allreduce``, which the expert-parallel load keeps only under the
-    routed experts (5.20+ post-expert norms). Equal bytes on every rank do not show a replica.
+    The load records them on their modules (``EP_REPLICAS_ATTR``, 5.20+ post-expert norms). Equal
+    bytes on every rank do not show a replica, nor does a plan entry, which may never have run.
     """
-    # Where transformers keeps the plan the load applied: ep_plan from 5.19, tp_plan before.
-    plan = getattr(model, "ep_plan", None) or getattr(model, "tp_plan", None) or {}
-    if not plan:
-        return set()
-    style_of = _hf_parameter_plan_lookup()
-    return {k for k in keys if style_of(k, plan) == "replicated_with_grad_allreduce"}
+    found = set()
+    for key in keys:
+        path, _, leaf = key.rpartition(".")
+        try:
+            module = model.get_submodule(path)
+        except AttributeError:
+            continue
+        shape = (getattr(module, EP_REPLICAS_ATTR, None) or {}).get(leaf)
+        if shape is not None and tuple(sharded[key].shape) == shape:
+            found.add(key)
+    return found
 
 
 def _check_expert_split(expected: int, results: list[tuple[dict, dict]]) -> None:
     """Raise as :func:`_check_expert_numbers` does, or if the ranks' replicated expert tensors differ.
 
-    ``results`` holds every rank's expert numbers and digests of the tensors the plan replicates
+    ``results`` holds every rank's expert numbers and digests of the tensors the load replicated
     under its fused-experts modules, which the export writes from one rank: each must be the same
     on all.
     """
@@ -593,7 +593,7 @@ def _check_expert_split(expected: int, results: list[tuple[dict, dict]]) -> None
     differ = sorted(k for k in set().union(*held) if len({h.get(k) for h in held}) > 1)
     if differ:
         raise RuntimeError(
-            f"The expert-parallel export cannot write {differ[:3]}: tensors the plan replicates "
+            f"The expert-parallel export cannot write {differ[:3]}: tensors the load replicated "
             "under a fused-experts module differ between the ranks, and it writes one rank's copy."
         )
 
@@ -944,8 +944,8 @@ def _distributed_save_hf_checkpoint_impl(
             # Only the experts' own weights and scales are split by expert. Any other plain tensor
             # under a fused-experts module (a fused bias, say) is this rank's own slice under expert
             # parallelism, which the dense path would take for one tensor every rank holds whole,
-            # writing a single rank's slice with no error. Unless the plan replicates it (a
-            # post-expert norm): then its digest is checked against the other ranks' below.
+            # writing a single rank's slice with no error. Unless the load recorded it as a whole
+            # replica (a post-expert norm): then its digest is checked against the other ranks' below.
             plain = [
                 k
                 for k, v in sharded.items()
@@ -954,7 +954,7 @@ def _distributed_save_hf_checkpoint_impl(
                 and "_quantizer" not in k
                 and not isinstance(v, DTensor)
             ]
-            replicated = _replicated_by_plan(model, plain)
+            replicated = _recorded_replicas(model, sharded, plain)
             sliced = sorted(k for k in plain if k not in replicated)
             held = {k: _digest(sharded[k]) for k in replicated}
             if sliced:
@@ -962,7 +962,7 @@ def _distributed_save_hf_checkpoint_impl(
                     f"The expert-parallel export cannot write {sliced[:3]}: plain tensors under a "
                     "fused-experts module other than its experts' weights and scales are not "
                     "split by expert, and each rank holds only its own experts' share of them "
-                    "unless the model's plan replicates them."
+                    "unless the expert-parallel load replicated them whole."
                 )
         numbers = {}
         if write_experts:

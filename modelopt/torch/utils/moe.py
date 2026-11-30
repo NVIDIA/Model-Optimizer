@@ -141,16 +141,26 @@ def _routed_expert_modules(model: "nn.Module", ep_plan: dict[str, str]) -> "dict
     ``language_model.model.`` a causal LM or a VLM puts in front. Deciding a model's distribution and
     loading it expert-parallel both find the experts this way, so the two cannot disagree.
     """
+    return _modules_named_by(model, _routed_expert_keys(ep_plan))
+
+
+def _modules_named_by(model: "nn.Module", keys: "set[str]") -> "dict[str, nn.Module]":
+    """``model``'s modules ``{name: module}`` that ``keys``, relative to the base model, name."""
     # Local: transformers is the optional [hf] extra, and this module must import without it.
     from transformers.integrations.tensor_parallel import replace_layer_number_by_wildcard
 
-    keys = _routed_expert_keys(ep_plan)
     found = {}
     for name, module in model.named_modules():
         generic = replace_layer_number_by_wildcard(name)
         if any(generic == key or generic.endswith("." + key) for key in keys):
             found[name] = module
     return found
+
+
+# Where the expert-parallel load records, on each module it replicated whole under the routed
+# experts, its tensors' ``{name: shape}``: the export writes a plain tensor under the experts from a
+# single rank only with that record.
+EP_REPLICAS_ATTR = "_modelopt_ep_replicas"
 
 
 def _ep_spec(model_type: str):

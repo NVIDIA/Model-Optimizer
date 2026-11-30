@@ -2701,6 +2701,25 @@ def _ep_kept_plan(ep_plan: dict[str, str]) -> dict[str, str]:
     }
 
 
+def _record_ep_replicas(model: nn.Module, ep_plan: dict[str, str]) -> None:
+    """Record on each module the load replicated under the routed experts its tensors' full shapes.
+
+    The kept plan's ``replicated_with_grad_allreduce`` loads a module unsharded on every rank, so
+    right after the load each tensor it materialized holds the checkpoint's full shape. The export
+    writes such a tensor from one rank only with this record, at that shape: a plan entry alone
+    does not show the style ran.
+    """
+    keys = {k for k, s in _ep_kept_plan(ep_plan).items() if s == "replicated_with_grad_allreduce"}
+    for module in moe._modules_named_by(model, keys).values():
+        tensors = chain(module.named_parameters(recurse=False), module.named_buffers(recurse=False))
+        record = {
+            name: tuple(t.shape)
+            for name, t in tensors
+            if not t.is_meta and not isinstance(t, DTensor)
+        }
+        setattr(module, moe.EP_REPLICAS_ATTR, record)
+
+
 def _ep_plan_refusal(ep_plan: dict[str, str]) -> str | None:
     """Why the expert-parallel load refuses ``ep_plan``'s styles, or ``None``: by the plan alone."""
     if not _routed_expert_keys(ep_plan):
@@ -3428,6 +3447,8 @@ def load_and_prepare_ep(
         if freeze:
             model.requires_grad_(False)
 
+        # The tensors the load replicated whole under the experts, for the export to write once.
+        _record_ep_replicas(model, ep_plan)
         # The routed-expert containers, from the plan that drove the sharding.
         expert_modules = _routed_expert_modules(model, ep_plan)
         if not expert_modules:
