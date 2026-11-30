@@ -60,6 +60,9 @@ class GraphSanitizer:
         self.model = model
         self.min_opset = min_opset
         self.max_ir_version = max_ir_version
+        # Register first so ORT's default-domain SimplifiedLayerNormalization counts as a known
+        # op: ONNX Runtime runs it, so it is neither a custom op nor a TensorRT plugin.
+        onnx_utils.register_simplified_layer_norm_schema()
         self.standard_ops = {schema.name for schema in onnx.defs.get_all_schemas()}
         self.custom_ops = None
         self.trt_plugin_ops: set[str] = set()

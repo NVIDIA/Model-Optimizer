@@ -65,6 +65,7 @@ Changelog
 - Fix ``--dq_only`` ONNX export producing a model that ONNX Runtime cannot load when the weights are quantized to an unsigned type. Such exports now load and match the source model.
 - Fix blocked INT4 ONNX exports using the wrong dequantization axis for transposed weights, which prevented TensorRT and ONNX Runtime from executing affected models. Re-export affected models.
 - Fix ONNX INT4 AWQ-Lite computing per-block weight scales from the wrong rows, which skewed the scale search. Re-run AWQ-Lite quantization on affected models.
+- ONNX quantization and AutoCast now accept models that use ONNX Runtime's ``SimplifiedLayerNormalization`` in the default ONNX domain, such as onnx-community Llama, Qwen3 and Gemma 3 exports, which ``onnx.checker`` rejected with "No Op registered".
 
 *Speculative Decoding*
 

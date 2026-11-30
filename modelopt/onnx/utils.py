@@ -111,6 +111,69 @@ def export_onnx(graph: gs.Graph, **kwargs) -> onnx.ModelProto:
     return model
 
 
+# ONNX Runtime's transformer optimizer fuses RMSNorm into this operator in the default ONNX
+# domain, so exports such as onnx-community Llama models contain it. ONNX never defined it.
+SIMPLIFIED_LAYER_NORM_OP = "SimplifiedLayerNormalization"
+
+
+def _simplified_layer_norm_schema() -> onnx.defs.OpSchema:
+    """Return ONNX Runtime's default-domain SimplifiedLayerNormalization schema, version 1."""
+    schema_type = onnx.defs.OpSchema
+    float_types = ["tensor(float16)", "tensor(float)", "tensor(double)", "tensor(bfloat16)"]
+    return schema_type(
+        SIMPLIFIED_LAYER_NORM_OP,
+        "",
+        1,
+        "RMS normalization (LayerNormalization without mean subtraction or bias), "
+        "as defined by ONNX Runtime.",
+        inputs=[
+            schema_type.FormalParameter("X", "T", "Input data tensor."),
+            schema_type.FormalParameter("scale", "V", "Scale tensor."),
+        ],
+        outputs=[
+            schema_type.FormalParameter("Y", "V", "Output data tensor."),
+            schema_type.FormalParameter(
+                "inv_std_var",
+                "U",
+                "Saved inverse standard deviation, used in training.",
+                param_option=schema_type.FormalParameterOption.Optional,
+            ),
+        ],
+        type_constraints=[
+            ("T", float_types, "Constrain input X to float tensors."),
+            ("U", ["tensor(float)", "tensor(double)"], "Constrain inv_std_var to float tensors."),
+            ("V", float_types, "Constrain output Y and scale to float tensors."),
+        ],
+        attributes=[
+            schema_type.Attribute(
+                "axis",
+                onnx.helper.make_attribute("axis", -1),
+                "First normalization dimension; normalizes over axis : rank(X).",
+            ),
+            schema_type.Attribute(
+                "epsilon",
+                onnx.helper.make_attribute("epsilon", 1e-5),
+                "Value added to the variance to avoid division by zero.",
+            ),
+            schema_type.Attribute(
+                "stash_type",
+                onnx.helper.make_attribute("stash_type", 1),
+                "Data type of the computation and of inv_std_var.",
+            ),
+        ],
+    )
+
+
+def register_simplified_layer_norm_schema() -> None:
+    """Make ``onnx.checker`` accept ONNX Runtime's default-domain SimplifiedLayerNormalization.
+
+    The schema stays registered for the rest of the process. Calling this again, or after an
+    ONNX release that defines the operator itself, does nothing.
+    """
+    if not onnx.defs.has(SIMPLIFIED_LAYER_NORM_OP, ""):
+        onnx.defs.register_schema(_simplified_layer_norm_schema())
+
+
 def get_input_names_from_bytes(model_bytes: bytes, external_inputs_only: bool = True) -> list[str]:
     """This function returns the inputs names of the given onnx model in bytes.
 
@@ -707,8 +770,31 @@ def is_model_too_large_for_protobuf(model: onnx.ModelProto) -> bool:
     return model_size <= 0 or model_size > max_model_size
 
 
-def check_model(model: onnx.ModelProto) -> None:
-    """Checks if the given model is valid."""
+def check_model(model: onnx.ModelProto, model_path: str | None = None) -> None:
+    """Check whether a model is structurally valid.
+
+    ONNX Runtime's SimplifiedLayerNormalization in the default ONNX domain is
+    accepted and validated against ONNX Runtime's schema.
+
+    Args:
+        model: Loaded in-memory ONNX model. Validated unless model_path is
+            supplied; always used to detect SimplifiedLayerNormalization.
+        model_path: Optional file-backed copy to validate. Use this for models
+            with external data or models too large for protobuf serialization.
+    """
+    register_simplified_layer_norm_schema()
+    if any(
+        not node.domain and node.op_type == SIMPLIFIED_LAYER_NORM_OP for node in model.graph.node
+    ):
+        logger.warning(
+            f"Model uses ONNX Runtime's {SIMPLIFIED_LAYER_NORM_OP} in the default ONNX domain; "
+            "running it requires an ONNX Runtime execution provider that supports it."
+        )
+
+    if model_path is not None:
+        onnx.checker.check_model(model_path)
+        return
+
     if is_model_too_large_for_protobuf(model):
         with tempfile.TemporaryDirectory() as temp_dir:
             # ONNX also looks in CWD, so we need to use a unique id
