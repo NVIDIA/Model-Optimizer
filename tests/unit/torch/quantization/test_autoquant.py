@@ -2689,9 +2689,8 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
         error, match = ValueError, "experts on this rank, but its gate_up_proj holds"
     elif rank == 1:
         error, match = RuntimeError, "rank 0 failed to compute"
-    elif (
-        fault == "no_plan"
-    ):  # the KV-cache search's check of the experts' groups, before the plans'
+    elif fault == "no_plan":
+        # The KV-cache search's check of the experts' groups refuses before the plans' comparison.
         error, match = NotImplementedError, "recorded distribution plan is expert-parallel"
     elif fault == "no_mesh":
         error, match = RuntimeError, "carries no device mesh"
