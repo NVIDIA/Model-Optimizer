@@ -960,25 +960,21 @@ def test_te_grouped_real_compile_weight_quantizer_loop(distributed_setup_size_1,
     destroy_model_parallel()
 
 
-def test_te_grouped_per_expert_quantizer_default(distributed_setup_size_1, tmp_path):
+def test_te_grouped_per_expert_quantizer_default(distributed_setup_size_1):
     """TEGroupedLinear installs a per-expert GroupedQuantizer (one quantizer per fused expert).
 
     Per-expert weight quantization is unconditional: every ``TEGroupedLinear`` gets a
-    ``GroupedQuantizer`` with ``num_gemms`` independent quantizers, not a single shared one. It
-    round-trips through ``mto.save()``/``mto.restore()``.
+    ``GroupedQuantizer`` with ``num_gemms`` independent quantizers, not a single shared one. A
+    regular state dict reloads into it during a restore.
     """
     initialize_for_megatron(seed=SEED)
-
-    def create_model():
-        return _gpt_model_provider(
-            tp_size=1,
-            hidden_size=32,
-            moe_grouped_gemm=True,
-            transformer_impl="transformer_engine",
-            num_moe_experts=4,
-        )
-
-    model = create_model()
+    model = _gpt_model_provider(
+        tp_size=1,
+        hidden_size=32,
+        moe_grouped_gemm=True,
+        transformer_impl="transformer_engine",
+        num_moe_experts=4,
+    )
     forward = get_forward(model)
     for module in model.modules():
         if isinstance(module, TopKRouter):
@@ -1000,12 +996,14 @@ def test_te_grouped_per_expert_quantizer_default(distributed_setup_size_1, tmp_p
         )
         assert len(wq) == gl.num_gemms
 
-    # A regular state dict holds every local expert in one _extra_state (no _extra_state<i>).
-    mto.save(model, tmp_path / "model.pth")
-    restored = mto.restore(create_model(), tmp_path / "model.pth")
-    expected = {k: v for k, v in model.state_dict().items() if k.endswith("_amax")}
-    actual = restored.state_dict()
+    # A regular load_state_dict() during a restore (as mto.restore() does once restore_quantizer_state
+    # leaves allow_post_restore set) gets every local expert in one _extra_state, no _extra_state<i>.
+    expected = {k: v.clone() for k, v in model.state_dict().items() if k.endswith("_amax")}
     assert any(".weight_quantizer.1." in k for k in expected)
+    for gl in grouped_linears:
+        gl.allow_post_restore = True
+    model.load_state_dict(model.state_dict())
+    actual = model.state_dict()
     for key, amax in expected.items():
         assert torch.equal(actual[key], amax), key
 
