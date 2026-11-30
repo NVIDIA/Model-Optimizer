@@ -51,7 +51,6 @@ from megatron.core.transformer.utils import make_sharded_tensors_for_checkpoint
 from megatron.core.utils import get_pg_rank, get_pg_size, get_tensor_model_parallel_group_if_none
 
 from modelopt.torch.opt.dynamic import DynamicModule
-from modelopt.torch.opt.plugins.mcore_dist_checkpointing import _is_discovering_layout
 from modelopt.torch.opt.plugins.megatron import (
     _MegatronMLP,
     ensure_metadata_has_dp_cp_group,
@@ -237,7 +236,7 @@ def quant_module_get_extra_state(self) -> dict:
     extra_state["modelopt_quantizer_state"] = quantizer_state
     # A gated linear_fc1's GGML pins are saved in Megatron's SwiGLU layout (not 0.49.0rc0's).
     if not getattr(self, "_legacy_ggml_pin_layout", False):
-        # What sharded_state_dict() now writes, also after a failed load of a 0.49.0rc0 checkpoint.
+        # What sharded_state_dict() writes unless a 0.49.0rc0 checkpoint's layout is still pending.
         extra_state["modelopt_swiglu_ggml_pins"] = True
 
     # Handle real_quantizer_state and q_tensor_state
@@ -685,9 +684,6 @@ class _MegatronParallelLinear(_ParallelLinear):
         return False
 
     def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
-        if not getattr(self, "_modelopt_gated_fc1", False) and not _is_discovering_layout():
-            # Only a gated linear_fc1's keys follow a checkpoint's layout, in its MLP's plan.
-            self.modelopt_forget_checkpoint_layout()
         # Ensure metadata has dp_cp_group to avoid None subscript errors
         metadata = ensure_metadata_has_dp_cp_group(metadata)
 
@@ -732,8 +728,9 @@ class _MegatronParallelLinear(_ParallelLinear):
             name = k.split(prefix)[-1] if prefix else k
             state_dict[k] = state_dict[k].view_as(self.state_dict()[name])
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
-        # The restore's first load has only the extra state; once the tensors load they are in this
-        # rank's layout, so the next save writes the current one.
+        # A checkpoint's layout stays pending until its tensors load (the restore's first load has
+        # only the extra state), not per plan: a plan can fail on one rank only, and TP peers must
+        # then still save the same keys. Once they load, the next save writes the current layout.
         if any(k.startswith(prefix) and not k.endswith("_extra_state") for k in state_dict):
             self.modelopt_forget_checkpoint_layout()
 
@@ -866,16 +863,6 @@ class _QuantMegatronMLP(_MegatronMLP):
         ):
             return False
         return super()._is_swiglu_state(key, sharded_tensor)
-
-    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
-        sharded_state_dict = super().sharded_state_dict(prefix, sharded_offsets, metadata)
-        # A checkpoint's layout plans one load: the next plan (e.g. a save after that load failed)
-        # writes the module's own state in its own layout.
-        forget = getattr(self._quantized_fc1, "modelopt_forget_checkpoint_layout", None)
-        # Not a plan that only looks for extra-state keys (e.g. reading another checkpoint's layout).
-        if callable(forget) and not _is_discovering_layout():
-            forget()
-        return sharded_state_dict
 
     def _forces_singleton_local_shards(self) -> bool:
         # A shared expert plans its other state as unconverted, with the caller's setting.
@@ -1155,8 +1142,13 @@ class _QuantMegatronTEGroupedLinear(_QuantTEGroupedLinear, _MegatronParallelLine
             for k, v in state_dict.items()
             if not any(k.endswith(f"_extra_state{num}") for num in range(1, self.num_gemms))
         }
-        # Restoring (e.g. at another EP size), each expert takes the state it was saved with.
-        if getattr(self, "allow_post_restore", False) and f"{prefix}_extra_state" in state_dict:
+        # Restoring a sharded checkpoint (e.g. at another EP size), each expert takes the state it
+        # was saved with; only its plan adds _extra_state<i> (mto.restore()'s state dict has one).
+        if (
+            getattr(self, "allow_post_restore", False)
+            and f"{prefix}_extra_state" in state_dict
+            and (self.num_gemms == 1 or f"{prefix}_extra_state1" in state_dict)
+        ):
             state = self._held_experts_state(
                 [state_dict.get(f"{prefix}_extra_state{i or ''}") for i in range(self.num_gemms)]
             )
@@ -1199,10 +1191,6 @@ class _QuantMegatronTEGroupedLinear(_QuantTEGroupedLinear, _MegatronParallelLine
         persist and reshard to any EP. Shared, whole-linear quantizer buffers (e.g.
         ``input_quantizer``) keep the plain replicated path.
         """
-        # As _MegatronParallelLinear.sharded_state_dict, which this one skips: grouped experts' keys
-        # follow no checkpoint's layout.
-        if not _is_discovering_layout():
-            self.modelopt_forget_checkpoint_layout()
         metadata = ensure_metadata_has_dp_cp_group(metadata)
         singleton_local_shards = bool((metadata or {}).get("singleton_local_shards", False))
 

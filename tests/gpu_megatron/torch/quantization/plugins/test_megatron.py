@@ -959,20 +959,25 @@ def test_te_grouped_real_compile_weight_quantizer_loop(distributed_setup_size_1,
     destroy_model_parallel()
 
 
-def test_te_grouped_per_expert_quantizer_default(distributed_setup_size_1):
+def test_te_grouped_per_expert_quantizer_default(distributed_setup_size_1, tmp_path):
     """TEGroupedLinear installs a per-expert GroupedQuantizer (one quantizer per fused expert).
 
     Per-expert weight quantization is unconditional: every ``TEGroupedLinear`` gets a
-    ``GroupedQuantizer`` with ``num_gemms`` independent quantizers, not a single shared one.
+    ``GroupedQuantizer`` with ``num_gemms`` independent quantizers, not a single shared one. It
+    round-trips through ``mto.save()``/``mto.restore()``.
     """
     initialize_for_megatron(seed=SEED)
-    model = _gpt_model_provider(
-        tp_size=1,
-        hidden_size=32,
-        moe_grouped_gemm=True,
-        transformer_impl="transformer_engine",
-        num_moe_experts=4,
-    )
+
+    def create_model():
+        return _gpt_model_provider(
+            tp_size=1,
+            hidden_size=32,
+            moe_grouped_gemm=True,
+            transformer_impl="transformer_engine",
+            num_moe_experts=4,
+        )
+
+    model = create_model()
     forward = get_forward(model)
     for module in model.modules():
         if isinstance(module, TopKRouter):
@@ -993,6 +998,15 @@ def test_te_grouped_per_expert_quantizer_default(distributed_setup_size_1):
             "TEGroupedLinear should install a per-expert GroupedQuantizer"
         )
         assert len(wq) == gl.num_gemms
+
+    # A regular state dict holds every local expert in one _extra_state (no _extra_state<i>).
+    mto.save(model, tmp_path / "model.pth")
+    restored = mto.restore(create_model(), tmp_path / "model.pth")
+    expected = {k: v for k, v in model.state_dict().items() if k.endswith("_amax")}
+    actual = restored.state_dict()
+    assert any(".weight_quantizer.1." in k for k in expected)
+    for key, amax in expected.items():
+        assert torch.equal(actual[key], amax), key
 
     destroy_model_parallel()
 
@@ -2240,18 +2254,21 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
         finally:
             _MegatronParallelLinear.modelopt_read_checkpoint_layout = reader
     if loader == "sharded":
-        # A plan that fails before reaching every gated linear_fc1 (here the last layer's) leaves
-        # those set to the checkpoint's layout: the next save writes their real pins in it, marked
-        # as such, so the saved checkpoint loads as it was held.
+        # A plan that fails on one rank only (here before the last layer's MLP) leaves every rank
+        # with the checkpoint's layout pending until a load applies its tensors: TP peers then
+        # still save the same keys, their real pins in that layout, and it loads as it was held.
         restore_sharded_modelopt_state([target], tmp_path)
         last_mlp = target.decoder.layers[-1].mlp
         with (
-            patch.object(last_mlp, "sharded_state_dict", side_effect=RuntimeError("plan")),
-            pytest.raises(RuntimeError, match="plan"),
+            patch.object(last_mlp, "sharded_state_dict", side_effect=RuntimeError("plan"))
+            if rank == 0
+            else nullcontext()
         ):
-            target.sharded_state_dict()
-        assert last_mlp.linear_fc1._legacy_ggml_pin_layout
-        assert not target.decoder.layers[0].mlp.linear_fc1._legacy_ggml_pin_layout
+            try:
+                target.sharded_state_dict()
+            except RuntimeError:
+                assert rank == 0
+        assert _rc0_layout_noted([target])
         held = _pinned_effective_weights(target)
         partial_plan = tmp_path / "partial_plan"
         partial_plan.mkdir(exist_ok=True)
@@ -2264,14 +2281,16 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
         assert restored.keys() == held.keys()
         for name, weight in held.items():
             assert torch.equal(restored[name], weight), name
-        # A weight load that fails after its plan is built leaves the model saving its own pins in
-        # its own layout: saved right after, it loads at another TP size, e.g. TP=1 to export it.
-        restore_sharded_modelopt_state([target], tmp_path)
+        # So does a weight load that fails after its plan; one that loads its tensors leaves the
+        # model saving its own pins in its own layout: saved again, it loads at another TP size,
+        # e.g. TP=1 to export it.
         with (
             patch.object(target, "load_state_dict", side_effect=RuntimeError("weight load")),
             pytest.raises(RuntimeError, match="weight load"),
         ):
             load_distributed_checkpoint(tmp_path, target)
+        assert _rc0_layout_noted([target])
+        target = load_distributed_checkpoint(tmp_path, target)
         # Every module records the layout it now saves in.
         for module in target.modules():
             if hasattr(module, "modelopt_get_extra_state_callbacks"):
