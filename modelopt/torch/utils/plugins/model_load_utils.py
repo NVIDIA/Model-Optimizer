@@ -2709,15 +2709,21 @@ def _record_ep_replicas(
 ) -> None:
     """Record on each module the load replicated under the routed experts its whole tensors' shapes.
 
-    The modules are those the kept plan styles ``replicated_with_grad_allreduce``. That style only
-    adds gradient hooks, so a tensor is recorded only at the full shape the model's definition
-    gives it: ``build_definition()``, the model built from its config on the meta device, once and
-    only for a model with such a module. A tensor the load left at another shape, or one the
-    definition lacks, is not recorded, and the export refuses it, as it does any plain tensor under
-    the experts without this record. A definition that cannot be built records nothing.
+    The modules are those the kept plan styles ``replicated_with_grad_allreduce`` (5.20+ post-expert
+    norms), of a native transformers class only: custom code (remote or another package's) may size
+    a tensor by the world size, in its definition too. That style only adds gradient hooks, so a
+    tensor is recorded only at the full shape the model's definition gives it, in case another style
+    sliced it at load: ``build_definition()``, the model built from its config on the meta device,
+    once and only for a model with such a module. Anything not recorded is refused by the export,
+    as is any plain tensor under the experts without this record. A definition that cannot be built
+    records nothing.
     """
     keys = {k for k, s in _ep_kept_plan(ep_plan).items() if s == "replicated_with_grad_allreduce"}
-    modules = moe._modules_named_by(model, keys)
+    modules = {
+        name: module
+        for name, module in moe._modules_named_by(model, keys).items()
+        if type(module).__module__.startswith("transformers.models.")
+    }
     if not modules:
         return
     try:
@@ -2732,6 +2738,8 @@ def _record_ep_replicas(
         try:
             declared = definition.get_submodule(name)
         except AttributeError:
+            continue
+        if type(declared) is not type(module):
             continue
         full = {
             n: tuple(t.shape)
