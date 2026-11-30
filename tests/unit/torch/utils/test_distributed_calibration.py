@@ -658,8 +658,11 @@ def test_an_undeclared_calibration_is_refused_on_several_ranks():
         ("calibrate", "awq_lite", "awq_lite"),
         (
             "calibrate",
-            {"method": "nvfp4_act_headroom", "weight_scale_algorithm": {"method": "local_hessian"}},
-            "local_hessian",
+            {
+                "method": "nvfp4_act_headroom",
+                "weight_scale_algorithm": {"method": "local_hessian", "distributed_sync": False},
+            },
+            "local_hessian with distributed_sync=False",
         ),
         (
             "calibrate",

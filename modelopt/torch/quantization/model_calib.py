@@ -1317,6 +1317,71 @@ def _register_weight_input_hooks(model, names, capture, on_weight=None):
 
 
 @torch.no_grad()
+def _sync_local_hessians(
+    names, accumulators: dict, input_dtype: torch.dtype, bucket_numel: int = 1 << 28
+) -> None:
+    """Sum every weight quantizer's per-block Hessian and sample count over all ranks.
+
+    Ranks agree on the set and order of weights through their quantizer names: a rank that never
+    fed a weight (an expert none of its tokens reached) adds a zero Hessian, so every rank issues
+    the same collectives. Hessians are reduced in flat buckets of up to ``bucket_numel`` floats.
+    """
+    local = {
+        names.module_to_name[qid]: (acc.cout, acc.cin, acc.block_size)
+        for qid, acc in accumulators.items()
+        if acc.is_enabled and qid in names.module_to_name
+    }
+    gathered: list = [None] * dist.get_world_size()
+    dist.all_gather_object(gathered, local)
+    shapes: dict = {}
+    for rank_shapes in gathered:
+        shapes.update(rank_shapes)
+    if not shapes:
+        return
+    device = (
+        torch.device("cuda", torch.cuda.current_device())
+        if torch.cuda.is_available()
+        else torch.device("cpu")
+    )
+    ordered = []
+    for name in sorted(shapes):
+        quantizer = names.name_to_module[name]
+        acc = accumulators.get(id(quantizer))
+        if acc is None:
+            acc = _LocalHessianAccumulator(*shapes[name], input_dtype)
+            accumulators[id(quantizer)] = acc
+        if acc.hessian_per_block is None:
+            acc.hessian_per_block = torch.zeros(
+                acc.num_blocks_per_cin, acc.block_size, acc.block_size, device=device
+            )
+        ordered.append(acc)
+
+    def reduce(bucket):
+        flat = torch.cat([a.hessian_per_block.reshape(-1).to(device) for a in bucket])
+        dist.all_reduce(flat)
+        offset = 0
+        for a in bucket:
+            n = a.hessian_per_block.numel()
+            a.hessian_per_block.copy_(flat[offset : offset + n].view_as(a.hessian_per_block))
+            offset += n
+
+    bucket, size = [], 0
+    for acc in ordered:
+        bucket.append(acc)
+        size += acc.hessian_per_block.numel()
+        if size >= bucket_numel:
+            reduce(bucket)
+            bucket, size = [], 0
+    if bucket:
+        reduce(bucket)
+    counts = torch.tensor([float(a.num_samples) for a in ordered], device=device, dtype=torch.float64)
+    dist.all_reduce(counts)
+    for acc, count in zip(ordered, counts.tolist()):
+        acc.num_samples = int(count)
+        acc._normalized_hessian = None
+
+
+@torch.no_grad()
 def local_hessian_calibrate(
     model: nn.Module,
     forward_loop: ForwardLoop | None = None,
@@ -1436,13 +1501,17 @@ def local_hessian_calibrate(
         for handle in handles:
             handle.remove()
 
-    # TODO(fridah-nv): the per-block Hessian is not synced across TP/DP ranks (max_calibrate's
-    # amax sync runs before this), so refined amaxes can diverge. All-reduce Hessian / re-sync.
+    # Each rank accumulated H over its own data: sum H and the sample counts over the ranks, so the
+    # weight search below sees the Hessian of all the calibration data and picks the same scales on
+    # every rank (FSDP2 / data parallel, where every rank holds the whole weight during its forward).
     if dist_is_initialized() and dist_size() > 1:
-        warn_rank_0(
-            "local_hessian: Hessian is not synced across ranks; refined weight amaxes may "
-            "diverge under tensor/data parallelism. Treat local_hessian as single-rank for now."
-        )
+        if distributed_sync:
+            _sync_local_hessians(names, accumulators, getattr(torch, hessian_input_dtype))
+        else:
+            warn_rank_0(
+                "local_hessian: distributed_sync=False leaves each rank's Hessian local; refined "
+                "weight amaxes may diverge across ranks."
+            )
 
     # Phase 3a: encode the weights an encoder takes, freeing each Hessian once it is used.
     def encode(weight, quantizer):
