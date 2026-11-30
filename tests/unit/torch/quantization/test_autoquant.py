@@ -2681,7 +2681,7 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
         error, match = ValueError, "different communicators"
     elif fault.endswith("in_another_order"):
         error, match = ValueError, "different orders"
-    elif fault == "no_plan":
+    elif fault == "no_plan" and method != "kl_div":
         error, match = ValueError, "different distribution plans"
     elif fault == "count_unlike_peers":
         error, match = ValueError, "different numbers of their routed experts"
@@ -2689,6 +2689,10 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
         error, match = ValueError, "experts on this rank, but its gate_up_proj holds"
     elif rank == 1:
         error, match = RuntimeError, "rank 0 failed to compute"
+    elif (
+        fault == "no_plan"
+    ):  # the KV-cache search's check of the experts' groups, before the plans'
+        error, match = NotImplementedError, "recorded distribution plan is expert-parallel"
     elif fault == "no_mesh":
         error, match = RuntimeError, "carries no device mesh"
     elif fault == "reordered_mesh":
