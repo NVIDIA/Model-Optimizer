@@ -23,6 +23,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from _test_utils.torch.quantization.quant_utils import inference_warmed_iq_grid
 from torch import nn
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn import functional as F
@@ -225,13 +226,9 @@ def test_native_codebook_warmed_in_inference_can_be_saved_for_backward(monkeypat
     pytest.importorskip("triton")
     from modelopt.torch.kernels.quantization import repair
 
-    family = "iq1_s" if name == "iq1_m" else name
-    module = importlib.import_module(f"modelopt.torch.quantization.ggml.{family}")
-    monkeypatch.setattr(module, "_GRID_CACHE", {})
     repair._iq_metadata.cache_clear()
+    raw = inference_warmed_iq_grid(monkeypatch, name, "cpu")
     with torch.inference_mode():
-        raw = getattr(module, f"{family}_grid")("cpu")
-        assert torch.is_inference(raw)
         grid, _ = repair.iq_metadata("cpu", name)
     parameter = torch.ones_like(grid, requires_grad=True)
     actual = torch.autograd.grad((parameter * grid).sum(), parameter)[0]
@@ -298,7 +295,7 @@ def test_native_iq_launch_geometry_refuses_invalid_shapes():
 
 
 @pytest.mark.parametrize(
-    "behavior", ["disabled", "hooked", "global_hooked", "subclass", "weight_dtype"]
+    "behavior", ["disabled", "hooked", "global_hooked", "subclass", "wrapped", "weight_dtype"]
 )
 def test_packed_replay_gate_preserves_weight_quantizer_behavior(monkeypatch, behavior):
 
@@ -320,6 +317,9 @@ def test_packed_replay_gate_preserves_weight_quantizer_behavior(monkeypatch, beh
         quantizer = model.weight_quantizer
         if behavior == "disabled":
             quantizer.disable()
+        elif behavior == "wrapped":
+            forward = quantizer.forward
+            monkeypatch.setattr(quantizer, "forward", lambda value: forward(value) * 2)
         elif behavior == "hooked":
             handle = quantizer.register_forward_hook(lambda _module, _args, output: output * 2)
         elif behavior == "global_hooked":
@@ -340,7 +340,7 @@ def test_packed_replay_gate_preserves_weight_quantizer_behavior(monkeypatch, beh
         with torch.autocast("cpu", dtype=torch.bfloat16, enabled=behavior == "weight_dtype"):
             expected = F.linear(inputs, quantizer(model._parameters["weight"]), model.bias)
             actual = model(inputs)
-        if behavior in ("subclass", "weight_dtype"):
+        if behavior in ("subclass", "wrapped", "weight_dtype"):
             assert (
                 repair_formats.repair_grouped_linear(
                     [quantizer] * 4, inputs, torch.tensor([0, 1, 2, 3], dtype=torch.int32)
@@ -371,7 +371,7 @@ def test_packed_replay_gate_preserves_weight_quantizer_behavior(monkeypatch, beh
 
 
 @pytest.mark.parametrize("stage", ["input", "output"])
-@pytest.mark.parametrize("scope", ["local", "global", "subclass"])
+@pytest.mark.parametrize("scope", ["local", "global", "subclass", "wrapped"])
 def test_activation_hooks_observe_repaired_weight_context(monkeypatch, stage, scope):
     model = nn.Linear(256, 2)
     mtq.quantize(model, _config([_iq("weight_quantizer", "iq1_s")]))
@@ -394,6 +394,11 @@ def test_activation_hooks_observe_repaired_weight_context(monkeypatch, stage, sc
                     return observe(self, (), super().forward(value))
 
             target.__class__ = ObservingQuantizer
+        elif scope == "wrapped":
+            forward = target.forward
+            monkeypatch.setattr(
+                target, "forward", lambda value: observe(target, (), forward(value))
+            )
         else:
             handle = (
                 target.register_forward_hook(observe)
@@ -422,7 +427,16 @@ def test_activation_hooks_observe_repaired_weight_context(monkeypatch, stage, sc
 
 
 @pytest.mark.parametrize(
-    "unsupported", ["offset-shape", "offset-dtype", "offset-stride", "bias-shape", "bias-dtype"]
+    "unsupported",
+    [
+        "offset-shape",
+        "offset-dtype",
+        "offset-stride",
+        "bias-shape",
+        "bias-dtype",
+        "routed-bias",
+        "weight-dtype",
+    ],
 )
 def test_grouped_replay_refuses_unsupported_layout_before_cuda_dispatch(monkeypatch, unsupported):
     model = nn.ModuleList([nn.Linear(256, 2, bias=False) for _ in range(4)])
@@ -433,7 +447,7 @@ def test_grouped_replay_refuses_unsupported_layout_before_cuda_dispatch(monkeypa
         quantizers = [module.weight_quantizer for module in model]
         inputs = torch.randn(3, 256)
         offsets = torch.tensor([1, 2, 3, 3], dtype=torch.int32)
-        bias = torch.zeros(4, 2)
+        bias = None
         if unsupported == "offset-shape":
             offsets = offsets[:-1]
         elif unsupported == "offset-dtype":
@@ -441,9 +455,15 @@ def test_grouped_replay_refuses_unsupported_layout_before_cuda_dispatch(monkeypa
         elif unsupported == "offset-stride":
             offsets = torch.stack([offsets, offsets], dim=-1)[:, 0]
         elif unsupported == "bias-shape":
-            bias = bias[:-1]
+            bias = torch.zeros(3, 2)
+        elif unsupported == "bias-dtype":
+            bias = torch.zeros(4, 2, dtype=torch.float64)
+        elif unsupported == "routed-bias":
+            inputs = torch.randn(4, 256)
+            offsets = torch.tensor([2, 3, 4, 4], dtype=torch.int32)
+            bias = torch.tensor([[1, 2], [1, 2], [3, 4], [5, 6]], dtype=inputs.dtype)
         else:
-            bias = bias.double()
+            inputs = inputs.bfloat16()
         # Exercise metadata refusal on CPU; no optimized CUDA implementation is replaced.
         monkeypatch.setattr(repair_formats, "_packed_projection_qualified", lambda *args: True)
         original_import = builtins.__import__
@@ -455,6 +475,34 @@ def test_grouped_replay_refuses_unsupported_layout_before_cuda_dispatch(monkeypa
 
         monkeypatch.setattr(builtins, "__import__", forbidden_kernel)
         assert repair_formats.repair_grouped_linear(quantizers, inputs, offsets, bias) is None
+    finally:
+        policy.close()
+
+
+@pytest.mark.parametrize("unsupported", ["weight-dtype", "noncontiguous-bias"])
+def test_dense_state_preserves_native_projection_dtype_and_bias(monkeypatch, unsupported):
+    model = nn.Linear(256, 2).to(torch.bfloat16)
+    mtq.quantize(model, _config([_iq("weight_quantizer", "iq1_s")]))
+    policy = IQRepairPolicy()
+    try:
+        policy.prepare(model)
+        state = model.weight_quantizer._local_repair_state
+        inputs = torch.randn(2, 4, 256, dtype=torch.bfloat16).transpose(0, 1)
+        if unsupported == "weight-dtype":
+            inputs = inputs.contiguous().float()
+        monkeypatch.setattr(repair_formats, "_packed_projection_qualified", lambda *args: True)
+        original_import = builtins.__import__
+
+        def forbidden_kernel(module, *args, **kwargs):
+            if module == "modelopt.torch.kernels.quantization.iq_gemm":
+                raise AssertionError("Incompatible dense input reached packed projection")
+            return original_import(module, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", forbidden_kernel)
+        assert (
+            state.linear(inputs, model.bias if unsupported == "noncontiguous-bias" else None)
+            is None
+        )
     finally:
         policy.close()
 

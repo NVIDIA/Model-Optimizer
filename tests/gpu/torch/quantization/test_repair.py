@@ -25,6 +25,7 @@ from unittest import mock
 import pytest
 import torch
 from _test_utils.torch.distributed.utils import DistributedWorkerPool
+from _test_utils.torch.quantization.quant_utils import inference_warmed_iq_grid
 from torch import nn
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.fsdp import fully_shard
@@ -829,6 +830,7 @@ def test_automatic_grouped_projection_preserves_native_fields(
         assert all(state.projection_counts == {} for state in states)
         original_codes = [state.packed.clone() for state in states]
         upstream = torch.randn(8, 2048, device=x.device, dtype=x.dtype) / (8 * 2048)
+        inference_warmed_iq_grid(monkeypatch, name, device)
         with torch.inference_mode():
             assert repair_grouped_linear(quantizers, x, ends) is not None
         assert not torch.is_inference(states[0]._grouped_pointers[1])
@@ -973,9 +975,6 @@ def test_hf_grouped_projection_preserves_native_fields(name, capsys, monkeypatch
                 state.local_delta.uniform_(-0.05, 0.05)
         hidden = torch.randn(1, 4, 4096, device=device, dtype=torch.bfloat16, requires_grad=True)
         upstream = torch.randn_like(hidden) / hidden.numel()
-        hf_production_qualified = _packed_projection_qualified(
-            hidden.reshape(-1, 4096).repeat_interleave(2, dim=0), name, (2048, 4096)
-        )
         packed_gate_up = []
 
         def capture_packed(quantizers, inputs, offsets, *args, **kwargs):
@@ -1069,7 +1068,7 @@ def test_hf_grouped_projection_preserves_native_fields(name, capsys, monkeypatch
                         "input_device": str(device),
                         "caller_current_device": current,
                         "noncurrent_device": noncurrent,
-                        "production_qualified": hf_production_qualified,
+                        "production_qualified": production_qualified,
                         "eligibility_override": eligibility_override,
                         "format": name,
                         "dtype": str(hidden.dtype),

@@ -116,6 +116,7 @@ def _plain_repair_quantizer(quantizer):
     # but live enablement, calibration, post-transforms and hooks must still run.
     return (
         type(quantizer) is TensorQuantizer
+        and "forward" not in quantizer.__dict__
         and quantizer.is_enabled
         and quantizer._if_quant
         and quantizer.fake_quant
@@ -215,6 +216,25 @@ def repair_grouped_weight(weight, quantizers):
 
 def repair_grouped_linear(quantizers, inputs, offsets, bias=None, *, is_transposed=False):
     """Try compatible native expert banks; heterogeneous/frozen banks keep their forward."""
+    # HF expands bias by routed row. Even when rows == experts, it is not
+    # the per-expert bias consumed by the low-level packed kernel.
+    if (
+        is_transposed
+        or bias is not None
+        or isinstance(inputs, DTensor)
+        or inputs.ndim != 2
+        or len(quantizers) != _GROUPED_EXPERT_ALLOWLIST_WIDTH
+        or offsets.shape != (len(quantizers),)
+        or offsets.device != inputs.device
+        or offsets.dtype not in (torch.int32, torch.int64)
+        or not offsets.is_contiguous()
+    ):
+        return None
+    first = getattr(quantizers[0], "_local_repair_state", None)
+    if not isinstance(first, IQScaleState) or not _packed_projection_qualified(
+        inputs, first.name, first.weight_shape
+    ):
+        return None
     states: list[IQScaleState] = []
     for quantizer in quantizers:
         state = getattr(quantizer, "_local_repair_state", None)
@@ -222,40 +242,13 @@ def repair_grouped_linear(quantizers, inputs, offsets, bias=None, *, is_transpos
             not isinstance(state, IQScaleState)
             or not _plain_repair_quantizer(quantizer)
             or state.weight_dtype != inputs.dtype
+            or state.codec_shape != state.weight_shape
+            or state.name != first.name
+            or state.weight_shape != first.weight_shape
             or any(isinstance(value, DTensor) for value in (*state.buffers(), *state.parameters()))
         ):
             return None
         states.append(state)
-    if (
-        is_transposed
-        or isinstance(inputs, DTensor)
-        or len(states) != _GROUPED_EXPERT_ALLOWLIST_WIDTH
-    ):
-        return None
-    first = states[0]
-    if not _packed_projection_qualified(inputs, first.name, first.weight_shape) or any(
-        state.codec_shape != state.weight_shape
-        or state.name != first.name
-        or state.weight_shape != first.weight_shape
-        for state in states
-    ):
-        return None
-    if (
-        inputs.ndim != 2
-        or offsets.shape != (len(states),)
-        or offsets.device != inputs.device
-        or offsets.dtype not in (torch.int32, torch.int64)
-        or not offsets.is_contiguous()
-        or (
-            bias is not None
-            and (
-                bias.shape != (len(states), first.weight_shape[0])
-                or bias.device != inputs.device
-                or bias.dtype != inputs.dtype
-            )
-        )
-    ):
-        return None
     packed = [state.packed for state in states]
     if any(
         p.device != inputs.device or p.dtype != torch.uint8 or not p.is_contiguous() for p in packed
@@ -290,7 +283,6 @@ def repair_grouped_linear(quantizers, inputs, offsets, bias=None, *, is_transpos
             offsets,
             first.name,
             first.weight_shape,
-            bias,
             packed_pointers=pointers,
         )
 
@@ -387,8 +379,10 @@ class IQScaleState(nn.Module):
             self.codec_shape != self.weight_shape
             or self.weight_dtype != inputs.dtype
             or isinstance(inputs, DTensor)
-            or any(isinstance(value, DTensor) for value in (*self.buffers(), *self.parameters()))
+            # Native linear may round a noncontiguous batched matmul before adding bias.
+            or (bias is not None and inputs.ndim > 2 and not inputs.is_contiguous())
             or not _packed_projection_qualified(inputs, self.name, self.weight_shape)
+            or any(isinstance(value, DTensor) for value in (*self.buffers(), *self.parameters()))
         ):
             return None
         try:

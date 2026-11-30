@@ -20,6 +20,7 @@ import warnings
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.distributed.tensor import DTensor
 
 from ... import backends, tensor_quant
 from ...qtensor.base_qtensor import QTensorWrapper, dynamically_update_state_methods
@@ -53,16 +54,17 @@ class _QuantLinear(QuantLinearConvBase):
             and not args
             and not kwargs
             and not getattr(quantizer, "rotate_back_is_enabled", False)
+            and not isinstance(self._parameters["weight"], DTensor)
             and self._parameters["weight"].dtype == input.dtype
             and type(self.input_quantizer) is TensorQuantizer
             and type(self.output_quantizer) is TensorQuantizer
-            # Activation hooks can observe self.weight. The superclass runs
+            # Activation wrappers and hooks can observe self.weight. The superclass runs
             # them inside quantize_weight(), so retain that context when hooked.
             and not (
                 nn.modules.module._global_forward_hooks
                 or nn.modules.module._global_forward_pre_hooks
                 or any(
-                    child._forward_hooks or child._forward_pre_hooks
+                    "forward" in child.__dict__ or child._forward_hooks or child._forward_pre_hooks
                     for activation in (self.input_quantizer, self.output_quantizer)
                     for child in activation.modules()
                 )
