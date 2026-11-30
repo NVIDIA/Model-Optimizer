@@ -19,20 +19,25 @@ Score the six quantized expert formats as six format shards, one per GPU, then m
 merge run solves, finalizes and exports. This is the workflow the recipe was tested with end to
 end, shown with that test's calibration size, 16 samples of 512 tokens; raise `--calib_size` for a
 real run, and keep one explicit `--batch_size` for every shard
-([format shards](../../../../../examples/hf_ptq/README.md#scoring-and-finalizing-autoquantize-in-separate-runs)):
+([format shards](../../../../../examples/hf_ptq/README.md#scoring-and-finalizing-autoquantize-in-separate-runs)).
+Give each run a new `RUN` directory: a run reuses the checkpoints it finds, so a merged checkpoint
+from an earlier run would be finalized as is.
 
 ```bash
 RECIPE=models/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16/auto_quantize/iq1_iq2_gptq_nvfp4_fp8_experts_at_2p0625bits
 ARGS="--pyt_ckpt_path nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 --trust_remote_code --recipe $RECIPE \
   --calib_size 16 --calib_seq 512 --batch_size 8"
+RUN=bolt-calib16 && mkdir -p $RUN
+pids=()
 for i in 0 1 2 3 4 5; do  # one shard per GPU; with fewer GPUs, run the rest after these
   CUDA_VISIBLE_DEVICES=$i python examples/hf_ptq/hf_ptq.py $ARGS \
-    --auto_quantize_checkpoint bolt-shard$i.pth --auto_quantize_format_shard $i/6 &
+    --auto_quantize_checkpoint $RUN/shard$i.pth --auto_quantize_format_shard $i/6 &
+  pids+=($!)
 done
-wait
-python examples/hf_ptq/hf_ptq.py $ARGS \
-  --auto_quantize_merge_shards bolt-shard0.pth,bolt-shard1.pth,bolt-shard2.pth,bolt-shard3.pth,bolt-shard4.pth,bolt-shard5.pth \
-  --auto_quantize_checkpoint bolt-search.pth --export_path bolt-out
+ok=1; for pid in "${pids[@]}"; do wait $pid || ok=0; done
+[ $ok = 1 ] && python examples/hf_ptq/hf_ptq.py $ARGS \
+  --auto_quantize_merge_shards $(echo $RUN/shard{0..5}.pth | tr ' ' ,) \
+  --auto_quantize_checkpoint $RUN/search.pth --export_path $RUN/out
 ```
 
 On GB200s, the shards took under two hours. The merge run applies the selection as one config
@@ -42,7 +47,8 @@ also runs as one process, run once to search and again to finalize and export, b
 six formats one after another: with the calibration above it needed about five hours.
 
 ```bash
-python examples/hf_ptq/hf_ptq.py $ARGS --auto_quantize_checkpoint bolt-search.pth --export_path bolt-out
+RUN=bolt-calib16-one-process && mkdir -p $RUN
+python examples/hf_ptq/hf_ptq.py $ARGS --auto_quantize_checkpoint $RUN/search.pth --export_path $RUN/out
 ```
 
 The recipe sets no `kv_cache`, so the finalizing run also quantizes the attention layers' KV cache
