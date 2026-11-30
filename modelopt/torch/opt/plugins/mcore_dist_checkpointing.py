@@ -234,6 +234,13 @@ def _load_extra_state_from_sharded_checkpoint(
             module._modelopt_sharded_extra_state_restore = False
 
 
+def _is_zip(extra_state) -> bool:
+    """Whether ``extra_state`` is a tensor of a torch.save payload (a zip), as ModelOpt saves it."""
+    return isinstance(extra_state, torch.Tensor) and (
+        extra_state.detach().cpu().numpy().tobytes().startswith(b"PK")
+    )
+
+
 def _checkpoint_name(name: str) -> str:
     """Module ``name`` as checkpoints key it: without an adapter's ``to_wrap`` (e.g. Bridge LoRA's)."""
     return re.sub(r"\.to_wrap(?=\.|$)", "", name)
@@ -256,13 +263,6 @@ def _read_checkpoint_layout(
                 if not callable(read_layout) or not isinstance(state, torch.Tensor):
                     continue
                 payload = state.detach().cpu().numpy().tobytes()
-                # Transformer Engine pickles its FP8 metadata (a pickle starts with b"\x80"), e.g.
-                # for a module ModelOpt didn't convert: no layout to read. Older TE saved it with
-                # torch.save in an io.BytesIO, which isn't a tensor here. ModelOpt saves its own
-                # with torch.save (a zip); anything else can't be decoded and raises on every rank.
-                if not payload or payload.startswith(b"\x80"):
-                    continue
-                state = safe_load(payload)
                 kwargs = {}
                 if getattr(module, "num_gemms", None):
                     # Grouped experts also save each expert with the extra state of the EP rank
@@ -270,6 +270,17 @@ def _read_checkpoint_layout(
                     kwargs["expert_states"] = [
                         extra_state_dict.get(f"{key}{i or ''}") for i in range(module.num_gemms)
                     ]
+                # Transformer Engine pickles its FP8 metadata (a pickle starts with b"\x80"), e.g.
+                # for a module ModelOpt didn't convert: no layout to read, unless another expert's
+                # is ModelOpt's (the module rejects such a mix). Older TE saved it with torch.save
+                # in an io.BytesIO, which isn't a tensor here. ModelOpt saves its own with
+                # torch.save (a zip); anything else can't be decoded and raises on every rank.
+                if not payload or payload.startswith(b"\x80"):
+                    if not any(_is_zip(s) for s in kwargs.get("expert_states", ())):
+                        continue
+                    state = {}
+                else:
+                    state = safe_load(payload)
                 read_layout(state, check_only=True, **kwargs)
                 # Applying reads the same state the check validated.
                 readers.append(partial(read_layout, state, **kwargs))

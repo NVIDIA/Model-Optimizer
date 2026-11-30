@@ -2538,8 +2538,15 @@ def _test_ggml_payload_tp_reshard_rejected(tmp_path, case, rank, size):
     }
     hidden_size = hidden_size.get(case, 64 if case.endswith("_fc2") else 512)
     # Saved at TP=2 and loaded at TP=1, or the other way around, or at the same size.
-    save_tp, load_tp = (1, size) if case == "grouped_aligned_fc2" else (size, 1)
-    same_tp = ("unpinned_converted", "sequential_into_direct_converted", "undecodable_converted")
+    save_tp, load_tp = (
+        (1, size) if case in ("grouped_aligned_fc2", "rotated_fixed_block") else (size, 1)
+    )
+    same_tp = (
+        "unpinned_converted",
+        "sequential_into_direct_converted",
+        "undecodable_converted",
+        "rotated_other_block_converted",
+    )
     save_tp, load_tp = (size, size) if case in same_tp else (save_tp, load_tp)
     # Only the first of the target's two pipeline stages has pins.
     load_pp = size if case == "rc0_swiglu_pins_one_stage" else 1
@@ -2588,6 +2595,20 @@ def _test_ggml_payload_tp_reshard_rejected(tmp_path, case, rank, size):
             entry["quantizer_name"] = "*layers.0.mlp*weight_quantizer"
         elif case.startswith("mamba_in_proj"):
             entry["quantizer_name"] = "*in_proj.weight_quantizer"
+        elif case == "rotated_fixed_block":
+            # linear_fc2 alone, rotated in a configured 2048-column block: its whole TP=1 input,
+            # which TP=2's 1024 columns per rank can't hold.
+            entry["quantizer_name"] = "*mlp.linear_fc2.weight_quantizer"
+            entry["cfg"] = {
+                **entry["cfg"],
+                "rotate": {"enable": True, "mode": "rotate_back", "block_size": 2048},
+            }
+        elif case == "rotated_other_block_converted":
+            # Saved rotated in 256-column blocks; the target below rotates in 512-column ones.
+            entry["cfg"] = {
+                **entry["cfg"],
+                "rotate": {"enable": True, "mode": "rotate_back", "block_size": 256},
+            }
         elif case.startswith("rotated"):
             # Rotated in the whole width of each rank's input columns: 1024 at TP=2, 2048 at TP=1.
             entry["cfg"] = {**entry["cfg"], "rotate": {"enable": True, "mode": "rotate_back"}}
@@ -2610,6 +2631,12 @@ def _test_ggml_payload_tp_reshard_rejected(tmp_path, case, rank, size):
         seed=SEED,
     )
     target = create_model(load_tp, load_pp)
+    if case == "rotated_other_block_converted":
+        # Pins of the same names and shapes, but rotated in other blocks.
+        config = copy.deepcopy(config)
+        for entry in config["quant_cfg"]:
+            if "rotate" in entry.get("cfg", {}):
+                entry["cfg"]["rotate"]["block_size"] = 512
     if case.endswith("_converted"):
         # Already converted: the restore only reads the checkpoint's layout. Its own pins, unless
         # its weights were never pinned.
@@ -2634,6 +2661,8 @@ def _test_ggml_payload_tp_reshard_rejected(tmp_path, case, rank, size):
         "undecodable_converted": "undecodable",
         "rotated_row_parallel": "rotate in different blocks",
         "rotated_row_parallel_converted": "rotate in different blocks",
+        "rotated_fixed_block": "2048-column rotation block",
+        "rotated_other_block_converted": "another Hadamard rotation",
     }.get(case, match)
     # Undecodable extra state on one rank only.
     undecodable = case == "undecodable_converted" and rank == 0
@@ -2692,6 +2721,8 @@ def _test_ggml_payload_tp_reshard_rejected(tmp_path, case, rank, size):
         "undecodable_converted",
         "rotated_row_parallel",
         "rotated_row_parallel_converted",
+        "rotated_fixed_block",
+        "rotated_other_block_converted",
     ],
 )
 def test_ggml_payload_tp_reshard_rejected(dist_workers_size_2, tmp_path, case):
@@ -2831,31 +2862,38 @@ def _test_ggml_expert_pins_at_another_ep(tmp_path, save_ep, rank, size):
     mcore_dist_checkpointing = sys.modules[restore_sharded_modelopt_state.__module__]
     fetch = mcore_dist_checkpointing._load_sharded_extra_state
 
-    def with_bad_second_expert(removed):
+    def with_bad_expert(how):
+        # The second expert's state missing or not ModelOpt's, or the first's native (as Transformer
+        # Engine pickles it) while the second's is ModelOpt's.
+        suffix = "_extra_state" if how == "native_first" else "_extra_state1"
+
         def fetch_bad(*args, **kwargs):
             states = fetch(*args, **kwargs)
             for state in states:
-                for key in [k for k in state if k.endswith("linear_fc1._extra_state1")]:
-                    if rank == 0 and removed:
+                for key in [k for k in state if k.endswith(f"linear_fc1.{suffix}")]:
+                    if rank == 0 and how == "removed":
                         del state[key]
                     elif rank == 0:
-                        state[key] = torch.frombuffer(
-                            bytearray(b"not ModelOpt's"), dtype=torch.uint8
-                        )
+                        payload = pickle.dumps({}) if how == "native_first" else b"not ModelOpt's"
+                        state[key] = torch.frombuffer(bytearray(payload), dtype=torch.uint8)
             return states
 
         return fetch_bad
 
-    # Missing, as well as not ModelOpt's: the sharded restore requires every local expert's.
-    for removed, pinned_sources in itertools.product((False, True), (None, True)):
+    # Missing, as well as not ModelOpt's, whichever comes first: the sharded restore and the read
+    # into a converted model require every local expert's.
+    for how, pinned_sources in itertools.product(
+        ("foreign", "removed", "native_first"), (None, True)
+    ):
         model = create_model(load_ep, pinned_sources=pinned_sources)
+        expert = 0 if how == "native_first" else 1
         with (
             patch.object(
-                mcore_dist_checkpointing,
-                "_load_sharded_extra_state",
-                with_bad_second_expert(removed),
+                mcore_dist_checkpointing, "_load_sharded_extra_state", with_bad_expert(how)
             ),
-            pytest.raises(ValueError if rank == 0 else RuntimeError, match="local expert 1"),
+            pytest.raises(
+                ValueError if rank == 0 else RuntimeError, match=f"local expert {expert}"
+            ),
         ):
             restore_sharded_modelopt_state([model], tmp_path)
 

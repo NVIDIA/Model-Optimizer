@@ -65,6 +65,7 @@ from ..ggml.common import (
     PINNED_IMPORTANCE_PREFIX,
     PINNED_PAYLOAD_PREFIX,
     check_pin_blocks,
+    check_pin_rotation,
     pin_names,
     pins_fit,
     resize_pins,
@@ -662,6 +663,8 @@ class _MegatronParallelLinear(_ParallelLinear):
                     "(e.g. its weights were never pinned), so they wouldn't load. Load it into a "
                     "model that isn't quantized yet, whose restore creates them."
                 )
+            # The model keeps its own rotation when it loads the pins.
+            check_pin_rotation(substate, leaf, weight)
             leaves.append((weight, substate))
         self._check_pin_reshard(leaves, legacy)
 
@@ -1088,39 +1091,44 @@ class _QuantMegatronTEGroupedLinear(_QuantTEGroupedLinear, _MegatronParallelLine
         linear on the EP rank that held it, whose expert indices differ at another EP size. None if
         they aren't ModelOpt's.
         """
-        decoded, states = {}, []
-        for i, extra_state in enumerate(extra_states):
+        decoded: dict = {}
+        states: list[dict | None] = []
+        for extra_state in extra_states:
             payload = (
                 extra_state.detach().cpu().numpy().tobytes()
                 if isinstance(extra_state, torch.Tensor)
                 else b""
             )
+            state = None
             # ModelOpt saves its extra state with torch.save (a zip).
             if payload.startswith(b"PK"):
                 if payload not in decoded:
                     decoded[payload] = safe_load(payload)
-                state = decoded[payload]
-                saved = state.get("modelopt_quantizer_state") or {}
+                saved = decoded[payload].get("modelopt_quantizer_state") or {}
                 if any(_EXPERT_QUANTIZER.match(name) for name in saved):
-                    states.append(state)
-                    continue
-            if not i:
-                # Not ModelOpt's grouped experts' state (e.g. native, or from before it was per
-                # expert): the module's own extra state applies.
-                return None
-            # Once the first expert's state is ModelOpt's, every expert's must be: another one
-            # would leave this expert with the first's pins.
-            raise ValueError(
-                f"This checkpoint's extra state for local expert {i} of a grouped linear is missing "
-                "or isn't ModelOpt's per-expert quantizer state, so its GGML pins can't be restored."
-            )
+                    state = decoded[payload]
+            states.append(state)
+        if all(state is None for state in states):
+            # Not ModelOpt's grouped experts' state (e.g. native, or from before it was per
+            # expert): the module's own extra state applies.
+            return None
+        # Every expert's must then be ModelOpt's, whichever comes first: another one would leave
+        # that expert with another's pins.
+        for i, state in enumerate(states):
+            if state is None:
+                raise ValueError(
+                    f"This checkpoint's extra state for local expert {i} of a grouped linear is "
+                    "missing or isn't ModelOpt's per-expert quantizer state, so its GGML pins can't "
+                    "be restored."
+                )
+        held = [state for state in states if state is not None]
         first_expert = get_pg_rank(self._expert_parallel_groups()[0]) * self.num_gemms
         quantizer_state = {
             name: substate
-            for name, substate in (states[0].get("modelopt_quantizer_state") or {}).items()
+            for name, substate in (held[0].get("modelopt_quantizer_state") or {}).items()
             if not _EXPERT_QUANTIZER.match(name)
         }
-        for i, state in enumerate(states):
+        for i, state in enumerate(held):
             saved = state.get("modelopt_quantizer_state") or {}
             experts = {m[1] for name in saved if (m := _EXPERT_QUANTIZER.match(name))}
             # Every EP rank holds as many experts.
@@ -1128,7 +1136,7 @@ class _QuantMegatronTEGroupedLinear(_QuantTEGroupedLinear, _MegatronParallelLine
             for name, substate in saved.items():
                 if (m := _EXPERT_QUANTIZER.match(name)) and m[1] == expert:
                     quantizer_state[f"weight_quantizer.{i}{name[m.end() :]}"] = substate
-        return {**states[0], "modelopt_quantizer_state": quantizer_state}
+        return {**held[0], "modelopt_quantizer_state": quantizer_state}
 
     def modelopt_read_checkpoint_layout(
         self, state: dict, check_only: bool = False, expert_states: list | None = None

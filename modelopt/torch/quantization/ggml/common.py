@@ -286,17 +286,50 @@ def pins_fit(quantizer, weight: torch.Tensor) -> bool:
     return not pins or columns is None or columns == weight.shape[-1]
 
 
-def _rotation_block(quantizer, columns: int) -> int | None:
-    """The Hadamard block ``quantizer`` (or its saved state) rotates ``columns`` inputs in, if any."""
+def _rotate_settings(quantizer) -> dict:
+    """``quantizer``'s (or its saved state's) rotation settings, as a dict."""
     rotate = (quantizer if isinstance(quantizer, dict) else vars(quantizer)).get("_rotate", False)
     if isinstance(rotate, dict):
-        enable, block_size = rotate.get("enable", False), rotate.get("block_size")
-    else:
-        enable, block_size = getattr(rotate, "enable", rotate), getattr(rotate, "block_size", None)
-    if not enable:
+        return rotate
+    if isinstance(rotate, bool):
+        return {"enable": rotate}
+    return {k: getattr(rotate, k, None) for k in ("enable", "mode", "rotate_fp32", "block_size")}
+
+
+def _rotation_block(quantizer, columns: int) -> int | None:
+    """The Hadamard block ``quantizer`` (or its saved state) rotates ``columns`` inputs in, if any."""
+    rotate = _rotate_settings(quantizer)
+    if not rotate.get("enable"):
         return None
     # As normalized_hadamard_transform picks it: the width if a power of 2, else its largest one.
-    return block_size or (columns if columns & (columns - 1) == 0 else columns & -columns)
+    return rotate.get("block_size") or (
+        columns if columns & (columns - 1) == 0 else columns & -columns
+    )
+
+
+def _rotation(quantizer, columns: int) -> tuple | None:
+    """How ``quantizer`` (or its saved state) rotates a weight with ``columns`` inputs, if at all."""
+    block = _rotation_block(quantizer, columns)
+    if block is None:
+        return None
+    rotate = _rotate_settings(quantizer)
+    return (rotate.get("mode") or "rotate", bool(rotate.get("rotate_fp32")), block)
+
+
+def check_pin_rotation(saved: dict, quantizer, weight: torch.Tensor) -> None:
+    """Raise if ``saved`` pins were encoded in another rotation than ``quantizer`` applies.
+
+    A quantized model keeps its own rotation settings when it loads pins, so pins encoded in
+    another basis would be decoded and re-encoded in the wrong one.
+    """
+    columns = weight.shape[-1]
+    if pin_names(saved) and _rotation(saved, columns) != _rotation(quantizer, columns):
+        raise ValueError(
+            "This checkpoint's GGML pins were encoded with another Hadamard rotation "
+            f"({_rotation(saved, columns)}) than this quantized model applies "
+            f"({_rotation(quantizer, columns)}), so they would load in the wrong basis. Load it into "
+            "a model that isn't quantized yet, or one quantized with the same rotation."
+        )
 
 
 def _saved_columns(quantizer, weight: torch.Tensor) -> int | None:
@@ -325,7 +358,16 @@ def check_pin_blocks(quantizer, weight: torch.Tensor, *, sharded_blocks: bool) -
                 "block. Load the checkpoint at the tensor-parallel size it was saved at."
             )
     saved = _saved_columns(quantizer, weight) if sharded_blocks else None
-    if saved and _rotation_block(quantizer, saved) != _rotation_block(quantizer, weight.shape[-1]):
+    block = _rotation_block(quantizer, weight.shape[-1]) if saved else None
+    if block and weight.shape[-1] % block:
+        # A configured block wider than (or not dividing) this rank's shard can't be applied.
+        raise ValueError(
+            "GGML pins of a Hadamard-rotated weight can't be loaded at another tensor-parallel "
+            f"size: this rank's {weight.shape[-1]} input columns aren't a multiple of the "
+            f"{block}-column rotation block. Load the checkpoint at the tensor-parallel size it was "
+            "saved at."
+        )
+    if saved and _rotation_block(quantizer, saved) != block:
         # The pins encode the weight as rotated in the saved shard's blocks; this shard's differ.
         raise ValueError(
             "GGML pins of a Hadamard-rotated weight can't be loaded at another tensor-parallel "
