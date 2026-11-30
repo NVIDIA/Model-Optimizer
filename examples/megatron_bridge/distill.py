@@ -88,7 +88,7 @@ from modelopt.torch.utils.mlflow import Tool, masked_args
 from modelopt.torch.utils.plugins.mbridge import (
     is_vlm_config,
     load_modelopt_megatron_checkpoint,
-    megatron_checkpoint_has_modelopt_state,
+    megatron_checkpoint_modes,
     megatron_resume_checkpoint,
     read_megatron_checkpoint_layout,
     resolve_megatron_checkpoint,
@@ -679,17 +679,23 @@ class FakeQuantWeightCache(Callback):
         self._scope.close()
 
 
-def _student_checkpoint(args: argparse.Namespace) -> tuple[str | None, bool]:
-    """The student checkpoint, resolved once alike on every rank, and whether it has ModelOpt state.
+def _student_checkpoint(args: argparse.Namespace) -> tuple[str | None, bool, bool]:
+    """The student checkpoint, resolved once alike on every rank, whether it has ModelOpt state, and
+    whether that state quantizes it.
 
     Each rank selects it from its own view of the file system (no Megatron-Bridge collective), so
     ranks that can't read it, or disagree, all raise before any acts on it: it selects the
     student's MoE layout and whether the restore hook takes the (collective) layout read.
     """
     if args.student_megatron_path is None:
-        return None, False
+        return None, False, False
     path = resolve_megatron_checkpoint(args.student_megatron_path)
-    return path, megatron_checkpoint_has_modelopt_state(path)
+    modes = megatron_checkpoint_modes(path)
+    return (
+        path,
+        any(mode != "kd_loss" for mode in modes),
+        any("quantize" in mode for mode in modes),
+    )
 
 
 def _resume_from(checkpoint_dir: str, quantized: bool) -> str | None:
@@ -707,8 +713,9 @@ def _resume_from(checkpoint_dir: str, quantized: bool) -> str | None:
     if checkpoint is not None and os.path.basename(checkpoint) == "release":
         raise ValueError(
             f"Resuming QAD from the release checkpoint {checkpoint} isn't supported with this "
-            "Megatron-Bridge version. Resume from an iter_* checkpoint instead, or load the release "
-            "as a fresh student (--student_megatron_path)."
+            "Megatron-Bridge version. Resume from an iter_* checkpoint instead, or start a new run from "
+            "the release: pass it as --student_megatron_path with a new --output_dir (this loads its "
+            "weights and ModelOpt state only, not its optimizer, scheduler or iteration)."
         )
     return checkpoint
 
@@ -723,7 +730,7 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
     )
     # NullTokenizer's EOD defaults to vocab_size - 1, which pre-tokenized data never contains.
     eod_id = _document_eod_id(args) if args.document_boundaries else None
-    student_checkpoint, student_has_modelopt_state = _student_checkpoint(args)
+    student_checkpoint, student_has_modelopt_state, student_quantized = _student_checkpoint(args)
     if args.fake_quant_weight_cache and not student_has_modelopt_state:
         raise ValueError("--fake_quant_weight_cache needs a quantized --student_megatron_path.")
     if args.fake_quant_weight_cache and "callbacks" not in inspect.signature(distill).parameters:
@@ -741,7 +748,7 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
         else not args.no_moe_grouped_gemm
     )
     checkpoint_dir = os.path.join(args.output_dir, "checkpoints")
-    resume_load = _resume_from(checkpoint_dir, student_has_modelopt_state)
+    resume_load = _resume_from(checkpoint_dir, student_quantized)
     tensorboard_dir = os.path.join(args.output_dir, "tb_logs")
 
     # Build student and teacher model providers
@@ -877,7 +884,7 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
                 # keep the quantizers across the QAD checkpoint's save / restore. Resuming from a
                 # language-model-only checkpoint already restores it there.
                 ModeloptStateManager.transfer_state_dict(student, student.language_model)
-            if student_has_modelopt_state and resume_load is not None:
+            if student_quantized and resume_load is not None:
                 # Megatron-Bridge's resume, the next load, skips the layout read for the now
                 # quantized student; read it here (e.g. a run from before an upgrade), from the
                 # checkpoint the resume loads.

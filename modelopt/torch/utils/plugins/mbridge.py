@@ -85,6 +85,7 @@ __all__ = [
     "load_mbridge_model_from_hf",
     "load_modelopt_megatron_checkpoint",
     "megatron_checkpoint_has_modelopt_state",
+    "megatron_checkpoint_modes",
     "megatron_resume_checkpoint",
     "read_megatron_checkpoint_layout",
     "resolve_megatron_checkpoint",
@@ -394,13 +395,18 @@ def _resolved_alike(label: str, megatron_path: str, ckpt_step: int | None = None
     return _alike(label, lambda: _local_checkpoint_path(megatron_path, ckpt_step))
 
 
-def _has_modelopt_state_at(checkpoint_path: str) -> bool:
-    """Megatron-Bridge's ``has_modelopt_state`` for an already resolved ``checkpoint_path``."""
+def _modelopt_modes_at(checkpoint_path: str) -> list[str]:
+    """The ModelOpt modes saved with resolved ``checkpoint_path`` (none without ModelOpt state)."""
     modelopt_state = os.path.join(checkpoint_path, "modelopt_state")
     if not os.path.isdir(modelopt_state):
-        return False
+        return []
     modes = dist_checkpointing.load_common_state_dict(modelopt_state)["modelopt_state_dict"]
-    return any(mode[0] != "kd_loss" for mode in modes)
+    return [mode[0] for mode in modes]
+
+
+def _has_modelopt_state_at(checkpoint_path: str) -> bool:
+    """Megatron-Bridge's ``has_modelopt_state`` for an already resolved ``checkpoint_path``."""
+    return any(mode != "kd_loss" for mode in _modelopt_modes_at(checkpoint_path))
 
 
 def resolve_megatron_checkpoint(megatron_path: str, ckpt_step: int | None = None) -> str:
@@ -417,6 +423,13 @@ def megatron_checkpoint_has_modelopt_state(checkpoint_path: str) -> bool:
     return _alike(
         f"Whether {checkpoint_path} has ModelOpt state",
         lambda: _has_modelopt_state_at(checkpoint_path),
+    )
+
+
+def megatron_checkpoint_modes(checkpoint_path: str) -> list[str]:
+    """The ModelOpt modes saved with resolved ``checkpoint_path``, alike on every rank (e.g. quantize)."""
+    return _alike(
+        f"{checkpoint_path}'s ModelOpt modes", lambda: _modelopt_modes_at(checkpoint_path)
     )
 
 
