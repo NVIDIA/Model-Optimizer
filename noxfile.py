@@ -230,7 +230,7 @@ def gpu(session):
     session.run("python", "-m", "pytest", "tests/gpu", *_cov_args())
 
 
-@nox.session(venv_backend="none")
+@nox.session
 def bypass(session):
     """Qualify Bypass on stable HF 5.23 without changing the shared HF environment."""
     requirements = [
@@ -241,33 +241,30 @@ def bypass(session):
     ]
     if os.path.exists("examples/bypass/requirements.txt"):
         requirements += ["-r", "examples/bypass/requirements.txt"]
-    session.run("python", "-m", "pip", "install", "-e", ".[dev-test,dev-fla]", *requirements)
-    # Separate invocations avoid same-named unit/GPU modules sharing an import name.
-    # Later slices add the model ports and tutorial to this same qualification lane.
-    groups = (
-        [
-            "tests/unit/torch/distill/test_bypass.py",
-            "tests/unit/torch/models/test_model_specs.py",
-            *(
-                f"tests/unit/torch/models/test_{name}_hf.py"
-                for name in ("deepseek_v41", "kimi_k31", "step5", "mimo_v2")
-            ),
-        ],
-        [
-            *glob.glob("tests/gpu/torch/distill/*bypass*.py"),
-            *glob.glob("tests/gpu/torch/distill/plugins/*bypass*.py"),
-            "tests/gpu/torch/quantization/test_repair.py",
-            "tests/gpu/torch/quantization/test_repair_formats.py",
-        ],
-        ["tests/examples/bypass"],
+    session.install("-e", ".[dev-test,dev-fla]", *requirements)
+    paths = [
+        "tests/unit/torch/distill/test_bypass.py",
+        "tests/unit/torch/models/test_model_specs.py",
+        *(
+            f"tests/unit/torch/models/test_{name}_hf.py"
+            for name in ("deepseek_v41", "kimi_k31", "step5", "mimo_v2")
+        ),
+        *glob.glob("tests/gpu/torch/distill/*bypass*.py"),
+        *glob.glob("tests/gpu/torch/distill/plugins/*bypass*.py"),
+        "tests/gpu/torch/quantization/test_repair.py",
+        "tests/gpu/torch/quantization/test_repair_formats.py",
+        "tests/examples/bypass",
+    ]
+    # One collection lets selectors span groups. Importlib disambiguates same-named test modules.
+    session.run(
+        "python",
+        "-m",
+        "pytest",
+        "--import-mode=importlib",
+        *(path for path in paths if os.path.exists(path)),
+        *_cov_args(),
+        *session.posargs,
     )
-    cov_args = _cov_args()
-    for paths in groups:
-        existing = [path for path in paths if os.path.exists(path)]
-        if existing:
-            session.run("python", "-m", "pytest", *existing, *cov_args, *session.posargs)
-            if cov_args:
-                cov_args = ["--cov", "--cov-append"]
 
 
 # Container: nvcr.io/nvidia/nemo:26.10 or later

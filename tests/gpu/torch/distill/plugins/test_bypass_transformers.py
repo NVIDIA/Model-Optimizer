@@ -24,12 +24,21 @@ import pytest
 import torch
 from torch import nn
 
-pytest.importorskip("transformers", minversion="5.23")
+from modelopt.torch.distill.plugins.transformers.bypass import _require_transformers
+
+try:
+    _require_transformers()
+except ImportError as exc:
+    pytest.skip(str(exc), allow_module_level=True)
+
+from _test_utils.transformers_families import build_model, cases, hf_torch_kernels
+from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
 
 import modelopt.torch.distill as mtd
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
 from modelopt.torch.distill._bypass_capture import BypassUnit
+from modelopt.torch.distill._bypass_optimizer import Lion
 from modelopt.torch.distill.plugins.transformers import TransformersBypassAdapter
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.ggml.common import pinned_packed_weight
@@ -89,6 +98,7 @@ def test_teacher_replay_caches_model_scans_without_changing_targets():
         },
         lambda model: model(input_ids=batch["input_ids"]),
     )
+    adapter._facts(student)
     scans = teacher.scans, student.scans
     for enabled in (True, False, True):
         if enabled:
@@ -124,6 +134,8 @@ def test_teacher_replay_caches_model_scans_without_changing_targets():
         student.mlp.add_module(
             name, TensorQuantizer(QuantizerAttributeConfig(type="dynamic", enable=False))
         )
+    adapter._facts(student)
+    scans = teacher.scans, student.scans
     for name in (
         "q_bmm_quantizer",
         "k_bmm_quantizer",
@@ -142,6 +154,13 @@ def test_teacher_replay_caches_model_scans_without_changing_targets():
         torch.testing.assert_close(torch.cat(current), targets[0], rtol=0, atol=0)
         assert (teacher.scans, student.scans) == scans
         quantizer.disable()
+    old_mlp = student.mlp
+    student.mlp = copy.deepcopy(old_mlp)
+    student.mlp.input_quantizer.enable()
+    teacher.batches.clear()
+    adapter.teacher_microbatch(teacher, units, batch, lambda *_: None)
+    assert teacher.batches == [(1, 2), (1, 2)]
+    student.mlp.input_quantizer.disable()
     teacher.lm_head = torch.nn.Linear(4, 9)
     widths = []
     handle = teacher.lm_head.register_forward_hook(
@@ -174,7 +193,6 @@ def test_teacher_replay_caches_model_scans_without_changing_targets():
     [("deepseek_v4", "model.layers"), ("nemotron_h_omni", "language_model.model.layers")],
 )
 def test_declared_decoder_paths_resolve_native_models(family, path):
-    from _test_utils.transformers_families import build_model, cases
 
     model = build_model(cases([family])[0], "meta")
     decoder = TransformersBypassAdapter()._decoder_layers(model)
@@ -202,7 +220,6 @@ def _quantize(model, batch, bits="iq1_m", *, patterns=None):
 
 
 def _moe():
-    from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
 
     config = Qwen3MoeConfig(
         vocab_size=32,
@@ -224,7 +241,6 @@ def _moe():
 
 @pytest.mark.parametrize("mrope", [False, True])
 def test_transformers_teacher_replay_accepts_embeddings_without_token_ids(mrope):
-    from _test_utils.transformers_families import build_model, cases, hf_torch_kernels
 
     teacher = build_model(cases(["qwen3_vl_moe"])[0], "cpu") if mrope else _moe()
     adapter = TransformersBypassAdapter()
@@ -336,9 +352,6 @@ def test_transformers_bypass_selection_and_prefix(bits, tmp_path):
     ],
 )
 def test_transformers_packed_replay_matches_independent_documents(family, loss_key):
-    from _test_utils.transformers_families import build_model, cases, hf_torch_kernels
-
-    from modelopt.torch.distill.plugins.transformers import TransformersBypassAdapter
 
     torch.manual_seed(43)
     teacher = build_model(cases([family])[0], "cpu")
@@ -414,9 +427,6 @@ def test_transformers_packed_replay_matches_independent_documents(family, loss_k
 
 
 def test_modelspec_drives_nemotron_ptq_and_bypass():
-    from _test_utils.transformers_families import build_model, cases, hf_torch_kernels
-
-    from modelopt.torch.distill.plugins.transformers import TransformersBypassAdapter
 
     torch.manual_seed(47)
     teacher = build_model(cases(["nemotron_h"])[0], "cpu")
@@ -462,9 +472,6 @@ def test_modelspec_drives_nemotron_ptq_and_bypass():
 
 @pytest.mark.parametrize("frozen_format", ["fp8", "nvfp4"])
 def test_shared_iq2_routed_iq1_and_frozen_down_through_public_bypass(frozen_format, monkeypatch):
-    from _test_utils.transformers_families import build_model, cases, hf_torch_kernels
-
-    from modelopt.torch.distill._bypass_optimizer import Lion
 
     if frozen_format == "nvfp4" and not torch.cuda.is_available():
         pytest.skip("Native NVFP4 requires an authorized CUDA test allocation")
@@ -578,6 +585,7 @@ def test_weight_patterns_keep_nested_router_frozen():
     model.mlp.experts = nn.Linear(4, 4)
     patterns = TransformersBypassAdapter().weight_patterns(model, {"modules": ["mlp"]})
     assert patterns
+    assert not TransformersBypassAdapter().weight_patterns(model, {"modules": ["mlp.gate"]})
     mtq.quantize(
         model,
         {
@@ -590,3 +598,22 @@ def test_weight_patterns_keep_nested_router_frozen():
     )
     assert model.mlp.experts.weight_quantizer.is_enabled
     assert not model.mlp.gate.weight_quantizer.is_enabled
+
+
+def test_exact_paths_intersect_layers_and_teacher_positions_are_unique():
+    student = _moe()
+    teacher = copy.deepcopy(student)
+    adapter = TransformersBypassAdapter()
+    config = mtd.BypassConfig(modules=["lm_head", "model.layers.0.mlp"], layer_indices=[0])
+    assert adapter.weight_patterns(student, config) == adapter.weight_patterns(
+        student, {"modules": ["model.layers.0.mlp"]}
+    )
+    with pytest.raises((ValueError, AttributeError)):
+        adapter.weight_patterns(
+            student, {"modules": ["no_such_module", "model.layers.0.mlp"], "layer_indices": [0]}
+        )
+    teacher.model.layers = nn.ModuleDict(
+        {"0": teacher.model.layers[0], "00": teacher.model.layers[1]}
+    )
+    with pytest.raises(ValueError, match="duplicate logical"):
+        adapter.resolve_units(student, teacher, mtd.BypassConfig(modules=["model.layers.0.mlp"]))

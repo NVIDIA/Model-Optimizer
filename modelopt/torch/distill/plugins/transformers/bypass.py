@@ -65,8 +65,18 @@ def _model_spec(model):
 class _ReplayFacts:
     spec: BypassSpec
     modules: tuple[weakref.ReferenceType[nn.Module], ...]
+    child_slots: tuple[tuple[tuple[str, int], ...], ...]
     head_ref: weakref.ReferenceType[nn.Module] | None
     head_paths: tuple[str, ...]
+
+    def matches_topology(self):
+        for ref, slots in zip(self.modules, self.child_slots):
+            module = ref()
+            if module is None or len(module._modules) != len(slots):
+                return False
+            if slots and any(id(module._modules.get(name)) != identity for name, identity in slots):
+                return False
+        return True
 
     @property
     def head(self):
@@ -85,7 +95,7 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
 
     def _facts(self, model):
         if model is None:
-            return _ReplayFacts(BypassSpec(), (), None, ())
+            return _ReplayFacts(BypassSpec(), (), (), None, ())
         task = getattr(model, "thinker", model)
         getter = getattr(task, "get_output_embeddings", None)
         try:
@@ -93,11 +103,15 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
         except NotImplementedError:
             head = None
         facts = self._model_facts.get(model)
-        if facts is None or facts.head is not head:
+        if facts is None or facts.head is not head or not facts.matches_topology():
             modules = tuple(model.named_modules())
             facts = _ReplayFacts(
                 _model_spec(model),
                 tuple(weakref.ref(child) for _, child in modules),
+                tuple(
+                    tuple((name, id(child)) for name, child in owner._modules.items())
+                    for _, owner in modules
+                ),
                 None if head is None else weakref.ref(head),
                 tuple(name for name, child in modules if child is head),
             )
@@ -210,6 +224,8 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
                 if not any(path.startswith(parent + ".") for parent in paths if parent != path)
             ]
         elif selected is not None:
+            for path in paths:
+                model.get_submodule(path)
             positions = {
                 path: next(
                     (
@@ -221,10 +237,6 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
                 )
                 for path in paths
             }
-            if any(index is None for index in positions.values()):
-                raise ValueError(
-                    "Every module intersected with layer_indices must belong to one decoder position"
-                )
             paths = [path for path in paths if positions[path] in selected]
         if not paths:
             raise ValueError("Bypass selectors produced no eligible text boundaries")
@@ -246,7 +258,10 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
         config = config if isinstance(config, BypassConfig) else BypassConfig(**(config or {}))
         _, paths = self._selected_paths(model, config, quantized_only=False)
         patterns = []
+        root_routers = _router_paths(model) if config.modules is not None else ()
         for path in paths:
+            if any(path == router or path.startswith(router + ".") for router in root_routers):
+                continue
             owner = model.get_submodule(path)
             routers = _router_paths(owner)
             # fnmatch's '*' crosses module separators; ancestor globs can re-enable routers.
@@ -269,9 +284,12 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
             self._model_facts.pop(model, None)
         self.student = student
         layers, paths = self._selected_paths(student, config)
-        targets = (
-            {index: path for index, path, _ in self._layers(teacher)} if layers is not None else {}
-        )
+        targets = {}
+        if layers is not None:
+            for index, path, _ in self._layers(teacher):
+                if index in targets:
+                    raise ValueError("Teacher decoder layers map to duplicate logical positions")
+                targets[index] = path
         units = []
         for path in paths:
             target = path
@@ -319,7 +337,9 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
         if not isinstance(positions, torch.Tensor) or positions.ndim != 3:
             yield from super().microbatches(batch, size)
             return
-        inputs = batch.get("input_ids", batch.get("inputs_embeds"))
+        inputs = batch.get("input_ids")
+        if inputs is None:
+            inputs = batch.get("inputs_embeds")
         if not isinstance(inputs, torch.Tensor) or positions.shape[1:] != inputs.shape[:2]:
             raise ValueError("mRoPE positions must have [axes,batch,sequence] shape")
         rest = {k: v for k, v in batch.items() if k != "position_ids"}
@@ -531,7 +551,7 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
         spec = facts.spec
         documents = document_batches(batch) if spec.isolated_documents else [batch]
         if (
-            "input_ids" in batch
+            isinstance(batch.get("input_ids"), torch.Tensor)
             and spec.isolated_documents
             and self._batch_documents(teacher, spec, facts.modules)
         ):

@@ -19,14 +19,14 @@ import copy
 import importlib
 import inspect
 import json
-import os
 import sys
 from contextlib import contextmanager
 from pathlib import Path
 
 import torch
 import transformers
-from transformers import AutoConfig
+from huggingface_hub.constants import HF_HUB_CACHE
+from transformers import AutoConfig, PretrainedConfig
 from transformers.core_model_loading import build_glob_alternation
 
 # Canonical HF model type and real task class.
@@ -96,8 +96,6 @@ def cases(families=None):
 
 def tiny_config(record):
     """Shrink dimensions while retaining the exact distinct decoder prefix."""
-    from transformers import AutoConfig, PretrainedConfig
-
     raw = copy.deepcopy(record["config"])
     raw.pop("auto_map", None)
     decode = getattr(PretrainedConfig, "_decode_special_floats", None)
@@ -472,11 +470,7 @@ def _remote_class(name, record):
 
     from modelopt.torch.models.kimi_k3._remote_fixes import _install_output_recorder_shim
 
-    path = (
-        Path(os.environ["HF_HOME"])
-        / "hub/models--moonshotai--Kimi-K3/snapshots"
-        / record["revision"]
-    )
+    path = Path(HF_HUB_CACHE) / "models--moonshotai--Kimi-K3/snapshots" / record["revision"]
     if not (path / "modeling_kimi_linear.py").exists():
         pytest.skip("Prefetch pinned Kimi-K3 source files; no weights are required")
     if name.startswith("modeling_"):
