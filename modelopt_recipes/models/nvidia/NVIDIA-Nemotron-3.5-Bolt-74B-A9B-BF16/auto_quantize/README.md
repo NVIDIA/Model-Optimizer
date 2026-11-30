@@ -35,11 +35,10 @@ ARGS="--pyt_ckpt_path nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 --trust_remot
 ```bash
 (  # a subshell, so that a failed mktemp stops the run without closing your shell
   RUN=$(mktemp -d bolt-run-XXXXXX) || exit 1
-  # The GPUs CUDA exposes: the mask's entries up to its first invalid one, or every GPU if unset.
-  N=$(python -c "import torch; print(torch.cuda.device_count())") || exit 1
-  ((N)) || { echo "CUDA exposes no GPU" >&2; exit 1; }
-  IFS=, read -ra MASK <<< "${CUDA_VISIBLE_DEVICES-$(seq -s, 0 $((N - 1)))}"  # indices or UUIDs
-  GPUS=("${MASK[@]:0:N}")
+  # The GPUs the CUDA runtime exposes under the current mask (every GPU if unset), by UUID.
+  GPUS=($(python -c 'import torch; c = torch.cuda
+print(*(f"GPU-{c.get_device_properties(i).uuid}" for i in range(c.device_count())))')) || exit 1
+  ((${#GPUS[@]})) || { echo "CUDA exposes no GPU" >&2; exit 1; }
   pids=()
   for g in "${!GPUS[@]}"; do  # GPU g runs shards g, g + ${#GPUS[@]}, ... one after another
     (
