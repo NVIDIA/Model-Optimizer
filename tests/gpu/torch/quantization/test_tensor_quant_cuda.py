@@ -252,8 +252,10 @@ def test_extension_runs_on_the_inputs_gpu(need_2_gpus, launch, amax_gpu):
                 if "no kernel image is available" not in str(error):
                     raise
                 pytest.skip(f"the extension is not built for cuda:{gpu}'s architecture")
+    # The reference runs on the input's GPU, current, so only the placement differs.
+    with torch.cuda.device(1):
+        expected = quantize(extension, x.clone(), amax.to(1))
     with torch.cuda.device(0):
-        expected = quantize(extension, x.to(0, copy=True), amax.to(0))
         # Every call gets its own input, made outside the profile: the in-place one changes it.
         inputs, amax = x.clone(), amax.to(amax_gpu)
         with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as profile:
