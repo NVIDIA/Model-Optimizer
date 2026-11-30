@@ -2352,9 +2352,9 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                     )
                 raise ValueError(
                     "The AutoQuantize checkpoint records other weight shards than this rank's, or "
-                    "no layout of a DTensor weight's shards, as one written before ModelOpt 0.50, "
-                    "or under a transformers release that loads the weights as plain shards, does. "
-                    "Use a new checkpoint path, or re-solve its scores with "
+                    "no layout of a DTensor weight's shards, as one written before each weight's "
+                    "layout was recorded, or under a transformers release that loads the weights "
+                    "as plain shards, does. Use a new checkpoint path, or re-solve its scores with "
                     "get_auto_quantize_config()."
                 )
         if is_distributed_run():

@@ -2022,7 +2022,9 @@ def test_fsdp2_folds_a_selected_smoothquant_format(cpu_dist_workers):
     cpu_dist_workers.run(_test_fsdp2_folds_a_selected_smoothquant_format)
 
 
-def _test_tensor_parallel_resume_of_a_file_recording_no_weight_layouts(rank, size, directory):
+def _test_tensor_parallel_resume_of_a_file_recording_no_weight_layouts(
+    rank, size, directory, written
+):
     def tensor_parallel_model():
         torch.manual_seed(0)
         model = SimpleLinear()
@@ -2051,31 +2053,47 @@ def _test_tensor_parallel_resume_of_a_file_recording_no_weight_layouts(rank, siz
         )
 
     with bounded_collectives():
-        search(tensor_parallel_model())
-        # As the search's rank files were written before each weight's own layout was recorded.
+        searched = search(tensor_parallel_model())[1]
         path = directory / f"rank{rank}.pth"
         state = safe_load(path)
-        layout = tuple((name, groups) for name, groups, *_ in state["parallel_layout"])
-        assert layout != state["parallel_layout"]  # the DTensor's recorded
-        safe_save({**state, "parallel_layout": layout}, path)
+        if written == "before_weight_layouts":  # each weight's own layout not yet recorded
+            layout = tuple((name, groups) for name, groups, *_ in state["parallel_layout"])
+            assert layout != state["parallel_layout"]  # the DTensor's recorded
+            state["parallel_layout"] = layout
+        else:  # by 0.49, which recorded neither the writer nor any layout
+            for key in ("checkpoint_rank", "checkpoint_world_size", "distribution_plan"):
+                state.pop(key)
+            for key in ("parallel_layout", "search_id"):
+                state.pop(key)
+        safe_save(state, path)
         torch.distributed.barrier()
         model = tensor_parallel_model()
-        with pytest.raises(ValueError, match="no layout of a DTensor weight's shards"):
+        refused = {
+            "before_weight_layouts": "no layout of a DTensor weight's shards",
+            "by_0_49": "records no parallel layout",
+        }
+        with pytest.raises(ValueError, match=refused[written]):
             search(model)
     assert not any(isinstance(module, TensorQuantizer) for module in model.modules())
-    # Its scores still re-solve offline, with the costs it stored.
-    assert mtq.get_auto_quantize_config(safe_load(path), {"effective_bits": 8.0})["quant_cfg"]
+    # Its scores still re-solve offline, to the formats the search picked.
+    constraints = {"effective_bits": 8.0}
+    assert mtq.get_auto_quantize_config(safe_load(path), constraints) == (
+        mtq.get_auto_quantize_config(searched, constraints)
+    )
 
 
+@pytest.mark.parametrize("written", ["before_weight_layouts", "by_0_49"])
 def test_tensor_parallel_resume_of_a_file_recording_no_weight_layouts_is_refused(
-    cpu_dist_workers, tmp_path
+    cpu_dist_workers, tmp_path, written
 ):
     """A file written before each weight's own layout was recorded holds no tensor-parallel
-    DTensor's mesh and placements, which this run's layout does, so it cannot show it holds this
-    rank's shards: every rank refuses it, handing back the unconverted model. A new checkpoint path
-    starts over, and get_auto_quantize_config re-solves the file's scores with its stored costs."""
+    DTensor's mesh and placements, which this run's layout does, and one written by 0.49 records no
+    layout at all: neither can show it holds this rank's shards, so every rank refuses it, handing
+    back the unconverted model. get_auto_quantize_config still re-solves the file's scores."""
     cpu_dist_workers.run(
-        _test_tensor_parallel_resume_of_a_file_recording_no_weight_layouts, directory=tmp_path
+        _test_tensor_parallel_resume_of_a_file_recording_no_weight_layouts,
+        directory=tmp_path,
+        written=written,
     )
 
 
