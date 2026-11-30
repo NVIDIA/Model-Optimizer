@@ -181,14 +181,21 @@ class Step5Config(PretrainedConfig):
         ]
         self.layer_types = serialized_layer_types[:n]
         self.mtp_layer_types = serialized_layer_types[n:] or kwargs.get("mtp_layer_types", [])
-        self.rope_theta = rope_theta or [
-            1e7 if kind == "full_attention" else 1e4 for kind in self.layer_types
-        ]
+        nested = rope_scaling and any(kind in rope_scaling for kind in self.layer_types)
+        self.rope_theta = rope_theta
+        if self.rope_theta is None:
+            self.rope_theta = [
+                ((rope_scaling.get(kind, {}) if nested else rope_scaling) or {}).get(
+                    "rope_theta", 1e7 if kind == "full_attention" else 1e4
+                )
+                for kind in self.layer_types
+            ]
+        if isinstance(self.rope_theta, list) and len(self.rope_theta) < n:
+            raise ValueError("Step-5 rope_theta must cover num_hidden_layers entries")
         self.partial_rotary_factors = partial_rotary_factors or [
             1 / 3 if kind == "full_attention" else 1.0 for kind in self.layer_types
         ]
-        self.yarn_only_types = ["full_attention"] if yarn_only_types is None else yarn_only_types
-        nested = rope_scaling and any(kind in rope_scaling for kind in self.layer_types)
+        self.yarn_only_types = yarn_only_types or []
         self.rope_parameters = {}
         for i, kind in enumerate(self.layer_types):
             theta = self.rope_theta[i] if isinstance(self.rope_theta, list) else self.rope_theta
@@ -244,8 +251,6 @@ class Step5Config(PretrainedConfig):
         ):
             if len(getattr(self, name)) < n:
                 raise ValueError(f"Step-5 {name} must cover num_hidden_layers entries")
-        if isinstance(self.rope_theta, list) and len(self.rope_theta) < n:
-            raise ValueError("Step-5 rope_theta must cover num_hidden_layers entries")
         if any(kind not in ("sliding_attention", "full_attention") for kind in self.layer_types):
             raise ValueError("Unsupported Step-5 attention layer type")
         if any(
@@ -255,3 +260,12 @@ class Step5Config(PretrainedConfig):
         for scaling in self.rope_parameters.values():
             if scaling["rope_type"] not in ("default", "llama3"):
                 raise ValueError("Step-5 supports only default or llama3 rotary scaling")
+            if scaling["rope_type"] == "llama3":
+                fields = (
+                    "factor",
+                    "low_freq_factor",
+                    "high_freq_factor",
+                    "original_max_position_embeddings",
+                )
+                if any(field not in scaling for field in fields):
+                    raise ValueError("Step-5 llama3 rotary scaling is missing required parameters")

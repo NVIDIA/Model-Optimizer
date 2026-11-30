@@ -250,6 +250,8 @@ def test_step5_text_forward_backward_cache_and_packed_boundaries(dtype, tmp_path
         second = model(inputs[:, 4:]).logits
         torch.testing.assert_close(packed, torch.cat((first, second), 1), atol=2e-3, rtol=2e-2)
         torch.testing.assert_close(model(inputs, logits_to_keep=2).logits, full[:, -2:])
+        selector = torch.tensor([-1, 0], dtype=torch.int32)
+        torch.testing.assert_close(model(inputs, logits_to_keep=selector).logits, full[:, selector])
         model.save_pretrained(tmp_path)
         restored = Step5ForCausalLM.from_pretrained(tmp_path, dtype=dtype)
         assert not hasattr(restored.config, "quantization_config")
@@ -335,7 +337,7 @@ def test_step5_cache_mutations_match_fresh_causal_outputs(mask_rows):
         cache = model(
             prefix, attention_mask=valid, position_ids=positions, use_cache=True
         ).past_key_values
-        cache.crop(-1)
+        cache.crop(max_length=3)
         prefix, valid = prefix[:, :-1], valid[:, :-1]
         cache.batch_repeat_interleave(2)
         prefix, valid = prefix.repeat_interleave(2, 0), valid.repeat_interleave(2, 0)
@@ -350,8 +352,8 @@ def test_step5_cache_mutations_match_fresh_causal_outputs(mask_rows):
         expected = model(torch.cat((prefix, suffix), -1), attention_mask=valid).logits[:, -1:]
         actual = model(suffix, attention_mask=valid, past_key_values=cache, use_cache=True).logits
         torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
-        cache.crop(-cache.get_seq_length())
-        fresh = torch.tensor([[3, 5], [5, 7], [7, 9]])
+        cache.crop(tokens_to_remove=-cache.get_seq_length())
+        fresh = torch.tensor([[3, 5], [5, 7]])
         actual = model(fresh, past_key_values=cache, use_cache=True).logits
         torch.testing.assert_close(actual, model(fresh).logits, atol=0, rtol=0)
         cache.reset()
@@ -381,7 +383,9 @@ def test_step5_fused_experts_ptq_keeps_full_model_differentiable():
     assert torch.isfinite(output.logits).all()
 
 
-@pytest.mark.parametrize("failure", ["positions", "labels", "checkpointing", "late_layer"])
+@pytest.mark.parametrize(
+    "failure", ["positions", "labels", "logits", "checkpointing", "late_layer"]
+)
 def test_step5_failed_continuation_preserves_or_invalidates_cache(failure):
     model = Step5ForCausalLM(_config()).eval()
     ids = torch.tensor([[1, 3, 5, 7]])
@@ -392,6 +396,8 @@ def test_step5_failed_continuation_preserves_or_invalidates_cache(failure):
         kwargs["position_ids"] = torch.tensor([[-2]])
     elif failure == "labels":
         kwargs["labels"] = torch.tensor([[1, 3]])
+    elif failure == "logits":
+        kwargs["logits_to_keep"] = torch.tensor([1])
     elif failure == "checkpointing":
         model.train()
         model.gradient_checkpointing_enable()
@@ -455,7 +461,7 @@ def test_step5_repeated_positions_cannot_leak_future_tokens(sparse, positions):
     values["sparse_config"]["enabled"] = sparse
     model = Step5ForCausalLM(Step5Config(**values)).eval()
     tokens = torch.tensor([[1, 3, 5]])
-    positions = torch.tensor([positions])
+    positions = torch.tensor([positions], dtype=torch.int32)
     expected = model(tokens, position_ids=positions).logits
     prefix = model(tokens[:, :2], position_ids=positions[:, :2]).logits
     torch.testing.assert_close(expected[:, :2], prefix, rtol=1e-5, atol=1e-6)
@@ -463,3 +469,82 @@ def test_step5_repeated_positions_cannot_leak_future_tokens(sparse, positions):
     torch.testing.assert_close(
         model(tokens, position_ids=positions).logits[:, :-1], expected[:, :-1], rtol=0, atol=0
     )
+
+
+def test_step5_apply_preserves_storage_transforms():
+    norm = Step5RMSNorm(8)
+    norm.weight.grad = torch.ones_like(norm.weight)
+    original = norm.weight.detach()
+    norm.to_empty(device="cpu")
+    assert norm.weight.data_ptr() != original.data_ptr()
+    norm._apply(lambda value: value[:4])
+    assert norm.weight.shape == norm.weight.grad.shape == (4,)
+
+
+def test_step5_rotary_defaults_and_required_fields():
+    values = _config().to_dict()
+    flat = values["rope_parameters"]["full_attention"].copy()
+    values.pop("yarn_only_types")
+    values["rope_parameters"] = flat
+    assert Step5Config(**values).rope_parameters["sliding_attention"]["rope_type"] == "llama3"
+    del flat["factor"]
+    with pytest.raises(ValueError):
+        Step5Config(**values)
+
+
+def test_step5_nested_theta_matches_explicit_layer_values():
+    values = _config().to_dict()
+    del values["rope_theta"]
+    values["rope_parameters"]["sliding_attention"]["rope_theta"] = 123456
+    config = Step5Config(**values)
+    assert Step5RotaryEmbedding(config, 0, 8).theta == 123456
+
+
+@pytest.mark.parametrize("layer", [0, 1])
+def test_step5_padding_and_window_sdpa_contract(layer, monkeypatch):
+    config = _config()
+    attention = Step5Attention(config, layer)
+    hidden = torch.randn(1, 56, config.hidden_size, requires_grad=True)
+    valid = torch.ones(1, 56, dtype=torch.bool)
+    valid[:, :3] = False
+    valid[:, 14:34] = False
+    positions = (valid.long().cumsum(-1) - 1).clamp_min(0)
+    widths = []
+    sdpa = F.scaled_dot_product_attention
+
+    def checked(*args, attn_mask, **kwargs):
+        assert attn_mask.any(-1).all()
+        widths.append(attn_mask.shape[-1])
+        return sdpa(*args, attn_mask=attn_mask, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(F, "scaled_dot_product_attention", checked)
+        output = attention(hidden, positions, _region_layout(positions, valid, 2))
+        output.sum().backward()
+    assert torch.isfinite(hidden.grad).all()
+    if layer == 0:
+        assert widths[-1] <= 16 + config.sliding_window
+        compact = hidden[:, valid[0]]
+        compact_positions = positions[:, valid[0]]
+        layout = _region_layout(compact_positions, valid[:, valid[0]], 2)
+        torch.testing.assert_close(
+            output[:, valid[0]], attention(compact, compact_positions, layout)
+        )
+
+
+def test_step5_checkpoint_does_not_save_expanded_selection():
+    attention = Step5Attention(_config(), 1)
+    hidden = torch.randn(1, 37, 16, requires_grad=True)
+    positions = torch.arange(37)[None]
+    layout = _region_layout(positions, torch.ones_like(positions, dtype=torch.bool), 2)
+    saved = []
+
+    def record(tensor):
+        if tensor.ndim == 4 and tensor.shape[-1] > 1 and not tensor.is_floating_point():
+            saved.append(tensor.shape)
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(record, lambda tensor: tensor):
+        output = attention(hidden, positions, layout)
+    output.sum().backward()
+    assert not saved

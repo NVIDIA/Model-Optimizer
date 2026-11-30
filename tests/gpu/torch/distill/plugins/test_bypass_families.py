@@ -315,7 +315,7 @@ def test_step5_release_sparse_geometry_bounds_saved_gather_memory(monkeypatch, r
         },
     )
     attention = step5_math.Step5Attention(config, 0).to(device="cuda", dtype=torch.bfloat16)
-    prefix, length = 4096, 64
+    prefix, length = 4096, 128
     positions = torch.arange(prefix + length, device="cuda").unsqueeze(0)
     valid = torch.ones_like(positions, dtype=torch.bool)
     layout = step5_math._region_layout(positions, valid, 8)

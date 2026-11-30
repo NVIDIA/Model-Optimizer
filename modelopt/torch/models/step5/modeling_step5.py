@@ -48,37 +48,29 @@ __all__ = ["Step5ForCausalLM", "Step5Model", "Step5PreTrainedModel"]
 
 class _FP32Parameters(nn.Module):
     def _apply(self, fn, recurse=True):
-        # Retain the original FP32 bits; casting back after super()._apply already loses them.
-        parameters = {
-            name: (value.data, None if value.grad is None else value.grad.data)
-            for name, value in self.named_parameters(recurse=False)
-            if value.is_floating_point()
-        }
-        buffers = {
-            name: value
-            for name, value in self.named_buffers(recurse=False)
-            if value.is_floating_point()
-        }
-        result = super()._apply(fn, recurse=recurse)
-        for name, (data, grad) in parameters.items():
-            parameter = getattr(self, name)
-            parameter.data = (parameter.data if data.is_meta else data).to(
-                device=parameter.device, dtype=torch.float32
-            )
-            if grad is not None:
-                parameter.grad.data = (parameter.grad.data if grad.is_meta else grad).to(
-                    device=parameter.device, dtype=torch.float32
-                )
-        for name, value in buffers.items():
-            transformed = getattr(self, name)
-            setattr(
-                self,
-                name,
-                (transformed if value.is_meta else value).to(
-                    device=transformed.device, dtype=torch.float32
-                ),
-            )
-        return result
+        if recurse:
+            for child in self.children():
+                child._apply(fn)
+
+        def apply_fp32(value):
+            transformed = fn(value)
+            if not value.is_floating_point() or transformed.dtype == torch.float32:
+                return transformed
+            # A plain narrowing cast would lose FP32 bits. Preserve the transform
+            # itself for materialization, sharding, and other changes of layout.
+            if (
+                value.dtype == torch.float32
+                and not value.is_meta
+                and type(transformed) is torch.Tensor
+                and type(value.detach()) is torch.Tensor
+                and transformed.layout == value.layout == torch.strided
+                and transformed.shape == value.shape
+                and transformed.stride() == value.stride()
+            ):
+                return value.to(device=transformed.device, dtype=torch.float32)
+            return transformed.float()
+
+        return super()._apply(apply_fp32, recurse=False)
 
 
 class Step5RMSNorm(_FP32Parameters, nn.Module):
@@ -288,6 +280,7 @@ class _RegionLayout:
     token_regions: torch.Tensor
     sources: torch.Tensor
     region_documents: torch.Tensor
+    window_steps: torch.Tensor
     cached_regions: int = 0
 
 
@@ -309,7 +302,7 @@ def _region_layout(positions, valid, block):
     batch, length = positions.shape
     physical = torch.arange(length, device=positions.device).expand(batch, -1)
     slots = token_regions.clamp_min(0) * block + positions.remainder(block)
-    sources = positions.new_full((batch, regions * block), -1)
+    sources = physical.new_full((batch, regions * block), -1)
     sources.scatter_reduce_(
         1, slots, physical.masked_fill(~valid, -1), reduce="amax", include_self=True
     )
@@ -317,7 +310,13 @@ def _region_layout(positions, valid, block):
     documents = ((positions == 0) & valid).long().cumsum(-1)
     first_source = sources.masked_fill(sources < 0, length).amin(-1).clamp_max(length - 1)
     region_documents = documents.gather(1, first_source)
-    return _RegionLayout(positions, valid, documents, token_regions, sources, region_documents)
+    # Within each document, one step consumes at least one logical position.
+    # Repeats and masked gaps consume none, so this monotone clock gives a safe
+    # physical lower bound even for non-contiguous or packed input.
+    window_steps = (valid & ((positions > previous) | (positions == 0) | first)).long().cumsum(-1)
+    return _RegionLayout(
+        positions, valid, documents, token_regions, sources, region_documents, window_steps
+    )
 
 
 class Step5SparseIndexer(_FP32Parameters, nn.Module):
@@ -436,12 +435,22 @@ class Step5Cache(DynamicCache):
         super().reorder_cache(beam_idx)
         self._map_metadata(lambda value: value.index_select(0, beam_idx.to(value.device)))
 
-    def crop(self, tokens_to_remove):
-        """Crop CSA projections and layout metadata to the resulting K/V length."""
+    def crop(self, tokens_to_remove=None, *, max_length=None):
+        """Crop to max_length, or remove trailing tokens with a negative argument."""
+        if max_length is not None:
+            if tokens_to_remove is not None:
+                raise TypeError("Supply only one crop length")
+            tokens_to_remove = (
+                max_length if max_length < 0 else min(0, max_length - self.get_seq_length())
+            )
+        if tokens_to_remove is None:
+            raise TypeError("Supply a crop length")
+        if tokens_to_remove > 0:
+            tokens_to_remove = min(0, tokens_to_remove - self.get_seq_length())
         super().crop(tokens_to_remove)
         length = self.get_seq_length()
         if length == 0:
-            self._clear_metadata()
+            self.reset()
         else:
             self._map_metadata(lambda value: value[:, :length])
 
@@ -476,8 +485,34 @@ class Step5Cache(DynamicCache):
         }
 
 
-def _attend_selected_tile(query, key, value, safe, allowed):
-    """Recompute gathered K/V during backward instead of saving one expanded bank per tile."""
+def _tile_mask(layout, indices, start, stop, window):
+    rows = torch.arange(indices.shape[0], device=indices.device)[:, None, None, None]
+    safe = indices.clamp_min(0)
+    distance = layout.positions[:, None, start:stop, None] - layout.positions[rows, safe]
+    physical = torch.arange(start, stop, device=indices.device)[None, None, :, None]
+    valid = layout.valid[:, None, start:stop, None]
+    allowed = (
+        (indices >= 0)
+        & (indices <= physical)
+        & (distance >= 0)
+        & layout.valid[rows, safe]
+        & (layout.documents[rows, safe] == layout.documents[:, None, start:stop, None])
+        & valid
+    )
+    if window is not None:
+        allowed &= distance < window
+    # CUDA SDPA kernels can produce NaN on fully masked rows. Give padded
+    # queries a dummy key and zero their attention output after SDPA.
+    allowed[..., :1] |= ~valid
+    return safe, allowed
+
+
+def _attend_selected_tile(query, key, value, indexer, state, start, stop, window):
+    """Recompute selection, masks and gathered K/V during backward."""
+    layout = state[2]
+    offset = layout.positions.shape[1] - state[0].shape[1]
+    indices = indexer.select(state, start, stop)
+    safe, allowed = _tile_mask(layout, indices, offset + start, offset + stop, window)
     batch, groups, count, heads, dim = query.shape
     rows = torch.arange(batch, device=key.device)[:, None, None, None]
     group_ids = torch.arange(groups, device=key.device)[None, :, None, None]
@@ -552,43 +587,23 @@ class Step5Attention(nn.Module):
             if past_key_values is not None:
                 past_key_values.indexer_states[self.layer_idx] = updated
         outputs = []
-        rows = torch.arange(batch, device=hidden.device)[:, None, None, None]
+        lower_bounds = None
+        if state is None and self.window is not None:
+            thresholds = layout.window_steps[:, offset::16] - self.window + 1
+            lower_bounds = (
+                torch.searchsorted(layout.window_steps, thresholds.contiguous()).amin(0).tolist()
+            )
         for start in range(0, sequence, 16):
             stop = min(start + 16, sequence)
             count = stop - start
-            if state is not None:
-                assert self.indexer is not None
-                indices = self.indexer.select(state, start, stop)
-            else:
-                # Masked physical gaps can put a logically nearby valid key arbitrarily far back.
-                lo = 0
+            if state is None:
+                lo = lower_bounds[start // 16] if lower_bounds is not None else 0
                 hi = offset + stop
                 indices = torch.arange(lo, hi, device=hidden.device).expand(
                     batch, groups, count, -1
                 )
-            safe = indices.clamp(0, total - 1)
-            if state is None:
+                _, allowed = _tile_mask(layout, indices, offset + start, hi, self.window)
                 selected_k, selected_v = key[:, :, lo:hi], value[:, :, lo:hi]
-            key_positions = layout.positions[rows, safe]
-            key_docs = layout.documents[rows, safe]
-            distance = positions[:, None, start:stop, None] - key_positions
-            query_docs = layout.documents[:, None, offset + start : offset + stop, None]
-            allowed = (
-                (indices >= 0)
-                & (
-                    indices
-                    <= torch.arange(offset + start, offset + stop, device=hidden.device)[
-                        None, None, :, None
-                    ]
-                )
-                & (distance >= 0)
-                & layout.valid[rows, safe]
-                & (key_docs == query_docs)
-            )
-            allowed = allowed & layout.valid[:, None, offset + start : offset + stop, None]
-            if self.window is not None:
-                allowed = allowed & (distance < self.window)
-            if state is None:
                 # All queries in a dense/SWA tile share storage for its contiguous KV window.
                 local_q = query[:, start:stop].unflatten(-2, (groups, heads)).permute(0, 2, 3, 1, 4)
                 attended = F.scaled_dot_product_attention(
@@ -609,12 +624,23 @@ class Step5Attention(nn.Module):
                 tensor.requires_grad for tensor in (local_q, key, value)
             ):
                 attended = checkpoint(
-                    _attend_selected_tile, local_q, key, value, safe, allowed, use_reentrant=False
+                    _attend_selected_tile,
+                    local_q,
+                    key,
+                    value,
+                    self.indexer,
+                    state,
+                    start,
+                    stop,
+                    self.window,
+                    use_reentrant=False,
                 )
             else:
-                attended = _attend_selected_tile(local_q, key, value, safe, allowed)
+                attended = _attend_selected_tile(
+                    local_q, key, value, self.indexer, state, start, stop, self.window
+                )
             outputs.append(attended)
-        attended = torch.cat(outputs, 1)
+        attended = torch.cat(outputs, 1).masked_fill(~layout.valid[:, offset:, None, None], 0)
         if self.g_proj is not None:
             attended = attended * self.g_proj(hidden).sigmoid().unsqueeze(-1)
         return self.o_proj(attended.flatten(-2))
@@ -952,6 +978,20 @@ class Step5ForCausalLM(Step5PreTrainedModel, GenerationMixin):
         current = input_ids if input_ids is not None else inputs_embeds
         if isinstance(logits_to_keep, int) and logits_to_keep < 0:
             raise ValueError("Step-5 logits_to_keep must be nonnegative")
+        if not isinstance(logits_to_keep, int):
+            if not isinstance(logits_to_keep, torch.Tensor) or current is None:
+                raise ValueError("Step-5 logits_to_keep requires an integer or tensor selector")
+            length = current.shape[1]
+            if logits_to_keep.device.type != "cpu" and logits_to_keep.device != current.device:
+                raise ValueError("Step-5 logits_to_keep must be on CPU or the input device")
+            if logits_to_keep.dtype in (torch.bool, torch.uint8):
+                if logits_to_keep.shape != (length,):
+                    raise ValueError("Step-5 boolean logits_to_keep must cover the current tokens")
+            elif (
+                logits_to_keep.dtype not in (torch.int32, torch.int64)
+                or ((logits_to_keep < -length) | (logits_to_keep >= length)).any()
+            ):
+                raise ValueError("Step-5 logits_to_keep must index the current tokens")
         if labels is not None and (
             current is None
             or labels.shape != current.shape[:2]
