@@ -1746,6 +1746,9 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_warning_handler_sha
         "quant-func-destructor",
         "graph-amax",
         "object-array",
+        "retained-grad",
+        "metadata-array",
+        "field-metadata-array",
     ],
 )
 def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_calibrator_finalizer_shares_a_layer(
@@ -1753,10 +1756,11 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_calibrator_finalize
 ):
     """A named entry acts as its wildcard does when configuring a quantizer drops its stock
     calibrator, or the amax only that calibrator holds, collected or tracked as the tensor a NumPy
-    array owns, or the array an MSE calibrator's initial amax keeps through torch.from_numpy, whose
-    finalizer shares a layer, or an object whose destructor does: an MSE calibrator's quant_func,
-    what an amax's backward graph keeps from a saved-tensor pack hook, or an element of an object
-    array a tracked calibrator keeps."""
+    array owns, or the array an MSE calibrator's initial amax keeps through torch.from_numpy, or the
+    gradient that amax kept once it stopped requiring grad, whose finalizer shares a layer, or an
+    object whose destructor does: an MSE calibrator's quant_func, what an amax's backward graph
+    keeps from a saved-tensor pack hook, or what an array a tracked calibrator keeps holds, as an
+    element or in its dtype's metadata or a field's."""
 
     def configured(weight_quantizer, sub_quantizer):
         model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
@@ -1792,6 +1796,21 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_calibrator_finalize
         elif target == "object-array":
             held = model[0].weight_quantizer._calibrator = MaxCalibrator(track_amax=True)
             held._amaxs.append(np.array([Destructs()], dtype=object))
+        elif target in ("metadata-array", "field-metadata-array"):
+            # Only the array's dtype holds the object, in its metadata or its field's.
+            dtype = np.dtype(np.float32, metadata={"owner": Destructs()})
+            if target == "field-metadata-array":
+                dtype = np.dtype([("amax", dtype)])
+            held = model[0].weight_quantizer._calibrator = MaxCalibrator(track_amax=True)
+            held._amaxs.append(np.zeros(1, dtype=dtype))
+            del dtype
+        elif target == "retained-grad":
+            # backward() gave the leaf a gradient, which it keeps once it stops requiring grad.
+            amax = torch.ones(1, requires_grad=True)
+            amax.sum().backward()
+            model[0].weight_quantizer._calibrator = MseCalibrator(amax.requires_grad_(False))
+            held = amax.grad
+            del amax
         elif target == "from-numpy-amax":
             # The tensor's storage keeps the array alive, which nothing else holds.
             held = np.ones(1, dtype=np.float32)
@@ -1804,7 +1823,13 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_calibrator_finalize
                 "tracked-amax": getattr(calibrator, "_amaxs", [np.empty(0)])[0].base,
             }[target]
         # The destructor cases hold no finalizer, so only a destructor can share the layer.
-        destructs = target in ("quant-func-destructor", "graph-amax", "object-array")
+        destructs = target in (
+            "quant-func-destructor",
+            "graph-amax",
+            "object-array",
+            "metadata-array",
+            "field-metadata-array",
+        )
         finalizer = None if destructs else weakref.finalize(held, share)
         del calibrator, held
         mtq.set_quantizer_by_cfg(
