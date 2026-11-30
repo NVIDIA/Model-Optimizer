@@ -2603,6 +2603,61 @@ def test_a_row_of_ranks_walking_its_experts_otherwise_is_refused():
         )
 
 
+_STATIC_BIAS_INT8 = {
+    "quant_cfg": [
+        {"quantizer_name": "*", "enable": False},
+        {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}},
+        {
+            "quantizer_name": "*input_quantizer",
+            "cfg": {"num_bits": 8, "axis": None, "bias": {-1: None, "type": "static"}},
+        },
+    ],
+    "algorithm": "max",
+}
+
+
+def _test_static_bias_refused(rank, size, where):
+    register_torch_a2a()
+    model = _sharded_like_the_expert_parallel_load(_tiny_qwen3_moe("torch_a2a"), size)
+    search = (
+        {"quantization_formats": [_STATIC_BIAS_INT8, mtq.INT8_DEFAULT_CFG]}
+        if where == "candidate"
+        else {
+            "fixed_quantization_config": _STATIC_BIAS_INT8,
+            "module_search_spaces": [
+                {
+                    "module_name_patterns": ["*mlp.experts"],
+                    "quantization_formats": [mtq.INT8_DEFAULT_CFG],
+                }
+            ],
+        }
+    )
+    input_ids = torch.randint(0, 64, (2, 8), generator=torch.Generator().manual_seed(rank))
+    with bounded_collectives(), pytest.raises(NotImplementedError, match="static bias"):
+        mtq.auto_quantize(
+            model,
+            constraints={"effective_bits": 8.0},
+            data_loader=[{"input_ids": input_ids, "labels": input_ids}],
+            forward_step=lambda model, batch: model(**batch),
+            loss_func=lambda output, _: output.loss,
+            num_calib_steps=1,
+            num_score_steps=1,
+            **search,
+        )
+    assert not any(isinstance(module, TensorQuantizer) for module in model.modules())
+
+
+@pytest.mark.parametrize("where", ["candidate", "fixed_baseline"])
+def test_expert_parallel_search_refuses_a_static_bias_on_every_rank(cpu_dist_workers, where):
+    """A static bias each rank keeps from its own data, and loads alone, failing when routing gave
+    its experts no tokens, is refused on every rank before any converts its model, in a candidate or
+    a fixed baseline."""
+    transformers = pytest.importorskip("transformers")
+    if Version(transformers.__version__) < Version("5.16"):
+        pytest.skip("transformers' expert-parallel load shards the experts as DTensors from 5.16")
+    cpu_dist_workers.run(_test_static_bias_refused, where=where)
+
+
 def _test_aumann_shapley_totals_over_an_expert_parallel_world(rank, size):
     # Under a recorded expert-parallel plan each rank scores a batch of its own, also when no module
     # the search reaches carries a parallel state: the loss and token totals sum over every rank.

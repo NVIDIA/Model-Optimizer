@@ -49,6 +49,7 @@ from modelopt.torch.utils.distributed import (
     all_reduce,
     is_distributed_run,
     is_master,
+    recorded_distribution_plan,
 )
 from modelopt.torch.utils.distributed import is_initialized as dist_is_initialized
 from modelopt.torch.utils.distributed import size as dist_size
@@ -546,8 +547,10 @@ def max_calibrate(
 
     # A group's refusal, of a per-channel scale some of its ranks lack after routing gave their experts
     # no tokens, would leave the ranks of the other expert-parallel groups waiting in the syncs below:
-    # every rank refuses it together.
-    if sharing and is_distributed_run():
+    # on an expert-parallel plan, which load_pretrained records alike on every rank, every rank
+    # refuses it together. Without one, which ranks share is the caller's to know.
+    plan = recorded_distribution_plan(model)
+    if plan is not None and plan.is_expert_parallel and is_distributed_run():
         all_reduce("expert input amax share", share_expert_input_amax, lambda _: None)
     else:
         share_expert_input_amax()

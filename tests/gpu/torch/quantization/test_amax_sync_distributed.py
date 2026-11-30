@@ -25,12 +25,18 @@ from datetime import timedelta
 import pytest
 import torch
 import torch.distributed as dist
+from _test_utils.torch.distributed.utils import bounded_collectives
 
 import modelopt.torch.quantization as mtq
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.model_calib import max_calibrate
 from modelopt.torch.quantization.nn.modules.tensor_quantizer import TensorQuantizer
-from modelopt.torch.utils.distributed import DistributedProcessGroup, ParallelState
+from modelopt.torch.utils.distributed import (
+    DistributedProcessGroup,
+    DistributionPlan,
+    ParallelState,
+    set_distribution_plan,
+)
 
 
 def _per_tensor_job(rank, size, calibrated):
@@ -73,6 +79,7 @@ def _uneven_expert_input_amax_job(rank, size):
     try:
         model = torch.nn.Sequential(torch.nn.Linear(16, 16), torch.nn.Linear(16, 16))
         mtq.quantize(model, _PER_CHANNEL_INPUT_CFG, forward_loop=None)
+        set_distribution_plan(model, DistributionPlan(size, ep_size=2))
         dense, experts = model
         dense._parallel_state = ParallelState(data_parallel_group=world)
         experts._parallel_state = ParallelState(
@@ -93,9 +100,40 @@ def _uneven_expert_input_amax_job(rank, size):
 
 
 def test_expert_input_amax_one_row_lacks_fails_every_row(need_4_gpus, dist_workers):
-    """Rank 1's experts got no tokens, so its row refuses sharing their per-channel input amax: every
-    rank raises, not just that row, whose peers in the other row would wait for it in calibration's
-    next collective, the completeness check across the ranks holding the same experts."""
+    """Rank 1's experts got no tokens, so its row refuses sharing their per-channel input amax: on an
+    expert-parallel plan every rank raises, not just that row, whose peers in the other row would
+    wait for it in calibration's next collective, the completeness check across the ranks holding
+    the same experts."""
     if dist_workers.world_size % 2:
         pytest.skip("rows of two ranks need an even number of GPUs")
     dist_workers.run(_uneven_expert_input_amax_job)
+
+
+def _experts_on_one_pair_job(rank, size):
+    # Every calibration group within a pair of ranks, routed experts on the first pair only, and no
+    # recorded plan: each pair calibrates on its own, with no collective across the pairs.
+    timeout = timedelta(seconds=10)
+    pairs = [dist.new_group([r, r + 1], backend="gloo", timeout=timeout) for r in range(0, size, 2)]
+    pair = pairs[rank // 2]
+    try:
+        model = torch.nn.Sequential(torch.nn.Linear(16, 16), torch.nn.Linear(16, 16))
+        mtq.quantize(model, _PER_CHANNEL_INPUT_CFG, forward_loop=None)
+        for module in model:
+            module._parallel_state = ParallelState(data_parallel_group=pair)
+        if rank < 2:  # the first pair's second layer holds experts sharded over the pair
+            model[1]._parallel_state = ParallelState(-1, expert_model_parallel_group=pair)
+            model[1]._share_input_amax_across_ep = True
+        with bounded_collectives(seconds=60):
+            max_calibrate(model, lambda model: model(torch.ones(2, 16)))
+        assert model[1].input_quantizer.amax is not None
+    finally:
+        for group in pairs:
+            dist.destroy_process_group(group)
+
+
+def test_expert_input_amax_shared_within_one_pair_calibrates(need_4_gpus, dist_workers):
+    """Without a recorded plan, a pair of ranks shares its experts' input amax over its own group
+    alone, so the pairs without experts calibrate too, joining no collective of the other pair's."""
+    if dist_workers.world_size % 2:
+        pytest.skip("pairs of ranks need an even number of GPUs")
+    dist_workers.run(_experts_on_one_pair_job)
