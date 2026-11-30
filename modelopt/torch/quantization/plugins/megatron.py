@@ -633,6 +633,15 @@ class _MegatronParallelLinear(_ParallelLinear):
                 resize_pins(leaf, weight)
         super().modelopt_post_restore(prefix=prefix)
 
+    @staticmethod
+    def modelopt_tensor_owner(tensor_key: str) -> str | None:
+        """The module (by checkpoint key) whose layout reader alone loads ``tensor_key``: a pin's."""
+        return (
+            tensor_key.split(".weight_quantizer")[0]
+            if PINNED_PAYLOAD_PREFIX in tensor_key
+            else None
+        )
+
     def modelopt_read_checkpoint_layout(self, state: dict, check_only: bool = False):
         """Read how a checkpoint loaded into this converted module laid out its state.
 

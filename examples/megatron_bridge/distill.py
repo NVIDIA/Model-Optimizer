@@ -677,6 +677,12 @@ class FakeQuantWeightCache(Callback):
         self._scope.close()
 
 
+def _same_on_every_rank(values: list[bool]) -> bool:
+    if len(set(values)) > 1:
+        raise ValueError("The ranks disagree on whether the student has ModelOpt state.")
+    return values[0]
+
+
 def main(args: argparse.Namespace, owns_the_run: bool = True):
     """Build the student and teacher providers, then run Megatron-Bridge distillation."""
     # --student_hf_path stays as given. The student is built and exported from the local copy of
@@ -840,9 +846,14 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
                 # keep the quantizers across the QAD checkpoint's save / restore. Resuming from a
                 # language-model-only checkpoint already restores it there.
                 ModeloptStateManager.transfer_state_dict(student, student.language_model)
-            if student_has_modelopt_state:
-                # Megatron-Bridge's resume from checkpoint_dir, the next load, skips the layout
-                # read for the now quantized student; read it here (e.g. a run from before an upgrade).
+            # Megatron-Bridge's resume from checkpoint_dir, the next load, skips the layout read for
+            # the now quantized student; read it here (e.g. a run from before an upgrade). The read
+            # is collective, so every rank decides alike whether to take it.
+            if dist.all_reduce(
+                "Whether to read the resume's checkpoint layout",
+                lambda: student_has_modelopt_state,
+                combine=_same_on_every_rank,
+            ):
                 read_megatron_checkpoint_layout([student], checkpoint_dir)
             return model_chunks
 

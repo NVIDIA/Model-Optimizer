@@ -251,13 +251,7 @@ def _load_extra_state_from_sharded_checkpoint(
     # A pinned module no rank holds (e.g. a layer this model lacks) has nowhere to load: every rank
     # raises before any module restores its state.
     held = {shard.key.rsplit("._extra_state", 1)[0] for shard in shards[0].values()}
-    pinned: list[set[str]] = []
-    dist.all_reduce(
-        "The checkpoint's GGML pins",
-        lambda: pinned.append(_pinned_module_keys(checkpoint_name, prefix)),
-        combine=lambda _: None,
-    )
-    _check_pins_held(pinned[0], held)
+    _check_pins_held(_pinned_module_keys([model], checkpoint_name, prefix), held)
     # Tells the modules whose sharded plan differs (grouped experts' _extra_state<i>) it's this pass.
     modules = [m for m in model.modules() if hasattr(m, "modelopt_set_extra_state_callbacks")]
     for module in modules:
@@ -313,15 +307,40 @@ def _checkpoint_name(name: str) -> str:
     return re.sub(r"\.to_wrap(?=\.|$)", "", name)
 
 
-def _pinned_module_keys(checkpoint_name: str | Path, prefix: str) -> set[str]:
-    """The modules (by checkpoint key) the checkpoint saves GGML pins for."""
-    from modelopt.torch.quantization.ggml.common import PINNED_PAYLOAD_PREFIX
+def _pinned_module_keys(
+    models: list[torch.nn.Module], checkpoint_name: str | Path, prefix: str
+) -> set[str]:
+    """The modules (by checkpoint key) whose saved tensors (e.g. GGML pins) only they can read.
 
-    return {
-        key.split(".weight_quantizer")[0]
-        for key in dist_checkpointing.load_tensors_metadata(str(checkpoint_name))
-        if PINNED_PAYLOAD_PREFIX in key and key.startswith(prefix)
-    }
+    From one inventory of the checkpoint every rank shares: modules name the tensors they own
+    through ``modelopt_tensor_owner``, and a rank holding none (e.g. a pipeline stage without a
+    quantized linear) takes its peers' inventory.
+    """
+
+    def inventory() -> list[str] | None:
+        owner = next(
+            (
+                module.modelopt_tensor_owner
+                for model in models
+                for module in model.modules()
+                if callable(getattr(module, "modelopt_tensor_owner", None))
+            ),
+            None,
+        )
+        if owner is None:
+            return None
+        keys = dist_checkpointing.load_tensors_metadata(str(checkpoint_name))
+        return sorted({o for key in keys if key.startswith(prefix) and (o := owner(key))})
+
+    def shared(inventories: list[list[str] | None]) -> list[str] | None:
+        known = [i for i in inventories if i is not None]
+        if any(i != known[0] for i in known):
+            raise ValueError("The ranks read different inventories of this checkpoint's tensors.")
+        return known[0] if known else None
+
+    return set(
+        dist.all_reduce("The checkpoint's reader-only tensors", inventory, combine=shared) or ()
+    )
 
 
 def _check_pins_held(pinned: set[str], held: set[str]) -> None:
@@ -346,8 +365,9 @@ def _read_checkpoint_layout(
     shards: list[dict[str, Any]] = []
     extra_state_dicts = _load_sharded_extra_state(models, checkpoint_name, prefix, shards)
     readers = []
-    # The checkpoint's pinned modules, and those this rank's models hold (by checkpoint key).
-    pinned_keys: set[str] = set()
+    # The checkpoint's pinned modules, from an inventory every rank shares, and those this rank's
+    # models hold (by checkpoint key).
+    pinned = _pinned_module_keys(models, checkpoint_name, prefix)
     held: set[str] = set()
 
     def no_quantizer_for(checkpoint_key):
@@ -367,8 +387,6 @@ def _read_checkpoint_layout(
     def check_layouts():
         # Each module of this model where the checkpoint saves GGML pins must read them, or the
         # weight load has nowhere to put them.
-        pinned = _pinned_module_keys(checkpoint_name, prefix)
-        pinned_keys.update(pinned)
         planned = set()
         layouts: dict[str, Any] = {}
         for model, extra_state_dict, model_shards in zip(models, extra_state_dicts, shards):
@@ -437,7 +455,7 @@ def _read_checkpoint_layout(
     # a module's layout differently) leaves every module's layout as it was, and no rank enters the
     # weight load alone.
     dist.all_reduce("ModelOpt's per-module state", check_layouts, combine=_peers_agree)
-    _check_pins_held(pinned_keys, held)
+    _check_pins_held(pinned, held)
     # This checkpoint's layout replaces any earlier one, also in modules it holds no state for.
     for model in models:
         _forget_checkpoint_layout(model)

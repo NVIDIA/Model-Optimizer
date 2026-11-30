@@ -2299,6 +2299,13 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
             pytest.raises((ValueError, RuntimeError), match="can't restore"),
         ):
             load_modelopt_megatron_checkpoint([_create_rc0_target(size)], str(tmp_path))
+        # So does a checkpoint's metadata that rank 0 alone can't read, before any enters DCP.
+        with (
+            patch.object(mbridge, "FileSystemReader", _failing_on_rank_0(mbridge.FileSystemReader)),
+            patch.object(loader, "_load_model_weights_from_checkpoint", side_effect=AssertionError),
+            pytest.raises(RuntimeError, match="rank 0"),
+        ):
+            load_modelopt_megatron_checkpoint([target], weights)
     if loader != "sharded":
         return
     # A plan that fails on rank 0 only, before the checkpoint's load, raises on every rank.
@@ -2325,6 +2332,16 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
         )
     mixed = target if rank == 0 else _create_rc0_target(size)
     rejected(nullcontext(), mixed, tmp_path / "weights_only", "on some ranks only")
+    metadata = dist_checkpointing.load_tensors_metadata
+    without_pins = {
+        k: v for k, v in metadata(str(tmp_path)).items() if PINNED_PAYLOAD_PREFIX not in k
+    }
+    rank_0_sees_no_pins = patch.object(
+        mcore_dist_checkpointing.dist_checkpointing,
+        "load_tensors_metadata",
+        lambda path: without_pins if rank == 0 else metadata(path),
+    )
+    rejected(rank_0_sees_no_pins, target, tmp_path, "different inventories")
     fc2 = target.decoder.layers[0].mlp.linear_fc2
     rejected(
         patch.object(fc2, "modelopt_read_checkpoint_layout", None),

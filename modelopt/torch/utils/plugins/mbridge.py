@@ -263,8 +263,19 @@ def load_mbridge_model_from_hf(
 
 
 def _checkpoint_keys(checkpoint_path: str) -> list[str]:
-    """Tensor names in a Megatron distributed checkpoint."""
-    return list(FileSystemReader(checkpoint_path).read_metadata().state_dict_metadata)
+    """Tensor names in a Megatron distributed checkpoint, read on every rank.
+
+    Collective: a rank that can't read them raises on every rank, so none goes on alone.
+    """
+    keys: list[list[str]] = []
+    dist.all_reduce(
+        f"Reading {checkpoint_path}'s tensor names",
+        lambda: keys.append(
+            list(FileSystemReader(checkpoint_path).read_metadata().state_dict_metadata)
+        ),
+        combine=lambda _: None,
+    )
+    return keys[0]
 
 
 def _language_model_only(
