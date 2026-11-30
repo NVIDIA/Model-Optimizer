@@ -71,10 +71,11 @@ __global__ void fake_e4m3fy_with_axis_cuda_kernel(const T *inputs, size_t n, con
 }
 
 at::Tensor fake_e4m3fy_with_axis(at::Tensor inputs, at::Tensor amax, int axis) {
-  // Launch on the inputs' GPU, which need not be the current one.
+  // Launch on the inputs' GPU, which need not be the current one, with the scales the kernel
+  // reads built there.
   c10::cuda::CUDAGuard guard(inputs.device());
   inputs = inputs.contiguous();
-  amax = amax.contiguous().to(at::kFloat);
+  amax = amax.contiguous().to(inputs.device(), at::kFloat);
   auto outputs = torch::empty_like(inputs);
   size_t numel = inputs.numel();
   int axis_size = inputs.size(axis);
@@ -99,7 +100,7 @@ at::Tensor fake_e4m3fy_with_axis(at::Tensor inputs, at::Tensor amax, int axis) {
 at::Tensor fake_e4m3fy(at::Tensor inputs, at::Tensor amax) {
   c10::cuda::CUDAGuard guard(inputs.device());
   inputs = inputs.contiguous();
-  amax = amax.view(-1).to(at::kFloat);
+  amax = amax.view(-1).to(inputs.device(), at::kFloat);
   size_t numel = inputs.numel();
   auto zero_amax_mask = amax <= ZERO_AMAX_THRESHOLD;
   auto safe_amax = at::where(zero_amax_mask, torch::ones_like(amax), amax);

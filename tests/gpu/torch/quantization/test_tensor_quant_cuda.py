@@ -195,31 +195,77 @@ class TestScaledE4M3:
             scaled = tensor_quant.scaled_e4m3(x * factor, amax * factor, None, 4, 3)
             assert torch.equal(scaled, reference * factor)
 
-    def test_runs_on_the_inputs_gpu(self, need_2_gpus):
-        """A tensor on a GPU other than the current one is cast by a kernel on its own GPU."""
-        # Otherwise scaled_e4m3_impl falls back to eager, and there is no launch to check.
-        extension = get_cuda_ext_fp8()
-        assert extension is not None, "the FP8 extension is unavailable"
-        # A TORCH_CUDA_ARCH_LIST set before the build can leave out a GPU's architecture.
-        for gpu in (0, 1):
-            with torch.cuda.device(gpu):
-                try:
-                    extension.fake_e4m3fy(torch.ones(1, device=gpu), torch.ones((), device=gpu))
-                except RuntimeError as error:
-                    if "no kernel image is available" not in str(error):
-                        raise
-                    pytest.skip(f"the FP8 extension is not built for cuda:{gpu}'s architecture")
-        x = torch.randn(64, 16, device="cuda:1")
-        activities = [torch.profiler.ProfilerActivity.CUDA]
-        with torch.cuda.device(0), torch.profiler.profile(activities=activities) as profile:
-            for amax in (x.abs().amax(), x.abs().amax(dim=1, keepdim=True)):
-                got = tensor_quant.scaled_e4m3_impl(x, amax)
-                assert torch.cuda.current_device() == 0, "the launch did not restore the device"
-                expected = tensor_quant.scaled_e4m3_impl(x.to("cuda:0"), amax.to("cuda:0"))
-                torch.testing.assert_close(got.cpu(), expected.cpu(), rtol=0, atol=0)
-        # With peer access, a launch from the wrong GPU can still compute the right values.
-        kernels = sorted(e.device_index for e in profile.events() if "e4m3fy" in e.name)
-        assert kernels == [0, 0, 1, 1]
+
+def _mx_fp4(extension, x, amax):
+    e2m1, e4m3 = (getattr(extension.Types, mx_format_map[bits]) for bits in ((2, 1), (4, 3)))
+    return extension.fused_amax_convert(x, 16, e2m1, e4m3, amax)
+
+
+def _int8_inplace(extension, x, amax):
+    extension.fake_tensor_quant_(x, amax, 8, False, True)
+    return x
+
+
+# Each extension entry point that launches a kernel: its extension, its kernels' names, whether it
+# takes a per-channel amax, and how to call it.
+_EXTENSION_LAUNCHES = {
+    "fp8": (get_cuda_ext_fp8, "e4m3fy", False, lambda ext, x, amax: ext.fake_e4m3fy(x, amax)),
+    "fp8_with_axis": (
+        get_cuda_ext_fp8,
+        "e4m3fy",
+        True,
+        lambda ext, x, amax: ext.fake_e4m3fy_with_axis(x, amax.squeeze(), 0),
+    ),
+    "int8": (
+        get_cuda_ext,
+        "fake_tensor_quant",
+        False,
+        lambda ext, x, amax: ext.fake_tensor_quant(x, amax, 8, False, True),
+    ),
+    "int8_inplace": (get_cuda_ext, "fake_tensor_quant", False, _int8_inplace),
+    "int8_with_axis": (
+        get_cuda_ext,
+        "fake_tensor_quant",
+        True,
+        lambda ext, x, amax: ext.fake_tensor_quant_with_axis(x, amax.squeeze(), 0, 8, False, True),
+    ),
+    "mx_fp4": (get_cuda_ext_mx, "amax_and_convert", False, _mx_fp4),
+}
+
+
+@pytest.mark.parametrize("amax_gpu", [1, 0], ids=["amax_with_the_input", "amax_on_the_other_gpu"])
+@pytest.mark.parametrize("launch", list(_EXTENSION_LAUNCHES))
+def test_extension_runs_on_the_inputs_gpu(need_2_gpus, launch, amax_gpu):
+    """A tensor on a GPU other than the current one is quantized by a kernel on its own GPU,
+    wherever its amax is."""
+    get_extension, kernel, per_channel, quantize = _EXTENSION_LAUNCHES[launch]
+    extension = get_extension()
+    assert extension is not None, f"the extension behind {launch} is unavailable"
+    x = torch.randn(64, 16, device="cuda:1")
+    amax = x.abs().amax(dim=1, keepdim=True) if per_channel else x.abs().amax()
+    # A TORCH_CUDA_ARCH_LIST set before the build can leave out a GPU's architecture.
+    for gpu in (0, 1):
+        with torch.cuda.device(gpu):
+            try:
+                quantize(extension, x.to(gpu, copy=True), amax.to(gpu))
+            except RuntimeError as error:
+                if "no kernel image is available" not in str(error):
+                    raise
+                pytest.skip(f"the extension is not built for cuda:{gpu}'s architecture")
+    with torch.cuda.device(0):
+        expected = quantize(extension, x.to(0, copy=True), amax.to(0))
+        # Every call gets its own input, made outside the profile: the in-place one changes it.
+        inputs, amax = x.clone(), amax.to(amax_gpu)
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as profile:
+            got = quantize(extension, inputs, amax)
+            assert torch.cuda.current_device() == 0, "the launch did not restore the device"
+    torch.testing.assert_close(got.cpu(), expected.cpu(), rtol=0, atol=0)
+    # With peer access, a launch from the wrong GPU, or a kernel reading an amax left on the other
+    # GPU, can still compute the right values: check the launch's GPU, and that the amax was copied.
+    events = profile.events()
+    assert {event.device_index for event in events if kernel in event.name} == {1}
+    copied = any(event.name.startswith("Memcpy") for event in events)
+    assert copied == (amax_gpu != 1), "the amax should move to the input's GPU, and only then"
 
 
 class Testfp4:

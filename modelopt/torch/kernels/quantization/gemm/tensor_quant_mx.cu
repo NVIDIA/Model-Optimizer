@@ -16,6 +16,8 @@
  */
 
 #include <ATen/ATen.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda.h>
 #include <cuda/std/bit>
@@ -354,11 +356,12 @@ int pad_dim_to_blocksize(const int dim, const int bs) { return dim + (bs - (dim 
 
 at::Tensor fused_amax_convert(at::Tensor x, const int blocksize, Types format, Types scale_format,
                               std::optional<at::Tensor> global_amax) {
+  // Launch on the input's GPU, which need not be the current one, with the amax it reads there.
+  c10::cuda::CUDAGuard guard(x.device());
   std::optional<at::Tensor> global_amax_float = std::nullopt;
 
   if (global_amax.has_value()) {
-    const at::Tensor &_global_amax = *global_amax;
-    global_amax_float = at::_cast_Float(_global_amax);
+    global_amax_float = global_amax->to(x.device(), at::kFloat);
   }
   // const bool native_mode = is_native(output_mode);
   auto y_options = x.options();
@@ -382,6 +385,7 @@ at::Tensor fused_amax_convert(at::Tensor x, const int blocksize, Types format, T
 
   DISPATCH_FLOAT_AND_HALF_AND_BFLOAT(x.scalar_type(), "fused_amax_convert_kernel",
                                      { DISPATCH_SINGLE_TYPE(scalar_t); });
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   return y;
 }
