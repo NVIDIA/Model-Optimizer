@@ -17,7 +17,9 @@
 
 import json
 import math
+import multiprocessing
 import random
+import time
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
@@ -219,6 +221,44 @@ def test_discrete_work_target_uses_exact_integers(skipped_tiles, minimum_tiles, 
         assert f"minimum_tiles={minimum_tiles}" in str(caught.value)
         assert caught.value.diagnostics == session.records
         assert caught.value.diagnostics is not session.records
+
+
+def test_solve_that_ignores_its_time_limit_is_stopped(monkeypatch):
+    highspy = pytest.importorskip("highspy")
+    if "fork" not in multiprocessing.get_all_start_methods():
+        pytest.skip("without fork the solve runs in the calling process")
+    problem = pulp.LpProblem("small")
+    x = pulp.LpVariable("x", 0, 1, cat="Binary")
+    problem += x >= 1
+    native_run = highspy.Highs.run
+    monkeypatch.setattr(solver_module, "_NATIVE_OVERRUN_GRACE_SECONDS", 0.2)
+    # HiGHS 1.16 never returns from some presolves. This stand-in returns late, so a
+    # missing watchdog fails the test instead of hanging it.
+    monkeypatch.setattr(highspy.Highs, "run", lambda self: time.sleep(10))
+    session = _SolverSession(MaskReuseSolverConfig(time_limit_seconds=0.3))
+    started = time.monotonic()
+    with pytest.raises(MaskReuseSolverError, match="ignored its time limit") as stopped:
+        session.minimize(problem, x, "risk")
+    assert time.monotonic() - started < 5
+    # Unresolved like a timeout, so the caller keeps its policy and carries on.
+    assert type(stopped.value) is MaskReuseSolverError
+    assert session.records[-1]["native_time_limit_ignored"] is True
+    assert not multiprocessing.active_children()
+    monkeypatch.setattr(highspy.Highs, "run", native_run)
+    session.started = time.monotonic()
+    assert session.minimize(problem, x, "risk")
+    # A budget longer than one poll() call can wait must not fail the solve.
+    assert _SolverSession(MaskReuseSolverConfig(time_limit_seconds=1e9)).minimize(
+        problem, x, "risk"
+    )
+    # With no process to spare the solve runs in the calling process, as before.
+    monkeypatch.setattr(multiprocessing.context.ForkProcess, "start", _no_process)
+    with pytest.warns(UserWarning, match="no process could be started"):
+        assert _SolverSession().minimize(problem, x, "risk")
+
+
+def _no_process(self):
+    raise BlockingIOError("Resource temporarily unavailable")
 
 
 @pytest.mark.parametrize("backend", ["highs"])
