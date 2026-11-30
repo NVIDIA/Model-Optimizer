@@ -468,7 +468,7 @@ def _row_keys(x: torch.Tensor) -> torch.Tensor:
     is also what lets the columns be summed a chunk at a time.
     """
     multipliers = torch.randint(
-        -(2**62), 2**62, (x.shape[-1],), generator=torch.Generator().manual_seed(0)
+        -(2**62), 2**62, (x.shape[-1],), generator=torch.Generator().manual_seed(0), device="cpu"
     ).to(x.device)
     bits = x.contiguous().view(_SIGNED_INT_OF_SIZE[x.element_size()])
     keys = torch.zeros(x.shape[:-1], dtype=torch.int64, device=x.device)

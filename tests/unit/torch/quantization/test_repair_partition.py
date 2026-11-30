@@ -208,6 +208,7 @@ def test_packed_staging_rolls_back_all_modules(monkeypatch, failure):
         torch.nn.Sequential(torch.nn.Linear(16, 16), torch.nn.Linear(16, 16)),
         {"quant_cfg": [{"quantizer_name": "*", "enable": False}], "algorithm": None},
     )
+    model[0]._use_real_quant_gemm = None
     snapshots = []
     for layer in model:
         native, scale = FP8QTensor.quantize(layer.weight.detach(), axis=0)
@@ -246,6 +247,8 @@ def test_packed_staging_rolls_back_all_modules(monkeypatch, failure):
         match="native backward policy" if isinstance(failure, str) else "staging interrupted",
     ):
         prepare_packed_weights_for_tp(model)
+    assert model[0]._use_real_quant_gemm is None
+    assert "_use_real_quant_gemm" not in model[1].__dict__
     for layer, (weight, buffers, fake_quant, rotate, pre_scale) in zip(model, snapshots):
         q = layer.weight_quantizer
         assert layer.weight is weight

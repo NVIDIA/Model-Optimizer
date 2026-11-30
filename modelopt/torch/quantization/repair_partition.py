@@ -37,6 +37,7 @@ from .utils.native_weight import (
 __all__ = []
 
 _NATIVE_TP_CODECS = (FP8QTensor, NVFP4QTensor)
+_MISSING = object()
 
 
 @dataclass(frozen=True)
@@ -275,6 +276,7 @@ def native_weight_partition(quantizer, view, source=None):
             "Native TP fields require calibrated thresholds, shard-local dynamic reductions "
             "or pinned native scales."
         )
+    # Bypass uses these per-field TP layouts to choose the gradient reduction group.
     layouts = {"global_delta": True, "local_delta": True} if quantizer.backend == "ggml" else {}
     return fields, layouts, bool(blocks) and quantizer.is_static_block_quant
 
@@ -284,8 +286,8 @@ def native_weight_partition(quantizer, view, source=None):
 def prepare_packed_weights_for_tp(model):
     """Stage packed parameters as logical masters while retaining authoritative native bytes.
 
-    Call before HF shards parameters. Returned metadata records the original packed
-    deployment representation; native pins remain the source of codes during repair.
+    Call before HF shards parameters. Bypass placement metadata records the original
+    packed representation, including swizzled scale shapes. Repair reads codes from native pins.
     Masters retain version counters even when the caller stages under inference mode.
     Atomic rollback retains the original packed parameters until all layers succeed;
     peak staging storage includes those payloads, new masters/pins and decoder scratch.
@@ -344,7 +346,7 @@ def prepare_packed_weights_for_tp(model):
                     quantizer,
                     dict(quantizer._buffers),
                     {key: quantizer.__dict__[key] for key in names if key in quantizer.__dict__},
-                    getattr(module, "_use_real_quant_gemm", None),
+                    module.__dict__.get("_use_real_quant_gemm", _MISSING),
                 )
             )
             if key not in masters:
@@ -378,7 +380,9 @@ def prepare_packed_weights_for_tp(model):
                 else:
                     quantizer.__dict__.pop(attribute, None)
             module._parameters["weight"] = weight
-            if real_gemm is not None:
+            if real_gemm is _MISSING:
+                module.__dict__.pop("_use_real_quant_gemm", None)
+            else:
                 module._use_real_quant_gemm = real_gemm
         raise
     return metadata

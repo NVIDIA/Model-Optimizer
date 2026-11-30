@@ -765,6 +765,8 @@ def test_row_keys_do_not_depend_on_the_batch_a_row_is_hashed_in(dtype):
     index = torch.tensor([56, 3, 52, 17])
 
     keys = _row_keys(table)
+    with torch.device("meta"):
+        assert torch.equal(_row_keys(table), keys)
 
     assert torch.equal(_row_keys(table[index]), keys[index])
     assert all(torch.equal(_row_keys(table[i : i + 1]), keys[i : i + 1]) for i in index.tolist())
