@@ -29,12 +29,13 @@ For `speed_bench_throughput_32k`, count both from the resolved file (Step 1).
 Only SPEED-Bench needs this step. It publishes placeholders for prompts it cannot
 redistribute, and AIPerf fetches them from the source datasets on first use. That takes
 minutes, or over an hour on a parallel filesystem, so set `HF_HOME` to local disk or to a
-cache that already holds those datasets. AIPerf caches under `.cache/aiperf/datasets/`
-**relative to the current directory**: run every `aiperf` command from the directory
-used here.
+cache that already holds those datasets; the Hub login token moves with `HF_HOME`, so
+export `HF_TOKEN` too. AIPerf caches under `.cache/aiperf/datasets/` **relative to the
+current directory**: run every `aiperf` command from the directory used here. The first
+command below reuses a valid cache and resolves the dataset only when there is none.
 
 ```bash
-python -c "from aiperf.dataset.loader.speed_bench_public import SpeedBenchPublicLoader as L; print(L.resolve_config('qualitative'))"
+python -c "from aiperf.dataset.loader.speed_bench_public import SpeedBenchPublicLoader as L; L.preflight_materialize(hf_subset='qualitative')"
 python -c "
 import collections, json
 c = collections.Counter(); n = 0
