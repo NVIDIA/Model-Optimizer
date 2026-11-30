@@ -20,14 +20,14 @@ merge run solves, finalizes and exports. This is the workflow the recipe was tes
 end, shown with that test's calibration size, 16 samples of 512 tokens; raise `--calib_size` for a
 real run, and keep one explicit `--batch_size` for every shard
 ([format shards](../../../../../examples/hf_ptq/README.md#scoring-and-finalizing-autoquantize-in-separate-runs)).
-Give each run a new `RUN` directory: a run reuses the checkpoints it finds, so a merged checkpoint
-from an earlier run would be finalized as is.
+Each run gets a new directory from `mktemp -d`: a run reuses the checkpoints it finds, so a merged
+checkpoint from an earlier run would be finalized as is.
 
 ```bash
 RECIPE=models/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16/auto_quantize/iq1_iq2_gptq_nvfp4_fp8_experts_at_2p0625bits
 ARGS="--pyt_ckpt_path nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 --trust_remote_code --recipe $RECIPE \
   --calib_size 16 --calib_seq 512 --batch_size 8"
-RUN=bolt-calib16 && mkdir -p $RUN
+RUN=$(mktemp -d bolt-run-XXXXXX)
 pids=()
 for i in 0 1 2 3 4 5; do  # one shard per GPU; with fewer GPUs, run the rest after these
   CUDA_VISIBLE_DEVICES=$i python examples/hf_ptq/hf_ptq.py $ARGS \
@@ -47,8 +47,10 @@ also runs as one process, run once to search and again to finalize and export, b
 six formats one after another: with the calibration above it needed about five hours.
 
 ```bash
-RUN=bolt-calib16-one-process && mkdir -p $RUN
-python examples/hf_ptq/hf_ptq.py $ARGS --auto_quantize_checkpoint $RUN/search.pth --export_path $RUN/out
+RUN=$(mktemp -d bolt-run-XXXXXX)
+# The same command twice, in this run's directory: it searches, then finalizes and exports.
+python examples/hf_ptq/hf_ptq.py $ARGS --auto_quantize_checkpoint $RUN/search.pth --export_path $RUN/out &&
+  python examples/hf_ptq/hf_ptq.py $ARGS --auto_quantize_checkpoint $RUN/search.pth --export_path $RUN/out
 ```
 
 The recipe sets no `kv_cache`, so the finalizing run also quantizes the attention layers' KV cache
