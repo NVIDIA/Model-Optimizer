@@ -289,6 +289,12 @@ def test_only_the_first_expert_replica_writes_the_experts(cpu_dist_workers, tmp_
     cpu_dist_workers.run(_expert_replicas_job, tmp_dir=tmp_path)
 
 
+def _plan_replicates(model, name):
+    """Style the experts' ``name`` as the expert-parallel load keeps a post-expert norm."""
+    plan = getattr(model, "ep_plan", None) or {}
+    model.ep_plan = {**plan, f"model.layers.*.mlp.experts.{name}": "replicated_with_grad_allreduce"}
+
+
 def _expert_numbers_job(rank, world_size, tmp_dir, count_known):
     # Each fused expert weight a DTensor over every expert, as transformers' expert-parallel load
     # leaves it from 5.16, with each rank its own expert-parallel coordinate.
@@ -302,6 +308,7 @@ def _expert_numbers_job(rank, world_size, tmp_dir, count_known):
         layer.mlp.experts.post_expert_norm = torch.nn.RMSNorm(32)
         with torch.no_grad():
             layer.mlp.experts.post_expert_norm.weight.copy_(torch.arange(32) + 100.0 * i)
+    _plan_replicates(model, "post_expert_norm")
     export = tmp_dir / f"export-{count_known}"
     refused = None
     with (
@@ -340,10 +347,11 @@ def _expert_numbers_job(rank, world_size, tmp_dir, count_known):
         assert not list(export.glob("*.safetensors"))
 
 
-def _sliced_bias_job(rank, world_size, tmp_dir, nested):
+def _sliced_bias_job(rank, world_size, tmp_dir, case):
     # Each rank holds its own two of the four experts as plain tensors, as an expert-parallel load
     # leaves them before transformers 5.16, and a fused bias over those two: a slice of the same
-    # shape on every rank. Or, nested, a tensor of a submodule of the experts that differs by rank.
+    # shape on every rank. Or a submodule's tensor: the same bytes on every rank but not replicated
+    # by the plan, or replicated by the plan but different by rank.
     model = _load(tmp_dir / "src")
     model.config.num_local_experts = 4
     set_distribution_plan(model, DistributionPlan(world_size, ep_size=world_size))
@@ -352,11 +360,14 @@ def _sliced_bias_job(rank, world_size, tmp_dir, nested):
     state.data_parallel_group = _coordinate(0, 1)
     for layer in model.model.layers:
         layer.mlp.experts._parallel_state = state
-        if nested:
-            layer.mlp.experts.extra = torch.nn.Module()
-            layer.mlp.experts.extra.register_buffer("local_bias", torch.full((8,), float(rank)))
-        else:
+        if case == "fused-bias":
             layer.mlp.experts.register_buffer("gate_up_proj_bias", torch.full((2, 64), float(rank)))
+        else:
+            layer.mlp.experts.extra = torch.nn.Module()
+            local = torch.zeros(8) if case == "nested-alike" else torch.full((8,), float(rank))
+            layer.mlp.experts.extra.register_buffer("local_bias", local)
+    if case == "replica-differs":
+        _plan_replicates(model, "extra")
     refused = None
     with bounded_collectives():
         # Not pytest.raises: when nothing is raised it fails with a BaseException, which would take
@@ -365,21 +376,22 @@ def _sliced_bias_job(rank, world_size, tmp_dir, nested):
             _write(model, tmp_dir / "export")
         except RuntimeError as e:
             refused = str(e)
-    name = "extra.local_bias" if nested else "gate_up_proj_bias"
+    name = "gate_up_proj_bias" if case == "fused-bias" else "extra.local_bias"
     assert refused is not None and name in refused, refused
     assert not list((tmp_dir / "export").glob("*.safetensors"))
 
 
-@pytest.mark.parametrize("nested", [False, True], ids=["fused-bias", "nested-per-rank"])
+@pytest.mark.parametrize("case", ["fused-bias", "nested-alike", "replica-differs"])
 def test_an_expert_parallel_export_refuses_a_sliced_tensor_beside_the_experts(
-    cpu_dist_workers, tmp_path, nested
+    cpu_dist_workers, tmp_path, case
 ):
     """A fused bias under expert parallelism is each rank's own slice, the same shape on every rank,
     which the writer does not split by expert: refused on every rank rather than written from one
-    rank alone. So is a submodule's tensor the ranks hold different copies of; one every rank holds
-    alike, a post-expert norm's, is written once (:func:`test_the_ranks_write_every_expert_number_once`)."""
+    rank alone. So is a submodule's tensor the plan does not replicate, even with the same bytes on
+    every rank, and one it replicates that the ranks hold different copies of. A post-expert norm
+    the plan replicates is written once (:func:`test_the_ranks_write_every_expert_number_once`)."""
     _save(_mixtral_config(num_local_experts=2), tmp_path / "src")
-    cpu_dist_workers.run(_sliced_bias_job, tmp_dir=tmp_path, nested=nested)
+    cpu_dist_workers.run(_sliced_bias_job, tmp_dir=tmp_path, case=case)
 
 
 @pytest.mark.parametrize("count_known", [True, False], ids=["count-known", "count-unknown"])
