@@ -294,9 +294,10 @@ def test_auto_quantize_cost_model_excludes_module_name_patterns():
     )
 
 
-def test_active_moe_cost_model_counts_fused_experts_without_weight():
+@pytest.mark.parametrize("first_proj", ["gate_up_proj", "up_proj"])
+def test_active_moe_cost_model_counts_fused_experts_without_weight(first_proj):
     fused_experts = torch.nn.Module()
-    fused_experts.gate_up_proj = torch.nn.Parameter(torch.empty(2, 3, 5))
+    setattr(fused_experts, first_proj, torch.nn.Parameter(torch.empty(2, 3, 5)))
     fused_experts.down_proj = torch.nn.Parameter(torch.empty(2, 5, 3))
     cost_model = get_auto_quantize_cost_model("active_moe")
     cost_constraints = {
@@ -304,10 +305,9 @@ def test_active_moe_cost_model_counts_fused_experts_without_weight():
         EXCLUDED_MODULE_NAME_PATTERNS_KEY: ["*visual*"],
     }
 
-    # Fused experts expose no `.weight`; their size is summed across all parameters.
-    assert _get_module_weight_numel(fused_experts) == (
-        fused_experts.gate_up_proj.numel() + fused_experts.down_proj.numel()
-    )
+    # Fused experts expose no `.weight`; their size is summed across both projections,
+    # gated (gate_up_proj) or not (up_proj).
+    assert _get_module_weight_numel(fused_experts) == 2 * fused_experts.down_proj.numel()
     # Routed MoE experts are scaled by the active-expert ratio; excluded modules drop to zero.
     assert cost_model.module_cost_weight(["layers.0.mlp.experts"], cost_constraints) == 0.25
     assert cost_model.module_cost_weight(["model.visual.blocks.0.attn.qkv"], cost_constraints) == 0
