@@ -633,9 +633,18 @@ def fail_together(label: str) -> Generator[None, None, None]:
     For a step each rank runs on its own between collectives, such as a check that can refuse on one
     rank alone: that rank leaving would leave the others waiting in the next collective. As the block
     ends, every rank joins one :func:`all_reduce` of whether its block raised, which then raises on
-    every rank: the failing rank its own error, the others a RuntimeError naming it, or each exits if
-    a rank exited. The block must start no collective that a rank raising before it would skip. Off
-    a multi-rank run (:func:`is_distributed_run`), the block runs as it is.
+    every rank as :func:`all_reduce` does. If a block raised an error other than ``SystemExit``,
+    the rank with that error raises it and the others a RuntimeError naming the first such rank, a
+    rank whose block exited included. If every failing block raised ``SystemExit``, every rank
+    exits, with its own code or the first one's. A process that dies in the block, rather than
+    raising, never joins, and its peers wait in the gather.
+
+    Collective over the default process group: every rank must enter it, with the same ``label``,
+    in the same order among its collectives. Entered on some ranks only, e.g. by one expert-parallel
+    group, its gather waits for the others. The block must start no collective that a rank raising
+    before it would skip. Off a multi-rank run (:func:`is_distributed_run`), the block runs as it
+    is: in a launch whose process group is not set up, each rank runs alone with no collective to
+    wait in, where :func:`all_reduce`, whose value would be this rank's alone, refuses.
     """
     if not is_distributed_run():
         yield

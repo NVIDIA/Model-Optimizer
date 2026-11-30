@@ -411,11 +411,17 @@ def _all_reduce_job(rank, size):
         assert isinstance(error, RuntimeError), error
         assert "out of step" in str(error), error
 
-        # A fail_together block raising on one rank raises on every rank as it ends.
+        # A fail_together block raising, or exiting, on one rank raises or exits on every rank as
+        # it ends.
         def block_failing_on_rank_1():
             with fail_together("block"):
                 if rank == 1:
                     raise ValueError("no memory reading")
+
+        def block_exiting_on_rank_1():
+            with fail_together("block"):
+                if rank == 1:
+                    raise SystemExit(3)
 
         with fail_together("block"):
             pass
@@ -425,6 +431,8 @@ def _all_reduce_job(rank, size):
         else:
             assert isinstance(error, RuntimeError), error
             assert "rank 1 failed to compute block: ValueError" in str(error), error
+        _, error = _outcome(block_exiting_on_rank_1)
+        assert isinstance(error, SystemExit) and error.code == 3, error
 
 
 def test_all_reduce_gives_every_rank_the_combined_value(cpu_dist_workers):
