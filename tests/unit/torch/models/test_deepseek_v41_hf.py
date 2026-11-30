@@ -19,6 +19,7 @@
 import copy
 import json
 from contextlib import nullcontext
+from types import MappingProxyType
 
 import pytest
 import torch
@@ -46,14 +47,17 @@ EpDispatchExpertsParallel = expert_parallel.EpDispatchExpertsParallel
 ALL_PARALLEL_STYLES = parallel_utils.ALL_PARALLEL_STYLES
 
 
+from modelopt.torch.export.layer_utils import get_expert_linear_names
 from modelopt.torch.models.deepseek_v41 import (
     DeepseekV41Config,
     DeepseekV41ForCausalLM,
     DeepseekV41MoE,
     DeepseekV41MoEConfig,
+    DeepseekV41RecomputeCache,
 )
 from modelopt.torch.models.deepseek_v41 import _hf_attention as attention_module
 from modelopt.torch.models.deepseek_v41 import _hf_checkpoint as checkpoint_module
+from modelopt.torch.models.deepseek_v41 import _hf_math as math_module
 from modelopt.torch.models.deepseek_v41._hf_moe import V41FusedExperts
 from modelopt.torch.models.deepseek_v41.moe import _fp8_inputs
 
@@ -122,7 +126,15 @@ def test_v41_moe_matches_reference_outputs_and_gradients(scoring_func):
     x = torch.randn(2, 3, 32, requires_grad=True)
     y = x.detach().clone().requires_grad_()
     mask = torch.tensor([[True, False, True], [False, False, True]])
-    actual, expected = module(x, image_mask=mask), _reference(other, y, mask)
+
+    class NoPerExpertNonzero(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            assert func != torch.ops.aten.nonzero.default, "Variable-size expert routing gather"
+            return func(*args, **(kwargs or {}))
+
+    with NoPerExpertNonzero():
+        actual = module(x, image_mask=mask)
+    expected = _reference(other, y, mask)
     torch.testing.assert_close(actual, expected, atol=1e-7, rtol=1e-5)
     actual.square().sum().backward()
     expected.square().sum().backward()
@@ -393,6 +405,9 @@ def test_v41_hf_fused_moe_preserves_published_router_and_predown_weighting():
     model = DeepseekV41ForCausalLM(config)
     fused = model.model.layers[0].ffn
     reference = DeepseekV41MoE(config)
+    assert get_expert_linear_names(reference, config.model_type) == ["w1", "w2", "w3"]
+    with pytest.raises(NotImplementedError):
+        get_expert_linear_names(fused, config.model_type)
     with torch.no_grad():
         reference.gate.load_state_dict(fused.gate.state_dict())
         reference.shared_experts.load_state_dict(fused.shared_experts.state_dict())
@@ -542,7 +557,9 @@ def test_v41_hf_published_checkpoint_fusion_and_native_roundtrip(
     ids = torch.tensor([[3, 5, 7, 11]])
     torch.testing.assert_close(restored(ids).logits, model(ids).logits, rtol=0, atol=0)
     restored.save_pretrained(tmp_path)
-    loaded = DeepseekV41ForCausalLM.from_pretrained(tmp_path).eval()
+    loaded = DeepseekV41ForCausalLM.from_pretrained(
+        tmp_path, distributed_config=MappingProxyType({"tp_size": 1})
+    ).eval()
     torch.testing.assert_close(loaded(ids).logits, restored(ids).logits, rtol=0, atol=0)
     unsupported = dict(published)
     prefix = "model.layers.0.ffn.experts."
@@ -643,7 +660,9 @@ def _v41_weighted_dispatch_job(rank, world_size, *, prepare_only=False):
                     )
                     owned = slice(rank * 2, (rank + 1) * 2)
                     for name in ("gate_up_proj", "down_proj"):
-                        actual_grad = getattr(local, name).grad.to_local()
+                        local_grad = getattr(local, name).grad
+                        assert local_grad is not None, f"Rank {rank} has no gradient for {name}"
+                        actual_grad = local_grad.to_local()
                         expected_grad = getattr(reference, name).grad[owned]
                         torch.testing.assert_close(
                             actual_grad, expected_grad, rtol=grad_rtol, atol=grad_atol
@@ -722,7 +741,10 @@ def test_v41_indexer_never_reintroduces_excluded_candidates(monkeypatch):
     def check_selected(module, args, output):
         state = args[2]
         selected = state["topk"][0] - args[0].shape[1]
-        allowed = state["candidates"][0].gather(-1, selected.clamp_min(0))
+        blocks = state["candidates"][0]
+        assert blocks.shape == (*selected.shape[:2], 1)
+        assert not state["index_key"][0].requires_grad
+        allowed = selected == blocks
         assert ((selected < 0) | allowed).all()
         assert (selected[:, -1] >= 0).sum() == 1
         observed.append(True)
@@ -734,6 +756,8 @@ def test_v41_indexer_never_reintroduces_excluded_candidates(monkeypatch):
 
     def bounded_scores(equation, *args, **kwargs):
         result = original_einsum(equation, *args, **kwargs)
+        if equation == "bshd,bstd->bsht":
+            assert args[1].numel() <= 32, "Unbounded selected-key gather"
         if equation.endswith("->bsht"):
             assert result.numel() <= 32, "Unbounded indexer scores"
         return result
@@ -761,10 +785,140 @@ def test_v41_embedding_prompt_continues_with_generated_ids(ratio):
     torch.testing.assert_close(actual, expected)
 
 
-@pytest.mark.parametrize("invalid", ["window", "map"])
-def test_v41_refuses_invalid_window_and_fractional_token_map(invalid):
-    values = (
-        {"sliding_window": 0} if invalid == "window" else {"engram_token_map": [3.5, *range(1, 31)]}
-    )
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"sliding_window": 0},
+        {"engram_token_map": [3.5, *range(1, 31)]},
+        {"engram_pad_token_id": -1},
+        {"engram_pad_token_id": 31},
+        {"engram_pad_token_id": 1.5},
+        {"candidate_block_size": 0},
+    ],
+)
+def test_v41_refuses_invalid_text_config(invalid):
     with pytest.raises(ValueError):
-        DeepseekV41ForCausalLM(_tiny_hf_config(0, **values))
+        DeepseekV41ForCausalLM(_tiny_hf_config(**invalid))
+
+
+def test_v41_native_config_overrides(tmp_path):
+    _tiny_hf_config().save_pretrained(tmp_path)
+    with pytest.raises(ValueError):
+        DeepseekV41Config.from_pretrained(tmp_path, sliding_window=0)
+    loaded, unused = DeepseekV41Config.from_pretrained(
+        tmp_path, engram_layer_ids=[], engram_num_embeddings=[], unused=2, return_unused_kwargs=True
+    )
+    assert "layers.*.engram" not in loaded.base_model_fsdp_plan
+    assert unused == {"unused": 2}
+
+
+def test_v41_configured_output_attentions():
+    model = DeepseekV41ForCausalLM(_tiny_hf_config(output_attentions=True))
+    ids = torch.tensor([[3, 5]])
+    with pytest.raises(NotImplementedError):
+        model(ids)
+    assert model(ids, output_attentions=False).logits.shape[:2] == ids.shape
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_v41_checkpoint_refuses_packed_router(native):
+    if native:
+        with pytest.raises(ValueError):
+            DeepseekV41ForCausalLM(
+                _tiny_hf_config(checkpoint_quantized_projections=["model.layers.0.ffn.gate"])
+            )
+        return
+    model = DeepseekV41ForCausalLM(_tiny_hf_config())
+    source = model.state_dict()
+    key = "model.layers.0.ffn.gate.weight"
+    source[key] = source[key].to(torch.float8_e4m3fn)
+    source[key.removesuffix("weight") + "scale"] = torch.ones(1, 1)
+    with pytest.raises(ValueError):
+        DeepseekV41ForCausalLM.from_checkpoint(model.config, source)
+
+
+def test_v41_sparse_attention_bounds_saved_and_recomputed_activations(monkeypatch):
+    query = torch.randn(1, 7, 2, 8, requires_grad=True)
+    kv = torch.randn(1, 7, 8, requires_grad=True)
+    sink = torch.randn(2, requires_grad=True)
+    indices = torch.randint(-1, 7, (1, 7, 3))
+    indices[:, 0] = -1
+    upstream = torch.randn_like(query)
+    expected = math_module.sparse_attention(query, kv, sink, indices)
+    gradients = torch.autograd.grad(expected, (query, kv, sink), upstream)
+    budget = 48
+    monkeypatch.setattr(math_module, "_SPARSE_ATTENTION_ELEMENTS", budget, raising=False)
+    original = torch.einsum
+
+    def bounded(equation, *args):
+        if equation == "bshd,bskd->bshk":
+            assert args[1].numel() <= budget
+        return original(equation, *args)
+
+    monkeypatch.setattr(torch, "einsum", bounded)
+    saved = []
+
+    def pack(tensor):
+        saved.append(tensor.untyped_storage().data_ptr())
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda value: value):
+        actual = math_module.sparse_attention(query, kv, sink, indices)
+    inputs = (query, kv, sink, indices)
+    assert set(saved) <= {0, *(v.untyped_storage().data_ptr() for v in inputs)}
+    torch.testing.assert_close(actual, expected)
+    for grad, reference in zip(
+        torch.autograd.grad(actual, inputs[:3], upstream), gradients, strict=True
+    ):
+        torch.testing.assert_close(grad, reference)
+
+
+def test_v41_cache_prefill_snapshot_failure_is_retryable():
+    model = DeepseekV41ForCausalLM(_tiny_hf_config()).model
+    ids = torch.tensor([[3, 5, 7]])
+    mask = torch.ones_like(ids, dtype=torch.bool)
+    cache = DeepseekV41RecomputeCache()
+
+    class FailMaskClone(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func == torch.ops.aten.clone.default and args[0].data_ptr() == mask.data_ptr():
+                raise torch.OutOfMemoryError
+            return func(*args, **(kwargs or {}))
+
+    with FailMaskClone(), pytest.raises(torch.OutOfMemoryError):
+        model(ids, attention_mask=mask, past_key_values=cache, use_cache=True)
+    assert cache.get_seq_length() == 0
+    retried = model(ids, past_key_values=cache, use_cache=True)
+    assert retried.past_key_values.get_seq_length() == ids.shape[1]
+
+
+def test_v41_floating_checkpoint_owns_one_copy_per_large_tensor():
+    model = DeepseekV41ForCausalLM(_tiny_hf_config())
+    source = model.state_dict()
+    large = [
+        name
+        for name in source
+        if name.endswith(("gate_up_proj", "down_proj", "engram.embed.weight"))
+    ]
+    shapes = {source[name].shape for name in large}
+    storage = set()
+
+    class CountDestinations(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            result = func(*args, **(kwargs or {}))
+            if (
+                isinstance(result, torch.Tensor)
+                and not result.is_meta
+                and result.dtype == torch.bfloat16
+                and result.shape in shapes
+            ):
+                storage.add(result.untyped_storage())
+            return result
+
+    with CountDestinations():
+        restored = DeepseekV41ForCausalLM.from_checkpoint(
+            model.config, source, dtype=torch.bfloat16
+        )
+    assert len(storage) == len(large)
+    for name in large:
+        torch.testing.assert_close(restored.get_parameter(name), source[name].bfloat16())

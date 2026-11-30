@@ -223,6 +223,7 @@ class DeepseekV41PreTrainedModel(PreTrainedModel):
             distributed = getattr(config, "distributed_config", None)
         if isinstance(distributed, Mapping):
             distributed = DistributedConfig.from_dict(dict(distributed))
+            kwargs["distributed_config"] = distributed
         ep_size = getattr(distributed, "ep_size", None)
         if ep_size is not None and ep_size > 1:
             raise ValueError(
@@ -301,6 +302,8 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
             }
             if unsupported:
                 raise ValueError(f"Unsupported V4.1 text inputs: {sorted(unsupported)}")
+        if output_attentions is None:
+            output_attentions = self.config.output_attentions
         if output_attentions:
             raise NotImplementedError(
                 "V4.1 sparse attention probabilities are not returned by this text interface."
@@ -339,7 +342,8 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
             assert cache is not None
             if cache.inputs_embeds is not None and input_ids is not None:
                 # HF continues an embedding prompt with sampled token IDs.
-                inputs_embeds, input_ids = self.embed(input_ids), None
+                inputs_embeds = self.embed(input_ids).to(cache.inputs_embeds.device)
+                input_ids = None
             if (input_ids is None) != (cache.input_ids is None):
                 raise ValueError("Cached input_ids and inputs_embeds modes cannot be mixed.")
             if input_ids is not None:
@@ -389,6 +393,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         if use_cache:
             cache = cache if cache is not None else DeepseekV41RecomputeCache()
             # Initial inputs belong to the caller; concatenated continuation storage is ours.
+            snapshots = {}
             for name, value in (
                 ("input_ids", input_ids),
                 ("inputs_embeds", inputs_embeds),
@@ -398,6 +403,8 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
                 saved = None if value is None else value.detach()
                 if saved is not None and (not prefix_length or value is caller_mask):
                     saved = saved.clone()
+                snapshots[name] = saved
+            for name, saved in snapshots.items():
                 setattr(cache, name, saved)
         else:
             cache = None
@@ -488,14 +495,12 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel, GenerationMixin):
         loss = None
         if labels is not None:
             full_logits = self.lm_head(hidden).float()
-            loss = F.cross_entropy(
-                full_logits.reshape(-1, self.config.vocab_size),
-                F.pad(labels[:, 1:], (0, 1), value=-100).reshape(-1),
-                ignore_index=-100,
-                reduction="mean" if num_items_in_batch is None else "sum",
+            loss = self.loss_function(
+                logits=full_logits,
+                labels=labels,
+                vocab_size=self.config.vocab_size,
+                num_items_in_batch=num_items_in_batch,
             )
-            if num_items_in_batch is not None:
-                loss = loss / num_items_in_batch
             logits = full_logits[:, selection]
         else:
             logits = self.lm_head(hidden[:, selection]).float()

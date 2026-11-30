@@ -24,10 +24,13 @@ import math
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 
 from .moe import _fp8_inputs
 
 __all__ = []
+
+_SPARSE_ATTENTION_ELEMENTS = 8 * 1024 * 1024
 
 
 def fp4_inputs(value, group_size=32, e4m3_scale=False):
@@ -175,11 +178,32 @@ def select_candidates(scores, lengths, topk, block_size):
         torch.arange(blocked.shape[-1], device=scores.device) == newest, torch.inf
     )
     values, indices = blocked.topk(min(topk, blocked.shape[-1]), -1)
-    keep = torch.zeros_like(blocked, dtype=torch.bool).scatter(-1, indices, values > -torch.inf)
-    return keep.repeat_interleave(block_size, -1)[..., :width]
+    return indices.masked_fill(values == -torch.inf, -1)
 
 
 def sparse_attention(query, kv, sink, indices):
+    batch, sequence, heads, width = query.shape
+    chunk = max(
+        1, _SPARSE_ATTENTION_ELEMENTS // max(1, batch * indices.shape[-1] * max(heads, width))
+    )
+    if sequence <= chunk:
+        return _sparse_attention_tile(query, kv, sink, indices)
+    output = []
+    repair = torch.is_grad_enabled() and any(t.requires_grad for t in (query, kv, sink))
+    for start in range(0, sequence, chunk):
+        args = (query[:, start : start + chunk], kv, sink, indices[:, start : start + chunk])
+        # Recompute gathered keys in backward instead of saving one gather for every tile.
+        if repair:
+            tile = checkpoint(
+                _sparse_attention_tile, *args, use_reentrant=False, preserve_rng_state=False
+            )
+        else:
+            tile = _sparse_attention_tile(*args)
+        output.append(tile)
+    return torch.cat(output, dim=1)
+
+
+def _sparse_attention_tile(query, kv, sink, indices):
     selected = kv[torch.arange(kv.shape[0], device=kv.device)[:, None, None], indices.clamp_min(0)]
     with torch.autocast(query.device.type, enabled=False):
         selected = selected.float()

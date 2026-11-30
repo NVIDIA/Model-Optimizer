@@ -78,6 +78,8 @@ def load_published_text_checkpoint(
         scale = canonical.get(scale_name) if name.endswith("weight") else None
         if scale is not None:
             consumed.add(scale_name)
+        if name.endswith(".ffn.gate.weight") and scale is not None:
+            raise ValueError("V4.1 router weights must be floating and unquantized.")
         if table and weight.dtype == torch.float8_e4m3fn:
             if weight.shape != shape or scale is None or scale.shape != (shape[0], shape[1] // 32):
                 raise ValueError(
@@ -115,11 +117,11 @@ def load_published_text_checkpoint(
         fused = re.fullmatch(r"(.+\.experts)\.(gate_up_proj|down_proj)", name)
         if fused:
             prefix, projection = fused.groups()
-            value = torch.empty(parameter.shape, device=target_device, dtype=dtype)
             if name in canonical:
                 native, _ = read(name, parameter.shape)
-                value.copy_(native.to(device=target_device, dtype=dtype))
+                value = native.detach().to(device=target_device, dtype=dtype, copy=True)
             else:
+                value = torch.empty(parameter.shape, device=target_device, dtype=dtype)
                 for expert in range(parameter.shape[0]):
                     if projection == "gate_up_proj":
                         width = config.moe_intermediate_size
@@ -131,8 +133,8 @@ def load_published_text_checkpoint(
                             raise ValueError(
                                 "Fusing source experts requires matching gate/up activation precision."
                             )
-                        value[expert, :width].copy_(gate.to(device=target_device, dtype=dtype))
-                        value[expert, width:].copy_(up.to(device=target_device, dtype=dtype))
+                        value[expert, :width].copy_(gate)
+                        value[expert, width:].copy_(up)
                         if q_gate:
                             quantized.extend((f"{prefix}.{expert}.w1", f"{prefix}.{expert}.w3"))
                     else:
@@ -140,7 +142,7 @@ def load_published_text_checkpoint(
                             f"{prefix}.{expert}.w2.weight",
                             (config.hidden_size, config.moe_intermediate_size),
                         )
-                        value[expert].copy_(down.to(device=target_device, dtype=dtype))
+                        value[expert].copy_(down)
                         if q_down:
                             quantized.append(f"{prefix}.{expert}.w2")
             decoded[name] = value
@@ -160,10 +162,8 @@ def load_published_text_checkpoint(
                 # The row decoder already owns the final destination allocation.
                 decoded[name] = value.detach()
             else:
-                decoded[name] = (
-                    value.to(device=target_device, dtype=torch.float32 if fp32 else dtype)
-                    .detach()
-                    .clone()
+                decoded[name] = value.detach().to(
+                    device=target_device, dtype=torch.float32 if fp32 else dtype, copy=True
                 )
             if rounded and name != shared:
                 quantized.append(name.removesuffix(".weight"))

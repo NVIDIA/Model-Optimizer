@@ -77,6 +77,13 @@ class V41NgramHash(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.config = config
+        pad_id = config.engram_pad_token_id
+        if (
+            not isinstance(pad_id, Integral)
+            or isinstance(pad_id, bool)
+            or not 0 <= pad_id < config.vocab_size
+        ):
+            raise ValueError("Engram padding requires an integer token ID in the vocabulary.")
         primes, offsets, used = [], [], set()
         for row_count in config.engram_num_embeddings:
             layer, sizes = [], []

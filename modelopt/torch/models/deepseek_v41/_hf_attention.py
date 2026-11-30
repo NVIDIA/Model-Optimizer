@@ -86,6 +86,7 @@ class V41Indexer(nn.Module):
             self.wk = V41Linear(config.head_dim, config.index_head_dim)
             self.k_norm = V41RMSNorm(config.index_head_dim, config.rms_norm_eps)
 
+    @torch.no_grad()
     def forward(self, hidden_states, query_latent, latent, positions, ratio, offset, state, layout):
         count = hidden_states.shape[1] // ratio
         _, compressed_positions, lengths, compressed_valid = layout
@@ -114,47 +115,49 @@ class V41Indexer(nn.Module):
         if consuming and "candidates" not in state:
             raise ValueError("Candidate source must run before a candidate-filtered indexer.")
         candidates = state["candidates"][0] if consuming else None
+        block_size = min(count, self.config.candidate_block_size) if (source or consuming) else 1
         if source:
+            num_blocks = min(
+                self.config.candidate_topk_blocks, (count + block_size - 1) // block_size
+            )
             state["candidates"] = (
                 torch.empty(
-                    hidden_states.shape[0],
-                    hidden_states.shape[1],
-                    count,
-                    dtype=torch.bool,
+                    (*hidden_states.shape[:2], num_blocks),
                     device=hidden_states.device,
+                    dtype=torch.long,
                 ),
             )
-        key_count = (
-            min(count, self.config.candidate_topk_blocks * self.config.candidate_block_size)
-            if consuming
-            else count
-        )
-        # Bound both the per-head product and the global-coordinate score tile.
-        chunk = max(
-            1,
-            _INDEX_SCORE_ELEMENTS
-            // (hidden_states.shape[0] * max(count, self.config.index_n_heads * key_count)),
-        )
+        # Consumers gather one key vector per selected slot in addition to the per-head scores.
+        if candidates is None:
+            tile_width = self.config.index_n_heads * count
+        else:
+            key_count = candidates.shape[-1] * block_size
+            tile_width = max(
+                count + 1, key_count * max(self.config.index_n_heads, self.config.index_head_dim)
+            )
+            offsets = torch.arange(block_size, device=hidden_states.device)
+        chunk = max(1, _INDEX_SCORE_ELEMENTS // (hidden_states.shape[0] * tile_width))
         result = torch.empty(
             *hidden_states.shape[:2],
             min(self.config.index_topk, count),
             device=hidden_states.device,
             dtype=torch.long,
         )
-        # Only discrete top-k indices escape this block; no score gradient is
-        # consumed. Keeping a per-tile autograd graph would retain the full S²H
-        # activation set despite bounded forward allocations.
-        with torch.no_grad(), torch.autocast(query.device.type, enabled=False):
+        with torch.autocast(query.device.type, enabled=False):
             key = state["index_key"][0].float()
             for start in range(0, hidden_states.shape[1], chunk):
                 stop = min(start + chunk, hidden_states.shape[1])
                 if candidates is not None:
-                    candidate_mask = candidates[:, start:stop]
-                    selected = (
-                        candidate_mask.to(torch.uint8).topk(key_count, -1, sorted=False).indices
-                    )
+                    blocks = candidates[:, start:stop]
+                    selected = (blocks.unsqueeze(-1) * block_size + offsets).flatten(-2)
+                    # One extra global score slot absorbs invalid blocks and the partial tail.
+                    selected = torch.where((selected >= 0) & (selected < count), selected, count)
                     selected_keys = key.gather(
-                        1, selected.flatten(1).unsqueeze(-1).expand(-1, -1, key.shape[-1])
+                        1,
+                        selected.clamp_max(count - 1)
+                        .flatten(1)
+                        .unsqueeze(-1)
+                        .expand(-1, -1, key.shape[-1]),
                     )
                     selected_keys = selected_keys.unflatten(1, (stop - start, key_count))
                     products = torch.einsum(
@@ -164,12 +167,10 @@ class V41Indexer(nn.Module):
                     products = torch.einsum("bshd,btd->bsht", query[:, start:stop].float(), key)
                 scores = (products.relu() * weights[:, start:stop].unsqueeze(-1)).sum(2)
                 if candidates is not None:
-                    scores = scores.masked_fill(~candidate_mask.gather(-1, selected), -torch.inf)
-                    # Preserve global top-k coordinates, including tie behavior,
-                    # without constructing per-head products for excluded keys.
-                    scores = scores.new_full((*scores.shape[:2], count), -torch.inf).scatter_(
+                    # Preserve global top-k coordinates and tie behavior for excluded keys.
+                    scores = scores.new_full((*scores.shape[:2], count + 1), -torch.inf).scatter_(
                         -1, selected, scores
-                    )
+                    )[..., :count]
                 scores.masked_fill_(
                     torch.arange(count, device=scores.device) >= lengths[:, start:stop], -torch.inf
                 )
@@ -179,7 +180,7 @@ class V41Indexer(nn.Module):
                         scores,
                         lengths[:, start:stop],
                         self.config.candidate_topk_blocks,
-                        self.config.candidate_block_size,
+                        block_size,
                     )
                 indices = scores.topk(result.shape[-1], -1, sorted=False).indices.sort(-1).values
                 result[:, start:stop] = torch.where(

@@ -24,6 +24,15 @@ boundaries. It must not inherit this per-expert layout for generic MoE rewrites.
 
 from ..specs import BypassSpec, EPSpec, ModelSpec, MoESpec, register
 
+
+class _StandaloneMoESpec(MoESpec):
+    def expert_linear_names_for(self, module, fused=None):
+        # The LM shares the model_type, but its experts are fused before quantization.
+        if self.matches(module):
+            return super().expert_linear_names_for(module, fused)
+        return None
+
+
 register(
     ModelSpec(
         model_type="deepseek_v41",
@@ -34,7 +43,7 @@ register(
             feedforward_names=("ffn",),
             batch_packed_documents=False,
         ),
-        moe_spec=MoESpec(
+        moe_spec=_StandaloneMoESpec(
             block_names=("DeepseekV41MoE",),
             expert_linear_names=("w1", "w2", "w3"),
             gate_up_pair=("w1", "w3"),

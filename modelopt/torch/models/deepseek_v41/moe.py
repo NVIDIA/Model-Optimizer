@@ -173,7 +173,9 @@ def _decode_weight(weight, scale, shape):
         )
         packed = weight.view(torch.uint8).long()
         values = torch.stack((table[packed & 15], table[packed >> 4]), -1).flatten(-2)
-        return values * scale.float().repeat_interleave(32, -1), True
+        return values * scale.to(device=weight.device, dtype=torch.float32).repeat_interleave(
+            32, -1
+        ), True
     if weight.shape != shape:
         raise ValueError(
             f"Invalid V4.1 weight shape {tuple(weight.shape)}; expected {tuple(shape)}."
@@ -189,7 +191,7 @@ def _decode_weight(weight, scale, shape):
         # Splitting each logical dimension is explicitly a view, including
         # noncontiguous source layouts; in-place scaling updates returned values.
         blocks = values.unflatten(0, (expected[0], 32)).unflatten(-1, (expected[1], 32))
-        blocks.mul_(scale.float()[:, None, :, None])
+        blocks.mul_(scale.to(device=weight.device, dtype=torch.float32)[:, None, :, None])
         return values[: shape[0], : shape[1]], True
     if scale is not None or weight.dtype not in (
         torch.float16,
@@ -237,12 +239,20 @@ class DeepseekV41MoE(nn.Module):
         flat = hidden_states.reshape(-1, self.config.hidden_size)
         weights, indices = self.gate(flat, None if image_mask is None else image_mask.reshape(-1))
         result = torch.zeros_like(flat, dtype=torch.float32)
-        for index, expert in enumerate(self.experts):
-            tokens, slots = torch.where(indices == index)
-            if not tokens.numel():
-                continue
-            values = expert(flat[tokens], weights[tokens, slots, None])
-            result = result.index_add(0, tokens, values.float())
+        # The standalone PTQ path calls individual linears. Transfer all expert boundaries
+        # once so selecting each expert's tokens does not synchronize the device.
+        expert_ids, order = indices.flatten().sort(stable=True)
+        ends = torch.searchsorted(
+            expert_ids, torch.arange(1, self.num_experts + 1, device=indices.device)
+        ).tolist()
+        start = 0
+        for expert, end in zip(self.experts, ends, strict=True):
+            if end != start:
+                assignments = order[start:end]
+                tokens = assignments // indices.shape[-1]
+                values = expert(flat[tokens], weights.flatten()[assignments, None])
+                result.index_add_(0, tokens, values.float())
+            start = end
         result = result + self.shared_experts(flat).float()
         return result.to(hidden_states.dtype).reshape_as(hidden_states)
 
@@ -291,7 +301,7 @@ class DeepseekV41MoE(nn.Module):
                     quantized.setdefault(owner, set()).add(projection)
             else:
                 value, _ = _decode_weight(raw, None, parameter.shape)
-            decoded[name] = value.to(device=device, dtype=target_dtype).detach().clone()
+            decoded[name] = value.detach().to(device=device, dtype=target_dtype, copy=True)
         extra = {key for key in state_dict if key.startswith(prefix)} - expected
         if extra:
             raise ValueError(f"Unexpected V4.1 MoE checkpoint keys: {sorted(extra)}")

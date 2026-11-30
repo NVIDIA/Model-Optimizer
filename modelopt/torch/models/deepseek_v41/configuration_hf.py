@@ -143,6 +143,17 @@ class DeepseekV41Config(PreTrainedConfig):
         values.setdefault("pad_token_id", 2)
         values.setdefault("experts_implementation", "eager")
         super().__init__(**values)
+        self._refresh_text_architecture()
+
+    @classmethod
+    def from_dict(cls, config_dict, **kwargs):
+        """Validate native overrides and rebuild the placement plan after HF applies them."""
+        return_unused = kwargs.pop("return_unused_kwargs", False)
+        config, unused = super().from_dict(config_dict, return_unused_kwargs=True, **kwargs)
+        config._refresh_text_architecture()
+        return (config, unused) if return_unused else config
+
+    def _refresh_text_architecture(self):
         self._validate_text_architecture()
         self.base_model_fsdp_plan = dict(type(self).base_model_fsdp_plan)
         for name, layer_ids in (
@@ -163,6 +174,8 @@ class DeepseekV41Config(PreTrainedConfig):
                 self.base_model_fsdp_plan[f"layers.*.{name}"] = "free_full_weight"
 
     def _validate_text_architecture(self):
+        if any(path.endswith(".ffn.gate") for path in self.checkpoint_quantized_projections):
+            raise ValueError("V4.1 router weights must be floating and unquantized.")
         if self.sliding_window <= 0:
             raise ValueError("V4.1 sliding_window must be positive.")
         if (
@@ -179,6 +192,8 @@ class DeepseekV41Config(PreTrainedConfig):
             raise ValueError("Invalid V4.1 rotary pairs or output projection groups.")
         if len(self.compress_ratios) < self.num_hidden_layers:
             raise ValueError("V4.1 compress_ratios must cover all backbone layers.")
+        if self.candidate_source_layer_id >= 0 and self.candidate_block_size <= 0:
+            raise ValueError("V4.1 candidate block size must be positive.")
         kv_owner = index_owner = None
         for layer in range(self.num_hidden_layers):
             ratio = self.compress_ratios[layer]
