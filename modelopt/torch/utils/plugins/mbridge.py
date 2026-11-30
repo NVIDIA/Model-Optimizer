@@ -14,6 +14,7 @@
 # limitations under the License.
 """Megatron-Bridge plugins for using with Model-Optimizer."""
 
+import contextlib
 import hashlib
 import os
 import re
@@ -29,18 +30,18 @@ from megatron.bridge.models.hybrid.hybrid_provider import (
     transformer_engine_hybrid_stack_spec,
 )
 from megatron.bridge.training.checkpointing import _load_model_weights_from_checkpoint
-from megatron.bridge.training.post_training.checkpointing import (
-    _get_modelopt_checkpoint_path,
-    has_modelopt_state,
-)
+from megatron.bridge.training.state import TrainState
 from megatron.bridge.training.utils.checkpoint_utils import (
     TRACKER_PREFIX,
     checkpoint_exists,
     file_exists,
+    get_checkpoint_name,
     get_checkpoint_tracker_filename,
     get_checkpoint_train_state_filename,
+    is_checkpoint_iteration_directory,
 )
 from megatron.bridge.utils.instantiate_utils import register_allowed_target_prefix
+from megatron.core import dist_checkpointing
 from megatron.core.models.gpt import GPTModel
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
@@ -318,50 +319,81 @@ def _alike(label: str, fn):
     return dist.all_reduce(label, fn, combine=alike)
 
 
-def _tracker(megatron_path: str) -> tuple | None:
-    """This rank's own read of the tracker Megatron-Bridge resumes ``megatron_path`` from, parsed."""
-    if not megatron_path or not os.path.isdir(megatron_path):
-        return None
-    # Megatron-Bridge's own tracker it reads on rank 0 only, and broadcasts.
-    if file_exists(get_checkpoint_train_state_filename(megatron_path, prefix=TRACKER_PREFIX)):
-        return ("train_state",)
-    # A legacy one each rank reads and parses itself, then all-reduces the iteration.
-    legacy = get_checkpoint_tracker_filename(megatron_path)
-    if not file_exists(legacy):
-        return ("none",)
+def _tracker(megatron_path: str) -> tuple[int, bool]:
+    """``(iteration, release)`` of the tracker at ``megatron_path``, read by this rank alone.
+
+    As Megatron-Bridge parses it (``-1`` without one), but without its collectives: it reads
+    ``latest_train_state.pt`` on rank 0 and broadcasts it, and all-reduces a legacy iteration.
+    """
+    load: Any = torch.load
     open_file: Any = open
     if MultiStorageClientFeature.is_enabled():
-        open_file = MultiStorageClientFeature.import_package().open
+        msc = MultiStorageClientFeature.import_package()
+        load, open_file = msc.torch.load, msc.open
+    train_state = get_checkpoint_train_state_filename(megatron_path, prefix=TRACKER_PREFIX)
+    if file_exists(train_state):
+        state = TrainState()
+        state.load_state_dict(load(train_state, map_location="cpu", weights_only=True))
+        return state.step, False
+    legacy = get_checkpoint_tracker_filename(megatron_path)
+    if not file_exists(legacy):
+        return -1, False
     with open_file(legacy) as f:
         text = f.read().strip()
     if text == "release":
-        return ("legacy", 0, True)
+        return 0, True
     if not text.isdigit() or int(text) <= 0:
         raise ValueError(f"{legacy} holds no checkpoint iteration: {text!r}.")
-    return ("legacy", int(text), False)
+    return int(text), False
+
+
+def _local_checkpoint_path(megatron_path: str, ckpt_step: int | None = None) -> str:
+    """Megatron-Bridge's ``_get_modelopt_checkpoint_path``, from this rank's own reads only."""
+    if (
+        not megatron_path
+        or not os.path.isdir(megatron_path)
+        or is_checkpoint_iteration_directory(megatron_path)
+    ):
+        return megatron_path
+    if ckpt_step is not None:
+        path = get_checkpoint_name(megatron_path, ckpt_step, release=False)
+        if not file_exists(path):
+            raise FileNotFoundError(f"ckpt_step={ckpt_step}: {path} does not exist.")
+        return path
+    iteration, release = _tracker(megatron_path)
+    if iteration >= 0 or release:
+        return get_checkpoint_name(megatron_path, iteration, release)
+    # No tracker: the iter_* directory with the latest iteration, else the root.
+    latest, folder = -1, None
+    with contextlib.suppress(OSError):
+        for name in sorted(os.listdir(megatron_path)):
+            if name.startswith("iter_") and os.path.isdir(os.path.join(megatron_path, name)):
+                with contextlib.suppress(Exception):
+                    state = dist_checkpointing.load_common_state_dict(
+                        os.path.join(megatron_path, name)
+                    )
+                    if state is not None and state.get("iteration", 0) > latest:
+                        latest, folder = state.get("iteration", 0), name
+    return os.path.join(megatron_path, folder) if folder else megatron_path
 
 
 def _resolved_alike(label: str, megatron_path: str, ckpt_step: int | None = None) -> str:
-    """The checkpoint Megatron-Bridge resolves at ``megatron_path``, the same on every rank.
+    """The checkpoint Megatron-Bridge resumes at ``megatron_path``, resolved once, alike on every rank.
 
-    Every rank first reads and parses the tracker itself, and the ranks agree on it, so that none
-    fails alone, or reads another tracker, before Megatron-Bridge's resolver reduces what it read.
-    The resolver runs outside :func:`_alike`'s gather; a failure there is then raised on every rank.
+    Each rank resolves it from its own reads of the tracker (no collective), and the ranks agree on
+    the result: one that can't read or parse the tracker, or resolves another checkpoint, raises on
+    every rank. Every later step takes this path, rather than resolving the (mutable) tracker again.
     """
-    if ckpt_step is None:
-        _alike(f"{label}: its tracker", lambda: _tracker(megatron_path))
-    resolved: list[Any] = []
-    try:
-        resolved.append(_get_modelopt_checkpoint_path(megatron_path, ckpt_step))
-    except Exception as e:
-        resolved.append(e)
+    return _alike(label, lambda: _local_checkpoint_path(megatron_path, ckpt_step))
 
-    def agreed() -> str:
-        if isinstance(resolved[0], Exception):
-            raise resolved[0]
-        return resolved[0]
 
-    return _alike(label, agreed)
+def _has_modelopt_state_at(checkpoint_path: str) -> bool:
+    """Megatron-Bridge's ``has_modelopt_state`` for an already resolved ``checkpoint_path``."""
+    modelopt_state = os.path.join(checkpoint_path, "modelopt_state")
+    if not os.path.isdir(modelopt_state):
+        return False
+    modes = dist_checkpointing.load_common_state_dict(modelopt_state)["modelopt_state_dict"]
+    return any(mode[0] != "kd_loss" for mode in modes)
 
 
 def read_megatron_checkpoint_layout(
@@ -450,7 +482,6 @@ def load_modelopt_megatron_checkpoint(
         )
 
     # Restore the ModelOpt state before loading weights.
-    # has_modelopt_state resolves the latest iter_* directory
     chunks = unwrap_model(model)
     # Megatron-Bridge's restore skips a converted model (e.g. sparsified, or loaded into before), so
     # every rank must take the same branch below: a mix raises on all.
@@ -472,7 +503,7 @@ def load_modelopt_megatron_checkpoint(
         quantizer_tensors = any("_quantizer." in key for key in checkpoint_keys)
         if _alike(
             f"Whether {checkpoint_path} has ModelOpt state",
-            lambda: has_modelopt_state(megatron_path),
+            lambda: _has_modelopt_state_at(checkpoint_path),
         ):
             if quantizer_tensors and converted and not has_quantizers:
                 # Megatron-Bridge's restore skips it, so the loader would ignore the quantizer

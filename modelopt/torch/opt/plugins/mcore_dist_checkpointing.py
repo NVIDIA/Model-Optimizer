@@ -185,6 +185,14 @@ def _load_sharded_extra_state(
     return extra_state_dicts
 
 
+def _no_state_for(checkpoint_keys: list[str]) -> ValueError:
+    return ValueError(
+        f"This checkpoint has GGML pins for {', '.join(checkpoint_keys)} but no ModelOpt state to "
+        "restore them with (its saved extra state is missing or not ModelOpt's): its saved state "
+        "is inconsistent."
+    )
+
+
 def _load_extra_state_from_sharded_checkpoint(
     model: torch.nn.Module,
     checkpoint_name: str | Path,
@@ -213,6 +221,20 @@ def _load_extra_state_from_sharded_checkpoint(
     )
 
     def set_extra_state():
+        # Saved pins would load without the state that restores them, also when every peer lacks
+        # it alike: rejected before any module restores its state.
+        for name, module in model.named_modules():
+            keys = [
+                f"{name}._extra_state{i or ''}" for i in range(getattr(module, "num_gemms", 1) or 1)
+            ]
+            if lacking := sorted(
+                checkpoint_key
+                for key in keys
+                if key in shards[0]
+                and not _is_zip(extra_state_dict_no_prefix.get(key))
+                and (checkpoint_key := shards[0][key].key.rsplit("._extra_state", 1)[0]) in pinned
+            ):
+                raise _no_state_for(lacking)
         model.load_state_dict(extra_state_dict_no_prefix, strict=False)
 
         # PyTorch load_state_dict calls set_extra_state only when the CLASS overrides it; modelopt registers it at
@@ -252,7 +274,8 @@ def _load_extra_state_from_sharded_checkpoint(
     # A pinned module no rank holds (e.g. a layer this model lacks) has nowhere to load: every rank
     # raises before any module restores its state.
     held = {shard.key.rsplit("._extra_state", 1)[0] for shard in shards[0].values()}
-    _check_pins_held(_pinned_module_keys([model], checkpoint_name, prefix), held)
+    pinned = _pinned_module_keys([model], checkpoint_name, prefix)
+    _check_pins_held(pinned, held)
     # Tells the modules whose sharded plan differs (grouped experts' _extra_state<i>) it's this pass.
     modules = [m for m in model.modules() if hasattr(m, "modelopt_set_extra_state_callbacks")]
     for module in modules:
@@ -378,13 +401,6 @@ def _read_checkpoint_layout(
             "that isn't quantized yet."
         )
 
-    def no_state_for(checkpoint_key):
-        return ValueError(
-            f"This checkpoint has GGML pins for {checkpoint_key} but no ModelOpt state to restore "
-            "them with (its saved extra state is missing or not ModelOpt's): its saved state is "
-            "inconsistent."
-        )
-
     def check_layouts():
         # Each module of this model where the checkpoint saves GGML pins must read them, or the
         # weight load has nowhere to put them.
@@ -440,7 +456,7 @@ def _read_checkpoint_layout(
                         # Its saved pins would load without the state that restores them (also
                         # when every peer skips it alike).
                         if pinned_here := sorted(checkpoint_keys & pinned):
-                            raise no_state_for(", ".join(pinned_here))
+                            raise _no_state_for(pinned_here)
                         continue
                     state = {}
                 else:

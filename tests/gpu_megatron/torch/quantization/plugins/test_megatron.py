@@ -2261,8 +2261,7 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
                 pytest.raises(ValueError, match="the ranks disagree"),
             ):
                 read_megatron_checkpoint_layout([target], weights)
-            # So does a tracker that rank 0 alone can't read (a directory) or parse, before
-            # Megatron-Bridge's resolver reduces what each rank read.
+            # So does a tracker that rank 0 alone can't read (a directory) or parse.
             garbled = tmp_path / "garbled_tracker.txt"
             if rank == 0:
                 garbled.write_text("iter_1")
@@ -2274,9 +2273,7 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
                         "get_checkpoint_tracker_filename",
                         lambda path, bad=str(tracker): bad if rank == 0 else tracker_of(path),
                     ),
-                    patch.object(
-                        mbridge, "_get_modelopt_checkpoint_path", side_effect=AssertionError
-                    ),
+                    patch.object(mbridge, "_read_checkpoint_layout", side_effect=AssertionError),
                     pytest.raises((ValueError, RuntimeError, OSError), match=match),
                 ):
                     read_megatron_checkpoint_layout([target], weights)
@@ -2293,6 +2290,32 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
                 with pytest.raises(ValueError, match="no buffers for"):
                     reject([target, unpinned], weights)
                 assert _rc0_layout_noted([target, other])
+            # A load keeps the checkpoint the ranks resolved, also once the tracker moves on (here
+            # to one with ModelOpt state): the weights-only one it resolved has none to restore.
+            _save(tmp_path / "weights" / "iter_0000002", source)
+            keys_of = mbridge._checkpoint_keys
+            tracker = Path(weights) / "latest_checkpointed_iteration.txt"
+
+            def moving_on(path):
+                torch.distributed.barrier()
+                if rank == 0:
+                    tracker.write_text("2")
+                torch.distributed.barrier()
+                return keys_of(path)
+
+            with (
+                patch.object(mbridge, "_checkpoint_keys", moving_on),
+                patch.object(mbridge, "restore_sharded_modelopt_state", side_effect=AssertionError),
+                patch.object(
+                    mbridge, "_load_model_weights_from_checkpoint", side_effect=AssertionError
+                ),
+                pytest.raises(RuntimeError, match="no restorable ModelOpt state"),
+            ):
+                load_modelopt_megatron_checkpoint([_create_rc0_target(size)], weights)
+            torch.distributed.barrier()
+            if rank == 0:
+                tracker.write_text("1")
+            torch.distributed.barrier()
             target = load_distributed_checkpoint(tmp_path / "weights" / "iter_0000001", target)
         else:
             # Into a converted model, the restore only reads the layout: it loads no state.
@@ -2420,12 +2443,15 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
             assert not state or "modelopt_swiglu_ggml_pins" in state
     whole = _whole_pinned_effective_weights(target, size, gated=True)
     _save(tmp_path / "migrated", target)
-    # A TP peer missing a module's state that its peer reads in the new layout: every rank raises.
-    with (
-        _replacing_extra_state("linear_fc1._extra_state", None, {1}),
-        pytest.raises((ValueError, RuntimeError), match="reads differently"),
-    ):
-        restore_sharded_modelopt_state([_create_rc0_target(size)], tmp_path / "migrated")
+    # Pinned state missing on a TP peer, or on both alike: every rank raises before any restores it.
+    for ranks in ({1}, {0, 1}):
+        fresh = _create_rc0_target(size)
+        with (
+            _replacing_extra_state("linear_fc1._extra_state", None, ranks),
+            patch.object(fresh, "load_state_dict", side_effect=AssertionError),
+            pytest.raises((ValueError, RuntimeError), match="no ModelOpt state"),
+        ):
+            restore_sharded_modelopt_state([fresh], tmp_path / "migrated")
     torch.distributed.barrier()
     destroy_model_parallel()
     initialize_for_megatron(tensor_model_parallel_size=1, seed=SEED)
