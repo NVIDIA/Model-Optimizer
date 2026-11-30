@@ -11,7 +11,8 @@ over the run — not `specdec_bench`'s `Average_AL` (see the last section).
 ## Prerequisites
 
 - vLLM 0.29.0 or later (`--per-request-spec-decode-metrics`); validated on 0.33.0.
-- AIPerf at commit `d1f80b6`; the 0.13.0 release has no built-in SPEED-Bench datasets:
+- AIPerf at commit `d1f80b6`, whose SPEED-Bench qualitative matches `specdec_bench`'s data
+  turn for turn; 0.14.0 resolves SPEED-Bench v1.1 instead, not yet compared:
   `pip install "aiperf @ git+https://github.com/ai-dynamo/aiperf@d1f80b6f04dd3b14f1c5afd955ef1ec7d26612a7"`
 - SPEED-Bench only: a Hugging Face token whose account accepted the gated `cais/hle` terms.
 
@@ -42,6 +43,9 @@ for line in open('.cache/aiperf/datasets/speed-bench/qualitative.jsonl'):
 print(dict(sorted(c.items())), sum(c.values()))"
 ```
 
+For `speed_bench_throughput_32k`, put `throughput_32k` in place of `qualitative` in both
+commands; its categories are the three entropy tiers.
+
 ## Step 2 — Serve
 
 ```bash
@@ -61,6 +65,8 @@ vllm serve <target> \
   7 draft tokens and `--max_seq_len 16384` (`max_num_seqs` = concurrency x draft
   tokens). Keep them when the result will sit next to `specdec_bench` numbers, and
   check that both logs report the same `GPU KV cache size`.
+- For `speed_bench_throughput_32k`, raise `--max-model-len` above its longest prompt
+  (about 32K tokens) plus `max_tokens`; 16384 rejects those requests.
 
 ## Step 3 — Run AIPerf
 
@@ -86,26 +92,9 @@ aiperf profile --model <served-model-name> --tokenizer <target> \
   the model's chat template reads (`reasoning_effort`, `enable_thinking`, ...).
 - Unset `HF_HUB_OFFLINE` and `TRANSFORMERS_OFFLINE` for the client: offline mode makes
   this AIPerf build fail to load the tokenizer, even from a local path.
-- Smoke test: SPEED-Bench rows are grouped by category, so the first K sessions of the
-  sequential sampler cover one category. Use `--dataset-sampling-strategy shuffle
-  --random-seed <s>`, derive the bounds from AIPerf's own sampler (below), and label
-  the run `coverage: subset`.
-
-```python
-import collections, json
-from aiperf.common import random_generator as rng
-from aiperf.dataset.dataset_samplers import ShuffleSampler
-
-rows = [json.loads(l) for l in open(".cache/aiperf/datasets/speed-bench/qualitative.jsonl")]
-rng.init(1)                                                 # --random-seed
-sampler = ShuffleSampler([r["question_id"] for r in rows])  # file order, as AIPerf passes it
-plan = {sampler.next_conversation_id() for _ in range(33)}  # --num-conversations
-counts = collections.Counter()
-for r in rows:
-    if r["question_id"] in plan:
-        counts[r["category"]] += len(r["messages"])
-print(dict(sorted(counts.items())), sum(counts.values()))   # sum = --request-count
-```
+- Smoke test: SPEED-Bench rows are grouped by category, so sample a few sessions with
+  `--dataset-sampling-strategy shuffle --random-seed <s> --num-conversations <k>` and no
+  `--request-count`. It checks the setup; do not publish it.
 
 ## Step 4 — Read the AL
 
@@ -143,23 +132,40 @@ python acceptance_results.py <run-dir> --manifest manifest.json --output accepta
 python acceptance_results.py <run-dir> --manifest manifest.json --output acceptance.json --publish  # prints the run URL
 ```
 
-Fill the manifest from the run as executed: `name`, `profile` (`speed-qualitative`,
-`speed-throughput-32k`, `gsm8k` or `mt-bench`, matching `--public-dataset`), `coverage`
-(`full` or `subset`), `dataset_revision`, `expected_categories` (requests per category
-after multi-turn expansion, Step 1), `model`, `model_revision`, `draft_model`,
-`draft_revision`, `method`, `draft_length`, `draft_topology` (`linear` enables the
-positional curves), `backend: vllm`, `runtime_version`, `aiperf_revision`,
-`btk_revision` (required; say "not used" when AIPerf runs directly), `gpu`,
-`gpu_count`, `concurrency`, `output_tokens`, `temperature`, `acceptance_mode: real`,
-`routing: real`, `ignore_eos: false`, `chat_template_args` (exactly the `chat_template_kwargs`
-sent), and the exact `server_command` and `client_command`.
+The manifest records the run as executed. For this stage's validation run (Qwen3-8B, an
+EAGLE3 drafter, SPEED-Bench qualitative, T=0):
 
+```json
+{
+  "name": "Qwen3-8B EAGLE3 SPEED qualitative T=0",
+  "profile": "speed-qualitative", "coverage": "full",
+  "dataset_revision": "nvidia/SPEED-Bench@487aa718444e816458d1a0a52bfce7a454285cf4",
+  "expected_categories": {"coding": 89, "humanities": 88, "math": 98, "multilingual": 80, "qa": 80, "rag": 105,
+                          "reasoning": 190, "roleplay": 158, "stem": 86, "summarization": 80, "writing": 84},
+  "model": "Qwen/Qwen3-8B", "model_revision": "<Hub commit>",
+  "draft_model": "RedHatAI/Qwen3-8B-speculator.eagle3", "draft_revision": "<Hub commit>",
+  "method": "eagle3", "draft_length": 7, "draft_topology": "linear",
+  "backend": "vllm", "runtime_version": "0.33.0",
+  "aiperf_revision": "d1f80b6f04dd3b14f1c5afd955ef1ec7d26612a7", "btk_revision": "not used",
+  "gpu": "NVIDIA GB300", "gpu_count": 1, "concurrency": 32, "output_tokens": 4096, "temperature": 0,
+  "acceptance_mode": "real", "routing": "real", "ignore_eos": false,
+  "chat_template_args": {"enable_thinking": true},
+  "server_command": "vllm serve Qwen/Qwen3-8B --speculative-config ...",
+  "client_command": "aiperf profile --model Qwen/Qwen3-8B ..."
+}
+```
+
+- `profile` matches `--public-dataset` (`speed-qualitative`, `speed-throughput-32k`,
+  `gsm8k` or `mt-bench`), and `coverage` is `full` or `subset`. `dataset_revision` is the
+  Hub dataset and revision AIPerf's loader pins; `expected_categories` counts requests per
+  category after multi-turn expansion (Step 1).
+- `draft_topology: linear` enables the positional curves. `btk_revision` is required but
+  names a tool this route does not use, so any note will do.
+- `chat_template_args` is exactly the `chat_template_kwargs` sent, and the two commands are
+  the full commands run, without credentials (`--api-key`, tokens).
 - `draft_model` must equal the `model` in `--speculative-config`. To serve a local
   copy under its Hub id, start `vllm serve` in a directory holding it at `<org>/<repo>`.
-- No credentials in either command (`--api-key`, tokens).
-- Use the repository's current `main`. Older checkouts reject AIPerf `d1f80b6` exports
-  with "Saved AIPerf dataset provenance does not match the manifest", or with "MT-Bench
-  is missing a conversation turn" on a complete MT-Bench run.
+- Use the repository's current `main`: older checkouts reject AIPerf `d1f80b6` exports.
 - Always validate before `--publish`, which writes to the shared experiment the
   dashboard reads. Send a trial upload to a scratch experiment with `--experiment <name>`.
 
