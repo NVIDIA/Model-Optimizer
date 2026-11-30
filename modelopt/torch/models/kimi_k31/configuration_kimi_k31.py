@@ -174,10 +174,16 @@ class KimiK31Config(PreTrainedConfig):
         if self.moe_router_activation_func not in ("sigmoid", "softmax"):
             raise ValueError("K3.1 router activation must be sigmoid or softmax.")
         if (
-            self.num_experts % self.num_expert_group
+            self.num_expert_group < 1
+            or self.num_experts % self.num_expert_group
             or not 1 <= self.topk_group <= self.num_expert_group
         ):
             raise ValueError("Invalid grouped routing dimensions.")
+        experts_per_group = self.num_experts // self.num_expert_group
+        if (
+            self.topk_group < self.num_expert_group and experts_per_group < 2
+        ) or self.num_experts_per_token > self.topk_group * experts_per_group:
+            raise ValueError("Invalid grouped routing top-k or singleton expert group.")
         if self.activation_situ_beta <= 0 or self.activation_situ_linear_beta <= 0:
             raise ValueError("SiTU scales must be positive.")
         if self.attn_res_block_size is not None and self.attn_res_block_size <= 0:

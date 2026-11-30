@@ -16,19 +16,32 @@
 """Real reduced release models: packed text, IQ updates, frozen teacher and native reload."""
 
 import copy
+import json
+import time
 
 import pytest
 import torch
 
 pytest.importorskip("transformers", minversion="5.23")
 
-from _test_utils.torch.transformers_families import build_model, hf_torch_kernels, release_cases
+from _test_utils.torch.transformers_families import (
+    build_model,
+    hf_torch_kernels,
+    release_cases,
+    tiny_config,
+)
+from transformers.cache_utils import DynamicCache
 
 import modelopt.torch.distill as mtd
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
 from modelopt.torch.distill.plugins.transformers import TransformersBypassAdapter
-from modelopt.torch.models.kimi_k31.modeling_kimi_k31 import KimiK31ShortConvolution
+from modelopt.torch.models.kimi_k31 import KimiK31ForCausalLM
+from modelopt.torch.models.kimi_k31.modeling_kimi_k31 import (
+    KimiK31RMSNorm,
+    KimiK31ShortConvolution,
+    _mix_residual,
+)
 from modelopt.torch.quantization.ggml import IQ_FORMAT_REGISTRY
 from modelopt.torch.quantization.ggml.common import pinned_packed_weight
 from modelopt.torch.quantization.ggml.scale_fields import decode_scale_fields, replace_scale_fields
@@ -73,6 +86,37 @@ def test_release_text_bypass_and_native_reload(record, tmp_path):
             },
             lambda model: model(**forward),
         )
+        if record["family"] == "kimi_k31":
+            units = adapter.resolve_units(student, teacher, mtd.BypassConfig())
+
+            def collect(batch):
+                records = {}
+
+                def consume(unit, item):
+                    values = (
+                        item.target.flatten(0, 1)
+                        if item.valid_mask is None
+                        else item.target[item.valid_mask]
+                    )
+                    records.setdefault(unit.name, []).append(values)
+
+                adapter.teacher_microbatch(teacher, units, batch, consume)
+                return records
+
+            captured = collect(batch)
+            separate = {name: [] for name in captured}
+            for row in range(ids.shape[0]):
+                for start in (0, 4):
+                    item = {
+                        key: value[row : row + 1, start : start + 4]
+                        for key, value in forward.items()
+                    }
+                    for name, values in collect(item).items():
+                        separate[name].extend(values)
+            for name, values in captured.items():
+                torch.testing.assert_close(
+                    torch.cat(values), torch.cat(separate[name]), rtol=1e-5, atol=1e-6
+                )
         original = {}
         fmt = IQ_FORMAT_REGISTRY["iq2_xxs"]
         for module in student.modules():
@@ -132,3 +176,101 @@ def test_k31_fla_short_convolution_preserves_fp32_weight_boundary(dtype):
     actual.float().square().sum().backward()
     expected.float().square().sum().backward()
     torch.testing.assert_close(x.grad, reference.grad, rtol=0.05, atol=0.01)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="Residual memory measurement requires CUDA"
+)
+@pytest.mark.timeout(120)
+def test_k31_factored_residual_mix_reduces_cuda_peak(capsys):
+    width = 4096
+    norm = KimiK31RMSNorm(width).cuda()
+    projection = torch.nn.Linear(width, 1, bias=False, device="cuda")
+    values = [
+        torch.randn(1, 1024, width, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+        for _ in range(9)
+    ]
+
+    def original(prefix, blocks):
+        bank = torch.stack([*blocks, prefix], -2).float()
+        keys = bank * torch.rsqrt(bank.square().mean(-1, keepdim=True) + norm.variance_epsilon)
+        weights = (keys * (norm.weight.float() * projection.weight[0].float())).sum(-1).softmax(-1)
+        return (bank * weights.unsqueeze(-1)).sum(-2).to(prefix.dtype)
+
+    def measure(fn):
+        for parameter in (*values, *norm.parameters(), *projection.parameters()):
+            parameter.grad = None
+        torch.cuda.synchronize()
+        baseline = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        started = time.perf_counter()
+        loss = fn(values[-1], values[:-1]).float().square().mean()
+        loss.backward()
+        torch.cuda.synchronize()
+        return {
+            "incremental_bytes": torch.cuda.max_memory_allocated() - baseline,
+            "seconds": time.perf_counter() - started,
+        }, loss.detach().cpu()
+
+    def factored(prefix, blocks):
+        return _mix_residual(prefix, blocks, norm, projection)
+
+    measure(original)
+    measure(factored)
+    previous, expected = measure(original)
+    current, actual = measure(factored)
+    torch.testing.assert_close(actual, expected, rtol=0.01, atol=1e-5)
+    assert current["incremental_bytes"] < previous["incremental_bytes"]
+    with capsys.disabled():
+        print(
+            json.dumps(
+                {
+                    "k31_residual_mix": {
+                        "shape": [1, 1024, 9, width],
+                        "dtype": "bfloat16",
+                        "device": torch.cuda.get_device_name(),
+                        "reference": previous,
+                        "factored": current,
+                    }
+                }
+            ),
+            flush=True,
+        )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="KDA backend switching requires CUDA and FLA"
+)
+@pytest.mark.timeout(120)
+@torch.no_grad()
+def test_k31_cached_fla_to_torch_preserves_recurrent_layout():
+    pytest.importorskip("fla.ops.kda")
+    pytest.importorskip("fla.modules.conv.causal_conv1d")
+    record = next(r for r in release_cases() if r["family"] == "kimi_k31")
+    config = tiny_config(record)
+    config.linear_attn_config.update(head_dim=64, num_heads=2)
+    config.kda_implementation = "fla"
+    torch.manual_seed(71)
+    model = KimiK31ForCausalLM._from_config(config, dtype=torch.bfloat16).cuda().eval()
+    actual = model.model.layers[0].self_attn
+    reference = copy.deepcopy(actual)
+    reference.implementation = "torch"
+    observed_cache, reference_cache = DynamicCache(config=config), DynamicCache(config=config)
+    hidden = torch.randn(2, 32, config.hidden_size, device="cuda", dtype=torch.bfloat16)
+    observed = actual(hidden, cache_params=observed_cache)
+    expected = reference(hidden, cache_params=reference_cache)
+    torch.testing.assert_close(observed, expected, rtol=0.05, atol=0.01)
+    torch.testing.assert_close(
+        observed_cache.get_recurrent_state(0),
+        reference_cache.get_recurrent_state(0),
+        rtol=0.05,
+        atol=0.01,
+    )
+    actual.implementation = "torch"
+    token = torch.randn(2, 1, config.hidden_size, device="cuda", dtype=torch.bfloat16)
+    torch.testing.assert_close(
+        actual(token, cache_params=observed_cache),
+        reference(token, cache_params=reference_cache),
+        rtol=0.05,
+        atol=0.01,
+    )

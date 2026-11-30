@@ -49,6 +49,8 @@ __all__ = [
 
 logger = logging.get_logger(__name__)
 
+_INDEX_SCORE_ELEMENTS = 8 * 1024 * 1024
+
 
 @lru_cache(maxsize=1)
 def _fla_kernels():
@@ -57,7 +59,10 @@ def _fla_kernels():
         from fla.modules.conv.causal_conv1d import causal_conv1d
         from fla.ops.kda import chunk_kda
     except ModuleNotFoundError as error:
-        if error.name == "fla":
+        if error.name is not None and any(
+            name == error.name or name.startswith(error.name + ".")
+            for name in ("fla.ops.kda", "fla.modules.conv.causal_conv1d")
+        ):
             return None
         raise
     return chunk_kda, causal_conv1d
@@ -119,7 +124,15 @@ class KimiK31ShortConvolution(nn.Module):
         self.kernel_size = kernel_size
 
     def forward(
-        self, x, *, kernel=None, cache_params=None, layer_idx=None, state_idx=0, cu_seqlens=None
+        self,
+        x,
+        *,
+        kernel=None,
+        cache_params=None,
+        layer_idx=None,
+        state_idx=0,
+        cu_seqlens=None,
+        valid_mask=None,
     ):
         # Own every weight access inside the module's FSDP unshard boundary.
         if kernel is not None and cache_params is None:
@@ -136,6 +149,23 @@ class KimiK31ShortConvolution(nn.Module):
             return _ContiguousConvGradient.apply(value)
         length, dtype = x.shape[1], x.dtype
         x = x.transpose(1, 2)
+        if cache_params is not None and valid_mask is not None:
+            state = cache_params.get_conv_state(layer_idx, state_idx)
+            if state is None:
+                state = x.new_zeros(x.shape[0], self.groups, self.kernel_size)
+            values = []
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                weight = self.weight.float().squeeze(1)
+                for index in range(length):
+                    shifted = torch.cat((state[..., 1:], x[..., index : index + 1]), -1)
+                    keep = valid_mask[:, index, None]
+                    state = torch.where(keep.unsqueeze(-1), shifted, state)
+                    value = F.silu((state.float() * weight).sum(-1))
+                    values.append(value.masked_fill(~keep, 0))
+            cache_params.update_conv_state(
+                state, layer_idx, state_idx=state_idx, conv_kernel_size=self.kernel_size
+            )
+            return torch.stack(values, 1).to(dtype)
         if cache_params is not None:
             x = cache_params.update_conv_state(
                 x,
@@ -173,9 +203,11 @@ class KimiK31DecayGate(nn.Module):
 
 def _mix_residual(prefix, blocks, norm, projection):
     values = torch.stack([*blocks, prefix], dim=-2).float()
-    keys = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + norm.variance_epsilon)
+    inverse_rms = torch.rsqrt(values.square().mean(-1) + norm.variance_epsilon)
     score_weight = norm.weight.float() * projection.weight[0].float()
-    weights = (keys * score_weight).sum(-1).softmax(-1)
+    # Factor the scalar normalization out of the reduction so backward retains
+    # the value bank once, without a second full normalized FP32 bank.
+    weights = ((values * score_weight).sum(-1) * inverse_rms).softmax(-1)
     return (values * weights.unsqueeze(-1)).sum(-2).to(prefix.dtype)
 
 
@@ -366,7 +398,15 @@ class KimiK31DeltaAttention(nn.Module):
     def dt_bias(self):
         return self.decay_gate.dt_bias
 
-    def _core(self, hidden_states, cache_params=None, cu_seqlens=None):
+    def _core(self, hidden_states, cache_params=None, cu_seqlens=None, valid_mask=None):
+        initial = (
+            cache_params.get_recurrent_state(self.layer_idx) if cache_params is not None else None
+        )
+        if (
+            initial is not None
+            and getattr(cache_params, "_modelopt_k31_recurrent_layout", None) != "key_first"
+        ):
+            raise ValueError("K3.1 recurrent state layout is unknown; start a fresh cache.")
         shape = (*hidden_states.shape[:2], self.num_heads, self.head_dim)
         kernels = (
             _fla_kernels() if hidden_states.is_cuda and self.implementation != "torch" else None
@@ -388,13 +428,16 @@ class KimiK31DeltaAttention(nn.Module):
                 layer_idx=self.layer_idx,
                 state_idx=slot,
                 cu_seqlens=cu_seqlens,
+                valid_mask=valid_mask,
             )
             projected.append(value.reshape(shape))
         gate = self.decay_gate(self.f_b_proj(self.f_a_proj(hidden_states)))
         beta = self.b_proj(hidden_states).float().sigmoid()
-        initial = (
-            cache_params.get_recurrent_state(self.layer_idx) if cache_params is not None else None
-        )
+        if valid_mask is not None:
+            # A padded token must leave both convolution and recurrent history
+            # unchanged, including for a row with no valid tokens in this chunk.
+            gate = gate.masked_fill(~valid_mask[..., None, None], 0)
+            beta = beta.masked_fill(~valid_mask[..., None], 0)
         if kernels is not None:
             output, state = kernels[0](
                 q=projected[0],
@@ -402,7 +445,7 @@ class KimiK31DeltaAttention(nn.Module):
                 v=projected[2],
                 g=gate.contiguous(),
                 beta=beta.contiguous(),
-                initial_state=initial,
+                initial_state=None if initial is None else initial.transpose(-1, -2).contiguous(),
                 output_final_state=cache_params is not None,
                 cu_seqlens=cu_seqlens,
                 use_qk_l2norm_in_kernel=True,
@@ -414,7 +457,12 @@ class KimiK31DeltaAttention(nn.Module):
                 projected[0], projected[1], projected[2], gate, beta, initial
             )
         if cache_params is not None:
+            # FLA's transpose_state_layout=True returns [V,K]; keep the cache
+            # canonical [K,V] so auto fallback/backend changes cannot reinterpret it.
+            if kernels is not None:
+                state = state.transpose(-1, -2).contiguous()
             cache_params.update_recurrent_state(state, self.layer_idx)
+            cache_params._modelopt_k31_recurrent_layout = "key_first"
         gate = (
             self.g_proj(hidden_states)
             if self.use_full_rank_gate
@@ -425,12 +473,13 @@ class KimiK31DeltaAttention(nn.Module):
         )
 
     def forward(self, hidden_states, attention_mask=None, cache_params=None, **kwargs):
+        if cache_params is not None and torch.is_grad_enabled():
+            raise ValueError("K3.1 caching is inference-only; use no_grad or use_cache=False.")
         if attention_mask is None:
             return self._core(hidden_states, cache_params)
         valid = attention_mask[:, -hidden_states.shape[1] :].bool()
         if cache_params is not None:
-            torch._assert_async(valid.all(), "Cached K3.1 KDA requires unpadded input chunks.")
-            return self._core(hidden_states, cache_params)
+            return self._core(hidden_states, cache_params, valid_mask=valid)
         if hidden_states.is_cuda and self.implementation != "torch" and _fla_kernels() is not None:
             indices = valid.flatten().nonzero().flatten()
             lengths = valid.sum(-1, dtype=torch.int32)
@@ -478,10 +527,16 @@ class KimiK31Indexer(nn.Module):
             key = cache_params.update_indexer(key, self.layer_idx)
         # This intermediate rounding matches K3.1's bf16 head-gate path.
         weights = (self.weights_proj(hidden_states) * (self.n_heads**-0.5)).float()
-        scores = torch.einsum("bshd,btd->bsht", query.float(), key.float()).relu()
-        scores = (scores * weights.unsqueeze(-1)).sum(-2) * (self.head_dim**-0.5)
-        scores = scores.masked_fill(~attention_mask[:, 0], -torch.inf)
-        return scores.topk(min(self.index_topk, key.shape[1]), dim=-1).indices
+        chunk = max(1, _INDEX_SCORE_ELEMENTS // (query.shape[0] * self.n_heads * key.shape[1]))
+        selected = []
+        key = key.float()
+        for start in range(0, query.shape[1], chunk):
+            stop = start + chunk
+            scores = torch.einsum("bshd,btd->bsht", query[:, start:stop].float(), key).relu()
+            scores = (scores * weights[:, start:stop].unsqueeze(-1)).sum(-2) * (self.head_dim**-0.5)
+            scores.masked_fill_(~attention_mask[:, 0, start:stop], -torch.inf)
+            selected.append(scores.topk(min(self.index_topk, key.shape[1]), dim=-1).indices)
+        return torch.cat(selected, 1)
 
 
 def eager_attention_forward(
@@ -523,6 +578,8 @@ class KimiK31DSAAttention(nn.Module):
 
     def forward(self, hidden_states, attention_mask, cache_params=None, **kwargs):
         config = self.config
+        if (config._attn_implementation or "").startswith("paged|"):
+            raise ValueError("K3.1 paged attention is unsupported; use eager or sdpa.")
         batch, seq = hidden_states.shape[:2]
         q_resid = self.q_a_layernorm(self.q_a_proj(hidden_states))
         query = (
@@ -619,7 +676,7 @@ class KimiK31PreTrainedModel(PreTrainedModel):
     _no_split_modules = ["KimiK31DecoderLayer"]
     _skip_keys_device_placement = ["past_key_values"]
     _supports_sdpa = True
-    _supports_attention_backend = True
+    _supports_attention_backend = False
     supports_context_parallel = False
     context_parallel_fallback = "replicated_full_context"
     _keep_in_fp32_modules_strict = [
@@ -631,6 +688,12 @@ class KimiK31PreTrainedModel(PreTrainedModel):
         r"\.k_norm\.",
         r"\.mlp\.gate\.",
     ]
+
+    def __init__(self, config):
+        """Validate attention admission before HF lifecycle initialization."""
+        if (config._attn_implementation or "").startswith("paged|"):
+            raise ValueError("K3.1 paged attention is unsupported; use eager or sdpa.")
+        super().__init__(config)
 
     @torch.no_grad()
     def _init_weights(self, module):
@@ -697,8 +760,23 @@ class KimiK31Model(KimiK31PreTrainedModel):
             raise ValueError("K3.1 gradient checkpointing requires use_cache=False.")
         if past_key_values is not None and not use_cache:
             raise ValueError("A supplied K3.1 cache requires use_cache=True.")
+        if use_cache and torch.is_grad_enabled():
+            raise ValueError("K3.1 caching is inference-only; use no_grad or use_cache=False.")
+        if use_cache and not self.config.linear_attn_config["full_attn_layers"]:
+            raise ValueError(
+                "Cached all-KDA execution is unsupported; use_cache=False is supported."
+            )
         if use_cache and past_key_values is None:
             past_key_values = DynamicCache(config=self.config)
+        if (
+            past_key_values is not None
+            and getattr(past_key_values, "_modelopt_k31_recurrent_layout", None) != "key_first"
+            and any(
+                past_key_values.get_recurrent_state(layer - 1) is not None
+                for layer in self.config.linear_attn_config["kda_layers"]
+            )
+        ):
+            raise ValueError("K3.1 recurrent state layout is unknown; start a fresh cache.")
         hidden = self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
         batch, seq = hidden.shape[:2]
         past = past_key_values.get_seq_length() if past_key_values is not None else 0
@@ -797,8 +875,10 @@ class KimiK31ForCausalLM(KimiK31PreTrainedModel, GenerationMixin):
 def convert_kimi_k31_state_dict(state_dict, config):
     """Map unquantized published text weights onto fused experts and normalized names.
 
-    Packed checkpoint tensors must first be dequantized. Vision weights are rejected
-    so callers must explicitly select the language_model subtree.
+    Packed tensors must first be dequantized, and callers must select text weights.
+    The pinned Kimi-K3.1-Pro release stores A_log[128] for 96 heads; its gate
+    mapping is unverified here and intentionally refuses conversion. This helper
+    accepts only explicit per-head decay layouts, never truncated/broadcast values.
     """
     output, experts = {}, {}
     for name, value in state_dict.items():
@@ -822,8 +902,11 @@ def convert_kimi_k31_state_dict(state_dict, config):
         if name.endswith(".decay_gate.A_log"):
             heads = config.linear_attn_config["num_heads"]
             # FLA's KDA gate indexes A_log by head (fla/ops/kda/gate.py).
-            # K3 checkpoints with a different length have ambiguous provenance here;
-            # reject them rather than silently dropping or reinterpreting trained values.
+            # Verified Kimi-K3.1-Pro d9e99b0792a5e93b78ea9bea62a68167e36ddd9e:
+            # model-00001-of-000096.safetensors has layer0 self_attn.A_log [128],
+            # whereas its config specifies 96 KDA heads. That released layout
+            # conflicts with this per-head gate; its operator mapping is unverified.
+            # Refuse it rather than dropping or reinterpreting learned values.
             if value.ndim != 1 or value.numel() != heads:
                 raise ValueError(
                     "K3.1 A_log must contain exactly one value per KDA head; "

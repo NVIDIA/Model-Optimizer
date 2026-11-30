@@ -16,6 +16,7 @@
 
 """K3.1 reference math and complete differentiable text execution."""
 
+import builtins
 import copy
 
 import pytest
@@ -33,7 +34,12 @@ from modelopt.torch.models.kimi_k31 import (
     KimiK31ForCausalLM,
     convert_kimi_k31_state_dict,
 )
-from modelopt.torch.models.kimi_k31.modeling_kimi_k31 import KimiK31DSAAttention, KimiK31MoE
+from modelopt.torch.models.kimi_k31 import modeling_kimi_k31 as kimi_module
+from modelopt.torch.models.kimi_k31.modeling_kimi_k31 import (
+    KimiK31DSAAttention,
+    KimiK31MoE,
+    _mix_residual,
+)
 
 
 def _config(**overrides):
@@ -313,7 +319,9 @@ def test_k31_latent_situ_moe_matches_independent_expert_sum_and_gradients(dtype)
 
 
 @pytest.mark.parametrize("attn_implementation", ["eager", "sdpa"])
-def test_k31_sparse_indexer_matches_published_nope_scoring_and_gated_mla(attn_implementation):
+def test_k31_sparse_indexer_matches_published_nope_scoring_and_gated_mla(
+    attn_implementation, monkeypatch
+):
     torch.manual_seed(3)
     config = _config()
     config._attn_implementation = attn_implementation
@@ -336,6 +344,16 @@ def test_k31_sparse_indexer_matches_published_nope_scoring_and_gated_mla(attn_im
     gates = indexer.weights_proj(x) * (2**-0.5)
     scores = (scores * gates[..., None]).sum(2) * (4**-0.5)
     expected_indices = scores.masked_fill(~mask[:, 0], -torch.inf).topk(2, -1).indices
+    original_einsum = torch.einsum
+
+    def bounded(equation, *args, **kwargs):
+        result = original_einsum(equation, *args, **kwargs)
+        if equation == "bshd,btd->bsht":
+            assert result.numel() <= 20, "Unbounded DSA scores"
+        return result
+
+    monkeypatch.setattr(kimi_module, "_INDEX_SCORE_ELEMENTS", 20, raising=False)
+    monkeypatch.setattr(torch, "einsum", bounded)
     torch.testing.assert_close(indexer(x, q_latent, mask), expected_indices)
     q = attention.q_b_proj(q_latent).view(1, 5, 2, 6).transpose(1, 2)
     kv_latent, kr = attention.kv_a_proj_with_mqa(x).split([4, 2], -1)
@@ -415,3 +433,156 @@ def test_k31_full_text_causal_forward_backward_and_cache(experts_implementation)
         rest = model(tokens[:, 3:], use_cache=True, past_key_values=pref.past_key_values)
         torch.testing.assert_close(rest.logits, output.logits[:, 3:], atol=2e-6, rtol=2e-5)
         torch.testing.assert_close(model(tokens, logits_to_keep=1).logits, output.logits[:, -1:])
+
+
+@pytest.mark.parametrize("missing", ["fla.ops.kda", "fla.modules.conv", "unrelated_dependency"])
+def test_k31_optional_fla_entrypoint_falls_back_without_hiding_unrelated_imports(
+    monkeypatch, missing
+):
+    original = builtins.__import__
+
+    def unavailable(name, *args, **kwargs):
+        if name.startswith("fla."):
+            raise ModuleNotFoundError("selected missing import", name=missing)
+        return original(name, *args, **kwargs)
+
+    kimi_module._fla_kernels.cache_clear()
+    try:
+        monkeypatch.setattr(builtins, "__import__", unavailable)
+        if missing == "unrelated_dependency":
+            with pytest.raises(ModuleNotFoundError, match="selected missing"):
+                kimi_module._fla_kernels()
+        else:
+            assert kimi_module._fla_kernels() is None
+            attention = (
+                KimiK31ForCausalLM(_config(kda_implementation="fla")).model.layers[0].self_attn
+            )
+            with pytest.raises(RuntimeError, match="requires CUDA and FLA"):
+                attention(torch.randn(1, 2, 16))
+    finally:
+        kimi_module._fla_kernels.cache_clear()
+
+
+@pytest.mark.parametrize(("groups", "selected", "topk"), [(4, 1, 1), (4, 2, 5)])
+def test_k31_refuses_invalid_grouped_expert_selection(groups, selected, topk):
+    values = _config().to_dict()
+    values.update(
+        num_experts=4 if selected == 1 else 8,
+        num_expert_group=groups,
+        topk_group=selected,
+        num_experts_per_token=topk,
+    )
+    with pytest.raises(ValueError, match="group"):
+        KimiK31Config(**values)
+    values.update(num_experts=8, num_expert_group=4, topk_group=2, num_experts_per_token=4)
+    model = KimiK31ForCausalLM(KimiK31Config(**values))
+    assert torch.isfinite(model(torch.tensor([[1, 3]])).logits).all()
+
+
+def test_k31_gradient_checkpointing_preserves_nested_residual_gradients():
+    torch.manual_seed(41)
+    reference = KimiK31ForCausalLM(_config()).train()
+    reference.set_experts_implementation("eager")
+    actual = copy.deepcopy(reference)
+    actual.gradient_checkpointing_enable()
+    tokens = torch.tensor([[1, 5, 8, 3]])
+    expected = reference(tokens, labels=tokens)
+    observed = actual(tokens, labels=tokens)
+    torch.testing.assert_close(observed.logits, expected.logits, rtol=0, atol=0)
+    observed.loss.backward()
+    expected.loss.backward()
+    for (name, value), (_, oracle) in zip(
+        actual.named_parameters(), reference.named_parameters(), strict=True
+    ):
+        if oracle.grad is not None:
+            assert value.grad is not None, name
+            torch.testing.assert_close(value.grad, oracle.grad, rtol=1e-5, atol=1e-7, msg=name)
+
+
+def test_k31_residual_mix_saves_one_fp32_value_bank_and_preserves_vjp():
+    torch.manual_seed(47)
+    model = KimiK31ForCausalLM(_config())
+    norm, projection = model.model.output_attn_res_norm, model.model.output_attn_res_proj
+    inputs = [torch.randn(2, 3, 16, requires_grad=True) for _ in range(4)]
+    reference = [x.detach().clone().requires_grad_() for x in inputs]
+    saved = []
+    with torch.autograd.graph.saved_tensors_hooks(lambda x: saved.append(x) or x, lambda x: x):
+        actual = _mix_residual(inputs[-1], tuple(inputs[:-1]), norm, projection)
+    banks = {
+        x.untyped_storage().data_ptr()
+        for x in saved
+        if x.dtype == torch.float32 and x.shape == (2, 3, 4, 16)
+    }
+    assert len(banks) == 1
+    values = torch.stack(reference, -2).float()
+    keys = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + norm.variance_epsilon)
+    weights = (keys * (norm.weight.float() * projection.weight[0].float())).sum(-1).softmax(-1)
+    expected = (values * weights.unsqueeze(-1)).sum(-2)
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+    observed = torch.autograd.grad(actual.square().sum(), [*inputs, norm.weight, projection.weight])
+    oracle = torch.autograd.grad(
+        expected.square().sum(), [*reference, norm.weight, projection.weight]
+    )
+    for a, b in zip(observed, oracle, strict=True):
+        torch.testing.assert_close(a, b, rtol=1e-4, atol=1e-6)
+
+
+@pytest.mark.parametrize("layout", ["hybrid", "all_kda"])
+def test_k31_cache_admission_refuses_gradients_or_unsupported_all_kda_before_mutation(layout):
+    values = _config().to_dict()
+    if layout == "all_kda":
+        values["num_hidden_layers"] = 1
+        values.pop("layer_types", None)
+        values["linear_attn_config"]["kda_layers"] = [1]
+        values["linear_attn_config"]["full_attn_layers"] = []
+        values["dsa_config"]["dsa_layers"] = []
+    model = KimiK31ForCausalLM(KimiK31Config(**values))
+    tokens = torch.tensor([[1, 3, 5]])
+    if layout == "all_kda":
+        with torch.no_grad(), pytest.raises(ValueError, match="all-KDA"):
+            model(tokens, use_cache=True)
+    else:
+        with torch.no_grad():
+            cache = model(tokens, use_cache=True).past_key_values
+        before = cache.get_seq_length()
+        with pytest.raises(ValueError, match="inference-only"):
+            model(tokens[:, :1], past_key_values=cache, use_cache=True)
+        assert cache.get_seq_length() == before
+
+
+def test_k31_cached_left_padding_matches_individual_prompts():
+    torch.manual_seed(59)
+    model = KimiK31ForCausalLM(_config()).eval()
+    ids = torch.tensor([[0, 1, 3], [1, 5, 7]])
+    mask = ids != 0
+    with torch.no_grad():
+        prefill = model(ids, attention_mask=mask, use_cache=True)
+        next_ids = torch.tensor([[8], [9]])
+        continued = model(
+            next_ids,
+            attention_mask=F.pad(mask, (0, 1), value=True),
+            past_key_values=prefill.past_key_values,
+            use_cache=True,
+        )
+        for row, prompt in enumerate((ids[0, 1:], ids[1])):
+            full = torch.cat((prompt, next_ids[row])).unsqueeze(0)
+            expected = model(full).logits
+            torch.testing.assert_close(
+                prefill.logits[row, mask[row]], expected[0, :-1], rtol=2e-5, atol=2e-6
+            )
+            torch.testing.assert_close(
+                continued.logits[row, -1], expected[0, -1], rtol=2e-5, atol=2e-6
+            )
+        # Unlabelled external recurrent states cannot be silently reinterpreted.
+        del prefill.past_key_values._modelopt_k31_recurrent_layout
+        before = prefill.past_key_values.get_seq_length()
+        with pytest.raises(ValueError, match="state layout"):
+            model(next_ids, past_key_values=prefill.past_key_values, use_cache=True)
+        assert prefill.past_key_values.get_seq_length() == before
+
+
+def test_k31_refuses_unimplemented_paged_attention_backend():
+    config = _config()
+    config._attn_implementation = "paged|eager"
+    with pytest.raises(ValueError, match="paged"):
+        KimiK31ForCausalLM(config)
