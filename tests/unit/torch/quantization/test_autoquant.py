@@ -167,6 +167,22 @@ def test_quant_recipe(quant_cfg, other_quant_cfg, is_less_than):
     assert qr_this_duplicate == qr_this
 
 
+@pytest.mark.parametrize("numerics", ["nvfp4", "nvfp4_static"])
+def test_nvfp4_numerics_priced_at_stored_bits(numerics):
+    # Dynamic and static NVFP4 store the same 4-bit values plus one FP8 scale per 16 elements.
+    from modelopt.torch.quantization.config import _load_quantizer_attribute_dict
+
+    weight_cfg = _load_quantizer_attribute_dict(f"configs/numerics/{numerics}")
+    quant_cfg = {
+        "quant_cfg": [
+            *_base_disable_all,
+            {"quantizer_name": "*weight_quantizer", "cfg": weight_cfg},
+        ],
+        "algorithm": "max",
+    }
+    assert estimate_quant_compression(mtq.config.QuantizeConfig(**quant_cfg)) == 4.5 / 16
+
+
 def test_module_search_space_signature_is_canonical_and_uses_full_configs():
     fp8_recipe = QuantRecipe(mtq.FP8_DEFAULT_CFG)
     int8_recipe = QuantRecipe(mtq.INT8_DEFAULT_CFG)
