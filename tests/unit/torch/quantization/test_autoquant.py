@@ -2503,6 +2503,23 @@ def test_a_row_of_ranks_recording_no_plan_is_refused():
         model_quant._refuse_unlike_meshes([(None, None), (None, None), *setups[2:]])
 
 
+def test_a_row_of_ranks_walking_its_experts_otherwise_is_refused():
+    """Four ranks at EP=2 whose second row registers the experts in another order: each row's meshes
+    agree with themselves, but calibration syncs the experts' scales across the rows too, so the
+    comparison of the order across every rank refuses it."""
+    experts = ["model.layers.0.mlp.experts", "model.layers.1.mlp.experts"]
+
+    def row(ranks, communicator, order):
+        return ranks, communicator, order, {f"{name}.gate_up_proj": communicator for name in order}
+
+    plan = (4, 2, "replicate")
+    first, second = row([0, 1], "1", experts), row([2, 3], "2", experts[::-1])
+    with pytest.raises(ValueError, match="different orders"):
+        model_quant._refuse_unlike_meshes(
+            [(plan, first), (plan, first), (plan, second), (plan, second)]
+        )
+
+
 def _test_aumann_shapley_totals_over_an_expert_parallel_world(rank, size):
     # Under a recorded expert-parallel plan each rank scores a batch of its own, also when no module
     # the search reaches carries a parallel state: the loss and token totals sum over every rank.

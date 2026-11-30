@@ -312,23 +312,30 @@ def _expert_parallel_auto_quantize_and_export_job(
             ):
                 problems.append(f"the resumed search restored other scales: {other[:5]}")
             del resumed_model
-            # The first row of ranks loads the model with no plan recorded. Each row's meshes agree
-            # with themselves, so only the plans' comparison across every rank refuses it: on every
-            # rank, before any runs a forward or converts its model.
-            planless = load_pretrained(ckpt_dir, distribution=plan)
-            if rank < plan.ep_size:
-                delattr(planless, "_modelopt_distribution_plan")
-            try:
-                search(planless, batches[rank : rank + 1], forward_step=no_forward)
-                problems.append("a row of ranks recording no plan searched")
-            except ValueError as refusal:
-                if "different distribution plans" not in str(refusal):
-                    problems.append(
-                        f"a row of ranks recording no plan was refused otherwise: {refusal}"
-                    )
-            if any(isinstance(module, TensorQuantizer) for module in planless.modules()):
-                problems.append("a row of ranks recording no plan converted its model")
-            del planless
+            # A row of ranks unlike the other, each row alike within itself: the first recording no
+            # plan, or the second registering its experts in another order. Only the comparisons
+            # across every rank refuse them: on every rank, before any runs a forward or converts
+            # its model.
+            for unlike, match in (
+                ("recording no plan", "different distribution plans"),
+                ("registering its experts in another order", "different orders"),
+            ):
+                refused = load_pretrained(ckpt_dir, distribution=plan)
+                if unlike == "recording no plan" and rank < plan.ep_size:
+                    delattr(refused, "_modelopt_distribution_plan")
+                if unlike != "recording no plan" and rank >= plan.ep_size:
+                    layers = list(refused.model.layers._modules.items())
+                    refused.model.layers._modules.clear()
+                    refused.model.layers._modules.update(reversed(layers))
+                try:
+                    search(refused, batches[rank : rank + 1], forward_step=no_forward)
+                    problems.append(f"a row of ranks {unlike} searched")
+                except ValueError as refusal:
+                    if match not in str(refusal):
+                        problems.append(f"a row of ranks {unlike} was refused otherwise: {refusal}")
+                if any(isinstance(module, TensorQuantizer) for module in refused.modules()):
+                    problems.append(f"a row of ranks {unlike} converted its model")
+                del refused
         whole = AutoModelForCausalLM.from_pretrained(ckpt_dir, dtype=torch.float32).to(device)
         for module in whole.modules():
             module._parallel_state = ParallelState(data_parallel_group=-1)
@@ -379,9 +386,10 @@ def test_expert_parallel_auto_quantize_and_export_match_the_whole_model(
     quantization config, then matches the whole model's single-process export. With the experts
     over half the ranks, the search also resumes from each rank's file with no forward, to the
     scores it saved and each rank's calibrated scales of its own experts, and a row of ranks
-    recording no plan is refused on every rank before any converts its model. From transformers
-    5.16 the experts load as DTensors behind forward wrappers quantizer insertion drops; before it,
-    as each rank's plain share behind forward pre-hooks."""
+    recording no plan, or registering its experts in another order than the other row, is refused on
+    every rank before any converts its model. From transformers 5.16 the experts load as DTensors
+    behind forward wrappers quantizer insertion drops; before it, as each rank's plain share behind
+    forward pre-hooks."""
     if Version(transformers.__version__) < Version(moe._EP_MIN_TRANSFORMERS):
         pytest.skip(f"expert parallelism needs transformers >= {moe._EP_MIN_TRANSFORMERS}")
     ep_degree = dist_workers.world_size // ep_share
