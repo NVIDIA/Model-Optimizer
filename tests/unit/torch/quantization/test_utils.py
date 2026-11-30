@@ -21,6 +21,8 @@ import torch
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import DTensor, Shard, distribute_tensor
+from torch.distributed.tensor.parallel import ColwiseParallel, parallelize_module
+from torch.distributed.tensor.placement_types import _StridedShard
 
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.nn import SequentialQuantizer, TensorQuantizer
@@ -32,14 +34,19 @@ from modelopt.torch.quantization.utils import (
 )
 from modelopt.torch.quantization.utils.core_utils import (
     _disable_fsdp_unshard_reshard,
+    _expert_module_names,
     _fsdp2_owned_params,
     _fsdp2_owns,
     _fsdp2_param_groups,
+    _fsdp2_sharded_alone,
+    _group_ranks,
+    _routed_expert_dtensors,
     enable_fake_quant,
     fsdp2_weight_access_and_writeback_context,
     persistent_materialization,
 )
 from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCollector
+from modelopt.torch.utils.distributed import DistributedProcessGroup, ParallelState
 
 
 @pytest.mark.parametrize(
@@ -481,3 +488,74 @@ def test_fsdp2_weight_access_leaves_parameters_fsdp2_does_not_own(cpu_dist_worke
     it would hand every rank every expert. Each such weight misses the window's kept set, which it
     scans again once, not once per weight."""
     cpu_dist_workers.run(_window_leaves_what_fsdp2_does_not_own_job)
+
+
+def _parallel_layout_helpers_job(rank, size):
+    mesh = init_device_mesh("cpu", (1, size), mesh_dim_names=("dp", "tp"))
+    group = DistributedProcessGroup(mesh["tp"].get_group())
+    # A group's ranks in its rank order; a group not set, this rank alone.
+    assert _group_ranks(group) == list(range(size))
+    assert _group_ranks(DistributedProcessGroup(-1)) == [rank]
+    # FSDP2 alone shards the plain projection, not the one tensor parallelism sharded before it.
+    model = torch.nn.Sequential(torch.nn.Linear(8, 8), torch.nn.Linear(8, 8))
+    parallelize_module(model[1], mesh["tp"], ColwiseParallel())
+    fully_shard(model, mesh=mesh["dp"])
+    alone = _fsdp2_sharded_alone(model)
+    assert id(model[0].weight) in alone and id(model[1].weight) not in alone
+    # A routed expert's DTensor is laid out expert-parallel when sharded on the experts' dim, in
+    # contiguous ranges, over the experts' group alone: not on another dim, strided, or over
+    # another mesh, here this rank alone while the experts' group spans every rank.
+    experts = torch.nn.Module()
+    experts.gate_up_proj = torch.nn.Parameter(
+        distribute_tensor(torch.zeros(2 * size, 4), mesh["tp"], [Shard(0)])
+    )
+    experts.down_proj = torch.nn.Parameter(
+        distribute_tensor(torch.zeros(2 * size, 2 * size), mesh["tp"], [Shard(1)])
+    )
+    experts.strided = torch.nn.Parameter(
+        DTensor.from_local(
+            torch.zeros(2, 4), mesh["tp"], [_StridedShard(0, split_factor=2)], run_check=False
+        )
+    )
+    experts.elsewhere = torch.nn.Parameter(
+        distribute_tensor(torch.zeros(2 * size, 4), mesh["dp"], [Shard(0)])
+    )
+    experts.register_buffer(
+        "scale", distribute_tensor(torch.zeros(2 * size), mesh["tp"], [Shard(0)])
+    )
+    experts._parallel_state = ParallelState(-1, expert_model_parallel_group=group.group)
+    assert _routed_expert_dtensors(torch.nn.Sequential(experts)) == {
+        id(experts.gate_up_proj): True,
+        id(experts.down_proj): False,
+        id(experts.strided): False,
+        id(experts.elsewhere): False,
+        id(experts.scale): True,
+    }
+    # Routed experts by every name they go by; not a module whose expert-parallel group is unset or
+    # holds this rank alone.
+    assert _expert_module_names(torch.nn.Sequential(experts, experts)) == {"0", "1"}
+    unset, alone = torch.nn.Module(), torch.nn.Module()
+    for module, ep_group in ((unset, -1), (alone, mesh["dp"].get_group())):
+        module.down_proj = torch.nn.Parameter(
+            distribute_tensor(torch.zeros(2 * size, 2 * size), mesh["tp"], [Shard(1)])
+        )
+        module._parallel_state = ParallelState(-1, expert_model_parallel_group=ep_group)
+    assert _routed_expert_dtensors(torch.nn.Sequential(unset, alone)) == {}
+    # A tensor two experts modules hold is laid out only if it is for both, in either order. Two
+    # ranks form a group in the other order only from torch 2.12, so a patched _group_ranks stands in
+    # for the other module's.
+    other = torch.nn.Module()
+    other.gate_up_proj = experts.gate_up_proj
+    other._parallel_state = ParallelState(-1, expert_model_parallel_group=group.group)
+    reordered = other._parallel_state.expert_model_parallel_group
+
+    def ranks(pg):
+        return _group_ranks(pg)[::-1] if pg is reordered else _group_ranks(pg)
+
+    with mock.patch.object(core_utils, "_group_ranks", side_effect=ranks):
+        for module in (torch.nn.Sequential(experts, other), torch.nn.Sequential(other, experts)):
+            assert not _routed_expert_dtensors(module)[id(experts.gate_up_proj)]
+
+
+def test_parallel_layout_helpers(cpu_dist_workers):
+    cpu_dist_workers.run(_parallel_layout_helpers_job)

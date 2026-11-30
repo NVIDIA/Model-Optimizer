@@ -70,7 +70,7 @@ from .mode import QuantizeModeRegistry, _rank_local_calibrations, get_modelike_f
 from .nn import AnyQuantizer, QuantModule, SequentialQuantizer, TensorQuantizer
 from .qtensor import QTensorWrapper
 from .utils import is_quantized, weight_attr_names
-from .utils.core_utils import _get_fsdp2_mesh
+from .utils.core_utils import _get_fsdp2_mesh, _group_ranks
 from .utils.weight_cache import _suspend_weight_cache
 
 __all__ = [
@@ -88,13 +88,6 @@ __all__ = [
     "quantize",
     "temporarily_fold_weights",
 ]
-
-
-def _group_ranks(group: dist.DistributedProcessGroup) -> list[int]:
-    """The ranks ``group`` spans, in its rank order; just this rank for a group not set."""
-    if not group.is_initialized():
-        return [dist.rank()]
-    return torch.distributed.get_process_group_ranks(group.group or torch.distributed.group.WORLD)
 
 
 def _names_the_experts_groups(

@@ -17,6 +17,7 @@
 
 import functools
 import gc
+import importlib
 import io
 import itertools
 import os
@@ -368,6 +369,22 @@ torch.serialization.add_safe_globals([DistributionPlan])
 _PLAN_ATTR = "_modelopt_distribution_plan"
 
 
+def _plan_holders(model: torch.nn.Module) -> Iterator[tuple[str, torch.nn.Module]]:
+    """``model`` and those of its submodules that hold a parameter or buffer: the ones a plan goes on.
+
+    A submodule without any distributes nothing, and may be shared by every model in the process: a
+    Hub kernel Transformers attaches to each attention layer (5.5 with ``kernels``, ``rotary_fn``)
+    is a single module, so a plan recorded on it would read as already recorded on the next model.
+    """
+    for name, module in model.named_modules():
+        if (
+            module is model
+            or next(module.parameters(), None) is not None
+            or next(module.buffers(), None) is not None
+        ):
+            yield name, module
+
+
 def _recorded_plan(model: torch.nn.Module) -> tuple[str, DistributionPlan] | None:
     """Which of ``model`` and its submodules records a plan, named, and that plan; else ``None``."""
     for name, module in model.named_modules():
@@ -382,10 +399,11 @@ def set_distribution_plan(model: torch.nn.Module, plan: DistributionPlan) -> Non
     """Record that ``model`` is distributed as ``plan``, on it and on every submodule it has now.
 
     Code handed a submodule, such as a VLM's language model, then reads the same plan as code handed
-    the whole model; a module added afterwards records none. Code that distributes a model records
-    its plan here before calibrating or exporting the model. The plan says how the model is placed
-    over the run; the :class:`ParallelState` a quantized module holds names the process groups its
-    collectives run on.
+    the whole model; a module added afterwards records none, and neither does a submodule without
+    parameters or buffers, which distributes nothing and may be shared by other models (see
+    :func:`_plan_holders`). Code that distributes a model records its plan here before calibrating
+    or exporting the model. The plan says how the model is placed over the run; the
+    :class:`ParallelState` a quantized module holds names the process groups its collectives run on.
 
     A model is distributed once, and its plan recorded once: recording a plan on a model that, or
     any of whose submodules, already records one raises, the same plan included, and leaves the
@@ -407,7 +425,7 @@ def set_distribution_plan(model: torch.nn.Module, plan: DistributionPlan) -> Non
             f"{where} is already recorded as distributed by {recorded!r}; a model is distributed "
             f"and its plan recorded once, so {plan!r} cannot be recorded over it."
         )
-    for module in model.modules():
+    for _, module in _plan_holders(model):
         setattr(module, _PLAN_ATTR, plan)
 
 
@@ -863,18 +881,16 @@ def reinstall_a2a_forwards(model, ep_mesh) -> int:
         from transformers.distributed.tensor_parallel import ALL_PARALLEL_STYLES
     except ImportError:  # older transformers
         from transformers.integrations.tensor_parallel import ALL_PARALLEL_STYLES
-    try:
-        from transformers.distributed.tensor_parallel import _get_parameter_tp_plan
-    except ImportError:
-        from transformers.integrations.tensor_parallel import _get_parameter_tp_plan
+    get_parameter_plan = _hf_parameter_plan_lookup()
 
-    plan = getattr(model, "tp_plan", None) or {}
+    # transformers 5.19+ keeps the expert plan apart from the tensor-parallel one.
+    plan = getattr(model, "ep_plan", None) or getattr(model, "tp_plan", None) or {}
     if not plan:
         return 0
 
     n = 0
     for name, mod in model.named_modules():
-        style_name = _get_parameter_tp_plan(parameter_name=name, tp_plan=plan, is_weight=False)
+        style_name = get_parameter_plan(name, plan, False)
         if style_name not in ("torch_a2a_experts", "torch_a2a_router"):
             continue
         # Before transformers 5.16 a style installs its transforms as forward pre-hooks, which
@@ -894,6 +910,24 @@ def reinstall_a2a_forwards(model, ep_mesh) -> int:
             flush=True,
         )
     return n
+
+
+def _hf_parameter_plan_lookup():
+    """Transformers' ``(name, plan, is_weight) -> style`` lookup in a tensor- or expert-parallel plan."""
+    for module, name in (
+        ("transformers.distributed.parallel_utils", "_get_parameter_plan"),  # 5.23+
+        ("transformers.distributed.tensor_parallel", "_get_parameter_plan"),  # 5.19-5.22
+        ("transformers.distributed.tensor_parallel", "_get_parameter_tp_plan"),
+        ("transformers.integrations.tensor_parallel", "_get_parameter_tp_plan"),
+    ):
+        try:
+            lookup = getattr(importlib.import_module(module), name)
+            break
+        except (ImportError, AttributeError):
+            continue
+    else:
+        raise ImportError("transformers has no tensor-parallel plan lookup")
+    return lambda name, plan, is_weight=True: lookup(name, plan, is_weight=is_weight)
 
 
 def _release_cached_cuda_memory():
