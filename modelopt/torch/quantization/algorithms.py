@@ -188,6 +188,48 @@ def _configures_static_bias(recipe: "QuantRecipe") -> bool:
     )
 
 
+def _resolved_activation_quantizers(
+    model: nn.Module,
+    hparams: list["QuantRecipeHparam"],
+    module_names: dict[int, str],
+    fixed_recipe: "QuantRecipe | None",
+) -> list[tuple[Any, str, TensorQuantizer]]:
+    """``(format, name, quantizer)`` of each activation quantizer the formats resolved to.
+
+    Each format's in the search groups, then the fixed baseline's outside them. Weight quantizers,
+    which calibrate on the weight, as max calibration names them, are left out.
+    """
+    found: list[tuple[Any, str, TensorQuantizer]] = [
+        (recipe, f"{module_names[id(module)]}.{attr}", leaf)
+        for hparam in hparams
+        for recipe, by_module in hparam._all_quantizer_choices.items()
+        for module, by_attr in by_module.items()
+        for attr, quantizer in by_attr.items()
+        for leaf in _iter_tensor_quantizers(quantizer)
+    ]
+    found += [
+        (fixed_recipe, name, quantizer)
+        for name, quantizer in model.named_modules()
+        if isinstance(quantizer, TensorQuantizer)
+    ]
+    return [
+        (recipe, name, quantizer)
+        for recipe, name, quantizer in found
+        if not any(
+            part.endswith(("weight_quantizer", "weight_quantizers")) for part in name.split(".")
+        )
+    ]
+
+
+def _calibrates_amax(quantizer: TensorQuantizer) -> bool:
+    """Whether calibration loads ``quantizer``'s static scales: enabled, not pinned to a constant."""
+    return (
+        quantizer.is_enabled
+        and not quantizer._use_constant_amax
+        and quantizer._constant_amax is None
+    )
+
+
 def _refuse_static_bias_on_several_ranks(
     model: nn.Module,
     hparams: list["QuantRecipeHparam"],
@@ -206,30 +248,11 @@ def _refuse_static_bias_on_several_ranks(
     plan = recorded_distribution_plan(model)
     if plan is None or plan.world_size == 1:
         return
-    # Each format's quantizers in the search groups, then the fixed baseline's outside them.
-    found: list[tuple[Any, str, TensorQuantizer]] = [
-        (recipe, f"{module_names[id(module)]}.{attr}", leaf)
-        for hparam in hparams
-        for recipe, by_module in hparam._all_quantizer_choices.items()
-        for module, by_attr in by_module.items()
-        for attr, quantizer in by_attr.items()
-        for leaf in _iter_tensor_quantizers(quantizer)
-    ]
-    found += [
-        (fixed_recipe, name, quantizer)
-        for name, quantizer in model.named_modules()
-        if isinstance(quantizer, TensorQuantizer)
-    ]
-    for recipe, name, quantizer in found:
-        # Weight quantizers calibrate on the weight, as max calibration names them.
-        if any(
-            part.endswith(("weight_quantizer", "weight_quantizers")) for part in name.split(".")
-        ):
-            continue
+    for recipe, name, quantizer in _resolved_activation_quantizers(
+        model, hparams, module_names, fixed_recipe
+    ):
         if (
-            quantizer.is_enabled
-            and not quantizer._use_constant_amax
-            and quantizer._constant_amax is None
+            _calibrates_amax(quantizer)
             and quantizer.bias is not None
             and quantizer.bias_type == "static"
         ):
@@ -237,6 +260,44 @@ def _refuse_static_bias_on_several_ranks(
                 f"'{recipe}' calibrates a static bias for {name}, which each rank keeps from its "
                 "own data, on a model distributed over several ranks. Use a dynamic bias for "
                 "activations, or search in a single process."
+            )
+
+
+def _refuse_token_shaped_expert_scales(
+    model: nn.Module,
+    hparams: list["QuantRecipeHparam"],
+    module_names: dict[int, str],
+    fixed_recipe: "QuantRecipe | None",
+) -> None:
+    """Refuse a static scale of the routed experts' inputs that the tokens they receive shape.
+
+    On an expert-parallel plan the all-to-all hands each rank's experts their tokens, ``[tokens,
+    hidden]``, as many as routing sends them, which changes with each batch and rank. A scale kept
+    per token, along an axis other than the hidden one, or in static blocks, which fix the input's
+    shape, would change shape on one rank alone, which raises inside the experts' forward while its
+    peers wait in the all-to-all. Per-tensor and per-channel (``axis=-1``) scales and dynamic blocks
+    are kept.
+    """
+    plan = recorded_distribution_plan(model)
+    if plan is None or not plan.is_expert_parallel:
+        return
+    experts = _expert_module_names(model)
+    for recipe, name, quantizer in _resolved_activation_quantizers(
+        model, hparams, module_names, fixed_recipe
+    ):
+        axis = quantizer.axis
+        axes = (axis,) if isinstance(axis, int) else tuple(axis or ())
+        if (
+            any(name.startswith(f"{module}.") for module in experts)
+            and _calibrates_amax(quantizer)
+            and not quantizer._dynamic
+            and (quantizer.is_static_block_quant or any(a not in (-1, 1) for a in axes))
+        ):
+            raise NotImplementedError(
+                f"'{recipe}' calibrates a static scale for {name} shaped by the tokens routing "
+                "sends the experts, which changes with each batch and rank on an expert-parallel "
+                "model. Scale the routed experts' inputs per tensor, per channel (axis=-1) or in "
+                "dynamic blocks."
             )
 
 
@@ -2218,9 +2279,11 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                 quant_recipe_hparams
             )
             module_names = {id(module): name for name, module in self.model.named_modules()}
-            _refuse_static_bias_on_several_ranks(
-                self.model, quant_recipe_hparams, module_names, fixed_recipe
-            )
+            for refuse in (
+                _refuse_static_bias_on_several_ranks,
+                _refuse_token_shaped_expert_scales,
+            ):
+                refuse(self.model, quant_recipe_hparams, module_names, fixed_recipe)
             parallel_layout = _parallel_layout(
                 quant_recipe_hparams, module_names, _fsdp2_sharded_alone(self.model)
             )

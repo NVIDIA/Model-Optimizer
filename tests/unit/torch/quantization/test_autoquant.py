@@ -2847,6 +2847,66 @@ def test_expert_parallel_search_refuses_gptq_on_routed_experts(cpu_dist_workers,
     cpu_dist_workers.run(_test_gptq_refused_on_routed_experts, experts_as=experts_as)
 
 
+# Input scales the routed experts' tokens, [tokens, hidden], shape (per token, in static blocks),
+# which routing changes with each batch and rank, and one it does not (per channel).
+_EXPERT_INPUT_LAYOUTS = {
+    "per_token": {"axis": 0},
+    "static_blocks": {"block_sizes": {-1: 16}},
+    "per_channel": {"axis": -1},
+}
+
+
+def _test_expert_input_scale_layout(rank, size, layout):
+    register_torch_a2a()
+    model = _sharded_like_the_expert_parallel_load(_tiny_qwen3_moe("torch_a2a"), size)
+    int8 = {
+        "quant_cfg": [
+            {"quantizer_name": "*", "enable": False},
+            {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}},
+            {
+                "quantizer_name": "*input_quantizer",
+                "cfg": {"num_bits": 8, **_EXPERT_INPUT_LAYOUTS[layout]},
+            },
+        ],
+        "algorithm": "max",
+    }
+    # Batches of one size, whose tokens routing sends each rank's experts in other numbers.
+    generator = torch.Generator().manual_seed(rank)
+    batches = [torch.randint(0, 64, (2, 8), generator=generator) for _ in range(2)]
+
+    def search():
+        return mtq.auto_quantize(
+            model,
+            constraints={"effective_bits": 8.0},
+            quantization_formats=[int8],
+            data_loader=[{"input_ids": batch, "labels": batch} for batch in batches],
+            forward_step=lambda model, batch: model(**batch),
+            loss_func=lambda output, _: output.loss,
+            num_calib_steps=2,
+            num_score_steps=1,
+        )
+
+    with bounded_collectives():
+        if layout == "per_channel":
+            assert search()[1]["best"]["is_satisfied"]
+            return
+        with pytest.raises(NotImplementedError, match="shaped by the tokens"):
+            search()
+    assert not any(isinstance(module, TensorQuantizer) for module in model.modules())
+
+
+@pytest.mark.parametrize("layout", list(_EXPERT_INPUT_LAYOUTS))
+def test_expert_parallel_search_refuses_expert_input_scales_tokens_shape(cpu_dist_workers, layout):
+    """The tokens routing sends a rank's experts change in number with each batch and rank, so a
+    static input scale kept per token or in static blocks would change shape on one rank alone:
+    every rank refuses it before any calibrates, handing back the unconverted model. A per-channel
+    scale, of a fixed width, is searched."""
+    transformers = pytest.importorskip("transformers")
+    if Version(transformers.__version__) < Version("5.16"):
+        pytest.skip("transformers' expert-parallel load shards the experts as DTensors from 5.16")
+    cpu_dist_workers.run(_test_expert_input_scale_layout, layout=layout)
+
+
 def _test_aumann_shapley_totals_over_an_expert_parallel_world(rank, size):
     # Under a recorded expert-parallel plan each rank scores a batch of its own, also when no module
     # the search reaches carries a parallel state: the loss and token totals sum over every rank.
