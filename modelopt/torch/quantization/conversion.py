@@ -311,9 +311,9 @@ _LOOKUP_NAMES = ("__eq__", "__hash__", "__getattribute__", "__class__", "_module
 # Quantizer state the check skips: nn.Module's hook registries and the forward wrapper and hook
 # that accelerate's offloading installs, which configuring a quantizer never runs, its children,
 # which the walk checks in turn, and its calibrator, which configuring it replaces or sets the axis
-# of, so that only the calibrator's class and dict count. (Replacing it drops what it held, whose
-# finalizers, like any, must not rewire the model.) And a custom backend's cache, such as GGML's
-# packed weights and its weak reference to the weight, which configuring never reads or formats.
+# of, so that the calibrator's class, dict and what it holds are checked apart. And a custom
+# backend's cache, such as GGML's packed weights and its weak reference to the weight, which
+# configuring never reads, formats or drops.
 _UNSCANNED_QUANTIZER_STATE = frozenset(k for k in vars(nn.Module()) if "hook" in k) | {
     "_modules",
     "forward",
@@ -381,13 +381,20 @@ def _slot(obj: Any, name: str) -> Any:
         return None
 
 
-def _dropping_runs_finalizers(objs: list) -> bool:
-    # Whether dropping ``objs`` can run a finalizer: one of them, or what a builtin container, a
-    # tensor or a NumPy array among them holds, such as a calibrator's collected or tracked amax, is
-    # weakly referenced, so a weak reference can keep a finalizer, or is a tensor on storage PyTorch
-    # did not allocate, such as torch.from_numpy's, whose owner the scan cannot see. Classes are
-    # compared by id, as hashing one can run its metaclass's code.
-    stack, seen = list(objs), set()
+def _dropping_runs_finalizers(calibrator: Any) -> bool:
+    """Whether replacing ``calibrator`` can run code as it drops it and what only it holds.
+
+    Dropping an object runs a finalizer that a weak reference to it keeps, or its destructor. So the
+    calibrator must not be weakly referenced, and its state must hold only plain values, builtin
+    containers, tensors on storage PyTorch allocated and NumPy arrays, none of them weakly
+    referenced. Anything else, such as an MSE calibrator's ``quant_func``, or a tensor on foreign
+    storage, such as ``torch.from_numpy``'s, whose owner the scan cannot see, counts as running
+    code. Classes are compared by id, since hashing one can run its metaclass's code, and stock
+    methods are called on the exact types, never an instance's own.
+    """
+    if weakref.getweakrefcount(calibrator):
+        return True
+    stack, seen = [_slot(calibrator, "__dict__")], set()
     while stack:
         obj = stack.pop()
         if id(obj) in seen:
@@ -396,19 +403,23 @@ def _dropping_runs_finalizers(objs: list) -> bool:
         if weakref.getweakrefcount(obj):
             return True
         kind = type(obj)
+        if id(kind) in _PLAIN_TYPE_IDS:
+            continue
         if kind is dict:
             stack.extend(obj.keys())
             stack.extend(obj.values())
         elif id(kind) in _CONTAINER_TYPE_IDS:
             stack.extend((obj.start, obj.stop, obj.step) if kind is slice else obj)
         elif kind is torch.Tensor or kind is nn.Parameter:
-            if not obj.untyped_storage().resizable():
+            if not torch.UntypedStorage.resizable(torch.Tensor.untyped_storage(obj)):
                 return True
             # A view holds its base, which only the view may hold.
             stack.extend((_slot(obj, "__dict__"), _slot(obj, "_base")))
         elif kind is np.ndarray:
             # What owns its memory, such as the tensor numpy() gives it.
             stack.append(_slot(obj, "base"))
+        else:
+            return True
     return False
 
 
@@ -529,7 +540,7 @@ def _allows_subtree_walk(model: nn.Module) -> bool:
                     and (
                         not calibrator_classes[id(calibrator_kind)][1]
                         or not _is_plain_state(_slot(calibrator, "__dict__"))
-                        or _dropping_runs_finalizers([calibrator, _slot(calibrator, "__dict__")])
+                        or _dropping_runs_finalizers(calibrator)
                     )
                 )
                 or _runs_callers_code(
