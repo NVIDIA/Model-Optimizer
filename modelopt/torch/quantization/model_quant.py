@@ -195,18 +195,19 @@ def _refuse_a_malformed_variable() -> None:
     parses its own environment, and every rank raises if one fails: a rank raising alone would
     leave the others waiting for it in calibration.
     """
-
-    def parse() -> None:
-        env.skip_weight_quant_check()
-        env.tegrouped_compile_weight_loop()
-        env.nvfp4_triton_sweep()
-
     # all_reduce refuses a distributed launch with no process group, where each rank quantizes on
     # its own.
     if dist.is_distributed_run():
-        dist.all_reduce("its MODELOPT_* variables", parse, combine=lambda _: None)
+        dist.all_reduce("its MODELOPT_* variables", _parse_variables, combine=lambda _: None)
     else:
-        parse()
+        _parse_variables()
+
+
+def _parse_variables() -> None:
+    """Parse the ``MODELOPT_*`` variables quantizing reads (:func:`_refuse_a_malformed_variable`)."""
+    env.skip_weight_quant_check()
+    env.tegrouped_compile_weight_loop()
+    env.nvfp4_triton_sweep()
 
 
 # TODO: Descriptors for the supported algorithms
@@ -1187,33 +1188,75 @@ def auto_quantize(
 
     .. note::
 
+        On a model distributed over several ranks -- data-parallel or FSDP2-sharded -- every rank
+        calls ``auto_quantize`` on its own share of the data, and must run the same number of
+        calibration and scoring batches. The scores are summed over the ranks, so every rank
+        picks the same formats: those one process would pick scoring every rank's batches as they
+        are, with the same loss, except where the order of the floating-point sums tips a near tie.
+        A process that batches the data otherwise can pick other formats, e.g. under a loss
+        averaged over each batch's tokens. Every rank must pass the same arguments, rules and
+        checkpoint files of one run: the ranks refuse together what they can tell apart, but a rank
+        whose data loader, forward, loss or backward fails, e.g. out of memory, leaves the others
+        waiting, in that step's collectives or the search's next one, for the launcher (torchrun)
+        to tear the job down.
+
+    .. note::
+
         The ``auto_quantize`` API and algorithm is experimental and subject to change. ``auto_quantize`` searched models
         might not be readily deployable to TensorRT-LLM yet.
 
     """
-    if quantization_formats is not None:
-        if isinstance(quantization_formats, str) or not isinstance(quantization_formats, Sequence):
-            raise TypeError("`quantization_formats` must be a sequence of formats.")
-        quantization_formats = list(quantization_formats)
-    plan = dist.recorded_distribution_plan(model)
-    if plan is not None and plan.is_expert_parallel:  # before anything converts the model
-        raise NotImplementedError(
-            f"auto_quantize does not support a model whose experts are sharded over {plan.ep_size} "
-            "ranks yet: its forwards would run the experts without the expert-parallel forwards "
-            "that quantization replaces and distributed_forward_loop restores. Quantize it with "
-            "mtq.quantize through distributed_forward_loop, or AutoQuantize in a single process."
-        )
-    _refuse_a_malformed_variable()
 
-    method_name, method_config = _parse_auto_quantize_method(method)
-    is_kv_search = constraints is not None and constraints.get("cost_model") == COST_MODEL_KV_CACHE
-    if is_kv_search and format_shard is not None:
-        raise ValueError("format_shard is not supported for KV-cache AutoQuantize.")
-    if is_kv_search:
-        assert constraints is not None
-        assert quantization_formats is not None
-        if method_config:
+    def check_arguments() -> bool:
+        # What either route checks before its first collective, and the MODELOPT_* variables its
+        # readers parse once the model has begun to change. Returns the route.
+        nonlocal quantization_formats
+        if quantization_formats is not None:
+            if isinstance(quantization_formats, str) or not isinstance(
+                quantization_formats, Sequence
+            ):
+                raise TypeError("`quantization_formats` must be a sequence of formats.")
+            quantization_formats = list(quantization_formats)  # one failing to read fails here
+        plan = dist.recorded_distribution_plan(model)
+        if plan is not None and plan.is_expert_parallel:  # before anything converts the model
+            raise NotImplementedError(
+                f"auto_quantize does not support a model whose experts are sharded over "
+                f"{plan.ep_size} ranks yet: its forwards would run the experts without the "
+                "expert-parallel forwards that quantization replaces and distributed_forward_loop "
+                "restores. Quantize it with mtq.quantize through distributed_forward_loop, or "
+                "AutoQuantize in a single process."
+            )
+        _parse_variables()
+        _, options = _parse_auto_quantize_method(method)
+        kv_search = constraints is not None and constraints.get("cost_model") == COST_MODEL_KV_CACHE
+        if kv_search and format_shard is not None:
+            raise ValueError("format_shard is not supported for KV-cache AutoQuantize.")
+        if kv_search and quantization_formats is None:
+            raise ValueError(
+                "cost_model='kv_cache' requires a non-empty quantization_formats list."
+            )
+        if kv_search and options:
             raise ValueError("cost_model='kv_cache' does not accept method-specific options.")
+        return kv_search
+
+    def refuse_other_routes(routes: list[bool]) -> bool:
+        if len(set(routes)) > 1:
+            raise ValueError(
+                "Some ranks ask for a KV-cache search (cost_model='kv_cache') and others for a "
+                "weight search. Pass every rank the same constraints."
+            )
+        return routes[0]
+
+    # Every rank checks its arguments and agrees on the route in one collective: a rank refusing its
+    # own alone, or taking the other route, would leave the others in their route's first one.
+    is_kv_search = (
+        dist.all_reduce("AutoQuantize arguments", check_arguments, refuse_other_routes)
+        if dist.is_distributed_run()
+        else check_arguments()
+    )
+    method_name, method_config = _parse_auto_quantize_method(method)
+    if is_kv_search:
+        assert constraints is not None and quantization_formats is not None
         return _auto_quantize_kv_cache(
             model,
             constraints,
@@ -1234,76 +1277,95 @@ def auto_quantize(
 
     method_name = method_name or "gradient"
 
-    (
-        processed_quantization_formats,
-        processed_module_search_spaces,
-        processed_fixed_quantization_config,
-    ) = _process_search_space(quantization_formats, module_search_spaces, fixed_quantization_config)
-
-    all_processed_formats = [
-        *processed_quantization_formats,
-        *([processed_fixed_quantization_config] if processed_fixed_quantization_config else []),
-        *(
-            quant_format
-            for search_space in processed_module_search_spaces
-            for quant_format in search_space["quantization_formats"]
-        ),
-    ]
-    rewrites_weights = any(
-        _rewrites_weights(QuantRecipe(cfg, name=name)) for cfg, name in all_processed_formats
-    )
-    for quant_cfg, name in all_processed_formats:
-        recipe = QuantRecipe(quant_cfg, name=name)
-        algo = recipe.config.algorithm
-        if unsupported := _algorithm_methods(algo) - _AUTO_QUANTIZE_SUPPORTED_ALGORITHMS:
-            algo_method = ", ".join(sorted(map(str, unsupported)))
-            raise ValueError(
-                f"Algorithm '{algo_method}' in '{name}' is not supported by auto_quantize yet. "
-                "Please run auto_quantize with 'max' or 'mse' calibration and use "
-                "get_auto_quantize_config() to obtain a config for mtq.quantize()."
-            )
-        # Every candidate, before the search calibrates any: calibrate() would refuse mid-search.
-        _refuse_awq_on_a_sharded_fsdp2_model(model, algo, candidate=name)
-        _refuse_unsupported_distributed_calibration(model, algo)
-        _refuse_layerwise_dirs(recipe, rewrites_weights)
-
-    # Select the appropriate searcher based on method
-    if method_name not in AUTO_QUANTIZE_SEARCHERS:
-        raise ValueError(
-            f"Invalid method: {method_name}. Valid options are {sorted(AUTO_QUANTIZE_SEARCHERS)}."
+    def prepare() -> dict[str, Any]:
+        """The search's formats, searcher and sanitized config; refuses the inputs it cannot take."""
+        formats, search_spaces, fixed = _process_search_space(
+            quantization_formats, module_search_spaces, fixed_quantization_config
         )
-    searcher = AUTO_QUANTIZE_SEARCHERS[method_name]()
-
-    search_config = {
-        "quantization_formats": processed_quantization_formats,
-        "fixed_quantization_config": processed_fixed_quantization_config,
-        "module_search_spaces": processed_module_search_spaces,
-        "data_loader": data_loader,
-        "forward_step": forward_step,
-        "loss_func": loss_func,
-        "forward_backward_step": forward_backward_step,
-        "num_calib_steps": num_calib_steps,
-        "num_score_steps": num_score_steps,
-        "disabled_layers": disabled_layers,
-        "verbose": verbose,
-        "checkpoint": checkpoint,
-        "format_shard": format_shard,
-    }
-    if method_config:
-        # Only the selected method's declared options are accepted; core inputs (loaders,
-        # steps, checkpoint, ...) cannot be overridden here.
-        invalid = set(method_config) - searcher.method_config_keys
-        if invalid:
+        all_formats = [
+            *formats,
+            *([fixed] if fixed else []),
+            *(
+                quant_format
+                for space in search_spaces
+                for quant_format in space["quantization_formats"]
+            ),
+        ]
+        if method_name not in AUTO_QUANTIZE_SEARCHERS:
             raise ValueError(
-                f"Invalid options {sorted(invalid)} for method={method_name!r}. "
-                f"Supported options: {sorted(searcher.method_config_keys)}."
+                f"Invalid method: {method_name}. Valid options are {sorted(AUTO_QUANTIZE_SEARCHERS)}."
             )
-        search_config.update(method_config)
-    # Validate the full search config (including method-option values and cross-field
-    # consistency with the constraints) before the model is converted, so a rejected
-    # configuration leaves the model untouched. The searcher re-sanitizes the
-    # already-sanitized config inside search(), which is a no-op.
-    search_config = searcher.sanitize_search_config(search_config)
+        searcher = AUTO_QUANTIZE_SEARCHERS[method_name]()
+        search_config = {
+            "quantization_formats": formats,
+            "fixed_quantization_config": fixed,
+            "module_search_spaces": search_spaces,
+            "data_loader": data_loader,
+            "forward_step": forward_step,
+            "loss_func": loss_func,
+            "forward_backward_step": forward_backward_step,
+            "num_calib_steps": num_calib_steps,
+            "num_score_steps": num_score_steps,
+            "disabled_layers": disabled_layers,
+            "verbose": verbose,
+            "checkpoint": checkpoint,
+            "format_shard": format_shard,
+        }
+        if method_config:
+            # Only the selected method's declared options are accepted; core inputs (loaders,
+            # steps, checkpoint, ...) cannot be overridden here.
+            invalid = set(method_config) - searcher.method_config_keys
+            if invalid:
+                raise ValueError(
+                    f"Invalid options {sorted(invalid)} for method={method_name!r}. "
+                    f"Supported options: {sorted(searcher.method_config_keys)}."
+                )
+            search_config.update(method_config)
+        # Validate the full search config (including method-option values and cross-field
+        # consistency with the constraints) before the model is converted, so a rejected
+        # configuration leaves the model untouched. The searcher re-sanitizes the
+        # already-sanitized config inside search(), which is a no-op.
+        return {
+            "formats": all_formats,
+            "fixed": fixed,
+            "rewrites_weights": any(
+                _rewrites_weights(QuantRecipe(cfg, name=name)) for cfg, name in all_formats
+            ),
+            "searcher": searcher,
+            "search_config": searcher.sanitize_search_config(search_config),
+        }
+
+    prepared: dict[str, Any] = {}
+
+    def check_setup() -> None:
+        # The search's inputs first: a rank refusing its own alone would leave the others waiting.
+        prepared.update(prepare())
+        for quant_cfg, name in prepared["formats"]:
+            recipe = QuantRecipe(quant_cfg, name=name)
+            algo = recipe.config.algorithm
+            if unsupported := _algorithm_methods(algo) - _AUTO_QUANTIZE_SUPPORTED_ALGORITHMS:
+                algo_method = ", ".join(sorted(map(str, unsupported)))
+                raise ValueError(
+                    f"Algorithm '{algo_method}' in '{name}' is not supported by auto_quantize yet. "
+                    "Please run auto_quantize with 'max' or 'mse' calibration and use "
+                    "get_auto_quantize_config() to obtain a config for mtq.quantize()."
+                )
+            # Every candidate, before the search calibrates any: calibrate() would refuse it
+            # mid-search.
+            _refuse_awq_on_a_sharded_fsdp2_model(model, algo, candidate=name)
+            _refuse_unsupported_distributed_calibration(model, algo)
+            _refuse_layerwise_dirs(recipe, prepared["rewrites_weights"])
+
+    # Each rank checks its own inputs and model in one collective: a rank refusing alone would leave
+    # the others waiting in the search.
+    if dist.is_distributed_run():
+        dist.all_reduce("AutoQuantize setup", check_setup, lambda _: None)
+    else:
+        check_setup()
+    searcher = prepared["searcher"]
+    search_config = prepared["search_config"]
+    processed_fixed_quantization_config = prepared["fixed"]
+    rewrites_weights = prepared["rewrites_weights"]
     search_constraints = cast("ConstraintsDict", constraints or {})
     searcher.validate_search_input(search_constraints, search_config)
 

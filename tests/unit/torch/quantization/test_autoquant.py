@@ -16,11 +16,13 @@
 import copy
 import io
 import warnings
+from collections.abc import Sequence
 from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 import torch
+from _test_utils.torch.distributed.utils import bounded_collectives
 from _test_utils.torch.quantization.models import SimpleConv, SimpleConvLinear, SimpleLinear
 
 import modelopt.torch.opt as mto
@@ -45,6 +47,7 @@ from modelopt.torch.quantization.algorithms import (
     estimate_quant_compression,
 )
 from modelopt.torch.quantization.config import _base_disable_all, _default_disabled_quantizer_cfg
+from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.utils import safe_load, safe_save
 from modelopt.torch.utils.distributed import DistributedProcessGroup, ParallelState
 
@@ -1142,6 +1145,50 @@ def test_data_parallel_auto_quantize(cpu_dist_workers):
     cpu_dist_workers.run(_test_data_parallel_auto_quantize)
 
 
+class _UnreadableFormats(Sequence):
+    """Formats whose elements fail to read, e.g. from a file system that went away."""
+
+    def __len__(self):
+        return 2
+
+    def __getitem__(self, index):
+        raise OSError("unreadable formats")
+
+
+def _test_refused_on_one_rank_raises_on_every_rank(rank, size, fault):
+    # Rank 1 alone names a method that does not exist, or passes formats it cannot read.
+    torch.manual_seed(0)
+    model = SimpleLinear()
+    label, error, match = {
+        "method": ("AutoQuantize setup", ValueError, "Invalid method"),
+        "formats": ("AutoQuantize arguments", OSError, "unreadable formats"),
+    }[fault]
+    formats = [mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG, mtq.INT8_DEFAULT_CFG]
+    if rank == 1 and fault == "formats":
+        formats = _UnreadableFormats()
+    if rank == 0:
+        error, match = RuntimeError, f"rank 1 failed to compute {label}"
+    method = "no_such_method" if fault == "method" and rank == 1 else None
+    with bounded_collectives(), pytest.raises(error, match=match):
+        mtq.auto_quantize(
+            model,
+            constraints={"effective_bits": 11.0},
+            quantization_formats=formats,
+            data_loader=[model.get_input()],
+            forward_step=lambda model, batch: model(batch),
+            loss_func=lambda output, data: output.sum(),
+            num_calib_steps=1,
+            num_score_steps=1,
+            method=method,
+            disabled_layers=["*linear1*"],
+        )
+
+
+@pytest.mark.parametrize("fault", ["method", "formats"])
+def test_refused_on_one_rank_raises_on_every_rank(cpu_dist_workers, fault):
+    cpu_dist_workers.run(_test_refused_on_one_rank_raises_on_every_rank, fault=fault)
+
+
 def _test_data_parallel_moe_score_module(rank, size):
     torch.manual_seed(1234)
     model = _ScoredMoeModel()
@@ -1202,6 +1249,36 @@ def _test_data_parallel_moe_score_module(rank, size):
 
 def test_data_parallel_moe_score_module(cpu_dist_workers):
     cpu_dist_workers.run(_test_data_parallel_moe_score_module)
+
+
+def _test_routes_differing_on_one_rank(rank, size, formats):
+    model = SimpleLinear()
+    # Rank 0 asks for a weight search, rank 1 for a KV-cache search of the same model, with or
+    # without the formats that search needs.
+    kv_cache = {"cost_model": "kv_cache"} if rank == 1 else {}
+    if formats:
+        error, match = ValueError, "Some ranks ask for a KV-cache search"
+    elif rank == 0:
+        error, match = RuntimeError, "rank 1 failed to compute AutoQuantize arguments"
+    else:
+        error, match = ValueError, "non-empty quantization_formats"
+    with bounded_collectives(), pytest.raises(error, match=match):
+        mtq.auto_quantize(
+            model,
+            constraints={"effective_bits": 8.0, **kv_cache},
+            quantization_formats=[mtq.INT8_DEFAULT_CFG] if formats or rank == 0 else None,
+            data_loader=[model.get_input()],
+            forward_step=lambda model, batch: model(batch),
+            loss_func=lambda output, _: output.sum(),
+            num_calib_steps=1,
+            num_score_steps=1,
+        )
+    assert not any(isinstance(module, TensorQuantizer) for module in model.modules())
+
+
+@pytest.mark.parametrize("formats", [True, False], ids=["with_formats", "without_formats"])
+def test_routes_differing_on_one_rank_raise_on_every_rank(cpu_dist_workers, formats):
+    cpu_dist_workers.run(_test_routes_differing_on_one_rank, formats=formats)
 
 
 def test_score_hparam_registration_preserves_order():
