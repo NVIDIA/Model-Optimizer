@@ -18,9 +18,13 @@
 from __future__ import annotations
 
 import math
+import multiprocessing
+import os
+import signal
 import struct
 import tempfile
 import time
+import warnings
 import weakref
 from array import array
 from dataclasses import asdict, dataclass, replace
@@ -46,6 +50,9 @@ __all__ = [
 
 DEFAULT_REFIT_TIME_LIMIT_SECONDS = 1600.0
 NATIVE_FEASIBILITY_TOLERANCE = 1e-9
+# Seconds a HiGHS solve may run past its own time limit before it is stopped. Solves
+# that honour the limit have returned within a few seconds of it.
+_NATIVE_OVERRUN_GRACE_SECONDS = 300.0
 
 
 @dataclass(frozen=True)
@@ -87,6 +94,119 @@ class MaskReuseAllocationPause(MaskReuseSolverError):  # noqa: N818 - operationa
 
 class MaskReuseSolverFailure(MaskReuseSolverError):  # noqa: N818 - backwards-compatible error subtype
     """A solver/runtime contract failed, rather than merely running out of time."""
+
+
+class _NativeOverrunError(Exception):
+    """A native solve ran past its time limit and the grace period, and was stopped."""
+
+
+def _stop_with_parent(parent: int) -> None:
+    """Linux: have the kernel stop this solve if the calibration process goes first."""
+    try:
+        import ctypes
+
+        ctypes.CDLL(None).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+    except (OSError, AttributeError):
+        return
+    if os.getppid() != parent:  # it had already gone when the request was made
+        os._exit(1)
+
+
+class _ChildSolve:
+    """Run each native solve in a forked child, which can be stopped if it never returns.
+
+    HiGHS 1.16 can loop inside presolve, where it does not check its time limit. The
+    model, options and starting assignment stay in this process. The status and the
+    assignment of a finished solve come back from the child and are read through the
+    native accessors.
+    """
+
+    def __init__(self, native) -> None:
+        self._native = native
+        self._result: dict[str, Any] = {}
+        self.deadline_seconds: float | None = None
+
+    def __getattr__(self, name):
+        if name in self._result:
+            return lambda: self._result[name]
+        return getattr(self._native, name)
+
+    def clearSolver(self):  # noqa: N802 - native API
+        self._result = {}
+        return self._native.clearSolver()
+
+    def run(self):
+        import highspy
+
+        self._result = {}
+        native = self._native
+        context = multiprocessing.get_context("fork")
+        receiver, sender = context.Pipe(duplex=False)
+        parent = os.getpid()
+
+        def solve():
+            receiver.close()
+            _stop_with_parent(parent)
+            native.run()
+            solution, info = native.getSolution(), native.getInfo()
+            sender.send(
+                (
+                    int(native.getModelStatus()),
+                    native.getObjectiveValue(),
+                    {name: getattr(info, name) for name in _NATIVE_INFO_FIELDS},
+                    {name: array("d", getattr(solution, name)) for name in _NATIVE_SOLUTION_FIELDS},
+                    solution.value_valid,
+                )
+            )
+
+        child = context.Process(target=solve, daemon=True)
+        try:
+            with warnings.catch_warnings():
+                # Python warns that a fork leaves this process's other threads behind. The
+                # child needs none of them: it runs the native solve and exits.
+                warnings.simplefilter("ignore", DeprecationWarning)
+                child.start()
+        except OSError as error:
+            receiver.close()
+            sender.close()
+            warnings.warn(
+                f"no process could be started for a HiGHS solve ({error}); it runs in the "
+                "calibration process, where a solve that ignores its time limit cannot be stopped"
+            )
+            return native.run()
+        sender.close()
+        expires = (
+            None if self.deadline_seconds is None else time.monotonic() + self.deadline_seconds
+        )
+        try:
+            # One poll() call cannot wait longer than about 24 days.
+            while not receiver.poll(
+                86400.0 if expires is None else min(86400.0, expires - time.monotonic())
+            ):
+                if expires is not None and time.monotonic() >= expires:
+                    raise _NativeOverrunError
+            status, objective, info, solution, valid = receiver.recv()
+        except EOFError:
+            raise pulp.PulpSolverError("the HiGHS solve process ended without a result") from None
+        finally:
+            child.kill()
+            child.join()
+            receiver.close()
+        self._result = {
+            "getModelStatus": highspy.HighsModelStatus(status),
+            "getObjectiveValue": objective,
+            "getInfo": SimpleNamespace(**info),
+            "getSolution": SimpleNamespace(**solution, value_valid=valid),
+        }
+
+
+_NATIVE_INFO_FIELDS = (
+    "objective_function_value",
+    "mip_dual_bound",
+    "mip_gap",
+    "primal_solution_status",
+)
+_NATIVE_SOLUTION_FIELDS = ("col_value", "col_dual", "row_value", "row_dual")
 
 
 class _BatchHiGHS(pulp.HiGHS):
@@ -318,6 +438,13 @@ class _PersistentHiGHS(_BatchHiGHS):
         else:
             self._discard()
             super().createAndConfigureSolver(problem)
+            # Without fork (Windows), or inside a daemonic worker that may not start a
+            # process, the solve stays in this process, as before.
+            if (
+                "fork" in multiprocessing.get_all_start_methods()
+                and not multiprocessing.current_process().daemon
+            ):
+                problem.solverModel = _ChildSolve(problem.solverModel)
         self._next_signature = signature
 
     def buildSolverModel(self, problem):  # noqa: N802 - PuLP override
@@ -387,6 +514,10 @@ class _PersistentHiGHS(_BatchHiGHS):
             self._check(
                 problem.solverModel.setOptionValue("time_limit", limit),
                 "time limit",
+            )
+        if isinstance(problem.solverModel, _ChildSolve):
+            problem.solverModel.deadline_seconds = (
+                None if seconds is None else seconds + _NATIVE_OVERRUN_GRACE_SECONDS
             )
         # A search for a starting policy may stop at the first one that is good enough.
         target = getattr(problem, "_mask_reuse_objective_target", None)
@@ -615,6 +746,25 @@ class _SolverSession:
                 )
             except MaskReuseSolverError:
                 raise
+            except _NativeOverrunError:
+                # A stopped solve returns no assignment; the stage keeps what it had.
+                self.records.append(
+                    {
+                        "phase": phase,
+                        "status": pulp.LpStatus[pulp.LpStatusNotSolved],
+                        "solution_status": pulp.LpSolution[pulp.LpSolutionNoSolutionFound],
+                        "elapsed_seconds": time.monotonic() - started,
+                        "native_time_limit_ignored": True,
+                    }
+                )
+                unresolved = (
+                    MaskReuseAllocationPause
+                    if self._native_limit_source == "allocation"
+                    else MaskReuseSolverError
+                )
+                raise unresolved(
+                    f"native solver ignored its time limit in {phase}", self.records
+                ) from None
             except Exception as error:
                 raise MaskReuseSolverFailure(
                     f"solver error in {phase}: {error}", self.records

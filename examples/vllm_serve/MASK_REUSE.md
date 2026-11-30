@@ -156,6 +156,12 @@ The default refit budget is 1,600 seconds per range. Discovery shares a
 overrides the corresponding budget. `--previous-candidate` can supply an initial
 assignment for a matching compact capture. Omit it to measure a fresh refit.
 
+Where the platform can fork, each HiGHS solve runs in a child process. A solve
+still running 300 seconds after its time limit is stopped. Its stage is reported
+unfinished with `native_time_limit_ignored: true`, and the search continues from
+the policy it already held. HiGHS 1.16.0 can loop like this in presolve; builds
+of HiGHS that include its commit `829579b7` do not.
+
 The report records available primal and dual bounds, completed stages, and
 the policy's recounted risk and work. A feasible policy can be exported on a
 timeout. A within-tolerance result requires bounds supporting both the risk
