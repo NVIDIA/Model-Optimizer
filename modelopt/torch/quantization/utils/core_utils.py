@@ -606,7 +606,11 @@ def _fsdp2_sharded_alone(module: nn.Module) -> set[int]:
 
 
 def _expert_module_names(model: nn.Module) -> set[str]:
-    """The routed experts an expert-parallel load shards over the ranks."""
+    """The modules an expert-parallel load gives an expert-parallel group of several ranks.
+
+    The routed experts and everything under them, by every name they go by. The group must hold this
+    rank, as the load's does: a group without it counts no ranks.
+    """
     return {
         name
         for name, module in model.named_modules(remove_duplicate=False)
@@ -621,7 +625,8 @@ def _routed_expert_dtensors(model: nn.Module) -> dict[int, bool]:
     The expert-parallel load shards a routed expert's weights on their first dim, the experts', over
     its module's expert-parallel group alone: the axis the all-to-all forward reads them along, each
     rank holding a contiguous range of the experts. A tensor several experts modules hold is laid
-    out so only if it is for each of them.
+    out so only if it is for each of them. The verdict is for the parameter objects registered when
+    it runs, which FSDP2 swaps as it unshards and reshards a unit.
     """
     laid_out: dict[int, bool] = {}
     for name in _expert_module_names(model):

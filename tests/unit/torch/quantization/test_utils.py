@@ -34,6 +34,7 @@ from modelopt.torch.quantization.utils import (
 )
 from modelopt.torch.quantization.utils.core_utils import (
     _disable_fsdp_unshard_reshard,
+    _expert_module_names,
     _fsdp2_owned_params,
     _fsdp2_owns,
     _fsdp2_param_groups,
@@ -519,23 +520,37 @@ def _parallel_layout_helpers_job(rank, size):
     experts.elsewhere = torch.nn.Parameter(
         distribute_tensor(torch.zeros(2 * size, 4), mesh["dp"], [Shard(0)])
     )
+    experts.register_buffer(
+        "scale", distribute_tensor(torch.zeros(2 * size), mesh["tp"], [Shard(0)])
+    )
     experts._parallel_state = ParallelState(-1, expert_model_parallel_group=group.group)
     assert _routed_expert_dtensors(torch.nn.Sequential(experts)) == {
         id(experts.gate_up_proj): True,
         id(experts.down_proj): False,
         id(experts.strided): False,
         id(experts.elsewhere): False,
+        id(experts.scale): True,
     }
+    # Routed experts by every name they go by; not a module whose expert-parallel group is unset or
+    # holds this rank alone.
+    assert _expert_module_names(torch.nn.Sequential(experts, experts)) == {"0", "1"}
+    unset, alone = torch.nn.Module(), torch.nn.Module()
+    for module, ep_group in ((unset, -1), (alone, mesh["dp"].get_group())):
+        module.down_proj = torch.nn.Parameter(
+            distribute_tensor(torch.zeros(2 * size, 2 * size), mesh["tp"], [Shard(1)])
+        )
+        module._parallel_state = ParallelState(-1, expert_model_parallel_group=ep_group)
+    assert _routed_expert_dtensors(torch.nn.Sequential(unset, alone)) == {}
     # A tensor two experts modules hold is laid out only if it is for both, in either order. Two
-    # ranks hold no two groups of both ranks in different orders, so the other module's group stands
-    # for one.
+    # ranks form a group in the other order only from torch 2.12, so a patched _group_ranks stands in
+    # for the other module's.
     other = torch.nn.Module()
     other.gate_up_proj = experts.gate_up_proj
-    other_group = torch.distributed.new_group(list(range(size)))
-    other._parallel_state = ParallelState(-1, expert_model_parallel_group=other_group)
+    other._parallel_state = ParallelState(-1, expert_model_parallel_group=group.group)
+    reordered = other._parallel_state.expert_model_parallel_group
 
-    def ranks(group):
-        return _group_ranks(group)[::-1] if group.group is other_group else _group_ranks(group)
+    def ranks(pg):
+        return _group_ranks(pg)[::-1] if pg is reordered else _group_ranks(pg)
 
     with mock.patch.object(core_utils, "_group_ranks", side_effect=ranks):
         for model in (torch.nn.Sequential(experts, other), torch.nn.Sequential(other, experts)):
