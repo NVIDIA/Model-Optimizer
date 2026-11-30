@@ -21,6 +21,8 @@ https://github.com/huggingface/trl/blob/main/trl/trainer/kto_trainer.py
 No generation during training; z is treated as constant when computing gradients.
 """
 
+import warnings
+
 import nemo_rl.algorithms.dpo as dpo
 import torch
 from nemo_rl.algorithms.loss import DPOLossFn
@@ -87,9 +89,17 @@ def _mismatch_batch(batch, pad_id, max_length=32768):
 
     Each looping example borrows the correct response from its own row.
     In the experiment, the two prompts in each row differed, so these picks
-    always used a response written for a different prompt. Prompts can
-    still repeat across rows.
+    used a response written for a different prompt. Warn when a donor's
+    tokenized prompt matches the target's, including across rows.
     The KTO loss uses each response with its original prompt and label.
+
+    Args:
+        batch (BatchedDataDict): NeMo RL batch with prompt and response token IDs
+            in input_ids, unpadded lengths in input_lengths, a response-token
+            mask in token_mask, and a per-example padding mask in sample_mask.
+        pad_id (int): Token ID used to pad the new sequences to the same length.
+        max_length (int): Maximum total tokens per prompt and borrowed response.
+            The borrowed response is truncated to fit.
     """
     ids, token_mask = (batch["input_ids"], batch["token_mask"])
     prompts, responses = ([], [])
@@ -99,9 +109,16 @@ def _mismatch_batch(batch, pad_id, max_length=32768):
         prompts.append(ids[i, :cut])
         responses.append(ids[i, cut:length])
     sequences, masks = ([], [])
+    # Convert the mask tensor to a list of flags. A zero marks a padding example.
+    sample_mask = batch["sample_mask"].tolist()
     for i, prompt in enumerate(prompts):
         # TODO: Choose a donor response with a different tokenized prompt when possible.
-        response = responses[(i - 1) % len(responses)]
+        # Borrow the previous response, wrapping from the first target to the last response.
+        donor = (i - 1) % len(responses)
+        # Only real targets contribute to z. Warn when the two prompts have identical token IDs.
+        if sample_mask[i] and torch.equal(prompt, prompts[donor]):
+            warnings.warn("Matching donor and target prompts can bias the KTO batch KL estimate.")
+        response = responses[donor]
         available = max_length - len(prompt)
         # Truncate only the temporary KL examples, preserving their prompts.
         response = response[:available]
