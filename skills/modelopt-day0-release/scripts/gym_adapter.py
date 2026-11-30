@@ -15,7 +15,8 @@
 
 """NeMo Gym adapter of the verbosity gate: its MLflow metric names.
 
-Gym metrics in MLflow: ``<agent>/mean/output_tokens`` with sample count ``coverage/scored``.
+Gym metrics in MLflow: ``<agent>/mean/output_tokens`` with sample count ``coverage/scored``. A re-export of saved
+rollouts writes the count as ``health/metric_coverage/trials`` instead, so that key is the fallback.
 Retiring a tool means deleting its adapter and its references.
 """
 
@@ -24,6 +25,7 @@ import re
 from _metric_util import positive
 
 _GYM_TOKENS = re.compile(r"^(?P<agent>[^/]+)/mean/output_tokens$")
+_COUNT_KEYS = ("coverage/scored", "health/metric_coverage/trials")
 
 
 def tokens_from_run(metrics, tags, load_artifact=None):
@@ -34,7 +36,8 @@ def tokens_from_run(metrics, tags, load_artifact=None):
     if not gym:
         return None
     key = next(iter(gym.values()))
-    count = metrics.get("coverage/scored")
+    count_key = next((k for k in _COUNT_KEYS if k in metrics), _COUNT_KEYS[0])
+    count = metrics.get(count_key)
     if not positive(metrics[key]) or not positive(count):
-        return None, f"{key}={metrics[key]!r} coverage/scored={count!r}"
+        return None, f"{key}={metrics[key]!r} {count_key}={count!r}"
     return (metrics[key], count), None

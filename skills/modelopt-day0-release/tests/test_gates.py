@@ -904,6 +904,13 @@ def test_mlflow_gym_run_reads_mean_output_tokens_and_scored_count():
     assert any("across_repeats" in k for k in metrics)
 
 
+def test_mlflow_gym_reexport_reads_the_metric_coverage_count():
+    # a re-export of saved rollouts writes the count under health/metric_coverage/ instead of coverage/scored
+    metrics = {"agent/mean/output_tokens": 100.0, "health/metric_coverage/trials": 1584}
+    got, why = tokens_from_mlflow_run({"status": "FINISHED", "tags": {}, "metrics": metrics})
+    assert why is None and got == (100.0, 1584)
+
+
 def test_mlflow_nel_simple_evals_falls_back_to_the_stored_artifact():
     run = _fx_run("nel_gpqa_simple_evals")
     assert not any("token" in k for k in run["metrics"])
