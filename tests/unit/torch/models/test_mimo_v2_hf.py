@@ -113,6 +113,8 @@ def test_mimo_release_geometry_and_native_forward(swa_kv_heads, tmp_path):
     up_key = "model.layers.1.mlp.experts.0.up_proj.weight"
     with pytest.raises(ValueError, match="materialized"):
         restored.load_published_state_dict({**source, up_key: source[up_key].to("meta")})
+    with pytest.raises(ValueError, match="strided"):
+        restored.load_published_state_dict({**source, up_key: source[up_key].to_sparse()})
     duplicate_key = "model.layers.1.mlp.experts.00.gate_proj.weight"
     gate_key = duplicate_key.replace(".00.", ".0.")
     with pytest.raises(ValueError, match="Duplicate"):
@@ -195,6 +197,9 @@ def test_mimo_release_geometry_and_native_forward(swa_kv_heads, tmp_path):
         outputs.append(F.linear(F.silu(gate) * up, experts.down_proj[expert]))
     expected = (torch.stack(outputs, 1).float() * routing[..., None]).sum(1).bfloat16()
     torch.testing.assert_close(experts(hidden, indices, routing), expected, rtol=0, atol=0)
+    routing = routing.bfloat16()
+    expected = (torch.stack(outputs, 1).float() * routing.float()[..., None]).sum(1).bfloat16()
+    torch.testing.assert_close(experts(hidden, indices, routing), expected, rtol=0, atol=0)
     experts.zero_grad(set_to_none=True)
     empty = experts(hidden, torch.full_like(indices, experts.num_experts), routing)
     assert torch.count_nonzero(empty) == 0
@@ -216,7 +221,7 @@ def test_mimo_release_rotary_scaling_reaches_both_attention_types(source_field):
         v_head_dim=16,
         hybrid_layer_pattern=[0, 1],
         moe_layer_freq=[0, 0],
-        **{source_field: {"rope_type": "linear", "factor": 2.0}},
+        **{source_field: {"type": "linear", "factor": 2.0}},
     )
     model = MiMoV2ForCausalLM(config)
     positions = torch.tensor([[0, 1, 64]])
@@ -236,3 +241,24 @@ def test_mimo_release_rotary_scaling_reaches_both_attention_types(source_field):
     serialized["rope_parameters"]["full_attention"]["rope_type"] = "unsupported"
     with pytest.raises(ValueError, match="rope"):
         MiMoV2Config(**serialized)
+
+
+def test_mimo_full_only_geometry_and_nested_rotary_factor():
+    config = MiMoV2Config(
+        vocab_size=32,
+        hidden_size=32,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        head_dim=22,
+        v_head_dim=16,
+        layer_types=["full_attention"],
+        mlp_layer_types=["dense"],
+        partial_rotary_factor=1.0,
+        rope_parameters={"full_attention": {"rope_type": "default", "rope_theta": 10000.0}},
+    )
+    model = MiMoV2ForCausalLM(config)
+    cos, _ = model.model.rotary_emb(torch.zeros(1, 2, 32), torch.tensor([[0, 1]]), "full_attention")
+    assert cos.shape[-1] == 22
+    assert model(torch.tensor([[0, 1]])).logits.shape == (1, 2, 32)

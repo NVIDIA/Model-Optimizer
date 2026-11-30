@@ -50,6 +50,7 @@ from modelopt.torch.quantization.ggml import IQ_FORMAT_REGISTRY
 from modelopt.torch.quantization.ggml.common import pinned_packed_weight
 from modelopt.torch.quantization.ggml.scale_fields import decode_scale_fields, replace_scale_fields
 from modelopt.torch.quantization.nn import QuantModule
+from modelopt.torch.quantization.utils.core_utils import enable_weight_access_and_writeback
 
 _PORTED = {"deepseek_v41", "kimi_k31", "step5", "mimo_v2"}
 
@@ -422,8 +423,31 @@ def _native_port_worker(rank, size, record):
             n: p.to_local().clone() if hasattr(p, "to_local") else p.clone()
             for n, p in teacher.state_dict().items()
         }
+        fmt = IQ_FORMAT_REGISTRY["iq2_xxs"]
+        original_scales = {}
+        for module in student.modules():
+            if isinstance(module, QuantModule):
+                with enable_weight_access_and_writeback(module, student, writeback=False):
+                    for weight, quantizer in module.iter_weights_for_calibration():
+                        if quantizer.is_enabled and quantizer.backend == "ggml":
+                            packed = fmt.pack(weight, quantizer)
+                            original_scales[quantizer] = tuple(
+                                scale.clone()
+                                for scale in decode_scale_fields(packed, fmt)[:2]
+                                if scale is not None
+                            )
         local = [batches[step * 4 + rank] for step in range(2)]
         assert mtd.bypass(student, teacher, local, recipe, device_mesh=manager) is student
+        changed = torch.zeros((), dtype=torch.int32, device=device)
+        for quantizer, original in original_scales.items():
+            packed = pinned_packed_weight(quantizer, "iq2_xxs")
+            if packed is None:
+                continue
+            updated = (s for s in decode_scale_fields(packed, fmt)[:2] if s is not None)
+            for new, old in zip(updated, original, strict=True):
+                changed |= (new != old).any()
+        torch.distributed.all_reduce(changed, op=torch.distributed.ReduceOp.MAX)
+        assert changed.item()
         assert all(
             len(ids) == 1
             for ids in adapter.context.parallel_metadata[id(student)]["expert_global_ids"].values()

@@ -22,8 +22,10 @@
 import copy
 import math
 import re
+from itertools import pairwise
 
 import torch
+from torch.distributed.tensor import DTensor
 from transformers import MiMoV2FlashConfig, MiMoV2FlashForCausalLM
 from transformers.integrations import use_experts_implementation
 from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
@@ -40,14 +42,32 @@ class _MiMoV26Experts(MiMoV2FlashExperts):
     """Keep the release's FP32 routing accumulator in the eager fallback too."""
 
     def forward(self, hidden_states, top_k_index, top_k_weights):
-        output = torch.zeros_like(hidden_states, dtype=top_k_weights.dtype)
-        for expert in range(self.num_experts):
-            tokens, slot = torch.where(top_k_index == expert)
+        output = torch.zeros_like(hidden_states, dtype=torch.float32)
+        routes, order = top_k_index.flatten().sort(stable=True)
+        # Copy one table of group boundaries, including empty groups; per-expert
+        # nonzero() would synchronize CUDA with the host once for every expert.
+        boundaries = torch.searchsorted(
+            routes, torch.arange(self.num_experts + 1, device=routes.device, dtype=routes.dtype)
+        ).tolist()
+        tokens = order // top_k_index.shape[-1]
+        weights = top_k_weights.flatten()[order].float()
+        distributed = (
+            getattr(self, "_is_expert_parallel", False)
+            or getattr(self, "_modelopt_expert_parallel_mode", None)
+            or any(isinstance(weight, DTensor) for weight in self.parameters(recurse=False))
+        )
+        empty_batch = boundaries[0] == boundaries[-1]
+        for expert, (start, end) in enumerate(pairwise(boundaries)):
+            # Distributed owners enter every projection. One empty local projection
+            # keeps both banks in the autograd graph for an all-sentinel batch.
+            if start == end and not (distributed or (empty_batch and expert == 0)):
+                continue
+            selected = tokens[start:end]
             gate, up = torch.nn.functional.linear(
-                hidden_states[tokens], self.gate_up_proj[expert]
+                hidden_states[selected], self.gate_up_proj[expert]
             ).chunk(2, -1)
             values = torch.nn.functional.linear(self.act_fn(gate) * up, self.down_proj[expert])
-            output.index_add_(0, tokens, values * top_k_weights[tokens, slot, None])
+            output.index_add_(0, selected, values.float() * weights[start:end, None])
         return output.to(hidden_states.dtype)
 
 
@@ -86,7 +106,6 @@ class MiMoV2Config(MiMoV2FlashConfig):
             )
             kwargs["rope_parameters"] = {
                 kind: {
-                    "rope_type": "default",
                     **scaling,
                     "rope_theta": theta,
                     "partial_rotary_factor": factor,
@@ -101,13 +120,16 @@ class MiMoV2Config(MiMoV2FlashConfig):
             }
         for parameters in kwargs["rope_parameters"].values():
             rope_type = parameters.setdefault("rope_type", parameters.pop("type", "default"))
+            parameters.setdefault(
+                "partial_rotary_factor", kwargs.get("partial_rotary_factor", 0.334)
+            )
             if rope_type != "default" and rope_type not in ROPE_INIT_FUNCTIONS:
                 raise ValueError(f"Unsupported MiMo rope_type {rope_type!r}.")
         if "layernorm_epsilon" in kwargs:
             kwargs.setdefault("rms_norm_eps", kwargs["layernorm_epsilon"])
         super().__init__(**kwargs)
         for parameters in self.rope_parameters.values():
-            factor = parameters.get("partial_rotary_factor", 0.334)
+            factor = parameters["partial_rotary_factor"]
             if not math.isfinite(factor) or not 0 <= factor <= 1:
                 raise ValueError("MiMo partial rotary factor must be finite and lie in [0, 1].")
             width = int(self.head_dim * factor)
@@ -135,7 +157,9 @@ class MiMoV2ForCausalLM(MiMoV2FlashForCausalLM):
             )
         wanted = getattr(config, "swa_num_key_value_heads", None)
         wanted = config.num_key_value_heads * 2 if wanted is None else wanted
-        if wanted <= 0 or wanted % 2 or config.num_attention_heads % wanted:
+        if "sliding_attention" in config.layer_types and (
+            wanted <= 0 or wanted % 2 or config.num_attention_heads % wanted
+        ):
             raise ValueError(
                 "MiMo SWA KV-head count must be positive, even and divide attention heads."
             )
@@ -184,6 +208,10 @@ class MiMoV2ForCausalLM(MiMoV2FlashForCausalLM):
             converted[name] = tensor
 
         for name, tensor in state_dict.items():
+            if tensor.layout != torch.strided:
+                raise ValueError(
+                    f"MiMo checkpoint tensors must use a strided layout; got {tensor.layout} for {name!r}."
+                )
             if tensor.is_meta:
                 raise ValueError(f"MiMo checkpoint tensors must be materialized; {name!r} is meta.")
             if tensor.dtype not in (
