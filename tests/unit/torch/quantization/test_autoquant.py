@@ -2415,22 +2415,30 @@ def _test_kv_search_refuses_rank_divergent_expert_input_quantizers(rank, size, i
     register_torch_a2a()
     search, forward_step, constraints = _kv_cache_search()
     model = _sharded_like_the_expert_parallel_load(_tiny_qwen3_moe("torch_a2a"), size)
-    # On every input, the experts' included: static blocks quantized dynamically, which no forward
-    # has run yet, or a static bias at a constant amax, which calibration never loads.
-    cfg = (
-        {"num_bits": 8, "block_sizes": {-1: 16}, "type": "dynamic"}
+    # Static blocks on every input, the experts' included, quantized dynamically, which no forward
+    # has run yet; or a static bias at a constant amax, which calibration never loads, on the
+    # experts' inputs alone, with every token routed to the first rank's experts, the other rank's
+    # getting none.
+    entry = (
+        {
+            "quantizer_name": "*input_quantizer",
+            "cfg": {"num_bits": 8, "block_sizes": {-1: 16}, "type": "dynamic"},
+        }
         if inputs == "static_blocks"
-        else {"num_bits": 8, "constant_amax": 1.0, "bias": {-1: None, "type": "static"}}
+        else {
+            "quantizer_name": "*mlp.experts.*input_quantizer",
+            "cfg": {"num_bits": 8, "constant_amax": 1.0, "bias": {-1: None, "type": "static"}},
+        }
     )
+    if inputs == "static_bias":
+        experts_per_rank = model.config.num_experts // size
+        for layer in model.model.layers:
+            layer.mlp.gate.register_forward_hook(
+                lambda module, args, output: (*output[:2], output[2] % experts_per_rank)
+            )
     mtq.quantize(
         model,
-        {
-            "quant_cfg": [
-                {"quantizer_name": "*", "enable": False},
-                {"quantizer_name": "*input_quantizer", "cfg": cfg},
-            ],
-            "algorithm": "max",
-        },
+        {"quant_cfg": [{"quantizer_name": "*", "enable": False}, entry], "algorithm": "max"},
         forward_loop=None,
     )
     # Batches whose tokens routing sends each rank's experts in other numbers.
@@ -2456,8 +2464,8 @@ def test_expert_parallel_kv_search_refuses_rank_divergent_expert_input_quantizer
 ):
     """The KV-cache search's forwards run the routed experts' quantizers an earlier quantization left:
     static blocks on their inputs, whose shape the tokens routing sends each rank changes, and a
-    static bias, which a rank whose experts get tokens reads alone, are refused on every rank before
-    the search runs any forward."""
+    static bias at a constant amax, which no rank loaded and only a rank whose experts get tokens
+    reads, are refused on every rank before the search runs any forward."""
     transformers = pytest.importorskip("transformers")
     if Version(transformers.__version__) < Version("5.16"):
         pytest.skip("transformers' expert-parallel load shards the experts as DTensors from 5.16")
