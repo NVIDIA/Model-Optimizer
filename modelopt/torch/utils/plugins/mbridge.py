@@ -262,34 +262,29 @@ def load_mbridge_model_from_hf(
     return bridge, provider, model, unwrapped_model, tokenizer
 
 
+def _local_checkpoint_keys(checkpoint_path: str) -> list[str]:
+    """Tensor names in a Megatron distributed checkpoint, as this rank reads them."""
+    return sorted(FileSystemReader(checkpoint_path).read_metadata().state_dict_metadata)
+
+
 def _checkpoint_keys(checkpoint_path: str) -> list[str]:
-    """Tensor names in a Megatron distributed checkpoint, read on every rank.
+    """Tensor names in a Megatron distributed checkpoint, the same on every rank.
 
-    Collective: a rank that can't read them raises on every rank, so none goes on alone.
+    Collective: a rank that can't read them, or reads others, raises on every rank, so every rank
+    branches on the same names.
     """
-    keys: list[list[str]] = []
-    dist.all_reduce(
-        f"Reading {checkpoint_path}'s tensor names",
-        lambda: keys.append(
-            list(FileSystemReader(checkpoint_path).read_metadata().state_dict_metadata)
-        ),
-        combine=lambda _: None,
+    return _alike(
+        f"Reading {checkpoint_path}'s tensor names", lambda: _local_checkpoint_keys(checkpoint_path)
     )
-    return keys[0]
 
 
-def _language_model_only(
-    model: list[MegatronModule], checkpoint_path: str, checkpoint_keys: list[str] | None = None
-) -> bool:
-    """Whether a VLM ``model``'s checkpoint holds its language model only, at the root."""
+def _language_model_only(model: list[MegatronModule], checkpoint_keys: list[str]) -> bool:
+    """Whether a VLM ``model``'s checkpoint (of ``checkpoint_keys``) holds its language model only."""
     # ``distill.py`` distills a VLM's language model only. Keyed off the same ``language_model.``
     # prefix ``get_language_model`` navigates, so a renamed vision tower cannot make a full-VLM
     # checkpoint look language-model-only.
     return any(get_language_model(m)[1] for m in unwrap_model(model)) and not any(
-        key.startswith("language_model.")
-        for key in (
-            _checkpoint_keys(checkpoint_path) if checkpoint_keys is None else checkpoint_keys
-        )
+        key.startswith("language_model.") for key in checkpoint_keys
     )
 
 
@@ -302,8 +297,8 @@ def _alike(label: str, fn):
     """
 
     def alike(values):
-        if len(set(values)) > 1:
-            raise ValueError(f"{label}: the ranks disagree ({sorted(map(str, set(values)))}).")
+        if any(value != values[0] for value in values):
+            raise ValueError(f"{label}: the ranks disagree.")
         return values[0]
 
     return dist.all_reduce(label, fn, combine=alike)
@@ -334,7 +329,8 @@ def read_megatron_checkpoint_layout(
     )
     if checkpoint_path is None:
         return
-    if _language_model_only(model, checkpoint_path):
+    # Read on every rank, also where no VLM wrapper asks: the read is collective.
+    if _language_model_only(model, _checkpoint_keys(checkpoint_path)):
         model = [get_language_model(m)[0] for m in unwrap_model(model)]
     _read_checkpoint_layout(unwrap_model(model), checkpoint_path, prefix="")
 
@@ -364,7 +360,7 @@ def load_modelopt_megatron_checkpoint(
 
     # ``distill.py`` distills a VLM's language model only: load such a checkpoint into it.
     checkpoint_keys = _checkpoint_keys(checkpoint_path)
-    if _language_model_only(model, checkpoint_path, checkpoint_keys):
+    if _language_model_only(model, checkpoint_keys):
         print_rank_0("Language-model-only checkpoint: loading into the VLM's `.language_model`.")
         model = [get_language_model(m)[0] for m in unwrap_model(model)]
 

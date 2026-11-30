@@ -2153,6 +2153,14 @@ def _test_shared_expert_checkpoint_from_before_its_registration(tmp_path, rank, 
     params = dict(target.named_parameters())
     for name, param in expected.items():
         assert torch.equal(params[name], param), name
+    # A sidecar that rank 0 alone can't read raises on every rank before any restores its modes
+    # (QuantLoRA's adapters broadcast across the TP group as they are restored).
+    load_common = dist_checkpointing.load_common_state_dict
+    with (
+        patch.object(dist_checkpointing, "load_common_state_dict", _failing_on_rank_0(load_common)),
+        pytest.raises(RuntimeError, match="rank 0"),
+    ):
+        restore_sharded_modelopt_state([create_model()], tmp_path)
     # Planned without singleton_local_shards, its weight keeps Megatron's own (unsuffixed) key.
     shared = target.decoder.layers[0].mlp.shared_experts
     fc1 = shared.sharded_state_dict("x.", metadata={"singleton_local_shards": False})
@@ -2299,13 +2307,20 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
             pytest.raises((ValueError, RuntimeError), match="can't restore"),
         ):
             load_modelopt_megatron_checkpoint([_create_rc0_target(size)], str(tmp_path))
-        # So does a checkpoint's metadata that rank 0 alone can't read, before any enters DCP.
-        with (
-            patch.object(mbridge, "FileSystemReader", _failing_on_rank_0(mbridge.FileSystemReader)),
-            patch.object(loader, "_load_model_weights_from_checkpoint", side_effect=AssertionError),
-            pytest.raises(RuntimeError, match="rank 0"),
-        ):
-            load_modelopt_megatron_checkpoint([target], weights)
+        # So do checkpoint tensor names that rank 0 alone can't read, or reads others of.
+        local_keys = mbridge._local_checkpoint_keys
+        for read_keys, match in [
+            (_failing_on_rank_0(local_keys), "rank 0"),
+            (lambda path: local_keys(path)[rank == 0 :], "the ranks disagree"),
+        ]:
+            with (
+                patch.object(mbridge, "_local_checkpoint_keys", read_keys),
+                patch.object(
+                    loader, "_load_model_weights_from_checkpoint", side_effect=AssertionError
+                ),
+                pytest.raises((ValueError, RuntimeError), match=match),
+            ):
+                load_modelopt_megatron_checkpoint([target], weights)
     if loader != "sharded":
         return
     # A plan that fails on rank 0 only, before the checkpoint's load, raises on every rank.

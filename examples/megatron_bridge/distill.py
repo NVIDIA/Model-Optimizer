@@ -693,8 +693,15 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
     )
     # NullTokenizer's EOD defaults to vocab_size - 1, which pre-tokenized data never contains.
     eod_id = _document_eod_id(args) if args.document_boundaries else None
-    student_has_modelopt_state = args.student_megatron_path is not None and has_modelopt_state(
-        args.student_megatron_path
+    # Probed on every rank's own view of the file system, then agreed: it selects the student's MoE
+    # layout and whether its restore hook takes the (collective) layout read.
+    student_has_modelopt_state = dist.all_reduce(
+        "Whether the student has ModelOpt state",
+        lambda: (
+            args.student_megatron_path is not None
+            and has_modelopt_state(args.student_megatron_path)
+        ),
+        combine=_same_on_every_rank,
     )
     if args.fake_quant_weight_cache and not student_has_modelopt_state:
         raise ValueError("--fake_quant_weight_cache needs a quantized --student_megatron_path.")
@@ -846,14 +853,9 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
                 # keep the quantizers across the QAD checkpoint's save / restore. Resuming from a
                 # language-model-only checkpoint already restores it there.
                 ModeloptStateManager.transfer_state_dict(student, student.language_model)
-            # Megatron-Bridge's resume from checkpoint_dir, the next load, skips the layout read for
-            # the now quantized student; read it here (e.g. a run from before an upgrade). The read
-            # is collective, so every rank decides alike whether to take it.
-            if dist.all_reduce(
-                "Whether to read the resume's checkpoint layout",
-                lambda: student_has_modelopt_state,
-                combine=_same_on_every_rank,
-            ):
+            if student_has_modelopt_state:
+                # Megatron-Bridge's resume from checkpoint_dir, the next load, skips the layout
+                # read for the now quantized student; read it here (e.g. a run from before an upgrade).
                 read_megatron_checkpoint_layout([student], checkpoint_dir)
             return model_chunks
 
