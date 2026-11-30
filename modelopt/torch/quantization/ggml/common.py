@@ -249,7 +249,12 @@ def _saved_pins(quantizer) -> tuple[dict[str, torch.Size], tuple | None]:
     """``quantizer``'s buffer shapes by name and its ``_slices``, or those of its saved state."""
     if isinstance(quantizer, dict):
         buffers = quantizer.get("_pytorch_state_metadata", {}).get("buffers", {})
-        shapes = {name: torch.Size(meta["shape"]) for name, meta in buffers.items()}
+        # Only pins need a saved shape here; other state's metadata is checked by its own readers.
+        shapes = {
+            name: torch.Size(meta["shape"])
+            for name, meta in buffers.items()
+            if "shape" in meta or name.startswith((PINNED_PAYLOAD_PREFIX, PINNED_IMPORTANCE_PREFIX))
+        }
         return shapes, quantizer.get("_slices")
     shapes = {name: b.shape for name, b in quantizer.named_buffers(recurse=False)}
     return shapes, getattr(quantizer, "_slices", None)
