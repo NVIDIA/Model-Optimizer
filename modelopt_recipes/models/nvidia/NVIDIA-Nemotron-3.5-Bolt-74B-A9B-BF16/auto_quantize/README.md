@@ -21,10 +21,10 @@ end, shown with that test's calibration size, 16 samples of 512 tokens; raise `-
 real run, and keep one explicit `--batch_size` for every shard
 ([format shards](../../../../../examples/hf_ptq/README.md#scoring-and-finalizing-autoquantize-in-separate-runs)).
 Each run gets a new directory from `mktemp -d`: a run reuses the checkpoints it finds, so a merged
-checkpoint from an earlier run would be finalized as is. The shards run on the GPUs in
-`CUDA_VISIBLE_DEVICES` (0–5 when it is unset), one shard per GPU; with fewer than six GPUs, each
-runs its shards one after another, in the same run directory, before the merge. Both workflows
-below take these arguments:
+checkpoint from an earlier run would be finalized as is. The shards run on the GPUs CUDA exposes
+under `CUDA_VISIBLE_DEVICES` (all of them when it is unset), one shard per GPU; with fewer than six,
+each runs its shards one after another, in the same run directory, and the merge runs on the first.
+Both workflows below take these arguments:
 
 ```bash
 RECIPE=models/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16/auto_quantize/iq1_iq2_gptq_nvfp4_fp8_experts_at_2p0625bits
@@ -35,9 +35,11 @@ ARGS="--pyt_ckpt_path nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 --trust_remot
 ```bash
 (  # a subshell, so that a failed mktemp stops the run without closing your shell
   RUN=$(mktemp -d bolt-run-XXXXXX) || exit 1
-  IFS=, read -ra MASK <<< "${CUDA_VISIBLE_DEVICES-0,1,2,3,4,5}"  # indices or UUIDs; 0-5 if unset
-  GPUS=(); for gpu in "${MASK[@]}"; do [ "$gpu" = -1 ] && break; GPUS+=("$gpu"); done  # CUDA stops at -1
-  ((${#GPUS[@]})) || { echo "CUDA_VISIBLE_DEVICES names no GPU" >&2; exit 1; }
+  # The GPUs CUDA exposes: the mask's entries up to its first invalid one, or every GPU if unset.
+  N=$(python -c "import torch; print(torch.cuda.device_count())") || exit 1
+  ((N)) || { echo "CUDA exposes no GPU" >&2; exit 1; }
+  IFS=, read -ra MASK <<< "${CUDA_VISIBLE_DEVICES-$(seq -s, 0 $((N - 1)))}"  # indices or UUIDs
+  GPUS=("${MASK[@]:0:N}")
   pids=()
   for g in "${!GPUS[@]}"; do  # GPU g runs shards g, g + ${#GPUS[@]}, ... one after another
     (
@@ -49,7 +51,7 @@ ARGS="--pyt_ckpt_path nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 --trust_remot
     pids+=($!)
   done
   ok=1; for pid in "${pids[@]}"; do wait $pid || ok=0; done
-  [ $ok = 1 ] && python examples/hf_ptq/hf_ptq.py $ARGS \
+  [ $ok = 1 ] && CUDA_VISIBLE_DEVICES=${GPUS[0]} python examples/hf_ptq/hf_ptq.py $ARGS \
     --auto_quantize_merge_shards $(echo $RUN/shard{0..5}.pth | tr ' ' ,) \
     --auto_quantize_checkpoint $RUN/search.pth --export_path $RUN/out
 )
