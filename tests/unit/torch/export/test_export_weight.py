@@ -22,7 +22,7 @@ import torch.nn as nn
 from _test_utils.torch.export.utils import ToyModel, partial_fp8_config, partial_w4a8_config
 
 import modelopt.torch.quantization as mtq
-from modelopt.torch.export.quant_utils import postprocess_state_dict
+from modelopt.torch.export.quant_utils import check_int4_weights_packable, postprocess_state_dict
 from modelopt.torch.export.unified_export_hf import (
     _export_quantized_weight,
     _process_quantized_modules,
@@ -240,3 +240,25 @@ def test_process_quantized_modules_fills_step3p5_moe_input_scale_for_unrouted_ex
 
     assert hasattr(model.moe.experts[0], "input_scale")
     assert hasattr(model.moe.experts[1], "input_scale")
+
+
+@pytest.mark.parametrize(("block_size", "packable"), [(32, False), (16, True)])
+def test_check_int4_weights_packable(block_size, packable):
+    """An INT4 block size must divide each weight's input dim, or export refuses the weight."""
+    model = nn.Sequential(nn.Linear(48, 32), nn.Linear(32, 48))
+    quant_cfg = {
+        "quant_cfg": [
+            {"quantizer_name": "*", "enable": False},
+            {
+                "quantizer_name": "*weight_quantizer",
+                "cfg": {"num_bits": 4, "block_sizes": {-1: block_size}},
+            },
+        ],
+        "algorithm": "max",
+    }
+    mtq.quantize(model, quant_cfg)
+    if packable:
+        check_int4_weights_packable(model)
+    else:
+        with pytest.raises(NotImplementedError, match=r"0\.weight \(48\).*block size of 16"):
+            check_int4_weights_packable(model)

@@ -15,8 +15,10 @@
 
 """Utils for quantization including scaling factors adjustments."""
 
+import copy
 import fnmatch
 import logging
+import math
 from collections import defaultdict
 from collections.abc import Generator
 from itertools import chain
@@ -27,7 +29,8 @@ import torch
 import torch.nn as nn
 
 from modelopt import __version__
-from modelopt.torch.models import get_spec, list_all_possible
+from modelopt.torch.models import list_all_possible
+from modelopt.torch.quantization.conversion import set_quantizer_by_cfg_context
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
 from modelopt.torch.quantization.model_calib import (
     enable_stats_collection,
@@ -51,6 +54,7 @@ from modelopt.torch.quantization.utils import (
 from modelopt.torch.utils import clear_cuda_cache
 
 from ..quantization.nn import NVFP4StaticQuantizer, SequentialQuantizer, TensorQuantizer
+from .layer_utils import is_quantlinear
 from .model_utils import TiedWeightMap, get_language_model_from_vl
 from .quant_format import (
     GGML_FORMATS,
@@ -858,6 +862,52 @@ def _validate_int4_block_size(in_dim, block_size):
         )
 
 
+def check_int4_weights_packable(model: nn.Module) -> None:
+    """Raise if an enabled INT4 block quantizer's block size does not divide its weight's input dim.
+
+    Fake quantization pads such a weight, but the export packs only whole blocks and refuses it, so
+    a caller that will export runs this before calibration rather than learn it after.
+    """
+    unpackable: dict[int, str] = {}
+    in_dims: set[int] = set()
+    block_size = None
+    for name, module in model.named_modules():
+        for weight_name in weight_attr_names(module):
+            quantizer = representative_weight_quantizer(module, weight_name)
+            if isinstance(quantizer, SequentialQuantizer):
+                quantizer = quantizer[0]
+            weight = getattr(module, weight_name)
+            # A linear's 2-D weight, or fused experts' 3-D one (one quantizer per expert).
+            is_linear = weight.dim() == 2 or hasattr(module, f"{weight_name}_weight_quantizers")
+            if not (
+                is_linear
+                and isinstance(quantizer, TensorQuantizer)
+                and quantizer.is_enabled
+                and quantizer.num_bits == 4
+                and isinstance((quantizer.block_sizes or {}).get(-1), int)
+            ):
+                continue
+            in_dim = weight.shape[-1]
+            in_dims.add(in_dim)
+            block_size = quantizer.block_sizes[-1]
+            if in_dim % block_size:
+                unpackable.setdefault(in_dim, f"{name}.{weight_name}")
+    if not unpackable:
+        return
+    gcd = math.gcd(*in_dims)
+    divisor = next((b for b in (128, 64, 32, 16, 8) if gcd % b == 0), None)
+    hint = (
+        f"a block size of {divisor} divides all of them"
+        if divisor
+        else "no common block size of 8 or more divides them; leave those layers unquantized"
+    )
+    examples = ", ".join(f"{name} ({dim})" for dim, name in unpackable.items())
+    raise NotImplementedError(
+        f"INT4 block size {block_size} does not divide the input dimension of {examples}; the "
+        f"export packs only whole blocks. Of the INT4 weights' input dimensions, {hint}."
+    )
+
+
 def pack_int4_in_uint8(weight, weights_scaling_factor, block_size):
     """Packs the INT4 weights into uint8 tensor."""
     _refuse_dtensor(weight, "INT4 packing")
@@ -1457,114 +1507,252 @@ def _update_svdquant(modules, new_pre_quant_scale):
         finish_stats_collection(module.weight_quantizer)
 
 
-# AWQ pre_quant_scale fusion rules are per-model data and live in modelopt/torch/models/*:
-#   - Attention: fold o_proj's pre_quant_scale into v_proj's output dimension.
-#       Before: o_proj_out = [attn @ (v_proj_in @ v_proj.W^T)^T * scale] @ o_proj.W^T
-#       After:  o_proj_out = [attn @ (v_proj_in @ (v_proj.W * scale)^T)^T] @ o_proj.W^T
-#   - MLP: fold down_proj's pre_quant_scale into up_proj's output dimension.
-#       Before: down_proj_out = {[act_fn(gate_proj(x)) * up_proj(x)] * scale} @ down_proj.W^T
-#       After:  down_proj_out = {[act_fn(gate_proj(x)) * (up_proj(x) * scale)]} @ down_proj.W^T
-# Each rule is a (module_class_substrings, fuse_into, fuse_from) triple.
+def _first_tensor(output) -> torch.Tensor | None:
+    """The first tensor in a module's output (a tensor, a tuple of them, or a ``ModelOutput``)."""
+    if isinstance(output, torch.Tensor):
+        return output
+    values = output.values() if isinstance(output, dict) else output
+    if isinstance(values, (tuple, list)) or isinstance(output, dict):
+        for value in values:
+            tensor = _first_tensor(value)
+            if tensor is not None:
+                return tensor
+    return None
 
 
-def _pqs_fuse_rules(model_type: str | None):
-    """The AWQ pre_quant_scale fusion rules to try, preferring the model's own.
+class _PreQuantScaleProbe:
+    """Run one module on recorded inputs with a producer linear's rows rescaled.
 
-    A rule asserts a mathematical equivalence for one model's modules, so a registered
-    model uses only what its own spec declares. The aggregate across every spec is the
-    fallback for a model with no spec, or one whose spec declares no rules -- which is
-    what this did for every model before. That fallback is safe rather than merely
-    tolerated, because each rule is keyed on class-name substrings (``LlamaAttention``,
-    ``Qwen3MoeMLP``) that cannot match another family's modules.
+    Records the consumer linear's input and the module's output. Quantizers stay off, so a run
+    differs from the reference only by the rescaling, and the producer's weights are restored after
+    each run.
     """
-    spec = get_spec(model_type) if model_type else None
-    export_spec = spec.export_spec if spec is not None else None
-    if export_spec is not None and export_spec.pqs_fuse_rules:
-        return export_spec.pqs_fuse_rules
-    return list_all_possible("pqs_fuse_rules")
+
+    def __init__(self, parent, inputs, producer, consumer):
+        self.parent, self.inputs = parent, inputs
+        self.producer, self.consumer = producer, consumer
+        self.saved = {
+            (mod, attr): getattr(mod, attr).data.clone()
+            for mod, attr in ((producer, "weight"), (producer, "bias"), (consumer, "weight"))
+            if isinstance(getattr(mod, attr, None), torch.Tensor)
+        }
+
+    def run(self, row_scale=None, column_scale=None):
+        captured = {}
+        handle = self.consumer.register_forward_pre_hook(
+            lambda _m, args: captured.__setitem__("x", args[0].detach())
+        )
+        try:
+            for (mod, attr), value in self.saved.items():
+                scale = row_scale if mod is self.producer else column_scale
+                param = getattr(mod, attr).data
+                if scale is None:
+                    param.copy_(value)
+                elif mod is self.producer:
+                    param.copy_(
+                        (value.float() * scale.view(-1, *[1] * (value.dim() - 1))).to(value)
+                    )
+                else:
+                    param.copy_((value.float() * scale.view(1, -1)).to(value))
+            args, kwargs = copy.deepcopy(self.inputs)
+            out = _first_tensor(self.parent(*args, **kwargs))
+        finally:
+            handle.remove()
+            for (mod, attr), value in self.saved.items():
+                getattr(mod, attr).data.copy_(value)
+        x = captured.get("x")
+        return (None if x is None else x.float().reshape(-1, x.shape[-1])), out
+
+    def channel_ratio(self, x0, row_scale):
+        """Per consumer channel, the factor its input moved by; NaN where it carries no signal."""
+        x1, _ = self.run(row_scale=row_scale)
+        if x1 is None or x1.shape != x0.shape:
+            return None
+        energy = x0.pow(2).sum(0)
+        ratio = (x1 * x0).sum(0) / energy
+        residual = (x1 - ratio * x0).pow(2).sum(0)
+        ratio[energy == 0] = float("nan")
+        # Not a pure rescaling of the channel: the consumer's input is not homogeneous in the rows.
+        ratio[residual > 1e-4 * x1.pow(2).sum(0).clamp(min=1e-30)] = float("inf")
+        return ratio
 
 
+def _match_pre_quant_scale_producer(parent, inputs, producer, consumer):
+    """Map ``consumer``'s input channels to the ``producer`` rows they are homogeneous in.
+
+    Scaling a set of the producer's rows by 2 scales exactly the consumer channels those rows feed,
+    by ``2**degree``, when the path between them is linear (``degree`` 1: ``act(gate) * up``,
+    attention's values) or ReLU² (2), and leaves the others unchanged. Scaling the rows whose index
+    has bit ``b`` set reads bit ``b`` of each channel's row, so ``log2(rows)`` runs give the map;
+    powers of two keep them exact in any float format. A final run with random factors, undone on the
+    consumer's columns, checks that ``parent``'s output is unchanged, so the rows feed nothing else.
+
+    Returns ``(rows, degree)``, ``rows[c]`` the producer row feeding consumer channel ``c``, or None.
+    """
+    out_features, in_features = producer.weight.shape[0], consumer.weight.shape[-1]
+    probe = _PreQuantScaleProbe(parent, inputs, producer, consumer)
+    x0, y0 = probe.run()
+    if x0 is None or y0 is None or x0.shape[-1] != in_features:
+        return None
+    device = x0.device
+    ratio = probe.channel_ratio(x0, torch.full((out_features,), 2.0, device=device))
+    if ratio is None:
+        return None
+    known = ~ratio.isnan()
+    degrees = {round(math.log2(r)) for r in ratio[known].tolist() if math.isfinite(r) and r > 0}
+    if not known.any() or len(degrees) != 1 or not ratio[known].isfinite().all():
+        return None
+    degree = degrees.pop()
+    if degree not in (1, 2) or (ratio[known] - 2.0**degree).abs().max() > 1e-2 * 2**degree:
+        return None
+
+    rows = torch.zeros(in_features, dtype=torch.long, device=device)
+    index = torch.arange(out_features, device=device)
+    for bit in range(max(1, (out_features - 1).bit_length())):
+        selected = (index >> bit) & 1
+        ratio = probe.channel_ratio(x0, 2.0 ** selected.float())
+        if ratio is None:
+            return None
+        rows[known] |= (ratio[known] > 2 ** (degree / 2)).long() << bit
+    if not known.all():
+        # A channel with no signal (zero for every recorded token) cannot be read. Only a one-to-one
+        # map is completed, and only if every channel read sits on its own row.
+        identity = torch.arange(in_features, device=device)
+        if out_features != in_features or not torch.equal(rows[known], identity[known]):
+            return None
+        rows = identity
+    if rows.max() >= out_features:
+        return None
+
+    gen = torch.Generator(device="cpu").manual_seed(0)
+    factors = torch.exp(torch.rand(out_features, generator=gen) - 0.5).to(device)
+    _, y1 = probe.run(row_scale=factors, column_scale=factors[rows].pow(-degree))
+    y0, y1 = y0.float(), y1.float()
+    if (y1 - y0).norm() > 0.05 * y0.norm().clamp(min=1e-30):
+        return None
+    return rows, degree
+
+
+def _record_module_inputs(model: nn.Module, modules, forward_loop) -> dict:
+    """``{module: (args, kwargs)}`` of each module's first call during ``forward_loop(model)``."""
+    inputs: dict = {}
+
+    def hook(module, args, kwargs):
+        if module not in inputs:
+            try:
+                inputs[module] = copy.deepcopy((args, kwargs))
+            except Exception:  # an input that cannot be copied (e.g. a live generator): skip it
+                inputs[module] = None
+
+    handles = [m.register_forward_pre_hook(hook, with_kwargs=True) for m in modules]
+    try:
+        with torch.no_grad():
+            forward_loop(model)
+    finally:
+        for handle in handles:
+            handle.remove()
+    return {m: v for m, v in inputs.items() if v is not None}
+
+
+def _is_fusable_linear(module: nn.Module) -> bool:
+    weight = getattr(module, "weight", None)
+    return isinstance(module, nn.Linear) or (
+        is_quantlinear(module) and isinstance(weight, torch.Tensor) and weight.dim() == 2
+    )
+
+
+@torch.no_grad()
 def fuse_prequant_to_linear(
-    model: torch.nn.Module, fuse_grouped_heads=False, model_type: str | None = None
-):
-    """Fuse pre_quant_scale to the linear weights if possible.
+    model: torch.nn.Module, fuse_grouped_heads=False, forward_loop=None
+) -> list[nn.Module]:
+    """Fold AWQ ``pre_quant_scale`` s into the linear producing their input, where that is exact.
+
+    A quantized linear's ``pre_quant_scale`` multiplies its input channels. When a sibling linear (a
+    child of the same module) produces those channels through a path homogeneous in its rows --
+    ``act(gate) * up`` into ``down_proj``, attention's values into ``o_proj``, ReLU² -- scaling the
+    rows does the same, and the consumer needs no scale at runtime. Which sibling feeds which
+    channels, and with which degree, is found by running the module on the inputs it gets in
+    ``forward_loop`` (see :func:`_match_pre_quant_scale_producer`), so no per-model rule is needed.
 
     Args:
-        model: The model to fuse pre_quant_scale to.
-        fuse_grouped_heads: If True, fuse the pre_quant_scale even if dimension between pre_quant_scale
-            and linear weights is not the same.
-        model_type: The root model's HF model type, used to prefer its own fusion rules.
+        model: The model to fuse pre_quant_scale in.
+        fuse_grouped_heads: Also fold a scale whose channels outnumber the producer's rows, several
+            channels per row (GQA/MQA attention), after averaging those channels' scales.
+        forward_loop: Runs the model to record the modules' inputs; a dummy LLM forward if None.
 
     Returns:
-        fused_modules: A list of modules of which pre_quant_scale is fused to the previous linear layer.
+        The linears whose pre_quant_scale was folded into their producer.
     """
-    # Resolved once: this is a fixed vocabulary for the whole walk, and recomputing it per
-    # module rescans every registered spec.
-    fuse_rules = _pqs_fuse_rules(model_type)
 
-    # Fuse pre_quant_scale to the linear weights
-    for _, module in model.named_modules():
-        for target_module_list, fuse_into, fuse_from in fuse_rules:
-            if any(module_name in type(module).__name__ for module_name in target_module_list):
-                linear_fuse_into = module.get_submodule(fuse_into)
-                linear_pqs_from = module.get_submodule(fuse_from)
-                if hasattr(linear_pqs_from, "input_quantizer") and hasattr(
-                    linear_pqs_from.input_quantizer, "_pre_quant_scale"
-                ):
-                    pre_quant_scale = linear_pqs_from.input_quantizer._pre_quant_scale
+    def _fits(producer, consumer):
+        rows, channels = producer.weight.shape[0], consumer.weight.shape[-1]
+        return rows == channels or (fuse_grouped_heads and channels % rows == 0)
 
-                    # for GQA/MQA models, we can apply averaging to the pre_quant_scale for shared head groups
-                    if pre_quant_scale.numel() != linear_fuse_into.weight.shape[-2]:
-                        if (
-                            not fuse_grouped_heads
-                            or "attention" not in type(module).__name__.lower()
-                        ):
-                            warn(
-                                f"Skipping pattern fuse prequant for {type(module).__name__}"
-                                f"pre_quant_scale dim {pre_quant_scale.numel()} != "
-                                f"out_channel dim {linear_fuse_into.weight.shape[-2]}"
-                            )
-                            continue
-                        config = module.config
-                        num_kv_heads = config.num_key_value_heads
-                        kv_head_dim = linear_fuse_into.weight.shape[0] // num_kv_heads
-                        n_rep = pre_quant_scale.numel() // num_kv_heads // kv_head_dim
+    candidates: dict[nn.Module, list[tuple[nn.Module, nn.Module]]] = defaultdict(list)
+    for parent in model.modules():
+        children = [c for c in parent.children() if _is_fusable_linear(c)]
+        for consumer in children:
+            if not hasattr(getattr(consumer, "input_quantizer", None), "_pre_quant_scale"):
+                continue
+            candidates[parent].extend(
+                (producer, consumer)
+                for producer in children
+                if producer is not consumer and _fits(producer, consumer)
+            )
+    candidates = {parent: pairs for parent, pairs in candidates.items() if pairs}
+    if not candidates:
+        return []
+    if forward_loop is None:
+        from .unified_export_hf import _llm_dummy_forward
 
-                        # Reshape:(num_kv_heads, n_rep, kv_head_dim)
-                        # n_rep is the number of query group
-                        averaged_scale = pre_quant_scale.view(
-                            num_kv_heads, n_rep, kv_head_dim
-                        ).mean(dim=1)
+        forward_loop = _llm_dummy_forward
+    inputs = _record_module_inputs(model, list(candidates), forward_loop)
 
-                        # To update o_proj, we need to repeat back to original shape
-                        repeated_scale = (
-                            averaged_scale.unsqueeze(1)
-                            .expand(num_kv_heads, n_rep, kv_head_dim)
-                            .reshape(-1)
-                        )
-                        # Update o_proj's pre_quant_scale
-                        _update_pre_quant_scale(linear_pqs_from, repeated_scale)
+    fused = []
+    for parent, pairs in candidates.items():
+        if parent not in inputs:
+            continue
+        for producer, consumer in pairs:
+            if getattr(consumer, "fused_with_prequant", False):
+                continue
+            with set_quantizer_by_cfg_context(parent, [{"quantizer_name": "*", "enable": False}]):
+                match = _match_pre_quant_scale_producer(parent, inputs[parent], producer, consumer)
+            if match is None:
+                continue
+            _fold_pre_quant_scale(producer, consumer, *match)
+            fused.append(consumer)
+    return fused
 
-                        # Use averaged scale (flattened) for v_proj fusion
-                        pre_quant_scale = averaged_scale.reshape(-1)
 
-                    # Fuse the pre_quant_scale to weight
-                    linear_fuse_into.weight = torch.nn.Parameter(
-                        linear_fuse_into.weight * pre_quant_scale.view(-1, 1)
-                    )
-                    if hasattr(linear_fuse_into, "bias") and linear_fuse_into.bias is not None:
-                        linear_fuse_into.bias = torch.nn.Parameter(
-                            linear_fuse_into.bias * pre_quant_scale
-                        )
-
-                    # Recalibrate the weight quantizer for linear_fuse_into
-                    linear_fuse_into.weight_quantizer.reset_amax()
-                    enable_stats_collection(linear_fuse_into.weight_quantizer)
-                    linear_fuse_into.weight_quantizer(linear_fuse_into.weight)
-                    finish_stats_collection(linear_fuse_into.weight_quantizer)
-
-                    delattr(linear_pqs_from.input_quantizer, "_pre_quant_scale")
-                    setattr(linear_pqs_from, "fused_with_prequant", True)
+def _fold_pre_quant_scale(producer, consumer, rows: torch.Tensor, degree: int) -> None:
+    """Fold ``consumer``'s pre_quant_scale into ``producer``'s rows (``rows[c]`` feeds channel c)."""
+    scale = consumer.input_quantizer._pre_quant_scale.float().to(rows.device)
+    out_features = producer.weight.shape[0]
+    # A row feeding several channels (GQA) takes their mean; the consumer is resmoothed to match.
+    count = torch.bincount(rows, minlength=out_features)
+    row_scale = torch.ones(out_features, device=rows.device)
+    row_scale[count > 0] = (
+        torch.zeros(out_features, device=rows.device).index_add_(0, rows, scale)[count > 0]
+        / count[count > 0]
+    )
+    if not torch.equal(row_scale[rows], scale):
+        _update_pre_quant_scale(
+            consumer, row_scale[rows].to(consumer.input_quantizer._pre_quant_scale)
+        )
+    factor = row_scale.pow(1.0 / degree)
+    for attr in ("weight", "bias"):
+        param = getattr(producer, attr, None)
+        if isinstance(param, torch.Tensor):
+            shape = (-1,) + (1,) * (param.dim() - 1)
+            param.data.copy_((param.float() * factor.to(param.device).view(shape)).to(param.dtype))
+    weight_quantizer = getattr(producer, "weight_quantizer", None)
+    if isinstance(weight_quantizer, TensorQuantizer) and weight_quantizer.is_enabled:
+        weight_quantizer.reset_amax()
+        enable_stats_collection(weight_quantizer)
+        weight_quantizer(producer.weight)
+        finish_stats_collection(weight_quantizer)
+    delattr(consumer.input_quantizer, "_pre_quant_scale")
+    consumer.fused_with_prequant = True
 
 
 def _layernorm_uses_weight_plus_one(module: torch.nn.Module) -> bool:
@@ -1834,11 +2022,12 @@ def _has_pre_quant_scale(module: nn.Module, weight_names: list[str]) -> bool:
 
     AWQ leaves it on every input quantizer of the module, or fuses it into a sibling and marks the
     module (loaders accept the missing tensor there). Without AWQ (max calibration) there is none,
-    even though the INT4 label is ``*_AWQ``. Fused experts never get one: AWQ skips them and
-    ``_export_fused_experts`` does not write the scale even if an input quantizer held one.
+    even though the INT4 label is ``*_AWQ``. Fused experts have one on the input every expert shares,
+    written for each expert's first projection; AWQ folds ``down_proj``'s into the ``up_proj`` weights.
     """
     if any(hasattr(module, f"{wn}_weight_quantizers") for wn in weight_names):
-        return False
+        first = getattr(module, "_first_proj_attr", "gate_up_proj")
+        return hasattr(getattr(module, f"{first}_input_quantizer", None), "_pre_quant_scale")
     return getattr(module, "fused_with_prequant", False) or (
         bool(weight_names)
         and all(

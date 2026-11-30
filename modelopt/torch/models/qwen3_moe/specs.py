@@ -35,11 +35,6 @@ register(
         ),
         export_spec=ExportSpec(
             grouped_expert_export=True,
-            # AWQ pre_quant_scale fusion: fold o_proj into v_proj, down_proj into up_proj.
-            pqs_fuse_rules=(
-                (("Qwen3MoeAttention",), "v_proj", "o_proj"),
-                (("Qwen3MoeMLP",), "up_proj", "down_proj"),
-            ),
         ),
     )
 )

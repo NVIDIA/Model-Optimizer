@@ -85,6 +85,7 @@ from modelopt.torch.export import (
 )
 from modelopt.torch.export.layerwise_export import LayerwiseExporter
 from modelopt.torch.export.model_utils import get_language_model_from_vl, is_multimodal_model
+from modelopt.torch.export.quant_utils import check_int4_weights_packable
 from modelopt.torch.export.trtllm import export_tensorrt_llm_checkpoint
 from modelopt.torch.models import get_ptq_spec, hf_model_type
 from modelopt.torch.models.hf import (
@@ -572,6 +573,29 @@ def sparsity_main(
     mts.export(full_model)
 
 
+def _check_int4_packable_first(calibrate_loop):
+    """Check that INT4 weights can be packed on the first calibration call, once quantizers exist.
+
+    The export refuses a block size that does not divide a weight's input dimension; this raises
+    before calibration instead of after it.
+    """
+    checked = False
+
+    def loop(model):
+        nonlocal checked
+        if not checked:
+            checked = True
+            try:
+                check_int4_weights_packable(model)
+            except NotImplementedError as e:
+                raise NotImplementedError(
+                    f"{e} For an AWQ --qformat, set it with --awq_block_size."
+                ) from None
+        return calibrate_loop(model)
+
+    return loop
+
+
 def mono_quantize(
     args: argparse.Namespace,
     quant_cfg: dict[str, Any],
@@ -633,6 +657,9 @@ def mono_quantize(
                     def calibrate_loop(model):
                         with fsdp2_call_context(full_model, model):
                             text_loop(model)
+
+        if calibrate_loop is not None and not args.vllm_fakequant_export:
+            calibrate_loop = _check_int4_packable_first(calibrate_loop)
 
         if args.layerwise_export:
             LayerwiseExporter(full_model, args.export_path)

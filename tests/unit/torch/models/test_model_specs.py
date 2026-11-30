@@ -231,25 +231,6 @@ def test_match_is_exact_name_not_substring():
     assert match_moe_block(MyArcticMoEWrapper()) is None
 
 
-def test_pqs_fuse_rules_match_legacy_mapping():
-    # Aggregated per-model rules, flattened to (class_substring, fuse_into, fuse_from)
-    # triples, must reproduce the legacy PQS_FUSE_MODULE_MAPPING.
-    rules = {
-        (substring, fuse_into, fuse_from)
-        for substrings, fuse_into, fuse_from in list_all_possible("pqs_fuse_rules")
-        for substring in substrings
-    }
-    legacy = {
-        ("LlamaAttention", "v_proj", "o_proj"),
-        ("LlamaMLP", "up_proj", "down_proj"),
-        ("Qwen3Attention", "v_proj", "o_proj"),
-        ("Qwen3MoeAttention", "v_proj", "o_proj"),
-        ("Qwen3MLP", "up_proj", "down_proj"),
-        ("Qwen3MoeMLP", "up_proj", "down_proj"),
-    }
-    assert rules == legacy
-
-
 def test_gate_up_pairs_match_legacy():
     # Aggregated per-model pairs must reproduce the hardcoded set this replaced
     # (the former _GATE_UP_PAIRS in export/layer_utils.py).

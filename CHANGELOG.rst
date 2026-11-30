@@ -17,6 +17,7 @@ Changelog
 - Add ``context_quant_level`` to KL-divergence AutoQuantize (``method={"method": "kl_div", "context_quant_level": "lowest"}``, or ``method_options: {context_quant_level: lowest}`` in a recipe): each candidate is scored with every other searched layer at its lowest-bit format (an int picks the format by its 0-based index from the lowest), so low-bit budgets go to the layers whose error compounds most once the whole model is quantized. ``"lowest"`` is a good default; a context nearer the target budget measured the same in our tests.
 - GPTQ calibration is 25-35% faster in our MoE-expert and dense-MLP tests, with the GGML IQ formats and with NVFP4 under ``fused: true``. Results change only at round-off.
 - GPTQ now defaults to ``fused=True``, running the fused Triton update for static NVFP4 weights on SM89+ (4/6 scaling and other formats keep the unfused loop). Set ``fused: false`` to restore the previous behavior.
+- AWQ (``int4_awq``, ``w4a8_awq``, ``nvfp4_awq``) now also calibrates the fused MoE experts of Hugging Face models on transformers 5.5+, which it used to leave at max calibration. Experts no calibration token reaches keep a scale of 1, with one warning listing them.
 
 *Quantization - QAT / QAD*
 
@@ -26,6 +27,7 @@ Changelog
 *Quantization - Export & Deployment*
 
 - ``examples/hf_ptq/convert_ggml_to_int8.py`` now also converts GGML exports that hold other formats (FP8, NVFP4, KV cache quantization): their GGML layers become ModelOpt ``INT8_PB_WO`` layers beside the rest of the export, which vLLM newer than 0.34.0 serves. Exports with only GGML layers still become compressed-tensors, and fused MoE experts now convert in both.
+- NVFP4 AWQ export now folds each ``pre_quant_scale`` into the linear that produces its input for any model where that is exact, instead of only for Llama and Qwen3 attention and MLP blocks. ``hf_ptq.py`` now stops before calibration when an INT4 block size does not divide a weight's input dimension, naming a block size that does (e.g. ``--awq_block_size 64`` for Nemotron-3-Nano).
 
 *Quantization - Recipes*
 
