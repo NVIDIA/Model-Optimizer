@@ -2415,19 +2415,23 @@ def _test_ggml_pinned_untied_output_layer(tmp_path, rank, size):
     target = _pinned(_create_rc0_target(size))
     with pytest.raises((ValueError, RuntimeError), match=r"pins for \S*output_layer, which"):
         load_modelopt_megatron_checkpoint([target], str(tmp_path))
-    # A model without 2 of the 4 pinned layers: their pins load nowhere, so every rank raises.
-    shallow = get_mcore_gpt_model(
-        tensor_model_parallel_size=size,
-        num_layers=2,
-        ffn_hidden_size=None,
-        num_attention_heads=8,
-        activation_func="swiglu",
-        transformer_impl="local",
-        hidden_size=512,
-        vocab_size=64,
-    ).cuda()
-    with pytest.raises(ValueError, match=r"layers\.2\..*layers\.3\..*which no module"):
-        restore_sharded_modelopt_state([_pinned(shallow, config)], tmp_path)
+    # A model without 2 of the 4 pinned layers, converted or fresh: their pins load nowhere, so
+    # every rank raises.
+    for converted in (True, False):
+        shallow = get_mcore_gpt_model(
+            tensor_model_parallel_size=size,
+            num_layers=2,
+            ffn_hidden_size=None,
+            num_attention_heads=8,
+            activation_func="swiglu",
+            transformer_impl="local",
+            hidden_size=512,
+            vocab_size=64,
+        ).cuda()
+        with pytest.raises(ValueError, match=r"layers\.2\..*layers\.3\..*which no module"):
+            restore_sharded_modelopt_state(
+                [_pinned(shallow, config) if converted else shallow], tmp_path
+            )
 
 
 def _test_ggml_rc0_shared_expert_pins(tmp_path, rank, size):
