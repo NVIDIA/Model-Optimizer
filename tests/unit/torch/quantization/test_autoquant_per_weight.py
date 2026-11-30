@@ -314,10 +314,11 @@ def test_a_candidate_leaving_per_weight_modules_unquantized_warns():
 
 
 @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores modes")
+@pytest.mark.parametrize("method", ["gradient", "aumann_shapley"])
 @pytest.mark.parametrize("stale_costs", [False, True])
-def test_a_search_resumes_from_a_read_only_checkpoint(tmp_path, stale_costs):
+def test_a_search_resumes_from_a_read_only_checkpoint(tmp_path, stale_costs, method):
     checkpoint = tmp_path / "scores" / "search.pth"
-    _, state = _search("gradient", list(_CANDIDATES), 9.0, checkpoint=str(checkpoint))
+    _, state = _search(method, list(_CANDIDATES), 9.0, checkpoint=str(checkpoint))
     saved = safe_load(checkpoint)
     del saved["cost_version"]  # as saved before costs were versioned
     if stale_costs:  # its resume refreshes the costs, which it cannot save here
@@ -329,13 +330,14 @@ def test_a_search_resumes_from_a_read_only_checkpoint(tmp_path, stale_costs):
     try:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            _, resumed = _search("gradient", list(_CANDIDATES), 9.0, checkpoint=str(checkpoint))
+            _, resumed = _search(method, list(_CANDIDATES), 9.0, checkpoint=str(checkpoint))
     finally:
         checkpoint.parent.chmod(0o755)
         checkpoint.chmod(0o644)
     assert resumed["best"]["recipe"] == state["best"]["recipe"]
-    # Only changed costs are worth a copy to keep; unchanged ones need no warning.
-    assert any("read-only" in str(w.message) for w in caught) == stale_costs
+    # Only state worth keeping warns: changed costs, or the solve Aumann-Shapley re-saves.
+    warned = any("read-only" in str(w.message) for w in caught)
+    assert warned == (stale_costs or method == "aumann_shapley")
 
 
 def test_path_rules_of_other_groups_leave_fixed_per_weight_modules_at_their_baseline():
@@ -487,10 +489,12 @@ def test_a_weight_without_a_quantizer_is_not_costed():
     assert stats["uncompressed_cost"] == experts.w1.numel() + experts.w2.numel()
 
 
-def test_a_baseline_constant_amax_on_searched_per_weight_quantizers_is_refused():
-    constant = _deny(
-        {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8, "constant_amax": 1.0}}
-    )
+@pytest.mark.parametrize("unset_later", [False, True])
+def test_a_baseline_constant_amax_on_searched_per_weight_quantizers_is_refused(unset_later):
+    pinned = {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8, "constant_amax": 1.0}}
+    # A later rule clears the constant but not the amax it pinned.
+    plain = {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8}}
+    constant = _deny(pinned, *([plain] if unset_later else []))
     with pytest.raises(ValueError, match="constant amax"):
         mtq.auto_quantize(
             _Model(),
@@ -572,13 +576,17 @@ def test_a_root_per_weight_module_is_refused_before_calibration():
     assert not any(isinstance(module, QuantModule) for module in experts.modules())
 
 
-def _with_experts_fixed_at_int8(**kwargs):
+def _with_experts_fixed_at_int8(stages=1, **kwargs):
     data = [torch.randn(2, 4, 16) for _ in range(2)]
+    int8 = {"num_bits": 8, "axis": 0}
     return mtq.auto_quantize(
         _Model(),
         constraints={"effective_bits": 16.0},
         fixed_quantization_config=_deny(
-            {"quantizer_name": "*experts.w[12]_weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}}
+            {
+                "quantizer_name": "*experts.w[12]_weight_quantizer",
+                "cfg": int8 if stages == 1 else [int8] * stages,
+            }
         ),
         module_search_spaces=[
             {"module_name_patterns": ["dense"], "quantization_formats": [_CANDIDATES["int8"]]}
@@ -592,10 +600,17 @@ def _with_experts_fixed_at_int8(**kwargs):
     )
 
 
-def test_disabled_layers_naming_quantizers_of_a_fixed_per_weight_module_are_refused():
-    # Replay would disable w2 of the fixed experts, which the search kept at the baseline's INT8.
+@pytest.mark.parametrize(
+    ("stages", "pattern"),
+    [(1, "*w2*"), (2, "experts.w1_weight_quantizer.1")],
+    ids=["weight", "stage"],
+)
+def test_disabled_layers_naming_quantizers_of_a_fixed_per_weight_module_are_refused(
+    stages, pattern
+):
+    # Replay would disable what the search kept at the fixed baseline's INT8.
     with pytest.raises(ValueError, match="disabled_layers pattern"):
-        _with_experts_fixed_at_int8(disabled_layers=["*w2*"])
+        _with_experts_fixed_at_int8(stages, disabled_layers=[pattern])
 
 
 def test_disabled_layers_naming_quantizers_of_a_searched_per_weight_module_replay_exactly():

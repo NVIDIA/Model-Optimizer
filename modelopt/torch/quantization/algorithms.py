@@ -355,12 +355,14 @@ def _refuse_disabling_fixed_quantizers(
     """
     for module, name in zip(modules, names):
         attrs = _per_weight_quantizer_attrs(module)
+        # Each quantizer and the stages a list config gave it, as replay names them.
+        quantizer_names = [
+            f"{name}.{attr}{f'.{child}' if child else ''}"
+            for attr in attrs
+            for child, _ in getattr(module, attr).named_modules()
+        ]
         for pattern in disabled_layers:
-            if (
-                attrs
-                and not fnmatch.fnmatch(name, pattern)
-                and any(fnmatch.fnmatch(f"{name}.{attr}", pattern) for attr in attrs)
-            ):
+            if not fnmatch.fnmatch(name, pattern) and fnmatch.filter(quantizer_names, pattern):
                 raise ValueError(
                     f"disabled_layers pattern {pattern!r} matches quantizers of {name}, which the "
                     "fixed baseline quantizes, but not the module, so its frozen config would "
@@ -372,11 +374,16 @@ def _refuse_unreplayable_baseline(module: nn.Module) -> None:
     """Refuse a fixed baseline whose state on a searched per-weight quantizer no config clears.
 
     The search swaps these quantizers for fresh ones, but replay applies the baseline to them
-    first; a constant amax it sets survives the module's own config (#3508 tracks dense modules).
+    first; an amax it pins (a constant amax, also one a later rule unset) survives the module's
+    own config. Before calibration nothing else sets an amax (#3508 tracks dense modules).
     """
     for attr in _get_quantizer_attrs(module):
         for quantizer in _iter_tensor_quantizers(getattr(module, attr)):
-            if quantizer._use_constant_amax or quantizer._constant_amax is not None:
+            if (
+                quantizer._use_constant_amax
+                or quantizer._constant_amax is not None
+                or getattr(quantizer, "_amax", None) is not None
+            ):
                 raise ValueError(
                     f"The fixed quantize baseline gives searched quantizer {attr} of "
                     f"{type(module).__name__} a constant amax, which its frozen config cannot "
@@ -1716,6 +1723,19 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             self.candidate_stats[name]["is_fixed"] = hparam.is_fixed
         self._refresh_candidate_costs()
 
+    def _save_unless_read_only(self, what: str) -> None:
+        """Save the search checkpoint; a resumed read-only one keeps ``what`` in memory only."""
+        path = self._get_checkpoint_path()
+        if path is not None and os.access(
+            path if os.path.exists(path) else os.path.dirname(path) or ".", os.W_OK
+        ):
+            self.save_search_checkpoint(verbose=self.config.get("verbose", False))
+        else:
+            warnings.warn(
+                f"AutoQuantize checkpoint {path} is read-only; resume it from a writable copy "
+                f"to keep {what} for offline use."
+            )
+
     def _costs(self) -> dict:
         return {
             name: (stats.get("costs"), stats.get("uncompressed_cost"))
@@ -2094,18 +2114,8 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             before = self._costs()
             self._refresh_candidate_costs()
             if self._costs() != before:
-                # Saved, so offline re-solves of this checkpoint read the refreshed costs; a
-                # read-only checkpoint is still resumed, with the costs refreshed in memory.
-                path = self._get_checkpoint_path()
-                if path is not None and os.access(
-                    path if os.path.exists(path) else os.path.dirname(path) or ".", os.W_OK
-                ):
-                    self.save_search_checkpoint(verbose=self.config["verbose"])
-                else:
-                    warnings.warn(
-                        f"AutoQuantize refreshed the costs of read-only checkpoint {path}; "
-                        "resume it from a writable copy to keep them for offline use."
-                    )
+                # Saved, so offline re-solves of this checkpoint read the refreshed costs.
+                self._save_unless_read_only("its refreshed costs")
             return
 
         self.estimate_sensitivity_scores()
@@ -3100,15 +3110,6 @@ def get_auto_quantize_config(search_state, constraints=None, verbose=False, algo
         for attr in _get_replay_quantizer_attrs(stat, module_name)
         for suffix in ("", *(f".{stage}" for stage in range(stages)))
     ]
-    # Every searched or fixed module's quantizers: a group made only of per-weight modules applied
-    # its rules to their own quantizers, so none of them reaches another's globally.
-    recorded_names = [
-        f"{module_name}.{attr}{suffix}"
-        for stat in search_state["candidate_stats"].values()
-        for module_name in stat["module_names"]
-        for attr in _get_replay_quantizer_attrs(stat, module_name)
-        for suffix in ("", *(f".{stage}" for stage in range(stages)))
-    ]
     # Their quantizers' module-relative names, which dense modules' rules must not take as theirs.
     named_attrs = sorted(
         {
@@ -3162,6 +3163,9 @@ def get_auto_quantize_config(search_state, constraints=None, verbose=False, algo
                         entry["cfg"] = _cfg_to_dict(matched_cfg)
                     per_module_entries.append(entry)
 
+        # A group of per-weight modules applied its rules to their own quantizers only.
+        if only_per_weight:
+            continue
         # Collect non-per-module entries (e.g. *[kv]_bmm_quantizer) from winning recipes.
         for recipe_entry in recipe.config.quant_cfg:
             pattern = recipe_entry["quantizer_name"]
@@ -3172,7 +3176,6 @@ def get_auto_quantize_config(search_state, constraints=None, verbose=False, algo
                     for attr in _per_module_attrs
                 )
                 or fnmatch.filter(per_weight_names, pattern)
-                or (only_per_weight and fnmatch.filter(recorded_names, pattern))
             ):
                 continue
             cfg = recipe_entry.get("cfg")
