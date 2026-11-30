@@ -1735,6 +1735,34 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_warning_handler_sha
     assert configured("0.input_quantizer", trigger, "1.weight_quantizer") == walked
 
 
+@pytest.mark.usefixtures("check_at_the_first_named_entry")
+def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_calibrator_finalizer_shares_a_layer():
+    """A named entry acts as its wildcard does when configuring a quantizer drops its stock
+    calibrator, whose finalizer shares a layer."""
+
+    def configured(weight_quantizer, sub_quantizer):
+        model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
+        model = mtq.quantize(model, mtq.INT8_DEFAULT_CFG, lambda m: m(torch.randn(2, 4)))
+
+        def share():
+            model[1] = model[0]  # named_modules skips the second name
+
+        finalizer = weakref.finalize(model[0].weight_quantizer._calibrator, share)
+        mtq.set_quantizer_by_cfg(
+            model,
+            [
+                {"quantizer_name": weight_quantizer, "cfg": {"num_bits": 4}},
+                {"quantizer_name": sub_quantizer, "enable": False},
+            ],
+        )
+        assert not finalizer.alive  # replacing the calibrator ran it
+        assert model[1] is model[0]
+        return _quantizer_states(model)
+
+    walked = configured("[0].weight_quantizer", "[1].weight_quantizer")
+    assert configured("0.weight_quantizer", "1.weight_quantizer") == walked
+
+
 @pytest.mark.parametrize(
     "attribute_cfg",
     [

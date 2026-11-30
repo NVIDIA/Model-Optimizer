@@ -19,6 +19,7 @@ import fnmatch
 import os
 import re
 import warnings
+import weakref
 from collections.abc import Callable
 from contextlib import contextmanager
 from types import FunctionType
@@ -487,12 +488,14 @@ def _allows_subtree_walk(model: nn.Module) -> bool:
                 )
             if (
                 not of_modelopt
-                # Setting the calibrator's axis stores it in the calibrator's dict.
+                # Setting the calibrator's axis stores it in the calibrator's dict, and replacing
+                # the calibrator can drop it, which runs a finalizer a weak reference holds.
                 or (
                     calibrator is not None
                     and (
                         not calibrator_classes[id(calibrator_kind)][1]
                         or not _is_plain_state(_slot(calibrator, "__dict__"))
+                        or weakref.getweakrefcount(calibrator) > 0
                     )
                 )
                 or _runs_callers_code(
