@@ -999,9 +999,7 @@ def _auto_quantize_kv_cache(
         )
         return processed
 
-    def check_layout() -> tuple[
-        tuple | None, tuple[list[int], str, list[str], dict[str, str]] | None
-    ]:
+    def check_layout() -> tuple[tuple | None, _ExpertMesh | None]:
         nonlocal ep_mesh
         # Before anything converts the model: an expert-parallel plan without its mesh raises here.
         ep_mesh = (
