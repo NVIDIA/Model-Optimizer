@@ -2635,7 +2635,7 @@ def _test_ggml_payload_tp_reshard_rejected(tmp_path, case, rank, size):
         # Pins of the same names and shapes, but rotated in other blocks.
         config = copy.deepcopy(config)
         for entry in config["quant_cfg"]:
-            if "rotate" in entry.get("cfg", {}):
+            if isinstance((entry.get("cfg") or {}).get("rotate"), dict):
                 entry["cfg"]["rotate"]["block_size"] = 512
     if case.endswith("_converted"):
         # Already converted: the restore only reads the checkpoint's layout. Its own pins, unless
