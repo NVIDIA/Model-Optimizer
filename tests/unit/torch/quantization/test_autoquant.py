@@ -1954,6 +1954,46 @@ def test_fsdp2_kl_div_scores_alike_on_every_rank(cpu_dist_workers):
     cpu_dist_workers.run(_test_fsdp2_kl_div_scores)
 
 
+def _test_fsdp2_resumes_a_layout_recording_no_weight_layouts(rank, size, directory):
+    def search(forward_step):
+        torch.manual_seed(0)
+        model = SimpleLinear()
+        fully_shard(model, mesh=init_device_mesh("cpu", (size,)))
+        torch.manual_seed(rank)
+        return mtq.auto_quantize(
+            model,
+            constraints={"effective_bits": 11.0},
+            quantization_formats=[mtq.INT8_DEFAULT_CFG],
+            data_loader=[SimpleLinear.get_input() for _ in range(size)],
+            forward_step=forward_step,
+            loss_func=lambda output, _: output.sum(),
+            num_calib_steps=size,
+            num_score_steps=size,
+            checkpoint=str(directory),
+        )[1]
+
+    def no_forward(model, batch):
+        raise AssertionError("a resumed search ran a forward")
+
+    searched = search(lambda model, batch: model(batch))
+    # Each module's name and groups alone, as layouts were recorded before weights' own were.
+    path = directory / f"rank{rank}.pth"
+    state = safe_load(path)
+    layout = tuple((name, groups) for name, groups, *_ in state["parallel_layout"])
+    safe_save({**state, "parallel_layout": layout}, path)
+    with bounded_collectives():
+        resumed = search(no_forward)
+    assert resumed["candidate_stats"] == searched["candidate_stats"]
+
+
+def test_fsdp2_resumes_a_layout_recording_no_weight_layouts(cpu_dist_workers, tmp_path):
+    """FSDP2's own shards hold calibration every rank shares, so a checkpoint recording no weight
+    layouts for them resumes, with no forward."""
+    cpu_dist_workers.run(
+        _test_fsdp2_resumes_a_layout_recording_no_weight_layouts, directory=tmp_path
+    )
+
+
 def test_resumed_search_recounts_the_costs_it_restored(tmp_path):
     torch.manual_seed(0)
     data_loader = [SimpleLinear().get_input() for _ in range(2)]
@@ -2361,7 +2401,8 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
     # group of rank 0 alone as their expert-parallel group, or with an expert projection of the same
     # size sharded on its second dim over the same mesh; or both ranks holding two layers' expert
     # projections over two communicators of the same ranks, the other way round or alike with the
-    # layers registered in another order on rank 1.
+    # layers registered in another order on rank 1; or rank 1 registering a layer's experts before
+    # its attention.
     own_group = torch.distributed.new_group(ranks=[0]) if fault == "own_ep_group" else None
     fault_groups = []
 
@@ -2397,6 +2438,12 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
             layers = list(model.model.layers._modules.items())
             model.model.layers._modules.clear()
             model.model.layers._modules.update(reversed(layers))
+    elif fault == "dense_and_experts_in_another_order":
+        if rank == 1:  # a layer's experts registered before its attention
+            children = model.model.layers[0]._modules
+            reordered = sorted(children.items(), key=lambda child: child[0] != "mlp")
+            children.clear()
+            children.update(reordered)
     elif rank == 0 and fault == "no_mesh":
         del model._device_mesh
     elif rank == 0 and fault == "expert_over_another_communicator":
@@ -2423,7 +2470,7 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
     # The ranks' comparison refuses communicators or a plan they hold otherwise, on every rank.
     if "communicator" in fault:
         error, match = ValueError, "different communicators"
-    elif fault == "experts_in_another_order":
+    elif fault.endswith("in_another_order"):
         error, match = ValueError, "different orders"
     elif fault == "no_plan":
         error, match = ValueError, "different distribution plans"
@@ -2467,6 +2514,7 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
         "expert_over_another_communicator",
         "experts_over_swapped_communicators",
         "experts_in_another_order",
+        "dense_and_experts_in_another_order",
         "no_plan",
         "own_ep_group",
         "expert_on_another_dim",
@@ -2480,8 +2528,8 @@ def test_expert_parallel_search_refused_on_one_rank_raises_on_every_rank(
     order or over another communicator, holds an expert projection on another communicator, records
     no plan, whose experts name other groups, or whose experts are sharded on another dim, and ranks
     holding two layers' expert projections over two communicators the other way round, or alike
-    but registered in another order, fail the weight search on every rank before any converts its
-    model."""
+    but registered in another order, and a rank registering a layer's experts before its attention,
+    fail the weight search on every rank before any converts its model."""
     transformers = pytest.importorskip("transformers")
     if Version(transformers.__version__) < Version("5.16"):
         pytest.skip("transformers' expert-parallel load shards the experts as DTensors from 5.16")
@@ -2494,8 +2542,8 @@ def test_a_row_of_ranks_recording_no_plan_is_refused():
     refuses the row. With the plan on every rank, each row on a communicator of its own passes."""
     experts = "model.layers.0.mlp.experts"
     rows = [
-        ([0, 1], "1", [experts], {f"{experts}.gate_up_proj": "1"}),
-        ([2, 3], "2", [experts], {f"{experts}.gate_up_proj": "2"}),
+        ([0, 1], "1", "one order", {f"{experts}.gate_up_proj": "1"}),
+        ([2, 3], "2", "one order", {f"{experts}.gate_up_proj": "2"}),
     ]
     setups = [((4, 2, "replicate"), rows[rank // 2]) for rank in range(4)]
     model_quant._refuse_unlike_meshes(setups)
@@ -2510,7 +2558,8 @@ def test_a_row_of_ranks_walking_its_experts_otherwise_is_refused():
     experts = ["model.layers.0.mlp.experts", "model.layers.1.mlp.experts"]
 
     def row(ranks, communicator, order):
-        return ranks, communicator, order, {f"{name}.gate_up_proj": communicator for name in order}
+        weights = {f"{name}.gate_up_proj": communicator for name in order}
+        return ranks, communicator, "\n".join(order), weights
 
     plan = (4, 2, "replicate")
     first, second = row([0, 1], "1", experts), row([2, 3], "2", experts[::-1])

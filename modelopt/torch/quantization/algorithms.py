@@ -982,10 +982,12 @@ def _parallel_layout(
 ) -> tuple:
     """Each searched module's tensor-, expert- and data-parallel groups, by their ranks in order.
 
-    Also the mesh and placements of each counted weight that is a DTensor. With the rank that wrote
-    it, a file's layout tells which shard of each module's weights its calibration is of. A group or
-    mesh of one rank shards nothing and is left out, so a search in one process under a one-rank
-    process group, as a single-GPU FSDP2 load runs, matches one without.
+    Also the mesh and placements of each counted weight that is a DTensor tensor or expert
+    parallelism shards: those FSDP2 alone shards, by id in ``fsdp2_alone``, hold calibration every
+    rank shares, as plain weights do. With the rank that wrote it, a file's layout tells which shard
+    of each module's weights its calibration is of. A group or mesh of one rank shards nothing and
+    is left out, so a search in one process under a one-rank process group, as a single-GPU FSDP2
+    load runs, matches one without.
     """
     layout = []
     for hparam in hparams:
@@ -1002,7 +1004,9 @@ def _parallel_layout(
                     tuple(weight.device_mesh.mesh.flatten().tolist()),
                     tuple(map(repr, weight.placements)),
                 )
-                if isinstance(weight, DTensor) and weight.device_mesh.size() > 1
+                if isinstance(weight, DTensor)
+                and weight.device_mesh.size() > 1
+                and id(weight) not in fsdp2_alone
                 else None
                 for weight in (
                     _get_module_weights(module)
@@ -1011,8 +1015,9 @@ def _parallel_layout(
                 )
             )
             name = module_names.get(id(module))
-            # Plain weights add nothing to the module's groups, so a layout recorded before each
-            # weight's own was recorded still matches, and its checkpoints still resume.
+            # Plain weights and FSDP2's own shards add nothing to the module's groups, so a layout
+            # recorded before each weight's own was recorded still matches, and its checkpoints
+            # still resume.
             layout.append((name, groups, weights) if any(weights) else (name, groups))
     return tuple(layout)
 
