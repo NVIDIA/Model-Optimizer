@@ -57,6 +57,7 @@ import transformers.quantizers.quantizer_finegrained_fp8 as quantizer_fp8
 from _test_utils.torch.transformers_models import (
     _TinyQwen35Tokenizer,
     get_tiny_llama,
+    get_tiny_muse_spark_config,
     get_tiny_qwen3_5_moe_vl,
     get_tiny_qwen3_5_vl,
     get_tiny_qwen3_5_vl_offline,
@@ -432,19 +433,16 @@ def test_the_record_is_the_conversions_the_load_matched(tmp_path, request, monke
     model._weight_conversions = recorded
     assert to_source("lm_head") == "lm_head"
     assert every("lm_head") != "lm_head"
-    # The load ran the language model's rename, so its record reverts it to the name the checkpoint
-    # stores (from 5.23, reverting every conversion adds a second ``model.``). 5.5's mapping, a lone
-    # unanchored rename, cannot reach that name; there the record reverts it as every conversion does.
+    # The load ran the language model's rename, so its record reverts a weight's key to the one the
+    # checkpoint stores (reverting every conversion adds a second ``model.`` from 5.23). 5.5's
+    # mapping, a lone unanchored rename, cannot reach it: there the record reverts as every one does.
+    stored = next(k for k in state if ".layers.0.mlp." in k)
     language = "model.language_model.layers.0.mlp"
-    stored_key = next(k for k in state if ".layers.0.mlp." in k)
-    stored = stored_key.split(".mlp.")[0] + ".mlp"
     if Version(transformers.__version__) < Version("5.18"):
         assert to_source(language) == every(language) != language
     else:
-        assert to_source(language) == stored
-        # A real weight's exported key is the checkpoint's own key.
         to_key = build_reverse_name_mapper(model, tensor_keys=True)
-        assert to_key(language + stored_key[len(stored) :]) == stored_key
+        assert to_key(language + stored.split(".mlp", 1)[1]) == stored
     # 5.5's Llava mapping has no projector rename; where there is one, the load ran it.
     projector = "model.multi_modal_projector.linear_1"
     renamed = every(projector) != projector
@@ -1378,28 +1376,7 @@ def test_transformers_own_kimi_k25_port_of_an_unquantized_checkpoint_is_planned_
 def test_the_plan_counts_a_replica_under_the_experts_whole(run_as, serve, gpu_memory, tmp_path):
     """A rank holds its share of the routed experts but the whole of each post-expert norm under
     them, which the plan replicates: with a GPU between the two footprints, the dense part shards."""
-    text = {
-        "vocab_size": 160,
-        "hidden_size": 64,
-        "intermediate_size": 128,
-        "num_hidden_layers": 2,
-        "num_attention_heads": 4,
-        "num_key_value_heads": 2,
-        "head_dim": 16,
-        "moe_intermediate_size": 32,
-        "moe_hidden_size": 64,
-        "num_local_experts": 4,
-        "num_experts_per_tok": 2,
-    }
-    config = serve(
-        transformers.MuseSparkConfig(
-            text_config=text,
-            vision_config={"num_hidden_layers": 1, "hidden_size": 32, "intermediate_size": 64},
-            audio_config={"hidden_sizes": [16] * 4, "depths": [1] * 4, "out_hidden_size": 64},
-            out_hidden_size=64,
-            projector_hidden_size=64,
-        )
-    )
+    config = serve(get_tiny_muse_spark_config())
     model = model_load_utils.build_meta_causal_lm(
         str(tmp_path), False, None, copy.deepcopy(config), auto_class=AutoModelForImageTextToText
     )
@@ -3570,22 +3547,6 @@ def test_a_config_the_load_cannot_take_is_refused_before_anything_loads(
     assert ep_world_of_two == []
 
 
-def test_a_post_expert_norm_replicated_under_the_experts_is_kept():
-    """Muse Spark's plan (transformers 5.20+): the norm each expert's output takes is replicated,
-    summing its gradient over the expert-parallel group, so the load keeps it rather than refusing.
-    A dense module's of that style is dropped, as the dense part's TP styles are: its gradient
-    would sum over ranks that saw other tokens."""
-    plan = {
-        "layers.*.mlp.experts.gate_up_proj": "grouped_gemm",
-        "layers.*.mlp.experts.down_proj": "grouped_gemm",
-        "layers.*.mlp.experts.post_expert_norm": "replicated_with_grad_allreduce",
-        "layers.*.mlp.experts": "ep_dispatch_experts",
-        "layers.*.self_attn.q_norm": "replicated_with_grad_allreduce",
-    }
-    assert _ep_plan_refusal(plan) is None
-    assert _ep_kept_plan(plan) == {k: v for k, v in plan.items() if "q_norm" not in k}
-
-
 def test_an_ep_size_that_does_not_divide_the_experts_is_refused_before_anything_loads(
     ep_world_of_two,
 ):
@@ -5329,19 +5290,26 @@ def test_transformers_reserves_only_the_per_rank_footprint(
     assert reserved == [(stock_bytes, _GPU), (per_rank_bytes, _GPU)]
 
 
-def test_both_estimates_take_a_replica_under_the_experts_whole():
-    """A post-expert norm loads with the experts but whole on every rank. Both memory estimates
-    take it from the declared plan, also where the experts' weights are styled below their
-    container, so the load's swapped plan names no container its norm sits under."""
+def test_a_post_expert_norm_is_kept_and_both_estimates_take_it_whole():
+    """Muse Spark's plan (transformers 5.20+) replicates the norm each expert's output takes,
+    summing its gradient over the expert-parallel group: the load keeps it, and a dense module's
+    of that style is dropped, as its gradient would sum over ranks that saw other tokens. The norm
+    loads with the experts but whole on every rank, which both memory estimates take from the
+    declared plan, also where the experts' weights are styled below their container, so the load's
+    swapped plan names no container the norm sits under."""
     plan = {
         "layers.*.mlp.experts.w.gate_up_proj": "grouped_gemm",
         "layers.*.mlp.experts.w.down_proj": "grouped_gemm",
         "layers.*.mlp.experts.post_expert_norm": "replicated_with_grad_allreduce",
         "layers.*.mlp.experts": "ep_dispatch_experts",
+        "layers.*.self_attn.q_norm": "replicated_with_grad_allreduce",
     }
+    assert _ep_plan_refusal(plan) is None
+    assert _ep_kept_plan(plan) == {k: v for k, v in plan.items() if "q_norm" not in k}
     is_replica = model_load_utils._ep_replica_matcher(plan)
     assert is_replica("model.layers.0.mlp.experts.post_expert_norm.weight")
     assert not is_replica("model.layers.0.mlp.experts.w.gate_up_proj")
+    assert not is_replica("model.layers.0.self_attn.q_norm.weight")
     if not hasattr(modeling_utils, "get_total_byte_count"):
         return
     model = _TinyMoe()

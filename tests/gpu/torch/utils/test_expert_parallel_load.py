@@ -32,6 +32,7 @@ import pytest
 import torch
 import torch.distributed as dist
 from _test_utils.torch.distributed.utils import bounded_collectives
+from _test_utils.torch.transformers_models import get_tiny_muse_spark_config
 from packaging.version import Version
 from safetensors.torch import load_file, save_file
 
@@ -436,35 +437,7 @@ def _save_tiny_muse_spark(ckpt_dir):
     """A tiny Muse Spark (transformers 5.20+), whose experts normalize their outputs with a norm its
     plan replicates over the experts' ranks, summing its gradient there. The norms are random, so
     they show in the logits and gradients. In float32, as its router has near ties bf16 can flip."""
-    text = {
-        "vocab_size": 160,  # _batches draws below 128, clear of the media tokens
-        "hidden_size": 64,
-        "intermediate_size": 128,
-        "num_hidden_layers": 2,
-        "num_attention_heads": 4,
-        "num_key_value_heads": 2,
-        "head_dim": 16,
-        "moe_intermediate_size": 32,
-        "moe_hidden_size": 64,
-        "num_local_experts": NUM_EXPERTS,
-        "num_experts_per_tok": 2,
-        "sliding_window": 8,
-        "bos_token_id": 1,
-        "eos_token_id": 2,
-        "pad_token_id": 0,
-    }
-    vision = {"num_hidden_layers": 1, "hidden_size": 32, "intermediate_size": 64}
-    audio = {"hidden_sizes": [16] * 4, "depths": [1] * 4, "out_hidden_size": 64}
-    config = transformers.MuseSparkConfig(
-        text_config=text,
-        vision_config={**vision, "num_attention_heads": 2},
-        audio_config=audio,
-        image_token_id=157,
-        video_token_id=158,
-        audio_token_id=159,
-        out_hidden_size=64,
-        projector_hidden_size=64,
-    )
+    config = get_tiny_muse_spark_config(NUM_EXPERTS)  # _batches draws below its media tokens
     torch.manual_seed(0)
     model = transformers.AutoModelForImageTextToText.from_config(config)
     with torch.no_grad():

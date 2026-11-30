@@ -38,7 +38,7 @@ Changelog
 - Move agent skills to the repository-root ``skills/`` directory, with symlinks for agent discovery.
 - Prefix agent skill names with ``modelopt-``; existing names remain available as forwarding stubs.
 - The ``hf`` extra now supports transformers up to 5.23 (previously below 5.19), which current Megatron-Bridge requires.
-- Expert-parallel loading now accepts MoE models whose experts normalize their outputs (transformers 5.20+ post-expert norms, e.g. Muse Spark), and the expert-parallel export writes those norms for models transformers implements (not remote-code ones).
+- Expert-parallel loading and export now support Muse Spark (transformers 5.20+), whose experts normalize their outputs with a post-expert norm; models from remote code with such norms load, but their export refuses the norms.
 
 **Backward Breaking Changes**
 
