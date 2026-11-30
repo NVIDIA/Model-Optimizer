@@ -231,13 +231,13 @@ def test_reference_page_binding_changes_only_runtime_geometry(tmp_path):
     provider = {
         "provider_kind": "triton-reference",
         "evidence_level": "accuracy-reference-only",
-        "observed_kv_page_tokens": 4160,
+        "observed_kv_page_tokens": 2096,
     }
     actual = calibrate_compact_mask_reuse_policy(
         path, **kwargs, source_provenance={"capture_provider": provider}
     )
     assert baseline["deployment_geometry"]["contract"]["kv_page_tokens"] == 16
-    assert actual["deployment_geometry"]["contract"]["kv_page_tokens"] == 4160
+    assert actual["deployment_geometry"]["contract"]["kv_page_tokens"] == 2096
     assert actual["context_policies"] == baseline["context_policies"]
     assert actual["calibration_report"] == baseline["calibration_report"]
     provider["provider_kind"] = "fa4"

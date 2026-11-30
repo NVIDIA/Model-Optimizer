@@ -170,7 +170,7 @@ class _LLM:
 
 @pytest.mark.parametrize("use_exact_tokens", [False, True])
 @pytest.mark.parametrize(
-    ("provider", "page"), [("fa4", 16), ("reference", 16), ("reference", 4160)]
+    ("provider", "page"), [("fa4", 16), ("reference", 16), ("reference", 2096)]
 )
 @pytest.mark.parametrize("quantized_checkpoint", [False, True])
 def test_main_bootstraps_policy_free_backend_and_writes_normalized_evidence(
@@ -380,10 +380,10 @@ def test_main_bootstraps_policy_free_backend_and_writes_normalized_evidence(
     assert {capture["invocation"]["target_sparsity_hex"] for capture in captures} == {(0.7).hex()}
     report = json.loads(manifest.read_text())
     assert report["capture_manifest_schema_version"] == (
-        4 if provider == "fa4" else 8 if page == 4160 else 6
+        4 if provider == "fa4" else 8 if page != 16 else 6
     )
-    if page == 4160:
-        assert report["observed_kv_page_tokens"] == 4160
+    if page != 16:
+        assert report["observed_kv_page_tokens"] == page
     else:
         assert "observed_kv_page_tokens" not in report
     assert report["capture_protocol"] == (
