@@ -1736,9 +1736,12 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_warning_handler_sha
 
 
 @pytest.mark.usefixtures("check_at_the_first_named_entry")
-def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_calibrator_finalizer_shares_a_layer():
+@pytest.mark.parametrize("target", ["calibrator", "collected-amax"])
+def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_calibrator_finalizer_shares_a_layer(
+    target,
+):
     """A named entry acts as its wildcard does when configuring a quantizer drops its stock
-    calibrator, whose finalizer shares a layer."""
+    calibrator, or the amax only that calibrator holds, whose finalizer shares a layer."""
 
     def configured(weight_quantizer, sub_quantizer):
         model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
@@ -1747,7 +1750,12 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_calibrator_finalize
         def share():
             model[1] = model[0]  # named_modules skips the second name
 
-        finalizer = weakref.finalize(model[0].weight_quantizer._calibrator, share)
+        calibrator = model[0].weight_quantizer._calibrator
+        if target == "collected-amax":
+            calibrator.collect(torch.randn(4, 4))
+        held = calibrator if target == "calibrator" else calibrator._calib_amax
+        finalizer = weakref.finalize(held, share)
+        del calibrator, held
         mtq.set_quantizer_by_cfg(
             model,
             [
