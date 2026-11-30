@@ -432,8 +432,10 @@ def test_the_record_is_the_conversions_the_load_matched(tmp_path, request, monke
     model._weight_conversions = recorded
     assert to_source("lm_head") == "lm_head"
     assert every("lm_head") != "lm_head"
-    # The checkpoint's own name: from 5.23 reverting every conversion adds a second ``model.``.
-    assert to_source("model.language_model.layers.0.mlp") == "language_model.model.layers.0.mlp"
+    # The name the checkpoint stores (it depends on the Transformers version that saved it); from
+    # 5.23 reverting every conversion adds a second ``model.``.
+    stored = next(k for k in state if ".layers.0.mlp." in k).split(".mlp.")[0] + ".mlp"
+    assert to_source("model.language_model.layers.0.mlp") == stored
     # 5.5's Llava mapping has no projector rename; where there is one, the load ran it.
     projector = "model.multi_modal_projector.linear_1"
     renamed = every(projector) != projector
