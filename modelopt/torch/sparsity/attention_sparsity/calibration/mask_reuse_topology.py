@@ -41,6 +41,7 @@ from fractions import Fraction
 from functools import cache
 from hashlib import sha256
 from pathlib import Path
+from typing import Any
 from weakref import ref
 
 import numpy as np
@@ -804,7 +805,7 @@ def _selection_pass(
     solver_session: _SolverSession | None = None,
     donor_head_mode: str = "calibrated",
     stride_paths: Mapping[int, tuple[tuple[int, int], ...]] | None = None,
-) -> tuple[_FrozenSelection, list[Mapping[str, object]]]:
+) -> tuple[_FrozenSelection, list[dict[str, Any]]]:
     session = solver_session or _SolverSession()
     layers = dataset.attention_layers
     layer_index = {layer: index for index, layer in enumerate(layers)}
@@ -1716,7 +1717,7 @@ def _selection_pass(
 
     menus = [dataset.menus[bucket] for bucket in dataset.buckets]
     tuples = list(itertools.product(*menus))
-    rows = {}
+    rows: dict[tuple[float, ...], dict[str, Any]] = {}
     feasible = {}
     priced = {}
     for values in tuples:
