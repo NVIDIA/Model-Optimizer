@@ -36,8 +36,6 @@ Changelog
 
 *Megatron Framework (M-LM / M-Bridge)*
 
-- Add ``modelopt.torch.utils.plugins.mbridge.read_megatron_checkpoint_layout`` (needs Megatron-Bridge): call it immediately before Megatron-Bridge's own loader loads a checkpoint into an already quantized model, so the model plans that load in the checkpoint's layout (``examples/megatron_bridge/distill.py`` does before resuming QAD). Without Megatron-Bridge, ``modelopt.torch.opt.plugins.restore_sharded_modelopt_state`` does the same for a checkpoint with ModelOpt state.
-
 *Misc*
 
 - Move agent skills to the repository-root ``skills/`` directory, with symlinks for agent discovery.
@@ -46,8 +44,6 @@ Changelog
 - Expert-parallel loading and export now support Muse Spark (transformers 5.20+), whose experts normalize their outputs with a post-expert norm; models from remote code with such norms load, but their export refuses the norms.
 
 **Backward Breaking Changes**
-
-- A gated MLP's GGML pins saved by 0.49.0rc0 load only at the tensor-parallel size they were saved at, and with Megatron-Bridge's or Megatron-LM's own loaders only into a model that isn't quantized yet, unless the layout is read immediately before (``read_megatron_checkpoint_layout``, or ModelOpt's ``restore_sharded_modelopt_state``). Saving such a checkpoint again with this version lifts both restrictions; the GGML reshard limits under Bug Fixes still apply.
 
 **Deprecations**
 
@@ -75,7 +71,6 @@ Changelog
 *Megatron Framework (M-LM / M-Bridge)*
 
 - Preserve model-specific hybrid stacks when selecting MoE expert layouts in Megatron-Bridge, and reject grouped GEMM when a custom factory returns sequential experts. Custom built stack ``ModuleSpec`` values are now rejected; assign a named factory function instead.
-- Megatron checkpoints with GGML pins (e.g. ``general/ptq/iq2_xs``) now load at another tensor parallelism through ModelOpt's and Megatron-Bridge's restores, except padded row-parallel blocks, grouped experts at another expert TP size and weights Megatron splits by component (e.g. Mamba ``in_proj``), which raise at restore (a padded source into an aligned target fails at the weight load). Megatron-LM's own restore still rejects every pin reshard but a gated ``linear_fc1``'s, i.e. effectively any TP change. Grouped experts restored at another expert-parallel size now take each expert's own saved quantizer state (e.g. its GGML pins), not that of the expert saved at the same local index.
 
 *Misc*
 
@@ -155,6 +150,7 @@ Changelog
 - The Megatron unified HF export (``export_mcore_gpt_to_hf``) now copies the source checkpoint's non-model files (tokenizer, processor, remote code, chat templates, ...) into the export unchanged, from local disk only. The ``examples/megatron_bridge`` scripts make a Hugging Face Hub model local first with ``modelopt.torch.export.ensure_local_checkpoint``.
 - Add an end-to-end W4A4 NVFP4 PTQ and QAD tutorial for NVIDIA Nemotron 3.5 Super VL, covering chat-data blend preparation, assistant-only distillation, Hugging Face export and vLLM serving. See `examples/megatron_bridge/tutorials/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16/README.md <https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/megatron_bridge/tutorials/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16/>`_ for details.
 - Add GLM-5.3-Flash (``glm5_next``) support to ``examples/megatron_bridge`` PTQ and unified HF export with the ``models/zai-org/GLM-5.3-Flash-BF16/ptq/nvfp4_experts_dense_mlp-kv_fp8_cast`` recipe, matching ``nvidia/GLM-5.3-Flash-NVFP4``, and two GGML IQ2_S recipes for its routed experts: ``models/zai-org/GLM-5.3-Flash-BF16/ptq/iq2_s_experts-q8_0_shared_dense-gptq`` and, with weight-only NVFP4 on the experts' down projections, ``iq2_s_experts-nvfp4_down-q8_0_shared_dense-gptq``. Requires a Megatron-Bridge newer than the ``nemo:26.10`` container; see ``examples/megatron_bridge/README.md``.
+- Add ``modelopt.torch.utils.plugins.mbridge.read_megatron_checkpoint_layout`` (needs Megatron-Bridge): call it immediately before Megatron-Bridge's own loader loads a checkpoint into an already quantized model, so the model plans that load in the checkpoint's layout (``examples/megatron_bridge/distill.py`` does before resuming QAD). Without Megatron-Bridge, ``modelopt.torch.opt.plugins.restore_sharded_modelopt_state`` does the same for a checkpoint with ModelOpt state.
 
 *Sparsity*
 
@@ -169,6 +165,7 @@ Changelog
 
 **Backward Breaking Changes**
 
+- A gated MLP's GGML pins saved by 0.49.0rc0 load only at the tensor-parallel size they were saved at, and with Megatron-Bridge's or Megatron-LM's own loaders only into a model that isn't quantized yet, unless the layout is read immediately before (``read_megatron_checkpoint_layout``, or ModelOpt's ``restore_sharded_modelopt_state``). Saving such a checkpoint again with this version lifts both restrictions; the GGML reshard limits under Bug Fixes still apply.
 - Offline speculative-training ``.pt`` files now use ``training.data_seed`` (falling back to ``training.seed``) to shuffle before applying ``data.sample_size``, and model initialization now follows ``training.seed``. Runs resumed from earlier versions may see a different sample order or selected subset.
 - ``QDQAutotunerBase.export_onnx(output_path=...)`` now returns ``None`` instead of serialized bytes. Omit ``output_path`` to keep the bytes-returning behavior, which remains subject to protobuf size limits.
 - ``examples/hf_ptq/hf_ptq.py`` launched by ``torchrun`` on more than one rank without ``--use_fsdp2`` now runs one distributed job instead of one independent run per process: an MoE that can shard its experts runs expert-parallel, any other model is replicated with each rank calibrating its own share of the data, and only rank 0 exports a replicated model. Such a launch refuses ``--low_memory_mode``, ``--use_seq_device_map``, ``--offload_folder``, AutoQuantize recipes and, under expert parallelism, ``--vllm_fakequant_export`` and ``--experts_implementation``, and any multi-rank launch now refuses layerwise-export recipes, the TensorRT-LLM checkpoint export and a ``--device`` other than ``cuda``: launch without ``torchrun`` for them.
@@ -286,6 +283,7 @@ Changelog
 - Nested ``only_student_forward()`` and ``only_teacher_forward()`` contexts now preserve the enclosing execution mode, including when an inner context is disabled or raises an exception.
 - Fix Megatron Top-K/Top-P distillation gradients being multiplied by the tensor-parallel size when tensor parallelism is enabled; reported loss values are unchanged.
 - Fix Megatron Top-K/Top-P distillation running out of memory at long sequence lengths with large vocabularies: since 0.48 its full-vocabulary normalizers kept several float32 copies of the logits alive. It now adds about one copy of the logits in their own dtype, and stays accurate for logits with a large common offset.
+- Megatron checkpoints with GGML pins (e.g. ``general/ptq/iq2_xs``) now load at another tensor parallelism through ModelOpt's and Megatron-Bridge's restores, except padded row-parallel blocks, grouped experts at another expert TP size and weights Megatron splits by component (e.g. Mamba ``in_proj``), which raise at restore (a padded source into an aligned target fails at the weight load). Megatron-LM's own restore still rejects every pin reshard but a gated ``linear_fc1``'s, i.e. effectively any TP change. Grouped experts restored at another expert-parallel size now take each expert's own saved quantizer state (e.g. its GGML pins), not that of the expert saved at the same local index.
 
 *Misc*
 
