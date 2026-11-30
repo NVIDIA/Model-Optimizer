@@ -689,6 +689,41 @@ def _check_student_and_resume_pins_match(root, rank, size):
             distill._resume_from(str(checkpoints), *probe[2:])
 
 
+def _check_pin_free_student_resume(root, rank, size):
+    from megatron.bridge.training.checkpointing import (
+        _DIRECT_ITERATION_DIR_SENTINEL,
+        _resolve_checkpoint_iteration,
+    )
+
+    checkpoints = root / "checkpoints"
+    release = str(checkpoints / "release")
+    # A quantized student without GGML pins (e.g. INT8): with none agreed, none resumes.
+    assert distill._resume_from(str(checkpoints), True, False) is None
+    # An agreed iter_* is resumed as is, also once the tracker moves on to one with GGML pins.
+    _save_checkpoint(checkpoints / "iter_0000001", rank, pinned=False)
+    _set_tracker(checkpoints, rank, "1")
+    load = distill._resume_from(str(checkpoints), True, False)
+    assert load == str(checkpoints / "iter_0000001")
+    _save_checkpoint(checkpoints / "iter_0000002", rank, pinned=True)
+    _set_tracker(checkpoints, rank, "2")
+    assert _resumes(checkpoints, load)
+    assert _resolve_checkpoint_iteration(load, None) == (_DIRECT_ITERATION_DIR_SENTINEL, False)
+    # An agreed release is resumed through the root (as a release), which the restore hook checks
+    # still selects it right before: once the tracker moves on, every rank raises.
+    _save_checkpoint(checkpoints / "release", rank, pinned=False)
+    _set_tracker(checkpoints, rank, "release")
+    assert distill._resume_from(str(checkpoints), True, False) == str(checkpoints)
+    distill._check_resume_selects(str(checkpoints), release)
+    _set_tracker(checkpoints, rank, "2")
+    with pytest.raises(RuntimeError, match=r"now selects .*iter_0000002"):
+        distill._check_resume_selects(str(checkpoints), release)
+
+
+def test_pin_free_quantized_student_resumes_the_agreed_checkpoint(tmp_path):
+    """A quantized student without GGML pins resumes the agreed iter_* as is, or a release as one."""
+    spawn_multiprocess_job(2, partial(_check_pin_free_student_resume, tmp_path))
+
+
 def test_student_release_resume_needs_no_ggml_pins(tmp_path):
     """A student without GGML pins resumes a release as Megatron-Bridge does; one with them can't."""
     spawn_multiprocess_job(2, partial(_check_student_release_resume, tmp_path))
