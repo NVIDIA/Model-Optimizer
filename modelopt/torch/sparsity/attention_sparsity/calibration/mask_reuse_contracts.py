@@ -86,6 +86,9 @@ def validate_model_geometry(checkpoint, layers, heads) -> None:
     """Bind captured full-attention layers and query heads to the checkpoint config."""
     config = json.loads((checkpoint.checkpoint_root / "config.json").read_bytes())
     config = config.get("text_config", config)
+    # Some multimodal checkpoints nest the language model's settings under llm_config.
+    if "num_attention_heads" not in config:
+        config = config.get("llm_config", config)
     types = config.get("layers_block_type", config.get("layer_types"))
     count = config.get("num_hidden_layers")
     # Nemotron-H checkpoints declare the complete block list instead of a count.
