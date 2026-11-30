@@ -2246,6 +2246,7 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
         elif loader == "mbridge":
             from megatron.bridge.training.checkpointing import _load_base_checkpoint
             from megatron.bridge.training.config import CheckpointConfig
+            from megatron.bridge.training.setup import _should_load_checkpoint
             from megatron.core.process_groups_config import ProcessGroupCollection
 
             from modelopt.torch.utils.plugins.mbridge import read_megatron_checkpoint_layout
@@ -2357,14 +2358,21 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
             ):
                 load_modelopt_megatron_checkpoint([_create_rc0_target(size)], probed, resolved=True)
             assert loaded_from == [str(root)]
-            # So do Megatron-Bridge's own resume and the layout read before it, pinned to the step
+            # So do Megatron-Bridge's own resume and the layout read before it, given the checkpoint
             # the ranks agreed (as distill.py does), once the tracker moves on or goes.
             move_tracker(1)
-            step = mbridge.megatron_resume_step(weights)
+            resume = mbridge.megatron_resume_checkpoint(weights)
+            assert Path(resume).name == "iter_0000001"
             for moved in (2, None):
                 move_tracker(moved)
+                # Megatron-Bridge's resume gate still enters the resume, of that checkpoint.
+                config = CheckpointConfig(save=weights, load=resume, ckpt_format="torch_dist")
+                assert _should_load_checkpoint(
+                    SimpleNamespace(checkpoint=config, peft=None, _checkpoint_load_required=False),
+                    SimpleNamespace(checkpointing_context={}),
+                )
                 mbridge.forget_megatron_checkpoint_layout([target])
-                read_megatron_checkpoint_layout([target], weights, ckpt_step=step)
+                read_megatron_checkpoint_layout([target], resume)
                 assert target.decoder.layers[0].mlp.linear_fc1._legacy_ggml_pin_layout
                 for module in target.modules():
                     for name, buffer in module.named_buffers(recurse=False):
@@ -2372,12 +2380,12 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
                             buffer.zero_()
                             module._quantizer_cache = None
                 loaded, checkpoint_name, *_ = _load_base_checkpoint(
-                    weights,
-                    CheckpointConfig(load=weights, ckpt_step=step, ckpt_format="torch_dist"),
+                    resume,
+                    config,
                     sharded_state_dict=target.sharded_state_dict(prefix=""),
                     pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
                 )
-                assert checkpoint_name.endswith("iter_0000001")
+                assert checkpoint_name == resume
                 target.load_state_dict(loaded)
                 _assert_pins(target, expected)
             move_tracker(1)
@@ -2662,6 +2670,19 @@ def _test_quantized_checkpoint_into_a_sparsified_model(tmp_path, rank, size):
     mts.sparsify(sparse_only, "sparse_magnitude")
     with pytest.raises((ValueError, RuntimeError), match="has GGML pins for"):
         restore_sharded_modelopt_state([sparse_only], tmp_path / "ggml")
+    # So does a weights-only load of them through Megatron-Bridge's wrapper; one without pins loads.
+    loader = sys.modules[load_modelopt_megatron_checkpoint.__module__]
+    with (
+        patch.object(loader, "_load_model_weights_from_checkpoint", side_effect=AssertionError),
+        pytest.raises(RuntimeError, match="holds GGML pins"),
+    ):
+        load_modelopt_megatron_checkpoint(
+            [sparse_only], str(tmp_path / "ggml"), restore_modelopt_state=False
+        )
+    with patch.object(loader, "_load_model_weights_from_checkpoint", lambda *_: None):
+        load_modelopt_megatron_checkpoint(
+            [sparse_only], str(tmp_path), restore_modelopt_state=False
+        )
 
 
 def _test_ggml_rc0_pins_under_bridge_lora(tmp_path, rank, size):

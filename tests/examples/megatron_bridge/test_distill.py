@@ -574,35 +574,51 @@ def _check_student_state_agreed(ckpt, rank, size):
             distill.main(args)
 
 
-def _check_no_resume_stays_none(root, rank, size):
+def _resumes(checkpoint_dir, load):
+    """Whether Megatron-Bridge's resume gate enters a resume from ``load``."""
     from megatron.bridge.training.config import CheckpointConfig
     from megatron.bridge.training.setup import _should_load_checkpoint
 
+    cfg = SimpleNamespace(
+        checkpoint=CheckpointConfig(save=str(checkpoint_dir), load=load),
+        peft=None,
+        _checkpoint_load_required=False,
+    )
+    return _should_load_checkpoint(cfg, SimpleNamespace(checkpointing_context={}))
+
+
+def _check_quantized_student_resume(root, rank, size):
+    from megatron.bridge.training.checkpointing import (
+        _DIRECT_ITERATION_DIR_SENTINEL,
+        _resolve_checkpoint_iteration,
+    )
+
     checkpoints = root / "checkpoints"
-    load, step = distill._resume_from(str(checkpoints), quantized=True)
-    assert (load, step) == (None, None)
+    assert distill._resume_from(str(checkpoints), quantized=True) is None
     # A checkpoint (with its tracker) that appears after the decision: Megatron-Bridge still
     # doesn't resume, as it would from the directory itself.
     torch.distributed.barrier()
     if rank == 0:
-        (checkpoints / "iter_0000001").mkdir(parents=True)
-        (checkpoints / "latest_checkpointed_iteration.txt").write_text("1")
+        (checkpoints / "release").mkdir(parents=True)
+        (checkpoints / "release" / "metadata.json").write_text("{}")
+        (checkpoints / "latest_checkpointed_iteration.txt").write_text("release")
     torch.distributed.barrier()
-    for resume, expected in [
-        ({"load": load, "ckpt_step": step}, False),
-        ({"load": str(checkpoints)}, True),
-    ]:
-        cfg = SimpleNamespace(
-            checkpoint=CheckpointConfig(save=str(checkpoints), **resume),
-            peft=None,
-            _checkpoint_load_required=False,
-        )
-        assert _should_load_checkpoint(cfg, SimpleNamespace(checkpointing_context={})) is expected
+    assert not _resumes(checkpoints, None)
+    assert _resumes(checkpoints, str(checkpoints))
+    # A release-tagged checkpoint resumes, as itself: also once its tracker goes.
+    load = distill._resume_from(str(checkpoints), quantized=True)
+    assert load == str(checkpoints / "release")
+    torch.distributed.barrier()
+    if rank == 0:
+        (checkpoints / "latest_checkpointed_iteration.txt").unlink()
+    torch.distributed.barrier()
+    assert _resumes(checkpoints, load)
+    assert _resolve_checkpoint_iteration(load, None) == (_DIRECT_ITERATION_DIR_SENTINEL, False)
 
 
-def test_quantized_student_without_a_checkpoint_never_resumes(tmp_path):
-    """With no checkpoint to resume agreed, QAD's Megatron-Bridge run resumes none that appears later."""
-    spawn_multiprocess_job(2, partial(_check_no_resume_stays_none, tmp_path))
+def test_quantized_student_resumes_only_the_agreed_checkpoint(tmp_path):
+    """QAD resumes the checkpoint the ranks agreed on (a release-tagged one too), or none."""
+    spawn_multiprocess_job(2, partial(_check_quantized_student_resume, tmp_path))
 
 
 def test_student_modelopt_state_is_agreed_on_every_rank(tmp_path):

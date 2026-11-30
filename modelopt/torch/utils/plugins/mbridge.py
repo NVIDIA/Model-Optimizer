@@ -57,6 +57,7 @@ from modelopt.torch.export.plugins.mcore_common import all_mcore_hf_export_mappi
 from modelopt.torch.opt.plugins.mcore_dist_checkpointing import (
     _converted_alike,
     _forget_checkpoint_layout,
+    _pinned_module_keys,
     _read_checkpoint_layout,
     forget_megatron_checkpoint_layout,
     restore_sharded_modelopt_state,
@@ -84,7 +85,7 @@ __all__ = [
     "load_mbridge_model_from_hf",
     "load_modelopt_megatron_checkpoint",
     "megatron_checkpoint_has_modelopt_state",
-    "megatron_resume_step",
+    "megatron_resume_checkpoint",
     "read_megatron_checkpoint_layout",
     "resolve_megatron_checkpoint",
     "set_moe_expert_layout",
@@ -419,11 +420,13 @@ def megatron_checkpoint_has_modelopt_state(checkpoint_path: str) -> bool:
     )
 
 
-def megatron_resume_step(megatron_path: str) -> int | None:
-    """The iteration Megatron-Bridge resumes ``megatron_path`` at, agreed on every rank (None: none).
+def megatron_resume_checkpoint(megatron_path: str) -> str | None:
+    """The checkpoint (e.g. ``iter_*`` or ``release``) Megatron-Bridge resumes at ``megatron_path``.
 
-    Pass it as the run's ``checkpoint.ckpt_step`` and to :func:`read_megatron_checkpoint_layout`, so
-    the resume and the layout read take the same checkpoint even if the tracker moves on in between.
+    Agreed on every rank; None if there is none to resume. Give it to Megatron-Bridge as the run's
+    ``checkpoint.load``, which loads an iteration directory as is, and to
+    :func:`read_megatron_checkpoint_layout`: the resume and the layout read then take the same
+    checkpoint even if the root's tracker moves on, or goes, in between.
     """
     if not _alike(
         f"Whether {megatron_path} has a checkpoint to resume",
@@ -431,10 +434,12 @@ def megatron_resume_step(megatron_path: str) -> int | None:
     ):
         return None
     path = _resolved_alike(f"Which checkpoint at {megatron_path} to resume", megatron_path)
-    match = re.fullmatch(r"iter_(\d+)", os.path.basename(path))
-    if path == megatron_path or match is None:
-        raise ValueError(f"{path} is no iteration of {megatron_path} that a resume can pin.")
-    return int(match[1])
+    if not _alike(
+        f"Whether {path} is a checkpoint to resume as is",
+        lambda: is_checkpoint_iteration_directory(path),
+    ):
+        raise ValueError(f"{path} is no checkpoint of {megatron_path} that a resume can load.")
+    return path
 
 
 def read_megatron_checkpoint_layout(
@@ -545,6 +550,14 @@ def load_modelopt_megatron_checkpoint(
         )
         torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.MAX)
         quantized, has_quantizers = map(bool, flags.tolist())
+    if converted and not has_quantizers and _pinned_module_keys(chunks, checkpoint_path, prefix=""):
+        # The weight load (non-strict) would drop the saved pins: no ModelOpt state restores
+        # quantizers into an already converted model, weights-only loads included.
+        raise RuntimeError(
+            f"{megatron_path} holds GGML pins, but this model is already converted (e.g. sparsified) "
+            "without quantizers to load them into. Load the checkpoint into a model that isn't "
+            "converted."
+        )
     if quantized:
         _read_checkpoint_layout(chunks, checkpoint_path, prefix="")
     elif restore_modelopt_state:
