@@ -19,7 +19,6 @@ import fnmatch
 import os
 import re
 import warnings
-import weakref
 from collections.abc import Callable
 from contextlib import contextmanager
 from types import FunctionType
@@ -287,12 +286,11 @@ _WILDCARD_RE = re.compile(r"[*?[]")
 _CASE_SENSITIVE_NAMES = os.path.normcase("A") == "A"
 _SINGULAR_QUANTIZER_ATOM_RE = re.compile(r"(?:weight|input)_quantizer$")
 # The classes, by id so that checking a value never hashes its class, of values whose use runs no
-# other code. Configuring a quantizer follows no weak reference in its state, such as a weight
-# cache's, but an entry's can be its calibrator's constructor, which calling follows.
-_ENTRY_PLAIN_TYPE_IDS = frozenset(
+# other code. Not a weak reference: calling one, as a calibrator's constructor, follows it, and so
+# does formatting one, as a warning formats a quantizer's backend arguments.
+_PLAIN_TYPE_IDS = frozenset(
     map(id, (type(None), bool, int, float, str, torch.dtype, torch.device, torch.Size))
 )
-_PLAIN_TYPE_IDS = _ENTRY_PLAIN_TYPE_IDS | {id(weakref.ref)}
 _CONTAINER_TYPES = frozenset({dict, list, tuple, set, frozenset, slice})
 # A modelopt config's metaclass, pydantic's, whose classes the scan can hash and read without running
 # other code, as it can those of type.
@@ -311,13 +309,15 @@ _LOOKUP_NAMES = ("__eq__", "__hash__", "__getattribute__", "__class__", "_module
 # that accelerate's offloading installs, which configuring a quantizer never runs, its children,
 # which the walk checks in turn, and its calibrator, which configuring it replaces or sets the axis
 # of, so that only the calibrator's class and dict count. (Replacing it drops what it held, whose
-# finalizers, like any, must not rewire the model.)
+# finalizers, like any, must not rewire the model.) And a custom backend's cache, such as GGML's
+# packed weights and its weak reference to the weight, which configuring never reads or formats.
 _UNSCANNED_QUANTIZER_STATE = frozenset(k for k in vars(nn.Module()) if "hook" in k) | {
     "_modules",
     "forward",
     "_old_forward",
     "_hf_hook",
     "_calibrator",
+    "_quantizer_cache",
 }
 # A call checks the model, at its first exact entry, only when it holds this many: on a model of
 # mostly quantizers the check costs about a dozen walks, more where quantizers hold more state.
@@ -378,9 +378,7 @@ def _slot(obj: Any, name: str) -> Any:
         return None
 
 
-def _runs_callers_code(
-    obj: Any, seen: dict[int, Any], plain_type_ids: frozenset[int] = _PLAIN_TYPE_IDS
-) -> bool:
+def _runs_callers_code(obj: Any, seen: dict[int, Any]) -> bool:
     """Whether ``set_quantizer_by_cfg`` can run the caller's code as it uses ``obj``.
 
     Applying an entry, and configuring a quantizer, copies, compares, reads and replaces config
@@ -397,7 +395,7 @@ def _runs_callers_code(
     while stack:
         obj = stack.pop()
         kind: type = type(obj)
-        if id(kind) in plain_type_ids or id(obj) in seen:
+        if id(kind) in _PLAIN_TYPE_IDS or id(obj) in seen:
             continue
         metaclass = type(kind)
         if (
@@ -564,6 +562,9 @@ def _candidate_modules(
     Normalizing a fused-experts name only singularizes a ``*_quantizer[s]`` atom and drops the index
     after it, so a quantizer matching ``name`` has its atoms up to the first ``*_quantizer`` one and
     lies below that atom or its plural. The path is looked up live, so replaced quantizers count.
+    That walks the whole container named by that atom: an indexed name under a singular container,
+    such as one expert of Transformer Engine's grouped ``weight_quantizer``, also matches the stage of
+    that index in every other expert, so one such entry per expert costs the experts squared.
     """
     name = wildcard_or_filter_func
     if not (subtree and isinstance(name, str) and name and not _WILDCARD_RE.search(name)):
@@ -668,9 +669,7 @@ def set_quantizer_by_cfg(quant_model: nn.Module, quant_cfg: RawQuantizeQuantCfgT
                 # A model the check cannot read, such as one holding a non-module child, is walked
                 # whole, which raises as it reaches that child, after the entry's earlier matches.
                 subtree = False
-        if subtree and (
-            parent_class is not None or _runs_callers_code(entry, scanned, _ENTRY_PLAIN_TYPE_IDS)
-        ):
+        if subtree and (parent_class is not None or _runs_callers_code(entry, scanned)):
             # Matching a parent_class entry runs the __getattr__ of the modules on a match's path,
             # such as a DynamicModule's, and an entry holding the caller's code runs it as it
             # applies, between its matches too: either can rewire the model, so it is walked whole

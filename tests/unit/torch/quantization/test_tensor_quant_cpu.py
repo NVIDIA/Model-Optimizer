@@ -999,10 +999,10 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_in_one_walk(
             # Code can read what a tensor holds.
             model[7].weight_quantizer._amax.read = print
         elif layout == "held-tuple":
-            # Or a modelopt tuple holds.
-            model[7].weight_quantizer._quantizer_cache = _CacheKey(
-                print, (), (), torch.float32, torch.device("cpu"), 0
-            )
+            # Or a modelopt tuple holds, here in backend arguments, which a warning can format.
+            model[7].weight_quantizer.backend_extra_args = {
+                "key": _CacheKey(print, (), (), torch.float32, torch.device("cpu"), 0)
+            }
         elif layout == "offload-hooks":
             # Accelerate's offloading wraps forward, which configuring a quantizer never runs.
             model[0].weight_quantizer._hf_hook = SimpleNamespace(offload=True)
@@ -1661,6 +1661,42 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_configured_object_s
 
     walked = configured("[0].weight_quantizer", "[1].weight_quantizer")
     assert configured("0.weight_quantizer", "1.weight_quantizer") == walked
+
+
+@pytest.mark.usefixtures("check_at_the_first_named_entry")
+def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_warning_formats_a_weak_reference():
+    """A named entry acts as its wildcard does when the warning for a list config shorter than a
+    SequentialQuantizer formats a weak reference in a stage's backend arguments, whose referent's
+    __name__ shares a layer."""
+    model = None
+
+    class Referent:
+        @property
+        def __name__(self):
+            model[1] = model[0]  # named_modules skips the second name
+            return "referent"
+
+    def configured(output_quantizer, weight_quantizer):
+        nonlocal model
+        model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
+        model = mtq.quantize(model, mtq.INT8_DEFAULT_CFG, lambda m: m(torch.randn(2, 4)))
+        referent = Referent()
+        model[0].output_quantizer = SequentialQuantizer(TensorQuantizer(), TensorQuantizer())
+        model[0].output_quantizer[0].backend = "formatted"
+        model[0].output_quantizer[0].backend_extra_args = {"ref": weakref.ref(referent)}
+        with pytest.warns(UserWarning, match="does not match"):
+            mtq.set_quantizer_by_cfg(
+                model,
+                [
+                    {"quantizer_name": output_quantizer, "cfg": [{"num_bits": 8}]},
+                    {"quantizer_name": weight_quantizer, "enable": False},
+                ],
+            )
+        assert model[1] is model[0]  # the warning formatted the reference
+        return _quantizer_states(model)
+
+    walked = configured("[0].output_quantizer", "[1].weight_quantizer")
+    assert configured("0.output_quantizer", "1.weight_quantizer") == walked
 
 
 @pytest.mark.parametrize(
