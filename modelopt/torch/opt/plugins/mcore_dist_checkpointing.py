@@ -227,9 +227,22 @@ def _load_extra_state_from_sharded_checkpoint(
             post_load_extra_state = getattr(module, "modelopt_post_load_extra_state", None)
             if callable(post_load_extra_state):
                 post_load_extra_state()
+
+        def read(name, module):
+            key = f"{name}._extra_state"
+            states = [
+                extra_state_dict_no_prefix.get(f"{key}{i or ''}")
+                for i in range(getattr(module, "num_gemms", None) or 1)
+            ]
+            # A module that got no ModelOpt state here (absent, or Transformer Engine's) read
+            # nothing: a peer that read a layout for it disagrees.
+            if not any(_is_zip(state) for state in states):
+                return None
+            return getattr(module, "_legacy_ggml_pin_layout", False)
+
         # The layout each module read, for _peers_agree: also one whose state this rank lacks.
         return {
-            _checkpoint_object(shard): getattr(module, "_legacy_ggml_pin_layout", False)
+            _checkpoint_object(shard): read(name, module)
             for name, module in model.named_modules()
             if hasattr(module, "modelopt_set_extra_state_callbacks")
             and (shard := shards[0].get(f"{name}._extra_state")) is not None
@@ -298,6 +311,13 @@ def _read_checkpoint_layout(
     extra_state_dicts = _load_sharded_extra_state(models, checkpoint_name, prefix, shards)
     readers = []
 
+    def no_quantizer_for(checkpoint_key):
+        return ValueError(
+            f"This checkpoint has GGML pins for {checkpoint_key}, which this model has no "
+            "quantizer to load into (e.g. that module wasn't quantized). Load it into a model "
+            "that isn't quantized yet."
+        )
+
     def check_layouts():
         from modelopt.torch.quantization.ggml.common import PINNED_PAYLOAD_PREFIX
 
@@ -308,7 +328,8 @@ def _read_checkpoint_layout(
             for key in dist_checkpointing.load_tensors_metadata(str(checkpoint_name))
             if PINNED_PAYLOAD_PREFIX in key
         }
-        layouts = {}
+        planned = set()
+        layouts: dict[str, Any] = {}
         for model, extra_state_dict, model_shards in zip(models, extra_state_dicts, shards):
             for name, module in model.named_modules():
                 name = _checkpoint_name(name)
@@ -316,14 +337,14 @@ def _read_checkpoint_layout(
                 if key not in model_shards:
                     continue
                 checkpoint_key = model_shards[key].key.rsplit("._extra_state", 1)[0]
+                planned.add(checkpoint_key)
                 read_layout = getattr(module, "modelopt_read_checkpoint_layout", None)
                 if not callable(read_layout):
                     if checkpoint_key in pinned:
-                        raise ValueError(
-                            f"This checkpoint has GGML pins for {checkpoint_key}, which this model "
-                            "has no quantizer to load into (e.g. that module wasn't quantized). "
-                            "Load it into a model that isn't quantized yet."
-                        )
+                        raise no_quantizer_for(checkpoint_key)
+                    # Reported too: a peer holding the same checkpoint object that reads a layout
+                    # disagrees with it (e.g. a replica this rank doesn't convert).
+                    layouts.setdefault(_checkpoint_object(model_shards[key]), "no reader")
                     continue
                 # Reported even with no layout to read, so peers that read one disagree with it.
                 layouts[_checkpoint_object(model_shards[key])] = None
@@ -355,6 +376,14 @@ def _read_checkpoint_layout(
                 layouts[_checkpoint_object(model_shards[key])] = layout
                 # Applying notes the layout the check decided: nothing is decoded again.
                 readers.append(partial(module.modelopt_apply_checkpoint_layout, layout))
+        # A module the weight load plans but whose extra state it doesn't (e.g. an output head
+        # whose quantizers are all disabled) has no quantizer for its saved pins either.
+        if unplanned := pinned - planned:
+            for model in models:
+                for value in model.sharded_state_dict(prefix=prefix).values():
+                    weight_key = getattr(value, "key", "")
+                    if weight_key.endswith(".weight") and weight_key[:-7] in unplanned:
+                        raise no_quantizer_for(weight_key[:-7])
         return layouts
 
     # Every rank decodes and checks every model first, so a failure on any rank (or peers that read

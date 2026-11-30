@@ -2407,6 +2407,21 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
         migrated.mkdir(exist_ok=True)
         save_distributed_checkpoint(migrated, target)
         save_sharded_modelopt_state([target], migrated)
+
+        # A TP peer that gets no state for a module its peer reads in the new layout (here
+        # linear_fc1's, missing on rank 1) would plan its keys differently: every rank raises.
+        def fetch_dropping(*args, **kwargs):
+            states = fetch(*args, **kwargs)
+            for state in states if rank == 1 else ():
+                for key in [k for k in state if k.endswith("mlp.linear_fc1._extra_state")]:
+                    del state[key]
+            return states
+
+        with (
+            patch.object(mcore_dist_checkpointing, "_load_sharded_extra_state", fetch_dropping),
+            pytest.raises((ValueError, RuntimeError), match="reads differently"),
+        ):
+            restore_sharded_modelopt_state([_create_rc0_target(size)], migrated)
         torch.distributed.barrier()
         destroy_model_parallel()
         initialize_for_megatron(tensor_model_parallel_size=1, seed=SEED)
@@ -2438,6 +2453,38 @@ def test_ggml_rc0_pin_layout_same_tp(dist_workers_size_2, tmp_path, loader):
     if loader == "mbridge":
         pytest.importorskip("megatron.bridge")
     dist_workers_size_2.run(partial(_test_ggml_rc0_pin_layout_same_tp, tmp_path, loader))
+
+
+def _test_ggml_pinned_untied_output_layer(tmp_path, rank, size):
+    from modelopt.torch.utils.plugins.mbridge import load_modelopt_megatron_checkpoint
+
+    initialize_for_megatron(tensor_model_parallel_size=size, seed=SEED)
+    source = _create_rc0_target(size)
+    config = _iq2_xs_config("ptq")
+    weight = next(
+        entry
+        for entry in config["quant_cfg"]
+        if entry.get("quantizer_name", "").endswith("weight_quantizer") and entry.get("cfg")
+    )
+    config["quant_cfg"].append({**weight, "quantizer_name": "*output_layer.weight_quantizer"})
+    mtq.quantize(source, config, get_forward(source))
+    mtq.initialize_qdq_weights(source)
+    buffers = source.output_layer.weight_quantizer.named_buffers()
+    assert any(PINNED_PAYLOAD_PREFIX in name for name, _ in buffers)
+    save_distributed_checkpoint(tmp_path, source)
+    save_sharded_modelopt_state([source], tmp_path)
+    # Quantized otherwise, with the output head's quantizers disabled: the load plans its weight
+    # but not its extra state, so its saved pins have nowhere to load.
+    target = _create_rc0_target(size)
+    mtq.quantize(target, _iq2_xs_config("ptq"), get_forward(target))
+    with pytest.raises((ValueError, RuntimeError), match="no quantizer to load into"):
+        load_modelopt_megatron_checkpoint([target], str(tmp_path))
+
+
+def test_ggml_pinned_untied_output_layer_needs_a_quantizer(dist_workers_size_2, tmp_path):
+    """An untied output head's saved GGML pins raise when the target's head isn't quantized."""
+    pytest.importorskip("megatron.bridge")
+    dist_workers_size_2.run(partial(_test_ggml_pinned_untied_output_layer, tmp_path))
 
 
 def _test_ggml_rc0_shared_expert_pins(tmp_path, rank, size):
