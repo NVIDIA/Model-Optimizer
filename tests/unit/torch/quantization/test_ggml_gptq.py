@@ -51,6 +51,7 @@ from modelopt.torch.quantization.utils.calib_utils import (
 )
 from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCollector
 from modelopt.torch.utils import safe_load, safe_save
+from modelopt.torch.utils.distributed import ParallelState
 
 
 def _problem(rows=6, cols=16, seed=0):
@@ -815,6 +816,23 @@ def _source_weight_refused_on_one_rank_job(rank, size):
 
 def test_source_weight_refused_on_one_rank_raises_on_every_rank(cpu_dist_workers):
     cpu_dist_workers.run(_source_weight_refused_on_one_rank_job)
+
+
+def _experts_whole_on_their_rank_job(rank, size):
+    model = _two_layers()
+    for layer in model:  # each rank's own experts, whole, as Megatron's: no plan records them
+        layer._parallel_state = ParallelState(
+            -1, expert_model_parallel_group=torch.distributed.group.WORLD
+        )
+    inputs = torch.randn(4, 512, generator=torch.Generator().manual_seed(rank))
+    with bounded_collectives():
+        _search(model, inputs, [_recipe(GPTQ, "iq2_xxs")], 16.0)
+
+
+def test_gptq_rewrites_experts_no_expert_parallel_load_sharded(cpu_dist_workers):
+    """Only the routed experts an expert-parallel load shards refuse GPTQ: experts each whole on
+    their rank, under an expert-parallel group but no recorded plan, are rewritten as before."""
+    cpu_dist_workers.run(_experts_whole_on_their_rank_job)
 
 
 def _raw_scores(state, recipe_name):

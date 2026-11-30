@@ -2284,6 +2284,7 @@ def _test_cost_counts_each_projection_by_its_own_layout(rank, size, down_proj_as
     experts = model.model.layers[0].mlp.experts
     whole = experts.gate_up_proj.numel() + experts.down_proj.numel()  # DTensors: the whole sizes
     down_proj = experts.down_proj.to_local()
+    own_rank = None  # a mesh of this rank alone, whose group the pool would keep
     if down_proj_as == "own_rank_dtensor":  # whole over a mesh of this rank alone, not the EP group
         own_rank = init_device_mesh("cpu", (size, 1), mesh_dim_names=("ep", "own"))["own"]
         down_proj = DTensor.from_local(down_proj, own_rank, [Replicate()])
@@ -2294,7 +2295,11 @@ def _test_cost_counts_each_projection_by_its_own_layout(rank, size, down_proj_as
         quant_modules=[experts],
         quant_module_names=["model.layers.0.mlp.experts"],
     )
-    assert hparam.get_cost(QuantRecipe(quant_cfg=None)) == whole
+    try:
+        assert hparam.get_cost(QuantRecipe(quant_cfg=None)) == whole
+    finally:
+        if own_rank is not None:
+            torch.distributed.destroy_process_group(own_rank.get_group())
 
 
 @pytest.mark.parametrize("down_proj_as", ["plain_shard", "own_rank_dtensor"])
@@ -2436,7 +2441,8 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
     # communicator of the same ranks, with no distribution plan recorded, with its experts naming a
     # group of rank 0 alone as their expert-parallel group, with an expert projection of the same
     # size sharded on its second dim over the same mesh, or with its experts counting every rank's
-    # experts as their own; or both ranks holding two layers' expert
+    # experts as their own; or rank 1 holding and counting every rank's experts; or both ranks
+    # holding two layers' expert
     # projections over two communicators of the same ranks, the other way round or alike with the
     # layers registered in another order on rank 1; or rank 1 registering a layer's experts before
     # its attention; or rank 0 syncing an attention over another communicator of the same ranks.
@@ -2485,6 +2491,24 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
             reordered = sorted(children.items(), key=lambda child: child[0] != "mlp")
             children.clear()
             children.update(reordered)
+    elif fault.startswith("global_expert_count"):
+        if fault.endswith(
+            "plain_shards"
+        ):  # every rank's own experts, as loads before 5.16 keep them
+            for layer in model.model.layers:
+                for attr in ("gate_up_proj", "down_proj"):
+                    weight = getattr(layer.mlp.experts, attr)
+                    setattr(layer.mlp.experts, attr, torch.nn.Parameter(weight.to_local()))
+        if rank == 0:  # counting every rank's experts as its own
+            experts.num_experts *= size
+    elif fault == "count_unlike_peers":  # plain experts, as loads before 5.16 keep them
+        for attr in ("gate_up_proj", "down_proj"):
+            local = getattr(experts, attr).to_local()
+            # Rank 1's holding every rank's experts, as many as it counts.
+            held = torch.cat([local] * size) if rank == 1 else local
+            setattr(experts, attr, torch.nn.Parameter(held))
+        if rank == 1:
+            experts.num_experts *= size
     elif rank == 0 and fault == "no_mesh":
         del model._device_mesh
     elif rank == 0 and fault == "expert_over_another_communicator":
@@ -2495,8 +2519,6 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
         model._device_mesh = other_mesh
     elif rank == 0 and fault == "own_ep_group":
         experts._parallel_state.expert_model_parallel_group = DistributedProcessGroup(own_group)
-    elif rank == 0 and fault == "global_expert_count":  # the DTensors' shape, every rank's experts
-        experts.num_experts *= size
     elif rank == 0:
         num_experts, rows, columns = experts.down_proj.shape
         local = experts.down_proj.to_local().reshape(num_experts, rows // size, columns)
@@ -2517,13 +2539,15 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
         error, match = ValueError, "different orders"
     elif fault == "no_plan":
         error, match = ValueError, "different distribution plans"
+    elif fault == "count_unlike_peers":
+        error, match = ValueError, "different numbers of their routed experts"
     elif rank == 1:
         error, match = RuntimeError, "rank 0 failed to compute"
     elif fault == "no_mesh":
         error, match = RuntimeError, "carries no device mesh"
     elif fault == "reordered_mesh":
         error, match = ValueError, "expert-parallel mesh spans ranks"
-    elif fault == "global_expert_count":
+    elif fault.startswith("global_expert_count"):
         error, match = ValueError, "experts on this rank, but its gate_up_proj holds"
     else:
         error, match = (
@@ -2565,6 +2589,8 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
         "own_ep_group",
         "expert_on_another_dim",
         "global_expert_count",
+        "global_expert_count_on_plain_shards",
+        "count_unlike_peers",
     ],
 )
 @pytest.mark.parametrize("method", ["gradient"])
@@ -2573,7 +2599,8 @@ def test_expert_parallel_search_refused_on_one_rank_raises_on_every_rank(
 ):
     """A rank whose model lacks the mesh its experts are sharded over or holds it in another rank
     order or over another communicator, holds an expert projection on another communicator, records
-    no plan, whose experts name other groups, or whose experts are sharded on another dim, and ranks
+    no plan, or whose experts name other groups, are sharded on another dim or count every rank's
+    experts, a rank holding more experts than its peers, and ranks
     holding two layers' expert projections over two communicators the other way round, or alike
     but registered in another order, and a rank registering a layer's experts before its attention
     or syncing an attention over another communicator, fail the weight search on every rank before
@@ -2590,8 +2617,8 @@ def test_a_row_of_ranks_recording_no_plan_is_refused():
     refuses the row. With the plan on every rank, each row on a communicator of its own passes."""
     experts = "model.layers.0.mlp.experts"
     rows = [
-        ([0, 1], "1", "one order", {f"{experts}.gate_up_proj": "1"}, {}),
-        ([2, 3], "2", "one order", {f"{experts}.gate_up_proj": "2"}, {}),
+        ([0, 1], "1", "one order", {f"{experts}.gate_up_proj": "1"}, {}, {}),
+        ([2, 3], "2", "one order", {f"{experts}.gate_up_proj": "2"}, {}, {}),
     ]
     setups = [((4, 2, "replicate"), rows[rank // 2]) for rank in range(4)]
     model_quant._refuse_unlike_meshes(setups)
@@ -2607,7 +2634,7 @@ def test_a_row_of_ranks_walking_its_experts_otherwise_is_refused():
 
     def row(ranks, communicator, order):
         weights = {f"{name}.gate_up_proj": communicator for name in order}
-        return ranks, communicator, "\n".join(order), weights, {}
+        return ranks, communicator, "\n".join(order), weights, {}, {}
 
     plan = (4, 2, "replicate")
     first, second = row([0, 1], "1", experts), row([2, 3], "2", experts[::-1])

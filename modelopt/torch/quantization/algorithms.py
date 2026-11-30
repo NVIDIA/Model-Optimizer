@@ -348,7 +348,8 @@ def _check_restorable(model: nn.Module, params: dict) -> None:
 
     ``params`` maps each weight to its group's name. Such a weight must be materialized and
     unsharded, stored as a float the GGML decoder writes, and hold storage no other parameter
-    shares.
+    shares. Routed experts an expert-parallel load shards over the ranks are refused too: no search
+    rewriting each rank's share of them has been validated.
     """
     uses = defaultdict(int)
     spans = defaultdict(list)  # storage -> (parameter, first byte, end byte) of each parameter
@@ -357,12 +358,18 @@ def _check_restorable(model: nn.Module, params: dict) -> None:
         if uses[param] == 1 and (span := _storage_span(param)) is not None:
             spans[span[0]].append((param, *span[1:]))
     # Each rank's share of the routed experts an expert-parallel load shards: DTensors from
-    # transformers 5.16, plain tensors before.
-    shards = {
-        id(param)
-        for name in _expert_module_names(model)
-        for param in model.get_submodule(name).parameters()
-    }
+    # transformers 5.16, plain tensors before. Megatron's experts, under no recorded plan, are each
+    # whole on its rank.
+    plan = recorded_distribution_plan(model)
+    shards = (
+        {
+            id(param)
+            for name in _expert_module_names(model)
+            for param in model.get_submodule(name).parameters()
+        }
+        if plan is not None and plan.is_expert_parallel
+        else set()
+    )
     for param, name in params.items():
         if id(param) in shards:
             raise NotImplementedError(
