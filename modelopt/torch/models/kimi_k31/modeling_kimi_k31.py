@@ -50,6 +50,7 @@ __all__ = [
 logger = logging.get_logger(__name__)
 
 _INDEX_SCORE_ELEMENTS = 8 * 1024 * 1024
+_RESIDUAL_MIX_ELEMENTS = 8 * 1024 * 1024
 
 
 @lru_cache(maxsize=1)
@@ -214,13 +215,23 @@ class KimiK31DecayGate(nn.Module):
 
 
 def _mix_residual(prefix, blocks, norm, projection):
-    values = torch.stack([*blocks, prefix], dim=-2).float()
-    inverse_rms = torch.rsqrt(values.square().mean(-1) + norm.variance_epsilon)
+    residuals = (*blocks, prefix)
     score_weight = norm.weight.float() * projection.weight[0].float()
-    # Factor the scalar normalization out of the reduction so backward retains
-    # the value bank once, without a second full normalized FP32 bank.
-    weights = ((values * score_weight).sum(-1) * inverse_rms).softmax(-1)
-    return (values * weights.unsqueeze(-1)).sum(-2).to(prefix.dtype)
+
+    def mix(tile):
+        values = torch.stack(tile, dim=-2).float()
+        inverse_rms = torch.rsqrt(values.square().mean(-1) + norm.variance_epsilon)
+        weights = ((values * score_weight).sum(-1) * inverse_rms).softmax(-1)
+        return (values * weights.unsqueeze(-1)).sum(-2).to(prefix.dtype)
+
+    if prefix.numel() * len(residuals) <= _RESIDUAL_MIX_ELEMENTS:
+        return mix(residuals)
+    # RMS backward creates several bank-sized temporaries. Tokens mix independently,
+    # so keep each temporary bounded while preserving the full FP32 reduction.
+    width = prefix.shape[-1]
+    rows = max(1, _RESIDUAL_MIX_ELEMENTS // (len(residuals) * width))
+    tiles = (value.reshape(-1, width).split(rows) for value in residuals)
+    return torch.cat([mix(tile) for tile in zip(*tiles, strict=True)]).reshape_as(prefix)
 
 
 class KimiK31MLP(nn.Module):

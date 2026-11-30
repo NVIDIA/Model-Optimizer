@@ -207,8 +207,11 @@ def test_k31_factored_residual_mix_reduces_cuda_peak(capsys):
         loss = fn(values[-1], values[:-1]).float().square().mean()
         loss.backward()
         torch.cuda.synchronize()
+        peak = torch.cuda.max_memory_allocated()
         return {
-            "incremental_bytes": torch.cuda.max_memory_allocated() - baseline,
+            "baseline_bytes": baseline,
+            "peak_bytes": peak,
+            "incremental_bytes": peak - baseline,
             "seconds": time.perf_counter() - started,
         }, loss.detach().cpu()
 
@@ -219,8 +222,6 @@ def test_k31_factored_residual_mix_reduces_cuda_peak(capsys):
     measure(factored)
     previous, expected = measure(original)
     current, actual = measure(factored)
-    torch.testing.assert_close(actual, expected, rtol=0.01, atol=1e-5)
-    assert current["incremental_bytes"] < previous["incremental_bytes"]
     with capsys.disabled():
         print(
             json.dumps(
@@ -236,6 +237,8 @@ def test_k31_factored_residual_mix_reduces_cuda_peak(capsys):
             ),
             flush=True,
         )
+    torch.testing.assert_close(actual, expected, rtol=0.01, atol=1e-5)
+    assert current["incremental_bytes"] < previous["incremental_bytes"]
 
 
 @pytest.mark.skipif(

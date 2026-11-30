@@ -499,7 +499,10 @@ def test_k31_gradient_checkpointing_preserves_nested_residual_gradients():
             torch.testing.assert_close(value.grad, oracle.grad, rtol=1e-5, atol=1e-7, msg=name)
 
 
-def test_k31_residual_mix_saves_one_fp32_value_bank_and_preserves_vjp():
+@pytest.mark.parametrize("tile_elements", [None, 128])
+def test_k31_residual_mix_saves_one_fp32_value_bank_and_preserves_vjp(monkeypatch, tile_elements):
+    if tile_elements is not None:
+        monkeypatch.setattr(kimi_module, "_RESIDUAL_MIX_ELEMENTS", tile_elements)
     torch.manual_seed(47)
     model = KimiK31ForCausalLM(_config())
     norm, projection = model.model.output_attn_res_norm, model.model.output_attn_res_proj
@@ -509,11 +512,15 @@ def test_k31_residual_mix_saves_one_fp32_value_bank_and_preserves_vjp():
     with torch.autograd.graph.saved_tensors_hooks(lambda x: saved.append(x) or x, lambda x: x):
         actual = _mix_residual(inputs[-1], tuple(inputs[:-1]), norm, projection)
     banks = {
-        x.untyped_storage().data_ptr()
+        x.untyped_storage().data_ptr(): x.untyped_storage().nbytes() // x.element_size()
         for x in saved
-        if x.dtype == torch.float32 and x.shape == (2, 3, 4, 16)
+        if x.dtype == torch.float32 and x.ndim >= 3 and x.shape[-2:] == (4, 16)
     }
-    assert len(banks) == 1
+    assert sum(banks.values()) == 2 * 3 * 4 * 16
+    if tile_elements is None:
+        assert len(banks) == 1
+    else:
+        assert max(banks.values()) <= tile_elements
     values = torch.stack(reference, -2).float()
     keys = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + norm.variance_epsilon)
     weights = (keys * (norm.weight.float() * projection.weight[0].float())).sum(-1).softmax(-1)
