@@ -220,7 +220,7 @@ def _load_extra_state_from_sharded_checkpoint(
         [model], checkpoint_name, prefix, shards
     )
 
-    def set_extra_state():
+    def check_pin_states():
         # Saved pins would load without the state that restores them, also when every peer lacks
         # it alike: rejected before any module restores its state.
         for name, module in model.named_modules():
@@ -237,6 +237,8 @@ def _load_extra_state_from_sharded_checkpoint(
                     )
             if lacking:
                 raise _no_state_for(lacking)
+
+    def set_extra_state():
         model.load_state_dict(extra_state_dict_no_prefix, strict=False)
 
         # PyTorch load_state_dict calls set_extra_state only when the CLASS overrides it; modelopt registers it at
@@ -278,6 +280,7 @@ def _load_extra_state_from_sharded_checkpoint(
     held = {shard.key.rsplit("._extra_state", 1)[0] for shard in shards[0].values()}
     pinned = _pinned_module_keys([model], checkpoint_name, prefix)
     _check_pins_held(pinned, held)
+    dist.all_reduce("The pinned modules' ModelOpt state", check_pin_states, combine=lambda _: None)
     # Tells the modules whose sharded plan differs (grouped experts' _extra_state<i>) it's this pass.
     modules = [m for m in model.modules() if hasattr(m, "modelopt_set_extra_state_callbacks")]
     for module in modules:

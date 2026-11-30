@@ -17,8 +17,11 @@ import copy
 from functools import partial
 
 import pytest
+import torch
 import yaml
 from megatron.bridge.models.hybrid.hybrid_provider import HybridModelProvider
+from megatron.bridge.training.post_training.checkpointing import _get_modelopt_checkpoint_path
+from megatron.bridge.training.state import TrainState
 from megatron.bridge.utils.instantiate_utils import instantiate, register_allowed_target_prefix
 from megatron.bridge.utils.yaml_utils import dump_dataclass_to_yaml
 from megatron.core.models.gpt.moe_module_specs import get_moe_module_spec
@@ -28,6 +31,7 @@ from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.spec_utils import ModuleSpec, get_submodules
 
+import modelopt.torch.utils.plugins.mbridge as mbridge
 from modelopt.torch.utils.plugins.mbridge import set_moe_expert_layout
 from modelopt.torch.utils.plugins.megatron_layer_specs import hybrid_stack_spec_sequential_mlp
 
@@ -233,3 +237,20 @@ def test_custom_hybrid_stack_object_requires_a_factory():
         set_moe_expert_layout(provider, moe_grouped_gemm=False)
     assert provider.hybrid_stack_spec is original
     assert provider.moe_grouped_gemm == original_grouped
+
+
+@pytest.mark.parametrize("tracker", ["train_state", "legacy", "release", "none"])
+@pytest.mark.parametrize("ckpt_step", [None, 1])
+def test_rank_local_checkpoint_selection_matches_bridge(tmp_path, tracker, ckpt_step):
+    """ModelOpt's rank-local selection picks the checkpoint Megatron-Bridge's (collective) one does."""
+    for name in ("iter_0000001", "iter_0000002", "release"):
+        (tmp_path / name).mkdir()
+    if tracker == "train_state":
+        state = TrainState()
+        state.step = 2
+        torch.save(state.state_dict(), tmp_path / "latest_train_state.pt")
+    elif tracker != "none":
+        tracker_file = tmp_path / "latest_checkpointed_iteration.txt"
+        tracker_file.write_text("release" if tracker == "release" else "2")
+    expected = _get_modelopt_checkpoint_path(str(tmp_path), ckpt_step)
+    assert mbridge._local_checkpoint_path(str(tmp_path), ckpt_step) == expected

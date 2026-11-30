@@ -2244,7 +2244,9 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
                 [target], weights if i else str(tmp_path), restore_modelopt_state=not i
             )
         elif loader == "mbridge":
-            from megatron.bridge.training.checkpointing import _resolve_checkpoint_iteration
+            from megatron.bridge.training.checkpointing import _load_base_checkpoint
+            from megatron.bridge.training.config import CheckpointConfig
+            from megatron.core.process_groups_config import ProcessGroupCollection
 
             from modelopt.torch.utils.plugins.mbridge import read_megatron_checkpoint_layout
 
@@ -2300,7 +2302,11 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
             def move_tracker(iteration):
                 torch.distributed.barrier()
                 if rank == 0:
-                    Path(weights, "latest_checkpointed_iteration.txt").write_text(str(iteration))
+                    tracker = Path(weights, "latest_checkpointed_iteration.txt")
+                    if iteration:
+                        tracker.write_text(str(iteration))
+                    else:
+                        tracker.unlink()
                 torch.distributed.barrier()
 
             def moving_on(path):
@@ -2317,14 +2323,28 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
             ):
                 load_modelopt_megatron_checkpoint([_create_rc0_target(size)], weights)
             # So do Megatron-Bridge's own resume and the layout read before it, pinned to the step
-            # the ranks agreed (as distill.py does), once the tracker moves on to the current layout.
+            # the ranks agreed (as distill.py does), once the tracker moves on or goes.
             move_tracker(1)
             step = mbridge.megatron_resume_step(weights)
-            mbridge.forget_megatron_checkpoint_layout([target])
-            move_tracker(2)
-            assert _resolve_checkpoint_iteration(weights, step) == (1, False)
-            read_megatron_checkpoint_layout([target], weights, ckpt_step=step)
-            assert target.decoder.layers[0].mlp.linear_fc1._legacy_ggml_pin_layout
+            for moved in (2, None):
+                move_tracker(moved)
+                mbridge.forget_megatron_checkpoint_layout([target])
+                read_megatron_checkpoint_layout([target], weights, ckpt_step=step)
+                assert target.decoder.layers[0].mlp.linear_fc1._legacy_ggml_pin_layout
+                for module in target.modules():
+                    for name, buffer in module.named_buffers(recurse=False):
+                        if name.startswith(PINNED_PAYLOAD_PREFIX):
+                            buffer.zero_()
+                            module._quantizer_cache = None
+                loaded, checkpoint_name, *_ = _load_base_checkpoint(
+                    weights,
+                    CheckpointConfig(load=weights, ckpt_step=step, ckpt_format="torch_dist"),
+                    sharded_state_dict=target.sharded_state_dict(prefix=""),
+                    pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+                )
+                assert checkpoint_name.endswith("iter_0000001")
+                target.load_state_dict(loaded)
+                _assert_pins(target, expected)
             move_tracker(1)
             target = load_distributed_checkpoint(tmp_path / "weights" / "iter_0000001", target)
         else:

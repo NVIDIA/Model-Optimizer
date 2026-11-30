@@ -83,8 +83,10 @@ __all__ = [
     "is_vlm_config",
     "load_mbridge_model_from_hf",
     "load_modelopt_megatron_checkpoint",
+    "megatron_checkpoint_has_modelopt_state",
     "megatron_resume_step",
     "read_megatron_checkpoint_layout",
+    "resolve_megatron_checkpoint",
     "set_moe_expert_layout",
     "use_moe_grouped_gemm",
 ]
@@ -399,6 +401,23 @@ def _has_modelopt_state_at(checkpoint_path: str) -> bool:
     return any(mode[0] != "kd_loss" for mode in modes)
 
 
+def resolve_megatron_checkpoint(megatron_path: str, ckpt_step: int | None = None) -> str:
+    """The checkpoint (e.g. ``iter_*``) Megatron-Bridge selects at ``megatron_path``, alike on every rank.
+
+    Resolved once: pass it, rather than ``megatron_path``, to every later step, so none reads the
+    tracker again. Collective, but runs none of Megatron-Bridge's tracker collectives.
+    """
+    return _resolved_alike(f"Which checkpoint at {megatron_path} to load", megatron_path, ckpt_step)
+
+
+def megatron_checkpoint_has_modelopt_state(checkpoint_path: str) -> bool:
+    """Whether resolved ``checkpoint_path`` has ModelOpt state to restore, alike on every rank."""
+    return _alike(
+        f"Whether {checkpoint_path} has ModelOpt state",
+        lambda: _has_modelopt_state_at(checkpoint_path),
+    )
+
+
 def megatron_resume_step(megatron_path: str) -> int | None:
     """The iteration Megatron-Bridge resumes ``megatron_path`` at, agreed on every rank (None: none).
 
@@ -432,7 +451,8 @@ def read_megatron_checkpoint_layout(
     checkpoint's layout, alike on every rank (a 0.49.0rc0 checkpoint's thus loads at the TP size it
     was saved at). Does nothing if Megatron-Bridge wouldn't resume from ``megatron_path``.
     """
-    if not _alike(
+    # A pinned step names its iteration, which must exist: the (mutable) tracker isn't read again.
+    if ckpt_step is None and not _alike(
         f"Whether {megatron_path} has a checkpoint to resume",
         lambda: checkpoint_exists(megatron_path),
     ):
@@ -464,7 +484,7 @@ def load_modelopt_megatron_checkpoint(
         know where it landed.
     """
     # _load_model_weights_from_checkpoint does not resolve the latest iter_* directory, so resolve it explicitly
-    checkpoint_path = _resolved_alike(f"Which checkpoint at {megatron_path} to load", megatron_path)
+    checkpoint_path = resolve_megatron_checkpoint(megatron_path)
 
     # ``distill.py`` distills a VLM's language model only: load such a checkpoint into it.
     checkpoint_keys = _checkpoint_keys(checkpoint_path)
@@ -522,10 +542,7 @@ def load_modelopt_megatron_checkpoint(
         _read_checkpoint_layout(chunks, checkpoint_path, prefix="")
     elif restore_modelopt_state:
         quantizer_tensors = any("_quantizer." in key for key in checkpoint_keys)
-        if _alike(
-            f"Whether {checkpoint_path} has ModelOpt state",
-            lambda: _has_modelopt_state_at(checkpoint_path),
-        ):
+        if megatron_checkpoint_has_modelopt_state(checkpoint_path):
             if quantizer_tensors and converted and not has_quantizers:
                 # Megatron-Bridge's restore skips it, so the loader would ignore the quantizer
                 # tensors, as below.

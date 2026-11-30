@@ -17,6 +17,7 @@
 import argparse
 import json
 import sys
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -36,6 +37,7 @@ from _test_utils.torch.transformers_models import (
 from megatron.core.datasets.gpt_dataset import GPTDataset
 from transformers import AutoModelForImageTextToText
 
+import modelopt.torch.utils.plugins.mbridge as mbridge
 from modelopt.torch.puzzletron.anymodel import convert_model
 from modelopt.torch.utils.plugins.megatron_preprocess_data import megatron_preprocess_data
 
@@ -544,21 +546,37 @@ def test_checkpoint_export_paths_for_all_iterations(tmp_path: Path):
     ]
 
 
-def _check_student_state_agreed(rank, size):
+def _check_student_state_agreed(ckpt, rank, size):
     args = SimpleNamespace(
-        student_hf_path="hf", student_megatron_path="ckpt", document_boundaries=False
+        student_hf_path="hf", student_megatron_path=str(ckpt), document_boundaries=False
     )
     built = AssertionError("built a provider")
-    with (
-        patch.object(distill, "ensure_local_checkpoint", lambda path: (None, path)),
-        patch.object(distill, "has_modelopt_state", lambda _: rank == 0),
-        patch.object(distill, "use_moe_grouped_gemm", side_effect=built),
-        patch.object(distill.AutoBridge, "from_hf_pretrained", side_effect=built),
-        pytest.raises(ValueError, match="disagree"),
-    ):
-        distill.main(args)
+    tracker_of = mbridge.get_checkpoint_tracker_filename
+    # Probes that disagree, then a tracker rank 0 alone can't parse (as each rank reads it itself).
+    for patched, match in [
+        (patch.object(mbridge, "_has_modelopt_state_at", lambda _: rank == 0), "disagree"),
+        (
+            patch.object(
+                mbridge,
+                "get_checkpoint_tracker_filename",
+                lambda path: str(ckpt / "garbled.txt") if rank == 0 else tracker_of(path),
+            ),
+            "no checkpoint iteration",
+        ),
+    ]:
+        with (
+            patched,
+            patch.object(distill, "ensure_local_checkpoint", lambda path: (None, path)),
+            patch.object(distill, "use_moe_grouped_gemm", side_effect=built),
+            patch.object(distill.AutoBridge, "from_hf_pretrained", side_effect=built),
+            pytest.raises((ValueError, RuntimeError), match=match),
+        ):
+            distill.main(args)
 
 
-def test_student_modelopt_state_is_agreed_on_every_rank():
-    """Ranks whose student-state probes disagree raise in main() before building a provider."""
-    spawn_multiprocess_job(2, _check_student_state_agreed)
+def test_student_modelopt_state_is_agreed_on_every_rank(tmp_path):
+    """Ranks whose student checkpoint selection or probe disagrees raise before building a provider."""
+    (tmp_path / "iter_0000001").mkdir()
+    (tmp_path / "latest_checkpointed_iteration.txt").write_text("1")
+    (tmp_path / "garbled.txt").write_text("iter_1")
+    spawn_multiprocess_job(2, partial(_check_student_state_agreed, tmp_path))

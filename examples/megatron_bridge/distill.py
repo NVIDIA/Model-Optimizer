@@ -48,7 +48,6 @@ from megatron.bridge.training.config import (
     ValidationConfig,
 )
 from megatron.bridge.training.distill import distill
-from megatron.bridge.training.post_training.checkpointing import has_modelopt_state
 from megatron.bridge.training.post_training.distillation import ModelOptDistillConfig
 from megatron.bridge.utils.vocab_utils import calculate_padded_vocab_size
 from trainable_params import configure_trainable_parameters
@@ -89,8 +88,10 @@ from modelopt.torch.utils.mlflow import Tool, masked_args
 from modelopt.torch.utils.plugins.mbridge import (
     is_vlm_config,
     load_modelopt_megatron_checkpoint,
+    megatron_checkpoint_has_modelopt_state,
     megatron_resume_step,
     read_megatron_checkpoint_layout,
+    resolve_megatron_checkpoint,
     set_moe_expert_layout,
     use_moe_grouped_gemm,
 )
@@ -678,26 +679,17 @@ class FakeQuantWeightCache(Callback):
         self._scope.close()
 
 
-def _student_has_modelopt_state(args: argparse.Namespace) -> bool:
-    """Whether the student checkpoint has ModelOpt state, agreed on every rank before any acts on it.
+def _student_checkpoint(args: argparse.Namespace) -> tuple[str | None, bool]:
+    """The student checkpoint, resolved once alike on every rank, and whether it has ModelOpt state.
 
-    Probed on each rank's own view of the file system: it selects the student's MoE layout and
-    whether the restore hook takes the (collective) layout read, so ranks that disagree all raise.
+    Each rank selects it from its own view of the file system (no Megatron-Bridge collective), so
+    ranks that can't read it, or disagree, all raise before any acts on it: it selects the
+    student's MoE layout and whether the restore hook takes the (collective) layout read.
     """
-
-    def same_on_every_rank(values: list[bool]) -> bool:
-        if len(set(values)) > 1:
-            raise ValueError("The ranks disagree on whether the student has ModelOpt state.")
-        return values[0]
-
-    return dist.all_reduce(
-        "Whether the student has ModelOpt state",
-        lambda: (
-            args.student_megatron_path is not None
-            and has_modelopt_state(args.student_megatron_path)
-        ),
-        combine=same_on_every_rank,
-    )
+    if args.student_megatron_path is None:
+        return None, False
+    path = resolve_megatron_checkpoint(args.student_megatron_path)
+    return path, megatron_checkpoint_has_modelopt_state(path)
 
 
 def main(args: argparse.Namespace, owns_the_run: bool = True):
@@ -710,7 +702,7 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
     )
     # NullTokenizer's EOD defaults to vocab_size - 1, which pre-tokenized data never contains.
     eod_id = _document_eod_id(args) if args.document_boundaries else None
-    student_has_modelopt_state = _student_has_modelopt_state(args)
+    student_checkpoint, student_has_modelopt_state = _student_checkpoint(args)
     if args.fake_quant_weight_cache and not student_has_modelopt_state:
         raise ValueError("--fake_quant_weight_cache needs a quantized --student_megatron_path.")
     if args.fake_quant_weight_cache and "callbacks" not in inspect.signature(distill).parameters:
@@ -856,7 +848,8 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
                 f"Loading student weights from Megatron checkpoint {args.student_megatron_path}"
             )
             student = unwrap_model(model_chunks[0])
-            loaded = load_modelopt_megatron_checkpoint([student], args.student_megatron_path)
+            assert student_checkpoint is not None  # resolved from --student_megatron_path
+            loaded = load_modelopt_megatron_checkpoint([student], student_checkpoint)
             if is_vlm and student_has_modelopt_state and loaded[0] is student:
                 # PTQ stores the state on the VLM root (it quantizes and saves the whole VLM), but
                 # only ``language_model`` is distilled and checkpointed here, so move it there to
