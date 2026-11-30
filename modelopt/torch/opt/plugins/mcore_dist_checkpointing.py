@@ -17,6 +17,7 @@
 
 # TODO: Add unit tests for this plugin
 import copy
+import hashlib
 import os
 import re
 from collections.abc import Callable
@@ -279,8 +280,9 @@ def _load_extra_state_from_sharded_checkpoint(
     # A pinned module no rank holds (e.g. a layer this model lacks) has nowhere to load: every rank
     # raises before any module restores its state.
     held = {shard.key.rsplit("._extra_state", 1)[0] for shard in shards[0].values()}
-    pinned = _pinned_module_keys([model], checkpoint_name, prefix)
-    _check_pins_held(pinned, held)
+    pinned_order = _pinned_module_keys([model], checkpoint_name, prefix)
+    pinned = set(pinned_order)
+    _check_pins_held(pinned_order, held)
     dist.all_reduce("The pinned modules' ModelOpt state", check_pin_states, combine=lambda _: None)
     # Tells the modules whose sharded plan differs (grouped experts' _extra_state<i>) it's this pass.
     modules = [m for m in model.modules() if hasattr(m, "modelopt_set_extra_state_callbacks")]
@@ -356,15 +358,16 @@ def register_checkpoint_tensor_owner(
 
 def _pinned_module_keys(
     models: list[torch.nn.Module], checkpoint_name: str | Path, prefix: str
-) -> set[str]:
-    """The modules (by checkpoint key) whose saved tensors (e.g. GGML pins) only they can read.
+) -> list[str]:
+    """The modules (by checkpoint key, sorted) whose saved tensors (e.g. GGML pins) only they read.
 
-    From one inventory of the checkpoint every rank shares: modules name the tensors they own
-    through ``modelopt_tensor_owner``, and a rank holding none (e.g. a pipeline stage without a
-    quantized linear) takes its peers' inventory.
+    Each rank reads its own inventory of the checkpoint (through the registered owners, and its
+    modules' ``modelopt_tensor_owner``) and the ranks agree on its digest; a rank with no owner to
+    read it with (e.g. one that never imported the quantization plugin) is sent a peer's.
     """
+    local: list[list[str]] = []
 
-    def inventory() -> list[str] | None:
+    def digest() -> list[str | None]:
         owners = set(_TENSOR_OWNERS) | {
             module.modelopt_tensor_owner
             for model in models
@@ -372,36 +375,62 @@ def _pinned_module_keys(
             if callable(getattr(module, "modelopt_tensor_owner", None))
         }
         if not owners:
-            return None
+            return [None]
         keys = dist_checkpointing.load_tensors_metadata(str(checkpoint_name))
-        return sorted(
-            {o for key in keys if key.startswith(prefix) for owner in owners if (o := owner(key))}
+        local.append(
+            sorted(
+                {
+                    o
+                    for key in keys
+                    if key.startswith(prefix)
+                    for owner in owners
+                    if (o := owner(key))
+                }
+            )
         )
+        return [hashlib.sha256("\n".join(local[0]).encode()).hexdigest()]
 
-    def shared(inventories: list[list[str] | None]) -> list[str] | None:
-        known = [i for i in inventories if i is not None]
-        if any(i != known[0] for i in known):
+    def shared(digests: list[list[str | None]]) -> list[str | None]:
+        if len({d for (d,) in digests if d is not None}) > 1:
             raise ValueError("The ranks read different inventories of this checkpoint's tensors.")
-        return known[0] if known else None
+        return [d for (d,) in digests]
 
-    return set(
-        dist.all_reduce("The checkpoint's reader-only tensors", inventory, combine=shared) or ()
-    )
+    digests = dist.all_reduce("The checkpoint's reader-only tensors", digest, combine=shared)
+    if all(d is None for d in digests):
+        return []
+    if any(d is None for d in digests):
+        # Rare: only then is the inventory itself sent, from the first rank that read it.
+        src = next(rank for rank, d in enumerate(digests) if d is not None)
+        return dist.broadcast_from(
+            "The checkpoint's reader-only tensors", lambda: local[0], src=src
+        )
+    return local[0]
 
 
-def _check_pins_held(pinned: set[str], held: set[str]) -> None:
-    """Raise on every rank if a pinned module is held on no rank (e.g. a layer the model lacks)."""
+def _check_pins_held(pinned: list[str], held: set[str]) -> None:
+    """Raise on every rank if a pinned module is held on no rank (e.g. a layer the model lacks).
 
-    def held_somewhere(held_by_rank: list[list[str]]) -> list[str]:
-        held_anywhere = set().union(*map(set, held_by_rank))
-        if missing := sorted(pinned - held_anywhere):
+    Each rank sends which of the agreed (sorted) ``pinned`` it holds, as a bitmask.
+    """
+    if not pinned:
+        return
+
+    def held_somewhere(masks: list[int]) -> int:
+        anywhere = 0
+        for mask in masks:
+            anywhere |= mask
+        if missing := [key for i, key in enumerate(pinned) if not anywhere >> i & 1]:
             raise ValueError(
                 f"This checkpoint has GGML pins for {', '.join(missing)}, which no module of this "
                 "model holds on any rank (e.g. it has fewer layers), so they wouldn't load."
             )
-        return sorted(held_anywhere)
+        return anywhere
 
-    dist.all_reduce("Where the checkpoint's GGML pins load", lambda: sorted(held), held_somewhere)
+    dist.all_reduce(
+        "Where the checkpoint's GGML pins load",
+        lambda: sum(1 << i for i, key in enumerate(pinned) if key in held),
+        held_somewhere,
+    )
 
 
 def _read_checkpoint_layout(
@@ -413,7 +442,8 @@ def _read_checkpoint_layout(
     readers = []
     # The checkpoint's pinned modules, from an inventory every rank shares, and those this rank's
     # models hold (by checkpoint key).
-    pinned = _pinned_module_keys(models, checkpoint_name, prefix)
+    pinned_order = _pinned_module_keys(models, checkpoint_name, prefix)
+    pinned = set(pinned_order)
     held: set[str] = set()
 
     def no_quantizer_for(checkpoint_key):
@@ -505,7 +535,7 @@ def _read_checkpoint_layout(
     # a module's layout differently) leaves every module's layout as it was, and no rank enters the
     # weight load alone.
     dist.all_reduce("ModelOpt's per-module state", check_layouts, combine=_peers_agree)
-    _check_pins_held(pinned, held)
+    _check_pins_held(pinned_order, held)
     # This checkpoint's layout replaces any earlier one, also in modules it holds no state for.
     for model in models:
         _forget_checkpoint_layout(model)
