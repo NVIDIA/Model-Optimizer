@@ -22,8 +22,8 @@ import sys
 import time
 import warnings
 from collections import Counter, defaultdict
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from typing import Any, TypeAlias
 
@@ -443,6 +443,26 @@ def _needs_activation_forward_for_max_calib(model: nn.Module) -> bool:
     return False
 
 
+# Whether every rank of the run calibrates in step, which _every_rank_calibrating sets.
+_EVERY_RANK_CALIBRATES = False
+
+
+@contextmanager
+def _every_rank_calibrating() -> Generator[None, None, None]:
+    """Promise that, within the block, every rank of the run calibrates the model alike and in step.
+
+    As the AutoQuantize search does, whose setup collective every rank joins. On an expert-parallel
+    plan, an expert-parallel group's refusal in sharing its experts' input amax then raises on every
+    rank. Elsewhere, as for a calibration only some ranks run, each group refuses on its own ranks.
+    """
+    global _EVERY_RANK_CALIBRATES
+    every_rank_calibrates, _EVERY_RANK_CALIBRATES = _EVERY_RANK_CALIBRATES, True
+    try:
+        yield
+    finally:
+        _EVERY_RANK_CALIBRATES = every_rank_calibrates
+
+
 @torch.no_grad()
 def max_calibrate(
     model: nn.Module,
@@ -547,10 +567,15 @@ def max_calibrate(
 
     # A group's refusal, of a per-channel scale some of its ranks lack after routing gave their experts
     # no tokens, would leave the ranks of the other expert-parallel groups waiting in the syncs below:
-    # on an expert-parallel plan, which load_pretrained records alike on every rank, every rank
-    # refuses it together. Without one, which ranks share is the caller's to know.
+    # where every rank calibrates in step on an expert-parallel plan, every rank refuses it together.
+    # Elsewhere which ranks calibrate together is the caller's to know, as a recorded plan does not.
     plan = recorded_distribution_plan(model)
-    if plan is not None and plan.is_expert_parallel and is_distributed_run():
+    if (
+        _EVERY_RANK_CALIBRATES
+        and plan is not None
+        and plan.is_expert_parallel
+        and is_distributed_run()
+    ):
         all_reduce("expert input amax share", share_expert_input_amax, lambda _: None)
     else:
         share_expert_input_amax()

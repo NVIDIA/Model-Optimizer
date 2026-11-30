@@ -2650,12 +2650,53 @@ def _test_static_bias_refused(rank, size, where):
 @pytest.mark.parametrize("where", ["candidate", "fixed_baseline"])
 def test_expert_parallel_search_refuses_a_static_bias_on_every_rank(cpu_dist_workers, where):
     """A static bias each rank keeps from its own data, and loads alone, failing when routing gave
-    its experts no tokens, is refused on every rank before any converts its model, in a candidate or
-    a fixed baseline."""
+    its experts no tokens, is refused on every rank before any calibrates, in a candidate or a fixed
+    baseline, handing back the unconverted model."""
     transformers = pytest.importorskip("transformers")
     if Version(transformers.__version__) < Version("5.16"):
         pytest.skip("transformers' expert-parallel load shards the experts as DTensors from 5.16")
     cpu_dist_workers.run(_test_static_bias_refused, where=where)
+
+
+_STATIC_BIAS_ENTRY = _STATIC_BIAS_INT8["quant_cfg"][-1]
+# Weight-only INT8 whose input quantizers never calibrate the static bias configured for them.
+_STATIC_BIAS_NEVER_CALIBRATED = {
+    "entry_disabled": [
+        *_STATIC_BIAS_INT8["quant_cfg"][:-1],
+        {**_STATIC_BIAS_ENTRY, "enable": False},
+    ],
+    "disabled_later": [
+        *_STATIC_BIAS_INT8["quant_cfg"],
+        {"quantizer_name": "*input_quantizer", "enable": False},
+    ],
+}
+
+
+def _test_static_bias_never_calibrated(rank, size, case):
+    model = SimpleLinear()
+    set_distribution_plan(model, DistributionPlan(size))
+    torch.manual_seed(rank)
+    _, search_state = mtq.auto_quantize(
+        model,
+        constraints={"effective_bits": 8.0},
+        quantization_formats=[
+            {"quant_cfg": _STATIC_BIAS_NEVER_CALIBRATED[case], "algorithm": "max"},
+            mtq.INT8_DEFAULT_CFG,
+        ],
+        data_loader=[model.get_input() for _ in range(2)],
+        forward_step=lambda model, batch: model(batch),
+        loss_func=lambda output, data: output.sum(),
+        num_calib_steps=1,
+        num_score_steps=1,
+    )
+    assert search_state["best"]["is_satisfied"]
+
+
+@pytest.mark.parametrize("case", list(_STATIC_BIAS_NEVER_CALIBRATED))
+def test_data_parallel_search_admits_a_static_bias_no_quantizer_calibrates(cpu_dist_workers, case):
+    """A static bias configured for quantizers its entry disables, or a later entry does, calibrates
+    on no rank, so a search over replicas admits it."""
+    cpu_dist_workers.run(_test_static_bias_never_calibrated, case=case)
 
 
 def _test_aumann_shapley_totals_over_an_expert_parallel_world(rank, size):

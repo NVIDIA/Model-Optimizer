@@ -178,6 +178,61 @@ def _rewrites_weights(recipe: "QuantRecipe") -> bool:
     return bool(_algorithm_methods(recipe.config.algorithm) & _WEIGHT_REWRITING_METHODS)
 
 
+def _configures_static_bias(recipe: "QuantRecipe") -> bool:
+    """Whether an entry of ``recipe`` configures a static bias, enabled or not."""
+    return any(
+        # A bias holds the axes it reduces over, static unless its type says dynamic.
+        (bias := getattr(config, "bias", None)) and bias.get("type", "static") == "static"
+        for entry in recipe.config.quant_cfg
+        for config in (entry.cfg if isinstance(entry.cfg, list) else [entry.cfg])
+    )
+
+
+def _refuse_static_bias_on_several_ranks(
+    model: nn.Module,
+    hparams: list["QuantRecipeHparam"],
+    module_names: dict[int, str],
+    fixed_recipe: "QuantRecipe | None",
+) -> None:
+    """Refuse a format that calibrates a static bias on a model distributed over several ranks.
+
+    Each rank calibrates a static bias on its own data and keeps it: nothing syncs it, and a rank
+    whose experts routing gave no tokens fails loading it alone. Read off the quantizers each format
+    resolved to, as calibration loads a static bias only for an enabled quantizer not pinned to a
+    constant amax: an entry disabled itself, or whose match a later entry disables, calibrates none.
+    """
+    plan = recorded_distribution_plan(model)
+    if plan is None or plan.world_size == 1:
+        return
+    # Each format's quantizers in the search groups, then the fixed baseline's outside them.
+    found: list[tuple[Any, str, TensorQuantizer]] = [
+        (recipe, f"{module_names[id(module)]}.{attr}", leaf)
+        for hparam in hparams
+        for recipe, by_module in hparam._all_quantizer_choices.items()
+        for module, by_attr in by_module.items()
+        for attr, quantizer in by_attr.items()
+        for leaf in _iter_tensor_quantizers(quantizer)
+    ]
+    found += [
+        (fixed_recipe, name, quantizer)
+        for name, quantizer in model.named_modules()
+        if isinstance(quantizer, TensorQuantizer)
+    ]
+    for recipe, name, quantizer in found:
+        if (
+            quantizer.is_enabled
+            and not quantizer._use_constant_amax
+            and quantizer._constant_amax is None
+            and quantizer.bias is not None
+            and quantizer.bias_type == "static"
+        ):
+            raise NotImplementedError(
+                f"'{recipe}' calibrates a static bias for {name}, which each rank keeps from its "
+                "own data, on a model distributed over several ranks. Use a dynamic bias, or "
+                "search in a single process."
+            )
+
+
 def _refuse_layerwise_dirs(recipe: "QuantRecipe", search_rewrites_weights: bool) -> None:
     """Refuse layerwise directories whose contents would outlive the candidate's calibration."""
     for entry in _algorithm_entries(recipe.config.algorithm):
@@ -2129,6 +2184,9 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                 quant_recipe_hparams
             )
             module_names = {id(module): name for name, module in self.model.named_modules()}
+            _refuse_static_bias_on_several_ranks(
+                self.model, quant_recipe_hparams, module_names, fixed_recipe
+            )
             parallel_layout = _parallel_layout(
                 quant_recipe_hparams, module_names, _fsdp2_sharded_alone(self.model)
             )

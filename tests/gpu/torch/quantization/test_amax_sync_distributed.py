@@ -29,7 +29,7 @@ from _test_utils.torch.distributed.utils import bounded_collectives
 
 import modelopt.torch.quantization as mtq
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
-from modelopt.torch.quantization.model_calib import max_calibrate
+from modelopt.torch.quantization.model_calib import _every_rank_calibrating, max_calibrate
 from modelopt.torch.quantization.nn.modules.tensor_quantizer import TensorQuantizer
 from modelopt.torch.utils.distributed import (
     DistributedProcessGroup,
@@ -92,7 +92,8 @@ def _uneven_expert_input_amax_job(rank, size):
             if rank != 1:
                 experts(torch.ones(2, 16))
 
-        with pytest.raises(RuntimeError, match="unevenly-calibrated"):
+        # Every rank calibrates in step, as in the AutoQuantize search.
+        with pytest.raises(RuntimeError, match="unevenly-calibrated"), _every_rank_calibrating():
             max_calibrate(model, forward_loop)
     finally:
         for group in (*rows, *columns, world):
@@ -100,10 +101,10 @@ def _uneven_expert_input_amax_job(rank, size):
 
 
 def test_expert_input_amax_one_row_lacks_fails_every_row(need_4_gpus, dist_workers):
-    """Rank 1's experts got no tokens, so its row refuses sharing their per-channel input amax: on an
-    expert-parallel plan every rank raises, not just that row, whose peers in the other row would
-    wait for it in calibration's next collective, the completeness check across the ranks holding
-    the same experts."""
+    """Rank 1's experts got no tokens, so its row refuses sharing their per-channel input amax: where
+    every rank calibrates in step on an expert-parallel plan, every rank raises, not just that row,
+    whose peers in the other row would wait for it in calibration's next collective, the
+    completeness check across the ranks holding the same experts."""
     if dist_workers.world_size % 2:
         pytest.skip("rows of two ranks need an even number of GPUs")
     dist_workers.run(_uneven_expert_input_amax_job)
