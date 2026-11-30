@@ -634,11 +634,8 @@ def _routed_expert_dtensors(model: nn.Module) -> dict[int, bool]:
         ranks = _group_ranks(experts._parallel_state.expert_model_parallel_group)
         for tensor in (*experts.parameters(), *experts.buffers()):
             if isinstance(tensor, DTensor):
-                # A plain Shard: a strided one interleaves the experts over the ranks, yet before
-                # torch 2.10 subclasses Shard and compares equal to it.
                 laid_out[id(tensor)] = laid_out.get(id(tensor), True) and (
                     tensor.placements == (Shard(0),)
-                    and type(tensor.placements[0]) is Shard
                     and tensor.device_mesh.mesh.flatten().tolist() == ranks
                 )
     return laid_out
