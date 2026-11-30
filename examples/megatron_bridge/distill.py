@@ -849,7 +849,8 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
             )
             student = unwrap_model(model_chunks[0])
             assert student_checkpoint is not None  # resolved from --student_megatron_path
-            loaded = load_modelopt_megatron_checkpoint([student], student_checkpoint)
+            # The checkpoint probed above, as selected then: not resolved again.
+            loaded = load_modelopt_megatron_checkpoint([student], student_checkpoint, resolved=True)
             if is_vlm and student_has_modelopt_state and loaded[0] is student:
                 # PTQ stores the state on the VLM root (it quantizes and saves the whole VLM), but
                 # only ``language_model`` is distilled and checkpointed here, so move it there to

@@ -2322,6 +2322,21 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
                 pytest.raises(RuntimeError, match="no restorable ModelOpt state"),
             ):
                 load_modelopt_megatron_checkpoint([_create_rc0_target(size)], weights)
+            # A caller's probed selection (as distill.py's) loads as selected, also once a tracker
+            # appears at the trackerless root after the probe: nothing resolves it again.
+            move_tracker(None)
+            probed = mbridge.resolve_megatron_checkpoint(weights)
+            assert Path(probed).name == "iter_0000001"
+            move_tracker(2)
+            with (
+                patch.object(mbridge, "_local_checkpoint_path", side_effect=AssertionError),
+                patch.object(mbridge, "restore_sharded_modelopt_state", side_effect=AssertionError),
+                patch.object(
+                    mbridge, "_load_model_weights_from_checkpoint", side_effect=AssertionError
+                ),
+                pytest.raises(RuntimeError, match="no restorable ModelOpt state"),
+            ):
+                load_modelopt_megatron_checkpoint([_create_rc0_target(size)], probed, resolved=True)
             # So do Megatron-Bridge's own resume and the layout read before it, pinned to the step
             # the ranks agreed (as distill.py does), once the tracker moves on or goes.
             move_tracker(1)

@@ -371,6 +371,7 @@ def _local_checkpoint_path(megatron_path: str, ckpt_step: int | None = None) -> 
     # No tracker: the iter_* directory with the latest iteration, else the root.
     latest, folder = -1, None
     with contextlib.suppress(OSError):
+        # Sorted: ranks break a tie alike (Megatron-Bridge takes the first one it lists).
         for name in sorted(os.listdir(megatron_path)):
             if name.startswith("iter_") and os.path.isdir(os.path.join(megatron_path, name)):
                 with contextlib.suppress(Exception):
@@ -467,7 +468,11 @@ def read_megatron_checkpoint_layout(
 
 
 def load_modelopt_megatron_checkpoint(
-    model: list[MegatronModule], megatron_path: str, restore_modelopt_state: bool = True
+    model: list[MegatronModule],
+    megatron_path: str,
+    restore_modelopt_state: bool = True,
+    *,
+    resolved: bool = False,
 ) -> list[MegatronModule]:
     """Load Megatron checkpoint weights (with modelopt_state).
 
@@ -477,6 +482,8 @@ def load_modelopt_megatron_checkpoint(
         restore_modelopt_state: Whether to restore the ModelOpt state (e.g. quantizers) before loading
             weights. Set ``False`` to load weights only -- e.g. to reload a full-precision distilled
             student without reconstructing the ``kd_loss`` mode (which would require a teacher model).
+        resolved: ``megatron_path`` is the exact checkpoint :func:`resolve_megatron_checkpoint`
+            selected (e.g. the one a caller probed): it is loaded as is, not resolved again.
 
     Returns:
         The modules loaded into: ``.language_model`` for a language-model-only VLM checkpoint,
@@ -484,7 +491,7 @@ def load_modelopt_megatron_checkpoint(
         know where it landed.
     """
     # _load_model_weights_from_checkpoint does not resolve the latest iter_* directory, so resolve it explicitly
-    checkpoint_path = resolve_megatron_checkpoint(megatron_path)
+    checkpoint_path = megatron_path if resolved else resolve_megatron_checkpoint(megatron_path)
 
     # ``distill.py`` distills a VLM's language model only: load such a checkpoint into it.
     checkpoint_keys = _checkpoint_keys(checkpoint_path)

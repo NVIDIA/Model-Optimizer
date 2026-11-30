@@ -19,11 +19,13 @@ from functools import partial
 import pytest
 import torch
 import yaml
+from _test_utils.torch.distributed.utils import spawn_multiprocess_job
 from megatron.bridge.models.hybrid.hybrid_provider import HybridModelProvider
 from megatron.bridge.training.post_training.checkpointing import _get_modelopt_checkpoint_path
 from megatron.bridge.training.state import TrainState
 from megatron.bridge.utils.instantiate_utils import instantiate, register_allowed_target_prefix
 from megatron.bridge.utils.yaml_utils import dump_dataclass_to_yaml
+from megatron.core import dist_checkpointing
 from megatron.core.models.gpt.moe_module_specs import get_moe_module_spec
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.transformer.enums import AttnMaskType
@@ -239,7 +241,7 @@ def test_custom_hybrid_stack_object_requires_a_factory():
     assert provider.moe_grouped_gemm == original_grouped
 
 
-@pytest.mark.parametrize("tracker", ["train_state", "legacy", "release", "none"])
+@pytest.mark.parametrize("tracker", ["train_state", "legacy", "release"])
 @pytest.mark.parametrize("ckpt_step", [None, 1])
 def test_rank_local_checkpoint_selection_matches_bridge(tmp_path, tracker, ckpt_step):
     """ModelOpt's rank-local selection picks the checkpoint Megatron-Bridge's (collective) one does."""
@@ -249,8 +251,23 @@ def test_rank_local_checkpoint_selection_matches_bridge(tmp_path, tracker, ckpt_
         state = TrainState()
         state.step = 2
         torch.save(state.state_dict(), tmp_path / "latest_train_state.pt")
-    elif tracker != "none":
+    else:
         tracker_file = tmp_path / "latest_checkpointed_iteration.txt"
         tracker_file.write_text("release" if tracker == "release" else "2")
     expected = _get_modelopt_checkpoint_path(str(tmp_path), ckpt_step)
     assert mbridge._local_checkpoint_path(str(tmp_path), ckpt_step) == expected
+
+
+def _check_trackerless_selection(root, rank, size):
+    # Real checkpoints: the later directory holds the earlier saved iteration.
+    for name, iteration in (("iter_0000001", 3), ("iter_0000002", 2)):
+        (root / name).mkdir()
+        dist_checkpointing.save({"iteration": iteration}, str(root / name))
+    selected = _get_modelopt_checkpoint_path(str(root))
+    assert selected == str(root / "iter_0000001")
+    assert mbridge._local_checkpoint_path(str(root)) == selected
+
+
+def test_rank_local_trackerless_selection_matches_bridge(tmp_path):
+    """Without a tracker, both select the checkpoint with the latest saved iteration."""
+    spawn_multiprocess_job(1, partial(_check_trackerless_selection, tmp_path))
