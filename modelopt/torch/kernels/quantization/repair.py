@@ -153,16 +153,21 @@ def _iq_metadata(device, format_name):
 
 def decode_iq_levels(packed, format_name, shape):
     """Decode immutable GGML levels in one native launch, without reference chunks."""
-    grid, block_bytes = iq_metadata(packed.device, format_name)
+    if format_name not in SUPPORTED_FORMATS:
+        raise ValueError(f"No native repair-level decoder for {format_name!r}.")
+    shape = tuple(shape)
     fmt = IQ_FORMAT_REGISTRY[format_name]
     elements = math.prod(shape)
     if (
         not packed.is_cuda
         or packed.dtype != torch.uint8
-        or elements % fmt.block_size
-        or packed.numel() != elements // fmt.block_size * block_bytes
+        or not shape
+        or min(shape) <= 0
+        or shape[-1] % fmt.block_size
+        or packed.numel() != elements // fmt.block_size * fmt.block_bytes
     ):
         raise ValueError("Native IQ decode requires CUDA bytes matching complete native blocks.")
+    grid, block_bytes = iq_metadata(packed.device, format_name)
     packed = packed.contiguous()
     output = torch.empty(shape, device=packed.device, dtype=torch.int8)
     with torch.cuda.device(packed.device):
@@ -204,11 +209,12 @@ class _BlockScales(torch.autograd.Function):
         # product without changing the final group reduction dimension.
         if not ctx.needs_input_grad[1]:
             return None, None, None
-        shape = (-1, ctx.scale_shape[-1], ctx.group)
+        width = ctx.scale_shape[-1] if ctx.scale_shape else 1
+        shape = (-1, width, ctx.group)
         gradient, levels = gradient.reshape(shape), levels.reshape(shape)
         result = torch.empty(ctx.scale_shape, device=levels.device, dtype=ctx.scale_dtype)
-        rows = result.reshape(-1, ctx.scale_shape[-1])
-        chunk_size = max(1, 1048576 // (ctx.scale_shape[-1] * ctx.group))
+        rows = result.reshape(-1, width)
+        chunk_size = max(1, 1048576 // (width * ctx.group))
         for start in range(0, len(rows), chunk_size):
             chunk = slice(start, start + chunk_size)
             product = gradient[chunk].float() * levels[chunk].float()
@@ -224,4 +230,6 @@ def apply_block_scales(levels, scales, dtype):
     """
     if not levels.is_cuda or levels.device != scales.device:
         raise ValueError("Integer levels and block scales must share a CUDA device.")
+    if scales.dtype != torch.float32 or not scales.numel():
+        raise ValueError("Block scales must be a nonempty FP32 tensor.")
     return _BlockScales.apply(levels, scales, dtype)

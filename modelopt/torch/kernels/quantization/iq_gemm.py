@@ -28,6 +28,7 @@ from .repair import iq_levels, iq_metadata
 __all__ = ["iq_linear"]
 
 _TILE_M, _TILE_N, _TILE_K, _SCALE_TILE_N = 32, 32, 64, 16
+_BIAS_TILE_N = 1024
 
 
 @triton.jit
@@ -211,18 +212,26 @@ class _IQLinear(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, gradient):
+        if torch.is_grad_enabled():
+            raise RuntimeError("Packed IQ linear supports only first-order gradients.")
         x, packed, steps, grid = ctx.saved_tensors
         n, k = ctx.shape
-        gradient = gradient.contiguous().view(-1, n)
-        m = gradient.shape[0]
         db = None
         if ctx.has_bias and ctx.needs_input_grad[5]:
-            # Bound native reduction workspace before allocating the other VJPs.
-            db = (
-                gradient.sum(0)
-                if n <= 1024
-                else torch.cat([columns.sum(0) for columns in gradient.split(1024, dim=1)])
-            )
+            # Bound native reduction scratch by output columns; release it before the other VJPs.
+            axes = tuple(range(gradient.ndim - 1))
+            if not axes:
+                db = gradient
+            elif n <= _BIAS_TILE_N:
+                db = gradient.sum(axes)
+            else:
+                db = torch.cat(
+                    [columns.sum(axes) for columns in gradient.split(_BIAS_TILE_N, dim=-1)]
+                )
+        if not (ctx.needs_input_grad[0] or ctx.needs_input_grad[2]):
+            return None, None, None, None, None, db
+        gradient = gradient.contiguous().view(-1, n)
+        m = gradient.shape[0]
         dx, ds = None, None
         if ctx.needs_input_grad[0]:
             dx = gradient.new_empty((m, k))
@@ -256,12 +265,16 @@ def iq_linear(inputs, packed, steps, format_name, weight_shape, bias=None):
     ``steps`` are differentiable FP32 native fields in row-major block/group order,
     shaped ``(prod(weight_shape) // block_size, block_size // int8_group_size)``.
     Packed codes remain immutable. Forward and input VJP decode weights again for
-    each 32-token row tile; larger token counts increase decode work.
+    each 32-token row tile; larger token counts increase decode work. Only first-order
+    gradients are supported. The CUDA grid supports at most 65,535 tiles across output
+    width (32 columns per tile) or backpropagated input width (64 columns per tile).
     """
     fmt = IQ_FORMAT_REGISTRY[format_name]
     shape = tuple(weight_shape)
     if (
         len(shape) != 2
+        or min(shape) <= 0
+        or inputs.ndim == 0
         or shape[1] % fmt.block_size
         or inputs.shape[-1] != shape[1]
         or not inputs.is_cuda
@@ -274,6 +287,12 @@ def iq_linear(inputs, packed, steps, format_name, weight_shape, bias=None):
         raise ValueError(
             "Packed IQ GEMM requires CUDA FP16/BF16 inputs and contiguous native matrix bytes."
         )
+    needs_vjp = torch.is_grad_enabled() and (inputs.requires_grad or steps.requires_grad)
+    if inputs.numel() and (
+        triton.cdiv(shape[0], _TILE_N) > 65535
+        or (needs_vjp and triton.cdiv(shape[1], _TILE_K) > 65535)
+    ):
+        raise ValueError("Packed IQ matrix width exceeds the CUDA launch grid.")
     _, block_bytes = iq_metadata(packed.device, format_name)
     group = fmt.int8_group_size
     blocks = math.prod(shape) // fmt.block_size

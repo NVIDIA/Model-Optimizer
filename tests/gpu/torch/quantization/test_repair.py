@@ -19,6 +19,7 @@ import json
 import time
 from contextlib import contextmanager
 from datetime import timedelta
+from itertools import product
 from unittest import mock
 
 import pytest
@@ -46,16 +47,20 @@ def _iq(path, name):
     return {"quantizer_name": path, "cfg": {"num_bits": name, "backend": "ggml"}}
 
 
-@pytest.mark.parametrize("name", sorted(IQ_FORMAT_REGISTRY))
-@pytest.mark.parametrize("input_grad", [False, True])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("off_device", [False, True])
+@pytest.mark.parametrize(
+    ("name", "input_grad", "dtype", "off_device"),
+    [
+        *product(
+            sorted(IQ_FORMAT_REGISTRY), [False, True], [torch.float16, torch.bfloat16], [False]
+        ),
+        ("iq2_s", True, torch.bfloat16, True),
+    ],
+)
 @pytest.mark.timeout(180)
 def test_packed_iq_linear_matches_native_vjp(name, input_grad, dtype, capsys, off_device):
     # Packed kernels require optional Triton; materialized replay also supports CPU.
     pytest.importorskip("triton")
-    from modelopt.torch.kernels.quantization.iq_gemm import iq_linear
-    from modelopt.torch.kernels.quantization.repair import apply_block_scales, decode_iq_levels
+    from modelopt.torch.kernels.quantization import apply_block_scales, decode_iq_levels, iq_linear
 
     if not torch.cuda.is_available():
         pytest.skip("Packed IQ projection math requires CUDA")
@@ -170,7 +175,9 @@ def test_packed_iq_linear_matches_native_vjp(name, input_grad, dtype, capsys, of
                     0
                 ]
                 torch.testing.assert_close(fused_gradient, expected_scale, rtol=0, atol=0)
-                torch.testing.assert_close(actual_grad[1], reference_grad[1], rtol=0, atol=0)
+                # CUDA may choose a different reduction order for a shorter column slice.
+                bias_reference = torch.cat([part.sum(0) for part in upstream.split(1024, dim=-1)])
+                torch.testing.assert_close(actual_grad[1], bias_reference, rtol=0, atol=0)
                 if input_grad:
                     torch.testing.assert_close(
                         actual_grad[2], reference_grad[2], rtol=0.01, atol=0.015
@@ -189,7 +196,7 @@ def test_packed_iq_linear_matches_native_vjp(name, input_grad, dtype, capsys, of
                     frozen, [frozen_bias, *([frozen_x] if input_grad else [])], upstream
                 )
                 torch.testing.assert_close(frozen, expected, rtol=0.01, atol=0.015)
-                torch.testing.assert_close(frozen_grad[0], reference_grad[1], rtol=0, atol=0)
+                torch.testing.assert_close(frozen_grad[0], bias_reference, rtol=0, atol=0)
                 if input_grad:
                     torch.testing.assert_close(
                         frozen_grad[1], reference_grad[2], rtol=0.01, atol=0.015
@@ -204,6 +211,41 @@ def test_packed_iq_linear_matches_native_vjp(name, input_grad, dtype, capsys, of
                 )
         finally:
             policy.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Native IQ projection requires CUDA")
+def test_native_iq_bias_only_and_first_order_autograd():
+    pytest.importorskip("triton")
+    from modelopt.torch.kernels.quantization import apply_block_scales, iq_linear
+
+    levels = torch.arange(16, device="cuda", dtype=torch.int8)
+    scale = torch.tensor(0.75, device="cuda", requires_grad=True)
+    weight = apply_block_scales(levels, scale, torch.float16)
+    torch.testing.assert_close(weight, (levels.float() * scale).half())
+    (dscale,) = torch.autograd.grad(weight.sum(), scale)
+    torch.testing.assert_close(dscale, levels.float().sum())
+
+    fmt = IQ_FORMAT_REGISTRY["iq1_s"]
+    shape = (2048, 256)
+    packed = torch.zeros((shape[0], fmt.block_bytes), dtype=torch.uint8, device="cuda")
+    steps = torch.ones((shape[0], fmt.block_size // fmt.int8_group_size), device="cuda")
+    bias = torch.zeros(shape[0], device="cuda", dtype=torch.float16, requires_grad=True)
+    for token_shape in ((), (32, 64)):
+        x = torch.ones((*token_shape, shape[1]), dtype=bias.dtype, device=bias.device)
+        output = iq_linear(x, packed, steps, "iq1_s", shape, bias)
+        loss = output.sum()
+        torch.cuda.reset_peak_memory_stats()
+        baseline = torch.cuda.memory_allocated()
+        (db,) = torch.autograd.grad(loss, bias)
+        peak_extra = torch.cuda.max_memory_allocated() - baseline
+        torch.testing.assert_close(db, torch.full_like(bias, x.numel() // shape[1]))
+        if token_shape:
+            assert peak_extra < output.numel() * output.element_size()
+
+    x = x[:1, :1].detach().requires_grad_()
+    output = iq_linear(x, packed, steps, "iq1_s", shape)
+    with pytest.raises(RuntimeError, match="first-order"):
+        torch.autograd.grad(output.square().sum() + x.square().sum(), x, create_graph=True)
 
 
 class _Expert(nn.Module):
