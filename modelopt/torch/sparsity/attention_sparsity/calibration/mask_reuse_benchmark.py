@@ -50,10 +50,10 @@ class _RefitIncumbent:
         self.required = required
         self.heads = heads
         self.include_anchor = include_anchor
-        self.best = None
+        self.best: _Selection | None = None
         self.rank = None
         self.ceiling = None
-        self.maximum = None
+        self.maximum: _Selection | None = None
 
     def consider(self, assignment):
         skipped = sum(option.bmm1_skipped_tiles for option in assignment)

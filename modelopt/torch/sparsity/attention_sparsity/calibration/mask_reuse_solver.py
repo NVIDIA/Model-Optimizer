@@ -28,7 +28,7 @@ from hashlib import sha256
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import pulp
 
@@ -569,7 +569,9 @@ class _SolverSession:
                             fields[name] = value.strip()
         # CBC's MPS solution can say "Integer infeasible" while PuLP assigns
         # NoSolutionFound. Only its explicit proof qualifies as infeasibility.
-        receipt = {"native_infeasibility_proven": True} if fields.get("proven_infeasible") else {}
+        receipt: dict[str, Any] = (
+            {"native_infeasibility_proven": True} if fields.get("proven_infeasible") else {}
+        )
         if status == pulp.LpStatusOptimal and problem.sol_status == pulp.LpSolutionOptimal:
             # CBC prints its optimal objective to eight decimal places.
             reported = fields.get("Objective value")

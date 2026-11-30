@@ -36,7 +36,7 @@ from dataclasses import dataclass, replace
 from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
 import pulp
@@ -1149,8 +1149,8 @@ def _selection_pass(
         started = time.monotonic()
         accumulator = accumulators[bucket]
         prompts = dataset.prompts[(bucket, "calibration")]
-        frontier = {}
-        search = {}
+        frontier: dict[float, dict[str, Any]] = {}
+        search: dict[float, _RefitIncumbent] = {}
         priced = {}
         relaxations = {}
         point = None
@@ -1205,6 +1205,8 @@ def _selection_pass(
             search[target] = incumbent
             if incumbent.best is None:
                 maximum = incumbent.maximum
+                # initialize() keeps the largest saving of a target that cannot be met
+                assert maximum is not None
                 frontier[target].update(
                     maximum_feasible_bmm1_skipped_tiles=maximum.bmm1_skipped_tiles,
                     maximum_feasible_bmm1_skip_ratio=maximum.bmm1_skipped_tiles / eligible,
@@ -1346,7 +1348,9 @@ def _selection_pass(
             run(target, "risk", sum(not pruned(other) for other in pending) + 2)
 
         if active:
-            best_risk = min(search[t].best.risk_objective for t in active)
+            best_risk = min(
+                best.risk_objective for t in active if (best := search[t].best) is not None
+            )
             ceiling = best_risk + epsilon
 
             def within(limit):
@@ -1376,9 +1380,10 @@ def _selection_pass(
                 incumbent = search[target]
                 incumbent.ceiling = ceiling
                 incumbent.rank = None
+                assert incumbent.best is not None  # every active target holds a policy
                 if incumbent.best.risk_objective > ceiling:
                     incumbent.best = None
-                elif incumbent.best is not None:
+                else:
                     retained = sum(c.retained_tiles for c in incumbent.best.choices.values())
                     incumbent.rank = (retained, incumbent.best.risk_objective, ())
                 run(target, "cost", len(eligible_targets) - index, ceiling)
@@ -1426,7 +1431,9 @@ def _selection_pass(
                 "risk_ceiling": float(ceiling / heads),
             }
         elif search:
-            selected = max((i.maximum for i in search.values()), key=lambda s: s.bmm1_skipped_tiles)
+            maxima = [i.maximum for i in search.values() if i.maximum is not None]
+            assert len(maxima) == len(search)  # no target was met, so each kept its largest saving
+            selected = max(maxima, key=lambda s: s.bmm1_skipped_tiles)
             selected = replace(selected, target_bmm1_skip_ratio_met=False)
         else:
             target = dataset.menus[bucket][0]
