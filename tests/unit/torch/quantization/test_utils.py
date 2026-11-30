@@ -22,6 +22,7 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import DTensor, Shard, distribute_tensor
 from torch.distributed.tensor.parallel import ColwiseParallel, parallelize_module
+from torch.distributed.tensor.placement_types import _StridedShard
 
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.nn import SequentialQuantizer, TensorQuantizer
@@ -500,7 +501,9 @@ def _parallel_layout_helpers_job(rank, size):
     fully_shard(model, mesh=mesh["dp"])
     alone = _fsdp2_sharded_alone(model)
     assert id(model[0].weight) in alone and id(model[1].weight) not in alone
-    # A routed expert's DTensor is laid out expert-parallel when sharded over the experts alone.
+    # A routed expert's DTensor is laid out expert-parallel when sharded on the experts' dim, in
+    # contiguous ranges, over the experts' group alone: not on another dim, strided, or over
+    # another mesh, here this rank alone while the experts' group spans every rank.
     experts = torch.nn.Module()
     experts.gate_up_proj = torch.nn.Parameter(
         distribute_tensor(torch.zeros(2 * size, 4), mesh["tp"], [Shard(0)])
@@ -508,11 +511,35 @@ def _parallel_layout_helpers_job(rank, size):
     experts.down_proj = torch.nn.Parameter(
         distribute_tensor(torch.zeros(2 * size, 2 * size), mesh["tp"], [Shard(1)])
     )
+    experts.strided = torch.nn.Parameter(
+        DTensor.from_local(
+            torch.zeros(2, 4), mesh["tp"], [_StridedShard(0, split_factor=2)], run_check=False
+        )
+    )
+    experts.elsewhere = torch.nn.Parameter(
+        distribute_tensor(torch.zeros(2 * size, 4), mesh["dp"], [Shard(0)])
+    )
     experts._parallel_state = ParallelState(-1, expert_model_parallel_group=group.group)
     assert _routed_expert_dtensors(torch.nn.Sequential(experts)) == {
         id(experts.gate_up_proj): True,
         id(experts.down_proj): False,
+        id(experts.strided): False,
+        id(experts.elsewhere): False,
     }
+    # A tensor two experts modules hold is laid out only if it is for both, in either order. Two
+    # ranks hold no two groups of both ranks in different orders, so the other module's group stands
+    # for one.
+    other = torch.nn.Module()
+    other.gate_up_proj = experts.gate_up_proj
+    other_group = torch.distributed.new_group(list(range(size)))
+    other._parallel_state = ParallelState(-1, expert_model_parallel_group=other_group)
+
+    def ranks(group):
+        return _group_ranks(group)[::-1] if group.group is other_group else _group_ranks(group)
+
+    with mock.patch.object(core_utils, "_group_ranks", side_effect=ranks):
+        for model in (torch.nn.Sequential(experts, other), torch.nn.Sequential(other, experts)):
+            assert not _routed_expert_dtensors(model)[id(experts.gate_up_proj)]
 
 
 def test_parallel_layout_helpers(cpu_dist_workers):
