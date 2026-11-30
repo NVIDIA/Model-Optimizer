@@ -2163,12 +2163,12 @@ def _test_shared_expert_checkpoint_from_before_its_registration(tmp_path, rank, 
         state = load_common(*args, **kwargs)
         return {k: v for k, v in state.items() if k != "modelopt_version" or rank}
 
-    for target, name, fn, match in [
+    for owner, name, fn, match in [
         (dist_checkpointing, "load_common_state_dict", _failing_on_rank_0(load_common), "rank 0"),
         (dist_checkpointing, "load_common_state_dict", unversioned, "modelopt_version"),
         (_QuantLoRALinear, "_setup", _failing_on_rank_0(_QuantLoRALinear._setup), "rank 0"),
     ]:
-        with patch.object(target, name, fn), pytest.raises((ValueError, RuntimeError), match=match):
+        with patch.object(owner, name, fn), pytest.raises((ValueError, RuntimeError), match=match):
             restore_sharded_modelopt_state([create_model()], tmp_path)
     # Planned without singleton_local_shards, its weight keeps Megatron's own (unsuffixed) key.
     shared = target.decoder.layers[0].mlp.shared_experts
@@ -2261,6 +2261,25 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
                 pytest.raises(ValueError, match="the ranks disagree"),
             ):
                 read_megatron_checkpoint_layout([target], weights)
+            # So does a tracker that rank 0 alone can't read (a directory) or parse, before
+            # Megatron-Bridge's resolver reduces what each rank read.
+            garbled = tmp_path / "garbled_tracker.txt"
+            if rank == 0:
+                garbled.write_text("iter_1")
+            tracker_of = mbridge.get_checkpoint_tracker_filename
+            for tracker, match in [(tmp_path, "Is a directory"), (garbled, "no checkpoint iter")]:
+                with (
+                    patch.object(
+                        mbridge,
+                        "get_checkpoint_tracker_filename",
+                        lambda path, bad=str(tracker): bad if rank == 0 else tracker_of(path),
+                    ),
+                    patch.object(
+                        mbridge, "_get_modelopt_checkpoint_path", side_effect=AssertionError
+                    ),
+                    pytest.raises((ValueError, RuntimeError, OSError), match=match),
+                ):
+                    read_megatron_checkpoint_layout([target], weights)
             # A chunk that rejects the checkpoint (never pinned) leaves every chunk as it was.
             unpinned = _create_rc0_target(size)
             mtq.quantize(unpinned, _iq2_xs_config("ptq"), get_forward(unpinned))

@@ -15,6 +15,7 @@
 """Megatron-Bridge plugins for using with Model-Optimizer."""
 
 import hashlib
+import os
 import re
 from functools import cache, partial
 from typing import Any
@@ -32,11 +33,18 @@ from megatron.bridge.training.post_training.checkpointing import (
     _get_modelopt_checkpoint_path,
     has_modelopt_state,
 )
-from megatron.bridge.training.utils.checkpoint_utils import checkpoint_exists
+from megatron.bridge.training.utils.checkpoint_utils import (
+    TRACKER_PREFIX,
+    checkpoint_exists,
+    file_exists,
+    get_checkpoint_tracker_filename,
+    get_checkpoint_train_state_filename,
+)
 from megatron.bridge.utils.instantiate_utils import register_allowed_target_prefix
 from megatron.core.models.gpt import GPTModel
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.msc_utils import MultiStorageClientFeature
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.utils import unwrap_model
@@ -310,12 +318,38 @@ def _alike(label: str, fn):
     return dist.all_reduce(label, fn, combine=alike)
 
 
+def _tracker(megatron_path: str) -> tuple | None:
+    """This rank's own read of the tracker Megatron-Bridge resumes ``megatron_path`` from, parsed."""
+    if not megatron_path or not os.path.isdir(megatron_path):
+        return None
+    # Megatron-Bridge's own tracker it reads on rank 0 only, and broadcasts.
+    if file_exists(get_checkpoint_train_state_filename(megatron_path, prefix=TRACKER_PREFIX)):
+        return ("train_state",)
+    # A legacy one each rank reads and parses itself, then all-reduces the iteration.
+    legacy = get_checkpoint_tracker_filename(megatron_path)
+    if not file_exists(legacy):
+        return ("none",)
+    open_file: Any = open
+    if MultiStorageClientFeature.is_enabled():
+        open_file = MultiStorageClientFeature.import_package().open
+    with open_file(legacy) as f:
+        text = f.read().strip()
+    if text == "release":
+        return ("legacy", 0, True)
+    if not text.isdigit() or int(text) <= 0:
+        raise ValueError(f"{legacy} holds no checkpoint iteration: {text!r}.")
+    return ("legacy", int(text), False)
+
+
 def _resolved_alike(label: str, megatron_path: str, ckpt_step: int | None = None) -> str:
     """The checkpoint Megatron-Bridge resolves at ``megatron_path``, the same on every rank.
 
-    Resolved outside :func:`_alike`'s gather: Megatron-Bridge reads a tracker file's iteration with
-    its own all-reduce. A failure there is then raised on every rank by the agreement.
+    Every rank first reads and parses the tracker itself, and the ranks agree on it, so that none
+    fails alone, or reads another tracker, before Megatron-Bridge's resolver reduces what it read.
+    The resolver runs outside :func:`_alike`'s gather; a failure there is then raised on every rank.
     """
+    if ckpt_step is None:
+        _alike(f"{label}: its tracker", lambda: _tracker(megatron_path))
     resolved: list[Any] = []
     try:
         resolved.append(_get_modelopt_checkpoint_path(megatron_path, ckpt_step))
