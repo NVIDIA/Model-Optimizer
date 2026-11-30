@@ -259,3 +259,25 @@ class TestMakeWeightMseCalibratorErrorFunc:
                 q, 0.1, 0.25, 4.0, fp8_scale_sweep=True, error_func=lambda x, xq: x
             )
         assert cal is None
+
+
+def _data_parallel_local_hessian_job(rank, size):
+    torch.manual_seed(0)
+    model = SimpleLinear()
+    mtq.quantize(model, INT8_WEIGHT_CFG, forward_loop=_make_forward_loop(seed=0))
+    # Each rank calibrates on its own data, as under FSDP2 / data parallelism.
+    local_hessian_calibrate(
+        model, _make_forward_loop(seed=1 + rank), fp8_scale_sweep=False, debug=True
+    )
+
+    for name, amax in sorted(_weight_amaxes(model).items()):
+        gathered = [torch.empty_like(amax) for _ in range(size)]
+        torch.distributed.all_gather(gathered, amax.contiguous())
+        assert all(torch.equal(gathered[0], other) for other in gathered[1:]), name
+    accs = model._local_hessian_accumulators
+    assert all(a.num_samples == size * 3 * 8 for a in accs.values() if a.num_samples)
+
+
+def test_data_parallel_local_hessian_sums_hessians_over_ranks(cpu_dist_workers):
+    """Ranks see different data; the summed Hessian gives every rank the same weight scales."""
+    cpu_dist_workers.run(_data_parallel_local_hessian_job)
