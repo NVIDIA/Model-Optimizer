@@ -277,6 +277,9 @@ def _read_checkpoint_layout(
     # Every rank decodes and checks every model first, so a failure on any rank leaves every
     # module's layout as it was, and no rank enters the weight load alone.
     dist.all_reduce("ModelOpt's per-module state", check_layouts, combine=lambda _: None)
+    # This checkpoint's layout replaces any earlier one, also in modules it holds no state for.
+    for model in models:
+        _forget_checkpoint_layout(model)
     for read_layout in readers:
         read_layout()
 
@@ -317,12 +320,13 @@ def restore_sharded_modelopt_state(
 
     modelopt_checkpoint_name = f"{checkpoint_name}/modelopt_state"
 
-    if not os.path.exists(modelopt_checkpoint_name):
-        return
     if mto.ModeloptStateManager.is_converted(model[0]):
         # Already restored (e.g. loaded before): its modules only read how this checkpoint laid out
-        # their state, which the keys their sharded_state_dict() requests follow.
+        # their state, which the keys their sharded_state_dict() requests follow. That state is in
+        # the checkpoint itself, so this also replaces an earlier layout for a weights-only one.
         _read_checkpoint_layout([model[0]], checkpoint_name, prefix)
+        return
+    if not os.path.exists(modelopt_checkpoint_name):
         return
 
     # Loading the common modelopt_state (replicated on all ranks).

@@ -201,6 +201,10 @@ class _QuantTEGroupedLinear(_ParallelLinear):
             if any(pin_names(leaf) for leaf in wq_i.modules() if isinstance(leaf, TensorQuantizer)):
                 # GGML pins hold no codes to dry-run until the weights load.
                 continue
+            if not (torch.isfinite(q._amax).all() and (q._amax >= 0).all()):
+                # Not loaded yet (``mto.restore()`` loads the state dict after this, into empty
+                # buffers): the checkpoint's amax replaces it, and a dry run would assert on it.
+                continue
             prev_fake = getattr(q, "_fake_quant", True)
             q._fake_quant = True
             try:

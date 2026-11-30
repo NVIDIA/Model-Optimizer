@@ -66,6 +66,7 @@ from modelopt.torch.utils.plugins.megatron_layer_specs import (
 register_allowed_target_prefix("modelopt.")
 
 __all__ = [
+    "forget_megatron_checkpoint_layout",
     "get_language_model",
     "is_vlm_config",
     "load_mbridge_model_from_hf",
@@ -288,10 +289,11 @@ def read_megatron_checkpoint_layout(
     they plan its keys in the model's own layout. Call this immediately before such a load, e.g.
     Megatron-Bridge's resume from ``megatron_path`` (at ``ckpt_step``, as given to it): each module
     reads the checkpoint's layout from its extra state, restoring nothing. The layout stays until the
-    next read (or ModelOpt's loader, which resets it after its load): no plan or load clears it, as
-    either can stop on one rank only. Saves meanwhile write the model's pins in the checkpoint's
-    layout, alike on every rank; a 0.49.0rc0 checkpoint's thus loads at the TP size it was saved
-    at. Does nothing if Megatron-Bridge wouldn't resume from ``megatron_path``.
+    next read or ``forget_megatron_checkpoint_layout`` (ModelOpt's loader forgets it after its load):
+    no plan or load clears it, as either can stop on one rank only. Call
+    ``forget_megatron_checkpoint_layout`` on every rank after the load; otherwise later saves keep the
+    checkpoint's layout, alike on every rank (a 0.49.0rc0 checkpoint's thus loads at the TP size it
+    was saved at). Does nothing if Megatron-Bridge wouldn't resume from ``megatron_path``.
     """
     if not checkpoint_exists(megatron_path):
         return
@@ -299,6 +301,15 @@ def read_megatron_checkpoint_layout(
     if _language_model_only(model, checkpoint_path):
         model = [get_language_model(m)[0] for m in unwrap_model(model)]
     _read_checkpoint_layout(unwrap_model(model), checkpoint_path, prefix="")
+
+
+def forget_megatron_checkpoint_layout(model) -> None:
+    """Drop the layout ``read_megatron_checkpoint_layout`` noted, so the model saves in its own again.
+
+    Call it on every rank right after the load that used the layout.
+    """
+    for chunk in unwrap_model(model):
+        _forget_checkpoint_layout(chunk)
 
 
 def load_modelopt_megatron_checkpoint(

@@ -960,21 +960,25 @@ def test_te_grouped_real_compile_weight_quantizer_loop(distributed_setup_size_1,
     destroy_model_parallel()
 
 
-def test_te_grouped_per_expert_quantizer_default(distributed_setup_size_1):
+def test_te_grouped_per_expert_quantizer_default(distributed_setup_size_1, tmp_path):
     """TEGroupedLinear installs a per-expert GroupedQuantizer (one quantizer per fused expert).
 
     Per-expert weight quantization is unconditional: every ``TEGroupedLinear`` gets a
-    ``GroupedQuantizer`` with ``num_gemms`` independent quantizers, not a single shared one. A
-    regular state dict reloads into it during a restore.
+    ``GroupedQuantizer`` with ``num_gemms`` independent quantizers, not a single shared one. It
+    round-trips through ``mto.save()``/``mto.restore()`` into a fresh model.
     """
     initialize_for_megatron(seed=SEED)
-    model = _gpt_model_provider(
-        tp_size=1,
-        hidden_size=32,
-        moe_grouped_gemm=True,
-        transformer_impl="transformer_engine",
-        num_moe_experts=4,
-    )
+
+    def create_model():
+        return _gpt_model_provider(
+            tp_size=1,
+            hidden_size=32,
+            moe_grouped_gemm=True,
+            transformer_impl="transformer_engine",
+            num_moe_experts=4,
+        )
+
+    model = create_model()
     forward = get_forward(model)
     for module in model.modules():
         if isinstance(module, TopKRouter):
@@ -996,14 +1000,11 @@ def test_te_grouped_per_expert_quantizer_default(distributed_setup_size_1):
         )
         assert len(wq) == gl.num_gemms
 
-    # A regular load_state_dict() during a restore (as mto.restore() does once restore_quantizer_state
-    # leaves allow_post_restore set) gets every local expert in one _extra_state, no _extra_state<i>.
-    expected = {k: v.clone() for k, v in model.state_dict().items() if k.endswith("_amax")}
+    # A regular state dict holds every local expert in one _extra_state (no _extra_state<i>).
+    expected = {k: v for k, v in model.state_dict().items() if k.endswith("_amax")}
     assert any(".weight_quantizer.1." in k for k in expected)
-    for gl in grouped_linears:
-        gl.allow_post_restore = True
-    model.load_state_dict(model.state_dict())
-    actual = model.state_dict()
+    mto.save(model, tmp_path / "model.pth")
+    actual = mto.restore(create_model(), tmp_path / "model.pth").state_dict()
     for key, amax in expected.items():
         assert torch.equal(actual[key], amax), key
 
@@ -1776,11 +1777,11 @@ def _test_layout_read_of_odd_extra_state(tmp_path, rank, size):
 
     def with_fc1_extra_state(payload):
         def fetch_with_payload(*args, **kwargs):
-            state = fetch(*args, **kwargs)
-            state["decoder.layers.0.mlp.linear_fc1._extra_state"] = torch.frombuffer(
+            states = fetch(*args, **kwargs)
+            states[0]["decoder.layers.0.mlp.linear_fc1._extra_state"] = torch.frombuffer(
                 bytearray(payload), dtype=torch.uint8
             )
-            return state
+            return states
 
         return patch.object(
             mcore_dist_checkpointing, "_load_sharded_extra_state", fetch_with_payload
@@ -2164,6 +2165,10 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
         else:
             save_distributed_checkpoint(tmp_path, source)
             save_sharded_modelopt_state([source], tmp_path)
+            if loader == "sharded":
+                # A weights-only copy, without its modelopt_state.
+                (tmp_path / "weights_only").mkdir(exist_ok=True)
+                save_distributed_checkpoint(tmp_path / "weights_only", source)
             if loader == "mbridge":
                 # Without its modelopt_state, for a weights-only load: an iteration of a root
                 # without a tracker file.
@@ -2306,12 +2311,15 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
         def fail(*args):
             raise RuntimeError("tensor load")
 
-        hook = target.decoder.layers[-1].mlp.linear_fc1._register_load_state_dict_pre_hook(fail)
+        # On rank 0 only, after the checkpoint's read: rank 1 applies every tensor.
+        fc1 = target.decoder.layers[-1].mlp.linear_fc1
+        hook = fc1._register_load_state_dict_pre_hook(fail) if rank == 0 else None
         try:
-            load_distributed_checkpoint(tmp_path, target)
-        except RuntimeError:
-            assert rank == 0
-        hook.remove()
+            with pytest.raises(RuntimeError, match="tensor load") if rank == 0 else nullcontext():
+                load_distributed_checkpoint(tmp_path, target)
+        finally:
+            if hook is not None:
+                hook.remove()
         assert _rc0_layout_noted([target])
         held = _pinned_effective_weights(target)
         partial_load = tmp_path / "partial_load"
@@ -2350,6 +2358,18 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
         assert restored.keys() == whole.keys()
         for name, weight in whole.items():
             assert torch.equal(restored[name], weight), name
+        # Read from a 0.49.0rc0 checkpoint at this TP size, this model's layout is replaced by the
+        # next checkpoint's, also a weights-only one: the TP=2 rc0 copy is rejected, not loaded in
+        # the TP=1 rc0 layout read before.
+        rc0_tp1 = tmp_path / "rc0_tp1"
+        rc0_tp1.mkdir(exist_ok=True)
+        with _saving_like_modelopt_0_49_0rc0():
+            save_distributed_checkpoint(rc0_tp1, target)
+            save_sharded_modelopt_state([target], rc0_tp1)
+        restore_sharded_modelopt_state([target], rc0_tp1)
+        assert _rc0_layout_noted([target])
+        with pytest.raises((ValueError, RuntimeError)):
+            restore_sharded_modelopt_state([target], tmp_path / "weights_only")
 
 
 @pytest.mark.parametrize("loader", ["sharded", "mto_save", "mbridge"])
