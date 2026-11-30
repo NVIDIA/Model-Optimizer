@@ -1249,7 +1249,7 @@ def _load_capture_engine(args, inputs, journal):
     ):
         raise CaptureContractError("capture ranks disagree on actual KV page geometry")
     observed_page = geometries[0]["kv_page_tokens"]
-    if observed_page not in ((16, 4160) if provider == "reference" else (16,)):
+    if observed_page <= 0 or (observed_page != 16 and provider != "reference"):
         raise CaptureContractError("capture provider does not support the actual KV page size")
     if journal is not None:
         journal.bind_runtime({"kv_page_tokens": observed_page})

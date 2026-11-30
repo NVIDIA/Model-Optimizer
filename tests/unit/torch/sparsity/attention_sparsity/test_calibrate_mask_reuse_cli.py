@@ -143,7 +143,7 @@ def _base_args(tmp_path: Path):
     return args, policy, report, captures, vanilla, artifacts
 
 
-@pytest.mark.parametrize(("reference", "page"), [(False, 16), (True, 16), (True, 4160)])
+@pytest.mark.parametrize(("reference", "page"), [(False, 16), (True, 16), (True, 2096)])
 def test_main_verifies_artifacts_and_atomically_writes_candidate(
     tmp_path, monkeypatch, capsys, reference, page
 ):
@@ -217,7 +217,7 @@ def test_main_verifies_artifacts_and_atomically_writes_candidate(
     assert "MASK_REUSE_FA4_CANDIDATE_SHA256=" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize(("reference", "page"), [(False, 16), (True, 16), (True, 4160)])
+@pytest.mark.parametrize(("reference", "page"), [(False, 16), (True, 16), (True, 2096)])
 def test_topology_manifest_preserves_provider_and_rejects_mixed_evidence(tmp_path, reference, page):
     args, *_ = _base_args(tmp_path)
     path = Path(args[args.index("--capture-manifest") + 1])

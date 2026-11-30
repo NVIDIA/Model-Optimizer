@@ -124,7 +124,9 @@ class MaskReuseCaptureWorker(BaseWorker):
         """Report actual cache pages after vLLM finishes hybrid-cache allocation."""
         page = self.vllm_config.cache_config.block_size
         reference = os.environ.get(PROVIDER_ENV, "fa4") == "reference"
-        if type(page) is not int or page not in ((16, 4160) if reference else (16,)):
+        # Hybrid models resize the attention page to their state size. The provider
+        # confirms below which of those sizes it reads; FA4 reads the default only.
+        if type(page) is not int or page <= 0 or (page != 16 and not reference):
             raise RuntimeError("capture backend does not support the resolved KV page size")
         geometry = getattr(_capture_api(), "runtime_geometry", None)
         if callable(geometry):
