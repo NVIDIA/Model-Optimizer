@@ -16,6 +16,7 @@
 """Megatron core distributed checkpointing plugin for sharded ``modelopt_state``."""
 
 # TODO: Add unit tests for this plugin
+import contextlib
 import copy
 import os
 import re
@@ -211,11 +212,30 @@ def _checkpoint_name(name: str) -> str:
     return re.sub(r"\.to_wrap(?=\.|$)", "", name)
 
 
+_layout_discovery_depth = 0
+
+
+@contextlib.contextmanager
+def _discovering_layout():
+    """Plan only to find extra-state keys, leaving any pending checkpoint layout for the load."""
+    global _layout_discovery_depth
+    _layout_discovery_depth += 1
+    try:
+        yield
+    finally:
+        _layout_discovery_depth -= 1
+
+
+def _is_discovering_layout() -> bool:
+    return _layout_discovery_depth > 0
+
+
 def _read_checkpoint_layout(
     models: list[torch.nn.Module], checkpoint_name: str | Path, prefix: str
 ):
     """Have converted ``models``' modules (e.g. model chunks) read the checkpoint's layout only."""
-    extra_state_dicts = [_load_sharded_extra_state(m, checkpoint_name, prefix) for m in models]
+    with _discovering_layout():
+        extra_state_dicts = [_load_sharded_extra_state(m, checkpoint_name, prefix) for m in models]
     readers = []
 
     def check_layouts():

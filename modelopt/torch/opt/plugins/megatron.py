@@ -176,13 +176,17 @@ class _MegatronMLP(DynamicModule):
                 sharded_state_dict[k] = megatron_mlp.apply_swiglu_sharded_factory(
                     v,
                     sharded_offsets,
-                    metadata.get("singleton_local_shards", False),
+                    metadata.get("singleton_local_shards", False) or self._has_own_swiglu_keys(k),
                 )
         return sharded_state_dict
 
     def _forces_singleton_local_shards(self) -> bool:
         """Whether to plan with ``singleton_local_shards``, whatever the caller set."""
         return True
+
+    def _has_own_swiglu_keys(self, key) -> bool:
+        """Whether ``linear_fc1`` state ``key`` takes its own gate and up keys (``_w``/``_v``) anyway."""
+        return False
 
     def _is_swiglu_state(self, key, sharded_tensor) -> bool:
         """Whether ``linear_fc1`` state ``key`` has gate and up rows, like the weight."""

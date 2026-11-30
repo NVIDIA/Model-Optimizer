@@ -51,6 +51,7 @@ from megatron.core.transformer.utils import make_sharded_tensors_for_checkpoint
 from megatron.core.utils import get_pg_rank, get_pg_size, get_tensor_model_parallel_group_if_none
 
 from modelopt.torch.opt.dynamic import DynamicModule
+from modelopt.torch.opt.plugins.mcore_dist_checkpointing import _is_discovering_layout
 from modelopt.torch.opt.plugins.megatron import (
     _MegatronMLP,
     ensure_metadata_has_dp_cp_group,
@@ -684,7 +685,7 @@ class _MegatronParallelLinear(_ParallelLinear):
         return False
 
     def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
-        if not getattr(self, "_modelopt_gated_fc1", False):
+        if not getattr(self, "_modelopt_gated_fc1", False) and not _is_discovering_layout():
             # Only a gated linear_fc1's keys follow a checkpoint's layout, in its MLP's plan.
             self.modelopt_forget_checkpoint_layout()
         # Ensure metadata has dp_cp_group to avoid None subscript errors
@@ -871,13 +872,19 @@ class _QuantMegatronMLP(_MegatronMLP):
         # A checkpoint's layout plans one load: the next plan (e.g. a save after that load failed)
         # writes the module's own state in its own layout.
         forget = getattr(self._quantized_fc1, "modelopt_forget_checkpoint_layout", None)
-        if callable(forget):
+        # Not a plan that only looks for extra-state keys (e.g. reading another checkpoint's layout).
+        if callable(forget) and not _is_discovering_layout():
             forget()
         return sharded_state_dict
 
     def _forces_singleton_local_shards(self) -> bool:
         # A shared expert plans its other state as unconverted, with the caller's setting.
         return not isinstance(self, megatron_shared_experts.SharedExpertMLP)
+
+    def _has_own_swiglu_keys(self, key) -> bool:
+        # Pins in this layout never share 0.49.0rc0's keys (same global shape, other row order), so
+        # a load that skips reading the layout fails rather than misplacing rows.
+        return PINNED_PAYLOAD_PREFIX in key
 
 
 class _RealQuantMegatronParallelLinear(RealQuantLinear):
@@ -1090,16 +1097,31 @@ class _QuantMegatronTEGroupedLinear(_QuantTEGroupedLinear, _MegatronParallelLine
         they aren't ModelOpt's.
         """
         decoded, states = {}, []
-        for extra_state in extra_states:
-            if not isinstance(extra_state, torch.Tensor):
-                return None
-            payload = extra_state.detach().cpu().numpy().tobytes()
+        for i, extra_state in enumerate(extra_states):
+            payload = (
+                extra_state.detach().cpu().numpy().tobytes()
+                if isinstance(extra_state, torch.Tensor)
+                else b""
+            )
             # ModelOpt saves its extra state with torch.save (a zip).
-            if not payload.startswith(b"PK"):
+            if payload.startswith(b"PK"):
+                if payload not in decoded:
+                    decoded[payload] = safe_load(payload)
+                state = decoded[payload]
+                saved = state.get("modelopt_quantizer_state") or {}
+                if any(_EXPERT_QUANTIZER.match(name) for name in saved):
+                    states.append(state)
+                    continue
+            if not i:
+                # Not ModelOpt's grouped experts' state (e.g. native, or from before it was per
+                # expert): the module's own extra state applies.
                 return None
-            if payload not in decoded:
-                decoded[payload] = safe_load(payload)
-            states.append(decoded[payload])
+            # Once the first expert's state is ModelOpt's, every expert's must be: another one
+            # would leave this expert with the first's pins.
+            raise ValueError(
+                f"This checkpoint's extra state for local expert {i} of a grouped linear is missing "
+                "or isn't ModelOpt's per-expert quantizer state, so its GGML pins can't be restored."
+            )
         first_expert = get_pg_rank(self._expert_parallel_groups()[0]) * self.num_gemms
         quantizer_state = {
             name: substate
@@ -1109,8 +1131,6 @@ class _QuantMegatronTEGroupedLinear(_QuantTEGroupedLinear, _MegatronParallelLine
         for i, state in enumerate(states):
             saved = state.get("modelopt_quantizer_state") or {}
             experts = {m[1] for name in saved if (m := _EXPERT_QUANTIZER.match(name))}
-            if not experts:
-                return None
             # Every EP rank holds as many experts.
             expert = str((first_expert + i) % len(experts))
             for name, substate in saved.items():
@@ -1181,7 +1201,8 @@ class _QuantMegatronTEGroupedLinear(_QuantTEGroupedLinear, _MegatronParallelLine
         """
         # As _MegatronParallelLinear.sharded_state_dict, which this one skips: grouped experts' keys
         # follow no checkpoint's layout.
-        self.modelopt_forget_checkpoint_layout()
+        if not _is_discovering_layout():
+            self.modelopt_forget_checkpoint_layout()
         metadata = ensure_metadata_has_dp_cp_group(metadata)
         singleton_local_shards = bool((metadata or {}).get("singleton_local_shards", False))
 

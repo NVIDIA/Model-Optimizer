@@ -1943,7 +1943,7 @@ def _whole_pinned_effective_weights(model, size, gated):
 
 
 def _test_ggml_payload_tp_reshard(
-    tmp_path, preparation, activation_func, moe, sequential, rank, size
+    tmp_path, preparation, activation_func, moe, sequential, loader, rank, size
 ):
     def create_model(tp_size):
         # MoE: sequential experts and a shared expert, whose gated linear_fc1 is not an MLP's.
@@ -1980,8 +1980,14 @@ def _test_ggml_payload_tp_reshard(
         tensor_model_parallel_size=1, expert_tensor_parallel_size=1 if moe else None, seed=SEED
     )
     target = create_model(1)
-    restore_sharded_modelopt_state([target], tmp_path)
-    target = load_distributed_checkpoint(tmp_path, target)
+    if loader == "mbridge":
+        from modelopt.torch.utils.plugins.mbridge import load_modelopt_megatron_checkpoint
+
+        # As the export does: Megatron-Bridge's restore, then the wrapper's own weight load.
+        (target,) = load_modelopt_megatron_checkpoint([target], str(tmp_path))
+    else:
+        restore_sharded_modelopt_state([target], tmp_path)
+        target = load_distributed_checkpoint(tmp_path, target)
     assert not moe or any("shared_experts.linear_fc1" in name for name in expected)
     for name, module in target.named_modules():
         if name in expected:
@@ -1990,23 +1996,33 @@ def _test_ggml_payload_tp_reshard(
 
 
 @pytest.mark.parametrize(
-    ("preparation", "activation_func", "moe", "sequential"),
+    ("preparation", "activation_func", "moe", "sequential", "loader"),
     [
-        ("gptq", "squared_relu", False, False),
-        ("gptq", "swiglu", False, False),
-        ("ptq", "squared_relu", False, False),
-        ("ptq", "swiglu", False, False),
-        ("ptq", "swiglu", True, False),
-        ("ptq", "swiglu", False, True),
+        ("gptq", "squared_relu", False, False, "sharded"),
+        ("gptq", "swiglu", False, False, "sharded"),
+        ("ptq", "squared_relu", False, False, "sharded"),
+        ("ptq", "swiglu", False, False, "sharded"),
+        ("ptq", "swiglu", True, False, "sharded"),
+        ("ptq", "swiglu", False, True, "sharded"),
+        # Pinned row-parallel linear_fc2 and gated linear_fc1, through Megatron-Bridge's loader.
+        ("ptq", "swiglu", False, False, "mbridge"),
     ],
 )
 def test_ggml_payload_tp_reshard(
-    dist_workers_size_2, tmp_path, preparation, activation_func, moe, sequential
+    dist_workers_size_2, tmp_path, preparation, activation_func, moe, sequential, loader
 ):
     """GGML pins and effective weights quantized at TP=2 reload at TP=1."""
+    if loader == "mbridge":
+        pytest.importorskip("megatron.bridge")
     dist_workers_size_2.run(
         partial(
-            _test_ggml_payload_tp_reshard, tmp_path, preparation, activation_func, moe, sequential
+            _test_ggml_payload_tp_reshard,
+            tmp_path,
+            preparation,
+            activation_func,
+            moe,
+            sequential,
+            loader,
         )
     )
 
@@ -2183,6 +2199,11 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
             (other,) = load_modelopt_megatron_checkpoint([_create_rc0_target(size)], str(tmp_path))
             read_megatron_checkpoint_layout([target, other], str(tmp_path / "weights"))
             assert _rc0_layout_noted([target, other])
+            # Another read that rejects its checkpoint leaves this one's layout for the load: its
+            # discovery plan consumes no pending layout.
+            with pytest.raises(ValueError, match="no buffers for"):
+                read_megatron_checkpoint_layout([target, unpinned], str(tmp_path / "weights"))
+            assert _rc0_layout_noted([target, other])
             target = load_distributed_checkpoint(tmp_path / "weights" / "iter_0000001", target)
         else:
             # Into a converted model, the restore only reads the layout: it loads no state.
@@ -2219,6 +2240,30 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
         finally:
             _MegatronParallelLinear.modelopt_read_checkpoint_layout = reader
     if loader == "sharded":
+        # A plan that fails before reaching every gated linear_fc1 (here the last layer's) leaves
+        # those set to the checkpoint's layout: the next save writes their real pins in it, marked
+        # as such, so the saved checkpoint loads as it was held.
+        restore_sharded_modelopt_state([target], tmp_path)
+        last_mlp = target.decoder.layers[-1].mlp
+        with (
+            patch.object(last_mlp, "sharded_state_dict", side_effect=RuntimeError("plan")),
+            pytest.raises(RuntimeError, match="plan"),
+        ):
+            target.sharded_state_dict()
+        assert last_mlp.linear_fc1._legacy_ggml_pin_layout
+        assert not target.decoder.layers[0].mlp.linear_fc1._legacy_ggml_pin_layout
+        held = _pinned_effective_weights(target)
+        partial_plan = tmp_path / "partial_plan"
+        partial_plan.mkdir(exist_ok=True)
+        save_distributed_checkpoint(partial_plan, target)
+        save_sharded_modelopt_state([target], partial_plan)
+        reloaded = _create_rc0_target(size)
+        restore_sharded_modelopt_state([reloaded], partial_plan)
+        reloaded = load_distributed_checkpoint(partial_plan, reloaded)
+        restored = _pinned_effective_weights(reloaded)
+        assert restored.keys() == held.keys()
+        for name, weight in held.items():
+            assert torch.equal(restored[name], weight), name
         # A weight load that fails after its plan is built leaves the model saving its own pins in
         # its own layout: saved right after, it loads at another TP size, e.g. TP=1 to export it.
         restore_sharded_modelopt_state([target], tmp_path)
@@ -2256,6 +2301,59 @@ def test_ggml_rc0_pin_layout_same_tp(dist_workers_size_2, tmp_path, loader):
     if loader == "mbridge":
         pytest.importorskip("megatron.bridge")
     dist_workers_size_2.run(partial(_test_ggml_rc0_pin_layout_same_tp, tmp_path, loader))
+
+
+def _test_ggml_rc0_shared_expert_pins(tmp_path, rank, size):
+    initialize_for_megatron(
+        tensor_model_parallel_size=size, expert_tensor_parallel_size=size, seed=SEED
+    )
+
+    def create_shared_expert():
+        model = _gpt_model_provider(
+            tp_size=size,
+            hidden_size=512,
+            activation_func="swiglu",
+            num_moe_experts=2,
+            moe_grouped_gemm=True,
+            etp_size=size,
+            transformer_impl="transformer_engine",
+            moe_shared_expert_intermediate_size=512,
+        )
+        config = _iq2_xs_config("ptq")
+        # The shared expert's gated linear_fc1 is the one whose pins matter here.
+        config["quant_cfg"].append({"quantizer_name": "*mlp.experts.*", "enable": False})
+        mtq.quantize(model, config, get_forward(model))
+        mtq.initialize_qdq_weights(model)
+        return model.decoder.layers[0].mlp.shared_experts
+
+    def plan(shared):
+        # As a caller that plans the shared expert without singleton_local_shards (in a converted
+        # MoE layer, the experts' plan sets it on the metadata the shared expert gets).
+        return shared.sharded_state_dict(metadata={"singleton_local_shards": False})
+
+    with _saving_like_modelopt_0_49_0rc0():
+        source = create_shared_expert()
+        saved_state = mtq_megatron.quant_module_get_extra_state(source.linear_fc1)
+        dist_checkpointing.save(plan(source), tmp_path)
+    expected = _pinned_effective_weights(source)
+    assert "linear_fc1" in expected
+    # Its pins in this layout take their own gate and up keys anyway, never 0.49.0rc0's (same
+    # global shape, other row order): a load that skips reading the layout fails, not misplacing
+    # their rows.
+    target = create_shared_expert()
+    with pytest.raises(BaseException, match=r"_ggml_pinned\w*_[wv]\b"):
+        dist_checkpointing.load(plan(target), tmp_path)
+    target.linear_fc1.modelopt_read_checkpoint_layout(saved_state)
+    target.load_state_dict(dist_checkpointing.load(plan(target), tmp_path))
+    restored = _pinned_effective_weights(target)
+    assert restored.keys() == expected.keys()
+    for name, weight in expected.items():
+        assert torch.equal(restored[name], weight), name
+
+
+def test_ggml_rc0_shared_expert_pins(dist_workers_size_2, tmp_path):
+    """A shared expert's 0.49.0rc0 pins never load misplaced, whatever ``singleton_local_shards``."""
+    dist_workers_size_2.run(partial(_test_ggml_rc0_shared_expert_pins, tmp_path))
 
 
 def _test_quantized_checkpoint_into_a_sparsified_model(tmp_path, rank, size):
@@ -2624,6 +2722,27 @@ def _test_ggml_expert_pins_at_another_ep(tmp_path, save_ep, rank, size):
         ValueError if holds_sources else (ValueError, RuntimeError), match="no buffers for"
     ):
         restore_sharded_modelopt_state([converted], tmp_path)
+    # A non-first expert whose extra state isn't ModelOpt's (here on one rank) is rejected, not given
+    # the first's: restoring and reading a converted model's layout, every rank raises.
+    mcore_dist_checkpointing = sys.modules[restore_sharded_modelopt_state.__module__]
+    fetch = mcore_dist_checkpointing._load_sharded_extra_state
+
+    def with_bad_second_expert(*args, **kwargs):
+        state = fetch(*args, **kwargs)
+        for key in state:
+            if rank == 0 and key.endswith("linear_fc1._extra_state1"):
+                state[key] = torch.frombuffer(bytearray(b"not ModelOpt's"), dtype=torch.uint8)
+        return state
+
+    for pinned_sources in (None, True):
+        model = create_model(load_ep, pinned_sources=pinned_sources)
+        with (
+            patch.object(
+                mcore_dist_checkpointing, "_load_sharded_extra_state", with_bad_second_expert
+            ),
+            pytest.raises(ValueError if rank == 0 else RuntimeError, match="local expert 1"),
+        ):
+            restore_sharded_modelopt_state([model], tmp_path)
 
 
 @pytest.mark.parametrize("save_ep", [1, 2])
