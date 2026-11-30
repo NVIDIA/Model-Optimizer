@@ -637,7 +637,7 @@ def _v41_weighted_dispatch_job(rank, world_size, *, prepare_only=False):
                 actual = local(inputs, indices[rows], routing)
                 error = None
                 try:
-                    assert actual.dtype == torch.float32
+                    assert actual.dtype == torch.float32, f"Rank {rank} returned {actual.dtype}"
                     torch.testing.assert_close(
                         actual, expected.detach()[rows], rtol=1e-5, atol=2e-6
                     )
@@ -645,7 +645,7 @@ def _v41_weighted_dispatch_job(rank, world_size, *, prepare_only=False):
                     error = str(exc)
                 errors = [None] * world_size
                 torch.distributed.all_gather_object(errors, error)
-                assert not any(errors), errors
+                assert all(error is None for error in errors), errors
                 (actual * upstream[rows]).sum().backward()
                 grad_rtol, grad_atol = (1e-5, 2e-6) if dtype == torch.float32 else (0.03, 0.004)
                 # Separate BF16 gate/up projections round their input gradients before adding;
@@ -671,7 +671,7 @@ def _v41_weighted_dispatch_job(rank, world_size, *, prepare_only=False):
                     error = str(exc)
                 errors = [None] * world_size
                 torch.distributed.all_gather_object(errors, error)
-                assert not any(errors), errors
+                assert all(error is None for error in errors), errors
 
 
 @pytest.fixture
