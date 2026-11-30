@@ -388,6 +388,7 @@ def _read_checkpoint_layout(
         # Each module of this model where the checkpoint saves GGML pins must read them, or the
         # weight load has nowhere to put them.
         planned = set()
+        unreadable = set()
         layouts: dict[str, Any] = {}
         for model, extra_state_dict, model_shards in zip(models, extra_state_dicts, shards):
             for name, module in model.named_modules():
@@ -406,8 +407,9 @@ def _read_checkpoint_layout(
                 held.update(checkpoint_keys)
                 read_layout = getattr(module, "modelopt_read_checkpoint_layout", None)
                 if not callable(read_layout):
-                    if pinned_here := sorted(checkpoint_keys & pinned):
-                        raise no_quantizer_for(", ".join(pinned_here))
+                    # Raised after the loop unless the module it wraps (e.g. a LoRA's ``to_wrap``,
+                    # under the same checkpoint key) reads them.
+                    unreadable |= checkpoint_keys & pinned
                     # Reported too: a peer holding the same checkpoint object that reads a layout
                     # disagrees with it (e.g. a replica this rank doesn't convert).
                     layouts.setdefault(_checkpoint_object(model_shards[key]), "no reader")
@@ -448,6 +450,8 @@ def _read_checkpoint_layout(
                 layouts[_checkpoint_object(model_shards[key])] = layout
                 # Applying notes the layout the check decided: nothing is decoded again.
                 readers.append(partial(module.modelopt_apply_checkpoint_layout, layout))
+        if pinned_here := sorted(unreadable - planned):
+            raise no_quantizer_for(", ".join(pinned_here))
         # A module the weight load plans but whose extra state it doesn't (e.g. an output head
         # whose quantizers are all disabled) has no quantizer for its saved pins either.
         if unplanned := pinned - planned:
