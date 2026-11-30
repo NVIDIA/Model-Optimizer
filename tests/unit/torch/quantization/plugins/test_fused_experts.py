@@ -39,6 +39,7 @@ pytest.importorskip("transformers")
 
 import transformers
 from _test_utils.torch.quantization.tied_modules import tie_fused_experts_3d_params
+from _test_utils.torch.transformers_models import get_tiny_nemotron_h
 from transformers import PretrainedConfig, Qwen3MoeConfig
 from transformers.integrations.finegrained_fp8 import FP8Experts
 from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeExperts
@@ -1104,9 +1105,9 @@ class TestExportFusedExperts:
                 QuantModuleRegistry.unregister(expert_type)
 
     @pytest.mark.parametrize("fmt", ["w4a8_awq", "int4_awq"])
-    def test_int4_experts_do_not_promise_a_pre_quant_scale(self, fmt):
-        """AWQ-family algorithms skip fused experts, so INT4 / W4A8 experts carry no
-        pre_quant_scale; the config must not promise one."""
+    def test_int4_experts_promise_a_pre_quant_scale_only_with_one(self, fmt):
+        """INT4 / W4A8 experts AWQ did not search carry no pre_quant_scale, so the config must
+        not promise one; AWQ's scale on the experts' shared input is written, so it must."""
         model = _TinyMoEModel()
         expert_type = type(model.moe.experts)
         if QuantModuleRegistry.get(expert_type) is not None:
@@ -1135,14 +1136,10 @@ class TestExportFusedExperts:
             assert config["quant_algo"] == fmt.upper().replace("INT4", "W4A16")
             assert config["pre_quant_scale"] is False
 
-            # The exporter does not write a scale for fused experts, even if an input quantizer
-            # held one, so the config still must not promise it.
-            for input_q, dim in (
-                (experts.gate_up_proj_input_quantizer, HIDDEN_DIM),
-                (experts.down_proj_input_quantizer, INTERMEDIATE_DIM),
-            ):
-                input_q.register_buffer("_pre_quant_scale", torch.ones(dim))
-            assert get_quant_config(model)["quantization"]["pre_quant_scale"] is False
+            experts.gate_up_proj_input_quantizer.register_buffer(
+                "_pre_quant_scale", torch.ones(HIDDEN_DIM)
+            )
+            assert get_quant_config(model)["quantization"]["pre_quant_scale"] is True
         finally:
             if QuantModuleRegistry.get(expert_type) is not None:
                 QuantModuleRegistry.unregister(expert_type)
@@ -1514,15 +1511,16 @@ class TestFusedExpertsCalibration:
     @pytest.mark.parametrize(
         ("cfg_name", "warns"),
         [
-            ("INT4_AWQ_CFG", True),
-            ("W4A8_AWQ_BETA_CFG", True),
+            ("INT4_AWQ_CFG", False),
+            ("W4A8_AWQ_BETA_CFG", False),
             ("INT8_SMOOTHQUANT_CFG", True),
             ("FP8_DEFAULT_CFG", False),
         ],
     )
     def test_linear_layer_algorithms_warn_when_skipping_fused_experts(self, cfg_name, warns):
-        """AWQ, SmoothQuant and SVDQuant only process 2-D linears, so on fused experts they are a
-        silent no-op (the experts keep max calibration): warn, except for FP8 experts."""
+        """SmoothQuant and SVDQuant only process 2-D linears, so on fused experts they are a
+        silent no-op (the experts keep max calibration): warn, except for FP8 experts. AWQ-lite
+        searches the experts itself."""
         model = _TinyMoEModel()
         expert_type = type(model.moe.experts)
         self._cleanup_registry(expert_type)
@@ -1544,12 +1542,64 @@ class TestFusedExpertsCalibration:
             skipped = [w for w in caught if "does not apply to fused MoE experts" in str(w.message)]
             assert bool(skipped) == warns
             if warns:  # the message names the algorithm that ran
-                expected = "smoothquant" if "SMOOTHQUANT" in cfg_name else "awq"
-                assert expected in str(skipped[0].message)
+                assert "smoothquant" in str(skipped[0].message)
+            searched = "AWQ" in cfg_name
+            assert (model.moe.experts.gate_up_proj_input_quantizer.pre_quant_scale is not None) == (
+                searched
+            )
             # The experts still get their max-calibrated amax.
             assert model.moe.experts.gate_up_proj_weight_quantizers[0].amax is not None
         finally:
             self._cleanup_registry(expert_type)
+
+    @pytest.mark.parametrize("layout", ["gated-eager", "gated-grouped_mm", "relu2-nemotron_h"])
+    def test_awq_lite_searches_fused_experts(self, layout):
+        """AWQ-lite gives the experts one first-projection scale, on their shared input, and folds
+        each expert's down_proj scale into its up rows, so the full-precision experts compute what
+        they did. An expert no token reached keeps down_proj as it was, and one warning names it."""
+        torch.manual_seed(0)
+        if layout == "relu2-nemotron_h":  # non-gated, ReLU²: the fold takes s ** (1/2)
+            model = get_tiny_nemotron_h(dtype=torch.float32)
+            experts = next(m for n, m in model.named_modules() if n.endswith("mixer.experts"))
+        else:
+            if layout.endswith("grouped_mm") and not HAS_GROUPED_MM:
+                pytest.skip("transformers without the grouped_mm backend")
+            model = _GroupedMoEModel(layout.split("-")[1])
+            experts = model.moe.experts
+        reference = copy.deepcopy(experts)
+        num_experts, hidden = experts.num_experts, experts.down_proj.shape[1]
+        cold = num_experts - 1
+        tokens = torch.randn(8, hidden)
+        # Every expert but the last, two per token.
+        top_k_index = torch.arange(16).reshape(8, 2) % cold
+        top_k_weights = torch.full((8, 2), 0.5)
+
+        quant_cfg = copy.deepcopy(mtq.INT4_AWQ_CFG)
+        for entry in quant_cfg["quant_cfg"]:
+            if isinstance(entry.get("cfg"), dict) and "block_sizes" in entry["cfg"]:
+                entry["cfg"]["block_sizes"] = {**entry["cfg"]["block_sizes"], -1: 16}
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            mtq.quantize(model, quant_cfg, lambda _: experts(tokens, top_k_index, top_k_weights))
+
+        first = experts._first_proj_attr
+        assert getattr(experts, f"{first}_input_quantizer").pre_quant_scale is not None
+        assert experts.down_proj_input_quantizer.pre_quant_scale is None
+        assert torch.equal(experts.down_proj[cold], reference.down_proj[cold])
+        assert not torch.equal(experts.down_proj[0], reference.down_proj[0])
+        unreached = [str(w.message) for w in caught if "did not reach" in str(w.message)]
+        assert len(unreached) == 1
+        assert f"experts [{cold}]" in unreached[0]
+
+        mtq.disable_quantizer(experts, "*weight_quantizer*")
+        index = torch.arange(num_experts)[:, None]
+        x = torch.randn(num_experts, hidden)
+        torch.testing.assert_close(
+            experts(x, index, torch.ones(num_experts, 1)),
+            reference(x, index, torch.ones(num_experts, 1)),
+            rtol=1e-4,
+            atol=1e-5,
+        )
 
     def test_calibration_populates_all_expert_quantizers(self):
         """After PTQ, every input/weight quantizer on the fused-experts module has amax set."""

@@ -13,9 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
+
 import pytest
 import torch
-from _test_utils.torch.transformers_models import get_tiny_llama, get_tiny_qwen3_moe
+from _test_utils.torch.transformers_models import (
+    get_tiny_llama,
+    get_tiny_nemotron_h,
+    get_tiny_qwen3_moe,
+)
 
 import modelopt.torch.quantization as mtq
 from modelopt.torch.export.quant_utils import fuse_prequant_to_linear
@@ -183,3 +189,32 @@ def test_pattern_fuse_prequant_moe(quant_config):
     assert torch.allclose(
         output_before_fuse.logits, output_after_fuse.logits, rtol=1e-1, atol=5e-1
     ), "Output should be similar before and after Qwen3 MoE fusion"
+
+
+@pytest.mark.parametrize("quant_config", [mtq.INT4_AWQ_CFG, mtq.NVFP4_AWQ_LITE_CFG])
+def test_fuse_prequant_relu2_mlp(quant_config):
+    """With no per-model rule, a ReLU² MLP's down_proj scale folds into up_proj as its square root,
+    and Mamba's out_proj, fed through a non-homogeneous path, keeps its scale."""
+    quant_config = copy.deepcopy(quant_config)
+    for entry in quant_config["quant_cfg"]:
+        if (
+            isinstance(entry.get("cfg"), dict)
+            and entry["cfg"].get("block_sizes", {}).get(-1) == 128
+        ):
+            entry["cfg"]["block_sizes"] = {**entry["cfg"]["block_sizes"], -1: 16}
+    model = get_tiny_nemotron_h(dtype=torch.float32).to("cuda")
+    dummy_input = torch.randint(0, 32, (1, 16), device="cuda")
+    mtq.quantize(model, quant_config, lambda m: m(dummy_input))
+    model.eval()
+    with torch.no_grad():
+        output_before_fuse = model(dummy_input).logits
+
+    fuse_prequant_to_linear(model)
+
+    down_proj = model.model.layers[1].mixer.shared_experts.down_proj
+    assert getattr(down_proj, "fused_with_prequant", False)
+    assert down_proj.input_quantizer.pre_quant_scale is None
+    assert model.model.layers[0].mixer.out_proj.input_quantizer.pre_quant_scale is not None
+    with torch.no_grad():
+        output_after_fuse = model(dummy_input).logits
+    assert torch.allclose(output_before_fuse, output_after_fuse, rtol=1e-1, atol=5e-1)
