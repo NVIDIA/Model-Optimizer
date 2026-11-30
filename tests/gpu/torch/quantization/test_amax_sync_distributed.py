@@ -20,13 +20,17 @@ NCCL shows is where a rank with no amax puts the zero it contributes: on the col
 device.
 """
 
+from datetime import timedelta
+
 import pytest
 import torch
 import torch.distributed as dist
 
+import modelopt.torch.quantization as mtq
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
+from modelopt.torch.quantization.model_calib import max_calibrate
 from modelopt.torch.quantization.nn.modules.tensor_quantizer import TensorQuantizer
-from modelopt.torch.utils.distributed import DistributedProcessGroup
+from modelopt.torch.utils.distributed import DistributedProcessGroup, ParallelState
 
 
 def _per_tensor_job(rank, size, calibrated):
@@ -45,3 +49,53 @@ def _per_tensor_job(rank, size, calibrated):
 def test_per_tensor_amax_survives_uneven_calibration(need_2_gpus, dist_workers, calibrated):
     """A module only some ranks' batches reached. With one GPU no rank lacks the amax."""
     dist_workers.run(_per_tensor_job, calibrated=calibrated)
+
+
+_PER_CHANNEL_INPUT_CFG = {
+    "quant_cfg": [
+        {"quantizer_name": "*", "enable": False},
+        {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}},
+        {"quantizer_name": "*input_quantizer", "cfg": {"num_bits": 8, "axis": -1}},
+    ],
+    "algorithm": "max",
+}
+
+
+def _uneven_expert_input_amax_job(rank, size):
+    # Experts expert-parallel over rows of two ranks and data-parallel down the columns, a dense layer
+    # data-parallel over every rank: gloo groups that time out, so a rank left waiting fails.
+    timeout = timedelta(seconds=10)
+    rows = [dist.new_group([r, r + 1], backend="gloo", timeout=timeout) for r in range(0, size, 2)]
+    columns = [
+        dist.new_group(list(range(c, size, 2)), backend="gloo", timeout=timeout) for c in range(2)
+    ]
+    world = dist.new_group(backend="gloo", timeout=timeout)
+    try:
+        model = torch.nn.Sequential(torch.nn.Linear(16, 16), torch.nn.Linear(16, 16))
+        mtq.quantize(model, _PER_CHANNEL_INPUT_CFG, forward_loop=None)
+        dense, experts = model
+        dense._parallel_state = ParallelState(data_parallel_group=world)
+        experts._parallel_state = ParallelState(
+            data_parallel_group=columns[rank % 2], expert_model_parallel_group=rows[rank // 2]
+        )
+        experts._share_input_amax_across_ep = True
+
+        def forward_loop(model):  # routing gave rank 1's experts no tokens
+            dense(torch.ones(2, 16))
+            if rank != 1:
+                experts(torch.ones(2, 16))
+
+        with pytest.raises(RuntimeError, match="unevenly-calibrated"):
+            max_calibrate(model, forward_loop)
+    finally:
+        for group in (*rows, *columns, world):
+            dist.destroy_process_group(group)
+
+
+def test_expert_input_amax_one_row_lacks_fails_every_row(need_4_gpus, dist_workers):
+    """Rank 1's experts got no tokens, so its row refuses sharing their per-channel input amax: every
+    rank raises, not just that row, whose peers in the other rows would wait for it in the sync of
+    the dense layer's amax."""
+    if dist_workers.world_size % 2:
+        pytest.skip("rows of two ranks need an even number of GPUs")
+    dist_workers.run(_uneven_expert_input_amax_job)

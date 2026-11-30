@@ -43,7 +43,13 @@ from modelopt.torch.quantization.utils.layerwise_calib import (
     _reconcile_export_with_resume,
 )
 from modelopt.torch.utils import clear_cuda_cache, print_rank_0, warn_rank_0
-from modelopt.torch.utils.distributed import DistributedProcessGroup, ParallelState, is_master
+from modelopt.torch.utils.distributed import (
+    DistributedProcessGroup,
+    ParallelState,
+    all_reduce,
+    is_distributed_run,
+    is_master,
+)
 from modelopt.torch.utils.distributed import is_initialized as dist_is_initialized
 from modelopt.torch.utils.distributed import size as dist_size
 from modelopt.torch.utils.network import bind_forward_method, unpatch_forward_method
@@ -516,12 +522,16 @@ def max_calibrate(
     # quantizers only, as expert weight shards differ per rank. Runs before the completeness check
     # below, and only for modules that opt in (``_share_input_amax_across_ep``): Megatron's experts
     # keep main's check-then-sync.
-    for name, module in model.named_modules():
-        if (
-            isinstance(module, QuantModule)
-            and getattr(module, "_share_input_amax_across_ep", False)
-            and _has_expert_parallelism(module)
-        ):
+    sharing = [
+        module
+        for module in model.modules()
+        if isinstance(module, QuantModule)
+        and getattr(module, "_share_input_amax_across_ep", False)
+        and _has_expert_parallelism(module)
+    ]
+
+    def share_expert_input_amax() -> None:
+        for module in sharing:
             assert module.parallel_state is not None  # _has_expert_parallelism checked it
             ep_group = module.parallel_state.expert_model_parallel_group
             device = _quantizer_state_device(module)
@@ -533,6 +543,14 @@ def max_calibrate(
                         # all_reduce, which NCCL hangs on rather than reporting.
                         if leaf.is_enabled:
                             leaf.sync_amax_across_distributed_group(ep_group, device)
+
+    # A group's refusal, of a per-channel scale some of its ranks lack after routing gave their experts
+    # no tokens, would leave the ranks of the other expert-parallel groups waiting in the syncs below:
+    # every rank refuses it together.
+    if sharing and is_distributed_run():
+        all_reduce("expert input amax share", share_expert_input_amax, lambda _: None)
+    else:
+        share_expert_input_amax()
 
     # Check MoE calibration completeness (after the EP input-amax share above).
     for name, module in model.named_modules():
