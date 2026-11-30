@@ -1990,6 +1990,9 @@ def _test_fsdp2_folds_a_selected_smoothquant_format(rank, size):
     torch.manual_seed(0)
     model = SimpleLinear()
     fully_shard(model, mesh=init_device_mesh("cpu", (size,)))
+    unfolded = {
+        name: weight.full_tensor() for name, weight in model.named_parameters() if "weight" in name
+    }
     torch.manual_seed(rank)
     with bounded_collectives():
         _, state = mtq.auto_quantize(
@@ -2006,6 +2009,10 @@ def _test_fsdp2_folds_a_selected_smoothquant_format(rank, size):
     for name, module in model.named_modules():
         if name.endswith("weight_quantizer"):  # its scale folded into the weight
             assert getattr(module, "_pre_quant_scale", None) is None, name
+    # Written back to the shards, not only to the window's whole weight.
+    for name, weight in model.named_parameters():
+        if name in unfolded:
+            assert not torch.equal(weight.full_tensor(), unfolded[name]), name
 
 
 def test_fsdp2_folds_a_selected_smoothquant_format(cpu_dist_workers):
@@ -2119,7 +2126,7 @@ def _tiny_qwen3_moe(experts_implementation):
     # transformers is optional here: the tests that reach this importorskip it.
     from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
 
-    # Widths of 128, whose KV-cache KL scores stay well above float32 noise.
+    # Widths of 128, whose KL-divergence scores stay well above float32 noise.
     config = Qwen3MoeConfig(
         vocab_size=64,
         hidden_size=128,
@@ -2953,13 +2960,19 @@ def test_auto_quantize_fails_fast_on_nonfinite_gradients(bad_gradient):
         output.register_hook(lambda grad: torch.full_like(grad, bad_gradient))
         return output.sum()
 
+    every_rank_calibrates = []  # in each of the search's forwards
+
+    def forward_step(model, batch):
+        every_rank_calibrates.append(model_calib._EVERY_RANK_CALIBRATES)
+        return model(batch)
+
     with pytest.raises(RuntimeError, match="Non-finite output gradients in module") as exc_info:
         mtq.auto_quantize(
             model,
             constraints={"effective_bits": 12.0},
             quantization_formats=[mtq.INT8_DEFAULT_CFG],
             data_loader=[model.get_input()],
-            forward_step=lambda model, batch: model(batch),
+            forward_step=forward_step,
             loss_func=loss_func,
             num_calib_steps=1,
             num_score_steps=1,
@@ -2968,6 +2981,10 @@ def test_auto_quantize_fails_fast_on_nonfinite_gradients(bad_gradient):
     assert "torch.backends.cuda.enable_cudnn_sdp(False)" in str(exc_info.value)
     assert torch.backends.cuda.cudnn_sdp_enabled() == original_cudnn
     assert model_calib._ENABLE_FOLDING_PQS_TO_WEIGHTS  # a scoring failure hands back folding
+    # The search calibrates with every rank in step, which a group's refusal in the experts' input
+    # amax share relies on, and that ends with the search, also when it fails.
+    assert every_rank_calibrates and all(every_rank_calibrates)
+    assert not model_calib._EVERY_RANK_CALIBRATES
     assert any(
         f"module '{name}'" in str(exc_info.value)
         for name, module in model.named_modules()

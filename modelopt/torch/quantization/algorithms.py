@@ -2411,7 +2411,7 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
 
         if self.candidate_stats:
             # A cost is the model's and the format's, not the scores': recount restored ones, so a
-            # search resumed from an earlier release's checkpoint solves against today's costs.
+            # search resumed from an earlier release's checkpoint counts today's weight sizes.
             self._recount_candidate_costs()
             if self.config["verbose"]:
                 print_rank_0("AutoQuantize: Restored from checkpoint, skipping scoring")

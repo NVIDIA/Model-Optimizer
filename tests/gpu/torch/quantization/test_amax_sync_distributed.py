@@ -13,11 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Amax synchronization over NCCL.
+"""Amax synchronization over NCCL, and over more ranks than the CPU pool's two.
 
 What the sync decides is tested on gloo, in tests/unit/torch/quantization/test_dist.py. What only
 NCCL shows is where a rank with no amax puts the zero it contributes: on the collective's CUDA
-device.
+device. The expert input amax tests sync over gloo groups too, but need two pairs of ranks.
 """
 
 from datetime import timedelta
@@ -93,7 +93,11 @@ def _uneven_expert_input_amax_job(rank, size):
                 experts(torch.ones(2, 16))
 
         # Every rank calibrates in step, as in the AutoQuantize search.
-        with pytest.raises(RuntimeError, match="unevenly-calibrated"), _every_rank_calibrating():
+        with (
+            bounded_collectives(seconds=60),
+            pytest.raises(RuntimeError, match="unevenly-calibrated"),
+            _every_rank_calibrating(),
+        ):
             max_calibrate(model, forward_loop)
     finally:
         for group in (*rows, *columns, world):

@@ -555,12 +555,12 @@ class AutoQuantizeAumannShapleySearcher(_AutoQuantizeBackwardScoringSearcher):
         return DistributedProcessGroup(None) if is_ep else None
 
     def _reduce_loss_scalar(self, value: float) -> float:
-        """Reduce a loss scalar over the data-parallel group."""
+        """Sum a loss scalar over the ranks scoring other batches: every rank's under expert parallelism."""
         if (world := self._expert_parallel_world()) is not None:
             return DistributedProcessGroup.get_dist_syncd_obj(value, [world], sum)
-        # A loss scalar is sharded over DP (disjoint batches) and, only when the loss itself
-        # is vocab-sharded, over TP; it is REPLICATED across EP ranks (unlike per-module
-        # importances, which get_score sums over all three groups).
+        # Without an expert-parallel plan, a loss scalar is sharded over DP (disjoint batches) and,
+        # only when the loss itself is vocab-sharded, over TP; it is REPLICATED across Megatron's EP
+        # ranks (unlike per-module importances, which get_score sums over all three groups).
         module = self._any_score_parallel_module()
         if module is None:
             return value
@@ -574,7 +574,7 @@ class AutoQuantizeAumannShapleySearcher(_AutoQuantizeBackwardScoringSearcher):
         )
 
     def _reduce_token_count(self, count: int) -> int:
-        """Reduce a token count over the data-parallel group."""
+        """Sum a token count over the ranks scoring other batches: every rank's under expert parallelism."""
         if (world := self._expert_parallel_world()) is not None:
             return DistributedProcessGroup.get_dist_syncd_obj(count, [world], sum)
         module = self._any_score_parallel_module()
