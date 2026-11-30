@@ -2492,14 +2492,13 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
             children.clear()
             children.update(reordered)
     elif fault.startswith("global_expert_count"):
-        if fault.endswith(
-            "plain_shards"
-        ):  # every rank's own experts, as loads before 5.16 keep them
+        # Every rank's own experts plain, as loads before 5.16 keep them.
+        if fault.endswith("plain_shards"):
             for layer in model.model.layers:
                 for attr in ("gate_up_proj", "down_proj"):
                     weight = getattr(layer.mlp.experts, attr)
                     setattr(layer.mlp.experts, attr, torch.nn.Parameter(weight.to_local()))
-        if rank == 0:  # counting every rank's experts as its own
+        if rank == 0 or fault.endswith("every_rank"):  # counting every rank's experts as its own
             experts.num_experts *= size
     elif fault == "count_unlike_peers":  # plain experts, as loads before 5.16 keep them
         for attr in ("gate_up_proj", "down_proj"):
@@ -2541,6 +2540,8 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
         error, match = ValueError, "different distribution plans"
     elif fault == "count_unlike_peers":
         error, match = ValueError, "different numbers of their routed experts"
+    elif fault == "global_expert_count_on_every_rank":  # alike across the ranks, each refuses it
+        error, match = ValueError, "experts on this rank, but its gate_up_proj holds"
     elif rank == 1:
         error, match = RuntimeError, "rank 0 failed to compute"
     elif fault == "no_mesh":
@@ -2590,6 +2591,7 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
         "expert_on_another_dim",
         "global_expert_count",
         "global_expert_count_on_plain_shards",
+        "global_expert_count_on_every_rank",
         "count_unlike_peers",
     ],
 )
@@ -2847,34 +2849,33 @@ def test_expert_parallel_search_refuses_gptq_on_routed_experts(cpu_dist_workers,
     cpu_dist_workers.run(_test_gptq_refused_on_routed_experts, experts_as=experts_as)
 
 
-# Input scales the routed experts' tokens, [tokens, hidden], shape (per token, in static blocks),
-# which routing changes with each batch and rank, and one it does not (per channel).
+# Input scales the routed experts' tokens, [tokens, hidden], shape, which routing changes with each
+# batch and rank: kept per token, by an axis or by block sizes of None along the hidden dim, and
+# static blocks, also on a quantizer that calibrates none.
 _EXPERT_INPUT_LAYOUTS = {
     "per_token": {"axis": 0},
+    "per_token_blocks": {"block_sizes": {-1: None, "type": "dynamic"}},
     "static_blocks": {"block_sizes": {-1: 16}},
-    "per_channel": {"axis": -1},
+    "static_blocks_quantized_dynamically": {"block_sizes": {-1: 16}, "type": "dynamic"},
 }
 
 
 def _test_expert_input_scale_layout(rank, size, layout):
     register_torch_a2a()
     model = _sharded_like_the_expert_parallel_load(_tiny_qwen3_moe("torch_a2a"), size)
-    int8 = {
-        "quant_cfg": [
-            {"quantizer_name": "*", "enable": False},
-            {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}},
-            {
-                "quantizer_name": "*input_quantizer",
-                "cfg": {"num_bits": 8, **_EXPERT_INPUT_LAYOUTS[layout]},
-            },
-        ],
-        "algorithm": "max",
-    }
     # Batches of one size, whose tokens routing sends each rank's experts in other numbers.
     generator = torch.Generator().manual_seed(rank)
     batches = [torch.randint(0, 64, (2, 8), generator=generator) for _ in range(2)]
 
-    def search():
+    def search(input_layout):
+        int8 = {
+            "quant_cfg": [
+                {"quantizer_name": "*", "enable": False},
+                {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}},
+                {"quantizer_name": "*input_quantizer", "cfg": {"num_bits": 8, **input_layout}},
+            ],
+            "algorithm": "max",
+        }
         return mtq.auto_quantize(
             model,
             constraints={"effective_bits": 8.0},
@@ -2887,20 +2888,19 @@ def _test_expert_input_scale_layout(rank, size, layout):
         )
 
     with bounded_collectives():
-        if layout == "per_channel":
-            assert search()[1]["best"]["is_satisfied"]
-            return
         with pytest.raises(NotImplementedError, match="shaped by the tokens"):
-            search()
-    assert not any(isinstance(module, TensorQuantizer) for module in model.modules())
+            search(_EXPERT_INPUT_LAYOUTS[layout])
+        assert not any(isinstance(module, TensorQuantizer) for module in model.modules())
+        # The same model searched again, per channel, a fixed width the tokens do not shape.
+        assert search({"axis": -1})[1]["best"]["is_satisfied"]
 
 
 @pytest.mark.parametrize("layout", list(_EXPERT_INPUT_LAYOUTS))
 def test_expert_parallel_search_refuses_expert_input_scales_tokens_shape(cpu_dist_workers, layout):
     """The tokens routing sends a rank's experts change in number with each batch and rank, so a
-    static input scale kept per token or in static blocks would change shape on one rank alone:
-    every rank refuses it before any calibrates, handing back the unconverted model. A per-channel
-    scale, of a fixed width, is searched."""
+    static input scale kept per token or in static blocks would change shape on the ranks whose
+    count changed: every rank refuses it before any calibrates, handing back the unconverted model,
+    which a per-channel scale, of a fixed width, then searches."""
     transformers = pytest.importorskip("transformers")
     if Version(transformers.__version__) < Version("5.16"):
         pytest.skip("transformers' expert-parallel load shards the experts as DTensors from 5.16")

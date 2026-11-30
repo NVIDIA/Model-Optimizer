@@ -222,7 +222,7 @@ def _resolved_activation_quantizers(
 
 
 def _calibrates_amax(quantizer: TensorQuantizer) -> bool:
-    """Whether calibration loads ``quantizer``'s static scales: enabled, not pinned to a constant."""
+    """Whether ``quantizer`` is enabled and not pinned to a constant amax."""
     return (
         quantizer.is_enabled
         and not quantizer._use_constant_amax
@@ -263,20 +263,43 @@ def _refuse_static_bias_on_several_ranks(
             )
 
 
+def _shaped_by_routed_tokens(quantizer: TensorQuantizer) -> bool:
+    """Whether ``quantizer``, on a routed expert's input ``[tokens, hidden]``, follows their number.
+
+    Under expert parallelism the all-to-all hands each rank's experts as many tokens as routing sends
+    them, which changes with each batch and rank. A static scale kept along the tokens, by an axis or
+    by block sizes of ``None`` that leave them out, and static blocks, whose reshape fixes the
+    input's shape in every forward, calibrating or not, would change shape on one rank alone, which
+    raises inside the experts' forward while its peers wait in the all-to-all. Per-tensor and
+    per-channel (``axis=-1``) scales and dynamic blocks do not.
+    """
+    if not quantizer.is_enabled:
+        return False
+    blocks = quantizer.block_sizes or {}
+    sized = [key for key in blocks if isinstance(key, int)]
+    if sized and quantizer._fake_quant and all(blocks[key] is None for key in sized):
+        # The forward keeps, as its axis, the dims of [tokens, hidden] these leave out.
+        axes = tuple(dim for dim in (0, 1) if dim not in {key % 2 for key in sized})
+        static_blocks = False
+    else:
+        axes = (quantizer.axis,) if isinstance(quantizer.axis, int) else (quantizer.axis or ())
+        static_blocks = quantizer.is_static_block_quant
+    return static_blocks or (
+        _calibrates_amax(quantizer)
+        and not quantizer._dynamic
+        and any(axis % 2 == 0 for axis in axes)
+    )
+
+
 def _refuse_token_shaped_expert_scales(
     model: nn.Module,
     hparams: list["QuantRecipeHparam"],
     module_names: dict[int, str],
     fixed_recipe: "QuantRecipe | None",
 ) -> None:
-    """Refuse a static scale of the routed experts' inputs that the tokens they receive shape.
+    """Refuse, on an expert-parallel plan, routed experts' input scales the tokens they receive shape.
 
-    On an expert-parallel plan the all-to-all hands each rank's experts their tokens, ``[tokens,
-    hidden]``, as many as routing sends them, which changes with each batch and rank. A scale kept
-    per token, along an axis other than the hidden one, or in static blocks, which fix the input's
-    shape, would change shape on one rank alone, which raises inside the experts' forward while its
-    peers wait in the all-to-all. Per-tensor and per-channel (``axis=-1``) scales and dynamic blocks
-    are kept.
+    See :func:`_shaped_by_routed_tokens`.
     """
     plan = recorded_distribution_plan(model)
     if plan is None or not plan.is_expert_parallel:
@@ -285,19 +308,12 @@ def _refuse_token_shaped_expert_scales(
     for recipe, name, quantizer in _resolved_activation_quantizers(
         model, hparams, module_names, fixed_recipe
     ):
-        axis = quantizer.axis
-        axes = (axis,) if isinstance(axis, int) else tuple(axis or ())
-        if (
-            any(name.startswith(f"{module}.") for module in experts)
-            and _calibrates_amax(quantizer)
-            and not quantizer._dynamic
-            and (quantizer.is_static_block_quant or any(a not in (-1, 1) for a in axes))
-        ):
+        if any(name.startswith(f"{e}.") for e in experts) and _shaped_by_routed_tokens(quantizer):
             raise NotImplementedError(
-                f"'{recipe}' calibrates a static scale for {name} shaped by the tokens routing "
+                f"'{recipe}' quantizes {name} with a static scale shaped by the tokens routing "
                 "sends the experts, which changes with each batch and rank on an expert-parallel "
-                "model. Scale the routed experts' inputs per tensor, per channel (axis=-1) or in "
-                "dynamic blocks."
+                "model. Scale the routed experts' inputs per tensor or in dynamic blocks of a "
+                "fixed size."
             )
 
 
