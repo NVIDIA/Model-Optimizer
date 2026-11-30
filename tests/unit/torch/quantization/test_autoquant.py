@@ -2659,8 +2659,10 @@ def test_expert_parallel_search_refuses_a_static_bias_on_every_rank(cpu_dist_wor
 
 
 _STATIC_BIAS_ENTRY = _STATIC_BIAS_INT8["quant_cfg"][-1]
-# Weight-only INT8 whose input quantizers never calibrate the static bias configured for them.
-_STATIC_BIAS_NEVER_CALIBRATED = {
+# INT8 formats whose static bias no rank calibrates from its own data: one whose input quantizers'
+# entry is disabled, or whose match a later entry disables, and a weight bias, which comes from the
+# weight every replica holds alike.
+_STATIC_BIAS_OFF_THE_DATA = {
     "entry_disabled": [
         *_STATIC_BIAS_INT8["quant_cfg"][:-1],
         {**_STATIC_BIAS_ENTRY, "enable": False},
@@ -2669,20 +2671,24 @@ _STATIC_BIAS_NEVER_CALIBRATED = {
         *_STATIC_BIAS_INT8["quant_cfg"],
         {"quantizer_name": "*input_quantizer", "enable": False},
     ],
+    "weight_bias": [
+        {"quantizer_name": "*", "enable": False},
+        {
+            "quantizer_name": "*weight_quantizer",
+            "cfg": {"num_bits": 8, "axis": 0, "bias": {-1: None, "type": "static"}},
+        },
+    ],
 }
 
 
-def _test_static_bias_never_calibrated(rank, size, case):
+def _test_static_bias_off_the_data(rank, size, case):
     model = SimpleLinear()
     set_distribution_plan(model, DistributionPlan(size))
-    torch.manual_seed(rank)
-    _, search_state = mtq.auto_quantize(
+    torch.manual_seed(rank)  # the replicas' weights alike, each rank's batches its own
+    model, search_state = mtq.auto_quantize(
         model,
         constraints={"effective_bits": 8.0},
-        quantization_formats=[
-            {"quant_cfg": _STATIC_BIAS_NEVER_CALIBRATED[case], "algorithm": "max"},
-            mtq.INT8_DEFAULT_CFG,
-        ],
+        quantization_formats=[{"quant_cfg": _STATIC_BIAS_OFF_THE_DATA[case], "algorithm": "max"}],
         data_loader=[model.get_input() for _ in range(2)],
         forward_step=lambda model, batch: model(batch),
         loss_func=lambda output, data: output.sum(),
@@ -2690,13 +2696,61 @@ def _test_static_bias_never_calibrated(rank, size, case):
         num_score_steps=1,
     )
     assert search_state["best"]["is_satisfied"]
+    biases = {
+        name: module.bias_value
+        for name, module in model.named_modules()
+        if isinstance(module, TensorQuantizer) and module.is_enabled and module.bias is not None
+    }
+    assert bool(biases) == (case == "weight_bias")
+    gathered: list = [None] * size
+    torch.distributed.all_gather_object(gathered, biases)
+    assert all(
+        other.keys() == biases.keys() and all(torch.equal(other[n], biases[n]) for n in biases)
+        for other in gathered
+    )
 
 
-@pytest.mark.parametrize("case", list(_STATIC_BIAS_NEVER_CALIBRATED))
-def test_data_parallel_search_admits_a_static_bias_no_quantizer_calibrates(cpu_dist_workers, case):
-    """A static bias configured for quantizers its entry disables, or a later entry does, calibrates
-    on no rank, so a search over replicas admits it."""
-    cpu_dist_workers.run(_test_static_bias_never_calibrated, case=case)
+@pytest.mark.parametrize("case", list(_STATIC_BIAS_OFF_THE_DATA))
+def test_data_parallel_search_admits_a_static_bias_off_the_data(cpu_dist_workers, case):
+    """A static bias no rank calibrates from its own data, as its entry disables it, or a later entry
+    does, or as a weight quantizer's comes from the weight, is admitted on replicas, where the
+    selected weight biases agree."""
+    cpu_dist_workers.run(_test_static_bias_off_the_data, case=case)
+
+
+def _test_layerwise_checkpoint_refused(rank, size, directory):
+    from _test_utils.torch.transformers_models import get_tiny_llama
+
+    # Transformer layers, which layerwise calibration finds and would checkpoint.
+    model = get_tiny_llama(dtype=torch.float32)
+    input_ids = torch.randint(0, 32, (1, 8), generator=torch.Generator().manual_seed(rank))
+    layerwise = {"enable": True, "checkpoint_dir": str(directory)}
+    with pytest.raises(NotImplementedError, match="checkpoint_dir"):
+        mtq.auto_quantize(
+            model,
+            constraints={"effective_bits": 8.0},
+            quantization_formats=[
+                {
+                    "quant_cfg": mtq.INT8_DEFAULT_CFG["quant_cfg"],
+                    "algorithm": {"method": "max", "layerwise": layerwise},
+                }
+            ],
+            data_loader=[{"input_ids": input_ids, "labels": input_ids}],
+            forward_step=lambda model, batch: model(**batch),
+            loss_func=lambda output, _: output.loss,
+            num_calib_steps=1,
+            num_score_steps=1,
+        )
+    assert not any(isinstance(module, TensorQuantizer) for module in model.modules())
+
+
+def test_search_over_several_processes_refuses_a_layerwise_checkpoint_dir(
+    cpu_dist_workers, tmp_path
+):
+    """Layerwise calibration keeps a checkpoint only in one process: every rank refuses a candidate
+    setting checkpoint_dir before any converts its model."""
+    pytest.importorskip("transformers")
+    cpu_dist_workers.run(_test_layerwise_checkpoint_refused, directory=tmp_path)
 
 
 def _test_aumann_shapley_totals_over_an_expert_parallel_world(rank, size):

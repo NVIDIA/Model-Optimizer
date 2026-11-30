@@ -194,12 +194,14 @@ def _refuse_static_bias_on_several_ranks(
     module_names: dict[int, str],
     fixed_recipe: "QuantRecipe | None",
 ) -> None:
-    """Refuse a format that calibrates a static bias on a model distributed over several ranks.
+    """Refuse a static activation bias on a model distributed over several ranks.
 
-    Each rank calibrates a static bias on its own data and keeps it: nothing syncs it, and a rank
-    whose experts routing gave no tokens fails loading it alone. Read off the quantizers each format
-    resolved to, as calibration loads a static bias only for an enabled quantizer not pinned to a
-    constant amax: an entry disabled itself, or whose match a later entry disables, calibrates none.
+    Each rank calibrates an activation quantizer's static bias on its own data and keeps it: nothing
+    syncs it, and a rank whose experts routing gave no tokens fails loading it alone. A weight
+    quantizer's comes from its weight, which every rank holding the weight holds alike. Read off the
+    quantizers each format resolved to, as calibration loads a static bias only for an enabled
+    quantizer not pinned to a constant amax: an entry disabled itself, or whose match a later entry
+    disables, calibrates none.
     """
     plan = recorded_distribution_plan(model)
     if plan is None or plan.world_size == 1:
@@ -219,6 +221,11 @@ def _refuse_static_bias_on_several_ranks(
         if isinstance(quantizer, TensorQuantizer)
     ]
     for recipe, name, quantizer in found:
+        # Weight quantizers calibrate on the weight, as max calibration names them.
+        if any(
+            part.endswith(("weight_quantizer", "weight_quantizers")) for part in name.split(".")
+        ):
+            continue
         if (
             quantizer.is_enabled
             and not quantizer._use_constant_amax
@@ -228,8 +235,8 @@ def _refuse_static_bias_on_several_ranks(
         ):
             raise NotImplementedError(
                 f"'{recipe}' calibrates a static bias for {name}, which each rank keeps from its "
-                "own data, on a model distributed over several ranks. Use a dynamic bias, or "
-                "search in a single process."
+                "own data, on a model distributed over several ranks. Use a dynamic bias for "
+                "activations, or search in a single process."
             )
 
 
@@ -247,6 +254,14 @@ def _refuse_layerwise_dirs(recipe: "QuantRecipe", search_rewrites_weights: bool)
                 f"AutoQuantize candidate {recipe} sets layerwise.export_dir, whose export would "
                 "leave the model in export form before scoring. Drop export_dir and export the "
                 "searched model afterwards."
+            )
+        # Layerwise calibration keeps no checkpoint in a run of several processes, which it would
+        # refuse only once the search has converted the model.
+        if layerwise.checkpoint_dir and is_distributed_run():
+            raise NotImplementedError(
+                f"AutoQuantize candidate {recipe} sets a layerwise checkpoint_dir, which layerwise "
+                "calibration does not support in a run of several processes. Drop checkpoint_dir: "
+                "auto_quantize's own checkpoint resumes the search."
             )
         # A resume that restores the layers' weights loads them into new Parameters, which the
         # source-weight restore after a rewriting candidate's calibration does not reach.
