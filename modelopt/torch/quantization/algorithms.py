@@ -79,7 +79,7 @@ from .ggml import GGML_FORMAT_REGISTRY
 from .ggml.common import PIN_OVERRIDES_WEIGHT, drop_search_scales
 from .nn import QuantLinearConvBase, QuantModule, SequentialQuantizer, TensorQuantizer
 from .utils import enable_weight_access_and_writeback, is_quantized_linear, module_name_maps
-from .utils.core_utils import _fsdp2_sharded_alone, _group_ranks
+from .utils.core_utils import _expert_module_names, _fsdp2_sharded_alone, _group_ranks
 
 
 def _is_hf_quant_fused_experts_module(module: nn.Module) -> bool:
@@ -356,12 +356,24 @@ def _check_restorable(model: nn.Module, params: dict) -> None:
         uses[param] += 1
         if uses[param] == 1 and (span := _storage_span(param)) is not None:
             spans[span[0]].append((param, *span[1:]))
+    # Each rank's share of the routed experts an expert-parallel load shards: DTensors from
+    # transformers 5.16, plain tensors before.
+    shards = {
+        id(param)
+        for name in _expert_module_names(model)
+        for param in model.get_submodule(name).parameters()
+    }
     for param, name in params.items():
+        if id(param) in shards:
+            raise NotImplementedError(
+                f"Weight-rewriting AutoQuantize candidates do not rewrite routed experts sharded "
+                f"expert-parallel, as {name}'s are. Search them with a calibration that leaves "
+                "weights unchanged, or in a single process."
+            )
         if param.is_meta or isinstance(param, DTensor):
             raise NotImplementedError(
                 f"Weight-rewriting AutoQuantize candidates need materialized, unsharded "
-                f"weights; {name}'s are on the meta device (offloaded) or a DTensor (FSDP2, or "
-                "routed experts sharded expert-parallel from transformers 5.16)."
+                f"weights; {name}'s are on the meta device (offloaded) or a DTensor (FSDP2)."
             )
         # GPTQ and imatrix encode the stored values and the selected codes decode into their
         # dtype, so a packed or scaled weight (a native FP8 checkpoint's) is refused.

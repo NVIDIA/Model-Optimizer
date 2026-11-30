@@ -2434,8 +2434,9 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
     # Rank 0 alone handed the model without the mesh its experts are sharded over, with that mesh's
     # ranks in another order or over another communicator, with an expert projection on another
     # communicator of the same ranks, with no distribution plan recorded, with its experts naming a
-    # group of rank 0 alone as their expert-parallel group, or with an expert projection of the same
-    # size sharded on its second dim over the same mesh; or both ranks holding two layers' expert
+    # group of rank 0 alone as their expert-parallel group, with an expert projection of the same
+    # size sharded on its second dim over the same mesh, or with its experts counting every rank's
+    # experts as their own; or both ranks holding two layers' expert
     # projections over two communicators of the same ranks, the other way round or alike with the
     # layers registered in another order on rank 1; or rank 1 registering a layer's experts before
     # its attention; or rank 0 syncing an attention over another communicator of the same ranks.
@@ -2494,6 +2495,8 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
         model._device_mesh = other_mesh
     elif rank == 0 and fault == "own_ep_group":
         experts._parallel_state.expert_model_parallel_group = DistributedProcessGroup(own_group)
+    elif rank == 0 and fault == "global_expert_count":  # the DTensors' shape, every rank's experts
+        experts.num_experts *= size
     elif rank == 0:
         num_experts, rows, columns = experts.down_proj.shape
         local = experts.down_proj.to_local().reshape(num_experts, rows // size, columns)
@@ -2520,6 +2523,8 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
         error, match = RuntimeError, "carries no device mesh"
     elif fault == "reordered_mesh":
         error, match = ValueError, "expert-parallel mesh spans ranks"
+    elif fault == "global_expert_count":
+        error, match = ValueError, "experts on this rank, but its gate_up_proj holds"
     else:
         error, match = (
             NotImplementedError,
@@ -2559,6 +2564,7 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
         "no_plan",
         "own_ep_group",
         "expert_on_another_dim",
+        "global_expert_count",
     ],
 )
 @pytest.mark.parametrize("method", ["gradient"])
@@ -2759,6 +2765,59 @@ def test_search_over_several_processes_refuses_a_layerwise_checkpoint_dir(
     setting checkpoint_dir before any converts its model."""
     pytest.importorskip("transformers")
     cpu_dist_workers.run(_test_layerwise_checkpoint_refused, directory=tmp_path)
+
+
+# GPTQ rewriting every weight into GGML's q8_0, whose blocks of 32 divide the tiny MoE's widths.
+_GPTQ_Q8_0 = {
+    "quant_cfg": [
+        {"quantizer_name": "*", "enable": False},
+        {
+            "quantizer_name": "*weight_quantizer",
+            "cfg": {
+                "num_bits": "q8_0",
+                "block_sizes": {-1: 32},
+                "backend": "ggml",
+                "effective_bits": 8.5,
+            },
+        },
+    ],
+    "algorithm": {"method": "gptq", "block_size": 128},
+}
+
+
+def _test_gptq_refused_on_routed_experts(rank, size, experts_as):
+    register_torch_a2a()
+    model = _sharded_like_the_expert_parallel_load(_tiny_qwen3_moe("torch_a2a"), size)
+    if experts_as == "plain_shards":  # each rank's own experts, as the load kept them before 5.16
+        for layer in model.model.layers:
+            for attr in ("gate_up_proj", "down_proj"):
+                weight = getattr(layer.mlp.experts, attr)
+                setattr(layer.mlp.experts, attr, torch.nn.Parameter(weight.to_local()))
+    input_ids = torch.randint(0, 64, (2, 8), generator=torch.Generator().manual_seed(rank))
+    match = "routed experts sharded expert-parallel"
+    with bounded_collectives(), pytest.raises(NotImplementedError, match=match):
+        mtq.auto_quantize(
+            model,
+            constraints={"effective_bits": 16.0},
+            quantization_formats=[_GPTQ_Q8_0],
+            data_loader=[{"input_ids": input_ids, "labels": input_ids}],
+            forward_step=lambda model, batch: model(**batch),
+            loss_func=lambda output, _: output.loss,
+            num_calib_steps=1,
+            num_score_steps=1,
+        )
+    assert not any(isinstance(module, TensorQuantizer) for module in model.modules())
+
+
+@pytest.mark.parametrize("experts_as", ["dtensors", "plain_shards"])
+def test_expert_parallel_search_refuses_gptq_on_routed_experts(cpu_dist_workers, experts_as):
+    """GPTQ rewrites the weights it searches, which the routed experts of an expert-parallel load
+    hold sharded, as DTensors or, before transformers 5.16, as each rank's plain share: every rank
+    refuses it before any calibrates, handing back the unconverted model."""
+    transformers = pytest.importorskip("transformers")
+    if Version(transformers.__version__) < Version("5.16"):
+        pytest.skip("transformers' expert-parallel load shards the experts as DTensors from 5.16")
+    cpu_dist_workers.run(_test_gptq_refused_on_routed_experts, experts_as=experts_as)
 
 
 def _test_aumann_shapley_totals_over_an_expert_parallel_world(rank, size):
