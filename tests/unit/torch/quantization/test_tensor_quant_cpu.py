@@ -29,6 +29,7 @@ import yaml
 from _test_utils.torch.quantization.models import SimpleLinear
 from _test_utils.torch.quantization.tensor_quant_common import FakeTensorQuantTester
 from torch._dispatch.python import enable_python_dispatcher
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.nn.utils import parametrize
 from torch.overrides import TorchFunctionMode
 from torch.utils._python_dispatch import TorchDispatchMode
@@ -687,6 +688,12 @@ def test_preserve_quantizer_attributes_context_restores_type_and_properties():
     assert restored_states == original_states
 
 
+# Quantizers that have not calibrated, as a checkpoint restore and AutoQuantize's finalize replay
+# configure them: a calibrator that has calibrated holds tensors, so named entries on a calibrated
+# model walk it whole.
+_UNCALIBRATED_INT8_CFG = {**mtq.INT8_DEFAULT_CFG, "algorithm": None}
+
+
 @pytest.mark.parametrize(
     ("case_sensitive", "layout"),
     [
@@ -903,7 +910,7 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_in_one_walk(
         layers = (torch.nn.Linear(4, 4) for _ in range(8))
         traversal = layout == "custom-traversal"
         model = (FourBitHidingSequential if traversal else torch.nn.Sequential)(*layers)
-        model = mtq.quantize(model, mtq.INT8_DEFAULT_CFG, lambda m: m(torch.randn(2, 4)))
+        model = mtq.quantize(model, _UNCALIBRATED_INT8_CFG)
         if layout == "cached-weight":
             # A weak reference, as a GGML quantizer's packed-weight cache holds, keeps the subtree walk.
             model[0].weight_quantizer._quantizer_cache = weakref.ref(model[0].weight)
@@ -993,11 +1000,13 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_in_one_walk(
             model[8].weight_quantizer[1] = ForeignMember()
         elif layout == "parametrized":
             # A parametrization runs the caller's module as the quantizer reads its amax.
+            model[7].weight_quantizer.amax = 1.0
             parametrize.register_parametrization(
                 model[7].weight_quantizer, "_amax", torch.nn.Identity()
             )
         elif layout == "tensor-attribute":
             # Code can read what a tensor holds.
+            model[7].weight_quantizer.amax = 1.0
             model[7].weight_quantizer._amax.read = print
         elif layout == "held-tuple":
             # Or a modelopt tuple holds, here in backend arguments, which a warning can format.
@@ -1153,7 +1162,7 @@ def test_set_quantizer_by_cfg_stores_an_opaque_config_value(monkeypatch, weight_
     )
     policy = policy_class()
     model = torch.nn.Sequential(torch.nn.Linear(4, 4))
-    model = mtq.quantize(model, mtq.INT8_DEFAULT_CFG, lambda m: m(torch.randn(2, 4)))
+    model = mtq.quantize(model, _UNCALIBRATED_INT8_CFG)
     scans.clear()
     cfg = {"num_bits": 8, "backend_extra_args": {"policy": policy}}
     mtq.set_quantizer_by_cfg(model, [{"quantizer_name": weight_quantizer, "cfg": cfg}])
@@ -1171,7 +1180,7 @@ def test_set_quantizer_by_cfg_reads_an_entry_without_its_getattr():
             raise AssertionError("the entry's extra state was read")
 
     model = torch.nn.Sequential(torch.nn.Linear(4, 4))
-    model = mtq.quantize(model, mtq.INT8_DEFAULT_CFG, lambda m: m(torch.randn(2, 4)))
+    model = mtq.quantize(model, _UNCALIBRATED_INT8_CFG)
     entry = QuantizerCfgEntry(quantizer_name="0.weight_quantizer", enable=False)
     object.__setattr__(entry, "__pydantic_extra__", Extra())
     object.__delattr__(entry, "__pydantic_private__")
@@ -1185,7 +1194,7 @@ def test_set_quantizer_by_cfg_reads_each_entry_after_the_entries_before_it(late)
     stored name, is read once the entries before it have applied, as before: counting a call's
     named entries reads only the names modelopt's own entries store in a plain dict."""
     model = torch.nn.Sequential(torch.nn.Linear(4, 4))
-    model = mtq.quantize(model, mtq.INT8_DEFAULT_CFG, lambda m: m(torch.randn(2, 4)))
+    model = mtq.quantize(model, _UNCALIBRATED_INT8_CFG)
     first = {"quantizer_name": "*input_quantizer", "enable": False}
 
     if late == "no-name":
@@ -1226,7 +1235,7 @@ def test_set_quantizer_by_cfg_matches_a_filter_function_name():
     """An entry whose name is a filter function, which only an unvalidated entry can hold, matches
     the quantizers it accepts, as it did before."""
     model = torch.nn.Sequential(torch.nn.Linear(4, 4))
-    model = mtq.quantize(model, mtq.INT8_DEFAULT_CFG, lambda m: m(torch.randn(2, 4)))
+    model = mtq.quantize(model, _UNCALIBRATED_INT8_CFG)
     entry = QuantizerCfgEntry.model_construct(
         quantizer_name=lambda name: name.endswith("weight_quantizer"),
         cfg=None,
@@ -1256,7 +1265,7 @@ def test_set_quantizer_by_cfg_reads_class_namespaces_only_with_str_keys():
 
     def configured(weight_quantizer, sub_quantizer):
         model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
-        model = mtq.quantize(model, mtq.INT8_DEFAULT_CFG, lambda m: m(torch.randn(2, 4)))
+        model = mtq.quantize(model, _UNCALIBRATED_INT8_CFG)
 
         class Key(str):
             # Equal in hash to a name only the check looks up.
@@ -1293,7 +1302,7 @@ def test_set_quantizer_by_cfg_walks_a_model_the_check_cannot_read():
 
     def configured(weight_quantizer):
         model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
-        model = mtq.quantize(model, mtq.INT8_DEFAULT_CFG, lambda m: m(torch.randn(2, 4)))
+        model = mtq.quantize(model, _UNCALIBRATED_INT8_CFG)
         model._modules["2"] = object()
         with pytest.raises(AttributeError):
             mtq.set_quantizer_by_cfg(model, [{"quantizer_name": weight_quantizer, "enable": False}])
@@ -1307,7 +1316,7 @@ def test_set_quantizer_by_cfg_walks_the_model_without_pytorchs_mode_stacks(monke
     """Without PyTorch's private mode stacks the module still loads, and a call with named entries
     walks the model whole, as the check cannot see the active modes."""
     model = torch.nn.Sequential(torch.nn.Linear(4, 4))
-    model = mtq.quantize(model, mtq.INT8_DEFAULT_CFG, lambda m: m(torch.randn(2, 4)))
+    model = mtq.quantize(model, _UNCALIBRATED_INT8_CFG)
     monkeypatch.delattr(torch.utils._python_dispatch, "_get_current_dispatch_mode_stack")
     spec = importlib.util.spec_from_file_location(
         f"{quant_conversion.__package__}._without_mode_stacks", quant_conversion.__file__
@@ -1332,7 +1341,7 @@ def test_set_quantizer_by_cfg_checks_the_model_only_for_enough_named_entries(mon
     )
     named = quant_conversion._EXACT_ENTRIES_FOR_CHECK - below
     model = torch.nn.Sequential(*(torch.nn.Linear(2, 2) for _ in range(named)))
-    model = mtq.quantize(model, mtq.INT8_DEFAULT_CFG, lambda m: m(torch.randn(1, 2)))
+    model = mtq.quantize(model, _UNCALIBRATED_INT8_CFG)
     checks.clear()
     quant_cfg = [{"quantizer_name": f"{i}.weight_quantizer", "enable": False} for i in range(named)]
     mtq.set_quantizer_by_cfg(model, [{"quantizer_name": "*", "enable": True}, *quant_cfg])
@@ -1396,7 +1405,7 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_callback_shares_a_l
 
     def configured(weight_quantizer, sub_quantizer):
         model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
-        model = mtq.quantize(model, mtq.INT8_DEFAULT_CFG, lambda m: m(torch.randn(2, 4)))
+        model = mtq.quantize(model, _UNCALIBRATED_INT8_CFG)
         sub_entry = {"quantizer_name": sub_quantizer, "enable": False}
 
         def share():
@@ -1468,7 +1477,6 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_callback_shares_a_l
             cfg = {"calibrator": SharingCalibrator if nested else (SharingCalibrator, (), {})}
         elif trigger in ("hook", "function-mode", "dispatch-mode"):
             # Pinning amax registers it as a buffer, under the hook, with tensor operations.
-            del model[0].weight_quantizer._amax
             cfg = {"num_bits": 8, "axis": None, "constant_amax": 1.0}
         elif trigger == "calibrator-key":
             # Setting the axis compares the calibrator dict's keys of the same hash.
@@ -1632,7 +1640,7 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_configured_object_s
     def configured(weight_quantizer, sub_quantizer):
         nonlocal model
         model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
-        model = mtq.quantize(model, mtq.INT8_DEFAULT_CFG, lambda m: m(torch.randn(2, 4)))
+        model = mtq.quantize(model, _UNCALIBRATED_INT8_CFG)
         installed = AxisSharingCalibrator()  # what a weak reference to it constructs
         if kind in ("calibrator", "axis-property", "weakref"):
             constructor = {
@@ -1680,7 +1688,7 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_warning_formats_a_w
     def configured(output_quantizer, weight_quantizer):
         nonlocal model
         model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
-        model = mtq.quantize(model, mtq.INT8_DEFAULT_CFG, lambda m: m(torch.randn(2, 4)))
+        model = mtq.quantize(model, _UNCALIBRATED_INT8_CFG)
         referent = Referent()
         model[0].output_quantizer = SequentialQuantizer(TensorQuantizer(), TensorQuantizer())
         model[0].output_quantizer[0].backend = "formatted"
@@ -1710,7 +1718,7 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_warning_handler_sha
 
     def configured(input_quantizer, output_quantizer, weight_quantizer):
         model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
-        model = mtq.quantize(model, mtq.INT8_DEFAULT_CFG, lambda m: m(torch.randn(2, 4)))
+        model = mtq.quantize(model, _UNCALIBRATED_INT8_CFG)
         model[0].output_quantizer = SequentialQuantizer(TensorQuantizer(), TensorQuantizer())
 
         def share(*args, **kwargs):
@@ -1740,40 +1748,26 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_warning_handler_sha
     "target",
     [
         "calibrator",
-        "collected-amax",
-        "tracked-amax",
-        "from-numpy-amax",
+        "amax-storage",
+        "symbolic-size",
         "quant-func-destructor",
-        "graph-amax",
-        "object-array",
-        "retained-grad",
         "metadata-array",
-        "field-metadata-array",
+        "backend-extra-args",
     ],
 )
-def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_calibrator_finalizer_shares_a_layer(
-    target,
-):
-    """A named entry acts as its wildcard does when configuring a quantizer drops its stock
-    calibrator, or the amax only that calibrator holds, collected or tracked as the tensor a NumPy
-    array owns, or the array an MSE calibrator's initial amax keeps through torch.from_numpy, or the
-    gradient that amax kept once it stopped requiring grad, whose finalizer shares a layer, or an
-    object whose destructor does: an MSE calibrator's quant_func, what an amax's backward graph
-    keeps from a saved-tensor pack hook, or what an array a tracked calibrator keeps holds, as an
-    element or in its dtype's metadata or a field's."""
+def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_dropped_value_shares_a_layer(target):
+    """A named entry acts as its wildcard does when configuring a quantizer drops a value whose
+    finalizer shares a layer: its stock calibrator, the storage of the amax that calibrator
+    collected, a symbolic size the calibrator holds, or a tensor in the backend arguments the entry
+    overwrites. Or a value whose destructor does: an MSE calibrator's quant_func, or what an array a
+    calibrator keeps holds in its dtype's metadata."""
 
     def configured(weight_quantizer, sub_quantizer):
         model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
-        model = mtq.quantize(model, mtq.INT8_DEFAULT_CFG, lambda m: m(torch.randn(2, 4)))
+        model = mtq.quantize(model, _UNCALIBRATED_INT8_CFG)
 
         def share():
             model[1] = model[0]  # named_modules skips the second name
-
-        calibrator = model[0].weight_quantizer._calibrator
-        if target == "tracked-amax":
-            calibrator = model[0].weight_quantizer._calibrator = MaxCalibrator(track_amax=True)
-        if target in ("collected-amax", "tracked-amax"):
-            calibrator.collect(torch.randn(4, 4))
 
         class Destructs:
             def __del__(self):
@@ -1783,55 +1777,31 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_calibrator_finalize
             def __call__(self, x, amax):
                 return x
 
-        if target == "quant-func-destructor":
-            held = model[0].weight_quantizer._calibrator = MseCalibrator(
-                torch.ones(1), quant_func=QuantFunc()
-            )
-        elif target == "graph-amax":
-            # The amax's backward graph keeps what the pack hook returns, and nothing else does.
-            with torch.autograd.graph.saved_tensors_hooks(lambda t: Destructs(), lambda d: None):
-                amax = torch.ones(1, requires_grad=True).exp()
-            held = model[0].weight_quantizer._calibrator = MseCalibrator(amax)
-            del amax
-        elif target == "object-array":
-            held = model[0].weight_quantizer._calibrator = MaxCalibrator(track_amax=True)
-            held._amaxs.append(np.array([Destructs()], dtype=object))
-        elif target in ("metadata-array", "field-metadata-array"):
-            # Only the array's dtype holds the object, in its metadata or its field's.
+        quantizer = model[0].weight_quantizer
+        held = None  # what the finalizer is on; the destructor cases need none
+        if target == "calibrator":
+            held = quantizer._calibrator
+        elif target == "amax-storage":
+            # PyTorch keeps the storage's Python object while the amax holds the storage.
+            quantizer._calibrator.collect(torch.randn(4, 4))
+            held = quantizer._calibrator._calib_amax.untyped_storage()
+        elif target == "symbolic-size":
+            size = torch.Size([ShapeEnv().create_unbacked_symint()])
+            quantizer._calibrator._axis, held = size, size[0].node
+            del size
+        elif target == "quant-func-destructor":
+            quantizer._calibrator = MseCalibrator(torch.ones(1), quant_func=QuantFunc())
+        elif target == "metadata-array":
+            # Only the array's dtype holds the object, in its metadata.
+            calibrator = quantizer._calibrator = MaxCalibrator(track_amax=True)
             dtype = np.dtype(np.float32, metadata={"owner": Destructs()})
-            if target == "field-metadata-array":
-                dtype = np.dtype([("amax", dtype)])
-            held = model[0].weight_quantizer._calibrator = MaxCalibrator(track_amax=True)
-            held._amaxs.append(np.zeros(1, dtype=dtype))
-            del dtype
-        elif target == "retained-grad":
-            # backward() gave the leaf a gradient, which it keeps once it stops requiring grad.
-            amax = torch.ones(1, requires_grad=True)
-            amax.sum().backward()
-            model[0].weight_quantizer._calibrator = MseCalibrator(amax.requires_grad_(False))
-            held = amax.grad
-            del amax
-        elif target == "from-numpy-amax":
-            # The tensor's storage keeps the array alive, which nothing else holds.
-            held = np.ones(1, dtype=np.float32)
-            model[0].weight_quantizer._calibrator = MseCalibrator(torch.from_numpy(held))
-        else:
-            held = {
-                "calibrator": calibrator,
-                "collected-amax": calibrator._calib_amax,
-                # The tensor the tracked array owns, which nothing else holds.
-                "tracked-amax": getattr(calibrator, "_amaxs", [np.empty(0)])[0].base,
-            }[target]
-        # The destructor cases hold no finalizer, so only a destructor can share the layer.
-        destructs = target in (
-            "quant-func-destructor",
-            "graph-amax",
-            "object-array",
-            "metadata-array",
-            "field-metadata-array",
-        )
-        finalizer = None if destructs else weakref.finalize(held, share)
-        del calibrator, held
+            calibrator._amaxs.append(np.zeros(1, dtype=dtype))
+            del calibrator, dtype
+        elif target == "backend-extra-args":
+            held = torch.ones(1)
+            quantizer.backend_extra_args = {"scale": held}
+        finalizer = None if held is None else weakref.finalize(held, share)
+        del quantizer, held
         mtq.set_quantizer_by_cfg(
             model,
             [
@@ -1839,7 +1809,7 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_calibrator_finalize
                 {"quantizer_name": sub_quantizer, "enable": False},
             ],
         )
-        assert finalizer is None or not finalizer.alive  # replacing the calibrator ran it
+        assert finalizer is None or not finalizer.alive  # configuring dropped the value
         assert model[1] is model[0]  # the finalizer or destructor shared the layer
         return _quantizer_states(model)
 
@@ -1864,7 +1834,7 @@ def test_set_quantizer_by_cfg_hashes_no_class_a_calibrator_holds():
 
     def configured(weight_quantizer, sub_quantizer):
         model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
-        model = mtq.quantize(model, mtq.INT8_DEFAULT_CFG, lambda m: m(torch.randn(2, 4)))
+        model = mtq.quantize(model, _UNCALIBRATED_INT8_CFG)
         model[0].weight_quantizer._calibrator = MseCalibrator(torch.ones(1), quant_func=QuantFunc())
         hashes.clear()
         mtq.set_quantizer_by_cfg(
@@ -1875,33 +1845,6 @@ def test_set_quantizer_by_cfg_hashes_no_class_a_calibrator_holds():
             ],
         )
         assert not hashes
-        return _quantizer_states(model)
-
-    walked = configured("[0].weight_quantizer", "[1].weight_quantizer")
-    assert configured("0.weight_quantizer", "1.weight_quantizer") == walked
-
-
-@pytest.mark.usefixtures("check_at_the_first_named_entry")
-def test_set_quantizer_by_cfg_calls_no_method_a_calibrator_tensor_holds():
-    """The check reads a calibrator's tensors with PyTorch's own methods, never a method the tensor
-    holds as an attribute of its own; the full walk never calls it either."""
-    calls = []
-
-    def configured(weight_quantizer, sub_quantizer):
-        model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
-        model = mtq.quantize(model, mtq.INT8_DEFAULT_CFG, lambda m: m(torch.randn(2, 4)))
-        amax = torch.ones(1)
-        amax.untyped_storage = lambda: calls.append(amax) or torch.Tensor.untyped_storage(amax)
-        model[0].weight_quantizer._calibrator = MseCalibrator(amax)
-        calls.clear()
-        mtq.set_quantizer_by_cfg(
-            model,
-            [
-                {"quantizer_name": weight_quantizer, "enable": False},
-                {"quantizer_name": sub_quantizer, "enable": False},
-            ],
-        )
-        assert not calls
         return _quantizer_states(model)
 
     walked = configured("[0].weight_quantizer", "[1].weight_quantizer")

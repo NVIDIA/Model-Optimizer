@@ -289,10 +289,9 @@ _SINGULAR_QUANTIZER_ATOM_RE = re.compile(r"(?:weight|input)_quantizer$")
 # The classes, by id so that checking a value never hashes its class, of values whose use runs no
 # other code. Not a weak reference: calling one, as a calibrator's constructor, follows it, and so
 # does formatting one, as a warning formats a quantizer's backend arguments.
-_PLAIN_TYPE_IDS = frozenset(
-    map(id, (type(None), bool, int, float, str, torch.dtype, torch.device, torch.Size))
-)
-_CONTAINER_TYPES = frozenset({dict, list, tuple, set, frozenset, slice})
+_PLAIN_TYPE_IDS = frozenset(map(id, (type(None), bool, int, float, str, torch.dtype, torch.device)))
+# A torch.Size is a tuple, whose items can be symbolic integers that hold the caller's objects.
+_CONTAINER_TYPES = frozenset({dict, list, tuple, set, frozenset, slice, torch.Size})
 _CONTAINER_TYPE_IDS = frozenset(map(id, _CONTAINER_TYPES))
 # A modelopt config's metaclass, pydantic's, whose classes the scan can hash and read without running
 # other code, as it can those of type.
@@ -321,6 +320,13 @@ _UNSCANNED_QUANTIZER_STATE = frozenset(k for k in vars(nn.Module()) if "hook" in
     "_calibrator",
     "_quantizer_cache",
 }
+# The quantizer state that configuring a quantizer overwrites, and so drops: each config field's
+# attribute, under the names set_from_attribute_config stores it as, and the block sizes a forward
+# consumed. The calibrator, which configuring replaces, is checked apart.
+_OVERWRITTEN_QUANTIZER_STATE = (
+    frozenset(f"_{field}" for field in QuantizerAttributeConfig.model_fields)
+    | {"_disabled", "_dynamic", "backend", "backend_extra_args", "_consumed_block_sizes"}
+) - {"_calibrator"}
 # A call checks the model, at its first exact entry, only when it holds this many: on a model of
 # mostly quantizers the check costs about a dozen walks, more where quantizers hold more state.
 _EXACT_ENTRIES_FOR_CHECK = 64
@@ -380,23 +386,19 @@ def _slot(obj: Any, name: str) -> Any:
         return None
 
 
-def _dropping_runs_finalizers(calibrator: Any) -> bool:
-    """Whether replacing ``calibrator`` can run code as it drops it and what only it holds.
+def _dropping_runs_code(values: list[Any]) -> bool:
+    """Whether dropping ``values``, and what only they hold, can run code.
 
     Dropping an object runs a finalizer that a weak reference to it keeps, or its destructor. So the
-    calibrator must not be weakly referenced, and its state must hold only plain values, builtin
-    containers and tensors that need no grad and hold no gradient, on storage PyTorch allocated,
-    none of them weakly referenced. Anything else counts as running code: an MSE calibrator's
-    ``quant_func``, a tensor on foreign storage, such as ``torch.from_numpy``'s, a tensor that
-    requires grad, whose graph or hooks can hold the caller's objects, a gradient a tensor kept
-    after it stopped requiring grad, or a NumPy array, whose dtype's metadata can hold the caller's
-    objects and whose memory can be freed by a Python allocator. Classes are compared by id, since
-    hashing one can run its metaclass's code, and stock methods are called on the exact types,
-    never an instance's own.
+    values must hold only plain values and builtin containers, none of them weakly referenced.
+    Anything else counts as running code: a function or an object of the caller's class, such as an
+    MSE calibrator's ``quant_func``, and a tensor or a NumPy array, which can hold the caller's
+    objects where no scan reaches, as on its storage, in its autograd state or in its dtype's
+    metadata. A calibrator holds tensors once it calibrates, so configuring a calibrated model walks
+    it whole; a checkpoint restore and AutoQuantize's finalize replay configure their quantizers
+    before calibration. Classes are compared by id, since hashing one can run its metaclass's code.
     """
-    if weakref.getweakrefcount(calibrator):
-        return True
-    stack, seen = [_slot(calibrator, "__dict__")], set()
+    stack, seen = list(values), set()
     while stack:
         obj = stack.pop()
         if id(obj) in seen:
@@ -412,16 +414,6 @@ def _dropping_runs_finalizers(calibrator: Any) -> bool:
             stack.extend(obj.values())
         elif id(kind) in _CONTAINER_TYPE_IDS:
             stack.extend((obj.start, obj.stop, obj.step) if kind is slice else obj)
-        elif kind is torch.Tensor or kind is nn.Parameter:
-            # A tensor that needs no grad is a leaf, whose gradient reads without a warning.
-            if (
-                _slot(obj, "requires_grad")
-                or _slot(obj, "grad") is not None
-                or not torch.UntypedStorage.resizable(torch.Tensor.untyped_storage(obj))
-            ):
-                return True
-            # A view holds its base, which only the view may hold.
-            stack.extend((_slot(obj, "__dict__"), _slot(obj, "_base")))
         else:
             return True
     return False
@@ -544,8 +536,13 @@ def _allows_subtree_walk(model: nn.Module) -> bool:
                     and (
                         not calibrator_classes[id(calibrator_kind)][1]
                         or not _is_plain_state(_slot(calibrator, "__dict__"))
-                        or _dropping_runs_finalizers(calibrator)
+                        or weakref.getweakrefcount(calibrator)
+                        or _dropping_runs_code([_slot(calibrator, "__dict__")])
                     )
+                )
+                # And configuring it drops the values it overwrites.
+                or _dropping_runs_code(
+                    [v for k, v in state.items() if k in _OVERWRITTEN_QUANTIZER_STATE]
                 )
                 or _runs_callers_code(
                     [v for k, v in state.items() if k not in _UNSCANNED_QUANTIZER_STATE], scanned
