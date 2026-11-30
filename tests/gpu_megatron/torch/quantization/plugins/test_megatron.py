@@ -2244,6 +2244,10 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
             with pytest.raises(ValueError, match="no buffers for"):
                 read_megatron_checkpoint_layout([target, unpinned], str(tmp_path / "weights"))
             assert _rc0_layout_noted([target, other])
+            # So does ModelOpt's loader when its read rejects the checkpoint: no weight load began.
+            with pytest.raises(ValueError, match="no buffers for"):
+                load_modelopt_megatron_checkpoint([target, unpinned], str(tmp_path / "weights"))
+            assert _rc0_layout_noted([target, other])
             target = load_distributed_checkpoint(tmp_path / "weights" / "iter_0000001", target)
         else:
             # Into a converted model, the restore only reads the layout: it loads no state.
@@ -2864,14 +2868,14 @@ def _test_ggml_expert_pins_at_another_ep(tmp_path, save_ep, rank, size):
 
     def with_bad_expert(how):
         # The second expert's state missing or not ModelOpt's, or the first's native (as Transformer
-        # Engine pickles it) while the second's is ModelOpt's.
-        suffix = "_extra_state" if how == "native_first" else "_extra_state1"
+        # Engine pickles it) or missing while the second's is ModelOpt's.
+        suffix = "_extra_state" if how in ("native_first", "removed_first") else "_extra_state1"
 
         def fetch_bad(*args, **kwargs):
             states = fetch(*args, **kwargs)
             for state in states:
                 for key in [k for k in state if k.endswith(f"linear_fc1.{suffix}")]:
-                    if rank == 0 and how == "removed":
+                    if rank == 0 and how in ("removed", "removed_first"):
                         del state[key]
                     elif rank == 0:
                         payload = pickle.dumps({}) if how == "native_first" else b"not ModelOpt's"
@@ -2883,10 +2887,10 @@ def _test_ggml_expert_pins_at_another_ep(tmp_path, save_ep, rank, size):
     # Missing, as well as not ModelOpt's, whichever comes first: the sharded restore and the read
     # into a converted model require every local expert's.
     for how, pinned_sources in itertools.product(
-        ("foreign", "removed", "native_first"), (None, True)
+        ("foreign", "removed", "native_first", "removed_first"), (None, True)
     ):
         model = create_model(load_ep, pinned_sources=pinned_sources)
-        expert = 0 if how == "native_first" else 1
+        expert = 0 if how in ("native_first", "removed_first") else 1
         with (
             patch.object(
                 mcore_dist_checkpointing, "_load_sharded_extra_state", with_bad_expert(how)

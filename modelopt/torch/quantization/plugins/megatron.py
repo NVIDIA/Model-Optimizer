@@ -1158,21 +1158,19 @@ class _QuantMegatronTEGroupedLinear(_QuantTEGroupedLinear, _MegatronParallelLine
         # In the sharded extra-state restore (e.g. at another EP size), each expert takes the state
         # it was saved with (``_extra_state<i>``), which its plan requests for every local expert.
         # mto.restore()'s state dict has one _extra_state for all of them.
-        if getattr(self, "_modelopt_sharded_extra_state_restore", False) and (
-            f"{prefix}_extra_state" in state_dict
+        entries = [state_dict.get(f"{prefix}_extra_state{i or ''}") for i in range(self.num_gemms)]
+        if getattr(self, "_modelopt_sharded_extra_state_restore", False) and any(
+            entry is not None for entry in entries
         ):
-            missing = [
-                i for i in range(1, self.num_gemms) if f"{prefix}_extra_state{i}" not in state_dict
-            ]
+            # Every local expert's entry, expert 0's too.
+            missing = [i for i, entry in enumerate(entries) if entry is None]
             if missing:
                 raise ValueError(
                     f"This checkpoint has no extra state for local expert "
                     f"{', '.join(map(str, missing))} of a grouped linear, so its quantizer state "
                     "(e.g. GGML pins) can't be restored."
                 )
-            state = self._held_experts_state(
-                [state_dict.get(f"{prefix}_extra_state{i or ''}") for i in range(self.num_gemms)]
-            )
+            state = self._held_experts_state(entries)
             if state is not None:
                 buffer = io.BytesIO()
                 torch.save(state, buffer)

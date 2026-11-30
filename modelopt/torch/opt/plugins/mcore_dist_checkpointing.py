@@ -260,16 +260,21 @@ def _read_checkpoint_layout(
                 key = f"{name}._extra_state" if name else "_extra_state"
                 state = extra_state_dict.get(key)
                 read_layout = getattr(module, "modelopt_read_checkpoint_layout", None)
-                if not callable(read_layout) or not isinstance(state, torch.Tensor):
+                if not callable(read_layout):
                     continue
-                payload = state.detach().cpu().numpy().tobytes()
                 kwargs = {}
                 if getattr(module, "num_gemms", None):
                     # Grouped experts also save each expert with the extra state of the EP rank
-                    # that held it (``_extra_state<i>``).
+                    # that held it (``_extra_state<i>``). Every entry is classified, whether or not
+                    # expert 0's is there: the module rejects a mix with any ModelOpt one.
                     kwargs["expert_states"] = [
                         extra_state_dict.get(f"{key}{i or ''}") for i in range(module.num_gemms)
                     ]
+                if not isinstance(state, torch.Tensor):
+                    if not any(_is_zip(s) for s in kwargs.get("expert_states", ())):
+                        continue
+                    state = torch.empty(0, dtype=torch.uint8)
+                payload = state.detach().cpu().numpy().tobytes()
                 # Transformer Engine pickles its FP8 metadata (a pickle starts with b"\x80"), e.g.
                 # for a module ModelOpt didn't convert: no layout to read, unless another expert's
                 # is ModelOpt's (the module rejects such a mix). Older TE saved it with torch.save

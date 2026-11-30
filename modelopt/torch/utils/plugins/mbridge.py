@@ -376,32 +376,33 @@ def load_modelopt_megatron_checkpoint(
         )
         torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.MAX)
         quantized, has_quantizers = map(bool, flags.tolist())
-    try:
-        if quantized:
-            _read_checkpoint_layout(chunks, checkpoint_path, prefix="")
-        elif restore_modelopt_state:
-            quantizer_tensors = any("_quantizer." in key for key in checkpoint_keys)
-            if has_modelopt_state(megatron_path):
-                if quantizer_tensors and converted and not has_quantizers:
-                    # Megatron-Bridge's restore skips it, so the loader would ignore the quantizer
-                    # tensors, as below.
-                    raise RuntimeError(
-                        f"{megatron_path} holds quantizer tensors, but this model is already "
-                        "converted (e.g. sparsified) without quantizers, so its ModelOpt state "
-                        "can't be restored. Load the checkpoint into a model that isn't converted."
-                    )
-                load_modelopt_state(model, megatron_path)
-            elif quantizer_tensors:
-                # The quantizers cannot be rebuilt without the state, and the loader ignores the
-                # leftover amax tensors, so the model would silently load unquantized.
+    if quantized:
+        _read_checkpoint_layout(chunks, checkpoint_path, prefix="")
+    elif restore_modelopt_state:
+        quantizer_tensors = any("_quantizer." in key for key in checkpoint_keys)
+        if has_modelopt_state(megatron_path):
+            if quantizer_tensors and converted and not has_quantizers:
+                # Megatron-Bridge's restore skips it, so the loader would ignore the quantizer
+                # tensors, as below.
                 raise RuntimeError(
-                    f"{megatron_path} holds quantizer tensors but no restorable ModelOpt state. "
-                    "The state was dropped when the checkpoint was written -- re-run the step that "
-                    "produced it."
+                    f"{megatron_path} holds quantizer tensors, but this model is already "
+                    "converted (e.g. sparsified) without quantizers, so its ModelOpt state "
+                    "can't be restored. Load the checkpoint into a model that isn't converted."
                 )
+            load_modelopt_state(model, megatron_path)
+        elif quantizer_tensors:
+            # The quantizers cannot be rebuilt without the state, and the loader ignores the
+            # leftover amax tensors, so the model would silently load unquantized.
+            raise RuntimeError(
+                f"{megatron_path} holds quantizer tensors but no restorable ModelOpt state. "
+                "The state was dropped when the checkpoint was written -- re-run the step that "
+                "produced it."
+            )
+    # A rejected read keeps any layout read before it; once this call has selected one, the weight
+    # load uses it, and every rank then forgets it, whatever failed: a save writes the model's own.
+    try:
         _load_model_weights_from_checkpoint(checkpoint_path, model)
     finally:
-        # On every rank, whatever failed: a save then writes the model's own layout.
         for chunk in chunks:
             _forget_checkpoint_layout(chunk)
     return model
