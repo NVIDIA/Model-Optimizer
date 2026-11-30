@@ -1736,13 +1736,16 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_warning_handler_sha
 
 
 @pytest.mark.usefixtures("check_at_the_first_named_entry")
-@pytest.mark.parametrize("target", ["calibrator", "collected-amax", "tracked-amax"])
+@pytest.mark.parametrize(
+    "target", ["calibrator", "collected-amax", "tracked-amax", "from-numpy-amax"]
+)
 def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_calibrator_finalizer_shares_a_layer(
     target,
 ):
     """A named entry acts as its wildcard does when configuring a quantizer drops its stock
     calibrator, or the amax only that calibrator holds, collected or tracked as the tensor a NumPy
-    array owns, whose finalizer shares a layer."""
+    array owns, or the array an MSE calibrator's initial amax keeps through torch.from_numpy, whose
+    finalizer shares a layer."""
 
     def configured(weight_quantizer, sub_quantizer):
         model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
@@ -1754,14 +1757,19 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_calibrator_finalize
         calibrator = model[0].weight_quantizer._calibrator
         if target == "tracked-amax":
             calibrator = model[0].weight_quantizer._calibrator = MaxCalibrator(track_amax=True)
-        if target != "calibrator":
+        if target in ("collected-amax", "tracked-amax"):
             calibrator.collect(torch.randn(4, 4))
-        held = {
-            "calibrator": calibrator,
-            "collected-amax": calibrator._calib_amax,
-            # The tensor the tracked array owns, which nothing else holds.
-            "tracked-amax": getattr(calibrator, "_amaxs", [np.empty(0)])[0].base,
-        }[target]
+        if target == "from-numpy-amax":
+            # The tensor's storage keeps the array alive, which nothing else holds.
+            held = np.ones(1, dtype=np.float32)
+            model[0].weight_quantizer._calibrator = MseCalibrator(torch.from_numpy(held))
+        else:
+            held = {
+                "calibrator": calibrator,
+                "collected-amax": calibrator._calib_amax,
+                # The tensor the tracked array owns, which nothing else holds.
+                "tracked-amax": getattr(calibrator, "_amaxs", [np.empty(0)])[0].base,
+            }[target]
         finalizer = weakref.finalize(held, share)
         del calibrator, held
         mtq.set_quantizer_by_cfg(

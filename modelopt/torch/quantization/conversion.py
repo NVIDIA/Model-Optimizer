@@ -381,11 +381,12 @@ def _slot(obj: Any, name: str) -> Any:
         return None
 
 
-def _has_weak_references(objs: list) -> bool:
-    # Whether any of ``objs``, or what a builtin container, a tensor or a NumPy array among them
-    # holds, such as a calibrator's collected or tracked amax, is weakly referenced: dropping it runs
-    # a finalizer that a weak reference to it keeps. Classes are compared by id, as hashing one can
-    # run its metaclass's code.
+def _dropping_runs_finalizers(objs: list) -> bool:
+    # Whether dropping ``objs`` can run a finalizer: one of them, or what a builtin container, a
+    # tensor or a NumPy array among them holds, such as a calibrator's collected or tracked amax, is
+    # weakly referenced, so a weak reference can keep a finalizer, or is a tensor on storage PyTorch
+    # did not allocate, such as torch.from_numpy's, whose owner the scan cannot see. Classes are
+    # compared by id, as hashing one can run its metaclass's code.
     stack, seen = list(objs), set()
     while stack:
         obj = stack.pop()
@@ -401,6 +402,8 @@ def _has_weak_references(objs: list) -> bool:
         elif id(kind) in _CONTAINER_TYPE_IDS:
             stack.extend((obj.start, obj.stop, obj.step) if kind is slice else obj)
         elif kind is torch.Tensor or kind is nn.Parameter:
+            if not obj.untyped_storage().resizable():
+                return True
             # A view holds its base, which only the view may hold.
             stack.extend((_slot(obj, "__dict__"), _slot(obj, "_base")))
         elif kind is np.ndarray:
@@ -526,7 +529,7 @@ def _allows_subtree_walk(model: nn.Module) -> bool:
                     and (
                         not calibrator_classes[id(calibrator_kind)][1]
                         or not _is_plain_state(_slot(calibrator, "__dict__"))
-                        or _has_weak_references([calibrator, _slot(calibrator, "__dict__")])
+                        or _dropping_runs_finalizers([calibrator, _slot(calibrator, "__dict__")])
                     )
                 )
                 or _runs_callers_code(
