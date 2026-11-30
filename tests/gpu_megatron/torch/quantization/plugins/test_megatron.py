@@ -2198,16 +2198,6 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
         for name, weight in expected.items():
             assert torch.equal(restored[name], weight), name
     if loader == "mbridge":
-        # A converted model without quantizers can't take the pins, with or without their ModelOpt
-        # state: Megatron-Bridge's restore skips a converted model.
-        sparse = _gpt_model_provider(tp_size=size, hidden_size=512, activation_func="swiglu")
-        mts.sparsify(sparse, "sparse_magnitude")
-        for checkpoint, match in [
-            (tmp_path / "weights", "no restorable ModelOpt state"),
-            (tmp_path, "already converted"),
-        ]:
-            with pytest.raises(RuntimeError, match=match):
-                load_modelopt_megatron_checkpoint([sparse], str(checkpoint))
         # Every model chunk reads the layout before the weight load, also on a rank whose chunk
         # holds no quantized linear (as a pipeline stage might), which still joins its peers' read.
         loader = sys.modules[load_modelopt_megatron_checkpoint.__module__]
@@ -2266,6 +2256,42 @@ def test_ggml_rc0_pin_layout_same_tp(dist_workers_size_2, tmp_path, loader):
     if loader == "mbridge":
         pytest.importorskip("megatron.bridge")
     dist_workers_size_2.run(partial(_test_ggml_rc0_pin_layout_same_tp, tmp_path, loader))
+
+
+def _test_quantized_checkpoint_into_a_sparsified_model(tmp_path, rank, size):
+    from modelopt.torch.utils.plugins.mbridge import load_modelopt_megatron_checkpoint
+
+    # At TP=1: the sparse weight masks' sharding is not under test.
+    initialize_for_megatron(tensor_model_parallel_size=1, seed=SEED)
+    source = _gpt_model_provider(tp_size=1, hidden_size=512, activation_func="swiglu")
+    mts.sparsify(source, "sparse_magnitude")
+    mtq.quantize(source, mtq.INT8_DEFAULT_CFG, get_forward(source))
+    save_distributed_checkpoint(tmp_path, source)
+    save_sharded_modelopt_state([source], tmp_path)
+    # A copy without its ModelOpt state.
+    (tmp_path / "weights" / "iter_0000001").mkdir(parents=True, exist_ok=True)
+    save_distributed_checkpoint(tmp_path / "weights" / "iter_0000001", source)
+    torch.distributed.barrier()
+    target = _gpt_model_provider(tp_size=1, hidden_size=512, activation_func="swiglu")
+    mts.sparsify(target, "sparse_magnitude")
+    # Per-layer keys, as the quantized source saved them, so only the quantizers are missing.
+    for module in target.modules():
+        if isinstance(module, MegatronModule):
+            module.config.hetereogenous_dist_checkpoint = True
+    # Megatron-Bridge's restore skips the converted model, which would load without quantizers.
+    for checkpoint, match in [
+        (tmp_path, "already converted"),
+        (tmp_path / "weights", "no restorable ModelOpt state"),
+    ]:
+        with pytest.raises(RuntimeError, match=match):
+            load_modelopt_megatron_checkpoint([target], str(checkpoint))
+
+
+def test_quantized_checkpoint_into_a_sparsified_model(dist_workers_size_2, tmp_path):
+    """A model already converted without quantizers refuses a quantized checkpoint, with or
+    without its ModelOpt state."""
+    pytest.importorskip("megatron.bridge")
+    dist_workers_size_2.run(partial(_test_quantized_checkpoint_into_a_sparsified_model, tmp_path))
 
 
 def _test_ggml_rc0_pins_under_bridge_lora(tmp_path, rank, size):
