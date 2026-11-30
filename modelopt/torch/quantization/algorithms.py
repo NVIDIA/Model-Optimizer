@@ -239,11 +239,12 @@ def _refuse_static_bias_on_several_ranks(
     """Refuse a static activation bias on a model distributed over several ranks.
 
     Each rank calibrates an activation quantizer's static bias on its own data and keeps it: nothing
-    syncs it, and a rank whose experts routing gave no tokens fails loading it alone. A weight
-    quantizer's comes from its weight, which every rank holding the weight holds alike. Read off the
-    quantizers each format resolved to, as calibration loads a static bias only for an enabled
-    quantizer not pinned to a constant amax: an entry disabled itself, or whose match a later entry
-    disables, calibrates none.
+    syncs it, and a rank whose experts routing gave no tokens fails loading it alone. One pinned to a
+    constant amax gets no bias from calibration, which its quantization still reads, on the ranks
+    that got tokens alone. A weight quantizer's comes from its weight, which every rank holding the
+    weight holds alike. Read off the quantizers each format resolved to, as only an enabled
+    quantizer uses a static bias: an entry disabled itself, or whose match a later entry disables,
+    uses none.
     """
     plan = recorded_distribution_plan(model)
     if plan is None or plan.world_size == 1:
@@ -251,11 +252,7 @@ def _refuse_static_bias_on_several_ranks(
     for recipe, name, quantizer in _resolved_activation_quantizers(
         model, hparams, module_names, fixed_recipe
     ):
-        if (
-            _calibrates_amax(quantizer)
-            and quantizer.bias is not None
-            and quantizer.bias_type == "static"
-        ):
+        if quantizer.is_enabled and quantizer.bias is not None and quantizer.bias_type == "static":
             raise NotImplementedError(
                 f"'{recipe}' calibrates a static bias for {name}, which each rank keeps from its "
                 "own data, on a model distributed over several ranks. Use a dynamic bias for "

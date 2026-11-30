@@ -2021,6 +2021,59 @@ def test_fsdp2_folds_a_selected_smoothquant_format(cpu_dist_workers):
     cpu_dist_workers.run(_test_fsdp2_folds_a_selected_smoothquant_format)
 
 
+def _test_tensor_parallel_resume_of_a_file_recording_no_weight_layouts(rank, size, directory):
+    def tensor_parallel_model():
+        torch.manual_seed(0)
+        model = SimpleLinear()
+        # Its first projection's weight a DTensor sharded over the ranks, as a tensor-parallel load
+        # leaves it, and its output gathered whole.
+        mesh = init_device_mesh("cpu", (size,))
+        parallelize_module(model.net[0], mesh, ColwiseParallel(output_layouts=Replicate()))
+        return model
+
+    torch.manual_seed(rank)
+    data = [SimpleLinear.get_input() for _ in range(2)]
+
+    def search(model):
+        return mtq.auto_quantize(
+            model,
+            constraints={"effective_bits": 8.0},
+            quantization_formats=[mtq.INT8_DEFAULT_CFG],
+            data_loader=data,
+            forward_step=lambda model, batch: model(batch),
+            loss_func=lambda output, _: output.sum(),
+            num_calib_steps=1,
+            num_score_steps=1,
+            checkpoint=str(directory),
+        )
+
+    with bounded_collectives():
+        search(tensor_parallel_model())
+        # As the search's rank files were written before each weight's own layout was recorded.
+        path = directory / f"rank{rank}.pth"
+        state = safe_load(path)
+        layout = tuple((name, groups) for name, groups, *_ in state["parallel_layout"])
+        assert layout != state["parallel_layout"]  # the DTensor's recorded
+        safe_save({**state, "parallel_layout": layout}, path)
+        torch.distributed.barrier()
+        model = tensor_parallel_model()
+        with pytest.raises(ValueError, match="other parallel groups or weight shards"):
+            search(model)
+    assert not any(isinstance(module, TensorQuantizer) for module in model.modules())
+
+
+def test_tensor_parallel_resume_of_a_file_recording_no_weight_layouts_is_refused(
+    cpu_dist_workers, tmp_path
+):
+    """A file written before each weight's own layout was recorded holds no tensor-parallel
+    DTensor's mesh and placements, which this run's layout does, so it cannot show it holds this
+    rank's shards: every rank refuses it, handing back the unconverted model. A new checkpoint path
+    starts over, and get_auto_quantize_config re-solves the file's scores with its stored costs."""
+    cpu_dist_workers.run(
+        _test_tensor_parallel_resume_of_a_file_recording_no_weight_layouts, directory=tmp_path
+    )
+
+
 def test_fsdp2_resumes_a_layout_recording_no_weight_layouts(cpu_dist_workers, tmp_path):
     """FSDP2's own shards hold calibration every rank shares, so a checkpoint recording no weight
     layouts for them resumes, with no forward."""
@@ -2659,12 +2712,35 @@ _STATIC_BIAS_INT8 = {
 }
 
 
+# The same bias on an input pinned to a constant amax: calibration loads it no bias, which its
+# quantization still reads.
+_STATIC_BIAS_CONSTANT_AMAX_INT8 = {
+    **_STATIC_BIAS_INT8,
+    "quant_cfg": [
+        *_STATIC_BIAS_INT8["quant_cfg"][:-1],
+        {
+            **_STATIC_BIAS_INT8["quant_cfg"][-1],
+            "cfg": {**_STATIC_BIAS_INT8["quant_cfg"][-1]["cfg"], "constant_amax": 1.0},
+        },
+    ],
+}
+
+
 def _test_static_bias_refused(rank, size, where):
     register_torch_a2a()
     model = _sharded_like_the_expert_parallel_load(_tiny_qwen3_moe("torch_a2a"), size)
+    if where == "constant_amax_on_an_empty_shard":
+        # Every token to the first rank's experts, the other rank's getting none.
+        experts_per_rank = model.config.num_experts // size
+        for layer in model.model.layers:
+            layer.mlp.gate.register_forward_hook(
+                lambda module, args, output: (*output[:2], output[2] % experts_per_rank)
+            )
     search = (
         {"quantization_formats": [_STATIC_BIAS_INT8, mtq.INT8_DEFAULT_CFG]}
         if where == "candidate"
+        else {"quantization_formats": [_STATIC_BIAS_CONSTANT_AMAX_INT8, mtq.INT8_DEFAULT_CFG]}
+        if where == "constant_amax_on_an_empty_shard"
         else {
             "fixed_quantization_config": _STATIC_BIAS_INT8,
             "module_search_spaces": [
@@ -2690,11 +2766,15 @@ def _test_static_bias_refused(rank, size, where):
     assert not any(isinstance(module, TensorQuantizer) for module in model.modules())
 
 
-@pytest.mark.parametrize("where", ["candidate", "fixed_baseline"])
+@pytest.mark.parametrize(
+    "where", ["candidate", "fixed_baseline", "constant_amax_on_an_empty_shard"]
+)
 def test_expert_parallel_search_refuses_a_static_bias_on_every_rank(cpu_dist_workers, where):
     """A static bias each rank keeps from its own data, and loads alone, failing when routing gave
     its experts no tokens, is refused on every rank before any calibrates, in a candidate or a fixed
-    baseline, handing back the unconverted model."""
+    baseline, handing back the unconverted model. So is one on an input pinned to a constant amax,
+    whose quantization reads a bias calibration never loads: with every token routed to one rank's
+    experts, that rank would raise in the experts' forward while the other, with none, waited."""
     transformers = pytest.importorskip("transformers")
     if Version(transformers.__version__) < Version("5.16"):
         pytest.skip("transformers' expert-parallel load shards the experts as DTensors from 5.16")
