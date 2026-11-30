@@ -18,6 +18,7 @@
 import contextlib
 import importlib.util
 import sys
+import warnings
 import weakref
 from types import MappingProxyType, SimpleNamespace
 
@@ -1697,6 +1698,39 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_warning_formats_a_w
 
     walked = configured("[0].output_quantizer", "[1].weight_quantizer")
     assert configured("0.output_quantizer", "1.weight_quantizer") == walked
+
+
+@pytest.mark.usefixtures("check_at_the_first_named_entry")
+@pytest.mark.parametrize("trigger", ["0.output_quantizer", "[0].output_quantizer"])
+def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_warning_handler_shares_a_layer(trigger):
+    """A named entry acts as its wildcard does when a warning handler, run for a list config shorter
+    than a SequentialQuantizer, shares a layer: whether a named or a wildcard entry warns."""
+
+    def configured(input_quantizer, output_quantizer, weight_quantizer):
+        model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
+        model = mtq.quantize(model, mtq.INT8_DEFAULT_CFG, lambda m: m(torch.randn(2, 4)))
+        model[0].output_quantizer = SequentialQuantizer(TensorQuantizer(), TensorQuantizer())
+
+        def share(*args, **kwargs):
+            model[1] = model[0]  # named_modules skips the second name
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("always")
+            warnings.showwarning = share
+            mtq.set_quantizer_by_cfg(
+                model,
+                [
+                    # The first named entry checks the model, before the warning.
+                    {"quantizer_name": input_quantizer, "enable": True},
+                    {"quantizer_name": output_quantizer, "cfg": [{"num_bits": 8}]},
+                    {"quantizer_name": weight_quantizer, "enable": False},
+                ],
+            )
+        assert model[1] is model[0]  # the handler ran
+        return _quantizer_states(model)
+
+    walked = configured("[0].input_quantizer", "[0].output_quantizer", "[1].weight_quantizer")
+    assert configured("0.input_quantizer", trigger, "1.weight_quantizer") == walked
 
 
 @pytest.mark.parametrize(

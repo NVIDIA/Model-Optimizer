@@ -537,15 +537,17 @@ def _runs_global_hooks() -> bool:
     )
 
 
-def _replaces_a_quantizer(
+def _replaces_or_warns(
     quant_model: nn.Module,
     name: str,
     attributes: QuantizerAttributeConfig | list[QuantizerAttributeConfig],
     parent_class: type[nn.Module] | None,
 ) -> bool:
-    # A list replaces a TensorQuantizer with a SequentialQuantizer, and a single config the reverse.
+    # A list replaces a TensorQuantizer with a SequentialQuantizer, and a single config the reverse;
+    # a list of another length than a SequentialQuantizer warns.
     return any(
         isinstance(module, SequentialQuantizer) != isinstance(attributes, list)
+        or (isinstance(attributes, list) and len(attributes) != len(module))
         for module_name, module in _candidate_modules(quant_model, name, True)
         if _match_quantizer(name, module_name, module, parent_class, quant_model)
     )
@@ -699,13 +701,14 @@ def set_quantizer_by_cfg(quant_model: nn.Module, quant_cfg: RawQuantizeQuantCfgT
                     else QuantizerAttributeConfig(**c, enable=enable)
                     for c in cfg
                 ]
-            # Replacing a quantizer runs its parent's __setattr__, such as a DynamicModule's,
-            # which can rewire the model too: found before an exact entry applies, which then walks
-            # the model whole, and as a wildcard entry, which walks it whole anyway, applies.
+            # Replacing a quantizer runs its parent's __setattr__, such as a DynamicModule's, and a
+            # warning runs the warning or logging handlers, which can rewire the model too: found
+            # before an exact entry applies, which then walks the model whole, and as a wildcard
+            # entry, which walks it whole anyway, applies.
             if (
                 subtree
                 and exact
-                and _replaces_a_quantizer(quant_model, quantizer_name, attributes, parent_class)
+                and _replaces_or_warns(quant_model, quantizer_name, attributes, parent_class)
             ):
                 subtree = False
             if _set_quantizer_attributes_full(
@@ -815,7 +818,8 @@ def _set_quantizer_attributes_full(
     subtree: bool = False,
 ) -> bool:
     # set_quantizer_attributes_full, walking only an exact name's subtree when told to, and
-    # returning whether it replaced a quantizer, between a TensorQuantizer and a SequentialQuantizer.
+    # returning whether it replaced a quantizer, between a TensorQuantizer and a SequentialQuantizer,
+    # or warned.
     if not isinstance(attributes, (QuantizerAttributeConfig, list)):
         raise ValueError(
             f"Invalid type for attributes: {type(attributes)}, "
@@ -827,7 +831,7 @@ def _set_quantizer_attributes_full(
         raise ValueError(
             "All elements in attributes list must be of type QuantizerAttributeConfig."
         )
-    replaced = False
+    ran_other_code = False
     for name, module in _candidate_modules(quant_model, wildcard_or_filter_func, subtree):
         if _match_quantizer(wildcard_or_filter_func, name, module, parent_class, quant_model):
             if isinstance(attributes, list):
@@ -837,12 +841,13 @@ def _set_quantizer_attributes_full(
                         *(TensorQuantizer() for _ in range(len(attributes)))
                     )
                     setattr(parent_module, name.split(".")[-1], module)
-                    replaced = True
+                    ran_other_code = True
                 elif len(attributes) != len(module):
                     warnings.warn(
                         f"The number of attributes ({len(attributes)}) does not match the number of "
                         f"quantizers of {module} leading to partial assignment.",
                     )
+                    ran_other_code = True
                 module.set_from_attribute_config(attributes)
             else:
                 if isinstance(module, SequentialQuantizer):
@@ -851,9 +856,9 @@ def _set_quantizer_attributes_full(
                     parent_module = quant_model.get_submodule(name.rpartition(".")[0])
                     module = TensorQuantizer()
                     setattr(parent_module, name.split(".")[-1], module)
-                    replaced = True
+                    ran_other_code = True
                 cast("TensorQuantizer", module).set_from_attribute_config(attributes)
-    return replaced
+    return ran_other_code
 
 
 def set_quantizer_attributes_partial(
