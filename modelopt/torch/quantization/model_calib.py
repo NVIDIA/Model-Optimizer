@@ -46,8 +46,7 @@ from modelopt.torch.utils import clear_cuda_cache, print_rank_0, warn_rank_0
 from modelopt.torch.utils.distributed import (
     DistributedProcessGroup,
     ParallelState,
-    all_reduce,
-    is_distributed_run,
+    fail_together,
     is_master,
     recorded_distribution_plan,
 )
@@ -551,7 +550,13 @@ def max_calibrate(
         and _has_expert_parallelism(module)
     ]
 
-    def share_expert_input_amax() -> None:
+    # A group's refusal, of a per-channel scale some of its ranks lack after routing gave their experts
+    # no tokens, would leave the ranks of the other expert-parallel groups waiting in the syncs below:
+    # where every rank calibrates in step on an expert-parallel plan, every rank refuses it together.
+    # Elsewhere which ranks calibrate together is the caller's to know, as a recorded plan does not.
+    plan = recorded_distribution_plan(model)
+    every_rank_calibrates = _EVERY_RANK_CALIBRATES and plan is not None and plan.is_expert_parallel
+    with fail_together("expert input amax share") if every_rank_calibrates else nullcontext():
         for module in sharing:
             assert module.parallel_state is not None  # _has_expert_parallelism checked it
             ep_group = module.parallel_state.expert_model_parallel_group
@@ -559,26 +564,11 @@ def max_calibrate(
             for child_name, child in module.named_children():
                 if isinstance(child, AnyQuantizer) and "input_quantizer" in child_name:
                     for leaf in _iter_leaf_quantizers(child):
-                        # Only enabled quantizers, and every rank must agree on which: a quantizer one
-                        # rank skips and another syncs pairs mismatched tensors in every later
+                        # Only enabled quantizers, and every rank must agree on which: a quantizer
+                        # one rank skips and another syncs pairs mismatched tensors in every later
                         # all_reduce, which NCCL hangs on rather than reporting.
                         if leaf.is_enabled:
                             leaf.sync_amax_across_distributed_group(ep_group, device)
-
-    # A group's refusal, of a per-channel scale some of its ranks lack after routing gave their experts
-    # no tokens, would leave the ranks of the other expert-parallel groups waiting in the syncs below:
-    # where every rank calibrates in step on an expert-parallel plan, every rank refuses it together.
-    # Elsewhere which ranks calibrate together is the caller's to know, as a recorded plan does not.
-    plan = recorded_distribution_plan(model)
-    if (
-        _EVERY_RANK_CALIBRATES
-        and plan is not None
-        and plan.is_expert_parallel
-        and is_distributed_run()
-    ):
-        all_reduce("expert input amax share", share_expert_input_amax, lambda _: None)
-    else:
-        share_expert_input_amax()
 
     # Check MoE calibration completeness (after the EP input-amax share above).
     for name, module in model.named_modules():
