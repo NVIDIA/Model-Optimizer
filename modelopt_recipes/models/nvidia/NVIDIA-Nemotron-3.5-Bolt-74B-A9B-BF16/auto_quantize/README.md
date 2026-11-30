@@ -35,7 +35,9 @@ ARGS="--pyt_ckpt_path nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 --trust_remot
 ```bash
 (  # a subshell, so that a failed mktemp stops the run without closing your shell
   RUN=$(mktemp -d bolt-run-XXXXXX) || exit 1
-  IFS=, read -ra GPUS <<< "${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5}"  # GPU indices or UUIDs
+  IFS=, read -ra MASK <<< "${CUDA_VISIBLE_DEVICES-0,1,2,3,4,5}"  # indices or UUIDs; 0-5 if unset
+  GPUS=(); for gpu in "${MASK[@]}"; do [ "$gpu" = -1 ] && break; GPUS+=("$gpu"); done  # CUDA stops at -1
+  ((${#GPUS[@]})) || { echo "CUDA_VISIBLE_DEVICES names no GPU" >&2; exit 1; }
   pids=()
   for g in "${!GPUS[@]}"; do  # GPU g runs shards g, g + ${#GPUS[@]}, ... one after another
     (
