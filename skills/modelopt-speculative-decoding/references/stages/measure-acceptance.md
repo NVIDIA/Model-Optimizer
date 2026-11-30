@@ -37,10 +37,12 @@ used here.
 python -c "from aiperf.dataset.loader.speed_bench_public import SpeedBenchPublicLoader as L; print(L.resolve_config('qualitative'))"
 python -c "
 import collections, json
-c = collections.Counter()
+c = collections.Counter(); n = 0
 for line in open('.cache/aiperf/datasets/speed-bench/qualitative.jsonl'):
-    r = json.loads(line); c[r['category']] += len(r['messages'])  # one request per turn
-print(dict(sorted(c.items())), sum(c.values()))"
+    r = json.loads(line)
+    turns = [m for m in r['messages'] if str(m.get('content', '')).strip()]  # AIPerf drops empty turns
+    n += bool(turns); c[r['category']] += len(turns)  # one request per turn
+print(dict(sorted(c.items())), 'requests:', sum(c.values()), 'conversations:', n)"
 ```
 
 For `speed_bench_throughput_32k`, put `throughput_32k` in place of `qualitative` in both
