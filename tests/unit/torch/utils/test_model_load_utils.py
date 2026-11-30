@@ -1204,6 +1204,52 @@ def test_transformers_own_kimi_k25_port_of_an_unquantized_checkpoint_is_planned_
     assert prepared.text_config.base_model_ep_plan == config.text_config.base_model_ep_plan
 
 
+@pytest.mark.skipif(
+    not hasattr(transformers, "MuseSparkConfig"),
+    reason="Muse Spark, with its post-expert norm, ships in later transformers",
+)
+def test_the_plan_counts_a_replica_under_the_experts_whole(run_as, serve, gpu_memory, tmp_path):
+    """A rank holds its share of the routed experts but the whole of each post-expert norm under
+    them, which the plan replicates: with a GPU between the two footprints, the dense part shards."""
+    text = {
+        "vocab_size": 160,
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "moe_intermediate_size": 32,
+        "moe_hidden_size": 64,
+        "num_local_experts": 4,
+        "num_experts_per_tok": 2,
+    }
+    config = serve(
+        transformers.MuseSparkConfig(
+            text_config=text,
+            vision_config={"num_hidden_layers": 1, "hidden_size": 32, "intermediate_size": 64},
+            audio_config={"hidden_sizes": [16] * 4, "depths": [1] * 4, "out_hidden_size": 64},
+            out_hidden_size=64,
+            projector_hidden_size=64,
+        )
+    )
+    model = model_load_utils.build_meta_causal_lm(
+        str(tmp_path), False, None, copy.deepcopy(config), auto_class=AutoModelForImageTextToText
+    )
+    nbytes = {n: p.numel() * p.element_size() for n, p in model.named_parameters()}
+    whole = sum(nbytes.values())
+    experts = sum(b for n, b in nbytes.items() if ".mlp.experts." in n)
+    norms = sum(b for n, b in nbytes.items() if ".post_expert_norm." in n)
+    assert norms
+    # Above the footprint with the norms counted as shards, below it with them whole.
+    gpu_memory(math.ceil((whole - experts // 2) / model_load_utils._REPLICATED_SHARE))
+    run_as(2)
+
+    plan, _ = resolve_distribution_plan(str(tmp_path))
+
+    assert plan == DistributionPlan(2, 2, "fsdp")
+
+
 def _remote_kimi():
     """A remote-code Kimi VLM as the checkpoint's own code builds it, unpatched by its spec's
     ``prepare``: each MoE layer of its language model holds its routed experts as per-expert
@@ -5114,6 +5160,33 @@ def test_transformers_reserves_only_the_per_rank_footprint(
             modeling_utils.caching_allocator_warmup(model, model.device_map(), quantizer)
 
     assert reserved == [(stock_bytes, _GPU), (per_rank_bytes, _GPU)]
+
+
+def test_both_estimates_take_a_replica_under_the_experts_whole():
+    """A post-expert norm loads with the experts but whole on every rank. Both memory estimates
+    take it from the declared plan, also where the experts' weights are styled below their
+    container, so the load's swapped plan names no container its norm sits under."""
+    plan = {
+        "layers.*.mlp.experts.w.gate_up_proj": "grouped_gemm",
+        "layers.*.mlp.experts.w.down_proj": "grouped_gemm",
+        "layers.*.mlp.experts.post_expert_norm": "replicated_with_grad_allreduce",
+        "layers.*.mlp.experts": "ep_dispatch_experts",
+    }
+    is_replica = model_load_utils._ep_replica_matcher(plan)
+    assert is_replica("model.layers.0.mlp.experts.post_expert_norm.weight")
+    assert not is_replica("model.layers.0.mlp.experts.w.gate_up_proj")
+    if not hasattr(modeling_utils, "get_total_byte_count"):
+        return
+    model = _TinyMoe()
+    norm = nn.Module()
+    norm.weight = nn.Parameter(torch.zeros(8))
+    model.model.layers[0].mlp.experts.post_expert_norm = norm
+    # As load_and_prepare_ep sizes it: the swapped plan, with the decision's replicas.
+    swapped = model_load_utils._swapped_ep_plan(plan)
+    with _ep_aware_caching_allocator_warmup(4, swapped, is_replica=is_replica):
+        total = modeling_utils.get_total_byte_count(model, model.device_map(), None)
+
+    assert total == {_GPU: _EXPERT_BYTES // 4 + _DENSE_BYTES + _BUFFER_BYTES + 4 * 8}
 
 
 @needs_sizing_hook

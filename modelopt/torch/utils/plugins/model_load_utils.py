@@ -1930,9 +1930,13 @@ def _decide_distribution(
         )
     if dense == "auto":
         # A rank holds a whole copy of what expert parallelism does not shard, and its 1/ep_size
-        # share of the routed experts it does.
+        # share of the routed experts it does: not of a replica the plan keeps whole under them.
+        is_replica = _ep_replica_matcher(ep_plan)
         sharded = (
-            {id(p) for m in experts.values() for p in m.parameters()} if ep_size > 1 else set()
+            {id(p) for m in experts.values() for p in m.parameters()}
+            - {id(p) for n, p in model.named_parameters() if is_replica(n)}
+            if ep_size > 1
+            else set()
         )
         held = sum(
             p.numel() * p.element_size() // (ep_size if id(p) in sharded else 1)
@@ -2196,16 +2200,37 @@ def _make_expert_param_matcher(ep_plan: dict[str, Any]):
     return is_expert
 
 
+def _ep_replica_matcher(ep_plan: dict[str, Any]):
+    """``is_replica(name)``: whether the expert-parallel load keeps ``name`` whole on every rank.
+
+    That is a tensor under a module the kept plan styles ``replicated_with_grad_allreduce`` (5.20+
+    post-expert norms): it loads with the experts, but expert parallelism does not shard it.
+    ``ep_plan`` is the plan as declared, not the load's swapped one, whose experts' style
+    ``_routed_expert_keys`` does not read: both memory estimates take this one matcher from it.
+    """
+    keys = [k for k, s in _ep_kept_plan(ep_plan or {}).items() if s == _EP_REPLICA_STYLE]
+
+    def is_replica(name: str) -> bool:
+        padded = "." + replace_layer_number_by_wildcard(name) + "."
+        return any(("." + k + ".") in padded for k in keys)
+
+    return is_replica
+
+
 @contextlib.contextmanager
 def _ep_aware_caching_allocator_warmup(
-    ep_degree: int, ep_plan: dict[str, Any], dense_on_meta: bool = False
+    ep_degree: int,
+    ep_plan: dict[str, Any],
+    dense_on_meta: bool = False,
+    is_replica: "Callable[[str], bool]" = lambda name: False,
 ):
     """Size transformers' load-time allocator warmup to this rank's expert-parallel share.
 
     transformers credits a param its ``1/world_size`` share only through ``_tp_plan``, which holds no
     expert param under the EP load, so the warmup would reserve about the whole GPU on every rank and
     starve the all-to-all's NCCL buffers. While the load runs, an expert param counts ``1/ep_degree`` of
-    itself and, with ``dense_on_meta``, a dense ``.weight``/``.bias`` nothing. It only sizes a
+    itself, except a replica (``is_replica``, from :func:`_ep_replica_matcher`), which counts whole,
+    and, with ``dense_on_meta``, a dense ``.weight``/``.bias`` nothing. It only sizes a
     reservation: a release without the hook, a hook of another signature, or an error while sizing,
     keeps the stock sizing, and says so.
     """
@@ -2266,7 +2291,9 @@ def _ep_aware_caching_allocator_warmup(
                     else p.element_size()
                 )
                 nb = p.numel() * dsize
-                if is_expert(pname):
+                if is_replica(pname):
+                    pass  # loaded whole with the experts (is_expert keeps it off meta)
+                elif is_expert(pname):
                     nb //= ep_degree
                 elif (
                     tp_plan
@@ -2685,6 +2712,10 @@ _EP_STYLE_SWAP = {
 }
 
 
+# The style a kept plan replicates a module under the routed experts with (5.20+ post-expert norms).
+_EP_REPLICA_STYLE = "replicated_with_grad_allreduce"
+
+
 def _ep_kept_plan(ep_plan: dict[str, str]) -> dict[str, str]:
     """The entries of ``ep_plan`` the expert-parallel load keeps; it drops any other.
 
@@ -2697,10 +2728,7 @@ def _ep_kept_plan(ep_plan: dict[str, str]) -> dict[str, str]:
         name: style
         for name, style in ep_plan.items()
         if style in {"grouped_gemm", *_EP_STYLE_SWAP}
-        or (
-            style == "replicated_with_grad_allreduce"
-            and any(name.startswith(key + ".") for key in containers)
-        )
+        or (style == _EP_REPLICA_STYLE and any(name.startswith(key + ".") for key in containers))
     }
 
 
@@ -2739,7 +2767,7 @@ def _record_ep_replicas(
     meta device, once and only for a model with such a module. A definition that cannot be built
     records nothing. The export refuses any plain tensor under the experts without this record.
     """
-    keys = {k for k, s in _ep_kept_plan(ep_plan).items() if s == "replicated_with_grad_allreduce"}
+    keys = {k for k, s in _ep_kept_plan(ep_plan).items() if s == _EP_REPLICA_STYLE}
     modules, foreign = {}, {}
     for name, module in moe._modules_named_by(model, keys).items():
         cls = _foreign_class_on_path(model, name)
@@ -2780,6 +2808,15 @@ def _record_ep_replicas(
             if not t.is_meta and not isinstance(t, DTensor) and full.get(n) == tuple(t.shape)
         }
         setattr(module, moe.EP_REPLICAS_ATTR, record)
+
+
+def _swapped_ep_plan(ep_plan: dict[str, str]) -> dict[str, str]:
+    """The kept plan with the torch_a2a styles the expert-parallel load swaps in."""
+    swapped = {k: _EP_STYLE_SWAP.get(v, v) for k, v in _ep_kept_plan(ep_plan).items()}
+    # Tag every routed-experts container torch_a2a_experts, found as the plan's decision finds them:
+    # some plans style only their parameters, grouped_gemm.
+    swapped.update(dict.fromkeys(_routed_expert_keys(ep_plan), "torch_a2a_experts"))
+    return swapped
 
 
 def _ep_plan_refusal(ep_plan: dict[str, str]) -> str | None:
@@ -3420,10 +3457,7 @@ def load_and_prepare_ep(
     register_torch_a2a()  # idempotent; register the experts forward + the two styles, right before use
     # Keep expert-related entries (grouped_gemm expert params + the router/experts styles); DROP the TP
     # styles (a2a builds no TP group for them -> would shard attention across the wrong mesh).
-    swapped_plan = {k: _EP_STYLE_SWAP.get(v, v) for k, v in _ep_kept_plan(ep_plan).items()}
-    # Tag every routed-experts container torch_a2a_experts, found as the plan's decision finds them:
-    # some plans style only their parameters, grouped_gemm.
-    swapped_plan.update(dict.fromkeys(_routed_expert_keys(ep_plan), "torch_a2a_experts"))
+    swapped_plan = _swapped_ep_plan(ep_plan)
     from_pretrained_kwargs["experts_implementation"] = "torch_a2a"
     ep_cfg.base_model_ep_plan = swapped_plan
     from_pretrained_kwargs["config"] = hf_config
@@ -3445,7 +3479,10 @@ def load_and_prepare_ep(
         print_rank_0(f"[ep] loader={loader.__name__} (require_lm_head={require_lm_head})")
         with (
             _ep_aware_caching_allocator_warmup(
-                ep_degree, swapped_plan, dense_on_meta=plan.is_fsdp_dense
+                ep_degree,
+                swapped_plan,
+                dense_on_meta=plan.is_fsdp_dense,
+                is_replica=_ep_replica_matcher(ep_plan),  # as the plan's decision counted them
             ),
             _dense_ctx,
             _experts_sharded_over(ep_submesh, distributed_config),
