@@ -605,22 +605,22 @@ def _fsdp2_sharded_alone(module: nn.Module) -> set[int]:
     }
 
 
-def _expert_module_names(model: nn.Module) -> set[str]:
-    """The modules an expert-parallel load gives an expert-parallel group of several ranks.
+def _expert_module_names(module: nn.Module) -> set[str]:
+    """Names, under ``module``, of the modules with an expert-parallel group of several ranks.
 
-    The routed experts and everything under them, by every name they go by. The group must hold this
-    rank, as the load's does: a group without it counts no ranks.
+    The routed experts an expert-parallel load shards and everything under them, by every name they
+    go by. The group must hold this rank, as the load's does: a group without it counts no ranks.
     """
     return {
         name
-        for name, module in model.named_modules(remove_duplicate=False)
-        if (state := getattr(module, "_parallel_state", None)) is not None
+        for name, submodule in module.named_modules(remove_duplicate=False)
+        if (state := getattr(submodule, "_parallel_state", None)) is not None
         and state.expert_model_parallel_group.world_size() > 1
     }
 
 
-def _routed_expert_dtensors(model: nn.Module) -> dict[int, bool]:
-    """Each DTensor of the routed experts, by id, and whether it is laid out expert-parallel.
+def _routed_expert_dtensors(module: nn.Module) -> dict[int, bool]:
+    """Each routed expert DTensor under ``module``, by id: whether it is laid out expert-parallel.
 
     The expert-parallel load shards a routed expert's weights on their first dim, the experts', over
     its module's expert-parallel group alone: the axis the all-to-all forward reads them along, each
@@ -629,8 +629,8 @@ def _routed_expert_dtensors(model: nn.Module) -> dict[int, bool]:
     it runs, which FSDP2 swaps as it unshards and reshards a unit.
     """
     laid_out: dict[int, bool] = {}
-    for name in _expert_module_names(model):
-        experts = model.get_submodule(name)
+    for name in _expert_module_names(module):
+        experts = module.get_submodule(name)
         ranks = _group_ranks(experts._parallel_state.expert_model_parallel_group)
         for tensor in (*experts.parameters(), *experts.buffers()):
             if isinstance(tensor, DTensor):

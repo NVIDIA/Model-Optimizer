@@ -553,8 +553,8 @@ def _parallel_layout_helpers_job(rank, size):
         return _group_ranks(pg)[::-1] if pg is reordered else _group_ranks(pg)
 
     with mock.patch.object(core_utils, "_group_ranks", side_effect=ranks):
-        for model in (torch.nn.Sequential(experts, other), torch.nn.Sequential(other, experts)):
-            assert not _routed_expert_dtensors(model)[id(experts.gate_up_proj)]
+        for module in (torch.nn.Sequential(experts, other), torch.nn.Sequential(other, experts)):
+            assert not _routed_expert_dtensors(module)[id(experts.gate_up_proj)]
 
 
 def test_parallel_layout_helpers(cpu_dist_workers):
