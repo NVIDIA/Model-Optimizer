@@ -981,6 +981,7 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             "cost": {},
             "active_moe_expert_ratio": None,
             "cost_denominator": None,
+            "cost_model_version": None,
             "quantization_formats_signature": None,
             "fixed_quantization_config_signature": None,
             "fixed_quantization_config": None,
@@ -1482,6 +1483,29 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             # Keep the no-quant cost as denominator metadata even when no-quant is not
             # solver-selectable for this hparam. Fixed formats must remain in the cost model.
             self.candidate_stats[name]["uncompressed_cost"] = hparam.get_cost(no_quant_recipe)
+        self.cost_model_version = AUTO_QUANTIZE_COST_MODEL_VERSION
+
+    def _refresh_candidate_costs(self) -> bool:
+        """Recompute restored candidates' costs from the model's weights, keeping their scores.
+
+        Costs depend only on the weights and formats, so a resumed search recomputes them rather
+        than trusting costs saved by an older cost model. Returns whether any cost changed.
+        """
+        no_quant_recipe = QuantRecipe(quant_cfg=None)
+        changed = False
+        for name, hparam in named_hparams(self.model, unique=True):
+            if not isinstance(hparam, QuantRecipeHparam) or name not in self.candidate_stats:
+                continue
+            stats = self.candidate_stats[name]
+            choices = {str(recipe): recipe for recipe in hparam.solver_choices}
+            costs = [hparam.get_cost(choices[str(fmt)]) for fmt in stats["formats"]]
+            uncompressed_cost = hparam.get_cost(no_quant_recipe)
+            if costs != stats.get("costs") or uncompressed_cost != stats.get("uncompressed_cost"):
+                stats["costs"], stats["uncompressed_cost"] = costs, uncompressed_cost
+                changed = True
+        changed = changed or self.cost_model_version != AUTO_QUANTIZE_COST_MODEL_VERSION
+        self.cost_model_version = AUTO_QUANTIZE_COST_MODEL_VERSION
+        return changed
 
     # Whether the ranks step their batches together (_batches), set in before_search.
     _forwards_synchronize = False
@@ -1858,6 +1882,10 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         if self.candidate_stats:
             if self.config["verbose"]:
                 print_rank_0("AutoQuantize: Restored from checkpoint, skipping scoring")
+            if self._refresh_candidate_costs():
+                if self.config["verbose"]:
+                    print_rank_0("AutoQuantize: Recomputed the checkpoint's candidate costs")
+                self.save_search_checkpoint(verbose=self.config["verbose"])
             return
 
         self.estimate_sensitivity_scores()
@@ -2041,7 +2069,13 @@ def _monotone_scores(raw_scores):
     return scores
 
 
+# Version of how candidate costs are computed. Bump it when a fix changes the costs a search
+# saves, so saved costs from before it are recomputed on resume and refused without the model.
+# 2: non-gated fused experts count their ``up_proj``.
+AUTO_QUANTIZE_COST_MODEL_VERSION = 2
+
 _SHARD_INVARIANT_STATE = (
+    "cost_model_version",
     "method",
     "scoring_config",
     "cost_model",
@@ -2056,6 +2090,20 @@ _SHARD_INVARIANT_STATE = (
 )
 
 
+def _require_current_costs(states: Sequence[dict], action: str) -> None:
+    """Refuse saved costs from an older cost model, which only a search with the model recomputes."""
+    for state in states:
+        if state.get("candidate_stats") and (
+            state.get("cost_model_version") != AUTO_QUANTIZE_COST_MODEL_VERSION
+        ):
+            raise ValueError(
+                f"{action} needs candidate costs from cost model version "
+                f"{AUTO_QUANTIZE_COST_MODEL_VERSION}; this checkpoint was saved with "
+                f"{state.get('cost_model_version')}. Resume auto_quantize on the model with this "
+                "checkpoint to recompute its costs (scores are kept), or start a new checkpoint."
+            )
+
+
 def merge_auto_quantize_shards(shard_states: Sequence[dict]) -> dict:
     """Combine the states of every format shard of one search into an unsharded search state."""
     ids = [tuple(state.get("format_shard") or ()) for state in shard_states]
@@ -2064,6 +2112,7 @@ def merge_auto_quantize_shards(shard_states: Sequence[dict]) -> dict:
             f"Merge needs one checkpoint per format shard (0..count-1, count), got {ids}."
         )
     shards = [state for _, state in sorted(zip(ids, shard_states), key=lambda pair: pair[0])]
+    _require_current_costs(shards, "Merging format shards")
     for key in ("num_calib_steps", "num_score_steps"):
         # Unrecorded counts would compare equal across shards whose scores scale differently.
         if any(state.get(key) is None for state in shards):
@@ -2087,6 +2136,10 @@ def merge_auto_quantize_shards(shard_states: Sequence[dict]) -> dict:
             target = merged["candidate_stats"][name]
             if [str(f) for f in stats["formats"]] != [str(f) for f in target["formats"]]:
                 raise ValueError(f"Format shards list different formats for {name}.")
+            if stats["costs"] != target["costs"] or stats.get("uncompressed_cost") != target.get(
+                "uncompressed_cost"
+            ):
+                raise ValueError(f"Format shards hold different costs for {name}.")
             for i, score in enumerate(stats["raw_scores"]):
                 current = target["raw_scores"][i]
                 if score is None or current == score:
@@ -2920,6 +2973,7 @@ def get_auto_quantize_config(search_state, constraints=None, verbose=False, algo
 def _resolve_best_recipe(search_state, constraints, verbose=False):
     effective_bits = constraints["effective_bits"]
     compression = effective_bits / 16.0
+    _require_current_costs([search_state], "Re-solving a search without the model")
     candidate_stats = search_state["candidate_stats"]
     total_weight_size = search_state.get("cost_denominator") or sum(
         s.get("uncompressed_cost", max(s["costs"])) for s in candidate_stats.values()

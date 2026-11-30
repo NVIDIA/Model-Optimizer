@@ -2008,6 +2008,48 @@ def test_tensor_parallel_kl_keeps_small_differences_over_a_large_shared_kl(cpu_d
     cpu_dist_workers.run(_tensor_parallel_kl_job)
 
 
+def test_auto_quantize_resume_recomputes_costs_saved_by_an_older_cost_model(tmp_path):
+    """A checkpoint whose costs an older cost model computed (e.g. one that left out half of each
+    non-gated expert) solves against the current costs on resume and keeps its scores; without
+    the model it is refused, alone or as a format shard."""
+    checkpoint_path = str(tmp_path / "autoquant_stale_costs.pth")
+
+    def run(checkpoint):
+        model = TransformerBlock()
+        return mtq.auto_quantize(
+            model,
+            constraints={"effective_bits": 8.0},
+            quantization_formats=[mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG, mtq.INT8_DEFAULT_CFG],
+            data_loader=[model.get_input()],
+            forward_step=lambda model, batch: model(batch),
+            loss_func=lambda output, data: output.sum(),
+            num_calib_steps=1,
+            num_score_steps=1,
+            checkpoint=checkpoint,
+        )[1]
+
+    fresh = run(checkpoint_path)
+    stale = safe_load(checkpoint_path)
+    for stats in stale["candidate_stats"].values():
+        stats["costs"] = [cost / 2 for cost in stats["costs"]]
+        stats["uncompressed_cost"] /= 2
+    stale["cost_model_version"] = None
+    safe_save(stale, checkpoint_path)
+
+    with pytest.raises(ValueError, match="cost model version"):
+        mtq.get_auto_quantize_config(stale, {"effective_bits": 6.0})
+    with pytest.raises(ValueError, match="cost model version"):
+        model_quant.merge_auto_quantize_shards([{**stale, "format_shard": (0, 1)}])
+
+    resumed = run(checkpoint_path)
+    for name, stats in resumed["candidate_stats"].items():
+        assert stats["costs"] == fresh["candidate_stats"][name]["costs"]
+        assert stats["raw_scores"] == stale["candidate_stats"][name]["raw_scores"]
+    assert resumed["cost_denominator"] == pytest.approx(fresh["cost_denominator"])
+    assert resumed["best"]["recipe"] == fresh["best"]["recipe"]
+    assert safe_load(checkpoint_path)["cost_model_version"] is not None
+
+
 def test_auto_quantize_checkpoint_rejects_changed_fixed_ptq_baseline(tmp_path):
     checkpoint_path = str(tmp_path / "autoquant_fixed_baseline_checkpoint.pth")
 
