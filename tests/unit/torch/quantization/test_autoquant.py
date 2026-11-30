@@ -2381,21 +2381,22 @@ def _test_expert_parallel_weight_search_resumes(rank, size, directory, files):
         safe_save({**state, "parallel_layout": layout}, path)
     # Each rank's file holds its own experts' quantizer states, and the same scores and costs.
     with bounded_collectives():
-        if files in ("swapped", "other_plan"):  # the scores agree, but not whose experts they hold
+        refused = {
+            # The scores agree, but not whose experts they hold.
+            "swapped": "written by rank",
+            "other_plan": "written under",
+            # Each rank's calibration of its own experts, unverifiable.
+            "legacy_swapped": "records no parallel layout",
+            # The experts' DTensor shards, unverifiable.
+            "no_weight_layouts": "other parallel groups or weight shards",
+        }
+        if files in refused:
             model = _sharded_like_the_expert_parallel_load(_tiny_qwen3_moe("torch_a2a"), size)
-            match = "written by rank" if files == "swapped" else "written under"
-            with pytest.raises(ValueError, match=match):
+            with pytest.raises(ValueError, match=refused[files]):
                 search(model)
-            # Refused before converting the model, which the caller can still search afresh.
+            # Refused before any candidate calibrates, handing back the unconverted model, which the
+            # caller can still search afresh.
             assert not any(isinstance(module, TensorQuantizer) for module in model.modules())
-            return
-        if files == "legacy_swapped":  # each rank's calibration of its own experts, unverifiable
-            with pytest.raises(ValueError, match="records no parallel layout"):
-                search()
-            return
-        if files == "no_weight_layouts":  # the experts' DTensor shards, unverifiable
-            with pytest.raises(ValueError, match="other parallel groups or weight shards"):
-                search()
             return
         resumed = search()
     assert resumed["best"]["recipe"] == searched["best"]["recipe"]
