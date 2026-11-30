@@ -588,36 +588,36 @@ def _resumes(checkpoint_dir, load):
 
 
 def _check_quantized_student_resume(root, rank, size):
-    from megatron.bridge.training.checkpointing import (
-        _DIRECT_ITERATION_DIR_SENTINEL,
-        _resolve_checkpoint_iteration,
-    )
+    from megatron.bridge.training.checkpointing import _load_base_checkpoint
+    from megatron.bridge.training.config import CheckpointConfig
+    from megatron.core import dist_checkpointing
 
     checkpoints = root / "checkpoints"
-    assert distill._resume_from(str(checkpoints), quantized=True) is None
-    # A checkpoint (with its tracker) that appears after the decision: Megatron-Bridge still
-    # doesn't resume, as it would from the directory itself.
+    assert distill._resume_from(str(checkpoints), quantized=True) == (None, None)
+    # A release checkpoint (with its tracker) that appears after the decision: Megatron-Bridge
+    # still doesn't resume, as it would from the directory itself.
+    (checkpoints / "release").mkdir(parents=True, exist_ok=True)
+    dist_checkpointing.save({"iteration": 5}, str(checkpoints / "release"))
     torch.distributed.barrier()
     if rank == 0:
-        (checkpoints / "release").mkdir(parents=True)
-        (checkpoints / "release" / "metadata.json").write_text("{}")
         (checkpoints / "latest_checkpointed_iteration.txt").write_text("release")
     torch.distributed.barrier()
     assert not _resumes(checkpoints, None)
     assert _resumes(checkpoints, str(checkpoints))
-    # A release-tagged checkpoint resumes, as itself: also once its tracker goes.
-    load = distill._resume_from(str(checkpoints), quantized=True)
-    assert load == str(checkpoints / "release")
-    torch.distributed.barrier()
-    if rank == 0:
-        (checkpoints / "latest_checkpointed_iteration.txt").unlink()
-    torch.distributed.barrier()
-    assert _resumes(checkpoints, load)
-    assert _resolve_checkpoint_iteration(load, None) == (_DIRECT_ITERATION_DIR_SENTINEL, False)
+    # Once agreed, a release checkpoint resumes through the root's tracker, as before: Megatron-Bridge
+    # loads it as a release (no optimizer, RNG or iteration), unlike its directory given directly.
+    load, layout_checkpoint = distill._resume_from(str(checkpoints), quantized=True)
+    assert (load, layout_checkpoint) == (str(checkpoints), str(checkpoints / "release"))
+    for given, release in [(load, True), (layout_checkpoint, False)]:
+        config = CheckpointConfig(save=str(checkpoints), load=given, ckpt_format="torch_dist")
+        _, name, loaded_release, _ = _load_base_checkpoint(
+            given, config, rank0=True, pg_collection=None
+        )
+        assert (name, loaded_release) == (str(checkpoints / "release"), release)
 
 
 def test_quantized_student_resumes_only_the_agreed_checkpoint(tmp_path):
-    """QAD resumes the checkpoint the ranks agreed on (a release-tagged one too), or none."""
+    """QAD resumes the checkpoint the ranks agreed on (a release one as a release), or none."""
     spawn_multiprocess_job(2, partial(_check_quantized_student_resume, tmp_path))
 
 

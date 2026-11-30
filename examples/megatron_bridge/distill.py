@@ -692,14 +692,22 @@ def _student_checkpoint(args: argparse.Namespace) -> tuple[str | None, bool]:
     return path, megatron_checkpoint_has_modelopt_state(path)
 
 
-def _resume_from(checkpoint_dir: str, quantized: bool) -> str | None:
-    """Megatron-Bridge's ``checkpoint.load`` for a run saving to ``checkpoint_dir``.
+def _resume_from(checkpoint_dir: str, quantized: bool) -> tuple[str | None, str | None]:
+    """Megatron-Bridge's ``checkpoint.load`` for a run saving to ``checkpoint_dir``, and the resumed
+    checkpoint whose layout a quantized student reads first.
 
-    A quantized student reads the resumed checkpoint's layout first, so both take the checkpoint the
-    ranks agreed on (e.g. ``iter_*`` or ``release``), loaded as is; with none agreed, the run
-    doesn't resume, not from one that appears later.
+    The quantized student's resume takes the checkpoint the ranks agreed on, as is (an ``iter_*``),
+    so its root's tracker can't move it; with none agreed, the run doesn't resume, not from one that
+    appears later. A ``release`` one is resumed through the root's tracker, as Megatron-Bridge
+    resumes it as a release (no optimizer, RNG or iteration) only when the tracker selects it.
     """
-    return megatron_resume_checkpoint(checkpoint_dir) if quantized else checkpoint_dir
+    if not quantized:
+        return checkpoint_dir, None
+    checkpoint = megatron_resume_checkpoint(checkpoint_dir)
+    if checkpoint is None:
+        return None, None
+    is_release = os.path.basename(checkpoint) == "release" and checkpoint != checkpoint_dir
+    return (checkpoint_dir if is_release else checkpoint), checkpoint
 
 
 def main(args: argparse.Namespace, owns_the_run: bool = True):
@@ -730,7 +738,7 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
         else not args.no_moe_grouped_gemm
     )
     checkpoint_dir = os.path.join(args.output_dir, "checkpoints")
-    resume_load = _resume_from(checkpoint_dir, student_has_modelopt_state)
+    resume_load, resume_checkpoint = _resume_from(checkpoint_dir, student_has_modelopt_state)
     tensorboard_dir = os.path.join(args.output_dir, "tb_logs")
 
     # Build student and teacher model providers
@@ -866,11 +874,11 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
                 # keep the quantizers across the QAD checkpoint's save / restore. Resuming from a
                 # language-model-only checkpoint already restores it there.
                 ModeloptStateManager.transfer_state_dict(student, student.language_model)
-            if student_has_modelopt_state and resume_load is not None:
+            if resume_checkpoint is not None:
                 # Megatron-Bridge's resume, the next load, skips the layout read for the now
                 # quantized student; read it here (e.g. a run from before an upgrade), from the
                 # checkpoint the resume loads.
-                read_megatron_checkpoint_layout([student], resume_load)
+                read_megatron_checkpoint_layout([student], resume_checkpoint)
             return model_chunks
 
         distill_provider.register_pre_wrap_hook(_restore_student_hook, prepend=True)

@@ -2670,19 +2670,23 @@ def _test_quantized_checkpoint_into_a_sparsified_model(tmp_path, rank, size):
     mts.sparsify(sparse_only, "sparse_magnitude")
     with pytest.raises((ValueError, RuntimeError), match="has GGML pins for"):
         restore_sharded_modelopt_state([sparse_only], tmp_path / "ggml")
-    # So does a weights-only load of them through Megatron-Bridge's wrapper; one without pins loads.
+    # So does a weights-only load of them through Megatron-Bridge's wrapper, also with a quantizer
+    # that reads no pins (e.g. a standalone one); one without pins loads.
     loader = sys.modules[load_modelopt_megatron_checkpoint.__module__]
-    with (
-        patch.object(loader, "_load_model_weights_from_checkpoint", side_effect=AssertionError),
-        pytest.raises(RuntimeError, match="holds GGML pins"),
-    ):
-        load_modelopt_megatron_checkpoint(
-            [sparse_only], str(tmp_path / "ggml"), restore_modelopt_state=False
-        )
-    with patch.object(loader, "_load_model_weights_from_checkpoint", lambda *_: None):
-        load_modelopt_megatron_checkpoint(
-            [sparse_only], str(tmp_path), restore_modelopt_state=False
-        )
+    for unrelated in (False, True):
+        if unrelated:
+            sparse_only.decoder.unrelated_quantizer = TensorQuantizer()
+        with (
+            patch.object(loader, "_load_model_weights_from_checkpoint", side_effect=AssertionError),
+            pytest.raises(RuntimeError, match="holds GGML pins"),
+        ):
+            load_modelopt_megatron_checkpoint(
+                [sparse_only], str(tmp_path / "ggml"), restore_modelopt_state=False
+            )
+        with patch.object(loader, "_load_model_weights_from_checkpoint", lambda *_: None):
+            load_modelopt_megatron_checkpoint(
+                [sparse_only], str(tmp_path), restore_modelopt_state=False
+            )
 
 
 def _test_ggml_rc0_pins_under_bridge_lora(tmp_path, rank, size):

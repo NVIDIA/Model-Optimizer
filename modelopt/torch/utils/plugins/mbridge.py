@@ -550,13 +550,13 @@ def load_modelopt_megatron_checkpoint(
         )
         torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.MAX)
         quantized, has_quantizers = map(bool, flags.tolist())
-    if converted and not has_quantizers and _pinned_module_keys(chunks, checkpoint_path, prefix=""):
-        # The weight load (non-strict) would drop the saved pins: no ModelOpt state restores
-        # quantizers into an already converted model, weights-only loads included.
+    if converted and not quantized and _pinned_module_keys(chunks, checkpoint_path, prefix=""):
+        # No rank has a module that reads them (other quantizers aside), and no ModelOpt state
+        # restores one into an already converted model: the (non-strict) weight load would drop them.
         raise RuntimeError(
             f"{megatron_path} holds GGML pins, but this model is already converted (e.g. sparsified) "
-            "without quantizers to load them into. Load the checkpoint into a model that isn't "
-            "converted."
+            "without quantized linears to load them into. Load the checkpoint into a model that "
+            "isn't converted."
         )
     if quantized:
         _read_checkpoint_layout(chunks, checkpoint_path, prefix="")
