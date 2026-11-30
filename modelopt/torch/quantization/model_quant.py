@@ -1121,7 +1121,15 @@ def auto_quantize(
             :mod:`modelopt.torch.quantization._auto_quantize_shapley`.
         checkpoint: (Optional) Path to checkpoint file for saving/restoring auto_quantize search state.
             If the checkpoint file exists, the search state will be restored from it, skipping the
-            expensive score estimation step.
+            expensive score estimation step. On several ranks each rank saves and restores a file
+            of its own, which a resume needs at the same world size (for the weight search also
+            from the same rank, distribution plan and parallel groups), or every rank refuses it.
+            The ranks must search the same layers, with the same arguments, as data, FSDP2 and
+            expert parallelism shard them; pipeline-parallel stages, which do not, start over from
+            a new path, as the search records no pipeline groups to compare a stage's ranks by. One
+            process refuses a weight search's file that a run of several ranks wrote: pass its
+            search state and the constraints to :func:`get_auto_quantize_config` to re-solve its
+            scores, which a pipeline stage's file holds for its own layers only.
             Weight costs are recomputed from the model on restore (scores are kept), so a
             checkpoint saved before a cost fix solves against the current budget. The cost refresh
             itself does not write the checkpoint; a search may still save it, e.g. to finish
@@ -1333,7 +1341,7 @@ def auto_quantize(
     # already-sanitized config inside search(), which is a no-op.
     search_config = searcher.sanitize_search_config(search_config)
     search_constraints = cast("ConstraintsDict", constraints or {})
-    searcher.validate_search_input(search_constraints, search_config)
+    searcher.validate_search_input(search_constraints, search_config, model)
 
     # A weight-rewriting candidate's refusals need the converted quantizers to tell which weights it
     # rewrites, as does a format shard's check of its count against the searched formats. A failure
@@ -1366,7 +1374,12 @@ def auto_quantize(
     finally:
         model_calib._ENABLE_FOLDING_PQS_TO_WEIGHTS = folding_pqs_to_weights
 
-    return model, searcher.state_dict()
+    # The rank that wrote a checkpoint, its parallel layout and the search's ID mark its files, not
+    # the search's result, which every rank returns alike but for its own calibrations.
+    search_state = searcher.state_dict()
+    for key in ("checkpoint_rank", "parallel_layout", "search_id"):
+        search_state.pop(key, None)
+    return model, search_state
 
 
 def merge_auto_quantize_checkpoints(shard_checkpoints: Sequence[str], checkpoint: str) -> None:
@@ -1407,7 +1420,10 @@ def get_auto_quantize_config(search_state, constraints=None, verbose=False, algo
     Re-solves for ``constraints`` if provided, otherwise uses the stored best recipe.
 
     Args:
-        search_state: The state dict returned by :func:`auto_quantize`.
+        search_state: The state dict returned by :func:`auto_quantize`. Its scores pick formats
+            for the layers it scored alone, a pipeline-parallel rank's its own stage's; the config
+            also carries the fixed configuration's patterns and the picked formats' own, such as
+            K/V-cache ones, which can match modules outside them.
         constraints: Optional dict, e.g. ``{"effective_bits": 5.5}``, to re-solve for a
             different target without re-running calibration or scoring.
         verbose: If True, prints the per-layer recipe assignments.
