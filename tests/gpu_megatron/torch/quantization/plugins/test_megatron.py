@@ -2583,11 +2583,17 @@ def _test_quantized_checkpoint_into_a_sparsified_model(tmp_path, rank, size):
     ]:
         with pytest.raises(RuntimeError, match=match):
             load_modelopt_megatron_checkpoint([target], str(checkpoint))
+    # Sparsified on rank 0 only: every rank refuses, none restores alone.
+    mixed = _gpt_model_provider(tp_size=1, hidden_size=512, activation_func="swiglu")
+    if rank == 0:
+        mts.sparsify(mixed, "sparse_magnitude")
+    with pytest.raises(ValueError, match="some ranks only"):
+        load_modelopt_megatron_checkpoint([mixed], str(tmp_path))
 
 
 def test_quantized_checkpoint_into_a_sparsified_model(dist_workers_size_2, tmp_path):
     """A model already converted without quantizers refuses a quantized checkpoint, with or
-    without its ModelOpt state."""
+    without its ModelOpt state, and so does a model converted on some ranks only."""
     pytest.importorskip("megatron.bridge")
     dist_workers_size_2.run(partial(_test_quantized_checkpoint_into_a_sparsified_model, tmp_path))
 

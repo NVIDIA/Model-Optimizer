@@ -43,9 +43,9 @@ from megatron.core.utils import unwrap_model
 from torch.distributed.checkpoint import FileSystemReader
 from transformers import AutoConfig, AutoTokenizer
 
-import modelopt.torch.opt as mto
 from modelopt.torch.export.plugins.mcore_common import all_mcore_hf_export_mapping
 from modelopt.torch.opt.plugins.mcore_dist_checkpointing import (
+    _converted_alike,
     _forget_checkpoint_layout,
     _read_checkpoint_layout,
     forget_megatron_checkpoint_layout,
@@ -363,8 +363,9 @@ def load_modelopt_megatron_checkpoint(
     # Restore the ModelOpt state before loading weights.
     # has_modelopt_state / load_modelopt_state resolves the latest iter_* directory
     chunks = unwrap_model(model)
-    # Megatron-Bridge's restore skips a converted model (e.g. sparsified, or loaded into before).
-    converted = mto.ModeloptStateManager.is_converted(chunks[0])
+    # Megatron-Bridge's restore skips a converted model (e.g. sparsified, or loaded into before), so
+    # every rank must take the same branch below: a mix raises on all.
+    converted = _converted_alike(chunks[0])
     modules = [module for chunk in chunks for module in chunk.modules()]
     # Already quantized: its layout is read instead.
     quantized = converted and any(hasattr(m, "modelopt_read_checkpoint_layout") for m in modules)

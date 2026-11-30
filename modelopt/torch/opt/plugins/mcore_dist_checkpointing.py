@@ -421,6 +421,24 @@ def _forget_checkpoint_layout(model: torch.nn.Module):
             forget()
 
 
+def _converted_alike(model: torch.nn.Module) -> bool:
+    """Whether ``model`` is converted by ModelOpt, on every rank alike: a mix raises on all."""
+
+    def converted_alike(converted: list[bool]) -> bool:
+        if len(set(converted)) > 1:
+            raise ValueError(
+                "The model is converted by ModelOpt on some ranks only: restore its ModelOpt state "
+                "on every rank alike."
+            )
+        return converted[0]
+
+    return dist.all_reduce(
+        "Whether the model is converted",
+        lambda: mto.ModeloptStateManager.is_converted(model),
+        combine=converted_alike,
+    )
+
+
 def forget_megatron_checkpoint_layout(model: torch.nn.Module | list[torch.nn.Module]) -> None:
     """Drop the checkpoint layout a restore noted, so ``model`` saves in its own layout again.
 
@@ -457,19 +475,7 @@ def restore_sharded_modelopt_state(
 
     # Every rank takes the same branch: a converted rank reads the layout collectively, while an
     # unconverted one may return early (e.g. for a weights-only checkpoint), so a mix raises on all.
-    def converted_alike(converted: list[bool]) -> bool:
-        if len(set(converted)) > 1:
-            raise ValueError(
-                "The model is converted by ModelOpt on some ranks only: restore its ModelOpt state "
-                "on every rank alike."
-            )
-        return converted[0]
-
-    if dist.all_reduce(
-        "Whether the model is converted",
-        lambda: mto.ModeloptStateManager.is_converted(model[0]),
-        combine=converted_alike,
-    ):
+    if _converted_alike(model[0]):
         # Already restored (e.g. loaded before): its modules only read how this checkpoint laid out
         # their state, which the keys their sharded_state_dict() requests follow. That state is in
         # the checkpoint itself, so this also replaces an earlier layout for a weights-only one.
