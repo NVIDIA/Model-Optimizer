@@ -2446,6 +2446,11 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
         # the TP=1 rc0 layout read before.
         rc0_tp1 = tmp_path / "rc0_tp1"
         rc0_tp1.mkdir(exist_ok=True)
+        # The patch reaches only models quantized under it: plan this one in the rc0 layout, so the
+        # save writes its pins without the marker (the documented save of a pending rc0 layout).
+        for module in target.modules():
+            if hasattr(module, "modelopt_apply_checkpoint_layout"):
+                module.modelopt_apply_checkpoint_layout(True)
         with _saving_like_modelopt_0_49_0rc0():
             save_distributed_checkpoint(rc0_tp1, target)
             save_sharded_modelopt_state([target], rc0_tp1)
