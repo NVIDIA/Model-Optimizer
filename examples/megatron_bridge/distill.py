@@ -89,6 +89,7 @@ from modelopt.torch.utils.mlflow import Tool, masked_args
 from modelopt.torch.utils.plugins.mbridge import (
     is_vlm_config,
     load_modelopt_megatron_checkpoint,
+    megatron_resume_step,
     read_megatron_checkpoint_layout,
     set_moe_expert_layout,
     use_moe_grouped_gemm,
@@ -727,6 +728,8 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
         else not args.no_moe_grouped_gemm
     )
     checkpoint_dir = os.path.join(args.output_dir, "checkpoints")
+    # A quantized student's resume reads the checkpoint's layout first: both take this iteration.
+    resume_step = megatron_resume_step(checkpoint_dir) if student_has_modelopt_state else None
     tensorboard_dir = os.path.join(args.output_dir, "tb_logs")
 
     # Build student and teacher model providers
@@ -860,10 +863,11 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
                 # keep the quantizers across the QAD checkpoint's save / restore. Resuming from a
                 # language-model-only checkpoint already restores it there.
                 ModeloptStateManager.transfer_state_dict(student, student.language_model)
-            if student_has_modelopt_state:
+            if resume_step is not None:
                 # Megatron-Bridge's resume from checkpoint_dir, the next load, skips the layout
-                # read for the now quantized student; read it here (e.g. a run from before an upgrade).
-                read_megatron_checkpoint_layout([student], checkpoint_dir)
+                # read for the now quantized student; read it here (e.g. a run from before an upgrade),
+                # from the iteration the resume is pinned to.
+                read_megatron_checkpoint_layout([student], checkpoint_dir, ckpt_step=resume_step)
             return model_chunks
 
         distill_provider.register_pre_wrap_hook(_restore_student_hook, prepend=True)
@@ -1026,6 +1030,7 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
             ),
             save=checkpoint_dir,
             load=checkpoint_dir,  # Resume from this directory (if exists)
+            ckpt_step=resume_step,
             most_recent_k=args.checkpoint_keep_last,  # Keeps most recent checkpoints (-1 keeps all)
             ckpt_format="torch_dist",
             async_save=not args.no_async_save,

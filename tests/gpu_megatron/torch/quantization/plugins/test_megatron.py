@@ -2244,6 +2244,8 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
                 [target], weights if i else str(tmp_path), restore_modelopt_state=not i
             )
         elif loader == "mbridge":
+            from megatron.bridge.training.checkpointing import _resolve_checkpoint_iteration
+
             from modelopt.torch.utils.plugins.mbridge import read_megatron_checkpoint_layout
 
             # As distill.py does before Bridge resumes: nothing from a root without a tracker file.
@@ -2294,13 +2296,15 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
             # to one with ModelOpt state): the weights-only one it resolved has none to restore.
             _save(tmp_path / "weights" / "iter_0000002", source)
             keys_of = mbridge._checkpoint_keys
-            tracker = Path(weights) / "latest_checkpointed_iteration.txt"
 
-            def moving_on(path):
+            def move_tracker(iteration):
                 torch.distributed.barrier()
                 if rank == 0:
-                    tracker.write_text("2")
+                    Path(weights, "latest_checkpointed_iteration.txt").write_text(str(iteration))
                 torch.distributed.barrier()
+
+            def moving_on(path):
+                move_tracker(2)
                 return keys_of(path)
 
             with (
@@ -2312,10 +2316,16 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
                 pytest.raises(RuntimeError, match="no restorable ModelOpt state"),
             ):
                 load_modelopt_megatron_checkpoint([_create_rc0_target(size)], weights)
-            torch.distributed.barrier()
-            if rank == 0:
-                tracker.write_text("1")
-            torch.distributed.barrier()
+            # So do Megatron-Bridge's own resume and the layout read before it, pinned to the step
+            # the ranks agreed (as distill.py does), once the tracker moves on to the current layout.
+            move_tracker(1)
+            step = mbridge.megatron_resume_step(weights)
+            mbridge.forget_megatron_checkpoint_layout([target])
+            move_tracker(2)
+            assert _resolve_checkpoint_iteration(weights, step) == (1, False)
+            read_megatron_checkpoint_layout([target], weights, ckpt_step=step)
+            assert target.decoder.layers[0].mlp.linear_fc1._legacy_ggml_pin_layout
+            move_tracker(1)
             target = load_distributed_checkpoint(tmp_path / "weights" / "iter_0000001", target)
         else:
             # Into a converted model, the restore only reads the layout: it loads no state.

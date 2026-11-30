@@ -83,6 +83,7 @@ __all__ = [
     "is_vlm_config",
     "load_mbridge_model_from_hf",
     "load_modelopt_megatron_checkpoint",
+    "megatron_resume_step",
     "read_megatron_checkpoint_layout",
     "set_moe_expert_layout",
     "use_moe_grouped_gemm",
@@ -319,6 +320,8 @@ def _alike(label: str, fn):
     return dist.all_reduce(label, fn, combine=alike)
 
 
+# Megatron-Bridge's _get_modelopt_checkpoint_path all-reduces the tracker it reads, so it can't run
+# inside an agreement; ModelOpt selects rank-locally (TODO: OMNIML-6311, upstream it to Bridge).
 def _tracker(megatron_path: str) -> tuple[int, bool]:
     """``(iteration, release)`` of the tracker at ``megatron_path``, read by this rank alone.
 
@@ -394,6 +397,24 @@ def _has_modelopt_state_at(checkpoint_path: str) -> bool:
         return False
     modes = dist_checkpointing.load_common_state_dict(modelopt_state)["modelopt_state_dict"]
     return any(mode[0] != "kd_loss" for mode in modes)
+
+
+def megatron_resume_step(megatron_path: str) -> int | None:
+    """The iteration Megatron-Bridge resumes ``megatron_path`` at, agreed on every rank (None: none).
+
+    Pass it as the run's ``checkpoint.ckpt_step`` and to :func:`read_megatron_checkpoint_layout`, so
+    the resume and the layout read take the same checkpoint even if the tracker moves on in between.
+    """
+    if not _alike(
+        f"Whether {megatron_path} has a checkpoint to resume",
+        lambda: checkpoint_exists(megatron_path),
+    ):
+        return None
+    path = _resolved_alike(f"Which checkpoint at {megatron_path} to resume", megatron_path)
+    match = re.fullmatch(r"iter_(\d+)", os.path.basename(path))
+    if path == megatron_path or match is None:
+        raise ValueError(f"{path} is no iteration of {megatron_path} that a resume can pin.")
+    return int(match[1])
 
 
 def read_megatron_checkpoint_layout(

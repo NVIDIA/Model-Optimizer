@@ -224,16 +224,18 @@ def _load_extra_state_from_sharded_checkpoint(
         # Saved pins would load without the state that restores them, also when every peer lacks
         # it alike: rejected before any module restores its state.
         for name, module in model.named_modules():
-            keys = [
-                f"{name}._extra_state{i or ''}" for i in range(getattr(module, "num_gemms", 1) or 1)
-            ]
-            if lacking := sorted(
-                checkpoint_key
-                for key in keys
-                if key in shards[0]
-                and not _is_zip(extra_state_dict_no_prefix.get(key))
-                and (checkpoint_key := shards[0][key].key.rsplit("._extra_state", 1)[0]) in pinned
-            ):
+            num_gemms = getattr(module, "num_gemms", None)
+            lacking = []
+            # Grouped experts: each local expert's state, under its global expert's key.
+            for i in range(num_gemms or 1):
+                key = f"{name}._extra_state{i or ''}"
+                if key not in shards[0] or _is_zip(extra_state_dict_no_prefix.get(key)):
+                    continue
+                if (checkpoint_key := shards[0][key].key.rsplit("._extra_state", 1)[0]) in pinned:
+                    lacking.append(
+                        f"{checkpoint_key} (local expert {i})" if num_gemms else checkpoint_key
+                    )
+            if lacking:
                 raise _no_state_for(lacking)
         model.load_state_dict(extra_state_dict_no_prefix, strict=False)
 
