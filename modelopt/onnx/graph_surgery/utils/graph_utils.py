@@ -546,7 +546,7 @@ def convert_model_fp16_to_bf16(graph: onnx.GraphProto, verbose: bool = True) -> 
 
     This converts:
     1. FP16 initializers (weights) to BF16
-    2. FP16 Constant nodes to BF16
+    2. FP16 Constant and ConstantOfShape nodes to BF16
     3. Cast nodes targeting FP16 to target BF16
     4. FP16 value_info to BF16
     5. FP16 graph inputs to BF16
@@ -593,8 +593,8 @@ def convert_model_fp16_to_bf16(graph: onnx.GraphProto, verbose: bool = True) -> 
 
     # 2. Convert Constant nodes and Cast nodes
     for node in graph.node:
-        # Convert Constant nodes with FP16 values
-        if node.op_type == "Constant":
+        # Convert Constant and ConstantOfShape nodes with FP16 values
+        if node.op_type in ("Constant", "ConstantOfShape"):
             for attr in node.attribute:
                 if attr.name == "value" and attr.t.data_type == TensorProto.FLOAT16:
                     fp16_array = numpy_helper.to_array(attr.t)

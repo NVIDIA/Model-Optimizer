@@ -90,7 +90,7 @@ def _convert_initializer_to_bf16(initializer: onnx.TensorProto) -> onnx.TensorPr
 
 
 def _convert_constant_node_to_bf16(node: onnx.NodeProto) -> bool:
-    """Convert a Constant node's FP16 value to BF16.
+    """Convert a Constant or ConstantOfShape node's FP16 value to BF16.
 
     Args:
         node: ONNX NodeProto to convert.
@@ -98,7 +98,7 @@ def _convert_constant_node_to_bf16(node: onnx.NodeProto) -> bool:
     Returns:
         True if conversion was performed, False otherwise.
     """
-    if node.op_type != "Constant":
+    if node.op_type not in ("Constant", "ConstantOfShape"):
         return False
 
     for attr in node.attribute:
