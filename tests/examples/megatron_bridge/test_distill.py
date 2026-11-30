@@ -590,89 +590,113 @@ def _resumes(checkpoint_dir, load):
     return _should_load_checkpoint(cfg, SimpleNamespace(checkpointing_context={}))
 
 
-def _check_quantized_student_resume(root, rank, size):
-    checkpoints = root / "checkpoints"
-
-    def publish(name, tracker):
-        torch.distributed.barrier()
-        if rank == 0:
-            (checkpoints / name).mkdir(parents=True, exist_ok=True)
-            (checkpoints / name / "metadata.json").write_text("{}")
-            (checkpoints / "latest_checkpointed_iteration.txt").write_text(tracker)
-        torch.distributed.barrier()
-
-    assert distill._resume_from(str(checkpoints), pinned=True) is None
-    # A checkpoint (with its tracker) that appears after the decision: Megatron-Bridge still
-    # doesn't resume, as it would from the directory itself.
-    publish("release", "release")
-    assert not _resumes(checkpoints, None)
-    assert _resumes(checkpoints, str(checkpoints))
-    # Once agreed, a release one is rejected on every rank for a student with GGML pins, before
-    # any layout read; any other keeps Megatron-Bridge's own resume.
-    with pytest.raises(ValueError, match=r"release checkpoint .* isn't supported"):
-        distill._resume_from(str(checkpoints), pinned=True)
-    assert distill._resume_from(str(checkpoints), pinned=False) == str(checkpoints)
-    # An iter_* one resumes as is: also once its tracker goes.
-    publish("iter_0000002", "2")
-    load = distill._resume_from(str(checkpoints), pinned=True)
-    assert load == str(checkpoints / "iter_0000002")
-    torch.distributed.barrier()
-    if rank == 0:
-        (checkpoints / "latest_checkpointed_iteration.txt").unlink()
-    torch.distributed.barrier()
-    assert _resumes(checkpoints, load)
+_FC1 = "decoder.layers.0.mlp.linear_fc1"
 
 
-def _save_student(student, modes, tensor_key, rank):
-    """A student checkpoint saving one tensor at ``tensor_key``, with a sidecar of ``modes``."""
+def _pin_key():
+    from modelopt.torch.quantization.ggml.common import PINNED_PAYLOAD_PREFIX
+
+    return f"{_FC1}.weight_quantizer.{PINNED_PAYLOAD_PREFIX}x"
+
+
+def _save_checkpoint(path, rank, pinned, modes=None):
+    """A real checkpoint saving one tensor (a GGML pin if ``pinned``), with a sidecar of ``modes``."""
     from megatron.core import dist_checkpointing
     from megatron.core.dist_checkpointing import ShardedTensor
 
-    student.mkdir(parents=True, exist_ok=True)
-    tensor = ShardedTensor.from_rank_offsets(tensor_key, torch.zeros(4), replica_id=rank)
-    dist_checkpointing.save({"tensor": tensor}, str(student))
-    (student / "modelopt_state").mkdir(exist_ok=True)
-    sidecar = {"modelopt_state_dict": [(mode, {}) for mode in modes], "modelopt_version": "0"}
-    dist_checkpointing.save(sidecar, str(student / "modelopt_state"))
+    path.mkdir(parents=True, exist_ok=True)
+    key = _pin_key() if pinned else f"{_FC1}.weight"
+    tensor = ShardedTensor.from_rank_offsets(key, torch.zeros(4), replica_id=rank)
+    dist_checkpointing.save({"tensor": tensor}, str(path))
+    if modes is not None:
+        (path / "modelopt_state").mkdir(exist_ok=True)
+        sidecar = {"modelopt_state_dict": [(mode, {}) for mode in modes], "modelopt_version": "0"}
+        dist_checkpointing.save(sidecar, str(path / "modelopt_state"))
+
+
+def _set_tracker(checkpoints, rank, tracker):
+    torch.distributed.barrier()
+    if rank == 0:
+        tracker_file = checkpoints / "latest_checkpointed_iteration.txt"
+        if tracker:
+            tracker_file.write_text(tracker)
+        else:
+            tracker_file.unlink()
+    torch.distributed.barrier()
+
+
+def _check_quantized_student_resume(root, rank, size):
+    checkpoints = root / "checkpoints"
+    assert distill._resume_from(str(checkpoints), True, True) is None
+    # A pinned checkpoint (with its tracker) that appears after the decision: Megatron-Bridge still
+    # doesn't resume, as it would from the directory itself.
+    _save_checkpoint(checkpoints / "release", rank, pinned=True)
+    _set_tracker(checkpoints, rank, "release")
+    assert not _resumes(checkpoints, None)
+    assert _resumes(checkpoints, str(checkpoints))
+    # Once agreed, a release one is rejected on every rank for a student with GGML pins, before
+    # any layout read; an unquantized one keeps Megatron-Bridge's own resume.
+    with pytest.raises(ValueError, match=r"GGML pins from the release checkpoint"):
+        distill._resume_from(str(checkpoints), True, True)
+    assert distill._resume_from(str(checkpoints), False, False) == str(checkpoints)
+    # An iter_* one resumes as is: also once its tracker goes.
+    _save_checkpoint(checkpoints / "iter_0000002", rank, pinned=True)
+    _set_tracker(checkpoints, rank, "2")
+    load = distill._resume_from(str(checkpoints), True, True)
+    assert load == str(checkpoints / "iter_0000002")
+    _set_tracker(checkpoints, rank, None)
+    assert _resumes(checkpoints, load)
 
 
 def _check_student_release_resume(root, rank, size):
-    from modelopt.torch.quantization.ggml.common import PINNED_PAYLOAD_PREFIX
-
-    checkpoints = root / "checkpoints"
-    (checkpoints / "release").mkdir(parents=True, exist_ok=True)
-    torch.distributed.barrier()
-    if rank == 0:
-        (checkpoints / "release" / "metadata.json").write_text("{}")
-        (checkpoints / "latest_checkpointed_iteration.txt").write_text("release")
-    torch.distributed.barrier()
-    fc1 = "decoder.layers.0.mlp.linear_fc1"
-    # Students with ModelOpt state, through the real probe: sparsity-only, quantized without GGML
-    # pins (e.g. INT8), and with them. Only the last can't resume a release (natively otherwise).
-    for name, modes, tensor_key, pinned in [
-        ("sparse", ["sparse_magnitude"], f"{fc1}.weight", False),
-        ("int8", ["quantize", "max_calibrate"], f"{fc1}.weight", False),
-        (
-            "ggml",
-            ["quantize", "max_calibrate"],
-            f"{fc1}.weight_quantizer.{PINNED_PAYLOAD_PREFIX}x",
-            True,
-        ),
+    # Students with ModelOpt state, through the real probe and resume decision, each with a run to
+    # resume from a release of its own kind: sparsity-only, quantized without GGML pins (e.g.
+    # INT8), and with them. Only the last can't resume a release (natively otherwise).
+    for name, modes, quantized, pinned in [
+        ("sparse", ["sparse_magnitude"], False, False),
+        ("int8", ["quantize", "max_calibrate"], True, False),
+        ("ggml", ["quantize", "max_calibrate"], True, True),
     ]:
-        _save_student(root / name, modes, tensor_key, rank)
-        args = SimpleNamespace(student_megatron_path=str(root / name))
-        assert distill._student_checkpoint(args) == (str(root / name), True, pinned)
+        _save_checkpoint(root / name / "student", rank, pinned, modes)
+        checkpoints = root / name / "checkpoints"
+        _save_checkpoint(checkpoints / "release", rank, pinned)
+        _set_tracker(checkpoints, rank, "release")
+        args = SimpleNamespace(student_megatron_path=str(root / name / "student"))
+        probe = distill._student_checkpoint(args)
+        assert probe == (str(root / name / "student"), True, quantized, pinned)
         if pinned:
             with pytest.raises(ValueError, match=r"GGML pins from the release checkpoint"):
-                distill._resume_from(str(checkpoints), pinned)
+                distill._resume_from(str(checkpoints), *probe[2:])
         else:
-            assert distill._resume_from(str(checkpoints), pinned) == str(checkpoints)
+            assert distill._resume_from(str(checkpoints), *probe[2:]) == str(checkpoints)
             assert _resumes(checkpoints, str(checkpoints))
+
+
+def _check_student_and_resume_pins_match(root, rank, size):
+    # A quantized student restarted with an initializer whose GGML pins the run's checkpoint
+    # doesn't match (e.g. a pin-free INT8 one, with a GGML QAD checkpoint left in --output_dir):
+    # every rank raises before Megatron-Bridge loads anything.
+    for student_pinned in (False, True):
+        name = f"student_pinned_{student_pinned}"
+        _save_checkpoint(root / name / "student", rank, student_pinned, ["quantize"])
+        checkpoints = root / name / "checkpoints"
+        _save_checkpoint(checkpoints / "iter_0000001", rank, not student_pinned)
+        _set_tracker(checkpoints, rank, "1")
+        args = SimpleNamespace(student_megatron_path=str(root / name / "student"))
+        probe = distill._student_checkpoint(args)
+        assert probe[2:] == (True, student_pinned)
+        with pytest.raises(ValueError, match="aren't from the same QAD run"):
+            distill._resume_from(str(checkpoints), *probe[2:])
 
 
 def test_student_release_resume_needs_no_ggml_pins(tmp_path):
     """A student without GGML pins resumes a release as Megatron-Bridge does; one with them can't."""
     spawn_multiprocess_job(2, partial(_check_student_release_resume, tmp_path))
+
+
+def test_student_and_resume_checkpoint_pins_must_match(tmp_path):
+    """A quantized student resumes only a checkpoint with GGML pins exactly if its own has them."""
+    spawn_multiprocess_job(2, partial(_check_student_and_resume_pins_match, tmp_path))
 
 
 def test_quantized_student_resumes_only_the_agreed_checkpoint(tmp_path):
