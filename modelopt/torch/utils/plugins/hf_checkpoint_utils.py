@@ -184,13 +184,14 @@ def _sanitize_llama3_rope_config(config_data: dict[str, Any], model: Any) -> Non
 
 
 def _auto_config_target(auto_map: Any) -> str | None:
-    """The ``module.Class`` an ``auto_map`` names for ``AutoConfig``, without a ``<repo>--`` prefix.
+    """The full reference an ``auto_map`` gives for ``AutoConfig``, ``<repo>--`` prefix included.
 
-    A config loaded by Hub ID saves its ``auto_map`` with the repo prefixed; the source's
-    ``config.json`` names the same class without it.
+    The prefix names the repository whose code implements the class, so references that differ only
+    in it are different classes. ModelOpt's loaders load a Hub model from its local snapshot, which
+    saves no prefix, so an export restores names only when its reference matches the source's.
     """
     target = auto_map.get("AutoConfig") if isinstance(auto_map, dict) else None
-    return target.rsplit("--", 1)[-1] if isinstance(target, str) else None
+    return target if isinstance(target, str) else None
 
 
 def _restore_source_field_names(

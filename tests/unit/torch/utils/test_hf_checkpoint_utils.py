@@ -479,11 +479,9 @@ def test_sanitize_hf_config_for_deployment_uses_model_config_nextn_count():
 
 
 def test_sanitize_hf_config_for_deployment_restores_source_names_after_nextn_trim():
-    """Restoring a source alias of ``num_hidden_layers`` must not hide it from the MTP trim, and a
-    Hub-prefixed exported ``auto_map`` still names the source's ``AutoConfig``.
-    """
+    """Restoring a source alias of ``num_hidden_layers`` must not hide it from the MTP trim."""
     config_data = {
-        "auto_map": {"AutoConfig": "org/repo--configuration_src.SrcConfig"},
+        "auto_map": {"AutoConfig": "configuration_src.SrcConfig"},
         "num_hidden_layers": 2,
         "num_nextn_predict_layers": 1,
         "layer_types": ["full_attention", "linear_attention", "nextn_predict"],
@@ -498,6 +496,28 @@ def test_sanitize_hf_config_for_deployment_restores_source_names_after_nextn_tri
     assert config_data["layer_types"] == ["full_attention", "linear_attention"]
     assert config_data["num_layers"] == 2
     assert "num_hidden_layers" not in config_data
+
+
+@pytest.mark.parametrize(
+    ("source_target", "export_target", "restored"),
+    [
+        ("org/src--configuration_vlm.VlmConfig", "org/src--configuration_vlm.VlmConfig", True),
+        ("org/src--configuration_vlm.VlmConfig", "org/export--configuration_vlm.VlmConfig", False),
+        ("configuration_vlm.VlmConfig", "org/repo--configuration_vlm.VlmConfig", False),
+    ],
+)
+def test_sanitize_hf_config_for_deployment_restores_names_only_for_the_same_auto_config(
+    source_target, export_target, restored
+):
+    """A same-named class from another repository is a different class: it keeps its own names."""
+    config_data = {"auto_map": {"AutoConfig": export_target}, "text_config": {"hidden_size": 8}}
+    source_config = {"auto_map": {"AutoConfig": source_target}, "llm_config": {"hidden_size": 8}}
+    model = SimpleNamespace(config=SimpleNamespace(attribute_map={"llm_config": "text_config"}))
+
+    sanitize_hf_config_for_deployment(config_data, model, source_config)
+
+    assert ("llm_config" in config_data) is restored
+    assert ("text_config" in config_data) is not restored
 
 
 def test_sanitize_hf_config_for_deployment_keeps_unexplained_layer_type_mismatch():
