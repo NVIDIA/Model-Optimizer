@@ -622,6 +622,13 @@ def test_copies_a_symlinked_sidecar_from_a_hub_cache_layout(tmp_path, monkeypatc
     # The export's own mode, not the store's: writable, and as readable as the umask allows.
     assert stat.S_IMODE((dst / "mtp.safetensors").stat().st_mode) == _new_file_mode(dst)
 
+    # A reused export whose destination is a dangling link: nothing is written through it.
+    reused = tmp_path / "reused-export"
+    reused.mkdir()
+    (reused / "mtp.safetensors").symlink_to(tmp_path / "outside.safetensors")
+    assert copy_off_index_safetensors(snapshot, reused) == []
+    assert not (tmp_path / "outside.safetensors").exists()
+
 
 def _indexed_ckpt(src):
     src.mkdir(parents=True, exist_ok=True)

@@ -739,7 +739,8 @@ def copy_off_index_safetensors(
     copied = []
     for name in names:
         target = Path(dst) / name
-        if target.exists():
+        # A dangling link fails exists(); copying through it would write outside the export.
+        if target.exists() or target.is_symlink():
             continue
         # Copying follows symlinks, so a checkpoint shipping ``x.safetensors -> /etc/passwd`` would
         # copy whatever that names into the export under an approved-looking name. The question
