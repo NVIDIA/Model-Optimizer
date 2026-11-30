@@ -60,10 +60,13 @@ class GraphSanitizer:
         self.model = model
         self.min_opset = min_opset
         self.max_ir_version = max_ir_version
-        # Register first so ORT's default-domain SimplifiedLayerNormalization counts as a known
-        # op: ONNX Runtime runs it, so it is neither a custom op nor a TensorRT plugin.
+        # ONNX Runtime runs its default-domain SimplifiedLayerNormalization, so it is neither a
+        # custom op nor a TensorRT plugin; find_custom_nodes keys that exception by domain. The
+        # name stays out of standard_ops so same-named ops in other domains are handled as before.
         onnx_utils.register_simplified_layer_norm_schema()
-        self.standard_ops = {schema.name for schema in onnx.defs.get_all_schemas()}
+        self.standard_ops = {schema.name for schema in onnx.defs.get_all_schemas()} - {
+            onnx_utils.SIMPLIFIED_LAYER_NORM_OP
+        }
         self.custom_ops = None
         self.trt_plugin_ops: set[str] = set()
         self.custom_ops_low_precision_nodes = []
@@ -131,7 +134,10 @@ class GraphSanitizer:
         that are not part of the standard ONNX operator set.
         """
         self.custom_ops = {
-            node.op_type for node in self.model.graph.node if node.op_type not in self.standard_ops
+            node.op_type
+            for node in self.model.graph.node
+            if node.op_type not in self.standard_ops
+            and not onnx_utils.is_ort_simplified_layer_norm(node)
         }
         self.trt_plugin_ops = set()
         if self.custom_ops:

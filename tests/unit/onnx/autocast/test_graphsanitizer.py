@@ -47,6 +47,29 @@ def test_find_custom_nodes_treats_simplified_layer_norm_as_known():
     assert all(opset.domain != "trt.plugins" for opset in sanitizer.model.opset_import)
 
 
+def test_simplified_layer_norm_in_other_domain_stays_custom(monkeypatch):
+    """Only the default-domain op is exempt; a same-named op elsewhere keeps main's handling."""
+    monkeypatch.setattr(graphsanitizer, "TRT_PYTHON_AVAILABLE", False)
+    x = helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 4])
+    y = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 4])
+    scale = numpy_helper.from_array(np.ones(4, dtype=np.float32), name="scale")
+    node = helper.make_node(
+        "SimplifiedLayerNormalization", ["X", "scale"], ["Y"], domain="com.microsoft"
+    )
+    graph = helper.make_graph([node], "contrib_layer_norm_test", [x], [y], [scale])
+    model = helper.make_model(
+        graph,
+        opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)],
+    )
+    sanitizer = GraphSanitizer(model)
+
+    sanitizer.find_custom_nodes()
+    sanitizer.replace_custom_domain_nodes()
+
+    assert sanitizer.custom_ops == {"SimplifiedLayerNormalization"}
+    assert sanitizer.model.graph.node[0].domain == "com.microsoft"
+
+
 def create_layernorm_model(input_shape, epsilon=1e-5, axis=-1, add_scale=True, add_bias=True):
     """Helper function to create an ONNX model with a decomposed LayerNorm pattern"""
     x = helper.make_tensor_value_info("X", TensorProto.FLOAT, input_shape)

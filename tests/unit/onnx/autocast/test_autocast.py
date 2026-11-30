@@ -94,6 +94,55 @@ def test_invalid_model_path():
         convert_to_mixed_precision(onnx_path="nonexistent.onnx")
 
 
+@pytest.mark.parametrize("calibrate_per_node", [False, True])
+def test_convert_ort_simplified_layer_norm(tmp_path, monkeypatch, calibrate_per_node):
+    """ORT's default-domain SimplifiedLayerNormalization converts without intermediate value_info."""
+    rng = np.random.default_rng(0)
+    nodes = [
+        onnx.helper.make_node(
+            "SimplifiedLayerNormalization", ["X", "scale"], ["normalized"], epsilon=1e-5
+        ),
+        onnx.helper.make_node("Relu", ["normalized"], ["activated"]),
+        onnx.helper.make_node("MatMul", ["activated", "W"], ["Y"]),
+    ]
+    graph = onnx.helper.make_graph(
+        nodes,
+        "simplified_layer_norm_graph",
+        [onnx.helper.make_tensor_value_info("X", onnx.TensorProto.FLOAT, [2, 8])],
+        [onnx.helper.make_tensor_value_info("Y", onnx.TensorProto.FLOAT, [2, 8])],
+        [
+            onnx.numpy_helper.from_array(np.ones(8, dtype=np.float32), name="scale"),
+            onnx.numpy_helper.from_array(rng.random((8, 8), dtype=np.float32), name="W"),
+        ],
+    )
+    model = onnx.helper.make_model(
+        graph, opset_imports=[onnx.helper.make_opsetid("", 21)], ir_version=10
+    )
+    model_path = tmp_path / "simplified_layer_norm.onnx"
+    onnx.save(model, model_path)
+    monkeypatch.setattr(graphsanitizer, "TRT_PYTHON_AVAILABLE", False)
+
+    converted = convert_to_mixed_precision(
+        str(model_path),
+        providers=["cpu"],
+        keep_io_types=True,
+        calibrate_per_node=calibrate_per_node,
+    )
+
+    norm = next(n for n in converted.graph.node if n.op_type == "SimplifiedLayerNormalization")
+    assert norm.domain == ""
+    assert all(opset.domain != "trt.plugins" for opset in converted.opset_import)
+    onnx.checker.check_model(converted)
+    inputs = {"X": rng.random((2, 8), dtype=np.float32)}
+    expected = ort.InferenceSession(
+        model.SerializeToString(), providers=["CPUExecutionProvider"]
+    ).run(None, inputs)[0]
+    actual = ort.InferenceSession(
+        converted.SerializeToString(), providers=["CPUExecutionProvider"]
+    ).run(None, inputs)[0]
+    np.testing.assert_allclose(actual, expected, rtol=1e-2, atol=1e-2)
+
+
 def test_convert_contrib_op_without_tensorrt(tmp_path, monkeypatch):
     x = onnx.helper.make_tensor_value_info("X", onnx.TensorProto.FLOAT, [1, 4])
     y = onnx.helper.make_tensor_value_info("Y", onnx.TensorProto.FLOAT, [1, 4])

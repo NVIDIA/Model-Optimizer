@@ -31,6 +31,7 @@ from onnx.helper import (
     make_tensor_value_info,
 )
 from onnx_graphsurgeon.exporters.onnx_exporter import OnnxExporter
+from onnxruntime.capi._pybind_state import get_all_operator_schema
 
 import modelopt.onnx.utils as onnx_utils
 from modelopt.onnx.quantization.gs_patching import _export_tensor_proto, _export_value_info_proto
@@ -736,6 +737,10 @@ def test_ir_version_support(tmp_path):
 
 def test_check_model_registers_simplified_layer_norm_schema():
     if onnx.defs.has("SimplifiedLayerNormalization", ""):
+        registered = onnx.defs.get_schema("SimplifiedLayerNormalization", "")
+        if registered.doc != onnx_utils._simplified_layer_norm_schema().doc:
+            pytest.skip("ONNX defines SimplifiedLayerNormalization itself")
+        # Only ModelOpt's own schema is removed; check_model below registers it again.
         onnx.defs.deregister_schema("SimplifiedLayerNormalization", 1, "")
     node = make_node("Relu", ["X"], ["Y"])
     graph = make_graph(
@@ -752,8 +757,6 @@ def test_check_model_registers_simplified_layer_norm_schema():
 
 
 def test_simplified_layer_norm_schema_matches_onnxruntime():
-    from onnxruntime.capi._pybind_state import get_all_operator_schema
-
     (ort_schema,) = (
         schema
         for schema in get_all_operator_schema()
@@ -776,6 +779,36 @@ def test_simplified_layer_norm_schema_matches_onnxruntime():
     assert {name: a.type.name for name, a in schema.attributes.items()} == {
         name: a.type.name for name, a in ort_schema.attributes.items()
     }
+
+
+@pytest.mark.parametrize(("axis", "inv_std_shape"), [(-1, [2, 3, 1]), (1, [2, 1, 1])])
+def test_simplified_layer_norm_shape_inference(axis, inv_std_shape):
+    onnx_utils.register_simplified_layer_norm_schema()
+    node = make_node(
+        "SimplifiedLayerNormalization", ["X", "scale"], ["Y", "inv_std_var"], axis=axis
+    )
+    graph = make_graph(
+        [node],
+        "simplified_layer_norm_inference",
+        [
+            make_tensor_value_info("X", onnx.TensorProto.FLOAT16, [2, 3, 4]),
+            make_tensor_value_info("scale", onnx.TensorProto.FLOAT16, [4]),
+        ],
+        [make_tensor_value_info("Y", onnx.TensorProto.UNDEFINED, None)],
+    )
+    model = make_model(graph, opset_imports=[make_opsetid("", 21)], ir_version=10)
+
+    inferred = onnx.shape_inference.infer_shapes(model, strict_mode=True)
+
+    types = {
+        info.name: (
+            info.type.tensor_type.elem_type,
+            [dim.dim_value for dim in info.type.tensor_type.shape.dim],
+        )
+        for info in [*inferred.graph.output, *inferred.graph.value_info]
+    }
+    assert types["Y"] == (onnx.TensorProto.FLOAT16, [2, 3, 4])
+    assert types["inv_std_var"] == (onnx.TensorProto.FLOAT, inv_std_shape)
 
 
 def _make_simplified_layer_norm_model(following_nodes=None):
