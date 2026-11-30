@@ -1121,7 +1121,7 @@ class _QuantMegatronTEGroupedLinear(_QuantTEGroupedLinear, _MegatronParallelLine
     def modelopt_read_checkpoint_layout(
         self, state: dict, check_only: bool = False, expert_states: list | None = None
     ):
-        if check_only and expert_states is not None:
+        if expert_states is not None:
             state = self._held_experts_state(expert_states) or state
         super().modelopt_read_checkpoint_layout(state, check_only)
 

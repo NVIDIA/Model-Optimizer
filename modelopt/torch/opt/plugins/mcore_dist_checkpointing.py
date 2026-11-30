@@ -243,7 +243,8 @@ def _read_checkpoint_layout(
                         extra_state_dict.get(f"{key}{i or ''}") for i in range(module.num_gemms)
                     ]
                 read_layout(state, check_only=True, **kwargs)
-                readers.append(partial(read_layout, state))
+                # Applying reads the same state the check validated.
+                readers.append(partial(read_layout, state, **kwargs))
 
     # Every rank decodes and checks every model first, so a failure on any rank leaves every
     # module's layout as it was, and no rank enters the weight load alone.

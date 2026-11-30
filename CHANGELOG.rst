@@ -36,7 +36,7 @@ Changelog
 
 *Megatron Framework (M-LM / M-Bridge)*
 
-- Add ``modelopt.torch.utils.plugins.mbridge.read_megatron_checkpoint_layout``: call it immediately before Megatron-Bridge's or Megatron-LM's own loader loads a checkpoint into an already quantized model, so the model plans that load in the checkpoint's layout (``examples/megatron_bridge/distill.py`` does before resuming QAD).
+- Add ``modelopt.torch.utils.plugins.mbridge.read_megatron_checkpoint_layout`` (needs Megatron-Bridge): call it immediately before Megatron-Bridge's own loader loads a checkpoint into an already quantized model, so the model plans that load in the checkpoint's layout (``examples/megatron_bridge/distill.py`` does before resuming QAD). Without Megatron-Bridge, ``modelopt.torch.opt.plugins.restore_sharded_modelopt_state`` does the same for a checkpoint with ModelOpt state.
 
 *Misc*
 
@@ -47,7 +47,7 @@ Changelog
 
 **Backward Breaking Changes**
 
-- A gated MLP's GGML pins saved by 0.49.0rc0 load only at the tensor-parallel size they were saved at, and with Megatron-Bridge's or Megatron-LM's own loaders only into a model that isn't quantized yet, unless ``read_megatron_checkpoint_layout`` is called immediately before. Saving such a checkpoint again with this version lifts both restrictions; the GGML reshard limits under Bug Fixes still apply.
+- A gated MLP's GGML pins saved by 0.49.0rc0 load only at the tensor-parallel size they were saved at, and with Megatron-Bridge's or Megatron-LM's own loaders only into a model that isn't quantized yet, unless the layout is read immediately before (``read_megatron_checkpoint_layout``, or ModelOpt's ``restore_sharded_modelopt_state``). Saving such a checkpoint again with this version lifts both restrictions; the GGML reshard limits under Bug Fixes still apply.
 
 **Deprecations**
 
