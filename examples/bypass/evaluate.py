@@ -317,7 +317,9 @@ def evaluate_pair(
                 error = None
                 try:
                     document = (
-                        documents[index] if index < len(documents) else empty_document_batch(batch)
+                        documents[index]
+                        if index < len(documents)
+                        else empty_document_batch(documents[0] if documents else batch)
                     )
                     labels = document.get("labels", torch.full_like(document["input_ids"], -100))
                     valid = _valid_token_mask(document)

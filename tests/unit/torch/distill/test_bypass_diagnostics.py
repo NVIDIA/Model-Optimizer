@@ -15,7 +15,7 @@
 
 """Collective diagnostics reject local preparation failures before model collectives."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest import mock
@@ -34,6 +34,7 @@ def _diagnostic_preparation_worker(rank, size, failure):
 
     mesh = init_device_mesh("cpu", (size,), mesh_dim_names=("dp",))
     seen = []
+    success = failure in ("packed_4d", "empty_4d")
 
     class CollectiveModel(torch.nn.Module):
         def __init__(self):
@@ -48,7 +49,7 @@ def _diagnostic_preparation_worker(rank, size, failure):
                 raise RuntimeError("Simulated diagnostic projection resolution failure")
             return getattr(self, "head", None)
 
-        def forward(self, input_ids):
+        def forward(self, input_ids, attention_mask=None):
             seen.append(tuple(input_ids.shape))
             dist.all_reduce(torch.ones(1), group=forward_group)
             values = self.scores.expand(*input_ids.shape, 2)
@@ -69,6 +70,17 @@ def _diagnostic_preparation_worker(rank, size, failure):
             "input_ids": torch.ones(1, 4, dtype=torch.long),
             "_packed_seq_ids": torch.tensor([[1, 1, 2, 2] if rank == 0 else [1, 1, 1, 1]]),
         }
+        if success:
+            batch["_packed_seq_ids"] = torch.tensor(
+                [
+                    [0, 0, 0, 0]
+                    if failure == "empty_4d" and rank == 0
+                    else [1, 1, 2, 2]
+                    if rank == 0
+                    else [1, 2, 3, 3]
+                ]
+            )
+            batch["attention_mask"] = torch.ones(1, 1, 4, 4, dtype=torch.bool)
 
         class Loader:
             def __iter__(self):
@@ -108,15 +120,27 @@ def _diagnostic_preparation_worker(rank, size, failure):
             mock.patch.object(diagnostics, "document_batches", documents),
             mock.patch.object(torch, "full_like", labels),
             mock.patch.object(TransformersBypassAdapter, "prepare_batch", prepare),
-            pytest.raises(
-                ValueError,
-                match={"capture_count": "exactly one", "token_chunk": "token_chunk"}.get(
-                    failure, "Simulated diagnostic"
-                ),
+            (
+                nullcontext()
+                if success
+                else pytest.raises(
+                    ValueError,
+                    match={"capture_count": "exactly one", "token_chunk": "token_chunk"}.get(
+                        failure, "Simulated diagnostic"
+                    ),
+                )
             ) as refusal,
         ):
             chunk = rank + 1 if failure == "token_chunk" else 1
-            diagnostics.evaluate_pair(model, model, Loader(), device_mesh=mesh, token_chunk=chunk)
+            report = diagnostics.evaluate_pair(
+                model, model, Loader(), device_mesh=mesh, token_chunk=chunk
+            )
+        if success:
+            assert report["kl_tokens"] == (4 if failure == "empty_4d" else 8)
+            assert report["kld_teacher_candidate"] == 0
+            assert len(seen) == 6
+            assert model.training
+            return
         errors = [None] * size
         dist.all_gather_object(errors, str(refusal.value), group=mesh.get_group())
         assert len(set(errors)) == 1
@@ -135,6 +159,8 @@ def _diagnostic_preparation_worker(rank, size, failure):
         "capture_count",
         "projection",
         "token_chunk",
+        "packed_4d",
+        "empty_4d",
     ],
 )
 @pytest.mark.timeout(120)

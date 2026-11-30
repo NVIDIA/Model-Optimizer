@@ -173,7 +173,16 @@ def empty_document_batch(batch):
     # A vision placeholder, mRoPE position or recurrent context cannot be replaced
     # by an arbitrary first token. Preserve the document's complete forward inputs.
     document = dict(batch)
-    mask = _valid_token_mask(batch)
+    attention = batch.get("attention_mask")
+    # A filler has no loss targets. Preserve contextual 4D edges even when an
+    # empty packed lane has no split document from which to inherit validity.
+    contextual_only = (
+        batch.get("valid_mask") is None
+        and batch.get("loss_mask") is None
+        and isinstance(attention, torch.Tensor)
+        and attention.ndim == 4
+    )
+    mask = None if contextual_only else _valid_token_mask(batch)
     if mask is None:
         tokens = batch.get("input_ids")
         if tokens is None:
