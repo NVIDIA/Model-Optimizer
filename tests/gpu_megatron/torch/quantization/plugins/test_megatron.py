@@ -2306,24 +2306,33 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
         # keys, their real pins in that layout, and it loads as it was held.
         restore_sharded_modelopt_state([target], tmp_path)
         assert _rc0_layout_noted([target])
-        # A TP peer that skips a module's valid rc0 state (here linear_fc1's, as if Transformer
-        # Engine had pickled it) reads its layout differently: every rank raises, keeping the
-        # layout it read before.
+        # A module whose saved GGML pins come without its ModelOpt state (here linear_fc1's, as if
+        # Transformer Engine had pickled it) on one TP peer, or on every peer alike, has nothing
+        # to restore them with: every rank raises, keeping the layout it read before.
         fetch = mcore_dist_checkpointing._load_sharded_extra_state
+        for skipping in ({1}, {0, 1}):
 
-        def fetch_skipping(*args, **kwargs):
-            states = fetch(*args, **kwargs)
-            for state in states if rank == 1 else ():
-                for key in [k for k in state if k.endswith("mlp.linear_fc1._extra_state")]:
-                    payload = bytearray(pickle.dumps({}))
-                    state[key] = torch.frombuffer(payload, dtype=torch.uint8)
-            return states
+            def fetch_skipping(*args, skipping=skipping, **kwargs):
+                states = fetch(*args, **kwargs)
+                for state in states if rank in skipping else ():
+                    for key in [k for k in state if k.endswith("mlp.linear_fc1._extra_state")]:
+                        payload = bytearray(pickle.dumps({}))
+                        state[key] = torch.frombuffer(payload, dtype=torch.uint8)
+                return states
 
-        with (
-            patch.object(mcore_dist_checkpointing, "_load_sharded_extra_state", fetch_skipping),
-            pytest.raises(ValueError, match="reads differently"),
-        ):
-            restore_sharded_modelopt_state([target], tmp_path)
+            with (
+                patch.object(mcore_dist_checkpointing, "_load_sharded_extra_state", fetch_skipping),
+                pytest.raises(
+                    ValueError if rank in skipping else RuntimeError, match="no ModelOpt state"
+                ),
+            ):
+                restore_sharded_modelopt_state([target], tmp_path)
+            assert _rc0_layout_noted([target])
+        # A model converted on one rank only takes the same branch on every rank: all raise, so
+        # none waits in a read its peer skipped (here for a weights-only checkpoint).
+        mixed = target if rank == 0 else _create_rc0_target(size)
+        with pytest.raises(ValueError, match="converted by ModelOpt on some ranks only"):
+            restore_sharded_modelopt_state([mixed], tmp_path / "weights_only")
         assert _rc0_layout_noted([target])
         # A module that can't read the GGML pins the checkpoint saves for it (e.g. left
         # unquantized) has nowhere to load them: every rank raises, keeping its layout.
@@ -2477,7 +2486,9 @@ def _test_ggml_pinned_untied_output_layer(tmp_path, rank, size):
     # but not its extra state, so its saved pins have nowhere to load.
     target = _create_rc0_target(size)
     mtq.quantize(target, _iq2_xs_config("ptq"), get_forward(target))
-    with pytest.raises((ValueError, RuntimeError), match="no quantizer to load into"):
+    # Its MLPs pinned as the checkpoint's are, so only the head's pins lack a destination.
+    mtq.initialize_qdq_weights(target)
+    with pytest.raises((ValueError, RuntimeError), match=r"pins for \S*output_layer, which"):
         load_modelopt_megatron_checkpoint([target], str(tmp_path))
 
 

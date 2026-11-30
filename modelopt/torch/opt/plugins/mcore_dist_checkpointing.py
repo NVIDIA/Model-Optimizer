@@ -318,6 +318,13 @@ def _read_checkpoint_layout(
             "that isn't quantized yet."
         )
 
+    def no_state_for(checkpoint_key):
+        return ValueError(
+            f"This checkpoint has GGML pins for {checkpoint_key} but no ModelOpt state to restore "
+            "them with (its saved extra state is missing or not ModelOpt's): its saved state is "
+            "inconsistent."
+        )
+
     def check_layouts():
         from modelopt.torch.quantization.ggml.common import PINNED_PAYLOAD_PREFIX
 
@@ -337,7 +344,6 @@ def _read_checkpoint_layout(
                 if key not in model_shards:
                     continue
                 checkpoint_key = model_shards[key].key.rsplit("._extra_state", 1)[0]
-                planned.add(checkpoint_key)
                 read_layout = getattr(module, "modelopt_read_checkpoint_layout", None)
                 if not callable(read_layout):
                     if checkpoint_key in pinned:
@@ -368,11 +374,17 @@ def _read_checkpoint_layout(
                 # torch.save (a zip); anything else can't be decoded and raises on every rank.
                 if not payload or payload.startswith(b"\x80"):
                     if not zipped:
+                        # Its saved pins would load without the state that restores them (also
+                        # when every peer skips it alike).
+                        if checkpoint_key in pinned:
+                            raise no_state_for(checkpoint_key)
                         continue
                     state = {}
                 else:
                     state = safe_load(payload)
                 layout = read_layout(state, check_only=True, **kwargs)
+                # Only a module that read its state counts as a destination for its saved pins.
+                planned.add(checkpoint_key)
                 layouts[_checkpoint_object(model_shards[key])] = layout
                 # Applying notes the layout the check decided: nothing is decoded again.
                 readers.append(partial(module.modelopt_apply_checkpoint_layout, layout))
@@ -443,7 +455,21 @@ def restore_sharded_modelopt_state(
 
     modelopt_checkpoint_name = f"{checkpoint_name}/modelopt_state"
 
-    if mto.ModeloptStateManager.is_converted(model[0]):
+    # Every rank takes the same branch: a converted rank reads the layout collectively, while an
+    # unconverted one may return early (e.g. for a weights-only checkpoint), so a mix raises on all.
+    def converted_alike(converted: list[bool]) -> bool:
+        if len(set(converted)) > 1:
+            raise ValueError(
+                "The model is converted by ModelOpt on some ranks only: restore its ModelOpt state "
+                "on every rank alike."
+            )
+        return converted[0]
+
+    if dist.all_reduce(
+        "Whether the model is converted",
+        lambda: mto.ModeloptStateManager.is_converted(model[0]),
+        combine=converted_alike,
+    ):
         # Already restored (e.g. loaded before): its modules only read how this checkpoint laid out
         # their state, which the keys their sharded_state_dict() requests follow. That state is in
         # the checkpoint itself, so this also replaces an earlier layout for a weights-only one.
