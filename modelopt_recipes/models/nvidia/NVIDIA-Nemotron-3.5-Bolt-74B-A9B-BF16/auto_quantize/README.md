@@ -27,17 +27,19 @@ checkpoint from an earlier run would be finalized as is.
 RECIPE=models/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16/auto_quantize/iq1_iq2_gptq_nvfp4_fp8_experts_at_2p0625bits
 ARGS="--pyt_ckpt_path nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 --trust_remote_code --recipe $RECIPE \
   --calib_size 16 --calib_seq 512 --batch_size 8"
-RUN=$(mktemp -d bolt-run-XXXXXX)
-pids=()
-for i in 0 1 2 3 4 5; do  # one shard per GPU; with fewer GPUs, run the rest after these
-  CUDA_VISIBLE_DEVICES=$i python examples/hf_ptq/hf_ptq.py $ARGS \
-    --auto_quantize_checkpoint $RUN/shard$i.pth --auto_quantize_format_shard $i/6 &
-  pids+=($!)
-done
-ok=1; for pid in "${pids[@]}"; do wait $pid || ok=0; done
-[ $ok = 1 ] && python examples/hf_ptq/hf_ptq.py $ARGS \
-  --auto_quantize_merge_shards $(echo $RUN/shard{0..5}.pth | tr ' ' ,) \
-  --auto_quantize_checkpoint $RUN/search.pth --export_path $RUN/out
+(  # a subshell, so that a failed mktemp stops the run without closing your shell
+  RUN=$(mktemp -d bolt-run-XXXXXX) || exit 1
+  pids=()
+  for i in 0 1 2 3 4 5; do  # one shard per GPU; with fewer GPUs, run the rest after these
+    CUDA_VISIBLE_DEVICES=$i python examples/hf_ptq/hf_ptq.py $ARGS \
+      --auto_quantize_checkpoint $RUN/shard$i.pth --auto_quantize_format_shard $i/6 &
+    pids+=($!)
+  done
+  ok=1; for pid in "${pids[@]}"; do wait $pid || ok=0; done
+  [ $ok = 1 ] && python examples/hf_ptq/hf_ptq.py $ARGS \
+    --auto_quantize_merge_shards $(echo $RUN/shard{0..5}.pth | tr ' ' ,) \
+    --auto_quantize_checkpoint $RUN/search.pth --export_path $RUN/out
+)
 ```
 
 On GB200s, the shards took under two hours. The merge run applies the selection as one config
@@ -47,10 +49,12 @@ also runs as one process, run once to search and again to finalize and export, b
 six formats one after another: with the calibration above it needed about five hours.
 
 ```bash
-RUN=$(mktemp -d bolt-run-XXXXXX)
-# The same command twice, in this run's directory: it searches, then finalizes and exports.
-python examples/hf_ptq/hf_ptq.py $ARGS --auto_quantize_checkpoint $RUN/search.pth --export_path $RUN/out &&
-  python examples/hf_ptq/hf_ptq.py $ARGS --auto_quantize_checkpoint $RUN/search.pth --export_path $RUN/out
+(
+  RUN=$(mktemp -d bolt-run-XXXXXX) || exit 1
+  # The same command twice, in this run's directory: it searches, then finalizes and exports.
+  python examples/hf_ptq/hf_ptq.py $ARGS --auto_quantize_checkpoint $RUN/search.pth --export_path $RUN/out &&
+    python examples/hf_ptq/hf_ptq.py $ARGS --auto_quantize_checkpoint $RUN/search.pth --export_path $RUN/out
+)
 ```
 
 The recipe sets no `kv_cache`, so the finalizing run also quantizes the attention layers' KV cache
