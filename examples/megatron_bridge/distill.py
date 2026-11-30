@@ -692,32 +692,25 @@ def _student_checkpoint(args: argparse.Namespace) -> tuple[str | None, bool]:
     return path, megatron_checkpoint_has_modelopt_state(path)
 
 
-def _resume_from(checkpoint_dir: str, quantized: bool) -> tuple[str | None, str | None]:
-    """Megatron-Bridge's ``checkpoint.load`` for a run saving to ``checkpoint_dir``, and the resumed
-    checkpoint whose layout a quantized student reads first.
+def _resume_from(checkpoint_dir: str, quantized: bool) -> str | None:
+    """Megatron-Bridge's ``checkpoint.load`` for a run saving to ``checkpoint_dir``.
 
-    The quantized student's resume takes the checkpoint the ranks agreed on, as is (an ``iter_*``),
-    so its root's tracker can't move it; with none agreed, the run doesn't resume, not from one that
-    appears later. A ``release`` one is resumed through the root's tracker, as Megatron-Bridge
-    resumes it as a release (no optimizer, RNG or iteration) only when the tracker selects it; the
-    restore hook checks that the tracker still selects it (see ``_check_resume_selects``).
+    A quantized student reads the resumed checkpoint's layout first, so its resume takes the
+    ``iter_*`` checkpoint the ranks agreed on, as is: the root's tracker can't move it. With none
+    agreed, the run doesn't resume, not from one that appears later. A ``release`` checkpoint is
+    rejected on every rank (OMNIML-6311): Megatron-Bridge resumes one as a release only through the
+    root's tracker, which it reads after the layout read, so the two could take different ones.
     """
     if not quantized:
-        return checkpoint_dir, None
+        return checkpoint_dir
     checkpoint = megatron_resume_checkpoint(checkpoint_dir)
-    if checkpoint is None:
-        return None, None
-    is_release = os.path.basename(checkpoint) == "release" and checkpoint != checkpoint_dir
-    return (checkpoint_dir if is_release else checkpoint), checkpoint
-
-
-def _check_resume_selects(checkpoint_dir: str, checkpoint: str) -> None:
-    """Raise on every rank unless Megatron-Bridge's resume of ``checkpoint_dir`` selects ``checkpoint``."""
-    if (selected := resolve_megatron_checkpoint(checkpoint_dir)) != checkpoint:
-        raise RuntimeError(
-            f"{checkpoint_dir}'s tracker selected {checkpoint}, whose layout was read for the resume, "
-            f"but now selects {selected}: the checkpoint changed while the run started. Restart it."
+    if checkpoint is not None and os.path.basename(checkpoint) == "release":
+        raise ValueError(
+            f"Resuming QAD from the release checkpoint {checkpoint} isn't supported with this "
+            "Megatron-Bridge version. Resume from an iter_* checkpoint instead, or load the release "
+            "as a fresh student (--student_megatron_path)."
         )
+    return checkpoint
 
 
 def main(args: argparse.Namespace, owns_the_run: bool = True):
@@ -748,7 +741,7 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
         else not args.no_moe_grouped_gemm
     )
     checkpoint_dir = os.path.join(args.output_dir, "checkpoints")
-    resume_load, resume_checkpoint = _resume_from(checkpoint_dir, student_has_modelopt_state)
+    resume_load = _resume_from(checkpoint_dir, student_has_modelopt_state)
     tensorboard_dir = os.path.join(args.output_dir, "tb_logs")
 
     # Build student and teacher model providers
@@ -884,15 +877,11 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
                 # keep the quantizers across the QAD checkpoint's save / restore. Resuming from a
                 # language-model-only checkpoint already restores it there.
                 ModeloptStateManager.transfer_state_dict(student, student.language_model)
-            if resume_checkpoint is not None:
+            if student_has_modelopt_state and resume_load is not None:
                 # Megatron-Bridge's resume, the next load, skips the layout read for the now
                 # quantized student; read it here (e.g. a run from before an upgrade), from the
                 # checkpoint the resume loads.
-                read_megatron_checkpoint_layout([student], resume_checkpoint)
-                if resume_load != resume_checkpoint:
-                    # A release, resumed (next) through the root's tracker: which must still select
-                    # it, or the resume loads another checkpoint than the one whose layout was read.
-                    _check_resume_selects(checkpoint_dir, resume_checkpoint)
+                read_megatron_checkpoint_layout([student], resume_load)
             return model_chunks
 
         distill_provider.register_pre_wrap_hook(_restore_student_hook, prepend=True)

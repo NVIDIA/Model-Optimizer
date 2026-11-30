@@ -426,10 +426,10 @@ def megatron_resume_checkpoint(megatron_path: str) -> str | None:
     Agreed on every rank; None if there is none to resume. Read its layout with
     :func:`read_megatron_checkpoint_layout`. Give an ``iter_*`` one to Megatron-Bridge as the run's
     ``checkpoint.load``, which loads it as is: the resume and the layout read then take the same
-    checkpoint even if the root's tracker moves on, or goes, in between. Don't pass a ``release``
-    one directly: Megatron-Bridge loads a release as one (no optimizer, RNG or iteration) only when
-    the root's tracker selects it. Resume the root instead, and check right before the resume that
-    :func:`resolve_megatron_checkpoint` still selects it (raising on every rank otherwise).
+    checkpoint even if the root's tracker moves on, or goes, in between. A ``release`` one can't be
+    resumed that way (Megatron-Bridge loads a release as one, without optimizer, RNG or iteration,
+    only when the root's tracker selects it, after the layout read), so a quantized model's resume
+    from one isn't supported with this Megatron-Bridge version (OMNIML-6311).
     """
     if not _alike(
         f"Whether {megatron_path} has a checkpoint to resume",
