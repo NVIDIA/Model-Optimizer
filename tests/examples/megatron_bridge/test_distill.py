@@ -636,7 +636,7 @@ def _check_quantized_student_resume(root, rank, size):
     assert _resumes(checkpoints, str(checkpoints))
     # Once agreed, a release one is rejected on every rank for a student with GGML pins, before
     # any layout read; an unquantized one keeps Megatron-Bridge's own resume.
-    with pytest.raises(ValueError, match=r"GGML pins from the release checkpoint"):
+    with pytest.raises(ValueError, match=r"quantized student from the release checkpoint"):
         distill._resume_from(str(checkpoints), True, True)
     assert distill._resume_from(str(checkpoints), False, False) == str(checkpoints)
     # An iter_* one resumes as is: also once its tracker goes.
@@ -651,7 +651,7 @@ def _check_quantized_student_resume(root, rank, size):
 def _check_student_release_resume(root, rank, size):
     # Students with ModelOpt state, through the real probe and resume decision, each with a run to
     # resume from a release of its own kind: sparsity-only, quantized without GGML pins (e.g.
-    # INT8), and with them. Only the last can't resume a release (natively otherwise).
+    # INT8), and with them. Only the first resumes a release (natively); a quantized one can't.
     for name, modes, quantized, pinned in [
         ("sparse", ["sparse_magnitude"], False, False),
         ("int8", ["quantize", "max_calibrate"], True, False),
@@ -664,8 +664,8 @@ def _check_student_release_resume(root, rank, size):
         args = SimpleNamespace(student_megatron_path=str(root / name / "student"))
         probe = distill._student_checkpoint(args)
         assert probe == (str(root / name / "student"), True, quantized, pinned)
-        if pinned:
-            with pytest.raises(ValueError, match=r"GGML pins from the release checkpoint"):
+        if quantized:
+            with pytest.raises(ValueError, match=r"quantized student from the release checkpoint"):
                 distill._resume_from(str(checkpoints), *probe[2:])
         else:
             assert distill._resume_from(str(checkpoints), *probe[2:]) == str(checkpoints)
@@ -696,7 +696,6 @@ def _check_pin_free_student_resume(root, rank, size):
     )
 
     checkpoints = root / "checkpoints"
-    release = str(checkpoints / "release")
     # A quantized student without GGML pins (e.g. INT8): with none agreed, none resumes.
     assert distill._resume_from(str(checkpoints), True, False) is None
     # An agreed iter_* is resumed as is, also once the tracker moves on to one with GGML pins.
@@ -708,24 +707,20 @@ def _check_pin_free_student_resume(root, rank, size):
     _set_tracker(checkpoints, rank, "2")
     assert _resumes(checkpoints, load)
     assert _resolve_checkpoint_iteration(load, None) == (_DIRECT_ITERATION_DIR_SENTINEL, False)
-    # An agreed release is resumed through the root (as a release), which the restore hook checks
-    # still selects it right before: once the tracker moves on, every rank raises.
+    # An agreed release (pin-free too) is rejected on every rank, as for a student with pins.
     _save_checkpoint(checkpoints / "release", rank, pinned=False)
     _set_tracker(checkpoints, rank, "release")
-    assert distill._resume_from(str(checkpoints), True, False) == str(checkpoints)
-    distill._check_resume_selects(str(checkpoints), release)
-    _set_tracker(checkpoints, rank, "2")
-    with pytest.raises(RuntimeError, match=r"now selects .*iter_0000002"):
-        distill._check_resume_selects(str(checkpoints), release)
+    with pytest.raises(ValueError, match=r"quantized student from the release checkpoint"):
+        distill._resume_from(str(checkpoints), True, False)
 
 
 def test_pin_free_quantized_student_resumes_the_agreed_checkpoint(tmp_path):
-    """A quantized student without GGML pins resumes the agreed iter_* as is, or a release as one."""
+    """A quantized student without GGML pins resumes the agreed iter_* as is; a release is rejected."""
     spawn_multiprocess_job(2, partial(_check_pin_free_student_resume, tmp_path))
 
 
-def test_student_release_resume_needs_no_ggml_pins(tmp_path):
-    """A student without GGML pins resumes a release as Megatron-Bridge does; one with them can't."""
+def test_only_an_unquantized_student_resumes_a_release(tmp_path):
+    """A student that isn't quantized resumes a release as Megatron-Bridge does; a quantized can't."""
     spawn_multiprocess_job(2, partial(_check_student_release_resume, tmp_path))
 
 

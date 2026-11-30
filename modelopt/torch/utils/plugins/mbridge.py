@@ -451,8 +451,8 @@ def megatron_resume_checkpoint(megatron_path: str) -> str | None:
     ``checkpoint.load``, which loads it as is: the resume and the layout read then take the same
     checkpoint even if the root's tracker moves on, or goes, in between. A ``release`` one can't be
     resumed that way (Megatron-Bridge loads a release as one, without optimizer, RNG or iteration,
-    only when the root's tracker selects it, after the layout read), so the resume of a model with
-    GGML pins from one isn't supported with this Megatron-Bridge version (OMNIML-6311).
+    only when the root's tracker selects it, after the layout read), so a quantized model's resume
+    from one isn't supported with this Megatron-Bridge version (OMNIML-6311).
     """
     if not _alike(
         f"Whether {megatron_path} has a checkpoint to resume",

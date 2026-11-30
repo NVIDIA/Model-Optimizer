@@ -700,21 +700,26 @@ def _student_checkpoint(args: argparse.Namespace) -> tuple[str | None, bool, boo
 def _resume_from(checkpoint_dir: str, quantized: bool, pinned: bool) -> str | None:
     """Megatron-Bridge's ``checkpoint.load`` for a run saving to ``checkpoint_dir``.
 
-    A quantized student (``pinned``: with GGML pins) resumes the checkpoint the ranks agreed on,
-    which must have GGML pins exactly if the student does: its quantizers are their only
-    destinations. An ``iter_*`` one is given as is, so the root's tracker can't move it; with none
-    agreed, the run doesn't resume, not from one that appears later. A ``release`` one keeps its
-    release semantics (no optimizer, RNG or iteration) only through the root's tracker, which
-    Megatron-Bridge reads after ModelOpt's checks: it's rejected for a student with pins (whose
-    layout read must take the same checkpoint, OMNIML-6311), and resumed through the root for one
-    without (the restore hook checks the tracker still selects it). Any other student resumes as
-    Megatron-Bridge does.
+    A quantized student (``pinned``: with GGML pins) resumes the ``iter_*`` checkpoint the ranks
+    agreed on, as is, so the root's tracker can't move it; it must have GGML pins exactly if the
+    student does (its quantizers are their only destinations). With none agreed, the run doesn't
+    resume, not from one that appears later. Its resume from a ``release`` checkpoint is rejected
+    on every rank (OMNIML-6311): Megatron-Bridge resumes one as a release only through the root's
+    tracker, which it reads after these checks. Any other student resumes as Megatron-Bridge does.
     """
     if not quantized:
         return checkpoint_dir
     checkpoint = megatron_resume_checkpoint(checkpoint_dir)
     if checkpoint is None:
         return None
+    if os.path.basename(checkpoint) == "release":
+        raise ValueError(
+            f"Resuming QAD of a quantized student from the release checkpoint {checkpoint} isn't "
+            "supported with this Megatron-Bridge version. Resume from an iter_* checkpoint "
+            "instead, or start a new run from the release: pass it as --student_megatron_path with "
+            "a new --output_dir (this loads its weights and ModelOpt state only, not its optimizer, "
+            "scheduler or iteration)."
+        )
     if megatron_checkpoint_has_ggml_pins(checkpoint) != pinned:
         raise ValueError(
             f"The checkpoint to resume, {checkpoint}, {'lacks' if pinned else 'has'} GGML pins "
@@ -722,26 +727,7 @@ def _resume_from(checkpoint_dir: str, quantized: bool, pinned: bool) -> str | No
             "same QAD run. Pass the --student_megatron_path this run started from, or a new "
             "--output_dir to start a new run."
         )
-    if os.path.basename(checkpoint) != "release":
-        return checkpoint
-    if pinned:
-        raise ValueError(
-            f"Resuming QAD of a student with GGML pins from the release checkpoint {checkpoint} "
-            "isn't supported with this Megatron-Bridge version. Resume from an iter_* checkpoint "
-            "instead, or start a new run from the release: pass it as --student_megatron_path with "
-            "a new --output_dir (this loads its weights and ModelOpt state only, not its optimizer, "
-            "scheduler or iteration)."
-        )
-    return checkpoint_dir
-
-
-def _check_resume_selects(checkpoint_dir: str, checkpoint: str) -> None:
-    """Raise on every rank unless the resume of ``checkpoint_dir`` still selects ``checkpoint``."""
-    if (selected := resolve_megatron_checkpoint(checkpoint_dir)) != checkpoint:
-        raise RuntimeError(
-            f"{checkpoint_dir}'s tracker selected {checkpoint} for the resume, but now selects "
-            f"{selected}: the checkpoint changed while the run started. Restart it."
-        )
+    return checkpoint
 
 
 def main(args: argparse.Namespace, owns_the_run: bool = True):
@@ -915,10 +901,6 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
                 # quantized student; read it here (e.g. a run from before an upgrade), from the
                 # checkpoint the resume loads.
                 read_megatron_checkpoint_layout([student], resume_load)
-            if student_quantized and resume_load == checkpoint_dir:
-                # A pin-free release, resumed (next) through the root's tracker: fail fast if it no
-                # longer selects the release checked above (Megatron-Bridge reads it after this).
-                _check_resume_selects(checkpoint_dir, os.path.join(checkpoint_dir, "release"))
             return model_chunks
 
         distill_provider.register_pre_wrap_hook(_restore_student_hook, prepend=True)

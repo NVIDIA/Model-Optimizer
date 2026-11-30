@@ -2062,7 +2062,8 @@ def _test_ggml_payload_tp_reshard(
     if loader == "mbridge":
         from modelopt.torch.utils.plugins.mbridge import load_modelopt_megatron_checkpoint
 
-        # As the export does: Megatron-Bridge's restore, then the wrapper's own weight load.
+        # As the export does: ModelOpt's guarded restore (restore_sharded_modelopt_state), then the
+        # wrapper's own weight load.
         (target,) = load_modelopt_megatron_checkpoint([target], str(tmp_path))
     else:
         restore_sharded_modelopt_state([target], tmp_path)
