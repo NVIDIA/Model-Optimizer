@@ -1074,6 +1074,10 @@ def test_weight_access_dispatches_nested_active_accelerate(inner_composite):
 
 
 def test_weight_access_dispatcher_preserves_body_error_during_receipt_inspection():
+    class UnreadableParameter(nn.Parameter):
+        def untyped_storage(self):
+            raise RuntimeError("unreadable parameter storage")
+
     pending = nn.Linear(4, 4, bias=False)
     cpu_offload(pending, execution_device="cpu")
     with offload_weight_access(pending, rollback=True) as undo:
@@ -1081,12 +1085,50 @@ def test_weight_access_dispatcher_preserves_body_error_during_receipt_inspection
     plain = nn.Module()
     failure = RuntimeError("caller failed")
     with pytest.raises(Exception) as error, enable_weight_access_and_writeback(plain, plain):
-        plain.register_parameter("lazy", nn.parameter.UninitializedParameter())
+        plain.register_parameter("unreadable", UnreadableParameter(torch.ones(1)))
         raise failure
     assert error.value is failure
     assert len(error.value.__notes__) >= 1
     with pytest.raises(RuntimeError):
         undo()
+
+
+def test_disjoint_lazy_window_preserves_pending_undo():
+    first = nn.Linear(2, 2, bias=False)
+    backing = dict(first.state_dict())
+    original = backing["weight"].clone()
+    cpu_offload(first, execution_device="cpu", state_dict=backing)
+    with offload_weight_access(first, rollback=True) as undo, torch.no_grad():
+        first.weight.add_(1)
+    lazy = nn.Sequential(nn.LazyLinear(2), nn.LazyBatchNorm1d())
+    with enable_weight_access_and_writeback(lazy, lazy):
+        assert lazy(torch.ones(2, 3)).shape == (2, 2)
+    undo()
+    torch.testing.assert_close(backing["weight"], original)
+
+
+def test_nonrecursive_parent_undo_expires_on_descendant_backing_alias():
+    model = nn.Sequential(nn.Linear(2, 2, bias=False))
+    child = dict(model[0].state_dict())
+    original = child["weight"].clone()
+    parent = {"0.weight": original.clone()}
+    later_weights = {"weight": parent["0.weight"].view_as(original)}
+    for owner, backing in ((model, parent), (model[0], child)):
+        add_hook_to_module(
+            owner, AlignDevicesHook(execution_device="cpu", offload=True, weights_map=backing)
+        )
+    with offload_weight_access(model, rollback=True) as undo, torch.no_grad():
+        model[0].weight.add_(1)
+    torch.testing.assert_close(parent["0.weight"], original + 1)
+    later = nn.Linear(2, 2, bias=False)
+    cpu_offload(later, execution_device="cpu", state_dict=later_weights)
+    with enable_weight_access_and_writeback(later, later), torch.no_grad():
+        later.weight.add_(2)
+    try:
+        with pytest.raises(RuntimeError):
+            undo()
+    finally:
+        torch.testing.assert_close(later_weights["weight"], original + 2)
 
 
 def test_weight_access_publishes_duplicate_hook_slots_before_parent_reload(monkeypatch):

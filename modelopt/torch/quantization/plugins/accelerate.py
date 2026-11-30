@@ -107,9 +107,9 @@ def _rollback_scope(module, materialized):
         if hook.tied_params_map is not None:
             scope.add(("ties", id(hook.tied_params_map)))
         if type(dataset) in (dict, OrderedDict):
+            # Snapshot and writeback visit descendants even when this hook onloads only its owner.
             tensors.extend(
-                dict.get(dataset, prefix + name)
-                for name, _ in _managed_tensors(mod, recurse=hook.place_submodules)
+                dict.get(dataset, prefix + name) for name, _ in _managed_tensors(mod, recurse=True)
             )
         else:
             scope.add(("opaque_map", 0))
@@ -119,7 +119,8 @@ def _rollback_scope(module, materialized):
             if isinstance(tensor, torch.distributed.tensor.DTensor):
                 tensor = tensor.to_local()
             if (
-                tensor.device.type == "cpu"
+                not torch.nn.parameter.is_lazy(tensor)
+                and tensor.device.type == "cpu"
                 and tensor.layout == torch.strided
                 and tensor.numel() > 0
             ):
