@@ -28,7 +28,7 @@ We use SciCode to compare two NVFP4 Qwen3.6-35B-A3B checkpoints and test whether
 Kahneman–Tversky Optimization (KTO) reduces reasoning loops while preserving accuracy.
 See how we apply these guidelines in practice across a broader set of benchmarks in the
 `KTO tutorial
-<https://github.com/NVIDIA/Model-Optimizer/blob/13ad0ef401ec5e4480abd1b8eb236ccdf50ef802/examples/megatron_bridge/tutorials/Qwen3.6-35B-A3B/kto/README.md>`__.
+<https://github.com/NVIDIA/Model-Optimizer/blob/main/examples/megatron_bridge/tutorials/Qwen3.6-35B-A3B/kto/README.md>`__.
 
 For standardized evaluation and acceptance checks before releasing optimized models, follow the
 `ModelOpt evaluation
