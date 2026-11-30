@@ -395,12 +395,19 @@ def _read_checkpoint_layout(
                 key = f"{name}._extra_state" if name else "_extra_state"
                 if key not in model_shards:
                     continue
-                checkpoint_key = model_shards[key].key.rsplit("._extra_state", 1)[0]
-                held.add(checkpoint_key)
+                # Grouped experts save each local expert's state under its global expert's key
+                # (``_extra_state<i>``), as their pins: the module holds every one of them.
+                gemm_keys = [f"{key}{i or ''}" for i in range(getattr(module, "num_gemms", 1) or 1)]
+                checkpoint_keys = {
+                    model_shards[k].key.rsplit("._extra_state", 1)[0]
+                    for k in gemm_keys
+                    if k in model_shards
+                }
+                held.update(checkpoint_keys)
                 read_layout = getattr(module, "modelopt_read_checkpoint_layout", None)
                 if not callable(read_layout):
-                    if checkpoint_key in pinned:
-                        raise no_quantizer_for(checkpoint_key)
+                    if pinned_here := sorted(checkpoint_keys & pinned):
+                        raise no_quantizer_for(", ".join(pinned_here))
                     # Reported too: a peer holding the same checkpoint object that reads a layout
                     # disagrees with it (e.g. a replica this rank doesn't convert).
                     layouts.setdefault(_checkpoint_object(model_shards[key]), "no reader")
@@ -429,15 +436,15 @@ def _read_checkpoint_layout(
                     if not zipped:
                         # Its saved pins would load without the state that restores them (also
                         # when every peer skips it alike).
-                        if checkpoint_key in pinned:
-                            raise no_state_for(checkpoint_key)
+                        if pinned_here := sorted(checkpoint_keys & pinned):
+                            raise no_state_for(", ".join(pinned_here))
                         continue
                     state = {}
                 else:
                     state = safe_load(payload)
                 layout = read_layout(state, check_only=True, **kwargs)
                 # Only a module that read its state counts as a destination for its saved pins.
-                planned.add(checkpoint_key)
+                planned.update(checkpoint_keys)
                 layouts[_checkpoint_object(model_shards[key])] = layout
                 # Applying notes the layout the check decided: nothing is decoded again.
                 readers.append(partial(module.modelopt_apply_checkpoint_layout, layout))
@@ -575,6 +582,14 @@ def restore_sharded_modelopt_state(
     #    Modes are restored in order. Modes with per-module state stored as
     #    extra_state are partially restored (stop at DynamicModule replacement)
     #
-    model[0] = mto.restore_from_modelopt_state(model[0], common_modelopt_state)
+    # Every rank replays the same modes (agreed above), so a failure is usually alike on every rank;
+    # one that fails on one rank only still raises on every rank before the extra-state load.
+    restored: list[torch.nn.Module] = []
+    dist.all_reduce(
+        "Restoring ModelOpt's modes",
+        lambda: restored.append(mto.restore_from_modelopt_state(model[0], common_modelopt_state)),
+        combine=lambda _: None,
+    )
+    model[0] = restored[0]
 
     _load_extra_state_from_sharded_checkpoint(model[0], checkpoint_name, prefix, metadata=metadata)

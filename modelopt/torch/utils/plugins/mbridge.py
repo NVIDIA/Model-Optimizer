@@ -14,6 +14,7 @@
 # limitations under the License.
 """Megatron-Bridge plugins for using with Model-Optimizer."""
 
+import hashlib
 import re
 from functools import cache, partial
 from typing import Any
@@ -270,12 +271,17 @@ def _local_checkpoint_keys(checkpoint_path: str) -> list[str]:
 def _checkpoint_keys(checkpoint_path: str) -> list[str]:
     """Tensor names in a Megatron distributed checkpoint, the same on every rank.
 
-    Collective: a rank that can't read them, or reads others, raises on every rank, so every rank
-    branches on the same names.
+    Collective: a rank that can't read them, or reads others (by a digest of them), raises on every
+    rank, so every rank branches on the same names.
     """
-    return _alike(
-        f"Reading {checkpoint_path}'s tensor names", lambda: _local_checkpoint_keys(checkpoint_path)
-    )
+    keys: list[list[str]] = []
+
+    def digest() -> str:
+        keys.append(_local_checkpoint_keys(checkpoint_path))
+        return hashlib.sha256("\n".join(keys[0]).encode()).hexdigest()
+
+    _alike(f"Reading {checkpoint_path}'s tensor names", digest)
+    return keys[0]
 
 
 def _language_model_only(model: list[MegatronModule], checkpoint_keys: list[str]) -> bool:

@@ -19,11 +19,13 @@ import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
 from _test_utils.doc_tests.cli import readme_command
 from _test_utils.examples.run_command import extend_cmd_parts, run_example_command
+from _test_utils.torch.distributed.utils import spawn_multiprocess_job
 from _test_utils.torch.puzzletron.utils import create_and_save_small_hf_model
 from _test_utils.torch.transformers_models import (
     create_tiny_qwen3_5_vl_dir,
@@ -39,6 +41,7 @@ from modelopt.torch.utils.plugins.megatron_preprocess_data import megatron_prepr
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples" / "megatron_bridge"))
 
+import distill
 from distill import HAS_DIRECT_HF_SFT, _add_document_boundaries, _document_eod_id, _hf_source
 from export_distilled_megatron_to_hf import _get_checkpoint_export_paths
 
@@ -539,3 +542,16 @@ def test_checkpoint_export_paths_for_all_iterations(tmp_path: Path):
         (checkpoint_root / "iter_0000001", hf_export_root / "iter_0000001"),
         (checkpoint_root / "iter_0000002", hf_export_root / "iter_0000002"),
     ]
+
+
+def _check_student_state_agreed(rank, size):
+    with (
+        patch.object(distill, "has_modelopt_state", lambda _: rank == 0),
+        pytest.raises(ValueError, match="disagree"),
+    ):
+        distill._student_has_modelopt_state(SimpleNamespace(student_megatron_path="ckpt"))
+
+
+def test_student_modelopt_state_is_agreed_on_every_rank():
+    """Ranks whose probes of the student's ModelOpt state disagree all raise, before any builds."""
+    spawn_multiprocess_job(2, _check_student_state_agreed)

@@ -677,10 +677,26 @@ class FakeQuantWeightCache(Callback):
         self._scope.close()
 
 
-def _same_on_every_rank(values: list[bool]) -> bool:
-    if len(set(values)) > 1:
-        raise ValueError("The ranks disagree on whether the student has ModelOpt state.")
-    return values[0]
+def _student_has_modelopt_state(args: argparse.Namespace) -> bool:
+    """Whether the student checkpoint has ModelOpt state, agreed on every rank before any acts on it.
+
+    Probed on each rank's own view of the file system: it selects the student's MoE layout and
+    whether the restore hook takes the (collective) layout read, so ranks that disagree all raise.
+    """
+
+    def same_on_every_rank(values: list[bool]) -> bool:
+        if len(set(values)) > 1:
+            raise ValueError("The ranks disagree on whether the student has ModelOpt state.")
+        return values[0]
+
+    return dist.all_reduce(
+        "Whether the student has ModelOpt state",
+        lambda: (
+            args.student_megatron_path is not None
+            and has_modelopt_state(args.student_megatron_path)
+        ),
+        combine=same_on_every_rank,
+    )
 
 
 def main(args: argparse.Namespace, owns_the_run: bool = True):
@@ -693,16 +709,7 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
     )
     # NullTokenizer's EOD defaults to vocab_size - 1, which pre-tokenized data never contains.
     eod_id = _document_eod_id(args) if args.document_boundaries else None
-    # Probed on every rank's own view of the file system, then agreed: it selects the student's MoE
-    # layout and whether its restore hook takes the (collective) layout read.
-    student_has_modelopt_state = dist.all_reduce(
-        "Whether the student has ModelOpt state",
-        lambda: (
-            args.student_megatron_path is not None
-            and has_modelopt_state(args.student_megatron_path)
-        ),
-        combine=_same_on_every_rank,
-    )
+    student_has_modelopt_state = _student_has_modelopt_state(args)
     if args.fake_quant_weight_cache and not student_has_modelopt_state:
         raise ValueError("--fake_quant_weight_cache needs a quantized --student_megatron_path.")
     if args.fake_quant_weight_cache and "callbacks" not in inspect.signature(distill).parameters:
