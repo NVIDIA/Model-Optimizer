@@ -2179,6 +2179,10 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
         mtq.quantize(source, _iq2_xs_config("ptq"), get_forward(source))
         mtq.initialize_qdq_weights(source)
         expected = _pinned_effective_weights(source)
+        # This rank's linear_fc1 state, as a direct layout read gets it.
+        rc0_fc1_state = copy.deepcopy(
+            mtq_megatron.quant_module_get_extra_state(source.decoder.layers[0].mlp.linear_fc1)
+        )
         if regular:
             mto.save(source, tmp_path / f"rank{rank}.pth")
         else:
@@ -2441,6 +2445,13 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
         assert restored.keys() == whole.keys()
         for name, weight in whole.items():
             assert torch.equal(restored[name], weight), name
+        # A layout read straight from a module's state validates before noting it: 0.49.0rc0's
+        # TP=2 pins don't load at TP=1, so the read raises and keeps the layout read before.
+        fc1 = target.decoder.layers[0].mlp.linear_fc1
+        assert not fc1._legacy_ggml_pin_layout
+        with pytest.raises(ValueError, match=r"0\.49\.0rc0's layout"):
+            fc1.modelopt_read_checkpoint_layout(rc0_fc1_state)
+        assert not fc1._legacy_ggml_pin_layout
         # Read from a 0.49.0rc0 checkpoint at this TP size, this model's layout is replaced by the
         # next checkpoint's, also a weights-only one: the TP=2 rc0 copy is rejected, not loaded in
         # the TP=1 rc0 layout read before.
@@ -2495,6 +2506,22 @@ def _test_ggml_pinned_untied_output_layer(tmp_path, rank, size):
     mtq.initialize_qdq_weights(target)
     with pytest.raises((ValueError, RuntimeError), match=r"pins for \S*output_layer, which"):
         load_modelopt_megatron_checkpoint([target], str(tmp_path))
+    # A model without some of the pinned layers (here 2 of the checkpoint's 4), quantized as the
+    # checkpoint is otherwise: those layers' pins load nowhere, on any rank, so every rank raises.
+    shallow = get_mcore_gpt_model(
+        tensor_model_parallel_size=size,
+        num_layers=2,
+        ffn_hidden_size=None,
+        num_attention_heads=8,
+        activation_func="swiglu",
+        transformer_impl="local",
+        hidden_size=512,
+        vocab_size=64,
+    ).cuda()
+    mtq.quantize(shallow, config, get_forward(shallow))
+    mtq.initialize_qdq_weights(shallow)
+    with pytest.raises(ValueError, match=r"layers\.2\..*layers\.3\..*which no module"):
+        restore_sharded_modelopt_state([shallow], tmp_path)
 
 
 def test_ggml_pinned_untied_output_layer_needs_a_quantizer(dist_workers_size_2, tmp_path):

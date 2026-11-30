@@ -310,6 +310,9 @@ def _read_checkpoint_layout(
     shards: list[dict[str, Any]] = []
     extra_state_dicts = _load_sharded_extra_state(models, checkpoint_name, prefix, shards)
     readers = []
+    # The checkpoint's pinned modules, and those this rank's models hold (by checkpoint key).
+    pinned_keys: set[str] = set()
+    held: set[str] = set()
 
     def no_quantizer_for(checkpoint_key):
         return ValueError(
@@ -333,8 +336,9 @@ def _read_checkpoint_layout(
         pinned = {
             key.split(".weight_quantizer")[0]
             for key in dist_checkpointing.load_tensors_metadata(str(checkpoint_name))
-            if PINNED_PAYLOAD_PREFIX in key
+            if PINNED_PAYLOAD_PREFIX in key and key.startswith(prefix)
         }
+        pinned_keys.update(pinned)
         planned = set()
         layouts: dict[str, Any] = {}
         for model, extra_state_dict, model_shards in zip(models, extra_state_dicts, shards):
@@ -344,6 +348,7 @@ def _read_checkpoint_layout(
                 if key not in model_shards:
                     continue
                 checkpoint_key = model_shards[key].key.rsplit("._extra_state", 1)[0]
+                held.add(checkpoint_key)
                 read_layout = getattr(module, "modelopt_read_checkpoint_layout", None)
                 if not callable(read_layout):
                     if checkpoint_key in pinned:
@@ -402,6 +407,18 @@ def _read_checkpoint_layout(
     # a module's layout differently) leaves every module's layout as it was, and no rank enters the
     # weight load alone.
     dist.all_reduce("ModelOpt's per-module state", check_layouts, combine=_peers_agree)
+
+    # A pinned module no rank holds (e.g. a layer this model doesn't have) has nowhere to load.
+    def held_somewhere(held_by_rank: list[list[str]]) -> list[str]:
+        held_anywhere = set().union(*map(set, held_by_rank))
+        if missing := sorted(pinned_keys - held_anywhere):
+            raise ValueError(
+                f"This checkpoint has GGML pins for {', '.join(missing)}, which no module of this "
+                "model holds on any rank (e.g. it has fewer layers), so they wouldn't load."
+            )
+        return sorted(held_anywhere)
+
+    dist.all_reduce("Where the checkpoint's GGML pins load", lambda: sorted(held), held_somewhere)
     # This checkpoint's layout replaces any earlier one, also in modules it holds no state for.
     for model in models:
         _forget_checkpoint_layout(model)

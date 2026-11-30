@@ -637,12 +637,10 @@ class _MegatronParallelLinear(_ParallelLinear):
         """Read how a checkpoint loaded into this converted module laid out its state.
 
         Return the layout (whether 0.49.0rc0's), which ``modelopt_apply_checkpoint_layout`` notes.
-        With ``check_only``, only raise if this module can't load the checkpoint's state.
+        Raise, leaving the noted layout unchanged, if this module can't load the checkpoint's
+        state; ``check_only`` only skips noting the layout.
         """
         legacy = "modelopt_swiglu_ggml_pins" not in state
-        if not check_only:
-            self.modelopt_apply_checkpoint_layout(legacy)
-            return legacy
         saved = state.get("modelopt_quantizer_state") or {}
         names = {name for _, _, name in self._weight_quantizer_leaves()}
         for name, substate in saved.items():
@@ -668,6 +666,8 @@ class _MegatronParallelLinear(_ParallelLinear):
             check_pin_rotation(substate, leaf, weight)
             leaves.append((weight, substate))
         self._check_pin_reshard(leaves, legacy)
+        if not check_only:
+            self.modelopt_apply_checkpoint_layout(legacy)
         return legacy
 
     def modelopt_apply_checkpoint_layout(self, layout: bool):
