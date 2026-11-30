@@ -51,6 +51,7 @@ from megatron.core.transformer.utils import make_sharded_tensors_for_checkpoint
 from megatron.core.utils import get_pg_rank, get_pg_size, get_tensor_model_parallel_group_if_none
 
 from modelopt.torch.opt.dynamic import DynamicModule
+from modelopt.torch.opt.plugins.mcore_dist_checkpointing import register_checkpoint_tensor_owner
 from modelopt.torch.opt.plugins.megatron import (
     _MegatronMLP,
     ensure_metadata_has_dp_cp_group,
@@ -764,6 +765,9 @@ class _MegatronParallelLinear(_ParallelLinear):
         or a load, which can stop on one rank only: TP peers then still plan the same keys.
         """
         self._legacy_ggml_pin_layout = False
+
+
+register_checkpoint_tensor_owner(_MegatronParallelLinear.modelopt_tensor_owner)
 
 
 @QuantModuleRegistry.register(

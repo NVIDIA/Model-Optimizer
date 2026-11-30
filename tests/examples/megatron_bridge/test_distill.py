@@ -574,6 +574,37 @@ def _check_student_state_agreed(ckpt, rank, size):
             distill.main(args)
 
 
+def _check_no_resume_stays_none(root, rank, size):
+    from megatron.bridge.training.config import CheckpointConfig
+    from megatron.bridge.training.setup import _should_load_checkpoint
+
+    checkpoints = root / "checkpoints"
+    load, step = distill._resume_from(str(checkpoints), quantized=True)
+    assert (load, step) == (None, None)
+    # A checkpoint (with its tracker) that appears after the decision: Megatron-Bridge still
+    # doesn't resume, as it would from the directory itself.
+    torch.distributed.barrier()
+    if rank == 0:
+        (checkpoints / "iter_0000001").mkdir(parents=True)
+        (checkpoints / "latest_checkpointed_iteration.txt").write_text("1")
+    torch.distributed.barrier()
+    for resume, expected in [
+        ({"load": load, "ckpt_step": step}, False),
+        ({"load": str(checkpoints)}, True),
+    ]:
+        cfg = SimpleNamespace(
+            checkpoint=CheckpointConfig(save=str(checkpoints), **resume),
+            peft=None,
+            _checkpoint_load_required=False,
+        )
+        assert _should_load_checkpoint(cfg, SimpleNamespace(checkpointing_context={})) is expected
+
+
+def test_quantized_student_without_a_checkpoint_never_resumes(tmp_path):
+    """With no checkpoint to resume agreed, QAD's Megatron-Bridge run resumes none that appears later."""
+    spawn_multiprocess_job(2, partial(_check_no_resume_stays_none, tmp_path))
+
+
 def test_student_modelopt_state_is_agreed_on_every_rank(tmp_path):
     """Ranks whose student checkpoint selection or probe disagrees raise before building a provider."""
     (tmp_path / "iter_0000001").mkdir()

@@ -2337,6 +2337,26 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
                 pytest.raises(RuntimeError, match="no restorable ModelOpt state"),
             ):
                 load_modelopt_megatron_checkpoint([_create_rc0_target(size)], probed, resolved=True)
+            # Also a checkpoint stored at the bare root, once a tracker there names an iteration.
+            root = tmp_path / "root_checkpoint"
+            _save(root, source)
+            probed = mbridge.resolve_megatron_checkpoint(str(root))
+            assert probed == str(root)
+            torch.distributed.barrier()
+            if rank == 0:
+                (root / "latest_checkpointed_iteration.txt").write_text("2")
+            torch.distributed.barrier()
+            loaded_from = []
+            with (
+                patch.object(mbridge, "_local_checkpoint_path", side_effect=AssertionError),
+                patch.object(
+                    mbridge,
+                    "_load_model_weights_from_checkpoint",
+                    lambda path, model: loaded_from.append(path),
+                ),
+            ):
+                load_modelopt_megatron_checkpoint([_create_rc0_target(size)], probed, resolved=True)
+            assert loaded_from == [str(root)]
             # So do Megatron-Bridge's own resume and the layout read before it, pinned to the step
             # the ranks agreed (as distill.py does), once the tracker moves on or goes.
             move_tracker(1)
@@ -2636,6 +2656,12 @@ def _test_quantized_checkpoint_into_a_sparsified_model(tmp_path, rank, size):
         mts.sparsify(mixed, "sparse_magnitude")
     with pytest.raises(ValueError, match="some ranks only"):
         load_modelopt_megatron_checkpoint([mixed], str(tmp_path))
+    # GGML pins restored directly into a model with no quantizer on any rank: every rank rejects.
+    _save(tmp_path / "ggml", _pinned(_create_rc0_target(1)))
+    sparse_only = _create_rc0_target(1)
+    mts.sparsify(sparse_only, "sparse_magnitude")
+    with pytest.raises((ValueError, RuntimeError), match="has GGML pins for"):
+        restore_sharded_modelopt_state([sparse_only], tmp_path / "ggml")
 
 
 def _test_ggml_rc0_pins_under_bridge_lora(tmp_path, rank, size):

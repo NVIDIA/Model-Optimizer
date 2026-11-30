@@ -692,6 +692,18 @@ def _student_checkpoint(args: argparse.Namespace) -> tuple[str | None, bool]:
     return path, megatron_checkpoint_has_modelopt_state(path)
 
 
+def _resume_from(checkpoint_dir: str, quantized: bool) -> tuple[str | None, int | None]:
+    """Megatron-Bridge's resume (``checkpoint.load``, ``checkpoint.ckpt_step``) from ``checkpoint_dir``.
+
+    A quantized student reads the resumed checkpoint's layout first, so both take the iteration the
+    ranks agreed on, and with none agreed it doesn't resume: not from one that appears later.
+    """
+    if not quantized:
+        return checkpoint_dir, None
+    step = megatron_resume_step(checkpoint_dir)
+    return (checkpoint_dir if step is not None else None), step
+
+
 def main(args: argparse.Namespace, owns_the_run: bool = True):
     """Build the student and teacher providers, then run Megatron-Bridge distillation."""
     # --student_hf_path stays as given. The student is built and exported from the local copy of
@@ -720,8 +732,7 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
         else not args.no_moe_grouped_gemm
     )
     checkpoint_dir = os.path.join(args.output_dir, "checkpoints")
-    # A quantized student's resume reads the checkpoint's layout first: both take this iteration.
-    resume_step = megatron_resume_step(checkpoint_dir) if student_has_modelopt_state else None
+    resume_load, resume_step = _resume_from(checkpoint_dir, student_has_modelopt_state)
     tensorboard_dir = os.path.join(args.output_dir, "tb_logs")
 
     # Build student and teacher model providers
@@ -1023,7 +1034,7 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
                 args.save_interval if args.save_interval is not None else args.eval_interval
             ),
             save=checkpoint_dir,
-            load=checkpoint_dir,  # Resume from this directory (if exists)
+            load=resume_load,  # Resume from this directory (if exists)
             ckpt_step=resume_step,
             most_recent_k=args.checkpoint_keep_last,  # Keeps most recent checkpoints (-1 keeps all)
             ckpt_format="torch_dist",

@@ -19,6 +19,7 @@
 import copy
 import os
 import re
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -336,6 +337,23 @@ def _checkpoint_name(name: str) -> str:
     return re.sub(r"\.to_wrap(?=\.|$)", "", name)
 
 
+# Recognizers of saved tensors that only their module's layout reader loads (e.g. GGML pins), by key:
+# a checkpoint's are found whether or not the target model holds such a module.
+_TENSOR_OWNERS: list[Callable[[str], str | None]] = []
+
+
+def register_checkpoint_tensor_owner(
+    owner: Callable[[str], str | None],
+) -> Callable[[str], str | None]:
+    """Register ``owner(tensor_key)``: the module (by checkpoint key) that alone reads it, or None.
+
+    The sharded restores reject a checkpoint whose such tensors no module of the model can read.
+    """
+    if owner not in _TENSOR_OWNERS:
+        _TENSOR_OWNERS.append(owner)
+    return owner
+
+
 def _pinned_module_keys(
     models: list[torch.nn.Module], checkpoint_name: str | Path, prefix: str
 ) -> set[str]:
@@ -347,19 +365,18 @@ def _pinned_module_keys(
     """
 
     def inventory() -> list[str] | None:
-        owner = next(
-            (
-                module.modelopt_tensor_owner
-                for model in models
-                for module in model.modules()
-                if callable(getattr(module, "modelopt_tensor_owner", None))
-            ),
-            None,
-        )
-        if owner is None:
+        owners = set(_TENSOR_OWNERS) | {
+            module.modelopt_tensor_owner
+            for model in models
+            for module in model.modules()
+            if callable(getattr(module, "modelopt_tensor_owner", None))
+        }
+        if not owners:
             return None
         keys = dist_checkpointing.load_tensors_metadata(str(checkpoint_name))
-        return sorted({o for key in keys if key.startswith(prefix) and (o := owner(key))})
+        return sorted(
+            {o for key in keys if key.startswith(prefix) for owner in owners if (o := owner(key))}
+        )
 
     def shared(inventories: list[list[str] | None]) -> list[str] | None:
         known = [i for i in inventories if i is not None]
