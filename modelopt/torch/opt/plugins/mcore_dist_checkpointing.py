@@ -296,6 +296,16 @@ def _forget_checkpoint_layout(model: torch.nn.Module):
             forget()
 
 
+def forget_megatron_checkpoint_layout(model: torch.nn.Module | list[torch.nn.Module]) -> None:
+    """Drop the checkpoint layout a restore noted, so ``model`` saves in its own layout again.
+
+    Call it on every rank right after the load that used the layout, e.g. after loading the weights
+    restore_sharded_modelopt_state restored the quantizer state for, before saving again.
+    """
+    for chunk in model if isinstance(model, list) else [model]:
+        _forget_checkpoint_layout(chunk)
+
+
 def restore_sharded_modelopt_state(
     model: list[torch.nn.Module],
     checkpoint_name: str | Path,

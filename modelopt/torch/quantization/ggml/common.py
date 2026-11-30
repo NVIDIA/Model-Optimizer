@@ -286,11 +286,35 @@ def pins_fit(quantizer, weight: torch.Tensor) -> bool:
     return not pins or columns is None or columns == weight.shape[-1]
 
 
+def _rotation_block(quantizer, columns: int) -> int | None:
+    """The Hadamard block ``quantizer`` (or its saved state) rotates ``columns`` inputs in, if any."""
+    rotate = (quantizer if isinstance(quantizer, dict) else vars(quantizer)).get("_rotate", False)
+    if isinstance(rotate, dict):
+        enable, block_size = rotate.get("enable", False), rotate.get("block_size")
+    else:
+        enable, block_size = getattr(rotate, "enable", rotate), getattr(rotate, "block_size", None)
+    if not enable:
+        return None
+    # As normalized_hadamard_transform picks it: the width if a power of 2, else its largest one.
+    return block_size or (columns if columns & (columns - 1) == 0 else columns & -columns)
+
+
+def _saved_columns(quantizer, weight: torch.Tensor) -> int | None:
+    """The input columns of the shard ``quantizer``'s pins (or its saved state's) were saved for."""
+    shapes, slices = _saved_pins(quantizer)
+    if slices:
+        return slices[-1].stop
+    for name, _, block_size in _pin_shapes(shapes, weight):
+        saved = shapes[name]
+        return saved[-1] if block_size is None else saved[weight.dim() - 1] * block_size
+    return None
+
+
 def check_pin_blocks(quantizer, weight: torch.Tensor, *, sharded_blocks: bool) -> None:
     """Raise if ``quantizer``'s pins (or its saved state's) can't be resharded to ``weight``'s.
 
     ``sharded_blocks`` says the shards split the blocks (row-parallel layers), which only works
-    without padding.
+    without padding and when the weight is rotated in the same Hadamard blocks.
     """
     shapes, _ = _saved_pins(quantizer)
     for _, _, block_size in _pin_shapes(shapes, weight):
@@ -300,6 +324,15 @@ def check_pin_blocks(quantizer, weight: torch.Tensor, *, sharded_blocks: bool) -
                 f"{weight.shape[-1]} input columns aren't a multiple of the {block_size}-value "
                 "block. Load the checkpoint at the tensor-parallel size it was saved at."
             )
+    saved = _saved_columns(quantizer, weight) if sharded_blocks else None
+    if saved and _rotation_block(quantizer, saved) != _rotation_block(quantizer, weight.shape[-1]):
+        # The pins encode the weight as rotated in the saved shard's blocks; this shard's differ.
+        raise ValueError(
+            "GGML pins of a Hadamard-rotated weight can't be loaded at another tensor-parallel "
+            f"size: the {saved} input columns they were saved for and this rank's "
+            f"{weight.shape[-1]} rotate in different blocks. Load the checkpoint at the "
+            "tensor-parallel size it was saved at."
+        )
 
 
 def resize_pins(quantizer, weight: torch.Tensor) -> None:

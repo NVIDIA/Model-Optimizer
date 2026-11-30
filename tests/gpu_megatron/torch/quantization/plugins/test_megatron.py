@@ -1008,6 +1008,25 @@ def test_te_grouped_per_expert_quantizer_default(distributed_setup_size_1, tmp_p
     for key, amax in expected.items():
         assert torch.equal(actual[key], amax), key
 
+    # The restore's dry run doesn't read buffers the state dict hasn't filled yet: here a
+    # two-stage weight quantizer whose first amax looks loaded and whose second doesn't.
+    sequential = copy.deepcopy(mtq.INT8_DEFAULT_CFG)
+    for entry in sequential["quant_cfg"]:
+        if entry.get("quantizer_name") == "*weight_quantizer":
+            entry["cfg"] = [entry["cfg"], entry["cfg"]]
+    model = create_model()
+    mtq.quantize(model, sequential, get_forward(model))
+    linear = next(m.linear_fc1 for m in model.modules() if isinstance(m, TEGroupedMLP))
+    placeholders = [1.0, -1.0]
+    for stage, value in zip(linear.weight_quantizer[0], placeholders):
+        stage._amax.fill_(value)
+    linear.modelopt_post_restore()
+    torch.cuda.synchronize()
+    assert [stage._amax.unique().tolist() for stage in linear.weight_quantizer[0]] == [
+        [1.0],
+        [-1.0],
+    ]
+
     destroy_model_parallel()
 
 
@@ -2337,7 +2356,7 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
         # saves its own pins in its own layout, which loads at another TP size, e.g. TP=1 to export.
         target = load_distributed_checkpoint(tmp_path, target)
         assert _rc0_layout_noted([target])
-        mcore_dist_checkpointing._forget_checkpoint_layout(target)
+        mcore_dist_checkpointing.forget_megatron_checkpoint_layout([target])
         # Every module records the layout it now saves in.
         for module in target.modules():
             if hasattr(module, "modelopt_get_extra_state_callbacks"):
@@ -2569,6 +2588,9 @@ def _test_ggml_payload_tp_reshard_rejected(tmp_path, case, rank, size):
             entry["quantizer_name"] = "*layers.0.mlp*weight_quantizer"
         elif case.startswith("mamba_in_proj"):
             entry["quantizer_name"] = "*in_proj.weight_quantizer"
+        elif case.startswith("rotated"):
+            # Rotated in the whole width of each rank's input columns: 1024 at TP=2, 2048 at TP=1.
+            entry["cfg"] = {**entry["cfg"], "rotate": {"enable": True, "mode": "rotate_back"}}
     # A one-member SequentialQuantizer's pins are saved under weight_quantizer.0.
     sequential = case == "sequential_into_direct_converted"
     with _saving_like_modelopt_0_49_0rc0() if rc0 else nullcontext():
@@ -2610,6 +2632,8 @@ def _test_ggml_payload_tp_reshard_rejected(tmp_path, case, rank, size):
         "unpinned_converted": "no buffers for",
         "sequential_into_direct_converted": "doesn't have",
         "undecodable_converted": "undecodable",
+        "rotated_row_parallel": "rotate in different blocks",
+        "rotated_row_parallel_converted": "rotate in different blocks",
     }.get(case, match)
     # Undecodable extra state on one rank only.
     undecodable = case == "undecodable_converted" and rank == 0
@@ -2666,6 +2690,8 @@ def _test_ggml_payload_tp_reshard_rejected(tmp_path, case, rank, size):
         "unpinned_converted",
         "sequential_into_direct_converted",
         "undecodable_converted",
+        "rotated_row_parallel",
+        "rotated_row_parallel_converted",
     ],
 )
 def test_ggml_payload_tp_reshard_rejected(dist_workers_size_2, tmp_path, case):

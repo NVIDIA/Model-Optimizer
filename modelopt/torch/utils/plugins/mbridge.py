@@ -48,6 +48,7 @@ from modelopt.torch.export.plugins.mcore_common import all_mcore_hf_export_mappi
 from modelopt.torch.opt.plugins.mcore_dist_checkpointing import (
     _forget_checkpoint_layout,
     _read_checkpoint_layout,
+    forget_megatron_checkpoint_layout,
 )
 from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.utils import print_rank_0, warn_rank_0
@@ -301,15 +302,6 @@ def read_megatron_checkpoint_layout(
     if _language_model_only(model, checkpoint_path):
         model = [get_language_model(m)[0] for m in unwrap_model(model)]
     _read_checkpoint_layout(unwrap_model(model), checkpoint_path, prefix="")
-
-
-def forget_megatron_checkpoint_layout(model) -> None:
-    """Drop the layout ``read_megatron_checkpoint_layout`` noted, so the model saves in its own again.
-
-    Call it on every rank right after the load that used the layout.
-    """
-    for chunk in unwrap_model(model):
-        _forget_checkpoint_layout(chunk)
 
 
 def load_modelopt_megatron_checkpoint(

@@ -597,8 +597,10 @@ class _MegatronParallelLinear(_ParallelLinear):
             raise ValueError(
                 "This checkpoint stores the GGML pins of a gated MLP in ModelOpt 0.49.0rc0's "
                 "layout, which can't be loaded at another tensor-parallel size. Load it at the "
-                "size it was saved at and save it again with this version, which lifts this "
-                "restriction (other TP limits on GGML pins still apply)."
+                "size it was saved at, call modelopt.torch.opt.plugins."
+                "forget_megatron_checkpoint_layout on every rank after the weight load "
+                "(load_modelopt_megatron_checkpoint does), and save it again with this version, "
+                "which lifts this restriction (other TP limits on GGML pins still apply)."
             )
         # Pins are sharded plainly, or like a gated linear_fc1's weight; not like one Megatron
         # splits by component (e.g. a Mamba or GatedDeltaNet in_proj).
