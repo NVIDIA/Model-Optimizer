@@ -74,6 +74,7 @@ from modelopt.torch.quantization.plugins.huggingface import (
     _is_fused_experts_module,
     _is_sparse_sequaential_moe_block,
     _QuantFusedExperts,
+    _QuantNonGatedFusedExperts,
     assert_fused_experts_intercepted,
     normalize_experts_impl_on_the_fly,
     register_fused_experts_on_the_fly,
@@ -762,6 +763,55 @@ class TestIterWeightQuantizersForCalibration:
             _AutoQuantizeBaseSearcher._write_selected_codes_to_weights(SimpleNamespace(model=model))
         finally:
             TestQuantFusedExperts._cleanup_registry(expert_type)
+
+
+def test_non_gated_fused_experts_quantize_and_export_by_shape():
+    """Non-gated fused experts (3-D ``up_proj``, no gate) of a class no wrapper registers, e.g. a
+    checkpoint's own modeling code, are matched by shape like gated ones: quantized under
+    ``up_proj_*`` and exported per expert with ``up_proj`` whole."""
+
+    class _NonGatedExperts(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.num_experts = NUM_EXPERTS
+            self.up_proj = nn.Parameter(torch.randn(NUM_EXPERTS, INTERMEDIATE_DIM, HIDDEN_DIM))
+            self.down_proj = nn.Parameter(torch.randn(NUM_EXPERTS, HIDDEN_DIM, INTERMEDIATE_DIM))
+            self.act_fn = nn.ReLU()
+
+        def forward(self, hidden_states, top_k_index, top_k_weights):
+            out = torch.zeros_like(hidden_states)
+            for expert_idx in range(self.num_experts):
+                token_idx, top_k_pos = torch.where(top_k_index == expert_idx)
+                h = self.act_fn(F.linear(hidden_states[token_idx], self.up_proj[expert_idx]))
+                h = (
+                    F.linear(h, self.down_proj[expert_idx])
+                    * top_k_weights[token_idx, top_k_pos, None]
+                )
+                out.index_add_(0, token_idx, h)
+            return out
+
+    model = _TinyMoEModel()
+    model.moe.experts = _NonGatedExperts()
+    try:
+        mtq.quantize(
+            model, copy.deepcopy(mtq.FP8_DEFAULT_CFG), forward_loop=_route_once_to_each_expert
+        )
+        experts = model.moe.experts
+        assert isinstance(experts, _QuantNonGatedFusedExperts)
+        assert not hasattr(experts, "gate_up_proj_weight_quantizers")
+        for q in (*experts.up_proj_weight_quantizers, experts.up_proj_input_quantizer):
+            assert q.is_enabled and q.amax is not None
+
+        with _release_exported_tensors(experts):
+            _export_fused_experts(experts, torch.float16)
+            for idx in range(NUM_EXPERTS):
+                expert = getattr(experts, str(idx))
+                assert not hasattr(expert, "gate_proj")
+                assert expert.up_proj.weight.shape == (INTERMEDIATE_DIM, HIDDEN_DIM)
+                assert expert.up_proj.weight.dtype == torch.float8_e4m3fn
+    finally:
+        if QuantModuleRegistry.get(_NonGatedExperts) is not None:
+            QuantModuleRegistry.unregister(_NonGatedExperts)
 
 
 class TestExportFusedExperts:

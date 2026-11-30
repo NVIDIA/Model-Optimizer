@@ -1207,6 +1207,18 @@ class _QuantFusedExperts(_QuantFunctionalMixin):
                 self._fold_weight_quantizer(q, (weight_slice,), keep_attrs)
 
 
+class _QuantNonGatedFusedExperts(_QuantFusedExperts):
+    """Non-gated fused MoE experts, ``down_proj(act_fn(up_proj(x)))``, with a 3-D ``up_proj``.
+
+    Only the first projection's name differs from :class:`_QuantFusedExperts`: its per-expert weight
+    quantizers and shared input quantizer live under ``up_proj_*``, exported whole rather than split
+    into gate and up halves.
+    """
+
+    _first_proj_attr = "up_proj"
+    _is_gated = False
+
+
 class _QuantFP8Experts(_QuantFusedExperts):
     """Scale-aware PTQ for native Transformers FP8 experts, dequantized per expert."""
 
@@ -1611,13 +1623,14 @@ def register_sparse_moe_on_the_fly(model):
 
 
 def _fused_experts_wrapper(module):
-    """Return :class:`_QuantFusedExperts` for a fused-MoE-experts module, else None.
+    """Return the :class:`_QuantFusedExperts` wrapper for a fused-MoE-experts module, else None.
 
-    Detects the standardized HuggingFace transformers 5.0+ fused expert pattern: ``num_experts``,
-    a 3-D ``down_proj`` and a 3-D ``gate_up_proj`` fusing gate+up. Matches ``MixtralExperts``,
+    Detects the HuggingFace transformers 5.0+ fused expert layouts: ``num_experts``, a 3-D
+    ``down_proj``, and either a 3-D ``gate_up_proj`` fusing gate+up (``MixtralExperts``,
     ``Qwen2MoeExperts``, ``Qwen3MoeExperts``, ``Qwen3_5MoeExperts``, ``DeepseekV3NaiveMoe``,
-    ``JambaExperts``, ``OlmoeExperts``, ``MiniMaxM2Experts``, ``MiniMaxM3VLExperts``, etc. Experts
-    of another layout register a wrapper of their own, as Nemotron-H's non-gated ones do.
+    ``JambaExperts``, ``OlmoeExperts``, ``MiniMaxM2Experts``, ``MiniMaxM3VLExperts``, etc.) or a
+    non-gated 3-D ``up_proj`` with no ``gate_proj`` (Nemotron-H's, also a checkpoint's own
+    modeling code).
 
     Matching is by shape alone, so GptOss and Llama4TextExperts -- transposed layouts with their own
     explicit registrations -- match too; :func:`register_fused_experts_on_the_fly` never reaches
@@ -1635,6 +1648,14 @@ def _fused_experts_wrapper(module):
     gate_up = getattr(module, "gate_up_proj", None)
     if isinstance(gate_up, (nn.Parameter, Tensor)) and gate_up.dim() == 3:
         return _QuantFusedExperts
+    up = getattr(module, "up_proj", None)
+    if (
+        isinstance(up, (nn.Parameter, Tensor))
+        and up.dim() == 3
+        and gate_up is None
+        and getattr(module, "gate_proj", None) is None
+    ):
+        return _QuantNonGatedFusedExperts
     return None
 
 
@@ -1642,7 +1663,7 @@ def _is_fused_experts_module(module):
     """Check if a module is a fused MoE expert container compatible with _QuantFusedExperts.
 
     That is one :func:`_fused_experts_wrapper` detects, or one whose class registered a subclass of
-    it, as Nemotron-H's non-gated experts and transformers' FP8 experts do.
+    it, as transformers' Nemotron-H and FP8 experts do.
     Transposed containers match too, though registration skips them:
     :func:`normalize_experts_impl_on_the_fly` must still find them, to keep GPT-OSS's own wrapper on
     eager, the only forward on which it quantizes ``down_proj``'s input (it intercepts the eager
@@ -1655,11 +1676,11 @@ def _is_fused_experts_module(module):
 
 
 def register_fused_experts_on_the_fly(model):
-    """Auto-detect and register fused MoE expert modules as _QuantFusedExperts.
+    """Auto-detect fused MoE expert modules and register their :class:`_QuantFusedExperts` wrapper.
 
     Walks the model tree, identifies fused expert containers by their structural
-    attributes (``gate_up_proj`` + ``down_proj`` 3-D parameters), and registers
-    unregistered ones with ``_QuantFusedExperts``.
+    attributes (see :func:`_fused_experts_wrapper`), and registers unregistered ones with
+    the wrapper it returns.
 
     Skips modules that are already registered (e.g. Llama4TextExperts, GptOssExperts
     have their own explicit registrations with different quantization strategies).
@@ -1701,9 +1722,8 @@ def _transposed_experts(modules) -> list[str]:
 
     A container may say so (``is_transposed``), and a gated fused-experts one shows it either way:
     stored ``(num_experts, out_dim, in_dim)``, its first projection takes the dim ``down_proj`` puts
-    out, which stored transposed it never does. A non-gated container (``up_proj``, as Nemotron-H's)
-    matches no :func:`_fused_experts_wrapper`, so only its ``is_transposed`` is read, and its own
-    wrapper is responsible for the layout.
+    out, which stored transposed it never does. A non-gated one's shapes agree either way, so only
+    its ``is_transposed`` tells.
     """
     return sorted(
         {
