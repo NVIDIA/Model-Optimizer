@@ -138,10 +138,8 @@ def save_sharded_modelopt_state(
     dist_checkpointing.save(modelopt_state, modelopt_checkpoint_name, sharded_strategy)
 
 
-def _load_sharded_extra_state(
-    model: torch.nn.Module, checkpoint_name: str | Path, prefix: str
-) -> dict[str, Any]:
-    """Load the extra state of ``model``'s modules from the checkpoint, by state-dict name."""
+def _plan_extra_state(model: torch.nn.Module, prefix: str) -> dict[str, Any]:
+    """The sharded plan of ``model``'s modules' extra state."""
     sharded_state_dict = model.sharded_state_dict(prefix=prefix)
     # Tell each module that asks whether Megatron shards its weight through a factory (e.g. split by
     # component), which its own sharded_state_dict() can't see.
@@ -150,14 +148,32 @@ def _load_sharded_extra_state(
         note_weight_sharding = getattr(module, "modelopt_note_weight_sharding", None)
         if callable(note_weight_sharding) and weight is not None:
             note_weight_sharding(by_factory=isinstance(weight, ShardedTensorFactory))
-    extra_sharded_state_dict = {k: v for k, v in sharded_state_dict.items() if "_extra_state" in k}
-    extra_state_dict = dist_checkpointing.load(
-        extra_sharded_state_dict,
-        checkpoint_name,
-        TorchDistLoadShardedStrategy(),
-        strict=StrictHandling.LOG_UNEXPECTED,
+    return {k: v for k, v in sharded_state_dict.items() if "_extra_state" in k}
+
+
+def _load_sharded_extra_state(
+    models: list[torch.nn.Module], checkpoint_name: str | Path, prefix: str
+) -> list[dict[str, Any]]:
+    """Load the extra state of each of ``models``' modules from the checkpoint, by state-dict name."""
+    plans: list[dict[str, Any]] = []
+    # Planning is local: a rank whose plan fails must not leave its peers in the checkpoint's load.
+    dist.all_reduce(
+        "ModelOpt's extra-state plan",
+        lambda: plans.extend(_plan_extra_state(m, prefix) for m in models),
+        combine=lambda _: None,
     )
-    return {k[len(prefix) :]: v for k, v in extra_state_dict.items() if k.startswith(prefix)}
+    extra_state_dicts = []
+    for plan in plans:
+        extra_state_dict = dist_checkpointing.load(
+            plan,
+            checkpoint_name,
+            TorchDistLoadShardedStrategy(),
+            strict=StrictHandling.LOG_UNEXPECTED,
+        )
+        extra_state_dicts.append(
+            {k[len(prefix) :]: v for k, v in extra_state_dict.items() if k.startswith(prefix)}
+        )
+    return extra_state_dicts
 
 
 def _load_extra_state_from_sharded_checkpoint(
@@ -182,7 +198,7 @@ def _load_extra_state_from_sharded_checkpoint(
         is set to `True` (was not set before) in megatron-core-0.15.0. This flag affects the
         sharded state_dict format and must be consistent between saving and loading.
     """
-    extra_state_dict_no_prefix = _load_sharded_extra_state(model, checkpoint_name, prefix)
+    (extra_state_dict_no_prefix,) = _load_sharded_extra_state([model], checkpoint_name, prefix)
 
     def set_extra_state():
         model.load_state_dict(extra_state_dict_no_prefix, strict=False)
@@ -201,9 +217,21 @@ def _load_extra_state_from_sharded_checkpoint(
             if callable(post_load_extra_state):
                 post_load_extra_state()
 
+    # Tells the modules whose sharded plan differs (grouped experts' _extra_state<i>) it's this pass.
+    modules = [m for m in model.modules() if hasattr(m, "modelopt_set_extra_state_callbacks")]
+    for module in modules:
+        module._modelopt_sharded_extra_state_restore = True
     # A module may reject its state (e.g. at another TP size): every rank then raises, so none
-    # enters the weight load alone (e.g. a pipeline stage without that module).
-    dist.all_reduce("ModelOpt's per-module state", set_extra_state, combine=lambda _: None)
+    # enters the weight load alone (e.g. a pipeline stage without that module), and forgets the
+    # layouts its modules read before that, so no rank's next save plans differently.
+    try:
+        dist.all_reduce("ModelOpt's per-module state", set_extra_state, combine=lambda _: None)
+    except BaseException:
+        _forget_checkpoint_layout(model)
+        raise
+    finally:
+        for module in modules:
+            module._modelopt_sharded_extra_state_restore = False
 
 
 def _checkpoint_name(name: str) -> str:
@@ -215,7 +243,7 @@ def _read_checkpoint_layout(
     models: list[torch.nn.Module], checkpoint_name: str | Path, prefix: str
 ):
     """Have converted ``models``' modules (e.g. model chunks) read the checkpoint's layout only."""
-    extra_state_dicts = [_load_sharded_extra_state(m, checkpoint_name, prefix) for m in models]
+    extra_state_dicts = _load_sharded_extra_state(models, checkpoint_name, prefix)
     readers = []
 
     def check_layouts():
@@ -254,7 +282,11 @@ def _read_checkpoint_layout(
 
 
 def _forget_checkpoint_layout(model: torch.nn.Module):
-    """Have ``model``'s modules plan their keys in their own layout again, as after a load."""
+    """Have ``model``'s modules plan their keys in their own layout again.
+
+    A read checkpoint layout stays until this or the next read: no plan or load clears it, as one
+    can stop on one rank only. Call it on every rank, e.g. after the load the layout was read for.
+    """
     for module in model.modules():
         forget = getattr(module, "modelopt_forget_checkpoint_layout", None)
         if callable(forget):

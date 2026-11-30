@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import copy
+import itertools
 import math
 import pickle
 import re
@@ -1835,11 +1836,14 @@ def _test_ggml_payload_sharded_state_dict(tmp_path, preparation, grouped, hidden
     mtq.quantize(model_ref, config, get_forward(model_ref))
     if preparation == "ptq":
         mtq.initialize_qdq_weights(model_ref)
-    # A layout left over from a load (e.g. one that failed) clears at the next plan, grouped experts'
-    # too, so the plan records the layout it saves in.
+    # A layout read from a checkpoint stays through plans until forgotten, grouped experts' too;
+    # then the plan records the layout it saves in.
     linears = [m for m in model_ref.modules() if hasattr(m, "modelopt_forget_checkpoint_layout")]
     for module in linears:
         module._legacy_ggml_pin_layout = True
+    model_ref.sharded_state_dict()
+    assert all(module._legacy_ggml_pin_layout for module in linears)
+    sys.modules[restore_sharded_modelopt_state.__module__]._forget_checkpoint_layout(model_ref)
     original_keys = set(model_ref.sharded_state_dict())
     for module in linears:
         state = quant_module_get_extra_state(module)
@@ -2254,9 +2258,19 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
         finally:
             _MegatronParallelLinear.modelopt_read_checkpoint_layout = reader
     if loader == "sharded":
+        mcore_dist_checkpointing = sys.modules[restore_sharded_modelopt_state.__module__]
+        # A plan that fails on one rank only, before any rank enters the checkpoint's load, makes
+        # every rank raise instead of leaving its peers in that load.
+        with (
+            patch.object(target, "sharded_state_dict", side_effect=RuntimeError("plan"))
+            if rank == 0
+            else nullcontext(),
+            pytest.raises(RuntimeError),
+        ):
+            restore_sharded_modelopt_state([target], tmp_path)
         # A plan that fails on one rank only (here before the last layer's MLP) leaves every rank
-        # with the checkpoint's layout pending until a load applies its tensors: TP peers then
-        # still save the same keys, their real pins in that layout, and it loads as it was held.
+        # with the checkpoint's layout, read until forgotten: TP peers then still save the same
+        # keys, their real pins in that layout, and it loads as it was held.
         restore_sharded_modelopt_state([target], tmp_path)
         last_mlp = target.decoder.layers[-1].mlp
         with (
@@ -2281,16 +2295,43 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
         assert restored.keys() == held.keys()
         for name, weight in held.items():
             assert torch.equal(restored[name], weight), name
-        # So does a weight load that fails after its plan; one that loads its tensors leaves the
-        # model saving its own pins in its own layout: saved again, it loads at another TP size,
-        # e.g. TP=1 to export it.
+        # So does a weight load that fails after its plan, also on one rank only after some of
+        # its tensors applied (here at the last layer's linear_fc1): every rank saves the pins in
+        # the checkpoint's layout, and they load as they were held.
         with (
             patch.object(target, "load_state_dict", side_effect=RuntimeError("weight load")),
             pytest.raises(RuntimeError, match="weight load"),
         ):
             load_distributed_checkpoint(tmp_path, target)
         assert _rc0_layout_noted([target])
+
+        def fail(*args):
+            raise RuntimeError("tensor load")
+
+        hook = target.decoder.layers[-1].mlp.linear_fc1._register_load_state_dict_pre_hook(fail)
+        try:
+            load_distributed_checkpoint(tmp_path, target)
+        except RuntimeError:
+            assert rank == 0
+        hook.remove()
+        assert _rc0_layout_noted([target])
+        held = _pinned_effective_weights(target)
+        partial_load = tmp_path / "partial_load"
+        partial_load.mkdir(exist_ok=True)
+        save_distributed_checkpoint(partial_load, target)
+        save_sharded_modelopt_state([target], partial_load)
+        reloaded = _create_rc0_target(size)
+        restore_sharded_modelopt_state([reloaded], partial_load)
+        reloaded = load_distributed_checkpoint(partial_load, reloaded)
+        restored = _pinned_effective_weights(reloaded)
+        assert restored.keys() == held.keys()
+        for name, weight in held.items():
+            assert torch.equal(restored[name], weight), name
+        # A load that applies its tensors keeps the layout too, until forgotten: the model then
+        # saves its own pins in its own layout, which loads at another TP size, e.g. TP=1 to export.
         target = load_distributed_checkpoint(tmp_path, target)
+        assert _rc0_layout_noted([target])
+        mcore_dist_checkpointing._forget_checkpoint_layout(target)
         # Every module records the layout it now saves in.
         for module in target.modules():
             if hasattr(module, "modelopt_get_extra_state_callbacks"):
@@ -2746,18 +2787,29 @@ def _test_ggml_expert_pins_at_another_ep(tmp_path, save_ep, rank, size):
     mcore_dist_checkpointing = sys.modules[restore_sharded_modelopt_state.__module__]
     fetch = mcore_dist_checkpointing._load_sharded_extra_state
 
-    def with_bad_second_expert(*args, **kwargs):
-        state = fetch(*args, **kwargs)
-        for key in state:
-            if rank == 0 and key.endswith("linear_fc1._extra_state1"):
-                state[key] = torch.frombuffer(bytearray(b"not ModelOpt's"), dtype=torch.uint8)
-        return state
+    def with_bad_second_expert(removed):
+        def fetch_bad(*args, **kwargs):
+            states = fetch(*args, **kwargs)
+            for state in states:
+                for key in [k for k in state if k.endswith("linear_fc1._extra_state1")]:
+                    if rank == 0 and removed:
+                        del state[key]
+                    elif rank == 0:
+                        state[key] = torch.frombuffer(
+                            bytearray(b"not ModelOpt's"), dtype=torch.uint8
+                        )
+            return states
 
-    for pinned_sources in (None, True):
+        return fetch_bad
+
+    # Missing, as well as not ModelOpt's: the sharded restore requires every local expert's.
+    for removed, pinned_sources in itertools.product((False, True), (None, True)):
         model = create_model(load_ep, pinned_sources=pinned_sources)
         with (
             patch.object(
-                mcore_dist_checkpointing, "_load_sharded_extra_state", with_bad_second_expert
+                mcore_dist_checkpointing,
+                "_load_sharded_extra_state",
+                with_bad_second_expert(removed),
             ),
             pytest.raises(ValueError if rank == 0 else RuntimeError, match="local expert 1"),
         ):

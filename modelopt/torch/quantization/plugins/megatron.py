@@ -236,7 +236,8 @@ def quant_module_get_extra_state(self) -> dict:
     extra_state["modelopt_quantizer_state"] = quantizer_state
     # A gated linear_fc1's GGML pins are saved in Megatron's SwiGLU layout (not 0.49.0rc0's).
     if not getattr(self, "_legacy_ggml_pin_layout", False):
-        # What sharded_state_dict() writes unless a 0.49.0rc0 checkpoint's layout is still pending.
+        # What sharded_state_dict() writes unless a 0.49.0rc0 checkpoint's layout was read (it stays
+        # until forgotten or the next read).
         extra_state["modelopt_swiglu_ggml_pins"] = True
 
     # Handle real_quantizer_state and q_tensor_state
@@ -316,7 +317,10 @@ def quant_module_set_extra_state(self, state: Any):
     if state is None or not self.allow_post_restore:
         return
     # TODO: Drop the 0.49.0rc0 pin layout (sharded like any column-parallel state) in a future release.
-    self._legacy_ggml_pin_layout = "modelopt_swiglu_ggml_pins" not in state
+    if getattr(self, "_modelopt_sharded_extra_state_restore", False):
+        # Only a sharded restore plans its weight load in the checkpoint's layout; a local state
+        # dict (mto.restore()) loads this rank's tensors whatever the layout.
+        self._legacy_ggml_pin_layout = "modelopt_swiglu_ggml_pins" not in state
 
     quantizer_state = state.get("modelopt_quantizer_state", None)
 
@@ -728,18 +732,17 @@ class _MegatronParallelLinear(_ParallelLinear):
             name = k.split(prefix)[-1] if prefix else k
             state_dict[k] = state_dict[k].view_as(self.state_dict()[name])
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
-        # A checkpoint's layout stays pending until its tensors load (the restore's first load has
-        # only the extra state), not per plan: a plan can fail on one rank only, and TP peers must
-        # then still save the same keys. Once they load, the next save writes the current layout.
-        if any(k.startswith(prefix) and not k.endswith("_extra_state") for k in state_dict):
-            self.modelopt_forget_checkpoint_layout()
 
     def modelopt_note_weight_sharding(self, by_factory: bool):
         """Note whether Megatron shards this layer's weight through a factory (e.g. by component)."""
         self._modelopt_weight_factory = by_factory
 
     def modelopt_forget_checkpoint_layout(self):
-        """Plan keys in this module's own layout again, as once a checkpoint's tensors load."""
+        """Plan keys in this module's own layout again.
+
+        Only a read (on every rank) sets a checkpoint's layout and only this clears it, never a plan
+        or a load, which can stop on one rank only: TP peers then still plan the same keys.
+        """
         self._legacy_ggml_pin_layout = False
 
 
@@ -1142,13 +1145,21 @@ class _QuantMegatronTEGroupedLinear(_QuantTEGroupedLinear, _MegatronParallelLine
             for k, v in state_dict.items()
             if not any(k.endswith(f"_extra_state{num}") for num in range(1, self.num_gemms))
         }
-        # Restoring a sharded checkpoint (e.g. at another EP size), each expert takes the state it
-        # was saved with; only its plan adds _extra_state<i> (mto.restore()'s state dict has one).
-        if (
-            getattr(self, "allow_post_restore", False)
-            and f"{prefix}_extra_state" in state_dict
-            and (self.num_gemms == 1 or f"{prefix}_extra_state1" in state_dict)
+        # In the sharded extra-state restore (e.g. at another EP size), each expert takes the state
+        # it was saved with (``_extra_state<i>``), which its plan requests for every local expert.
+        # mto.restore()'s state dict has one _extra_state for all of them.
+        if getattr(self, "_modelopt_sharded_extra_state_restore", False) and (
+            f"{prefix}_extra_state" in state_dict
         ):
+            missing = [
+                i for i in range(1, self.num_gemms) if f"{prefix}_extra_state{i}" not in state_dict
+            ]
+            if missing:
+                raise ValueError(
+                    f"This checkpoint has no extra state for local expert "
+                    f"{', '.join(map(str, missing))} of a grouped linear, so its quantizer state "
+                    "(e.g. GGML pins) can't be restored."
+                )
             state = self._held_experts_state(
                 [state_dict.get(f"{prefix}_extra_state{i or ''}") for i in range(self.num_gemms)]
             )

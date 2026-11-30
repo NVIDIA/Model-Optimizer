@@ -287,10 +287,11 @@ def read_megatron_checkpoint_layout(
     Megatron-Bridge's and Megatron-LM's own loaders skip ModelOpt's restore for a quantized model, so
     they plan its keys in the model's own layout. Call this immediately before such a load, e.g.
     Megatron-Bridge's resume from ``megatron_path`` (at ``ckpt_step``, as given to it): each module
-    reads the checkpoint's layout from its extra state, restoring nothing, until that load applies
-    the checkpoint's tensors. A save before then (e.g. after the load failed) writes the model's
-    pins in the checkpoint's layout, alike on every rank. Does nothing if Megatron-Bridge wouldn't
-    resume from ``megatron_path``.
+    reads the checkpoint's layout from its extra state, restoring nothing. The layout stays until the
+    next read (or ModelOpt's loader, which resets it after its load): no plan or load clears it, as
+    either can stop on one rank only. Saves meanwhile write the model's pins in the checkpoint's
+    layout, alike on every rank; a 0.49.0rc0 checkpoint's thus loads at the TP size it was saved
+    at. Does nothing if Megatron-Bridge wouldn't resume from ``megatron_path``.
     """
     if not checkpoint_exists(megatron_path):
         return
@@ -397,7 +398,7 @@ def load_modelopt_megatron_checkpoint(
                 )
         _load_model_weights_from_checkpoint(checkpoint_path, model)
     finally:
-        # Also if anything failed before the load's plan: a save then writes the model's own layout.
+        # On every rank, whatever failed: a save then writes the model's own layout.
         for chunk in chunks:
             _forget_checkpoint_layout(chunk)
     return model
