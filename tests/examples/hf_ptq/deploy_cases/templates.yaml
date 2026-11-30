@@ -1,0 +1,75 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+vllm:
+  modelopt_fp4:
+    engine_kwargs: &vllm_engine
+      quantization: modelopt_fp4
+      trust_remote_code: true
+      max_model_len: 4096
+      kv_cache_dtype: auto
+    sampling_kwargs: &vllm_sampling
+      temperature: 0.8
+      top_p: 0.9
+  modelopt:
+    engine_kwargs:
+      <<: *vllm_engine
+      quantization: modelopt
+    sampling_kwargs: *vllm_sampling
+
+sglang:
+  modelopt_fp4:
+    engine_kwargs: &sglang_engine
+      quantization: modelopt_fp4
+      trust_remote_code: true
+      context_length: 4096
+  modelopt:
+    engine_kwargs:
+      <<: *sglang_engine
+      quantization: modelopt
+  eagle3:
+    engine_kwargs:
+      speculative_algorithm: EAGLE3
+      speculative_num_steps: 3
+      speculative_eagle_topk: 1
+      speculative_num_draft_tokens: 4
+      trust_remote_code: true
+      mem_fraction_static: 0.7
+      context_length: 1024
+
+trtllm:
+  pytorch:
+    engine_kwargs:
+      backend: pytorch
+      kv_cache_config: &trtllm_kv_cache
+        enable_block_reuse: true
+        free_gpu_memory_fraction: 0.8
+        mamba_ssm_cache_dtype: float32
+      enable_attention_dp: false
+      attn_backend: TRTLLM
+      trust_remote_code: true
+      max_batch_size: 8
+    sampling_kwargs: &trtllm_sampling
+      max_tokens: 32
+  eagle3:
+    engine_kwargs: &trtllm_eagle3_engine
+      kv_cache_config: *trtllm_kv_cache
+      enable_attention_dp: false
+      attn_backend: TRTLLM
+      trust_remote_code: true
+      max_batch_size: 8
+      disable_overlap_scheduler: true
+      enable_autotuner: false
+      speculative_config:
+        max_draft_len: 3
+        eagle3_one_model: true
+      cuda_graph_config:
+        max_batch_size: 1
+    sampling_kwargs: *trtllm_sampling
+  eagle3_two_model:
+    engine_kwargs:
+      <<: *trtllm_eagle3_engine
+      speculative_config:
+        max_draft_len: 3
+        eagle3_one_model: false
+    sampling_kwargs: *trtllm_sampling

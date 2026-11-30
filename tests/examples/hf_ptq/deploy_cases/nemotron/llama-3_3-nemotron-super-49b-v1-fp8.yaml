@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+test_llama_nemotron:
+  - model_id: nvidia/Llama-3_3-Nemotron-Super-49B-v1-FP8
+    tensor_parallel_size: 1
+    mini_sm: 89
+    backends:
+      trtllm:
+        template: pytorch
+      vllm:
+        template: modelopt
+      sglang:
+        template: modelopt

@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+test_wan2_2_t2v_a14b_diffusers_nvfp4:
+  - model_id: nvidia/Wan2.2-T2V-A14B-Diffusers-NVFP4
+    tensor_parallel_size: 1
+    mini_sm: 100
+    backends:
+      trtllm:
+        template: pytorch
+      sglang:
+        template: modelopt_fp4
