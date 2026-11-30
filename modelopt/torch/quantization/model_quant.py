@@ -1019,24 +1019,34 @@ def _auto_quantize_kv_cache(
             )
         _validate_parallel_state(model)
         # The search's forwards run the routed experts' quantizers a weight search or quantization
-        # left before it: one the number of tokens routing sends them shapes would raise on one rank
-        # alone.
+        # left before it: one the number of tokens routing sends them shapes, or a static bias,
+        # which a rank whose experts calibrated on no tokens or at a constant amax never loaded,
+        # would raise on the ranks routing sends tokens alone.
         for name in _expert_module_names(model) if ep_mesh is not None else ():
             for child, quantizer in model.get_submodule(name).named_modules():
+                if not isinstance(quantizer, TensorQuantizer) or any(
+                    part.endswith(("weight_quantizer", "weight_quantizers"))
+                    for part in child.split(".")
+                ):
+                    continue
                 if (
-                    isinstance(quantizer, TensorQuantizer)
-                    and not any(
-                        part.endswith(("weight_quantizer", "weight_quantizers"))
-                        for part in child.split(".")
-                    )
-                    and _shaped_by_routed_tokens(quantizer)
+                    quantizer.is_enabled
+                    and quantizer.bias is not None
+                    and quantizer.bias_type == "static"
                 ):
                     raise NotImplementedError(
+                        f"{name}.{child} quantizes the routed experts' inputs with a static bias, "
+                        "which each rank calibrated from the tokens routing sent its experts, or "
+                        "not at all, and the KV-cache search's forwards read it. Use a dynamic bias "
+                        "for the routed experts' inputs."
+                    )
+                if _shaped_by_routed_tokens(quantizer):
+                    raise NotImplementedError(
                         f"{name}.{child} quantizes the routed experts' inputs with a static scale "
-                        "shaped by the tokens routing sends them, which changes with each batch "
-                        "and rank on an expert-parallel model, and the KV-cache search's forwards "
-                        "run it. Quantize the routed experts' inputs per tensor or in dynamic "
-                        "blocks of a fixed size."
+                        "or block layout shaped by the tokens routing sends them, which changes "
+                        "with each batch and rank on an expert-parallel model, and the KV-cache "
+                        "search's forwards run it. Quantize the routed experts' inputs per tensor "
+                        "or in dynamic blocks of a fixed size."
                     )
         processed_kv_formats.extend(check_arguments())
         return _plan_signature(model), mesh

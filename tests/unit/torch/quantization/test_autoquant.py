@@ -2411,18 +2411,23 @@ def test_expert_parallel_kv_search_refuses_tensor_parallel_shards(cpu_dist_worke
     cpu_dist_workers.run(_test_kv_search_refuses_tensor_parallel_shards, layout=layout)
 
 
-def _test_kv_search_refuses_token_shaped_expert_quantizers(rank, size):
+def _test_kv_search_refuses_rank_divergent_expert_input_quantizers(rank, size, inputs):
     register_torch_a2a()
     search, forward_step, constraints = _kv_cache_search()
     model = _sharded_like_the_expert_parallel_load(_tiny_qwen3_moe("torch_a2a"), size)
-    # Static blocks on the experts' inputs, quantized dynamically, which no forward has run yet.
-    blocks = {"num_bits": 8, "block_sizes": {-1: 16}, "type": "dynamic"}
+    # On every input, the experts' included: static blocks quantized dynamically, which no forward
+    # has run yet, or a static bias at a constant amax, which calibration never loads.
+    cfg = (
+        {"num_bits": 8, "block_sizes": {-1: 16}, "type": "dynamic"}
+        if inputs == "static_blocks"
+        else {"num_bits": 8, "constant_amax": 1.0, "bias": {-1: None, "type": "static"}}
+    )
     mtq.quantize(
         model,
         {
             "quant_cfg": [
                 {"quantizer_name": "*", "enable": False},
-                {"quantizer_name": "*input_quantizer", "cfg": blocks},
+                {"quantizer_name": "*input_quantizer", "cfg": cfg},
             ],
             "algorithm": "max",
         },
@@ -2431,7 +2436,8 @@ def _test_kv_search_refuses_token_shaped_expert_quantizers(rank, size):
     # Batches whose tokens routing sends each rank's experts in other numbers.
     generator = torch.Generator().manual_seed(rank)
     batches = [{"input_ids": torch.randint(0, 64, (2, 8), generator=generator)} for _ in range(2)]
-    with bounded_collectives(), pytest.raises(NotImplementedError, match="shaped by the tokens"):
+    match = "shaped by the tokens" if inputs == "static_blocks" else "with a static bias"
+    with bounded_collectives(), pytest.raises(NotImplementedError, match=match):
         mtq.auto_quantize(
             model,
             constraints=constraints,
@@ -2444,14 +2450,20 @@ def _test_kv_search_refuses_token_shaped_expert_quantizers(rank, size):
         )
 
 
-def test_expert_parallel_kv_search_refuses_token_shaped_expert_quantizers(cpu_dist_workers):
+@pytest.mark.parametrize("inputs", ["static_blocks", "static_bias"])
+def test_expert_parallel_kv_search_refuses_rank_divergent_expert_input_quantizers(
+    cpu_dist_workers, inputs
+):
     """The KV-cache search's forwards run the routed experts' quantizers an earlier quantization left:
-    static blocks on their inputs, whose shape the tokens routing sends each rank changes, are
-    refused on every rank before the search runs any forward."""
+    static blocks on their inputs, whose shape the tokens routing sends each rank changes, and a
+    static bias, which a rank whose experts get tokens reads alone, are refused on every rank before
+    the search runs any forward."""
     transformers = pytest.importorskip("transformers")
     if Version(transformers.__version__) < Version("5.16"):
         pytest.skip("transformers' expert-parallel load shards the experts as DTensors from 5.16")
-    cpu_dist_workers.run(_test_kv_search_refuses_token_shaped_expert_quantizers)
+    cpu_dist_workers.run(
+        _test_kv_search_refuses_rank_divergent_expert_input_quantizers, inputs=inputs
+    )
 
 
 def test_a_dtensor_is_whole_over_a_group_its_mesh_holds_or_this_ranks_part():
