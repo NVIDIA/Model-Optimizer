@@ -2704,31 +2704,59 @@ def _ep_kept_plan(ep_plan: dict[str, str]) -> dict[str, str]:
     }
 
 
+def _foreign_class_on_path(model: nn.Module, name: str) -> type | None:
+    """The first class from ``model`` down to its submodule ``name`` transformers did not define.
+
+    Transformers' are those defined under ``transformers.models``, and plain ``torch.nn``
+    containers. With none foreign, every constructor that sizes the submodule's tensors is
+    transformers' own, which sizes them from the config. The check trusts a class as transformers
+    defines it: code that patches its constructor, or rewrites its ``__module__``, has replaced
+    transformers' code. A constructor that sized a tensor short would leave the checkpoint's
+    whole tensor mismatched, which ``from_pretrained`` refuses unless a sharding style slices it,
+    the slice the definition check in :func:`_record_ep_replicas` catches.
+    """
+    containers = (nn.ModuleList, nn.ModuleDict, nn.Sequential)
+    module = model
+    for part in ["", *name.split(".")]:
+        module = module.get_submodule(part)
+        native = type(module).__module__.startswith("transformers.models.")
+        if not (native or type(module) in containers):
+            return type(module)
+    return None
+
+
 def _record_ep_replicas(
     model: nn.Module, ep_plan: dict[str, str], build_definition: "Callable[[], nn.Module]"
 ) -> None:
     """Record on each module the load replicated under the routed experts its whole tensors' shapes.
 
     The modules are those the kept plan styles ``replicated_with_grad_allreduce`` (5.20+ post-expert
-    norms), of a native transformers class only: custom code (remote or another package's) may size
-    a tensor by the world size, in its definition too. That style only adds gradient hooks, so a
-    tensor is recorded only at the full shape the model's definition gives it, in case another style
-    sliced it at load: ``build_definition()``, the model built from its config on the meta device,
-    once and only for a model with such a module. Anything not recorded is refused by the export,
-    as is any plain tensor under the experts without this record. A definition that cannot be built
-    records nothing.
+    norms) that transformers built, every module from the root down being a transformers class
+    (:func:`_foreign_class_on_path`): a native norm that remote or third-party code builds may be
+    sized by the world size, in the definition too. That style only adds gradient hooks, so a
+    tensor is recorded only at the shape the model's definition gives it, which catches a slice a
+    sharding style made at load: ``build_definition()``, the model built from its config on the
+    meta device, once and only for a model with such a module. A definition that cannot be built
+    records nothing. The export refuses any plain tensor under the experts without this record.
     """
     keys = {k for k, s in _ep_kept_plan(ep_plan).items() if s == "replicated_with_grad_allreduce"}
-    modules = {
-        name: module
-        for name, module in moe._modules_named_by(model, keys).items()
-        if type(module).__module__.startswith("transformers.models.")
-    }
+    modules, foreign = {}, {}
+    for name, module in moe._modules_named_by(model, keys).items():
+        cls = _foreign_class_on_path(model, name)
+        if cls is None:
+            modules[name] = module
+        else:
+            foreign.setdefault(f"{cls.__module__}.{cls.__qualname__}", []).append(name)
+    for cls_name, names in foreign.items():
+        warn_rank_0(
+            f"The expert-parallel export cannot write {sorted(names)[:3]}: {cls_name} on their "
+            "path is not a transformers class, so the load cannot vouch that they are whole."
+        )
     if not modules:
         return
     try:
         definition = build_definition()
-    except Exception as e:  # e.g. remote code that does not build on the meta device
+    except Exception as e:  # e.g. code that does not build on the meta device
         warnings.warn(
             f"The expert-parallel export cannot write {sorted(modules)[:3]}: building the model's "
             f"definition to check their full shapes failed ({type(e).__name__}: {e})."
@@ -2738,8 +2766,6 @@ def _record_ep_replicas(
         try:
             declared = definition.get_submodule(name)
         except AttributeError:
-            continue
-        if type(declared) is not type(module):
             continue
         full = {
             n: tuple(t.shape)

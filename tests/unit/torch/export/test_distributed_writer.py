@@ -327,22 +327,47 @@ class _LocalShard(torch.nn.Module):
         self.register_buffer("local_bias", torch.zeros(16 // dist.get_world_size()))
 
 
+class _Wrapper(torch.nn.Module):
+    """Custom code holding a transformers model."""
+
+    def __init__(self, inner):
+        super().__init__()
+        self.inner = inner
+
+
+class _ShardedNorm(torch.nn.Module):
+    """Custom code that builds a native norm sized by the world size: 8 of 16 elements on 2 ranks."""
+
+    def __init__(self):
+        super().__init__()
+        self.norm = MixtralRMSNorm(16 // dist.get_world_size())
+        self.norm.weight.data.zero_()
+
+
 def _expert_numbers_job(rank, world_size, tmp_dir, count_known):
     # Each fused expert weight a DTensor over every expert, as transformers' expert-parallel load
     # leaves it from 5.16, with each rank its own expert-parallel coordinate.
-    model = _fsdp2_shard(_load(tmp_dir / "src"), init_device_mesh("cpu", (world_size,)))
-    state = ParallelState()
-    state.expert_model_parallel_group = _coordinate(rank, world_size)
-    state.data_parallel_group = _coordinate(0, 1)
+    model = _load(tmp_dir / "src")
+    norms = []
     for i, layer in enumerate(model.model.layers):
-        layer.mlp.experts._parallel_state = state
         # A post-expert norm (transformers 5.20+), replicated whole on every rank.
         layer.mlp.experts.post_expert_norm = MixtralRMSNorm(32)
         with torch.no_grad():
             layer.mlp.experts.post_expert_norm.weight.copy_(torch.arange(32) + 100.0 * i)
-    # As the expert-parallel load records the norm it replicated.
+        norms.append(layer.mlp.experts.post_expert_norm)
+    # As the expert-parallel load records the norm it replicated, before any FSDP2 sharding. The
+    # detach while sharding stands in for _fsdp2_shard_dense's ignored_params.
     build = _definition(model, "post_expert_norm", lambda: MixtralRMSNorm(32))
     _record_ep_replicas(model, _replicated("post_expert_norm"), build)
+    for layer in model.model.layers:
+        del layer.mlp.experts.post_expert_norm
+    model = _fsdp2_shard(model, init_device_mesh("cpu", (world_size,)))
+    state = ParallelState()
+    state.expert_model_parallel_group = _coordinate(rank, world_size)
+    state.data_parallel_group = _coordinate(0, 1)
+    for layer, norm in zip(model.model.layers, norms):
+        layer.mlp.experts._parallel_state = state
+        layer.mlp.experts.post_expert_norm = norm
     export = tmp_dir / f"export-{count_known}"
     refused = None
     with (
@@ -385,9 +410,11 @@ def _sliced_bias_job(rank, world_size, tmp_dir, case):
     # Each rank holds its own two of the four experts as plain tensors, as an expert-parallel load
     # leaves them before transformers 5.16, and a fused bias over those two: a slice of the same
     # shape on every rank. Or a submodule's 8-of-16-element slice, the same bytes on every rank:
-    # with only a plan entry; of a custom class whose definition declares the slice; already sliced
-    # when the load records, against its 16-element definition; or sliced after the load recorded
-    # it whole. Or a submodule's tensor the load recorded whole that differs by rank.
+    # with only a plan entry; of a custom class whose definition declares the slice; of a native
+    # norm a custom parent sizes so; already sliced when the load records, against its 16-element
+    # definition; or sliced after the load recorded it whole. Or a whole native norm under a custom
+    # root, or with no definition to check it against. Or a submodule's tensor the load recorded
+    # whole that differs by rank.
     model = _load(tmp_dir / "src")
     model.config.num_local_experts = 4
     set_distribution_plan(model, DistributionPlan(world_size, ep_size=world_size))
@@ -400,6 +427,8 @@ def _sliced_bias_job(rank, world_size, tmp_dir, case):
             layer.mlp.experts.register_buffer("gate_up_proj_bias", torch.full((2, 64), float(rank)))
         elif case == "custom-shard":
             layer.mlp.experts.extra = _LocalShard()
+        elif case == "native-sized-by-parent":
+            layer.mlp.experts.extra = _ShardedNorm()
         elif case == "sliced-at-load":
             layer.mlp.experts.extra = _norm(torch.zeros(8))  # this rank's half
         else:
@@ -410,6 +439,22 @@ def _sliced_bias_job(rank, world_size, tmp_dir, case):
             **(getattr(model, "ep_plan", None) or {}),
             "model.layers.*.mlp.experts.extra": "replicated_with_grad_allreduce",
         }
+    elif case == "native-sized-by-parent":
+        build = _definition(model, "extra", _ShardedNorm)
+        _record_ep_replicas(model, _replicated("extra.norm"), build)
+    elif case == "custom-root":
+        build = _definition(model, "extra", lambda: MixtralRMSNorm(16))
+        # The load names the foreign class on rank 0, so a remote-code model learns at load.
+        warns = pytest.warns(UserWarning, match="_Wrapper")
+        with warns if rank == 0 else contextlib.nullcontext():
+            _record_ep_replicas(_Wrapper(model), _replicated("extra"), lambda: _Wrapper(build()))
+    elif case == "no-definition":
+
+        def build():
+            raise RuntimeError("does not build on the meta device")
+
+        with pytest.warns(UserWarning, match="does not build"):
+            _record_ep_replicas(model, _replicated("extra"), build)
     elif case != "fused-bias":
         make = _LocalShard if case == "custom-shard" else lambda: MixtralRMSNorm(16)
         build = _definition(model, "extra", make)
@@ -425,9 +470,11 @@ def _sliced_bias_job(rank, world_size, tmp_dir, case):
             _write(model, tmp_dir / "export")
         except RuntimeError as e:
             refused = str(e)
-    name = {"fused-bias": "gate_up_proj_bias", "custom-shard": "extra.local_bias"}.get(
-        case, "extra.weight"
-    )
+    name = {
+        "fused-bias": "gate_up_proj_bias",
+        "custom-shard": "extra.local_bias",
+        "native-sized-by-parent": "extra.norm.weight",
+    }.get(case, "extra.weight")
     assert refused is not None and name in refused, refused
     assert not list((tmp_dir / "export").glob("*.safetensors"))
 
@@ -438,6 +485,9 @@ def _sliced_bias_job(rank, world_size, tmp_dir, case):
         "fused-bias",
         "plan-only",
         "custom-shard",
+        "native-sized-by-parent",
+        "custom-root",
+        "no-definition",
         "sliced-at-load",
         "sliced-since-load",
         "replica-differs",
@@ -450,7 +500,8 @@ def test_an_expert_parallel_export_refuses_a_sliced_tensor_beside_the_experts(
     which the writer does not split by expert: refused on every rank rather than written from one
     rank alone. So is a submodule's tensor the expert-parallel load did not record as a whole
     replica, even when a plan entry styles it so and every rank holds the same bytes; one of a class
-    outside transformers, even at its own definition's shape; one the load left short of the shape
+    outside transformers, or of a native norm a parent or root outside transformers builds, even at
+    its own definition's shape; one whose definition cannot be built; one the load left short of the shape
     the model's definition gives it; one no longer at the shape the load
     recorded; and one the load recorded that the ranks hold different copies of. A post-expert
     norm the load recorded is written once (:func:`test_the_ranks_write_every_expert_number_once`)."""
