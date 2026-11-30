@@ -289,6 +289,7 @@ def prepare_packed_weights_for_tp(model):
     Masters retain version counters even when the caller stages under inference mode.
     Atomic rollback retains the original packed parameters until all layers succeed;
     peak staging storage includes those payloads, new masters/pins and decoder scratch.
+    Megatron distributed checkpointing does not support staged packed weights.
     """
     candidates, aliases, owners = [], {}, {}
     for name, module in model.named_modules():
