@@ -386,10 +386,11 @@ def _dropping_runs_finalizers(calibrator: Any) -> bool:
 
     Dropping an object runs a finalizer that a weak reference to it keeps, or its destructor. So the
     calibrator must not be weakly referenced, and its state must hold only plain values, builtin
-    containers, tensors on storage PyTorch allocated and NumPy arrays, none of them weakly
-    referenced. Anything else, such as an MSE calibrator's ``quant_func``, or a tensor on foreign
-    storage, such as ``torch.from_numpy``'s, whose owner the scan cannot see, counts as running
-    code. Classes are compared by id, since hashing one can run its metaclass's code, and stock
+    containers, tensors that need no grad on storage PyTorch allocated and NumPy arrays of plain
+    dtypes, none of them weakly referenced. Anything else counts as running code: an MSE
+    calibrator's ``quant_func``, a tensor on foreign storage, such as ``torch.from_numpy``'s, a
+    tensor that requires grad, whose graph, hooks or gradient can hold the caller's objects, or an
+    array of Python objects. Classes are compared by id, since hashing one can run its metaclass's code, and stock
     methods are called on the exact types, never an instance's own.
     """
     if weakref.getweakrefcount(calibrator):
@@ -411,11 +412,15 @@ def _dropping_runs_finalizers(calibrator: Any) -> bool:
         elif id(kind) in _CONTAINER_TYPE_IDS:
             stack.extend((obj.start, obj.stop, obj.step) if kind is slice else obj)
         elif kind is torch.Tensor or kind is nn.Parameter:
-            if not torch.UntypedStorage.resizable(torch.Tensor.untyped_storage(obj)):
+            if _slot(obj, "requires_grad") or not torch.UntypedStorage.resizable(
+                torch.Tensor.untyped_storage(obj)
+            ):
                 return True
             # A view holds its base, which only the view may hold.
             stack.extend((_slot(obj, "__dict__"), _slot(obj, "_base")))
         elif kind is np.ndarray:
+            if _slot(obj, "dtype").hasobject:
+                return True
             # What owns its memory, such as the tensor numpy() gives it.
             stack.append(_slot(obj, "base"))
         else:

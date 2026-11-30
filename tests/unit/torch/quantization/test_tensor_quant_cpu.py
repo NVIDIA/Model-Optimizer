@@ -1738,7 +1738,15 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_warning_handler_sha
 @pytest.mark.usefixtures("check_at_the_first_named_entry")
 @pytest.mark.parametrize(
     "target",
-    ["calibrator", "collected-amax", "tracked-amax", "from-numpy-amax", "quant-func-destructor"],
+    [
+        "calibrator",
+        "collected-amax",
+        "tracked-amax",
+        "from-numpy-amax",
+        "quant-func-destructor",
+        "graph-amax",
+        "object-array",
+    ],
 )
 def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_calibrator_finalizer_shares_a_layer(
     target,
@@ -1746,7 +1754,9 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_calibrator_finalize
     """A named entry acts as its wildcard does when configuring a quantizer drops its stock
     calibrator, or the amax only that calibrator holds, collected or tracked as the tensor a NumPy
     array owns, or the array an MSE calibrator's initial amax keeps through torch.from_numpy, whose
-    finalizer shares a layer, or an MSE calibrator's quant_func, whose destructor does."""
+    finalizer shares a layer, or an object whose destructor does: an MSE calibrator's quant_func,
+    what an amax's backward graph keeps from a saved-tensor pack hook, or an element of an object
+    array a tracked calibrator keeps."""
 
     def configured(weight_quantizer, sub_quantizer):
         model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
@@ -1760,18 +1770,28 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_calibrator_finalize
             calibrator = model[0].weight_quantizer._calibrator = MaxCalibrator(track_amax=True)
         if target in ("collected-amax", "tracked-amax"):
             calibrator.collect(torch.randn(4, 4))
+
+        class Destructs:
+            def __del__(self):
+                share()
+
+        class QuantFunc(Destructs):
+            def __call__(self, x, amax):
+                return x
+
         if target == "quant-func-destructor":
-
-            class QuantFunc:
-                def __call__(self, x, amax):
-                    return x
-
-                def __del__(self):
-                    share()
-
             held = model[0].weight_quantizer._calibrator = MseCalibrator(
                 torch.ones(1), quant_func=QuantFunc()
             )
+        elif target == "graph-amax":
+            # The amax's backward graph keeps what the pack hook returns, and nothing else does.
+            with torch.autograd.graph.saved_tensors_hooks(lambda t: Destructs(), lambda d: None):
+                amax = torch.ones(1, requires_grad=True).exp()
+            held = model[0].weight_quantizer._calibrator = MseCalibrator(amax)
+            del amax
+        elif target == "object-array":
+            held = model[0].weight_quantizer._calibrator = MaxCalibrator(track_amax=True)
+            held._amaxs.append(np.array([Destructs()], dtype=object))
         elif target == "from-numpy-amax":
             # The tensor's storage keeps the array alive, which nothing else holds.
             held = np.ones(1, dtype=np.float32)
@@ -1783,8 +1803,9 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_calibrator_finalize
                 # The tensor the tracked array owns, which nothing else holds.
                 "tracked-amax": getattr(calibrator, "_amaxs", [np.empty(0)])[0].base,
             }[target]
-        # The destructor case holds no finalizer, so only the destructor can share the layer.
-        finalizer = None if target == "quant-func-destructor" else weakref.finalize(held, share)
+        # The destructor cases hold no finalizer, so only a destructor can share the layer.
+        destructs = target in ("quant-func-destructor", "graph-amax", "object-array")
+        finalizer = None if destructs else weakref.finalize(held, share)
         del calibrator, held
         mtq.set_quantizer_by_cfg(
             model,
