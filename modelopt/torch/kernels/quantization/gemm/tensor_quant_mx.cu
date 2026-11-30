@@ -367,6 +367,10 @@ at::Tensor fused_amax_convert(at::Tensor x, const int blocksize, Types format, T
   auto y_options = x.options();
 
   at::Tensor y = at::empty_like(x, y_options);
+  // An empty input has nothing to convert, and no grid to launch.
+  if (x.numel() == 0) {
+    return y;
+  }
 
   size_t n = x.numel();
   int ndim = x.dim();
