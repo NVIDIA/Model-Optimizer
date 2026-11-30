@@ -84,6 +84,7 @@ __all__ = [
     "is_vlm_config",
     "load_mbridge_model_from_hf",
     "load_modelopt_megatron_checkpoint",
+    "megatron_checkpoint_has_ggml_pins",
     "megatron_checkpoint_has_modelopt_state",
     "megatron_checkpoint_modes",
     "megatron_resume_checkpoint",
@@ -433,6 +434,15 @@ def megatron_checkpoint_modes(checkpoint_path: str) -> list[str]:
     )
 
 
+def megatron_checkpoint_has_ggml_pins(checkpoint_path: str) -> bool:
+    """Whether resolved ``checkpoint_path`` saves GGML pins, alike on every rank.
+
+    From the checkpoint-wide inventory of tensors only a module's layout reader loads (the registered
+    owners), independent of any model.
+    """
+    return bool(_pinned_module_keys([], checkpoint_path, prefix=""))
+
+
 def megatron_resume_checkpoint(megatron_path: str) -> str | None:
     """The checkpoint (``iter_*`` or ``release``) Megatron-Bridge resumes at ``megatron_path``.
 
@@ -441,8 +451,8 @@ def megatron_resume_checkpoint(megatron_path: str) -> str | None:
     ``checkpoint.load``, which loads it as is: the resume and the layout read then take the same
     checkpoint even if the root's tracker moves on, or goes, in between. A ``release`` one can't be
     resumed that way (Megatron-Bridge loads a release as one, without optimizer, RNG or iteration,
-    only when the root's tracker selects it, after the layout read), so a quantized model's resume
-    from one isn't supported with this Megatron-Bridge version (OMNIML-6311).
+    only when the root's tracker selects it, after the layout read), so the resume of a model with
+    GGML pins from one isn't supported with this Megatron-Bridge version (OMNIML-6311).
     """
     if not _alike(
         f"Whether {megatron_path} has a checkpoint to resume",

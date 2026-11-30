@@ -141,9 +141,20 @@ def save_sharded_modelopt_state(
     dist_checkpointing.save(modelopt_state, modelopt_checkpoint_name, sharded_strategy)
 
 
-def _plan_extra_state(model: torch.nn.Module, prefix: str) -> dict[str, Any]:
-    """The sharded plan of ``model``'s modules' extra state."""
+def _plan_extra_state(
+    model: torch.nn.Module, prefix: str, weighted: set[str] | None = None
+) -> dict[str, Any]:
+    """The sharded plan of ``model``'s modules' extra state.
+
+    With ``weighted``, also add the modules (by checkpoint key) whose weight the same plan loads.
+    """
     sharded_state_dict = model.sharded_state_dict(prefix=prefix)
+    if weighted is not None:
+        weighted.update(
+            key[: -len(".weight")]
+            for value in sharded_state_dict.values()
+            if (key := getattr(value, "key", "")).endswith(".weight")
+        )
     # Tell each module that asks whether Megatron shards its weight through a factory (e.g. split by
     # component), which its own sharded_state_dict() can't see.
     for name, module in model.named_modules():
@@ -159,16 +170,18 @@ def _load_sharded_extra_state(
     checkpoint_name: str | Path,
     prefix: str,
     shards: list[dict[str, Any]] | None = None,
+    weighted: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Load the extra state of each of ``models``' modules from the checkpoint, by state-dict name.
 
-    With ``shards``, also add each model's sharded object of each extra state, by name.
+    With ``shards``, also add each model's sharded object of each extra state, by name; with
+    ``weighted``, the modules whose weight the same plans load (see :func:`_plan_extra_state`).
     """
     plans: list[dict[str, Any]] = []
     # Planning is local: a rank whose plan fails must not leave its peers in the checkpoint's load.
     dist.all_reduce(
         "ModelOpt's extra-state plan",
-        lambda: plans.extend(_plan_extra_state(m, prefix) for m in models),
+        lambda: plans.extend(_plan_extra_state(m, prefix, weighted) for m in models),
         combine=lambda _: None,
     )
     extra_state_dicts = []
@@ -490,7 +503,8 @@ def _read_checkpoint_layout(
 ):
     """Have converted ``models``' modules (e.g. model chunks) read the checkpoint's layout only."""
     shards: list[dict[str, Any]] = []
-    extra_state_dicts = _load_sharded_extra_state(models, checkpoint_name, prefix, shards)
+    weighted: set[str] = set()
+    extra_state_dicts = _load_sharded_extra_state(models, checkpoint_name, prefix, shards, weighted)
     readers = []
     # The checkpoint's pinned modules, from an inventory every rank shares, and those this rank's
     # models hold (by checkpoint key).
@@ -575,12 +589,9 @@ def _read_checkpoint_layout(
             raise no_quantizer_for(", ".join(pinned_here))
         # A module the weight load plans but whose extra state it doesn't (e.g. an output head
         # whose quantizers are all disabled) has no quantizer for its saved pins either.
-        if unplanned := pinned - planned:
-            for model in models:
-                for value in model.sharded_state_dict(prefix=prefix).values():
-                    weight_key = getattr(value, "key", "")
-                    if weight_key.endswith(".weight") and weight_key[:-7] in unplanned:
-                        raise no_quantizer_for(weight_key[:-7])
+        # (From the extra-state plan's weights: the model isn't planned again.)
+        if unweighted := sorted((pinned - planned) & weighted):
+            raise no_quantizer_for(", ".join(unweighted))
         return layouts
 
     # Every rank decodes and checks every model first, so a failure on any rank (or peers that read
