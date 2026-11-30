@@ -67,8 +67,24 @@ def test_release_text_bypass_and_native_reload(record, tmp_path):
     if record["family"] in _PORTED:
         spec = get_spec(record["family"])
         assert spec is not None
-        layout = spec.moe_spec
-        assert layout is not None and any(layout.matches(module) for module in teacher.modules())
+        if record["family"] == "deepseek_v41":
+            # The full LM uses fused banks at its Bypass boundary. Its MoESpec describes
+            # the separately constructible component with per-expert w1/w2/w3 linears.
+            assert spec.bypass_spec.feedforward_names == ("ffn",)
+            config = teacher.config
+            count = config.n_routed_experts
+            hidden, width = config.hidden_size, config.moe_intermediate_size
+            layers = teacher.model.layers
+            assert len(layers) == config.num_hidden_layers > 0
+            for layer in layers:
+                experts = layer.ffn.experts
+                assert experts.get_parameter("gate_up_proj").shape == (count, 2 * width, hidden)
+                assert experts.get_parameter("down_proj").shape == (count, hidden, width)
+        else:
+            layout = spec.moe_spec
+            assert layout is not None and any(
+                layout.matches(module) for module in teacher.modules()
+            )
     teacher_before = {n: p.detach().clone() for n, p in teacher.state_dict().items()}
     ids = torch.randint(3, 100, (2, 8), device=device)
     batch = {
