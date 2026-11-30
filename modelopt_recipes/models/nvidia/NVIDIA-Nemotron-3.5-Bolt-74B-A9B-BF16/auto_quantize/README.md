@@ -21,12 +21,15 @@ end, shown with that test's calibration size, 16 samples of 512 tokens; raise `-
 real run, and keep one explicit `--batch_size` for every shard
 ([format shards](../../../../../examples/hf_ptq/README.md#scoring-and-finalizing-autoquantize-in-separate-runs)).
 Each run gets a new directory from `mktemp -d`: a run reuses the checkpoints it finds, so a merged
-checkpoint from an earlier run would be finalized as is.
+checkpoint from an earlier run would be finalized as is. Both workflows below take these arguments:
 
 ```bash
 RECIPE=models/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16/auto_quantize/iq1_iq2_gptq_nvfp4_fp8_experts_at_2p0625bits
 ARGS="--pyt_ckpt_path nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 --trust_remote_code --recipe $RECIPE \
   --calib_size 16 --calib_seq 512 --batch_size 8"
+```
+
+```bash
 (  # a subshell, so that a failed mktemp stops the run without closing your shell
   RUN=$(mktemp -d bolt-run-XXXXXX) || exit 1
   pids=()
