@@ -2356,6 +2356,7 @@ def _test_kv_search_refuses_tensor_parallel_shards(rank, size, layout):
     attention = model.model.layers[0].self_attn
     # The caller's own tensor parallelism, on a dense projection of the expert-parallel model, or on
     # an expert projection along another axis than the experts'.
+    own = None  # a group of this rank alone, which the pool would keep
     if layout == "expert_on_another_axis":  # on rank 0 alone, over the experts' own mesh
         experts = model.model.layers[0].mlp.experts
         if rank == 0:
@@ -2365,6 +2366,7 @@ def _test_kv_search_refuses_tensor_parallel_shards(rank, size, layout):
             )
     elif layout == "inside_fsdp2":  # in an FSDP2 unit, which then owns the projection too
         mesh = init_device_mesh("cpu", (1, size), mesh_dim_names=("dp", "tp"))
+        own = mesh["dp"].get_group()
         parallelize_module(attention.q_proj, mesh["tp"], ColwiseParallel())
         fully_shard(attention, mesh=mesh["dp"])
     else:
@@ -2378,17 +2380,21 @@ def _test_kv_search_refuses_tensor_parallel_shards(rank, size, layout):
         if layout == "expert_on_another_axis" and rank == 1
         else (NotImplementedError, "not TP")
     )
-    with bounded_collectives(), pytest.raises(error, match=match):
-        mtq.auto_quantize(
-            model,
-            constraints=constraints,
-            data_loader=[{"input_ids": torch.randint(0, 64, (2, 8), generator=gen)}],
-            forward_step=forward_step,
-            num_calib_steps=1,
-            num_score_steps=1,
-            method="kl_div",
-            **search,
-        )
+    try:
+        with bounded_collectives(), pytest.raises(error, match=match):
+            mtq.auto_quantize(
+                model,
+                constraints=constraints,
+                data_loader=[{"input_ids": torch.randint(0, 64, (2, 8), generator=gen)}],
+                forward_step=forward_step,
+                num_calib_steps=1,
+                num_score_steps=1,
+                method="kl_div",
+                **search,
+            )
+    finally:
+        if own is not None:
+            torch.distributed.destroy_process_group(own)
     assert not any(isinstance(module, TensorQuantizer) for module in model.modules())
 
 

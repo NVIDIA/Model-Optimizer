@@ -1314,8 +1314,9 @@ def auto_quantize(
             If the checkpoint file exists, the search state will be restored from it, skipping the
             expensive score estimation step. On several ranks each rank saves and restores a file
             of its own, which a resume needs at the same world size (for the weight search also
-            from the same rank, distribution plan, parallel groups and DTensor weight placements),
-            or every rank refuses it.
+            from the same rank, distribution plan, parallel groups and DTensor weight placements,
+            and for the KV-cache search after one quantized routed experts sharded expert-parallel,
+            from a rank holding the same experts), or every rank refuses it.
             The ranks must search the same layers, with the same arguments, as data, FSDP2 and
             expert parallelism shard them; pipeline-parallel stages, which do not, start over from
             a new path, as the search records no pipeline groups to compare a stage's ranks by. One
