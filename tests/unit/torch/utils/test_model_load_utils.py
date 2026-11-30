@@ -1280,8 +1280,12 @@ class _WholeLoadReachedError(Exception):
 @needs_ep_transformers
 @pytest.mark.parametrize(
     ("checkpoint_type", "model_type", "whole"),
-    [("nemotron_h", "toy_moe", False), ("qwen3_moe", "nemotron_h", True)],
-    ids=["hook-free-override", "mtp-hook-override"],
+    [
+        ("nemotron_h", "toy_moe", False),
+        ("nemotron_h", "", False),
+        ("qwen3_moe", "nemotron_h", True),
+    ],
+    ids=["hook-free-override", "empty-override", "mtp-hook-override"],
 )
 def test_the_mtp_decision_follows_the_loading_hook_load_pretrained_runs(
     run_as, serve, loaders, a_gpu, monkeypatch, tmp_path, checkpoint_type, model_type, whole

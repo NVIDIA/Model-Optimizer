@@ -2216,10 +2216,11 @@ def resolve_distribution_plan(
     that: ``ep_size=1`` with ``dense="replicate"`` (``MODELOPT_EP_DEGREE=1`` and
     ``MODELOPT_FSDP_SIZE=1``) replicates it, noting that every rank holds the whole MoE. An MoE the
     expert-parallel load cannot take is planned as a dense model is, at an EP degree left to the
-    decision or set to 1, with a warning saying why. A checkpoint carrying an MTP head, which neither
-    sharded load builds, is planned whole on every rank unless the knobs ask to shard it.
-    ``model_type`` is the type whose loading hook the load runs, as :func:`load_pretrained` takes
-    it; it defaults to the config's.
+    decision or set to 1, with a warning saying why. A checkpoint carrying an MTP head that the
+    selected loading hook builds, and neither sharded load does, is planned whole on every rank
+    unless the knobs ask to shard it; MTP tensors no hook builds are carried through and still shard.
+    ``model_type`` selects that hook, as :func:`load_pretrained` takes it: the config's type when
+    ``None``, and no hook for a type without one, ``""`` included.
     """
     # Each rank reads the checkpoint for itself. One that cannot must fail every rank here, rather
     # than leave the others waiting in a broadcast below for a rank that already raised.
@@ -2312,7 +2313,7 @@ def resolve_distribution_plan(
             dense,
             trust_remote_code,
             auto_class,
-            model_type or hf_config.model_type,
+            hf_config.model_type if model_type is None else model_type,
         ),
     )
     if plan != DistributionPlan():
