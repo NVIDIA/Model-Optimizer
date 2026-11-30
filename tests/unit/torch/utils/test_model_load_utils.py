@@ -432,12 +432,15 @@ def test_the_record_is_the_conversions_the_load_matched(tmp_path, request, monke
     model._weight_conversions = recorded
     assert to_source("lm_head") == "lm_head"
     assert every("lm_head") != "lm_head"
-    # The load ran the language model's rename, so its record reverts it: to the name the checkpoint
-    # stores, or, where a Transformers' mapping cannot reach that name (5.5's drops the ``model.``
-    # prefix), as reverting every conversion does. From 5.23 the latter adds a second ``model.``.
+    # The load ran the language model's rename, so its record reverts it to the name the checkpoint
+    # stores (from 5.23, reverting every conversion adds a second ``model.``). 5.5's mapping, a lone
+    # unanchored rename, cannot reach that name; there the record reverts it as every conversion does.
     language = "model.language_model.layers.0.mlp"
     stored = next(k for k in state if ".layers.0.mlp." in k).split(".mlp.")[0] + ".mlp"
-    assert to_source(language) in {stored, every(language)}
+    if Version(transformers.__version__) < Version("5.18"):
+        assert to_source(language) == every(language) != language
+    else:
+        assert to_source(language) == stored
     # 5.5's Llava mapping has no projector rename; where there is one, the load ran it.
     projector = "model.multi_modal_projector.linear_1"
     renamed = every(projector) != projector
