@@ -28,6 +28,7 @@ from modelopt import env
 from modelopt.torch.quantization.utils import replace_function
 from modelopt.torch.quantization.utils.core_utils import apply_without_qdq
 
+from ..ggml.common import pin_names
 from ..nn import GroupedQuantizer, QuantModuleRegistry, SequentialQuantizer, TensorQuantizer
 from .custom import _ParallelLinear
 
@@ -196,6 +197,9 @@ class _QuantTEGroupedLinear(_ParallelLinear):
             wq_i = self.weight_quantizer[i]
             q = wq_i[0] if isinstance(wq_i, SequentialQuantizer) else wq_i
             if not hasattr(q, "_amax") or q._amax is None:
+                continue
+            if any(pin_names(leaf) for leaf in wq_i.modules() if isinstance(leaf, TensorQuantizer)):
+                # GGML pins hold no codes to dry-run until the weights load.
                 continue
             prev_fake = getattr(q, "_fake_quant", True)
             q._fake_quant = True

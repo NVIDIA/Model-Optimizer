@@ -2171,6 +2171,13 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
             if rank == 0:
                 (tmp_path / "weights" / "latest_checkpointed_iteration.txt").write_text("1")
             torch.distributed.barrier()
+            # A chunk that rejects the checkpoint (its weights were never pinned) leaves the others
+            # as they were: none plans the next load in the checkpoint's layout.
+            unpinned = _create_rc0_target(size)
+            mtq.quantize(unpinned, _iq2_xs_config("ptq"), get_forward(unpinned))
+            with pytest.raises(ValueError, match="no buffers for"):
+                read_megatron_checkpoint_layout([target, unpinned], str(tmp_path / "weights"))
+            assert not target.decoder.layers[0].mlp.linear_fc1._legacy_ggml_pin_layout
             # With model chunks, as virtual pipeline parallelism has (another loaded model as the
             # second).
             (other,) = load_modelopt_megatron_checkpoint([_create_rc0_target(size)], str(tmp_path))
@@ -2191,11 +2198,16 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
         for name, weight in expected.items():
             assert torch.equal(restored[name], weight), name
     if loader == "mbridge":
-        # A converted model without quantizers can't take the pins without their ModelOpt state.
+        # A converted model without quantizers can't take the pins, with or without their ModelOpt
+        # state: Megatron-Bridge's restore skips a converted model.
         sparse = _gpt_model_provider(tp_size=size, hidden_size=512, activation_func="swiglu")
         mts.sparsify(sparse, "sparse_magnitude")
-        with pytest.raises(RuntimeError, match="no restorable ModelOpt state"):
-            load_modelopt_megatron_checkpoint([sparse], str(tmp_path / "weights"))
+        for checkpoint, match in [
+            (tmp_path / "weights", "no restorable ModelOpt state"),
+            (tmp_path, "already converted"),
+        ]:
+            with pytest.raises(RuntimeError, match=match):
+                load_modelopt_megatron_checkpoint([sparse], str(checkpoint))
         # Every model chunk reads the layout before the weight load, also on a rank whose chunk
         # holds no quantized linear (as a pipeline stage might), which still joins its peers' read.
         loader = sys.modules[load_modelopt_megatron_checkpoint.__module__]
@@ -2499,11 +2511,7 @@ class _PinnedLinear(torch.nn.Module):
         ({"stages": 1}, {"weight_quantizer.0": False, "weight_quantizer.1": True}, True),
         # A dense chain's stages map one to one: a stage the checkpoint lacks isn't expert 0.
         ({"stages": 2}, {"weight_quantizer.0": True}, False),
-        # Grouped experts at EP 1 -> 2: experts this rank doesn't hold, pinned like those it does.
-        ({"experts": 2}, {f"weight_quantizer.{i}": True for i in range(4)}, False),
-        # ... but not pinned unlike them,
-        ({"experts": 2}, {f"weight_quantizer.{i}": i > 1 for i in range(4)}, True),
-        # ... nor a stage missing inside an expert this rank holds.
+        # A stage missing inside a grouped expert.
         (
             {"experts": 2, "stages": 1},
             {f"weight_quantizer.{i}.{j}": j == 1 for i in range(2) for j in range(2)},
@@ -2521,6 +2529,81 @@ def test_ggml_saved_pins_need_a_quantizer(target, saved, rejected):
     linear = _PinnedLinear(**target)
     with pytest.raises(ValueError, match="doesn't have") if rejected else nullcontext():
         linear.modelopt_read_checkpoint_layout(state, check_only=True)
+
+
+def _test_ggml_expert_pins_at_another_ep(tmp_path, save_ep, rank, size):
+    load_ep = size // save_ep
+    source_pin = f"{_PIN}_source"
+
+    def create_model(ep_size, pinned_sources=False):
+        model = _gpt_model_provider(
+            tp_size=1,
+            ep_size=ep_size,
+            num_moe_experts=4,
+            moe_grouped_gemm=True,
+            transformer_impl="transformer_engine",
+        )
+        for module in model.modules():
+            if isinstance(module, TopKRouter):
+                module.topk = module.num_experts
+        if pinned_sources is None:
+            return model
+        mtq.quantize(model, _iq2_xs_config("ptq"), get_forward(model))
+        mtq.initialize_qdq_weights(model)
+        # Global experts 2 and 3 alone also pin a source fingerprint, as a search other than the
+        # encoder's leaves (filled with the expert's global index).
+        first = get_expert_model_parallel_rank() * (4 // ep_size)
+        for module in model.modules():
+            if isinstance(module, _QuantMegatronTEGroupedLinear) and pinned_sources:
+                for i, quantizer in enumerate(module.weight_quantizer):
+                    if first + i > 1:
+                        payload = getattr(quantizer, _PIN)
+                        source = torch.full((*payload.shape[:-1], 3), first + i, device="cuda")
+                        quantizer._set_buffer(source_pin, source)
+        return model
+
+    def sources(model):
+        first = get_expert_model_parallel_rank() * (4 // load_ep)
+        found = []
+        for module in model.modules():
+            if isinstance(module, _QuantMegatronTEGroupedLinear):
+                for i, quantizer in enumerate(module.weight_quantizer):
+                    source = getattr(quantizer, source_pin, None)
+                    found.append((first + i, None if source is None else source.unique().tolist()))
+        return found
+
+    initialize_for_megatron(expert_model_parallel_size=save_ep, seed=SEED)
+    source = create_model(save_ep, pinned_sources=True)
+    save_distributed_checkpoint(tmp_path, source)
+    save_sharded_modelopt_state([source], tmp_path)
+    torch.distributed.barrier()
+    del source
+    destroy_model_parallel()
+
+    initialize_for_megatron(expert_model_parallel_size=load_ep, seed=SEED)
+    # Each expert restores the pins it was saved with, whichever EP rank saved it.
+    target = create_model(load_ep, pinned_sources=None)
+    restore_sharded_modelopt_state([target], tmp_path)
+    target = load_distributed_checkpoint(tmp_path, target)
+    found = sources(target)
+    assert found
+    assert all(source == (None if expert < 2 else [expert]) for expert, source in found), found
+    # Into a converted model, each expert's pins are checked against its own saved ones: the rank
+    # holding experts 2 and 3 rejects them unless they have sources too, and every rank raises.
+    converted = create_model(load_ep, pinned_sources=True)
+    restore_sharded_modelopt_state([converted], tmp_path)
+    converted = create_model(load_ep)
+    holds_sources = get_expert_model_parallel_rank() * (4 // load_ep) + 4 // load_ep > 2
+    with pytest.raises(
+        ValueError if holds_sources else (ValueError, RuntimeError), match="no buffers for"
+    ):
+        restore_sharded_modelopt_state([converted], tmp_path)
+
+
+@pytest.mark.parametrize("save_ep", [1, 2])
+def test_ggml_expert_pins_at_another_ep(dist_workers_size_2, tmp_path, save_ep):
+    """Grouped experts restored at another EP size check and restore each expert's own GGML pins."""
+    dist_workers_size_2.run(partial(_test_ggml_expert_pins_at_another_ep, tmp_path, save_ep))
 
 
 @pytest.mark.parametrize("ep_size", [1, 2])

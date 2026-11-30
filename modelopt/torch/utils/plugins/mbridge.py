@@ -49,6 +49,7 @@ from modelopt.torch.opt.plugins.mcore_dist_checkpointing import (
     _forget_checkpoint_layout,
     _read_checkpoint_layout,
 )
+from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.utils import print_rank_0, warn_rank_0
 from modelopt.torch.utils.plugins.megatron_layer_specs import (
     hybrid_stack_spec_grouped_mlp,
@@ -296,8 +297,7 @@ def read_megatron_checkpoint_layout(
     checkpoint_path = _get_modelopt_checkpoint_path(megatron_path, ckpt_step)
     if _language_model_only(model, checkpoint_path):
         model = [get_language_model(m)[0] for m in unwrap_model(model)]
-    for chunk in unwrap_model(model):
-        _read_checkpoint_layout(chunk, checkpoint_path, prefix="")
+    _read_checkpoint_layout(unwrap_model(model), checkpoint_path, prefix="")
 
 
 def load_modelopt_megatron_checkpoint(
@@ -359,23 +359,35 @@ def load_modelopt_megatron_checkpoint(
     # Restore the ModelOpt state before loading weights.
     # has_modelopt_state / load_modelopt_state resolves the latest iter_* directory
     chunks = unwrap_model(model)
-    # Already quantized (e.g. loaded into before): Megatron-Bridge's restore skips the layout read.
-    quantized = mto.ModeloptStateManager.is_converted(chunks[0]) and any(
-        hasattr(module, "modelopt_read_checkpoint_layout") for c in chunks for module in c.modules()
-    )
+    # Megatron-Bridge's restore skips a converted model (e.g. sparsified, or loaded into before).
+    converted = mto.ModeloptStateManager.is_converted(chunks[0])
+    modules = [module for chunk in chunks for module in chunk.modules()]
+    # Already quantized: its layout is read instead.
+    quantized = converted and any(hasattr(m, "modelopt_read_checkpoint_layout") for m in modules)
+    has_quantizers = any(isinstance(m, TensorQuantizer) for m in modules)
     if torch.distributed.is_initialized():
         # Per stage, as above: a stage without a quantized linear still joins its peers' read.
-        flag = torch.tensor([int(quantized)], dtype=torch.int, device=torch.cuda.current_device())
-        torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MAX)
-        quantized = bool(flag.item())
+        flags = torch.tensor(
+            [quantized, has_quantizers], dtype=torch.int, device=torch.cuda.current_device()
+        )
+        torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.MAX)
+        quantized, has_quantizers = map(bool, flags.tolist())
     try:
         if quantized:
-            for chunk in chunks:
-                _read_checkpoint_layout(chunk, checkpoint_path, prefix="")
+            _read_checkpoint_layout(chunks, checkpoint_path, prefix="")
         elif restore_modelopt_state:
+            quantizer_tensors = any("_quantizer." in key for key in checkpoint_keys)
             if has_modelopt_state(megatron_path):
+                if quantizer_tensors and converted and not has_quantizers:
+                    # Megatron-Bridge's restore skips it, so the loader would ignore the quantizer
+                    # tensors, as below.
+                    raise RuntimeError(
+                        f"{megatron_path} holds quantizer tensors, but this model is already "
+                        "converted (e.g. sparsified) without quantizers, so its ModelOpt state "
+                        "can't be restored. Load the checkpoint into a model that isn't converted."
+                    )
                 load_modelopt_state(model, megatron_path)
-            elif any("_quantizer." in key for key in checkpoint_keys):
+            elif quantizer_tensors:
                 # The quantizers cannot be rebuilt without the state, and the loader ignores the
                 # leftover amax tensors, so the model would silently load unquantized.
                 raise RuntimeError(

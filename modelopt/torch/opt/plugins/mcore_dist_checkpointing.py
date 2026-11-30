@@ -211,30 +211,42 @@ def _checkpoint_name(name: str) -> str:
     return re.sub(r"\.to_wrap(?=\.|$)", "", name)
 
 
-def _read_checkpoint_layout(model: torch.nn.Module, checkpoint_name: str | Path, prefix: str):
-    """Have a converted model's modules read how the checkpoint laid out their state, loading none."""
-    extra_state_dict = _load_sharded_extra_state(model, checkpoint_name, prefix)
+def _read_checkpoint_layout(
+    models: list[torch.nn.Module], checkpoint_name: str | Path, prefix: str
+):
+    """Have converted ``models``' modules (e.g. model chunks) read the checkpoint's layout only."""
+    extra_state_dicts = [_load_sharded_extra_state(m, checkpoint_name, prefix) for m in models]
     readers = []
 
     def check_layouts():
-        for name, module in model.named_modules():
-            name = _checkpoint_name(name)
-            state = extra_state_dict.get(f"{name}._extra_state" if name else "_extra_state")
-            read_layout = getattr(module, "modelopt_read_checkpoint_layout", None)
-            if callable(read_layout) and isinstance(state, torch.Tensor) and state.numel():
+        for model, extra_state_dict in zip(models, extra_state_dicts):
+            for name, module in model.named_modules():
+                name = _checkpoint_name(name)
+                key = f"{name}._extra_state" if name else "_extra_state"
+                state = extra_state_dict.get(key)
+                read_layout = getattr(module, "modelopt_read_checkpoint_layout", None)
+                if not callable(read_layout) or not isinstance(state, torch.Tensor):
+                    continue
                 payload = state.detach().cpu().numpy().tobytes()
-                # Transformer Engine pickles its FP8 metadata (a pickle starts with b"\x80"), e.g. for
-                # a module ModelOpt didn't convert: no layout to read. Older TE saved it with
-                # torch.save in an io.BytesIO, which isn't a tensor here. ModelOpt saves its own with
-                # torch.save (a zip); anything else can't be decoded and raises on every rank.
-                if payload.startswith(b"\x80"):
+                # Transformer Engine pickles its FP8 metadata (a pickle starts with b"\x80"), e.g.
+                # for a module ModelOpt didn't convert: no layout to read. Older TE saved it with
+                # torch.save in an io.BytesIO, which isn't a tensor here. ModelOpt saves its own
+                # with torch.save (a zip); anything else can't be decoded and raises on every rank.
+                if not payload or payload.startswith(b"\x80"):
                     continue
                 state = safe_load(payload)
-                read_layout(state, check_only=True)
+                kwargs = {}
+                if getattr(module, "num_gemms", None):
+                    # Grouped experts also save each expert with the extra state of the EP rank
+                    # that held it (``_extra_state<i>``).
+                    kwargs["expert_states"] = [
+                        extra_state_dict.get(f"{key}{i or ''}") for i in range(module.num_gemms)
+                    ]
+                read_layout(state, check_only=True, **kwargs)
                 readers.append(partial(read_layout, state))
 
-    # Every rank decodes and checks first, so a failure on any rank leaves every module's layout as
-    # it was, and no rank enters the weight load alone.
+    # Every rank decodes and checks every model first, so a failure on any rank leaves every
+    # module's layout as it was, and no rank enters the weight load alone.
     dist.all_reduce("ModelOpt's per-module state", check_layouts, combine=lambda _: None)
     for read_layout in readers:
         read_layout()
@@ -277,7 +289,7 @@ def restore_sharded_modelopt_state(
     if mto.ModeloptStateManager.is_converted(model[0]):
         # Already restored (e.g. loaded before): its modules only read how this checkpoint laid out
         # their state, which the keys their sharded_state_dict() requests follow.
-        _read_checkpoint_layout(model[0], checkpoint_name, prefix)
+        _read_checkpoint_layout([model[0]], checkpoint_name, prefix)
         return
 
     # Loading the common modelopt_state (replicated on all ranks).

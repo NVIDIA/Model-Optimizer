@@ -75,7 +75,7 @@ Changelog
 *Megatron Framework (M-LM / M-Bridge)*
 
 - Preserve model-specific hybrid stacks when selecting MoE expert layouts in Megatron-Bridge, and reject grouped GEMM when a custom factory returns sequential experts. Custom built stack ``ModuleSpec`` values are now rejected; assign a named factory function instead.
-- Megatron checkpoints with GGML pins (e.g. ``general/ptq/iq2_xs``) now load at another tensor parallelism through ModelOpt's and Megatron-Bridge's restores, except padded row-parallel blocks, grouped experts at another expert TP size and weights Megatron splits by component (e.g. Mamba ``in_proj``), which raise at restore (a padded source into an aligned target fails at the weight load). Megatron-LM's own restore still rejects every pin reshard but a gated ``linear_fc1``'s, i.e. effectively any TP change.
+- Megatron checkpoints with GGML pins (e.g. ``general/ptq/iq2_xs``) now load at another tensor parallelism through ModelOpt's and Megatron-Bridge's restores, except padded row-parallel blocks, grouped experts at another expert TP size and weights Megatron splits by component (e.g. Mamba ``in_proj``), which raise at restore (a padded source into an aligned target fails at the weight load). Megatron-LM's own restore still rejects every pin reshard but a gated ``linear_fc1``'s, i.e. effectively any TP change. Grouped experts restored at another expert-parallel size now take each expert's own saved quantizer state (e.g. its GGML pins), not that of the expert saved at the same local index.
 
 *Misc*
 

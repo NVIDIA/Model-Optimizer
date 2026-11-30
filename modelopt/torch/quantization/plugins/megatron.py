@@ -18,6 +18,7 @@
 import ast
 import importlib
 import inspect
+import io
 import re
 import textwrap
 import types
@@ -55,7 +56,7 @@ from modelopt.torch.opt.plugins.megatron import (
     ensure_metadata_has_dp_cp_group,
     register_modelopt_extra_state_callbacks,
 )
-from modelopt.torch.utils import warn_rank_0
+from modelopt.torch.utils import safe_load, warn_rank_0
 from modelopt.torch.utils.distributed import ParallelState
 
 from ..algorithms import AutoQuantizeGradientSearcher
@@ -636,27 +637,16 @@ class _MegatronParallelLinear(_ParallelLinear):
             return
         saved = state.get("modelopt_quantizer_state") or {}
         names = {name for _, _, name in self._weight_quantizer_leaves()}
-        grouped = isinstance(self.weight_quantizer, GroupedQuantizer)
-        # Grouped experts' quantizers are saved per EP rank, so another EP size may save experts this
-        # rank doesn't hold, pinned like the experts it holds.
-        experts = {n: re.match(r"weight_quantizer\.(\d+)(.*)", n) for n in saved if grouped}
-        held = {e[1] for n in names if grouped and (e := re.match(r"weight_quantizer\.(\d+)", n))}
-        held_pins = {e[2] for n, e in experts.items() if e and e[1] in held and pin_names(saved[n])}
         for name, substate in saved.items():
             if pin_names(substate) and name not in names:
-                expert = experts.get(name)
-                if not (expert and expert[1] not in held and expert[2] in held_pins):
-                    raise ValueError(
-                        f"This checkpoint has GGML pins in {name}, which this quantized model "
-                        "doesn't have (e.g. it was quantized with another recipe), so they wouldn't "
-                        "load. Load it into a model that isn't quantized yet."
-                    )
+                raise ValueError(
+                    f"This checkpoint has GGML pins in {name}, which this quantized model doesn't "
+                    "have (e.g. it was quantized with another recipe), so they wouldn't load. Load "
+                    "it into a model that isn't quantized yet."
+                )
         leaves = []
         for weight, leaf, name in self._weight_quantizer_leaves():
             substate = saved.get(name)
-            if substate is None and grouped:
-                # Experts are alike: one this rank holds that the saved EP rank didn't, as expert 0.
-                substate = saved.get(re.sub(r"(weight_quantizer)\.\d+", r"\1.0", name))
             if substate is None:
                 continue
             # The load only fills the pins this module already has.
@@ -1084,10 +1074,56 @@ class _QuantTELayerNormColumnParallelLinear(_QuantTELayerNormLinear, _MegatronCo
     pass
 
 
+_EXPERT_QUANTIZER = re.compile(r"weight_quantizer\.(\d+)(?=\.|$)")
+
+
 # Quantized subclasses to support TEGroupedLinear quantization
 class _QuantMegatronTEGroupedLinear(_QuantTEGroupedLinear, _MegatronParallelLinear):
     def modelopt_post_load_extra_state(self):
         _initialize_grouped_weight_quantizer_state(self)
+
+    def _held_experts_state(self, extra_states: list) -> dict | None:
+        """The extra state of this rank's experts, each expert's from the EP rank that saved it.
+
+        ``extra_states[i]`` is the extra state Megatron saved with local expert ``i``: that of the
+        linear on the EP rank that held it, whose expert indices differ at another EP size. None if
+        they aren't ModelOpt's.
+        """
+        decoded, states = {}, []
+        for extra_state in extra_states:
+            if not isinstance(extra_state, torch.Tensor):
+                return None
+            payload = extra_state.detach().cpu().numpy().tobytes()
+            # ModelOpt saves its extra state with torch.save (a zip).
+            if not payload.startswith(b"PK"):
+                return None
+            if payload not in decoded:
+                decoded[payload] = safe_load(payload)
+            states.append(decoded[payload])
+        first_expert = get_pg_rank(self._expert_parallel_groups()[0]) * self.num_gemms
+        quantizer_state = {
+            name: substate
+            for name, substate in (states[0].get("modelopt_quantizer_state") or {}).items()
+            if not _EXPERT_QUANTIZER.match(name)
+        }
+        for i, state in enumerate(states):
+            saved = state.get("modelopt_quantizer_state") or {}
+            experts = {m[1] for name in saved if (m := _EXPERT_QUANTIZER.match(name))}
+            if not experts:
+                return None
+            # Every EP rank holds as many experts.
+            expert = str((first_expert + i) % len(experts))
+            for name, substate in saved.items():
+                if (m := _EXPERT_QUANTIZER.match(name)) and m[1] == expert:
+                    quantizer_state[f"weight_quantizer.{i}{name[m.end() :]}"] = substate
+        return {**states[0], "modelopt_quantizer_state": quantizer_state}
+
+    def modelopt_read_checkpoint_layout(
+        self, state: dict, check_only: bool = False, expert_states: list | None = None
+    ):
+        if check_only and expert_states is not None:
+            state = self._held_experts_state(expert_states) or state
+        super().modelopt_read_checkpoint_layout(state, check_only)
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         # _sharded_state_dict_grouped adds _extra_state{gemm_idx} for gemm_idx:[1, num_gemms] in
@@ -1099,6 +1135,17 @@ class _QuantMegatronTEGroupedLinear(_QuantTEGroupedLinear, _MegatronParallelLine
             for k, v in state_dict.items()
             if not any(k.endswith(f"_extra_state{num}") for num in range(1, self.num_gemms))
         }
+        # Restoring (e.g. at another EP size), each expert takes the state it was saved with.
+        if getattr(self, "allow_post_restore", False) and f"{prefix}_extra_state" in state_dict:
+            state = self._held_experts_state(
+                [state_dict.get(f"{prefix}_extra_state{i or ''}") for i in range(self.num_gemms)]
+            )
+            if state is not None:
+                buffer = io.BytesIO()
+                torch.save(state, buffer)
+                filtered_state_dict[f"{prefix}_extra_state"] = torch.frombuffer(
+                    bytearray(buffer.getvalue()), dtype=torch.uint8
+                )
         return super()._load_from_state_dict(filtered_state_dict, prefix, *args, **kwargs)
 
     def _process_quantizer_amax(self, k, v, quantizer_state_dict):
