@@ -23,6 +23,7 @@ __all__ = [
     "CalibrationSource",
     "Granularity",
     "Metric",
+    "ScanMode",
     "score",
     "suggest_exclusion",
     "summarize_exclusion",

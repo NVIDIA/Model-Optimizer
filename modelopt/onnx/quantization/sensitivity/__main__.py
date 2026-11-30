@@ -29,7 +29,7 @@ import os
 import sys
 
 from modelopt.onnx.logging_config import configure_logging, logger
-from modelopt.onnx.quantization.sensitivity.score import Granularity, Metric, score
+from modelopt.onnx.quantization.sensitivity.score import Granularity, Metric, ScanMode, score
 from modelopt.onnx.utils import validate_file_size
 
 # 2 GiB matches the ``--onnx_path`` guard in ``modelopt.onnx.quantization.__main__``.
@@ -217,6 +217,22 @@ def get_parser() -> argparse.ArgumentParser:
         help="Include zero-score targets in the stderr ranked table.",
     )
     parser.add_argument(
+        "--scan_mode",
+        type=str,
+        default=ScanMode.CALIBRATE_ONCE.value,
+        choices=[m.value for m in ScanMode],
+        help=(
+            "'calibrate_once' (default) runs quantize() once with every target quantized and cuts "
+            "per-target probes from it; 'per_target' recalibrates the model for every target."
+        ),
+    )
+    parser.add_argument(
+        "--num_score_samples",
+        type=int,
+        default=None,
+        help="Score probes on the first N calibration samples (calibration uses all of them).",
+    )
+    parser.add_argument(
         "--log_level",
         type=str,
         default="INFO",
@@ -274,6 +290,8 @@ def main(argv: list[str] | None = None) -> int:
         op_types_scope=args.op_types_scope,
         log_level=args.log_level,
         checkpoint_path=output_json,
+        scan_mode=args.scan_mode,
+        num_score_samples=args.num_score_samples,
     )
     payload = {"onnx_path": os.path.abspath(args.onnx_path), **result}
     os.makedirs(os.path.dirname(os.path.abspath(output_json)) or ".", exist_ok=True)

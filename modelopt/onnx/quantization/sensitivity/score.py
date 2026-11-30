@@ -50,12 +50,13 @@ from modelopt.onnx.op_types import (
 from modelopt.onnx.quantization.ort_utils import create_inference_session
 from modelopt.onnx.quantization.quantize import quantize
 from modelopt.onnx.quantization.sensitivity.metrics import cos_dist, kl_div, mse
-from modelopt.onnx.utils import gen_random_inputs, get_input_names, get_op_types_in_graph
+from modelopt.onnx.quantization.sensitivity.qdq_probe import QdqProbeBuilder
+from modelopt.onnx.utils import gen_random_inputs, get_input_names, get_op_types_in_graph, save_onnx
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-__all__ = ["CalibrationSource", "Granularity", "Metric", "score"]
+__all__ = ["CalibrationSource", "Granularity", "Metric", "ScanMode", "score"]
 
 
 class Metric(str, Enum):
@@ -71,6 +72,15 @@ class Granularity(str, Enum):
 
     OP_TYPE = "op_type"
     NODE = "node"
+
+
+class ScanMode(str, Enum):
+    """How per-target probes are produced."""
+
+    # One quantize() over every target, then per-target probes cut from that calibrated graph.
+    CALIBRATE_ONCE = "calibrate_once"
+    # One quantize() (full recalibration) per target.
+    PER_TARGET = "per_target"
 
 
 class CalibrationSource(str, Enum):
@@ -209,15 +219,21 @@ def score(
     op_types_scope: Sequence[str] | None = None,
     work_dir: str | None = None,
     checkpoint_path: str | None = None,
+    scan_mode: str = "calibrate_once",
+    num_score_samples: int | None = None,
 ) -> dict:
     """Rank quantization targets by their impact on model output.
 
-    Runs one reference forward pass over calibration data on the unquantized ``onnx_path``, then for
-    each target (op type or node) invokes :func:`modelopt.onnx.quantization.quantize` to insert
-    calibrated Q/DQ nodes on just that target, re-runs the model, and computes ``metric`` between
-    the reference and quantized graph outputs. Scores are summed across output tensors and averaged
-    across the calibration samples inside each metric function; higher score means more accuracy
-    loss if the target is quantized.
+    Runs one reference forward pass on the unquantized ``onnx_path``, then for each target (op type
+    or node) builds a graph with calibrated Q/DQ on just that target, re-runs the model, and
+    computes ``metric`` between the reference and quantized graph outputs. Scores are summed across
+    output tensors and averaged across samples inside each metric function; higher score means more
+    accuracy loss if the target is quantized.
+
+    With ``scan_mode="calibrate_once"`` (default), :func:`modelopt.onnx.quantization.quantize` runs
+    once with every target quantized and each probe keeps only the Q/DQ pairs feeding its target
+    (see :class:`QdqProbeBuilder`). ``scan_mode="per_target"`` calls ``quantize()`` per target,
+    recalibrating the whole model each time.
 
     Args:
         onnx_path: Path to the ONNX model to score. The model is treated as the FP-precision
@@ -255,6 +271,12 @@ def score(
             "quantizing this target is free."
         work_dir: Directory to place intermediate per-target quantized ONNX files. Defaults to a
             fresh temporary directory that is removed after the call returns.
+        checkpoint_path: JSON file updated after every target so an interrupted scan can resume.
+            In ``calibrate_once`` mode the calibrated graph is cached next to it as
+            ``<checkpoint_path>.qdq_max.onnx`` and reused on resume.
+        scan_mode: One of :class:`ScanMode` values -- ``"calibrate_once"`` or ``"per_target"``.
+        num_score_samples: Score probes on only the first N calibration samples. Calibration
+            always uses every sample. ``None`` scores on all of them.
 
     Returns:
         A dict with keys:
@@ -272,6 +294,8 @@ def score(
         * ``metric``: the metric name as passed in.
         * ``granularity``: ``"op_type"`` or ``"node"``.
         * ``target_precision``: the requested quantization precision.
+        * ``scan_mode``: ``"calibrate_once"`` or ``"per_target"``.
+        * ``num_score_samples``: number of samples the probes were scored on.
     """
     if metric not in _METRIC_FUNCS:
         raise ValueError(
@@ -282,6 +306,10 @@ def score(
     if target_precision not in ("int8", "fp8"):
         raise ValueError(
             f"Unsupported target_precision '{target_precision}'. Expected 'int8' or 'fp8'."
+        )
+    if scan_mode not in (ScanMode.CALIBRATE_ONCE.value, ScanMode.PER_TARGET.value):
+        raise ValueError(
+            f"Unknown scan_mode '{scan_mode}'. Expected 'calibrate_once' or 'per_target'."
         )
 
     onnx_model = onnx.load(onnx_path)
@@ -314,6 +342,8 @@ def score(
             "metric": metric,
             "granularity": granularity,
             "target_precision": target_precision,
+            "scan_mode": scan_mode,
+            "num_score_samples": min(num_samples, num_score_samples or num_samples),
             "complete": complete,
         }
 
@@ -335,10 +365,29 @@ def score(
         save_checkpoint(complete=True)
         return result_payload(complete=True)
 
+    score_dict = calib_dict
+    if num_score_samples is not None and num_score_samples < num_samples:
+        score_dict = {k: v[:num_score_samples] for k, v in calib_dict.items()}
     with _quiet_sublogs_during_probe(active_level):
         # (log_level_str, capture) unused for the one-shot reference forward pass -- if it fails,
         # the whole score() call fails and the traceback carries the detail.
-        ref_outputs = _run_inference(onnx_path, calib_dict, calibration_eps_list)
+        ref_outputs = _run_inference(onnx_path, score_dict, calibration_eps_list)
+
+    def quantize_probe(output_path: str, probe_log_level: str, **quantize_kwargs) -> None:
+        quantize(
+            onnx_path=onnx_path,
+            quantize_mode=target_precision,
+            calibration_data=calib_dict,
+            calibration_method=calibration_method,
+            calibration_eps=calibration_eps_list,
+            output_path=output_path,
+            # Keep non-quantized ops at fp32 to avoid I/O dtype drift between the reference and
+            # quantized graphs -- the metric then reflects pure Q/DQ distortion.
+            high_precision_dtype="fp32",
+            keep_intermediate_files=False,
+            log_level=probe_log_level,
+            **quantize_kwargs,
+        )
 
     use_tempdir = work_dir is None
     tmp_ctx = tempfile.TemporaryDirectory() if use_tempdir else None
@@ -346,6 +395,23 @@ def score(
     assert target_dir is not None
     try:
         os.makedirs(target_dir, exist_ok=True)
+        builder = None
+        target_nodes: dict[str, list[str]] = {}
+        if scan_mode == ScanMode.CALIBRATE_ONCE.value:
+            target_nodes = _target_node_names(onnx_model, targets, granularity)
+            max_path = (
+                f"{checkpoint_path}.qdq_max.onnx" if checkpoint_path
+                else os.path.join(target_dir, "qdq_max.quant.onnx")
+            )
+            builder = _calibrate_once(
+                max_path, target_nodes, active_level,
+                lambda path, level, nodes: quantize_probe(
+                    path, level,
+                    nodes_to_quantize=["^(?:" + "|".join(re.escape(n) for n in nodes) + ")$"],
+                    # Weights need a Q in front of their DQ so probes can restore the FP weight.
+                    dq_only=False,
+                ),
+            )
         wall_start = time.monotonic()
         for idx, (target_name, quantize_kwargs) in enumerate(targets, start=1):
             if target_name in scores or target_name in failed_set:
@@ -357,23 +423,27 @@ def score(
             captured_stdout = None
             try:
                 with _quiet_sublogs_during_probe(active_level) as (probe_log_level, captured_stdout):
-                    quantize(
-                        onnx_path=onnx_path,
-                        quantize_mode=target_precision,
-                        calibration_data=calib_dict,
-                        calibration_method=calibration_method,
-                        calibration_eps=calibration_eps_list,
-                        output_path=probe_path,
-                        # Keep non-quantized ops at fp32 to avoid I/O dtype drift between the
-                        # reference and quantized graphs -- the metric then reflects pure Q/DQ
-                        # distortion.
-                        high_precision_dtype="fp32",
-                        keep_intermediate_files=False,
-                        log_level=probe_log_level,
-                        **quantize_kwargs,
-                    )
+                    if builder is not None:
+                        keep = target_nodes.get(target_name, [])
+                        if not builder.has_qdq(keep):
+                            logger.warning(
+                                f"[{idx}/{len(targets)}] calibrated graph has no Q/DQ feeding "
+                                f"'{target_name}' -- recording as unprobed instead of a 0.0 "
+                                "drift score."
+                            )
+                            failed_set.add(target_name)
+                            save_checkpoint()
+                            continue
+                        try:
+                            save_onnx(builder.build(keep), probe_path)
+                        finally:
+                            builder.restore()
+                    else:
+                        quantize_probe(probe_path, probe_log_level, **quantize_kwargs)
                     # inference inherits the raised level so its INFO chatter stays out of the log.
-                    quant_outputs = _run_inference(probe_path, calib_dict, calibration_eps_list)
+                    quant_outputs = _run_inference(probe_path, score_dict, calibration_eps_list)
+                    if builder is not None:
+                        _remove_onnx(probe_path)
             except Exception as e:
                 logger.warning(
                     f"[{idx}/{len(targets)}] probe failed for target '{target_name}' "
@@ -394,7 +464,7 @@ def score(
 
             # Distinguish "probe inserted no QDQ" (unprobed) from "probe inserted QDQ and drift
             # was zero" (safe to quantize) -- otherwise both look identical as ``scores == 0.0``.
-            if _count_qdq_nodes(probe_path) == 0:
+            if builder is None and _count_qdq_nodes(probe_path) == 0:
                 logger.warning(
                     f"[{idx}/{len(targets)}] quantize() inserted no Q/DQ nodes for target "
                     f"'{target_name}' -- recording as unprobed instead of a 0.0 drift score."
@@ -540,6 +610,53 @@ def _enumerate_node_targets(
         regex = f"^{re.escape(node.name)}$"
         targets.append((node.name, {"nodes_to_quantize": [regex]}))
     return targets
+
+
+def _target_node_names(
+    onnx_model: onnx.ModelProto, targets: list[tuple[str, dict]], granularity: str
+) -> dict[str, list[str]]:
+    """Map each target to the named nodes it covers."""
+    if granularity == Granularity.NODE.value:
+        return {name: [name] for name, _ in targets}
+    by_op: dict[str, list[str]] = {}
+    for node in onnx_model.graph.node:
+        if node.name:
+            by_op.setdefault(node.op_type, []).append(node.name)
+    return {op: by_op.get(op, []) for op, _ in targets}
+
+
+def _calibrate_once(
+    max_path: str,
+    target_nodes: dict[str, list[str]],
+    active_level: int,
+    quantize_fn: Callable[[str, str, list[str]], None],
+) -> QdqProbeBuilder:
+    """Quantize every target in one calibration pass (or reuse ``max_path``) and wrap it."""
+    all_nodes = sorted({n for nodes in target_nodes.values() for n in nodes})
+    model = None
+    if os.path.exists(max_path):
+        try:
+            model = onnx.load(max_path)
+            logger.info(f"Reusing calibrated QDQ graph {max_path}.")
+        except Exception as e:
+            logger.warning(f"Ignoring unreadable calibrated QDQ graph {max_path} ({type(e).__name__}).")
+    if model is None:
+        started = time.monotonic()
+        with _quiet_sublogs_during_probe(active_level) as (log_level_str, _):
+            quantize_fn(max_path, log_level_str, all_nodes)
+        model = onnx.load(max_path)
+        logger.info(
+            f"Calibrated {len(all_nodes)} target node(s) in one pass "
+            f"({time.monotonic() - started:.1f}s) -> {max_path}"
+        )
+    return QdqProbeBuilder(model, all_nodes)
+
+
+def _remove_onnx(onnx_path: str) -> None:
+    """Delete a probe ONNX file and its external-data sidecar if one was written."""
+    for path in (onnx_path, f"{onnx_path}_data"):
+        if os.path.exists(path):
+            os.remove(path)
 
 
 def _run_inference(
