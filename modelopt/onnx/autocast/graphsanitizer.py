@@ -161,7 +161,9 @@ class GraphSanitizer:
 
             # Set TensorRT plugin domain info in the graph for ORT compatibility
             if self.trt_plugin_ops:
-                self.model = set_trt_plugin_domain(self.model, self.trt_plugin_ops)
+                self.model = set_trt_plugin_domain(
+                    self.model, self.trt_plugin_ops, keep_ort_ops=True
+                )
 
             # Infer types and shapes in the graph for ORT compatibility
             self.model = infer_types_shapes_tensorrt(

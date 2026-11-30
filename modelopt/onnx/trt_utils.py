@@ -27,11 +27,13 @@ import onnx_graphsurgeon as gs
 
 from modelopt.onnx.logging_config import logger
 from modelopt.onnx.utils import (
+    SIMPLIFIED_LAYER_NORM_OP,
     check_model,
     export_onnx,
     get_dynamic_graph_inputs,
     get_tensor_by_name,
     parse_shapes_spec,
+    register_simplified_layer_norm_schema,
     save_onnx,
 )
 
@@ -294,12 +296,16 @@ def infer_types_shapes(model: onnx.ModelProto, all_tensor_info: dict) -> onnx.Mo
     return model
 
 
-def set_trt_plugin_domain(model: onnx.ModelProto, custom_ops: list[str]) -> onnx.ModelProto:
+def set_trt_plugin_domain(
+    model: onnx.ModelProto, custom_ops: list[str] | set[str], keep_ort_ops: bool = False
+) -> onnx.ModelProto:
     """Set TensorRT plugin domain info in the graph.
 
     Args:
         model: ONNX model to set custom op domain.
         custom_ops: list of custom ops.
+        keep_ort_ops: Leave ONNX Runtime's default-domain SimplifiedLayerNormalization nodes in
+            their domain even if a same-named op in another domain is a TensorRT plugin.
 
     Returns:
         onnx.ModelProto: ONNX model with domain set in custom ops.
@@ -310,6 +316,8 @@ def set_trt_plugin_domain(model: onnx.ModelProto, custom_ops: list[str]) -> onnx
 
     graph = gs.import_onnx(model)
     for node in graph.nodes:
+        if keep_ort_ops and not node.domain and node.op == SIMPLIFIED_LAYER_NORM_OP:
+            continue
         if node.op in custom_ops:
             # Add TRT domain to each custom node
             node.domain = trt_plugin_domain
@@ -371,6 +379,9 @@ def load_onnx_model(
     """
     custom_ops = []
     has_custom_op = False
+
+    # Register before the first shape inference so it types SimplifiedLayerNormalization outputs.
+    register_simplified_layer_norm_schema()
 
     # Infer shapes
     onnx.shape_inference.infer_shapes_path(onnx_path)

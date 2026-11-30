@@ -1258,6 +1258,13 @@ def _infer_types_only(model: onnx.ModelProto) -> onnx.ModelProto:
             elif node.op_type == "Split":
                 # Split schema allows multiple outputs, but the schema only specifies one output type
                 output_types = [input_types[0]] * len(node.output)
+            elif is_ort_simplified_layer_norm(node):
+                # Y is typed like scale; the optional inv_std_var uses stash_type (default FLOAT).
+                stash_type = next(
+                    (attr.i for attr in node.attribute if attr.name == "stash_type"),
+                    onnx.TensorProto.FLOAT,
+                )
+                output_types = [input_types[1], stash_type][: len(node.output)]
             else:
                 # Check if this node has subgraphs (GRAPH or GRAPHS attributes)
                 # Common nodes with subgraphs: If, Loop, Scan
