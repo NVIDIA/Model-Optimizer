@@ -699,7 +699,8 @@ def _resume_from(checkpoint_dir: str, quantized: bool) -> tuple[str | None, str 
     The quantized student's resume takes the checkpoint the ranks agreed on, as is (an ``iter_*``),
     so its root's tracker can't move it; with none agreed, the run doesn't resume, not from one that
     appears later. A ``release`` one is resumed through the root's tracker, as Megatron-Bridge
-    resumes it as a release (no optimizer, RNG or iteration) only when the tracker selects it.
+    resumes it as a release (no optimizer, RNG or iteration) only when the tracker selects it; the
+    restore hook checks that the tracker still selects it (see ``_check_resume_selects``).
     """
     if not quantized:
         return checkpoint_dir, None
@@ -708,6 +709,15 @@ def _resume_from(checkpoint_dir: str, quantized: bool) -> tuple[str | None, str 
         return None, None
     is_release = os.path.basename(checkpoint) == "release" and checkpoint != checkpoint_dir
     return (checkpoint_dir if is_release else checkpoint), checkpoint
+
+
+def _check_resume_selects(checkpoint_dir: str, checkpoint: str) -> None:
+    """Raise on every rank unless Megatron-Bridge's resume of ``checkpoint_dir`` selects ``checkpoint``."""
+    if (selected := resolve_megatron_checkpoint(checkpoint_dir)) != checkpoint:
+        raise RuntimeError(
+            f"{checkpoint_dir}'s tracker selected {checkpoint}, whose layout was read for the resume, "
+            f"but now selects {selected}: the checkpoint changed while the run started. Restart it."
+        )
 
 
 def main(args: argparse.Namespace, owns_the_run: bool = True):
@@ -879,6 +889,10 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
                 # quantized student; read it here (e.g. a run from before an upgrade), from the
                 # checkpoint the resume loads.
                 read_megatron_checkpoint_layout([student], resume_checkpoint)
+                if resume_load != resume_checkpoint:
+                    # A release, resumed (next) through the root's tracker: which must still select
+                    # it, or the resume loads another checkpoint than the one whose layout was read.
+                    _check_resume_selects(checkpoint_dir, resume_checkpoint)
             return model_chunks
 
         distill_provider.register_pre_wrap_hook(_restore_student_hook, prepend=True)

@@ -614,6 +614,17 @@ def _check_quantized_student_resume(root, rank, size):
             given, config, rank0=True, pg_collection=None
         )
         assert (name, loaded_release) == (str(checkpoints / "release"), release)
+    # Right before the resume, the restore hook checks the tracker still selects the release: once
+    # it moves on to an iteration, every rank raises.
+    distill._check_resume_selects(load, layout_checkpoint)
+    (checkpoints / "iter_0000002").mkdir(exist_ok=True)
+    torch.distributed.barrier()
+    if rank == 0:
+        (checkpoints / "iter_0000002" / "metadata.json").write_text("{}")
+        (checkpoints / "latest_checkpointed_iteration.txt").write_text("2")
+    torch.distributed.barrier()
+    with pytest.raises(RuntimeError, match=r"now selects .*iter_0000002"):
+        distill._check_resume_selects(load, layout_checkpoint)
 
 
 def test_quantized_student_resumes_only_the_agreed_checkpoint(tmp_path):
