@@ -2231,6 +2231,15 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
             if rank == 0:
                 (tmp_path / "weights" / "latest_checkpointed_iteration.txt").write_text("1")
             torch.distributed.barrier()
+            # A rank that sees no checkpoint to resume (e.g. no tracker file yet) makes every rank
+            # raise before any enters the read.
+            mbridge = sys.modules[read_megatron_checkpoint_layout.__module__]
+            with (
+                patch.object(mbridge, "checkpoint_exists", lambda _: rank == 1),
+                patch.object(mbridge, "_read_checkpoint_layout", side_effect=AssertionError),
+                pytest.raises(ValueError, match="the ranks disagree"),
+            ):
+                read_megatron_checkpoint_layout([target], str(tmp_path / "weights"))
             # A chunk that rejects the checkpoint (its weights were never pinned) leaves the others
             # as they were: none plans the next load in the checkpoint's layout.
             unpinned = _create_rc0_target(size)
@@ -2294,6 +2303,21 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
                 load_modelopt_megatron_checkpoint([target], str(tmp_path / "weights"))
         finally:
             _MegatronParallelLinear.modelopt_read_checkpoint_layout = reader
+        # A fresh load whose ModelOpt state fails to restore on one rank raises on every rank
+        # before any plans its weights.
+        restore = mto.restore_from_modelopt_state
+
+        def fails_on_rank_0(*args, **kwargs):
+            if rank == 0:
+                raise ValueError("rank 0 can't restore")
+            return restore(*args, **kwargs)
+
+        with (
+            patch.object(mto, "restore_from_modelopt_state", fails_on_rank_0),
+            patch.object(loader, "_load_model_weights_from_checkpoint", side_effect=AssertionError),
+            pytest.raises(ValueError if rank == 0 else RuntimeError, match="can't restore"),
+        ):
+            load_modelopt_megatron_checkpoint([_create_rc0_target(size)], str(tmp_path))
     if loader == "sharded":
         mcore_dist_checkpointing = sys.modules[restore_sharded_modelopt_state.__module__]
         # A plan that fails on one rank only, before any rank enters the checkpoint's load, makes

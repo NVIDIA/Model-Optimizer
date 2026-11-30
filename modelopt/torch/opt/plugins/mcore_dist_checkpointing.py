@@ -498,31 +498,45 @@ def restore_sharded_modelopt_state(
         # the checkpoint itself, so this also replaces an earlier layout for a weights-only one.
         _read_checkpoint_layout([model[0]], checkpoint_name, prefix)
         return
-    if not os.path.exists(modelopt_checkpoint_name):
+
+    def restore_modes() -> bool:
+        if not os.path.exists(modelopt_checkpoint_name):
+            return False
+        # Loading the common modelopt_state (replicated on all ranks).
+        # Detect format: legacy checkpoints store common state in a standalone common.pt file;
+        # newer sharded checkpoints store it as a ShardedObject inside the torch_dist checkpoint.
+        legacy_common_path = os.path.join(modelopt_checkpoint_name, COMMON_STATE_FNAME)
+        if os.path.exists(legacy_common_path):
+            common_modelopt_state = safe_load(legacy_common_path)
+        else:
+            common_modelopt_state = dist_checkpointing.load_common_state_dict(
+                modelopt_checkpoint_name
+            )
+
+        modelopt_load_version = common_modelopt_state["modelopt_version"]
+
+        print(f"nvidia-modelopt ckpt/inst version: {modelopt_load_version}/{modelopt.__version__}")
+
+        # After 0.29, we no longer store (or shard) any quantizer_state in the modelopt_state.
+        # quantizer_state (or other per-module state) is stored with the main distributed
+        # checkpoint as extra_state at the QuantModule level.
+        #
+        # The process of resuming modelopt_state becomes 2-phase:
+        # 1. Load the global modelopt_state and call mto.restore_from_modelopt_state.
+        #    Modes are restored in order. Modes with per-module state stored as
+        #    extra_state are partially restored (stop at DynamicModule replacement)
+        #
+        model[0] = mto.restore_from_modelopt_state(model[0], common_modelopt_state)
+        return True
+
+    def found_alike(found: list[bool]) -> bool:
+        if len(set(found)) > 1:
+            raise ValueError(f"{modelopt_checkpoint_name} is readable on some ranks only.")
+        return found[0]
+
+    # Its reads and the modes' restore are local: a rank that fails, or finds no state, raises on
+    # every rank instead of leaving its peers in the extra-state load.
+    if not dist.all_reduce("ModelOpt's modes", restore_modes, combine=found_alike):
         return
-
-    # Loading the common modelopt_state (replicated on all ranks).
-    # Detect format: legacy checkpoints store common state in a standalone common.pt file;
-    # newer sharded checkpoints store it as a ShardedObject inside the torch_dist checkpoint.
-    legacy_common_path = os.path.join(modelopt_checkpoint_name, COMMON_STATE_FNAME)
-    if os.path.exists(legacy_common_path):
-        common_modelopt_state = safe_load(legacy_common_path)
-    else:
-        common_modelopt_state = dist_checkpointing.load_common_state_dict(modelopt_checkpoint_name)
-
-    modelopt_load_version = common_modelopt_state["modelopt_version"]
-
-    print(f"nvidia-modelopt ckpt/inst version: {modelopt_load_version}/{modelopt.__version__}")
-
-    # After 0.29, we no longer store (or shard) any quantizer_state in the modelopt_state.
-    # quantizer_state (or other per-module state) is stored with the main distributed
-    # checkpoint as extra_state at the QuantModule level.
-    #
-    # The process of resuming modelopt_state becomes 2-phase:
-    # 1. Load the global modelopt_state and call mto.restore_from_modelopt_state.
-    #    Modes are restored in order. Modes with per-module state stored as
-    #    extra_state are partially restored (stop at DynamicModule replacement)
-    #
-    model[0] = mto.restore_from_modelopt_state(model[0], common_modelopt_state)
 
     _load_extra_state_from_sharded_checkpoint(model[0], checkpoint_name, prefix, metadata=metadata)
