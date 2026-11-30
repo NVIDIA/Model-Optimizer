@@ -298,6 +298,25 @@ def _replicated(name):
     }
 
 
+def _definition(model, name, make):
+    """Builds ``model``'s definition on the meta device, each layer's experts given ``make()``."""
+
+    def build():
+        with torch.device("meta"):
+            definition = AutoModelForCausalLM.from_config(copy.deepcopy(model.config))
+            for layer in definition.model.layers:
+                setattr(layer.mlp.experts, name, make())
+        return definition
+
+    return build
+
+
+def _extra(local_bias):
+    extra = torch.nn.Module()
+    extra.register_buffer("local_bias", local_bias)
+    return extra
+
+
 def _expert_numbers_job(rank, world_size, tmp_dir, count_known):
     # Each fused expert weight a DTensor over every expert, as transformers' expert-parallel load
     # leaves it from 5.16, with each rank its own expert-parallel coordinate.
@@ -312,7 +331,8 @@ def _expert_numbers_job(rank, world_size, tmp_dir, count_known):
         with torch.no_grad():
             layer.mlp.experts.post_expert_norm.weight.copy_(torch.arange(32) + 100.0 * i)
     # As the expert-parallel load records the norm it replicated.
-    _record_ep_replicas(model, _replicated("post_expert_norm"))
+    build = _definition(model, "post_expert_norm", lambda: torch.nn.RMSNorm(32))
+    _record_ep_replicas(model, _replicated("post_expert_norm"), build)
     export = tmp_dir / f"export-{count_known}"
     refused = None
     with (
@@ -354,9 +374,10 @@ def _expert_numbers_job(rank, world_size, tmp_dir, count_known):
 def _sliced_bias_job(rank, world_size, tmp_dir, case):
     # Each rank holds its own two of the four experts as plain tensors, as an expert-parallel load
     # leaves them before transformers 5.16, and a fused bias over those two: a slice of the same
-    # shape on every rank. Or a submodule's slice, the same bytes on every rank, which a plan entry
-    # alone styles replicated, or which the load recorded whole before it was sliced. Or a
-    # submodule's tensor the load recorded whole that differs by rank.
+    # shape on every rank. Or a submodule's 8-of-16-element slice, the same bytes on every rank:
+    # with only a plan entry; or already sliced when the load records, against its 16-element
+    # definition; or sliced after the load recorded it whole. Or a submodule's tensor the load
+    # recorded whole that differs by rank.
     model = _load(tmp_dir / "src")
     model.config.num_local_experts = 4
     set_distribution_plan(model, DistributionPlan(world_size, ep_size=world_size))
@@ -367,17 +388,19 @@ def _sliced_bias_job(rank, world_size, tmp_dir, case):
         layer.mlp.experts._parallel_state = state
         if case == "fused-bias":
             layer.mlp.experts.register_buffer("gate_up_proj_bias", torch.full((2, 64), float(rank)))
+        elif case == "sliced-at-load":
+            layer.mlp.experts.extra = _extra(torch.zeros(8))  # this rank's half
         else:
-            layer.mlp.experts.extra = torch.nn.Module()
             whole = torch.full((16,), float(rank)) if case == "replica-differs" else torch.zeros(16)
-            layer.mlp.experts.extra.register_buffer("local_bias", whole)
+            layer.mlp.experts.extra = _extra(whole)
     if case == "plan-only":
         model.ep_plan = {
             **(getattr(model, "ep_plan", None) or {}),
             "model.layers.*.mlp.experts.extra": "replicated_with_grad_allreduce",
         }
     elif case != "fused-bias":
-        _record_ep_replicas(model, _replicated("extra"))
+        build = _definition(model, "extra", lambda: _extra(torch.zeros(16)))
+        _record_ep_replicas(model, _replicated("extra"), build)
     if case in ("plan-only", "sliced-since-load"):
         for layer in model.model.layers:
             layer.mlp.experts.extra.local_bias = torch.zeros(8)  # this rank's half
@@ -395,7 +418,7 @@ def _sliced_bias_job(rank, world_size, tmp_dir, case):
 
 
 @pytest.mark.parametrize(
-    "case", ["fused-bias", "plan-only", "sliced-since-load", "replica-differs"]
+    "case", ["fused-bias", "plan-only", "sliced-at-load", "sliced-since-load", "replica-differs"]
 )
 def test_an_expert_parallel_export_refuses_a_sliced_tensor_beside_the_experts(
     cpu_dist_workers, tmp_path, case
@@ -403,10 +426,10 @@ def test_an_expert_parallel_export_refuses_a_sliced_tensor_beside_the_experts(
     """A fused bias under expert parallelism is each rank's own slice, the same shape on every rank,
     which the writer does not split by expert: refused on every rank rather than written from one
     rank alone. So is a submodule's tensor the expert-parallel load did not record as a whole
-    replica, even when a plan entry styles it so and every rank holds the same bytes; one no longer
-    at the shape the load recorded; and one the load recorded that the ranks hold different copies
-    of. A post-expert norm the load recorded is written once
-    (:func:`test_the_ranks_write_every_expert_number_once`)."""
+    replica, even when a plan entry styles it so and every rank holds the same bytes; one the load
+    left short of the shape the model's definition gives it; one no longer at the shape the load
+    recorded; and one the load recorded that the ranks hold different copies of. A post-expert
+    norm the load recorded is written once (:func:`test_the_ranks_write_every_expert_number_once`)."""
     _save(_mixtral_config(num_local_experts=2), tmp_path / "src")
     cpu_dist_workers.run(_sliced_bias_job, tmp_dir=tmp_path, case=case)
 

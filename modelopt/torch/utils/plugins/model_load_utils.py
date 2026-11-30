@@ -43,7 +43,7 @@ from huggingface_hub import snapshot_download
 from packaging.version import parse
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 from safetensors.torch import safe_open
 from torch.distributed import device_mesh
 from torch.distributed.checkpoint import HuggingFaceStorageReader
@@ -311,8 +311,11 @@ def build_meta_causal_lm(
     attn_implementation: str | None,
     hf_config=None,
     auto_class: Any = None,
+    include_buffers: bool = False,
 ):
     """Build a meta-init causal LM (no real storage allocated), or ``auto_class``'s model.
+
+    Its buffers are materialized unless ``include_buffers`` puts them on the meta device too.
 
     It leaves ``auto_class`` as it found it, and the auto classes a remote model's ``__init__``
     builds its parts through (``AutoModel``, ``AutoModelForCausalLM``). Building a remote-code
@@ -343,7 +346,7 @@ def build_meta_causal_lm(
         for cls in (model_factory, AutoModel, AutoModelForCausalLM)
     ]
     try:
-        with init_empty_weights(include_buffers=False):
+        with init_empty_weights(include_buffers=include_buffers):
             model = model_factory.from_config(
                 hf_config, dtype=dtype, trust_remote_code=trust_remote_code
             )
@@ -2701,21 +2704,46 @@ def _ep_kept_plan(ep_plan: dict[str, str]) -> dict[str, str]:
     }
 
 
-def _record_ep_replicas(model: nn.Module, ep_plan: dict[str, str]) -> None:
-    """Record on each module the load replicated under the routed experts its tensors' full shapes.
+def _record_ep_replicas(
+    model: nn.Module, ep_plan: dict[str, str], build_definition: "Callable[[], nn.Module]"
+) -> None:
+    """Record on each module the load replicated under the routed experts its whole tensors' shapes.
 
-    The kept plan's ``replicated_with_grad_allreduce`` loads a module unsharded on every rank, so
-    right after the load each tensor it materialized holds the checkpoint's full shape. The export
-    writes such a tensor from one rank only with this record, at that shape: a plan entry alone
-    does not show the style ran.
+    The modules are those the kept plan styles ``replicated_with_grad_allreduce``. That style only
+    adds gradient hooks, so a tensor is recorded only at the full shape the model's definition
+    gives it: ``build_definition()``, the model built from its config on the meta device, once and
+    only for a model with such a module. A tensor the load left at another shape, or one the
+    definition lacks, is not recorded, and the export refuses it, as it does any plain tensor under
+    the experts without this record. A definition that cannot be built records nothing.
     """
     keys = {k for k, s in _ep_kept_plan(ep_plan).items() if s == "replicated_with_grad_allreduce"}
-    for module in moe._modules_named_by(model, keys).values():
+    modules = moe._modules_named_by(model, keys)
+    if not modules:
+        return
+    try:
+        definition = build_definition()
+    except Exception as e:  # e.g. remote code that does not build on the meta device
+        warnings.warn(
+            f"The expert-parallel export cannot write {sorted(modules)[:3]}: building the model's "
+            f"definition to check their full shapes failed ({type(e).__name__}: {e})."
+        )
+        return
+    for name, module in modules.items():
+        try:
+            declared = definition.get_submodule(name)
+        except AttributeError:
+            continue
+        full = {
+            n: tuple(t.shape)
+            for n, t in chain(
+                declared.named_parameters(recurse=False), declared.named_buffers(recurse=False)
+            )
+        }
         tensors = chain(module.named_parameters(recurse=False), module.named_buffers(recurse=False))
         record = {
-            name: tuple(t.shape)
-            for name, t in tensors
-            if not t.is_meta and not isinstance(t, DTensor)
+            n: tuple(t.shape)
+            for n, t in tensors
+            if not t.is_meta and not isinstance(t, DTensor) and full.get(n) == tuple(t.shape)
         }
         setattr(module, moe.EP_REPLICAS_ATTR, record)
 
@@ -3447,8 +3475,20 @@ def load_and_prepare_ep(
         if freeze:
             model.requires_grad_(False)
 
-        # The tensors the load replicated whole under the experts, for the export to write once.
-        _record_ep_replicas(model, ep_plan)
+        # The tensors the load replicated whole under the experts, for the export to write once,
+        # checked against the model built from a copy of its config (from_pretrained copied it too).
+        _record_ep_replicas(
+            model,
+            ep_plan,
+            lambda: build_meta_causal_lm(
+                ckpt_path,
+                trust_remote_code,
+                None,
+                copy.deepcopy(hf_config),
+                auto_class=loader,
+                include_buffers=True,
+            ),
+        )
         # The routed-expert containers, from the plan that drove the sharding.
         expert_modules = _routed_expert_modules(model, ep_plan)
         if not expert_modules:

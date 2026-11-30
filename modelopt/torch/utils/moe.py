@@ -158,8 +158,8 @@ def _modules_named_by(model: "nn.Module", keys: "set[str]") -> "dict[str, nn.Mod
 
 
 # Where the expert-parallel load records, on each module it replicated whole under the routed
-# experts, its tensors' ``{name: shape}``: the export writes a plain tensor under the experts from a
-# single rank only with that record.
+# experts, its tensors at their definition's full shape as ``{name: shape}``: the export writes a
+# plain tensor under the experts from a single rank only with that record.
 EP_REPLICAS_ATTR = "_modelopt_ep_replicas"
 
 
