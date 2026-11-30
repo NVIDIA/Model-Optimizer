@@ -1702,7 +1702,9 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_warning_formats_a_w
 
 @pytest.mark.usefixtures("check_at_the_first_named_entry")
 @pytest.mark.parametrize("trigger", ["0.output_quantizer", "[0].output_quantizer"])
-def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_warning_handler_shares_a_layer(trigger):
+def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_warning_handler_shares_a_layer(
+    trigger,
+):
     """A named entry acts as its wildcard does when a warning handler, run for a list config shorter
     than a SequentialQuantizer, shares a layer: whether a named or a wildcard entry warns."""
 
