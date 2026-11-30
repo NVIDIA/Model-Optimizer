@@ -2686,6 +2686,30 @@ def _test_ggml_rc0_pins_under_bridge_lora(tmp_path, rank, size):
         assert torch.equal(saved.view_as(pin).cpu(), pin.cpu()), name
 
 
+def _test_compact_restore_agreements(rank, size):
+    mcore_dist_checkpointing = sys.modules[restore_sharded_modelopt_state.__module__]
+    check_pins_held = mcore_dist_checkpointing._check_pins_held
+    agree_layouts = mcore_dist_checkpointing._agree_layouts
+    # Over 2,040 pinned modules, held alternately by the two ranks: then one held by none.
+    pinned = sorted(f"decoder.layers.{i}.mlp.experts.experts.{i}.linear_fc1" for i in range(3000))
+    held = {key for i, key in enumerate(pinned) if i % size == rank}
+    check_pins_held(pinned, held)
+    with pytest.raises(ValueError, match=re.escape(f"pins for {pinned[-1]},")):
+        check_pins_held(pinned, held - {pinned[-1]})
+    # Layouts of shared objects that agree, with objects one rank holds; then a skipped read on
+    # rank 1 of an object rank 0 read a layout for.
+    layouts = {f"layer.{i}._extra_state@(0,)": i % 3 == 0 for i in range(5000)}
+    layouts.update({f"rank{rank}.{i}._extra_state@(0,)": None for i in range(100)})
+    agree_layouts(layouts)
+    with pytest.raises(ValueError, match=r"layer\.7\._extra_state@\(0,\) reads differently"):
+        agree_layouts({**layouts, "layer.7._extra_state@(0,)": None if rank else False})
+
+
+def test_compact_restore_agreements(dist_workers_size_2):
+    """Pin coverage and layout agreements over thousands of modules, through the real collectives."""
+    dist_workers_size_2.run(_test_compact_restore_agreements)
+
+
 @pytest.mark.parametrize(
     "case",
     [

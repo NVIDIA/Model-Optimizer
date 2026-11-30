@@ -269,7 +269,7 @@ def _load_extra_state_from_sharded_checkpoint(
                 return None
             return getattr(module, "_legacy_ggml_pin_layout", False)
 
-        # The layout each module read, for _peers_agree: also one whose state this rank lacks.
+        # The layout each module read, for _agree_layouts: also one whose state this rank lacks.
         return {
             _checkpoint_object(shard): read(name, module)
             for name, module in model.named_modules()
@@ -293,7 +293,13 @@ def _load_extra_state_from_sharded_checkpoint(
     # stage without that module), and forgets the layouts its modules read before that, so no
     # rank's next save plans differently.
     try:
-        dist.all_reduce("ModelOpt's per-module state", set_extra_state, combine=_peers_agree)
+        layouts: dict[str, Any] = {}
+        dist.all_reduce(
+            "ModelOpt's per-module state",
+            lambda: layouts.update(set_extra_state()),
+            combine=lambda _: None,
+        )
+        _agree_layouts(layouts)
     except BaseException:
         _forget_checkpoint_layout(model)
         raise
@@ -325,6 +331,60 @@ def _peers_agree(results: list[dict[str, Any]]) -> None:
                     f"The checkpoint's state for {module} reads differently on different ranks "
                     f"({seen[module]} and {read}): its saved state is inconsistent."
                 )
+
+
+_LAYOUT_BUCKETS = 1 << 16
+_NOT_HELD = torch.iinfo(torch.int64).max
+
+
+def _digest64(text: str) -> int:
+    """A stable 56-bit digest of ``text`` (below ``_NOT_HELD``)."""
+    return int.from_bytes(hashlib.sha256(text.encode()).digest()[:7], "big")
+
+
+def _reduction_device() -> torch.device:
+    """Where this run's process group reduces tensors (NCCL's on this rank's GPU)."""
+    if torch.distributed.get_backend() == "nccl":
+        return torch.device("cuda", torch.cuda.current_device())
+    return torch.device("cpu")
+
+
+def _agree_layouts(layouts: dict[str, Any]) -> None:
+    """Raise on every rank unless every rank holding a checkpoint object read its layout alike.
+
+    ``layouts`` maps this rank's checkpoint objects to the layout it read (``None`` for a skipped
+    read). The ranks reduce each object's layout digest, by a bucket of its name, to a minimum and a
+    maximum; only objects in a bucket where those differ (a disagreement, or a name collision) have
+    their names and layouts gathered, for :func:`_peers_agree` to check and name.
+    """
+    low = torch.full((_LAYOUT_BUCKETS,), _NOT_HELD, dtype=torch.int64)
+    high = torch.full((_LAYOUT_BUCKETS,), -1, dtype=torch.int64)
+    buckets = {obj: _digest64(obj) % _LAYOUT_BUCKETS for obj in layouts}
+    lows: dict[int, int] = {}
+    highs: dict[int, int] = {}
+    for obj, layout in layouts.items():
+        bucket, code = buckets[obj], _digest64(repr(layout))
+        lows[bucket] = min(lows.get(bucket, code), code)
+        highs[bucket] = max(highs.get(bucket, code), code)
+    if lows:
+        low[list(lows)] = torch.tensor(list(lows.values()), dtype=torch.int64)
+        high[list(highs)] = torch.tensor(list(highs.values()), dtype=torch.int64)
+    if dist.is_distributed_run():
+        low, high = low.to(_reduction_device()), high.to(_reduction_device())
+        torch.distributed.all_reduce(low, op=torch.distributed.ReduceOp.MIN)
+        torch.distributed.all_reduce(high, op=torch.distributed.ReduceOp.MAX)
+    suspect = set(((low != _NOT_HELD) & (low != high)).nonzero().flatten().tolist())
+    if suspect:  # alike on every rank
+
+        def checked(results: list[dict[str, Any]]) -> dict[str, Any]:
+            _peers_agree(results)
+            return {}
+
+        dist.all_reduce(
+            "Checkpoint objects whose layouts may differ",
+            lambda: {obj: layout for obj, layout in layouts.items() if buckets[obj] in suspect},
+            combine=checked,
+        )
 
 
 def _is_zip(extra_state) -> bool:
@@ -410,27 +470,19 @@ def _pinned_module_keys(
 def _check_pins_held(pinned: list[str], held: set[str]) -> None:
     """Raise on every rank if a pinned module is held on no rank (e.g. a layer the model lacks).
 
-    Each rank sends which of the agreed (sorted) ``pinned`` it holds, as a bitmask.
+    The ranks reduce, by maximum, one byte per entry of the agreed (sorted) ``pinned``: held or not.
     """
     if not pinned:
         return
-
-    def held_somewhere(masks: list[int]) -> int:
-        anywhere = 0
-        for mask in masks:
-            anywhere |= mask
-        if missing := [key for i, key in enumerate(pinned) if not anywhere >> i & 1]:
-            raise ValueError(
-                f"This checkpoint has GGML pins for {', '.join(missing)}, which no module of this "
-                "model holds on any rank (e.g. it has fewer layers), so they wouldn't load."
-            )
-        return anywhere
-
-    dist.all_reduce(
-        "Where the checkpoint's GGML pins load",
-        lambda: sum(1 << i for i, key in enumerate(pinned) if key in held),
-        held_somewhere,
-    )
+    mask = torch.tensor([key in held for key in pinned], dtype=torch.uint8)
+    if dist.is_distributed_run():
+        mask = mask.to(_reduction_device())
+        torch.distributed.all_reduce(mask, op=torch.distributed.ReduceOp.MAX)
+    if missing := [key for key, anywhere in zip(pinned, mask.tolist()) if not anywhere]:
+        raise ValueError(
+            f"This checkpoint has GGML pins for {', '.join(missing)}, which no module of this "
+            "model holds on any rank (e.g. it has fewer layers), so they wouldn't load."
+        )
 
 
 def _read_checkpoint_layout(
@@ -534,7 +586,13 @@ def _read_checkpoint_layout(
     # Every rank decodes and checks every model first, so a failure on any rank (or peers that read
     # a module's layout differently) leaves every module's layout as it was, and no rank enters the
     # weight load alone.
-    dist.all_reduce("ModelOpt's per-module state", check_layouts, combine=_peers_agree)
+    layouts: dict[str, Any] = {}
+    dist.all_reduce(
+        "ModelOpt's per-module state",
+        lambda: layouts.update(check_layouts()),
+        combine=lambda _: None,
+    )
+    _agree_layouts(layouts)
     _check_pins_held(pinned_order, held)
     # This checkpoint's layout replaces any earlier one, also in modules it holds no state for.
     for model in models:
