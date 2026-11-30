@@ -545,13 +545,20 @@ def test_checkpoint_export_paths_for_all_iterations(tmp_path: Path):
 
 
 def _check_student_state_agreed(rank, size):
+    args = SimpleNamespace(
+        student_hf_path="hf", student_megatron_path="ckpt", document_boundaries=False
+    )
+    built = AssertionError("built a provider")
     with (
+        patch.object(distill, "ensure_local_checkpoint", lambda path: (None, path)),
         patch.object(distill, "has_modelopt_state", lambda _: rank == 0),
+        patch.object(distill, "use_moe_grouped_gemm", side_effect=built),
+        patch.object(distill.AutoBridge, "from_hf_pretrained", side_effect=built),
         pytest.raises(ValueError, match="disagree"),
     ):
-        distill._student_has_modelopt_state(SimpleNamespace(student_megatron_path="ckpt"))
+        distill.main(args)
 
 
 def test_student_modelopt_state_is_agreed_on_every_rank():
-    """Ranks whose probes of the student's ModelOpt state disagree all raise, before any builds."""
+    """Ranks whose student-state probes disagree raise in main() before building a provider."""
     spawn_multiprocess_job(2, _check_student_state_agreed)

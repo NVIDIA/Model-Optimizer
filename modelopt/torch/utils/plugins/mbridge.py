@@ -310,6 +310,26 @@ def _alike(label: str, fn):
     return dist.all_reduce(label, fn, combine=alike)
 
 
+def _resolved_alike(label: str, megatron_path: str, ckpt_step: int | None = None) -> str:
+    """The checkpoint Megatron-Bridge resolves at ``megatron_path``, the same on every rank.
+
+    Resolved outside :func:`_alike`'s gather: Megatron-Bridge reads a tracker file's iteration with
+    its own all-reduce. A failure there is then raised on every rank by the agreement.
+    """
+    resolved: list[Any] = []
+    try:
+        resolved.append(_get_modelopt_checkpoint_path(megatron_path, ckpt_step))
+    except Exception as e:
+        resolved.append(e)
+
+    def agreed() -> str:
+        if isinstance(resolved[0], Exception):
+            raise resolved[0]
+        return resolved[0]
+
+    return _alike(label, agreed)
+
+
 def read_megatron_checkpoint_layout(
     model: list[MegatronModule], megatron_path: str, ckpt_step: int | None = None
 ) -> None:
@@ -325,16 +345,14 @@ def read_megatron_checkpoint_layout(
     checkpoint's layout, alike on every rank (a 0.49.0rc0 checkpoint's thus loads at the TP size it
     was saved at). Does nothing if Megatron-Bridge wouldn't resume from ``megatron_path``.
     """
-    checkpoint_path = _alike(
-        f"Which checkpoint at {megatron_path} to read the layout of",
-        lambda: (
-            _get_modelopt_checkpoint_path(megatron_path, ckpt_step)
-            if checkpoint_exists(megatron_path)
-            else None
-        ),
-    )
-    if checkpoint_path is None:
+    if not _alike(
+        f"Whether {megatron_path} has a checkpoint to resume",
+        lambda: checkpoint_exists(megatron_path),
+    ):
         return
+    checkpoint_path = _resolved_alike(
+        f"Which checkpoint at {megatron_path} to read the layout of", megatron_path, ckpt_step
+    )
     # Read on every rank, also where no VLM wrapper asks: the read is collective.
     if _language_model_only(model, _checkpoint_keys(checkpoint_path)):
         model = [get_language_model(m)[0] for m in unwrap_model(model)]
@@ -359,10 +377,7 @@ def load_modelopt_megatron_checkpoint(
         know where it landed.
     """
     # _load_model_weights_from_checkpoint does not resolve the latest iter_* directory, so resolve it explicitly
-    checkpoint_path = _alike(
-        f"Which checkpoint at {megatron_path} to load",
-        lambda: _get_modelopt_checkpoint_path(megatron_path),
-    )
+    checkpoint_path = _resolved_alike(f"Which checkpoint at {megatron_path} to load", megatron_path)
 
     # ``distill.py`` distills a VLM's language model only: load such a checkpoint into it.
     checkpoint_keys = _checkpoint_keys(checkpoint_path)

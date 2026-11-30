@@ -34,6 +34,7 @@ from megatron.core.transformer.module import Float16Module
 import modelopt
 import modelopt.torch.opt as mto
 import modelopt.torch.utils.distributed as dist
+from modelopt.torch.opt.conversion import _validate_modelopt_state
 from modelopt.torch.utils import safe_load
 from modelopt.torch.utils.network import SUPPORTED_WRAPPERS
 
@@ -560,8 +561,11 @@ def restore_sharded_modelopt_state(
             read.append(safe_load(legacy_common_path))
         else:
             read.append(dist_checkpointing.load_common_state_dict(modelopt_checkpoint_name))
-        # The modes and their configs (plain values; their metadata may hold objects).
-        return repr([(m, state.get("config")) for m, state in read[0]["modelopt_state_dict"]])
+        # Its schema, then its version, modes and their configs (plain values; their metadata may
+        # hold objects): a sidecar that a rank finds malformed raises here, on every rank.
+        _validate_modelopt_state(read[0])
+        modes = [(m, state.get("config")) for m, state in read[0]["modelopt_state_dict"]]
+        return repr((read[0]["modelopt_version"], modes))
 
     def read_alike(modes: list[str | None]) -> str | None:
         if any(m != modes[0] for m in modes):
@@ -588,12 +592,18 @@ def restore_sharded_modelopt_state(
     #
     # Every rank replays the same modes (agreed above), so a failure is usually alike on every rank;
     # one that fails on one rank only still raises on every rank before the extra-state load.
+    # Collectives the modes defer (e.g. QuantLoRA's adapter broadcasts) run once every rank did.
     restored: list[torch.nn.Module] = []
-    dist.all_reduce(
-        "Restoring ModelOpt's modes",
-        lambda: restored.append(mto.restore_from_modelopt_state(model[0], common_modelopt_state)),
-        combine=lambda _: None,
-    )
+    with dist.deferring_collectives() as deferred:
+        dist.all_reduce(
+            "Restoring ModelOpt's modes",
+            lambda: restored.append(
+                mto.restore_from_modelopt_state(model[0], common_modelopt_state)
+            ),
+            combine=lambda _: None,
+        )
+    for collective in deferred:
+        collective()
     model[0] = restored[0]
 
     _load_extra_state_from_sharded_checkpoint(model[0], checkpoint_name, prefix, metadata=metadata)

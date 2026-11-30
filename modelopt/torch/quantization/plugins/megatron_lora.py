@@ -15,6 +15,8 @@
 
 """Tensor-parallel adapters and distributed checkpointing for Megatron LoRA-QAT/QAD."""
 
+from functools import partial
+
 import torch
 from megatron.core.extensions.transformer_engine import (
     TEColumnParallelLinear,
@@ -28,6 +30,7 @@ from megatron.core.transformer.transformer_block import TransformerBlock
 from megatron.core.transformer.utils import make_sharded_tensors_for_checkpoint
 from megatron.core.utils import WrappedTensor
 
+from ...utils.distributed import run_or_defer
 from ..lora import QuantLoRAInputRegistry, QuantLoRARegistry, _QuantLoRAInput, _QuantLoRALinear
 from ..nn import QuantModuleRegistry
 from .megatron import _QuantMegatronMLP
@@ -82,10 +85,14 @@ class _MegatronQuantLoRALinear(_QuantLoRALinear):
                 with get_cuda_rng_tracker().fork():
                     torch.nn.init.kaiming_uniform_(self.lora_A, a=5**0.5)
             if not self._is_row_parallel:
-                torch.distributed.broadcast(
-                    self.lora_A.data,
-                    src=torch.distributed.get_global_rank(self.lora_tp_group, 0),
-                    group=self.lora_tp_group,
+                # Deferred while restoring a checkpoint, until every rank prepared its adapters.
+                run_or_defer(
+                    partial(
+                        torch.distributed.broadcast,
+                        self.lora_A.data,
+                        src=torch.distributed.get_global_rank(self.lora_tp_group, 0),
+                        group=self.lora_tp_group,
+                    )
                 )
 
     @staticmethod

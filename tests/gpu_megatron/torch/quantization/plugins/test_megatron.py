@@ -83,6 +83,7 @@ from modelopt.torch.opt.plugins.mcore_dist_checkpointing import (
 )
 from modelopt.torch.quantization.algorithms import QuantRecipe, _AutoQuantizeBaseSearcher
 from modelopt.torch.quantization.ggml.common import PINNED_IMPORTANCE_PREFIX, PINNED_PAYLOAD_PREFIX
+from modelopt.torch.quantization.lora import _QuantLoRALinear
 from modelopt.torch.quantization.nn import QuantModuleRegistry, SequentialQuantizer, TensorQuantizer
 from modelopt.torch.quantization.nn.modules.quant_linear import RealQuantLinear
 from modelopt.torch.quantization.plugins.megatron import (
@@ -2153,14 +2154,22 @@ def _test_shared_expert_checkpoint_from_before_its_registration(tmp_path, rank, 
     params = dict(target.named_parameters())
     for name, param in expected.items():
         assert torch.equal(params[name], param), name
-    # A sidecar that rank 0 alone can't read raises on every rank before any restores its modes
-    # (QuantLoRA's adapters broadcast across the TP group as they are restored).
+    # QuantLoRA's adapters broadcast across the TP group as they are restored. A sidecar that rank 0
+    # alone can't read, or reads without its version, raises on every rank before any restores its
+    # modes; so do adapters that rank 0 alone fails to prepare, before any broadcasts.
     load_common = dist_checkpointing.load_common_state_dict
-    with (
-        patch.object(dist_checkpointing, "load_common_state_dict", _failing_on_rank_0(load_common)),
-        pytest.raises(RuntimeError, match="rank 0"),
-    ):
-        restore_sharded_modelopt_state([create_model()], tmp_path)
+
+    def unversioned(*args, **kwargs):
+        state = load_common(*args, **kwargs)
+        return {k: v for k, v in state.items() if k != "modelopt_version" or rank}
+
+    for target, name, fn, match in [
+        (dist_checkpointing, "load_common_state_dict", _failing_on_rank_0(load_common), "rank 0"),
+        (dist_checkpointing, "load_common_state_dict", unversioned, "modelopt_version"),
+        (_QuantLoRALinear, "_setup", _failing_on_rank_0(_QuantLoRALinear._setup), "rank 0"),
+    ]:
+        with patch.object(target, name, fn), pytest.raises((ValueError, RuntimeError), match=match):
+            restore_sharded_modelopt_state([create_model()], tmp_path)
     # Planned without singleton_local_shards, its weight keeps Megatron's own (unsuffixed) key.
     shared = target.decoder.layers[0].mlp.shared_experts
     fc1 = shared.sharded_state_dict("x.", metadata={"singleton_local_shards": False})

@@ -55,6 +55,7 @@ __all__ = [
     "backend",
     "barrier",
     "broadcast_from",
+    "deferring_collectives",
     "distributed_forward_loop",
     "distributed_run",
     "distribution_plan",
@@ -71,6 +72,7 @@ __all__ = [
     "rank",
     "recorded_distribution_plan",
     "reinstall_a2a_forwards",
+    "run_or_defer",
     "set_distribution_plan",
     "shard_dataloader",
     "size",
@@ -623,6 +625,32 @@ def all_reduce(label: str, fn: Callable[[], _V], combine: Callable[[list[_V]], _
     # Every rank's value is loaded from what it sent, this rank's too, so the result shares nothing
     # with the callers'.
     return combine([_decoded(rank_payload) for _, rank_payload, _ in gathered])
+
+
+_deferred_collectives: list[Callable[[], Any]] | None = None
+
+
+@contextmanager
+def deferring_collectives() -> Iterator[list[Callable[[], Any]]]:
+    """Collect the collectives :func:`run_or_defer` gets in the block, for the caller to run later.
+
+    E.g. once :func:`all_reduce` agrees the block succeeded on every rank, so no rank waits in one
+    for a peer that failed before reaching it.
+    """
+    global _deferred_collectives
+    outer, _deferred_collectives = _deferred_collectives, []
+    try:
+        yield _deferred_collectives
+    finally:
+        _deferred_collectives = outer
+
+
+def run_or_defer(collective: Callable[[], Any]) -> None:
+    """Run ``collective`` now, or inside :func:`deferring_collectives` when its caller runs them."""
+    if _deferred_collectives is None:
+        collective()
+    else:
+        _deferred_collectives.append(collective)
 
 
 @dataclass(frozen=True)
