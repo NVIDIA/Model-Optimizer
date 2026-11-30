@@ -1986,6 +1986,34 @@ def _test_fsdp2_resumes_a_layout_recording_no_weight_layouts(rank, size, directo
     assert resumed["candidate_stats"] == searched["candidate_stats"]
 
 
+def _test_fsdp2_folds_a_selected_smoothquant_format(rank, size):
+    torch.manual_seed(0)
+    model = SimpleLinear()
+    fully_shard(model, mesh=init_device_mesh("cpu", (size,)))
+    torch.manual_seed(rank)
+    with bounded_collectives():
+        _, state = mtq.auto_quantize(
+            model,
+            constraints={"effective_bits": 8.0},  # INT8 SmoothQuant everywhere: nothing fits else
+            quantization_formats=[mtq.INT8_SMOOTHQUANT_CFG],
+            data_loader=[SimpleLinear.get_input() for _ in range(size)],
+            forward_step=lambda model, batch: model(batch),
+            loss_func=lambda output, _: output.sum(),
+            num_calib_steps=size,
+            num_score_steps=size,
+        )
+    assert state["best"]["is_satisfied"]
+    for name, module in model.named_modules():
+        if name.endswith("weight_quantizer"):  # its scale folded into the weight
+            assert getattr(module, "_pre_quant_scale", None) is None, name
+
+
+def test_fsdp2_folds_a_selected_smoothquant_format(cpu_dist_workers):
+    """A SmoothQuant format the search selects is folded into each FSDP2-sharded weight, whole only
+    in its weight-access window."""
+    cpu_dist_workers.run(_test_fsdp2_folds_a_selected_smoothquant_format)
+
+
 def test_fsdp2_resumes_a_layout_recording_no_weight_layouts(cpu_dist_workers, tmp_path):
     """FSDP2's own shards hold calibration every rank shares, so a checkpoint recording no weight
     layouts for them resumes, with no forward."""
@@ -2402,7 +2430,7 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
     # size sharded on its second dim over the same mesh; or both ranks holding two layers' expert
     # projections over two communicators of the same ranks, the other way round or alike with the
     # layers registered in another order on rank 1; or rank 1 registering a layer's experts before
-    # its attention.
+    # its attention; or rank 0 syncing an attention over another communicator of the same ranks.
     own_group = torch.distributed.new_group(ranks=[0]) if fault == "own_ep_group" else None
     fault_groups = []
 
@@ -2417,6 +2445,7 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
         "expert_over_another_communicator": another_communicator,
         "experts_over_swapped_communicators": lambda: [another_communicator() for _ in range(2)],
         "experts_in_another_order": lambda: [another_communicator() for _ in range(2)],
+        "dense_over_another_communicator": another_communicator,
     }.get(fault, lambda: None)()
     experts = model.model.layers[0].mlp.experts
 
@@ -2438,6 +2467,9 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
             layers = list(model.model.layers._modules.items())
             model.model.layers._modules.clear()
             model.model.layers._modules.update(reversed(layers))
+    elif fault == "dense_over_another_communicator":
+        if rank == 0:  # its attention's data-parallel group, the same ranks on another communicator
+            model.model.layers[0].self_attn._parallel_state = ParallelState(fault_groups[-1])
     elif fault == "dense_and_experts_in_another_order":
         if rank == 1:  # a layer's experts registered before its attention
             children = model.model.layers[0]._modules
@@ -2515,6 +2547,7 @@ def _test_search_refused_on_one_rank(rank, size, method, fault):
         "experts_over_swapped_communicators",
         "experts_in_another_order",
         "dense_and_experts_in_another_order",
+        "dense_over_another_communicator",
         "no_plan",
         "own_ep_group",
         "expert_on_another_dim",
@@ -2528,8 +2561,9 @@ def test_expert_parallel_search_refused_on_one_rank_raises_on_every_rank(
     order or over another communicator, holds an expert projection on another communicator, records
     no plan, whose experts name other groups, or whose experts are sharded on another dim, and ranks
     holding two layers' expert projections over two communicators the other way round, or alike
-    but registered in another order, and a rank registering a layer's experts before its attention,
-    fail the weight search on every rank before any converts its model."""
+    but registered in another order, and a rank registering a layer's experts before its attention
+    or syncing an attention over another communicator, fail the weight search on every rank before
+    any converts its model."""
     transformers = pytest.importorskip("transformers")
     if Version(transformers.__version__) < Version("5.16"):
         pytest.skip("transformers' expert-parallel load shards the experts as DTensors from 5.16")
@@ -2542,8 +2576,8 @@ def test_a_row_of_ranks_recording_no_plan_is_refused():
     refuses the row. With the plan on every rank, each row on a communicator of its own passes."""
     experts = "model.layers.0.mlp.experts"
     rows = [
-        ([0, 1], "1", "one order", {f"{experts}.gate_up_proj": "1"}),
-        ([2, 3], "2", "one order", {f"{experts}.gate_up_proj": "2"}),
+        ([0, 1], "1", "one order", {f"{experts}.gate_up_proj": "1"}, {}),
+        ([2, 3], "2", "one order", {f"{experts}.gate_up_proj": "2"}, {}),
     ]
     setups = [((4, 2, "replicate"), rows[rank // 2]) for rank in range(4)]
     model_quant._refuse_unlike_meshes(setups)
@@ -2559,7 +2593,7 @@ def test_a_row_of_ranks_walking_its_experts_otherwise_is_refused():
 
     def row(ranks, communicator, order):
         weights = {f"{name}.gate_up_proj": communicator for name in order}
-        return ranks, communicator, "\n".join(order), weights
+        return ranks, communicator, "\n".join(order), weights, {}
 
     plan = (4, 2, "replicate")
     first, second = row([0, 1], "1", experts), row([2, 3], "2", experts[::-1])

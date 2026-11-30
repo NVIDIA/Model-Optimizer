@@ -78,7 +78,7 @@ from .conversion import set_quantizer_by_cfg
 from .ggml import GGML_FORMAT_REGISTRY
 from .ggml.common import PIN_OVERRIDES_WEIGHT, drop_search_scales
 from .nn import QuantLinearConvBase, QuantModule, SequentialQuantizer, TensorQuantizer
-from .utils import is_quantized_linear
+from .utils import enable_weight_access_and_writeback, is_quantized_linear, module_name_maps
 from .utils.core_utils import _fsdp2_sharded_alone, _group_ranks
 
 
@@ -559,13 +559,16 @@ class QuantRecipe(CustomHPType):
     def fold_pqs_to_weights(model):
         """Fold the pre_quant_scale in weight_quantizers to weights."""
         model_calib._ENABLE_FOLDING_PQS_TO_WEIGHTS = True
+        names = module_name_maps(model)
         for name, module in model.named_modules():
             if is_quantized_linear(module):
                 with SequentialQuantizer.convert_to_single_quantizer(module):
                     if module.weight_quantizer.pre_quant_scale is not None:
                         weight_pqs = module.weight_quantizer.pre_quant_scale
                         delattr(module.weight_quantizer, "_pre_quant_scale")
-                        model_calib._apply_weight_pre_quant_scale(module, weight_pqs)
+                        # An FSDP2 shard or an offloaded weight is whole only in this window.
+                        with enable_weight_access_and_writeback(module, model, names):
+                            model_calib._apply_weight_pre_quant_scale(module, weight_pqs)
 
 
 class QuantRecipeHparam(Hparam):
