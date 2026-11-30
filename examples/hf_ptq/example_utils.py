@@ -26,10 +26,8 @@ from pathlib import Path
 from typing import Any
 
 import torch
-import transformers
 from autoquant_utils import _auto_quantize_hands_scores_between_runs
 from cast_mxfp4_to_nvfp4 import force_weight_quantizers_static
-from packaging.version import Version
 from transformers import AutoConfig
 
 from modelopt.recipe import load_recipe
@@ -189,20 +187,20 @@ def resolve_distribution(args) -> tuple[DistributionPlan, Any]:
     )
     if (
         plan.is_expert_parallel
-        and Version(transformers.__version__) >= Version("5.16")
         # A weight search calibrates the recipe's fixed stage with its candidates. Before a KV-cache
         # search, whose candidates use max, that stage runs as PTQ, like a PTQ recipe.
         and search is not None
         and search.constraints.cost_model != "kv_cache"
         and _calibration_methods(args) & {"gptq", "imatrix"}
     ):
-        # Before the load, rather than where the search refuses the experts' DTensors after it.
+        # Before the load, rather than where the search refuses the experts' shards after it.
         raise NotImplementedError(
             f"{plan!r}: GPTQ or imatrix calibration in the weight search rewrites the weights it "
-            "searches, and an expert-parallel load from transformers 5.16 holds the routed experts' "
-            "weights as DTensors. Before the load, hf_ptq cannot tell which weights a candidate rewrites, so "
-            "it refuses any. Run GPTQ with MODELOPT_EP_DEGREE=1 MODELOPT_FSDP_SIZE=1 if the whole "
-            "model fits on each GPU, and imatrix, or a model that does not fit, in a single process."
+            "searches, and an expert-parallel load shards the routed experts' weights over the "
+            "ranks, which the search does not rewrite. Before the load, hf_ptq cannot tell which "
+            "weights a candidate rewrites, so it refuses any. Run GPTQ with MODELOPT_EP_DEGREE=1 "
+            "MODELOPT_FSDP_SIZE=1 if the whole model fits on each GPU, and imatrix, or a model that "
+            "does not fit, in a single process."
         )
     if plan.world_size > 1 and not args.use_fsdp2 and "lsq" in _calibration_methods(args):
         # Its scale calibration is the algorithm it runs first, synced or refused as that one is,
