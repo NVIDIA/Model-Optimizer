@@ -47,7 +47,7 @@ Changelog
 
 **Backward Breaking Changes**
 
-- A gated MLP's GGML pins saved by 0.49.0rc0 load only at the tensor-parallel size they were saved at, and with Megatron-Bridge's or Megatron-LM's own loaders only into a model that isn't quantized yet. Saving such a checkpoint again with this version lifts both restrictions; the GGML reshard limits under Bug Fixes still apply.
+- A gated MLP's GGML pins saved by 0.49.0rc0 load only at the tensor-parallel size they were saved at, and with Megatron-Bridge's or Megatron-LM's own loaders only into a model that isn't quantized yet, unless ``read_megatron_checkpoint_layout`` is called immediately before. Saving such a checkpoint again with this version lifts both restrictions; the GGML reshard limits under Bug Fixes still apply.
 
 **Deprecations**
 
