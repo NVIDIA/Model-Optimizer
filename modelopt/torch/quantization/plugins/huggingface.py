@@ -807,17 +807,11 @@ class _QuantFusedExperts(_QuantFunctionalMixin):
     kernel) backends are not intercepted; ``normalize_experts_impl_on_the_fly``
     redirects them to ``grouped_mm`` before calibration.
 
-    A non-gated layout (a single ``up_proj``) is handled by a subclass that overrides the
+    A non-gated layout (a single ``up_proj``) is read from each instance through the
     ``_first_proj_attr`` / ``_is_gated`` hooks below; each layout names the
     first-projection quantizers after its backing parameter.
     """
 
-    # Name of the 3-D weight parameter feeding the first ``F.linear`` per expert.
-    # Gated experts fuse gate+up into ``gate_up_proj``; non-gated experts use a
-    # single ``up_proj``, which their subclass names here.
-    _first_proj_attr = "gate_up_proj"
-    # Whether the first projection packs a gate half that must be split on export.
-    _is_gated = True
     # Under expert parallelism each rank's experts see only the tokens routed to them, so calibration
     # shares the layer's input amax over the expert-parallel group (see max_calibrate).
     _share_input_amax_across_ep = True
@@ -837,6 +831,22 @@ class _QuantFusedExperts(_QuantFunctionalMixin):
                 f"{cls.__name__} overrides get_expert_weight, which the grouped_mm forward bypasses; "
                 "set _eager_only = True so that its models calibrate on the eager forward."
             )
+
+    @property
+    def _first_proj_attr(self) -> str:
+        """The 3-D weight feeding each expert's first ``F.linear``: ``gate_up_proj`` or ``up_proj``.
+
+        Read from the instance, not the class: the registry keeps one wrapper per class, and a class
+        may build either layout. Recorded at setup, as export later removes the fused weights.
+        """
+        return (
+            self.__dict__.get("_fused_first_proj_attr") or _fused_first_proj(self) or "gate_up_proj"
+        )
+
+    @property
+    def _is_gated(self) -> bool:
+        """Whether the first projection packs a gate half that must be split on export."""
+        return self._first_proj_attr == "gate_up_proj"
 
     @property
     def _first_proj_input_quantizer_attr(self) -> str:
@@ -884,6 +894,7 @@ class _QuantFusedExperts(_QuantFunctionalMixin):
                 f"{type(self).__name__} quantizes expert weights stored (num_experts, out_dim, "
                 "in_dim), but these experts are marked is_transposed."
             )
+        self._fused_first_proj_attr = self._first_proj_attr
         n = self.num_experts
         setattr(self, self._first_proj_input_quantizer_attr, TensorQuantizer())
         setattr(
@@ -1205,18 +1216,6 @@ class _QuantFusedExperts(_QuantFunctionalMixin):
         for weight_slice, q in self.iter_weights_for_calibration():
             if isinstance(q, TensorQuantizer) and q.fake_quant:
                 self._fold_weight_quantizer(q, (weight_slice,), keep_attrs)
-
-
-class _QuantNonGatedFusedExperts(_QuantFusedExperts):
-    """Non-gated fused MoE experts, ``down_proj(act_fn(up_proj(x)))``, with a 3-D ``up_proj``.
-
-    Only the first projection's name differs from :class:`_QuantFusedExperts`: its per-expert weight
-    quantizers and shared input quantizer live under ``up_proj_*``, exported whole rather than split
-    into gate and up halves.
-    """
-
-    _first_proj_attr = "up_proj"
-    _is_gated = False
 
 
 class _QuantFP8Experts(_QuantFusedExperts):
@@ -1640,22 +1639,25 @@ def _fused_experts_wrapper(module):
     calls, so modules with a custom gated activation (e.g. ``MiniMaxM3VLExperts``)
     are still supported.
     """
-    if not hasattr(module, "num_experts"):
+    if not hasattr(module, "num_experts") or not _is_3d(getattr(module, "down_proj", None)):
         return None
-    down = getattr(module, "down_proj", None)
-    if not isinstance(down, (nn.Parameter, Tensor)) or down.dim() != 3:
-        return None
-    gate_up = getattr(module, "gate_up_proj", None)
-    if isinstance(gate_up, (nn.Parameter, Tensor)) and gate_up.dim() == 3:
-        return _QuantFusedExperts
-    up = getattr(module, "up_proj", None)
+    return _QuantFusedExperts if _fused_first_proj(module) else None
+
+
+def _is_3d(weight) -> bool:
+    return isinstance(weight, (nn.Parameter, Tensor)) and weight.dim() == 3
+
+
+def _fused_first_proj(module) -> str | None:
+    """``gate_up_proj`` for gated fused experts, ``up_proj`` for non-gated ones, else ``None``."""
+    if _is_3d(getattr(module, "gate_up_proj", None)):
+        return "gate_up_proj"
     if (
-        isinstance(up, (nn.Parameter, Tensor))
-        and up.dim() == 3
-        and gate_up is None
+        _is_3d(getattr(module, "up_proj", None))
+        and getattr(module, "gate_up_proj", None) is None
         and getattr(module, "gate_proj", None) is None
     ):
-        return _QuantNonGatedFusedExperts
+        return "up_proj"
     return None
 
 
@@ -1698,13 +1700,14 @@ def register_fused_experts_on_the_fly(model):
         if wrapper is not None and _transposed_experts([module]):
             # `_fused_experts_wrapper` matches on parameter SHAPE only, so it also claims a
             # transposed `(num_experts, in_dim, out_dim)` container. The fused-experts export
-            # (export/moe_utils.py) then splits gate/up by slicing dim 1 at `intermediate_dim`, the
-            # wrong axis for that layout, and writes silently wrong weights. Leave it unquantized.
+            # (export/moe_utils.py) then reads each expert's weight as (out_dim, in_dim) -- for gated
+            # experts it splits gate/up along the wrong axis -- and writes silently wrong weights.
+            # Leave it unquantized.
             warnings.warn(
                 f"Fused MoE experts '{name}' ({mod_type.__name__}) store their weights transposed "
                 "(num_experts, in_dim, out_dim), which the generic _QuantFusedExperts export path "
-                "does not support: it splits gate/up along dim 1, which is the input dim for this "
-                "layout. Leaving them unquantized, so export_hf_checkpoint will refuse their MoE "
+                "does not support: it reads each expert's weight as (out_dim, in_dim). Leaving "
+                "them unquantized, so export_hf_checkpoint will refuse their MoE "
                 "block; such a class needs its own quantized wrapper, as GptOssExperts and "
                 "Llama4TextExperts have."
             )
@@ -1722,19 +1725,33 @@ def _transposed_experts(modules) -> list[str]:
 
     A container may say so (``is_transposed``), and a gated fused-experts one shows it either way:
     stored ``(num_experts, out_dim, in_dim)``, its first projection takes the dim ``down_proj`` puts
-    out, which stored transposed it never does. A non-gated one's shapes agree either way, so only
-    its ``is_transposed`` tells.
+    out, which stored transposed it never does. A non-gated one's shapes agree either way, so its
+    declared ``intermediate_dim`` (or ``intermediate_size``) tells: stored transposed, ``up_proj``
+    takes it in. A non-gated container that declares neither is taken as stored
+    ``(num_experts, out_dim, in_dim)``, as transformers' are.
     """
     return sorted(
         {
             type(module).__name__
             for module in modules
             if getattr(module, "is_transposed", False)
-            or (
-                (wrapper := _fused_experts_wrapper(module)) is not None
-                and getattr(module, wrapper._first_proj_attr).shape[-1] != module.down_proj.shape[1]
-            )
+            or (_fused_experts_wrapper(module) is not None and _stored_transposed(module))
         }
+    )
+
+
+def _stored_transposed(module) -> bool:
+    name = _fused_first_proj(module)
+    if name is None:
+        return False
+    first = getattr(module, name)
+    if first.shape[-1] != module.down_proj.shape[1]:
+        return True
+    intermediate = getattr(module, "intermediate_dim", getattr(module, "intermediate_size", None))
+    return (
+        name == "up_proj"
+        and isinstance(intermediate, int)
+        and first.shape[-1] == intermediate != first.shape[1]
     )
 
 
