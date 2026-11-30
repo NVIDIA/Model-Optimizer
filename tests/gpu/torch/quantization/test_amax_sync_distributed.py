@@ -94,8 +94,8 @@ def _uneven_expert_input_amax_job(rank, size):
 
 def test_expert_input_amax_one_row_lacks_fails_every_row(need_4_gpus, dist_workers):
     """Rank 1's experts got no tokens, so its row refuses sharing their per-channel input amax: every
-    rank raises, not just that row, whose peers in the other rows would wait for it in the sync of
-    the dense layer's amax."""
+    rank raises, not just that row, whose peers in the other row would wait for it in calibration's
+    next collective, the completeness check across the ranks holding the same experts."""
     if dist_workers.world_size % 2:
         pytest.skip("rows of two ranks need an even number of GPUs")
     dist_workers.run(_uneven_expert_input_amax_job)
