@@ -60,6 +60,7 @@ from .algorithms import (
     _plan_signature,
     _refuse_layerwise_dirs,
     _rewrites_weights,
+    _shaped_by_routed_tokens,
     merge_auto_quantize_shards,
 )
 from .algorithms import get_auto_quantize_config as _get_auto_quantize_config
@@ -1017,6 +1018,26 @@ def _auto_quantize_kv_cache(
                 "Distributed KV-cache AutoQuantize supports DP/FSDP2 and EP, not TP."
             )
         _validate_parallel_state(model)
+        # The search's forwards run the routed experts' quantizers a weight search or quantization
+        # left before it: one the number of tokens routing sends them shapes would raise on one rank
+        # alone.
+        for name in _expert_module_names(model) if ep_mesh is not None else ():
+            for child, quantizer in model.get_submodule(name).named_modules():
+                if (
+                    isinstance(quantizer, TensorQuantizer)
+                    and not any(
+                        part.endswith(("weight_quantizer", "weight_quantizers"))
+                        for part in child.split(".")
+                    )
+                    and _shaped_by_routed_tokens(quantizer)
+                ):
+                    raise NotImplementedError(
+                        f"{name}.{child} quantizes the routed experts' inputs with a static scale "
+                        "shaped by the tokens routing sends them, which changes with each batch "
+                        "and rank on an expert-parallel model, and the KV-cache search's forwards "
+                        "run it. Quantize the routed experts' inputs per tensor or in dynamic "
+                        "blocks of a fixed size."
+                    )
         processed_kv_formats.extend(check_arguments())
         return _plan_signature(model), mesh
 
@@ -1314,9 +1335,10 @@ def auto_quantize(
             If the checkpoint file exists, the search state will be restored from it, skipping the
             expensive score estimation step. On several ranks each rank saves and restores a file
             of its own, which a resume needs at the same world size (for the weight search also
-            from the same rank, distribution plan, parallel groups and DTensor weight placements,
-            and for the KV-cache search after one quantized routed experts sharded expert-parallel,
-            from a rank holding the same experts), or every rank refuses it.
+            from the same rank, distribution plan, parallel groups and weight shards, and for the
+            KV-cache search after a weight search or quantization quantized routed experts sharded
+            expert-parallel, from a rank
+            holding the same experts), or every rank refuses it.
             The ranks must search the same layers, with the same arguments, as data, FSDP2 and
             expert parallelism shard them; pipeline-parallel stages, which do not, start over from
             a new path, as the search records no pipeline groups to compare a stage's ranks by. One

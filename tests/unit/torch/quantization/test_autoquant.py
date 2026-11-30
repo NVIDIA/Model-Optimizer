@@ -2411,6 +2411,49 @@ def test_expert_parallel_kv_search_refuses_tensor_parallel_shards(cpu_dist_worke
     cpu_dist_workers.run(_test_kv_search_refuses_tensor_parallel_shards, layout=layout)
 
 
+def _test_kv_search_refuses_token_shaped_expert_quantizers(rank, size):
+    register_torch_a2a()
+    search, forward_step, constraints = _kv_cache_search()
+    model = _sharded_like_the_expert_parallel_load(_tiny_qwen3_moe("torch_a2a"), size)
+    # Static blocks on the experts' inputs, quantized dynamically, which no forward has run yet.
+    blocks = {"num_bits": 8, "block_sizes": {-1: 16}, "type": "dynamic"}
+    mtq.quantize(
+        model,
+        {
+            "quant_cfg": [
+                {"quantizer_name": "*", "enable": False},
+                {"quantizer_name": "*input_quantizer", "cfg": blocks},
+            ],
+            "algorithm": "max",
+        },
+        forward_loop=None,
+    )
+    # Batches whose tokens routing sends each rank's experts in other numbers.
+    generator = torch.Generator().manual_seed(rank)
+    batches = [{"input_ids": torch.randint(0, 64, (2, 8), generator=generator)} for _ in range(2)]
+    with bounded_collectives(), pytest.raises(NotImplementedError, match="shaped by the tokens"):
+        mtq.auto_quantize(
+            model,
+            constraints=constraints,
+            data_loader=batches,
+            forward_step=forward_step,
+            num_calib_steps=2,
+            num_score_steps=1,
+            method="kl_div",
+            **search,
+        )
+
+
+def test_expert_parallel_kv_search_refuses_token_shaped_expert_quantizers(cpu_dist_workers):
+    """The KV-cache search's forwards run the routed experts' quantizers an earlier quantization left:
+    static blocks on their inputs, whose shape the tokens routing sends each rank changes, are
+    refused on every rank before the search runs any forward."""
+    transformers = pytest.importorskip("transformers")
+    if Version(transformers.__version__) < Version("5.16"):
+        pytest.skip("transformers' expert-parallel load shards the experts as DTensors from 5.16")
+    cpu_dist_workers.run(_test_kv_search_refuses_token_shaped_expert_quantizers)
+
+
 def test_a_dtensor_is_whole_over_a_group_its_mesh_holds_or_this_ranks_part():
     assert _whole_over({0, 1, 2, 3}, {0, 1, 2, 3})
     assert _whole_over({0, 1, 2, 3, 4, 5}, {0, 1})  # a mesh beyond the group
