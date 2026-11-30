@@ -38,7 +38,7 @@ import modelopt.torch.quantization as mtq
 import modelopt.torch.quantization.conversion as quant_conversion
 import modelopt.torch.quantization.nn.modules.tensor_quantizer as tensor_quantizer_module
 from modelopt.torch.quantization import QuantModuleRegistry, tensor_quant
-from modelopt.torch.quantization.calib import MaxCalibrator
+from modelopt.torch.quantization.calib import MaxCalibrator, MseCalibrator
 from modelopt.torch.quantization.config import (
     QuantizerAttributeConfig,
     QuantizerCfgEntry,
@@ -1736,12 +1736,13 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_warning_handler_sha
 
 
 @pytest.mark.usefixtures("check_at_the_first_named_entry")
-@pytest.mark.parametrize("target", ["calibrator", "collected-amax"])
+@pytest.mark.parametrize("target", ["calibrator", "collected-amax", "tracked-amax"])
 def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_calibrator_finalizer_shares_a_layer(
     target,
 ):
     """A named entry acts as its wildcard does when configuring a quantizer drops its stock
-    calibrator, or the amax only that calibrator holds, whose finalizer shares a layer."""
+    calibrator, or the amax only that calibrator holds, collected or tracked as the tensor a NumPy
+    array owns, whose finalizer shares a layer."""
 
     def configured(weight_quantizer, sub_quantizer):
         model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
@@ -1751,9 +1752,16 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_calibrator_finalize
             model[1] = model[0]  # named_modules skips the second name
 
         calibrator = model[0].weight_quantizer._calibrator
-        if target == "collected-amax":
+        if target == "tracked-amax":
+            calibrator = model[0].weight_quantizer._calibrator = MaxCalibrator(track_amax=True)
+        if target != "calibrator":
             calibrator.collect(torch.randn(4, 4))
-        held = calibrator if target == "calibrator" else calibrator._calib_amax
+        held = {
+            "calibrator": calibrator,
+            "collected-amax": calibrator._calib_amax,
+            # The tensor the tracked array owns, which nothing else holds.
+            "tracked-amax": getattr(calibrator, "_amaxs", [np.empty(0)])[0].base,
+        }[target]
         finalizer = weakref.finalize(held, share)
         del calibrator, held
         mtq.set_quantizer_by_cfg(
@@ -1765,6 +1773,40 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_calibrator_finalize
         )
         assert not finalizer.alive  # replacing the calibrator ran it
         assert model[1] is model[0]
+        return _quantizer_states(model)
+
+    walked = configured("[0].weight_quantizer", "[1].weight_quantizer")
+    assert configured("0.weight_quantizer", "1.weight_quantizer") == walked
+
+
+@pytest.mark.usefixtures("check_at_the_first_named_entry")
+def test_set_quantizer_by_cfg_hashes_no_class_a_calibrator_holds():
+    """The check reads what a calibrator holds, such as an MSE calibrator's quant_func, without
+    hashing its class, whose metaclass can run code of its own; the full walk never hashes it."""
+    hashes = []
+
+    class Meta(type):
+        def __hash__(cls):
+            hashes.append(cls)
+            return id(cls)
+
+    class QuantFunc(metaclass=Meta):
+        def __call__(self, x, amax):
+            return x
+
+    def configured(weight_quantizer, sub_quantizer):
+        model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
+        model = mtq.quantize(model, mtq.INT8_DEFAULT_CFG, lambda m: m(torch.randn(2, 4)))
+        model[0].weight_quantizer._calibrator = MseCalibrator(torch.ones(1), quant_func=QuantFunc())
+        hashes.clear()
+        mtq.set_quantizer_by_cfg(
+            model,
+            [
+                {"quantizer_name": weight_quantizer, "enable": False},
+                {"quantizer_name": sub_quantizer, "enable": False},
+            ],
+        )
+        assert not hashes
         return _quantizer_states(model)
 
     walked = configured("[0].weight_quantizer", "[1].weight_quantizer")

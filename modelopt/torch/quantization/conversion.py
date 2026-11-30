@@ -25,6 +25,7 @@ from contextlib import contextmanager
 from types import FunctionType
 from typing import Any, cast
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -293,6 +294,7 @@ _PLAIN_TYPE_IDS = frozenset(
     map(id, (type(None), bool, int, float, str, torch.dtype, torch.device, torch.Size))
 )
 _CONTAINER_TYPES = frozenset({dict, list, tuple, set, frozenset, slice})
+_CONTAINER_TYPE_IDS = frozenset(map(id, _CONTAINER_TYPES))
 # A modelopt config's metaclass, pydantic's, whose classes the scan can hash and read without running
 # other code, as it can those of type.
 _CONFIG_METACLASS = type(ModeloptBaseConfig)
@@ -380,9 +382,10 @@ def _slot(obj: Any, name: str) -> Any:
 
 
 def _has_weak_references(objs: list) -> bool:
-    # Whether any of ``objs``, or what a builtin container or a tensor among them holds, such as a
-    # calibrator's collected amax, is weakly referenced: dropping it runs a finalizer that a weak
-    # reference to it keeps.
+    # Whether any of ``objs``, or what a builtin container, a tensor or a NumPy array among them
+    # holds, such as a calibrator's collected or tracked amax, is weakly referenced: dropping it runs
+    # a finalizer that a weak reference to it keeps. Classes are compared by id, as hashing one can
+    # run its metaclass's code.
     stack, seen = list(objs), set()
     while stack:
         obj = stack.pop()
@@ -395,10 +398,14 @@ def _has_weak_references(objs: list) -> bool:
         if kind is dict:
             stack.extend(obj.keys())
             stack.extend(obj.values())
-        elif kind in _CONTAINER_TYPES:
+        elif id(kind) in _CONTAINER_TYPE_IDS:
             stack.extend((obj.start, obj.stop, obj.step) if kind is slice else obj)
         elif kind is torch.Tensor or kind is nn.Parameter:
-            stack.append(_slot(obj, "__dict__"))
+            # A view holds its base, which only the view may hold.
+            stack.extend((_slot(obj, "__dict__"), _slot(obj, "_base")))
+        elif kind is np.ndarray:
+            # What owns its memory, such as the tensor numpy() gives it.
+            stack.append(_slot(obj, "base"))
     return False
 
 
