@@ -1019,9 +1019,9 @@ def _auto_quantize_kv_cache(
             )
         _validate_parallel_state(model)
         # The search's forwards run the routed experts' quantizers a weight search or quantization
-        # left before it: one the number of tokens routing sends them shapes, or a static bias,
-        # which a rank whose experts calibrated on no tokens or at a constant amax never loaded,
-        # would raise on the ranks routing sends tokens alone.
+        # left before it: one the number of tokens routing sends them shapes, or a static bias, which
+        # a constant amax, or quantization without calibration, leaves unloaded, would raise on the
+        # ranks routing sends tokens alone.
         for name in _expert_module_names(model) if ep_mesh is not None else ():
             for child, quantizer in model.get_submodule(name).named_modules():
                 if not isinstance(quantizer, TensorQuantizer) or any(
