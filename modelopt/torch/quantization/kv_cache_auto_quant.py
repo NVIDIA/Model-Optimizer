@@ -585,7 +585,8 @@ def _validate_parallel_state(model: nn.Module) -> None:
     # The expert-parallel plan says which ranks hold the same experts (_validate_distributed_state).
     plan = recorded_distribution_plan(model)
     for module in model.modules():
-        parallel_state = getattr(module, "parallel_state", None)
+        # Where the expert-parallel load seeds it, so a model it has not converted yet is checked too.
+        parallel_state = getattr(module, "_parallel_state", None)
         if parallel_state is None:
             continue
         if parallel_state.tensor_parallel_group.world_size() > 1:
@@ -817,8 +818,9 @@ class AutoQuantizeKVSearcher(BaseSearcher):
             raise error
         if size() == 1:
             return
-        # A rank's file holds the K/V scales and scores every rank shares, and each rank checks the
-        # quantizers before them against its own model, so only the world size must match.
+        # A rank's file holds the K/V scales and scores every rank shares, and the quantizers before
+        # them, which each rank checks against its own model: under expert parallelism its own
+        # experts', so a resume also needs each rank the file of a rank holding the same experts.
         signature["distributed_world_size"] = size()
         # Each rank of an expert-parallel model holds only its own experts' quantizers: those must
         # match across the ranks holding the same experts, and everything else across every rank.

@@ -784,8 +784,8 @@ def test_public_kv_autoquant_rejects_invalid_inputs_before_mutation(
 def test_public_kv_autoquant_rejects_tp_ep_before_forward(monkeypatch, group, message):
     model = get_tiny_llama(num_hidden_layers=1)
     original_types = {name: type(module) for name, module in model.named_modules()}
-    model.parallel_state = ParallelState()
-    monkeypatch.setattr(getattr(model.parallel_state, group), "world_size", lambda: 2)
+    model._parallel_state = ParallelState()  # as the expert-parallel load seeds it
+    monkeypatch.setattr(getattr(model._parallel_state, group), "world_size", lambda: 2)
     with pytest.raises(NotImplementedError, match=message):
         mtq.auto_quantize(
             model,
