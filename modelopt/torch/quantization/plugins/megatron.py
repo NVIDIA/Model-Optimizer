@@ -636,12 +636,13 @@ class _MegatronParallelLinear(_ParallelLinear):
     def modelopt_read_checkpoint_layout(self, state: dict, check_only: bool = False):
         """Read how a checkpoint loaded into this converted module laid out its state.
 
+        Return the layout (whether 0.49.0rc0's), which ``modelopt_apply_checkpoint_layout`` notes.
         With ``check_only``, only raise if this module can't load the checkpoint's state.
         """
         legacy = "modelopt_swiglu_ggml_pins" not in state
         if not check_only:
-            self._legacy_ggml_pin_layout = legacy
-            return
+            self.modelopt_apply_checkpoint_layout(legacy)
+            return legacy
         saved = state.get("modelopt_quantizer_state") or {}
         names = {name for _, _, name in self._weight_quantizer_leaves()}
         for name, substate in saved.items():
@@ -667,6 +668,11 @@ class _MegatronParallelLinear(_ParallelLinear):
             check_pin_rotation(substate, leaf, weight)
             leaves.append((weight, substate))
         self._check_pin_reshard(leaves, legacy)
+        return legacy
+
+    def modelopt_apply_checkpoint_layout(self, layout: bool):
+        """Plan keys in the layout ``modelopt_read_checkpoint_layout`` read, until forgotten."""
+        self._legacy_ggml_pin_layout = layout
 
     def _process_quantizer_amax(self, k, v, quantizer_state_dict):
         if v.ndim == 4:
@@ -1143,7 +1149,7 @@ class _QuantMegatronTEGroupedLinear(_QuantTEGroupedLinear, _MegatronParallelLine
     ):
         if expert_states is not None:
             state = self._held_experts_state(expert_states) or state
-        super().modelopt_read_checkpoint_layout(state, check_only)
+        return super().modelopt_read_checkpoint_layout(state, check_only)
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         # _sharded_state_dict_grouped adds _extra_state{gemm_idx} for gemm_idx:[1, num_gemms] in

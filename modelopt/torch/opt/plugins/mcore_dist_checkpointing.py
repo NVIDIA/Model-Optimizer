@@ -152,9 +152,15 @@ def _plan_extra_state(model: torch.nn.Module, prefix: str) -> dict[str, Any]:
 
 
 def _load_sharded_extra_state(
-    models: list[torch.nn.Module], checkpoint_name: str | Path, prefix: str
+    models: list[torch.nn.Module],
+    checkpoint_name: str | Path,
+    prefix: str,
+    shards: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Load the extra state of each of ``models``' modules from the checkpoint, by state-dict name."""
+    """Load the extra state of each of ``models``' modules from the checkpoint, by state-dict name.
+
+    With ``shards``, also add each model's sharded object of each extra state, by name.
+    """
     plans: list[dict[str, Any]] = []
     # Planning is local: a rank whose plan fails must not leave its peers in the checkpoint's load.
     dist.all_reduce(
@@ -164,6 +170,8 @@ def _load_sharded_extra_state(
     )
     extra_state_dicts = []
     for plan in plans:
+        if shards is not None:
+            shards.append({k[len(prefix) :]: v for k, v in plan.items() if hasattr(v, "key")})
         extra_state_dict = dist_checkpointing.load(
             plan,
             checkpoint_name,
@@ -198,7 +206,10 @@ def _load_extra_state_from_sharded_checkpoint(
         is set to `True` (was not set before) in megatron-core-0.15.0. This flag affects the
         sharded state_dict format and must be consistent between saving and loading.
     """
-    (extra_state_dict_no_prefix,) = _load_sharded_extra_state([model], checkpoint_name, prefix)
+    shards: list[dict[str, Any]] = []
+    (extra_state_dict_no_prefix,) = _load_sharded_extra_state(
+        [model], checkpoint_name, prefix, shards
+    )
 
     def set_extra_state():
         model.load_state_dict(extra_state_dict_no_prefix, strict=False)
@@ -216,22 +227,55 @@ def _load_extra_state_from_sharded_checkpoint(
             post_load_extra_state = getattr(module, "modelopt_post_load_extra_state", None)
             if callable(post_load_extra_state):
                 post_load_extra_state()
+        # The layout each module read, for _peers_agree: also one whose state this rank lacks.
+        return {
+            _checkpoint_object(shard): getattr(module, "_legacy_ggml_pin_layout", False)
+            for name, module in model.named_modules()
+            if hasattr(module, "modelopt_set_extra_state_callbacks")
+            and (shard := shards[0].get(f"{name}._extra_state")) is not None
+        }
 
     # Tells the modules whose sharded plan differs (grouped experts' _extra_state<i>) it's this pass.
     modules = [m for m in model.modules() if hasattr(m, "modelopt_set_extra_state_callbacks")]
     for module in modules:
         module._modelopt_sharded_extra_state_restore = True
-    # A module may reject its state (e.g. at another TP size): every rank then raises, so none
-    # enters the weight load alone (e.g. a pipeline stage without that module), and forgets the
-    # layouts its modules read before that, so no rank's next save plans differently.
+    # A module may reject its state (e.g. at another TP size), or its peers read its layout
+    # differently: every rank then raises, so none enters the weight load alone (e.g. a pipeline
+    # stage without that module), and forgets the layouts its modules read before that, so no
+    # rank's next save plans differently.
     try:
-        dist.all_reduce("ModelOpt's per-module state", set_extra_state, combine=lambda _: None)
+        dist.all_reduce("ModelOpt's per-module state", set_extra_state, combine=_peers_agree)
     except BaseException:
         _forget_checkpoint_layout(model)
         raise
     finally:
         for module in modules:
             module._modelopt_sharded_extra_state_restore = False
+
+
+def _checkpoint_object(shard) -> str:
+    """The checkpoint object a module's extra state ``shard`` is: the same on every rank holding it.
+
+    Its key and global offset (a layer's, an expert's) name it whatever parallelism replicates it,
+    e.g. a dense module replicated across expert-parallel ranks.
+    """
+    return f"{shard.key}@{tuple(getattr(shard, 'global_offset', ()))}"
+
+
+def _peers_agree(results: list[dict[str, Any]]) -> None:
+    """Raise unless every rank holding a module (its TP and DP peers) read its state alike.
+
+    A layout one rank reads differently (or skips) plans that module's keys differently, so its
+    ranks would load (and save) the same tensors differently.
+    """
+    seen: dict[str, Any] = {}
+    for by_module in results:
+        for module, read in by_module.items():
+            if seen.setdefault(module, read) != read:
+                raise ValueError(
+                    f"The checkpoint's state for {module} reads differently on different ranks "
+                    f"({seen[module]} and {read}): its saved state is inconsistent."
+                )
 
 
 def _is_zip(extra_state) -> bool:
@@ -250,18 +294,40 @@ def _read_checkpoint_layout(
     models: list[torch.nn.Module], checkpoint_name: str | Path, prefix: str
 ):
     """Have converted ``models``' modules (e.g. model chunks) read the checkpoint's layout only."""
-    extra_state_dicts = _load_sharded_extra_state(models, checkpoint_name, prefix)
+    shards: list[dict[str, Any]] = []
+    extra_state_dicts = _load_sharded_extra_state(models, checkpoint_name, prefix, shards)
     readers = []
 
     def check_layouts():
-        for model, extra_state_dict in zip(models, extra_state_dicts):
+        from modelopt.torch.quantization.ggml.common import PINNED_PAYLOAD_PREFIX
+
+        # Modules (by checkpoint key) the checkpoint saves GGML pins for: each module of this
+        # model there must read them, or the weight load has nowhere to put them.
+        pinned = {
+            key.split(".weight_quantizer")[0]
+            for key in dist_checkpointing.load_tensors_metadata(str(checkpoint_name))
+            if PINNED_PAYLOAD_PREFIX in key
+        }
+        layouts = {}
+        for model, extra_state_dict, model_shards in zip(models, extra_state_dicts, shards):
             for name, module in model.named_modules():
                 name = _checkpoint_name(name)
                 key = f"{name}._extra_state" if name else "_extra_state"
-                state = extra_state_dict.get(key)
+                if key not in model_shards:
+                    continue
+                checkpoint_key = model_shards[key].key.rsplit("._extra_state", 1)[0]
                 read_layout = getattr(module, "modelopt_read_checkpoint_layout", None)
                 if not callable(read_layout):
+                    if checkpoint_key in pinned:
+                        raise ValueError(
+                            f"This checkpoint has GGML pins for {checkpoint_key}, which this model "
+                            "has no quantizer to load into (e.g. that module wasn't quantized). "
+                            "Load it into a model that isn't quantized yet."
+                        )
                     continue
+                # Reported even with no layout to read, so peers that read one disagree with it.
+                layouts[_checkpoint_object(model_shards[key])] = None
+                state = extra_state_dict.get(key)
                 kwargs = {}
                 if getattr(module, "num_gemms", None):
                     # Grouped experts also save each expert with the extra state of the EP rank
@@ -270,9 +336,8 @@ def _read_checkpoint_layout(
                     kwargs["expert_states"] = [
                         extra_state_dict.get(f"{key}{i or ''}") for i in range(module.num_gemms)
                     ]
+                zipped = any(_is_zip(s) for s in kwargs.get("expert_states", ()))
                 if not isinstance(state, torch.Tensor):
-                    if not any(_is_zip(s) for s in kwargs.get("expert_states", ())):
-                        continue
                     state = torch.empty(0, dtype=torch.uint8)
                 payload = state.detach().cpu().numpy().tobytes()
                 # Transformer Engine pickles its FP8 metadata (a pickle starts with b"\x80"), e.g.
@@ -281,23 +346,26 @@ def _read_checkpoint_layout(
                 # in an io.BytesIO, which isn't a tensor here. ModelOpt saves its own with
                 # torch.save (a zip); anything else can't be decoded and raises on every rank.
                 if not payload or payload.startswith(b"\x80"):
-                    if not any(_is_zip(s) for s in kwargs.get("expert_states", ())):
+                    if not zipped:
                         continue
                     state = {}
                 else:
                     state = safe_load(payload)
-                read_layout(state, check_only=True, **kwargs)
-                # Applying reads the same state the check validated.
-                readers.append(partial(read_layout, state, **kwargs))
+                layout = read_layout(state, check_only=True, **kwargs)
+                layouts[_checkpoint_object(model_shards[key])] = layout
+                # Applying notes the layout the check decided: nothing is decoded again.
+                readers.append(partial(module.modelopt_apply_checkpoint_layout, layout))
+        return layouts
 
-    # Every rank decodes and checks every model first, so a failure on any rank leaves every
-    # module's layout as it was, and no rank enters the weight load alone.
-    dist.all_reduce("ModelOpt's per-module state", check_layouts, combine=lambda _: None)
+    # Every rank decodes and checks every model first, so a failure on any rank (or peers that read
+    # a module's layout differently) leaves every module's layout as it was, and no rank enters the
+    # weight load alone.
+    dist.all_reduce("ModelOpt's per-module state", check_layouts, combine=_peers_agree)
     # This checkpoint's layout replaces any earlier one, also in modules it holds no state for.
     for model in models:
         _forget_checkpoint_layout(model)
-    for read_layout in readers:
-        read_layout()
+    for apply_layout in readers:
+        apply_layout()
 
 
 def _forget_checkpoint_layout(model: torch.nn.Module):

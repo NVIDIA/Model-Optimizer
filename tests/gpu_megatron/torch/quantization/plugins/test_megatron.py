@@ -2279,7 +2279,14 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
         try:
             if rank == 1:
                 del _MegatronParallelLinear.modelopt_read_checkpoint_layout
-            with patch.object(loader, "_load_model_weights_from_checkpoint", lambda *_: None):
+            # Its linears can't read the checkpoint's GGML pins, which would load nowhere: every
+            # rank raises (its peer joined the read).
+            with (
+                patch.object(loader, "_load_model_weights_from_checkpoint", lambda *_: None),
+                pytest.raises(
+                    ValueError if rank == 1 else RuntimeError, match="no quantizer to load into"
+                ),
+            ):
                 load_modelopt_megatron_checkpoint([target], str(tmp_path / "weights"))
         finally:
             _MegatronParallelLinear.modelopt_read_checkpoint_layout = reader
@@ -2298,6 +2305,35 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
         # with the checkpoint's layout, read until forgotten: TP peers then still save the same
         # keys, their real pins in that layout, and it loads as it was held.
         restore_sharded_modelopt_state([target], tmp_path)
+        assert _rc0_layout_noted([target])
+        # A TP peer that skips a module's valid rc0 state (here linear_fc1's, as if Transformer
+        # Engine had pickled it) reads its layout differently: every rank raises, keeping the
+        # layout it read before.
+        fetch = mcore_dist_checkpointing._load_sharded_extra_state
+
+        def fetch_skipping(*args, **kwargs):
+            states = fetch(*args, **kwargs)
+            for state in states if rank == 1 else ():
+                for key in [k for k in state if k.endswith("mlp.linear_fc1._extra_state")]:
+                    payload = bytearray(pickle.dumps({}))
+                    state[key] = torch.frombuffer(payload, dtype=torch.uint8)
+            return states
+
+        with (
+            patch.object(mcore_dist_checkpointing, "_load_sharded_extra_state", fetch_skipping),
+            pytest.raises(ValueError, match="reads differently"),
+        ):
+            restore_sharded_modelopt_state([target], tmp_path)
+        assert _rc0_layout_noted([target])
+        # A module that can't read the GGML pins the checkpoint saves for it (e.g. left
+        # unquantized) has nowhere to load them: every rank raises, keeping its layout.
+        fc2 = target.decoder.layers[0].mlp.linear_fc2
+        with (
+            patch.object(fc2, "modelopt_read_checkpoint_layout", None),
+            pytest.raises(ValueError, match="no quantizer to load into"),
+        ):
+            restore_sharded_modelopt_state([target], tmp_path)
+        assert _rc0_layout_noted([target])
         last_mlp = target.decoder.layers[-1].mlp
         with (
             patch.object(last_mlp, "sharded_state_dict", side_effect=RuntimeError("plan"))
@@ -2854,7 +2890,17 @@ def _test_ggml_expert_pins_at_another_ep(tmp_path, save_ep, rank, size):
     # Into a converted model, each expert's pins are checked against its own saved ones: the rank
     # holding experts 2 and 3 rejects them unless they have sources too, and every rank raises.
     converted = create_model(load_ep, pinned_sources=True)
-    restore_sharded_modelopt_state([converted], tmp_path)
+    held_experts_state = _QuantMegatronTEGroupedLinear._held_experts_state
+    with patch.object(
+        _QuantMegatronTEGroupedLinear,
+        "_held_experts_state",
+        autospec=True,
+        side_effect=held_experts_state,
+    ) as decode:
+        restore_sharded_modelopt_state([converted], tmp_path)
+    # Once per grouped linear, in the checked read: noting its layout decodes nothing again.
+    grouped = [m for m in converted.modules() if isinstance(m, _QuantMegatronTEGroupedLinear)]
+    assert grouped and decode.call_count == len(grouped)
     converted = create_model(load_ep)
     holds_sources = get_expert_model_parallel_rank() * (4 // load_ep) + 4 // load_ep > 2
     with pytest.raises(
