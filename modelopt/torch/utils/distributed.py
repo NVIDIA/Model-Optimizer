@@ -974,8 +974,11 @@ def _release_cached_cuda_memory():
     about a second.
     """
     if torch.cuda.is_initialized():
+        # perf imports this module, so its cache helper is imported here.
+        from .perf import clear_cuda_cache
+
         gc.collect()
-        torch.cuda.empty_cache()
+        clear_cuda_cache()
 
 
 def distributed_forward_loop(
