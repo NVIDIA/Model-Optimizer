@@ -18,6 +18,8 @@ pip install -e ".[all,dev-test]"
 pytest tests/examples/$TEST
 ```
 
+The Bypass example uses stable Transformers 5.23.x. Run `nox -s bypass` from the repository root for its compatible dependencies and tests.
+
 ### Legacy Diffusers ONNX/TensorRT tests
 
 Automatic example CI excludes `diffusers/test_diffusers_onnx_trt.py` while retaining

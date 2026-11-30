@@ -39,19 +39,21 @@ def _diagnostic_preparation_worker(rank, size, failure):
         def __init__(self):
             super().__init__()
             self.scores = torch.nn.Parameter(torch.tensor([0.0, 1.0]))
-            if failure == "capture_count":
+            if failure in ("capture_count", "projection", "token_chunk"):
                 self.config = SimpleNamespace(model_type="llama")
                 self.head = torch.nn.Linear(2, 2)
 
         def get_output_embeddings(self):
+            if rank == 1 and failure == "projection":
+                raise RuntimeError("Simulated diagnostic projection resolution failure")
             return getattr(self, "head", None)
 
         def forward(self, input_ids):
             seen.append(tuple(input_ids.shape))
             dist.all_reduce(torch.ones(1), group=forward_group)
             values = self.scores.expand(*input_ids.shape, 2)
-            if failure == "capture_count":
-                if rank == 1:
+            if failure in ("capture_count", "token_chunk"):
+                if rank == 1 and failure == "capture_count":
                     self.head(values)
                 return self.head(values)
             return values
@@ -60,7 +62,9 @@ def _diagnostic_preparation_worker(rank, size, failure):
         forward_group = dist.new_group(timeout=timedelta(seconds=10))
         resources.callback(dist.destroy_process_group, forward_group)
         model = CollectiveModel().train()
-        TransformersBypassAdapter(mesh).parallelize(model)
+        adapter = TransformersBypassAdapter(mesh)
+        adapter.context.process_group = forward_group
+        adapter.parallelize(model)
         batch = {
             "input_ids": torch.ones(1, 4, dtype=torch.long),
             "_packed_seq_ids": torch.tensor([[1, 1, 2, 2] if rank == 0 else [1, 1, 1, 1]]),
@@ -99,16 +103,20 @@ def _diagnostic_preparation_worker(rank, size, failure):
 
         with (
             bounded_collectives(10),
+            mock.patch.object(diagnostics, "TransformersBypassAdapter", return_value=adapter),
             mock.patch.object(diagnostics, "empty_document_batch", empty),
             mock.patch.object(diagnostics, "document_batches", documents),
             mock.patch.object(torch, "full_like", labels),
             mock.patch.object(TransformersBypassAdapter, "prepare_batch", prepare),
             pytest.raises(
                 ValueError,
-                match="exactly one" if failure == "capture_count" else "Simulated diagnostic",
+                match={"capture_count": "exactly one", "token_chunk": "token_chunk"}.get(
+                    failure, "Simulated diagnostic"
+                ),
             ) as refusal,
         ):
-            diagnostics.evaluate_pair(model, model, Loader(), device_mesh=mesh)
+            chunk = rank + 1 if failure == "token_chunk" else 1
+            diagnostics.evaluate_pair(model, model, Loader(), device_mesh=mesh, token_chunk=chunk)
         errors = [None] * size
         dist.all_gather_object(errors, str(refusal.value), group=mesh.get_group())
         assert len(set(errors)) == 1
@@ -117,7 +125,17 @@ def _diagnostic_preparation_worker(rank, size, failure):
 
 
 @pytest.mark.parametrize(
-    "failure", ["iterator", "padding", "documents", "labels", "prepare_batch", "capture_count"]
+    "failure",
+    [
+        "iterator",
+        "padding",
+        "documents",
+        "labels",
+        "prepare_batch",
+        "capture_count",
+        "projection",
+        "token_chunk",
+    ],
 )
 @pytest.mark.timeout(120)
 def test_diagnostic_preparation_errors_agree_before_model_collectives(cpu_dist_workers, failure):

@@ -23,17 +23,33 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from packaging.specifiers import SpecifierSet
 
+transformers = pytest.importorskip("transformers")
+if not SpecifierSet("~=5.23.0").contains(transformers.__version__, prereleases=False):
+    pytest.skip("Run nox -s bypass for stable Transformers 5.23.x", allow_module_level=True)
+
+from _test_utils.torch.transformers_models import create_tiny_llama_dir
+from _test_utils.transformers_families import build_model, cases, hf_torch_kernels
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
+import modelopt.torch.distill as mtd
+import modelopt.torch.opt as mto
+import modelopt.torch.quantization as mtq
+from examples.bypass.bypass import main
+from examples.bypass.evaluate import diagnostic_statistics, evaluate_pair
+from examples.bypass.prepare_data import PackedBatchSequence, prepare_packed_corpus
 from modelopt.torch.distill.plugins.transformers import TransformersBypassAdapter
+from modelopt.torch.models.specs import get_spec
+from modelopt.torch.quantization.ggml.common import pinned_packed_weight
 
 
-def centered_logits(model, logits):
+def rms_logits(model, logits):
     """A task-owned transform that needs the complete vocabulary."""
-    return logits - logits.mean(-1, keepdim=True)
+    return logits / logits.square().mean(-1, keepdim=True).clamp_min(1e-6).sqrt()
 
 
 def test_local_diagnostics_full_vocabulary_and_document_targets():
-    from examples.bypass.evaluate import diagnostic_statistics
 
     torch.manual_seed(5)
     teacher = torch.randn(2, 7, 13)
@@ -63,7 +79,14 @@ def test_local_diagnostics_full_vocabulary_and_document_targets():
     identical = diagnostic_statistics(teacher, teacher, labels, valid, token_chunk=3)
     torch.testing.assert_close(identical[2], torch.zeros_like(identical[2]), atol=1e-6, rtol=0)
 
-    from examples.bypass.evaluate import evaluate_pair
+    shifted = diagnostic_statistics(
+        torch.zeros(1, 2),
+        torch.full((1, 2), 1e8),
+        torch.tensor([0]),
+        torch.tensor([True]),
+        vocabulary_chunk=1,
+    )
+    torch.testing.assert_close(shifted, shifted.new_tensor([math.log(2), 1, 0, 1, math.log(2)]))
 
     class SharpModel(torch.nn.Module):
         def __init__(self):
@@ -109,6 +132,8 @@ def test_local_diagnostics_full_vocabulary_and_document_targets():
     for key in ("kld_teacher_candidate", "mean_cross_entropy", "kl_tokens", "next_token_targets"):
         assert packed_report[key] == separate_report[key]
     assert packed_report["kl_tokens"] == 4 and packed_report["next_token_targets"] == 2
+    masked = {**packed, "attention_mask": torch.tensor([[1, 0, 1, 0, 0]])}
+    assert evaluate_pair(model, model, [masked])["kl_tokens"] == 2
     assert model.training
 
     def broken_loader():
@@ -127,19 +152,16 @@ def test_local_diagnostics_full_vocabulary_and_document_targets():
         "llama_quantized",
         "llama_biased",
         "llama_one_head",
+        "llama_shared_embedding",
+        "llama_optional_multiplier",
         "gemma2",
         "gemma2_no_softcap",
-        "gemma2_centered",
+        "gemma2_rms",
         "muse_spark",
         "mistral_large4",
     ],
 )
 def test_transformers_head_chunks_match_full_logits_and_restore(family_name, monkeypatch):
-    from _test_utils.transformers_families import build_model, cases
-    from transformers import AutoConfig, AutoModelForCausalLM
-
-    from examples.bypass.evaluate import diagnostic_statistics, evaluate_pair
-    from modelopt.torch.models.specs import get_spec
 
     torch.manual_seed(19)
     base_family = (
@@ -158,7 +180,7 @@ def test_transformers_head_chunks_match_full_logits_and_restore(family_name, mon
             head_dim=64,
             max_position_embeddings=32,
         )
-        if family_name in ("gemma2_no_softcap", "gemma2_centered"):
+        if family_name in ("gemma2_no_softcap", "gemma2_rms"):
             config.final_logit_softcapping = None
         teacher = AutoModelForCausalLM.from_config(config).float().eval()
     else:
@@ -167,21 +189,28 @@ def test_transformers_head_chunks_match_full_logits_and_restore(family_name, mon
         )
         teacher = build_model(record, "cpu").float().eval()
     candidate = copy.deepcopy(teacher)
-    if family_name == "gemma2_centered":
+    if family_name == "gemma2_rms":
         spec = get_spec("gemma2").bypass_spec
-        monkeypatch.setattr(spec, "logits_transform_path", f"{__name__}.centered_logits")
+        monkeypatch.setattr(spec, "logits_transform_path", f"{__name__}.rms_logits")
         monkeypatch.setattr(spec, "logits_transform_slices", False, raising=False)
 
-        def center_task_output(module, args, output):
-            output.logits = centered_logits(module, output.logits)
+        def scale_task_output(module, args, output):
+            output.logits = rms_logits(module, output.logits)
             return output
 
         for model in (teacher, candidate):
-            model.register_forward_hook(center_task_output)
+            model.register_forward_hook(scale_task_output)
+    if family_name == "llama_optional_multiplier":
+        teacher.config.output_multiplier = None
     if family_name.endswith("_hooked"):
+
+        def edit_vocabulary(module, args, logits):
+            logits[..., 5] += 1
+            return logits
+
         for model in (teacher, candidate):
             model.get_output_embeddings().register_forward_pre_hook(lambda _, args: (args[0] * 2,))
-            model.get_output_embeddings().register_forward_hook(lambda _, args, out: out * 1.3)
+            model.get_output_embeddings().register_forward_hook(edit_vocabulary)
     head = candidate.get_output_embeddings()
     with torch.no_grad():
         head.weight.add_(torch.randn_like(head.weight) * 0.03)
@@ -189,8 +218,6 @@ def test_transformers_head_chunks_match_full_logits_and_restore(family_name, mon
     if family_name == "llama_biased":
         head.bias = torch.nn.Parameter(torch.randn(head.weight.shape[0]) * 0.1)
     if family_name == "llama_quantized":
-        import modelopt.torch.quantization as mtq
-
         expected_amax = []
         handle = head.register_forward_pre_hook(
             lambda _, args: expected_amax.append(args[0].detach().abs().amax())
@@ -240,6 +267,8 @@ def test_transformers_head_chunks_match_full_logits_and_restore(family_name, mon
         expected = diagnostic_statistics(target, prediction, labels, valid)
     if family_name == "llama_one_head":
         monkeypatch.setattr(candidate, "get_output_embeddings", lambda: None)
+    if family_name == "llama_shared_embedding":
+        monkeypatch.setattr(candidate, "get_output_embeddings", candidate.get_input_embeddings)
     original = head.forward
     report = evaluate_pair(
         teacher,
@@ -257,36 +286,33 @@ def test_transformers_head_chunks_match_full_logits_and_restore(family_name, mon
     )
     assert report["projection_modes"] == [
         "full_logits"
-        if family_name == "llama_one_head"
+        if family_name in ("llama_one_head", "llama_shared_embedding", "llama_hooked")
         else "chunked_head"
-        if family_name in ("llama_hooked", "llama_quantized", "gemma2_centered")
+        if family_name in ("llama_quantized", "gemma2_rms")
         else "chunked_linear"
     ]
     assert head.forward == original
     assert report["kl_tokens"] == 9 and report["next_token_targets"] == 8
 
+    if family_name in ("mistral_large4", "muse_spark"):
+        teacher.config.get_text_config().final_logit_softcapping = 0.0
+        if hasattr(teacher, "final_logit_softcapping"):
+            teacher.final_logit_softcapping = 0.0
+        with pytest.raises(ValueError, match="zero"):
+            evaluate_pair(teacher, candidate, [{"input_ids": tokens}])
+
     if family_name == "llama_hooked":
         handle = torch.nn.modules.module.register_module_forward_pre_hook(lambda module, args: None)
         try:
-            with pytest.raises(ValueError):
-                evaluate_pair(
-                    teacher,
-                    candidate,
-                    [{"input_ids": tokens}],
-                    device_mesh=None,
-                )
+            assert evaluate_pair(teacher, candidate, [{"input_ids": tokens}])[
+                "projection_modes"
+            ] == ["full_logits"]
         finally:
             handle.remove()
         assert head.forward == original
 
 
 def test_public_bypass_tutorial_roundtrip(tmp_path):
-    from _test_utils.torch.transformers_models import create_tiny_llama_dir
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
-    import modelopt.torch.opt as mto
-    from examples.bypass.bypass import main
-    from examples.bypass.prepare_data import PackedBatchSequence, prepare_packed_corpus
 
     teacher_path = create_tiny_llama_dir(
         tmp_path / "teacher",
@@ -354,12 +380,6 @@ def test_public_bypass_tutorial_roundtrip(tmp_path):
 @pytest.mark.parametrize("frozen_format", ["fp8", "nvfp4"])
 @pytest.mark.timeout(300)
 def test_public_mixed_shared_and_routed_bypass_roundtrip(frozen_format, tmp_path):
-    from _test_utils.transformers_families import build_model, cases, hf_torch_kernels
-
-    import modelopt.torch.distill as mtd
-    import modelopt.torch.opt as mto
-    import modelopt.torch.quantization as mtq
-    from modelopt.torch.quantization.ggml.common import pinned_packed_weight
 
     if frozen_format == "nvfp4" and not torch.cuda.is_available():
         pytest.skip("Real frozen NVFP4 mixed-format integration requires CUDA")

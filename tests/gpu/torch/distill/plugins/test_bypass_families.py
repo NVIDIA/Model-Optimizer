@@ -39,6 +39,7 @@ import modelopt.torch.distill as mtd
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
 from modelopt.torch.distill.plugins.transformers import TransformersBypassAdapter
+from modelopt.torch.models import get_spec
 from modelopt.torch.models.kimi_k31 import KimiK31ForCausalLM
 from modelopt.torch.models.kimi_k31.modeling_kimi_k31 import (
     KimiK31RMSNorm,
@@ -47,7 +48,6 @@ from modelopt.torch.models.kimi_k31.modeling_kimi_k31 import (
 )
 from modelopt.torch.models.step5 import Step5Config
 from modelopt.torch.models.step5 import modeling_step5 as step5_math
-from modelopt.torch.models import get_spec
 from modelopt.torch.quantization.ggml import IQ_FORMAT_REGISTRY
 from modelopt.torch.quantization.ggml.common import pinned_packed_weight
 from modelopt.torch.quantization.ggml.scale_fields import decode_scale_fields, replace_scale_fields

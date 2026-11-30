@@ -27,18 +27,19 @@ from torch.nn.modules import module as module_hooks
 __all__ = ["bypass_head_context"]
 
 
-@contextmanager
-def bypass_head_context(model, units, head, *, head_paths=None):
-    """Avoid allocating unused vocabulary logits; restore any existing forward override."""
+def _shares_input_embedding(model, head):
     task = getattr(model, "thinker", model)
     getter = getattr(task, "get_input_embeddings", None)
     try:
-        input_embeddings = getter() if callable(getter) else None
+        return callable(getter) and getter() is head
     except NotImplementedError:
-        input_embeddings = None
-    # Some tasks expose the input embedding module itself as their output head.
-    # Replacing its forward would corrupt tokens before the selected boundaries.
-    if head is None or head is input_embeddings:
+        return False
+
+
+@contextmanager
+def bypass_head_context(model, units, head, *, head_paths=None):
+    """Avoid allocating unused vocabulary logits; restore any existing forward override."""
+    if head is None or _shares_input_embedding(model, head):
         yield
         return
     if not units:
@@ -47,6 +48,8 @@ def bypass_head_context(model, units, head, *, head_paths=None):
         from modelopt.torch.quantization.nn import TensorQuantizer
         from modelopt.torch.quantization.utils.calib_utils import GPTQHelper
 
+        # Keep these markers aligned with model_calib's GPTQ/AWQ input capture
+        # and TensorQuantizer calibration, which require real projection inputs.
         calibrating = any(
             hasattr(module, GPTQHelper.CACHE_NAME)
             or getattr(module, "_weight_input_capture", False)
@@ -102,7 +105,9 @@ def softcapped_logits(model, logits):
     cap = getattr(target, "final_logit_softcapping", None)
     if cap is None:
         cap = getattr(config, "final_logit_softcapping", None)
-    if cap in (None, 0):
+    if cap == 0:
+        raise ValueError("The native logits softcap cannot be zero.")
+    if cap is None:
         return logits
     return (logits / cap).tanh() * cap
 
@@ -123,10 +128,9 @@ def _resolve_logits_transform(model):
     config = getattr(target, "config", None)
     if config is not None and callable(getattr(config, "get_text_config", None)):
         config = config.get_text_config()
-    if (
-        getattr(config, "final_logit_softcapping", None) not in (None, 0)
-        or getattr(config, "output_multiplier", 1) != 1
-    ):
+    if getattr(config, "final_logit_softcapping", None) not in (None, 0) or getattr(
+        config, "output_multiplier", None
+    ) not in (None, 1):
         raise ValueError("Declare this task's logits_transform_path on its ModelSpec.")
     return None, True
 
@@ -178,10 +182,17 @@ class OutputHeadProjection:
             self.head = getter() if callable(getter) and hasattr(target, "config") else None
         except NotImplementedError:
             self.head = None
+        # Arbitrary hooks can inspect vocabulary columns, mix tokens or update
+        # state. Preserve their single native call through the full-logits path.
         if self.head is not None and (
-            module_hooks._global_forward_pre_hooks or module_hooks._global_forward_hooks
+            _shares_input_embedding(model, self.head)
+            or self.head._forward_pre_hooks
+            or self.head._forward_hooks
+            or hasattr(self.head, "_hf_hook")
+            or module_hooks._global_forward_pre_hooks
+            or module_hooks._global_forward_hooks
         ):
-            raise ValueError("Chunked diagnostics cannot safely replay global module hooks.")
+            self.head = None
         self.owner = _get_enclosing_fsdp_module(self.head, model) if self.head is not None else None
         if self.head is not None and requires_full_context_activations(self.head):
             raise ValueError(

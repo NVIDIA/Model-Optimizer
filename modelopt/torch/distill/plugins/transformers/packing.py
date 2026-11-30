@@ -155,7 +155,15 @@ def document_batches(batch):
                 document[key] = value
             document["_packed_seq_ids"] = torch.ones_like(tokens[row : row + 1, start:end])
             if document.get("valid_mask") is None and document.get("loss_mask") is None:
-                document["valid_mask"] = document["_packed_seq_ids"].bool()
+                attention = document.get("attention_mask")
+                # A 4D mask describes attention edges. The document IDs define
+                # its real tokens unless the caller supplies explicit validity.
+                if attention is None or (
+                    isinstance(attention, torch.Tensor) and attention.ndim == 4
+                ):
+                    document["valid_mask"] = document["_packed_seq_ids"].bool()
+                else:
+                    document["valid_mask"] = attention
             result.append(document)
     return result
 

@@ -64,33 +64,28 @@ def diagnostic_statistics(
         target, valid = labels[start:stop], valid_mask[start:stop]
         predicted = valid & target.ne(-100)
         left, right = teacher_logits[start:stop], candidate_logits[start:stop]
-        normalizers = []
-        for logits in (left, right):
-            norm = torch.full((logits.shape[0],), -torch.inf, device=logits.device)
-            for column in range(0, vocabulary, vocabulary_chunk):
-                block = logits[:, column : column + vocabulary_chunk].float()
-                norm = torch.logaddexp(norm, block.logsumexp(-1))
-            normalizers.append(norm)
-        teacher_norm, candidate_norm = normalizers
+        # Keep the log-mass separate from the row maximum: adding log(2) to
+        # an absolute FP32 logit near 1e8 would erase it before subtraction.
         safe_target = target.masked_fill(~predicted, 0).unsqueeze(-1)
-        totals[0] += (
-            (candidate_norm - right.gather(-1, safe_target).squeeze(-1).float())[predicted]
-            .double()
-            .sum()
-        )
+        normalizers = []
+        for logits, nll_index in ((left, 4), (right, 0)):
+            maximum = logits.amax(-1).float()
+            mass = torch.zeros_like(maximum, dtype=torch.float64)
+            for block in logits.split(vocabulary_chunk, dim=-1):
+                mass += (block.float() - maximum[:, None]).exp().sum(-1, dtype=torch.float64)
+            log_mass = mass.log()
+            normalizers.append((maximum[:, None], log_mass.float()[:, None]))
+            target_logit = logits.gather(-1, safe_target).squeeze(-1).float()
+            totals[nll_index] += ((maximum - target_logit) + log_mass)[predicted].sum()
         totals[1] += predicted.sum()
-        totals[4] += (
-            (teacher_norm - left.gather(-1, safe_target).squeeze(-1).float())[predicted]
-            .double()
-            .sum()
-        )
+        (t_max, t_log_mass), (s_max, s_log_mass) = normalizers
         for column in range(0, vocabulary, vocabulary_chunk):
             teacher_logp = (
-                left[:, column : column + vocabulary_chunk].float() - teacher_norm[:, None]
-            )
+                left[:, column : column + vocabulary_chunk].float() - t_max
+            ) - t_log_mass
             candidate_logp = (
-                right[:, column : column + vocabulary_chunk].float() - candidate_norm[:, None]
-            )
+                right[:, column : column + vocabulary_chunk].float() - s_max
+            ) - s_log_mass
             kl = (teacher_logp.exp() * (teacher_logp - candidate_logp)).sum(-1)
             totals[2] += kl[valid].double().sum()
         totals[3] += valid.sum()
@@ -245,8 +240,6 @@ def evaluate_pair(
     lanes contribute to counts; every model owner executes the same head schedule.
     Caller-owned native placement is adopted, never inferred from display settings.
     """
-    if min(token_chunk, vocabulary_chunk) < 1:
-        raise ValueError("Diagnostic chunk sizes must be positive.")
     adapter = TransformersBypassAdapter(device_mesh)
     adapter.student = candidate
     for model in (teacher, candidate):
@@ -260,18 +253,23 @@ def evaluate_pair(
         raise ValueError("Whole-model diagnostics require PP=1.")
     projections, error = None, None
     try:
+        if min(token_chunk, vocabulary_chunk) < 1:
+            raise ValueError("Diagnostic chunk sizes must be positive.")
         projections = (OutputHeadProjection(teacher), OutputHeadProjection(candidate))
-    except (ValueError, TypeError, AttributeError) as exc:
+    except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
     _synchronize(adapter, error)
     assert projections is not None
     use_head = all(p.head is not None for p in projections)
-    _synchronize(
-        adapter,
-        None
-        if sum(_all_rank_max(context, [int(use_head), int(not use_head)])) == 1
-        else "Output-head capabilities differ across owners",
+    has_head, needs_full, largest_chunk = _all_rank_max(
+        context, [int(use_head), int(not use_head), token_chunk]
     )
+    error = None
+    if has_head and needs_full:
+        error = "Output-head capabilities differ across owners"
+    elif token_chunk != largest_chunk:
+        error = "Diagnostic token_chunk differs across owners"
+    _synchronize(adapter, error)
     modes = {
         module: module.training for model in (teacher, candidate) for module in model.modules()
     }
