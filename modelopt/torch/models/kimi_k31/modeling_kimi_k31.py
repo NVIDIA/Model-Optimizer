@@ -153,19 +153,31 @@ class KimiK31ShortConvolution(nn.Module):
             state = cache_params.get_conv_state(layer_idx, state_idx)
             if state is None:
                 state = x.new_zeros(x.shape[0], self.groups, self.kernel_size)
-            values = []
+            # Compact valid tokens once per row, including the cached history.
+            # Gathering by the cumulative valid count restores the physical
+            # token positions without a Python loop or per-layer host sync.
+            counts = valid_mask.long().cumsum(-1)
+            history = x.new_zeros(
+                x.shape[0],
+                self.groups,
+                self.kernel_size + length,
+                dtype=torch.promote_types(x.dtype, state.dtype),
+            )
+            history[..., : self.kernel_size] = state
+            history.scatter_add_(
+                2,
+                (counts + self.kernel_size - 1)[:, None].expand_as(x),
+                x.masked_fill(~valid_mask[:, None], 0).to(history.dtype),
+            )
             with torch.autocast(device_type=x.device.type, enabled=False):
-                weight = self.weight.float().squeeze(1)
-                for index in range(length):
-                    shifted = torch.cat((state[..., 1:], x[..., index : index + 1]), -1)
-                    keep = valid_mask[:, index, None]
-                    state = torch.where(keep.unsqueeze(-1), shifted, state)
-                    value = F.silu((state.float() * weight).sum(-1))
-                    values.append(value.masked_fill(~keep, 0))
+                values = F.silu(F.conv1d(history.float(), self.weight.float(), groups=self.groups))
+            output = values.gather(2, counts[:, None].expand_as(x))
+            tail = counts[:, -1:] + torch.arange(self.kernel_size, device=x.device)
+            state = history.gather(2, tail[:, None].expand(-1, self.groups, -1))
             cache_params.update_conv_state(
                 state, layer_idx, state_idx=state_idx, conv_kernel_size=self.kernel_size
             )
-            return torch.stack(values, 1).to(dtype)
+            return output.transpose(1, 2).masked_fill(~valid_mask[..., None], 0).to(dtype)
         if cache_params is not None:
             x = cache_params.update_conv_state(
                 x,

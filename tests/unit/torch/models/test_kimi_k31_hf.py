@@ -556,7 +556,9 @@ def test_k31_cached_left_padding_matches_individual_prompts():
     ids = torch.tensor([[0, 1, 3], [1, 5, 7]])
     mask = ids != 0
     with torch.no_grad():
-        prefill = model(ids, attention_mask=mask, use_cache=True)
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+            prefill = model(ids, attention_mask=mask, use_cache=True)
+        assert any(event.key == "aten::conv1d" for event in profile.key_averages())
         next_ids = torch.tensor([[8], [9]])
         continued = model(
             next_ids,
