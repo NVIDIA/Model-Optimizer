@@ -215,3 +215,104 @@ def test_workflow_cleans_temporary_output_dir_when_omitted(monkeypatch, tmp_path
     assert autotuner.config.default_quant_type == "int8"
     assert len(created_dirs) == 1
     assert not created_dirs[0].exists()
+
+
+@_POSIX_ONLY_SYMLINK
+def test_workflow_rechecks_checkpoint_made_reachable_by_dir_setup(monkeypatch, tmp_path):
+    """A symlinked checkpoint becoming reachable after logs/ mkdir is still validated before writes."""
+    simple_conv_model = _test_models._create_simple_conv_onnx_model()
+    results_dir = tmp_path / "results"
+    results_dir.mkdir()
+    saved = results_dir / "saved.yaml"
+    before = _save_checkpoint(simple_conv_model, saved, "int8")
+    (results_dir / "autotuner_state.yaml").symlink_to("logs/../saved.yaml")
+    assert not (results_dir / "autotuner_state.yaml").exists()
+
+    monkeypatch.setattr(workflows, "benchmark_onnx_model", lambda *args, **kwargs: 1.0)
+    with pytest.raises(ValueError, match=r"int8.*fp8"):
+        workflows.region_pattern_autotuning_workflow(
+            simple_conv_model,
+            output_dir=results_dir,
+            num_schemes_per_region=1,
+            quant_type="fp8",
+        )
+
+    assert saved.read_bytes() == before
+    assert not (results_dir / "optimized_final.onnx").exists()
+
+
+@pytest.mark.parametrize("target", ["output_dir", "state_file"])
+def test_workflow_rejects_non_directory_parent_before_parent_traversal(
+    monkeypatch, tmp_path, target
+):
+    """Traversing '..' across an existing regular file raises NotADirectoryError instead of collapsing."""
+    simple_conv_model = _test_models._create_simple_conv_onnx_model()
+    blocker = tmp_path / "blocker.txt"
+    blocker.write_text("not a directory", encoding="utf-8")
+    results_dir = tmp_path / "results"
+    results_dir.mkdir()
+    state = results_dir / "autotuner_state.yaml"
+    before = _save_checkpoint(simple_conv_model, state, "int8")
+    monkeypatch.setattr(workflows, "benchmark_onnx_model", lambda *args, **kwargs: 1.0)
+
+    out_arg = blocker / ".." / "results" if target == "output_dir" else tmp_path / "clean_out"
+    state_arg = (
+        str(blocker / ".." / "results" / "autotuner_state.yaml") if target == "state_file" else None
+    )
+    with pytest.raises(NotADirectoryError):
+        workflows.region_pattern_autotuning_workflow(
+            simple_conv_model,
+            output_dir=out_arg,
+            state_file=state_arg,
+            num_schemes_per_region=1,
+            quant_type="int8",
+        )
+
+    assert state.read_bytes() == before
+    assert not (results_dir / "optimized_final.onnx").exists()
+
+
+@pytest.mark.parametrize("interrupt", [False, True], ids=["success", "interrupt"])
+def test_cli_logs_resolved_paths_on_success_and_interrupt(monkeypatch, tmp_path, interrupt):
+    """CLI reports resolved output_dir and state_file paths rather than raw missing-hop strings."""
+    simple_conv_model = _test_models._create_simple_conv_onnx_model()
+    model_path = tmp_path / "model.onnx"
+    onnx.save(simple_conv_model, model_path)
+    raw_out = tmp_path / "missing_hop" / ".." / "results"
+    raw_state = tmp_path / "missing_hop" / ".." / "results" / "custom_state.yaml"
+    resolved_out = (tmp_path / "results").resolve(strict=False)
+    resolved_state = resolved_out / "custom_state.yaml"
+
+    logged: list[str] = []
+    monkeypatch.setattr(autotune_cli.logger, "info", lambda msg, *a, **kw: logged.append(str(msg)))
+    monkeypatch.setattr(autotune_cli, "init_benchmark_instance", lambda **kwargs: object())
+    if interrupt:
+        monkeypatch.setattr(
+            autotune_cli,
+            "region_pattern_autotuning_workflow",
+            lambda **kwargs: (_ for _ in ()).throw(KeyboardInterrupt()),
+        )
+    else:
+        monkeypatch.setattr(workflows, "benchmark_onnx_model", lambda *args, **kwargs: 0.7)
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "modelopt.onnx.quantization.autotune",
+            "--onnx_path",
+            str(model_path),
+            "--output_dir",
+            str(raw_out),
+            "--state_file",
+            str(raw_state),
+            "--schemes_per_region",
+            "1",
+        ],
+    )
+
+    rc = autotune_cli.run_autotune()
+    assert rc == (130 if interrupt else 0)
+    assert not (tmp_path / "missing_hop").exists()
+    expected = str(resolved_state) if interrupt else str(resolved_out)
+    assert any(expected in msg and "missing_hop" not in msg for msg in logged)

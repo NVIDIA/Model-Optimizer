@@ -19,7 +19,9 @@ This module provides high-level workflow functions for automated Q/DQ (Quantizat
 optimization of ONNX models using pattern-based region analysis and TensorRT performance measurement.
 """
 
+import errno
 import fnmatch
+import os
 import shutil
 import tempfile
 from collections.abc import Callable
@@ -148,6 +150,28 @@ def init_benchmark_instance(
         return None
 
 
+def _resolve_dir_path(path: str | Path) -> Path:
+    """Resolve directory symlinks before '..' while rejecting existing non-directory parents."""
+    raw = Path(path)
+    cur = Path(raw.anchor) if raw.is_absolute() else Path.cwd()
+    parts = raw.parts[1:] if raw.is_absolute() else raw.parts
+    for part in parts:
+        if part == "..":
+            cur = cur.parent
+            continue
+        nxt = cur / part
+        if nxt.exists() and not nxt.is_dir():
+            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(nxt))
+        cur = nxt.resolve(strict=False) if nxt.is_symlink() else nxt
+    return cur.resolve(strict=False)
+
+
+def _resolve_state_path(state_file: str | Path) -> Path:
+    """Resolve state_file's parent directory symlink-aware while retaining its filename."""
+    raw = Path(state_file)
+    return _resolve_dir_path(raw.parent) / raw.name
+
+
 def _region_matches_filter(region, graph, filter_patterns: list[str]) -> bool:
     """Check if any node in the region matches any of the filter patterns.
 
@@ -237,10 +261,9 @@ def region_pattern_autotuning_workflow(
     """
     output_dir_is_temp = output_dir is None
     if output_dir is not None:
-        output_dir = Path(output_dir).resolve(strict=False)
+        output_dir = _resolve_dir_path(output_dir)
     if state_file is not None:
-        state_input = Path(state_file)
-        state_path: Path | None = state_input.parent.resolve(strict=False) / state_input.name
+        state_path: Path | None = _resolve_state_path(state_file)
     else:
         state_path = output_dir / "autotuner_state.yaml" if output_dir is not None else None
     requested_quant_type = quant_type if state_file is not None else (quant_type or "int8")
@@ -276,9 +299,9 @@ def region_pattern_autotuning_workflow(
     autotuner = QDQAutotuner(model)
     autotuner.initialize(config, pattern_cache)
 
-    if state_path is not None and state_path.exists():
-        logger.info(f"Resuming from checkpoint: {state_path}")
-        autotuner.load_state(str(state_path))
+    def _load_and_validate_state(path: Path) -> None:
+        logger.info(f"Resuming from checkpoint: {path}")
+        autotuner.load_state(str(path))
         if (
             model_transform is None
             and requested_quant_type is not None
@@ -303,7 +326,27 @@ def region_pattern_autotuning_workflow(
             config.default_quant_type = requested_quant_type or autotuner.config.default_quant_type
             autotuner.config = config
             logger.info("Re-profiling checkpoint measurements for transformed models")
-    else:
+
+    state_loaded = False
+    if state_path is not None and state_path.exists():
+        _load_and_validate_state(state_path)
+        state_loaded = True
+
+    if output_dir is None:
+        output_dir = Path(tempfile.mkdtemp())
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    logs_dir = output_dir / "logs"
+    logs_dir.mkdir(exist_ok=True)
+    models_dir = output_dir / "region_models"
+    models_dir.mkdir(exist_ok=True)
+
+    if state_path is None:
+        state_path = output_dir / "autotuner_state.yaml"
+
+    if not state_loaded and state_path.exists():
+        _load_and_validate_state(state_path)
+    elif not state_loaded:
         logger.info("Starting new autotuning session")
 
     if qdq_baseline_model:
@@ -317,18 +360,6 @@ def region_pattern_autotuning_workflow(
             logger.info("Pattern import complete")
         else:
             logger.warning(f"QDQ baseline not found: {qdq_baseline_model}")
-
-    if output_dir is None:
-        output_dir = Path(tempfile.mkdtemp())
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    logs_dir = output_dir / "logs"
-    logs_dir.mkdir(exist_ok=True)
-    models_dir = output_dir / "region_models"
-    models_dir.mkdir(exist_ok=True)
-
-    if state_path is None:
-        state_path = output_dir / "autotuner_state.yaml"
 
     regions = autotuner.regions
     logger.info(f"Ready to profile {len(regions)} regions")
