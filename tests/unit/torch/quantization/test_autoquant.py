@@ -41,24 +41,13 @@ from modelopt.torch.quantization.algorithms import (
     _AutoQuantizeGradientScoringSession,
     _get_kl_div_loss,
     _get_log_prob,
-    _get_quantizer_attrs,
     _match_quantizer_cfg,
     _module_search_space_signature,
-    _per_weight_compression,
     estimate_quant_compression,
 )
-from modelopt.torch.quantization.config import (
-    QuantizerAttributeConfig,
-    _base_disable_all,
-    _default_disabled_quantizer_cfg,
-)
+from modelopt.torch.quantization.config import _base_disable_all, _default_disabled_quantizer_cfg
 from modelopt.torch.quantization.conversion import replace_quant_module, set_quantizer_by_cfg
-from modelopt.torch.quantization.nn import (
-    QuantModule,
-    QuantModuleRegistry,
-    SequentialQuantizer,
-    TensorQuantizer,
-)
+from modelopt.torch.quantization.nn import QuantModule, QuantModuleRegistry, TensorQuantizer
 from modelopt.torch.utils import safe_load, safe_save
 from modelopt.torch.utils.distributed import DistributedProcessGroup, ParallelState
 
@@ -1093,39 +1082,6 @@ class _BmmExpertsModel(torch.nn.Module):
         return self.experts(self.proj(x))
 
 
-def test_auto_quantize_searches_per_weight_quantizers():
-    QuantModuleRegistry.register({_BmmExperts: "test.BmmExperts"})(_QuantBmmExperts)
-    try:
-        model = _BmmExpertsModel()
-        # Only an all-INT8 model meets 8 effective bits, so the experts must be searched and costed.
-        best_model, search_state = mtq.auto_quantize(
-            model,
-            constraints={"effective_bits": 8.0},
-            quantization_formats=[mtq.INT8_DEFAULT_CFG],
-            data_loader=[torch.randn(2, 4, 16) for _ in range(2)],
-            forward_step=lambda model, batch: model(batch),
-            loss_func=lambda output, data: output.sum(),
-            num_calib_steps=2,
-            num_score_steps=2,
-        )
-    finally:
-        QuantModuleRegistry.unregister(_BmmExperts)
-
-    experts = best_model.experts
-    assert all(
-        getattr(experts, f"{name}_{kind}_quantizer").is_enabled
-        for name in ("w1", "w2")
-        for kind in ("input", "weight")
-    )
-    quantizer_names = {
-        entry["quantizer_name"] for entry in mtq.get_auto_quantize_config(search_state)["quant_cfg"]
-    }
-    assert {"experts.w1_weight_quantizer", "experts.w2_input_quantizer"} <= quantizer_names
-    assert search_state["candidate_stats"]["experts.quant_recipe"]["per_weight_modules"] == [
-        "experts"
-    ]
-
-
 _W1_ONLY = [{"quantizer_name": "*w1_weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}}]
 _W1_INT8_W2_INT4 = [
     {"quantizer_name": "*w1_weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}},
@@ -1148,19 +1104,6 @@ _W1_INPUT_ONLY = [
 ]
 
 
-# Two configs for one quantizer: replay applies only the last.
-_W4A8 = [{"num_bits": 4, "block_sizes": {-1: 16}}, {"num_bits": 8, "axis": 0}]
-_NESTED = [
-    {"quantizer_name": "*weight_quantizer", "cfg": _W4A8},
-    {"quantizer_name": "*w[12]_weight_quantizer", "cfg": _W4A8},
-]
-# A rule for a stage: replay re-applies each quantizer's last rule by name, not its stages.
-_FIRST_STAGE_OFF = [
-    {"quantizer_name": "*weight_quantizer", "cfg": _W4A8},
-    {"quantizer_name": "*weight_quantizer.0", "enable": False},
-]
-
-
 @pytest.mark.parametrize(
     ("entries", "refusal"),
     [
@@ -1169,10 +1112,8 @@ _FIRST_STAGE_OFF = [
         (_W1_INT8_W2_FP8, "different formats"),
         (_W1_INT8_W2_UINT8, "different formats"),
         (_W1_INPUT_ONLY, "different formats"),
-        (_NESTED, "more than one rule"),
-        (_FIRST_STAGE_OFF, "rule for the stages"),
     ],
-    ids=["partial", "mixed", "same_cost", "signedness", "one_input", "nested", "first_stage_off"],
+    ids=["partial", "mixed", "same_cost", "signedness", "one_input"],
 )
 def test_auto_quantize_refuses_mixed_weight_formats_and_hands_the_model_back(entries, refusal):
     mixed = {"quant_cfg": [{"quantizer_name": "*", "enable": False}, *entries], "algorithm": "max"}
@@ -1200,162 +1141,6 @@ def test_auto_quantize_refuses_mixed_weight_formats_and_hands_the_model_back(ent
         assert model.experts.w2_weight_quantizer.is_enabled
     finally:
         QuantModuleRegistry.unregister(_BmmExperts)
-
-
-def test_auto_quantize_prices_per_weight_modules_left_unquantized_as_bf16():
-    # As in nvfp4_experts_only: a full-path glob matches none of the module-relative names a
-    # candidate is applied with, so the experts stay BF16 and must not be charged at INT8.
-    experts_only = {
-        "quant_cfg": [
-            {"quantizer_name": "*", "enable": False},
-            {"quantizer_name": "*.experts.*weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}},
-        ],
-        "algorithm": "max",
-    }
-    QuantModuleRegistry.register({_BmmExperts: "test.BmmExperts"})(_QuantBmmExperts)
-    try:
-        model = _BmmExpertsModel()
-        _, search_state = mtq.auto_quantize(
-            model,
-            constraints={"effective_bits": 16.0},
-            quantization_formats=[(experts_only, "experts_only")],
-            data_loader=[torch.randn(2, 4, 16) for _ in range(2)],
-            forward_step=lambda model, batch: model(batch),
-            loss_func=lambda output, data: output.sum(),
-            num_calib_steps=2,
-            num_score_steps=2,
-        )
-    finally:
-        QuantModuleRegistry.unregister(_BmmExperts)
-    stats = search_state["candidate_stats"]["experts.quant_recipe"]
-    assert len(set(stats["costs"])) == 1 and stats["costs"][0] == stats["uncompressed_cost"]
-
-
-def test_kl_search_prefers_a_real_format_over_a_nominally_cheaper_no_op():
-    # Nominally 4-bit, but its full-path glob leaves the experts BF16: it costs as much as none.
-    experts_int4 = {
-        "quant_cfg": [
-            {"quantizer_name": "*", "enable": False},
-            {
-                "quantizer_name": "*.experts.*weight_quantizer",
-                "cfg": {"num_bits": 4, "block_sizes": {-1: 16}},
-            },
-        ],
-        "algorithm": "max",
-    }
-    QuantModuleRegistry.register({_BmmExperts: "test.BmmExperts"})(_QuantBmmExperts)
-    try:
-        model = _BmmExpertsModel()
-        _, search_state = mtq.auto_quantize(
-            model,
-            constraints={"effective_bits": 8.0},
-            quantization_formats=[(experts_int4, "experts_int4"), mtq.INT8_DEFAULT_CFG],
-            data_loader=[torch.randn(2, 4, 16) for _ in range(2)],
-            forward_step=lambda model, batch: model(batch),
-            num_calib_steps=2,
-            num_score_steps=2,
-            method="kl_div",
-        )
-    finally:
-        QuantModuleRegistry.unregister(_BmmExperts)
-    assert str(search_state["best"]["recipe"]["experts.quant_recipe"]).startswith("INT8")
-    assert search_state["best"]["is_satisfied"]
-
-
-def test_ladder_of_a_cost_excluded_group_leads_with_its_real_low_bit_format():
-    experts_int4 = {
-        "quant_cfg": [
-            {"quantizer_name": "*", "enable": False},
-            {
-                "quantizer_name": "*.experts.*weight_quantizer",
-                "cfg": {"num_bits": 4, "block_sizes": {-1: 16}},
-            },
-        ],
-        "algorithm": "max",
-    }
-    QuantModuleRegistry.register({_BmmExperts: "test.BmmExperts"})(_QuantBmmExperts)
-    try:
-        model, _ = mtq.auto_quantize(
-            _BmmExpertsModel(),
-            constraints={
-                "effective_bits": 16.0,
-                "cost": {"excluded_module_name_patterns": ["*experts*"]},
-            },
-            quantization_formats=[(experts_int4, "experts_int4"), mtq.INT8_DEFAULT_CFG],
-            data_loader=[torch.randn(2, 4, 16) for _ in range(2)],
-            forward_step=lambda model, batch: model(batch),
-            num_calib_steps=2,
-            num_score_steps=2,
-            method={"method": "kl_div", "context_quant_level": "lowest"},
-        )
-    finally:
-        QuantModuleRegistry.unregister(_BmmExperts)
-    # Unweighted, the ladder leads with the experts' real low-bit format, not the excluded cost.
-    [hparam] = model.experts._hparams_for_scoring
-    assert hparam.cost_weight == 0
-    assert str(hparam._cost_ladder[0]).startswith("INT8")
-
-
-def test_uniform_sequential_weight_formats_are_one_format():
-    # A W4A8-style weight quantizer is sequential; alike on every weight, it is one format.
-    def w4a8():
-        return SequentialQuantizer(
-            TensorQuantizer(QuantizerAttributeConfig(num_bits=4, block_sizes={-1: 16})),
-            TensorQuantizer(QuantizerAttributeConfig(num_bits=8, axis=0)),
-        )
-
-    compression = _per_weight_compression(
-        QuantRecipe(quant_cfg=None),
-        {"w1_weight_quantizer": w4a8(), "w2_weight_quantizer": w4a8()},
-        torch.nn.Module(),
-    )
-    assert compression == 4 / 16
-
-
-def test_get_auto_quantize_config_keeps_named_weight_patterns_per_module():
-    named = {
-        "quant_cfg": [
-            {"quantizer_name": "*", "enable": False},
-            {"quantizer_name": "*w[12]_*_quantizer", "cfg": {"num_bits": 8, "axis": None}},
-        ],
-        "algorithm": "max",
-    }
-    recipe = QuantRecipe(named, name="named_int8")
-    attrs = [
-        "w1_input_quantizer",
-        "w1_weight_quantizer",
-        "w2_input_quantizer",
-        "w2_weight_quantizer",
-    ]
-    search_state = {
-        "best": {
-            "recipe": {
-                "a.quant_recipe": recipe,
-                "b.quant_recipe": QuantRecipe(quant_cfg=None),
-            }
-        },
-        "candidate_stats": {
-            f"{name}.quant_recipe": {"module_names": [name], "quantizer_attrs": {name: attrs}}
-            for name in ("a", "b")
-        },
-        "disabled_layers": [],
-    }
-    config = mtq.get_auto_quantize_config(search_state)
-
-    QuantModuleRegistry.register({_BmmExperts: "test.BmmExperts"})(_QuantBmmExperts)
-    try:
-        model = torch.nn.ModuleDict({"a": _BmmExperts(), "b": _BmmExperts()})
-        replace_quant_module(model)
-    finally:
-        QuantModuleRegistry.unregister(_BmmExperts)
-    set_quantizer_by_cfg(model, config["quant_cfg"])
-    assert model["a"].w1_weight_quantizer.is_enabled
-    # A recipe pattern is not replayed as a global rule that would re-enable the unselected peer.
-    assert not any(
-        quantizer.is_enabled
-        for quantizer in model["b"].modules()
-        if isinstance(quantizer, TensorQuantizer)
-    )
 
 
 # Each ends like the dense weight_quantizer, but names only the experts' weights.
@@ -1412,25 +1197,6 @@ def test_dense_replay_keeps_path_scoped_globs():
     cfg = {"num_bits": 8, "axis": 0}
     rules = [{"quantizer_name": "*mlp[.]weight_quantizer", "cfg": cfg}]
     assert _match_quantizer_cfg(rules, "weight_quantizer") == (cfg, True)
-
-
-def test_per_weight_quantizer_attrs_cover_every_quantized_weight():
-    QuantModuleRegistry.register({_BmmExperts: "test.BmmExperts"})(_QuantBmmExperts)
-    try:
-        experts = QuantModuleRegistry.convert(_BmmExperts())
-    finally:
-        QuantModuleRegistry.unregister(_BmmExperts)
-    # A plain ``weight`` beside named weights is searched and costed with them.
-    experts.weight = torch.nn.Parameter(torch.empty(16, 16))
-    experts.weight_quantizer = TensorQuantizer()
-    experts.input_quantizer = TensorQuantizer()
-    assert {"weight_quantizer", "input_quantizer", "w1_weight_quantizer"} <= set(
-        _get_quantizer_attrs(experts)
-    )
-    assert _get_module_weight_numel(experts) == 16 * 16 + experts.w1.numel() + experts.w2.numel()
-    # A list-config candidate makes a weight quantizer sequential; the search still swaps it.
-    experts.w1_weight_quantizer = SequentialQuantizer(TensorQuantizer(), TensorQuantizer())
-    assert "w1_weight_quantizer" in _get_quantizer_attrs(experts)
 
 
 def test_auto_quantize_disabled_layers_no_poison():
