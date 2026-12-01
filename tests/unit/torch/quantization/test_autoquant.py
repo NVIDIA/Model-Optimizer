@@ -1185,54 +1185,12 @@ def test_scores_of_a_module_one_rank_never_runs(cpu_dist_workers):
     cpu_dist_workers.run(_test_scores_of_a_module_one_rank_never_runs)
 
 
-def _test_search_group_refused_on_one_rank(rank, size):
-    torch.manual_seed(rank)
-    data_loader = [SimpleLinear().get_input() for _ in range(2)]
-    # Rank 0 alone groups two layers into one decision, which a rule for net.0 alone splits, as a
-    # rule can for a group only one pipeline stage holds.
-
-    def pair(model, name):
-        return "pair" if rank == 0 and name in ("net.0", "net.2") else None
-
-    error, match = (
-        (ValueError, "partially matches")
-        if rank == 0
-        else (RuntimeError, "rank 0 failed to compute AutoQuantize search groups")
-    )
-    rules = [*AutoQuantizeGradientSearcher.quant_grouping_rules, pair]
-    with (
-        pytest.MonkeyPatch.context() as patch,
-        bounded_collectives(),
-        pytest.raises(error, match=match),
-    ):
-        patch.setattr(AutoQuantizeGradientSearcher, "quant_grouping_rules", rules)
-        mtq.auto_quantize(
-            SimpleLinear(),
-            constraints={"effective_bits": 11.0},
-            quantization_formats=[mtq.INT8_SMOOTHQUANT_CFG],
-            data_loader=data_loader,
-            forward_step=lambda model, batch: model(batch),
-            loss_func=lambda output, data: output.sum(),
-            num_calib_steps=2,
-            num_score_steps=2,
-            module_search_spaces=[
-                {
-                    "module_name_patterns": ["*net.0"],
-                    "quantization_formats": [mtq.INT8_SMOOTHQUANT_CFG],
-                }
-            ],
-        )
-
-
-def test_search_group_refused_on_one_rank_raises_on_every_rank(cpu_dist_workers):
-    cpu_dist_workers.run(_test_search_group_refused_on_one_rank)
-
-
 def _test_refused_on_one_rank_raises_on_every_rank(rank, size, fault, directory):
-    # Rank 1 alone makes its loss's gradients infinite, is a pipeline stage of its own whose layers,
-    # one of them left unquantized, miss the budget, or that searches fewer formats than the format
-    # shards split (the other stage's extra layer searching two), holds the vocab-sharded output
-    # layer aumann_shapley refuses, or fails its solve.
+    # Rank 1 alone makes its loss's gradients infinite, groups two layers into one decision, which
+    # a rule for one of them splits, as a rule can for a group only one pipeline stage holds, is a
+    # pipeline stage of its own whose layers, one of them left unquantized, miss the budget, or that
+    # searches fewer formats than the format shards split (the other stage's extra layer searching
+    # two), holds the vocab-sharded output layer aumann_shapley refuses, or fails its solve.
     staged = fault in ("budget", "format_shard")
     own = [torch.distributed.new_group([r]) for r in range(size)] if staged else None
     torch.manual_seed(0)
@@ -1246,6 +1204,7 @@ def _test_refused_on_one_rank_raises_on_every_rank(rank, size, fault, directory)
     scale = float("inf") if fault == "nonfinite" and rank == 1 else 1.0
     label, error, match = {
         "nonfinite": ("AutoQuantize finite gradients", RuntimeError, "Non-finite output gradients"),
+        "search_groups": ("AutoQuantize search groups", ValueError, "partially matches"),
         "budget": ("AutoQuantize budget", ValueError, "infeasible"),
         "vocab": ("aumann_shapley vocabulary", NotImplementedError, "vocab-sharded"),
         "solve": ("AutoQuantize solve", RuntimeError, "solver failed"),
@@ -1253,9 +1212,15 @@ def _test_refused_on_one_rank_raises_on_every_rank(rank, size, fault, directory)
     }[fault]
     constraints = {"effective_bits": 4.5 if fault == "budget" else 11.0}
     formats = [mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG, mtq.INT8_DEFAULT_CFG]
-    shards = {}
+    options = {}
+    if fault == "search_groups":
+        options = {
+            "module_search_spaces": [
+                {"module_name_patterns": ["*net.0"], "quantization_formats": formats}
+            ]
+        }
     if fault == "format_shard":
-        shards = {
+        options = {
             "format_shard": (0, 2),
             "checkpoint": str(directory),
             "module_search_spaces": [
@@ -1267,6 +1232,14 @@ def _test_refused_on_one_rank_raises_on_every_rank(rank, size, fault, directory)
         error, match = RuntimeError, f"rank 1 failed to compute {label}"
     method = "aumann_shapley" if fault == "vocab" else None
     patches = {
+        "search_groups": mock.patch.object(
+            AutoQuantizeGradientSearcher,
+            "quant_grouping_rules",
+            [
+                *AutoQuantizeGradientSearcher.quant_grouping_rules,
+                lambda model, name: "pair" if name in ("net.0", "net.2") else None,
+            ],
+        ),
         "vocab": mock.patch.object(
             AutoQuantizeAumannShapleySearcher, "_loss_is_vocab_sharded", return_value=True
         ),
@@ -1289,8 +1262,8 @@ def _test_refused_on_one_rank_raises_on_every_rank(rank, size, fault, directory)
                 num_calib_steps=1,
                 num_score_steps=1,
                 method=method,
-                disabled_layers=None if shards else ["*linear1*"],
-                **shards,
+                disabled_layers=None if options else ["*linear1*"],
+                **options,
             )
     finally:
         if own is not None:
@@ -1299,7 +1272,7 @@ def _test_refused_on_one_rank_raises_on_every_rank(rank, size, fault, directory)
 
 @pytest.mark.parametrize(
     "fault",
-    ["nonfinite", "budget", "vocab", "solve", "format_shard"],
+    ["nonfinite", "search_groups", "budget", "vocab", "solve", "format_shard"],
 )
 def test_refused_on_one_rank_raises_on_every_rank(cpu_dist_workers, tmp_path, fault):
     cpu_dist_workers.run(
@@ -1347,7 +1320,8 @@ def _test_fsdp2_step_refused_on_one_rank(rank, size, fault):
             data_loader=data_loader,
             forward_step=lambda model, batch: model(batch),
             loss_func=loss_func,
-            num_calib_steps=size,
+            # Past the loaders' end, which every rank reaches at the same step: calibration ends.
+            num_calib_steps=size + 1 if fault == "nonfinite" else size,
             num_score_steps=size,
         )
     if fault == "nonfinite":

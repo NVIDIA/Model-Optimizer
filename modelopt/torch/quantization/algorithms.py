@@ -1483,7 +1483,7 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             # solver-selectable for this hparam. Fixed formats must remain in the cost model.
             self.candidate_stats[name]["uncompressed_cost"] = hparam.get_cost(no_quant_recipe)
 
-    # Whether the ranks step their batches together (before_search): FSDP2's forwards gather shards.
+    # Whether the ranks step their batches together (_batches), set in before_search.
     _forwards_synchronize = False
 
     def _batches(self, num_steps: int, check_step: Callable[[], None] | None = None):
@@ -1665,7 +1665,6 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         self.active_moe_expert_ratio = self.config["active_moe_expert_ratio"]
         self.disabled_layers = self.config["disabled_layers"]
         self.cost_denominator = getattr(self, "cost_denominator", None)
-        # FSDP2's forwards gather shards, so every rank must run as many (_batches).
         self._forwards_synchronize = is_distributed_run() and is_fsdp2_model(self.model)
 
         module_search_spaces = self._normalize_module_search_spaces(
@@ -2249,9 +2248,8 @@ class _AutoQuantizeCandidateReplayScoringSession(_AutoQuantizeBackwardScoringSes
                     output_diffs[hparam] = recipe_diffs
         return output_diffs
 
-    # A rank's non-finite output gradients, raised by the next step's batch check (_batches): on
-    # every rank where the ranks step together, else on this rank; after the last step, on every
-    # rank once all have scored (__exit__).
+    # This rank's non-finite output gradients, held for the next step's batch check (_batches) or,
+    # after the last step, the search's end (__exit__).
     _nonfinite_gradients: str | None = None
 
     def raise_nonfinite(self) -> None:
