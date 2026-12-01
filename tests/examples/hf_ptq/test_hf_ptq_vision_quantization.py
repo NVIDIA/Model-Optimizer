@@ -20,6 +20,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from modelopt.torch.opt import ModelOptSession, SessionModelInfo
 from modelopt.torch.utils.distributed import DistributionPlan
 
 _EXAMPLES_DIR = Path(__file__).resolve().parents[3] / "examples" / "hf_ptq"
@@ -66,7 +67,12 @@ def test_image_calibration_model_target_follows_recipe(
         recipe=recipe,
     )
 
-    monkeypatch.setattr(hf_ptq, "get_model", lambda *args, **kwargs: full_model)
+    def get_model(*args, modelopt_session, **kwargs):
+        # As the real load does, it describes the model in the workflow's config.
+        modelopt_session.model = SessionModelInfo.of(full_model)
+        return full_model
+
+    monkeypatch.setattr(hf_ptq, "get_model", get_model)
     # A single process's plan, decided without reading the "dummy" checkpoint.
     monkeypatch.setattr(hf_ptq, "resolve_distribution", lambda args: (DistributionPlan(), None))
     # A VLM's extracted language model reports its own sub-config type; hf_ptq must keep the root's.
@@ -89,7 +95,7 @@ def test_image_calibration_model_target_follows_recipe(
         hf_ptq, "extract_and_prepare_language_model_from_vl", extract_language_model
     )
 
-    loaded = hf_ptq.load_model(args)
+    loaded = hf_ptq.load_model(args, modelopt_session=ModelOptSession())
     quantization_target = loaded[1]
     assert loaded[2] == "qwen3_vl"  # root model_type, even when the language model is extracted
 
@@ -125,12 +131,12 @@ def test_image_calibration_uses_full_vlm_forward(hf_ptq, monkeypatch):
     monkeypatch.setattr(hf_ptq, "is_quantized", lambda model: False)
     monkeypatch.setattr(hf_ptq, "need_calibration", lambda quant_cfg: True)
 
-    def create_vlm_loop(model, dataloader):
+    def create_vlm_loop(model, dataloader, modelopt_session=None):
         calls["loop_model"] = model
         calls["dataloader"] = dataloader
         return calibration_loop
 
-    def quantize(model, quant_cfg, forward_loop):
+    def quantize(model, quant_cfg, forward_loop, modelopt_session):
         calls["quantization_target"] = model
         calls["forward_loop"] = forward_loop
         return model
@@ -159,6 +165,7 @@ def test_image_calibration_uses_full_vlm_forward(hf_ptq, monkeypatch):
         calibration_only=False,
         calib_dataloader=calib_dataloader,
         vlm_wrapper=True,
+        modelopt_session=ModelOptSession.from_model(full_model),
     )
 
     assert calls == {
@@ -191,4 +198,5 @@ def test_vision_recipe_requires_image_calibration(hf_ptq, recipe):
             processor=None,
             tokenizer=None,
             device=torch.device("cpu"),
+            modelopt_session=ModelOptSession(model=SessionModelInfo()),
         )

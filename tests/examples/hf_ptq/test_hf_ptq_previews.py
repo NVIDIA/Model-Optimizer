@@ -32,6 +32,7 @@ from _test_utils.examples.hf_ptq_example_utils import example_utils
 from _test_utils.torch.transformers_models import get_tiny_tokenizer
 from PIL import Image
 
+from modelopt.torch.opt import ModelOptSession
 from modelopt.torch.utils.distributed import DistributionPlan, set_distribution_plan
 
 _EXAMPLES_DIR = Path(__file__).resolve().parents[3] / "examples" / "hf_ptq"
@@ -111,6 +112,7 @@ def test_a_sharded_model_previews_in_lockstep(hf_ptq, monkeypatch, plan, lockste
         False,
         None,
         loader,
+        modelopt_session=ModelOptSession.from_model(model),
     )
 
     synced = [call.get("synced_gpus", False) for call in model.calls]

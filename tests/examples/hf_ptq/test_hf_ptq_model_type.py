@@ -23,6 +23,7 @@ import torch
 from transformers import WhisperProcessor
 
 from modelopt.torch.models.whisper import calibration as whisper_calibration
+from modelopt.torch.opt import ModelOptSession
 
 _EXAMPLES_DIR = Path(__file__).resolve().parents[3] / "examples" / "hf_ptq"
 
@@ -135,6 +136,7 @@ def test_post_quantize_preview_keeps_whole_answer(
         False,
         None,
         None,
+        modelopt_session=ModelOptSession.from_model(full_model),
     )
 
     assert "example outputs after ptq: ['7 8']" in capsys.readouterr().out
@@ -172,6 +174,7 @@ def test_post_quantize_generation_skip(
         False,
         None,
         None,
+        modelopt_session=ModelOptSession.from_model(full_model),
     )
 
     assert len(generate_calls) == (1 if generates else 0)
@@ -232,6 +235,7 @@ def test_post_quantize_decodes_through_the_processor_when_there_is_no_tokenizer(
         False,
         "the transcript",
         None,
+        modelopt_session=ModelOptSession.from_model(full_model),
     )
 
     out = capsys.readouterr().out
