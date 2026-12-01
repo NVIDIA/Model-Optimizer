@@ -696,22 +696,10 @@ def set_quantizer_by_cfg(quant_model: nn.Module, quant_cfg: RawQuantizeQuantCfgT
     exact_entries = sum(map(_names_one_quantizer, quant_cfg))
     subtree = None if exact_entries >= _EXACT_ENTRIES_FOR_CHECK else False
     for entry in quant_cfg:
-        quantizer_name: str = entry["quantizer_name"]
-        cfg = entry["cfg"]  # None, dict, or list — always explicit after normalization
-        enable: bool = entry["enable"]  # always explicit after normalization
-        parent_class_name = entry.get("parent_class")
-        if parent_class_name:
-            try:
-                parent_class = QuantModuleRegistry[parent_class_name]
-            except KeyError:
-                raise ValueError(
-                    f"parent_class {parent_class_name!r} not found in QuantModuleRegistry. "
-                    "Make sure the class has a registered quantized equivalent."
-                ) from None
-        else:
-            parent_class = None
-        exact = _is_exact(quantizer_name)
-        if subtree is None and exact:
+        # Both the check and the scan come before the entry's fields are read: reading them, as in
+        # testing its parent_class for truth, can run the caller's code. The check reads only the
+        # name in a plain state, as the count does.
+        if subtree is None and _names_one_quantizer(entry):
             try:
                 subtree = (
                     _CASE_SENSITIVE_NAMES
@@ -722,13 +710,30 @@ def set_quantizer_by_cfg(quant_model: nn.Module, quant_cfg: RawQuantizeQuantCfgT
                 # A model the check cannot read, such as one holding a non-module child, is walked
                 # whole, which raises as it reaches that child, after the entry's earlier matches.
                 subtree = False
-        if subtree and (parent_class is not None or _runs_callers_code(entry)):
-            # Matching a parent_class entry runs the __getattr__ of the modules on a match's path,
-            # such as a DynamicModule's, and an entry holding the caller's code runs it as it
-            # applies, between its matches too: either can rewire the model, so it is walked whole
-            # from this entry on. Entries before the check walk it whole, and the check reads what
-            # they left on its quantizers.
+        if subtree and _runs_callers_code(entry):
+            # An entry holding the caller's code runs it as it applies, between its matches too,
+            # which can rewire the model, so it is walked whole from this entry on. Entries before
+            # the check walk it whole, and the check reads what they left on its quantizers.
             subtree = False
+        quantizer_name: str = entry["quantizer_name"]
+        cfg = entry["cfg"]  # None, dict, or list — always explicit after normalization
+        enable: bool = entry["enable"]  # always explicit after normalization
+        parent_class_name = entry.get("parent_class")
+        if parent_class_name:
+            # Matching a parent_class entry runs the __getattr__ of the modules on a match's path,
+            # such as a DynamicModule's, which can rewire the model too.
+            if subtree:
+                subtree = False
+            try:
+                parent_class = QuantModuleRegistry[parent_class_name]
+            except KeyError:
+                raise ValueError(
+                    f"parent_class {parent_class_name!r} not found in QuantModuleRegistry. "
+                    "Make sure the class has a registered quantized equivalent."
+                ) from None
+        else:
+            parent_class = None
+        exact = _is_exact(quantizer_name)
 
         if cfg is None:
             # No cfg: only toggle the enable state, leave all other attributes unchanged.

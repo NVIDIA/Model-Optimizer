@@ -590,6 +590,35 @@ def test_set_quantizer_by_cfg_reads_each_entry_after_the_entries_before_it(late)
     assert not model[0].weight_quantizer.is_enabled
 
 
+@pytest.mark.usefixtures("check_at_the_first_named_entry")
+def test_set_quantizer_by_cfg_finds_named_quantizers_after_reading_an_entry_shares_a_layer():
+    """A named entry acts as its wildcard does when reading one of its fields runs the caller's code,
+    which shares a layer and clears that field: an entry is scanned before its fields are read."""
+
+    def configured(input_quantizer, weight_quantizer):
+        model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
+        model = mtq.quantize(model, _UNCALIBRATED_INT8_CFG)
+
+        class Selector:
+            def __bool__(self):
+                model[1] = model[0]  # named_modules skips the second name
+                vars(entry)["parent_class"] = None
+                return False
+
+        entry = QuantizerCfgEntry.model_construct(
+            quantizer_name=weight_quantizer, enable=False, parent_class=Selector()
+        )
+        # The first named entry checks the model.
+        mtq.set_quantizer_by_cfg(
+            model, [{"quantizer_name": input_quantizer, "enable": True}, entry]
+        )
+        assert model[1] is model[0]  # testing the parent_class shared the layer
+        return _quantizer_states(model)
+
+    walked = configured("[0].input_quantizer", "[1].weight_quantizer")
+    assert configured("0.input_quantizer", "1.weight_quantizer") == walked
+
+
 def test_set_quantizer_by_cfg_matches_a_filter_function_name():
     """An entry whose name is a filter function, which only an unvalidated entry can hold, matches
     the quantizers it accepts, as it did before."""
