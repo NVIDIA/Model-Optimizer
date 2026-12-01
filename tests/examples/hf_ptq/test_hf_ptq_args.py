@@ -28,6 +28,7 @@ from _test_utils.mlflow import clean_env  # noqa: F401
 from _test_utils.torch.transformers_models import get_tiny_qwen3
 from transformers import Qwen3_5MoeConfig, Qwen3MoeConfig
 
+from modelopt.cli import hf_ptq as hf_ptq_cli
 from modelopt.recipe import load_recipe
 from modelopt.recipe.config import (
     AutoQuantizeConfig,
@@ -48,13 +49,6 @@ _EXAMPLES_DIR = Path(__file__).resolve().parents[3] / "examples" / "hf_ptq"
 def _import_hf_ptq(monkeypatch):
     monkeypatch.syspath_prepend(str(_EXAMPLES_DIR))
     return importlib.import_module("hf_ptq")
-
-
-@pytest.fixture
-def example_utils(monkeypatch):
-    """The MLflow wiring lives beside the other hf_ptq helpers."""
-    monkeypatch.syspath_prepend(str(_EXAMPLES_DIR))
-    return importlib.import_module("example_utils")
 
 
 def _parse_hf_ptq_args(monkeypatch, *args):
@@ -779,18 +773,18 @@ def test_an_unusable_environment_uri_warns_instead_of_failing(monkeypatch):
         )
 
 
-def test_mlflow_provenance_is_not_logged_as_a_param(monkeypatch, example_utils):
+def test_mlflow_provenance_is_not_logged_as_a_param(monkeypatch):
     """mlflow_required describes the tracking setup, not the quantization."""
     monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://mlflow.example.com/")
     hf_ptq, args = _parse_hf_ptq_args(monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B")
     args.dist_state = SimpleNamespace(is_main=True, world_size=1)
 
-    params = describe_run(args, example_utils.HF_PTQ, args.dist_state.world_size)["params"]
+    params = describe_run(args, hf_ptq_cli.HF_PTQ, args.dist_state.world_size)["params"]
 
     assert "mlflow_required" not in params
 
 
-def test_mlflow_run_inputs_carry_the_resolved_recipe(monkeypatch, example_utils):
+def test_mlflow_run_inputs_carry_the_resolved_recipe(monkeypatch):
     hf_ptq, args = _parse_hf_ptq_args(
         monkeypatch,
         "--pyt_ckpt_path",
@@ -800,7 +794,7 @@ def test_mlflow_run_inputs_carry_the_resolved_recipe(monkeypatch, example_utils)
     )
     args.dist_state = SimpleNamespace(is_main=True, world_size=1)
 
-    described = describe_run(args, example_utils.HF_PTQ, args.dist_state.world_size)
+    described = describe_run(args, hf_ptq_cli.HF_PTQ, args.dist_state.world_size)
     params, texts = described["params"], described["texts"]
 
     assert params["pyt_ckpt_path"] == "/models/Qwen3-0.6B"
@@ -811,29 +805,29 @@ def test_mlflow_run_inputs_carry_the_resolved_recipe(monkeypatch, example_utils)
     assert recipe["quantize"]["quant_cfg"]
 
 
-def test_mlflow_run_inputs_omit_the_recipe_when_unused(monkeypatch, example_utils):
+def test_mlflow_run_inputs_omit_the_recipe_when_unused(monkeypatch):
     hf_ptq, args = _parse_hf_ptq_args(monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B")
     args.dist_state = SimpleNamespace(is_main=True, world_size=1)
 
-    described = describe_run(args, example_utils.HF_PTQ, args.dist_state.world_size)
+    described = describe_run(args, hf_ptq_cli.HF_PTQ, args.dist_state.world_size)
     params, texts = described["params"], described["texts"]
 
     assert texts == {}
     assert params["recipe"] is None
 
 
-def test_mlflow_run_outputs_name_the_summaries(monkeypatch, example_utils):
+def test_mlflow_run_outputs_name_the_summaries(monkeypatch):
     hf_ptq, args = _parse_hf_ptq_args(
         monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B", "--export_path", "/tmp/out"
     )
 
-    files = example_utils.HF_PTQ.outputs(args)
+    files = hf_ptq_cli.HF_PTQ.outputs(args)
 
     assert files["summary/quant_summary.txt"] == Path("/tmp/out/.quant_summary.txt")
     assert files["summary/moe.html"] == Path("/tmp/out/.moe.html")
 
 
-def test_untracked_runs_do_not_gather_mlflow_inputs(monkeypatch, example_utils):
+def test_untracked_runs_do_not_gather_mlflow_inputs(monkeypatch):
     """Without --mlflow the recipe must not be re-read: it is parsed again in quantize_main,
     and the extra load prints a second '[load_recipe] loading:' line on every default run."""
     hf_ptq, args = _parse_hf_ptq_args(
@@ -848,13 +842,13 @@ def test_untracked_runs_do_not_gather_mlflow_inputs(monkeypatch, example_utils):
     # Patched on the library, which is where tracked_run resolves it.
     monkeypatch.setattr(mlflow_lib, "describe_run", lambda a, t, w=1: calls.append(a) or {})
 
-    with example_utils.mlflow_run(args):
+    with hf_ptq_cli.mlflow_run(args):
         pass
 
     assert calls == []
 
 
-def test_non_main_ranks_do_not_open_a_run(monkeypatch, example_utils):
+def test_non_main_ranks_do_not_open_a_run(monkeypatch):
     """Under torchrun only rank 0 uploads, so the other ranks must not touch the server."""
     hf_ptq, args = _parse_hf_ptq_args(
         monkeypatch,
@@ -868,22 +862,22 @@ def test_non_main_ranks_do_not_open_a_run(monkeypatch, example_utils):
     # Patched on the library, which is where tracked_run resolves it.
     monkeypatch.setattr(mlflow_lib, "describe_run", lambda a, t, w=1: calls.append(a) or {})
 
-    with example_utils.mlflow_run(args):
+    with hf_ptq_cli.mlflow_run(args):
         pass
 
     assert calls == []
 
 
-def test_mlflow_params_track_every_cli_argument(monkeypatch, example_utils):
+def test_mlflow_params_track_every_cli_argument(monkeypatch):
     """Params are derived from the parsed args, so a new flag needs no bookkeeping here."""
     hf_ptq, args = _parse_hf_ptq_args(monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B")
     args.dist_state = SimpleNamespace(is_main=True, world_size=4)
 
-    params = describe_run(args, example_utils.HF_PTQ, args.dist_state.world_size)["params"]
+    params = describe_run(args, hf_ptq_cli.HF_PTQ, args.dist_state.world_size)["params"]
 
     tracked = (
         set(vars(args))
-        - example_utils.HF_PTQ.non_params
+        - hf_ptq_cli.HF_PTQ.non_params
         - {"mlflow", "mlflow_experiment", "mlflow_required", "mlflow_run_name"}
     )
     assert tracked <= set(params)
@@ -892,10 +886,10 @@ def test_mlflow_params_track_every_cli_argument(monkeypatch, example_utils):
     assert params["world_size"] == 4
     # A flag added to the parser later is picked up without editing _mlflow_run_inputs.
     args.some_future_flag = "future"
-    assert describe_run(args, example_utils.HF_PTQ)["params"]["some_future_flag"] == "future"
+    assert describe_run(args, hf_ptq_cli.HF_PTQ)["params"]["some_future_flag"] == "future"
 
 
-def test_mlflow_tags_identify_the_produced_checkpoint(monkeypatch, example_utils, tmp_path):
+def test_mlflow_tags_identify_the_produced_checkpoint(monkeypatch, tmp_path):
     """checkpoint_path must name what the run *writes*: an evaluation is pointed at the
     exported checkpoint, so tagging the input would never join the two."""
     export = tmp_path / "exports" / "Qwen3-0.6B-nvfp4"
@@ -903,20 +897,20 @@ def test_mlflow_tags_identify_the_produced_checkpoint(monkeypatch, example_utils
         monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B", "--export_path", str(export)
     )
 
-    assert run_tags(args, example_utils.HF_PTQ) == {
+    assert run_tags(args, hf_ptq_cli.HF_PTQ) == {
         "model": "Qwen3-0.6B",
         "checkpoint_path": str(export),
         "source_checkpoint_path": "/models/Qwen3-0.6B",
     }
 
 
-def test_mlflow_checkpoint_tag_is_absolute(monkeypatch, example_utils):
+def test_mlflow_checkpoint_tag_is_absolute(monkeypatch):
     """--export_path defaults to a relative path, which is useless as a join key."""
     hf_ptq, args = _parse_hf_ptq_args(
         monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B", "--export_path", "exported_model"
     )
 
-    assert Path(run_tags(args, example_utils.HF_PTQ)["checkpoint_path"]).is_absolute()
+    assert Path(run_tags(args, hf_ptq_cli.HF_PTQ)["checkpoint_path"]).is_absolute()
 
 
 def _tracked_run(monkeypatch, export_path, *extra):
@@ -942,12 +936,12 @@ def _exported(args):
 
 
 def test_experiment_json_lands_in_the_checkpoint_and_on_the_server(
-    monkeypatch, example_utils, fake_mlflow, tmp_path
+    monkeypatch, fake_mlflow, tmp_path
 ):
     """The tags point run -> checkpoint; this file points checkpoint -> run."""
     args = _tracked_run(monkeypatch, tmp_path)
 
-    with example_utils.mlflow_run(args):
+    with hf_ptq_cli.mlflow_run(args):
         _exported(args)
 
     written = json.loads((tmp_path / ".experiment.json").read_text())
@@ -960,13 +954,13 @@ def test_experiment_json_lands_in_the_checkpoint_and_on_the_server(
 
 
 def test_experiment_json_is_written_when_a_run_fails_after_exporting(
-    monkeypatch, example_utils, fake_mlflow, tmp_path
+    monkeypatch, fake_mlflow, tmp_path
 ):
     """The checkpoint is on disk and this run wrote it, so it gets the pointer even though
     the run went on to fail."""
     args = _tracked_run(monkeypatch, tmp_path)
 
-    with pytest.raises(RuntimeError), example_utils.mlflow_run(args):
+    with pytest.raises(RuntimeError), hf_ptq_cli.mlflow_run(args):
         _exported(args)
         raise RuntimeError("crashed while cleaning up")
 
@@ -974,9 +968,7 @@ def test_experiment_json_is_written_when_a_run_fails_after_exporting(
     assert fake_mlflow.status == "FAILED"
 
 
-def test_no_local_pointer_when_the_export_never_completed(
-    monkeypatch, example_utils, fake_mlflow, tmp_path
-):
+def test_no_local_pointer_when_the_export_never_completed(monkeypatch, fake_mlflow, tmp_path):
     """print_quant_summary creates --export_path before quantization, and the directory may
     already hold a valid checkpoint from an earlier attempt. Neither is evidence that this
     run wrote the weights, so a run that fails before export must not claim them."""
@@ -985,7 +977,7 @@ def test_no_local_pointer_when_the_export_never_completed(
     previous = tmp_path / ".experiment.json"
     previous.write_text('{"run_id": "the-run-that-really-wrote-this"}\n')
 
-    with pytest.raises(RuntimeError), example_utils.mlflow_run(args):
+    with pytest.raises(RuntimeError), hf_ptq_cli.mlflow_run(args):
         raise RuntimeError("OOM during calibration")
 
     assert json.loads(previous.read_text())["run_id"] == "the-run-that-really-wrote-this"
@@ -995,7 +987,7 @@ def test_no_local_pointer_when_the_export_never_completed(
 
 
 def test_a_completed_export_clears_the_pointer_when_optional_tracking_fails(
-    monkeypatch, example_utils, fake_mlflow, tmp_path
+    monkeypatch, fake_mlflow, tmp_path
 ):
     """A URI from $MLFLOW_TRACKING_URI is best-effort: an unreachable server disables
     tracking from inside the block. No contentless file is written -- but the export did
@@ -1015,7 +1007,7 @@ def test_a_completed_export_clears_the_pointer_when_optional_tracking_fails(
     previous = tmp_path / ".experiment.json"
     previous.write_text('{"run_id": "from-an-earlier-run"}\n')
 
-    with example_utils.mlflow_run(args):
+    with hf_ptq_cli.mlflow_run(args):
         _exported(args)
 
     assert args.mlflow_required is False
@@ -1023,9 +1015,7 @@ def test_a_completed_export_clears_the_pointer_when_optional_tracking_fails(
     assert "experiment.json" not in fake_mlflow.texts
 
 
-def test_untracked_export_drops_a_pointer_it_would_otherwise_inherit(
-    monkeypatch, example_utils, tmp_path
-):
+def test_untracked_export_drops_a_pointer_it_would_otherwise_inherit(monkeypatch, tmp_path):
     """An untracked export into a reused path, or one quantized from a tracked source
     checkpoint, must not keep a pointer naming a run that did not write these weights."""
     _, args = _parse_hf_ptq_args(
@@ -1035,13 +1025,13 @@ def test_untracked_export_drops_a_pointer_it_would_otherwise_inherit(
     inherited = tmp_path / ".experiment.json"
     inherited.write_text('{"run_id": "a-run-that-quantized-something-else"}\n')
 
-    with example_utils.mlflow_run(args):
+    with hf_ptq_cli.mlflow_run(args):
         _exported(args)
 
     assert not inherited.exists()
 
 
-def test_untracked_failure_leaves_an_existing_pointer_alone(monkeypatch, example_utils, tmp_path):
+def test_untracked_failure_leaves_an_existing_pointer_alone(monkeypatch, tmp_path):
     """Nothing was rewritten, so the checkpoint already there keeps its provenance."""
     _, args = _parse_hf_ptq_args(
         monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B", "--export_path", str(tmp_path)
@@ -1050,13 +1040,13 @@ def test_untracked_failure_leaves_an_existing_pointer_alone(monkeypatch, example
     previous = tmp_path / ".experiment.json"
     previous.write_text('{"run_id": "still-valid"}\n')
 
-    with pytest.raises(RuntimeError), example_utils.mlflow_run(args):
+    with pytest.raises(RuntimeError), hf_ptq_cli.mlflow_run(args):
         raise RuntimeError("died before export")
 
     assert json.loads(previous.read_text())["run_id"] == "still-valid"
 
 
-def test_only_the_main_rank_clears_an_inherited_pointer(monkeypatch, example_utils, tmp_path):
+def test_only_the_main_rank_clears_an_inherited_pointer(monkeypatch, tmp_path):
     """Every rank runs the untracked path, so the unlink has to be rank-guarded like the
     other shared file writes."""
     _, args = _parse_hf_ptq_args(
@@ -1066,19 +1056,19 @@ def test_only_the_main_rank_clears_an_inherited_pointer(monkeypatch, example_uti
     inherited = tmp_path / ".experiment.json"
     inherited.write_text('{"run_id": "a-run-that-quantized-something-else"}\n')
 
-    with example_utils.mlflow_run(args):
+    with hf_ptq_cli.mlflow_run(args):
         _exported(args)
 
     assert inherited.exists()
 
 
-def test_untracked_runs_write_no_experiment_json(monkeypatch, example_utils, tmp_path):
+def test_untracked_runs_write_no_experiment_json(monkeypatch, tmp_path):
     _, args = _parse_hf_ptq_args(
         monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B", "--export_path", str(tmp_path)
     )
     args.dist_state = SimpleNamespace(is_main=True, world_size=1)
 
-    with example_utils.mlflow_run(args):
+    with hf_ptq_cli.mlflow_run(args):
         pass
 
     assert not (tmp_path / ".experiment.json").exists()

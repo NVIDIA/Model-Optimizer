@@ -13,11 +13,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Run support for the hf_ptq command, read off its parsed arguments.
+
+The checks that refuse what a run cannot do before it loads the model, the quantize config it
+prepares for the run, and the MLflow tool that tracks it.
+"""
+
 import argparse
 import copy
 import inspect
 import warnings
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -32,6 +38,7 @@ from modelopt.torch.export import has_spec_opt
 from modelopt.torch.export.trtllm.enc_dec import is_trtllm_enc_dec_export
 from modelopt.torch.models import get_ptq_spec, hf_model_type
 from modelopt.torch.models.hf import checkpoint_has_mtp
+from modelopt.torch.quantization.config import find_quant_cfg_entry_by_path
 from modelopt.torch.quantization.mode import get_modelike_from_algo_cfg
 from modelopt.torch.quantization.utils.cast_mxfp4_to_nvfp4 import force_weight_quantizers_static
 from modelopt.torch.quantization.utils.layerwise_calib import (
@@ -51,6 +58,20 @@ from modelopt.torch.utils.plugins.model_load_utils import (
     resolve_distribution_plan,
     resolve_model_class,
 )
+
+__all__ = [
+    "HF_PTQ",
+    "assert_layerwise_export_compatible",
+    "build_quant_cfg",
+    "check_auto_quantize_shard_args",
+    "exports_tensorrt_llm_checkpoint",
+    "forward_requires_images",
+    "mlflow_run",
+    "prepare_quant_cfg",
+    "resolve_distribution",
+    "save_source_config",
+    "validate_fsdp2_supported",
+]
 
 
 def _calibration_methods(args) -> set[str]:
@@ -225,7 +246,7 @@ def resolve_distribution(args) -> tuple[DistributionPlan, Any]:
     return plan, hf_config
 
 
-def _check_auto_quantize_shard_args(
+def check_auto_quantize_shard_args(
     args: argparse.Namespace, parser: argparse.ArgumentParser
 ) -> None:
     """Parse ``--auto_quantize_format_shard`` and refuse shard flags a run cannot use."""
@@ -275,10 +296,9 @@ def build_quant_cfg(
     awq_block_size,
     moe_calib_experts_ratio: float | None = None,
 ) -> dict[str, Any]:
+    """A copy of ``quant_cfg`` with the run's AWQ block size and MoE calibration expert ratio."""
     quant_cfg = copy.deepcopy(quant_cfg)
     if "awq" in str(quant_cfg.get("algorithm")):
-        from modelopt.torch.quantization.config import find_quant_cfg_entry_by_path
-
         weight_quantizer_entry = find_quant_cfg_entry_by_path(
             quant_cfg["quant_cfg"], "*weight_quantizer"
         )
@@ -323,7 +343,7 @@ def save_source_config(args, export_path) -> None:
     )
 
 
-def _prepare_quant_cfg(
+def prepare_quant_cfg(
     args: argparse.Namespace, quant_cfg: dict[str, Any], full_model: torch.nn.Module
 ) -> dict[str, Any]:
     """Apply shared checkpoint-local adjustments to a PTQ configuration."""
@@ -440,9 +460,11 @@ HF_PTQ = Tool(
 
 
 @contextmanager
-def mlflow_run(args: argparse.Namespace) -> Iterator[None]:
-    """Track this invocation for the duration of the block; see
-    :func:`~modelopt.torch.utils.mlflow.tracked_run`."""
+def mlflow_run(args: argparse.Namespace) -> Generator[None, None, None]:
+    """Track this invocation for the duration of the block.
+
+    See :func:`~modelopt.torch.utils.mlflow.tracked_run`.
+    """
     with tracked_run(
         args,
         HF_PTQ,

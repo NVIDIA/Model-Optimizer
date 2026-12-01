@@ -25,16 +25,6 @@ from typing import Any
 import numpy as np
 import torch
 from accelerate.hooks import remove_hook_from_module
-from example_utils import (
-    HF_PTQ,
-    _check_auto_quantize_shard_args,
-    _prepare_quant_cfg,
-    build_quant_cfg,
-    exports_tensorrt_llm_checkpoint,
-    mlflow_run,
-    resolve_distribution,
-    save_source_config,
-)
 from torch.utils.data import DataLoader
 from transformers import (
     AutoModelForCausalLM,
@@ -48,6 +38,16 @@ from transformers import (
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
 import modelopt.torch.sparsity as mts
+from modelopt.cli.hf_ptq import (
+    HF_PTQ,
+    build_quant_cfg,
+    check_auto_quantize_shard_args,
+    exports_tensorrt_llm_checkpoint,
+    mlflow_run,
+    prepare_quant_cfg,
+    resolve_distribution,
+    save_source_config,
+)
 from modelopt.recipe import ModelOptAutoQuantizeRecipe, ModelOptPTQRecipe, load_recipe
 from modelopt.recipe.auto_quantize import (
     auto_quantize,
@@ -624,7 +624,7 @@ def _run_auto_quantize_recipe(
         # The search's scores are saved: calibrate the source weights with the frozen formats.
         mono_quantize(
             args,
-            _prepare_quant_cfg(args, finalized_quant_cfg, full_model),
+            prepare_quant_cfg(args, finalized_quant_cfg, full_model),
             full_model,
             language_model,
             model_type,
@@ -651,7 +651,7 @@ def _run_auto_quantize_recipe(
     )
 
     if primary_is_kv and fixed_quantize_config is not None:
-        quant_cfg = _prepare_quant_cfg(args, fixed_quantize_config.model_dump(), full_model)
+        quant_cfg = prepare_quant_cfg(args, fixed_quantize_config.model_dump(), full_model)
         mono_quantize(
             args,
             quant_cfg,
@@ -1197,7 +1197,7 @@ def quantize_main(
                     KV_QUANT_CFG_CHOICES[args.kv_cache_qformat]["quant_cfg"],
                 )
 
-        quant_cfg = _prepare_quant_cfg(args, quant_cfg, full_model)
+        quant_cfg = prepare_quant_cfg(args, quant_cfg, full_model)
 
         if quant_cfg:
             mono_quantize(
@@ -1554,7 +1554,7 @@ def parse_args() -> argparse.Namespace:
     args.checkpoint_exported = False
     resolve_mlflow_args(args, parser, HF_PTQ)
 
-    _check_auto_quantize_shard_args(args, parser)
+    check_auto_quantize_shard_args(args, parser)
     if args.moe_calib_experts_ratio is not None and not (0.0 < args.moe_calib_experts_ratio <= 1.0):
         parser.error("--moe_calib_experts_ratio must be in the range (0.0, 1.0].")
 

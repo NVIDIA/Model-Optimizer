@@ -43,6 +43,7 @@ Changelog
 - Prefix agent skill names with ``modelopt-``; existing names remain available as forwarding stubs.
 - The ``hf`` extra now supports transformers up to 5.23 (previously below 5.19), which current Megatron-Bridge requires.
 - Expert-parallel loading and export now support Muse Spark (transformers 5.20+), whose experts normalize their outputs with a post-expert norm; models from remote code with such norms load, but their export refuses the norms.
+- The helper modules of ``examples/hf_ptq`` (``example_utils.py``, ``autoquant_utils.py``, ``vlm_utils.py``, ``cast_mxfp4_to_nvfp4.py``) moved into the library, so other scripts can import them: model loading, calibration and generation previews into ``modelopt.torch.utils``, the MXFP4 cast and the layerwise-config helpers into ``modelopt.torch.quantization.utils``, recipe-driven AutoQuantize into ``modelopt.recipe.auto_quantize``, and the script's run checks into ``modelopt.cli.hf_ptq``.
 
 **Backward Breaking Changes**
 

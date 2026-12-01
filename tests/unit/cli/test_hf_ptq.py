@@ -12,14 +12,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for ``examples/hf_ptq/example_utils`` helpers."""
+"""Tests for ``modelopt.cli.hf_ptq``."""
 
 from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 import torch
-from _test_utils.examples.hf_ptq_example_utils import example_utils
+
+pytest.importorskip("transformers")
+from modelopt.cli import hf_ptq
 
 
 @pytest.mark.parametrize(
@@ -53,7 +55,7 @@ def test_fsdp2_vlm_validation(model_type, architectures, calib_with_images, pack
         target.quantization_config = {"quant_method": "compressed-tensors"}
     expected = pytest.raises(NotImplementedError, match=error) if error else nullcontext()
     with expected:
-        example_utils.validate_fsdp2_supported(args, config)
+        hf_ptq.validate_fsdp2_supported(args, config)
 
 
 def test_fsdp2_refuses_a_model_its_spec_lists():
@@ -61,7 +63,7 @@ def test_fsdp2_refuses_a_model_its_spec_lists():
     args = SimpleNamespace(local_checkpoint_path="local-model", calib_with_images=False)
     config = SimpleNamespace(model_type="llava_llama", architectures=["LlavaLlamaModel"])
     with pytest.raises(NotImplementedError, match="VILA"):
-        example_utils.validate_fsdp2_supported(args, config)
+        hf_ptq.validate_fsdp2_supported(args, config)
 
 
 def test_fsdp2_refuses_encoder_decoder():
@@ -69,7 +71,7 @@ def test_fsdp2_refuses_encoder_decoder():
     config = SimpleNamespace(model_type="t5", architectures=["T5ForConditionalGeneration"])
     config.is_encoder_decoder = True
     with pytest.raises(NotImplementedError, match="encoder-decoder"):
-        example_utils.validate_fsdp2_supported(args, config)
+        hf_ptq.validate_fsdp2_supported(args, config)
 
 
 class _ImageOnlyVLM(torch.nn.Module):
@@ -87,8 +89,8 @@ class _TextCapableVLM(torch.nn.Module):
     [(_ImageOnlyVLM, True), (_TextCapableVLM, False), (torch.nn.Linear, False)],
 )
 def test_forward_requires_images(model, requires_images):
-    assert example_utils.forward_requires_images(model) is requires_images
-    assert example_utils.forward_requires_images(model.__new__(model)) is requires_images
+    assert hf_ptq.forward_requires_images(model) is requires_images
+    assert hf_ptq.forward_requires_images(model.__new__(model)) is requires_images
 
 
 @pytest.mark.parametrize(
@@ -99,7 +101,7 @@ def test_fsdp2_refuses_image_only_forward_before_loading(
     monkeypatch, model_class, calib_with_images, refused
 ):
     """Refused from the config alone, before any rank reads the checkpoint, unless images are given."""
-    monkeypatch.setattr(example_utils, "resolve_model_class", lambda *_: model_class)
+    monkeypatch.setattr(hf_ptq, "resolve_model_class", lambda *_: model_class)
     args = SimpleNamespace(local_checkpoint_path="local-model", calib_with_images=calib_with_images)
     config = SimpleNamespace(model_type="vlm", architectures=["VLM"], vision_config={})
     expected = (
@@ -108,7 +110,7 @@ def test_fsdp2_refuses_image_only_forward_before_loading(
         else nullcontext()
     )
     with expected:
-        example_utils.validate_fsdp2_supported(args, config)
+        hf_ptq.validate_fsdp2_supported(args, config)
 
 
 @pytest.mark.parametrize(
@@ -125,13 +127,13 @@ def test_fsdp2_refuses_awq_on_several_ranks_before_loading(
 ):
     """Each rank would fold its own AWQ scale into its weight shard, which the library refuses
     only once the model is loaded: the example refuses at argument validation."""
-    monkeypatch.setattr(example_utils.dist_utils, "size", lambda: ranks)
+    monkeypatch.setattr(hf_ptq.dist_utils, "size", lambda: ranks)
     args = SimpleNamespace(local_checkpoint_path="local-model", qformat=qformat, recipe=recipe)
     expected = (
         pytest.raises(NotImplementedError, match="AWQ calibration") if refused else nullcontext()
     )
     with expected:
-        example_utils.validate_fsdp2_supported(args, SimpleNamespace(model_type="llama"))
+        hf_ptq.validate_fsdp2_supported(args, SimpleNamespace(model_type="llama"))
 
 
 @pytest.mark.parametrize(
@@ -149,5 +151,5 @@ def test_fsdp2_refuses_awq_on_several_ranks_before_loading(
     ],
 )
 def test_build_quant_cfg_sets_moe_calib_experts_ratio_on_every_algorithm(algorithm, expected):
-    quant_cfg = example_utils.build_quant_cfg({"quant_cfg": [], "algorithm": algorithm}, None, 0.5)
+    quant_cfg = hf_ptq.build_quant_cfg({"quant_cfg": [], "algorithm": algorithm}, None, 0.5)
     assert quant_cfg["algorithm"] == expected
