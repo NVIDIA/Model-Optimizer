@@ -1209,29 +1209,20 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
     torch.manual_seed(rank)
     data_loader = [SimpleLinear().get_input() for _ in range(2)]
 
-    def search(checkpoint=directory, disabled_layers=None, formats=(mtq.INT8_SMOOTHQUANT_CFG,)):
+    def search(checkpoint=directory):
         mtq.auto_quantize(
             SimpleLinear(),
             constraints={"effective_bits": 11.0},
-            quantization_formats=list(formats),
+            quantization_formats=[mtq.INT8_SMOOTHQUANT_CFG],
             data_loader=data_loader,
             forward_step=lambda model, batch: model(batch),
             loss_func=lambda output, data: output.sum(),
             num_calib_steps=2,
             num_score_steps=2,
             method="aumann_shapley" if rank1_file == "other_scoring" else None,
-            checkpoint=checkpoint and str(checkpoint),
-            disabled_layers=disabled_layers,
+            checkpoint=str(checkpoint),
         )
 
-    fresh = {  # rank 1 starts the search with other arguments, or without a checkpoint
-        "other_disabled_layers_fresh": {"disabled_layers": ["*net.2*"]},
-        "without_checkpoint_fresh": {"checkpoint": None},
-    }
-    if rank1_file in fresh:
-        with bounded_collectives(), pytest.raises(ValueError, match="same arguments"):
-            search(**(fresh[rank1_file] if rank == 1 else {}))
-        return
     rng = torch.get_rng_state()
     search()
     if rank1_file == "other_run":  # the same search again: only the search's ID tells them apart
@@ -1257,8 +1248,6 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
         name, _ = layout[0]
         other = ((name, (("dp", (1, 0)),)), *layout[1:])
         safe_save({**safe_load(path), "parallel_layout": other}, path)
-    elif rank1_file == "other_formats":  # its file intact, resumed with other formats
-        pass
     elif rank == 1:
         path = directory / "rank1.pth"
         if rank1_file == "missing":
@@ -1301,8 +1290,6 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
         error, match = ValueError, "written by a run of 4 ranks"
     elif rank1_file == "under_other_groups":
         error, match = ValueError, "parallel groups"
-    elif rank1_file == "other_formats":
-        error, match = ValueError, "same arguments"
     elif rank1_file == "legacy_other_calibration":
         error, match = ValueError, "hold other calibrations"
     elif rank1_file in ("bad_payload", "missing_tensors"):  # refused as restored, on every rank
@@ -1315,9 +1302,8 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
         )
     else:
         error, match = ValueError, "checkpoint at the same progress"
-    formats = (mtq.INT8_DEFAULT_CFG,) if rank1_file == "other_formats" and rank == 1 else None
     with bounded_collectives(), pytest.raises(error, match=match):
-        search(**({"formats": formats} if formats else {}))
+        search()
 
 
 @pytest.mark.parametrize(
@@ -1331,9 +1317,6 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
         "other_run",
         "of_a_larger_run",
         "under_other_groups",
-        "other_formats",
-        "other_disabled_layers_fresh",
-        "without_checkpoint_fresh",
         "bad_payload",
         "missing_tensors",
         "legacy_other_calibration",
@@ -1519,12 +1502,12 @@ def test_checkpoint_save_writes_through_no_link(tmp_path):
 
 
 def _test_refused_on_one_rank_raises_on_every_rank(rank, size, fault, directory):
-    # Rank 1 alone passes a constraint key no digest sorts, makes its loss's gradients infinite from
-    # the first of two batches, groups two layers into one decision, which a rule for one of them
-    # splits, as a rule can for a group only one pipeline stage holds, is a pipeline stage of its
-    # own whose layers, one of them left unquantized, miss the budget, or that searches fewer
-    # formats than the format shards split (the other stage's extra layer searching two), holds the
-    # vocab-sharded output layer aumann_shapley refuses, or fails its solve.
+    # Rank 1 alone makes its loss's gradients infinite from the first of two batches, groups two
+    # layers into one decision, which a rule for one of them splits, as a rule can for a group only
+    # one pipeline stage holds, is a pipeline stage of its own whose layers, one of them left
+    # unquantized, miss the budget, or that searches fewer formats than the format shards split (the
+    # other stage's extra layer searching two), holds the vocab-sharded output layer aumann_shapley
+    # refuses, or fails its solve.
     staged = fault in ("budget", "format_shard")
     own = [torch.distributed.new_group([r]) for r in range(size)] if staged else None
     torch.manual_seed(0)
@@ -1543,7 +1526,6 @@ def _test_refused_on_one_rank_raises_on_every_rank(rank, size, fault, directory)
         "budget": ("AutoQuantize budget", ValueError, "infeasible"),
         "vocab": ("aumann_shapley vocabulary", NotImplementedError, "vocab-sharded"),
         "solve": ("AutoQuantize solve", RuntimeError, "solver failed"),
-        "constraints": ("AutoQuantize checkpoint", TypeError, "not supported between instances"),
         "format_shard": ("AutoQuantize source weights", ValueError, "count 2 exceeds 1 searched"),
     }[fault]
     constraints = {"effective_bits": 4.5 if fault == "budget" else 11.0}
@@ -1564,8 +1546,6 @@ def _test_refused_on_one_rank_raises_on_every_rank(rank, size, fault, directory)
             ],
         }
         formats = [mtq.INT8_DEFAULT_CFG]
-    if rank == 1 and fault == "constraints":
-        constraints[1] = 0
     if rank == 0:
         error, match = RuntimeError, f"rank 1 failed to compute {label}"
     method = "aumann_shapley" if fault == "vocab" else None
@@ -1610,41 +1590,12 @@ def _test_refused_on_one_rank_raises_on_every_rank(rank, size, fault, directory)
 
 @pytest.mark.parametrize(
     "fault",
-    ["nonfinite", "search_groups", "budget", "vocab", "solve", "constraints", "format_shard"],
+    ["nonfinite", "search_groups", "budget", "vocab", "solve", "format_shard"],
 )
 def test_refused_on_one_rank_raises_on_every_rank(cpu_dist_workers, tmp_path, fault):
     cpu_dist_workers.run(
         _test_refused_on_one_rank_raises_on_every_rank, fault=fault, directory=tmp_path
     )
-
-
-def _test_arguments_spelled_otherwise_on_one_rank(rank, size, spelling):
-    torch.manual_seed(0)
-    model = SimpleLinear()
-    torch.manual_seed(rank)
-    # Rank 1 names the KL context, the lowest-bit format, by its index, or builds a format's dict in
-    # another key order: the same arguments.
-    level = 0 if rank == 1 and spelling == "scoring_option" else "lowest"
-    int8 = mtq.INT8_DEFAULT_CFG
-    if rank == 1 and spelling == "format_key_order":
-        int8 = dict(reversed(int8.items()))
-    with bounded_collectives():
-        _, state = mtq.auto_quantize(
-            model,
-            constraints={"effective_bits": 11.0},
-            quantization_formats=[mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG, int8],
-            data_loader=[model.get_input()],
-            forward_step=lambda model, batch: model(batch),
-            num_calib_steps=1,
-            num_score_steps=1,
-            method={"method": "kl_div", "context_quant_level": level},
-        )
-    assert state["scoring_config"] == {"context_quant_level": "lowest"}
-
-
-@pytest.mark.parametrize("spelling", ["scoring_option", "format_key_order"])
-def test_arguments_spelled_otherwise_on_one_rank_search_together(cpu_dist_workers, spelling):
-    cpu_dist_workers.run(_test_arguments_spelled_otherwise_on_one_rank, spelling=spelling)
 
 
 class _UnstartableLoader:

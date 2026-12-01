@@ -1037,45 +1037,8 @@ def _plan_signature(model: nn.Module) -> tuple | None:
     return None if plan is None else (plan.world_size, plan.ep_size, plan.dense)
 
 
-# Search arguments a rank passes as its own: its data and the path of its checkpoint files.
-_RANK_LOCAL_SEARCH_ARGUMENTS = frozenset(
-    {"checkpoint", "verbose", "data_loader", "max_iter_data_loader", "collect_func"}
-)
-
-
-def _sorted_mappings(value: Any) -> Any:
-    """``value`` with each mapping in it, nested ones too, in one key order, which means nothing."""
-    if isinstance(value, dict):
-        return {key: _sorted_mappings(value[key]) for key in sorted(value, key=repr)}
-    if isinstance(value, (list, tuple)):
-        return [_sorted_mappings(item) for item in value]
-    return value
-
-
-def _search_arguments(constraints: dict, config: dict) -> str:
-    """A digest of the constraints and arguments every rank must search with alike.
-
-    All but a rank's own (its data and checkpoint path, though every rank checkpoints or none does)
-    and the callables that run them, a format's dict in whichever key order a rank built it.
-    """
-    arguments = {
-        key: value
-        for key, value in sorted(config.items())
-        if key not in _RANK_LOCAL_SEARCH_ARGUMENTS and not callable(value)
-    }
-    arguments["checkpoint"] = config.get("checkpoint") is not None
-    searched = [dict(sorted((constraints or {}).items())), arguments]
-    return hashlib.sha256(repr(_comparable(_sorted_mappings(searched))).encode()).hexdigest()
-
-
 def _resume_together(progresses: list) -> None:
-    if any(arguments != progresses[0][1] for _, arguments in progresses):
-        raise ValueError(
-            "Distributed AutoQuantize requires every rank to search with the same arguments, its "
-            "data and checkpoint path aside: every rank resolves the same layers, formats and "
-            "budget from them."
-        )
-    if any(restored != progresses[0][0] for restored, _ in progresses):
+    if any(restored != progresses[0] for restored in progresses):
         raise ValueError(
             "Distributed AutoQuantize requires every rank's checkpoint at the same progress, every "
             "rank searching the same layers (pipeline-parallel stages, which do not, resume from a "
@@ -1237,10 +1200,6 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         def resume_point():
             nonlocal loaded
             self._check_search_inputs(constraints, config)
-            # The scoring options in the one spelling each scores with, e.g. a KL context's.
-            arguments = _search_arguments(
-                constraints, {**config, **self.scoring_config_from(config)}
-            )
             loaded = self.load_search_checkpoint()
             state = self.state_dict()
             # On several ranks, a file another rank wrote holds other quantizer states, such as other
@@ -1291,11 +1250,11 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                     ),
                 }
             )
-            return hashlib.sha256(repr(restored).encode()).hexdigest(), arguments
+            return hashlib.sha256(repr(restored).encode()).hexdigest()
 
         if is_distributed_run():
-            # In one collective, so a file failing to load, a rank at another point (every rank
-            # searches the same layers) or with other arguments makes every rank raise first.
+            # In one collective, so a file failing to load, or a rank at another point (every rank
+            # searches the same layers), makes every rank raise first.
             all_reduce("AutoQuantize checkpoint", resume_point, _resume_together)
         else:
             resume_point()
