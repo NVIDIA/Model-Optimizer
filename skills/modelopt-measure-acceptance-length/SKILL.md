@@ -1,12 +1,27 @@
-# Stage 5 — Measure acceptance length with AIPerf
+---
+name: modelopt-measure-acceptance-length
+description: >-
+  Measure a speculative-decoding drafter's acceptance length (AL) against a running
+  vLLM server with AIPerf on SPEED-Bench, GSM8K or MT-Bench, compare it with
+  specdec_bench, and optionally publish it to NVIDIA's internal speculative-decoding
+  dashboard. Use when the user wants the acceptance length of any drafter vLLM serves
+  (a ModelOpt export, a published checkpoint, an MTP head) measured or explained.
+  Do NOT use for training, debugging or validating a ModelOpt draft-training pipeline
+  run (use modelopt-speculative-decoding), serving a checkpoint without measuring AL
+  (use modelopt-deployment), or accuracy evaluation (use modelopt-evaluation).
+license: Apache-2.0
+---
+
+# Measure Acceptance Length
 
 Measure a drafter's acceptance length (AL) in a running vLLM server: vLLM reports
 speculative-decoding counters per request, and [AIPerf](https://github.com/ai-dynamo/aiperf)
 replays a benchmark dataset and saves them in each request record. Works for any
-drafter vLLM serves: a pipeline export, a published checkpoint, an MTP head.
+drafter vLLM serves: a ModelOpt export, a published checkpoint, an MTP head.
 
 The result is **pooled AL**, `1 + sum(accepted draft tokens) / sum(verification steps)`
-over the run — not `specdec_bench`'s `Average_AL` (see the last section).
+over the run — not [`specdec_bench`](https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/specdec_bench)'s
+`Average_AL` (see the last section).
 
 ## Prerequisites
 

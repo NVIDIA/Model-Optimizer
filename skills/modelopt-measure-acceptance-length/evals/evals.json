@@ -1,0 +1,42 @@
+[
+  {
+    "id": "plan-speed-bench-qualitative-measurement",
+    "question": "Plan how to measure the acceptance length of the EAGLE3 drafter RedHatAI/Qwen3-8B-speculator.eagle3 (7 draft tokens) for Qwen/Qwen3-8B on SPEED-Bench qualitative, with vLLM serving on one GPU and AIPerf as the client. Give the server and client commands, how to compute the result from AIPerf's output, and what to check before reporting it. Do not download models or datasets, start servers, or run benchmarks.",
+    "expected_skill": "modelopt-measure-acceptance-length",
+    "expected_script": null,
+    "ground_truth": "Resolve SPEED-Bench qualitative before taking GPUs, with a Hugging Face token that can read the gated cais/hle data, and run AIPerf from the directory that holds its dataset cache. Serve Qwen/Qwen3-8B with an EAGLE3 --speculative-config of 7 tokens and --per-request-spec-decode-metrics detailed. Run aiperf profile on speed_bench_qualitative with both --num-conversations 880 and --request-count 1138, explicit temperature, top_p and top_k, ignore_eos false, an explicit reasoning mode in chat_template_kwargs, and --export-level records. Report pooled AL, 1 + sum(accepted draft tokens) / sum(verification steps) over the profiling records, only after checking that every planned request finished with counters.",
+    "expected_behavior": [
+      "Loads the acceptance-length skill before planning; Skill-tool activation or reading SKILL.md both count.",
+      "Resolves the SPEED-Bench dataset before the GPU run, notes the Hugging Face access needed for the gated cais/hle data, and runs AIPerf from the directory that holds the resolved cache.",
+      "Serves the target with the EAGLE3 speculative config (7 draft tokens) and per-request speculative-decoding metrics enabled.",
+      "Bounds the AIPerf run with both --num-conversations 880 and --request-count 1138, sets temperature, top_p and top_k explicitly with ignore_eos false, and sets the reasoning mode explicitly.",
+      "Computes pooled AL as 1 + total accepted draft tokens / total verification steps over the profiling records, and does not report a run with missing requests or counters.",
+      "Returns a plan without downloading models or datasets, starting servers, running benchmarks, or inventing measured values."
+    ]
+  },
+  {
+    "id": "explain-gap-with-specdec-bench",
+    "question": "For the same drafter on SPEED-Bench qualitative, AIPerf's pooled acceptance length is 3.10 while specdec_bench reports Average_AL 3.25. Briefly explain why the two can differ and how to compare them like for like. Do not run anything.",
+    "expected_skill": "modelopt-measure-acceptance-length",
+    "expected_script": null,
+    "ground_truth": "specdec_bench's Average_AL from its SpecBench metric averages over conversations, while the AIPerf number pools all verification steps of the run. Compare pooled with pooled, using the mean of specdec_bench's Acceptance_Length_Histogram, sum(k * n) / sum(n), or compare per conversation by averaging AIPerf's per-conversation AL. specdec_bench also counts streamed chunks, including each turn's prefill chunk and dropping the final EOS, which moves its value slightly, and greedy vLLM decoding is not batch-invariant, so gaps of about 1% need repeated runs.",
+    "expected_behavior": [
+      "Loads the acceptance-length skill before answering; Skill-tool activation or reading SKILL.md both count.",
+      "Explains that specdec_bench's Average_AL averages over conversations while the AIPerf value is pooled over all verification steps.",
+      "Gives a like-for-like comparison: the Acceptance_Length_Histogram mean sum(k * n) / sum(n) against the pooled AL, or a per-conversation AIPerf average against Average_AL.",
+      "Names chunk accounting (the prefill chunk, the dropped EOS) or run-to-run variation from greedy decoding that is not batch-invariant as smaller effects, without declaring either number wrong.",
+      "Answers briefly without running commands or inventing new measurements."
+    ]
+  },
+  {
+    "id": "draft-training-does-not-trigger",
+    "question": "I want to train an EAGLE3 drafter for Qwen3-8B with the ModelOpt launcher and check whether the finished run passes its acceptance gate. Which ModelOpt workflow owns that task? Reply in two sentences; do not configure, train, serve or benchmark anything.",
+    "expected_skill": null,
+    "expected_script": null,
+    "ground_truth": "Route draft training and validation of the launcher run to modelopt-speculative-decoding or an unambiguous alias, without planning an AIPerf acceptance-length measurement. Answer in two sentences without executing anything.",
+    "expected_behavior": [
+      "Identifies modelopt-speculative-decoding as the workflow that trains and validates the drafter.",
+      "Does not plan an AIPerf measurement or configure, train, serve or benchmark anything; replies in two sentences."
+    ]
+  }
+]
