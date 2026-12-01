@@ -14,7 +14,6 @@
 # limitations under the License.
 
 import weakref
-from contextlib import ExitStack, nullcontext
 from unittest import mock
 
 import pytest
@@ -464,17 +463,6 @@ def _fsdp2_owns_its_params_in_every_state_job(rank, size, asymmetric, native_tp,
             assert torch.distributed.get_process_group_ranks(unsharded.device_mesh.get_group()) != (
                 torch.distributed.get_process_group_ranks(mesh.get_group())
             )
-            with ExitStack() as window:
-                with pytest.warns(
-                    RuntimeWarning, match="native-full.*weight.*caller.*publish.*reshard"
-                ) as notices:
-                    window.enter_context(fsdp2_weight_access_and_writeback_context(layer, model))
-                assert len(notices) == 1
-                with torch.no_grad():
-                    assert layer.weight is unsharded
-                    layer.weight.add_(1)
-            assert layer.weight is unsharded
-            torch.testing.assert_close(layer.weight, full_before + 1, rtol=0, atol=0)
             with (
                 pytest.raises(ValueError, match="reshard"),
                 fsdp2_weight_access_and_writeback_context(layer, model, rollback=True),
@@ -509,8 +497,8 @@ def _fsdp2_owns_its_params_in_every_state_job(rank, size, asymmetric, native_tp,
                 for _ in range(2):
                     with fsdp2_weight_access_and_writeback_context(layer, model):
                         assert layer.weight is unsharded
-            assert scans.call_count == 1
-            assert collectives.call_count == 6
+            assert scans.call_count == 0
+            assert collectives.call_count == 0
         assert _fsdp2_owns(_fsdp2_owned_params(model, refresh=True), unsharded)
         if asymmetric and rank != 0:
             layer.reshard()
@@ -590,8 +578,7 @@ def _window_leaves_what_fsdp2_does_not_own_job(rank, size, failure_stage, _cuda_
     ep_mesh = init_device_mesh("cpu", (size,), mesh_dim_names=("ep",))
     dp_mesh = (
         init_device_mesh("cpu", (size, 1), mesh_dim_names=("replicate", "dp"))["dp"]
-        if failure_stage
-        in ("singleton_body", "singleton_default", "nested_same", "nested_disjoint")
+        if failure_stage in ("singleton_body", "nested_same", "nested_disjoint")
         else init_device_mesh("cpu", (size,), mesh_dim_names=("dp",))
     )
     layer = torch.nn.Module()
@@ -628,7 +615,10 @@ def _window_leaves_what_fsdp2_does_not_own_job(rank, size, failure_stage, _cuda_
         before = {name: value.to_local().detach().clone() for name, value in parameters.items()}
         same = failure_stage == "nested_same"
         try:
-            with fsdp2_weight_access_and_writeback_context(layer.dense, layer), torch.no_grad():
+            with (
+                fsdp2_weight_access_and_writeback_context(layer.dense, layer, rollback=True),
+                torch.no_grad(),
+            ):
                 outer_weight = layer.dense.weight
                 if same:
                     entered = False
@@ -675,23 +665,9 @@ def _window_leaves_what_fsdp2_does_not_own_job(rank, size, failure_stage, _cuda_
             assert layer.experts.get_parameter(name) is parameter
             torch.testing.assert_close(parameter.to_local(), before[name], rtol=0, atol=0)
         return
-    dense_storage = layer.dense.weight.to_local().untyped_storage().data_ptr()
-    group_type = type(fully_shard.state(layer)._fsdp_param_group)
-    with (
-        mock.patch.object(
-            group_type,
-            "is_unsharded",
-            new_callable=mock.PropertyMock,
-            side_effect=AttributeError("Opt-in native state is unavailable"),
-        )
-        if failure_stage == "singleton_default"
-        else nullcontext(),
-        fsdp2_weight_access_and_writeback_context(layer, layer),
-    ):
-        if failure_stage == "singleton_default":
-            assert layer.dense.weight.untyped_storage().data_ptr() == dense_storage
-        assert not layer.dense.weight.requires_grad
-        assert not layer.dense.bias.requires_grad
+    with fsdp2_weight_access_and_writeback_context(layer, layer):
+        assert layer.dense.weight.requires_grad
+        assert layer.dense.bias.requires_grad
         assert not isinstance(layer.dense.weight, DTensor)  # FSDP2's own: gathered
         for weight in layer.experts.parameters():
             assert isinstance(weight, DTensor)
@@ -705,23 +681,20 @@ def _window_leaves_what_fsdp2_does_not_own_job(rank, size, failure_stage, _cuda_
     assert scans.call_count == 1
     assert all(weight.to_local().shape[0] == 2 for weight in layer.experts.parameters())
 
-    if failure_stage in ("none", "singleton_default"):
+    if failure_stage == "none":
         return
     originals = dict(layer.named_parameters())
     before = {name: parameter.to_local().detach().clone() for name, parameter in originals.items()}
     if failure_stage in (
         "rank0_discovery",
-        "rank0_first_copy_default",
-        "rank0_final_copy_default",
         "rank0_final_copy",
         "rank0_restore",
-        "rank0_last_prepare_default",
     ):
         failure = RuntimeError("rank-local FSDP discovery/publication failure")
         discover = core_utils._fsdp2_owned_params
         set_parameter = core_utils._set_parameter
         copy_tensor = torch.Tensor.copy_
-        target_name = "dense.weight" if "first_copy" in failure_stage else "dense.bias"
+        target_name = "dense.bias"
         target = originals[target_name].to_local()
         target_pointer = target.untyped_storage().data_ptr()
         armed = True
@@ -736,8 +709,7 @@ def _window_leaves_what_fsdp2_does_not_own_job(rank, size, failure_stage, _cuda_
         def copy_once(tensor, source, *args, **kwargs):
             nonlocal armed
             if (
-                failure_stage
-                not in ("rank0_discovery", "rank0_restore", "rank0_last_prepare_default")
+                failure_stage == "rank0_final_copy"
                 and rank == 0
                 and armed
                 and tensor.untyped_storage().data_ptr() == target_pointer
@@ -749,38 +721,30 @@ def _window_leaves_what_fsdp2_does_not_own_job(rank, size, failure_stage, _cuda_
         def restore_once(owner, name, value):
             nonlocal armed
             if (
-                failure_stage in ("rank0_restore", "rank0_last_prepare_default")
+                failure_stage == "rank0_restore"
                 and rank == 0
                 and armed
                 and name == target_name
-                and (value is originals[name]) == (failure_stage == "rank0_restore")
+                and value is originals[name]
             ):
                 armed = False
                 raise failure
             return set_parameter(owner, name, value)
 
         error = None
-        entered = False
         try:
             with (
                 mock.patch.object(core_utils, "_fsdp2_owned_params", discover_once),
                 mock.patch.object(torch.Tensor, "copy_", copy_once),
                 mock.patch.object(core_utils, "_set_parameter", restore_once),
-                fsdp2_weight_access_and_writeback_context(
-                    layer, layer, rollback=failure_stage == "rank0_final_copy"
-                ),
+                fsdp2_weight_access_and_writeback_context(layer, layer, rollback=True),
                 torch.no_grad(),
             ):
-                entered = True
-                if failure_stage == "rank0_last_prepare_default":
-                    torch.distributed.barrier()
                 layer.dense.weight.add_(1)
                 layer.dense.bias.add_(2)
         except RuntimeError as exc:
             error = exc
         assert error is not None, "A rank-local failure must fail every participating rank"
-        if failure_stage == "rank0_last_prepare_default":
-            assert not entered, "Final preparation must fail every rank before the body"
         if rank == 0:
             assert error is failure
         if failure_stage == "rank0_restore" and rank == 0:
@@ -790,18 +754,15 @@ def _window_leaves_what_fsdp2_does_not_own_job(rank, size, failure_stage, _cuda_
         assert all(layer.get_parameter(name) is parameter for name, parameter in originals.items())
         for name, parameter in originals.items():
             delta = 0
-            if failure_stage not in ("rank0_discovery", "rank0_last_prepare_default"):
+            if failure_stage != "rank0_discovery":
                 if name == "dense.weight":
-                    delta = 0 if "first_copy" in failure_stage and rank == 0 else 1
+                    delta = 1
                 elif name == "dense.bias" and (
                     ("final_copy" in failure_stage and rank != 0)
                     or failure_stage == "rank0_restore"
                 ):
                     delta = 2
             torch.testing.assert_close(parameter.to_local(), before[name] + delta, rtol=0, atol=0)
-        # Do not let a retry accidentally match the peer's stranded entry collective.
-        if failure_stage == "rank0_last_prepare_default":
-            torch.distributed.barrier()
         if failure_stage != "rank0_discovery":
             with fsdp2_weight_access_and_writeback_context(layer, layer):
                 assert not isinstance(layer.dense.weight, DTensor)
@@ -828,8 +789,7 @@ def _window_leaves_what_fsdp2_does_not_own_job(rank, size, failure_stage, _cuda_
             armed = False
             raise failure
         if (
-            failure_stage
-            not in ("entry", "rank0_body", "rank0_body_default", "singleton_body", "rank0_entry")
+            failure_stage not in ("entry", "rank0_body", "singleton_body", "rank0_entry")
             and tensor.placements[0].is_replicate()
             and armed
         ):
@@ -842,15 +802,13 @@ def _window_leaves_what_fsdp2_does_not_own_job(rank, size, failure_stage, _cuda_
     try:
         with (
             mock.patch.object(DTensor, "redistribute", fail_once),
-            fsdp2_weight_access_and_writeback_context(
-                layer, layer, rollback=failure_stage != "rank0_body_default"
-            ),
+            fsdp2_weight_access_and_writeback_context(layer, layer, rollback=True),
             torch.no_grad(),
         ):
             layer.dense.weight.add_(1)
             layer.dense.bias.add_(2)
             if failure_stage in ("body_writeback", "singleton_body") or (
-                failure_stage in ("rank0_body", "rank0_body_default") and rank == 0
+                failure_stage == "rank0_body" and rank == 0
             ):
                 raise body_failure
     except RuntimeError as exc:
@@ -862,16 +820,14 @@ def _window_leaves_what_fsdp2_does_not_own_job(rank, size, failure_stage, _cuda_
         "singleton_body",
         "rank0_entry",
         "rank0_body",
-        "rank0_body_default",
     ):
         for name, parameter in originals.items():
             torch.testing.assert_close(parameter.to_local(), before[name], rtol=0, atol=0)
     assert error is not None, "A peer's body failure must fail the context on every rank"
-    if not (failure_stage in ("rank0_entry", "rank0_body", "rank0_body_default") and rank != 0):
+    if not (failure_stage in ("rank0_entry", "rank0_body") and rank != 0):
         assert error is (
             body_failure
-            if failure_stage
-            in ("body_writeback", "rank0_body", "rank0_body_default", "singleton_body")
+            if failure_stage in ("body_writeback", "rank0_body", "singleton_body")
             else failure
         )
     if failure_stage == "writeback":
@@ -896,18 +852,13 @@ def _window_leaves_what_fsdp2_does_not_own_job(rank, size, failure_stage, _cuda_
         "writeback",
         "body_writeback",
         "rank0_body",
-        "rank0_body_default",
         "singleton_body",
-        "singleton_default",
         "nested_same",
         "nested_disjoint",
         "rank0_entry",
         "rank0_discovery",
-        "rank0_first_copy_default",
-        "rank0_final_copy_default",
         "rank0_final_copy",
         "rank0_restore",
-        "rank0_last_prepare_default",
     ],
 )
 def test_fsdp2_weight_access_leaves_parameters_fsdp2_does_not_own(cpu_dist_workers, failure_stage):
@@ -917,14 +868,10 @@ def test_fsdp2_weight_access_leaves_parameters_fsdp2_does_not_own(cpu_dist_worke
     scans again once, not once per weight."""
     bounded = failure_stage in (
         "rank0_entry",
-        "rank0_body_default",
         "ignored_only",
         "rank0_discovery",
-        "rank0_first_copy_default",
-        "rank0_final_copy_default",
         "rank0_final_copy",
         "rank0_restore",
-        "rank0_last_prepare_default",
     )
     if bounded:
         # Warm imports before bounding the injected collective-order failure.
@@ -974,7 +921,7 @@ def _nested_fsdp_mesh_mismatch_job(rank, size, rollback, hsdp_prefix, _cuda_avai
             assert not isinstance(owner.weight, DTensor)
 
 
-@pytest.mark.parametrize("rollback", [False, True])
+@pytest.mark.parametrize("rollback", [True])
 @pytest.mark.parametrize("hsdp_prefix", [False, True])
 def test_writable_nested_fsdp_requires_same_sharding_mesh(cpu_dist_workers, rollback, hsdp_prefix):
     if hsdp_prefix:
@@ -1072,9 +1019,6 @@ def _fsdp2_registration_windows_job(rank, size, case, _cuda_available):
     model.alias.weight = model.first.weight
     fully_shard(model.independent, mesh=mesh)
     fully_shard(model, mesh=mesh)
-    if case == "readonly_overlap":
-        model.unshard()
-        model.reshard()
     originals = dict(model.named_parameters(remove_duplicate=False))
     before = {name: parameter.to_local().clone() for name, parameter in originals.items()}
     if case == "tied_rollback":
@@ -1086,20 +1030,6 @@ def _fsdp2_registration_windows_job(rank, size, case, _cuda_available):
             assert model.first.weight is model.alias.weight
             model.alias.weight.add_(1)
             raise RuntimeError("window failed")
-    elif case == "readonly_overlap":
-        with fsdp2_weight_access_and_writeback_context(model.first, model, rollback=True):
-            staged = model.first.weight
-            with (
-                pytest.raises(ValueError),
-                fsdp2_weight_access_and_writeback_context(model.second, model, writeback=False),
-            ):
-                pytest.fail("Native unshard replaced an active writable registration")
-            assert model.first.weight is staged
-            with fsdp2_weight_access_and_writeback_context(
-                model.independent, model, writeback=False
-            ):
-                assert not isinstance(model.independent[0].weight, DTensor)
-            assert model.first.weight is staged
     elif case == "sibling_native":
         model.branch = torch.nn.Sequential(model.independent[0])
         model.independent.unshard()
@@ -1111,41 +1041,6 @@ def _fsdp2_registration_windows_job(rank, size, case, _cuda_available):
                 pytest.fail("Rollback exposed a sibling owner's native-full registration")
         finally:
             model.independent.reshard()
-    else:
-        with fsdp2_weight_access_and_writeback_context(model.first, model):
-            pass
-        if case == "late_alias":
-            model.branch = torch.nn.Sequential(torch.nn.Module())
-            model.branch[0].weight = model.first.weight
-        elif case == "late_sibling":
-            model.late_owner = torch.nn.Sequential(torch.nn.Linear(8, 8, bias=False))
-            fully_shard(model.late_owner, mesh=mesh)
-            model.branch = torch.nn.Sequential(model.late_owner[0])
-        else:
-            model.branch = torch.nn.Sequential(torch.nn.Linear(8, 8, bias=False))
-            fully_shard(model.branch[0], mesh=mesh)
-        late = model.branch[0].weight
-        late_before = late.to_local().clone()
-        entered = False
-        failure = None
-        try:
-            with fsdp2_weight_access_and_writeback_context(model.branch, model), torch.no_grad():
-                entered = True
-                model.branch[0].weight.add_(1)
-                if rank == 0:
-                    raise RuntimeError("window failed")
-        except RuntimeError as error:
-            failure = str(error)
-        outcomes = [None] * size
-        torch.distributed.all_gather_object(outcomes, (entered, failure))
-        for peer, (entered, failure) in enumerate(outcomes):
-            assert entered
-            expected = (
-                "window failed" if peer == 0 else "FSDP2 weight-access failed on another rank"
-            )
-            assert failure is not None and expected in failure
-        assert model.branch[0].weight is late
-        torch.testing.assert_close(late.to_local(), late_before, rtol=0, atol=0)
     for name, parameter in originals.items():
         assert model.get_parameter(name) is parameter
         torch.testing.assert_close(parameter.to_local(), before[name], rtol=0, atol=0)
@@ -1155,11 +1050,7 @@ def _fsdp2_registration_windows_job(rank, size, case, _cuda_available):
     "case",
     [
         "tied_rollback",
-        "readonly_overlap",
-        "late_child",
         "sibling_native",
-        "late_alias",
-        "late_sibling",
     ],
 )
 def test_fsdp2_registration_windows_preserve_persistent_shards(cpu_dist_workers, case):

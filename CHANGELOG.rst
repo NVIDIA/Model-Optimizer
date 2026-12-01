@@ -48,10 +48,6 @@ Changelog
 
 **Backward Breaking Changes**
 
-- Writable FSDP2 weight-access windows now skip writeback when any participating rank's body fails, and, in coordinated windows, ranks whose bodies succeeded also raise ``RuntimeError``. Callers catching those exceptions must restore aliased or already-published values from their own backups.
-- Writable FSDP2 weight-access windows refuse owners with different sharding groups; open separate writable windows for those owners.
-- Writable FSDP2 access to post-forward shards now requires ``reshard()`` first. Read-only access refuses overlap with an active writable owner group, and concurrent access from another thread raises ``RuntimeError``; serialize windows across threads and in matching rank order.
-- Temporary gathered FSDP2 parameters preserve the original parameter's ``requires_grad`` flag instead of always enabling gradients.
 
 **Deprecations**
 
