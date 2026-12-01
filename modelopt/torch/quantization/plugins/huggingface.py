@@ -894,6 +894,11 @@ class _QuantFusedExperts(_QuantFunctionalMixin):
                 f"{type(self).__name__} quantizes expert weights stored (num_experts, out_dim, "
                 "in_dim), but these experts are marked is_transposed."
             )
+        # The registry keeps the generic wrapper per class, which it took from other instances.
+        if type(self).__bases__[0] is _QuantFusedExperts and (
+            problem := _generic_wrapper_refusal(self)
+        ):
+            raise NotImplementedError(f"{type(self).__name__}: these fused MoE experts {problem}")
         self._fused_first_proj_attr = self._first_proj_attr
         n = self.num_experts
         setattr(self, self._first_proj_input_quantizer_attr, TensorQuantizer())
@@ -1687,37 +1692,35 @@ def register_fused_experts_on_the_fly(model):
     Skips modules that are already registered (e.g. Llama4TextExperts, GptOssExperts
     have their own explicit registrations with different quantization strategies).
     """
-    visited_types = set()
+    # Every instance of a class decides it: the registry keeps one wrapper per class.
+    instances: dict[type, list[tuple[str, nn.Module]]] = {}
     for name, module in model.named_modules():
-        mod_type = type(module)
+        if QuantModuleRegistry.get(type(module)) is None:
+            instances.setdefault(type(module), []).append((name, module))
 
-        if mod_type in visited_types or QuantModuleRegistry.get(mod_type) is not None:
-            continue
-
-        visited_types.add(mod_type)
-
+    for mod_type, named in instances.items():
+        name, module = named[0]
         wrapper = _fused_experts_wrapper(module)
-        if wrapper is not None and _transposed_experts([module]):
-            # `_fused_experts_wrapper` matches on parameter SHAPE only, so it also claims a
-            # transposed `(num_experts, in_dim, out_dim)` container. The fused-experts export
-            # (export/moe_utils.py) then reads each expert's weight as (out_dim, in_dim) -- for gated
-            # experts it splits gate/up along the wrong axis -- and writes silently wrong weights.
-            # Leave it unquantized.
+        if wrapper is None:
+            continue
+        refused = [(n, p) for n, m in named if (p := _generic_wrapper_refusal(m))]
+        if refused:
+            name, problem = refused[0]
+            # `_fused_experts_wrapper` matches on parameter SHAPE only. The fused-experts export
+            # (export/moe_utils.py) reads each expert's weight as (out_dim, in_dim) -- for gated
+            # experts it splits gate/up along that dim -- and would write silently wrong weights
+            # for experts stored otherwise. Leave the class unquantized.
             warnings.warn(
-                f"Fused MoE experts '{name}' ({mod_type.__name__}) store their weights transposed "
-                "(num_experts, in_dim, out_dim), which the generic _QuantFusedExperts export path "
-                "does not support: it reads each expert's weight as (out_dim, in_dim). Leaving "
-                "them unquantized, so export_hf_checkpoint will refuse their MoE "
-                "block; such a class needs its own quantized wrapper, as GptOssExperts and "
-                "Llama4TextExperts have."
+                f"Fused MoE experts '{name}' ({mod_type.__name__}) {problem}. Leaving them "
+                "unquantized, so export_hf_checkpoint will refuse their MoE block; such a class "
+                "needs its own quantized wrapper, as GptOssExperts and Llama4TextExperts have."
             )
             continue
-        if wrapper is not None:
-            print(
-                f"\033[1mDetected fused MoE experts '{name}' of type {mod_type.__name__}, "
-                f"registering with {wrapper.__name__}.\033[0m"
-            )
-            QuantModuleRegistry.register({mod_type: f"hf.{mod_type.__name__}"})(wrapper)
+        print(
+            f"\033[1mDetected fused MoE experts '{name}' of type {mod_type.__name__}, "
+            f"registering with {wrapper.__name__}.\033[0m"
+        )
+        QuantModuleRegistry.register({mod_type: f"hf.{mod_type.__name__}"})(wrapper)
 
 
 def _transposed_experts(modules) -> list[str]:
@@ -1727,8 +1730,8 @@ def _transposed_experts(modules) -> list[str]:
     stored ``(num_experts, out_dim, in_dim)``, its first projection takes the dim ``down_proj`` puts
     out, which stored transposed it never does. A non-gated one's shapes agree either way, so its
     declared ``intermediate_dim`` (or ``intermediate_size``) tells: stored transposed, ``up_proj``
-    takes it in. A non-gated container that declares neither is taken as stored
-    ``(num_experts, out_dim, in_dim)``, as transformers' are.
+    takes it in. The generic wrapper takes a non-gated container only when that size shows its
+    layout (see :func:`_generic_wrapper_refusal`).
     """
     return sorted(
         {
@@ -1740,6 +1743,13 @@ def _transposed_experts(modules) -> list[str]:
     )
 
 
+def _declared_intermediate_size(module) -> int | None:
+    for attr in ("intermediate_dim", "intermediate_size"):
+        if isinstance(value := getattr(module, attr, None), int):
+            return value
+    return None
+
+
 def _stored_transposed(module) -> bool:
     name = _fused_first_proj(module)
     if name is None:
@@ -1747,12 +1757,31 @@ def _stored_transposed(module) -> bool:
     first = getattr(module, name)
     if first.shape[-1] != module.down_proj.shape[1]:
         return True
-    intermediate = getattr(module, "intermediate_dim", getattr(module, "intermediate_size", None))
-    return (
-        name == "up_proj"
-        and isinstance(intermediate, int)
-        and first.shape[-1] == intermediate != first.shape[1]
-    )
+    intermediate = _declared_intermediate_size(module)
+    return name == "up_proj" and first.shape[-1] == intermediate != first.shape[1]
+
+
+def _generic_wrapper_refusal(module) -> str | None:
+    """Why the generic :class:`_QuantFusedExperts` cannot take ``module``'s weights, or ``None``.
+
+    It reads each expert's weight as ``(out_dim, in_dim)``. A non-gated container's shapes agree
+    in either orientation, so it must declare an intermediate size that shows its layout.
+    """
+    if getattr(module, "is_transposed", False) or _stored_transposed(module):
+        return (
+            "store their weights transposed (num_experts, in_dim, out_dim), which the generic "
+            "_QuantFusedExperts export path does not support: it reads each expert's weight as "
+            "(out_dim, in_dim)"
+        )
+    if _fused_first_proj(module) == "up_proj":
+        up = module.up_proj
+        if not up.shape[1] == _declared_intermediate_size(module) != up.shape[-1]:
+            return (
+                "are non-gated, whose shapes agree in either orientation, and declare no "
+                "intermediate_dim (or intermediate_size) that shows their weights are stored "
+                "(num_experts, out_dim, in_dim), as the generic _QuantFusedExperts reads them"
+            )
+    return None
 
 
 def _eager_only_experts(modules) -> list[str]:

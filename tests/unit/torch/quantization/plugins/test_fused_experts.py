@@ -493,15 +493,47 @@ class TestQuantFusedExperts:
             register_fused_experts_on_the_fly(model)
         assert QuantModuleRegistry.get(_TransposedExperts) is None
 
-    def test_transposed_non_gated_experts_are_told_by_their_declared_size(self):
-        """A non-gated container's shapes agree in either orientation; stored transposed, its
-        declared intermediate size gives it away, and it is left unquantized, as calibration may
-        never run its forward to catch it."""
+    @pytest.mark.parametrize(
+        ("transposed", "declare", "warning"),
+        [
+            (True, "intermediate_dim", "store their weights transposed"),
+            (True, "intermediate_size", "store their weights transposed"),
+            # Weight-only calibration may never run the forward that would show the layout.
+            (False, None, "declare no intermediate_dim"),
+        ],
+        ids=["transposed", "transposed_by_size", "undeclared"],
+    )
+    def test_non_gated_experts_need_a_declared_size_that_shows_their_layout(
+        self, transposed, declare, warning
+    ):
+        """A non-gated container's shapes agree in either orientation: the generic wrapper takes
+        it only when its declared intermediate size shows the (out_dim, in_dim) layout."""
+        experts = _EitherLayoutExperts(transposed=transposed)
+        experts.intermediate_dim = None  # set but unknown: intermediate_size may still tell
+        if declare is not None:
+            setattr(experts, declare, INTERMEDIATE_DIM)
         model = nn.Module()
-        model.experts = _EitherLayoutExperts(transposed=True)
-        with pytest.warns(UserWarning, match="store their weights transposed"):
+        model.experts = experts
+        with pytest.warns(UserWarning, match=warning):
             register_fused_experts_on_the_fly(model)
         assert QuantModuleRegistry.get(_EitherLayoutExperts) is None
+
+    @pytest.mark.parametrize("transposed_first", [False, True])
+    def test_one_transposed_instance_leaves_its_class_unquantized(self, transposed_first):
+        """The registry keeps one wrapper per class, so every instance decides it, in either
+        order; an instance converted later, under a registration it did not decide, is refused."""
+        pair = [_EitherLayoutExperts(transposed=True), _EitherLayoutExperts()]
+        model = nn.ModuleList(pair if transposed_first else pair[::-1])
+        try:
+            with pytest.warns(UserWarning, match="store their weights transposed"):
+                register_fused_experts_on_the_fly(model)
+            assert QuantModuleRegistry.get(_EitherLayoutExperts) is None
+
+            register_fused_experts_on_the_fly(nn.Sequential(_EitherLayoutExperts()))
+            with pytest.raises(NotImplementedError, match="store their weights transposed"):
+                QuantModuleRegistry.convert(_EitherLayoutExperts(transposed=True))
+        finally:
+            self._cleanup_registry(_EitherLayoutExperts)
 
     def test_a_transposed_containers_moe_block_is_refused_at_export(self):
         """Left unquantized, a transposed container reaches the export inside an MoE block it
