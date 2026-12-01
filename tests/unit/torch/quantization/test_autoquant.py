@@ -28,6 +28,8 @@ from _test_utils.torch.distributed.utils import bounded_collectives
 from _test_utils.torch.quantization.models import SimpleConv, SimpleConvLinear, SimpleLinear
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
+from torch.distributed.tensor import Replicate
+from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel, parallelize_module
 
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
@@ -35,7 +37,7 @@ import modelopt.torch.quantization.model_quant as model_quant
 from modelopt.torch.quantization import model_calib
 from modelopt.torch.quantization._auto_quantize_cost import (
     EXCLUDED_MODULE_NAME_PATTERNS_KEY,
-    _get_module_weight_numel,
+    _get_module_weights,
     get_auto_quantize_cost_model,
     infer_active_moe_expert_ratio,
 )
@@ -313,9 +315,12 @@ def test_active_moe_cost_model_counts_fused_experts_without_weight(first_proj):
         EXCLUDED_MODULE_NAME_PATTERNS_KEY: ["*visual*"],
     }
 
-    # Fused experts expose no `.weight`; their size is summed across both projections,
+    # Fused experts expose no `.weight`; their weights are both projections,
     # gated (gate_up_proj) or not (up_proj).
-    assert _get_module_weight_numel(fused_experts) == 2 * fused_experts.down_proj.numel()
+    assert _get_module_weights(fused_experts) == [
+        getattr(fused_experts, first_proj),
+        fused_experts.down_proj,
+    ]
     # Routed MoE experts are scaled by the active-expert ratio; excluded modules drop to zero.
     assert cost_model.module_cost_weight(["layers.0.mlp.experts"], cost_constraints) == 0.25
     assert cost_model.module_cost_weight(["model.visual.blocks.0.attn.qkv"], cost_constraints) == 0
@@ -1242,9 +1247,10 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
     if rank1_file == "other_run":  # the same search again: only the search's ID tells them apart
         torch.set_rng_state(rng)
         search(directory / "other_run")
-    if rank1_file == "legacy_other_calibration":  # files that record no run, the other on new data
+    if rank1_file == "legacy_other_calibration":  # the other on new data
         search(directory / "other_run")
-        for path in (directory / f"rank{rank}.pth", directory / "other_run" / f"rank{rank}.pth"):
+    if rank1_file.startswith("legacy_"):  # files that record no run
+        for path in directory.glob(f"**/rank{rank}.pth"):
             state = safe_load(path)
             for key in ("checkpoint_rank", "checkpoint_world_size", "distribution_plan"):
                 state.pop(key)
@@ -1289,6 +1295,12 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
             safe_save(state, path)
         elif rank1_file == "of_rank_0":  # another rank's, which can hold that rank's experts
             path.write_bytes((directory / "rank0.pth").read_bytes())
+        elif rank1_file == "legacy_other_metadata":  # the same tensors, another quantizer state
+            state = safe_load(path)
+            for saved in state["quantizer_states"].values():
+                quantizer = saved["metadata"][next(iter(saved["metadata"]))]
+                quantizer["_unsigned"] = not quantizer["_unsigned"]
+            safe_save(state, path)
         else:
             state = safe_load(path)
             if rank1_file == "older":  # saved after calibrating, before scoring
@@ -1319,7 +1331,7 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
         )
     elif rank1_file == "under_other_groups":
         error, match = ValueError, "parallel groups"
-    elif rank1_file == "legacy_other_calibration":
+    elif rank1_file in ("legacy_other_calibration", "legacy_other_metadata"):
         error, match = ValueError, "hold other calibrations"
     elif rank1_file in ("bad_payload", "missing_tensors"):  # refused as restored, on every rank
         error, match = (
@@ -1337,7 +1349,13 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
     with bounded_collectives(), pytest.raises(error, match=match):
         search(model=model)
     # Refused once the search converted the model, which it hands back to search again.
-    converted = ("under_other_groups", "legacy_other_calibration", "bad_payload", "missing_tensors")
+    converted = (
+        "under_other_groups",
+        "legacy_other_calibration",
+        "legacy_other_metadata",
+        "bad_payload",
+        "missing_tensors",
+    )
     if rank1_file in converted:
         with bounded_collectives():
             search(directory / "fresh", model=model)
@@ -1360,6 +1378,7 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
         "bad_payload",
         "missing_tensors",
         "legacy_other_calibration",
+        "legacy_other_metadata",
         "truncated",
     ],
 )
@@ -1425,6 +1444,90 @@ def test_resume_files_that_record_no_writer(cpu_dist_workers, tmp_path, layout):
     cpu_dist_workers.run(
         _test_resume_files_that_record_no_writer, directory=tmp_path, layout=layout
     )
+
+
+def _test_resume_under_another_weight_placement(rank, size, directory):
+    def tensor_parallel_model(parallel_style):
+        torch.manual_seed(0)
+        model = SimpleLinear()
+        # Its first projection's weight a DTensor sharded over the ranks, by rows or by columns.
+        mesh = init_device_mesh("cpu", (size,))
+        parallelize_module(model.net[0], mesh, parallel_style)
+        # Its tensor-parallel group, as a tensor-parallel load seeds it: the same either way.
+        model.net[0]._parallel_state = ParallelState(-1, tensor_parallel_group=mesh.get_group())
+        return model
+
+    torch.manual_seed(rank)
+    data = [SimpleLinear.get_input() for _ in range(2)]
+
+    def search(model, forward_step):
+        return mtq.auto_quantize(
+            model,
+            constraints={"effective_bits": 8.0},
+            quantization_formats=[mtq.INT8_DEFAULT_CFG],
+            data_loader=data,
+            forward_step=forward_step,
+            loss_func=lambda output, _: output.sum(),
+            num_calib_steps=1,
+            num_score_steps=1,
+            checkpoint=str(directory),
+        )[1]
+
+    def no_forward(model, batch):
+        raise AssertionError("a resumed search ran a forward")
+
+    by_rows = ColwiseParallel(output_layouts=Replicate())
+    with bounded_collectives():
+        searched = search(tensor_parallel_model(by_rows), lambda model, batch: model(batch))
+        resumed = search(tensor_parallel_model(by_rows), no_forward)
+        assert resumed["candidate_stats"] == searched["candidate_stats"]
+        model = tensor_parallel_model(
+            RowwiseParallel(input_layouts=Replicate(), output_layouts=Replicate())
+        )
+        with pytest.raises(ValueError, match="other parallel groups or weight shards"):
+            search(model, no_forward)
+    assert not mto.ModeloptStateManager.is_converted(model)
+
+
+def test_resume_under_another_weight_placement_is_refused(cpu_dist_workers, tmp_path):
+    """The same tensor-parallel group can shard a weight by rows or by columns: a file resumes under
+    the placement it records, and every rank refuses it under another, handing the model back."""
+    cpu_dist_workers.run(_test_resume_under_another_weight_placement, directory=tmp_path)
+
+
+def _test_fsdp2_resumes_with_no_weight_placements(rank, size, directory):
+    def search(forward_step):
+        torch.manual_seed(0)
+        model = SimpleLinear()
+        fully_shard(model, mesh=init_device_mesh("cpu", (size,)))
+        torch.manual_seed(rank)
+        return mtq.auto_quantize(
+            model,
+            constraints={"effective_bits": 11.0},
+            quantization_formats=[mtq.INT8_DEFAULT_CFG],
+            data_loader=[SimpleLinear.get_input() for _ in range(size)],
+            forward_step=forward_step,
+            loss_func=lambda output, _: output.sum(),
+            num_calib_steps=size,
+            num_score_steps=size,
+            checkpoint=str(directory),
+        )[1]
+
+    def no_forward(model, batch):
+        raise AssertionError("a resumed search ran a forward")
+
+    with bounded_collectives():
+        searched = search(lambda model, batch: model(batch))
+        layout = safe_load(directory / f"rank{rank}.pth")["parallel_layout"]
+        assert all(len(entry) == 2 for entry in layout)  # each module's name and groups alone
+        resumed = search(no_forward)
+    assert resumed["candidate_stats"] == searched["candidate_stats"]
+
+
+def test_fsdp2_resumes_with_no_weight_placements(cpu_dist_workers, tmp_path):
+    """FSDP2 calibrates the weights it alone shards whole, so a file records no placements for
+    them, and resumes with no forward."""
+    cpu_dist_workers.run(_test_fsdp2_resumes_with_no_weight_placements, directory=tmp_path)
 
 
 def _test_resume_with_the_same_nan_diagnostics_on_every_rank(rank, size, directory):

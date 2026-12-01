@@ -69,7 +69,7 @@ from ._auto_quantize_cost import (
     AUTO_QUANTIZE_CONSTRAINT_KEYS,
     COST_MODEL_ACTIVE_MOE,
     COST_MODEL_WEIGHT,
-    _get_module_weight_numel,
+    _get_module_weights,
     get_auto_quantize_cost_model,
     normalize_auto_quantize_constraints,
 )
@@ -79,7 +79,7 @@ from .ggml import GGML_FORMAT_REGISTRY
 from .ggml.common import PIN_OVERRIDES_WEIGHT, drop_search_scales
 from .nn import QuantLinearConvBase, QuantModule, SequentialQuantizer, TensorQuantizer
 from .utils import is_quantized_linear
-from .utils.core_utils import _group_ranks
+from .utils.core_utils import _fsdp2_sharded_alone, _group_ranks
 
 
 def _is_hf_quant_fused_experts_module(module: nn.Module) -> bool:
@@ -920,12 +920,18 @@ def _parallel_groups(parallel_state: ParallelState) -> dict[str, DistributedProc
     }
 
 
-def _parallel_layout(hparams: Sequence["QuantRecipeHparam"], module_names: dict[int, str]) -> tuple:
+def _parallel_layout(
+    hparams: Sequence["QuantRecipeHparam"], module_names: dict[int, str], fsdp2_alone: set[int]
+) -> tuple:
     """Each searched module's tensor-, expert- and data-parallel groups, by their ranks in order.
 
+    Also the mesh and placements of each counted weight that is a DTensor tensor or expert
+    parallelism shards, as the same groups can shard a weight along another dim. FSDP2 calibrates
+    the weights it alone shards, by id in ``fsdp2_alone``, whole, so their placements are left out.
     With the rank that wrote it, a file's layout tells which shard of each module's weights its
-    calibration is of. A group of one rank shards nothing and is left out, so a search in one
-    process under a one-rank process group, as a single-GPU FSDP2 load runs, matches one without.
+    calibration is of. A group or mesh of one rank shards nothing and is left out, so a search in
+    one process under a one-rank process group, as a single-GPU FSDP2 load runs, matches one
+    without.
     """
     layout = []
     for hparam in hparams:
@@ -936,7 +942,25 @@ def _parallel_layout(hparams: Sequence["QuantRecipeHparam"], module_names: dict[
                 for kind, group in (_parallel_groups(state).items() if state is not None else ())
                 if group.is_initialized() and group.world_size() > 1
             )
-            layout.append((module_names.get(id(module)), groups))
+            weights = tuple(
+                (
+                    tuple(weight.device_mesh.mesh.shape),
+                    tuple(weight.device_mesh.mesh.flatten().tolist()),
+                    tuple(map(repr, weight.placements)),
+                )
+                if isinstance(weight, DTensor)
+                and weight.device_mesh.size() > 1
+                and id(weight) not in fsdp2_alone
+                else None
+                for weight in (
+                    _get_module_weights(module)
+                    if _AutoQuantizeBaseSearcher._is_auto_quantize_module(module)
+                    else []
+                )
+            )
+            name = module_names.get(id(module))
+            # The weights' entries only where one has a placement to record.
+            layout.append((name, groups, weights) if any(weights) else (name, groups))
     return tuple(layout)
 
 
@@ -1014,19 +1038,28 @@ def _lockstep_batches(
 
 
 def _calibration_digest(quantizer_states: dict) -> str:
-    """A digest of restored calibration: every format's quantizer tensors, by name."""
+    """A digest of restored calibration: every format's quantizer states and tensors, by name."""
     digest = hashlib.sha256()
+
+    def update(path: str, value: Any) -> None:
+        if isinstance(value, dict):
+            for key in sorted(value, key=str):
+                update(f"{path}/{key}", value[key])
+        elif isinstance(value, (list, tuple)):
+            digest.update(f"{path}:{len(value)}".encode())
+            for index, item in enumerate(value):
+                update(f"{path}[{index}]", item)
+        elif isinstance(value, torch.Tensor):
+            # Its dtype and shape too: the same bytes hold other values in another.
+            digest.update(f"{path}:{value.dtype}{tuple(value.shape)}".encode())
+            value = value.detach().contiguous().cpu().reshape(-1).view(torch.uint8)
+            digest.update(value.numpy().tobytes())
+        else:
+            digest.update(f"{path}={value!r}".encode())
+
     for recipe in sorted(quantizer_states, key=lambda r: r.checkpoint_signature):
-        tensors = quantizer_states[recipe]["state_dict"]
-        for name in sorted(tensors):
-            for key in sorted(tensors[name]):
-                value = tensors[name][key]
-                digest.update(f"{recipe.checkpoint_signature}/{name}/{key}".encode())
-                if isinstance(value, torch.Tensor):
-                    value = value.detach().contiguous().cpu().reshape(-1).view(torch.uint8)
-                    digest.update(value.numpy().tobytes())
-                else:
-                    digest.update(repr(value).encode())
+        # The state restore_quantizer_state rebuilds each quantizer from, and its tensors.
+        update(str(recipe.checkpoint_signature), quantizer_states[recipe])
     return digest.hexdigest()
 
 
@@ -1994,7 +2027,9 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                 quant_recipe_hparams
             )
             module_names = {id(module): name for name, module in self.model.named_modules()}
-            parallel_layout = _parallel_layout(quant_recipe_hparams, module_names)
+            parallel_layout = _parallel_layout(
+                quant_recipe_hparams, module_names, _fsdp2_sharded_alone(self.model)
+            )
             restored_resolved_search_setup_signature = getattr(
                 self, "resolved_search_setup_signature", None
             )
@@ -2023,7 +2058,7 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                 and self.quantizer_states
                 and any(
                     kind != "dp" and len(ranks) > 1
-                    for _, groups in parallel_layout
+                    for _, groups, *_ in parallel_layout
                     for kind, ranks in groups
                 )
             ):
@@ -2041,7 +2076,7 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                 raise ValueError(
                     "The AutoQuantize checkpoint was written for other parallel groups or weight "
                     "shards than this rank's. Resume with the same tensor-, expert- and "
-                    "data-parallel groups, or use a new checkpoint path."
+                    "data-parallel groups and weight placements, or use a new checkpoint path."
                 )
         if is_distributed_run():
             # A file that records no run (written before it was recorded) proves its calibration one
@@ -2225,7 +2260,7 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
     @staticmethod
     def _get_total_weight_size(modules):
         return sum(
-            _get_module_weight_numel(module)
+            sum(weight.numel() for weight in _get_module_weights(module))
             if _AutoQuantizeBaseSearcher._is_auto_quantize_module(module)
             else 0
             for module in modules
