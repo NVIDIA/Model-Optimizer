@@ -158,7 +158,10 @@ def main_worker(args: argparse.Namespace) -> None:
     # Wrap model for QAT
     if args.multi_gpu:
         dist.barrier()
-        model = nn.SyncBatchNorm.convert_sync_batchnorm(model)
+        if args.placement == "graph":
+            model = mtq.convert_graph_sync_batchnorm(model)
+        else:
+            model = nn.SyncBatchNorm.convert_sync_batchnorm(model)
         model = nn.parallel.DistributedDataParallel(model, device_ids=[args.gpu])
         print_rank_0("DDP initialized")
 

@@ -31,12 +31,16 @@ import types
 from typing import TYPE_CHECKING, Any, Literal
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from torch import fx
+from torch.fx.graph_module import _USER_PRESERVED_ATTRIBUTES_KEY
+from torch.nn.modules._functions import SyncBatchNorm as _SyncBatchNormFunction
 
 from modelopt.torch.opt.config import ModeloptBaseConfig, ModeloptField
 from modelopt.torch.opt.conversion import ModeloptStateManager, apply_mode
 from modelopt.torch.opt.mode import ModeDescriptor
+from modelopt.torch.utils.distributed import ParallelState
 
 from .mode import QuantizeModeRegistry
 from .model_quant import quantize
@@ -49,7 +53,7 @@ if TYPE_CHECKING:
     from modelopt.onnx.quantization.placement import QdqPlacement
     from modelopt.torch.opt.searcher import ForwardLoop
 
-__all__ = ["GraphPlacementConfig", "quantize_graph"]
+__all__ = ["GraphPlacementConfig", "convert_graph_sync_batchnorm", "quantize_graph"]
 
 _SUPPORTED_ALGORITHMS = (None, "max")
 _MODE = "quantize_graph_placement"
@@ -148,6 +152,70 @@ def quantize_graph(
         mode_kwargs={"args": args},
     )
     return quantize(graph_module, config, forward_loop)
+
+
+def convert_graph_sync_batchnorm(
+    graph_module: fx.GraphModule, process_group: dist.ProcessGroup | None = None
+) -> fx.GraphModule:
+    """Make the batch norms of a :func:`quantize_graph` model compute statistics across ranks.
+
+    The counterpart of :meth:`torch.nn.SyncBatchNorm.convert_sync_batchnorm`, which finds no batch
+    norm modules in an exported graph. Like :class:`torch.nn.SyncBatchNorm`, it syncs in training
+    mode only. A restored model needs to be converted again.
+
+    Args:
+        graph_module: The graph module returned by :func:`quantize_graph`.
+        process_group: The group to compute statistics across; the default group if ``None``.
+
+    Returns:
+        ``graph_module``, converted in place.
+    """
+    nodes = [n for n in graph_module.graph.nodes if n.target == aten.batch_norm.default]
+    for node in nodes:
+        if node.args[3] is not None and node.args[6] == 0.0:
+            raise NotImplementedError(
+                f"'{node.name}' was exported without momentum (cumulative moving average), "
+                "which the exported graph cannot train."
+            )
+    for node in nodes:
+        name = f"{node.name}_sync"
+        graph_module.add_submodule(name, _GraphSyncBatchNorm(process_group))
+        with graph_module.graph.inserting_after(node):
+            synced = graph_module.graph.call_module(name, node.args)
+        node.replace_all_uses_with(synced)
+        graph_module.graph.erase_node(node)
+    graph_module.recompile()
+    graph_module.train(graph_module.training)
+    return graph_module
+
+
+class _GraphSyncBatchNorm(torch.nn.Module):
+    """Takes the arguments of ``aten.batch_norm``; its own mode replaces their training flag."""
+
+    def __init__(self, process_group: dist.ProcessGroup | None):
+        super().__init__()
+        self.process_group = process_group
+
+    def forward(
+        self, input, weight, bias, running_mean, running_var, training, momentum, eps, cudnn
+    ):
+        group = self.process_group or dist.group.WORLD
+        if self.training and dist.is_initialized() and dist.get_world_size(group) > 1:
+            return _SyncBatchNormFunction.apply(
+                input,
+                weight,
+                bias,
+                running_mean,
+                running_var,
+                eps,
+                momentum,
+                group,
+                dist.get_world_size(group),
+            )
+        training = self.training or running_mean is None
+        return aten.batch_norm(
+            input, weight, bias, running_mean, running_var, training, momentum, eps, cudnn
+        )
 
 
 @QuantizeModeRegistry.register_mode
@@ -266,8 +334,15 @@ def _replace_model(model: torch.nn.Module, graph_module: fx.GraphModule) -> fx.G
     # The graph module replaces the model, so it carries the modelopt state from here on.
     if ModeloptStateManager.is_converted(model, is_root=True):
         ModeloptStateManager.transfer_state_dict(model, graph_module)
-    graph_module.train = types.MethodType(_train, graph_module)
-    graph_module.eval = types.MethodType(torch.nn.Module.eval, graph_module)
+    attributes = {
+        # Calibration syncs the inserted quantizers over the data-parallel group, the default group.
+        "parallel_state": ParallelState(),
+        "train": types.MethodType(_train, graph_module),
+        "eval": types.MethodType(torch.nn.Module.eval, graph_module),
+    }
+    vars(graph_module).update(attributes)
+    # GraphModule's deepcopy keeps only these of the instance attributes, bound to the copy.
+    graph_module.meta.setdefault(_USER_PRESERVED_ATTRIBUTES_KEY, {}).update(attributes)
     graph_module.train(model.training)
     return graph_module
 

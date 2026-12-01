@@ -16,6 +16,7 @@
 """The ONNX export of a graph-placed torch model has the ONNX path's Q/DQ placement."""
 
 import ast
+import copy
 from collections import Counter
 
 import pytest
@@ -78,3 +79,40 @@ def test_graph_placement_matches_onnx_path(model_fn):
     assert _placement_keys(quantized, actual, aliases) == _placement_keys(
         program.model_proto, expected, aliases
     )
+
+
+def _test_data_parallel(rank, size):
+    torch.manual_seed(0)
+    model = torch.nn.Sequential(
+        torch.nn.Conv2d(3, 8, 3), torch.nn.BatchNorm2d(8), torch.nn.ReLU(), torch.nn.Conv2d(8, 8, 3)
+    ).cuda()
+    calib = [torch.randn(2, 3, 8, 8, device="cuda") * (r + 1) for r in range(size)]
+    graph_module = mtq.quantize_graph(
+        model,
+        mtq.INT8_DEFAULT_CFG,
+        (calib[rank],),
+        lambda m: m(calib[rank]),
+        dynamic_batch=True,
+        log_level="WARNING",
+    )
+    # Every rank calibrates on its own data and takes the amax over all of them.
+    input_quantizer = graph_module.get_submodule("0.input_quantizer")
+    assert input_quantizer.amax.item() == pytest.approx(calib[-1].abs().amax().item())
+
+    # The synced batch norm sees the batch of every rank, as one batch norm sees them all at once.
+    reference = copy.deepcopy(graph_module).train()
+    mtq.convert_graph_sync_batchnorm(graph_module).train()
+    batches = [torch.randn(4, 3, 8, 8, device="cuda") + r for r in range(size)]
+    out = graph_module(batches[rank])
+    expected = reference(torch.cat(batches))
+    torch.testing.assert_close(out, expected.chunk(size)[rank])
+    torch.testing.assert_close(graph_module.state_dict(), reference.state_dict())
+
+    # In eval mode the batch norm normalizes with its running statistics and does not sync.
+    graph_module.eval()
+    reference.eval()
+    torch.testing.assert_close(graph_module(batches[rank]), reference(batches[rank]))
+
+
+def test_data_parallel(need_2_gpus, dist_workers):
+    dist_workers.run(_test_data_parallel)
