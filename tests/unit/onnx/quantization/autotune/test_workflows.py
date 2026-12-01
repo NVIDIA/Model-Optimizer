@@ -310,3 +310,46 @@ def test_windows_native_regular_file_parent_hop_validates_checkpoint(monkeypatch
 
     assert state.read_bytes() == before
     assert not (results_dir / "optimized_final.onnx").exists()
+
+
+@_POSIX_ONLY_SYMLINK
+def test_workflow_loads_model_and_sidecar_pattern_cache_made_reachable_by_dir_setup(
+    monkeypatch, tmp_path
+):
+    """Inputs and checkpoint sidecars referencing output_dir/logs/.. load after directory setup."""
+    simple_conv_model = _test_models._create_simple_conv_onnx_model()
+    results_dir = tmp_path / "results"
+    results_dir.mkdir()
+    source = results_dir / "source.onnx"
+    onnx.save(simple_conv_model, source)
+
+    # Create an INT8 checkpoint with a populated sidecar pattern cache, then relocate the sidecar
+    # behind a symlink through logs/.. (unreachable until logs_dir.mkdir() runs).
+    seed = QDQAutotuner(simple_conv_model)
+    seed.initialize(Config(default_quant_type="int8"))
+    seed.submit(1.0)
+    seed.set_profile_region(seed.regions[0], commit=False)
+    seed.generate()
+    seed.submit(0.8)
+    seed.set_profile_region(None, commit=True)
+    state_path = results_dir / "autotuner_state.yaml"
+    seed.save_state(str(state_path))
+
+    sidecar = results_dir / "autotuner_state_pattern_cache.yaml"
+    assert sidecar.is_file()
+    saved_cache = results_dir / "saved_cache.yaml"
+    sidecar.rename(saved_cache)
+    sidecar.symlink_to("logs/../saved_cache.yaml")
+    assert not sidecar.exists()
+
+    monkeypatch.setattr(workflows, "benchmark_onnx_model", lambda *args, **kwargs: 0.9)
+    resumed = workflows.region_pattern_autotuning_workflow(
+        str(results_dir / "logs" / ".." / "source.onnx"),
+        output_dir=results_dir,
+        num_schemes_per_region=1,
+        quant_type="int8",
+    )
+
+    assert resumed.pattern_cache is not None
+    assert resumed.pattern_cache.num_patterns >= 1
+    assert (results_dir / "optimized_final.onnx").is_file()

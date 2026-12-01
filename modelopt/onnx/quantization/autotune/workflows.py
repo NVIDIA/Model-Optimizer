@@ -238,6 +238,12 @@ def region_pattern_autotuning_workflow(
     output_dir_is_temp = output_dir is None
     if output_dir is not None:
         output_dir = Path(output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        logs_dir = output_dir / "logs"
+        logs_dir.mkdir(exist_ok=True)
+        models_dir = output_dir / "region_models"
+        models_dir.mkdir(exist_ok=True)
+
     state_path = (
         Path(state_file)
         if state_file is not None
@@ -276,9 +282,9 @@ def region_pattern_autotuning_workflow(
     autotuner = QDQAutotuner(model)
     autotuner.initialize(config, pattern_cache)
 
-    def _load_and_validate_state(path: Path) -> None:
-        logger.info(f"Resuming from checkpoint: {path}")
-        autotuner.load_state(str(path))
+    if state_path is not None and state_path.exists():
+        logger.info(f"Resuming from checkpoint: {state_path}")
+        autotuner.load_state(str(state_path))
         if (
             model_transform is None
             and requested_quant_type is not None
@@ -303,28 +309,17 @@ def region_pattern_autotuning_workflow(
             config.default_quant_type = requested_quant_type or autotuner.config.default_quant_type
             autotuner.config = config
             logger.info("Re-profiling checkpoint measurements for transformed models")
-
-    state_loaded = False
-    if state_path is not None and state_path.exists():
-        _load_and_validate_state(state_path)
-        state_loaded = True
+    else:
+        logger.info("Starting new autotuning session")
 
     if output_dir is None:
         output_dir = Path(tempfile.mkdtemp())
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    logs_dir = output_dir / "logs"
-    logs_dir.mkdir(exist_ok=True)
-    models_dir = output_dir / "region_models"
-    models_dir.mkdir(exist_ok=True)
-
-    if state_path is None:
-        state_path = output_dir / "autotuner_state.yaml"
-
-    if not state_loaded and state_path.exists():
-        _load_and_validate_state(state_path)
-    elif not state_loaded:
-        logger.info("Starting new autotuning session")
+        logs_dir = output_dir / "logs"
+        logs_dir.mkdir(exist_ok=True)
+        models_dir = output_dir / "region_models"
+        models_dir.mkdir(exist_ok=True)
+        if state_path is None:
+            state_path = output_dir / "autotuner_state.yaml"
 
     if qdq_baseline_model:
         qdq_baseline_path = Path(qdq_baseline_model)
