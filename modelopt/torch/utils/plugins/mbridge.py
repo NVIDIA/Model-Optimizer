@@ -273,10 +273,24 @@ def _checkpoint_keys(checkpoint_path: str) -> list[str]:
 def _resolved_checkpoint_keys(megatron_path: str) -> tuple[str, list[str]]:
     """The checkpoint at ``megatron_path`` (its latest ``iter_*``, unless one) and its keys.
 
-    Read locally: a rank that fails makes every rank raise, so none waits in a later collective.
+    Agreed on: a rank that resolves another checkpoint, or fails, makes every rank raise, so none
+    waits in a later collective.
     """
-    with dist.fail_together(f"Which modules {megatron_path} holds"):
-        checkpoint_path = _get_modelopt_checkpoint_path(megatron_path)
+
+    def alike(paths: list[str]) -> str:
+        if len(set(paths)) > 1:
+            raise ValueError(
+                f"Ranks resolve {megatron_path} to different checkpoints {set(paths)}."
+            )
+        return paths[0]
+
+    # E.g. one rank resolving a newer iteration as it's published.
+    checkpoint_path = dist.all_reduce(
+        f"Which checkpoint {megatron_path} is",
+        lambda: _get_modelopt_checkpoint_path(megatron_path),
+        combine=alike,
+    )
+    with dist.fail_together(f"Which modules {checkpoint_path} holds"):
         return checkpoint_path, _checkpoint_keys(checkpoint_path)
 
 

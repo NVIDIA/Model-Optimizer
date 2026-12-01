@@ -2100,15 +2100,22 @@ def _test_swiglu_weight_quantizer_tp_reshard(
         assert mlps and not any(m.linear_fc1._legacy_swiglu_quantizer_state for m in mlps)
         # So is a read whose checkpoint keys one rank can't read, or a load with no model chunk on
         # one rank: every rank raises before the checkpoint load.
+        # Or that resolves to another checkpoint there (e.g. an iteration published meanwhile).
         for read in (read_megatron_checkpoint_layout, load_weights):
-            with (
-                patch.object(loader, "_checkpoint_keys", side_effect=OSError("unreadable"))
-                if rank == 0
-                else nullcontext(),
-                patch.object(dist_checkpointing, "load", side_effect=AssertionError),
-                pytest.raises((OSError, RuntimeError), match="unreadable"),
+            for name, mock, error in (
+                ("_checkpoint_keys", {"side_effect": OSError("unreadable")}, "unreadable"),
+                (
+                    "_get_modelopt_checkpoint_path",
+                    {"return_value": str(resaved_here)},
+                    "different checkpoints",
+                ),
             ):
-                read([target], str(weights))
+                with (
+                    patch.object(loader, name, **mock) if rank == 0 else nullcontext(),
+                    patch.object(dist_checkpointing, "load", side_effect=AssertionError),
+                    pytest.raises((OSError, ValueError, RuntimeError), match=error),
+                ):
+                    read([target], str(weights))
         # So does a lookup of the checkpoint's ModelOpt state that fails, or sees none, on one rank.
         for lookup in ({"side_effect": OSError("sidecar")}, {"return_value": False}):
             with (
@@ -2441,6 +2448,24 @@ def _test_swiglu_rows_into_a_per_tensor_target(tmp_path, rank, size):
     ):
         restore_sharded_modelopt_state([both_rows], own)
     assert all(fc1._legacy_swiglu_quantizer_state is True for fc1 in mixed_fc1s)
+
+    # A checkpoint saved in the SwiGLU layout whose state records no shape for a leaf it saves as
+    # gate and up rows: rejected too, keeping the layout read before.
+    def decode_without_amax(payload, legacy_numels=None):
+        state = decode(payload)
+        leaf = (state.get("modelopt_quantizer_state") or {}).get("weight_quantizer")
+        if leaf:
+            leaf["_pytorch_state_metadata"]["buffers"].pop("_amax", None)
+            if legacy_numels is not None:
+                state["modelopt_swiglu_legacy_numels"] = legacy_numels
+        return state
+
+    with (
+        patch.object(mcore_dist_checkpointing, "safe_load", decode_without_amax),
+        pytest.raises(ValueError, match="records no shape"),
+    ):
+        restore_sharded_modelopt_state([per_row], tmp_path)
+    assert all(fc1._legacy_swiglu_quantizer_state is True for fc1 in fc1s)
     # Gate and up rows saved for a linear_fc1 whose extra state isn't ModelOpt's on any replica (so
     # no layout is read for it): its load would plan its own keys, so it's rejected too.
     te_state = pickle.dumps({"recipe": SimpleNamespace(), "extra_fp8_variables": {}})
@@ -2483,19 +2508,14 @@ def _test_swiglu_rows_into_a_per_tensor_target(tmp_path, rank, size):
     target = quantized(FP8_PER_INPUT, ffn_hidden_size=256, tp_size=1)
     fc1s = [m.linear_fc1 for m in target.modules() if isinstance(m, _QuantMegatronMLP)]
     for legacy_numels in ({}, {"weight_quantizer._amax": 512}):
-
-        def decode_without_amax(payload, legacy_numels=legacy_numels):
-            state = decode(payload)
-            leaf = (state.get("modelopt_quantizer_state") or {}).get("weight_quantizer")
-            if leaf:
-                leaf["_pytorch_state_metadata"]["buffers"].pop("_amax", None)
-                state["modelopt_swiglu_legacy_numels"] = legacy_numels
-            return state
-
         for fc1 in fc1s:
             fc1.modelopt_apply_checkpoint_layout((False, None))
         with (
-            patch.object(mcore_dist_checkpointing, "safe_load", decode_without_amax),
+            patch.object(
+                mcore_dist_checkpointing,
+                "safe_load",
+                partial(decode_without_amax, legacy_numels=legacy_numels),
+            ),
             pytest.raises(ValueError, match="records no shape"),
         ):
             restore_sharded_modelopt_state([target], square[id(FP8_PC)])
@@ -2689,8 +2709,8 @@ def _test_layout_read_of_odd_extra_state(tmp_path, rank, size):
     ):
         restore_sharded_modelopt_state([model], tmp_path)
     # Decoded state whose saved sizes can't place a gated linear_fc1's rows, on one rank, makes
-    # every rank raise before any module reads its layout: no shape, no entry, a zero size, or one
-    # no whole number of ranks saved.
+    # every rank raise before any module reads its layout: no shape or no entry (for a tensor it
+    # saves), a zero size, or one no whole number of ranks saved.
     decode = mcore_dist_checkpointing.safe_load
     # None from the reads above.
     mcore_dist_checkpointing._forget_checkpoint_layout(model)
@@ -2717,7 +2737,9 @@ def _test_layout_read_of_odd_extra_state(tmp_path, rank, size):
             patch.object(mcore_dist_checkpointing, "safe_load", decode_corrupt)
             if rank == 0
             else nullcontext(),
-            pytest.raises(ValueError if rank == 0 else RuntimeError, match="usable size"),
+            pytest.raises(
+                ValueError if rank == 0 else RuntimeError, match=r"usable size|records no shape"
+            ),
         ):
             restore_sharded_modelopt_state([model], tmp_path)
         assert not any(

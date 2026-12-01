@@ -1012,8 +1012,6 @@ def _swiglu_layout(module, state, saved=None) -> tuple[bool, dict[str, tuple[int
     # release (the default writer still saves it). Not while a shared expert converted for its GGML
     # pins only records no layout: it loads through this path, which puts its rows right at another
     # TP size.
-    if "modelopt_swiglu_quantizer_state" in state:
-        return False, None
     saved_shapes = {
         f"{name}.{buffer}": tuple(meta["shape"])
         for name, substate in (state.get("modelopt_quantizer_state") or {}).items()
@@ -1021,11 +1019,24 @@ def _swiglu_layout(module, state, saved=None) -> tuple[bool, dict[str, tuple[int
         for buffer, meta in substate.get("_pytorch_state_metadata", {}).get("buffers", {}).items()
         if buffer in ("_amax", "_scale") and "shape" in meta
     }
+    mlp = module.__dict__.get("_modelopt_mlp")
+    gated = mlp is not None and mlp.config.gated_linear_unit
+    numels = _weight_quantizer_numels(module)
+    # A tensor the checkpoint holds (``saved``, also as gate and up rows) with more than one value,
+    # whose axis its state doesn't record, in either layout.
+    for name, shape in (saved or {}).items() if gated else ():
+        buffer = re.sub(r"_[wv]$", "", name)
+        if _PER_ROW_STATE.match(f"linear_fc1.{buffer}") and buffer in numels:
+            if buffer not in saved_shapes and math.prod(shape) > 1:
+                raise ValueError(
+                    f"The checkpoint saves {name}, but its ModelOpt state records no shape for it."
+                )
+    if "modelopt_swiglu_quantizer_state" in state:
+        return False, None
     saved_numels = {name: math.prod(shape) for name, shape in saved_shapes.items()}
     # Saved in an older checkpoint's layout (see quant_module_get_extra_state).
     saved_numels.update(state.get("modelopt_swiglu_legacy_numels", {}))
     # State saved at another TP size, by key: tp_size * numel // saved_numel ranks saved it.
-    numels = _weight_quantizer_numels(module)
     saved_tp_sizes = {
         _check_saved_numel(name, rows, numels[name], saved_numels.get(name), _tp_size(module))
         for name, rows in _swiglu_row_buffers(module).items()
@@ -1036,26 +1047,18 @@ def _swiglu_layout(module, state, saved=None) -> tuple[bool, dict[str, tuple[int
             f"The checkpoint's sizes of this gated linear_fc1's per-row state imply different "
             f"tensor parallelism sizes {sorted(saved_tp_sizes)}."
         )
-    mlp = module.__dict__.get("_modelopt_mlp")
-    if mlp is not None and mlp.config.gated_linear_unit:
+    if gated:
         # Column-parallel, so each row's shape is the same at any TP size: one saved along another
         # axis (e.g. per input channel of a square linear_fc1) can have as many values, saved under
         # the same key and global shape, but they aren't this buffer's rows.
         for name, buffer in module.weight_quantizer.named_buffers(prefix="weight_quantizer"):
             shape = saved_shapes.get(name)
-            if not _PER_ROW_STATE.match(f"linear_fc1.{name}"):
-                continue
-            if shape is not None and shape[1:] != tuple(buffer.shape[1:]):
-                raise ValueError(
-                    f"The checkpoint saved {name} as {list(shape)}, along another axis than "
-                    f"this gated linear_fc1's {list(buffer.shape)}: quantize it alike."
-                )
-            # A tensor the checkpoint holds (``saved``) with more than one value, whose axis its
-            # state doesn't record.
-            if shape is None and math.prod((saved or {}).get(name, ())) > 1:
-                raise ValueError(
-                    f"The checkpoint saves {name}, but its ModelOpt state records no shape for it."
-                )
+            if _PER_ROW_STATE.match(f"linear_fc1.{name}") and shape is not None:
+                if shape[1:] != tuple(buffer.shape[1:]):
+                    raise ValueError(
+                        f"The checkpoint saved {name} as {list(shape)}, along another axis than "
+                        f"this gated linear_fc1's {list(buffer.shape)}: quantize it alike."
+                    )
     return True, {
         name: (numels[name], saved)
         for name, saved in saved_numels.items()
