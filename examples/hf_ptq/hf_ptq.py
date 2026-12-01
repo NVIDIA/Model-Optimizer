@@ -101,7 +101,7 @@ from modelopt.torch.speculative.eagle.utils import (
     EagleOfflineDataCollator,
     OfflineSupervisedDataset,
 )
-from modelopt.torch.utils import print_rank_0
+from modelopt.torch.utils import clear_cuda_cache, print_rank_0
 from modelopt.torch.utils.dataset_utils import (
     create_forward_loop,
     get_dataset_dataloader,
@@ -954,7 +954,7 @@ def post_quantize(
             print("Continuing with generation...")
 
     # Run some samples
-    torch.cuda.empty_cache()
+    clear_cuda_cache()
     generated_ids_after_ptq = None
     post_ptq_unsupported = get_ptq_spec(model_type).post_ptq_generation_unsupported
     if generated_ids_before_ptq is None:

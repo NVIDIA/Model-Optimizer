@@ -18,11 +18,13 @@
 # TODO: Add unit tests for this plugin
 import copy
 import os
+import re
 from pathlib import Path
 from typing import Any
 
 import torch
 from megatron.core import dist_checkpointing, mpu
+from megatron.core.dist_checkpointing.mapping import ShardedTensorFactory
 from megatron.core.dist_checkpointing.strategies.common import COMMON_STATE_FNAME
 from megatron.core.dist_checkpointing.strategies.torch import TorchDistLoadShardedStrategy
 from megatron.core.dist_checkpointing.validation import StrictHandling
@@ -157,34 +159,83 @@ def _load_extra_state_from_sharded_checkpoint(
         is set to `True` (was not set before) in megatron-core-0.15.0. This flag affects the
         sharded state_dict format and must be consistent between saving and loading.
     """
-    sharded_state_dict = model.sharded_state_dict(prefix=prefix)
-    extra_sharded_state_dict = {k: v for k, v in sharded_state_dict.items() if "_extra_state" in k}
-    extra_state_dict = dist_checkpointing.load(
-        extra_sharded_state_dict,
-        checkpoint_name,
-        TorchDistLoadShardedStrategy(),
-        strict=StrictHandling.LOG_UNEXPECTED,
-    )
-    extra_state_dict_no_prefix = {}
+    modules = [m for m in model.modules() if hasattr(m, "modelopt_set_extra_state_callbacks")]
+    try:
+        # Planning is local: a rank whose plan fails must not leave its peers in the load.
+        with dist.fail_together("ModelOpt's extra-state plan"):
+            sharded_state_dict = model.sharded_state_dict(prefix=prefix)
+            # Tell each module that asks whether Megatron shards its weight through a factory (e.g.
+            # by component), which its own sharded_state_dict() can't see.
+            for name, module in model.named_modules():
+                note_weight_sharding = getattr(module, "modelopt_note_weight_sharding", None)
+                # A wrapped linear (e.g. Megatron-Bridge LoRA's ``to_wrap``) keeps the wrapper's keys.
+                name = re.sub(r"\.to_wrap(?=\.|$)", "", name)
+                weight = sharded_state_dict.get(f"{prefix}{name}.weight")
+                if callable(note_weight_sharding) and weight is not None:
+                    note_weight_sharding(by_factory=isinstance(weight, ShardedTensorFactory))
+        extra_sharded_state_dict = {
+            k: v for k, v in sharded_state_dict.items() if "_extra_state" in k
+        }
+        extra_state_dict = dist_checkpointing.load(
+            extra_sharded_state_dict,
+            checkpoint_name,
+            TorchDistLoadShardedStrategy(),
+            strict=StrictHandling.LOG_UNEXPECTED,
+        )
+        extra_state_dict_no_prefix = {}
 
-    for k, v in extra_state_dict.items():
-        if k.startswith(prefix):
-            extra_state_dict_no_prefix[k[len(prefix) :]] = v
-    model.load_state_dict(extra_state_dict_no_prefix, strict=False)
+        for k, v in extra_state_dict.items():
+            if k.startswith(prefix):
+                extra_state_dict_no_prefix[k[len(prefix) :]] = v
 
-    # PyTorch load_state_dict calls set_extra_state only when the CLASS overrides it; modelopt registers it at
-    # instance level, so bare output_layer/ColumnParallelLinear is skipped -> saved static amax not applied.
-    # Invoke it explicitly here (idempotent via allow_post_restore).
-    for name, module in model.named_modules():
-        key = f"{name}._extra_state" if name else "_extra_state"
-        if key in extra_state_dict_no_prefix and hasattr(
-            module, "modelopt_set_extra_state_callbacks"
-        ):
-            module.set_extra_state(extra_state_dict_no_prefix[key])
-    for module in model.modules():
-        post_load_extra_state = getattr(module, "modelopt_post_load_extra_state", None)
-        if callable(post_load_extra_state):
-            post_load_extra_state()
+        # Tells the modules whose plan differs (grouped experts' _extra_state<i>) it's this pass.
+        for module in modules:
+            module._modelopt_sharded_extra_state_restore = True
+        # A module may reject its state (e.g. GGML pins at a tensor-parallel size they can't load
+        # at): every rank then raises, so none enters the weight load alone.
+        with dist.fail_together("ModelOpt's per-module state"):
+            model.load_state_dict(extra_state_dict_no_prefix, strict=False)
+
+            # PyTorch load_state_dict calls set_extra_state only when the CLASS overrides it; modelopt registers it at
+            # instance level, so bare output_layer/ColumnParallelLinear is skipped -> saved static amax not applied.
+            # Invoke it explicitly here (idempotent via allow_post_restore).
+            for name, module in model.named_modules():
+                key = f"{name}._extra_state" if name else "_extra_state"
+                if key in extra_state_dict_no_prefix and hasattr(
+                    module, "modelopt_set_extra_state_callbacks"
+                ):
+                    module.set_extra_state(extra_state_dict_no_prefix[key])
+            for module in model.modules():
+                post_load_extra_state = getattr(module, "modelopt_post_load_extra_state", None)
+                if callable(post_load_extra_state):
+                    post_load_extra_state()
+    except BaseException:
+        # The model is already converted, so a retry's restore would skip it (as Megatron-Bridge's
+        # and Megatron-LM's do): it and its modules refuse a load instead (see _refuse_partly_restored).
+        for module in [model, *modules]:
+            module._modelopt_partly_restored = True
+        raise
+    finally:
+        for module in modules:
+            module._modelopt_sharded_extra_state_restore = False
+
+
+def _refuse_partly_restored(models: list[torch.nn.Module], single_chunk: bool = False) -> None:
+    """Raise on every rank if a restore into ``models`` failed partway on any rank (stage).
+
+    With ``single_chunk``, also if any rank passes other than exactly one chunk.
+    """
+    with dist.fail_together("Whether the model is partly restored"):
+        if single_chunk and len(models) != 1:
+            raise ValueError(
+                f"sharded_modelopt_state takes exactly one model chunk (got {len(models)}): it "
+                "does not support virtual pipeline parallel!"
+            )
+        if any(getattr(m, "_modelopt_partly_restored", False) for c in models for m in c.modules()):
+            raise RuntimeError(
+                "A ModelOpt restore into this model failed after converting it, leaving it partly "
+                "restored: build the model again before restoring or loading."
+            )
 
 
 def restore_sharded_modelopt_state(
@@ -206,8 +257,7 @@ def restore_sharded_modelopt_state(
         is set to `True` (was not set before) in megatron-core-0.15.0. This flag affects the
         sharded state_dict format and must be consistent between saving and loading.
     """
-    if len(model) > 1:
-        raise ValueError("sharded_modelopt_state does not support virtual pipeline parallel!")
+    _refuse_partly_restored(model, single_chunk=True)
 
     modelopt_checkpoint_name = f"{checkpoint_name}/modelopt_state"
 
