@@ -620,10 +620,14 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_reading_an_entry_shar
 
 
 @pytest.mark.usefixtures("check_at_the_first_named_entry")
-def test_set_quantizer_by_cfg_finds_named_quantizers_after_an_earlier_entry_releases_a_value():
-    """A named entry acts as its wildcard does when a value an earlier entry read, and its
-    quantizer held until that entry overwrote it, is released, and its destructor shares a layer:
-    what an entry read is released before the next entry's check."""
+@pytest.mark.parametrize("destructor", ["shares-a-layer", "enables-the-next-entry"])
+def test_set_quantizer_by_cfg_finds_named_quantizers_after_an_earlier_entry_releases_a_value(
+    destructor,
+):
+    """A named entry acts as its wildcard does, and as before, when a value an earlier entry read,
+    and its quantizer held until that entry overwrote it, is released as the next entry rebinds what
+    it read, after reading its name, config and enable, and its destructor shares a layer or
+    enables the next entry: an entry holding the caller's code keeps the call on the full walk."""
 
     def configured(weight_quantizer):
         model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
@@ -635,7 +639,10 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_an_earlier_entry_rele
                 return False
 
             def __del__(self):
-                model[1] = model[0]  # named_modules skips the second name
+                if destructor == "shares-a-layer":
+                    model[1] = model[0]  # named_modules skips the second name
+                else:
+                    vars(last)["enable"] = True
 
         selector = Selector()
         model[0].weight_quantizer.backend_extra_args = {"selector": selector}
@@ -646,11 +653,15 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_an_earlier_entry_rele
             enable=True,
             parent_class=selector,
         )
+        last = QuantizerCfgEntry(quantizer_name=weight_quantizer, enable=False)
         del selector
-        mtq.set_quantizer_by_cfg(
-            model, [first, {"quantizer_name": weight_quantizer, "enable": False}]
-        )
-        assert model[1] is model[0]  # the destructor shared the layer
+        mtq.set_quantizer_by_cfg(model, [first, last])
+        if destructor == "shares-a-layer":
+            assert model[1] is model[0]
+        else:
+            # The last entry read its enable before it released the selector, as before.
+            assert vars(last)["enable"]
+            assert not model[1].weight_quantizer.is_enabled
         return _quantizer_states(model)
 
     walked = configured("[1].weight_quantizer")
