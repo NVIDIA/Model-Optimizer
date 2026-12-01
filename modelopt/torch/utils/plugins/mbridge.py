@@ -14,9 +14,6 @@
 # limitations under the License.
 """Megatron-Bridge plugins for using with Model-Optimizer."""
 
-import contextlib
-import hashlib
-import os
 import re
 from functools import cache, partial
 from typing import Any
@@ -30,39 +27,22 @@ from megatron.bridge.models.hybrid.hybrid_provider import (
     transformer_engine_hybrid_stack_spec,
 )
 from megatron.bridge.training.checkpointing import _load_model_weights_from_checkpoint
-from megatron.bridge.training.state import TrainState
-from megatron.bridge.training.utils.checkpoint_utils import (
-    TRACKER_PREFIX,
-    file_exists,
-    get_checkpoint_name,
-    get_checkpoint_tracker_filename,
-    get_checkpoint_train_state_filename,
-    is_checkpoint_iteration_directory,
+from megatron.bridge.training.post_training.checkpointing import (
+    _get_modelopt_checkpoint_path,
+    has_modelopt_state,
+    load_modelopt_state,
 )
 from megatron.bridge.utils.instantiate_utils import register_allowed_target_prefix
-from megatron.core import dist_checkpointing
 from megatron.core.models.gpt import GPTModel
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
-from megatron.core.msc_utils import MultiStorageClientFeature
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.utils import unwrap_model
 from torch.distributed.checkpoint import FileSystemReader
 from transformers import AutoConfig, AutoTokenizer
 
-import modelopt.torch.utils.distributed as dist
 from modelopt.torch.export.plugins.mcore_common import all_mcore_hf_export_mapping
-from modelopt.torch.opt.plugins.mcore_dist_checkpointing import (
-    _converted_alike,
-    _forget_checkpoint_layout,
-    _pinned_module_keys,
-    _read_checkpoint_layout,
-    _refuse_partly_restored_alike,
-    forget_megatron_checkpoint_layout,
-    restore_sharded_modelopt_state,
-)
-from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.utils import print_rank_0, warn_rank_0
 from modelopt.torch.utils.plugins.megatron_layer_specs import (
     hybrid_stack_spec_grouped_mlp,
@@ -79,12 +59,10 @@ from modelopt.torch.utils.plugins.megatron_layer_specs import (
 register_allowed_target_prefix("modelopt.")
 
 __all__ = [
-    "forget_megatron_checkpoint_layout",
     "get_language_model",
     "is_vlm_config",
     "load_mbridge_model_from_hf",
     "load_modelopt_megatron_checkpoint",
-    "read_megatron_checkpoint_layout",
     "set_moe_expert_layout",
     "use_moe_grouped_gemm",
 ]
@@ -273,188 +251,13 @@ def load_mbridge_model_from_hf(
     return bridge, provider, model, unwrapped_model, tokenizer
 
 
-def _local_checkpoint_keys(checkpoint_path: str) -> list[str]:
-    """Tensor names in a Megatron distributed checkpoint, as this rank reads them."""
-    return sorted(FileSystemReader(checkpoint_path).read_metadata().state_dict_metadata)
-
-
 def _checkpoint_keys(checkpoint_path: str) -> list[str]:
-    """Tensor names in a Megatron distributed checkpoint, the same on every rank.
-
-    Collective: a rank that can't read them, or reads others (by a digest of them), raises on every
-    rank, so every rank branches on the same names.
-    """
-    keys: list[list[str]] = []
-
-    def digest() -> str:
-        keys.append(_local_checkpoint_keys(checkpoint_path))
-        return hashlib.sha256("\n".join(keys[0]).encode()).hexdigest()
-
-    _alike(f"Reading {checkpoint_path}'s tensor names", digest)
-    return keys[0]
-
-
-def _language_model_only(model: list[MegatronModule], checkpoint_keys: list[str]) -> bool:
-    """Whether a VLM ``model``'s checkpoint (of ``checkpoint_keys``) holds its language model only."""
-    # ``distill.py`` distills a VLM's language model only. Keyed off the same ``language_model.``
-    # prefix ``get_language_model`` navigates, so a renamed vision tower cannot make a full-VLM
-    # checkpoint look language-model-only.
-    return any(get_language_model(m)[1] for m in unwrap_model(model)) and not any(
-        key.startswith("language_model.") for key in checkpoint_keys
-    )
-
-
-def _alike(label: str, fn):
-    """``fn()``, which must be the same on every rank: one that differs raises on all.
-
-    Each rank resolves checkpoints from its own file system view (e.g. a tracker file one rank
-    can't see yet), so a rank that differs would branch alone into, or out of, the collectives that
-    follow.
-    """
-
-    def alike(values):
-        if any(value != values[0] for value in values):
-            raise ValueError(f"{label}: the ranks disagree.")
-        return values[0]
-
-    return dist.all_reduce(label, fn, combine=alike)
-
-
-# Megatron-Bridge's _get_modelopt_checkpoint_path all-reduces the tracker it reads, so it can't run
-# inside an agreement; ModelOpt selects rank-locally (TODO: OMNIML-6311, upstream it to Bridge).
-def _tracker(megatron_path: str) -> tuple[int, bool]:
-    """``(iteration, release)`` of the tracker at ``megatron_path``, read by this rank alone.
-
-    As Megatron-Bridge parses it (``-1`` without one), but without its collectives: it reads
-    ``latest_train_state.pt`` on rank 0 and broadcasts it, and all-reduces a legacy iteration.
-    """
-    load: Any = torch.load
-    open_file: Any = open
-    if MultiStorageClientFeature.is_enabled():
-        msc = MultiStorageClientFeature.import_package()
-        load, open_file = msc.torch.load, msc.open
-    train_state = get_checkpoint_train_state_filename(megatron_path, prefix=TRACKER_PREFIX)
-    if file_exists(train_state):
-        state = TrainState()
-        state.load_state_dict(load(train_state, map_location="cpu", weights_only=True))
-        return state.step, False
-    legacy = get_checkpoint_tracker_filename(megatron_path)
-    if not file_exists(legacy):
-        return -1, False
-    with open_file(legacy) as f:
-        text = f.read().strip()
-    if text == "release":
-        return 0, True
-    if not text.isdigit() or int(text) <= 0:
-        raise ValueError(f"{legacy} holds no checkpoint iteration: {text!r}.")
-    return int(text), False
-
-
-def _local_checkpoint_path(megatron_path: str, ckpt_step: int | None = None) -> str:
-    """Megatron-Bridge's ``_get_modelopt_checkpoint_path``, from this rank's own reads only."""
-    if (
-        not megatron_path
-        or not os.path.isdir(megatron_path)
-        or is_checkpoint_iteration_directory(megatron_path)
-    ):
-        return megatron_path
-    if ckpt_step is not None:
-        path = get_checkpoint_name(megatron_path, ckpt_step, release=False)
-        if not file_exists(path):
-            raise FileNotFoundError(f"ckpt_step={ckpt_step}: {path} does not exist.")
-        return path
-    iteration, release = _tracker(megatron_path)
-    if iteration >= 0 or release:
-        return get_checkpoint_name(megatron_path, iteration, release)
-    # No tracker: the iter_* directory with the latest iteration, else the root.
-    latest, folder = -1, None
-    with contextlib.suppress(OSError):
-        # Sorted: ranks break a tie alike (Megatron-Bridge takes the first one it lists).
-        for name in sorted(os.listdir(megatron_path)):
-            if name.startswith("iter_") and os.path.isdir(os.path.join(megatron_path, name)):
-                with contextlib.suppress(Exception):
-                    state = dist_checkpointing.load_common_state_dict(
-                        os.path.join(megatron_path, name)
-                    )
-                    if state is not None and state.get("iteration", 0) > latest:
-                        latest, folder = state.get("iteration", 0), name
-    return os.path.join(megatron_path, folder) if folder else megatron_path
-
-
-def _resolved_alike(label: str, megatron_path: str, ckpt_step: int | None = None) -> str:
-    """The checkpoint Megatron-Bridge resumes at ``megatron_path``, resolved once, alike on every rank.
-
-    Each rank resolves it from its own reads of the tracker (no collective), and the ranks agree on
-    the result: one that can't read or parse the tracker, or resolves another checkpoint, raises on
-    every rank. Every later step takes this path, rather than resolving the (mutable) tracker again.
-    """
-    return _alike(label, lambda: _local_checkpoint_path(megatron_path, ckpt_step))
-
-
-def _modelopt_modes_at(checkpoint_path: str) -> list[str]:
-    """The ModelOpt modes saved with resolved ``checkpoint_path`` (none without ModelOpt state)."""
-    modelopt_state = os.path.join(checkpoint_path, "modelopt_state")
-    if not os.path.isdir(modelopt_state):
-        return []
-    modes = dist_checkpointing.load_common_state_dict(modelopt_state)["modelopt_state_dict"]
-    return [mode[0] for mode in modes]
-
-
-def _has_modelopt_state_at(checkpoint_path: str) -> bool:
-    """Megatron-Bridge's ``has_modelopt_state`` for an already resolved ``checkpoint_path``."""
-    return any(mode != "kd_loss" for mode in _modelopt_modes_at(checkpoint_path))
-
-
-def _checkpoint_has_modelopt_state(checkpoint_path: str) -> bool:
-    """Whether resolved ``checkpoint_path`` has ModelOpt state to restore, alike on every rank."""
-    return _alike(
-        f"Whether {checkpoint_path} has ModelOpt state",
-        lambda: _has_modelopt_state_at(checkpoint_path),
-    )
-
-
-def read_megatron_checkpoint_layout(
-    model: list[MegatronModule], megatron_path: str, ckpt_step: int | None = None
-) -> None:
-    """Have quantized ``model`` plan its next load in the layout of the checkpoint at ``megatron_path``.
-
-    Megatron-Bridge's and Megatron-LM's own loaders skip ModelOpt's restore for a quantized model, so
-    they plan its keys in the model's own layout. Call this immediately before such a load, with the
-    exact iteration the load takes: its ``iter_*`` directory (also as Megatron-Bridge's
-    ``checkpoint.load``), or its root with the ``ckpt_step`` the load also gets. A root whose tracker
-    selects the checkpoint is rejected, since the tracker can move between this read and the load.
-    Not for resuming a ``release`` checkpoint: Megatron-Bridge applies release semantics only to one
-    its root's tracker selects, not to a directory given as is. Each module reads the checkpoint's layout
-    from its extra state, restoring nothing. The layout stays until the next read or
-    ``forget_megatron_checkpoint_layout`` (ModelOpt's loader forgets it after its load): no plan or
-    load clears it, as either can stop on one rank only. Call ``forget_megatron_checkpoint_layout`` on
-    every rank after the load; otherwise later saves keep the checkpoint's layout, alike on every rank
-    (a 0.49.0rc0 checkpoint's thus loads at the TP size it was saved at).
-    """
-    # Every chunk as given: narrowed to a VLM's language model, a mark on its root would be missed.
-    _refuse_partly_restored_alike(unwrap_model(model))
-    if ckpt_step is None and not _alike(
-        f"Whether {megatron_path} is a checkpoint directory",
-        lambda: is_checkpoint_iteration_directory(megatron_path),
-    ):
-        raise ValueError(
-            f"{megatron_path} is no checkpoint directory: pass the exact checkpoint the load takes "
-            "(e.g. its iter_* directory), or its root with ckpt_step, not a root whose tracker "
-            "selects one."
-        )
-    checkpoint_path = _resolved_alike(
-        f"Which checkpoint at {megatron_path} to read the layout of", megatron_path, ckpt_step
-    )
-    # Read on every rank, also where no VLM wrapper asks: the read is collective.
-    if _language_model_only(model, _checkpoint_keys(checkpoint_path)):
-        model = [get_language_model(m)[0] for m in unwrap_model(model)]
-    _read_checkpoint_layout(unwrap_model(model), checkpoint_path, prefix="")
+    """Tensor names in a Megatron distributed checkpoint."""
+    return list(FileSystemReader(checkpoint_path).read_metadata().state_dict_metadata)
 
 
 def load_modelopt_megatron_checkpoint(
-    model: list[MegatronModule],
-    megatron_path: str,
-    restore_modelopt_state: bool = True,
+    model: list[MegatronModule], megatron_path: str, restore_modelopt_state: bool = True
 ) -> list[MegatronModule]:
     """Load Megatron checkpoint weights (with modelopt_state).
 
@@ -471,16 +274,19 @@ def load_modelopt_megatron_checkpoint(
         know where it landed.
     """
     # _load_model_weights_from_checkpoint does not resolve the latest iter_* directory, so resolve it explicitly
-    # Every chunk as given: narrowed to a VLM's language model, a mark on its root would be missed.
-    _refuse_partly_restored_alike(unwrap_model(model))
-    # Resolved once, alike on every rank: every later step takes this path, not the tracker again.
-    checkpoint_path = _resolved_alike(f"Which checkpoint at {megatron_path} to load", megatron_path)
+    checkpoint_path = _get_modelopt_checkpoint_path(megatron_path)
 
-    # ``distill.py`` distills a VLM's language model only: load such a checkpoint into it.
+    # ``distill.py`` distills a VLM's language model only, so its checkpoint holds the language
+    # model at the root and must be loaded into ``.language_model``, not the full VLM wrapper.
+    # Keyed off the same ``language_model.`` prefix ``get_language_model`` navigates, so a renamed
+    # vision tower cannot make a full-VLM checkpoint look language-model-only.
     checkpoint_keys = _checkpoint_keys(checkpoint_path)
-    if _language_model_only(model, checkpoint_keys):
+    unwrapped_model = unwrap_model(model)
+    if any(get_language_model(m)[1] for m in unwrapped_model) and not any(
+        key.startswith("language_model.") for key in checkpoint_keys
+    ):
         print_rank_0("Language-model-only checkpoint: loading into the VLM's `.language_model`.")
-        model = [get_language_model(m)[0] for m in unwrap_model(model)]
+        model = [get_language_model(m)[0] for m in unwrapped_model]
 
     # The expert layout is baked into the checkpoint and the two layouts use different key names,
     # so a model built with the other one would load its experts as random init: the load is
@@ -513,45 +319,11 @@ def load_modelopt_megatron_checkpoint(
         )
 
     # Restore the ModelOpt state before loading weights.
-    chunks = unwrap_model(model)
-    # Megatron-Bridge's restore skips a converted model (e.g. sparsified, or loaded into before), so
-    # every rank must take the same branch below: a mix raises on all.
-    converted = _converted_alike(chunks[0])
-    modules = [module for chunk in chunks for module in chunk.modules()]
-    # Already quantized: its layout is read instead.
-    quantized = converted and any(hasattr(m, "modelopt_read_checkpoint_layout") for m in modules)
-    has_quantizers = any(isinstance(m, TensorQuantizer) for m in modules)
-    if torch.distributed.is_initialized():
-        # Per stage, as above: a stage without a quantized linear still joins its peers' read.
-        flags = torch.tensor(
-            [quantized, has_quantizers], dtype=torch.int, device=torch.cuda.current_device()
-        )
-        torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.MAX)
-        quantized, has_quantizers = map(bool, flags.tolist())
-    if converted and not quantized and _pinned_module_keys(chunks, checkpoint_path, prefix=""):
-        # No rank has a module that reads them (other quantizers aside), and no ModelOpt state
-        # restores one into an already converted model: the (non-strict) weight load would drop them.
-        raise RuntimeError(
-            f"{megatron_path} holds GGML pins, but this model is already converted (e.g. sparsified) "
-            "without quantized linears to load them into. Load the checkpoint into a model that "
-            "isn't converted."
-        )
-    if quantized:
-        _read_checkpoint_layout(chunks, checkpoint_path, prefix="")
-    elif restore_modelopt_state:
-        quantizer_tensors = any("_quantizer." in key for key in checkpoint_keys)
-        if _checkpoint_has_modelopt_state(checkpoint_path):
-            if quantizer_tensors and converted and not has_quantizers:
-                # Megatron-Bridge's restore skips it, so the loader would ignore the quantizer
-                # tensors, as below.
-                raise RuntimeError(
-                    f"{megatron_path} holds quantizer tensors, but this model is already "
-                    "converted (e.g. sparsified) without quantizers, so its ModelOpt state "
-                    "can't be restored. Load the checkpoint into a model that isn't converted."
-                )
-            # ModelOpt's own restore: a rank that fails anywhere in it raises on every rank.
-            restore_sharded_modelopt_state(chunks, checkpoint_path)
-        elif quantizer_tensors:
+    # has_modelopt_state / load_modelopt_state resolves the latest iter_* directory
+    if restore_modelopt_state:
+        if has_modelopt_state(megatron_path):
+            load_modelopt_state(model, megatron_path)
+        elif any("_quantizer." in key for key in checkpoint_keys):
             # The quantizers cannot be rebuilt without the state, and the loader ignores the
             # leftover amax tensors, so the model would silently load unquantized.
             raise RuntimeError(
@@ -559,11 +331,5 @@ def load_modelopt_megatron_checkpoint(
                 "The state was dropped when the checkpoint was written -- re-run the step that "
                 "produced it."
             )
-    # A rejected read keeps any layout read before it; once this call has selected one, the weight
-    # load uses it, and every rank then forgets it, whatever failed: a save writes the model's own.
-    try:
-        _load_model_weights_from_checkpoint(checkpoint_path, model)
-    finally:
-        for chunk in chunks:
-            _forget_checkpoint_layout(chunk)
+    _load_model_weights_from_checkpoint(checkpoint_path, model)
     return model

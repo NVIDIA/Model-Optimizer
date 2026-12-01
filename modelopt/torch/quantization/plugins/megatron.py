@@ -51,7 +51,6 @@ from megatron.core.transformer.utils import make_sharded_tensors_for_checkpoint
 from megatron.core.utils import get_pg_rank, get_pg_size, get_tensor_model_parallel_group_if_none
 
 from modelopt.torch.opt.dynamic import DynamicModule
-from modelopt.torch.opt.plugins.mcore_dist_checkpointing import register_checkpoint_tensor_owner
 from modelopt.torch.opt.plugins.megatron import (
     _MegatronMLP,
     ensure_metadata_has_dp_cp_group,
@@ -66,8 +65,6 @@ from ..ggml.common import (
     PINNED_IMPORTANCE_PREFIX,
     PINNED_PAYLOAD_PREFIX,
     check_pin_blocks,
-    check_pin_rotation,
-    pin_names,
     pins_fit,
     resize_pins,
 )
@@ -236,11 +233,6 @@ def quant_module_get_extra_state(self) -> dict:
             quantizer_state[name] = module.get_modelopt_state()
 
     extra_state["modelopt_quantizer_state"] = quantizer_state
-    # A gated linear_fc1's GGML pins are saved in Megatron's SwiGLU layout (not 0.49.0rc0's).
-    if not getattr(self, "_legacy_ggml_pin_layout", False):
-        # What sharded_state_dict() writes unless a 0.49.0rc0 checkpoint's layout was read (it stays
-        # until forgotten or the next read).
-        extra_state["modelopt_swiglu_ggml_pins"] = True
 
     # Handle real_quantizer_state and q_tensor_state
     extra_state.update(real_quant_module_get_extra_state(self))
@@ -318,11 +310,6 @@ def quant_module_set_extra_state(self, state: Any):
     """
     if state is None or not self.allow_post_restore:
         return
-    # TODO: Drop the 0.49.0rc0 pin layout (sharded like any column-parallel state) in a future release.
-    if getattr(self, "_modelopt_sharded_extra_state_restore", False):
-        # Only a sharded restore plans its weight load in the checkpoint's layout; a local state
-        # dict (mto.restore()) loads this rank's tensors whatever the layout.
-        self._legacy_ggml_pin_layout = "modelopt_swiglu_ggml_pins" not in state
 
     quantizer_state = state.get("modelopt_quantizer_state", None)
 
@@ -568,21 +555,10 @@ class _MegatronParallelLinear(_ParallelLinear):
 
         super()._setup()
 
-    def _weight_quantizer_leaves(self):
-        """Each weight with each of its leaf quantizers and that quantizer's name in this module."""
-        names = {leaf: name for name, leaf in self.named_modules()}
-        return [
-            (weight, leaf, names[leaf])
-            for weight, quantizer in self.iter_weights_for_calibration()
-            for leaf in quantizer.modules()
-            if isinstance(leaf, TensorQuantizer)
-        ]
-
-    def _check_pin_reshard(self, leaves, legacy: bool) -> bool:
+    def _check_pin_reshard(self, leaves) -> bool:
         """Whether ``leaves``' GGML pins were saved at another TP size; raise if they'd load misplaced.
 
-        ``leaves`` pairs each weight with its quantizer, or with the quantizer's saved state;
-        ``legacy`` says the pins are in 0.49.0rc0's layout.
+        ``leaves`` pairs each weight with its quantizer.
         """
         unfit = [
             (weight, quantizer) for weight, quantizer in leaves if not pins_fit(quantizer, weight)
@@ -595,15 +571,6 @@ class _MegatronParallelLinear(_ParallelLinear):
                 "tensor-parallel size. Load the checkpoint at the size it was saved at."
             )
         gated_fc1 = getattr(self, "_modelopt_gated_fc1", False)
-        if gated_fc1 and legacy:
-            raise ValueError(
-                "This checkpoint stores the GGML pins of a gated MLP in ModelOpt 0.49.0rc0's "
-                "layout, which can't be loaded at another tensor-parallel size. Load it at the "
-                "size it was saved at, call modelopt.torch.opt.plugins."
-                "forget_megatron_checkpoint_layout on every rank after the weight load "
-                "(load_modelopt_megatron_checkpoint does), and save it again with this version, "
-                "which lifts this restriction (other TP limits on GGML pins still apply)."
-            )
         # Pins are sharded plainly, or like a gated linear_fc1's weight; not like one Megatron
         # splits by component (e.g. a Mamba or GatedDeltaNet in_proj).
         weight_factory = getattr(self, "_modelopt_weight_factory", None)
@@ -628,61 +595,16 @@ class _MegatronParallelLinear(_ParallelLinear):
 
     def modelopt_post_restore(self, prefix: str = ""):
         # GGML pins are restored at the saved shard's shape; the sharded load fills this rank's.
-        leaves = [(weight, leaf) for weight, leaf, _ in self._weight_quantizer_leaves()]
-        if self._check_pin_reshard(leaves, getattr(self, "_legacy_ggml_pin_layout", False)):
+        leaves = [
+            (weight, leaf)
+            for weight, quantizer in self.iter_weights_for_calibration()
+            for leaf in quantizer.modules()
+            if isinstance(leaf, TensorQuantizer)
+        ]
+        if self._check_pin_reshard(leaves):
             for weight, leaf in leaves:
                 resize_pins(leaf, weight)
         super().modelopt_post_restore(prefix=prefix)
-
-    @staticmethod
-    def modelopt_tensor_owner(tensor_key: str) -> str | None:
-        """The module (by checkpoint key) whose layout reader alone loads ``tensor_key``: a pin's."""
-        return (
-            tensor_key.split(".weight_quantizer")[0]
-            if PINNED_PAYLOAD_PREFIX in tensor_key
-            else None
-        )
-
-    def modelopt_read_checkpoint_layout(self, state: dict, check_only: bool = False):
-        """Read how a checkpoint loaded into this converted module laid out its state.
-
-        Return the layout (whether 0.49.0rc0's), which ``modelopt_apply_checkpoint_layout`` notes.
-        Raise, leaving the noted layout unchanged, if this module can't load the checkpoint's
-        state; ``check_only`` only skips noting the layout.
-        """
-        legacy = "modelopt_swiglu_ggml_pins" not in state
-        saved = state.get("modelopt_quantizer_state") or {}
-        names = {name for _, _, name in self._weight_quantizer_leaves()}
-        for name, substate in saved.items():
-            if pin_names(substate) and name not in names:
-                raise ValueError(
-                    f"This checkpoint has GGML pins in {name}, which this quantized model doesn't "
-                    "have (e.g. it was quantized with another recipe), so they wouldn't load. Load "
-                    "it into a model that isn't quantized yet."
-                )
-        leaves = []
-        for weight, leaf, name in self._weight_quantizer_leaves():
-            substate = saved.get(name)
-            if substate is None:
-                continue
-            # The load only fills the pins this module already has.
-            if not pin_names(substate) <= pin_names(leaf):
-                raise ValueError(
-                    "This checkpoint has GGML pins that this quantized model has no buffers for "
-                    "(e.g. its weights were never pinned), so they wouldn't load. Load it into a "
-                    "model that isn't quantized yet, whose restore creates them."
-                )
-            # The model keeps its own rotation when it loads the pins.
-            check_pin_rotation(substate, leaf, weight)
-            leaves.append((weight, substate))
-        self._check_pin_reshard(leaves, legacy)
-        if not check_only:
-            self.modelopt_apply_checkpoint_layout(legacy)
-        return legacy
-
-    def modelopt_apply_checkpoint_layout(self, layout: bool):
-        """Plan keys in the layout ``modelopt_read_checkpoint_layout`` read, until forgotten."""
-        self._legacy_ggml_pin_layout = layout
 
     def _process_quantizer_amax(self, k, v, quantizer_state_dict):
         if v.ndim == 4:
@@ -757,17 +679,6 @@ class _MegatronParallelLinear(_ParallelLinear):
     def modelopt_note_weight_sharding(self, by_factory: bool):
         """Note whether Megatron shards this layer's weight through a factory (e.g. by component)."""
         self._modelopt_weight_factory = by_factory
-
-    def modelopt_forget_checkpoint_layout(self):
-        """Plan keys in this module's own layout again.
-
-        Only a read (on every rank) sets a checkpoint's layout and only this clears it, never a plan
-        or a load, which can stop on one rank only: TP peers then still plan the same keys.
-        """
-        self._legacy_ggml_pin_layout = False
-
-
-register_checkpoint_tensor_owner(_MegatronParallelLinear.modelopt_tensor_owner)
 
 
 @QuantModuleRegistry.register(
@@ -874,15 +785,10 @@ class _QuantMegatronMLP(_MegatronMLP):
 
     def _setup(self):
         super()._setup()
-        # Lets linear_fc1 tell 0.49.0rc0's pin layout apart (see quant_module_set_extra_state).
+        # Its pins are sharded like its weight, so they can load at another TP size.
         self._quantized_fc1._modelopt_gated_fc1 = self.config.gated_linear_unit
 
     def _is_swiglu_state(self, key, sharded_tensor) -> bool:
-        # 0.49.0rc0 saved a gated linear_fc1's pins like any column-parallel state.
-        if PINNED_PAYLOAD_PREFIX in key and getattr(
-            self._quantized_fc1, "_legacy_ggml_pin_layout", False
-        ):
-            return False
         # A shared expert is registered for its pins: its other state (e.g. LoRA's B) keeps the
         # layout it was saved in before.
         if PINNED_PAYLOAD_PREFIX not in key and isinstance(
@@ -896,8 +802,7 @@ class _QuantMegatronMLP(_MegatronMLP):
         return not isinstance(self, megatron_shared_experts.SharedExpertMLP)
 
     def _has_own_swiglu_keys(self, key) -> bool:
-        # Pins in this layout never share 0.49.0rc0's keys (same global shape, other row order), so
-        # a load that skips reading the layout fails rather than misplacing rows.
+        # Pins always take their own gate and up keys, whatever the caller's singleton_local_shards.
         return PINNED_PAYLOAD_PREFIX in key
 
 
@@ -1156,13 +1061,6 @@ class _QuantMegatronTEGroupedLinear(_QuantTEGroupedLinear, _MegatronParallelLine
                 if (m := _EXPERT_QUANTIZER.match(name)) and m[1] == expert:
                     quantizer_state[f"weight_quantizer.{i}{name[m.end() :]}"] = substate
         return {**held[0], "modelopt_quantizer_state": quantizer_state}
-
-    def modelopt_read_checkpoint_layout(
-        self, state: dict, check_only: bool = False, expert_states: list | None = None
-    ):
-        if expert_states is not None:
-            state = self._held_experts_state(expert_states) or state
-        return super().modelopt_read_checkpoint_layout(state, check_only)
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         # _sharded_state_dict_grouped adds _extra_state{gemm_idx} for gemm_idx:[1, num_gemms] in

@@ -26,7 +26,6 @@ from modelopt.torch.opt.config import ModeloptBaseConfig, ModeloptField
 from modelopt.torch.opt.conversion import apply_mode
 from modelopt.torch.opt.dynamic import DynamicModule, _DMRegistryCls
 from modelopt.torch.opt.mode import ModeDescriptor
-from modelopt.torch.utils.distributed import naming_deferred_collectives
 
 from .config import QuantizeConfig
 from .conversion import restore_quantizer_state, update_quantize_metadata
@@ -210,14 +209,12 @@ def _convert_quant_lora(model, config):
             )
         if parameter_uses[id(weight)] > 1:
             raise ValueError(f"Quantization-aware LoRA does not support shared weight at {name}.")
-        targets.append((name, module))
+        targets.append(module)
     if not targets:
         raise ValueError("No supported fake-quantized linear layers match target_modules.")
     model.requires_grad_(False)
-    for name, module in targets:
-        # Names the collectives its setup defers (e.g. a TP broadcast), so its peers agree on them.
-        with naming_deferred_collectives(name):
-            QuantLoRARegistry[type(module)].convert(module, config=config)
+    for module in targets:
+        QuantLoRARegistry[type(module)].convert(module, config=config)
     _enable_quant_input_gradients(model)
     metadata = {}
     _update_quant_metadata(model, config, metadata)

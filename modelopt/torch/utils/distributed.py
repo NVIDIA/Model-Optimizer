@@ -55,7 +55,6 @@ __all__ = [
     "backend",
     "barrier",
     "broadcast_from",
-    "deferring_collectives",
     "distributed_forward_loop",
     "distributed_run",
     "distribution_plan",
@@ -70,12 +69,9 @@ __all__ = [
     "is_fsdp2_model",
     "is_initialized",
     "is_master",
-    "naming_deferred_collectives",
     "rank",
     "recorded_distribution_plan",
     "reinstall_a2a_forwards",
-    "run_deferred",
-    "run_or_defer",
     "set_distribution_plan",
     "shard_dataloader",
     "size",
@@ -628,78 +624,6 @@ def all_reduce(label: str, fn: Callable[[], _V], combine: Callable[[list[_V]], _
     # Every rank's value is loaded from what it sent, this rank's too, so the result shares nothing
     # with the callers'.
     return combine([_decoded(rank_payload) for _, rank_payload, _ in gathered])
-
-
-_Deferred = tuple[tuple, Callable[[], Any]]
-_deferred_collectives: list[_Deferred] | None = None
-
-
-@contextmanager
-def deferring_collectives() -> Iterator[list[_Deferred]]:
-    """Collect the collectives :func:`run_or_defer` gets in the block, for :func:`run_deferred`.
-
-    E.g. once :func:`all_reduce` agrees the block succeeded on every rank, so no rank waits in one
-    for a peer that failed before reaching it.
-    """
-    global _deferred_collectives
-    outer, _deferred_collectives = _deferred_collectives, []
-    try:
-        yield _deferred_collectives
-    finally:
-        _deferred_collectives = outer
-
-
-_deferral_name = ""
-
-
-@contextmanager
-def naming_deferred_collectives(name: str) -> Iterator[None]:
-    """Name the collectives :func:`run_or_defer` defers in the block, e.g. by the module they set up."""
-    global _deferral_name
-    outer, _deferral_name = _deferral_name, name
-    try:
-        yield
-    finally:
-        _deferral_name = outer
-
-
-def run_or_defer(collective: Callable[[], Any], signature: tuple) -> None:
-    """Run ``collective`` now, or inside :func:`deferring_collectives` when its caller runs them.
-
-    ``signature`` starts with the global ranks of the collective's group, then what its peers must
-    agree on (e.g. the tensor's shape and dtype); plain values only. A deferred one also records the
-    name :func:`naming_deferred_collectives` gives it.
-    """
-    if _deferred_collectives is None:
-        collective()
-    else:
-        _deferred_collectives.append(((*signature, _deferral_name), collective))
-
-
-def run_deferred(label: str, deferred: list[_Deferred]) -> None:
-    """Run ``deferred`` once the members of each group agree on its collectives, in order.
-
-    Collective over the default process group. A rank that deferred other collectives for a group
-    than its peers (e.g. one adapter fewer, or another one) would otherwise wait in one they never
-    start, or pair different tensors: every rank raises instead, before any runs one. Each rank
-    runs its collectives group by group, in one order of the groups on every rank, so ranks in
-    overlapping groups never wait on each other in a cycle.
-    """
-
-    def same_schedule(schedules: list[list[tuple]]) -> list[tuple]:
-        for group in sorted({signature[0] for schedule in schedules for signature in schedule}):
-            members = [[sig for sig in schedules[r] if sig[0] == group] for r in group]
-            if any(member != members[0] for member in members):
-                raise ValueError(
-                    f"{label}: the ranks of group {list(group)} defer different collectives "
-                    f"({[len(member) for member in members]} of them): their models differ."
-                )
-        return schedules[0]
-
-    all_reduce(label, lambda: [signature for signature, _ in deferred], same_schedule)
-    # Stable: each group's collectives keep the order its members agreed on.
-    for _, collective in sorted(deferred, key=lambda entry: entry[0][0]):
-        collective()
 
 
 @contextmanager

@@ -307,31 +307,6 @@ def _rotation_block(quantizer, columns: int) -> int | None:
     )
 
 
-def _rotation(quantizer, columns: int) -> tuple | None:
-    """How ``quantizer`` (or its saved state) rotates a weight with ``columns`` inputs, if at all."""
-    block = _rotation_block(quantizer, columns)
-    if block is None:
-        return None
-    rotate = _rotate_settings(quantizer)
-    return (rotate.get("mode") or "rotate", bool(rotate.get("rotate_fp32")), block)
-
-
-def check_pin_rotation(saved: dict, quantizer, weight: torch.Tensor) -> None:
-    """Raise if ``saved`` pins were encoded in another rotation than ``quantizer`` applies.
-
-    A quantized model keeps its own rotation settings when it loads pins, so pins encoded in
-    another basis would be decoded and re-encoded in the wrong one.
-    """
-    columns = weight.shape[-1]
-    if pin_names(saved) and _rotation(saved, columns) != _rotation(quantizer, columns):
-        raise ValueError(
-            "This checkpoint's GGML pins were encoded with another Hadamard rotation "
-            f"({_rotation(saved, columns)}) than this quantized model applies "
-            f"({_rotation(quantizer, columns)}), so they would load in the wrong basis. Load it into "
-            "a model that isn't quantized yet, or one quantized with the same rotation."
-        )
-
-
 def _saved_columns(quantizer, weight: torch.Tensor) -> int | None:
     """The input columns of the shard ``quantizer``'s pins (or its saved state's) were saved for."""
     shapes, slices = _saved_pins(quantizer)
