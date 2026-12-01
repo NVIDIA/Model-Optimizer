@@ -51,6 +51,7 @@ See `README.md` in this directory for more details.
 
 import argparse
 import json
+import re
 from pathlib import Path
 
 import torch
@@ -74,7 +75,6 @@ from modelopt.torch.export.plugins.vllm_fakequant_megatron import (
 )
 from modelopt.torch.export.quant_utils import uses_iq_quantization
 from modelopt.torch.export.quantized_weight_export import get_quantized_weight_export_spec
-from modelopt.torch.quantization.utils import weight_attr_names
 from modelopt.torch.utils import print_args, print_rank_0
 from modelopt.torch.utils.mlflow import Tool, masked_args
 from modelopt.torch.utils.plugins.mbridge import (
@@ -229,14 +229,18 @@ def unexportable_weight(model: list) -> str | None:
 
     Megatron-Bridge packs each weight with ModelOpt's functional export, which supports fewer
     formats (e.g. not INT4 AWQ or INT8 weight-only) than ModelOpt's Megatron exporter; this runs
-    its metadata-only check over every quantized weight before anything is written.
+    its metadata-only check over every weight parameter, named as Megatron-Bridge names them (e.g.
+    grouped experts' ``weight0``, ``weight1``, ...), before anything is written. Any error counts
+    as unexportable, so no rank raises before the ranks agree.
     """
     for chunk in model:
         for name, module in unwrap_model(chunk).named_modules():
-            for weight_name in weight_attr_names(module):
+            for weight_name, _ in module.named_parameters(recurse=False):
+                if not re.fullmatch(r"weight\d*", weight_name):
+                    continue
                 try:
                     get_quantized_weight_export_spec(module, weight_name)
-                except (NotImplementedError, RuntimeError) as e:
+                except Exception as e:
                     return f"{name}.{weight_name}: {e}"
     return None
 
@@ -268,7 +272,11 @@ def bridge_export_unsupported(
             ),
             int(language_model_only),
             int(any(uses_iq_quantization(unwrap_model(chunk)) for chunk in model)),
-            int((weight := unexportable_weight(model)) is not None),
+            # Not scanned when ModelOpt's exporter is forced.
+            int(
+                not args.modelopt_megatron_exporter
+                and (weight := unexportable_weight(model)) is not None
+            ),
         ],
         dtype=torch.int,
         # NCCL reduces CUDA tensors; gloo (e.g. a CPU test group) CPU ones.

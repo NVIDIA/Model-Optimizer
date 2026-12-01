@@ -106,12 +106,13 @@ def _command(script, num_gpus, options, *, snippet=None):
             "tp_size",
         ),
         # Mamba hybrid + MoE with grouped-GEMM experts: exported with its experts sharded
-        # across ranks (EP), resharded from the TP-quantized checkpoint.
+        # across ranks (EP), resharded from the TP-quantized checkpoint. No KV cache, so the
+        # grouped experts (weight0, weight1, ...) export through Megatron-Bridge.
         (
             create_tiny_nemotron_h_dir,
             # head_dim=64: FlashAttention-4 (used by TE on sm_120) cannot compile the default head_dim=8
             {"head_dim": 64},
-            {"recipe": "general/ptq/nvfp4_default-kv_fp8"},
+            {"quant_cfg": "nvfp4"},
             False,
             "tp_size",
             "ep_size",
