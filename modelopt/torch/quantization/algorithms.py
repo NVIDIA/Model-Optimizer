@@ -19,14 +19,13 @@ import copy
 import fnmatch
 import functools
 import gc
-import hashlib
 import types
 import warnings
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack, nullcontext
-from typing import Any, cast
+from typing import Any
 
 import regex as re
 import torch
@@ -67,7 +66,6 @@ from .ggml import GGML_FORMAT_REGISTRY
 from .ggml.common import PIN_OVERRIDES_WEIGHT, drop_search_scales
 from .nn import QuantLinearConvBase, QuantModule, SequentialQuantizer, TensorQuantizer
 from .utils import is_quantized_linear
-from .utils.core_utils import _group_ranks
 
 
 def _is_hf_quant_fused_experts_module(module: nn.Module) -> bool:
@@ -871,67 +869,6 @@ def _quantization_formats_signature(quant_recipes) -> tuple[str, ...]:
     return tuple(sorted(recipe.checkpoint_signature for recipe in quant_recipes))
 
 
-def _group_name(group: DistributedProcessGroup) -> str:
-    """The name of an initialized ``group``'s communicator, which torch gives alike on its ranks."""
-    process_group = group.group or torch.distributed.group.WORLD
-    return cast("torch.distributed.ProcessGroup", process_group).group_name
-
-
-def _parallel_groups(parallel_state: ParallelState) -> dict[str, DistributedProcessGroup]:
-    return {
-        "tp": parallel_state.tensor_parallel_group,
-        "ep": parallel_state.expert_model_parallel_group,
-        "dp": parallel_state.data_parallel_group,
-    }
-
-
-def _weight_layouts_by_group(
-    hparams: Sequence["QuantRecipeHparam"], module_names: dict[int, str]
-) -> dict[tuple, str]:
-    """What every rank of each group the cost and the scores sum over must hold alike.
-
-    By the group's ranks and name, a digest of the modules the cost sums over it, by name and by
-    position in the order of all its sums, with the search group each belongs to and its choices,
-    which decide how many sums it takes; and of the score modules each search group sums its score
-    over it, by position in the order of all score sums, as ``get_score`` takes them.
-    """
-    by_group: dict[tuple, list] = defaultdict(list)
-    choices = [
-        hashlib.sha256(
-            repr(
-                (
-                    sorted(recipe.checkpoint_signature for recipe in hparam.solver_choices),
-                    hparam.allow_no_quant,
-                    hparam.is_fixed,
-                )
-            ).encode()
-        ).hexdigest()
-        for hparam in hparams
-    ]
-    modules = [(h, module) for h, hparam in enumerate(hparams) for module in hparam.quant_modules]
-    for position, (h, module) in enumerate(modules):
-        parallel_state = getattr(module, "parallel_state", None)
-        if parallel_state is not None:
-            for kind, group in _parallel_groups(parallel_state).items():
-                if group.is_initialized():
-                    by_group[tuple(_group_ranks(group)), _group_name(group)].append(
-                        (position, module_names.get(id(module)), h, choices[h], kind)
-                    )
-    scored = [(h, module) for h, hparam in enumerate(hparams) for module in hparam.score_modules]
-    for position, (h, score_module) in enumerate(scored):
-        score_state, _ = hparams[h].score_parallel_state(score_module)
-        if score_state is not None:
-            for kind, group in _parallel_groups(score_state).items():
-                if group.is_initialized():
-                    by_group[tuple(_group_ranks(group)), _group_name(group)].append(
-                        ("score", position, h, module_names.get(id(score_module)), kind)
-                    )
-    return {
-        ranks: hashlib.sha256(repr(modules).encode()).hexdigest()
-        for ranks, modules in by_group.items()
-    }
-
-
 _NO_BATCH = object()
 
 
@@ -970,17 +907,6 @@ def _lockstep_batches(
         if not all_reduce(label, fetch, _every_rank_or_none):
             return
         yield batch
-
-
-def _refuse_unlike_layouts(by_group_of_rank: list) -> None:
-    for group in sorted({group for by_group in by_group_of_rank for group in by_group}):
-        ranks = group[0]
-        if len({by_group_of_rank[other].get(group) for other in ranks}) > 1:
-            raise ValueError(
-                f"Ranks {list(ranks)} would sum AutoQuantize's costs or scores out of step: they "
-                "group or score the modules differently, or sum them over different process "
-                "groups. Search the model alike on every rank."
-            )
 
 
 class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
@@ -1768,17 +1694,9 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         )
         self._verify_constraint(search_recipes)
         self._cost_model = cost_model
-        restored_resolved_search_setup_signature = getattr(
-            self, "resolved_search_setup_signature", None
-        )
-        quant_recipe_hparams: list[QuantRecipeHparam] = []
-        module_names: dict[int, str] = {}
-        resolved_search_setup_signature: tuple = ()
-
-        def resolve() -> None:
-            nonlocal module_names, resolved_search_setup_signature
-            # This rank's search groups: a rule may refuse them on this rank alone, e.g. a
-            # module_search_spaces pattern matching part of a group only this rank forms.
+        # A rank refusing its search groups alone, e.g. by a rule for a group only its pipeline
+        # stage holds, or refusing its own checkpoint, would leave the others in the next cost sum.
+        with fail_together("AutoQuantize search groups"):
             self.insert_hparams_after_merge_rules(
                 self.model,
                 default_search_recipes,
@@ -1786,59 +1704,35 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                 module_search_spaces,
                 fixed_recipe,
             )
-            quant_recipe_hparams.extend(
+
+            quant_recipe_hparams = [
                 hparam
                 for _, hparam in named_hparams(self.model, unique=True)
                 if isinstance(hparam, QuantRecipeHparam)
-            )
+            ]
             resolved_search_setup_signature = self._resolved_search_setup_signature(
                 quant_recipe_hparams
             )
-            module_names = {id(module): name for name, module in self.model.named_modules()}
-
-        def check_resumable() -> None:
-            if not has_restored_calibration_or_scores:
-                return
-            if restored_resolved_search_setup_signature is None:
+            restored_resolved_search_setup_signature = getattr(
+                self, "resolved_search_setup_signature", None
+            )
+            if (
+                has_restored_calibration_or_scores
+                and restored_resolved_search_setup_signature is None
+            ):
                 raise ValueError(
                     "Checkpoint does not record its resolved search setup and cannot be safely "
                     "reused. Use a different checkpoint path."
                 )
-            if restored_resolved_search_setup_signature != resolved_search_setup_signature:
+            if (
+                has_restored_calibration_or_scores
+                and restored_resolved_search_setup_signature != resolved_search_setup_signature
+            ):
                 raise ValueError(
                     "Checkpoint resolved search setup does not match the current runtime groups, "
                     "allowed choices, scoring boundaries, or cost weights. Use a different "
                     "checkpoint path."
                 )
-
-        if is_distributed_run():
-            # A rank refusing its search groups or checkpoint, or a layout refused or unlike a
-            # peer's, alone would leave the others in a cost sum or pair it with another: every rank
-            # tells its own first.
-
-            def check_resume_and_layouts() -> tuple[dict, bool]:
-                resolve()
-                check_resumable()
-                return (
-                    _weight_layouts_by_group(quant_recipe_hparams, module_names),
-                    self._forwards_synchronize,
-                )
-
-            def refuse_unlike(states: list) -> None:
-                _refuse_unlike_layouts([layouts for layouts, _ in states])
-                # A rank whose model FSDP2 does not shard would run its forwards without the
-                # gathers, and the batches without the lockstep (_batches), its peers run.
-                if len({synchronize for _, synchronize in states}) > 1:
-                    raise ValueError(
-                        "Some ranks' models are FSDP2-sharded and others' are not, so their "
-                        "forwards would run different collectives. Shard the model alike on every "
-                        "rank."
-                    )
-
-            all_reduce("AutoQuantize weight layouts", check_resume_and_layouts, refuse_unlike)
-        else:
-            resolve()
-            check_resumable()
         self.resolved_search_setup_signature = resolved_search_setup_signature
         self._verify_resolved_constraint(quant_recipe_hparams)
 

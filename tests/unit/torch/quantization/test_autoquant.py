@@ -47,13 +47,11 @@ from modelopt.torch.quantization.algorithms import (
     _get_kl_div_loss,
     _get_log_prob,
     _module_search_space_signature,
-    _refuse_unlike_layouts,
-    _weight_layouts_by_group,
     estimate_quant_compression,
 )
 from modelopt.torch.quantization.config import _base_disable_all, _default_disabled_quantizer_cfg
 from modelopt.torch.utils import safe_load, safe_save
-from modelopt.torch.utils.distributed import DistributedProcessGroup, ParallelState, all_reduce
+from modelopt.torch.utils.distributed import DistributedProcessGroup, ParallelState
 
 
 class _AttentionLayer(torch.nn.Module):
@@ -1187,20 +1185,29 @@ def test_scores_of_a_module_one_rank_never_runs(cpu_dist_workers):
     cpu_dist_workers.run(_test_scores_of_a_module_one_rank_never_runs)
 
 
-def _test_search_on_ranks_of_their_own_groups(rank, size, regroup):
-    # Each rank a tensor-parallel group of its own, as ranks of other expert-parallel rows or TP
-    # pairs hold.
-    own = [torch.distributed.new_group([r]) for r in range(size)]
+def _test_search_group_refused_on_one_rank(rank, size):
     torch.manual_seed(rank)
     data_loader = [SimpleLinear().get_input() for _ in range(2)]
+    # Rank 0 alone groups two layers into one decision, which a rule for net.0 alone splits, as a
+    # rule can for a group only one pipeline stage holds.
 
-    def search(module_search_spaces=None):
-        model = SimpleLinear()
-        for module in model.modules():
-            if isinstance(module, torch.nn.Linear):
-                module._parallel_state = ParallelState(None, tensor_parallel_group=own[rank])
-        return mtq.auto_quantize(
-            model,
+    def pair(model, name):
+        return "pair" if rank == 0 and name in ("net.0", "net.2") else None
+
+    error, match = (
+        (ValueError, "partially matches")
+        if rank == 0
+        else (RuntimeError, "rank 0 failed to compute AutoQuantize search groups")
+    )
+    rules = [*AutoQuantizeGradientSearcher.quant_grouping_rules, pair]
+    with (
+        pytest.MonkeyPatch.context() as patch,
+        bounded_collectives(),
+        pytest.raises(error, match=match),
+    ):
+        patch.setattr(AutoQuantizeGradientSearcher, "quant_grouping_rules", rules)
+        mtq.auto_quantize(
+            SimpleLinear(),
             constraints={"effective_bits": 11.0},
             quantization_formats=[mtq.INT8_SMOOTHQUANT_CFG],
             data_loader=data_loader,
@@ -1208,58 +1215,17 @@ def _test_search_on_ranks_of_their_own_groups(rank, size, regroup):
             loss_func=lambda output, data: output.sum(),
             num_calib_steps=2,
             num_score_steps=2,
-            module_search_spaces=module_search_spaces,
-        )[1]
-
-    try:
-        with pytest.MonkeyPatch.context() as patch, bounded_collectives():
-            # The same arguments, but rank 0 alone groups two layers into one decision.
-
-            def pair(model, name):
-                paired = rank == 0 or regroup == "rescored"
-                return "pair" if paired and name in ("net.0", "net.2") else None
-
-            rules = [*AutoQuantizeGradientSearcher.quant_grouping_rules, pair]
-            patch.setattr(AutoQuantizeGradientSearcher, "quant_grouping_rules", rules)
-            if regroup == "rescored":  # the same groups, but rank 0 alone scores the pair whole
-
-                def container(model, name):
-                    return "net" if rank == 0 and name in ("net.0", "net.2") else None
-
-                rules = [*AutoQuantizeGradientSearcher.score_module_rules, container]
-                patch.setattr(AutoQuantizeGradientSearcher, "score_module_rules", rules)
-            if regroup == "under_a_rule":  # for net.0 alone, which only rank 0's pair splits
-                error, match = (
-                    (ValueError, "partially matches")
-                    if rank == 0
-                    else (RuntimeError, "rank 0 failed to compute AutoQuantize weight layouts")
-                )
-                rule = {
+            module_search_spaces=[
+                {
                     "module_name_patterns": ["*net.0"],
                     "quantization_formats": [mtq.INT8_SMOOTHQUANT_CFG],
                 }
-                with pytest.raises(error, match=match):
-                    search([rule])
-                return
-            with pytest.raises(ValueError, match="out of step"):
-                search()
-    finally:
-        torch.distributed.destroy_process_group(own[rank])
+            ],
+        )
 
 
-@pytest.mark.parametrize(
-    "regroup",
-    ["alone", "rescored", "under_a_rule"],
-    ids=[
-        "grouped_otherwise_on_one_rank",
-        "scored_otherwise_on_one_rank",
-        "group_refused_on_one_rank",
-    ],
-)
-def test_search_on_ranks_of_their_own_groups(cpu_dist_workers, regroup):
-    """Ranks holding groups of their own that resolve other search groups from the same arguments,
-    or that one rank's rule refuses, fail the search on every rank."""
-    cpu_dist_workers.run(_test_search_on_ranks_of_their_own_groups, regroup=regroup)
+def test_search_group_refused_on_one_rank_raises_on_every_rank(cpu_dist_workers):
+    cpu_dist_workers.run(_test_search_group_refused_on_one_rank)
 
 
 def _test_refused_on_one_rank_raises_on_every_rank(rank, size, fault, directory):
@@ -1351,12 +1317,9 @@ class _UnstartableLoader:
 def _test_fsdp2_step_refused_on_one_rank(rank, size, fault):
     torch.manual_seed(0)
     model = SimpleLinear()
-    mesh = init_device_mesh("cpu", (size,))
-    if fault != "unwrapped" or rank == 0:
-        fully_shard(model, mesh=mesh)
+    fully_shard(model, mesh=init_device_mesh("cpu", (size,)))
     # Rank 1 has one batch where rank 0 has two, whose FSDP2 gathers would leave rank 0 waiting, a
-    # loader that fails to start, infinite gradients, which fail the search at the next step, or a
-    # model FSDP2 does not shard, whose forwards would run none of rank 0's gathers.
+    # loader that fails to start, or infinite gradients, which fail the search at the next step.
     torch.manual_seed(rank)
     num_batches = size - rank if fault == "unequal_batches" else size
     data_loader = [SimpleLinear.get_input() for _ in range(num_batches)]
@@ -1373,7 +1336,6 @@ def _test_fsdp2_step_refused_on_one_rank(rank, size, fault):
         "unequal_batches": (ValueError, "same number of batches"),
         "unstartable_loader": (OSError, "Too many open files"),
         "nonfinite": (RuntimeError, "Non-finite output gradients"),
-        "unwrapped": (ValueError, "FSDP2-sharded and others' are not"),
     }[fault]
     if fault == "unstartable_loader" and rank == 0:
         error, match = RuntimeError, "rank 1 failed to compute AutoQuantize batch"
@@ -1392,9 +1354,10 @@ def _test_fsdp2_step_refused_on_one_rank(rank, size, fault):
         assert len(scored) == 1  # not every step: each step's batch check carries the failure
 
 
-@pytest.mark.parametrize(
-    "fault", ["unequal_batches", "unstartable_loader", "nonfinite", "unwrapped"]
-)
+# FSDP2's gathers run on the default group, which outwaits bounded_collectives(): a step that
+# regressed into a hang fails at this cap, not the default one.
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("fault", ["unequal_batches", "unstartable_loader", "nonfinite"])
 def test_fsdp2_step_refused_on_one_rank_raises_on_every_rank(cpu_dist_workers, fault):
     cpu_dist_workers.run(_test_fsdp2_step_refused_on_one_rank, fault=fault)
 
@@ -1459,46 +1422,6 @@ def _test_data_parallel_moe_score_module(rank, size):
 
 def test_data_parallel_moe_score_module(cpu_dist_workers):
     cpu_dist_workers.run(_test_data_parallel_moe_score_module)
-
-
-def _test_weight_layouts_of_modules_in_another_order(rank, size, groups):
-    # Two projections of different sizes, plain shards summed over a group of every rank, which
-    # rank 1 alone registers in the other order: both over one group, or each over its own group
-    # of the same ranks, where only the order across the groups differs, or which rank 1 alone
-    # scores in the other order, each over its own group of the same ranks.
-    other = torch.distributed.new_group() if groups in ("two", "scores") else None
-    if other is not None:
-        torch.distributed.barrier(group=other)
-    modules = [mtq.quantize(torch.nn.Linear(n, n), mtq.INT8_DEFAULT_CFG) for n in (4, 8)]
-    modules[0].parallel_state = ParallelState(-1, expert_model_parallel_group=None)
-    modules[1].parallel_state = ParallelState(-1, expert_model_parallel_group=other)
-    reordered = modules if rank == 0 else modules[::-1]
-    hparam = QuantRecipeHparam(
-        [QuantRecipe(mtq.INT8_DEFAULT_CFG)],
-        quant_modules=modules if groups == "scores" else reordered,
-        score_modules=reordered,
-    )
-    names = {id(module): f"proj{i}" for i, module in enumerate(modules)}
-    try:
-        with bounded_collectives(), pytest.raises(ValueError, match="out of step"):
-            all_reduce(
-                "AutoQuantize weight layouts",
-                lambda: _weight_layouts_by_group([hparam], names),
-                _refuse_unlike_layouts,
-            )
-    finally:
-        if other is not None:
-            torch.distributed.destroy_process_group(other)
-
-
-@pytest.mark.parametrize("groups", ["one", "two", "scores"])
-def test_weight_layouts_of_modules_in_another_order_on_one_rank_raise_on_every_rank(
-    cpu_dist_workers, groups
-):
-    """Ranks that would sum the same groups for different modules, here two modules of different
-    sizes registered in the other order on one rank, fail the cost's preflight on every rank, also
-    when each sums over its own group of the same ranks, and when only their scores' order differs."""
-    cpu_dist_workers.run(_test_weight_layouts_of_modules_in_another_order, groups=groups)
 
 
 def test_score_hparam_registration_preserves_order():
