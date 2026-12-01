@@ -19,9 +19,7 @@ These live under ``tests/gpu`` (networked infra) rather than ``tests/unit``,
 which is kept hermetic with toy local fixtures.
 """
 
-import importlib
 import json
-from pathlib import Path
 
 import pytest
 import torch
@@ -31,6 +29,7 @@ from huggingface_hub import get_token
 from transformers import AutoTokenizer
 
 from modelopt.recipe import load_recipe
+from modelopt.recipe.auto_quantize import get_autoquant_memory_probe
 from modelopt.torch.utils.dataset_utils import (
     DATASET_COMBOS,
     get_dataset_dataloader,
@@ -151,13 +150,11 @@ class TestHfTinyDataset:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_kl_memory_probe_reserves_logit_working_memory(monkeypatch):
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[4] / "examples" / "hf_ptq"))
-    autoquant_utils = importlib.import_module("autoquant_utils")
     recipe = load_recipe("general/auto_quantize/kv_fp8_nvfp4_cast_kl_div_at_5p4bits")
     model = get_tiny_llama(vocab_size=32768).to(device="cuda", dtype=torch.bfloat16).eval()
     model.config.use_cache = False
     tokens = torch.ones((2, 32), dtype=torch.long, device="cuda")
-    probe = autoquant_utils._get_autoquant_memory_probe(recipe)
+    probe = get_autoquant_memory_probe(recipe)
     peaks = []
     with torch.no_grad():
         model(tokens)

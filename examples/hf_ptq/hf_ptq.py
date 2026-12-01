@@ -25,17 +25,9 @@ from typing import Any
 import numpy as np
 import torch
 from accelerate.hooks import remove_hook_from_module
-from autoquant_utils import (
-    _auto_quantize_finalize_config,
-    _auto_quantize_finalizes,
-    _check_auto_quantize_shard_args,
-    _get_autoquant_memory_probe,
-    _quantize_config_explicitly_enables_kv,
-    _recipe_is_auto_quantize,
-    auto_quantize,
-)
 from example_utils import (
     HF_PTQ,
+    _check_auto_quantize_shard_args,
     _prepare_quant_cfg,
     build_quant_cfg,
     exports_tensorrt_llm_checkpoint,
@@ -57,6 +49,14 @@ import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
 import modelopt.torch.sparsity as mts
 from modelopt.recipe import ModelOptAutoQuantizeRecipe, ModelOptPTQRecipe, load_recipe
+from modelopt.recipe.auto_quantize import (
+    auto_quantize,
+    auto_quantize_finalize_config,
+    auto_quantize_finalizes,
+    get_autoquant_memory_probe,
+    quantize_config_explicitly_enables_kv,
+    recipe_is_auto_quantize,
+)
 from modelopt.recipe.presets import (
     KV_CACHE_NONE,
     KV_QUANT_CFG_CHOICES,
@@ -384,7 +384,7 @@ def load_model(args: argparse.Namespace):
         vlm_wrapper
         and not args.calib_with_images
         and not args.use_fsdp2
-        and not _recipe_is_auto_quantize(args.recipe)
+        and not recipe_is_auto_quantize(args.recipe)
     ):
         print("VLM wrapper detected. Enabling image-text calibration by default.")
         args.calib_with_images = True
@@ -586,6 +586,12 @@ def mono_quantize(
         warnings.warn("Skipping quantization: model is already quantized.")
 
 
+def _merge_shards(args: argparse.Namespace) -> list[str] | None:
+    """The --auto_quantize_merge_shards checkpoints; off unless given, for args built without it."""
+    merge_shards = getattr(args, "auto_quantize_merge_shards", None)
+    return merge_shards.split(",") if merge_shards else None
+
+
 def _run_auto_quantize_recipe(
     args: argparse.Namespace,
     recipe: ModelOptAutoQuantizeRecipe,
@@ -605,9 +611,15 @@ def _run_auto_quantize_recipe(
     followup_kv = recipe.kv_auto_quantize
     primary_is_kv = primary.constraints.cost_model == "kv_cache"
     fixed_quantize_config = recipe.quantize
-    # Off unless given, like the shard flags autoquant_utils reads, for args built without them.
+    # Off unless given, for args built without it.
     format_shard = getattr(args, "auto_quantize_format_shard", None)
-    finalized_quant_cfg = _auto_quantize_finalize_config(recipe, args)
+    finalized_quant_cfg = auto_quantize_finalize_config(
+        recipe,
+        checkpoint=args.auto_quantize_checkpoint,
+        kv_cache_qformat=args.kv_cache_qformat,
+        format_shard=format_shard,
+        merge_shards=_merge_shards(args),
+    )
     if finalized_quant_cfg is not None:
         # The search's scores are saved: calibrate the source weights with the frozen formats.
         mono_quantize(
@@ -623,11 +635,20 @@ def _run_auto_quantize_recipe(
         return True
 
     if fixed_quantize_config is not None and (primary_is_kv or followup_kv is not None):
-        if _quantize_config_explicitly_enables_kv(fixed_quantize_config.model_dump()):
+        if quantize_config_explicitly_enables_kv(fixed_quantize_config.model_dump()):
             raise ValueError(
                 "The fixed quantize stage explicitly enables K/V quantizers before KV-cache "
                 "AutoQuantize. Disable them in the fixed stage."
             )
+
+    if args.calib_with_images:
+        raise NotImplementedError(
+            "AutoQuantize with image-text calibration is not supported yet. "
+            "Please run plain PTQ (e.g., --qformat nvfp4) with --calib_with_images."
+        )
+    assert args.inference_pipeline_parallel <= 1, (
+        "Auto Quantization is not supported for pipeline parallel size > 1"
+    )
 
     if primary_is_kv and fixed_quantize_config is not None:
         quant_cfg = _prepare_quant_cfg(args, fixed_quantize_config.model_dump(), full_model)
@@ -644,10 +665,11 @@ def _run_auto_quantize_recipe(
         fixed_quantize_config = None
 
     auto_quantize(
-        args,
         full_model,
         calib_dataloader,
         aq_config=primary,
+        batch_size=args.batch_size,
+        kv_cache_qformat=args.kv_cache_qformat,
         full_model=full_model,
         fixed_quantize_config=fixed_quantize_config,
         allow_uniform_kv=followup_kv is None,
@@ -656,19 +678,22 @@ def _run_auto_quantize_recipe(
             if primary_is_kv
             else args.auto_quantize_checkpoint
         ),
+        format_shard=format_shard,
     )
 
     if followup_kv is not None:
         auto_quantize(
-            args,
             full_model,
             calib_dataloader,
             aq_config=followup_kv,
+            batch_size=args.batch_size,
+            kv_cache_qformat=args.kv_cache_qformat,
             full_model=full_model,
             allow_uniform_kv=False,
             # The weight search owns --auto_quantize_checkpoint, so a follow-up KV search must
             # never use the KV-primary legacy fallback and collide with the weight state.
             checkpoint=args.kv_auto_quantize_checkpoint,
+            format_shard=format_shard,
         )
     if format_shard is not None:
         print(f"Saved format shard {format_shard}; merge every shard to solve.")
@@ -1006,11 +1031,17 @@ def quantize_main(
 
     layerwise_cfgs = recipe_layerwise_blocks(recipe)
     is_layerwise = any(cfg.get("enable", False) for cfg in layerwise_cfgs)
-    if aq_config is not None and _auto_quantize_finalizes(recipe, args):
+    if isinstance(recipe, ModelOptAutoQuantizeRecipe) and auto_quantize_finalizes(
+        recipe,
+        checkpoint=args.auto_quantize_checkpoint,
+        format_shard=args.auto_quantize_format_shard,
+        merge_shards=_merge_shards(args),
+    ):
         # This run only calibrates the frozen formats with finalize_algorithm, so its batch is
         # sized for that algorithm (one layer at a time, if layerwise) rather than for the search.
         is_layerwise = any(
-            block.get("enable", False) for block in layerwise_blocks(aq_config.finalize_algorithm)
+            block.get("enable", False)
+            for block in layerwise_blocks(recipe.auto_quantize.finalize_algorithm)
         )
 
     # The value is a placeholder, replaced with --export_path below; presence is the switch.
@@ -1092,7 +1123,11 @@ def quantize_main(
                         aq_config is not None
                         and aq_config.auto_quantize_method in ("gradient", "aumann_shapley")
                     ),
-                    forward_step=(_get_autoquant_memory_probe(recipe) if run_auto_quant else None),
+                    forward_step=(
+                        get_autoquant_memory_probe(recipe)
+                        if isinstance(recipe, ModelOptAutoQuantizeRecipe)
+                        else None
+                    ),
                 )
             args.batch_size = min(args.batch_size, sum(args.calib_size))
 

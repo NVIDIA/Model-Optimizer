@@ -13,32 +13,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Offline coverage for the Hugging Face AutoQuantize example helpers."""
+"""Tests for ``modelopt.recipe.auto_quantize``."""
 
-import importlib
 import json
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
-from _test_utils.torch.transformers_models import get_tiny_llama, get_tiny_qwen3_5_vl_offline
+
+pytest.importorskip("transformers")
+from _test_utils.torch.transformers_models import (
+    get_tiny_llama,
+    get_tiny_qwen3,
+    get_tiny_qwen3_5_vl_offline,
+)
 from safetensors.torch import load_file
 from transformers import WhisperConfig, WhisperForConditionalGeneration
 
+import modelopt.recipe.auto_quantize as autoquant
+import modelopt.torch.quantization as mtq
 from modelopt.recipe import load_recipe
 from modelopt.recipe.config import AutoQuantizeConfig, AutoQuantizeConstraints
 from modelopt.recipe.presets import QUANT_CFG_CHOICES
 from modelopt.torch.export import export_hf_checkpoint
+from modelopt.torch.quantization import tensor_quant
 from modelopt.torch.quantization.config import QuantizeConfig
 from modelopt.torch.utils.dataset_utils import get_max_batch_size
-
-
-@pytest.fixture
-def autoquant_utils(monkeypatch):
-    examples_dir = Path(__file__).resolve().parents[3] / "examples" / "hf_ptq"
-    monkeypatch.syspath_prepend(str(examples_dir))
-    return importlib.import_module("autoquant_utils")
+from modelopt.torch.utils.distributed import DistributionPlan, set_distribution_plan
 
 
 def _validated_autoquant_config(**updates):
@@ -56,13 +57,11 @@ def _validated_autoquant_config(**updates):
         ("nvfp4_fp8_gradient_then_kv_fp8_nvfp4_cast_kl_div_at_5p4bits", True, True),
     ],
 )
-def test_autoquant_memory_probe_and_oom_retry(
-    autoquant_utils, monkeypatch, recipe_name, has_kl, has_gradient
-):
+def test_autoquant_memory_probe_and_oom_retry(monkeypatch, recipe_name, has_kl, has_gradient):
     model = get_tiny_llama()
     model.config.use_cache = True
     recipe = load_recipe("general/auto_quantize/" + recipe_name)
-    probe = autoquant_utils._get_autoquant_memory_probe(recipe)
+    probe = autoquant.get_autoquant_memory_probe(recipe)
     assert (probe is not None) == has_kl
     forwards, kl_tokens, logit_pointers = [], [], []
 
@@ -74,7 +73,7 @@ def test_autoquant_memory_probe_and_oom_retry(
     model.register_forward_hook(
         lambda _m, _i, output: logit_pointers.append(output.logits.data_ptr())
     )
-    real_kl = autoquant_utils._forward_kl
+    real_kl = autoquant._forward_kl
 
     def limited_kl(logits, log_prob_ref):
         score = real_kl(logits, log_prob_ref)
@@ -91,7 +90,7 @@ def test_autoquant_memory_probe_and_oom_retry(
             raise torch.cuda.OutOfMemoryError
         return score
 
-    monkeypatch.setattr(autoquant_utils, "_forward_kl", limited_kl)
+    monkeypatch.setattr(autoquant, "_forward_kl", limited_kl)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(
         torch.cuda, "get_device_properties", lambda _: SimpleNamespace(total_memory=1000)
@@ -120,7 +119,7 @@ def test_autoquant_memory_probe_and_oom_retry(
         assert not kl_tokens
 
 
-def test_kl_memory_probe_preserves_whisper_generation(autoquant_utils):
+def test_kl_memory_probe_preserves_whisper_generation():
     model = WhisperForConditionalGeneration(
         WhisperConfig(
             vocab_size=32,
@@ -147,15 +146,14 @@ def test_kl_memory_probe_preserves_whisper_generation(autoquant_utils):
     model.register_forward_hook(lambda _m, _i, output: outputs.append(output.logits))
     recipe = load_recipe("general/auto_quantize/nvfp4_fp8_kl_div_at_5p4bits")
     with torch.no_grad():
-        autoquant_utils._get_autoquant_memory_probe(recipe)(model, torch.ones((1, 8, 8)))
+        autoquant.get_autoquant_memory_probe(recipe)(model, torch.ones((1, 8, 8)))
     assert outputs and all(torch.isfinite(logits).all() for logits in outputs)
 
 
-def test_autoquant_recipe_builds_mtq_inputs(autoquant_utils):
+def test_autoquant_recipe_builds_mtq_inputs():
     """The recipe path maps an AutoQuantizeConfig to the expected mtq.auto_quantize inputs."""
-    args = SimpleNamespace(kv_cache_qformat="none")
     aq = load_recipe("general/auto_quantize/nvfp4_fp8_at_5p4bits").auto_quantize
-    inputs = autoquant_utils._mtq_inputs_from_auto_quantize_config(aq, args)
+    inputs = autoquant._mtq_inputs_from_auto_quantize_config(aq, "none")
 
     # The shared base cost-excluded unit is spliced into every general AutoQuantize recipe, so it
     # reaches mtq under constraints.cost (VL vision tower / MTP out of the bit-budget denominator).
@@ -178,10 +176,9 @@ def test_autoquant_recipe_builds_mtq_inputs(autoquant_utils):
     assert inputs["quantization_formats"][1] == QUANT_CFG_CHOICES["fp8"]
 
 
-def test_kv_autoquant_recipe_builds_kv_search_inputs(autoquant_utils):
-    args = SimpleNamespace(kv_cache_qformat="fp8_cast")
+def test_kv_autoquant_recipe_builds_kv_search_inputs():
     aq = load_recipe("general/auto_quantize/kv_fp8_nvfp4_cast_kl_div_at_5p4bits").auto_quantize
-    inputs = autoquant_utils._mtq_inputs_from_auto_quantize_config(aq, args)
+    inputs = autoquant._mtq_inputs_from_auto_quantize_config(aq, "fp8_cast")
 
     assert inputs["search_domain"] == "kv_cache"
     assert inputs["constraints"] == {"effective_bits": 5.4, "cost_model": "kv_cache"}
@@ -192,16 +189,15 @@ def test_kv_autoquant_recipe_builds_kv_search_inputs(autoquant_utils):
     assert "kv_cache_quant_cfg" not in inputs
 
 
-def test_followup_kv_autoquant_suppresses_uniform_kv_fallback(autoquant_utils):
-    args = SimpleNamespace(kv_cache_qformat="fp8_cast")
+def test_followup_kv_autoquant_suppresses_uniform_kv_fallback():
     aq = load_recipe("general/auto_quantize/nvfp4_fp8_at_5p4bits").auto_quantize
 
-    inputs = autoquant_utils._mtq_inputs_from_auto_quantize_config(aq, args, allow_uniform_kv=False)
+    inputs = autoquant._mtq_inputs_from_auto_quantize_config(aq, "fp8_cast", allow_uniform_kv=False)
 
     assert inputs["kv_cache_quant_cfg"] is None
 
 
-def test_fixed_ptq_kv_precheck_does_not_widen_scoped_gemm_rule(autoquant_utils):
+def test_fixed_ptq_kv_precheck_does_not_widen_scoped_gemm_rule():
     fixed = QuantizeConfig(
         quant_cfg=[
             {
@@ -212,7 +208,7 @@ def test_fixed_ptq_kv_precheck_does_not_widen_scoped_gemm_rule(autoquant_utils):
         algorithm="max",
     )
 
-    assert not autoquant_utils._quantize_config_explicitly_enables_kv(fixed.model_dump())
+    assert not autoquant.quantize_config_explicitly_enables_kv(fixed.model_dump())
 
 
 @pytest.mark.parametrize(
@@ -226,7 +222,7 @@ def test_fixed_ptq_kv_precheck_does_not_widen_scoped_gemm_rule(autoquant_utils):
         "*[kv]_bmm*",
     ],
 )
-def test_fixed_ptq_kv_precheck_detects_scoped_kv_rules(autoquant_utils, kv_pattern):
+def test_fixed_ptq_kv_precheck_detects_scoped_kv_rules(kv_pattern):
     fixed = QuantizeConfig(
         quant_cfg=[
             {"quantizer_name": "*", "enable": False},
@@ -243,10 +239,10 @@ def test_fixed_ptq_kv_precheck_detects_scoped_kv_rules(autoquant_utils, kv_patte
         algorithm="max",
     )
 
-    assert autoquant_utils._quantize_config_explicitly_enables_kv(fixed.model_dump())
+    assert autoquant.quantize_config_explicitly_enables_kv(fixed.model_dump())
 
 
-def test_fixed_ptq_kv_precheck_detects_parent_scoped_kv_rule(autoquant_utils):
+def test_fixed_ptq_kv_precheck_detects_parent_scoped_kv_rule():
     fixed = QuantizeConfig(
         quant_cfg=[
             {"quantizer_name": "*", "enable": False},
@@ -259,22 +255,22 @@ def test_fixed_ptq_kv_precheck_detects_parent_scoped_kv_rule(autoquant_utils):
         algorithm="max",
     )
 
-    assert autoquant_utils._quantize_config_explicitly_enables_kv(fixed.model_dump())
+    assert autoquant.quantize_config_explicitly_enables_kv(fixed.model_dump())
 
 
-def test_kv_autoquant_kl_excludes_padding_positions(autoquant_utils):
+def test_kv_autoquant_kl_excludes_padding_positions():
     logits = torch.arange(2 * 4 * 3).reshape(2, 4, 3)
     attention_mask = torch.tensor([[1, 1, 0, 0], [0, 1, 1, 0]])
 
-    selected = autoquant_utils._select_unpadded_logits(logits, {"attention_mask": attention_mask})
+    selected = autoquant._select_unpadded_logits(logits, {"attention_mask": attention_mask})
 
     assert torch.equal(selected, logits[attention_mask.bool()])
 
 
-def test_kv_autoquant_kl_rejects_misaligned_attention_mask(autoquant_utils):
+def test_kv_autoquant_kl_rejects_misaligned_attention_mask():
 
     with pytest.raises(ValueError, match="matching token dimensions"):
-        autoquant_utils._select_unpadded_logits(
+        autoquant._select_unpadded_logits(
             torch.zeros(2, 4, 3), {"attention_mask": torch.ones(2, 3)}
         )
 
@@ -283,9 +279,7 @@ def test_kv_autoquant_kl_rejects_misaligned_attention_mask(autoquant_utils):
     ("search_domain", "expected_shape"),
     [("weight", (2, 4, 3)), ("kv_cache", (4, 3))],
 )
-def test_kl_padding_exclusion_is_scoped_to_kv_autoquant(
-    autoquant_utils, monkeypatch, search_domain, expected_shape
-):
+def test_kl_padding_exclusion_is_scoped_to_kv_autoquant(monkeypatch, search_domain, expected_shape):
     inputs = {
         "search_domain": search_domain,
         "constraints": {"effective_bits": 8.0},
@@ -298,7 +292,7 @@ def test_kl_padding_exclusion_is_scoped_to_kv_autoquant(
         "score_size": 1,
     }
     monkeypatch.setattr(
-        autoquant_utils, "_mtq_inputs_from_auto_quantize_config", lambda *_args, **_kwargs: inputs
+        autoquant, "_mtq_inputs_from_auto_quantize_config", lambda *_args, **_kwargs: inputs
     )
     logits = torch.arange(2 * 4 * 3).reshape(2, 4, 3).float()
     batch = {
@@ -316,23 +310,18 @@ def test_kl_padding_exclusion_is_scoped_to_kv_autoquant(
         observed["shape"] = tuple(kwargs["forward_step"](search_model, batch).shape)
         return search_model, {}
 
-    monkeypatch.setattr(autoquant_utils.mtq, "auto_quantize", fake_auto_quantize)
-    args = SimpleNamespace(
-        calib_with_images=False,
-        inference_pipeline_parallel=1,
-        use_fsdp2=False,
-        batch_size=1,
-        auto_quantize_checkpoint=None,
-    )
+    monkeypatch.setattr(autoquant.mtq, "auto_quantize", fake_auto_quantize)
     model = Model()
 
-    autoquant_utils.auto_quantize(args, model, [batch], SimpleNamespace(), full_model=model)
+    autoquant.auto_quantize(
+        model, [batch], SimpleNamespace(), batch_size=1, kv_cache_qformat="none", full_model=model
+    )
 
     assert observed["shape"] == expected_shape
 
 
 @pytest.mark.parametrize("domain", ["weight", "kv_cache"])
-def test_autoquant_retains_fsdp2_warning(autoquant_utils, monkeypatch, domain):
+def test_autoquant_retains_fsdp2_warning(monkeypatch, domain):
     model = torch.nn.Module()
     inputs = {
         "search_domain": domain,
@@ -346,7 +335,7 @@ def test_autoquant_retains_fsdp2_warning(autoquant_utils, monkeypatch, domain):
         "score_size": 8,
     }
     monkeypatch.setattr(
-        autoquant_utils, "_mtq_inputs_from_auto_quantize_config", lambda *_args, **_kwargs: inputs
+        autoquant, "_mtq_inputs_from_auto_quantize_config", lambda *_args, **_kwargs: inputs
     )
     observed = {}
 
@@ -354,42 +343,24 @@ def test_autoquant_retains_fsdp2_warning(autoquant_utils, monkeypatch, domain):
         observed.update(kwargs)
         return search_model, {}
 
-    monkeypatch.setattr(autoquant_utils.mtq, "auto_quantize", search)
-    monkeypatch.setattr(autoquant_utils, "world_size", lambda: 2)
-    args = SimpleNamespace(
-        calib_with_images=False,
-        inference_pipeline_parallel=1,
-        use_fsdp2=True,
-        batch_size=1,
-        auto_quantize_checkpoint=None,
-    )
+    monkeypatch.setattr(autoquant.mtq, "auto_quantize", search)
+    set_distribution_plan(model, DistributionPlan(2, dense="fsdp"))
 
     with pytest.warns(UserWarning, match="experimental"):
-        assert autoquant_utils.auto_quantize(args, model, [None] * 8, SimpleNamespace()) is model
+        searched = autoquant.auto_quantize(
+            model, [None] * 8, SimpleNamespace(), batch_size=1, kv_cache_qformat="none"
+        )
+    assert searched is model
     assert observed["num_calib_steps"] == 8
     assert observed["num_score_steps"] == 4
 
 
-def test_recipe_distinguishes_weight_and_kv_autoquant(autoquant_utils):
-
-    assert autoquant_utils._recipe_is_kv_auto_quantize(
-        "general/auto_quantize/kv_fp8_nvfp4_cast_kl_div_at_5p4bits"
-    )
-    assert autoquant_utils._recipe_is_kv_auto_quantize(
-        "general/auto_quantize/nvfp4_fp8_gradient_then_kv_fp8_nvfp4_cast_kl_div_at_5p4bits"
-    )
-    assert not autoquant_utils._recipe_is_kv_auto_quantize(
-        "general/auto_quantize/nvfp4_fp8_at_5p4bits"
-    )
-
-
-def test_autoquant_recipe_forwards_aumann_shapley_options(autoquant_utils):
-    args = SimpleNamespace(kv_cache_qformat="none")
+def test_autoquant_recipe_forwards_aumann_shapley_options():
     aq = _validated_autoquant_config(
         auto_quantize_method="aumann_shapley",
         method_options={"num_path_nodes": 3, "damage_link": "additive"},
     )
-    inputs = autoquant_utils._mtq_inputs_from_auto_quantize_config(aq, args)
+    inputs = autoquant._mtq_inputs_from_auto_quantize_config(aq, "none")
 
     assert inputs["constraints"]["effective_bits"] == 5.4
     assert inputs["method"] == {
@@ -400,15 +371,14 @@ def test_autoquant_recipe_forwards_aumann_shapley_options(autoquant_utils):
     assert "method_options" not in inputs
 
 
-def test_autoquant_recipe_damage_bound_omits_default_effective_bits(autoquant_utils):
-    args = SimpleNamespace(kv_cache_qformat="none")
+def test_autoquant_recipe_damage_bound_omits_default_effective_bits():
     aq = _validated_autoquant_config(
         constraints={},
         cost_excluded_layers=[],
         auto_quantize_method="aumann_shapley",
         method_options={"max_predicted_damage": 0.05},
     )
-    inputs = autoquant_utils._mtq_inputs_from_auto_quantize_config(aq, args)
+    inputs = autoquant._mtq_inputs_from_auto_quantize_config(aq, "none")
 
     assert inputs["constraints"] == {"cost_model": "weight"}
     assert inputs["method"] == {
@@ -425,15 +395,8 @@ def test_autoquant_recipe_damage_bound_omits_default_effective_bits(autoquant_ut
     ],
 )
 def test_autoquant_label_free_recipe_calls_mtq(
-    autoquant_utils, monkeypatch, method, method_options, loss_func_is_none
+    monkeypatch, method, method_options, loss_func_is_none
 ):
-    args = SimpleNamespace(
-        calib_with_images=False,
-        inference_pipeline_parallel=1,
-        use_fsdp2=False,
-        batch_size=1,
-        kv_cache_qformat="none",
-    )
     aq = _validated_autoquant_config(
         auto_quantize_method=method,
         method_options=method_options,
@@ -453,10 +416,12 @@ def test_autoquant_label_free_recipe_calls_mtq(
         assert kwargs["forward_step"](lambda **_: None, batch) is None
         return model, {}
 
-    monkeypatch.setattr(autoquant_utils.mtq, "auto_quantize", fake_auto_quantize)
+    monkeypatch.setattr(autoquant.mtq, "auto_quantize", fake_auto_quantize)
     model = LogitsModel()
 
-    assert autoquant_utils.auto_quantize(args, model, [batch], aq) is model
+    assert (
+        autoquant.auto_quantize(model, [batch], aq, batch_size=1, kv_cache_qformat="none") is model
+    )
     expected_method = {"method": method, **method_options} if method_options else method
     assert captured["method"] == expected_method
     assert "method_options" not in captured
@@ -465,7 +430,7 @@ def test_autoquant_label_free_recipe_calls_mtq(
 
 
 @pytest.mark.parametrize("decoder_only", [False, True], ids=["general", "qwen3_5"])
-def test_w4a8_awq_recipe_large_head(autoquant_utils, tmp_path, decoder_only):
+def test_w4a8_awq_recipe_large_head(tmp_path, decoder_only):
     model = get_tiny_qwen3_5_vl_offline(
         vocab_size=4096,
         hidden_size=128,
@@ -489,16 +454,13 @@ def test_w4a8_awq_recipe_large_head(autoquant_utils, tmp_path, decoder_only):
         if decoder_only
         else f"general/auto_quantize/{recipe_name}"
     )
-    args = SimpleNamespace(
-        calib_with_images=False,
-        inference_pipeline_parallel=1,
-        use_fsdp2=False,
+    ids = torch.arange(16, 32).unsqueeze(0)
+    model = autoquant.auto_quantize(
+        model,
+        [{"input_ids": ids, "labels": ids}],
+        load_recipe(path).auto_quantize,
         batch_size=1,
         kv_cache_qformat="none",
-    )
-    ids = torch.arange(16, 32).unsqueeze(0)
-    model = autoquant_utils.auto_quantize(
-        args, model, [{"input_ids": ids, "labels": ids}], load_recipe(path).auto_quantize
     )
     export_hf_checkpoint(model, export_dir=tmp_path)
     weights = load_file(tmp_path / "model.safetensors")
@@ -513,14 +475,13 @@ def test_w4a8_awq_recipe_large_head(autoquant_utils, tmp_path, decoder_only):
     assert packed_bits / sum(decoder_weights.values()) <= 6.0
 
 
-def test_autoquant_recipe_cost_excluded_layers_map_into_cost(autoquant_utils):
+def test_autoquant_recipe_cost_excluded_layers_map_into_cost():
     """Top-level cost_excluded_layers maps to the mtq constraints.cost.excluded_module_name_patterns
     key (distinct from disabled_layers), so a cost-exclusion recipe matches the nested mtq dict."""
-    args = SimpleNamespace(kv_cache_qformat="none")
     aq = load_recipe(
         "model_type/qwen3_6_moe/auto_quantize/w4a16_nvfp4_fp8_at_6p0bits-active_moe"
     ).auto_quantize
-    inputs = autoquant_utils._mtq_inputs_from_auto_quantize_config(aq, args)
+    inputs = autoquant._mtq_inputs_from_auto_quantize_config(aq, "none")
 
     # cost-exclusion is hoisted to a sibling of disabled_layers but still reaches the mtq cost dict.
     assert aq.cost_excluded_layers == ["*visual*", "*mtp*", "*vision_tower*"]
@@ -533,14 +494,13 @@ def test_autoquant_recipe_cost_excluded_layers_map_into_cost(autoquant_utils):
     assert "*visual*" in inputs["disabled_layers"]
 
 
-def test_autoquant_recipe_maps_module_search_spaces(autoquant_utils):
+def test_autoquant_recipe_maps_module_search_spaces():
     """Fixed PTQ baseline and explicit recipe candidates map to mtq inputs."""
-    args = SimpleNamespace(kv_cache_qformat="none")
     recipe = load_recipe(
         "model_type/qwen3_6_moe/auto_quantize/w4a16_nvfp4_fp8_module_spaces_at_6p0bits-active_moe"
     )
-    inputs = autoquant_utils._mtq_inputs_from_auto_quantize_config(
-        recipe.auto_quantize, args, fixed_quantize_config=recipe.quantize
+    inputs = autoquant._mtq_inputs_from_auto_quantize_config(
+        recipe.auto_quantize, "none", fixed_quantize_config=recipe.quantize
     )
     model_ptq = load_recipe("model_type/qwen3_5_moe/ptq/w4a16_nvfp4-fp8_attn-kv_fp8_cast")
 
@@ -560,12 +520,9 @@ def test_autoquant_recipe_maps_module_search_spaces(autoquant_utils):
     assert searched["allow_no_quant"] is False
 
 
-def test_autoquant_rejects_non_export_safe_candidate(autoquant_utils):
+def test_autoquant_rejects_non_export_safe_candidate():
     """A candidate that resolves to a preset outside the export-safe set is rejected before search."""
-    args = SimpleNamespace(kv_cache_qformat="none")
-    non_safe = next(
-        k for k in QUANT_CFG_CHOICES if k not in autoquant_utils._AUTO_QUANTIZE_QFORMATS
-    )
+    non_safe = next(k for k in QUANT_CFG_CHOICES if k not in autoquant._AUTO_QUANTIZE_QFORMATS)
     aq = AutoQuantizeConfig(
         constraints=AutoQuantizeConstraints(effective_bits=4.8),
         candidate_formats=[
@@ -574,31 +531,71 @@ def test_autoquant_rejects_non_export_safe_candidate(autoquant_utils):
         ],
     )
     with pytest.raises(ValueError, match="not supported for unified checkpoint export"):
-        autoquant_utils._mtq_inputs_from_auto_quantize_config(aq, args)
+        autoquant._mtq_inputs_from_auto_quantize_config(aq, "none")
 
 
-def test_autoquant_warns_on_custom_candidate(autoquant_utils):
+def test_autoquant_warns_on_custom_candidate():
     """A candidate matching no shipped preset can't be export-verified, so it warns (not blocks)."""
-    args = SimpleNamespace(kv_cache_qformat="none")
     custom = QuantizeConfig(quant_cfg=[{"quantizer_name": "*", "enable": False}])
     aq = AutoQuantizeConfig(
         constraints=AutoQuantizeConstraints(effective_bits=4.8),
         candidate_formats=[QuantizeConfig(**QUANT_CFG_CHOICES["fp8"]), custom],
     )
     with pytest.warns(UserWarning, match="export compatibility cannot be verified"):
-        autoquant_utils._mtq_inputs_from_auto_quantize_config(aq, args)
+        autoquant._mtq_inputs_from_auto_quantize_config(aq, "none")
 
 
-def test_autoquant_export_guard_not_bypassed_by_effective_bits(autoquant_utils):
+def test_autoquant_export_guard_not_bypassed_by_effective_bits():
     """A non-export-safe preset can't dodge the guard by adding a cost-only effective_bits override."""
-    args = SimpleNamespace(kv_cache_qformat="none")
-    non_safe = next(
-        k for k in QUANT_CFG_CHOICES if k not in autoquant_utils._AUTO_QUANTIZE_QFORMATS
-    )
+    non_safe = next(k for k in QUANT_CFG_CHOICES if k not in autoquant._AUTO_QUANTIZE_QFORMATS)
     tampered = QuantizeConfig(**{**QUANT_CFG_CHOICES[non_safe], "effective_bits": 4.5})
     aq = AutoQuantizeConfig(
         constraints=AutoQuantizeConstraints(effective_bits=5.4),
         candidate_formats=[QuantizeConfig(**QUANT_CFG_CHOICES["fp8"]), tampered],
     )
     with pytest.raises(ValueError, match="not supported for unified checkpoint export"):
-        autoquant_utils._mtq_inputs_from_auto_quantize_config(aq, args)
+        autoquant._mtq_inputs_from_auto_quantize_config(aq, "none")
+
+
+def test_kv_autoquant_invokes_public_api(monkeypatch):
+    """A KV AutoQuantize recipe runs the real public KV AutoQuant path on an offline Qwen fixture."""
+    monkeypatch.setattr(
+        tensor_quant,
+        "dynamic_block_quantize_op",
+        lambda inputs, *_args, **_kwargs: torch.zeros_like(inputs),
+    )
+    model = get_tiny_qwen3(num_hidden_layers=1)
+    aq = load_recipe("general/auto_quantize/kv_fp8_nvfp4_cast_kl_div_at_5p4bits").auto_quantize
+    data = [{"input_ids": torch.randint(0, model.config.vocab_size, (1, 8))}]
+
+    autoquant.auto_quantize(
+        model, data, aq, batch_size=1, kv_cache_qformat="none", full_model=model
+    )
+
+    attention = model.model.layers[0].self_attn
+    assert attention.k_bmm_quantizer.num_bits == (2, 1)
+    assert attention.v_bmm_quantizer.num_bits == (2, 1)
+    assert attention.k_bmm_quantizer.amax == 448.0
+    assert attention.v_bmm_quantizer.amax == 448.0
+
+
+def test_composed_kv_autoquant_rejects_enabled_actual_kv_quantizers():
+    model = get_tiny_qwen3(num_hidden_layers=1)
+    mtq.quantize(
+        model,
+        {
+            "quant_cfg": [
+                {
+                    "quantizer_name": "*[kv]_bmm_quantizer",
+                    "cfg": {"num_bits": (4, 3), "constant_amax": 1.0},
+                }
+            ],
+            "algorithm": None,
+        },
+    )
+    aq = load_recipe("general/auto_quantize/kv_fp8_nvfp4_cast_kl_div_at_5p4bits").auto_quantize
+
+    with pytest.raises(ValueError, match="preceding quantization stage left K/V"):
+        autoquant.auto_quantize(
+            model, [], aq, batch_size=1, kv_cache_qformat="none", full_model=model
+        )
