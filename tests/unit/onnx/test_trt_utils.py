@@ -125,13 +125,59 @@ def test_load_onnx_model_rejects_registered_plugin(
         onnx.defs.deregister_schema(schema.name, schema.since_version, schema.domain)
 
 
-@pytest.mark.parametrize("explicit_plugin", [False, True])
+def test_load_onnx_model_rejects_same_version_replaced_schema(tmp_path, unavailable_tensorrt):
+    graph = helper.make_graph(
+        [helper.make_node("Softmax", ["x"], ["y"], name="softmax")],
+        "softmax_default_axis",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 4])],
+    )
+    path = tmp_path / "softmax.onnx"
+    onnx.save(
+        helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)], ir_version=10), path
+    )
+
+    native = onnx.defs.get_schema("Softmax", 13, "")
+    parameter = onnx.defs.OpSchema.FormalParameter
+    axis_attr = onnx.defs.OpSchema.Attribute(
+        "axis", helper.make_attribute("axis", 0), "Default axis changed from -1 to 0."
+    )
+    replacement = onnx.defs.OpSchema(
+        "Softmax",
+        "",
+        13,
+        inputs=[parameter("input", "T")],
+        outputs=[parameter("output", "T")],
+        type_constraints=[
+            (tc.type_param_str, list(tc.allowed_type_strs), "") for tc in native.type_constraints
+        ],
+        attributes=[axis_attr],
+    )
+    onnx.defs.deregister_schema("Softmax", 13, "")
+    onnx.defs.register_schema(replacement)
+    try:
+        onnx.checker.check_model(str(path))
+        with pytest.raises(trt_utils._TensorRTUnavailableError):
+            trt_utils.load_onnx_model(str(path))
+    finally:
+        onnx.defs.deregister_schema("Softmax", 13, "")
+        onnx.defs.register_schema(native)
+
+
+@pytest.mark.parametrize(
+    ("op_type", "trt_plugins"),
+    [
+        ("IdentityConv", None),
+        ("MatMul", []),
+        ("MatMul", ["plugin.so"]),
+    ],
+)
 def test_load_onnx_model_requires_tensorrt_for_plugins(
-    tmp_path, unavailable_tensorrt, explicit_plugin
+    tmp_path, unavailable_tensorrt, op_type, trt_plugins
 ):
-    path = _save_model(tmp_path, op_type="IdentityConv" if not explicit_plugin else "MatMul")
-    with pytest.raises(RuntimeError):
-        trt_utils.load_onnx_model(str(path), trt_plugins=["plugin.so"] if explicit_plugin else None)
+    path = _save_model(tmp_path, op_type=op_type)
+    with pytest.raises(trt_utils._TensorRTUnavailableError):
+        trt_utils.load_onnx_model(str(path), trt_plugins=trt_plugins)
 
 
 def test_load_onnx_model_preserves_parser_failure(tmp_path, unavailable_tensorrt):

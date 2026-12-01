@@ -49,14 +49,34 @@ class _TensorRTUnavailableError(RuntimeError):
     """TensorRT bindings are installed but its builder cannot initialize."""
 
 
+def _canonical_attr_default(raw: onnx.AttributeProto | bytes | None) -> object:
+    proto = onnx.AttributeProto.FromString(raw) if isinstance(raw, bytes) else raw
+    if not proto or proto.type == onnx.AttributeProto.UNDEFINED:
+        return None
+    val = onnx.helper.get_attribute_value(proto)
+    return (
+        tuple(val)
+        if isinstance(val, list)
+        else val.SerializeToString(deterministic=True)
+        if hasattr(val, "SerializeToString")
+        else val
+    )
+
+
 def _ort_schema_signature(schema) -> tuple:
     return (
+        True,
         schema.since_version,
         tuple((inp.name, inp.typeStr, getattr(inp.option, "name", None)) for inp in schema.inputs),
         tuple((out.name, out.typeStr, getattr(out.option, "name", None)) for out in schema.outputs),
         tuple(
             sorted(
-                (k, getattr(v.type, "name", None), bool(v.required))
+                (
+                    k,
+                    getattr(v.type, "name", None),
+                    bool(v.required),
+                    _canonical_attr_default(getattr(v, "_default_value", b"")),
+                )
                 for k, v in schema.attributes.items()
             )
         ),
@@ -65,6 +85,7 @@ def _ort_schema_signature(schema) -> tuple:
 
 def _onnx_schema_signature(schema: onnx.defs.OpSchema) -> tuple:
     return (
+        bool(schema.file and schema.file != "unknown"),
         schema.since_version,
         tuple((inp.name, inp.type_str, getattr(inp.option, "name", None)) for inp in schema.inputs),
         tuple(
@@ -72,7 +93,12 @@ def _onnx_schema_signature(schema: onnx.defs.OpSchema) -> tuple:
         ),
         tuple(
             sorted(
-                (k, getattr(v.type, "name", None), bool(v.required))
+                (
+                    k,
+                    getattr(v.type, "name", None),
+                    bool(v.required),
+                    _canonical_attr_default(v.default_value),
+                )
                 for k, v in schema.attributes.items()
             )
         ),
@@ -505,7 +531,7 @@ def load_onnx_model(
                 static_shaped_onnx_path or onnx_path, trt_plugins
             )
         except _TensorRTUnavailableError as e:
-            if trt_plugins:
+            if trt_plugins is not None:
                 raise
             if not _has_only_standard_onnx_ops(onnx_model):
                 raise _TensorRTUnavailableError(
