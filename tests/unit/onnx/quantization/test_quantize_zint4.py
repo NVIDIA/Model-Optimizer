@@ -26,6 +26,7 @@ from _test_utils.onnx.lib_test_models import find_init
 
 import modelopt.onnx.quantization as moq
 import modelopt.onnx.quantization.int4 as int4
+import modelopt.onnx.trt_utils as trt_utils
 from modelopt.onnx.quantization.int4 import (
     get_weight_scale,
     get_x_w_mean_for_subgraph,
@@ -150,6 +151,54 @@ def test_int4_rtn(tmp_path):
         w=np.random.rand(577, 3), in_shape=(8, 557), out_shape=(8, 3), tmp_path=tmp_path
     )
     onnx_model = quantize_int4(onnx_path, "rtn", block_size=8)  # Ensure it passes.
+
+
+def test_int4_rtn_simplified_layer_norm(tmp_path, monkeypatch):
+    """quantize() accepts ONNX Runtime's default-domain SimplifiedLayerNormalization."""
+    # TensorRT plugin discovery parses the model before validation; keep this a CPU-only run.
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    rng = np.random.default_rng(0)
+    graph = onnx.helper.make_graph(
+        [
+            onnx.helper.make_node(
+                "SimplifiedLayerNormalization", ["x", "scale"], ["normalized"], name="norm"
+            ),
+            onnx.helper.make_node("MatMul", ["normalized", "w"], ["y"], name="mm"),
+        ],
+        "simplified_layer_norm_matmul",
+        [onnx.helper.make_tensor_value_info("x", onnx.TensorProto.FLOAT, [1, 16])],
+        [onnx.helper.make_tensor_value_info("y", onnx.TensorProto.FLOAT, [1, 8])],
+        [
+            onnx.numpy_helper.from_array(np.ones(16, dtype=np.float32), "scale"),
+            onnx.numpy_helper.from_array(rng.random((16, 8), dtype=np.float32), "w"),
+        ],
+    )
+    model = onnx.helper.make_model(
+        graph, opset_imports=[onnx.helper.make_opsetid("", 21)], ir_version=10
+    )
+    onnx_path = os.path.join(tmp_path, "simplified_layer_norm.onnx")
+    save_onnx(model, onnx_path)
+    output_path = os.path.join(tmp_path, "simplified_layer_norm.int4.onnx")
+
+    moq.quantize(
+        onnx_path,
+        "int4",
+        calibration_method="rtn",
+        calibration_eps=["cpu"],
+        output_path=output_path,
+        block_size=8,
+    )
+
+    quantized = onnx.load(output_path)
+    onnx.checker.check_model(quantized)
+    norm = next(n for n in quantized.graph.node if n.op_type == "SimplifiedLayerNormalization")
+    assert norm.domain == ""
+    node_names = [node.name for node in quantized.graph.node]
+    assert "w_QuantizeLinear" in node_names
+    assert "w_DequantizeLinear" in node_names
+    assert find_init(quantized, "w_zp").dtype == onnx.helper.tensor_dtype_to_np_dtype(
+        onnx.TensorProto.INT4
+    )
 
 
 @pytest.mark.parametrize(("block_size", "layers_8bit"), [(8, None), (-1, None), (8, "mm")])
