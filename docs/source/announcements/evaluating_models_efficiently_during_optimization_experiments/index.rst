@@ -254,7 +254,8 @@ and plan how many subtasks and repetitions to run.
 In a staged evaluation, analyze all responses collected so far at each stage, including the
 pilot. During experimentation, stopping at the first p < 0.05 can speed up decisions at the
 cost of a higher risk of a false positive. For final evaluation results, set the response count
-before looking at any results.
+after the staged preliminary evaluation and before the final run. Use only responses from that
+run for the final test.
 
 .. image:: images/scicode-cap-data-volume.svg
    :alt: SciCode cap-hit rate evidence excluding the 44 recovery-training subtasks: blue points increase coverage from ten to 294 subtasks with one repetition; green points add repetitions on all 294 subtasks, reaching 2,352 responses per model. The ten-subtask subset has no observed cap hits and no informative bootstrap interval. The lower panel shows permutation p-values.
