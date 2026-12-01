@@ -2287,11 +2287,15 @@ def test_custom_op_mode_types_simplified_layer_norm_custom_consumer():
     assert types["Z"] == TensorProto.FLOAT
 
 
+@pytest.mark.parametrize("plugin_out_declared", [False, True])
 @pytest.mark.parametrize("inv_std_is_graph_output", [False, True])
 def test_custom_op_mode_types_simplified_layer_norm_inv_std_custom_consumer(
-    inv_std_is_graph_output,
+    inv_std_is_graph_output, plugin_out_declared
 ):
-    """A custom op consuming inv_std_var gets its type from stash_type, not from Y."""
+    """Custom ops after inv_std_var get their type from stash_type, not from Y.
+
+    The second custom op's output is reached also when the first one's is already typed.
+    """
     x = helper.make_tensor_value_info("X", TensorProto.FLOAT16, [2, 4])
     scale = numpy_helper.from_array(np.ones(4, dtype=np.float16), name="scale")
     nodes = [
@@ -2301,7 +2305,10 @@ def test_custom_op_mode_types_simplified_layer_norm_inv_std_custom_consumer(
         helper.make_node(
             "FakePlugin", ["inv_std"], ["plugin_out"], name="plugin", domain="test.plugins"
         ),
-        helper.make_node("Relu", ["plugin_out"], ["Z"], name="relu"),
+        helper.make_node(
+            "FakePlugin", ["plugin_out"], ["tail"], name="plugin_2", domain="test.plugins"
+        ),
+        helper.make_node("Relu", ["tail"], ["Z"], name="relu"),
     ]
     graph = helper.make_graph(
         nodes,
@@ -2317,6 +2324,11 @@ def test_custom_op_mode_types_simplified_layer_norm_inv_std_custom_consumer(
             ),
         ],
         [scale],
+        value_info=(
+            [helper.make_tensor_value_info("plugin_out", TensorProto.FLOAT, [2, 1])]
+            if plugin_out_declared
+            else []
+        ),
     )
     model = helper.make_model(
         graph,
@@ -2342,6 +2354,7 @@ def test_custom_op_mode_types_simplified_layer_norm_inv_std_custom_consumer(
     assert types["Y"] == TensorProto.FLOAT16
     assert types["inv_std"] == TensorProto.FLOAT
     assert types.get("plugin_out") == TensorProto.FLOAT
+    assert types.get("tail") == TensorProto.FLOAT
 
 
 @pytest.mark.parametrize(("axis", "inv_std_shape"), [(-1, [2, 1]), (0, [1, 1])])

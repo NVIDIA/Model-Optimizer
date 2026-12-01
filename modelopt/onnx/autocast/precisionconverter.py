@@ -546,6 +546,15 @@ class PrecisionConverter:
                         logger.debug(
                             f"{indent}Type is already correct in {child_out.name}: {child_out.dtype}. Continue."
                         )
+                        # The main loop can't type custom ops, so walk on through a custom op's
+                        # already-correct output to reach untyped tensors after it.
+                        if (
+                            child_node.op in self.custom_ops
+                            and child_out.outputs
+                            and child_out.name not in traversed_tensors
+                        ):
+                            traversed_tensors.append(child_out.name)
+                            _propagate_cast_type_through_nodes(child_node, np_type, iter=iter + 1)
                         continue
 
                     # Continue if the tensor was already traversed
