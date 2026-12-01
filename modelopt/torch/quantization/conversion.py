@@ -365,6 +365,17 @@ def _is_exact(quantizer_name: Any) -> bool:
     return type(quantizer_name) is str and not _WILDCARD_RE.search(quantizer_name)
 
 
+def _names_one_quantizer(entry: Any) -> bool:
+    # Only the names modelopt's own entries store in a plain dict count: reading an entry of the
+    # caller's class, or state of a dict subclass, can run its code, and reading a missing name
+    # raises, which must happen in order, after the entries before it have applied. A function, so
+    # that counting holds no entry's state while the entries apply: replacing it there drops it.
+    if type(entry) is not QuantizerCfgEntry:
+        return False
+    state = vars(entry)
+    return _is_plain_state(state) and _is_exact(state.get("quantizer_name"))
+
+
 def _is_plain_state(state: Any) -> bool:
     # A dict with only str keys: looking a key up, or setting one, compares the keys whose hash
     # matches, which runs a str subclass's own equality, and a dict subclass runs its own methods.
@@ -677,15 +688,7 @@ def set_quantizer_by_cfg(quant_model: nn.Module, quant_cfg: RawQuantizeQuantCfgT
     # dispatcher are set: configuring a quantizer runs them, and they can rewire the model mid-call.
     # Code run from elsewhere, such as a warnings or logging handler, a finalizer, another thread, a
     # patched function or a custom op kernel, must not rewire it.
-    # Only the names modelopt's own entries store in a plain dict are counted: reading an entry of
-    # the caller's class, or state of a dict subclass, can run its code, and reading a missing name
-    # raises, which must happen in order below, after the entries before it have applied.
-    exact_entries = sum(
-        type(entry) is QuantizerCfgEntry
-        and _is_plain_state(state := vars(entry))
-        and _is_exact(state.get("quantizer_name"))
-        for entry in quant_cfg
-    )
+    exact_entries = sum(map(_names_one_quantizer, quant_cfg))
     subtree = None if exact_entries >= _EXACT_ENTRIES_FOR_CHECK else False
     for entry in quant_cfg:
         quantizer_name: str = entry["quantizer_name"]
