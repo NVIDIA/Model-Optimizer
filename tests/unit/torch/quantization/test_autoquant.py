@@ -1338,6 +1338,38 @@ def test_fsdp2_step_refused_on_one_rank_raises_on_every_rank(cpu_dist_workers, f
     cpu_dist_workers.run(_test_fsdp2_step_refused_on_one_rank, fault=fault)
 
 
+def _test_fsdp2_kl_div_scores(rank, size):
+    torch.manual_seed(0)
+    model = SimpleLinear()
+    fully_shard(model, mesh=init_device_mesh("cpu", (size,)))
+    torch.manual_seed(rank)
+    with bounded_collectives():
+        _, state = mtq.auto_quantize(
+            model,
+            constraints={"effective_bits": 6.0},
+            quantization_formats=[mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG, mtq.INT8_DEFAULT_CFG],
+            data_loader=[SimpleLinear.get_input() for _ in range(size)],
+            forward_step=lambda model, batch: model(batch),
+            num_calib_steps=size,
+            num_score_steps=size,
+            method="kl_div",
+        )
+        scores = {
+            name: [float(score) for score in stats["scores"]]
+            for name, stats in state["candidate_stats"].items()
+        }
+        gathered = [None] * size
+        torch.distributed.all_gather_object(gathered, scores)
+    assert all(rank_scores == scores for rank_scores in gathered)
+    assert any(score > 0 for candidate_scores in scores.values() for score in candidate_scores)
+
+
+# kl_div scores in inference mode, through the same lockstep; capped as above.
+@pytest.mark.timeout(30)
+def test_fsdp2_kl_div_scores_alike_on_every_rank(cpu_dist_workers):
+    cpu_dist_workers.run(_test_fsdp2_kl_div_scores)
+
+
 def _test_data_parallel_moe_score_module(rank, size):
     torch.manual_seed(1234)
     model = _ScoredMoeModel()

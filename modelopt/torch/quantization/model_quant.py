@@ -1196,13 +1196,13 @@ def auto_quantize(
         A process that batches the data otherwise can pick other formats, e.g. under a loss
         averaged over each batch's tokens. Every rank must pass the same arguments, rules and
         checkpoint files of one run. On an FSDP2 model the ranks fetch each batch together, so a
-        data loader that fails (except under the ``"kv_cache"`` cost model), or runs out first, on
-        one rank fails every rank. One rank's non-finite gradients fail every rank, on an FSDP2
-        model at the next step and otherwise once all have scored. Several of the search's checks,
-        e.g. of a pipeline stage's budget, also refuse it on every rank when one rank fails them.
-        Other failures on one rank, e.g. out of memory in a forward or backward, leave the others
-        waiting, in that step's collectives or the search's next one, for the launcher (torchrun)
-        to tear the job down.
+        data loader that fails to start or to give a batch (except under the ``"kv_cache"`` cost
+        model), or runs out first, on one rank fails every rank. One rank's non-finite gradients
+        fail every rank, on an FSDP2 model at the next step and otherwise once all have scored.
+        Several of the search's checks, e.g. of a pipeline stage's budget, also refuse it on every
+        rank when one rank fails them. Other failures on one rank, e.g. out of memory in a forward
+        or backward, leave the others waiting, in that step's collectives or the search's next one,
+        for the launcher (torchrun) to tear the job down.
 
     .. note::
 
