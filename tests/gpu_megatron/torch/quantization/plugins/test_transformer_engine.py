@@ -156,6 +156,8 @@ def test_grouped_post_restore_resizes_per_channel_amax_off_cuda():
         quantizer.reset_amax()
         quantizer.amax = torch.ones(model.net.weight0.shape[0] // 2, 1)  # saved at twice the TP
 
+    # As Megatron's sharded extra-state restore runs it.
+    model.net._modelopt_resharding_restore = True
     model.net.modelopt_post_restore()
 
     for quantizer in model.net.weight_quantizer:
@@ -163,7 +165,7 @@ def test_grouped_post_restore_resizes_per_channel_amax_off_cuda():
 
 
 @pytest.mark.parametrize(
-    "case", ["disable", "disable_quant", "use_constant_amax", "fp8_other_axis"]
+    "case", ["disable", "disable_quant", "use_constant_amax", "fp8_other_axis", "oversized"]
 )
 def test_grouped_restore_keeps_disabled_quantizer_amax(case):
     """A saved amax the weight still takes (or doesn't use) keeps its shape on an unchanged restore."""
@@ -174,13 +176,19 @@ def test_grouped_restore_keeps_disabled_quantizer_amax(case):
     if case == "disable_quant":
         for quantizer in model_quant.net.weight_quantizer:
             quantizer.disable_quant()
-    # The configured axis no longer describes the saved amax, which the kernels still broadcast.
-    attributes = {"axis": 1}
-    if case == "disable":
-        attributes["enable"] = False
-    elif case == "use_constant_amax":
-        attributes["use_constant_amax"] = True
-    set_quantizer_attributes_partial(model_quant, "*weight_quantizer*", attributes)
+    if case == "oversized":
+        # The INT8 kernel indexes only the first entries of a larger per-channel amax.
+        for quantizer in model_quant.net.weight_quantizer:
+            quantizer.reset_amax()
+            quantizer.amax = torch.ones(2 * model_quant.net.weight0.shape[0], 1, device="cuda")
+    else:
+        # The configured axis no longer describes the saved amax, which the kernels still use.
+        attributes = {"axis": 1}
+        if case == "disable":
+            attributes["enable"] = False
+        elif case == "use_constant_amax":
+            attributes["use_constant_amax"] = True
+        set_quantizer_attributes_partial(model_quant, "*weight_quantizer*", attributes)
 
     mto.restore_from_modelopt_state(model_ref, mto.modelopt_state(model_quant))
     model_ref.load_state_dict(model_quant.state_dict())

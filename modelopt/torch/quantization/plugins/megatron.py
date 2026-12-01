@@ -372,7 +372,12 @@ def quant_module_set_extra_state(self, state: Any):
                     continue
                 maybe_promote_nvfp4_static_quantizer(module, quantizer_substate)
                 module.set_from_modelopt_state(quantizer_substate, properties_only=False)
-        self.modelopt_post_restore()
+        # The sharded load then fills the buffers in the shapes this plans, also at another TP size.
+        self._modelopt_resharding_restore = True
+        try:
+            self.modelopt_post_restore()
+        finally:
+            del self._modelopt_resharding_restore
     try:
         layout = _swiglu_layout(self, state)
     except Exception as e:
@@ -1408,7 +1413,8 @@ class _QuantMegatronTEGroupedLinear(_QuantTEGroupedLinear, _MegatronParallelLine
         # A gated linear_fc1's weight is sharded by gate and up rows, its per-channel amax by plain
         # rows: at another expert TP size they'd load on different rows.
         if (
-            self._is_column_parallel
+            getattr(self, "_modelopt_resharding_restore", False)
+            and self._is_column_parallel
             and self.config.gated_linear_unit
             and isinstance(self.weight_quantizer, GroupedQuantizer)
             and any(

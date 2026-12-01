@@ -226,9 +226,12 @@ class _QuantTEGroupedLinear(_ParallelLinear):
                 # GGML pins hold no codes to dry-run until the weights load.
                 continue
             # A per-channel amax restored at another TP size, which the per-channel kernels would
-            # index past its end (a device-side assert). Its values load with the weights, so it
-            # takes this weight's shape only, without reading the (maybe not yet loaded) weight.
-            misfits = _per_channel_amax_misfits(wq_i, weight_i)
+            # index past its end (a device-side assert). In a sharded restore its values load with
+            # the weights, so it takes this weight's shape only, without reading the (maybe not yet
+            # loaded) weight. Another restore loads the buffers as saved.
+            misfits = []
+            if getattr(self, "_modelopt_resharding_restore", False):
+                misfits = _per_channel_amax_misfits(wq_i, weight_i)
             for leaf in misfits:
                 leaf._amax = leaf._amax.new_empty(_per_channel_amax_shape(leaf, weight_i))
             if misfits or weight_i.device.type != "cuda":
