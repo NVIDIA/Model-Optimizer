@@ -691,13 +691,13 @@ def forget_megatron_checkpoint_layout(model: torch.nn.Module | list[torch.nn.Mod
 
 
 def _canonical(value: Any) -> Any:
-    """``value`` with its unordered parts (dicts, sets) in a fixed order, to compare across ranks.
+    """``value`` with its sets' elements in a fixed order, to compare across ranks.
 
     A set's own ``repr`` follows its process's hash seed, so identical values can differ by rank.
+    A dict keeps its items' order, which can matter (e.g. a legacy ``quant_cfg``'s rule precedence).
     """
     if isinstance(value, dict):
-        items = [(repr(_canonical(k)), _canonical(v)) for k, v in value.items()]
-        return ("dict", sorted(items, key=lambda item: item[0]))
+        return ("dict", [(_canonical(k), _canonical(v)) for k, v in value.items()])
     if isinstance(value, set | frozenset):
         return ("set", sorted(repr(_canonical(v)) for v in value))
     if isinstance(value, list | tuple):

@@ -2247,6 +2247,26 @@ def _test_shared_expert_checkpoint_from_before_its_registration(tmp_path, rank, 
         pytest.raises(RuntimeError, match="replayed"),
     ):
         restore_sharded_modelopt_state([create_model()], tmp_path)
+
+    # Sidecars whose legacy quant_cfg rules overlap in another order replay other rules: every rank
+    # raises before replaying them.
+    def with_reordered_rules(*args, **kwargs):
+        state = load_common(*args, **kwargs)
+        rules = [
+            ("*weight_quantizer", {"num_bits": 8}),
+            ("*mlp*weight_quantizer", {"enable": False}),
+        ]
+        for _, mode_state in state["modelopt_state_dict"]:
+            quant_cfg = dict(rules[::-1] if rank else rules)
+            mode_state["config"] = {**mode_state["config"], "quant_cfg": quant_cfg}
+        return state
+
+    with (
+        patch.object(dist_checkpointing, "load_common_state_dict", with_reordered_rules),
+        patch.object(mto, "restore_from_modelopt_state", side_effect=AssertionError),
+        pytest.raises(ValueError, match="differently"),
+    ):
+        restore_sharded_modelopt_state([create_model()], tmp_path)
     # Planned without singleton_local_shards, its weight keeps Megatron's own (unsuffixed) key.
     shared = target.decoder.layers[0].mlp.shared_experts
     fc1 = shared.sharded_state_dict("x.", metadata={"singleton_local_shards": False})
