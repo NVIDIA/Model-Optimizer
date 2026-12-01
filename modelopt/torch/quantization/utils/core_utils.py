@@ -443,7 +443,10 @@ def _get_fsdp2_mesh(module: nn.Module):
     pg = fsdp_state._fsdp_param_group
     if pg is None:
         return None
-    mesh_info = pg.post_forward_mesh_info if pg.is_sharded_post_forward else pg.mesh_info
+    # A root FSDP module has reshard_after_forward=False by default, so its
+    # post_forward_mesh_info is None; fall back to the sharding mesh (mesh_info),
+    # which is the same FSDP shard mesh (post_forward_mesh_info is only the reshard target).
+    mesh_info = pg.post_forward_mesh_info or pg.mesh_info
     return mesh_info.mesh if mesh_info is not None else None
 
 
@@ -517,7 +520,7 @@ def _set_parameter(module: nn.Module, name: str, value: nn.Parameter):
 
 @contextmanager
 def _fsdp2_unshard_context(fsdp_module: FSDPModule):
-    """Materialize either shard state and reshard on exit; preserve existing native full views."""
+    """Unshard an FSDP2 module without replacing individual DTensor parameters."""
     fsdp_param_group = fully_shard.state(fsdp_module)._fsdp_param_group
     if (
         _FSDP2_ACTIVE_PARAMS
@@ -531,7 +534,7 @@ def _fsdp2_unshard_context(fsdp_module: FSDPModule):
         )
     ):
         raise ValueError("Native FSDP2 unshard cannot overlap an active rollback window")
-    was_sharded = not fsdp_param_group.is_unsharded
+    was_sharded = fsdp_param_group.is_sharded
     if was_sharded:
         fsdp_module.unshard()
     try:
@@ -850,13 +853,9 @@ def _fsdp2_rollback_weight_access_context(module, root_model, names):
         ]
         state_groups = set(parameter_groups.values())
         temporary = {
-            id(
-                parameter._sharded_post_forward_param
-                if group.is_sharded_post_forward
-                else parameter.unsharded_param
-            )
+            id(parameter.unsharded_param)
             for group in state_groups
-            if group.is_sharded_post_forward or group.is_unsharded
+            if group.is_unsharded
             for parameter in group.fsdp_params
         }
         if temporary and any(id(parameter) in temporary for parameter in module.parameters()):

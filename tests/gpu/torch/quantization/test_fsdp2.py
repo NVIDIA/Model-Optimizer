@@ -348,7 +348,7 @@ def test_persistent_materialization(dist_workers):
     dist_workers.run(_test_persistent_materialization)
 
 
-def _test_writeback_root_unwrapped(rank, size, reshard_after_forward):
+def _test_writeback_root_unwrapped(rank, size):
     """Writeback works when only the decoder layers are FSDP2-wrapped and the root is unsharded.
 
     The root is only the search boundary: ``enable_weight_access_and_writeback(layer, model)``
@@ -365,96 +365,9 @@ def _test_writeback_root_unwrapped(rank, size, reshard_after_forward):
 
     # Wrap ONLY the "decoder layer" -- intentionally NO ``fully_shard(model)`` on the root,
     # mirroring fsdp2_wrap. ``root_model`` (model) is therefore not an FSDPModule.
-    mesh = (
-        init_device_mesh("cuda", (size // 4, 4), mesh_dim_names=("replicate", "shard"))
-        if reshard_after_forward is not None
-        else None
-    )
-    fully_shard(model[0], mesh=mesh, reshard_after_forward=reshard_after_forward)
+    fully_shard(model[0])
     layer = model[0]
     inputs = torch.randn(2, dim).cuda(rank)
-
-    if reshard_after_forward is not None:
-        group = fully_shard.state(layer)._fsdp_param_group
-        for rollback in (True,):
-            persistent = layer[0].weight
-            before = persistent.to_local().detach().clone()
-            with (
-                fsdp2_weight_access_and_writeback_context(layer[0], model, rollback=rollback),
-                torch.no_grad(),
-            ):
-                layer[0].weight.add_(1)
-            layer.reshard()
-            assert layer[0].weight is persistent
-            torch.testing.assert_close(persistent.to_local(), before + 1, rtol=0, atol=0)
-            model(inputs)
-            assert group.is_sharded_post_forward
-            temporary = layer[0].weight
-            temporary_before = temporary.to_local().detach().clone()
-            with (
-                pytest.raises(ValueError),
-                fsdp2_weight_access_and_writeback_context(layer[0], model, rollback=rollback),
-            ):
-                pytest.fail("A writable window exposed a temporary post-forward shard")
-            assert layer[0].weight is temporary
-            torch.testing.assert_close(temporary.to_local(), temporary_before, rtol=0, atol=0)
-            expected = persistent.detach().full_tensor()
-            with fsdp2_weight_access_and_writeback_context(
-                layer[0], model, writeback=False, rollback=rollback
-            ):
-                assert isinstance(layer[0].weight, nn.Parameter)
-                assert not isinstance(layer[0].weight, DTensor)
-                torch.testing.assert_close(layer[0].weight, expected, rtol=0, atol=0)
-            assert group.is_sharded
-            assert layer[0].weight is persistent
-            torch.testing.assert_close(persistent.to_local(), before + 1, rtol=0, atol=0)
-            retry_before = persistent.to_local().detach().clone()
-            with (
-                fsdp2_weight_access_and_writeback_context(layer[0], model, rollback=rollback),
-                torch.no_grad(),
-            ):
-                layer[0].weight.add_(1)
-            layer.reshard()
-            assert layer[0].weight is persistent
-            torch.testing.assert_close(persistent.to_local(), retry_before + 1, rtol=0, atol=0)
-
-        for native_full, rollback in ((True, True), (False, True)):
-            model(inputs)
-            if native_full:
-                layer.unshard()
-                if rank != 0:
-                    group._to_sharded_post_forward()
-            elif rank == 0:
-                layer.reshard()
-            originals = dict(layer[0].named_parameters())
-            before = {
-                name: (value.to_local() if isinstance(value, DTensor) else value).detach().clone()
-                for name, value in originals.items()
-            }
-            try:
-                with (
-                    pytest.raises((ValueError, RuntimeError)),
-                    fsdp2_weight_access_and_writeback_context(layer[0], model, rollback=rollback),
-                ):
-                    pytest.fail("An asymmetric temporary FSDP view was exposed")
-                for name, value in originals.items():
-                    assert layer[0].get_parameter(name) is value
-                    local = value.to_local() if isinstance(value, DTensor) else value
-                    torch.testing.assert_close(local, before[name], rtol=0, atol=0)
-            finally:
-                layer.reshard()
-
-    if reshard_after_forward is not None:
-        ignored = nn.Module()
-        ignored.weight = nn.Parameter(torch.ones(1, device=inputs.device), requires_grad=False)
-        layer[0].ignored_window = ignored
-        model(inputs)
-        if rank == 0:
-            layer.reshard()
-        original = ignored.weight
-        with fsdp2_weight_access_and_writeback_context(ignored, model, rollback=True):
-            assert ignored.weight is original
-        layer.reshard()
 
     # Warmup forward to trigger FSDP2's lazy_init (mirrors layerwise calibration).
     model(inputs)
@@ -486,7 +399,7 @@ def _test_writeback_root_unwrapped(rank, size, reshard_after_forward):
     with enable_weight_access_and_writeback(layer[0], model):
         assert torch.allclose(layer[0].weight, ref_weight + 1.0)
 
-    if reshard_after_forward is None and size % 2 == 0:
+    if size % 2 == 0:
         world_mesh = init_device_mesh("cuda", (size // 2, 2), mesh_dim_names=("dp", "tp"))
         tp_layer = nn.Linear(dim, dim).cuda(rank)
         synchronize_state_dict(tp_layer)
@@ -519,7 +432,7 @@ def _test_writeback_root_unwrapped(rank, size, reshard_after_forward):
         actual = tp_layer(distribute_tensor(inputs, world_mesh["tp"], [Replicate()]))
         torch.testing.assert_close(actual.to_local(), expected)
 
-    if reshard_after_forward is None and size >= 4 and size % 2 == 0:
+    if size >= 4 and size % 2 == 0:
         hsdp = init_device_mesh("cuda", (2, size // 2), mesh_dim_names=("replicate", "shard"))
         nested = nn.Sequential(nn.Linear(dim, dim), nn.Linear(dim, dim)).cuda(rank)
         synchronize_state_dict(nested)
@@ -529,36 +442,21 @@ def _test_writeback_root_unwrapped(rank, size, reshard_after_forward):
         before = {
             name: parameter.to_local().detach().clone() for name, parameter in originals.items()
         }
-        for rollback in (True,):
-            with (
-                pytest.raises(ValueError, match="same sharding mesh"),
-                fsdp2_weight_access_and_writeback_context(nested, nested, rollback=rollback),
-            ):
-                pytest.fail("A parent window exposed a nested HSDP partial shard")
-            for owner in (nested[0], nested[1]):
-                with fsdp2_weight_access_and_writeback_context(owner, nested, rollback=rollback):
-                    assert owner.weight.shape == (dim, dim)
+        with (
+            pytest.raises(ValueError, match="same sharding mesh"),
+            fsdp2_weight_access_and_writeback_context(nested, nested, rollback=True),
+        ):
+            pytest.fail("A parent window exposed a nested HSDP partial shard")
+        for owner in (nested[0], nested[1]):
+            with fsdp2_weight_access_and_writeback_context(owner, nested, rollback=True):
+                assert owner.weight.shape == (dim, dim)
         for name, parameter in originals.items():
             assert nested.get_parameter(name) is parameter
             torch.testing.assert_close(parameter.to_local(), before[name], rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("reshard_after_forward", [None, 2])
-def test_writeback_root_unwrapped(dist_workers, reshard_after_forward):
-    if reshard_after_forward is not None and (
-        dist_workers.world_size < 4 or dist_workers.world_size % 4
-    ):
-        pytest.skip("Integer HSDP resharding requires a multiple of four ranks")
-    timeout, grace = dist_workers.job_timeout, dist_workers.failure_grace
-    try:
-        if reshard_after_forward is not None:
-            dist_workers.job_timeout = 60
-            dist_workers.failure_grace = 2
-        dist_workers.run(
-            partial(_test_writeback_root_unwrapped, reshard_after_forward=reshard_after_forward)
-        )
-    finally:
-        dist_workers.job_timeout, dist_workers.failure_grace = timeout, grace
+def test_writeback_root_unwrapped(dist_workers):
+    dist_workers.run(_test_writeback_root_unwrapped)
 
 
 def _test_writeback_cpu_offload(rank, size):

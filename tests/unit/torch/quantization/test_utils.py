@@ -924,18 +924,17 @@ def _nested_fsdp_mesh_mismatch_job(rank, size, rollback, hsdp_prefix, _cuda_avai
             assert not isinstance(owner.weight, DTensor)
 
 
-@pytest.mark.parametrize("rollback", [True])
 @pytest.mark.parametrize("hsdp_prefix", [False, True])
-def test_writable_nested_fsdp_requires_same_sharding_mesh(cpu_dist_workers, rollback, hsdp_prefix):
+def test_writable_nested_fsdp_requires_same_sharding_mesh(cpu_dist_workers, hsdp_prefix):
     if hsdp_prefix:
         # Warm worker imports before bounding any mismatched-collective regression.
-        cpu_dist_workers.run(_nested_fsdp_mesh_mismatch_job, rollback, False)
+        cpu_dist_workers.run(_nested_fsdp_mesh_mismatch_job, True, False)
     timeout, grace = cpu_dist_workers.job_timeout, cpu_dist_workers.failure_grace
     try:
         if hsdp_prefix:
             cpu_dist_workers.job_timeout = 15
             cpu_dist_workers.failure_grace = 2
-        cpu_dist_workers.run(_nested_fsdp_mesh_mismatch_job, rollback, hsdp_prefix)
+        cpu_dist_workers.run(_nested_fsdp_mesh_mismatch_job, True, hsdp_prefix)
     finally:
         cpu_dist_workers.job_timeout, cpu_dist_workers.failure_grace = timeout, grace
 
