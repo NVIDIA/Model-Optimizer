@@ -1,29 +1,21 @@
 # NeMo Gym
 
-Details of the NeMo Gym path. The model onboarding, the run and its recovery are done by the Gym skills; this
-file only says where they cover a duty of this guidance and where they do not.
+The Gym skills run the evaluation; this file says which one covers each duty and holds the Gym facts this guidance
+needs that the Gym skills do not give. Names in brackets are the ones older Gym checkouts use.
 
-## Skills
+## Which Gym skill covers what
 
-`add-model-eval-config` (model onboarding), `run-and-babysit-eval` (submit, babysit, inspect, recover) and
-`nemo-gym-score-triage` (a score that does not match a reference, two runs that disagree, or whether a
-baseline-versus-candidate difference is real).
+| Duty | Gym skill |
+|---|---|
+| The model config: model card, sampling, parsers, context length; the output budget, repeats and score definition (the benchmark's); a quantized variant (the baseline's config plus the export's quantization fields, and the pairing tags `precision` and `pair_id`) | `nemo-gym-run-and-babysit-eval`, its reference `add-model-eval-config`, section 9 for a quantized variant (`add-model-eval-config`) |
+| Submit, babysit, inspect and recover; the health verdict and what counts as an evaluation fault; what may change in an evaluation; the MLflow delivery check | `nemo-gym-run-and-babysit-eval` (`run-and-babysit-eval`) |
+| Whether a difference is real or noise, whether two runs or a run and a published number are comparable, and why tasks fail | `nemo-gym-analyzing-results` (`nemo-gym-score-triage`) |
 
-## Health verdict and faults
+## Per-side counts for the comparison
 
-Take the tool's own verdict (`SUCCESS` with health `PASS`; its 2% limit counts evaluation-side faults). A wrong,
-truncated or empty answer, or a clean agent timeout, is the model's result and counts as zero; do not add a
-response-level invalidation of your own. `UNVERIFIED` means the run finished but some grading was not recorded:
-report the score as unverified.
-
-## Settings
-
-- **Model card reading:** `add-model-eval-config` (sampling, the reasoning switch, parsers, context length,
-  parallelism, the serving image). It does not cover ARM64 or non-standard GPU images.
-- **A quantized variant** is served with its baseline's config except for the fields the quantization requires
-  (`add-model-eval-config`, section 9, "A quantized variant"); the same skill accepts a deployment derived elsewhere.
-- **Output budget, repeats and the score definition** come from the benchmark's configuration.
-- **Investigating a baseline that does not match its published score:** `nemo-gym-score-triage`.
+Take them from the inspect's `gate_task`: response failures (`truncated`, `empty`, `malformed`), trial failures by
+cause (`timeout` among them), `repetition_stops` (the model's own loops, scored) and `trial_counts` (`unobserved`
+trials are unknown, not healthy).
 
 ## Which metric is the headline
 
@@ -39,8 +31,8 @@ A baseline and its candidate always use the same metric, so a delta is unaffecte
 
 ## Doom loops
 
-Gym counts `repetition_stops` (the model's own loops, scored). **To turn the detection on**, put the detector in the
-policy model's `sampling_overrides` (not `extra_body`, which only supplies defaults that a request can replace):
+**To turn the detection on**, put the detector in the policy model's `sampling_overrides` (not `extra_body`, which
+only supplies defaults that a request can replace):
 
 ```yaml
 policy_model.responses_api_models.vllm_model.sampling_overrides:
