@@ -47,7 +47,9 @@ minutes, or over an hour on a parallel filesystem, so set `HF_HOME` to local dis
 cache that already holds those datasets; the Hub login token moves with `HF_HOME`, so
 export `HF_TOKEN` too. AIPerf caches under `.cache/aiperf/datasets/` **relative to the
 current directory**: run every `aiperf` command from the directory used here. The first
-command below reuses a valid cache and resolves the dataset only when there is none.
+command below reuses a valid cache and resolves the dataset only when there is none. If it
+rejects an existing cache for unresolved rows, it keeps the file, so delete that `.jsonl`
+before retrying.
 
 ```bash
 python -c "from aiperf.dataset.loader.speed_bench_public import SpeedBenchPublicLoader as L; L.preflight_materialize(hf_subset='qualitative')"
