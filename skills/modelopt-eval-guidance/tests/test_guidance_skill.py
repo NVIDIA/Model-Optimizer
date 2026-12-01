@@ -159,7 +159,8 @@ def test_each_tool_has_a_reference_and_the_index_lists_it():
     names = {p.name for p in _TOOL_FILES}
     assert names == {"index.md", "gym.md"}  # the guidance covers the Gym path only
     index = _text(_GUIDANCE / "references/tools/index.md")
-    assert "gym.md" in index and "modelopt-evaluation" in index  # the default tool's runs use their own skills
+    # the default tool's runs use their own skills
+    assert "gym.md" in index and "modelopt-evaluation" in index
 
 
 def test_run_validity_leaves_the_fault_rule_to_the_tool():
