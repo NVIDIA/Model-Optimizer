@@ -229,12 +229,17 @@ def _iter_tensor_quantizers(module: nn.Module):
 
 
 def _has_per_weight_modules(model: nn.Module) -> bool:
-    """Whether a module of ``model`` converts to one opted into per-weight AutoQuantize search."""
+    """Whether a module of ``model`` is, or converts to, one opted into per-weight search."""
     return any(
-        getattr(
-            QuantModuleRegistry.get(type(module)), "_auto_quantize_per_weight_quantizers", False
+        getattr(module, "_auto_quantize_per_weight_quantizers", False)
+        # A converted module answers for itself; looking its class up again would derive a
+        # dynamic class from a dynamic class.
+        or (
+            not isinstance(module, QuantModule)
+            and getattr(
+                QuantModuleRegistry.get(type(module)), "_auto_quantize_per_weight_quantizers", False
+            )
         )
-        or getattr(module, "_auto_quantize_per_weight_quantizers", False)
         for module in model.modules()
     )
 
