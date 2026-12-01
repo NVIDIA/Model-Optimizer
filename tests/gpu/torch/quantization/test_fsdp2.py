@@ -444,6 +444,18 @@ def _test_writeback_root_unwrapped(rank, size, reshard_after_forward):
             finally:
                 layer.reshard()
 
+    if reshard_after_forward is not None:
+        ignored = nn.Module()
+        ignored.weight = nn.Parameter(torch.ones(1, device=inputs.device), requires_grad=False)
+        layer[0].ignored_window = ignored
+        model(inputs)
+        if rank == 0:
+            layer.reshard()
+        original = ignored.weight
+        with fsdp2_weight_access_and_writeback_context(ignored, model, rollback=True):
+            assert ignored.weight is original
+        layer.reshard()
+
     # Warmup forward to trigger FSDP2's lazy_init (mirrors layerwise calibration).
     model(inputs)
 

@@ -578,7 +578,7 @@ def _window_leaves_what_fsdp2_does_not_own_job(rank, size, failure_stage, _cuda_
     ep_mesh = init_device_mesh("cpu", (size,), mesh_dim_names=("ep",))
     dp_mesh = (
         init_device_mesh("cpu", (size, 1), mesh_dim_names=("replicate", "dp"))["dp"]
-        if failure_stage in ("singleton_body", "nested_same", "nested_disjoint")
+        if failure_stage in ("singleton_body", "nested_same", "nested_disjoint", "nested_default")
         else init_device_mesh("cpu", (size,), mesh_dim_names=("dp",))
     )
     layer = torch.nn.Module()
@@ -613,10 +613,12 @@ def _window_leaves_what_fsdp2_does_not_own_job(rank, size, failure_stage, _cuda_
     if failure_stage.startswith("nested_"):
         parameters = dict(layer.named_parameters())
         before = {name: value.to_local().detach().clone() for name, value in parameters.items()}
-        same = failure_stage == "nested_same"
+        same = failure_stage != "nested_disjoint"
         try:
             with (
-                fsdp2_weight_access_and_writeback_context(layer.dense, layer, rollback=True),
+                fsdp2_weight_access_and_writeback_context(
+                    layer.dense, layer, rollback=failure_stage != "nested_default"
+                ),
                 torch.no_grad(),
             ):
                 outer_weight = layer.dense.weight
@@ -855,6 +857,7 @@ def _window_leaves_what_fsdp2_does_not_own_job(rank, size, failure_stage, _cuda_
         "singleton_body",
         "nested_same",
         "nested_disjoint",
+        "nested_default",
         "rank0_entry",
         "rank0_discovery",
         "rank0_final_copy",
@@ -1011,6 +1014,21 @@ def test_parallel_layout_helpers(cpu_dist_workers):
 @mock.patch.object(torch.cuda, "is_available", return_value=False)
 def _fsdp2_registration_windows_job(rank, size, case, _cuda_available):
     mesh = init_device_mesh("cpu", (size,))
+    if case == "empty_parent":
+        model = torch.nn.Sequential(torch.nn.Linear(8, 8, bias=False))
+        fully_shard(model[0], mesh=mesh)
+        fully_shard(model, mesh=mesh)
+        assert fully_shard.state(model)._fsdp_param_group is None
+        original = model[0].weight
+        before = original.to_local().clone()
+        with (
+            fsdp2_weight_access_and_writeback_context(model, model, rollback=True),
+            torch.no_grad(),
+        ):
+            model[0].weight.add_(1)
+        assert model[0].weight is original
+        torch.testing.assert_close(original.to_local(), before + 1, rtol=0, atol=0)
+        return
     model = torch.nn.Module()
     model.first = torch.nn.Linear(8, 8, bias=False)
     model.second = torch.nn.Linear(8, 8, bias=False)
@@ -1030,6 +1048,20 @@ def _fsdp2_registration_windows_job(rank, size, case, _cuda_available):
             assert model.first.weight is model.alias.weight
             model.alias.weight.add_(1)
             raise RuntimeError("window failed")
+    elif case == "readonly_overlap":
+        with fsdp2_weight_access_and_writeback_context(model.first, model, rollback=True):
+            staged = model.first.weight
+            with (
+                pytest.raises(ValueError, match="overlap"),
+                fsdp2_weight_access_and_writeback_context(model.second, model, writeback=False),
+            ):
+                pytest.fail("Native unshard replaced an active rollback registration")
+            assert model.first.weight is staged
+            with fsdp2_weight_access_and_writeback_context(
+                model.independent, model, writeback=False
+            ):
+                assert not isinstance(model.independent[0].weight, DTensor)
+            assert model.first.weight is staged
     elif case == "sibling_native":
         model.branch = torch.nn.Sequential(model.independent[0])
         model.independent.unshard()
@@ -1050,6 +1082,8 @@ def _fsdp2_registration_windows_job(rank, size, case, _cuda_available):
     "case",
     [
         "tied_rollback",
+        "empty_parent",
+        "readonly_overlap",
         "sibling_native",
     ],
 )
