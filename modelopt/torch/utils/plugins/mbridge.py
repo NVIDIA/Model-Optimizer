@@ -73,6 +73,7 @@ register_allowed_target_prefix("modelopt.")
 __all__ = [
     "forget_megatron_checkpoint_layout",
     "get_language_model",
+    "is_language_model_only_checkpoint",
     "is_vlm_config",
     "load_mbridge_model_from_hf",
     "load_modelopt_megatron_checkpoint",
@@ -304,6 +305,14 @@ def _checkpoint_holds(model, megatron_path: str) -> tuple[str, tuple[bool, bool,
         )
 
     return checkpoint_path, dist.all_reduce(f"What {checkpoint_path} holds", holds, combine=alike)
+
+
+def is_language_model_only_checkpoint(model: list[MegatronModule], megatron_path: str) -> bool:
+    """Whether VLM ``model``'s checkpoint at ``megatron_path`` holds only its language model.
+
+    E.g. a QAD checkpoint from ``distill.py``. Agreed on every rank; reads checkpoint metadata only.
+    """
+    return _checkpoint_holds(model, megatron_path)[1][0]
 
 
 def _language_model_only(model: list[MegatronModule], checkpoint_keys: list[str]) -> bool:

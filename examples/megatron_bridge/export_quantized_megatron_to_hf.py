@@ -21,9 +21,10 @@ The process is as follows:
   3. Export the model to a HuggingFace (unified) checkpoint. Megatron-Bridge writes it at any
      TP / EP / PP when it provides ``AutoBridge.save_hf_pretrained_modelopt`` and can export every
      enabled quantizer (e.g. the KV-cache ones only since Megatron-Bridge #7057). Otherwise, and for
-     what it doesn't cover (GGML / IQ formats, --export_extra_modules, a VLM's language-model-only
-     QAD checkpoint), ModelOpt's Megatron exporter writes it at tensor_model_parallel_size=1: use
-     --pp_size and/or --ep_size to shard a large model, except GGML / IQ formats (TP=1 and PP=1).
+     what it doesn't cover (GGML / IQ formats, --export_extra_modules), ModelOpt's Megatron
+     exporter writes it at tensor_model_parallel_size=1: use --pp_size and/or --ep_size to shard a
+     large model, except GGML / IQ formats (TP=1 and PP=1). A VLM's language-model-only (QAD)
+     checkpoint is loaded over the HF weights, so its export carries the HF vision tower.
 
 Example usage to export an FP8 checkpoint produced by quantize.py:
 
@@ -82,6 +83,7 @@ from modelopt.torch.export.quantized_weight_export import get_quantized_weight_e
 from modelopt.torch.utils import print_args, print_rank_0
 from modelopt.torch.utils.mlflow import Tool, masked_args
 from modelopt.torch.utils.plugins.mbridge import (
+    is_language_model_only_checkpoint,
     is_vlm_config,
     load_mbridge_model_from_hf,
     load_modelopt_megatron_checkpoint,
@@ -271,18 +273,17 @@ def bridge_rejected_by_quantized_export(bridge) -> str | None:
 
 
 def bridge_export_unsupported(
-    bridge, model: list, args: argparse.Namespace, language_model_only: bool
+    bridge, model: list, args: argparse.Namespace
 ) -> tuple[str | None, bool]:
     """Why Megatron-Bridge's quantized export can't write this checkpoint, alike on every rank.
 
     Returns the reason (None if it can) and whether the checkpoint has GGML / IQ formats, which
     ModelOpt's Megatron exporter writes at TP=1 and PP=1 only. Megatron-Bridge's export needs
     ``AutoBridge.save_hf_pretrained_modelopt`` and doesn't cover GGML / IQ formats, extra modules
-    (EAGLE / Medusa / MTP), or a VLM's language-model-only checkpoint (it saves the in-memory
-    vision tower, which that checkpoint doesn't hold; ModelOpt's exporter copies it from the HF
-    source), or models whose bridge it rejects (see :func:`bridge_rejected_by_quantized_export`), and
-    packs fewer weight formats (see :func:`unexportable_weight`). Older Megatron-Bridge versions
-    also reject some quantizers (e.g. KV-cache ones).
+    (EAGLE / Medusa / MTP), or models whose bridge it rejects (see
+    :func:`bridge_rejected_by_quantized_export`), and packs fewer weight formats (see
+    :func:`unexportable_weight`). Older Megatron-Bridge versions also reject some quantizers (e.g.
+    KV-cache ones).
     """
     try:
         from megatron.bridge.models.conversion.modelopt_utils import check_exportable_quantizers
@@ -296,7 +297,6 @@ def bridge_export_unsupported(
                 check_exportable_quantizers is None
                 or not hasattr(bridge, "save_hf_pretrained_modelopt")
             ),
-            int(language_model_only),
             int(any(uses_iq_quantization(unwrap_model(chunk)) for chunk in model)),
             # Not scanned when ModelOpt's exporter is forced.
             int(
@@ -312,15 +312,13 @@ def bridge_export_unsupported(
     )
     if torch.distributed.is_initialized():
         torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.MAX)
-    no_writer, language_model_only, ggml, unexportable = (bool(flag) for flag in flags.tolist())
+    no_writer, ggml, unexportable = (bool(flag) for flag in flags.tolist())
     if args.modelopt_megatron_exporter:
         return "--modelopt_megatron_exporter", ggml
     if no_writer:
         return "this Megatron-Bridge has no save_hf_pretrained_modelopt", ggml
     if args.export_extra_modules:
         return "--export_extra_modules", ggml
-    if language_model_only:
-        return "a VLM's language-model-only checkpoint (e.g. from QAD)", ggml
     # The same model bridge on every rank.
     if (rejected := bridge_rejected_by_quantized_export(bridge)) is not None:
         return f"Megatron-Bridge's quantized export rejects {rejected}", ggml
@@ -337,15 +335,13 @@ def bridge_export_unsupported(
     return None, False
 
 
-def use_bridge_export(
-    bridge, model: list, args: argparse.Namespace, language_model_only: bool
-) -> bool:
+def use_bridge_export(bridge, model: list, args: argparse.Namespace) -> bool:
     """Whether Megatron-Bridge writes the unified export, else ModelOpt's Megatron exporter.
 
     Decided alike on every rank, which all raise if the exporter it falls to can't run at this
     parallelism (also when --modelopt_megatron_exporter or --export_extra_modules selects it).
     """
-    unsupported, ggml = bridge_export_unsupported(bridge, model, args, language_model_only)
+    unsupported, ggml = bridge_export_unsupported(bridge, model, args)
     if unsupported is None:
         return True
     if ggml and (args.tp_size != 1 or args.pp_size != 1):
@@ -427,6 +423,7 @@ def main(args: argparse.Namespace):
     if args.vllm_fakequant_export and args.export_extra_modules:
         raise ValueError("--export_extra_modules is not supported with --vllm_fakequant_export.")
 
+    is_vlm = is_vlm_config(args.local_checkpoint_path, trust_remote_code=trust_remote_code)
     # Build the model structure from HF
     bridge, _provider, model, _unwrapped_model, _tokenizer = load_mbridge_model_from_hf(
         hf_model_name_or_path=args.local_checkpoint_path,
@@ -446,26 +443,30 @@ def main(args: argparse.Namespace):
             "pipeline_dtype": torch.bfloat16,
         },
         init_model_parallel=True,
-        # The weights come from the Megatron checkpoint. Megatron-Bridge saves the whole in-memory
-        # model, and a VLM's QAD checkpoint holds only the language model, so load the HF vision
-        # tower first.
-        load_weights=args.vllm_fakequant_export
-        and is_vlm_config(args.local_checkpoint_path, trust_remote_code=trust_remote_code),
+        # The weights come from the Megatron checkpoint, loaded below (over the HF weights for a
+        # VLM's vLLM fake-quant export).
+        load_weights=args.vllm_fakequant_export and is_vlm,
     )
+    # Megatron-Bridge saves the whole in-memory model, and a VLM's QAD checkpoint holds only the
+    # language model: load the HF weights (with the vision tower) first, and the checkpoint over them.
+    if (
+        is_vlm
+        and not args.vllm_fakequant_export
+        and is_language_model_only_checkpoint(model, args.megatron_path)
+    ):
+        bridge.load_hf_weights(model, args.local_checkpoint_path)
 
     # Load the quantized checkpoint (with the correct layer spec) rather than reconstructing it from the checkpoint
     # config, which avoids the non-serializable layer-spec issue for MoE / Mamba models.
     print_rank_0(f"Loading quantized Megatron checkpoint from {args.megatron_path}...")
-    loaded = load_modelopt_megatron_checkpoint(model, args.megatron_path)
-    # Only a VLM's language-model-only checkpoint loads into other modules (``.language_model``).
-    language_model_only = loaded is not model
+    load_modelopt_megatron_checkpoint(model, args.megatron_path)
     unwrapped_model = unwrap_model(model[0])
     mtq.merge_quant_lora(unwrapped_model)
 
     if args.vllm_fakequant_export:
         print_rank_0(f"Exporting vLLM fake-quant checkpoint to {args.export_unified_hf_path}...")
         export_vllm_fakequant(bridge, model, args.export_unified_hf_path)
-    elif use_bridge_export(bridge, model, args, language_model_only):
+    elif use_bridge_export(bridge, model, args):
         export_bridge_hf(bridge, model, args)
     else:
         export_unified_hf(unwrapped_model, args, trust_remote_code)

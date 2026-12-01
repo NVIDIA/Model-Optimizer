@@ -64,7 +64,7 @@ def _rank_1_only(case, rank, size):
         "check_exportable_quantizers",
         side_effect=AssertionError("entered Megatron-Bridge's preflight"),
     ):
-        assert not export.use_bridge_export(bridge, [model], _args(), False)
+        assert not export.use_bridge_export(bridge, [model], _args())
 
 
 @pytest.mark.timeout(120)
@@ -84,7 +84,7 @@ def test_a_forced_modelopt_export_of_an_iq_checkpoint_needs_tp_and_pp_1():
         patch.object(export, "uses_iq_quantization", return_value=True),
         pytest.raises(ValueError, match="--tp_size 1 --pp_size 1"),
     ):
-        export.use_bridge_export(_Bridge(), [torch.nn.Linear(4, 4)], args, False)
+        export.use_bridge_export(_Bridge(), [torch.nn.Linear(4, 4)], args)
 
 
 def test_a_bridge_that_post_processes_exported_weights_falls_back_to_modelopt():
@@ -98,4 +98,4 @@ def test_a_bridge_that_post_processes_exported_weights_falls_back_to_modelopt():
     bridge = _Bridge()
     bridge._model_bridge = _PostProcessing()
     with patch.object(export, "unexportable_weight", return_value=None):
-        assert not export.use_bridge_export(bridge, [torch.nn.Linear(4, 4)], _args(), False)
+        assert not export.use_bridge_export(bridge, [torch.nn.Linear(4, 4)], _args())
