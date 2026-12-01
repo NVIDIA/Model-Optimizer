@@ -16,6 +16,7 @@
 """Support quantization for Transformer Engine layers."""
 
 import inspect
+import math
 import warnings
 
 import torch
@@ -108,6 +109,15 @@ class _QuantTELinear(_ParallelLinear):
 
     # Override the quantized linear function
     _quantized_linear_fn = te_quantized_linear_fn
+
+
+def _per_channel_amax_fits(quantizer: TensorQuantizer, weight: torch.Tensor) -> bool:
+    """Whether ``quantizer``'s per-channel amax (if any) has one entry per channel of ``weight``."""
+    amax, axis = getattr(quantizer, "_amax", None), quantizer.axis
+    if amax is None or axis is None or quantizer.block_sizes:
+        return True
+    axes = (axis,) if isinstance(axis, int) else axis
+    return amax.numel() == math.prod(weight.shape[a] for a in axes)
 
 
 # Register the public te.pytorch.GroupedLinear class
@@ -214,6 +224,14 @@ class _QuantTEGroupedLinear(_ParallelLinear):
                 if buffer.is_floating_point()
             ]
             try:
+                # The per-channel kernels index amax by channel unchecked, reading past a smaller
+                # one (e.g. saved at a larger TP size) into a device-side assert.
+                if not all(
+                    _per_channel_amax_fits(leaf, weight_i)
+                    for leaf in wq_i.modules()
+                    if isinstance(leaf, TensorQuantizer)
+                ):
+                    raise RuntimeError("amax size doesn't match the weight's channels")
                 with torch.no_grad():
                     for buffer, _ in held:
                         buffer.fill_(1)

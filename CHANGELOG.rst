@@ -76,6 +76,8 @@ Changelog
 *Megatron Framework (M-LM / M-Bridge)*
 
 - Preserve model-specific hybrid stacks when selecting MoE expert layouts in Megatron-Bridge, and reject grouped GEMM when a custom factory returns sequential experts. Custom built stack ``ModuleSpec`` values are now rejected; assign a named factory function instead.
+- Fix restoring a Megatron checkpoint of grouped MoE experts with per-channel weight quantizers (e.g. ``INT8_DEFAULT_CFG``, ``FP8_PER_CHANNEL_PER_TOKEN_CFG``) at another tensor-parallel size, which failed with a CUDA device-side assert or a checkpoint shape mismatch.
+- Fix a sparse gated (SwiGLU) MLP's ``linear_fc1`` weight mask loading on the wrong rows when a Megatron checkpoint is restored at another tensor-parallel size. Checkpoints saved by earlier versions still load as before, at the tensor-parallel size they were saved at.
 
 *Misc*
 

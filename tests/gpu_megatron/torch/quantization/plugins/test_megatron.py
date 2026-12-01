@@ -62,6 +62,7 @@ from megatron.core.parallel_state import (
     destroy_model_parallel,
     get_data_parallel_group,
     get_expert_model_parallel_rank,
+    get_expert_tensor_parallel_rank,
     get_pipeline_model_parallel_rank,
     get_tensor_model_parallel_group,
     get_tensor_model_parallel_rank,
@@ -91,6 +92,7 @@ from modelopt.torch.quantization.plugins.megatron import (
     _has_swiglu_rows,
     _initialize_grouped_weight_quantizer_state,
     _MegatronParallelLinear,
+    _MegatronTEGroupedColumnParallelLinear,
     _output_layer_extra_state_has_data,
     _output_layer_untied,
     _QuantMegatronMLP,
@@ -1156,8 +1158,19 @@ def test_te_grouped_vs_sequential_default_amax(dist_workers_size_1, quant_cfg):
     )
 
 
+def _per_channel_rows(linear, leaf, amax):
+    """A per-channel amax's global output channels (column-parallel ones split across expert TP)."""
+    if leaf.axis is None or leaf.block_sizes or amax.numel() == 1:
+        return 0
+    first = amax.shape[0] * get_expert_tensor_parallel_rank()
+    if not isinstance(linear, _MegatronTEGroupedColumnParallelLinear):
+        first = 0
+    rows = torch.arange(first, first + amax.shape[0], device=amax.device, dtype=amax.dtype)
+    return rows.view(-1, *[1] * (amax.dim() - 1)) / 1024
+
+
 def _set_te_grouped_weight_quantizer_state(model, ep_rank, num_local_experts):
-    """Give every local expert distinct quantizer state derived from its global index."""
+    """Give every local expert distinct quantizer state derived from its global index (and rows)."""
     for linear in model.modules():
         if not isinstance(linear, _QuantMegatronTEGroupedLinear):
             continue
@@ -1168,6 +1181,7 @@ def _set_te_grouped_weight_quantizer_state(model, ep_rank, num_local_experts):
                 amax = getattr(leaf, "_amax", None)
                 if amax is not None:
                     amax.fill_(1.0 + ep_rank * num_local_experts + local_expert_idx)
+                    amax.add_(_per_channel_rows(linear, leaf, amax))
                 global_amax = getattr(leaf, "_global_amax", None)
                 if global_amax is not None:
                     global_amax.fill_(1.0 + ep_rank * num_local_experts + local_expert_idx)
@@ -1187,7 +1201,8 @@ def _assert_te_grouped_weight_quantizer_state(model, expected_amax, expect_globa
                     "TEGrouped per-expert weight quantizer amax was not restored"
                 )
                 checked += 1
-                assert torch.equal(amax, torch.full_like(amax, expected_amax[local_expert_idx]))
+                expected = torch.full_like(amax, expected_amax[local_expert_idx])
+                assert torch.equal(amax, expected + _per_channel_rows(linear, leaf, amax))
                 global_amax = getattr(leaf, "_global_amax", None)
                 if expect_global_amax:
                     assert global_amax is not None, (
@@ -1337,6 +1352,9 @@ def _test_te_grouped_sharded_state_dict_reshard_helper(
         pytest.param(mtq.NVFP4_DEFAULT_CFG, False, 1, 1, 1, 2, id="nvfp4-ep-upsize"),
         pytest.param(mtq.NVFP4_DEFAULT_CFG, False, 1, 1, 2, 1, id="nvfp4-tp-upsize"),
         pytest.param(mtq.NVFP4_DEFAULT_CFG, False, 2, 1, 1, 1, id="nvfp4-tp-downsize"),
+        # Per-channel amax at a TP change: fewer rows than the weight's, then more.
+        pytest.param(mtq.INT8_DEFAULT_CFG, False, 2, 1, 1, 1, id="int8-tp-downsize"),
+        pytest.param(mtq.FP8_PER_CHANNEL_PER_TOKEN_CFG, False, 1, 1, 2, 1, id="fp8-pc-tp-upsize"),
         pytest.param(
             mtq.NVFP4_W4A4_WEIGHT_MSE_FP8_SWEEP_CFG,
             True,
