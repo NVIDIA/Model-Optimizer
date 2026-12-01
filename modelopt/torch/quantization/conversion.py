@@ -546,34 +546,36 @@ def _allows_subtree_walk(model: nn.Module) -> bool:
             return False
         children_dicts.add(id(children))
         if isinstance(module, (TensorQuantizer, SequentialQuantizer)):
+            if not of_modelopt:
+                return False
             calibrator = state.get("_calibrator")
-            written_dicts.update(map(id, (state, state.get("_buffers"), state.get("_parameters"))))
             if calibrator is not None:
-                written_dicts.add(id(_slot(calibrator, "__dict__")))
-            calibrator_kind = type(calibrator)
-            if id(calibrator_kind) not in calibrator_classes:
-                calibrator_classes[id(calibrator_kind)] = (
-                    calibrator_kind,
-                    _is_plain_calibrator_class(calibrator_kind),
-                )
-            if (
-                not of_modelopt
-                # Setting the calibrator's axis stores it in the calibrator's dict, and replacing
-                # the calibrator can drop it and what it holds, which runs a finalizer that a weak
-                # reference to any of them keeps.
-                or (
-                    calibrator is not None
-                    and (
-                        not calibrator_classes[id(calibrator_kind)][1]
-                        or not _is_plain_state(_slot(calibrator, "__dict__"))
-                        or weakref.getweakrefcount(calibrator)
-                        or _dropping_runs_code([_slot(calibrator, "__dict__")])
+                calibrator_kind = type(calibrator)
+                if id(calibrator_kind) not in calibrator_classes:
+                    calibrator_classes[id(calibrator_kind)] = (
+                        calibrator_kind,
+                        _is_plain_calibrator_class(calibrator_kind),
                     )
-                )
+                # Its class first, since reading its state runs a class's own __dict__. Setting
+                # the calibrator's axis stores it in that state, and replacing the calibrator can
+                # drop it and what it holds, which runs a finalizer that a weak reference to any of
+                # them keeps.
+                if not calibrator_classes[id(calibrator_kind)][1]:
+                    return False
+                calibrator_state = _slot(calibrator, "__dict__")
+                if (
+                    not _is_plain_state(calibrator_state)
+                    or weakref.getweakrefcount(calibrator)
+                    or _dropping_runs_code([calibrator_state])
+                ):
+                    return False
+                written_dicts.add(id(calibrator_state))
+            written_dicts.update(map(id, (state, state.get("_buffers"), state.get("_parameters"))))
+            if (
                 # Configuring it reads its state and overwrites settings, which drops their old
                 # values, as well as a buffer or parameter registered under a setting's name, or an
                 # amax a static block-scale quantizer recasts as it pins amax.
-                or _dropping_runs_code(
+                _dropping_runs_code(
                     [v for k, v in state.items() if k not in _UNSCANNED_QUANTIZER_STATE]
                 )
                 # A SequentialQuantizer configures its members, which it lists by index: a member

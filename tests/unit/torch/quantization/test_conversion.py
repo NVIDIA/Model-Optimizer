@@ -769,21 +769,25 @@ def test_set_quantizer_by_cfg_leaves_the_models_walk_open_when_configuring_raise
 
 @pytest.mark.usefixtures("check_at_the_first_named_entry")
 @pytest.mark.parametrize(
-    ("tree", "named", "wildcards"),
+    ("tree", "named", "wildcards", "first_applied"),
     [
         (
             "too-deep",
             ("weight_quantizer", "input_quantizer"),
             ("[w]eight_quantizer", "[i]nput_quantizer"),
+            (False, 8),  # disabled
         ),
         (
             "calibrator-state-as-children",
             ("0.weight_quantizer", "1.weight_quantizer"),
             ("[0].weight_quantizer", "[1].weight_quantizer"),
+            (True, 4),  # set to 4 bits
         ),
     ],
 )
-def test_set_quantizer_by_cfg_raises_where_the_full_walk_raises(tree, named, wildcards):
+def test_set_quantizer_by_cfg_raises_where_the_full_walk_raises(
+    tree, named, wildcards, first_applied
+):
     """Named entries raise where their wildcards do, after the same matches applied, when the full
     walk cannot finish: on a module tree too deep for named_modules, which recurses once a level, or
     on one whose children are a calibrator's state, which setting the axis writes a number into. The
@@ -824,7 +828,7 @@ def test_set_quantizer_by_cfg_raises_where_the_full_walk_raises(tree, named, wil
         return [(q.is_enabled, q.num_bits) for q in quantizers]
 
     walked = configured(*wildcards)
-    assert walked[1][0]  # the second entry never applied
+    assert walked == [first_applied, (True, 8)]  # the first entry applied, the second never did
     assert configured(*named) == walked
 
 
@@ -1532,6 +1536,33 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_callback_drops_an_i
 
     walked = configured(["[0].weight_quantizer", "[0].input_quantizer", "[1].weight_quantizer"])
     assert configured(["0.weight_quantizer", "0.input_quantizer", "1.weight_quantizer"]) == walked
+
+
+@pytest.mark.usefixtures("check_at_the_first_named_entry")
+def test_set_quantizer_by_cfg_reads_no_state_of_a_calibrator_of_the_callers_class():
+    """The check rejects a calibrator of the caller's class before reading its state, which runs
+    the class's own __dict__: a call that only toggles quantizers never reads it, as before."""
+    reads = []
+
+    class Recording(MaxCalibrator):
+        @property
+        def __dict__(self):
+            reads.append(self)
+            return super().__dict__
+
+    model = torch.nn.Sequential(torch.nn.Linear(4, 4))
+    model = mtq.quantize(model, _UNCALIBRATED_INT8_CFG)
+    model[0].weight_quantizer._calibrator = Recording()
+    reads.clear()
+    mtq.set_quantizer_by_cfg(
+        model,
+        [
+            {"quantizer_name": "0.weight_quantizer", "enable": False},
+            {"quantizer_name": "0.input_quantizer", "enable": False},
+        ],
+    )
+    assert not reads
+    assert not model[0].weight_quantizer.is_enabled
 
 
 @pytest.mark.usefixtures("check_at_the_first_named_entry")
