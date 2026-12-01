@@ -243,9 +243,12 @@ pretrained_model_patch_methods = [
     ("save_pretrained", _save_pretrained_with_checks),
 ]
 
-modeling_utils_patch_methods: list[tuple[str, Any]] = [
-    ("_load_state_dict_into_zero3_model", _load_params_and_buffers_into_zero3_model)
-]
+modeling_utils_patch_methods: list[tuple[str, Any]] = []
+if Version(transformers.__version__) < Version("5.23"):
+    # 5.23 broadcasts buffers itself; non-primary checkpoint tensors may now be meta.
+    modeling_utils_patch_methods.append(
+        ("_load_state_dict_into_zero3_model", _load_params_and_buffers_into_zero3_model)
+    )
 if Version(transformers.__version__) < Version("5.21"):
     # Installed once, for every save: per-save swaps of this global would race between threads.
     modeling_utils_patch_methods.append(("revert_weight_conversion", _revert_weight_conversion))
