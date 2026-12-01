@@ -14,11 +14,13 @@
 # limitations under the License.
 
 import copy
+import importlib.util
 import math
+import pickle
 import re
 import sys
 import types
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -51,6 +53,7 @@ from _test_utils.torch.quantization.quantize_common import (
     data_tensor_context_parallel_test_helper,
     verify_kv_cache_amax_sync,
 )
+from megatron.core import dist_checkpointing
 from megatron.core.models.common.language_module.language_module import LanguageModule
 from megatron.core.models.gpt import GPTModel
 from megatron.core.parallel_state import (
@@ -64,6 +67,7 @@ from megatron.core.transformer import MegatronModule, TransformerConfig
 from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.moe.experts import SequentialMLP, TEGroupedMLP
 from megatron.core.transformer.moe.router import TopKRouter
+from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
 
 import modelopt
 import modelopt.torch.opt as mto
@@ -300,6 +304,8 @@ def _gpt_model_provider(
     ep_size=1,
     etp_size=None,
     transformer_impl="local",
+    activation_func="squared_relu",
+    moe_shared_expert_intermediate_size=None,
     # Hybrid mamba MOE parameters
     is_hybrid=False,
     hybrid_layer_pattern=None,
@@ -335,13 +341,14 @@ def _gpt_model_provider(
                 num_layers=4,
                 ffn_hidden_size=None,
                 num_attention_heads=8,
-                activation_func="squared_relu",
+                activation_func=activation_func,
                 transformer_impl=transformer_impl,
                 hidden_size=hidden_size,
                 vocab_size=vocab_size,
                 use_cpu_initialization=meta_device,
                 num_moe_experts=num_moe_experts,
                 moe_grouped_gemm=moe_grouped_gemm,
+                moe_shared_expert_intermediate_size=moe_shared_expert_intermediate_size,
                 # MoE with TP requires sequence parallelism
                 sequence_parallel=tp_size > 1 and num_moe_experts is not None,
             )
@@ -946,20 +953,25 @@ def test_te_grouped_real_compile_weight_quantizer_loop(distributed_setup_size_1,
     destroy_model_parallel()
 
 
-def test_te_grouped_per_expert_quantizer_default(distributed_setup_size_1):
+def test_te_grouped_per_expert_quantizer_default(distributed_setup_size_1, tmp_path):
     """TEGroupedLinear installs a per-expert GroupedQuantizer (one quantizer per fused expert).
 
     Per-expert weight quantization is unconditional: every ``TEGroupedLinear`` gets a
-    ``GroupedQuantizer`` with ``num_gemms`` independent quantizers, not a single shared one.
+    ``GroupedQuantizer`` with ``num_gemms`` independent quantizers, not a single shared one. It
+    round-trips through ``mto.save()``/``mto.restore()`` into a fresh model.
     """
     initialize_for_megatron(seed=SEED)
-    model = _gpt_model_provider(
-        tp_size=1,
-        hidden_size=32,
-        moe_grouped_gemm=True,
-        transformer_impl="transformer_engine",
-        num_moe_experts=4,
-    )
+
+    def create_model():
+        return _gpt_model_provider(
+            tp_size=1,
+            hidden_size=32,
+            moe_grouped_gemm=True,
+            transformer_impl="transformer_engine",
+            num_moe_experts=4,
+        )
+
+    model = create_model()
     forward = get_forward(model)
     for module in model.modules():
         if isinstance(module, TopKRouter):
@@ -980,6 +992,32 @@ def test_te_grouped_per_expert_quantizer_default(distributed_setup_size_1):
             "TEGroupedLinear should install a per-expert GroupedQuantizer"
         )
         assert len(wq) == gl.num_gemms
+
+    # A regular state dict holds every local expert in one _extra_state (no _extra_state<i>).
+    expected = {k: v for k, v in model.state_dict().items() if k.endswith("_amax")}
+    assert any(".weight_quantizer.1." in k for k in expected)
+    mto.save(model, tmp_path / "model.pth")
+    actual = mto.restore(create_model(), tmp_path / "model.pth").state_dict()
+    for key, amax in expected.items():
+        assert torch.equal(actual[key], amax), key
+
+    # The restore's dry run reads no buffer the state dict hasn't filled (here a negative amax).
+    sequential = copy.deepcopy(mtq.INT8_DEFAULT_CFG)
+    for entry in sequential["quant_cfg"]:
+        if entry.get("quantizer_name") == "*weight_quantizer":
+            entry["cfg"] = [entry["cfg"], entry["cfg"]]
+    model = create_model()
+    mtq.quantize(model, sequential, get_forward(model))
+    linear = next(m.linear_fc1 for m in model.modules() if isinstance(m, TEGroupedMLP))
+    placeholders = [1.0, -1.0]
+    for stage, value in zip(linear.weight_quantizer[0], placeholders):
+        stage._amax.fill_(value)
+    linear.modelopt_post_restore()
+    torch.cuda.synchronize()
+    assert [stage._amax.unique().tolist() for stage in linear.weight_quantizer[0]] == [
+        [1.0],
+        [-1.0],
+    ]
 
     destroy_model_parallel()
 
@@ -1724,7 +1762,74 @@ def test_layerwise_calibrate_vlm_text_forward_loop(dist_workers_size_1, drive_wr
     dist_workers_size_1.run(partial(_test_layerwise_calibrate_vlm_text_forward_loop, drive_wrapper))
 
 
-def _test_ggml_payload_sharded_state_dict(tmp_path, preparation, grouped, rank, size):
+def _iq2_xs_config(preparation, sequential=False):
+    config = load_recipe("general/ptq/iq2_xs").quantize.model_dump()
+    if sequential:
+        # A list-valued cfg builds a one-member SequentialQuantizer around the GGML quantizer.
+        for entry in config["quant_cfg"]:
+            if entry.get("quantizer_name", "").endswith("weight_quantizer") and entry.get("cfg"):
+                entry["cfg"] = [entry["cfg"]]
+    if preparation == "gptq":
+        gptq = next(algo for algo in config["algorithm"] if algo["method"] == "gptq")
+        config["algorithm"] = {**gptq, "layerwise": {"enable": False}}
+    else:
+        config["algorithm"] = "max"
+    return config
+
+
+def _pinned(model, config=None):
+    """``model``, quantized with IQ2_XS's recipe (or ``config``) and its weights pinned."""
+    mtq.quantize(model, config or _iq2_xs_config("ptq"), get_forward(model))
+    mtq.initialize_qdq_weights(model)
+    return model
+
+
+def _save(path, model, modelopt_state=True):
+    path.mkdir(parents=True, exist_ok=True)
+    save_distributed_checkpoint(path, model)
+    if modelopt_state:
+        save_sharded_modelopt_state([model], path)
+
+
+def _pinned_effective_weights(model):
+    return {
+        name: quantizer(weight)
+        for name, module in model.named_modules()
+        if hasattr(module, "iter_weights_for_calibration")
+        for weight, quantizer in module.iter_weights_for_calibration()
+        if any(PINNED_PAYLOAD_PREFIX in n for n, _ in quantizer.named_buffers())
+    }
+
+
+def _assert_pins(model, expected):
+    """``model``'s pinned weights are the ``expected`` effective weights, no more, no fewer."""
+    restored = _pinned_effective_weights(model)
+    assert restored.keys() == expected.keys()
+    for name, weight in expected.items():
+        assert torch.equal(restored[name], weight), name
+
+
+@contextmanager
+def _replacing_extra_state(suffix, payload, ranks):
+    """On ``ranks``, load the extra state ending in ``suffix`` as ``payload`` bytes (None: none)."""
+    load = dist_checkpointing.load
+
+    def load_replacing(*args, **kwargs):
+        state = load(*args, **kwargs)
+        for key in [k for k in state if k.endswith(suffix)]:
+            if torch.distributed.get_rank() not in ranks:
+                continue
+            if payload is None:
+                del state[key]
+            else:
+                state[key] = torch.frombuffer(bytearray(payload), dtype=torch.uint8)
+        return state
+
+    with patch.object(dist_checkpointing, "load", load_replacing):
+        yield
+
+
+def _test_ggml_payload_sharded_state_dict(tmp_path, preparation, grouped, hidden_size, rank, size):
     initialize_for_megatron(
         tensor_model_parallel_size=size,
         expert_tensor_parallel_size=size if grouped else None,
@@ -1734,7 +1839,7 @@ def _test_ggml_payload_sharded_state_dict(tmp_path, preparation, grouped, rank, 
     def create_model(tp_size=size):
         return _gpt_model_provider(
             tp_size=tp_size,
-            hidden_size=512,
+            hidden_size=hidden_size,
             num_moe_experts=2 if grouped else None,
             moe_grouped_gemm=grouped,
             etp_size=tp_size if grouped else None,
@@ -1742,12 +1847,7 @@ def _test_ggml_payload_sharded_state_dict(tmp_path, preparation, grouped, rank, 
         )
 
     model_ref = create_model()
-    config = load_recipe("general/ptq/iq2_xs").quantize.model_dump()
-    if preparation == "gptq":
-        gptq = next(algo for algo in config["algorithm"] if algo["method"] == "gptq")
-        config["algorithm"] = {**gptq, "layerwise": {"enable": False}}
-    else:
-        config["algorithm"] = "max"
+    config = _iq2_xs_config(preparation)
     if grouped:
         for module in model_ref.modules():
             if isinstance(module, TopKRouter):
@@ -1841,13 +1941,420 @@ def _test_ggml_payload_sharded_state_dict(tmp_path, preparation, grouped, rank, 
 
 
 @pytest.mark.parametrize(
-    ("preparation", "grouped"), [("gptq", False), ("ptq", False), ("ptq", True)]
+    ("preparation", "grouped", "hidden_size"),
+    # 352 pads each TP=2 rank's 704 linear_fc2 input columns to whole 256-value blocks.
+    [("gptq", False, 512), ("ptq", False, 512), ("ptq", True, 512), ("ptq", False, 352)],
 )
-def test_ggml_payload_sharded_state_dict(dist_workers_size_2, tmp_path, preparation, grouped):
+def test_ggml_payload_sharded_state_dict(
+    dist_workers_size_2, tmp_path, preparation, grouped, hidden_size
+):
     """Dense/grouped scale pins and effective weights survive rank-local updates and reload."""
     dist_workers_size_2.run(
-        partial(_test_ggml_payload_sharded_state_dict, tmp_path, preparation, grouped)
+        partial(_test_ggml_payload_sharded_state_dict, tmp_path, preparation, grouped, hidden_size)
     )
+
+
+def _whole_pinned_effective_weights(model, size, gated):
+    """Each pinned weight's effective weight across the ``size`` TP ranks, as TP=1 holds it."""
+    whole = {}
+    for name, weight in _pinned_effective_weights(model).items():
+        shards = [torch.empty_like(weight) for _ in range(size)]
+        torch.distributed.all_gather(shards, weight, group=get_tensor_model_parallel_group())
+        if gated and name.endswith("linear_fc1"):
+            # Megatron restores a gated linear_fc1 as all gate rows, then all up rows.
+            shards = [shard.chunk(2)[i] for i in range(2) for shard in shards]
+        partition_dim = model.get_submodule(name).weight.partition_dim
+        whole[name] = torch.cat(shards, dim=partition_dim)
+    return whole
+
+
+def _test_ggml_payload_tp_reshard(
+    tmp_path, preparation, activation_func, moe, sequential, loader, rank, size
+):
+    def create_model(tp_size):
+        # MoE: sequential experts and a shared expert, whose gated linear_fc1 is not an MLP's.
+        return _gpt_model_provider(
+            tp_size=tp_size,
+            hidden_size=512,
+            activation_func=activation_func,
+            num_moe_experts=2 if moe else None,
+            etp_size=tp_size if moe else None,
+            moe_shared_expert_intermediate_size=512 if moe else None,
+        )
+
+    initialize_for_megatron(
+        tensor_model_parallel_size=size,
+        expert_tensor_parallel_size=size if moe else None,
+        seed=SEED,
+    )
+    source = create_model(size)
+    for module in source.modules():
+        if isinstance(module, TopKRouter):
+            module.topk = module.num_experts
+    mtq.quantize(source, _iq2_xs_config(preparation, sequential), get_forward(source))
+    if preparation == "ptq":
+        mtq.initialize_qdq_weights(source)
+    expected = _whole_pinned_effective_weights(source, size, gated=activation_func == "swiglu")
+    assert expected
+    _save(tmp_path, source)
+    torch.distributed.barrier()
+    del source
+    destroy_model_parallel()
+
+    initialize_for_megatron(
+        tensor_model_parallel_size=1, expert_tensor_parallel_size=1 if moe else None, seed=SEED
+    )
+    target = create_model(1)
+    if loader == "mbridge":
+        from modelopt.torch.utils.plugins.mbridge import load_modelopt_megatron_checkpoint
+
+        # As the export does: Megatron-Bridge's restore (its extra-state load is ModelOpt's), then
+        # the wrapper's own weight load.
+        (target,) = load_modelopt_megatron_checkpoint([target], str(tmp_path))
+    else:
+        restore_sharded_modelopt_state([target], tmp_path)
+        target = load_distributed_checkpoint(tmp_path, target)
+    assert not moe or any("shared_experts.linear_fc1" in name for name in expected)
+    _assert_pins(target, expected)
+
+
+@pytest.mark.parametrize(
+    ("preparation", "activation_func", "moe", "sequential", "loader"),
+    [
+        ("gptq", "squared_relu", False, False, "sharded"),
+        ("gptq", "swiglu", False, False, "sharded"),
+        ("ptq", "squared_relu", False, False, "sharded"),
+        ("ptq", "swiglu", False, False, "sharded"),
+        ("ptq", "swiglu", True, False, "sharded"),
+        ("ptq", "swiglu", False, True, "sharded"),
+        # Pinned row-parallel linear_fc2 and gated linear_fc1, through Megatron-Bridge's loader.
+        ("ptq", "swiglu", False, False, "mbridge"),
+    ],
+)
+def test_ggml_payload_tp_reshard(
+    dist_workers_size_2, tmp_path, preparation, activation_func, moe, sequential, loader
+):
+    """GGML pins and effective weights quantized at TP=2 reload at TP=1."""
+    if loader == "mbridge":
+        pytest.importorskip("megatron.bridge")
+    dist_workers_size_2.run(
+        partial(
+            _test_ggml_payload_tp_reshard,
+            tmp_path,
+            preparation,
+            activation_func,
+            moe,
+            sequential,
+            loader,
+        )
+    )
+
+
+@contextmanager
+def _quantizing_like_modelopt_0_48():
+    """Quantize as ModelOpt 0.48 did, which left MCore's SharedExpertMLP unconverted."""
+    quant_cls = QuantModuleRegistry._registry[SharedExpertMLP]
+    key = QuantModuleRegistry._key_registry[SharedExpertMLP]
+    QuantModuleRegistry.unregister(SharedExpertMLP)
+    try:
+        yield
+    finally:
+        QuantModuleRegistry.register({SharedExpertMLP: key})(quant_cls)
+
+
+def _test_shared_expert_checkpoint_from_before_its_registration(tmp_path, rank, size):
+    initialize_for_megatron(
+        tensor_model_parallel_size=size, expert_tensor_parallel_size=size, seed=SEED
+    )
+
+    def create_model():
+        # Grouped experts, as a typical MoE has: no MLP of the model's own is before the shared one.
+        return _gpt_model_provider(
+            tp_size=size,
+            hidden_size=256,
+            activation_func="swiglu",
+            num_moe_experts=2,
+            moe_grouped_gemm=True,
+            etp_size=size,
+            transformer_impl="transformer_engine",
+            moe_shared_expert_intermediate_size=256,
+        )
+
+    source = create_model()
+    config = copy.deepcopy(mtq.INT8_DEFAULT_CFG)
+    config["quant_cfg"].append({"quantizer_name": "*mlp.experts.*", "enable": False})
+    with _quantizing_like_modelopt_0_48():
+        mtq.quantize(source, config, get_forward(source))
+        # Grouped experts take no adapters.
+        mtq.enable_quant_lora(source, {"rank": 4, "target_modules": ["*shared_experts*"]})
+        with torch.no_grad():
+            for module in source.modules():
+                if hasattr(module, "lora_B"):
+                    module.lora_B.normal_()
+        _save(tmp_path, source)
+    expected = {n: p for n, p in source.named_parameters() if ".shared_experts." in n}
+    assert any(n.endswith("linear_fc1.lora_B") for n in expected)
+    target = create_model()
+    restore_sharded_modelopt_state([target], tmp_path)
+    assert isinstance(target.decoder.layers[0].mlp.shared_experts, DynamicModule)
+    target = load_distributed_checkpoint(tmp_path, target)
+    params = dict(target.named_parameters())
+    for name, param in expected.items():
+        assert torch.equal(params[name], param), name
+    # Planned without singleton_local_shards, its weight keeps Megatron's own (unsuffixed) key.
+    shared = target.decoder.layers[0].mlp.shared_experts
+    fc1 = shared.sharded_state_dict("x.", metadata={"singleton_local_shards": False})
+    built = fc1["x.linear_fc1.weight"].build()
+    assert {t.key for t in built} == {"x.linear_fc1.weight"}
+
+
+def test_shared_expert_checkpoint_from_before_its_registration(dist_workers_size_2, tmp_path):
+    """A checkpoint saved before SharedExpertMLP was registered (0.48) restores into it."""
+    dist_workers_size_2.run(
+        partial(_test_shared_expert_checkpoint_from_before_its_registration, tmp_path)
+    )
+
+
+# Each GGML reshard the restore rejects, and what its error says.
+_REJECTED = {
+    "padded_row_parallel": "can't be loaded at another",
+    "padded_to_aligned": "can't be loaded at another",
+    "grouped_experts": "can't be loaded at another",
+    "grouped_padded_fc2": "can't be loaded at another",
+    "grouped_aligned_fc2": "can't be loaded at another",
+    "mamba_in_proj": "by component",
+    "mamba_in_proj_mlm": "by component",
+    "dense_mlm": "doesn't say how",
+    "rotated_row_parallel": "rotate in different blocks",
+    "rotated_fixed_block": "2048-column rotation block",
+}
+
+
+def _test_ggml_payload_tp_reshard_rejected(tmp_path, case, rank, size):
+    grouped = case in ("grouped_experts", "grouped_padded_fc2", "grouped_aligned_fc2")
+    if case.startswith("mamba_in_proj") and not HAS_MAMBA:
+        pytest.skip("Mamba is not installed")
+    # Megatron-LM's own restore reaches the quantizer state of TE modules only.
+    mlm = case.endswith("_mlm")
+    transformer_impl = "transformer_engine" if grouped or mlm else "local"
+    # Padded linear_fc2 inputs: 352 at both TP sizes, 192 at TP=2 only, 64 the experts' at ETP=2.
+    hidden_size = {"padded_to_aligned": 192}.get(case, 352 if case.startswith("padded") else 512)
+    hidden_size = 64 if case.endswith("_fc2") else hidden_size
+    # Saved at TP=2 and loaded at TP=1, or the other way around, or at the same size.
+    save_tp, load_tp = (
+        (1, size) if case in ("grouped_aligned_fc2", "rotated_fixed_block") else (size, 1)
+    )
+
+    def create_model(tp_size):
+        if case.startswith("mamba_in_proj"):
+            # Megatron saves a Mamba in_proj's weight split into its components.
+            return get_mcore_hybrid_model(
+                tensor_model_parallel_size=tp_size,
+                num_layers=2,
+                hybrid_layer_pattern="MM",
+                hidden_size=hidden_size,
+                ffn_hidden_size=None,
+                skip_moe=True,
+                sequence_parallel=tp_size > 1,
+                **({"transformer_impl": transformer_impl} if mlm else {}),
+            ).cuda()
+        return _gpt_model_provider(
+            tp_size=tp_size,
+            hidden_size=hidden_size,
+            activation_func="squared_relu",
+            num_moe_experts=2 if grouped else None,
+            moe_grouped_gemm=grouped,
+            etp_size=tp_size if grouped else None,
+            transformer_impl=transformer_impl,
+        )
+
+    initialize_for_megatron(
+        tensor_model_parallel_size=save_tp,
+        expert_tensor_parallel_size=save_tp if grouped else None,
+        seed=SEED,
+    )
+    source = create_model(save_tp)
+    for module in source.modules():
+        if isinstance(module, TopKRouter):
+            module.topk = module.num_experts
+    config = _iq2_xs_config("ptq")
+    for entry in config["quant_cfg"]:
+        if entry.get("quantizer_name") != "*mlp*weight_quantizer":
+            continue
+        if case.endswith("_fc2"):
+            # Only the experts' linear_fc2: every pin then has a shape that fits the other ETP.
+            entry["quantizer_name"] = "*experts.linear_fc2.weight_quantizer"
+        elif case.startswith("mamba_in_proj"):
+            entry["quantizer_name"] = "*in_proj.weight_quantizer"
+        elif case == "rotated_fixed_block":
+            # A configured 2048-column block that TP=2's 1024 columns per rank can't hold.
+            entry["quantizer_name"] = "*mlp.linear_fc2.weight_quantizer"
+            entry["cfg"] = {
+                **entry["cfg"],
+                "rotate": {"enable": True, "mode": "rotate_back", "block_size": 2048},
+            }
+        elif case.startswith("rotated"):
+            # Rotated in the whole width of each rank's input columns: 1024 at TP=2, 2048 at TP=1.
+            entry["cfg"] = {**entry["cfg"], "rotate": {"enable": True, "mode": "rotate_back"}}
+    _save(tmp_path, _pinned(source, config))
+    torch.distributed.barrier()
+    del source
+    destroy_model_parallel()
+
+    initialize_for_megatron(
+        tensor_model_parallel_size=load_tp,
+        expert_tensor_parallel_size=load_tp if grouped else None,
+        seed=SEED,
+    )
+    target = create_model(load_tp)
+    # A rank whose own pins fit raises too, rather than enter the weight load alone.
+    error, match = NotImplementedError if grouped else ValueError, _REJECTED[case]
+    with pytest.raises(error if rank == 0 else (error, RuntimeError), match=match):
+        if mlm:
+            # Megatron-LM's own restore, which doesn't read the load plan.
+            from megatron.core.post_training.modelopt.checkpointing import (
+                restore_sharded_modelopt_state as restore_like_megatron_lm,
+            )
+
+            restore_like_megatron_lm([target], str(tmp_path))
+        else:
+            restore_sharded_modelopt_state([target], tmp_path)
+    if case in ("grouped_padded_fc2", "dense_mlm", "padded_to_aligned"):
+        # The rejected restore left the target converted, so a retry's restore would skip it: even
+        # with a valid checkpoint at this TP size, the retry and a weight load into it raise.
+        _save(tmp_path / "valid", _pinned(create_model(load_tp), config))
+        with pytest.raises(RuntimeError, match="partly restored"):
+            restore_sharded_modelopt_state([target], tmp_path / "valid")
+        with pytest.raises(RuntimeError, match="partly restored"):
+            load_distributed_checkpoint(tmp_path / "valid", target)
+        # Marked on one rank only (e.g. a pipeline stage without quantized linears isn't), every
+        # rank refuses before any enters the load, through ModelOpt's restore or Bridge loader.
+        loads = [restore_sharded_modelopt_state]
+        if importlib.util.find_spec("megatron.bridge"):
+            from modelopt.torch.utils.plugins import mbridge
+
+            loads.append(
+                lambda chunks, path: mbridge.load_modelopt_megatron_checkpoint(chunks, path)
+            )
+        for load in loads:
+            fresh = create_model(load_tp)
+            fresh._modelopt_partly_restored = rank == 0
+            with (
+                patch.object(dist_checkpointing, "load", side_effect=AssertionError),
+                pytest.raises(RuntimeError, match="partly restored"),
+            ):
+                load([fresh], str(tmp_path / "valid"))
+        # So does a chunk count other than one on one rank only (none, or a second one), which
+        # this restore doesn't take.
+        for count in (0, 2):
+            chunks = [create_model(load_tp) for _ in range(count if rank else 1)]
+            with (
+                patch.object(dist_checkpointing, "load", side_effect=AssertionError),
+                pytest.raises((ValueError, RuntimeError), match="exactly one model chunk"),
+            ):
+                restore_sharded_modelopt_state(chunks, tmp_path / "valid")
+
+
+@pytest.mark.parametrize("case", list(_REJECTED))
+def test_ggml_payload_tp_reshard_rejected(dist_workers_size_2, tmp_path, case):
+    """GGML pins that can't be loaded fail at restore instead of loading misplaced blocks."""
+    dist_workers_size_2.run(partial(_test_ggml_payload_tp_reshard_rejected, tmp_path, case))
+
+
+_PIN = f"{PINNED_PAYLOAD_PREFIX}iq2_xs"
+
+
+def _test_ggml_expert_pins_at_another_ep(tmp_path, save_ep, rank, size):
+    load_ep = size // save_ep
+    source_pin = f"{_PIN}_source"
+
+    def create_model(ep_size, pinned_sources=False):
+        model = _gpt_model_provider(
+            tp_size=1,
+            ep_size=ep_size,
+            num_moe_experts=4,
+            moe_grouped_gemm=True,
+            transformer_impl="transformer_engine",
+        )
+        for module in model.modules():
+            if isinstance(module, TopKRouter):
+                module.topk = module.num_experts
+        if pinned_sources is None:
+            return model
+        _pinned(model)
+        # Global experts 2 and 3 alone also pin a source fingerprint (their global index).
+        first = get_expert_model_parallel_rank() * (4 // ep_size)
+        for module in model.modules():
+            if isinstance(module, _QuantMegatronTEGroupedLinear) and pinned_sources:
+                for i, quantizer in enumerate(module.weight_quantizer):
+                    if first + i > 1:
+                        payload = getattr(quantizer, _PIN)
+                        source = torch.full((*payload.shape[:-1], 3), first + i, device="cuda")
+                        quantizer._set_buffer(source_pin, source)
+        return model
+
+    def sources(model):
+        first = get_expert_model_parallel_rank() * (4 // load_ep)
+        found = []
+        for module in model.modules():
+            if isinstance(module, _QuantMegatronTEGroupedLinear):
+                for i, quantizer in enumerate(module.weight_quantizer):
+                    source = getattr(quantizer, source_pin, None)
+                    found.append((first + i, None if source is None else source.unique().tolist()))
+        return found
+
+    initialize_for_megatron(expert_model_parallel_size=save_ep, seed=SEED)
+    source = create_model(save_ep, pinned_sources=True)
+    _save(tmp_path, source)
+    torch.distributed.barrier()
+    del source
+    destroy_model_parallel()
+
+    initialize_for_megatron(expert_model_parallel_size=load_ep, seed=SEED)
+    # Each expert restores the pins it was saved with, whichever EP rank saved it.
+    target = create_model(load_ep, pinned_sources=None)
+    restore_sharded_modelopt_state([target], tmp_path)
+    target = load_distributed_checkpoint(tmp_path, target)
+    found = sources(target)
+    assert found
+    assert all(source == (None if expert < 2 else [expert]) for expert, source in found), found
+    # A missing or foreign expert state on rank 0, first or not, raises on every rank; also through
+    # Megatron-Bridge's loader, whose restore loads the extra state through ModelOpt's.
+    cases = [(1, b"not ModelOpt's"), (1, None), (0, pickle.dumps({})), (0, None)]
+    runs = [(case, restore_sharded_modelopt_state) for case in cases]
+    if importlib.util.find_spec("megatron.bridge"):
+        from modelopt.torch.utils.plugins import mbridge
+
+        def bridge_restore(chunks, path):
+            with patch.object(
+                mbridge, "_load_model_weights_from_checkpoint", side_effect=AssertionError
+            ):
+                mbridge.load_modelopt_megatron_checkpoint(chunks, str(path))
+
+        runs.append((cases[1], bridge_restore))
+    for (expert, payload), restore in runs:
+        model = create_model(load_ep, pinned_sources=None)
+        suffix = f"linear_fc1._extra_state{expert or ''}"
+        with (
+            _replacing_extra_state(suffix, payload, {0}),
+            pytest.raises((ValueError, RuntimeError), match=f"local expert {expert}"),
+        ):
+            restore([model], tmp_path)
+    # A plan that fails on rank 0 only raises on every rank before any enters the checkpoint's load.
+    model = create_model(load_ep, pinned_sources=None)
+    with (
+        patch.object(model, "sharded_state_dict", side_effect=RuntimeError("no plan"))
+        if rank == 0
+        else nullcontext(),
+        pytest.raises(RuntimeError, match="no plan"),
+    ):
+        restore_sharded_modelopt_state([model], tmp_path)
+
+
+@pytest.mark.parametrize("save_ep", [1, 2])
+def test_ggml_expert_pins_at_another_ep(dist_workers_size_2, tmp_path, save_ep):
+    """Grouped experts restored at another EP size restore each expert's own GGML pins."""
+    dist_workers_size_2.run(partial(_test_ggml_expert_pins_at_another_ep, tmp_path, save_ep))
 
 
 @pytest.mark.parametrize("ep_size", [1, 2])
@@ -2295,7 +2802,7 @@ def test_registered_megatron_quant_modules_checkpoint_quantizer_state():
     without a class-level ``get/set_extra_state`` silently drops its amax from checkpoints (as
     DSAttention did). Containers whose child linears hold all quantizers are exempt.
     """
-    containers = {MLP, SequentialMLP, TEGroupedMLP}
+    containers = {MLP, SharedExpertMLP, SequentialMLP, TEGroupedMLP}
     base = torch.nn.Module
     missing = []
     for cls, quant_cls in QuantModuleRegistry._registry.items():

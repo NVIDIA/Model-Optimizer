@@ -16,11 +16,13 @@
 """Support quantization for megatron linear layers."""
 
 import ast
+import importlib
 import inspect
+import io
 import re
 import textwrap
 import types
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from functools import cache, partial
 from typing import Any
 
@@ -28,6 +30,7 @@ import megatron.core.parallel_state as mcore_parallel
 import megatron.core.tensor_parallel.layers as megatron_parallel
 import megatron.core.transformer.mlp as megatron_mlp
 import megatron.core.transformer.moe.experts as megatron_moe
+import megatron.core.transformer.moe.shared_experts as megatron_shared_experts
 import torch
 from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
 from megatron.core.extensions.transformer_engine import (
@@ -53,12 +56,18 @@ from modelopt.torch.opt.plugins.megatron import (
     ensure_metadata_has_dp_cp_group,
     register_modelopt_extra_state_callbacks,
 )
-from modelopt.torch.utils import warn_rank_0
+from modelopt.torch.utils import safe_load, warn_rank_0
 from modelopt.torch.utils.distributed import ParallelState
 
 from ..algorithms import AutoQuantizeGradientSearcher
 from ..conversion import maybe_promote_nvfp4_static_quantizer
-from ..ggml.common import PINNED_IMPORTANCE_PREFIX, PINNED_PAYLOAD_PREFIX
+from ..ggml.common import (
+    PINNED_IMPORTANCE_PREFIX,
+    PINNED_PAYLOAD_PREFIX,
+    check_pin_blocks,
+    pins_fit,
+    resize_pins,
+)
 from ..nn import (
     GroupedQuantizer,
     QuantModule,
@@ -87,6 +96,19 @@ try:
     HAS_GDN = True
 except ImportError:
     HAS_GDN = False
+
+
+def _in_proj_split_mixers() -> tuple[type, ...]:
+    """The Megatron mixers that save their ``in_proj`` weight split by component."""
+    mixers = []
+    for module, name in [
+        ("megatron.core.ssm.mamba_mixer", "MambaMixer"),
+        ("megatron.core.ssm.gated_delta_net.common", "_GDNBase"),
+        ("megatron.core.ssm.gated_delta_product", "GatedDeltaProductMixer"),
+    ]:
+        with suppress(ImportError, AttributeError):
+            mixers.append(getattr(importlib.import_module(module), name))
+    return tuple(mixers)
 
 
 __all__ = []
@@ -484,7 +506,13 @@ def megatron_replace_quant_module_hook(model: torch.nn.Module):
             if isinstance(module, Attention):
                 _configure_attention_for_kv_cache_quant(module)
 
+    in_proj_split_mixers = _in_proj_split_mixers()
     for name, module in model.named_modules():
+        if isinstance(module, in_proj_split_mixers) and hasattr(module, "in_proj"):
+            # Known before any restore reads the load plan (Megatron-LM's doesn't): see
+            # _MegatronParallelLinear._check_pin_reshard.
+            # Before conversion, so not through modelopt_note_weight_sharding.
+            module.in_proj._modelopt_weight_factory = True
         if isinstance(module, MegatronModule):
             if "vision_model" not in name:
                 # We only enable hetereogenous_dist_checkpoint for language model, vision model is not quantized
@@ -527,6 +555,63 @@ class _MegatronParallelLinear(_ParallelLinear):
 
         super()._setup()
 
+    def _check_pin_reshard(self, leaves) -> bool:
+        """Whether ``leaves``' GGML pins were saved at another TP size; raise if they'd load misplaced.
+
+        ``leaves`` pairs each weight with its quantizer.
+        """
+        unfit = [
+            (weight, quantizer) for weight, quantizer in leaves if not pins_fit(quantizer, weight)
+        ]
+        if not unfit:
+            return False
+        if isinstance(self.weight_quantizer, GroupedQuantizer):
+            raise NotImplementedError(
+                "GGML pins of grouped experts can't be loaded at another expert "
+                "tensor-parallel size. Load the checkpoint at the size it was saved at."
+            )
+        gated_fc1 = getattr(self, "_modelopt_gated_fc1", False)
+        # Pins are sharded plainly, or like a gated linear_fc1's weight; not like one Megatron
+        # splits by component (e.g. a Mamba or GatedDeltaNet in_proj).
+        weight_factory = getattr(self, "_modelopt_weight_factory", None)
+        if weight_factory and not gated_fc1:
+            raise ValueError(
+                "GGML pins can't be loaded at another tensor-parallel size here: Megatron shards "
+                "this layer's weight by component. Load the checkpoint at the tensor-parallel "
+                "size it was saved at."
+            )
+        if weight_factory is None and not gated_fc1:
+            # Set by ModelOpt's restore from the load plan; another restore (e.g. Megatron-LM's)
+            # doesn't say how Megatron shards the weight.
+            raise ValueError(
+                "GGML pins can't be loaded at another tensor-parallel size through this restore, "
+                "which doesn't say how Megatron shards this layer's weight. Restore with ModelOpt's "
+                "restore_sharded_modelopt_state, or at the tensor-parallel size the checkpoint was "
+                "saved at."
+            )
+        for weight, quantizer in unfit:
+            check_pin_blocks(quantizer, weight, sharded_blocks=self._is_row_parallel)
+        return True
+
+    def modelopt_post_restore(self, prefix: str = ""):
+        # GGML pins are restored at the saved shard's shape; the sharded load fills this rank's.
+        leaves = [
+            (weight, leaf)
+            for weight, quantizer in self.iter_weights_for_calibration()
+            for leaf in quantizer.modules()
+            if isinstance(leaf, TensorQuantizer)
+        ]
+        try:
+            reshard = self._check_pin_reshard(leaves)
+        except Exception:
+            # Converted already, whichever restore this is: refuse to plan a load (see below).
+            self._modelopt_partly_restored = True
+            raise
+        if reshard:
+            for weight, leaf in leaves:
+                resize_pins(leaf, weight)
+        super().modelopt_post_restore(prefix=prefix)
+
     def _process_quantizer_amax(self, k, v, quantizer_state_dict):
         if v.ndim == 4:
             quantizer_state_dict[k] = v.squeeze(1).squeeze(-1)
@@ -551,7 +636,16 @@ class _MegatronParallelLinear(_ParallelLinear):
         """
         return False
 
+    def _refuse_partly_restored(self):
+        """Raise if a restore into this module failed partway (a retry's restore would skip it)."""
+        if getattr(self, "_modelopt_partly_restored", False):
+            raise RuntimeError(
+                "A ModelOpt restore into this model failed after converting it, leaving it partly "
+                "restored: build the model again before restoring or loading."
+            )
+
     def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
+        self._refuse_partly_restored()
         # Ensure metadata has dp_cp_group to avoid None subscript errors
         metadata = ensure_metadata_has_dp_cp_group(metadata)
 
@@ -596,6 +690,10 @@ class _MegatronParallelLinear(_ParallelLinear):
             name = k.split(prefix)[-1] if prefix else k
             state_dict[k] = state_dict[k].view_as(self.state_dict()[name])
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+    def modelopt_note_weight_sharding(self, by_factory: bool):
+        """Note whether Megatron shards this layer's weight through a factory (e.g. by component)."""
+        self._modelopt_weight_factory = by_factory
 
 
 @QuantModuleRegistry.register(
@@ -678,14 +776,49 @@ class _MegatronRowParallelLinear(_MegatronParallelLinear):
         return shard_axis_dict
 
 
-@QuantModuleRegistry.register({megatron_mlp.MLP: "megatron_MegatronMLP"})
+@QuantModuleRegistry.register(
+    {
+        megatron_mlp.MLP: "megatron_MegatronMLP",
+        # Its own forward keeps it from matching the MLP registration; its linear_fc1 is gated too.
+        megatron_shared_experts.SharedExpertMLP: "megatron_SharedExpertMLP",
+    }
+)
 class _QuantMegatronMLP(_MegatronMLP):
     """Module to support special handling of `linear_fc1` in `sharded_state_dict()` of MCore `MLP`."""
 
     _modelopt_state_keys = [
         r"weight_quantizer\.(\d+\.)*_amax$",
         r"weight_quantizer\.(\d+\.)*_scale$",
+        # GGML pins have the weight's rows, so a gated linear_fc1's split into gate and up rows too.
+        rf".*weight_quantizer\.(\d+\.)*{PINNED_PAYLOAD_PREFIX}\w+$",
     ]
+
+    @property
+    def _quantized_fc1(self):
+        """The quantized linear_fc1, also when an adapter wraps it (e.g. Megatron-Bridge's LoRA)."""
+        return getattr(self.linear_fc1, "to_wrap", self.linear_fc1)
+
+    def _setup(self):
+        super()._setup()
+        # Its pins are sharded like its weight, so they can load at another TP size.
+        self._quantized_fc1._modelopt_gated_fc1 = self.config.gated_linear_unit
+
+    def _is_swiglu_state(self, key, sharded_tensor) -> bool:
+        # A shared expert is registered for its pins: its other state (e.g. LoRA's B) keeps the
+        # layout it was saved in before.
+        if PINNED_PAYLOAD_PREFIX not in key and isinstance(
+            self, megatron_shared_experts.SharedExpertMLP
+        ):
+            return False
+        return super()._is_swiglu_state(key, sharded_tensor)
+
+    def _forces_singleton_local_shards(self) -> bool:
+        # A shared expert plans its other state as unconverted, with the caller's setting.
+        return not isinstance(self, megatron_shared_experts.SharedExpertMLP)
+
+    def _has_own_swiglu_keys(self, key) -> bool:
+        # Pins always take their own gate and up keys, whatever the caller's singleton_local_shards.
+        return PINNED_PAYLOAD_PREFIX in key
 
 
 class _RealQuantMegatronParallelLinear(RealQuantLinear):
@@ -882,10 +1015,67 @@ class _QuantTELayerNormColumnParallelLinear(_QuantTELayerNormLinear, _MegatronCo
     pass
 
 
+_EXPERT_QUANTIZER = re.compile(r"weight_quantizer\.(\d+)(?=\.|$)")
+
+
 # Quantized subclasses to support TEGroupedLinear quantization
 class _QuantMegatronTEGroupedLinear(_QuantTEGroupedLinear, _MegatronParallelLinear):
     def modelopt_post_load_extra_state(self):
         _initialize_grouped_weight_quantizer_state(self)
+
+    def _held_experts_state(self, extra_states: list) -> dict | None:
+        """The extra state of this rank's experts, each expert's from the EP rank that saved it.
+
+        ``extra_states[i]`` is the extra state Megatron saved with local expert ``i``: that of the
+        linear on the EP rank that held it, whose expert indices differ at another EP size. None if
+        they aren't ModelOpt's.
+        """
+        decoded: dict = {}
+        states: list[dict | None] = []
+        for extra_state in extra_states:
+            payload = (
+                extra_state.detach().cpu().numpy().tobytes()
+                if isinstance(extra_state, torch.Tensor)
+                else b""
+            )
+            state = None
+            # ModelOpt saves its extra state with torch.save (a zip).
+            if payload.startswith(b"PK"):
+                if payload not in decoded:
+                    decoded[payload] = safe_load(payload)
+                saved = decoded[payload].get("modelopt_quantizer_state") or {}
+                if any(_EXPERT_QUANTIZER.match(name) for name in saved):
+                    state = decoded[payload]
+            states.append(state)
+        if all(state is None for state in states):
+            # Not ModelOpt's grouped experts' state (e.g. native, or from before it was per
+            # expert): the module's own extra state applies.
+            return None
+        # Every expert's must then be ModelOpt's, whichever comes first: another one would leave
+        # that expert with another's pins.
+        for i, state in enumerate(states):
+            if state is None:
+                raise ValueError(
+                    f"This checkpoint's extra state for local expert {i} of a grouped linear is "
+                    "missing or isn't ModelOpt's per-expert quantizer state, so its GGML pins can't "
+                    "be restored."
+                )
+        held = [state for state in states if state is not None]
+        first_expert = get_pg_rank(self._expert_parallel_groups()[0]) * self.num_gemms
+        quantizer_state = {
+            name: substate
+            for name, substate in (held[0].get("modelopt_quantizer_state") or {}).items()
+            if not _EXPERT_QUANTIZER.match(name)
+        }
+        for i, state in enumerate(held):
+            saved = state.get("modelopt_quantizer_state") or {}
+            experts = {m[1] for name in saved if (m := _EXPERT_QUANTIZER.match(name))}
+            # Every EP rank holds as many experts.
+            expert = str((first_expert + i) % len(experts))
+            for name, substate in saved.items():
+                if (m := _EXPERT_QUANTIZER.match(name)) and m[1] == expert:
+                    quantizer_state[f"weight_quantizer.{i}{name[m.end() :]}"] = substate
+        return {**held[0], "modelopt_quantizer_state": quantizer_state}
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         # _sharded_state_dict_grouped adds _extra_state{gemm_idx} for gemm_idx:[1, num_gemms] in
@@ -897,6 +1087,28 @@ class _QuantMegatronTEGroupedLinear(_QuantTEGroupedLinear, _MegatronParallelLine
             for k, v in state_dict.items()
             if not any(k.endswith(f"_extra_state{num}") for num in range(1, self.num_gemms))
         }
+        # In the sharded extra-state restore (e.g. at another EP size), each expert takes the state
+        # it was saved with (``_extra_state<i>``), which its plan requests for every local expert.
+        # mto.restore()'s state dict has one _extra_state for all of them.
+        entries = [state_dict.get(f"{prefix}_extra_state{i or ''}") for i in range(self.num_gemms)]
+        if getattr(self, "_modelopt_sharded_extra_state_restore", False) and any(
+            entry is not None for entry in entries
+        ):
+            # Every local expert's entry, expert 0's too.
+            missing = [i for i, entry in enumerate(entries) if entry is None]
+            if missing:
+                raise ValueError(
+                    f"This checkpoint has no extra state for local expert "
+                    f"{', '.join(map(str, missing))} of a grouped linear, so its quantizer state "
+                    "(e.g. GGML pins) can't be restored."
+                )
+            state = self._held_experts_state(entries)
+            if state is not None:
+                buffer = io.BytesIO()
+                torch.save(state, buffer)
+                filtered_state_dict[f"{prefix}_extra_state"] = torch.frombuffer(
+                    bytearray(buffer.getvalue()), dtype=torch.uint8
+                )
         return super()._load_from_state_dict(filtered_state_dict, prefix, *args, **kwargs)
 
     def _process_quantizer_amax(self, k, v, quantizer_state_dict):
@@ -930,6 +1142,7 @@ class _QuantMegatronTEGroupedLinear(_QuantTEGroupedLinear, _MegatronParallelLine
         persist and reshard to any EP. Shared, whole-linear quantizer buffers (e.g.
         ``input_quantizer``) keep the plain replicated path.
         """
+        self._refuse_partly_restored()
         metadata = ensure_metadata_has_dp_cp_group(metadata)
         singleton_local_shards = bool((metadata or {}).get("singleton_local_shards", False))
 
