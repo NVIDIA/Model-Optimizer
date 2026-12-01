@@ -17,6 +17,7 @@
 
 import copy
 import json
+import os
 from collections import deque
 from types import SimpleNamespace
 
@@ -1494,7 +1495,7 @@ def test_resolve_checkpoint_dir_keeps_each_entrys_base():
     updated, resolved = resolve_checkpoint_dir({"algorithm": algorithm}, "/m/Model")
 
     theirs, ours = (b["checkpoint_dir"] for b in _blocks(updated))
-    assert theirs.startswith("/theirs/") and ours.startswith("/ours/")
+    assert os.path.dirname(theirs) == "/theirs" and os.path.dirname(ours) == "/ours"
     assert theirs != ours
     # The exporting pass owns the path the caller reports.
     assert resolved == ours
