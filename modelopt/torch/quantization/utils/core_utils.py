@@ -783,7 +783,6 @@ def _fsdp2_weight_access_and_writeback_context(module, root_model, writeback, na
         ):
             raise ValueError("Read-only FSDP2 unshard cannot overlap an active writable window")
 
-
         with _fsdp2_unshard_context(fsdp_module):
             yield
         return
@@ -1175,7 +1174,7 @@ def _enable_weight_access_and_writeback(module, root_model, names, writeback, *,
     ):
         # HF transformers TP sharded linear layer
         context = module.enable_weight_access_and_writeback()
-    elif any(hasattr(child, "_hf_hook") for child in module.modules()):
+    elif has_accelerate_offload(module, include_suspended=True):
         from ..plugins.accelerate import weight_access_and_writeback_context
 
         accelerate_access = True
@@ -1215,21 +1214,41 @@ def requires_weight_materialization(module, root_model, names: "ModuleNames | No
     hook = getattr(module, "_hf_hook", None)
     if hook is None:
         return False
-    from ..plugins.accelerate import _get_offload_hook
-
-    return _get_offload_hook(hook) is not None
+    return _get_accelerate_offload_hook(hook) is not None
 
 
-def has_accelerate_offload(module: nn.Module) -> bool:
-    """Return True if any module in ``module`` has a CPU- or disk-offload accelerate hook."""
+def _get_accelerate_offload_hook(hook, *, include_suspended=False):
+    if hook is None:
+        return None
+    # Detect hooks without importing the optional ModelOpt/Hugging Face integration.
+    from accelerate.hooks import AlignDevicesHook, SequentialHook
+
+    if (
+        isinstance(hook, AlignDevicesHook)
+        and (hook.offload or (include_suspended and hasattr(hook, "original_devices")))
+        and hook.weights_map is not None
+    ):
+        return hook
+    elif isinstance(hook, SequentialHook):
+        for h in hook.hooks:
+            align_hook = _get_accelerate_offload_hook(h, include_suspended=include_suspended)
+            if align_hook is not None:
+                return align_hook
+    return None
+
+
+def has_accelerate_offload(module: nn.Module, *, include_suspended: bool = False) -> bool:
+    """Detect offload owners, optionally including hooks suspended by an outer window."""
     try:
-        from ..plugins.accelerate import _get_offload_hook
+        return any(
+            _get_accelerate_offload_hook(
+                getattr(child, "_hf_hook", None), include_suspended=include_suspended
+            )
+            is not None
+            for child in module.modules()
+        )
     except ImportError:
         return False
-
-    return any(
-        _get_offload_hook(getattr(m, "_hf_hook", None)) is not None for m in module.modules()
-    )
 
 
 @contextmanager

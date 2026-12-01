@@ -38,12 +38,13 @@ try:
     from accelerate.hooks import AlignDevicesHook, ModelHook, add_hook_to_module
     from accelerate.utils import set_module_tensor_to_device
 
-    from modelopt.torch.quantization.plugins import accelerate as accelerate_plugin
-    from modelopt.torch.quantization.plugins.accelerate import (
-        weight_access_and_writeback_context as offload_weight_access,
-    )
 except ImportError:
     pytest.skip("accelerate not available", allow_module_level=True)
+
+from modelopt.torch.quantization.plugins import accelerate as accelerate_plugin
+from modelopt.torch.quantization.plugins.accelerate import (
+    weight_access_and_writeback_context as offload_weight_access,
+)
 
 
 def test_linear_with_accelerate_monkey_patched_forward():
@@ -688,6 +689,7 @@ def test_weight_access_failed_rollback_can_retry_before_becoming_idempotent(
         ("external_dict", "read_only"),
         ("resident_storage", "late_alias"),
         ("resident_storage", "nested_receipt"),
+        ("onload_alias", "write"),
         ("shared_mapping", "rejected_entry"),
         ("shared_storage", "rejected_mapping"),
         ("same_owner", "empty_mapping"),
@@ -781,6 +783,18 @@ def test_weight_access_undo_expires_before_later_overlapping_access(
                     tied_params_map=ties,
                 ),
             )
+        elif overlap == "onload_alias":
+
+            class AliasingOnload(AlignDevicesHook):
+                def pre_forward(self, module, *args, **kwargs):
+                    result = super().pre_forward(module, *args, **kwargs)
+                    module.weight = nn.Parameter(first_weights["weight"].view(4, 4))
+                    return result
+
+            add_hook_to_module(
+                later,
+                AliasingOnload(execution_device="cpu", offload=True, weights_map=later_weights),
+            )
         else:
             cpu_offload(later, execution_device="cpu", state_dict=later_weights)
     if later_mode == "concurrent_undo":
@@ -858,6 +872,9 @@ def test_weight_access_undo_expires_before_later_overlapping_access(
                 torch.testing.assert_close(later.weight, original + 1, rtol=0, atol=0)
         if later_mode != "read_only" or redirected:
             later.weight.add_(2)
+        if overlap == "onload_alias":
+            with pytest.raises(RuntimeError):
+                undo()
         if overlap == "shared_ties":
             ties[later.weight.data_ptr()] = {"cpu": later.weight}
         if later_mode == "failed":
@@ -1050,7 +1067,8 @@ def test_weight_access_rollback_preserves_values_before_onload(later_failure):
 
 
 @pytest.mark.parametrize("inner_composite", [False, True])
-def test_weight_access_dispatches_nested_active_accelerate(inner_composite):
+@pytest.mark.parametrize("inplace", [False, True])
+def test_weight_access_dispatches_nested_active_accelerate(inner_composite, inplace):
     owner = nn.Linear(4, 4, bias=False)
     model = nn.Sequential(owner)
     cpu_offload(owner, execution_device="cpu")
@@ -1063,7 +1081,12 @@ def test_weight_access_dispatches_nested_active_accelerate(inner_composite):
             assert callable(undo)
             assert owner.weight is original
             torch.testing.assert_close(owner.weight, expected, rtol=0, atol=0)
-            owner.weight = nn.Parameter(torch.zeros_like(original))
+            if inplace:
+                owner.weight.add_(3)
+            else:
+                owner.weight = nn.Parameter(torch.zeros_like(original))
+        owner(torch.ones(1, 4))
+        assert not owner.weight.is_meta
         undo()
         assert owner.weight is original
         torch.testing.assert_close(owner.weight, expected, rtol=0, atol=0)
@@ -1093,11 +1116,18 @@ def test_weight_access_dispatcher_preserves_body_error_during_receipt_inspection
         undo()
 
 
-def test_disjoint_lazy_window_preserves_pending_undo():
+@pytest.mark.parametrize("lazy_descendant", [False, True])
+def test_disjoint_lazy_window_preserves_pending_undo(lazy_descendant):
     first = nn.Linear(2, 2, bias=False)
     backing = dict(first.state_dict())
     original = backing["weight"].clone()
-    cpu_offload(first, execution_device="cpu", state_dict=backing)
+    if lazy_descendant:
+        first.add_module("lazy", nn.LazyLinear(2))
+        add_hook_to_module(
+            first, AlignDevicesHook(execution_device="cpu", offload=True, weights_map=backing)
+        )
+    else:
+        cpu_offload(first, execution_device="cpu", state_dict=backing)
     with offload_weight_access(first, rollback=True) as undo, torch.no_grad():
         first.weight.add_(1)
     lazy = nn.Sequential(nn.LazyLinear(2), nn.LazyBatchNorm1d())
@@ -1105,6 +1135,22 @@ def test_disjoint_lazy_window_preserves_pending_undo():
         assert lazy(torch.ones(2, 3)).shape == (2, 2)
     undo()
     torch.testing.assert_close(backing["weight"], original)
+
+
+def test_weight_access_keeps_non_offloading_hooks_on_plain_route():
+    model = nn.Sequential(nn.Linear(2, 2, bias=False))
+    add_hook_to_module(model[0], ModelHook())
+    replacement = nn.Parameter(torch.zeros_like(model[0].weight))
+    failure = RuntimeError("caller failed")
+    with (
+        pytest.raises(RuntimeError) as error,
+        enable_weight_access_and_writeback(model, model, rollback=True) as undo,
+    ):
+        model[0].weight = replacement
+        raise failure
+    assert error.value is failure
+    assert model[0].weight is replacement
+    assert undo is None
 
 
 def test_nonrecursive_parent_undo_expires_on_descendant_backing_alias():

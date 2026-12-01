@@ -52,7 +52,8 @@ Changelog
 **Backward Breaking Changes**
 
 - Weight-access windows and Accelerate undo callbacks now require caller serialization across threads, including HF TP and ordinary/no-op dispatcher routes; concurrent calls raise ``RuntimeError`` even for unrelated modules. The guard remains held for the full context, including multi-batch persistent materialization.
-- Default Accelerate weight access now materializes hookless composite modules with offloaded descendants and skips writeback after a body failure. Callers that catch exceptions must restore in-place CPU aliases themselves or opt into ``rollback=True``; custom offload mapping subclasses are now refused before onload.
+- Default Accelerate weight access now materializes hookless composite modules with offloaded descendants and skips writeback after a body failure. Callers that catch exceptions must restore in-place CPU aliases themselves or opt into ``rollback=True``.
+- Writable Accelerate access and windows with ``rollback=True`` refuse custom offload mappings before onload. Read-only windows with ``rollback=False`` still accept them and conservatively expire pending callbacks.
 - Writable FSDP2 weight-access windows now skip writeback when any participating rank's body fails, and, in coordinated windows, ranks whose bodies succeeded also raise ``RuntimeError``. Callers catching those exceptions must restore aliased or already-published values from their own backups.
 - Writable FSDP2 weight-access windows refuse owners with different sharding groups; open separate writable windows for those owners.
 - Writable FSDP2 access to post-forward shards now requires ``reshard()`` first. Read-only access refuses overlap with an active writable owner group, and concurrent access from another thread raises ``RuntimeError``; serialize windows across threads and in matching rank order.

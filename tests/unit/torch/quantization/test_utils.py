@@ -424,7 +424,9 @@ def test_disable_fsdp_unshard_reshard_shared_group_and_nesting(cpu_dist_workers)
 
 
 @mock.patch.object(torch.cuda, "is_available", return_value=False)
-def _fsdp2_owns_its_params_in_every_state_job(rank, size, asymmetric, receipt_stage, _cuda_available):
+def _fsdp2_owns_its_params_in_every_state_job(
+    rank, size, asymmetric, receipt_stage, _cuda_available
+):
     native_tp = receipt_stage == "native_tp"
 
     world_mesh = (
@@ -561,17 +563,15 @@ def _fsdp2_owns_its_params_in_every_state_job(rank, size, asymmetric, receipt_st
     finally:
         model.reshard()
 
-    if asymmetric:
+    if asymmetric or receipt_stage is False:
         return
-    try:
-        from accelerate import cpu_offload
+    # Accelerate is optional; the parent gates it without hiding plugin import failures.
+    from accelerate import cpu_offload
 
-        from modelopt.torch.quantization.plugins import accelerate as offload_plugin
-        from modelopt.torch.quantization.plugins.accelerate import (
-            weight_access_and_writeback_context as offload_weight_access,
-        )
-    except ImportError:
-        return
+    from modelopt.torch.quantization.plugins import accelerate as offload_plugin
+    from modelopt.torch.quantization.plugins.accelerate import (
+        weight_access_and_writeback_context as offload_weight_access,
+    )
 
     # Direct and dispatched windows expire overlapping receipts while preserving disjoint undo.
     alias = torch.nn.Module()
@@ -660,6 +660,8 @@ def test_fsdp2_owns_its_parameters_in_every_shard_state(
     forward, under HSDP), and the weight-access window gathers by ownership: each counts as FSDP2's,
     or a weight it does own would be left sharded in the window. So do the parameters of a unit
     nested in it. The window keeps the set per unit rather than scanning it on every entry."""
+    if not asymmetric and receipt_stage != "native_tp":
+        pytest.importorskip("accelerate")
     if asymmetric:
         # Import and initialize on the workers before applying the collective-hang bound.
         cpu_dist_workers.run(_fsdp2_owns_its_params_in_every_state_job, False, False)

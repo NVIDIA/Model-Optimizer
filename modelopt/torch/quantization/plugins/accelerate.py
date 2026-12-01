@@ -20,13 +20,12 @@ import warnings
 from collections import OrderedDict, UserDict
 from contextlib import contextmanager
 from itertools import chain
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from weakref import WeakKeyDictionary, ref
 
 import torch
 import transformers
 from accelerate import init_empty_weights, load_checkpoint_and_dispatch
-from accelerate.hooks import AlignDevicesHook, SequentialHook
 from accelerate.utils import get_max_memory, infer_auto_device_map
 from accelerate.utils.dataclasses import CustomDtype
 from accelerate.utils.offload import OffloadedWeightsLoader, PrefixedDataset
@@ -34,22 +33,15 @@ from accelerate.utils.offload import OffloadedWeightsLoader, PrefixedDataset
 import modelopt.torch.quantization as mtq
 
 from ..nn import TensorQuantizer
+from ..utils.core_utils import _get_accelerate_offload_hook as _get_offload_hook
 from ..utils.core_utils import _weight_access_guard
+
+if TYPE_CHECKING:
+    from accelerate.hooks import AlignDevicesHook
 
 __all__ = ["init_quantized_weights"]
 
 _ROLLBACK_RECEIPTS = WeakKeyDictionary()
-
-
-def _get_offload_hook(hook):
-    if isinstance(hook, AlignDevicesHook) and hook.offload and hook.weights_map is not None:
-        return hook
-    elif isinstance(hook, SequentialHook):
-        for h in hook.hooks:
-            align_hook = _get_offload_hook(h)
-            if align_hook is not None:
-                return align_hook
-    return None
 
 
 def _weights_map_and_prefix(align_hook):
@@ -163,7 +155,12 @@ def _snapshot_aliased_weights(entered, retained):
     for tensor in chain(live, retained):
         if isinstance(tensor, torch.distributed.tensor.DTensor):
             tensor = tensor.to_local()
-        if tensor.device.type == "cpu" and tensor.layout == torch.strided and tensor.numel() > 0:
+        if (
+            not torch.nn.parameter.is_lazy(tensor)
+            and tensor.device.type == "cpu"
+            and tensor.layout == torch.strided
+            and tensor.numel() > 0
+        ):
             live_storages.add(tensor.untyped_storage().data_ptr())
     snapshots = {}
     for hook, name, managed in tensors:
@@ -357,8 +354,9 @@ def weight_access_and_writeback_context(module, writeback: bool = True, *, rollb
     ``rollback=True`` to be restored after failure, even in a read-only window.
     With ``rollback=True``, the yielded callback restores offload backing maps, saved registrations
     and placement, and snapshotted CPU backing aliases after a local success or failure. It does
-    not restore in-place edits to already-resident execution tensors. Callers must restore those
-    values from their own backups. Backing maps that hold execution-device tensors instead of CPU
+    not restore in-place edits to already-resident execution tensors unless they alias captured CPU
+    backing. Callers must restore other execution values from their own backups.
+    Backing maps that hold execution-device tensors instead of CPU
     tensors are also not snapshotted; callers own their restoration. This includes aliases created
     on onload when a backing is already on the execution device. Inside an outer materialization
     window, restore caller-owned values before that
@@ -394,7 +392,9 @@ def _weight_access_and_writeback_context(module, writeback: bool = True, *, roll
     for mod in module.modules():
         if not hasattr(mod, "_hf_hook"):
             continue
-        hook = _get_offload_hook(mod._hf_hook)
+        hook = _get_offload_hook(mod._hf_hook) or _get_offload_hook(
+            mod._hf_hook, include_suspended=True
+        )
         if hook is None:
             continue
         needs_materialize = _needs_materialize(mod, hook)
@@ -546,6 +546,8 @@ def _weight_access_and_writeback_context(module, writeback: bool = True, *, roll
                 materialized, (data for _, data in originals.values())
             )
         for mod, hook, needs_materialize in materialized:
+            if not hook.offload:
+                continue
             if needs_materialize or (hook.offload_buffers and hook.place_submodules):
                 _carry_quantizers_with_offload(hook)
             # An enclosing hook may already have loaded this owner's parameters.
@@ -555,6 +557,10 @@ def _weight_access_and_writeback_context(module, writeback: bool = True, *, roll
             if loads:
                 hook.pre_forward(mod)
             hook.offload = False
+        if _ROLLBACK_RECEIPTS:
+            expire_rollbacks()
+            if error is not None:
+                raise error
         ready = True
         yield undo if rollback else None
     except BaseException as exc:
