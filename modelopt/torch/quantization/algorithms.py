@@ -1487,20 +1487,18 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
     _forwards_synchronize = False
 
     def _batches(self, num_steps: int, check_step: Callable[[], None] | None = None):
-        """Up to ``num_steps`` of the data loader's batches, each step after ``check_step``.
+        """Up to ``num_steps`` of the data loader's batches.
 
         Where the forwards run collectives of their own, FSDP2's gathers, a rank whose loader runs out
-        first would leave the others in them: there, the ranks step together (``_lockstep_batches``).
-        Elsewhere ``check_step`` fails this rank alone, at the next step.
+        first would leave the others in them: there, the ranks step together (``_lockstep_batches``),
+        each step after ``check_step``. Elsewhere they step on their own, without it: raised on one
+        rank alone, it would leave the others in the caller's next collective.
         """
         data_loader = self.config["data_loader"]
         if self._forwards_synchronize:
             yield from _lockstep_batches(data_loader, num_steps, "AutoQuantize batch", check_step)
-            return
-        for _, batch in zip(range(num_steps), data_loader):
-            if check_step is not None:
-                check_step()
-            yield batch
+        else:
+            yield from (batch for _, batch in zip(range(num_steps), data_loader))
 
     def _run_func(self, func, num_iters=1, desc="", check_step=None):
         for data in tqdm(self._batches(num_iters, check_step), desc=desc, total=num_iters):
@@ -2248,8 +2246,8 @@ class _AutoQuantizeCandidateReplayScoringSession(_AutoQuantizeBackwardScoringSes
                     output_diffs[hparam] = recipe_diffs
         return output_diffs
 
-    # This rank's non-finite output gradients, held for the next step's batch check (_batches) or,
-    # after the last step, the scoring's end (__exit__).
+    # A rank's non-finite output gradients, raised on every rank by the next step's batch check
+    # where the ranks step together (_batches), else once all have scored (__exit__).
     _nonfinite_gradients: str | None = None
 
     def raise_nonfinite(self) -> None:
@@ -2279,8 +2277,8 @@ class _AutoQuantizeCandidateReplayScoringSession(_AutoQuantizeBackwardScoringSes
                 "cuDNN SDPA backward on fully masked attention rows is one possible cause; "
                 "try torch.backends.cuda.enable_cudnn_sdp(False) before rerunning auto_quantize."
             )
-            # On several ranks, raised at the next step (raise_nonfinite): raised here, in this
-            # rank's backward, it would leave the others in FSDP2's gathers.
+            # On several ranks, raised on every rank together (raise_nonfinite): raised here, in
+            # this rank's backward, it would leave the others in their collectives.
             if is_distributed_run():
                 self._nonfinite_gradients = message
                 return

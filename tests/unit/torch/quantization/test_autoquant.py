@@ -1186,11 +1186,12 @@ def test_scores_of_a_module_one_rank_never_runs(cpu_dist_workers):
 
 
 def _test_refused_on_one_rank_raises_on_every_rank(rank, size, fault, directory):
-    # Rank 1 alone makes its loss's gradients infinite, groups two layers into one decision, which
-    # a rule for one of them splits, as a rule can for a group only one pipeline stage holds, is a
-    # pipeline stage of its own whose layers, one of them left unquantized, miss the budget, or that
-    # searches fewer formats than the format shards split (the other stage's extra layer searching
-    # two), holds the vocab-sharded output layer aumann_shapley refuses, or fails its solve.
+    # Rank 1 alone makes its loss's gradients infinite from the first of two batches, groups two
+    # layers into one decision, which a rule for one of them splits, as a rule can for a group only
+    # one pipeline stage holds, is a pipeline stage of its own whose layers, one of them left
+    # unquantized, miss the budget, or that searches fewer formats than the format shards split (the
+    # other stage's extra layer searching two), holds the vocab-sharded output layer aumann_shapley
+    # refuses, or fails its solve.
     staged = fault in ("budget", "format_shard")
     own = [torch.distributed.new_group([r]) for r in range(size)] if staged else None
     torch.manual_seed(0)
@@ -1202,6 +1203,7 @@ def _test_refused_on_one_rank_raises_on_every_rank(rank, size, fault, directory)
             if isinstance(module, torch.nn.Linear):
                 module._parallel_state = ParallelState(own[rank])
     scale = float("inf") if fault == "nonfinite" and rank == 1 else 1.0
+    num_batches = 2 if fault == "nonfinite" else 1
     label, error, match = {
         "nonfinite": ("AutoQuantize finite gradients", RuntimeError, "Non-finite output gradients"),
         "search_groups": ("AutoQuantize search groups", ValueError, "partially matches"),
@@ -1256,11 +1258,11 @@ def _test_refused_on_one_rank_raises_on_every_rank(rank, size, fault, directory)
                 model,
                 constraints=constraints,
                 quantization_formats=formats,
-                data_loader=[model.get_input()],
+                data_loader=[model.get_input()] * num_batches,
                 forward_step=lambda model, batch: model(batch),
                 loss_func=None if fault == "vocab" else lambda output, data: output.sum() * scale,
                 num_calib_steps=1,
-                num_score_steps=1,
+                num_score_steps=num_batches,
                 method=method,
                 disabled_layers=None if fault == "format_shard" else ["*linear1*"],
                 **options,
@@ -1334,36 +1336,6 @@ def _test_fsdp2_step_refused_on_one_rank(rank, size, fault):
 @pytest.mark.parametrize("fault", ["unequal_batches", "unstartable_loader", "nonfinite"])
 def test_fsdp2_step_refused_on_one_rank_raises_on_every_rank(cpu_dist_workers, fault):
     cpu_dist_workers.run(_test_fsdp2_step_refused_on_one_rank, fault=fault)
-
-
-def _test_nonfinite_gradients_on_every_rank(rank, size):
-    torch.manual_seed(0)
-    model = SimpleLinear()
-    torch.manual_seed(rank)
-    data_loader = [SimpleLinear.get_input() for _ in range(4)]
-    scored = []
-
-    def loss_func(output, _):
-        scored.append(None)
-        # On every rank, as a cause in the model gives them, e.g. fully masked rows in cuDNN SDPA.
-        return output.sum() * float("inf")
-
-    with bounded_collectives(), pytest.raises(RuntimeError, match="Non-finite output gradients"):
-        mtq.auto_quantize(
-            model,
-            constraints={"effective_bits": 11.0},
-            quantization_formats=[mtq.INT8_DEFAULT_CFG],
-            data_loader=data_loader,
-            forward_step=lambda model, batch: model(batch),
-            loss_func=loss_func,
-            num_calib_steps=1,
-            num_score_steps=len(data_loader),
-        )
-    assert len(scored) == 1  # failed at the next step, not once every step scored
-
-
-def test_nonfinite_gradients_off_fsdp2_fail_the_next_step(cpu_dist_workers):
-    cpu_dist_workers.run(_test_nonfinite_gradients_on_every_rank)
 
 
 def _test_data_parallel_moe_score_module(rank, size):
