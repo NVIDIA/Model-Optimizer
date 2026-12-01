@@ -255,11 +255,24 @@ def test_a_root_per_weight_module_is_refused_before_calibration():
     assert not any(isinstance(module, QuantModule) for module in experts.modules())
 
 
-def test_a_fixed_per_weight_baseline_is_applied_and_replayed_as_a_searched_recipe():
+_INT8_STAGES = [{"num_bits": 8, "axis": 0}, {"num_bits": 8, "axis": 0}]
+
+
+@pytest.mark.parametrize(
+    ("rule", "cost"),
+    [
+        ({"quantizer_name": "*weight_quantizer", "cfg": _INT8_STAGES}, 1 / 2),
+        # A baseline applies model-wide, so full paths name the experts' quantizers too.
+        ({"quantizer_name": "*experts.w[12]_weight_quantizer", "cfg": _INT8_STAGES}, 1 / 2),
+        # Inputs alone: the weights stay at full cost, the inputs quantized.
+        ({"quantizer_name": "*experts.w[12]_input_quantizer", "cfg": {"num_bits": 8}}, 1),
+    ],
+    ids=["relative", "full_path", "inputs_only"],
+)
+def test_a_fixed_per_weight_baseline_is_applied_and_replayed_as_a_searched_recipe(rule, cost):
     """The fixed experts take the baseline through the same settings as a searched candidate,
     priced at their weights' format, and replay unchanged by the dense winner's stage rule."""
-    two_stages = [{"num_bits": 8, "axis": 0}, {"num_bits": 8, "axis": 0}]
-    baseline = _deny({"quantizer_name": "*weight_quantizer", "cfg": two_stages})
+    baseline = _deny(rule)
     dense = _deny(
         {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}},
         {"quantizer_name": "*weight_quantizer.1", "enable": False},
@@ -283,7 +296,8 @@ def test_a_fixed_per_weight_baseline_is_applied_and_replayed_as_a_searched_recip
         num_score_steps=2,
     )
     stats = state["candidate_stats"]["experts.quant_recipe"]
-    assert stats["costs"] == [stats["uncompressed_cost"] / 2]
+    assert stats["costs"] == [stats["uncompressed_cost"] * cost]
+    assert any(signature != ("disabled",) for signature in _formats(model, ("experts",)).values())
     replayed = _replayed(mtq.get_auto_quantize_config(state))
     assert _formats(replayed, ("experts",)) == _formats(model, ("experts",))
 
