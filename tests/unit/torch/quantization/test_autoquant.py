@@ -1026,6 +1026,12 @@ def test_format_shards_merge_into_the_unsharded_search(tmp_path, monkeypatch, me
             model_quant.merge_auto_quantize_checkpoints(shards, str(merged))
     assert not merged.exists()  # so the merge can be retried
     model_quant.merge_auto_quantize_checkpoints(list(reversed(shards)), str(merged))
+    # A rerun of shard 1 scores alike, but a merge with it holds another run's calibration.
+    search(tmp_path / "rerun1.pth", (1, 2))
+    model_quant.merge_auto_quantize_checkpoints(
+        [shards[0], tmp_path / "rerun1.pth"], str(tmp_path / "rerun.pth")
+    )
+    assert safe_load(tmp_path / "rerun.pth")["search_id"] != safe_load(merged)["search_id"]
     with pytest.raises(ValueError, match="format shard"):
         search(shards[0])
     _, state = search(merged, score_steps=1)  # unsharded, the counts may change to re-solve
@@ -1209,9 +1215,9 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
     torch.manual_seed(rank)
     data_loader = [SimpleLinear().get_input() for _ in range(2)]
 
-    def search(checkpoint=directory):
+    def search(checkpoint=directory, model=None):
         mtq.auto_quantize(
-            SimpleLinear(),
+            SimpleLinear() if model is None else model,
             constraints={"effective_bits": 11.0},
             quantization_formats=[mtq.INT8_SMOOTHQUANT_CFG],
             data_loader=data_loader,
@@ -1318,8 +1324,12 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
         )
     else:
         error, match = ValueError, "checkpoint at the same progress"
+    model = SimpleLinear()
     with bounded_collectives(), pytest.raises(error, match=match):
-        search()
+        search(model=model)
+    if rank1_file == "under_other_groups":  # refused once the search converted the model
+        with bounded_collectives():  # which it hands back, to search again on a new path
+            search(directory / "fresh", model=model)
 
 
 @pytest.mark.parametrize(

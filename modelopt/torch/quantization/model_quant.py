@@ -1344,12 +1344,12 @@ def auto_quantize(
     searcher.validate_search_input(search_constraints, search_config, model)
 
     # A weight-rewriting candidate's refusals need the converted quantizers to tell which weights it
-    # rewrites, as does a format shard's check of its count against the searched formats. A failure
-    # before any candidate calibrates then hands back the unconverted modules, so the caller can
-    # retry on the same model, which a converted model would refuse. The saved modules hold every
-    # weight conversion replaces (HF Conv1D's), so other searches save none and the searcher drops
-    # them once those checks pass.
-    if rewrites_weights or format_shard is not None:
+    # rewrites, as do a format shard's check of its count against the searched formats and a
+    # resumed file's checks against the search groups. A failure before any candidate calibrates
+    # then hands back the unconverted modules, so the caller can retry on the same model, which a
+    # converted model would refuse. The saved modules hold every weight conversion replaces (HF
+    # Conv1D's), so other searches save none and the searcher drops them once those checks pass.
+    if rewrites_weights or format_shard is not None or searcher._preloaded_state:
         searcher.restore_unconverted = _save_module_attributes(model)
     # Calibration turns pre-quant-scale folding off for the whole process. Hand back the policy
     # found here on every exit, also after a failure while scoring, so later calibrations fold.

@@ -2486,6 +2486,9 @@ def merge_auto_quantize_shards(shard_states: Sequence[dict]) -> dict:
         if any(score is None for score in stats["raw_scores"]):
             raise ValueError(f"No format shard scored every format of {name}.")
         stats["scores"] = _monotone_scores(stats["raw_scores"])
+    # Every shard's run, in shard order: ranks resuming merged files compare it (resume_point), as
+    # equal scores need not mean one run's calibrations.
+    merged["search_id"] = ",".join(str(state.get("search_id")) for state in shards)
     merged["format_shard"] = None
     merged["best"] = {"recipe": {}, "constraints": {}, "score": float("inf"), "is_satisfied": False}
     return merged
