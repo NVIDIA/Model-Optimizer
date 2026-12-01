@@ -250,6 +250,31 @@ def test_native_mtp_requires_explicit_sharding_config(
         main_mod.setup_native_mtp(recipe, args)
 
 
+@pytest.mark.parametrize("launch_type", ["MULTI_CPU", "DEEPSPEED", "MULTI_GPU"])
+def test_native_mtp_requires_active_fsdp2(main_mod, native_setup, monkeypatch, launch_type):
+    recipe, args = native_setup
+    monkeypatch.setattr(args.distributed_state, "num_processes", 2)
+    monkeypatch.setattr(args.distributed_state, "distributed_type", launch_type)
+    monkeypatch.setattr(main_mod, "_parse_cli", lambda: ("unused", False, []))
+    monkeypatch.setattr(main_mod, "load_recipe", lambda *a, **kw: recipe)
+    monkeypatch.setattr(main_mod, "HfTrainingArguments", lambda **kw: args)
+    if launch_type != "MULTI_GPU":
+        monkeypatch.setattr(
+            main_mod.mtsp,
+            "create_native_mtp_boost_model",
+            lambda *a, **kw: pytest.fail("Unsupported launches must fail before model loading"),
+        )
+    # A GPU launch can request FSDP2 even if Trainer ends up with plain DDP.
+    monkeypatch.setattr(main_mod, "make_speculative_data_module", lambda *a, **kw: {})
+    trainer = types.SimpleNamespace(
+        accelerator=types.SimpleNamespace(state=types.SimpleNamespace(), is_fsdp2=False),
+        is_fsdp_enabled=False,
+    )
+    monkeypatch.setattr(main_mod, "EagleTrainerWithAccLog", lambda **kw: trainer)
+    with pytest.raises(ValueError, match="FSDP2"):
+        main_mod.train()
+
+
 @pytest.mark.parametrize("rank", [0, 2])
 def test_native_mtp_dry_run_has_one_global_writer(main_mod, native_setup, monkeypatch, rank):
     recipe, args = native_setup

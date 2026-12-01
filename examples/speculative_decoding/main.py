@@ -40,6 +40,7 @@ import fsdp2_buffer_patch
 import torch
 import transformers
 from accelerate.utils import (
+    DistributedType,
     FullyShardedDataParallelPlugin,
     find_tied_parameters,
     retie_parameters,
@@ -58,7 +59,6 @@ from rich.pretty import pprint
 from torch.distributed.fsdp import StateDictType
 from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
 from transformers.trainer_utils import get_last_checkpoint
-from transformers.training_args import ParallelMode
 
 import modelopt.torch.opt as mto
 import modelopt.torch.speculative as mtsp
@@ -493,7 +493,7 @@ def _validate_native_mtp_resume(checkpoint, *, fsdp, output_dir=None):
                 resolve_checkpoint_file(root, shard, max_bytes=None)
 
 
-def setup_native_mtp(recipe, training_args, *, dry_run=False):
+def setup_native_mtp(recipe, training_args, *, checkpoint=None, dry_run=False):
     """Reconstruct native MTP; Trainer restores training weights and optimizer on resume."""
     if not dry_run and recipe.data.mode != "offline":
         raise ValueError("Native MTP training requires data.offline_data_path.")
@@ -521,9 +521,19 @@ def setup_native_mtp(recipe, training_args, *, dry_run=False):
     if recipe.model.model_name_or_path is None:
         raise ValueError("model.model_name_or_path must name the original native checkpoint.")
     fsdp_args = training_args.fsdp_plugin_args or {}
+    # Before Trainer promotes the launcher to FSDP, Accelerate reports the MULTI_* device type.
+    launch_type = getattr(training_args.distributed_state, "distributed_type", DistributedType.NO)
+    use_fsdp = (
+        bool(fsdp_args)
+        and launch_type.startswith("MULTI_")
+        and launch_type != DistributedType.MULTI_CPU
+    )
+    if not dry_run and training_args.world_size > 1 and not use_fsdp:
+        raise ValueError(
+            "Multi-process native MTP training requires an accelerator launch with FSDP2 settings in the recipe."
+        )
     if not fsdp_args and (
         (training_args.dp_shard_size or 1) > 1
-        or (not dry_run and training_args.world_size > 1)
         or os.environ.get("ACCELERATE_USE_FSDP", "false").lower() == "true"
     ):
         raise ValueError("Multi-process native MTP training requires FSDP2 settings in the recipe.")
@@ -531,6 +541,14 @@ def setup_native_mtp(recipe, training_args, *, dry_run=False):
         raise ValueError("Native MTP distributed sharding requires FSDP2.")
     plugin = FullyShardedDataParallelPlugin(**fsdp_args) if fsdp_args else None
     _validate_native_mtp_fsdp(plugin)
+    if checkpoint and not dry_run:
+        _validate_native_mtp_resume(
+            checkpoint,
+            fsdp=use_fsdp,
+            output_dir=training_args.output_dir
+            if not training_args.resume_from_checkpoint
+            else None,
+        )
     empty_rank = plugin is not None and plugin.cpu_ram_efficient_loading and not is_master()
     model = mtsp.create_native_mtp_boost_model(
         recipe.model.model_name_or_path,
@@ -600,17 +618,9 @@ def train():
     checkpoint = training_args.resume_from_checkpoint or last_checkpoint
 
     if isinstance(recipe, ModelOptMTPRecipe):
-        if checkpoint and not dry_run:
-            _validate_native_mtp_resume(
-                checkpoint,
-                fsdp=bool(training_args.fsdp_plugin_args)
-                and training_args.parallel_mode == ParallelMode.DISTRIBUTED
-                and training_args.device.type != "cpu",
-                output_dir=training_args.output_dir
-                if not training_args.resume_from_checkpoint
-                else None,
-            )
-        model, tokenizer = setup_native_mtp(recipe, training_args, dry_run=dry_run)
+        model, tokenizer = setup_native_mtp(
+            recipe, training_args, checkpoint=checkpoint, dry_run=dry_run
+        )
     elif isinstance(recipe, ModelOptMedusaRecipe):
         model, tokenizer = setup_converted_model(recipe, training_args, checkpoint, mode="medusa")
     elif isinstance(recipe, ModelOptEagleRecipe):
@@ -724,6 +734,12 @@ def train():
     )
 
     if isinstance(recipe, ModelOptMTPRecipe):
+        if training_args.world_size > 1 and not (
+            trainer.is_fsdp_enabled and trainer.accelerator.is_fsdp2
+        ):
+            raise ValueError(
+                "Multi-process native MTP training requires an active FSDP2 plugin in Trainer."
+            )
         _validate_native_mtp_fsdp(getattr(trainer.accelerator.state, "fsdp_plugin", None), model)
 
     if os.environ.get("PATCH_FSDP2_BUFFERS_TF457") == "1":
