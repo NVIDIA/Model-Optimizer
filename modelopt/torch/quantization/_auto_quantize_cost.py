@@ -98,13 +98,25 @@ def is_routed_moe_module_name(name: str) -> bool:
 def _get_module_weight_numel(module: nn.Module) -> int:
     """Return the parameter count for a module's quantizable weights.
 
-    Standard quantized linear modules have a single ``weight`` parameter. Modules that quantize
-    several named weights, such as fused MoE experts, count each of them, and only those: a
-    weight without a quantizer is not searched.
+    Standard quantized linear modules have a single ``weight`` parameter. Fused
+    MoE expert containers expose projection tensors directly instead, so both
+    fused projections contribute to AutoQuantize cost accounting. A module opted into per-weight
+    search counts each named weight it quantizes, and only those: a weight without a quantizer
+    is not searched.
     """
-    names = list(weight_attr_names(module)) or ["weight"]
+    if getattr(module, "_auto_quantize_per_weight_quantizers", False):
+        return sum(getattr(module, name).numel() for name in weight_attr_names(module))
+
+    weight = getattr(module, "weight", None)
+    if weight is not None:
+        return weight.numel()
+
+    # Fused MoE expert containers expose projection tensors directly instead of
+    # a single ``weight`` parameter.
     return sum(
-        param.numel() for name in names if (param := getattr(module, name, None)) is not None
+        param.numel()
+        for attr in ("gate_up_proj", "down_proj")
+        if (param := getattr(module, attr, None)) is not None
     )
 
 

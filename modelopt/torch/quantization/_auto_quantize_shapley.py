@@ -1016,7 +1016,7 @@ class AutoQuantizeAumannShapleySearcher(_AutoQuantizeBackwardScoringSearcher):
         self._attach_predicted_damage()
         # The base flow only saves before solving; re-save so the checkpoint file carries the
         # chosen recipe and can be re-solved offline.
-        self._save_unless_read_only("the chosen recipe")
+        self.save_search_checkpoint(verbose=self.config.get("verbose", False))
 
     def _attach_predicted_damage(self) -> None:
         """Record the damage quote for the selected recipe."""

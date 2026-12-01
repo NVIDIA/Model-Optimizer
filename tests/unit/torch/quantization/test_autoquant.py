@@ -45,9 +45,7 @@ from modelopt.torch.quantization.algorithms import (
     _match_quantizer_cfg,
     _module_search_space_signature,
     _per_weight_compression,
-    _resolve_best_recipe,
     estimate_quant_compression,
-    merge_auto_quantize_shards,
 )
 from modelopt.torch.quantization.config import (
     QuantizerAttributeConfig,
@@ -305,15 +303,10 @@ def test_auto_quantize_cost_model_excludes_module_name_patterns():
     )
 
 
-@pytest.mark.parametrize("first_proj", ["gate_up_proj", "up_proj"])
-def test_active_moe_cost_model_counts_fused_experts_without_weight(first_proj):
+def test_active_moe_cost_model_counts_fused_experts_without_weight():
     fused_experts = torch.nn.Module()
-    fused_experts._first_proj_attr = first_proj
-    setattr(fused_experts, first_proj, torch.nn.Parameter(torch.empty(2, 3, 5)))
+    fused_experts.gate_up_proj = torch.nn.Parameter(torch.empty(2, 3, 5))
     fused_experts.down_proj = torch.nn.Parameter(torch.empty(2, 5, 3))
-    for name in (first_proj, "down_proj"):
-        quantizers = torch.nn.ModuleList([TensorQuantizer(), TensorQuantizer()])
-        setattr(fused_experts, f"{name}_weight_quantizers", quantizers)
     cost_model = get_auto_quantize_cost_model("active_moe")
     cost_constraints = {
         "active_moe_expert_ratio": 0.25,
@@ -321,9 +314,8 @@ def test_active_moe_cost_model_counts_fused_experts_without_weight(first_proj):
     }
 
     # Fused experts expose no `.weight`; their size is summed across all parameters.
-    # Non-gated experts (e.g. Nemotron-H) project through up_proj, which counts too.
     assert _get_module_weight_numel(fused_experts) == (
-        getattr(fused_experts, first_proj).numel() + fused_experts.down_proj.numel()
+        fused_experts.gate_up_proj.numel() + fused_experts.down_proj.numel()
     )
     # Routed MoE experts are scaled by the active-expert ratio; excluded modules drop to zero.
     assert cost_model.module_cost_weight(["layers.0.mlp.experts"], cost_constraints) == 0.25
@@ -1366,14 +1358,17 @@ def test_get_auto_quantize_config_keeps_named_weight_patterns_per_module():
     )
 
 
-def test_get_auto_quantize_config_scopes_named_overrides_like_live_matching():
+# Each ends like the dense weight_quantizer, but names only the experts' weights.
+@pytest.mark.parametrize(
+    "override", ["*w[12]*weight_quantizer", "*experts.w1_weight_quantizer"], ids=["name", "path"]
+)
+def test_get_auto_quantize_config_scopes_named_overrides_like_live_matching(override):
     recipe = QuantRecipe(
         {
             "quant_cfg": [
                 {"quantizer_name": "*", "enable": False},
                 {"quantizer_name": "weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}},
-                # Ends like the dense weight_quantizer, but names only the experts' weights.
-                {"quantizer_name": "*w[12]*weight_quantizer", "cfg": {"num_bits": 8, "axis": None}},
+                {"quantizer_name": override, "cfg": {"num_bits": 8, "axis": None}},
             ],
             "algorithm": "max",
         },
@@ -1406,99 +1401,10 @@ def test_get_auto_quantize_config_scopes_named_overrides_like_live_matching():
     finally:
         QuantModuleRegistry.unregister(_BmmExperts)
     set_quantizer_by_cfg(model, config["quant_cfg"])
-    # As live matching does, the named override leaves the dense weight at axis 0.
+    # As live matching does, the override leaves the dense weight at axis 0.
     assert model["dense"].weight_quantizer.axis == 0
-    assert model["experts"].w1_weight_quantizer.axis is None
-
-
-@pytest.mark.parametrize("merge", [False, True])
-@pytest.mark.parametrize("recorded", [True, False], ids=["recorded", "named_only"])
-def test_stale_costs_of_non_gated_experts_are_refused_offline(merge, recorded):
-    name = "backbone.layers.1.mixer.experts"
-    stats = {
-        "formats": [QuantRecipe(quant_cfg=None)],
-        "scores": [0.0],
-        "costs": [1.0],
-        "module_names": [name],
-        # Older states may record no quantizers; the module's name then tells.
-        **({"quantizer_attrs": {name: ["up_proj_weight_quantizer"]}} if recorded else {}),
-    }
-    state = {"method": "gradient", "candidate_stats": {"e.quant_recipe": stats}, "best": {}}
-    with pytest.raises(ValueError, match="resume the search"):
-        if merge:
-            merge_auto_quantize_shards([state])
-        else:
-            mtq.get_auto_quantize_config(state, constraints={"effective_bits": 8.0})
-
-
-def test_a_resume_saves_a_checkpoint_offline_solves_refuse_for_its_cost_version(tmp_path):
-    """A checkpoint saved before costs were versioned is refused offline by its experts' name; its
-    resume saves it at the current version even when no cost changes."""
-
-    class _Model(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            torch.manual_seed(0)
-            self.mixer = torch.nn.Module()
-            self.mixer.experts = torch.nn.Linear(16, 16)  # a gated name-alike: costs stay put
-            self.out = torch.nn.Linear(16, 16)
-
-        def forward(self, x):
-            return self.out(self.mixer.experts(x))
-
-    checkpoint = str(tmp_path / "search.pth")
-
-    def search():
-        return mtq.auto_quantize(
-            torch.nn.Sequential(_Model()),
-            constraints={"effective_bits": 8.0},
-            quantization_formats=[mtq.INT8_DEFAULT_CFG],
-            data_loader=[torch.randn(2, 16) for _ in range(2)],
-            forward_step=lambda model, batch: model(batch),
-            loss_func=lambda output, batch: output.sum(),
-            num_calib_steps=1,
-            num_score_steps=1,
-            checkpoint=checkpoint,
-        )
-
-    search()
-    saved = safe_load(checkpoint)
-    del saved["cost_version"]
-    for stats in saved["candidate_stats"].values():
-        del stats["quantizer_attrs"]
-    safe_save(saved, checkpoint)
-    with pytest.raises(ValueError, match="resume the search"):
-        mtq.get_auto_quantize_config(safe_load(checkpoint), {"effective_bits": 8.0})
-    search()
-    mtq.get_auto_quantize_config(safe_load(checkpoint), {"effective_bits": 8.0})
-
-
-def test_stale_costs_excluded_from_the_budget_are_re_solved_offline():
-    name = "backbone.layers.1.mixer.experts"
-    stats = {
-        "formats": [QuantRecipe(quant_cfg=None)],
-        "scores": [0.0],
-        "costs": [0.0],
-        "cost_weight": 0.0,
-        "module_names": [name],
-        "quantizer_attrs": {name: ["up_proj_weight_quantizer"]},
-    }
-    state = {"method": "gradient", "candidate_stats": {"e.quant_recipe": stats}, "best": {}}
-    mtq.get_auto_quantize_config(state, constraints={"effective_bits": 8.0})
-
-
-def test_legacy_checkpoints_whose_experts_record_no_up_proj_are_re_solved_offline():
-    # The name alone suggests non-gated experts; their recorded quantizers show gated ones.
-    name = "backbone.layers.1.mixer.experts"
-    stats = {
-        "formats": [QuantRecipe(quant_cfg=None)],
-        "scores": [0.0],
-        "costs": [1.0],
-        "module_names": [name],
-        "quantizer_attrs": {name: ["gate_up_proj_weight_quantizer", "down_proj_weight_quantizer"]},
-    }
-    state = {"method": "gradient", "candidate_stats": {"e.quant_recipe": stats}, "best": {}}
-    mtq.get_auto_quantize_config(state, constraints={"effective_bits": 8.0})
+    if override.startswith("*w"):  # a full path matches no module-relative name
+        assert model["experts"].w1_weight_quantizer.axis is None
 
 
 def test_dense_replay_keeps_path_scoped_globs():
@@ -2132,14 +2038,6 @@ def test_auto_quantize_checkpoint_resume(method, tmp_path, capsys):
     # Clear captured output from first run
     capsys.readouterr()
 
-    # Costs come from the model, not the checkpoint, so one saved before a cost fix resumes right.
-    saved = safe_load(checkpoint_path)
-    for stats in saved["candidate_stats"].values():
-        stats["costs"] = [cost / 2 for cost in stats["costs"]]
-        stats["uncompressed_cost"] /= 2
-    saved["cost_denominator"] = 1.0  # stale, as if solved with other costs
-    safe_save(saved, checkpoint_path)
-
     # Second run: resume with same constraint should produce same results
     model_2 = SimpleLinear()
     model_2, state_dict_2 = mtq.auto_quantize(
@@ -2170,20 +2068,6 @@ def test_auto_quantize_checkpoint_resume(method, tmp_path, capsys):
 
     # Results should be identical when using same constraint
     assert state_dict_1["candidate_stats"] == state_dict_2["candidate_stats"]
-    # The resume saved the refreshed costs, so offline re-solves read them too.
-    resaved_state = safe_load(checkpoint_path)
-    assert resaved_state["cost_version"] == 2
-    # Cleared for the solve to recompute, or recomputed by a solve that saved again.
-    assert resaved_state["cost_denominator"] in (None, state_dict_1["cost_denominator"])
-    # An offline re-solve of the re-saved checkpoint picks what the live search picked.
-    assert (
-        _resolve_best_recipe(resaved_state, {"effective_bits": 6.0})
-        == state_dict_2["best"]["recipe"]
-    )
-    resaved = resaved_state["candidate_stats"]
-    assert {name: stats["costs"] for name, stats in resaved.items()} == {
-        name: stats["costs"] for name, stats in state_dict_1["candidate_stats"].items()
-    }
     assert state_dict_1["best"]["recipe"] == state_dict_2["best"]["recipe"]
     assert (
         pytest.approx(state_dict_1["best"]["constraints"]["effective_bits"])

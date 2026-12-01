@@ -19,7 +19,6 @@ import copy
 import fnmatch
 import functools
 import gc
-import os
 import types
 import warnings
 from abc import ABC, abstractmethod
@@ -227,36 +226,6 @@ def _iter_tensor_quantizers(module: nn.Module):
     elif isinstance(module, nn.ModuleList | SequentialQuantizer):
         for child in module:
             yield from _iter_tensor_quantizers(child)
-
-
-# Costs count every quantized named weight, e.g. the ``up_proj`` of non-gated fused experts.
-_COST_VERSION = 2
-
-
-def _refuse_stale_costs(search_state: dict) -> None:
-    """Refuse saved costs that omit the ``up_proj`` of non-gated fused experts.
-
-    Only a live search can recompute costs, so a checkpoint saved before they counted ``up_proj``
-    must be resumed once, with the model, before it is re-solved or merged offline.
-    """
-    if (search_state.get("cost_version") or 1) >= _COST_VERSION:
-        return
-    for stats in search_state.get("candidate_stats", {}).values():
-        if not stats.get("cost_weight", 1.0):  # excluded from the budget, so costless either way
-            continue
-        recorded = stats.get("quantizer_attrs") or {}
-        # A module's recorded quantizers tell whether it has an up_proj; its name, only without them.
-        if any(
-            any(attr.startswith("up_proj_") for attr in recorded[name])
-            if name in recorded
-            else name.endswith(".mixer.experts")
-            for name in stats.get("module_names", ())
-        ):
-            raise ValueError(
-                "This AutoQuantize checkpoint predates counting non-gated experts' up_proj in "
-                "costs; resume the search with the model once (without a finalize step) to "
-                "refresh them, or search again."
-            )
 
 
 def _has_per_weight_modules(model: nn.Module) -> bool:
@@ -1225,7 +1194,6 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             "cost": {},
             "active_moe_expert_ratio": None,
             "cost_denominator": None,
-            "cost_version": None,
             "quantization_formats_signature": None,
             "fixed_quantization_config_signature": None,
             "fixed_quantization_config": None,
@@ -1501,7 +1469,14 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             )
 
         compressions = [
-            _fixed_module_weight_compression(module, fixed_recipe.config.effective_bits)
+            # Per-weight modules at the format their weights resolve to, as when searched.
+            _per_weight_compression(
+                fixed_recipe,
+                {attr: getattr(module, attr) for attr in _get_quantizer_attrs(module)},
+                module,
+            )
+            if getattr(module, "_auto_quantize_per_weight_quantizers", False)
+            else _fixed_module_weight_compression(module, fixed_recipe.config.effective_bits)
             for module in quant_modules
         ]
         if any(abs(value - compressions[0]) > 1e-12 for value in compressions[1:]):
@@ -1552,6 +1527,20 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                     f"AutoQuantize cannot search {type(module).__name__} as the root module; wrap "
                     "it in a parent module, e.g. torch.nn.Sequential(module)."
                 )
+            if _per_weight_quantizer_attrs(module):
+                # A standard module's candidates configure its whole subtree, this one included.
+                parts = name.split(".")
+                for ancestor in (".".join(parts[:i]) for i in range(len(parts))):
+                    parent = model.get_submodule(ancestor)
+                    if self._is_auto_quantize_module(parent) and not _per_weight_quantizer_attrs(
+                        parent
+                    ):
+                        raise ValueError(
+                            f"AutoQuantize cannot search {name} ({type(module).__name__}) inside "
+                            f"{ancestor or 'the root module'} ({type(parent).__name__}), whose "
+                            "candidates configure every quantizer under it; move the per-weight "
+                            "module out of it."
+                        )
 
             # Skip layers that match disabled_layers patterns
             disabled = False
@@ -1708,74 +1697,34 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
 
     def initialize_candidate_stats(self):
         """Initialize the candidate stats for the model."""
+        no_quant_recipe = QuantRecipe(quant_cfg=None)
         for name, hparam in named_hparams(self.model, unique=True):
             if not isinstance(hparam, QuantRecipeHparam):
                 continue
 
-            formats, raw_scores, scores = [], [], []
+            formats, raw_scores, scores, costs = [], [], [], []
             solver_choices = hparam.solver_choices
             for recipe in (recipe for recipe in hparam._cost_ladder if recipe in solver_choices):
                 formats.append(recipe)
                 # A format shard leaves other shards' formats unscored; their merge fills them.
                 scored = self._scores_recipe(hparam, recipe)
                 raw_scores.append(hparam.get_score(recipe) if scored else None)
+                costs.append(hparam.get_cost(recipe))
             scores = _monotone_scores(raw_scores)
 
             self.candidate_stats[name]["formats"] = formats
             self.candidate_stats[name]["scores"] = scores
             self.candidate_stats[name]["raw_scores"] = raw_scores
+            self.candidate_stats[name]["costs"] = costs
             self.candidate_stats[name]["module_names"] = hparam.quant_module_names
             self.candidate_stats[name]["quantizer_attrs"] = hparam.quant_module_replay_attrs
+            self.candidate_stats[name]["per_weight_modules"] = hparam._per_weight_module_names
             self.candidate_stats[name]["cost_weight"] = hparam.cost_weight
             self.candidate_stats[name]["allow_no_quant"] = hparam.allow_no_quant
             self.candidate_stats[name]["is_fixed"] = hparam.is_fixed
-        self._refresh_candidate_costs()
-
-    def _save_unless_read_only(self, what: str) -> None:
-        """Save the search checkpoint; a resumed read-only one keeps ``what`` in memory only."""
-        path = self._get_checkpoint_path()
-        if path is None:
-            return
-        # The nearest existing path: saving creates the missing directories under it.
-        existing = os.path.abspath(path)
-        while not os.path.exists(existing):
-            existing = os.path.dirname(existing)
-        if os.access(existing, os.W_OK):
-            self.save_search_checkpoint(verbose=self.config.get("verbose", False))
-        else:
-            warnings.warn(
-                f"AutoQuantize checkpoint {path} is read-only; resume it from a writable copy "
-                f"to keep {what} for offline use."
-            )
-
-    def _costs(self) -> dict:
-        return {
-            name: (stats.get("costs"), stats.get("uncompressed_cost"))
-            for name, stats in self.candidate_stats.items()
-        }
-
-    def _refresh_candidate_costs(self):
-        """Compute candidate costs from the model, also over costs a checkpoint restored.
-
-        Costs follow from weight sizes, so they are recomputed rather than trusted: a checkpoint
-        saved before a cost-model fix keeps its scores but not its stale costs.
-        """
-        no_quant_recipe = QuantRecipe(quant_cfg=None)
-        for name, hparam in named_hparams(self.model, unique=True):
-            if not isinstance(hparam, QuantRecipeHparam):
-                continue
-            stats = self.candidate_stats[name]
-            stats["per_weight_modules"] = hparam._per_weight_module_names
-            # Per stored format: a searcher may have pruned them since initialization.
-            stats["costs"] = [hparam.get_cost(recipe) for recipe in stats["formats"]]
             # Keep the no-quant cost as denominator metadata even when no-quant is not
             # solver-selectable for this hparam. Fixed formats must remain in the cost model.
-            stats["uncompressed_cost"] = hparam.get_cost(no_quant_recipe)
-        # A restored denominator may be stale; offline re-solves read it before these costs.
-        self.cost_denominator = self._get_total_weight_size_from_candidate_stats(
-            self.candidate_stats
-        )
-        self.cost_version = _COST_VERSION
+            self.candidate_stats[name]["uncompressed_cost"] = hparam.get_cost(no_quant_recipe)
 
     def _run_func(self, func, num_iters=1, desc=""):
         for i, data in tqdm(
@@ -2128,21 +2077,6 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         if self.candidate_stats:
             if self.config["verbose"]:
                 print_rank_0("AutoQuantize: Restored from checkpoint, skipping scoring")
-            before = self._costs(), self.cost_denominator
-            try:  # A version offline solves refuse is saved even when no cost changes.
-                _refuse_stale_costs(self.state_dict())
-                refused_offline = False
-            except ValueError:
-                refused_offline = True
-            self._refresh_candidate_costs()
-            # A checkpoint saved before the solve has no denominator to keep current.
-            if (
-                refused_offline
-                or self._costs() != before[0]
-                or before[1] not in (None, self.cost_denominator)
-            ):
-                # Saved, so offline re-solves of this checkpoint read the refreshed costs.
-                self._save_unless_read_only("its refreshed costs")
             return
 
         self.estimate_sensitivity_scores()
@@ -2340,8 +2274,6 @@ _SHARD_INVARIANT_STATE = (
 
 def merge_auto_quantize_shards(shard_states: Sequence[dict]) -> dict:
     """Combine the states of every format shard of one search into an unsharded search state."""
-    for state in shard_states:
-        _refuse_stale_costs(state)
     ids = [tuple(state.get("format_shard") or ()) for state in shard_states]
     if sorted(ids) != [(index, len(ids)) for index in range(len(ids))]:
         raise ValueError(
@@ -3179,7 +3111,11 @@ def get_auto_quantize_config(search_state, constraints=None, verbose=False, algo
                 continue
             for quantizer_attr in _get_replay_quantizer_attrs(candidate_stat, module_name):
                 matched_cfg, matched_enable = _match_quantizer_cfg(
-                    recipe.config.quant_cfg, quantizer_attr, named_attrs
+                    recipe.config.quant_cfg,
+                    quantizer_attr,
+                    named_attrs,
+                    f"{module_name}.{quantizer_attr}",
+                    per_weight_names,
                 )
                 if matched_enable is not None:
                     entry: dict[str, Any] = {
@@ -3230,7 +3166,6 @@ def _resolve_best_recipe(search_state, constraints, verbose=False):
     effective_bits = constraints["effective_bits"]
     compression = effective_bits / 16.0
     candidate_stats = search_state["candidate_stats"]
-    _refuse_stale_costs(search_state)
     total_weight_size = search_state.get("cost_denominator") or sum(
         s.get("uncompressed_cost", max(s["costs"])) for s in candidate_stats.values()
     )
@@ -3276,11 +3211,14 @@ def _resolve_best_recipe(search_state, constraints, verbose=False):
     return best_recipe
 
 
-def _match_quantizer_cfg(quant_cfg, quantizer_attr, named_attrs=()):
+def _match_quantizer_cfg(
+    quant_cfg, quantizer_attr, named_attrs=(), full_name=None, per_weight_names=()
+):
     # Last-match-wins to mirror set_quantizer_by_cfg behavior. Patterns may be path-scoped
     # (e.g. "*mlp*weight_quantizer") while quantizer_attr is a bare name like "weight_quantizer";
     # a pattern naming a per-weight module's quantizer (e.g. "*w1_weight_quantizer", in
-    # ``named_attrs``) only ends like it.
+    # ``named_attrs``, or "*experts.w1_weight_quantizer", in ``per_weight_names``) only ends like
+    # it, unless it also names this quantizer's ``full_name``.
     matched = None
     matched_enable = None
     for entry in quant_cfg:
@@ -3293,6 +3231,11 @@ def _match_quantizer_cfg(quant_cfg, quantizer_attr, named_attrs=()):
         if fnmatch.fnmatch(quantizer_attr, pattern) or (
             pattern.endswith(quantizer_attr)
             and not any(fnmatch.fnmatch(attr, pattern) for attr in named_attrs)
+            and (
+                full_name is None
+                or fnmatch.fnmatch(full_name, pattern)
+                or not fnmatch.filter(per_weight_names, pattern)
+            )
         ):
             matched = cfg
             matched_enable = enable

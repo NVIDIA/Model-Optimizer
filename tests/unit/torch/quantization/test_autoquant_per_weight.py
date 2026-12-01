@@ -16,8 +16,6 @@
 """AutoQuantize invariants for modules opted into per-weight search, across methods and flows."""
 
 import copy
-import os
-import warnings
 
 import pytest
 import torch
@@ -34,7 +32,7 @@ from modelopt.torch.quantization.algorithms import (
 )
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.nn import QuantModule, QuantModuleRegistry, TensorQuantizer
-from modelopt.torch.utils import safe_load, safe_save
+from modelopt.torch.utils import safe_load
 
 
 class _Experts(torch.nn.Module):
@@ -313,43 +311,6 @@ def test_a_candidate_leaving_per_weight_modules_unquantized_warns():
         _search("gradient", ["experts_path_no_op"], 16.0)
 
 
-@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores modes")
-@pytest.mark.parametrize("method", ["gradient", "aumann_shapley"])
-@pytest.mark.parametrize("stale", [None, "costs", "denominator"])
-def test_a_search_resumes_from_a_read_only_checkpoint(tmp_path, stale, method):
-    checkpoint = tmp_path / "scores" / "search.pth"
-    _, state = _search(method, list(_CANDIDATES), 9.0, checkpoint=str(checkpoint))
-    saved = safe_load(checkpoint)
-    del saved["cost_version"]  # as saved before costs were versioned
-    # Its resume refreshes what is stale, which it cannot save here.
-    if stale == "costs":
-        stats = saved["candidate_stats"]["experts.quant_recipe"]
-        stats["costs"] = [cost / 2 for cost in stats["costs"]]
-    elif stale == "denominator":
-        saved["cost_denominator"] *= 2
-    safe_save(saved, checkpoint)
-    checkpoint.chmod(0o444)
-    checkpoint.parent.chmod(0o555)
-    try:
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            _, resumed = _search(method, list(_CANDIDATES), 9.0, checkpoint=str(checkpoint))
-    finally:
-        checkpoint.parent.chmod(0o755)
-        checkpoint.chmod(0o644)
-    assert resumed["best"]["recipe"] == state["best"]["recipe"]
-    # Only state worth keeping warns: changed costs, or the solve Aumann-Shapley re-saves.
-    warned = any("read-only" in str(w.message) for w in caught)
-    assert warned == (stale is not None or method == "aumann_shapley")
-
-
-def test_a_search_without_a_checkpoint_does_not_warn_about_one():
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        _search("aumann_shapley", list(_CANDIDATES), 9.0)
-    assert not any("read-only" in str(w.message) for w in caught)
-
-
 def test_path_rules_of_other_groups_leave_fixed_per_weight_modules_at_their_baseline():
     path_rule = _deny(
         {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}},
@@ -583,6 +544,40 @@ def test_a_nested_fixed_group_keeps_its_baseline():
     assert _formats(replayed, ("0.router",)) == _formats(model, ("0.router",))
 
 
+class _LinearOverExperts(torch.nn.Linear):
+    """A searched linear layer with a per-weight module under it."""
+
+    def __init__(self):
+        super().__init__(16, 16)
+        self.experts = _Experts()
+
+    def forward(self, x):
+        return self.experts(super().forward(x))
+
+
+def test_a_per_weight_module_under_a_searched_module_is_refused_before_calibration():
+    # The linear's candidates would configure the experts' quantizers too.
+    model = torch.nn.Sequential(_LinearOverExperts())
+    QuantModuleRegistry.register({_LinearOverExperts: "test.LinearOverExperts"})(
+        QuantModuleRegistry[torch.nn.Linear]
+    )
+    try:
+        with pytest.raises(ValueError, match="inside 0"):
+            mtq.auto_quantize(
+                model,
+                constraints={"effective_bits": 16.0},
+                quantization_formats=[(copy.deepcopy(_CANDIDATES["int8"]), "int8")],
+                data_loader=[torch.randn(2, 4, 16) for _ in range(2)],
+                forward_step=lambda model, batch: model(batch),
+                loss_func=lambda output, batch: output.sum(),
+                num_calib_steps=2,
+                num_score_steps=2,
+            )
+    finally:
+        QuantModuleRegistry.unregister(_LinearOverExperts)
+    assert not any(isinstance(module, QuantModule) for module in model.modules())
+
+
 def test_a_root_per_weight_module_is_refused_before_calibration():
     experts = _Experts()
     with pytest.raises(ValueError, match="root module"):
@@ -599,7 +594,7 @@ def test_a_root_per_weight_module_is_refused_before_calibration():
     assert not any(isinstance(module, QuantModule) for module in experts.modules())
 
 
-def _with_experts_fixed_at_int8(stages=1, role="weight", **kwargs):
+def _with_experts_fixed_at_int8(stages=1, role="weight", cfg=None, **kwargs):
     data = [torch.randn(2, 4, 16) for _ in range(2)]
     int8 = {"num_bits": 8, "axis": 0 if role == "weight" else None}
     return mtq.auto_quantize(
@@ -608,7 +603,7 @@ def _with_experts_fixed_at_int8(stages=1, role="weight", **kwargs):
         fixed_quantization_config=_deny(
             {
                 "quantizer_name": f"*experts.w[12]_{role}_quantizer",
-                "cfg": int8 if stages == 1 else [int8] * stages,
+                "cfg": cfg or (int8 if stages == 1 else [int8] * stages),
             }
         ),
         module_search_spaces=[
@@ -639,6 +634,16 @@ def test_disabled_layers_naming_quantizers_of_a_fixed_per_weight_module_are_refu
     # Replay would disable what the search kept at the fixed baseline's INT8.
     with pytest.raises(ValueError, match="disabled_layers pattern"):
         _with_experts_fixed_at_int8(stages, role, disabled_layers=[pattern])
+
+
+def test_a_fixed_per_weight_module_takes_a_multi_format_list_config():
+    # One W4A8 format on every weight: its INT4 and FP8 stages are not different formats.
+    w4a8 = [_INT4_W, {"num_bits": (4, 3), "axis": None}]
+    model, state = _with_experts_fixed_at_int8(cfg=w4a8)
+    stats = state["candidate_stats"]["experts.quant_recipe"]
+    assert stats["costs"] == [stats["uncompressed_cost"] / 4]
+    replayed = _replayed(mtq.get_auto_quantize_config(state))
+    assert _formats(replayed, ("experts",)) == _formats(model, ("experts",))
 
 
 def test_disabled_layers_naming_quantizers_of_a_searched_per_weight_module_replay_exactly():
