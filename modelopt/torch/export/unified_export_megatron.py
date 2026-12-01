@@ -2442,9 +2442,10 @@ def export_mcore_gpt_to_hf(
     .. deprecated:: 0.50.0
         Planned for removal in 0.51.0. Where it supports the checkpoint, export with
         Megatron-Bridge's ``AutoBridge.save_hf_pretrained_modelopt`` instead, from the quantized
-        model chunks and the local HF source checkpoint. It needs a Megatron-Bridge newer than the
-        one in ``nemo:26.10``: ModelOpt tests it at the commit ``examples/megatron_bridge/README.md``
-        names.
+        model chunks and the local HF source checkpoint, as
+        ``examples/megatron_bridge/export_quantized_megatron_to_hf.py`` does. It needs a
+        Megatron-Bridge newer than the one in ``nemo:26.10``: ModelOpt tests it at the commit
+        ``examples/megatron_bridge/README.md`` names.
 
         .. code-block:: python
 
@@ -2452,8 +2453,9 @@ def export_mcore_gpt_to_hf(
             bridge.save_hf_pretrained_modelopt(model_chunks, export_dir, source_path=hf_path)
 
         It doesn't export these yet, so keep using this function for them: GGML / IQ formats,
-        EAGLE modules (``export_extra_modules=True``), and a VLM whose Megatron checkpoint holds
-        only the language model.
+        EAGLE modules (``export_extra_modules=True``), a VLM whose Megatron checkpoint holds only
+        the language model, and models whose Megatron-Bridge bridge post-processes the exported
+        weights (e.g. Nemotron 3.5 Super VL).
 
         Neither path exports these:
 
