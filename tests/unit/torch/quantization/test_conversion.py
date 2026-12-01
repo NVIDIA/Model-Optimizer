@@ -834,6 +834,55 @@ def test_set_quantizer_by_cfg_raises_where_the_full_walk_raises(
     assert configured(*named) == walked
 
 
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 4}},
+        {"quantizer_name": "*weight_quantizer", "enable": False},
+    ],
+    ids=["full", "partial"],
+)
+def test_set_quantizer_by_cfg_calls_named_modules_from_where_it_did(entry):
+    """A call fits in the recursion limit wherever it did: its setters call the model's
+    named_modules from their own frames, as they did, which a named_modules that walks the whole
+    model as it is called needs on a tree that nearly fills what the stack leaves."""
+
+    class Eager(torch.nn.Module):
+        def named_modules(self, *args, **kwargs):
+            return iter(list(super().named_modules(*args, **kwargs)))
+
+    def build(depth):
+        model = Eager()
+        model.weight_quantizer = TensorQuantizer()
+        module = model
+        for _ in range(depth):
+            module.add_module("deeper", torch.nn.Module())
+            module = module.deeper
+        return model
+
+    def as_before(model, entries):  # stands for set_quantizer_by_cfg, which called the setter
+        return as_the_setter(model)
+
+    def as_the_setter(model):  # which called named_modules from its own frame
+        return model.named_modules()
+
+    def fits(call, depth):
+        model = build(depth)
+        try:
+            call(model, [entry])
+        except RecursionError:
+            return None
+        return model
+
+    low, high = 1, sys.getrecursionlimit()  # the deepest tree that fits as before
+    while low < high:
+        middle = (low + high + 1) // 2
+        low, high = (middle, high) if fits(as_before, middle) else (low, middle - 1)
+    model = fits(mtq.set_quantizer_by_cfg, low)
+    assert model is not None  # it fits from where it did
+    assert model.weight_quantizer.num_bits == 4 or not model.weight_quantizer.is_enabled
+
+
 def _quantizer_states(model):
     """Every quantizer's state, by name."""
     return {
@@ -1143,11 +1192,11 @@ def test_set_quantizer_by_cfg_offers_a_quantizer_and_its_plural_in_walk_order():
     model = torch.nn.Module()
     model.weight_quantizers = torch.nn.ModuleList([TensorQuantizer()])
     model.weight_quantizer = TensorQuantizer()
-    offered = quant_conversion._candidate_modules(model, "weight_quantizer", subtree=True)
+    offered = quant_conversion._subtree_modules(model, "weight_quantizer")
     assert [name for name, _ in offered] == [
         name for name, _ in model.named_modules() if name.startswith("weight_quantizer")
     ]
-    assert not list(quant_conversion._candidate_modules(model, "a.weight_quantizer", subtree=True))
+    assert not list(quant_conversion._subtree_modules(model, "a.weight_quantizer"))
 
 
 @pytest.mark.usefixtures("check_at_the_first_named_entry")

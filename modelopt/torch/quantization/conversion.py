@@ -24,7 +24,7 @@ import weakref
 from collections.abc import Callable
 from contextlib import contextmanager
 from types import FunctionType, ModuleType
-from typing import Any, cast
+from typing import Any, TypeGuard, cast
 
 import torch
 import torch.nn as nn
@@ -639,24 +639,18 @@ def _replaces_or_warns(
     return any(
         isinstance(module, SequentialQuantizer) != isinstance(attributes, list)
         or (isinstance(attributes, list) and len(attributes) != len(module))
-        for module_name, module in _candidate_modules(quant_model, name, True)
+        for module_name, module in _subtree_modules(quant_model, name)
         if _match_quantizer(name, module_name, module, parent_class, quant_model)
     )
 
 
-def _candidate_modules(
-    quant_model: nn.Module, wildcard_or_filter_func: str | Callable, subtree: bool
-):
-    """The ``(name, module)`` pairs ``wildcard_or_filter_func`` can match, in module order.
-
-    For a full walk, the model's own ``named_modules()`` iterator, which iterating directly leaves
-    to its owner when configuring a match raises, as it did. With ``subtree``, a wildcard-free name
-    walks only the part of ``quant_model`` that can hold its matches.
-    """
+def _walks_subtree(wildcard_or_filter_func: str | Callable, subtree: bool) -> TypeGuard[str]:
+    # Whether a setter walks only the subtree of a wildcard-free name. Otherwise it calls the
+    # model's named_modules() itself, as it did: at the same depth, which a named_modules() that
+    # walks the whole model as it is called needs near the recursion limit, and iterating its
+    # iterator directly, which leaves it to its owner when configuring a match raises.
     name = wildcard_or_filter_func
-    if not (subtree and isinstance(name, str) and name and not _WILDCARD_RE.search(name)):
-        return quant_model.named_modules()
-    return _subtree_modules(quant_model, name)
+    return subtree and isinstance(name, str) and bool(name) and not _WILDCARD_RE.search(name)
 
 
 def _subtree_modules(quant_model: nn.Module, name: str):
@@ -819,8 +813,8 @@ def set_quantizer_by_cfg(quant_model: nn.Module, quant_cfg: RawQuantizeQuantCfgT
                 for a in (attributes if isinstance(attributes, list) else [attributes])
             ):
                 subtree = False
-            if _set_quantizer_attributes_full(
-                quant_model, quantizer_name, attributes, parent_class, subtree=bool(subtree)
+            if set_quantizer_attributes_full(
+                quant_model, quantizer_name, attributes, parent_class, _subtree=bool(subtree)
             ):
                 subtree = False
 
@@ -886,7 +880,9 @@ def set_quantizer_attributes_full(
     wildcard_or_filter_func: str | Callable,
     attributes: QuantizerAttributeConfig | list[QuantizerAttributeConfig],
     parent_class: type[nn.Module] | None = None,
-):
+    *,
+    _subtree: bool = False,
+) -> bool | None:
     """Set quantizer attributes by wildcard or filter function, fully overwriting existing attributes.
 
     Unlike :func:`set_quantizer_attributes_partial`, this function requires a complete
@@ -915,19 +911,9 @@ def set_quantizer_attributes_full(
             an instance of this class. If ``None``, all quantizers matching
             ``wildcard_or_filter_func`` are adjusted.
     """
-    _set_quantizer_attributes_full(quant_model, wildcard_or_filter_func, attributes, parent_class)
-
-
-def _set_quantizer_attributes_full(
-    quant_model: nn.Module,
-    wildcard_or_filter_func: str | Callable,
-    attributes: QuantizerAttributeConfig | list[QuantizerAttributeConfig],
-    parent_class: type[nn.Module] | None = None,
-    subtree: bool = False,
-) -> bool:
-    # set_quantizer_attributes_full, walking only an exact name's subtree when told to, and
-    # returning whether it replaced a quantizer, between a TensorQuantizer and a SequentialQuantizer,
-    # or warned.
+    # With _subtree, from set_quantizer_by_cfg, a wildcard-free name walks only its subtree, and
+    # the call returns whether it replaced a quantizer, between a TensorQuantizer and a
+    # SequentialQuantizer, or warned.
     if not isinstance(attributes, (QuantizerAttributeConfig, list)):
         raise ValueError(
             f"Invalid type for attributes: {type(attributes)}, "
@@ -940,7 +926,11 @@ def _set_quantizer_attributes_full(
             "All elements in attributes list must be of type QuantizerAttributeConfig."
         )
     ran_other_code = False
-    for name, module in _candidate_modules(quant_model, wildcard_or_filter_func, subtree):
+    for name, module in (
+        _subtree_modules(quant_model, wildcard_or_filter_func)
+        if _walks_subtree(wildcard_or_filter_func, _subtree)
+        else quant_model.named_modules()
+    ):
         if _match_quantizer(wildcard_or_filter_func, name, module, parent_class, quant_model):
             if isinstance(attributes, list):
                 if not isinstance(module, SequentialQuantizer):
@@ -966,7 +956,7 @@ def _set_quantizer_attributes_full(
                     setattr(parent_module, name.split(".")[-1], module)
                     ran_other_code = True
                 cast("TensorQuantizer", module).set_from_attribute_config(attributes)
-    return ran_other_code
+    return ran_other_code if _subtree else None
 
 
 def set_quantizer_attributes_partial(
@@ -1018,7 +1008,11 @@ def set_quantizer_attributes_partial(
     ):
         raise ValueError("All elements in attributes list must be of type dict.")
 
-    for name, module in _candidate_modules(quant_model, wildcard_or_filter_func, _subtree):
+    for name, module in (
+        _subtree_modules(quant_model, wildcard_or_filter_func)
+        if _walks_subtree(wildcard_or_filter_func, _subtree)
+        else quant_model.named_modules()
+    ):
         if _match_quantizer(wildcard_or_filter_func, name, module, parent_class, quant_model):
             module = cast("TensorQuantizer | SequentialQuantizer", module)  # for type checker
             if isinstance(partial_attributes, list):
