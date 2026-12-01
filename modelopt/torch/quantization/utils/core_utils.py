@@ -40,8 +40,6 @@ from modelopt.torch.utils.network import temporarily_remove_accelerate_hook
 if TYPE_CHECKING:
     from collections.abc import Generator
 
-    from torch.distributed.device_mesh import DeviceMesh
-
 # FP8 dtypes do not implement reduction kernels (e.g. ``max_all_cuda``), ``abs``, or
 # elementwise ``maximum``, so tensors of these dtypes must be upcast before amax reduction.
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
@@ -548,7 +546,7 @@ def _fsdp2_param_groups(module: nn.Module):
 _FSDP2_OWNED_PARAMS: "weakref.WeakKeyDictionary[nn.Module, dict[int, weakref.ref]]" = (
     weakref.WeakKeyDictionary()
 )
-_FSDP2_OWNED_PARAM_MESHES: "weakref.WeakKeyDictionary[nn.Module, dict[int, DeviceMesh]]" = (
+_FSDP2_OWNED_PARAM_GROUPS: "weakref.WeakKeyDictionary[nn.Module, dict[int, weakref.ref]]" = (
     weakref.WeakKeyDictionary()
 )
 _FSDP2_UNOWNED_PLAIN_PARAMS: "weakref.WeakKeyDictionary[nn.Module, dict[int, weakref.ref]]" = (
@@ -562,7 +560,7 @@ _FSDP2_ACTIVE_PARAMS: list[dict[int, weakref.ref]] = []
 
 def _fsdp2_owned_modules(fsdp_module: FSDPModule, groups=None):
     # Registration owners stay stable across shard-state changes; weak caches retain no model.
-    owners = _FSDP2_OWNED_MODULES.get(fsdp_module)
+    owners = _FSDP2_OWNED_MODULES.get(fsdp_module) if groups is None else None
     if owners is None:
         owners = weakref.WeakSet()
         for group in _fsdp2_param_groups(fsdp_module) if groups is None else groups:
@@ -587,14 +585,14 @@ def _fsdp2_owned_params(fsdp_module: FSDPModule, refresh: bool = False) -> dict[
     owned = None if refresh else _FSDP2_OWNED_PARAMS.get(fsdp_module)
     if owned is None:
         owned = {}
-        meshes = {}
+        parameter_groups = {}
         groups = tuple(_fsdp2_param_groups(fsdp_module))
         _fsdp2_owned_modules(fsdp_module, groups)
         for group in groups:
             for fsdp_param in group.fsdp_params:
                 for state_param in _fsdp2_state_params(fsdp_param):
                     owned[id(state_param)] = weakref.ref(state_param)
-                    meshes[id(state_param)] = group.mesh_info.mesh
+                    parameter_groups[id(state_param)] = weakref.ref(group)
         # Remember plain misses across the whole unit, not once per leaf window. DTensor misses
         # still refresh ownership each window so newly materialized FSDP2 views are discovered.
         _FSDP2_UNOWNED_PLAIN_PARAMS[fsdp_module] = {
@@ -602,7 +600,7 @@ def _fsdp2_owned_params(fsdp_module: FSDPModule, refresh: bool = False) -> dict[
             for parameter in fsdp_module.parameters()
             if not isinstance(parameter, DTensor) and not _fsdp2_owns(owned, parameter)
         }
-        _FSDP2_OWNED_PARAM_MESHES[fsdp_module] = meshes
+        _FSDP2_OWNED_PARAM_GROUPS[fsdp_module] = parameter_groups
         _FSDP2_OWNED_PARAMS[fsdp_module] = owned
     return owned
 
@@ -702,6 +700,7 @@ def fsdp2_weight_access_and_writeback_context(
 
     Gathered TP weights expose their local tensors in this scope; retained native-full TP views
     remain DTensors on the TP mesh.
+    Tied registrations inside the window share one staged parameter.
     Default writable windows whose subtree contains an FSDP2 registration owner coordinate entry,
     final preparation, body failures, each publication, and final registration restoration. Failed
     bodies make every rank fail and skip writeback.
@@ -729,6 +728,8 @@ def fsdp2_weight_access_and_writeback_context(
     ordinary persistent shards on exit. This gives up a post-forward state's smaller backward groups.
     An existing native full view is preserved. The read-only route supplies no staging coordination
     or undo callback, even with ``rollback=True``.
+    Native read-only unshard refuses a group with active writable registrations; use a separate
+    group or close the writable window first.
     Writable windows require matching sharding groups for all managed parameters;
     open separate windows for nested units with different rank memberships. This is
     checked and coordinated before gathering so consensus covers every gather participant.
@@ -756,6 +757,18 @@ def _fsdp2_weight_access_and_writeback_context(module, root_model, writeback, na
     fsdp_module = _get_enclosing_fsdp_module(module, root_model, names)
     assert fsdp_module is not None, "Module is not wrapped by FSDP"
     if not writeback:
+        group = fully_shard.state(fsdp_module)._fsdp_param_group
+        if (
+            _FSDP2_ACTIVE_PARAMS
+            and not group.is_unsharded
+            and any(
+                _fsdp2_owns(active, parameter)
+                for fsdp_parameter in group.fsdp_params
+                for parameter in _fsdp2_state_params(fsdp_parameter)
+                for active in _FSDP2_ACTIVE_PARAMS
+            )
+        ):
+            raise ValueError("Read-only FSDP2 unshard cannot overlap an active writable window")
         with _fsdp2_unshard_context(fsdp_module):
             yield
         return
@@ -764,7 +777,10 @@ def _fsdp2_weight_access_and_writeback_context(module, root_model, writeback, na
     fsdp_dim = fsdp_device_mesh.ndim
     # Decide participation before fallible parameter discovery, including its cold/refresh path.
     owners = _fsdp2_owned_modules(fsdp_module)
-    coordinate_window = rollback or any(child in owners for child in module.modules())
+    # A newly attached FSDP child must join consensus before fallible ownership refresh.
+    coordinate_window = rollback or any(
+        child in owners or isinstance(child, FSDPModule) for child in module.modules()
+    )
 
     # Collect all DTensor parameters, replacing them with local replicated copies.
     originals: dict[str, tuple] = {}
@@ -801,6 +817,7 @@ def _fsdp2_weight_access_and_writeback_context(module, root_model, writeback, na
 
     owned_params = []
     gather_params = []
+    parameter_names = {}
     preflight_error = None
     try:
         if (
@@ -821,25 +838,30 @@ def _fsdp2_weight_access_and_writeback_context(module, root_model, writeback, na
             for parameter in module.parameters()
         ):
             owned = _fsdp2_owned_params(fsdp_module, refresh=True)
-        owned_params = [
-            (name, parameter)
-            for name, parameter in module.named_parameters()
-            if _fsdp2_owns(owned, parameter)
-        ]
+        cached_groups = _FSDP2_OWNED_PARAM_GROUPS[fsdp_module]
+        parameter_groups = {}
+        for name, parameter in module.named_parameters(remove_duplicate=False):
+            if _fsdp2_owns(owned, parameter):
+                if id(parameter) not in parameter_names:
+                    group = cached_groups[id(parameter)]()
+                    if group is None:
+                        raise ValueError("FSDP2 parameter owner expired before weight access")
+                    owned_params.append((name, parameter))
+                    parameter_groups[id(parameter)] = group
+                    parameter_names[id(parameter)] = []
+                parameter_names[id(parameter)].append(name)
         gather_params = [
             (name, parameter)
             for name, parameter in owned_params
             if isinstance(parameter, torch.distributed.tensor.DTensor)
         ]
+        state_groups = set(parameter_groups.values())
         if gather_params and not rollback:
             # Native full TP registrations remain DTensors, on the TP mesh rather than FSDP's.
             native_full = {
                 id(parameter.unsharded_param)
-                for unit in itertools.chain((fsdp_module,), module.modules())
-                if isinstance(unit, FSDPModule)
-                and (group := fully_shard.state(unit)._fsdp_param_group) is not None
-                and not group.is_sharded
-                and not group.is_sharded_post_forward
+                for group in state_groups
+                if not group.is_sharded and not group.is_sharded_post_forward
                 for parameter in group.fsdp_params
             }
             if any(id(parameter) in native_full for _, parameter in gather_params):
@@ -865,10 +887,8 @@ def _fsdp2_weight_access_and_writeback_context(module, root_model, writeback, na
                     if group.is_sharded_post_forward
                     else parameter.unsharded_param
                 )
-                for unit in itertools.chain((fsdp_module,), module.modules())
-                if isinstance(unit, FSDPModule)
-                and (group := fully_shard.state(unit)._fsdp_param_group) is not None
-                and (group.is_sharded_post_forward or (rollback and group.is_unsharded))
+                for group in state_groups
+                if group.is_sharded_post_forward or (rollback and group.is_unsharded)
                 for parameter in group.fsdp_params
             }
             if temporary and any(id(parameter) in temporary for parameter in module.parameters()):
@@ -876,9 +896,8 @@ def _fsdp2_weight_access_and_writeback_context(module, root_model, writeback, na
                     "Writable FSDP2 access requires reshard() before entering the window"
                 )
         # A DTensor's trailing mesh dimensions may belong to HSDP rather than TP.
-        meshes = _FSDP2_OWNED_PARAM_MESHES[fsdp_module]
         for _, parameter in owned_params:
-            mesh = meshes[id(parameter)]
+            mesh = parameter_groups[id(parameter)].mesh_info.mesh
             if mesh.ndim != fsdp_dim or any(
                 torch.distributed.get_process_group_ranks(mesh.get_group(dimension))
                 != torch.distributed.get_process_group_ranks(fsdp_device_mesh.get_group(dimension))
@@ -938,7 +957,8 @@ def _fsdp2_weight_access_and_writeback_context(module, root_model, writeback, na
                 )
                 staged_param = nn.Parameter(gpu_tensor, requires_grad=param.requires_grad)
                 active[id(staged_param)] = weakref.ref(staged_param)
-                _set_parameter(module, name, staged_param)
+                for alias in parameter_names[id(param)]:
+                    _set_parameter(module, alias, staged_param)
             except BaseException as exc:
                 staging_error = exc
             synchronize_staging_error(
@@ -992,11 +1012,12 @@ def _fsdp2_weight_access_and_writeback_context(module, root_model, writeback, na
                     break
         # Entry failures never publish partial temporaries. Every registration is restored
         # independently of entry, body, and repartitioning failures.
-        for name, original in originals.items():
-            try:
-                _set_parameter(module, name, original[0])
-            except BaseException as exc:
-                record_error(exc)
+        for original in originals.values():
+            for name in parameter_names[id(original[0])]:
+                try:
+                    _set_parameter(module, name, original[0])
+                except BaseException as exc:
+                    record_error(exc)
         try:
             synchronize_staging_error(error, coordinate=coordinate_window)
         except BaseException as exc:

@@ -422,7 +422,8 @@ def test_disable_fsdp_unshard_reshard_shared_group_and_nesting(cpu_dist_workers)
     cpu_dist_workers.run(_shared_group_override_restores_prior_attributes)
 
 
-def _fsdp2_owns_its_params_in_every_state_job(rank, size, asymmetric, native_tp=False):
+@mock.patch.object(torch.cuda, "is_available", return_value=False)
+def _fsdp2_owns_its_params_in_every_state_job(rank, size, asymmetric, native_tp, _cuda_available):
     world_mesh = (
         init_device_mesh("cpu", (size, 1), mesh_dim_names=("dp", "tp")) if native_tp else None
     )
@@ -573,7 +574,7 @@ def test_fsdp2_owns_its_parameters_in_every_shard_state(cpu_dist_workers, asymme
     nested in it. The window keeps the set per unit rather than scanning it on every entry."""
     if asymmetric:
         # Import and initialize on the workers before applying the collective-hang bound.
-        cpu_dist_workers.run(_fsdp2_owns_its_params_in_every_state_job, False)
+        cpu_dist_workers.run(_fsdp2_owns_its_params_in_every_state_job, False, False)
     timeout, grace = cpu_dist_workers.job_timeout, cpu_dist_workers.failure_grace
     try:
         if asymmetric:
@@ -938,7 +939,8 @@ def test_fsdp2_weight_access_leaves_parameters_fsdp2_does_not_own(cpu_dist_worke
         cpu_dist_workers.job_timeout, cpu_dist_workers.failure_grace = timeout, grace
 
 
-def _nested_fsdp_mesh_mismatch_job(rank, size, rollback, hsdp_prefix):
+@mock.patch.object(torch.cuda, "is_available", return_value=False)
+def _nested_fsdp_mesh_mismatch_job(rank, size, rollback, hsdp_prefix, _cuda_available):
     if hsdp_prefix:
         child_mesh = init_device_mesh("cpu", (1, size), mesh_dim_names=("replicate", "dp"))
         parent_mesh = child_mesh["replicate"]
@@ -1057,3 +1059,92 @@ def _parallel_layout_helpers_job(rank, size):
 
 def test_parallel_layout_helpers(cpu_dist_workers):
     cpu_dist_workers.run(_parallel_layout_helpers_job)
+
+
+@mock.patch.object(torch.cuda, "is_available", return_value=False)
+def _fsdp2_registration_windows_job(rank, size, case, _cuda_available):
+    mesh = init_device_mesh("cpu", (size,))
+    model = torch.nn.Module()
+    model.first = torch.nn.Linear(8, 8, bias=False)
+    model.second = torch.nn.Linear(8, 8, bias=False)
+    model.independent = torch.nn.Sequential(torch.nn.Linear(8, 8, bias=False))
+    model.alias = torch.nn.Module()
+    model.alias.weight = model.first.weight
+    fully_shard(model.independent, mesh=mesh)
+    fully_shard(model, mesh=mesh)
+    if case == "readonly_overlap":
+        model.unshard()
+        model.reshard()
+    originals = dict(model.named_parameters(remove_duplicate=False))
+    before = {name: parameter.to_local().clone() for name, parameter in originals.items()}
+    if case == "tied_rollback":
+        with (
+            pytest.raises(RuntimeError, match="window failed"),
+            fsdp2_weight_access_and_writeback_context(model, model, rollback=True),
+            torch.no_grad(),
+        ):
+            assert model.first.weight is model.alias.weight
+            model.alias.weight.add_(1)
+            raise RuntimeError("window failed")
+    elif case == "readonly_overlap":
+        with fsdp2_weight_access_and_writeback_context(model.first, model, rollback=True):
+            staged = model.first.weight
+            with (
+                pytest.raises(ValueError),
+                fsdp2_weight_access_and_writeback_context(model.second, model, writeback=False),
+            ):
+                pytest.fail("Native unshard replaced an active writable registration")
+            assert model.first.weight is staged
+            with fsdp2_weight_access_and_writeback_context(
+                model.independent, model, writeback=False
+            ):
+                assert not isinstance(model.independent[0].weight, DTensor)
+            assert model.first.weight is staged
+    elif case == "sibling_native":
+        model.branch = torch.nn.Sequential(model.independent[0])
+        model.independent.unshard()
+        try:
+            with (
+                pytest.raises(ValueError),
+                fsdp2_weight_access_and_writeback_context(model.branch, model, rollback=True),
+            ):
+                pytest.fail("Rollback exposed a sibling owner's native-full registration")
+        finally:
+            model.independent.reshard()
+    else:
+        with fsdp2_weight_access_and_writeback_context(model.first, model):
+            pass
+        model.branch = torch.nn.Sequential(torch.nn.Linear(8, 8, bias=False))
+        fully_shard(model.branch[0], mesh=mesh)
+        late = model.branch[0].weight
+        late_before = late.to_local().clone()
+        failed = False
+        try:
+            with fsdp2_weight_access_and_writeback_context(model.branch, model), torch.no_grad():
+                model.branch[0].weight.add_(1)
+                if rank == 0:
+                    raise RuntimeError("window failed")
+        except RuntimeError:
+            failed = True
+        outcomes = [None] * size
+        torch.distributed.all_gather_object(outcomes, failed)
+        assert all(outcomes)
+        assert model.branch[0].weight is late
+        torch.testing.assert_close(late.to_local(), late_before, rtol=0, atol=0)
+    for name, parameter in originals.items():
+        assert model.get_parameter(name) is parameter
+        torch.testing.assert_close(parameter.to_local(), before[name], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "case", ["tied_rollback", "readonly_overlap", "late_child", "sibling_native"]
+)
+def test_fsdp2_registration_windows_preserve_persistent_shards(cpu_dist_workers, case):
+    cpu_dist_workers.run(_shared_group_override_restores_prior_attributes)
+    timeout, grace = cpu_dist_workers.job_timeout, cpu_dist_workers.failure_grace
+    try:
+        cpu_dist_workers.job_timeout = 15
+        cpu_dist_workers.failure_grace = 2
+        cpu_dist_workers.run(_fsdp2_registration_windows_job, case)
+    finally:
+        cpu_dist_workers.job_timeout, cpu_dist_workers.failure_grace = timeout, grace
