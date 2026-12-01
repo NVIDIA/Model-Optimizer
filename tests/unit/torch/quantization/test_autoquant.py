@@ -2009,10 +2009,10 @@ def test_tensor_parallel_kl_keeps_small_differences_over_a_large_shared_kl(cpu_d
 
 
 def test_auto_quantize_resume_recomputes_costs_saved_by_an_older_cost_model(tmp_path):
-    """A checkpoint whose costs and budget denominator an older cost model computed (e.g. one that
-    left out half of each non-gated expert) is refused by a model-free re-solve, merges as a legacy
-    shard set, and on resume, even with renamed formats, solves and saves the current costs and
-    denominator while keeping its scores."""
+    """A checkpoint saved before weight sizes were recorded, whose costs and budget denominator an
+    older cost model computed (e.g. one that left out half of each non-gated expert), warns when
+    re-solved without the model, merges as before, and on resume, even with renamed formats, saves
+    the current costs, denominator and weight sizes while keeping its scores."""
     checkpoint_path = str(tmp_path / "autoquant_stale_costs.pth")
     budget = {"effective_bits": 6.0}
 
@@ -2032,33 +2032,35 @@ def test_auto_quantize_resume_recomputes_costs_saved_by_an_older_cost_model(tmp_
         )[1]
 
     fresh = run(checkpoint_path, ["int4_old", "int8_old"])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # a current checkpoint re-solves without a warning
+        expected = mtq.get_auto_quantize_config(fresh, budget, algorithm="max")
     stale = safe_load(checkpoint_path)
     for stats in stale["candidate_stats"].values():
         stats["costs"] = [cost / 2 for cost in stats["costs"]]
         stats["uncompressed_cost"] /= 2
+        del stats["weight_size"]
     stale["cost_denominator"] = fresh["cost_denominator"] / 2
-    stale["cost_model_version"] = None
     safe_save(stale, checkpoint_path)
 
-    with pytest.raises(ValueError, match="cost model version"):
-        mtq.get_auto_quantize_config(stale, budget)
+    with pytest.warns(UserWarning, match="before weight sizes were recorded"):
+        mtq.get_auto_quantize_config(stale, budget, algorithm="max")
     merged = model_quant.merge_auto_quantize_shards([{**stale, "format_shard": (0, 1)}])
-    assert merged["cost_model_version"] is None
-    with pytest.raises(ValueError, match="cost model version"):
-        mtq.get_auto_quantize_config(merged, budget)
+    with pytest.warns(UserWarning, match="before weight sizes were recorded"):
+        mtq.get_auto_quantize_config(merged, budget, algorithm="max")
 
     # Renaming the formats keeps their identity, so the resume matches them to their saved scores.
     resumed = run(checkpoint_path, ["int4_new", "int8_new"])
     for name, stats in resumed["candidate_stats"].items():
         assert stats["costs"] == fresh["candidate_stats"][name]["costs"]
+        assert stats["weight_size"] == fresh["candidate_stats"][name]["weight_size"]
         assert stats["raw_scores"] == stale["candidate_stats"][name]["raw_scores"]
     assert resumed["cost_denominator"] == pytest.approx(fresh["cost_denominator"])
     saved = safe_load(checkpoint_path)
-    assert saved["cost_model_version"] is not None
     assert saved["cost_denominator"] == pytest.approx(fresh["cost_denominator"])
-    assert mtq.get_auto_quantize_config(saved, budget) == mtq.get_auto_quantize_config(
-        fresh, budget
-    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert mtq.get_auto_quantize_config(saved, budget, algorithm="max") == expected
 
 
 def test_auto_quantize_checkpoint_rejects_changed_fixed_ptq_baseline(tmp_path):

@@ -621,12 +621,11 @@ Changing only `effective_bits` finalizes the same scores at another budget; the 
 cost model come from the checkpoint, so change those with a new one. From Python,
 `mtq.get_auto_quantize_config(search_state, constraints, algorithm=...)` returns the finalized config.
 
-Checkpoints record the version of the cost model that priced their candidates. A search that resumes
-on the model recomputes the costs and keeps the scores, but re-solving a checkpoint from an older cost
-model without the model is refused, which includes this finalize rerun. To migrate such a checkpoint,
-remove `finalize_algorithm` from the recipe, rerun the same command once so the search resumes the
-checkpoint on the source model, then restore `finalize_algorithm` and rerun to finalize. Shards from
-one older cost model still merge; resume the merged checkpoint the same way. Or start a new checkpoint.
+A search that resumes on the model recomputes its candidates' costs (keeping the scores). A checkpoint
+saved before ModelOpt 0.50 may count non-gated fused experts at half size, and the finalize rerun,
+which re-solves without the model, warns about it. To refresh such a checkpoint, remove
+`finalize_algorithm`, rerun once so the search resumes on the source model, then restore it and rerun
+to finalize.
 
 Gradient and `kl_div` searches can also score their formats in parallel processes, at most one
 *format shard* per searched format. Give every shard the same explicit `--batch_size` and its own
