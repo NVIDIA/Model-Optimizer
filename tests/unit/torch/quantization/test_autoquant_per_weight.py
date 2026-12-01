@@ -27,6 +27,7 @@ from modelopt.torch.quantization import _auto_quantize_shapley as shapley
 from modelopt.torch.quantization.algorithms import (
     QuantRecipe,
     QuantRecipeHparam,
+    _apply_per_weight_settings,
     _has_per_weight_modules,
     _iter_tensor_quantizers,
     _per_weight_compression,
@@ -858,6 +859,13 @@ def test_per_weight_replay_names_modules_literally():
     replayed = mtq.quantize(build(), mtq.get_auto_quantize_config(state), lambda m: m(data[0]))
     experts = replayed.get_submodule("experts[0]")
     assert experts.w1_weight_quantizer.is_enabled and experts.w2_weight_quantizer.is_enabled
+
+
+def test_per_weight_settings_name_quantizer_attributes_literally():
+    module = torch.nn.Module()
+    module.add_module("w[0]_weight_quantizer", TensorQuantizer())
+    _apply_per_weight_settings(module, {"w[0]_weight_quantizer": (None, False)})
+    assert not getattr(module, "w[0]_weight_quantizer").is_enabled
 
 
 def test_per_weight_detection_reads_converted_modules_without_a_registry_lookup():

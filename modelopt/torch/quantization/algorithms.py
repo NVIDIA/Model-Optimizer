@@ -389,7 +389,11 @@ def _apply_per_weight_settings(module: nn.Module, settings: dict[str, tuple[Any,
     set_quantizer_by_cfg(
         fresh,
         [
-            {"quantizer_name": attr, "enable": enable, **({} if cfg is None else {"cfg": cfg})}
+            {
+                "quantizer_name": _literal(attr),
+                "enable": enable,
+                **({} if cfg is None else {"cfg": cfg}),
+            }
             for attr, (cfg, enable) in settings.items()
         ],
     )
