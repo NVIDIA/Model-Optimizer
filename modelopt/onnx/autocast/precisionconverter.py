@@ -518,13 +518,13 @@ class PrecisionConverter:
                 logger.warning(f"Failed to check if type can be propagated: {e}")
                 return False
 
-        def _propagate_cast_type_through_nodes(node, np_type, iter=1):
+        def _propagate_cast_type_through_nodes(node, np_type, iter=1, out_idx=0):
             # Return if node is of cast type (from iter=2)
             indent = "  " * iter
             if iter > 1 and any(op in node.op.lower() for op in ["cast"]):
                 return
 
-            out = node.outputs[0]
+            out = node.outputs[out_idx]
             # Return if there's no consumer node
             is_graph_output_tensor = any(out.name == n.name for n in graph.outputs)
             if is_graph_output_tensor or not out.outputs:
@@ -583,14 +583,20 @@ class PrecisionConverter:
             if not (np_type := _get_np_type(node, inp)):
                 continue
 
+            out_types = [np_type] * len(node.outputs)
+            has_inv_std_var = (
+                _is_ort_simplified_layer_norm(node)
+                and len(node.outputs) > 1
+                and node.outputs[1].name
+            )
+            if has_inv_std_var:
+                # ORT's inv_std_var output uses stash_type, not the input type.
+                out_types[1] = helper.tensor_dtype_to_np_dtype(
+                    node.attrs.get("stash_type", onnx.TensorProto.FLOAT)
+                )
+
             # Propagate tensor types to outputs
-            for out_idx, out in enumerate(node.outputs):
-                out_type = np_type
-                if out_idx == 1 and _is_ort_simplified_layer_norm(node):
-                    # ORT's inv_std_var output uses stash_type, not the input type.
-                    out_type = helper.tensor_dtype_to_np_dtype(
-                        node.attrs.get("stash_type", onnx.TensorProto.FLOAT)
-                    )
+            for out_idx, (out, out_type) in enumerate(zip(node.outputs, out_types)):
                 # Update the output type if relevant
                 if not out.dtype or _can_propagate_type(out.dtype, out_type):
                     out.dtype = out_type
@@ -610,6 +616,9 @@ class PrecisionConverter:
 
             # Propagate tensor types to the children nodes (until another Cast or Q node is met)
             _propagate_cast_type_through_nodes(node, np_type)
+            if has_inv_std_var:
+                # inv_std_var's consumers follow its own type, not Y's.
+                _propagate_cast_type_through_nodes(node, out_types[1], out_idx=1)
 
         return onnx_utils.export_onnx(graph)
 

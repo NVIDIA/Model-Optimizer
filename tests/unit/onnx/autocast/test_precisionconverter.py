@@ -2287,6 +2287,55 @@ def test_custom_op_mode_types_simplified_layer_norm_custom_consumer():
     assert types["Z"] == TensorProto.FLOAT
 
 
+def test_custom_op_mode_types_simplified_layer_norm_inv_std_custom_consumer():
+    """A custom op consuming inv_std_var gets its type from stash_type, not from Y."""
+    x = helper.make_tensor_value_info("X", TensorProto.FLOAT16, [2, 4])
+    scale = numpy_helper.from_array(np.ones(4, dtype=np.float16), name="scale")
+    nodes = [
+        helper.make_node(
+            "SimplifiedLayerNormalization", ["X", "scale"], ["Y", "inv_std"], name="norm"
+        ),
+        helper.make_node(
+            "FakePlugin", ["inv_std"], ["plugin_out"], name="plugin", domain="test.plugins"
+        ),
+        helper.make_node("Relu", ["plugin_out"], ["Z"], name="relu"),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "custom_op_simplified_layer_norm_inv_std_consumer",
+        [x],
+        [
+            helper.make_tensor_value_info("Y", TensorProto.FLOAT16, [2, 4]),
+            helper.make_tensor_value_info("Z", TensorProto.FLOAT, [2, 1]),
+        ],
+        [scale],
+    )
+    model = helper.make_model(
+        graph,
+        opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("test.plugins", 1)],
+        ir_version=10,
+    )
+    value_info_map, initializer_map, node_to_init_map = utils.setup_mappings(model)
+
+    converter = PrecisionConverter(
+        model,
+        value_info_map,
+        initializer_map,
+        node_to_init_map,
+        keep_io_types=True,
+        custom_ops={"FakePlugin"},
+    )
+    propagated = converter._propagate_types_shapes_custom_ops(model)
+
+    types = {
+        vi.name: vi.type.tensor_type.elem_type
+        for vi in [*propagated.graph.value_info, *propagated.graph.output]
+    }
+    assert types["Y"] == TensorProto.FLOAT16
+    assert types["inv_std"] == TensorProto.FLOAT
+    assert types.get("plugin_out") == TensorProto.FLOAT
+
+
 @pytest.mark.parametrize(("axis", "inv_std_shape"), [(-1, [2, 1]), (0, [1, 1])])
 def test_custom_op_mode_shapes_simplified_layer_norm_outputs(axis, inv_std_shape):
     """inv_std_var gets X's shape reduced from axis onward, not X's full shape."""

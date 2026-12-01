@@ -15,6 +15,8 @@
 
 import os
 import sys
+import threading
+import time
 from unittest.mock import Mock
 
 import numpy as np
@@ -756,6 +758,37 @@ def test_check_model_registers_simplified_layer_norm_schema(unregistered_simplif
     assert onnx.defs.has("SimplifiedLayerNormalization", 21, "")
     onnx_utils.register_simplified_layer_norm_schema()  # registering again is a no-op
     check_model(_make_simplified_layer_norm_model())
+
+
+def test_register_simplified_layer_norm_schema_from_two_threads(
+    unregistered_simplified_layer_norm, monkeypatch
+):
+    build_schema = onnx_utils._simplified_layer_norm_schema
+
+    def slow_schema():
+        # Keep the first caller between its check and its registration while the second checks.
+        time.sleep(0.2)
+        return build_schema()
+
+    monkeypatch.setattr(onnx_utils, "_simplified_layer_norm_schema", slow_schema)
+    start = threading.Barrier(2)
+    errors = []
+
+    def register():
+        start.wait()
+        try:
+            onnx_utils.register_simplified_layer_norm_schema()
+        except Exception as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=register) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    assert onnx.defs.has("SimplifiedLayerNormalization", 21, "")
 
 
 def test_simplified_layer_norm_schema_matches_onnxruntime():

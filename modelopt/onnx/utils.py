@@ -21,6 +21,7 @@ import io
 import os
 import sys
 import tempfile
+import threading
 import uuid
 from collections.abc import Iterator
 from typing import Any
@@ -213,17 +214,20 @@ def _simplified_layer_norm_schema() -> onnx.defs.OpSchema:
 
 
 _simplified_layer_norm_cleanup_registered = False
+# ONNX rejects a second registration of the same version, so check and register under one lock.
+_simplified_layer_norm_lock = threading.Lock()
 
 
 def _deregister_simplified_layer_norm_schema() -> None:
     """Remove ModelOpt's version-1 schema; leave any other registration in place."""
-    try:
-        # Look up version 1 itself: a newer version registered later would otherwise hide it.
-        schema = onnx.defs.get_schema(SIMPLIFIED_LAYER_NORM_OP, 1, "")
-    except onnx.defs.SchemaError:
-        return
-    if schema.since_version == 1 and schema.doc == _SIMPLIFIED_LAYER_NORM_DOC:
-        onnx.defs.deregister_schema(SIMPLIFIED_LAYER_NORM_OP, 1, "")
+    with _simplified_layer_norm_lock:
+        try:
+            # Look up version 1 itself: a newer version registered later would otherwise hide it.
+            schema = onnx.defs.get_schema(SIMPLIFIED_LAYER_NORM_OP, 1, "")
+        except onnx.defs.SchemaError:
+            return
+        if schema.since_version == 1 and schema.doc == _SIMPLIFIED_LAYER_NORM_DOC:
+            onnx.defs.deregister_schema(SIMPLIFIED_LAYER_NORM_OP, 1, "")
 
 
 def register_simplified_layer_norm_schema() -> None:
@@ -234,7 +238,9 @@ def register_simplified_layer_norm_schema() -> None:
     again, or after an ONNX release that defines the operator itself, does nothing.
     """
     global _simplified_layer_norm_cleanup_registered
-    if not onnx.defs.has(SIMPLIFIED_LAYER_NORM_OP, ""):
+    with _simplified_layer_norm_lock:
+        if onnx.defs.has(SIMPLIFIED_LAYER_NORM_OP, ""):
+            return
         onnx.defs.register_schema(_simplified_layer_norm_schema())
         if not _simplified_layer_norm_cleanup_registered:
             # ONNX keeps the Python inference function in a static C++ registry. Some ONNX
