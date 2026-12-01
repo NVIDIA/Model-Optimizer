@@ -357,3 +357,57 @@ def test_a_weight_the_search_does_not_swap_is_not_priced():
     module.w2_weight_quantizers = torch.nn.ModuleList([TensorQuantizer(), TensorQuantizer()])
     assert _per_weight_quantizer_attrs(module) == ("w1_weight_quantizer",)
     assert _get_module_weight_numel(module) == module.w1.numel()
+
+
+def test_replay_starts_per_weight_quantizers_from_new_objects():
+    # The baseline pins a scalar amax on every weight quantizer; the experts' per-channel winner
+    # must calibrate on replay as it did in the search.
+    data = [torch.randn(2, 4, 16) for _ in range(2)]
+    _, state = mtq.auto_quantize(
+        _Model(),
+        constraints={"effective_bits": 16.0},
+        fixed_quantization_config=_deny(
+            {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8, "constant_amax": 1.0}}
+        ),
+        module_search_spaces=[
+            {
+                "module_name_patterns": ["experts"],
+                "quantization_formats": [_CANDIDATES["int8"]],
+                "allow_no_quant": False,
+            }
+        ],
+        data_loader=data,
+        forward_step=lambda model, batch: model(batch),
+        loss_func=lambda output, batch: output.sum(),
+        num_calib_steps=2,
+        num_score_steps=2,
+    )
+    replayed = _replayed(mtq.get_auto_quantize_config(state))
+    assert replayed.experts.w1_weight_quantizer.amax.numel() > 1
+
+
+class _SharedInput(_QuantExperts):
+    def _setup(self):
+        super()._setup()
+        self.w2_input_quantizer = self.w1_input_quantizer
+
+
+class _Subclassed(_QuantExperts):
+    def _setup(self):
+        super()._setup()
+        self.w1_input_quantizer = type("_Custom", (TensorQuantizer,), {})()
+
+
+class _Hybrid(_QuantExperts):
+    def _setup(self):
+        super()._setup()
+        del self.w2_weight_quantizer
+        self.w2_weight_quantizers = torch.nn.ModuleList([TensorQuantizer(), TensorQuantizer()])
+
+
+@pytest.mark.parametrize("wrapper", [_SharedInput, _Subclassed, _Hybrid])
+def test_per_weight_layouts_the_search_cannot_replay_are_refused(wrapper):
+    QuantModuleRegistry.unregister(_Experts)
+    QuantModuleRegistry.register({_Experts: "test.PerWeightExperts"})(wrapper)
+    with pytest.raises(ValueError, match="plain, unshared"):
+        _search("gradient", ["int8"], 16.0)

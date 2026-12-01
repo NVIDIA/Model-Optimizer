@@ -64,7 +64,7 @@ from .nn import (
     SequentialQuantizer,
     TensorQuantizer,
 )
-from .utils import is_quantized_linear, quantizer_attr_names
+from .utils import is_quantized_linear, quantizer_attr_names, weight_attr_names
 
 
 def _is_hf_quant_fused_experts_module(module: nn.Module) -> bool:
@@ -1501,11 +1501,29 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         for name, module in model.named_modules():
             if not self._is_auto_quantize_module(module):
                 continue
-            if not name and _per_weight_quantizer_attrs(module):
-                raise ValueError(
-                    f"AutoQuantize cannot search {type(module).__name__} as the root module; wrap "
-                    "it in a parent module, e.g. torch.nn.Sequential(module)."
-                )
+            if attrs := _per_weight_quantizer_attrs(module):
+                if not name:
+                    raise ValueError(
+                        f"AutoQuantize cannot search {type(module).__name__} as the root module; "
+                        "wrap it in a parent module, e.g. torch.nn.Sequential(module)."
+                    )
+                # The search swaps these handles for fresh plain ones and replay configures them
+                # by name, so each quantized weight needs its own plain handles.
+                handles = [getattr(module, attr) for attr in attrs]
+                if (
+                    len({id(handle) for handle in handles}) < len(handles)
+                    or any(
+                        type(quantizer) not in (TensorQuantizer, SequentialQuantizer)
+                        for handle in handles
+                        for quantizer in (handle, *_iter_tensor_quantizers(handle))
+                    )
+                    or per_weight_searched_weights(module) != list(weight_attr_names(module))
+                ):
+                    raise ValueError(
+                        f"AutoQuantize searches {name} ({type(module).__name__}) per weight only "
+                        "with one plain, unshared TensorQuantizer or SequentialQuantizer handle "
+                        "per quantizer of every quantized weight."
+                    )
             # Skip layers that match disabled_layers patterns
             disabled = False
             for pattern in disabled_layers:
@@ -3004,18 +3022,10 @@ def get_auto_quantize_config(search_state, constraints=None, verbose=False, algo
         for pattern in _as_list(search_state.get("disabled_layers"))
     )
     per_module_entries: list[dict] = []
-    # Patterns matching any searched module's quantizer are replayed per module below.
-    recorded_attrs = {
-        attr
-        for stat in search_state["candidate_stats"].values()
-        for attrs in (stat.get("quantizer_attrs") or {}).values()
-        for attr in attrs
-    }
     _per_module_attrs = (
         *_STD_QUANTIZER_ATTRS,
         *_FUSED_EXPERTS_REPLAY_QUANTIZER_ATTRS,
         *_NON_GATED_FUSED_EXPERTS_REPLAY_QUANTIZER_ATTRS,
-        *sorted(recorded_attrs),
     )
     # Per-weight modules' quantizers, which a dense quantizer must not take a rule for by suffix.
     per_weight_names = [
@@ -3051,8 +3061,12 @@ def get_auto_quantize_config(search_state, constraints=None, verbose=False, algo
                 settings = _per_weight_settings(recipe, attrs, name=fixed_name)
                 for attr, (cfg, enable) in settings.items():
                     name = _literal(f"{module_name}.{attr}")
-                    per_module_entries.append(
-                        {"quantizer_name": name, "cfg": fresh, "enable": True}
+                    # A new quantizer object, so no earlier rule's state (e.g. a constant amax)
+                    # remains: set_quantizer_by_cfg swaps the object when a config changes its
+                    # kind, single or sequential, and reuses it otherwise.
+                    per_module_entries.extend(
+                        {"quantizer_name": name, "cfg": reset, "enable": True}
+                        for reset in (fresh, [fresh], fresh)
                     )
                     setting: dict[str, Any] = {"quantizer_name": name, "enable": enable}
                     if cfg is not None:

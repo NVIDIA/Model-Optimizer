@@ -1192,6 +1192,35 @@ def test_get_auto_quantize_config_scopes_named_overrides_like_live_matching(over
         assert model["experts"].w1_weight_quantizer.axis is None
 
 
+def test_dense_replay_keeps_globs_that_also_name_per_weight_quantizers():
+    # Emitted globally, as on main; the opted-in experts start from new quantizers after it.
+    glob = {"quantizer_name": "*w1*weight_quantize[r]", "cfg": {"num_bits": 8, "axis": 0}}
+    recipe = QuantRecipe(
+        {"quant_cfg": [{"quantizer_name": "*", "enable": False}, glob], "algorithm": "max"},
+        name="glob",
+    )
+    named = ["w1_input_quantizer", "w1_weight_quantizer", "w2_input_quantizer"]
+    search_state = {
+        "best": {
+            "recipe": {
+                "w1dense.quant_recipe": recipe,
+                "experts.quant_recipe": QuantRecipe(quant_cfg=None),
+            }
+        },
+        "candidate_stats": {
+            "w1dense.quant_recipe": {"module_names": ["w1dense"]},
+            "experts.quant_recipe": {
+                "module_names": ["experts"],
+                "quantizer_attrs": {"experts": named},
+                "per_weight_modules": ["experts"],
+            },
+        },
+        "disabled_layers": [],
+    }
+    entries = mtq.get_auto_quantize_config(search_state)["quant_cfg"]
+    assert glob["quantizer_name"] in [entry["quantizer_name"] for entry in entries]
+
+
 def test_dense_replay_keeps_path_scoped_globs():
     # A path-scoped glob names a dense quantizer by its suffix, as replay has always read it,
     # also when it ends like an opted-in module's quantizer, as long as it names this one's path.
