@@ -560,6 +560,22 @@ def _llm_dummy_forward(model: torch.nn.Module) -> None:
         model(fake_input)
 
 
+def _llm_dummy_forward_without_cache(model: torch.nn.Module) -> None:
+    """Run :func:`_llm_dummy_forward` with the KV (and SSM) cache off.
+
+    Modules' inputs recorded during it then carry no cache to copy.
+    """
+    config = getattr(model, "config", None)
+    if config is None or getattr(config, "use_cache", None) is None:
+        _llm_dummy_forward(model)
+        return
+    use_cache, config.use_cache = config.use_cache, False
+    try:
+        _llm_dummy_forward(model)
+    finally:
+        config.use_cache = use_cache
+
+
 def requantize_resmooth_fused_llm_layers(model: torch.nn.Module):
     """Group modules that take the same input and register shared parameters in module."""
     quantization_format = get_quantization_format(model)
@@ -572,9 +588,12 @@ def requantize_resmooth_fused_llm_layers(model: torch.nn.Module):
     # 1) its kernel handles pre-quant scale.
     # 2) fusing into previous linear will need to change the lora_up in up_proj which may cause issue in
     #    the later gate up fusion.
-    # Fuse pre_quant_scale to the linear weights if possible
+    # Fold pre_quant_scale into the layers producing its input where exact, so that a model whose
+    # scales all fold exports as plain NVFP4.
     if quantization_format is not None and "nvfp4_awq" in quantization_format.lower():
-        fuse_prequant_to_linear(model, model_type=model_hf_type)
+        fuse_prequant_to_linear(
+            model, fuse_grouped_heads=True, forward_loop=_llm_dummy_forward_without_cache
+        )
 
     # Pre-process MoE experts
     for name, module in model.named_modules():

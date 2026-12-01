@@ -13,12 +13,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
+
 import pytest
 import torch
-from _test_utils.torch.transformers_models import get_tiny_llama, get_tiny_qwen3_moe
+from _test_utils.torch.transformers_models import (
+    get_tiny_llama,
+    get_tiny_mixtral,
+    get_tiny_nemotron_h,
+)
 
 import modelopt.torch.quantization as mtq
-from modelopt.torch.export.quant_utils import fuse_prequant_to_linear
+from modelopt.torch.export.quant_utils import fuse_prequant_to_linear, get_quant_config
+from modelopt.torch.quantization.conversion import set_quantizer_by_cfg_context
 
 # Wider than the shared defaults (AWQ block sizes need larger weight dims) and fp32 rather than
 # the shared bf16 default, which the post-fusion allclose tolerances below are calibrated for.
@@ -98,88 +105,30 @@ def test_pattern_fuse_prequant(quant_config, attention_kv_heads_pair):
 
 
 @pytest.mark.parametrize(
-    "quant_config",
+    "get_model",
     [
-        mtq.INT4_AWQ_CFG,
-        mtq.NVFP4_AWQ_LITE_CFG,
+        # Mamba (norm, gated norm), GQA attention, ReLU² shared expert, router and fused experts.
+        get_tiny_nemotron_h,
+        # GQA attention, router and gated fused experts.
+        get_tiny_mixtral,
     ],
 )
-def test_pattern_fuse_prequant_moe(quant_config):
-    """Test pattern_fuse_prequant on Qwen3 MoE sparse MLP."""
+def test_nvfp4_awq_exports_plain_nvfp4(get_model):
+    """Every AWQ scale of these models folds into the layer producing its input, the router and
+    experts beside a shared expert compensated, so the checkpoint is plain NVFP4."""
+    model = get_model(dtype=torch.float32).to("cuda")
+    dummy_input = torch.randint(0, model.config.vocab_size, (2, 16), device="cuda")
+    mtq.quantize(model, copy.deepcopy(mtq.NVFP4_AWQ_LITE_CFG), lambda m: m(dummy_input))
 
-    model = get_tiny_qwen3_moe(
-        dtype=torch.float32,
-        hidden_size=128,
-        intermediate_size=256,
-        moe_intermediate_size=256,
-        num_attention_heads=4,
-        num_key_value_heads=4,
-        max_position_embeddings=128,
-        vocab_size=256,
-        shared_expert_intermediate_size=256,
-    ).to("cuda")
+    def full_precision_logits():
+        with (
+            set_quantizer_by_cfg_context(model, [{"quantizer_name": "*", "enable": False}]),
+            torch.no_grad(),
+        ):
+            return model(dummy_input).logits
 
-    # Quantize the model
-    dummy_input = torch.randint(0, 256, (1, 16), device="cuda")
-    mtq.quantize(model, quant_config, lambda m: m(dummy_input))
+    before = full_precision_logits()
+    fuse_prequant_to_linear(model, fuse_grouped_heads=True)
 
-    # Collect MoE expert modules to verify (down_proj should be fused)
-    moe_down_proj_modules = []
-    moe_gate_proj_modules = []
-    moe_up_proj_modules = []
-    for name, module in model.named_modules():
-        if "mlp" in name and "experts" in name:
-            if "gate_proj" in name and not any(x in name for x in ["weight", "quantizer"]):
-                moe_gate_proj_modules.append((name, module))
-            elif "down_proj" in name and not any(x in name for x in ["weight", "quantizer"]):
-                moe_down_proj_modules.append((name, module))
-            elif "up_proj" in name and not any(x in name for x in ["weight", "quantizer"]):
-                moe_up_proj_modules.append((name, module))
-
-    # Verify experts have pre_quant_scale before fusion
-    for name, module in moe_gate_proj_modules:
-        if hasattr(module, "input_quantizer"):
-            assert hasattr(module.input_quantizer, "_pre_quant_scale"), (
-                f"{name}: gate_proj should have pre_quant_scale before fusion"
-            )
-
-    for name, module in moe_up_proj_modules:
-        if hasattr(module, "input_quantizer"):
-            assert hasattr(module.input_quantizer, "_pre_quant_scale"), (
-                f"{name}: up_proj should have pre_quant_scale before fusion"
-            )
-
-    for name, module in moe_down_proj_modules:
-        if hasattr(module, "input_quantizer"):
-            assert hasattr(module.input_quantizer, "_pre_quant_scale"), (
-                f"{name}: down_proj should have pre_quant_scale before fusion"
-            )
-
-    # Run forward pass before fusion
-    model.eval()
-    with torch.no_grad():
-        output_before_fuse = model(dummy_input)
-
-    # Apply fusion (fuse_mismatch_dim only needed for GQA/MQA attention, not for MLP)
-    fuse_prequant_to_linear(model)
-
-    # Check if down_proj's pre_quant_scale was removed and fused into up_proj
-    for name, module in moe_down_proj_modules:
-        if hasattr(module, "input_quantizer"):
-            # Verify pre_quant_scale was removed from down_proj
-            assert not hasattr(module.input_quantizer, "_pre_quant_scale"), (
-                f"{name}: down_proj pre_quant_scale should be removed after fusion"
-            )
-            # Verify fused_with_prequant flag was set
-            assert hasattr(module, "fused_with_prequant") and module.fused_with_prequant, (
-                f"{name}: down_proj should have fused_with_prequant flag set"
-            )
-
-    # Verify output is close to the original output
-    with torch.no_grad():
-        output_after_fuse = model(dummy_input)
-
-    # There will be some difference due to quantization errors after pre_quant_scale fusion
-    assert torch.allclose(
-        output_before_fuse.logits, output_after_fuse.logits, rtol=1e-1, atol=5e-1
-    ), "Output should be similar before and after Qwen3 MoE fusion"
+    assert get_quant_config(model)["quantization"]["quant_algo"] == "NVFP4"
+    torch.testing.assert_close(full_precision_logits(), before, rtol=1e-4, atol=1e-4)

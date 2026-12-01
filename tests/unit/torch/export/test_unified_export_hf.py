@@ -40,6 +40,7 @@ from modelopt.torch.export.model_utils import (
 )
 from modelopt.torch.export.quant_utils import (
     fuse_prequant_layernorm,
+    fuse_prequant_to_linear,
     postprocess_state_dict,
     sync_tied_input_amax,
 )
@@ -54,6 +55,7 @@ from modelopt.torch.export.unified_export_hf import (
     export_hf_checkpoint,
     read_unplaced_weights,
 )
+from modelopt.torch.quantization.conversion import set_quantizer_by_cfg_context
 from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.utils.distributed import DistributionPlan, set_distribution_plan
 
@@ -667,6 +669,94 @@ def test_fuse_prequant_layernorm_fuses_and_removes_pre_quant_scale():
     for module in modules:
         assert not hasattr(module.input_quantizer, "_pre_quant_scale")
         assert module.fused_with_prequant
+
+
+class _NormRouterMLP(torch.nn.Module):
+    """A norm read by an unquantized router and a ReLU² MLP, as in a Nemotron-H MoE block."""
+
+    def __init__(self):
+        super().__init__()
+        self.norm = torch.nn.RMSNorm(32)
+        self.router = torch.nn.Linear(32, 4, bias=False)
+        self.up_proj = torch.nn.Linear(32, 64, bias=False)
+        self.down_proj = torch.nn.Linear(64, 32, bias=False)
+
+    def forward(self, x):
+        h = self.norm(x)
+        return self.down_proj(torch.relu(self.up_proj(h)) ** 2) * self.router(h).sigmoid().sum(
+            -1, True
+        )
+
+
+class _GeluMLP(torch.nn.Module):
+    """fc2's input is GELU of fc1's output, which no scaling of fc1's rows reproduces."""
+
+    def __init__(self):
+        super().__init__()
+        self.fc1 = torch.nn.Linear(32, 64)
+        self.fc2 = torch.nn.Linear(64, 32)
+
+    def forward(self, x):
+        return self.fc2(torch.nn.functional.gelu(self.fc1(x)))
+
+
+class _SequentialMoE(torch.nn.Module):
+    """A norm feeding experts one at a time, so a forward reaches only the experts it routes to."""
+
+    def __init__(self):
+        super().__init__()
+        self.norm = torch.nn.RMSNorm(32)
+        self.router = torch.nn.Linear(32, 4, bias=False)
+        self.experts = torch.nn.ModuleList(torch.nn.Linear(32, 32, bias=False) for _ in range(4))
+
+    def forward(self, x):
+        h = self.norm(x)
+        choice = self.router(h).argmax(-1)
+        out = torch.zeros_like(h)
+        for idx, expert in enumerate(self.experts):
+            mask = choice == idx
+            if mask.any():
+                out[mask] = expert(h[mask])
+        return out
+
+
+@pytest.mark.parametrize(
+    ("model_cls", "keeps"),
+    [
+        (_NormRouterMLP, set()),
+        (_GeluMLP, {"fc1", "fc2"}),  # fc1 reads the model input; fc2 a GELU
+        (_SequentialMoE, {"experts.0", "experts.1", "experts.2", "experts.3"}),
+    ],
+)
+def test_fuse_prequant_to_linear_folds_only_what_is_exact(model_cls, keeps):
+    """AWQ scales fold into the norm or linear producing their input, the router beside them
+    compensated; a scale reached through GELU, or beside an expert no recorded token reached,
+    stays. Either way the full-precision model computes what it did."""
+    torch.manual_seed(0)
+    model = model_cls()
+    calib = torch.randn(4, 8, 32)
+    quant_cfg = deepcopy(mtq.INT4_AWQ_CFG)
+    for entry in quant_cfg["quant_cfg"]:
+        if isinstance(entry.get("cfg"), dict) and "block_sizes" in entry["cfg"]:
+            entry["cfg"]["block_sizes"] = {**entry["cfg"]["block_sizes"], -1: 16}
+    quant_cfg["quant_cfg"].append({"quantizer_name": "*router*", "enable": False})
+    # Calibration routes to every expert; the forward the fold records reaches only some.
+    mtq.quantize(model, quant_cfg, lambda m: m(calib))
+
+    def reference(m):
+        with set_quantizer_by_cfg_context(m, [{"quantizer_name": "*", "enable": False}]):
+            return m(calib)
+
+    before = reference(model)
+    fuse_prequant_to_linear(model, forward_loop=lambda m: m(calib[:1, :1]))
+
+    left = {
+        name
+        for name, module in model.named_modules()
+        if hasattr(getattr(module, "input_quantizer", None), "_pre_quant_scale")
+    }
+    assert left == keeps
+    torch.testing.assert_close(reference(model), before, rtol=1e-4, atol=1e-5)
 
 
 # --- carrying over weights the loader could not place --------------------------------------------

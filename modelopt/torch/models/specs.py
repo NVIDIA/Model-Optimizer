@@ -288,14 +288,6 @@ class ExportSpec(SpecSection):
     module: a model listed here still exports fine when a newer transformers fuses its
     experts, because there is then simply nothing to group."""
 
-    pqs_fuse_rules: tuple[tuple[tuple[str, ...], str, str], ...] = ()
-    """AWQ ``pre_quant_scale`` fusion rules, each a ``(module_class_substrings,
-    fuse_into, fuse_from)`` triple: for a module whose class name contains one of the
-    substrings, the pre_quant_scale on ``fuse_from`` is folded into ``fuse_into``
-    (e.g. attention ``o_proj`` -> ``v_proj``, MLP ``down_proj`` -> ``up_proj``).
-    A rule asserts mathematical equivalence for that model's modules, so it is
-    declared per model rather than applied generically."""
-
     weight_plus_one_norm_names: tuple[str, ...] = ()
     """Class names of norm layers whose stored weight is ``w - 1`` (the effective
     scale is ``weight + 1``), e.g. Gemma's RMSNorm layouts and LayerNorm1P.
@@ -487,7 +479,7 @@ def list_all_possible(attr: str) -> tuple:
     """List a spec attribute's values across all registered specs, deduplicated in order.
 
     E.g. ``list_all_possible("gate_up_pairs")``. Looks the name up on ``ModelSpec``
-    and then on its sections, so callers name the field (``"pqs_fuse_rules"``) without
+    and then on its sections, so callers name the field (``"weight_plus_one_norm_names"``) without
     naming the section that holds it. Models whose declaring section is ``None``
     contribute nothing.
 
