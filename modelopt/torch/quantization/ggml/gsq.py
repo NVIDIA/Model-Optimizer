@@ -19,7 +19,6 @@ import hashlib
 import math
 import tempfile
 import time
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -29,13 +28,14 @@ import torch.nn.functional as F
 
 from modelopt.torch.utils import print_rank_0
 
+from ..model_quant import quantize
 from .common import pin_packed_weight
+from .gptq import _GSQ_CAPTURE, raise_row_scales, row_gains
 from .gsq_candidates import build_candidates
 from .registry import IQ_FORMAT_REGISTRY
 
 __all__ = ["IQGSQResult", "quantize_iq_gsq"]
 
-_GSQ_CAPTURE: ContextVar[Any] = ContextVar("iq_gsq_capture", default=None)
 _SETTINGS: dict[str, Any] = {
     "logit_lr": 1e-3,
     "relative_scale_lr": 1e-3,
@@ -139,11 +139,10 @@ def quantize_iq_gsq(
     """Run paired IQ GPTQ and GSQ, leaving the model at its exact GPTQ baseline.
 
     Every GSQ budget uses the same original weights, undamped covariance and fixed candidates.
-    Calibration propagates the GPTQ prefix; activate a GSQ budget only after calibration ends.
+    Like GPTQ's, each refined row then gets a gain of one under GPTQ's damped Hessian, undoing the
+    shrink of the least-squares fit. Calibration propagates the GPTQ prefix; activate a GSQ budget
+    only after calibration ends.
     """
-    # Deferred to avoid the model_quant -> GGML helper -> GSQ -> model_quant import cycle.
-    from ..model_quant import quantize
-
     budgets = tuple(sorted(set(num_steps)))
     if not budgets or any(not isinstance(n, int) or isinstance(n, bool) or n < 2 for n in budgets):
         raise ValueError("IQ GSQ requires positive update budgets of at least two steps.")
@@ -190,7 +189,7 @@ def quantize_iq_gsq(
     if directory is not None:
         directory.mkdir(parents=True, exist_ok=True)
 
-    def capture(helper, teacher, covariance, payload):
+    def capture(helper, teacher, covariance, payload, perc_damp):
         if helper._weight_quantizer is not None or teacher.ndim != 2:
             raise ValueError("IQ GSQ does not support per-expert GPTQ helpers.")
         name = names[id(helper.module)]
@@ -204,7 +203,14 @@ def quantize_iq_gsq(
         )
         signature = None
         if path is not None:
-            signature = (budgets, seed, _SETTINGS, _fingerprint(teacher), _fingerprint(covariance))
+            signature = (
+                budgets,
+                seed,
+                _SETTINGS,
+                perc_damp,
+                _fingerprint(teacher),
+                _fingerprint(covariance),
+            )
         if path is not None and path.exists():
             cached = torch.load(path, map_location="cpu", weights_only=True)
             if cached["signature"] != signature or not torch.equal(
@@ -216,7 +222,7 @@ def quantize_iq_gsq(
             print_rank_0(f"[{name}] IQ GSQ budgets {budgets}")
             started = time.monotonic()
             states, metrics = _refine_linear(
-                teacher, covariance, payload, format_name, budgets, seed
+                teacher, covariance, helper.h_inv, payload, format_name, budgets, seed
             )
             metrics["seconds"] = time.monotonic() - started
             if path is not None:
@@ -261,7 +267,7 @@ def _error(weight: torch.Tensor, teacher: torch.Tensor, covariance: torch.Tensor
     return (delta.mm(covariance) * delta).sum() / delta.shape[0]
 
 
-def _refine_linear(teacher, hessian, payload, format_name, budgets, seed):
+def _refine_linear(teacher, hessian, h_inv, payload, format_name, budgets, seed):
     states: dict[int, list[torch.Tensor]] = {0: [payload.detach().cpu().clone()]}
     states.update({n: [] for n in budgets})
     errors: dict[int, float] = dict.fromkeys((0, *budgets), 0.0)
@@ -285,6 +291,8 @@ def _refine_linear(teacher, hessian, payload, format_name, budgets, seed):
                 packed, before, after, changed_bundles = _optimize(
                     reference, covariance, candidates, native, format_name, n
                 )
+                if not torch.equal(packed, native):
+                    packed, after = _unit_gain(packed, reference, covariance, h_inv, format_name)
                 states[n].append(packed.detach().cpu())
                 errors[n] += after * reference.shape[0] / teacher.shape[0]
                 changed[n] += changed_bundles
@@ -297,6 +305,16 @@ def _refine_linear(teacher, hessian, payload, format_name, budgets, seed):
         "seed": seed,
         "optimizer": _SETTINGS.copy(),
     }
+
+
+def _unit_gain(packed, teacher, covariance, h_inv, format_name):
+    """Raise each row's scales to GPTQ's gain of one, and return the payload and its error."""
+    fmt = IQ_FORMAT_REGISTRY[format_name]
+    shape = torch.tensor(teacher.shape)
+    decoded = fmt.dequantize(packed, shape, dtype=torch.float32)
+    packed, _ = raise_row_scales(fmt, packed, row_gains(h_inv, teacher, decoded))
+    decoded = fmt.dequantize(packed, shape, dtype=teacher.dtype)
+    return packed, float(_error(decoded, teacher, covariance))
 
 
 def _optimize(teacher, covariance, candidates, native, format_name, num_steps):
