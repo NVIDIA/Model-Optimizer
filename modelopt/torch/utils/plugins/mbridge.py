@@ -270,6 +270,16 @@ def _checkpoint_keys(checkpoint_path: str) -> list[str]:
     return list(FileSystemReader(checkpoint_path).read_metadata().state_dict_metadata)
 
 
+def _resolved_checkpoint_keys(megatron_path: str) -> tuple[str, list[str]]:
+    """The checkpoint at ``megatron_path`` (its latest ``iter_*``, unless one) and its keys.
+
+    Read locally: a rank that fails makes every rank raise, so none waits in a later collective.
+    """
+    with dist.fail_together(f"Which modules {megatron_path} holds"):
+        checkpoint_path = _get_modelopt_checkpoint_path(megatron_path)
+        return checkpoint_path, _checkpoint_keys(checkpoint_path)
+
+
 def _language_model_only(model: list[MegatronModule], checkpoint_keys: list[str]) -> bool:
     """Whether a VLM ``model``'s checkpoint (of ``checkpoint_keys``) holds its language model only."""
     # ``distill.py`` distills a VLM's language model only, so its checkpoint holds the language
@@ -309,10 +319,7 @@ def read_megatron_checkpoint_layout(
             f"{path} is no checkpoint directory: pass the exact checkpoint the load takes (e.g. its "
             "iter_* directory), or its root with ckpt_step."
         )
-    # Read locally: a rank that fails must not leave its peers in the layout read.
-    with dist.fail_together(f"Which modules {path} holds"):
-        language_model_only = _language_model_only(model, _checkpoint_keys(path))
-    if language_model_only:
+    if _language_model_only(model, _resolved_checkpoint_keys(path)[1]):
         model = [get_language_model(m)[0] for m in unwrap_model(model)]
     _read_checkpoint_layout(unwrap_model(model), path, prefix="")
 
@@ -336,9 +343,7 @@ def load_modelopt_megatron_checkpoint(
     """
     _refuse_partly_restored(unwrap_model(model))
     # _load_model_weights_from_checkpoint does not resolve the latest iter_* directory, so resolve it explicitly
-    checkpoint_path = _get_modelopt_checkpoint_path(megatron_path)
-
-    checkpoint_keys = _checkpoint_keys(checkpoint_path)
+    checkpoint_path, checkpoint_keys = _resolved_checkpoint_keys(megatron_path)
     if _language_model_only(model, checkpoint_keys):
         print_rank_0("Language-model-only checkpoint: loading into the VLM's `.language_model`.")
         model = [get_language_model(m)[0] for m in unwrap_model(model)]

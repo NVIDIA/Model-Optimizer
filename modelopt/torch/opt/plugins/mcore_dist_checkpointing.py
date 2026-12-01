@@ -262,15 +262,15 @@ def _checkpoint_object(shard) -> str:
     return f"{shard.key}@{tuple(getattr(shard, 'global_offset', ()))}"
 
 
-def _saved_quantizer_tensors(checkpoint_name) -> dict[str, set[str]]:
-    """The checkpoint's quantizer tensors, indexed once by the module they're under.
+def _saved_quantizer_tensors(checkpoint_name) -> dict[str, dict[str, tuple]]:
+    """The checkpoint's quantizer tensors' global shapes, indexed once by the module they're under.
 
-    E.g. ``{"...linear_fc1.": {"weight_quantizer._amax", ...}}``.
+    E.g. ``{"...linear_fc1.": {"weight_quantizer._amax": (rows, 1), ...}}``.
     """
-    index: dict[str, set[str]] = {}
-    for key in dist_checkpointing.load_tensors_metadata(str(checkpoint_name)):
+    index: dict[str, dict[str, tuple]] = {}
+    for key, meta in dist_checkpointing.load_tensors_metadata(str(checkpoint_name)).items():
         if match := re.match(r"(.*?\.)([^.]*_quantizer\..*)", key):
-            index.setdefault(match[1], set()).add(match[2])
+            index.setdefault(match[1], {})[match[2]] = tuple(meta.global_shape)
     return index
 
 
@@ -289,7 +289,7 @@ def _check_saved_tensors(model, model_shards, saved, rename=lambda name: name, l
         check = getattr(module, "modelopt_check_saved_tensors", None)
         if shard is not None and callable(check):
             start = shard.key[: -len("_extra_state")]
-            check(saved.get(start, set()), layouts.get(id(module)))
+            check(set(saved.get(start, ())), layouts.get(id(module)))
 
 
 def _geometry(module, state=None):
@@ -443,7 +443,8 @@ def _read_checkpoint_layout(
                 if not payload or payload.startswith(b"\x80"):
                     continue
                 state = safe_load(payload)
-                layout = read_layout(state, check_only=True)
+                start = shards[key].key[: -len("_extra_state")]
+                layout = read_layout(state, check_only=True, saved=saved.get(start, {}))
                 read[id(module)] = layout
                 layouts[_checkpoint_object(shards[key])] = (
                     _comparable(layout),

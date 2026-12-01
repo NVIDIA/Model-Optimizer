@@ -2100,14 +2100,15 @@ def _test_swiglu_weight_quantizer_tp_reshard(
         assert mlps and not any(m.linear_fc1._legacy_swiglu_quantizer_state for m in mlps)
         # So is a read whose checkpoint keys one rank can't read, or a load with no model chunk on
         # one rank: every rank raises before the checkpoint load.
-        with (
-            patch.object(loader, "_checkpoint_keys", side_effect=OSError("unreadable"))
-            if rank == 0
-            else nullcontext(),
-            patch.object(dist_checkpointing, "load", side_effect=AssertionError),
-            pytest.raises((OSError, RuntimeError), match="unreadable"),
-        ):
-            read_megatron_checkpoint_layout([target], str(weights))
+        for read in (read_megatron_checkpoint_layout, load_weights):
+            with (
+                patch.object(loader, "_checkpoint_keys", side_effect=OSError("unreadable"))
+                if rank == 0
+                else nullcontext(),
+                patch.object(dist_checkpointing, "load", side_effect=AssertionError),
+                pytest.raises((OSError, RuntimeError), match="unreadable"),
+            ):
+                read([target], str(weights))
         with (
             patch.object(dist_checkpointing, "load", side_effect=AssertionError),
             pytest.raises((ValueError, RuntimeError), match="at least one model chunk"),
@@ -2465,6 +2466,26 @@ def _test_swiglu_rows_into_a_per_tensor_target(tmp_path, rank, size):
             pytest.raises(ValueError, match="records the tensor parallelism or axis"),
         ):
             restore_sharded_modelopt_state([target], square[id(saved)])
+
+    # Or whose state decodes but records no metadata for the amax the checkpoint holds: rejected,
+    # keeping the layout noted before (here the SwiGLU layout's).
+    def decode_without_amax(payload):
+        state = decode(payload)
+        leaf = (state.get("modelopt_quantizer_state") or {}).get("weight_quantizer")
+        if leaf:
+            leaf["_pytorch_state_metadata"]["buffers"].pop("_amax", None)
+        return state
+
+    target = quantized(FP8_PER_INPUT, ffn_hidden_size=256, tp_size=1)
+    fc1s = [m.linear_fc1 for m in target.modules() if isinstance(m, _QuantMegatronMLP)]
+    for fc1 in fc1s:
+        fc1.modelopt_apply_checkpoint_layout((False, None))
+    with (
+        patch.object(mcore_dist_checkpointing, "safe_load", decode_without_amax),
+        pytest.raises(ValueError, match="records no shape"),
+    ):
+        restore_sharded_modelopt_state([target], square[id(FP8_PC)])
+    assert fc1s and all(fc1._legacy_swiglu_quantizer_state is False for fc1 in fc1s)
 
 
 def test_swiglu_rows_into_a_per_tensor_target(dist_workers_size_2, tmp_path):

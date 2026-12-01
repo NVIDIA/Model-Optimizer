@@ -658,14 +658,15 @@ class _MegatronParallelLinear(_ParallelLinear):
                 resize_pins(leaf, weight)
         super().modelopt_post_restore(prefix=prefix)
 
-    def modelopt_read_checkpoint_layout(self, state: dict, check_only: bool = False):
+    def modelopt_read_checkpoint_layout(self, state: dict, check_only: bool = False, saved=None):
         """Read how a checkpoint loaded into this converted module laid out its per-row state.
 
         Return the layout (see ``_swiglu_layout``), which ``modelopt_apply_checkpoint_layout``
         notes. Raise, leaving the noted layout unchanged, if this module can't place the
-        checkpoint's rows; ``check_only`` only skips noting the layout.
+        checkpoint's rows (``saved``: its tensors under this module, by name: global shape);
+        ``check_only`` only skips noting the layout.
         """
-        layout = _swiglu_layout(self, state)
+        layout = _swiglu_layout(self, state, saved)
         if not check_only:
             self.modelopt_apply_checkpoint_layout(layout)
         return layout
@@ -1000,7 +1001,7 @@ def _note_swiglu_layout(module, layout):
     module._legacy_swiglu_quantizer_state, module._legacy_swiglu_tp_ratios = layout
 
 
-def _swiglu_layout(module, state) -> tuple[bool, dict[str, tuple[int, int]] | None]:
+def _swiglu_layout(module, state, saved=None) -> tuple[bool, dict[str, tuple[int, int]] | None]:
     """How ``state``'s checkpoint laid out a gated linear_fc1's per-row quantizer state.
 
     Whether in the legacy layout, and if so the per-row state it saved at another TP size. Raises if
@@ -1041,13 +1042,20 @@ def _swiglu_layout(module, state) -> tuple[bool, dict[str, tuple[int, int]] | No
         # axis (e.g. per input channel of a square linear_fc1) can have as many values, saved under
         # the same key and global shape, but they aren't this buffer's rows.
         for name, buffer in module.weight_quantizer.named_buffers(prefix="weight_quantizer"):
-            saved = saved_shapes.get(name)
-            if _PER_ROW_STATE.match(f"linear_fc1.{name}") and saved is not None:
-                if saved[1:] != tuple(buffer.shape[1:]):
-                    raise ValueError(
-                        f"The checkpoint saved {name} as {list(saved)}, along another axis than "
-                        f"this gated linear_fc1's {list(buffer.shape)}: quantize it alike."
-                    )
+            shape = saved_shapes.get(name)
+            if not _PER_ROW_STATE.match(f"linear_fc1.{name}"):
+                continue
+            if shape is not None and shape[1:] != tuple(buffer.shape[1:]):
+                raise ValueError(
+                    f"The checkpoint saved {name} as {list(shape)}, along another axis than "
+                    f"this gated linear_fc1's {list(buffer.shape)}: quantize it alike."
+                )
+            # A tensor the checkpoint holds (``saved``) with more than one value, whose axis its
+            # state doesn't record.
+            if name not in saved_numels and math.prod((saved or {}).get(name, ())) > 1:
+                raise ValueError(
+                    f"The checkpoint saves {name}, but its ModelOpt state records no shape for it."
+                )
     return True, {
         name: (numels[name], saved)
         for name, saved in saved_numels.items()
