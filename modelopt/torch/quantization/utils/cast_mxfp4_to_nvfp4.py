@@ -48,6 +48,13 @@ from modelopt.torch.quantization.utils.numeric_utils import (
     mxfp4_to_nvfp4_per_block_amax,
 )
 
+__all__ = [
+    "apply_to_model",
+    "build_amax_map",
+    "force_weight_quantizers_static",
+    "quantizer_name_from_blocks_key",
+]
+
 
 @contextmanager
 def _shard_reader():
