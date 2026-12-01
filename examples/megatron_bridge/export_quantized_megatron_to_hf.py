@@ -69,7 +69,11 @@ from mlflow_utils import (
 
 import modelopt.torch.quantization as mtq
 import modelopt.torch.utils.distributed as dist
-from modelopt.torch.export import ensure_local_checkpoint, export_mcore_gpt_to_hf
+from modelopt.torch.export import (
+    copy_non_model_files,
+    ensure_local_checkpoint,
+    export_mcore_gpt_to_hf,
+)
 from modelopt.torch.export.plugins.vllm_fakequant_megatron import (
     check_mcore_vllm_fakequant_quantizers,
 )
@@ -344,6 +348,10 @@ def export_bridge_hf(bridge, model: list, args: argparse.Namespace) -> None:
     bridge.save_hf_pretrained_modelopt(
         model, args.export_unified_hf_path, source_path=args.local_checkpoint_path
     )
+    # Megatron-Bridge saves only the config, tokenizer and remote code; carry over the source's
+    # other non-model files (README, chat templates, assets) as ModelOpt's exporter does.
+    if dist.is_master():
+        copy_non_model_files(args.local_checkpoint_path, args.export_unified_hf_path)
 
 
 def export_unified_hf(unwrapped_model, args: argparse.Namespace, trust_remote_code: bool) -> None:
