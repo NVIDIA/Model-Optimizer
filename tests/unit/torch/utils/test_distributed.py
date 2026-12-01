@@ -45,6 +45,7 @@ from modelopt.torch.utils.distributed import (
     distributed_run,
     distribution_plan,
     expert_parallel_state,
+    fail_together,
     set_distribution_plan,
 )
 
@@ -233,6 +234,12 @@ def test_a_single_process_computes_alone(monkeypatch):
     assert all_reduce("smallest", lambda: 4, min) == 4
     with pytest.raises(ValueError, match="src=1"):
         broadcast_from("x", lambda: 3, src=1)
+    ran = []
+    with fail_together("x"):
+        ran.append("block")
+    assert ran == ["block"]
+    with pytest.raises(ValueError, match="alone"), fail_together("x"):
+        raise ValueError("alone")
 
 
 def test_a_launch_without_its_group_refuses_the_collectives(monkeypatch):
@@ -404,9 +411,33 @@ def _all_reduce_job(rank, size):
         assert isinstance(error, RuntimeError), error
         assert "out of step" in str(error), error
 
+        # A fail_together block raising, or exiting, on one rank raises or exits on every rank as
+        # it ends.
+        def block_failing_on_rank_1():
+            with fail_together("block"):
+                if rank == 1:
+                    raise ValueError("no memory reading")
+
+        def block_exiting_on_rank_1():
+            with fail_together("block"):
+                if rank == 1:
+                    raise SystemExit(3)
+
+        with fail_together("block"):
+            pass
+        _, error = _outcome(block_failing_on_rank_1)
+        if rank == 1:
+            assert isinstance(error, ValueError), error
+        else:
+            assert isinstance(error, RuntimeError), error
+            assert "rank 1 failed to compute block: ValueError" in str(error), error
+        _, error = _outcome(block_exiting_on_rank_1)
+        assert isinstance(error, SystemExit) and error.code == 3, error
+
 
 def test_all_reduce_gives_every_rank_the_combined_value(cpu_dist_workers):
-    """Over a real gather, on two ranks: one rank's failure or exit, and ranks out of step, reach all."""
+    """Over a real gather, on two ranks: one rank's failure or exit, and ranks out of step, reach all;
+    so does a fail_together block's failure."""
     cpu_dist_workers.run(_all_reduce_job)
 
 
