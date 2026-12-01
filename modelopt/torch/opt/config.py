@@ -164,7 +164,7 @@ class ModeloptBaseConfig(BaseModel, MutableMapping):
 
     def __len__(self) -> int:
         """Return the length of the config."""
-        return len(self.model_fields) + len(self._iterable_model_extra)
+        return len(type(self).model_fields) + len(self._iterable_model_extra)
 
     def __iter__(self) -> Iterator[str]:
         """Iterate over aliases (or name if alias is not defined) of fields."""

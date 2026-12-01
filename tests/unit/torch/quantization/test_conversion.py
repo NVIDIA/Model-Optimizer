@@ -1075,33 +1075,54 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_warning_formats_a_w
 
 
 @pytest.mark.usefixtures("check_at_the_first_named_entry")
-@pytest.mark.parametrize("trigger", ["0.output_quantizer", "[0].output_quantizer"])
+@pytest.mark.parametrize(
+    ("warning", "trigger"),
+    [
+        ("short-list", "0.output_quantizer"),
+        ("short-list", "[0].output_quantizer"),
+        ("scalar-conversion", "0.output_quantizer"),
+    ],
+)
 def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_warning_handler_shares_a_layer(
-    trigger,
+    warning, trigger
 ):
-    """A named entry acts as its wildcard does when a warning handler, run for a list config shorter
-    than a SequentialQuantizer, shares a layer: whether a named or a wildcard entry warns."""
+    """A named entry acts as its wildcard does when a warning handler shares a layer: run for a list
+    config shorter than a SequentialQuantizer, whether a named or a wildcard entry warns, or as
+    pinning amax converts a tensor that requires grad to a number."""
 
     def configured(input_quantizer, output_quantizer, weight_quantizer):
         model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
         model = mtq.quantize(model, _UNCALIBRATED_INT8_CFG)
-        model[0].output_quantizer = SequentialQuantizer(TensorQuantizer(), TensorQuantizer())
+        if warning == "short-list":
+            model[0].output_quantizer = SequentialQuantizer(TensorQuantizer(), TensorQuantizer())
+            cfg = [{"num_bits": 8}]
+        else:
+            # A config built without validation keeps the tensor.
+            cfg = QuantizerAttributeConfig.model_construct(
+                num_bits=8, constant_amax=torch.tensor(1.0, requires_grad=True)
+            )
 
         def share(*args, **kwargs):
             model[1] = model[0]  # named_modules skips the second name
 
+        # PyTorch warns of the conversion once per process unless told to warn always.
+        warn_always = torch.is_warn_always_enabled()
         with warnings.catch_warnings():
             warnings.simplefilter("always")
             warnings.showwarning = share
-            mtq.set_quantizer_by_cfg(
-                model,
-                [
-                    # The first named entry checks the model, before the warning.
-                    {"quantizer_name": input_quantizer, "enable": True},
-                    {"quantizer_name": output_quantizer, "cfg": [{"num_bits": 8}]},
-                    {"quantizer_name": weight_quantizer, "enable": False},
-                ],
-            )
+            torch.set_warn_always(True)
+            try:
+                mtq.set_quantizer_by_cfg(
+                    model,
+                    [
+                        # The first named entry checks the model, before the warning.
+                        {"quantizer_name": input_quantizer, "enable": True},
+                        {"quantizer_name": output_quantizer, "cfg": cfg},
+                        {"quantizer_name": weight_quantizer, "enable": False},
+                    ],
+                )
+            finally:
+                torch.set_warn_always(warn_always)
         assert model[1] is model[0]  # the handler ran
         return _quantizer_states(model)
 

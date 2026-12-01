@@ -441,14 +441,14 @@ def _runs_callers_code(obj: Any) -> bool:
 
     Applying an entry, and configuring a quantizer, copies, compares, reads and replaces config
     values and quantizer state, which runs the code of anything within them but plain values,
-    builtin containers, plain tensors and modelopt objects, such as a config or a calibrator: a
-    class or function, an object of the caller's class or of a PyTorch one, such as a tensor
-    subclass, or of a class with a metaclass of its own, which hashing or reading the class runs,
-    or a builtin wrapper such as a mapping proxy over the caller's mapping. What a tensor or a
-    modelopt object holds, in its attributes, slots (pydantic's state among them) or items, counts
-    too. What the scan has found clean it keeps by id, and alive so that its id stays unique, until
-    it returns: holding it longer would delay a finalizer that dropping it runs, after the call
-    falls back to the full walk.
+    builtin containers and modelopt objects, such as a config or a calibrator: a class or function,
+    an object of the caller's class or of a PyTorch one, such as a tensor, which converting to a
+    number can warn about, running the warning handlers, or of a class with a metaclass of its own,
+    which hashing or reading the class runs, or a builtin wrapper such as a mapping proxy over the
+    caller's mapping. What a modelopt object holds, in its attributes, slots (pydantic's state among
+    them) or items, counts too. What the scan has found clean it keeps by id, and alive so that its
+    id stays unique, until it returns: holding it longer would delay a finalizer that dropping it
+    runs, after the call falls back to the full walk.
     """
     stack, seen = [obj], {}
     while stack:
@@ -457,12 +457,7 @@ def _runs_callers_code(obj: Any) -> bool:
         if id(kind) in _PLAIN_TYPE_IDS or id(obj) in seen:
             continue
         metaclass = type(kind)
-        if (
-            metaclass is not type
-            and metaclass is not _CONFIG_METACLASS
-            and kind is not torch.Tensor
-            and kind is not nn.Parameter
-        ):
+        if metaclass is not type and metaclass is not _CONFIG_METACLASS:
             return True
         seen[id(obj)] = obj
         if kind in _CONTAINER_TYPES:
@@ -471,8 +466,6 @@ def _runs_callers_code(obj: Any) -> bool:
                 stack.extend(obj.values())
             else:
                 stack.extend((obj.start, obj.stop, obj.step) if kind is slice else obj)
-        elif kind is torch.Tensor or kind is nn.Parameter:
-            stack.append(_slot(obj, "__dict__"))
         else:
             names = _modelopt_state_names(kind)
             if names is None:
