@@ -527,7 +527,10 @@ class PrecisionConverter:
             out = node.outputs[out_idx]
             # Return if there's no consumer node
             is_graph_output_tensor = any(out.name == n.name for n in graph.outputs)
-            if is_graph_output_tensor or not out.outputs:
+            # The main loop has already typed the norm's own outputs, so walk on to their
+            # consumers even when an output is also a graph output.
+            from_norm_output = iter == 1 and _is_ort_simplified_layer_norm(node)
+            if (is_graph_output_tensor and not from_norm_output) or not out.outputs:
                 out.dtype = np_type
                 logger.debug(f"{indent}Updated type in {out.name} to {np_type}.")
                 return

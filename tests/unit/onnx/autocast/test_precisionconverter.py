@@ -2287,7 +2287,10 @@ def test_custom_op_mode_types_simplified_layer_norm_custom_consumer():
     assert types["Z"] == TensorProto.FLOAT
 
 
-def test_custom_op_mode_types_simplified_layer_norm_inv_std_custom_consumer():
+@pytest.mark.parametrize("inv_std_is_graph_output", [False, True])
+def test_custom_op_mode_types_simplified_layer_norm_inv_std_custom_consumer(
+    inv_std_is_graph_output,
+):
     """A custom op consuming inv_std_var gets its type from stash_type, not from Y."""
     x = helper.make_tensor_value_info("X", TensorProto.FLOAT16, [2, 4])
     scale = numpy_helper.from_array(np.ones(4, dtype=np.float16), name="scale")
@@ -2307,6 +2310,11 @@ def test_custom_op_mode_types_simplified_layer_norm_inv_std_custom_consumer():
         [
             helper.make_tensor_value_info("Y", TensorProto.FLOAT16, [2, 4]),
             helper.make_tensor_value_info("Z", TensorProto.FLOAT, [2, 1]),
+            *(
+                [helper.make_tensor_value_info("inv_std", TensorProto.FLOAT, [2, 1])]
+                if inv_std_is_graph_output
+                else []
+            ),
         ],
         [scale],
     )
