@@ -646,6 +646,31 @@ def test_a_fixed_per_weight_module_takes_a_multi_format_list_config():
     assert _formats(replayed, ("experts",)) == _formats(model, ("experts",))
 
 
+def test_a_fixed_per_weight_baseline_disabling_some_stages_is_refused():
+    # Scoring would apply the enabled stage; export reads the disabled first stage as the whole.
+    data = [torch.randn(2, 4, 16) for _ in range(2)]
+    with pytest.raises(ValueError, match="only some stages"):
+        mtq.auto_quantize(
+            _Model(),
+            constraints={"effective_bits": 16.0},
+            fixed_quantization_config=_deny(
+                {
+                    "quantizer_name": "*experts.w[12]_weight_quantizer",
+                    "cfg": [{"num_bits": (4, 3), "axis": None}, _INT4_W],
+                },
+                {"quantizer_name": "*experts.w[12]_weight_quantizer.0", "enable": False},
+            ),
+            module_search_spaces=[
+                {"module_name_patterns": ["dense"], "quantization_formats": [_CANDIDATES["int8"]]}
+            ],
+            data_loader=data,
+            forward_step=lambda model, batch: model(batch),
+            loss_func=lambda output, batch: output.sum(),
+            num_calib_steps=2,
+            num_score_steps=2,
+        )
+
+
 def test_disabled_layers_naming_quantizers_of_a_searched_per_weight_module_replay_exactly():
     # The searched experts' own entries follow the disable, so nothing needs refusing.
     model, state = _search("gradient", ["int8"], 8.0, disabled_layers=["*w2*"])

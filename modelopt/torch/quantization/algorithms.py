@@ -264,6 +264,13 @@ def _per_weight_compression(
     # or that the weight lacks (e.g. an output quantizer), leaves it unquantized alike.
     projections: dict[str, dict[str, list[TensorQuantizer]]] = {}
     for attr, value in quantizers.items():
+        # Export reads a sequential quantizer's first stage as the whole; a fixed baseline may
+        # disable some stages, which candidates cannot (their stage rules are refused).
+        if len({q.is_enabled for q in _iter_tensor_quantizers(value)}) > 1:
+            raise ValueError(
+                f"AutoQuantize candidate {recipe} enables only some stages of {attr} of "
+                f"{type(module).__name__}; enable or disable all of them."
+            )
         for role in ("input_quantizer", "weight_quantizer", "output_quantizer"):
             if attr.endswith(role):
                 projection = projections.setdefault(attr.removesuffix(role), {})
