@@ -683,8 +683,18 @@ def restore_sharded_modelopt_state(
         is set to `True` (was not set before) in megatron-core-0.15.0. This flag affects the
         sharded state_dict format and must be consistent between saving and loading.
     """
-    if len(model) > 1:
-        raise ValueError("sharded_modelopt_state does not support virtual pipeline parallel!")
+
+    def one_chunk(counts: list[int]) -> int:
+        if any(count != 1 for count in counts):
+            raise ValueError(
+                f"sharded_modelopt_state does not support virtual pipeline parallel! Every rank "
+                f"must pass one model chunk (got {counts})."
+            )
+        return 1
+
+    # Agreed before any rank enters a collective: a rank that rejects its chunks alone would strand
+    # its peers in the next one.
+    dist.all_reduce("The number of model chunks to restore", lambda: len(model), one_chunk)
 
     modelopt_checkpoint_name = f"{checkpoint_name}/modelopt_state"
 

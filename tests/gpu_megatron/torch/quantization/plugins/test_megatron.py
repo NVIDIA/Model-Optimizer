@@ -2251,22 +2251,28 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
 
             from modelopt.torch.utils.plugins.mbridge import read_megatron_checkpoint_layout
 
-            # Before Bridge resumes from a root without a tracker file: nothing to read.
-            read_megatron_checkpoint_layout([target], weights)
+            resume = str(tmp_path / "weights" / "iter_0000001")
+            mbridge = sys.modules[read_megatron_checkpoint_layout.__module__]
+            # Only an exact checkpoint, not a root whose tracker selects one: every rank raises.
+            with (
+                patch.object(mbridge, "_read_checkpoint_layout", side_effect=AssertionError),
+                pytest.raises(ValueError, match="no checkpoint directory"),
+            ):
+                read_megatron_checkpoint_layout([target], weights)
+            # So does a rank alone that sees no checkpoint there.
+            with (
+                patch.object(mbridge, "is_checkpoint_iteration_directory", lambda _: rank == 1),
+                patch.object(mbridge, "_read_checkpoint_layout", side_effect=AssertionError),
+                pytest.raises(ValueError, match="the ranks disagree"),
+            ):
+                read_megatron_checkpoint_layout([target], resume)
             assert not target.decoder.layers[0].mlp.linear_fc1._legacy_ggml_pin_layout
             torch.distributed.barrier()
             if rank == 0:
                 (tmp_path / "weights" / "latest_checkpointed_iteration.txt").write_text("1")
             torch.distributed.barrier()
-            # A rank that sees no checkpoint to resume raises on every rank before any reads.
-            mbridge = sys.modules[read_megatron_checkpoint_layout.__module__]
-            with (
-                patch.object(mbridge, "checkpoint_exists", lambda _: rank == 1),
-                patch.object(mbridge, "_read_checkpoint_layout", side_effect=AssertionError),
-                pytest.raises(ValueError, match="the ranks disagree"),
-            ):
-                read_megatron_checkpoint_layout([target], weights)
-            # So does a tracker that rank 0 alone can't read (a directory) or parse.
+            # A tracker that rank 0 alone can't read (a directory) or parse makes ModelOpt's loader
+            # raise on every rank before any reads the checkpoint.
             garbled = tmp_path / "garbled_tracker.txt"
             if rank == 0:
                 garbled.write_text("iter_1")
@@ -2278,28 +2284,28 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
                         "get_checkpoint_tracker_filename",
                         lambda path, bad=str(tracker): bad if rank == 0 else tracker_of(path),
                     ),
-                    patch.object(mbridge, "_read_checkpoint_layout", side_effect=AssertionError),
+                    patch.object(mbridge, "_checkpoint_keys", side_effect=AssertionError),
                     pytest.raises((ValueError, RuntimeError, OSError), match=match),
                 ):
-                    read_megatron_checkpoint_layout([target], weights)
+                    load_modelopt_megatron_checkpoint([target], weights)
             # A chunk that rejects the checkpoint (never pinned) leaves every chunk as it was.
             unpinned = _create_rc0_target(size)
             mtq.quantize(unpinned, _iq2_xs_config("ptq"), get_forward(unpinned))
             with pytest.raises(ValueError, match="no buffers for"):
-                read_megatron_checkpoint_layout([target, unpinned], weights)
+                read_megatron_checkpoint_layout([target, unpinned], resume)
             assert not target.decoder.layers[0].mlp.linear_fc1._legacy_ggml_pin_layout
             # Two chunks (as with VPP) keep their layout through a later read or load that rejects.
             (other,) = load_modelopt_megatron_checkpoint([_create_rc0_target(size)], str(tmp_path))
-            read_megatron_checkpoint_layout([target, other], weights)
+            read_megatron_checkpoint_layout([target, other], resume)
             # Ranks with different numbers of chunks all raise before any loads extra state.
             with (
                 patch.object(dist_checkpointing, "load", side_effect=AssertionError),
                 pytest.raises(ValueError, match="different numbers of model chunks"),
             ):
-                read_megatron_checkpoint_layout([target, other][: rank + 1], weights)
+                read_megatron_checkpoint_layout([target, other][: rank + 1], resume)
             for reject in (read_megatron_checkpoint_layout, load_modelopt_megatron_checkpoint):
                 with pytest.raises(ValueError, match="no buffers for"):
-                    reject([target, unpinned], weights)
+                    reject([target, unpinned], resume)
                 assert _rc0_layout_noted([target, other])
             # A load keeps the checkpoint the ranks resolved, also once the tracker moves on (here
             # to one with ModelOpt state): the weights-only one it resolved has none to restore.
@@ -2329,13 +2335,13 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
                 pytest.raises(RuntimeError, match="no restorable ModelOpt state"),
             ):
                 load_modelopt_megatron_checkpoint([_create_rc0_target(size)], weights)
-            # Megatron-Bridge's own load of a quantized model reads its layout first.
-            move_tracker(None)
-            resume = str(tmp_path / "weights" / "iter_0000001")
+            # Megatron-Bridge's own load of a quantized model reads its layout first, both given the
+            # same exact checkpoint: a tracker that moves on in between changes neither.
             config = CheckpointConfig(save=weights, load=resume, ckpt_format="torch_dist")
             mbridge.forget_megatron_checkpoint_layout([target])
             read_megatron_checkpoint_layout([target], resume)
             assert target.decoder.layers[0].mlp.linear_fc1._legacy_ggml_pin_layout
+            move_tracker(2)
             for module in target.modules():
                 for name, buffer in module.named_buffers(recurse=False):
                     if name.startswith(PINNED_PAYLOAD_PREFIX):
@@ -2354,6 +2360,13 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
             target = load_distributed_checkpoint(tmp_path / "weights" / "iter_0000001", target)
         else:
             # Into a converted model, the restore only reads the layout: it loads no state.
+            if i:
+                # Ranks passing different numbers of chunks all raise before any collective.
+                with (
+                    patch.object(dist_checkpointing, "load", side_effect=AssertionError),
+                    pytest.raises(ValueError, match="one model chunk"),
+                ):
+                    restore_sharded_modelopt_state([target, target][: rank + 1], tmp_path)
             loads = patch.object(target, "load_state_dict", side_effect=AssertionError)
             with loads if i else nullcontext():
                 restore_sharded_modelopt_state([target], tmp_path)

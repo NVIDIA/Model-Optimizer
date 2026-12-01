@@ -33,7 +33,6 @@ from megatron.bridge.training.checkpointing import _load_model_weights_from_chec
 from megatron.bridge.training.state import TrainState
 from megatron.bridge.training.utils.checkpoint_utils import (
     TRACKER_PREFIX,
-    checkpoint_exists,
     file_exists,
     get_checkpoint_name,
     get_checkpoint_tracker_filename,
@@ -419,21 +418,25 @@ def read_megatron_checkpoint_layout(
     """Have quantized ``model`` plan its next load in the layout of the checkpoint at ``megatron_path``.
 
     Megatron-Bridge's and Megatron-LM's own loaders skip ModelOpt's restore for a quantized model, so
-    they plan its keys in the model's own layout. Call this immediately before such a load, e.g.
-    Megatron-Bridge's resume from ``megatron_path`` (at ``ckpt_step``, as given to it): each module
-    reads the checkpoint's layout from its extra state, restoring nothing. The layout stays until the
-    next read or ``forget_megatron_checkpoint_layout`` (ModelOpt's loader forgets it after its load):
-    no plan or load clears it, as either can stop on one rank only. Call
-    ``forget_megatron_checkpoint_layout`` on every rank after the load; otherwise later saves keep the
-    checkpoint's layout, alike on every rank (a 0.49.0rc0 checkpoint's thus loads at the TP size it
-    was saved at). Does nothing if Megatron-Bridge wouldn't resume from ``megatron_path``.
+    they plan its keys in the model's own layout. Call this immediately before such a load, with the
+    exact checkpoint the load takes: its directory (e.g. ``iter_0000100``), or its root with the
+    ``ckpt_step`` the load also gets. A root whose tracker selects the checkpoint is rejected, since
+    the tracker can move between this read and the load. Each module reads the checkpoint's layout
+    from its extra state, restoring nothing. The layout stays until the next read or
+    ``forget_megatron_checkpoint_layout`` (ModelOpt's loader forgets it after its load): no plan or
+    load clears it, as either can stop on one rank only. Call ``forget_megatron_checkpoint_layout`` on
+    every rank after the load; otherwise later saves keep the checkpoint's layout, alike on every rank
+    (a 0.49.0rc0 checkpoint's thus loads at the TP size it was saved at).
     """
-    # A pinned step names its iteration, which must exist: the (mutable) tracker isn't read again.
     if ckpt_step is None and not _alike(
-        f"Whether {megatron_path} has a checkpoint to resume",
-        lambda: checkpoint_exists(megatron_path),
+        f"Whether {megatron_path} is a checkpoint directory",
+        lambda: is_checkpoint_iteration_directory(megatron_path),
     ):
-        return
+        raise ValueError(
+            f"{megatron_path} is no checkpoint directory: pass the exact checkpoint the load takes "
+            "(e.g. its iter_* directory), or its root with ckpt_step, not a root whose tracker "
+            "selects one."
+        )
     checkpoint_path = _resolved_alike(
         f"Which checkpoint at {megatron_path} to read the layout of", megatron_path, ckpt_step
     )
