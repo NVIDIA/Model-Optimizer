@@ -50,8 +50,9 @@ set `NEMO_GYM_VLLM_TRANSPORT_LOG` to a mounted path before submitting.
 ## MLflow
 
 - Runs carry the tags `precision`, `pair_id`, `stage`, `requested_task`.
-- The headline score is the metric `<agent>/mean/reward` on a 0 to 1 scale (multiply by 100; on every checked run it
-  equalled the run summary score). Token averages are `<agent>/mean/output_tokens`; sample counts are
+- The run summary score is the metric `<agent>/mean/reward` on a 0 to 1 scale (multiply by 100; on every checked run
+  it equalled the run summary score). For a benchmark listed under "Which metric is the headline", report the metric
+  named there instead. Token averages are `<agent>/mean/output_tokens`; sample counts are
   `coverage/expected` and `coverage/scored` (a re-export of saved rollouts writes `health/metric_coverage/expected`
   and `.../trials` instead); evaluation health is under `health/*` and `coverage/*`.
 - One run is one benchmark of one submission, so a combined score averages equal-repeat runs, and the task status

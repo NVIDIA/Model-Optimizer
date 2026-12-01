@@ -40,5 +40,6 @@ Prefer a run id from the handoff; the tags and metric names each tool writes are
 - **Use a run only when its status is `FINISHED` and the metric exists.** One run is one benchmark of one
   submission: combine equal-repeat runs by averaging (two 16-repeat runs make a 32-repeat score), and take the task
   status from the tool's verdict, because a run can be `FINISHED` while its submission failed overall.
-- Secondary metrics can aggregate differently from the headline (SciCode `subtask_accuracy`); compare only the
-  headline.
+- Metrics of one run can aggregate differently (SciCode's `subtask_accuracy` counts subtasks, its whole-problem
+  accuracy counts problems); combine and compare runs on one metric, the benchmark's headline named in the tool's
+  reference, and say which one it is.
