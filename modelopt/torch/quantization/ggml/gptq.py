@@ -16,6 +16,8 @@
 """GPTQ for GGML block formats, which encode each block of consecutive weights jointly."""
 
 from collections.abc import Callable
+from contextvars import ContextVar
+from typing import Any
 
 import torch
 
@@ -29,10 +31,18 @@ from .common import (
     pin_packed_weight,
     quantize_energy_matched,
 )
-from .gsq import _GSQ_CAPTURE
 from .registry import GGML_FORMAT_REGISTRY
 
-__all__ = ["GGMLGPTQHelper", "compensated_block_hessian", "gptq_group_update", "row_gains"]
+__all__ = [
+    "GGMLGPTQHelper",
+    "compensated_block_hessian",
+    "gptq_group_update",
+    "raise_row_scales",
+    "row_gains",
+]
+
+# Set by IQ GSQ to receive each GGML GPTQ update; it lives here so GSQ can import GPTQ's helpers.
+_GSQ_CAPTURE: ContextVar[Any] = ContextVar("iq_gsq_capture", default=None)
 
 # Rows the row gain solves at a time.
 _GAIN_ROWS = 4096
@@ -114,6 +124,23 @@ def row_gains(h_inv: torch.Tensor, original: torch.Tensor, quantized: torch.Tens
         ratio = num / den
         factors.append(torch.where((den > 0) & ratio.isfinite(), ratio, 1.0))
     return torch.cat(factors)
+
+
+def raise_row_scales(ggml_format, packed: torch.Tensor, gains: torch.Tensor):
+    """Multiply each row's stored super-block scales by its gain.
+
+    Returns:
+        The payload at the raised FP16 scales, and the FP16 scales it held before.
+    """
+    rows = packed.reshape(-1, ggml_format.block_bytes)
+    payload_scales = ggml_format.payload_scales
+    replace_payload_scales = ggml_format.replace_payload_scales
+    # Every format with a scale fit keeps its scales in the payload, so has both.
+    assert payload_scales is not None and replace_payload_scales is not None
+    searched = payload_scales(rows)
+    stored = searched.float().reshape(len(gains), -1) * gains[:, None]
+    stored = stored.clamp(max=65504.0).to(torch.float16).reshape(-1)
+    return replace_payload_scales(rows, stored).reshape(packed.shape), searched
 
 
 class GGMLGPTQHelper(GPTQHelper):
@@ -199,7 +226,7 @@ class GGMLGPTQHelper(GPTQHelper):
         )
         try:
             if capture is not None:
-                capture(self, teacher, covariance, self._packed.to(weight.device))
+                capture(self, teacher, covariance, self._packed.to(weight.device), perc_damp)
         finally:
             self._packed = self._unrounded = self._importance = self._searched = None
             self._search_scales = None
@@ -277,16 +304,7 @@ class GGMLGPTQHelper(GPTQHelper):
         if derive:
             gains = row_gains(self.h_inv, original, self.weight)
             del original
-            rows = self._packed.reshape(-1, ggml_format.block_bytes)
-            payload_scales = ggml_format.payload_scales
-            replace_payload_scales = ggml_format.replace_payload_scales
-            # Every format with a scale fit keeps its scales in the payload, so has both.
-            assert payload_scales is not None and replace_payload_scales is not None
-            searched = payload_scales(rows)
-            stored = searched.float().reshape(len(gains), -1) * gains[:, None]
-            stored = stored.clamp(max=65504.0).to(torch.float16).reshape(-1)
-            self._packed = replace_payload_scales(rows, stored).reshape(self._packed.shape)
-            self._search_scales = searched
+            self._packed, self._search_scales = raise_row_scales(ggml_format, self._packed, gains)
             # The decoding at the raised scales, up to rounding them to FP16; only logged.
             self.weight.mul_(gains[:, None])
 
