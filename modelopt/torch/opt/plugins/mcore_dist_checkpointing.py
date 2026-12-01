@@ -690,6 +690,21 @@ def forget_megatron_checkpoint_layout(model: torch.nn.Module | list[torch.nn.Mod
         _forget_checkpoint_layout(chunk)
 
 
+def _canonical(value: Any) -> Any:
+    """``value`` with its unordered parts (dicts, sets) in a fixed order, to compare across ranks.
+
+    A set's own ``repr`` follows its process's hash seed, so identical values can differ by rank.
+    """
+    if isinstance(value, dict):
+        items = [(repr(_canonical(k)), _canonical(v)) for k, v in value.items()]
+        return ("dict", sorted(items, key=lambda item: item[0]))
+    if isinstance(value, set | frozenset):
+        return ("set", sorted(repr(_canonical(v)) for v in value))
+    if isinstance(value, list | tuple):
+        return (type(value).__name__, [_canonical(v) for v in value])
+    return value
+
+
 def restore_sharded_modelopt_state(
     model: list[torch.nn.Module],
     checkpoint_name: str | Path,
@@ -750,7 +765,7 @@ def restore_sharded_modelopt_state(
         # hold objects): a sidecar that a rank finds malformed raises here, on every rank.
         _validate_modelopt_state(read[0])
         modes = [(m, state.get("config")) for m, state in read[0]["modelopt_state_dict"]]
-        return repr((read[0]["modelopt_version"], modes))
+        return repr(_canonical((read[0]["modelopt_version"], modes)))
 
     def read_alike(modes: list[str | None]) -> str | None:
         if any(m != modes[0] for m in modes):

@@ -2228,6 +2228,25 @@ def _test_shared_expert_checkpoint_from_before_its_registration(tmp_path, rank, 
                 pytest.raises((ValueError, RuntimeError), match="build the model again"),
             ):
                 load([vlm], str(tmp_path), **kwargs)
+
+    # Identical sidecars agree whatever order each rank's hash seed gives a set in a mode's config
+    # (here, a repr in a different order on each rank): every rank goes on to replay the modes.
+    class _SeededSet(set):
+        def __repr__(self):
+            return "{" + ", ".join(map(repr, sorted(self, reverse=bool(rank)))) + "}"
+
+    def with_a_set(*args, **kwargs):
+        state = load_common(*args, **kwargs)
+        for _, mode_state in state["modelopt_state_dict"]:
+            mode_state["config"] = {**mode_state["config"], "unordered": _SeededSet("abc")}
+        return state
+
+    with (
+        patch.object(dist_checkpointing, "load_common_state_dict", with_a_set),
+        patch.object(mto, "restore_from_modelopt_state", side_effect=RuntimeError("replayed")),
+        pytest.raises(RuntimeError, match="replayed"),
+    ):
+        restore_sharded_modelopt_state([create_model()], tmp_path)
     # Planned without singleton_local_shards, its weight keeps Megatron's own (unsuffixed) key.
     shared = target.decoder.layers[0].mlp.shared_experts
     fc1 = shared.sharded_state_dict("x.", metadata={"singleton_local_shards": False})
