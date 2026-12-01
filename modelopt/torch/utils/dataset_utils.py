@@ -30,7 +30,7 @@ from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 from tqdm import tqdm
 
-from .distributed import all_reduce, recorded_distribution_plan
+from .distributed import all_reduce, recorded_distribution_plan, shard_dataloader
 from .logging import print_rank_0, warn_rank_0
 from .perf import clear_cuda_cache
 
@@ -339,6 +339,7 @@ _validate_dataset_combos()
 
 __all__ = [
     "REASONING_CONTENT_MODES",
+    "DeviceDataLoader",
     "ReasoningContentMode",
     "create_forward_loop",
     "download_hf_dataset_as_jsonl",
@@ -348,6 +349,7 @@ __all__ = [
     "get_max_batch_size",
     "get_supported_datasets",
     "prepare_messages_for_chat_template",
+    "shard_calib_dataloader",
 ]
 
 
@@ -1360,8 +1362,8 @@ def model_type_is_enc_dec(model):
     # the lowercased class-name form (no underscores). Calibration then uses
     # `model.generate` to run the full denoising loop.
     #
-    # Note: this list intentionally diverges from ``is_enc_dec`` in
-    # ``examples/hf_ptq/example_utils.py`` (which keys by ``model_type``
+    # Note: this list intentionally diverges from ``generate_excludes_prompt`` in
+    # ``modelopt.torch.utils.plugins.hf_generate`` (which keys by ``model_type``
     # string and is used for preview-decode slicing). DiffusionGemma is
     # included here so calibration uses ``.generate()`` end-to-end, but
     # deliberately excluded there so the preview decode treats its
@@ -1468,3 +1470,46 @@ def download_hf_dataset_as_jsonl(
         jsonl_paths.append(jsonl_file_path)
 
     return jsonl_paths
+
+
+class DeviceDataLoader:
+    """Wrapper around a DataLoader that moves each batch to a target device."""
+
+    def __init__(self, dataloader: DataLoader, device: torch.device):
+        """Wrap ``dataloader``, moving each batch it yields to ``device``."""
+        self.dataloader = dataloader
+        self.device = device
+
+    def __iter__(self):
+        for batch in self.dataloader:
+            yield _move_batch_to_device(batch, self.device)
+
+    def __len__(self):
+        return len(self.dataloader)
+
+
+def _move_batch_to_device(batch: dict, device: torch.device) -> dict:
+    """Recursively move all tensors in a batch dict to the given device."""
+
+    def _to_device(value):
+        if isinstance(value, torch.Tensor):
+            return value.to(device)
+        if isinstance(value, dict):
+            return {k: _to_device(v) for k, v in value.items()}
+        return value
+
+    return {k: _to_device(v) for k, v in batch.items()}
+
+
+def shard_calib_dataloader(calib_dataloader, rank: int, world_size: int):
+    """This rank's share of the calibration data, in the loader type it came in."""
+    if isinstance(calib_dataloader, DeviceDataLoader):
+        return DeviceDataLoader(
+            shard_dataloader(calib_dataloader.dataloader, rank, world_size), calib_dataloader.device
+        )
+    if isinstance(calib_dataloader, DataLoader):
+        return shard_dataloader(calib_dataloader, rank, world_size)
+    raise NotImplementedError(
+        f"A {type(calib_dataloader).__name__} calibration loader cannot be split across this "
+        f"run's {world_size} ranks."
+    )

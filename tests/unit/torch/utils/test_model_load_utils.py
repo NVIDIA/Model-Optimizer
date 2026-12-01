@@ -146,6 +146,7 @@ from modelopt.torch.utils.plugins.model_load_utils import (
     resolve_model_class,
     unplaced_source_keys,
 )
+from modelopt.torch.utils.vlm_dataset_utils import create_vlm_calibration_loop
 
 _CAUSAL = {"AutoModelForCausalLM": "modeling.Model"}
 _IMAGE_TEXT = {"AutoModelForImageTextToText": "modeling.Model"}
@@ -638,8 +639,6 @@ def test_nemotron_vl_dummy_forward_gathers_the_root(tmp_path, gloo_group):
 )
 def test_image_calibration_loop_reaches_the_vision_tower(tmp_path, gloo_group):
     """Image-text calibration drives the whole FSDP2 VLM, so the vision tower (its own unit) runs."""
-    from _test_utils.examples.hf_ptq_example_utils import example_utils
-
     _tiny_llava_checkpoint(tmp_path)
     model = _fsdp2_load(tmp_path)
     calls = []
@@ -649,7 +648,7 @@ def test_image_calibration_loop_reaches_the_vision_tower(tmp_path, gloo_group):
         "attention_mask": torch.ones(1, 6, dtype=torch.long),
         "pixel_values": torch.randn(1, 3, 28, 28),
     }
-    example_utils.create_vlm_calibration_loop(model, [batch, batch])(model)
+    create_vlm_calibration_loop(model, [batch, batch])(model)
     assert len(calls) == 2
 
 
@@ -659,8 +658,6 @@ def test_image_calibration_loop_reaches_the_vision_tower(tmp_path, gloo_group):
 def test_image_calibration_safe_forward_gathers_the_root(tmp_path, gloo_group):
     """The InternVL-style safe forward embeds tokens and calls the language model directly,
     skipping the FSDP2 root's pre-forward; the loop must gather the root (embed_tokens) for it."""
-    from _test_utils.examples.hf_ptq_example_utils import example_utils
-
     _tiny_llava_checkpoint(tmp_path)
     model = _fsdp2_load(tmp_path)
     # InternVL-style attributes route the loop to that branch; a plain attribute, not a submodule.
@@ -674,7 +671,7 @@ def test_image_calibration_safe_forward_gathers_the_root(tmp_path, gloo_group):
         "attention_mask": torch.ones(1, 6, dtype=torch.long),
         "pixel_values": torch.randn(1, 3, 28, 28),
     }
-    example_utils.create_vlm_calibration_loop(model, [batch])(model)
+    create_vlm_calibration_loop(model, [batch])(model)
     assert len(calls) == 1
 
 

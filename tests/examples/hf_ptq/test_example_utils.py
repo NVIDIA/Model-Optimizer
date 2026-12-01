@@ -14,14 +14,12 @@
 # limitations under the License.
 """Unit tests for ``examples/hf_ptq/example_utils`` helpers."""
 
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 import torch
 from _test_utils.examples.hf_ptq_example_utils import example_utils
-from _test_utils.torch.transformers_models import get_tiny_llama
-from transformers import GenerationMixin
 
 
 @pytest.mark.parametrize(
@@ -155,60 +153,6 @@ def test_build_quant_cfg_sets_moe_calib_experts_ratio_on_every_algorithm(algorit
     assert quant_cfg["algorithm"] == expected
 
 
-@pytest.mark.parametrize("wrapped", [False, True], ids=["the-model", "a-model-around-it"])
-def test_a_preview_keeps_generate_from_switching_the_experts_implementation(monkeypatch, wrapped):
-    """On a GPU, ``generate`` switches a ``grouped_mm`` MoE's experts to ``batched_mm`` for decoding,
-    which ModelOpt's quantizers do not intercept (the preview after PTQ decodes unquantized experts)
-    and which Transformers refuses for an FSDP2-wrapped class (``FSDPQwen3MoeForCausalLM does not
-    support setting experts implementation``). The hook ``generate`` enters is out of the way for the
-    preview, and back after it, also when the previewed model generates through a submodule, as a
-    Nemotron-VL model's ``chat`` generates through its language model."""
-    entered = []
-
-    @contextmanager
-    def switch(self):
-        entered.append(type(self).__name__)
-        raise ValueError(f"{type(self).__name__} does not support setting experts implementation.")
-        yield
-
-    monkeypatch.setattr(GenerationMixin, "_optimize_model_for_decode", switch)
-    model = get_tiny_llama()
-    # The model around it has no hook of its own; the preview generates through the inner one.
-    previewed = torch.nn.ModuleDict({"language_model": model}) if wrapped else model
-    input_ids = torch.tensor([[1, 2, 3]])
-
-    # Some releases enter the hook only for the decode steps after the first token.
-    with pytest.raises(ValueError, match="does not support setting experts implementation"):
-        model.generate(input_ids, max_new_tokens=3)
-    with example_utils.keep_the_experts_implementation(previewed):
-        model.generate(input_ids, max_new_tokens=3)
-
-    assert entered == ["LlamaForCausalLM"]  # only the first, unprotected call reached the hook
-    assert "_optimize_model_for_decode" not in vars(model)
-
-
-def test_a_model_without_the_decode_hook_is_previewed_as_it_is():
-    model = torch.nn.Linear(1, 1)
-
-    with example_utils.keep_the_experts_implementation(model):
-        assert "_optimize_model_for_decode" not in vars(model)
-    assert not hasattr(model, "_optimize_model_for_decode")
-
-
-def test_a_decode_hook_on_the_model_itself_is_put_back_and_previews_nest():
-    """A hook bound on the model instance is restored rather than dropped, and a preview inside
-    another leaves the outer one's stand-in in place."""
-    model = torch.nn.Linear(1, 1)
-    own = model._optimize_model_for_decode = object()
-
-    with example_utils.keep_the_experts_implementation(model):
-        with example_utils.keep_the_experts_implementation(model):
-            pass
-        assert model._optimize_model_for_decode is nullcontext
-
-    assert model._optimize_model_for_decode is own
-
-
 def _layerwise(**kwargs):
     return {"enable": True, **kwargs}
 
@@ -338,58 +282,3 @@ class _Recipe:
 def test_recipe_layerwise_blocks(recipe, expected):
     """Both recipe shapes normalize to dicts, so callers need no shape-aware access."""
     assert example_utils.recipe_layerwise_blocks(recipe) == expected
-
-
-# ---------- create_vlm_calibration_loop --------------------------------------
-
-
-class _Wrapper(torch.nn.Module):
-    """Records the kwargs its forward gets; no ``extract_feature``, like an omni wrapper."""
-
-    def __init__(self, config):
-        super().__init__()
-        self.config = config
-        self.calls: list[dict] = []
-
-    def forward(self, **kwargs):
-        self.calls.append(kwargs)
-        return torch.zeros(1)
-
-
-def _vlm_batch():
-    return {
-        "input_ids": torch.ones(1, 4, dtype=torch.long),
-        "pixel_values": torch.zeros(2, 3, 8, 8),
-        "attention_mask": torch.ones(1, 4, dtype=torch.long),
-        "position_ids": None,
-    }
-
-
-@pytest.mark.parametrize("model_type", ["nemotron_h_omni", "NemotronH_Nano_Omni_Reasoning_V3"])
-def test_the_calibration_loop_lets_the_models_plugin_run_the_batch(model_type):
-    """An omni wrapper's own calibration forward carries the dtype cast and ``use_cache=False``,
-    which the loop's plain forward would bypass."""
-    model = _Wrapper(SimpleNamespace(model_type=model_type, is_encoder_decoder=False))
-    model.vision_model = SimpleNamespace(config=SimpleNamespace(torch_dtype=torch.bfloat16))
-
-    example_utils.create_vlm_calibration_loop(model, [_vlm_batch()])(model)
-
-    assert len(model.calls) == 1
-    passed = model.calls[0]
-    assert passed["use_cache"] is False
-    assert passed["pixel_values"].dtype is torch.bfloat16
-    assert "position_ids" not in passed
-
-
-def test_the_calibration_loop_keeps_the_plain_forward_for_encoder_decoder_vlms():
-    """An encoder-decoder VLM batch is renamed to ``decoder_input_ids``, which a calibration
-    forward looking for ``input_ids`` would not recognise, silently skipping calibration."""
-    model = _Wrapper(SimpleNamespace(model_type="nemotron_parse", is_encoder_decoder=True))
-
-    example_utils.create_vlm_calibration_loop(model, [_vlm_batch()])(model)
-
-    assert len(model.calls) == 1
-    passed = model.calls[0]
-    assert "decoder_input_ids" in passed, "the encoder-decoder rename reached the model"
-    assert "input_ids" not in passed
-    assert passed["pixel_values"].dtype is torch.float32, "no calibration forward touched it"

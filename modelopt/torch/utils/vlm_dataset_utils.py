@@ -22,6 +22,7 @@ This module supports both:
 
 import contextlib
 import copy
+import inspect
 import itertools
 import warnings
 from io import BytesIO
@@ -31,6 +32,7 @@ from typing import Any
 import torch
 from torch.utils.data import DataLoader
 
+from .fsdp2_utils import fsdp2_root_unsharded
 from .logging import warn_rank_0
 from .nemotron_vlm_dataset_utils import NemotronTarPlusJsonlIterable, list_repo_files_cached
 
@@ -51,7 +53,12 @@ SUPPORTED_VLM_DATASET_CONFIG: dict[str, dict[str, Any]] = {
     },
 }
 
-__all__ = ["get_supported_vlm_datasets", "get_vlm_dataset_dataloader"]
+__all__ = [
+    "create_vlm_calibration_forward",
+    "create_vlm_calibration_loop",
+    "get_supported_vlm_datasets",
+    "get_vlm_dataset_dataloader",
+]
 
 
 class _HFDatasetsIterableWrapper(torch.utils.data.IterableDataset):
@@ -578,3 +585,75 @@ def get_vlm_dataset_dataloader(
     return DataLoader(
         dataset, batch_size=batch_size, sampler=sampler, shuffle=False, collate_fn=_collate_fn
     )
+
+
+def create_vlm_calibration_forward(full_model):
+    """Return ``forward(batch)``, which runs one multimodal calibration batch through the VLM.
+
+    It filters the batch kwargs to the parameters the model's forward accepts, then calls the
+    appropriate forward method. :func:`create_vlm_calibration_loop` runs it over a dataloader; an
+    expert-parallel run hands it to ``distributed_forward_loop`` instead.
+
+    Args:
+        full_model: The full VLM model
+
+    Returns:
+        A function that runs one batch through ``full_model``
+    """
+    # Imported here: modelopt.torch.models imports modelopt.torch.utils, which imports this module.
+    from modelopt.torch.models.hf import forward_calibration_batch
+
+    # Check if model is encoder-decoder (needs decoder_input_ids instead of input_ids)
+    is_enc_dec = getattr(full_model.config, "is_encoder_decoder", False)
+
+    # Inspect model's forward signature to determine what parameters it accepts
+    forward_params = inspect.signature(full_model.forward).parameters
+    accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in forward_params.values())
+    allowed_keys = set(forward_params.keys())
+
+    def forward(batch):
+        # For encoder-decoder models, rename input_ids → decoder_input_ids
+        # and disable KV caching to avoid tuple index errors in decoder layers
+        if is_enc_dec and "input_ids" in batch and "pixel_values" in batch:
+            batch["decoder_input_ids"] = batch.pop("input_ids")
+            if "attention_mask" in batch:
+                batch["decoder_attention_mask"] = batch.pop("attention_mask")
+            batch["use_cache"] = False
+
+        # Filter batch to only include parameters the model accepts
+        if accepts_kwargs:
+            call_kwargs = batch
+        else:
+            call_kwargs = {k: v for k, v in batch.items() if k in allowed_keys}
+        # Remove None values
+        call_kwargs = {k: v for k, v in call_kwargs.items() if v is not None}
+
+        # A model whose plugin has its own calibration forward runs the batch itself.
+        if not forward_calibration_batch(full_model, call_kwargs):
+            full_model(**call_kwargs)
+
+    return forward
+
+
+def create_vlm_calibration_loop(full_model, calib_dataloader):
+    """Create a calibration loop for VLM models that handles multimodal inputs.
+
+    It runs every batch through :func:`create_vlm_calibration_forward`.
+
+    Args:
+        full_model: The full VLM model
+        calib_dataloader: DataLoader yielding multimodal batches
+
+    Returns:
+        A calibration function that can be passed to mtq.quantize()
+    """
+
+    def calibrate_loop(_model):
+        forward = create_vlm_calibration_forward(full_model)
+        full_model.eval()
+        # The safe-forward branch calls submodules directly, skipping the FSDP2 root's pre-forward.
+        with torch.no_grad(), fsdp2_root_unsharded(full_model):
+            for batch in calib_dataloader:
+                forward(batch)
+
+    return calibrate_loop

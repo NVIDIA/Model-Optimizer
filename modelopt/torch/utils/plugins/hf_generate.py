@@ -13,18 +13,149 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Utility functions for Vision-Language Model (VLM) inference and testing."""
+"""Preview generations of a Hugging Face model, such as before and after it is quantized."""
 
 import os
+from collections.abc import Generator
+from contextlib import contextmanager, nullcontext
+from typing import Any
 
-from PIL import Image
 from transformers import AutoImageProcessor, AutoProcessor
 
-from modelopt.torch.utils.distributed import all_reduce
+from modelopt.torch.models import get_ptq_spec, hf_model_type
+from modelopt.torch.utils.distributed import all_reduce, distribution_plan
+
+__all__ = [
+    "generate_excludes_prompt",
+    "keep_the_experts_implementation",
+    "preview_generate_kwargs",
+    "run_text_only_generation",
+    "run_vl_preview_generation",
+    "run_vlm_preview",
+]
+
+
+def preview_generate_kwargs(model) -> dict[str, Any]:
+    """Extra ``generate`` kwargs that keep every rank of a sharded model decoding a preview.
+
+    Each rank previews the first sample of its own calibration shard, so the ranks finish at
+    different steps. A model its plan shards runs a collective in every forward (the routed experts'
+    all-to-all, FSDP2's all-gathers): a rank that stopped decoding would leave the others blocked in
+    it. ``synced_gpus`` keeps every rank stepping until all of them have finished.
+    """
+    plan = distribution_plan(model)
+    sharded = plan.world_size > 1 and (plan.is_expert_parallel or plan.is_fsdp_dense)
+    return {"synced_gpus": True} if sharded else {}
+
+
+@contextmanager
+def keep_the_experts_implementation(model) -> Generator[None, None, None]:
+    """Keep ``generate`` from switching a MoE's experts to ``batched_mm`` while it decodes.
+
+    On a GPU, ``generate`` runs the experts of a ``grouped_mm`` MoE on ``batched_mm`` for the
+    decoding stage and switches them back (``_optimize_model_for_decode``, Transformers 5.0 and
+    later). Two things follow. ModelOpt's quantizers sit on the ``eager``, ``grouped_mm`` and
+    ``torch_a2a`` forwards, which ``batched_mm`` bypasses, so the preview after PTQ would decode on
+    unquantized experts. And Transformers refuses the switch for an FSDP2-wrapped model, whose class
+    is a subclass built outside its modeling module: ``FSDPQwen3MoeForCausalLM does not support
+    setting experts implementation``. Every module of the model that has the hook is kept from it:
+    a model can generate through a submodule, as a Nemotron-VL model's ``chat`` generates through
+    its language model.
+    """
+    modules = [m for m in model.modules() if hasattr(m, "_optimize_model_for_decode")]
+    # Put back what each module itself held, if anything: a nested use, or a hook bound per instance.
+    own = [(module, vars(module).get("_optimize_model_for_decode")) for module in modules]
+    for module in modules:
+        module._optimize_model_for_decode = nullcontext
+    try:
+        yield
+    finally:
+        for module, held in own:
+            if held is None:
+                del module._optimize_model_for_decode
+            else:
+                module._optimize_model_for_decode = held
+
+
+def run_vlm_preview(
+    full_model,
+    tokenizer,
+    input_ids,
+    pyt_ckpt_path,
+    stage_name,
+    allow_fallback=False,
+    trust_remote_code=False,
+    images_dir=None,
+):
+    """Run text-only and VL preview generation for VLM wrappers.
+
+    Args:
+        full_model: The full VL model
+        tokenizer: The tokenizer
+        input_ids: Input tensor for generation
+        pyt_ckpt_path: Path to the model checkpoint
+        stage_name: Description of the stage (e.g., "before quantization", "after quantization")
+        allow_fallback: Whether to allow fallback to standard generate on failure
+        trust_remote_code: Whether to trust remote code for Huggingface models and tokenizers
+        images_dir: The directory of sample images for the VL preview, skipped without one
+    Returns:
+        Generated text response or None if generation failed
+    """
+    with keep_the_experts_implementation(full_model):
+        print(f"Running text-only preview generation for the VLM wrapper ({stage_name})...")
+        question = tokenizer.decode(input_ids[0], skip_special_tokens=True)
+        lockstep = preview_generate_kwargs(full_model)
+        generation_config = {
+            "max_new_tokens": 100,
+            "do_sample": False,
+            "eos_token_id": tokenizer.eos_token_id,
+            **lockstep,
+        }
+
+        # Try text-only generation (may fail for encoder-decoder models)
+        text_response = run_text_only_generation(
+            full_model, tokenizer, question, generation_config, pyt_ckpt_path, trust_remote_code
+        )
+
+        generated_ids = None
+        if text_response is not None:
+            print(f"✅ Text-only generation successful: {text_response[:100]}...")
+            generated_ids = text_response
+        elif allow_fallback:
+            print("Text-only generation failed, falling back to standard generate...")
+            generated_ids = full_model.generate(input_ids, max_new_tokens=100, **lockstep)
+
+        # Run additional VL test with images
+        print(f"Running additional VL test with images ({stage_name})...")
+        run_vl_preview_generation(
+            full_model,
+            tokenizer,
+            pyt_ckpt_path,
+            stage_name,
+            trust_remote_code,
+            lockstep,
+            images_dir=images_dir,
+        )
+
+        return generated_ids
+
+
+def generate_excludes_prompt(model) -> bool:
+    """Return whether ``model.generate()`` returns only the decoder sequence, without the prompt.
+
+    True for encoder-decoder models, so ``hf_ptq.py`` decodes their preview output whole instead
+    of slicing off a prompt-length prefix. A model whose spec says ``generate()`` includes the
+    prompt, though it is structurally encoder-decoder, is excluded (AR-style decode applies).
+    """
+    config = model.config
+    includes_prompt = get_ptq_spec(hf_model_type(config)).generate_includes_prompt
+    return bool(getattr(config, "is_encoder_decoder", False)) and includes_prompt is None
 
 
 def _load_sample_image(images_dir):
     """The first sample image in ``images_dir`` that opens, or None, saying why there is none."""
+    from PIL import Image  # pillow is optional: only the image preview needs it
+
     if not os.path.exists(images_dir):
         print(f"❌ Warning: Images directory not found at {images_dir}")
         return None
@@ -52,7 +183,13 @@ def _load_sample_image(images_dir):
 
 
 def run_vl_preview_generation(
-    model, tokenizer, model_path, stage_name, trust_remote_code=False, generation_kwargs=None
+    model,
+    tokenizer,
+    model_path,
+    stage_name,
+    trust_remote_code=False,
+    generation_kwargs=None,
+    images_dir=None,
 ):
     """Run preview generation for VL models using sample images.
 
@@ -63,15 +200,14 @@ def run_vl_preview_generation(
         stage_name: Description of the stage (e.g., "before quantization")
         trust_remote_code: Whether to trust remote code for Huggingface models and tokenizers
         generation_kwargs: Extra ``generate`` kwargs, such as ``synced_gpus`` for a sharded model
+        images_dir: The directory of sample images; without one the preview is skipped
     Returns:
         Generated response text for logging/comparison
     """
     try:
         print(f"Loading sample images for {stage_name} preview...")
 
-        # Load sample images from the images directory
-        script_dir = os.path.dirname(os.path.abspath(__file__))
-        image = _load_sample_image(os.path.join(script_dir, "images"))
+        image = None if images_dir is None else _load_sample_image(images_dir)
         found = image is not None
         if (generation_kwargs or {}).get("synced_gpus"):
             # Each node reads the images from its own checkout, while the ranks of a sharded model

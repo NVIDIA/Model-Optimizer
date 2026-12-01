@@ -14,7 +14,6 @@
 # limitations under the License.
 
 import argparse
-import contextlib
 import os
 import random
 import time
@@ -41,17 +40,11 @@ from example_utils import (
     _layerwise_blocks,
     _prepare_quant_cfg,
     build_quant_cfg,
-    create_vlm_calibration_forward,
-    create_vlm_calibration_loop,
     exports_tensorrt_llm_checkpoint,
-    generate_excludes_prompt,
-    keep_the_experts_implementation,
     layerwise_export_requested,
     mlflow_run,
-    preview_generate_kwargs,
     recipe_layerwise_blocks,
     resolve_distribution,
-    run_vlm_preview,
     save_source_config,
 )
 from torch.utils.data import DataLoader
@@ -82,7 +75,11 @@ from modelopt.torch.export import (
     save_expert_token_count_table,
 )
 from modelopt.torch.export.layerwise_export import LayerwiseExporter
-from modelopt.torch.export.model_utils import get_language_model_from_vl, is_multimodal_model
+from modelopt.torch.export.model_utils import (
+    extract_and_prepare_language_model_from_vl,
+    get_language_model_from_vl,
+    is_multimodal_model,
+)
 from modelopt.torch.export.trtllm import export_tensorrt_llm_checkpoint
 from modelopt.torch.models import get_ptq_spec, hf_model_type
 from modelopt.torch.models.hf import (
@@ -101,10 +98,12 @@ from modelopt.torch.speculative.eagle.utils import (
 )
 from modelopt.torch.utils import clear_cuda_cache, print_rank_0
 from modelopt.torch.utils.dataset_utils import (
+    DeviceDataLoader,
     create_forward_loop,
     get_dataset_dataloader,
     get_max_batch_size,
     get_supported_datasets,
+    shard_calib_dataloader,
 )
 from modelopt.torch.utils.distributed import (
     distributed_forward_loop,
@@ -112,9 +111,8 @@ from modelopt.torch.utils.distributed import (
     distribution_plan,
     local_rank,
     reinstall_a2a_forwards,
-    shard_dataloader,
 )
-from modelopt.torch.utils.fsdp2_utils import fsdp2_root_unsharded
+from modelopt.torch.utils.fsdp2_utils import fsdp2_call_context
 from modelopt.torch.utils.memory_monitor import launch_memory_monitor
 from modelopt.torch.utils.mlflow import add_mlflow_args, resolve_mlflow_args
 from modelopt.torch.utils.moe import expert_parallel_mesh
@@ -122,10 +120,22 @@ from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
     copy_non_model_files,
     ensure_local_checkpoint,
 )
+from modelopt.torch.utils.plugins.hf_generate import (
+    generate_excludes_prompt,
+    keep_the_experts_implementation,
+    preview_generate_kwargs,
+    run_vlm_preview,
+)
 from modelopt.torch.utils.plugins.model_load_utils import get_model, get_tokenizer, load_pretrained
-from modelopt.torch.utils.vlm_dataset_utils import get_vlm_dataset_dataloader
+from modelopt.torch.utils.vlm_dataset_utils import (
+    create_vlm_calibration_forward,
+    create_vlm_calibration_loop,
+    get_vlm_dataset_dataloader,
+)
 
 RAND_SEED = 1234
+# Sample images for the VL previews: the example ships none, a checkout may add them here.
+_VL_PREVIEW_IMAGES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "images")
 # Most tokens per calibration batch when layerwise calibration picks the batch size (64 x 512).
 LAYERWISE_CALIB_TOKENS = 32768
 _PREVIEW_STOPS_THE_RUN = (
@@ -142,91 +152,6 @@ def _layerwise_calib_batch_size(calib_seq: int, num_samples: int) -> int:
 mto.enable_huggingface_checkpointing()
 
 
-def extract_and_prepare_language_model_from_vl(
-    full_model: torch.nn.Module,
-) -> torch.nn.Module | None:
-    """Extract language model from VL model and disable quantization for non-language components.
-
-    Args:
-        full_model: The full VLM model
-
-    Returns:
-        The language model, or None if not a VLM
-    """
-    language_model_lineage = get_language_model_from_vl(full_model, strict=True)
-    if language_model_lineage is not None:
-        language_model = language_model_lineage.pop(-1)
-        ancestors = language_model_lineage
-        # Apply disabled quant to all modules that are not part of language_model
-        # This excludes them during HF export
-        disabled_quant_cfg = {
-            "quant_cfg": [{"quantizer_name": "*", "enable": False}],
-            "algorithm": "max",
-        }
-
-        memo = set(ancestors) | {language_model}
-        for ancestor in ancestors:
-            for _, module in ancestor.named_children():
-                if module not in memo:
-                    mtq.quantize(module, disabled_quant_cfg, forward_loop=None)
-                    memo.add(module)
-
-        return language_model
-
-    return None
-
-
-def fsdp2_call_context(full_model: torch.nn.Module, model: torch.nn.Module):
-    """Context for calling ``model``, the quantization target, of a possibly FSDP2 ``full_model``.
-
-    Plain PTQ calibrates the extracted language model directly, which skips the FSDP2 root's
-    pre-forward; the root's own parameters (e.g. the embeddings) are gathered around the call.
-    """
-    return contextlib.nullcontext() if model is full_model else fsdp2_root_unsharded(full_model)
-
-
-class _DeviceDataLoader:
-    """Wrapper around a DataLoader that moves each batch to a target device."""
-
-    def __init__(self, dataloader: DataLoader, device: torch.device):
-        self.dataloader = dataloader
-        self.device = device
-
-    def __iter__(self):
-        for batch in self.dataloader:
-            yield _move_batch_to_device(batch, self.device)
-
-    def __len__(self):
-        return len(self.dataloader)
-
-
-def _move_batch_to_device(batch: dict, device: torch.device) -> dict:
-    """Recursively move all tensors in a batch dict to the given device."""
-
-    def _to_device(value):
-        if isinstance(value, torch.Tensor):
-            return value.to(device)
-        if isinstance(value, dict):
-            return {k: _to_device(v) for k, v in value.items()}
-        return value
-
-    return {k: _to_device(v) for k, v in batch.items()}
-
-
-def _shard_calib_dataloader(calib_dataloader, rank: int, world_size: int):
-    """This rank's share of the calibration data, in the loader type it came in."""
-    if isinstance(calib_dataloader, _DeviceDataLoader):
-        return _DeviceDataLoader(
-            shard_dataloader(calib_dataloader.dataloader, rank, world_size), calib_dataloader.device
-        )
-    if isinstance(calib_dataloader, DataLoader):
-        return shard_dataloader(calib_dataloader, rank, world_size)
-    raise NotImplementedError(
-        f"A {type(calib_dataloader).__name__} calibration loader cannot be split across this "
-        f"run's {world_size} ranks."
-    )
-
-
 def make_calib_dataloader(
     args: argparse.Namespace,
     language_model: torch.nn.Module,
@@ -235,7 +160,7 @@ def make_calib_dataloader(
     device: torch.device,
     model_type: str | None,
     autoquant_gradient_recipe: bool = False,
-) -> tuple[DataLoader | _DeviceDataLoader, str | None]:
+) -> tuple[DataLoader | DeviceDataLoader, str | None]:
     # Every distributed plan is data-parallel over the world: each rank calibrates on its own shard,
     # and the quantizers' amax is synced across the ranks.
     world_size = distribution_plan(language_model).world_size
@@ -258,7 +183,7 @@ def make_calib_dataloader(
         )
         # Wrap to move batches to the target device; device-transfer logic is kept
         # out of the data collator to avoid interference with dataloader prefetching.
-        calib_dataloader = _DeviceDataLoader(raw_loader, device)
+        calib_dataloader = DeviceDataLoader(raw_loader, device)
     elif args.calib_with_images:
         # VLM image-text calibration path: assume Nemotron VLM dataset by default.
         assert processor is not None, (
@@ -315,7 +240,7 @@ def make_calib_dataloader(
             include_labels=include_labels,
         )
     if world_size > 1 and calib_dataloader is not None and not args.calib_with_images:
-        calib_dataloader = _shard_calib_dataloader(
+        calib_dataloader = shard_calib_dataloader(
             calib_dataloader, args.dist_state.rank, world_size
         )
     return calib_dataloader, preview_input_text
@@ -901,6 +826,7 @@ def pre_quantize(
             "before quantization",
             allow_fallback=False,
             trust_remote_code=args.trust_remote_code,
+            images_dir=_VL_PREVIEW_IMAGES_DIR,
         )
     else:
         with keep_the_experts_implementation(full_model):
@@ -988,6 +914,7 @@ def post_quantize(
                 "after quantization",
                 allow_fallback=False,
                 trust_remote_code=args.trust_remote_code,
+                images_dir=_VL_PREVIEW_IMAGES_DIR,
             )
         except Exception as e:
             raise RuntimeError(_PREVIEW_STOPS_THE_RUN) from e
