@@ -1514,8 +1514,7 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                 stats["costs"], stats["uncompressed_cost"] = costs, uncompressed_cost
                 stats["weight_size"] = uncompressed_cost
                 changed = True
-        # The denominator is saved with the costs (a solve stores it), so refresh it before the
-        # checkpoint is marked current; a model-free re-solve reads it as is.
+        # A solve recomputes the denominator; refresh the restored one too, as it is kept with them.
         if self.cost_denominator is not None:
             denominator = self._get_total_weight_size_from_candidate_stats(self.candidate_stats)
             changed = changed or denominator != self.cost_denominator
@@ -1897,10 +1896,11 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         if self.candidate_stats:
             if self.config["verbose"]:
                 print_rank_0("AutoQuantize: Restored from checkpoint, skipping scoring")
-            if self._refresh_candidate_costs():
-                if self.config["verbose"]:
-                    print_rank_0("AutoQuantize: Recomputed the checkpoint's candidate costs")
-                self.save_search_checkpoint(verbose=self.config["verbose"])
+            # Solve with costs from the model, not the saved ones, which an older cost model may
+            # have computed. The checkpoint is left as saved: a resume may read it from a read-only
+            # location, and its saved best recipe matches its saved costs.
+            if self._refresh_candidate_costs() and self.config["verbose"]:
+                print_rank_0("AutoQuantize: Recomputed the checkpoint's candidate costs")
             return
 
         self.estimate_sensitivity_scores()
@@ -2113,14 +2113,15 @@ def _saved_signature(fmt, hparam) -> str:
 def _warn_on_unsized_costs(search_state: dict) -> None:
     """Warn when a search state predates recorded weight sizes, whose costs may count experts short.
 
-    Only a search on the model can recompute costs; ``auto_quantize`` with the same checkpoint
-    does so (keeping the scores) and records the sizes.
+    Only a search on the model can recompute costs: resuming ``auto_quantize`` with the checkpoint
+    solves with recomputed costs, and a new search records the sizes.
     """
     if any("weight_size" not in stats for stats in search_state["candidate_stats"].values()):
         warnings.warn(
             "This AutoQuantize search state was saved before weight sizes were recorded; its costs "
             "may count non-gated fused experts at half size. Resume auto_quantize on the model "
-            "with this checkpoint to recompute them (scores are kept).",
+            "with this checkpoint to solve with recomputed costs, or rerun the search with a new "
+            "checkpoint to re-solve it without the model.",
             stacklevel=3,
         )
 

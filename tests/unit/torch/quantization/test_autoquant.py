@@ -2022,8 +2022,9 @@ def test_tensor_parallel_kl_keeps_small_differences_over_a_large_shared_kl(cpu_d
 def test_auto_quantize_resume_recomputes_costs_saved_by_an_older_cost_model(tmp_path):
     """A checkpoint saved before weight sizes were recorded, whose costs and budget denominator an
     older cost model computed (e.g. one that left out half of each non-gated expert), warns when
-    re-solved without the model, merges as before, and on resume, even with renamed formats, saves
-    the current costs, denominator and weight sizes while keeping its scores."""
+    re-solved without the model and merges as before. Resumed on the model, even from a single
+    extensionless file with renamed formats, it solves with the current costs and denominator and
+    its saved scores, and is left unchanged."""
     checkpoint_path = str(tmp_path / "autoquant_stale_costs.pth")
     budget = {"effective_bits": 6.0}
     # Custom configs (presets would keep their preset names), so the names below take effect.
@@ -2076,13 +2077,14 @@ def test_auto_quantize_resume_recomputes_costs_saved_by_an_older_cost_model(tmp_
         assert stats["weight_size"] == fresh["candidate_stats"][name]["weight_size"]
         assert stats["raw_scores"] == stale["candidate_stats"][name]["raw_scores"]
     assert resumed["cost_denominator"] == pytest.approx(fresh["cost_denominator"])
-    assert os.path.isfile(checkpoint_path)  # updated in place, not replaced by a directory
-    assert not [p for p in os.listdir(tmp_path) if ".partial" in p]
+    assert resumed["best"]["recipe"] == fresh["best"]["recipe"]
+    # The checkpoint is left as saved, e.g. on a read-only mount; offline it still warns.
+    assert os.path.isfile(checkpoint_path)
     saved = safe_load(checkpoint_path)
-    assert saved["cost_denominator"] == pytest.approx(fresh["cost_denominator"])
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        assert mtq.get_auto_quantize_config(saved, budget, algorithm="max") == expected
+    assert all("weight_size" not in stats for stats in saved["candidate_stats"].values())
+    assert saved["cost_denominator"] == pytest.approx(stale["cost_denominator"])
+    with pytest.warns(UserWarning, match="before weight sizes were recorded"):
+        mtq.get_auto_quantize_config(saved, budget, algorithm="max")
 
 
 def test_auto_quantize_checkpoint_rejects_changed_fixed_ptq_baseline(tmp_path):
