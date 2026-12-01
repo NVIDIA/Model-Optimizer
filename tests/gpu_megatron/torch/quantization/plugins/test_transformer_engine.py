@@ -24,6 +24,7 @@ from _test_utils.torch.quantization.quantize_common import quantize_model_and_fo
 
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
+from modelopt.torch.quantization.conversion import set_quantizer_attributes_partial
 from modelopt.torch.quantization.extensions import get_cuda_ext_mx
 from modelopt.torch.quantization.nn import GroupedQuantizer, QuantModule
 
@@ -159,6 +160,19 @@ def test_grouped_post_restore_resizes_per_channel_amax_off_cuda():
 
     for quantizer in model.net.weight_quantizer:
         assert quantizer.amax.shape == (model.net.weight0.shape[0], 1)
+
+
+def test_grouped_restore_keeps_disabled_quantizer_amax():
+    """A disabled quantizer's amax keeps its saved shape, even if it no longer fits the axis."""
+    model_quant, model_ref = TEGroupedLinear().cuda(), TEGroupedLinear().cuda()
+    data = model_quant.get_input().cuda()
+    mtq.quantize(model_quant, copy.deepcopy(mtq.INT8_DEFAULT_CFG), lambda module: module(data))
+    set_quantizer_attributes_partial(
+        model_quant, "*weight_quantizer*", {"enable": False, "axis": 1}
+    )
+
+    mto.restore_from_modelopt_state(model_ref, mto.modelopt_state(model_quant))
+    model_ref.load_state_dict(model_quant.state_dict())
 
 
 @pytest.mark.parametrize("share_weight_quantizer", [False, True])
