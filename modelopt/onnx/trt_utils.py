@@ -49,18 +49,55 @@ class _TensorRTUnavailableError(RuntimeError):
     """TensorRT bindings are installed but its builder cannot initialize."""
 
 
+def _ort_schema_signature(schema) -> tuple:
+    return (
+        schema.since_version,
+        tuple((inp.name, inp.typeStr, int(inp.option)) for inp in schema.inputs),
+        tuple((out.name, out.typeStr, int(out.option)) for out in schema.outputs),
+        tuple(sorted((k, int(v.type), bool(v.required)) for k, v in schema.attributes.items())),
+    )
+
+
+def _onnx_schema_signature(schema: onnx.defs.OpSchema) -> tuple:
+    return (
+        schema.since_version,
+        tuple((inp.name, inp.type_str, int(inp.option)) for inp in schema.inputs),
+        tuple((out.name, out.type_str, int(out.option)) for out in schema.outputs),
+        tuple(sorted((k, int(v.type), bool(v.required)) for k, v in schema.attributes.items())),
+    )
+
+
 def _has_only_standard_onnx_ops(model: onnx.ModelProto) -> bool:
-    # ORT's native registry is independent of caller-registered ONNX schemas.
-    standard_ops = {
-        (schema.domain, schema.name)
-        for schema in get_all_operator_schema()
-        if schema.domain in ("", "ai.onnx.ml")
+    # Compare the ONNX schema selected at the model's imported opset against ORT's native schema
+    # history so caller-registered schemas (including those reusing a built-in name) are rejected.
+    opsets = {
+        ("" if imp.domain == "ai.onnx" else imp.domain): imp.version for imp in model.opset_import
     }
+    ort_schemas: dict[tuple[str, str], list] = {}
+    for schema in get_all_operator_schema():
+        if schema.domain in ("", "ai.onnx.ml"):
+            ort_schemas.setdefault((schema.domain, schema.name), []).append(schema)
+
+    seen_ops: set[tuple[str, str]] = set()
     graphs = [model.graph]
     while graphs:
         for node in graphs.pop().node:
-            if (node.domain, node.op_type) not in standard_ops:
-                return False
+            domain = "" if node.domain == "ai.onnx" else node.domain
+            op_key = (domain, node.op_type)
+            if op_key not in seen_ops:
+                opset = opsets.get(domain)
+                candidates = [
+                    s
+                    for s in ort_schemas.get(op_key, ())
+                    if opset is not None and s.since_version <= opset
+                ]
+                if not candidates:
+                    return False
+                ort_selected = max(candidates, key=lambda s: s.since_version)
+                onnx_selected = onnx.defs.get_schema(node.op_type, opset, domain)  # type: ignore[arg-type]
+                if _onnx_schema_signature(onnx_selected) != _ort_schema_signature(ort_selected):
+                    return False
+                seen_ops.add(op_key)
             graphs.extend(
                 attribute.g
                 for attribute in node.attribute

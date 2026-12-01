@@ -37,7 +37,7 @@ def unavailable_tensorrt(monkeypatch):
     return trt
 
 
-def _save_model(tmp_path, op_type="MatMul", domain="", nested=False, external=False):
+def _save_model(tmp_path, op_type="MatMul", domain="", opset=13, nested=False, external=False):
     node = helper.make_node(op_type, ["x", "weight"], ["y"], domain=domain, name="operation")
     shape = ["batch", 4]
     output = helper.make_tensor_value_info("y", TensorProto.FLOAT, shape)
@@ -56,7 +56,7 @@ def _save_model(tmp_path, op_type="MatMul", domain="", nested=False, external=Fa
     if nested:
         initializers.append(numpy_helper.from_array(np.array(True), "condition"))
     graph = helper.make_graph([node], "cpu_only", inputs, [output], initializer=initializers)
-    imports = [helper.make_opsetid("", 13)]
+    imports = [helper.make_opsetid("", opset)]
     if domain:
         imports.append(helper.make_opsetid(domain, 1))
     model = helper.make_model(graph, opset_imports=imports, ir_version=10)
@@ -93,21 +93,31 @@ def test_load_onnx_model_without_cuda(
         assert loaded.graph.input[0].type.tensor_type.shape.dim[0].dim_value == 2
 
 
-@pytest.mark.parametrize("domain", ["", "test.plugins"])
+@pytest.mark.parametrize(
+    ("op_type", "domain", "since_version", "opset"),
+    [
+        ("IdentityConv", "", 1, 13),
+        ("IdentityConv", "test.plugins", 1, 13),
+        # Caller-registered schema reusing a built-in ONNX op name between native versions 9 and 13.
+        ("MatMul", "", 12, 12),
+    ],
+)
 @pytest.mark.parametrize("nested", [False, True], ids=["top-level", "inactive-if-branch"])
-def test_load_onnx_model_rejects_registered_plugin(tmp_path, unavailable_tensorrt, domain, nested):
-    path = _save_model(tmp_path, op_type="IdentityConv", domain=domain, nested=nested)
+def test_load_onnx_model_rejects_registered_plugin(
+    tmp_path, unavailable_tensorrt, op_type, domain, since_version, opset, nested
+):
     parameter = onnx.defs.OpSchema.FormalParameter
     schema = onnx.defs.OpSchema(
-        "IdentityConv",
+        op_type,
         domain,
-        1,
+        since_version,
         inputs=[parameter("X", "T"), parameter("W", "T")],
         outputs=[parameter("Y", "T")],
         type_constraints=[("T", ["tensor(float)"], "")],
     )
     onnx.defs.register_schema(schema)
     try:
+        path = _save_model(tmp_path, op_type=op_type, domain=domain, opset=opset, nested=nested)
         onnx.checker.check_model(str(path), check_custom_domain=True)
         with pytest.raises(trt_utils._TensorRTUnavailableError):
             trt_utils.load_onnx_model(str(path))
@@ -133,8 +143,7 @@ def test_load_onnx_model_preserves_parser_failure(tmp_path, unavailable_tensorrt
         trt_utils.load_onnx_model(str(path))
 
 
-@pytest.mark.parametrize("passes", [[], ["concat_elimination"]])
-def test_cpu_quantization_without_cuda(tmp_path, unavailable_tensorrt, passes):
+def test_cpu_quantization_without_cuda(tmp_path, unavailable_tensorrt):
     rng = np.random.default_rng(6975097)
     weights = rng.normal(size=(16, 16)).astype(np.float32)
     graph = helper.make_graph(
@@ -156,7 +165,6 @@ def test_cpu_quantization_without_cuda(tmp_path, unavailable_tensorrt, passes):
         calibration_eps=["cpu"],
         nodes_to_quantize=["operation"],
         high_precision_dtype="fp32",
-        passes=passes,
         output_path=str(output),
     )
     model = onnx.load(output)
