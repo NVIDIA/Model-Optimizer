@@ -140,7 +140,7 @@ def get_args() -> argparse.Namespace:
     parser.add_argument(
         "--export_extra_modules",
         action="store_true",
-        help="Export extra modules such as Medusa heads, EAGLE, or MTP.",
+        help="Export extra modules such as EAGLE or MTP.",
     )
 
     parser.add_argument(

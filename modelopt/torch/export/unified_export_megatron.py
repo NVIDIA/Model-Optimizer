@@ -142,8 +142,8 @@ class GPTModelExporter:
             are copied into the export from a local directory only; for a model ID they are
             skipped with a warning. Get a local copy first with
             `modelopt.torch.export.ensure_local_checkpoint` to include them.
-        export_extra_modules: If True, export extra modules like medusa_heads or
-            eagle_module. Otherwise, only export the base model.
+        export_extra_modules: If True, export extra modules like eagle_module. Otherwise,
+            only export the base model.
         dtype: The weights data type to export the unquantized layers.
         trust_remote_code: Whether to trust remote code in the HuggingFace pretrained model.
         moe_router_dtype: Storage dtype override for the exported MoE router weight, "fp32",
@@ -2433,8 +2433,8 @@ def export_mcore_gpt_to_hf(
             are copied into the export from a local directory only; for a model ID they are
             skipped with a warning. Get a local copy first with
             `modelopt.torch.export.ensure_local_checkpoint` to include them.
-        export_extra_modules: If True, export extra modules like medusa_heads or
-            eagle_module. Otherwise, only export the base model.
+        export_extra_modules: If True, export extra modules like eagle_module. Otherwise,
+            only export the base model.
         dtype: The weights data type to export the unquantized layers.
         export_dir: The target export path.
         clamp_kv_cache_scales: Whether to clamp FP8 KV cache scaling factors to at least 1.0.
@@ -2459,8 +2459,8 @@ def export_mcore_gpt_to_hf(
 
         * Medusa heads: Megatron-Bridge won't add them, and this function fails for a Medusa model
           with ``export_extra_modules=True``.
-        * Weight formats Megatron-Bridge can't pack, e.g. INT8 weight-only: this function writes
-          no quantization metadata for them.
+        * Uniform INT8 weight-only checkpoints: Megatron-Bridge can't pack INT8 weight-only
+          layers, and this function writes no quantization metadata for such a checkpoint.
     """
     warnings.warn(
         "export_mcore_gpt_to_hf is deprecated as of 0.50.0 and planned for removal in 0.51.0. "
