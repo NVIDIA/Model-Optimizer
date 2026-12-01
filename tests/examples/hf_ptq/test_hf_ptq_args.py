@@ -35,6 +35,7 @@ from modelopt.recipe.config import (
     ModelOptAutoQuantizeRecipe,
 )
 from modelopt.recipe.presets import QUANT_CFG_CHOICES, RecipeSupersededAction
+from modelopt.torch.opt import ModelOptSession, SessionModelInfo
 from modelopt.torch.quantization import tensor_quant
 from modelopt.torch.quantization.config import QuantizeConfig
 from modelopt.torch.utils import mlflow as mlflow_lib
@@ -110,7 +111,17 @@ def test_fsdp2_default_batch_size_is_limited_to_autoquant(
 
     monkeypatch.setattr(hf_ptq, "make_calib_dataloader", stop_before_dataset_loading)
     with pytest.raises(RuntimeError, match="batch size selected"):
-        hf_ptq.quantize_main(args, None, None, None, False, None, None, torch.device("cpu"))
+        hf_ptq.quantize_main(
+            args,
+            None,
+            None,
+            None,
+            False,
+            None,
+            None,
+            torch.device("cpu"),
+            modelopt_session=ModelOptSession(model=SessionModelInfo()),
+        )
     assert args.batch_size == expected
 
 
@@ -183,6 +194,7 @@ def test_hf_ptq_runs_weight_then_kv_autoquantize_stages(monkeypatch):
         False,
         [],
         False,
+        modelopt_session=ModelOptSession(model=SessionModelInfo()),
     )
 
     assert [call["aq_config"] for call in calls] == [weight_aq, kv_aq]
@@ -243,7 +255,15 @@ def test_hf_ptq_finalizes_searched_and_merged_scores(monkeypatch, tmp_path):
         )
         vars(args).update(flags)
         ready = hf_ptq._run_auto_quantize_recipe(
-            args, aq_recipe, model, model, None, False, data, False
+            args,
+            aq_recipe,
+            model,
+            model,
+            None,
+            False,
+            data,
+            False,
+            modelopt_session=ModelOptSession.from_model(model),
         )
         return ready, model
 
@@ -323,7 +343,17 @@ def test_hf_ptq_refuses_finalize_and_shards_before_searching(monkeypatch, refusa
 
     match = "without a KV-cache search" if refusal == "kv_followup" else "run in one process"
     with pytest.raises(ValueError, match=match):
-        hf_ptq._run_auto_quantize_recipe(args, recipe, None, None, None, False, [], False)
+        hf_ptq._run_auto_quantize_recipe(
+            args,
+            recipe,
+            None,
+            None,
+            None,
+            False,
+            [],
+            False,
+            modelopt_session=ModelOptSession(model=SessionModelInfo()),
+        )
 
 
 def test_auto_quantize_format_shard_flags(monkeypatch):
@@ -382,7 +412,17 @@ def test_hf_ptq_runs_real_weight_then_kv_autoquantize_stages(monkeypatch):
         kv_auto_quantize_checkpoint=None,
     )
 
-    hf_ptq._run_auto_quantize_recipe(args, recipe, model, model, None, False, data, False)
+    hf_ptq._run_auto_quantize_recipe(
+        args,
+        recipe,
+        model,
+        model,
+        None,
+        False,
+        data,
+        False,
+        modelopt_session=ModelOptSession.from_model(model),
+    )
 
     enabled_weight_quantizers = [
         module
@@ -423,7 +463,17 @@ def test_hf_ptq_runs_fixed_ptq_before_kv_autoquantize(monkeypatch):
         specdec_offline_dataset=None,
     )
 
-    hf_ptq._run_auto_quantize_recipe(args, recipe, model, model, None, False, data, False)
+    hf_ptq._run_auto_quantize_recipe(
+        args,
+        recipe,
+        model,
+        model,
+        None,
+        False,
+        data,
+        False,
+        modelopt_session=ModelOptSession.from_model(model),
+    )
 
     attention = model.model.layers[0].self_attn
     assert attention.q_proj.weight_quantizer.is_enabled
@@ -476,7 +526,15 @@ def test_fixed_ptq_then_kv_rejects_explicit_kv_before_calibration(monkeypatch):
 
     with pytest.raises(ValueError, match="fixed quantize stage explicitly enables K/V"):
         hf_ptq._run_auto_quantize_recipe(
-            args, recipe, torch.nn.Module(), torch.nn.Module(), None, False, [], False
+            args,
+            recipe,
+            torch.nn.Module(),
+            torch.nn.Module(),
+            None,
+            False,
+            [],
+            False,
+            modelopt_session=ModelOptSession(model=SessionModelInfo()),
         )
 
 
@@ -521,6 +579,7 @@ def test_weight_autoquant_then_kv_rejects_fixed_kv_before_weight_search(monkeypa
             False,
             [],
             False,
+            modelopt_session=ModelOptSession(model=SessionModelInfo()),
         )
 
 
@@ -581,7 +640,7 @@ def test_fsdp2_kv_autoquant_reaches_distributed_model_load(monkeypatch, tmp_path
     monkeypatch.setattr(hf_ptq, "load_pretrained", distributed_load)
 
     with pytest.raises(RuntimeError, match="distributed loader reached"):
-        hf_ptq.load_model(args)
+        hf_ptq.load_model(args, modelopt_session=ModelOptSession())
 
 
 @pytest.mark.parametrize(
@@ -615,7 +674,7 @@ def test_fsdp2_load_builds_with_the_requested_experts_implementation(monkeypatch
 
     monkeypatch.setattr(hf_ptq, "load_pretrained", distributed_load)
     with pytest.raises(RuntimeError, match="distributed loader reached"):
-        hf_ptq.load_model(args)
+        hf_ptq.load_model(args, modelopt_session=ModelOptSession())
 
 
 @pytest.mark.parametrize("has_mtp", [False, True])
@@ -646,7 +705,7 @@ def test_fsdp2_rejects_mtp_before_distributed_loading(monkeypatch, tmp_path, has
         else (RuntimeError, "distributed loader reached")
     )
     with pytest.raises(error, match=message):
-        hf_ptq.load_model(args)
+        hf_ptq.load_model(args, modelopt_session=ModelOptSession())
 
 
 def test_mlflow_flag_defaults_the_experiment_name(monkeypatch):
@@ -730,7 +789,17 @@ def test_layerwise_calibration_batch_reaches_the_dataloader(
         lambda model, seq_len, max_batch_size, num_samples, device: min(max_batch_size, memory_fit),
     )
     with pytest.raises(_DataloaderReachedError):
-        hf_ptq.quantize_main(args, None, None, None, False, None, None, torch.device("cpu"))
+        hf_ptq.quantize_main(
+            args,
+            None,
+            None,
+            None,
+            False,
+            None,
+            None,
+            torch.device("cpu"),
+            modelopt_session=ModelOptSession(model=SessionModelInfo()),
+        )
     assert batch_sizes == [expected]
 
 
@@ -771,7 +840,17 @@ def test_a_finalizing_run_sizes_its_batch_for_the_finalize_algorithm(monkeypatch
 
     monkeypatch.setattr(hf_ptq, "make_calib_dataloader", make_calib_dataloader)
     with pytest.raises(_DataloaderReachedError):
-        hf_ptq.quantize_main(args, None, None, None, False, None, None, torch.device("cpu"))
+        hf_ptq.quantize_main(
+            args,
+            None,
+            None,
+            None,
+            False,
+            None,
+            None,
+            torch.device("cpu"),
+            modelopt_session=ModelOptSession(model=SessionModelInfo()),
+        )
     assert batch_sizes == [7 if scored else 3]
 
 
@@ -1230,6 +1309,7 @@ def test_post_quantize_export_survives_a_failed_sanity_generate(monkeypatch):
             vlm_wrapper=False,
             preview_input_text=None,
             calib_dataloader=None,
+            modelopt_session=ModelOptSession.from_model(full_model),
         )
 
     assert len(export_calls) == 1
@@ -1254,7 +1334,19 @@ def test_post_quantize_stops_the_run_when_a_sharded_models_preview_fails(monkeyp
 
     with pytest.raises(RuntimeError, match="--skip_generate") as stopped:
         hf_ptq.post_quantize(
-            args, full_model, full_model, "llama", None, None, ids, None, ids, False, None, None
+            args,
+            full_model,
+            full_model,
+            "llama",
+            None,
+            None,
+            ids,
+            None,
+            ids,
+            False,
+            None,
+            None,
+            modelopt_session=ModelOptSession.from_model(full_model),
         )
 
     assert str(stopped.value.__cause__) == "boom"
@@ -1274,7 +1366,7 @@ def test_main_makes_a_hub_checkpoint_local_before_loading(monkeypatch, tmp_path)
     class _LoadReachedError(Exception):
         pass
 
-    def load_model(args):
+    def load_model(args, *, modelopt_session):
         calls.append(
             ("load_model", args.pyt_ckpt_path, args.hub_model_id, args.local_checkpoint_path)
         )
@@ -1313,7 +1405,7 @@ def test_one_rank_per_node_runs_the_gpu_memory_monitor(
     class _LoadReachedError(Exception):
         pass
 
-    def load_model(args):
+    def load_model(args, *, modelopt_session):
         raise _LoadReachedError
 
     monkeypatch.setattr(torch.compiler, "set_stance", lambda *args, **kwargs: None)
@@ -1348,6 +1440,8 @@ def test_tensorrt_llm_export_copies_non_model_files_from_the_local_copy(monkeypa
     monkeypatch.setattr(hf_ptq, "copy_non_model_files", lambda *args: copies.append(args))
 
     model = torch.nn.Linear(1, 1)
-    hf_ptq.export_quantized(args, model, model, "llama")
+    hf_ptq.export_quantized(
+        args, model, model, "llama", modelopt_session=ModelOptSession.from_model(model)
+    )
 
     assert copies == [(str(tmp_path / "local"), str(tmp_path / "export"))]

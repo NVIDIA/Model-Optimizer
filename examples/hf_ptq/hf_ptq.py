@@ -361,7 +361,8 @@ def _validate_recipe_calibration(args: argparse.Namespace, recipe) -> None:
         )
 
 
-def load_model(args: argparse.Namespace):
+def load_model(args: argparse.Namespace, *, modelopt_session: mto.ModelOptSession):
+    # The load describes the model in the workflow's session, which every later step is given.
     # If low memory mode is enabled, we compress the model while loading the HF checkpoint.
     calibration_only = False
     plan, hf_config = resolve_distribution(args)
@@ -369,6 +370,7 @@ def load_model(args: argparse.Namespace):
         full_model = load_pretrained(
             args.local_checkpoint_path,
             distribution=plan,
+            modelopt_session=modelopt_session,
             hf_config=hf_config,
             trust_remote_code=args.trust_remote_code,
             attn_implementation=args.attn_implementation,
@@ -382,6 +384,7 @@ def load_model(args: argparse.Namespace):
         full_model = load_pretrained(
             args.local_checkpoint_path,
             distribution=plan,
+            modelopt_session=modelopt_session,
             hf_config=hf_config,
             trust_remote_code=args.trust_remote_code,
             cpu_offload=args.cpu_offload,
@@ -400,6 +403,7 @@ def load_model(args: argparse.Namespace):
             offload_folder=args.offload_folder,
             max_cpu_memory_gb=args.max_cpu_memory_gb,
             max_gpu_memory_gb=args.max_gpu_memory_gb,
+            modelopt_session=modelopt_session,
         )
     else:
         assert args.qformat in QUANT_CFG_CHOICES, (
@@ -426,12 +430,13 @@ def load_model(args: argparse.Namespace):
                 AutoModelForCausalLM,
                 model_type=hf_config.model_type,
                 distribution=plan,
+                modelopt_session=modelopt_session,
                 **model_kwargs,
             )
         calibration_only = True
 
     # Include auxiliary modules whose activation quantizers require calibration data.
-    prepare_model_for_calibration(full_model)
+    prepare_model_for_calibration(full_model, modelopt_session=modelopt_session)
 
     # The checkpoint's Hugging Face model_type. Always taken from the root model: a VLM's language
     # model reports its own sub-config's type, which varies across transformers versions.
@@ -581,6 +586,8 @@ def mono_quantize(
     calibration_only: bool,
     calib_dataloader: DataLoader,
     vlm_wrapper: bool,
+    *,
+    modelopt_session: mto.ModelOptSession,
 ):
     """Plain quantization of the selected model target to one quantization configuration."""
 
@@ -614,12 +621,14 @@ def mono_quantize(
                     calib_dataloader,
                     device=args.dist_state.device,
                     ep_mesh=expert_parallel_mesh(full_model),
-                    forward=create_vlm_calibration_forward(full_model)
+                    forward=create_vlm_calibration_forward(full_model, modelopt_session)
                     if args.calib_with_images
                     else lambda batch: language_model(**batch),
                 )
             elif args.calib_with_images:
-                calibrate_loop = create_vlm_calibration_loop(full_model, calib_dataloader)
+                calibrate_loop = create_vlm_calibration_loop(
+                    full_model, calib_dataloader, modelopt_session
+                )
             else:
                 calibrate_loop = create_forward_loop(
                     dataloader=calib_dataloader,
@@ -635,14 +644,26 @@ def mono_quantize(
                             text_loop(model)
 
         if args.layerwise_export:
-            LayerwiseExporter(full_model, args.export_path)
+            # Built on the full model, which the export writes; calibration runs on the language
+            # model, and finds the exporter in the workflow's session.
+            modelopt_session.run.layerwise_exporter = LayerwiseExporter(
+                full_model, args.export_path
+            )
 
         if calibration_only:
             language_model = mtq.calibrate(
-                language_model, quant_cfg["algorithm"], forward_loop=calibrate_loop
+                language_model,
+                quant_cfg["algorithm"],
+                forward_loop=calibrate_loop,
+                modelopt_session=modelopt_session,
             )
         else:
-            language_model = mtq.quantize(language_model, quant_cfg, forward_loop=calibrate_loop)
+            language_model = mtq.quantize(
+                language_model,
+                quant_cfg,
+                forward_loop=calibrate_loop,
+                modelopt_session=modelopt_session,
+            )
         if distribution_plan(full_model).is_expert_parallel:
             # A config that runs no calibration loop never re-planted the a2a forwards, which the
             # preview and the export need.
@@ -668,6 +689,8 @@ def _run_auto_quantize_recipe(
     calibration_only: bool,
     calib_dataloader: DataLoader,
     vlm_wrapper: bool,
+    *,
+    modelopt_session: mto.ModelOptSession,
 ) -> bool:
     """Run the recipe's fixed PTQ, weight search, and KV search in order.
 
@@ -692,6 +715,7 @@ def _run_auto_quantize_recipe(
             calibration_only,
             calib_dataloader,
             vlm_wrapper,
+            modelopt_session=modelopt_session,
         )
         return True
 
@@ -713,6 +737,7 @@ def _run_auto_quantize_recipe(
             calibration_only,
             calib_dataloader,
             vlm_wrapper,
+            modelopt_session=modelopt_session,
         )
         fixed_quantize_config = None
 
@@ -757,6 +782,8 @@ def export_quantized(
     full_model: torch.nn.Module,
     language_model: torch.nn.Module,
     model_type: str | None,
+    *,
+    modelopt_session: mto.ModelOptSession,
 ):
     plan = distribution_plan(full_model)
     if not (args.dist_state.is_main or plan.is_fsdp_dense or plan.is_expert_parallel):
@@ -778,7 +805,9 @@ def export_quantized(
                     f"Exporting a speculative-decoding model sharded as {plan!r} is not "
                     "supported; quantize it in a single process."
                 )
-            export_speculative_decoding(full_model, export_dir=export_path)
+            export_speculative_decoding(
+                full_model, export_dir=export_path, modelopt_session=modelopt_session
+            )
             args.checkpoint_exported = True
             print(f"Quantized speculative decoding checkpoint exported to: {export_path}")
             return
@@ -833,15 +862,17 @@ def export_quantized(
                 # the loader could not place (an MTP head, an auxiliary tower) are carried over
                 # as an extra shard afterward -- see _carry_over_unplaced_weights.
                 export_hf_vllm_fq_checkpoint(
-                    full_model, export_dir=export_path, inplace_mem_efficient=True
+                    full_model,
+                    export_dir=export_path,
+                    inplace_mem_efficient=True,
+                    modelopt_session=modelopt_session,
                 )
             else:
                 # Weights the loader could not place (an MTP head, an auxiliary tower) are
                 # carried over by the exporter from the keys recorded at load time; nothing
                 # architecture-specific is needed here.
                 export_hf_checkpoint(
-                    full_model,
-                    export_dir=export_path,
+                    full_model, export_dir=export_path, modelopt_session=modelopt_session
                 )
 
                 if args.qformat == "w4a16_nvfp4":
@@ -929,6 +960,8 @@ def post_quantize(
     vlm_wrapper: bool,
     preview_input_text: str | None,
     calib_dataloader: DataLoader,
+    *,
+    modelopt_session: mto.ModelOptSession,
 ):
     """
     Processing after the quantization, then export.
@@ -941,7 +974,9 @@ def post_quantize(
     # Early exit for offline speculative decoding: skip generation comparison and export directly.
     # The model's get_dummy_inputs() provides the right input format for the export forward pass.
     if args.specdec_offline_dataset is not None:
-        export_quantized(args, full_model, language_model, model_type)
+        export_quantized(
+            args, full_model, language_model, model_type, modelopt_session=modelopt_session
+        )
         return
     assert preview_input_ids is not None, "pre_quantize returns preview inputs for this path"
 
@@ -1044,7 +1079,9 @@ def post_quantize(
                 f"example outputs after ptq: {output_decode(generated_ids_after_ptq, preview_input_ids.shape[1])}"
             )
 
-    export_quantized(args, full_model, language_model, model_type)
+    export_quantized(
+        args, full_model, language_model, model_type, modelopt_session=modelopt_session
+    )
 
 
 def quantize_main(
@@ -1056,6 +1093,8 @@ def quantize_main(
     processor: ProcessorMixin | None,
     tokenizer: PreTrainedTokenizerBase | None,
     device: torch.device,
+    *,
+    modelopt_session: mto.ModelOptSession,
 ):
     # Load the recipe up front so we can detect layerwise calibration before batch-size probing.
     recipe = None
@@ -1198,6 +1237,7 @@ def quantize_main(
             calibration_only,
             calib_dataloader,
             vlm_wrapper,
+            modelopt_session=modelopt_session,
         ):
             return
 
@@ -1245,6 +1285,7 @@ def quantize_main(
                 calibration_only,
                 calib_dataloader,
                 vlm_wrapper,
+                modelopt_session=modelopt_session,
             )
         else:
             print(f"qformat: {args.qformat}. No quantization applied, export {device} model")
@@ -1272,6 +1313,7 @@ def quantize_main(
         vlm_wrapper,
         preview_input_text,
         calib_dataloader,
+        modelopt_session=modelopt_session,
     )
 
 
@@ -1684,6 +1726,8 @@ def _main_inner(args: argparse.Namespace):
         # Force eager execution for all model types.
         torch.compiler.set_stance("force_eager")
 
+        # This run's workflow: every ModelOpt call below is handed this session.
+        session = mto.ModelOptSession()
         (
             full_model,
             language_model,
@@ -1692,7 +1736,7 @@ def _main_inner(args: argparse.Namespace):
             processor,
             tokenizer,
             device,
-        ) = load_model(args)
+        ) = load_model(args, modelopt_session=session)
 
         if args.sparsity_fmt != "dense":
             # Sparse
@@ -1708,6 +1752,7 @@ def _main_inner(args: argparse.Namespace):
                 processor,
                 tokenizer,
                 device,
+                modelopt_session=session,
             )
 
 

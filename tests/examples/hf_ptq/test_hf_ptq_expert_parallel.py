@@ -45,6 +45,7 @@ from transformers import AutoConfig, DeepseekV3Config, LlamaConfig
 
 import modelopt.torch.utils.distributed as dist
 from modelopt.torch.models import get_spec
+from modelopt.torch.opt import ModelOptSession
 from modelopt.torch.utils.distributed import DistributionPlan, ParallelState, set_distribution_plan
 from modelopt.torch.utils.moe import _EP_MIN_TRANSFORMERS, register_torch_a2a
 from modelopt.torch.utils.plugins import model_load_utils
@@ -494,7 +495,9 @@ def test_load_model_hands_load_pretrained_the_plan_and_the_config_it_was_decided
     calls = _record_load_pretrained(hf_ptq, monkeypatch)
 
     with pytest.raises(_LoaderReachedError):
-        hf_ptq.load_model(_args(torchrun(world_size=world_size), **options))
+        hf_ptq.load_model(
+            _args(torchrun(world_size=world_size), **options), modelopt_session=ModelOptSession()
+        )
 
     (call,) = calls
     assert call["ckpt_path"] == _CKPT
@@ -531,7 +534,7 @@ def test_a_whole_model_loads_by_the_plan_through_get_model(hf_ptq, monkeypatch, 
     )
 
     with pytest.raises(_LoaderReachedError):
-        hf_ptq.load_model(args)
+        hf_ptq.load_model(args, modelopt_session=ModelOptSession())
 
     assert loads == [(torch.device("cuda:1"), DistributionPlan(4))]
 
@@ -670,17 +673,21 @@ def test_only_an_expert_parallel_run_calibrates_through_the_distributed_forward_
         "distributed_forward_loop",
         lambda model, loader, **k: chosen.append((model, k["ep_mesh"], k["forward"])) or object(),
     )
-    monkeypatch.setattr(hf_ptq, "create_vlm_calibration_forward", lambda model: vlm_forward)
+    monkeypatch.setattr(
+        hf_ptq, "create_vlm_calibration_forward", lambda model, modelopt_session=None: vlm_forward
+    )
     monkeypatch.setattr(
         hf_ptq,
         "create_vlm_calibration_loop",
-        lambda model, loader: chosen.append("vlm") or object(),
+        lambda model, loader, modelopt_session: chosen.append("vlm") or object(),
     )
     monkeypatch.setattr(
         hf_ptq, "create_forward_loop", lambda **k: chosen.append("plain") or object()
     )
     monkeypatch.setattr(
-        hf_ptq.mtq, "quantize", lambda m, cfg, forward_loop: quantized.append(forward_loop) or m
+        hf_ptq.mtq,
+        "quantize",
+        lambda m, cfg, forward_loop, modelopt_session: quantized.append(forward_loop) or m,
     )
     args = SimpleNamespace(
         qformat="fp8",
@@ -700,6 +707,7 @@ def test_only_an_expert_parallel_run_calibrates_through_the_distributed_forward_
         calibration_only=False,
         calib_dataloader=object(),
         vlm_wrapper=False,
+        modelopt_session=ModelOptSession.from_model(full_model),
     )
 
     assert len(quantized) == 1
@@ -739,7 +747,9 @@ def test_an_expert_parallel_run_replants_the_all_to_all_forwards_after_quantizin
     monkeypatch.setattr(hf_ptq, "distributed_forward_loop", lambda *args, **kwargs: object())
     monkeypatch.setattr(hf_ptq, "create_forward_loop", lambda **kwargs: object())
     monkeypatch.setattr(
-        hf_ptq.mtq, "quantize", lambda m, cfg, forward_loop: events.append("quantize") or m
+        hf_ptq.mtq,
+        "quantize",
+        lambda m, cfg, forward_loop, modelopt_session: events.append("quantize") or m,
     )
     monkeypatch.setattr(
         hf_ptq,
@@ -764,6 +774,7 @@ def test_an_expert_parallel_run_replants_the_all_to_all_forwards_after_quantizin
         calibration_only=False,
         calib_dataloader=object(),
         vlm_wrapper=False,
+        modelopt_session=ModelOptSession.from_model(full_model),
     )
 
     assert events == ["quantize"] + ([("replant", full_model, ep_mesh)] if replanted else [])
@@ -882,6 +893,7 @@ def test_a_vlm_calibrated_on_text_gets_its_experts_all_to_all_forwards_back(
         calibration_only=False,
         calib_dataloader=[batch],
         vlm_wrapper=False,
+        modelopt_session=ModelOptSession.from_model(model),
     )
 
     assert language_model.layers[0].mlp.experts.down_proj_input_quantizer.amax is not None
@@ -943,7 +955,19 @@ def test_a_failed_preview_of_an_expert_parallel_model_stops_the_run(
     )
     tokenizer = SimpleNamespace()
     run = lambda: hf_ptq.post_quantize(  # noqa: E731
-        args, model, model, "llama", tokenizer, None, ids, None, ids, nemotron_vl, None, None
+        args,
+        model,
+        model,
+        "llama",
+        tokenizer,
+        None,
+        ids,
+        None,
+        ids,
+        nemotron_vl,
+        None,
+        None,
+        modelopt_session=ModelOptSession.from_model(model),
     )
 
     if raises:
@@ -986,7 +1010,9 @@ def test_only_rank_0_writes_a_replicated_model(hf_ptq, monkeypatch, plan, rank, 
     monkeypatch.setattr(hf_ptq, "is_multimodal_model", lambda model: True)
     monkeypatch.setattr(hf_ptq, "save_source_config", lambda args, path: written.append("config"))
     monkeypatch.setattr(
-        hf_ptq, "export_hf_checkpoint", lambda model, export_dir: written.append("checkpoint")
+        hf_ptq,
+        "export_hf_checkpoint",
+        lambda model, export_dir, modelopt_session: written.append("checkpoint"),
     )
     args = SimpleNamespace(
         dist_state=_dist_state(plan.world_size, rank),
@@ -1000,7 +1026,9 @@ def test_only_rank_0_writes_a_replicated_model(hf_ptq, monkeypatch, plan, rank, 
     )
 
     model = _planned(plan)
-    hf_ptq.export_quantized(args, model, model, "qwen3_moe")
+    hf_ptq.export_quantized(
+        args, model, model, "qwen3_moe", modelopt_session=ModelOptSession.from_model(model)
+    )
 
     assert written == ["config"] * (rank == 0) + ["checkpoint"] * exports
 
@@ -1015,11 +1043,15 @@ def test_a_sharded_speculative_decoding_model_is_refused_at_export(hf_ptq, monke
     written = []
     monkeypatch.setattr(hf_ptq, "has_spec_opt", lambda model: True)
     monkeypatch.setattr(
-        hf_ptq, "export_speculative_decoding", lambda model, export_dir: written.append(export_dir)
+        hf_ptq,
+        "export_speculative_decoding",
+        lambda model, export_dir, modelopt_session: written.append(export_dir),
     )
     args = SimpleNamespace(dist_state=_dist_state(plan.world_size, 1), export_path="/export")
 
     model = _planned(plan)
     with pytest.raises(NotImplementedError, match="speculative-decoding model sharded"):
-        hf_ptq.export_quantized(args, model, model, "qwen3_moe")
+        hf_ptq.export_quantized(
+            args, model, model, "qwen3_moe", modelopt_session=ModelOptSession.from_model(model)
+        )
     assert written == []

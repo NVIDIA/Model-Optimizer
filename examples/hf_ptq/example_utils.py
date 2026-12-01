@@ -356,7 +356,7 @@ def forward_requires_images(model: "torch.nn.Module | type[torch.nn.Module]") ->
     return param is not None and param.default is inspect.Parameter.empty
 
 
-def create_vlm_calibration_forward(full_model):
+def create_vlm_calibration_forward(full_model, modelopt_session: ModelOptSession | None = None):
     """Return ``forward(batch)``, which runs one multimodal calibration batch through the VLM.
 
     It filters the batch kwargs to the parameters the model's forward accepts, then calls the
@@ -365,6 +365,7 @@ def create_vlm_calibration_forward(full_model):
 
     Args:
         full_model: The full VLM model
+        modelopt_session: The workflow's :class:`~modelopt.torch.opt.ModelOptSession`
 
     Returns:
         A function that runs one batch through ``full_model``
@@ -395,13 +396,17 @@ def create_vlm_calibration_forward(full_model):
         call_kwargs = {k: v for k, v in call_kwargs.items() if v is not None}
 
         # A model whose plugin has its own calibration forward runs the batch itself.
-        if not forward_calibration_batch(full_model, call_kwargs):
+        if not forward_calibration_batch(
+            full_model, call_kwargs, modelopt_session=modelopt_session
+        ):
             full_model(**call_kwargs)
 
     return forward
 
 
-def create_vlm_calibration_loop(full_model, calib_dataloader):
+def create_vlm_calibration_loop(
+    full_model, calib_dataloader, modelopt_session: ModelOptSession | None = None
+):
     """Create a calibration loop for VLM models that handles multimodal inputs.
 
     It runs every batch through :func:`create_vlm_calibration_forward`.
@@ -409,13 +414,14 @@ def create_vlm_calibration_loop(full_model, calib_dataloader):
     Args:
         full_model: The full VLM model
         calib_dataloader: DataLoader yielding multimodal batches
+        modelopt_session: The workflow's :class:`~modelopt.torch.opt.ModelOptSession`
 
     Returns:
         A calibration function that can be passed to mtq.quantize()
     """
 
     def calibrate_loop(_model):
-        forward = create_vlm_calibration_forward(full_model)
+        forward = create_vlm_calibration_forward(full_model, modelopt_session)
         full_model.eval()
         # The safe-forward branch calls submodules directly, skipping the FSDP2 root's pre-forward.
         with torch.no_grad(), fsdp2_root_unsharded(full_model):
