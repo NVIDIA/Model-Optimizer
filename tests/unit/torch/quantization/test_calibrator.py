@@ -25,6 +25,34 @@ from modelopt.torch.quantization import nn as qnn
 from modelopt.torch.quantization import utils as quant_utils
 
 
+def _distributed_entropy_job(rank, world_size, torch_hist):
+    batches = [
+        torch.tensor([0.0, 0.25, 0.25, 0.75, 1.0]),
+        torch.tensor([0.0, 1.25, 1.25, 1.75, 2.0]),
+    ]
+    calibrator = calib.HistogramCalibrator(4, None, False, num_bins=16, torch_hist=torch_hist)
+    calibrator.collect(batches[rank])
+
+    actual = calibrator.compute_amax("entropy", start_bin=8, distributed_sync=True)
+
+    reference = calib.HistogramCalibrator(4, None, False, num_bins=16, torch_hist=torch_hist)
+    reference.collect(torch.cat(batches))
+    expected = reference.compute_amax("entropy", start_bin=8)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    # Non-aligned source grids produce fractional counts after rebinning.
+    calibrator = calib.HistogramCalibrator(4, None, False, num_bins=2, torch_hist=torch_hist)
+    edges = [0.0, 0.9, 1.8] if rank == 0 else [0.0, 1.0, 2.0]
+    if torch_hist:
+        calibrator._calib_hist = torch.tensor([1.0, 1.0])
+        calibrator._calib_bin_edges = torch.tensor(edges)
+    else:
+        calibrator._calib_hist = np.array([1, 1])
+        calibrator._calib_bin_edges = np.array(edges)
+    actual = calibrator.compute_amax("entropy", start_bin=2, distributed_sync=True)
+    torch.testing.assert_close(actual, torch.tensor(2.0), rtol=0, atol=0)
+
+
 class TestMaxCalibrator:
     def test_simple_run(self):
         max_calibrator = calib.MaxCalibrator(8, None, False)
@@ -89,6 +117,10 @@ class TestMaxCalibrator:
 
 
 class TestHistogramCalibrator:
+    @pytest.mark.parametrize("torch_hist", [False, True])
+    def test_entropy_merges_distributed_histograms(self, cpu_dist_workers, torch_hist):
+        cpu_dist_workers.run(_distributed_entropy_job, torch_hist=torch_hist)
+
     @pytest.mark.parametrize("torch_hist", [False, True])
     def test_entropy_preserves_collected_histogram(self, torch_hist):
         calibrator = calib.HistogramCalibrator(4, None, False, num_bins=32, torch_hist=torch_hist)

@@ -141,6 +141,8 @@ class HistogramCalibrator(_Calibrator):
         stride: int = 1,
         start_bin: int = 128,
         percentile: float = 99.99,
+        distributed_sync: bool = False,
+        process_group: torch.distributed.ProcessGroup | None = None,
     ):
         """Compute the amax from the collected histogram.
 
@@ -151,15 +153,21 @@ class HistogramCalibrator(_Calibrator):
             stride: An integer. Default 1
             start_bin: An integer. Default 128
             percentils: A float number between [0, 100]. Default 99.99.
+            distributed_sync: If True, merge histograms across distributed processes before computing amax.
+                Every rank in the process group must call this method in the same order. Default False.
+            process_group: Process group to synchronize. Defaults to the default process group.
 
         Returns:
             amax: a tensor
         """
-        if dist.is_initialized():
+        if process_group is not None and not distributed_sync:
+            raise ValueError("process_group requires distributed_sync=True")
+        if dist.is_initialized() and not distributed_sync:
             warnings.warn(
                 "This method does not perform any synchronization across distributed processes. The recommended"
                 " method is to use the same calibration dataset across all distributed data"
-                " parallel groups so that `amax` is the same for all DDP modules."
+                " parallel groups so that `amax` is the same for all DDP modules. Alternatively, pass"
+                " `distributed_sync=True` to merge the per-rank histograms."
             )
 
         if isinstance(self._calib_hist, torch.Tensor):
@@ -168,6 +176,13 @@ class HistogramCalibrator(_Calibrator):
         else:
             calib_hist = self._calib_hist
             calib_bin_edges = self._calib_bin_edges
+
+        if distributed_sync and dist.is_initialized():
+            group = dist.DistributedProcessGroup(process_group)
+            if group.world_size() > 1:
+                calib_hist, calib_bin_edges = group.get_dist_syncd_obj(
+                    (calib_hist, calib_bin_edges), group, _merge_histograms
+                )
 
         if method == "entropy":
             calib_amax = _compute_amax_entropy(
@@ -204,6 +219,34 @@ class HistogramCalibrator(_Calibrator):
         return s.format(**self.__dict__)
 
 
+def _merge_histograms(histograms):
+    """Merge histograms with different bin edges onto a shared uniform grid."""
+    histograms = [(hist, edges) for hist, edges in histograms if hist is not None]
+    if not histograms:
+        return None, None
+
+    lower = min(edges[0] for _, edges in histograms)
+    upper = max(edges[-1] for _, edges in histograms)
+    num_bins = max(len(hist) for hist, _ in histograms)
+    merged_edges = np.linspace(lower, upper, num_bins + 1, dtype=np.float64)
+    merged_hist = np.zeros(num_bins, dtype=np.float64)
+    if lower == upper:
+        merged_hist[0] = sum(np.sum(hist) for hist, _ in histograms)
+        return merged_hist, merged_edges
+
+    for hist, edges in histograms:
+        if edges[0] == edges[-1]:
+            index = min(
+                np.searchsorted(merged_edges, edges[0], side="right") - 1, num_bins - 1
+            )
+            merged_hist[index] += np.sum(hist)
+            continue
+        cumulative = np.concatenate(([0.0], np.cumsum(hist, dtype=np.float64)))
+        # CDF interpolation splits each source bin's counts by overlap with the target bins.
+        merged_hist += np.diff(np.interp(merged_edges, edges, cumulative))
+    return merged_hist, merged_edges
+
+
 # Ideally, we want to decouple collector (collect histogram) and calibrator (compute amax) as opposed to
 # the current calibrator design. The following compute amax functions are broken out from the calibrator
 # as first step towards there.
@@ -221,7 +264,7 @@ def _compute_amax_entropy(calib_hist, calib_bin_edges, num_bits, unsigned, strid
     bins = calib_hist.copy()
     bins[0] = bins[1]
 
-    total_data = np.sum(bins)
+    total_data = round(np.sum(bins))
 
     divergences = []
     arguments = []
