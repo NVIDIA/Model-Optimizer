@@ -25,111 +25,6 @@ import modelopt.onnx.autocast.graphsanitizer as graphsanitizer
 from modelopt.onnx.autocast.graphsanitizer import GraphSanitizer
 
 
-def test_find_custom_nodes_treats_simplified_layer_norm_as_known():
-    """ORT's default-domain SimplifiedLayerNormalization is not a TensorRT plugin."""
-    x = helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 4])
-    y = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 4])
-    scale = numpy_helper.from_array(np.ones(4, dtype=np.float32), name="scale")
-    node = helper.make_node(
-        "SimplifiedLayerNormalization",
-        ["X", "scale"],
-        ["Y"],
-        name="layer_norm",
-    )
-    graph = helper.make_graph([node], "simplified_layer_norm_test", [x], [y], [scale])
-    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 21)])
-    sanitizer = GraphSanitizer(model)
-
-    sanitizer.find_custom_nodes()
-
-    assert sanitizer.custom_ops == set()
-    assert sanitizer.model.graph.node[0].domain == ""
-    assert all(opset.domain != "trt.plugins" for opset in sanitizer.model.opset_import)
-
-
-def test_simplified_layer_norm_in_other_domain_stays_custom(monkeypatch):
-    """Only the default-domain op is exempt; a same-named op elsewhere keeps main's handling."""
-    monkeypatch.setattr(graphsanitizer, "TRT_PYTHON_AVAILABLE", False)
-    x = helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 4])
-    y = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 4])
-    scale = numpy_helper.from_array(np.ones(4, dtype=np.float32), name="scale")
-    node = helper.make_node(
-        "SimplifiedLayerNormalization", ["X", "scale"], ["Y"], domain="com.microsoft"
-    )
-    graph = helper.make_graph([node], "contrib_layer_norm_test", [x], [y], [scale])
-    model = helper.make_model(
-        graph,
-        opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)],
-    )
-    sanitizer = GraphSanitizer(model)
-
-    sanitizer.find_custom_nodes()
-    sanitizer.replace_custom_domain_nodes()
-
-    assert sanitizer.custom_ops == {"SimplifiedLayerNormalization"}
-    assert sanitizer.model.graph.node[0].domain == "com.microsoft"
-
-
-def test_trt_plugin_namesake_keeps_default_domain_simplified_layer_norm(monkeypatch):
-    """A same-named TensorRT plugin in another domain must not move ORT's default-domain op."""
-    x = helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 4])
-    y = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 4])
-    scale = numpy_helper.from_array(np.ones(4, dtype=np.float32), name="scale")
-    nodes = [
-        helper.make_node(
-            "SimplifiedLayerNormalization",
-            ["X", "scale"],
-            ["ort_out", "inv_std"],
-            name="ort_norm",
-        ),
-        helper.make_node(
-            "SimplifiedLayerNormalization",
-            ["ort_out", "scale"],
-            ["Y"],
-            name="plugin_norm",
-            domain="custom.plugins",
-        ),
-    ]
-    graph = helper.make_graph(
-        nodes,
-        "mixed_domain_layer_norm",
-        [x],
-        [y, helper.make_tensor_value_info("inv_std", TensorProto.FLOAT, [1, 1])],
-        [scale],
-        value_info=[helper.make_tensor_value_info("ort_out", TensorProto.FLOAT, [1, 4])],
-    )
-    model = helper.make_model(
-        graph,
-        opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("custom.plugins", 1)],
-    )
-    monkeypatch.setattr(graphsanitizer, "TRT_PYTHON_AVAILABLE", True)
-    monkeypatch.setattr(graphsanitizer, "get_custom_layers", lambda *args: (["plugin_norm"], {}))
-    monkeypatch.setattr(
-        graphsanitizer, "infer_types_shapes_tensorrt", lambda model, *args, **kwargs: model
-    )
-    # Per-I/O override sized for the one-output plugin; the two-output ORT node must not count.
-    sanitizer = GraphSanitizer(
-        model, trt_plugins_precision=["SimplifiedLayerNormalization:[fp16,fp16]:[fp16]"]
-    )
-
-    sanitizer.find_custom_nodes()
-
-    domains = {node.name: node.domain for node in sanitizer.model.graph.node}
-    assert sanitizer.trt_plugin_ops == {"SimplifiedLayerNormalization"}
-    assert domains == {"ort_norm": "", "plugin_norm": "trt.plugins"}
-
-    # The plugin precision override must not cast or force the ORT node to low precision.
-    sanitizer.ensure_custom_ops_precision()
-
-    nodes = {node.name: node for node in sanitizer.model.graph.node}
-    producers = {out: node for node in sanitizer.model.graph.node for out in node.output}
-    assert list(nodes["ort_norm"].input) == ["X", "scale"]
-    assert list(nodes["ort_norm"].output) == ["ort_out", "inv_std"]
-    assert all(producers[name].op_type == "Cast" for name in nodes["plugin_norm"].input)
-    assert producers["Y"].op_type == "Cast"
-    assert sanitizer.custom_ops_low_precision_nodes == ["plugin_norm"]
-
-
 def create_layernorm_model(input_shape, epsilon=1e-5, axis=-1, add_scale=True, add_bias=True):
     """Helper function to create an ONNX model with a decomposed LayerNorm pattern"""
     x = helper.make_tensor_value_info("X", TensorProto.FLOAT, input_shape)
@@ -716,6 +611,6 @@ def test_find_custom_nodes_uses_source_model_path(tmp_path, monkeypatch, is_trt_
     infer_types_shapes.assert_called_once_with(model, [], all_tensor_info=tensor_info)
     assert sanitizer.trt_plugin_ops == ({"CustomOp"} if is_trt_plugin else set())
     if is_trt_plugin:
-        set_trt_plugin_domain.assert_called_once_with(model, {"CustomOp"}, keep_ort_ops=True)
+        set_trt_plugin_domain.assert_called_once_with(model, {"CustomOp"})
     else:
         set_trt_plugin_domain.assert_not_called()

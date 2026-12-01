@@ -27,8 +27,6 @@ import onnx_graphsurgeon as gs
 
 from modelopt.onnx.logging_config import logger
 from modelopt.onnx.utils import (
-    SIMPLIFIED_LAYER_NORM_OP,
-    check_model,
     export_onnx,
     get_dynamic_graph_inputs,
     get_tensor_by_name,
@@ -296,16 +294,12 @@ def infer_types_shapes(model: onnx.ModelProto, all_tensor_info: dict) -> onnx.Mo
     return model
 
 
-def set_trt_plugin_domain(
-    model: onnx.ModelProto, custom_ops: list[str] | set[str], keep_ort_ops: bool = False
-) -> onnx.ModelProto:
+def set_trt_plugin_domain(model: onnx.ModelProto, custom_ops: list[str]) -> onnx.ModelProto:
     """Set TensorRT plugin domain info in the graph.
 
     Args:
         model: ONNX model to set custom op domain.
         custom_ops: list of custom ops.
-        keep_ort_ops: Leave ONNX Runtime's default-domain SimplifiedLayerNormalization nodes in
-            their domain even if a same-named op in another domain is a TensorRT plugin.
 
     Returns:
         onnx.ModelProto: ONNX model with domain set in custom ops.
@@ -316,8 +310,6 @@ def set_trt_plugin_domain(
 
     graph = gs.import_onnx(model)
     for node in graph.nodes:
-        if keep_ort_ops and not node.domain and node.op == SIMPLIFIED_LAYER_NORM_OP:
-            continue
         if node.op in custom_ops:
             # Add TRT domain to each custom node
             node.domain = trt_plugin_domain
@@ -380,7 +372,7 @@ def load_onnx_model(
     custom_ops = []
     has_custom_op = False
 
-    # Register before the first shape inference so it types SimplifiedLayerNormalization outputs.
+    # Before shape inference and validation, so ONNX Runtime's SimplifiedLayerNormalization passes.
     register_simplified_layer_norm_schema()
 
     # Infer shapes
@@ -472,10 +464,10 @@ def load_onnx_model(
     if use_external_data_format:
         # For large models, use the file path to avoid protobuf size limitation
         model_path_to_check = ir_version_onnx_path or static_shaped_onnx_path or onnx_path
-        check_model(onnx_model, model_path_to_check)
+        onnx.checker.check_model(model_path_to_check)
     else:
         # For smaller models, checking the model object is fine
-        check_model(onnx_model)
+        onnx.checker.check_model(onnx_model)
 
     return (
         onnx_model,
@@ -490,7 +482,6 @@ def interpret_trt_plugins_precision_flag(
     onnx_model: onnx.ModelProto,
     trt_plugins_precision: list[str],
     quantize_mode: str = "int8",
-    keep_ort_ops: bool = False,
 ) -> tuple[dict, dict]:
     """Convert custom ops precision flag to dictionaries with custom op and I/O indices to be cast/quantized.
 
@@ -498,8 +489,6 @@ def interpret_trt_plugins_precision_flag(
         onnx_model: ONNX model to detect with nodes need to be cast/quantized.
         trt_plugins_precision: List indicating the precision for each custom op.
         quantize_mode: String indicating the quantization mode.
-        keep_ort_ops: Ignore ONNX Runtime's default-domain SimplifiedLayerNormalization nodes when
-            matching a same-named op type.
 
     Returns:
         Dictionary with custom ops to cast containing the I/O indices to cast.
@@ -521,12 +510,7 @@ def interpret_trt_plugins_precision_flag(
         )
         # Split only on the first ":" to get 'op_type'
         op_type, precision = trt_plugin_precision.split(":", 1)
-        custom_op_nodes = [
-            node
-            for node in graph.nodes
-            if node.op == op_type
-            and not (keep_ort_ops and not node.domain and node.op == SIMPLIFIED_LAYER_NORM_OP)
-        ]
+        custom_op_nodes = [node for node in graph.nodes if node.op == op_type]
         if not custom_op_nodes:
             logger.warning(f"No nodes of type {op_type} were found. Skipping.")
             continue

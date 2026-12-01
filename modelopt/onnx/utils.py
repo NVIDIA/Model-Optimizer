@@ -16,12 +16,12 @@
 """Utility functions related to onnx."""
 
 import atexit
+import contextlib
 import copy
 import io
 import os
 import sys
 import tempfile
-import threading
 import uuid
 from collections.abc import Iterator
 from typing import Any
@@ -113,140 +113,77 @@ def export_onnx(graph: gs.Graph, **kwargs) -> onnx.ModelProto:
     return model
 
 
-# ONNX Runtime's transformer optimizer fuses RMSNorm into this operator in the default ONNX
-# domain, so exports such as onnx-community Llama models contain it. ONNX never defined it.
+# ONNX Runtime fuses RMSNorm into this operator in the default ONNX domain (e.g. in onnx-community
+# LLM exports). ONNX doesn't define it, so onnx.checker rejects such models without a schema.
 SIMPLIFIED_LAYER_NORM_OP = "SimplifiedLayerNormalization"
 
 
-def is_ort_simplified_layer_norm(node: onnx.NodeProto) -> bool:
-    """Return whether a node is ONNX Runtime's default-domain SimplifiedLayerNormalization."""
-    return not node.domain and node.op_type == SIMPLIFIED_LAYER_NORM_OP
-
-
 def _infer_simplified_layer_norm(ctx: Any) -> None:
-    """Infer output types and shapes: Y is shaped like X and typed like scale."""
+    """Type Y like scale and shape it like X; type the optional inv_std_var from stash_type."""
     x_type, scale_type = ctx.get_input_type(0), ctx.get_input_type(1)
     if x_type is None or scale_type is None or not scale_type.tensor_type.elem_type:
         return
-    x_tensor = x_type.tensor_type
     y_type = onnx.TypeProto()
     y_type.tensor_type.elem_type = scale_type.tensor_type.elem_type
-    if x_tensor.HasField("shape"):
-        y_type.tensor_type.shape.CopyFrom(x_tensor.shape)
+    if x_type.tensor_type.HasField("shape"):
+        y_type.tensor_type.shape.CopyFrom(x_type.tensor_type.shape)
     ctx.set_output_type(0, y_type)
-
-    if ctx.get_num_outputs() < 2 or not ctx.has_output(1):
-        return
-    # inv_std_var keeps X's rank, with the normalized dimensions reduced to 1.
-    stash_type = ctx.get_attribute("stash_type")
-    inv_std_type = onnx.TypeProto()
-    inv_std_type.tensor_type.elem_type = stash_type.i if stash_type else onnx.TensorProto.FLOAT
-    if x_tensor.HasField("shape"):
-        axis_attr = ctx.get_attribute("axis")
-        rank = len(x_tensor.shape.dim)
-        axis = axis_attr.i if axis_attr else -1
-        axis = axis + rank if axis < 0 else axis
-        for i, dim in enumerate(x_tensor.shape.dim):
-            new_dim = inv_std_type.tensor_type.shape.dim.add()
-            if i >= axis:
-                new_dim.dim_value = 1
-            else:
-                new_dim.CopyFrom(dim)
-    ctx.set_output_type(1, inv_std_type)
-
-
-_SIMPLIFIED_LAYER_NORM_DOC = (
-    "RMS normalization: LayerNormalization without mean subtraction or bias."
-)
+    if ctx.get_num_outputs() > 1 and ctx.has_output(1):
+        stash_type = ctx.get_attribute("stash_type")
+        inv_std_type = onnx.TypeProto()
+        inv_std_type.tensor_type.elem_type = stash_type.i if stash_type else onnx.TensorProto.FLOAT
+        ctx.set_output_type(1, inv_std_type)
 
 
 def _simplified_layer_norm_schema() -> onnx.defs.OpSchema:
-    """Describe the operator contract of ONNX Runtime's SimplifiedLayerNormalization, version 1.
-
-    Written to match the operator's documented interface (inputs, outputs, type constraints and
-    attributes with their defaults) so ``onnx.checker`` and shape inference can handle it.
-    """
-    schema_type = onnx.defs.OpSchema
+    """Schema matching the interface of ONNX Runtime's SimplifiedLayerNormalization, version 1."""
+    op_schema = onnx.defs.OpSchema
     float_types = ["tensor(float16)", "tensor(float)", "tensor(double)", "tensor(bfloat16)"]
-    schema = schema_type(
+    schema = op_schema(
         SIMPLIFIED_LAYER_NORM_OP,
         "",
         1,
-        _SIMPLIFIED_LAYER_NORM_DOC,
-        inputs=[
-            schema_type.FormalParameter("X", "T", "Tensor to normalize."),
-            schema_type.FormalParameter("scale", "V", "Per-element scale."),
-        ],
+        inputs=[op_schema.FormalParameter("X", "T"), op_schema.FormalParameter("scale", "V")],
         outputs=[
-            schema_type.FormalParameter("Y", "V", "Normalized and scaled tensor."),
-            schema_type.FormalParameter(
-                "inv_std_var",
-                "U",
-                "Reciprocal of the RMS over the normalized dimensions.",
-                param_option=schema_type.FormalParameterOption.Optional,
+            op_schema.FormalParameter("Y", "V"),
+            op_schema.FormalParameter(
+                "inv_std_var", "U", param_option=op_schema.FormalParameterOption.Optional
             ),
         ],
         type_constraints=[
-            ("T", float_types, "Floating-point input types."),
-            ("U", ["tensor(float)", "tensor(double)"], "Types of inv_std_var."),
-            ("V", float_types, "Floating-point types of scale and Y."),
+            ("T", float_types, ""),
+            ("U", ["tensor(float)", "tensor(double)"], ""),
+            ("V", float_types, ""),
         ],
         attributes=[
-            schema_type.Attribute(
-                "axis",
-                onnx.helper.make_attribute("axis", -1),
-                "First normalized dimension; normalization covers axis to the last dimension.",
-            ),
-            schema_type.Attribute(
-                "epsilon",
-                onnx.helper.make_attribute("epsilon", 1e-5),
-                "Added to the mean square for numerical stability.",
-            ),
-            schema_type.Attribute(
-                "stash_type",
-                onnx.helper.make_attribute("stash_type", 1),
-                "Element type used for the computation and for inv_std_var.",
-            ),
+            op_schema.Attribute("axis", onnx.helper.make_attribute("axis", -1)),
+            op_schema.Attribute("epsilon", onnx.helper.make_attribute("epsilon", 1e-5)),
+            op_schema.Attribute("stash_type", onnx.helper.make_attribute("stash_type", 1)),
         ],
     )
     schema.set_type_and_shape_inference_function(_infer_simplified_layer_norm)
     return schema
 
 
-_simplified_layer_norm_cleanup_registered = False
-# ONNX rejects a second registration of the same version, so check and register under one lock.
-_simplified_layer_norm_lock = threading.Lock()
-
-
 def _deregister_simplified_layer_norm_schema() -> None:
-    """Remove ModelOpt's version-1 schema; leave any other registration in place."""
-    with _simplified_layer_norm_lock:
-        try:
-            # Look up version 1 itself: a newer version registered later would otherwise hide it.
-            schema = onnx.defs.get_schema(SIMPLIFIED_LAYER_NORM_OP, 1, "")
-        except onnx.defs.SchemaError:
-            return
-        if schema.since_version == 1 and schema.doc == _SIMPLIFIED_LAYER_NORM_DOC:
-            onnx.defs.deregister_schema(SIMPLIFIED_LAYER_NORM_OP, 1, "")
+    with contextlib.suppress(onnx.defs.SchemaError):
+        onnx.defs.deregister_schema(SIMPLIFIED_LAYER_NORM_OP, 1, "")
 
 
 def register_simplified_layer_norm_schema() -> None:
-    """Make ONNX accept ONNX Runtime's default-domain SimplifiedLayerNormalization.
+    """Let ONNX validate and infer ONNX Runtime's default-domain SimplifiedLayerNormalization.
 
-    Registers a schema with type and shape inference so ``onnx.checker`` and ONNX shape inference
-    handle the operator. The schema stays registered until the interpreter exits. Calling this
-    again, or after an ONNX release that defines the operator itself, does nothing.
+    Registers the schema once per process; does nothing if ONNX already has one.
     """
-    global _simplified_layer_norm_cleanup_registered
-    with _simplified_layer_norm_lock:
-        if onnx.defs.has(SIMPLIFIED_LAYER_NORM_OP, ""):
-            return
+    if onnx.defs.has(SIMPLIFIED_LAYER_NORM_OP, ""):
+        return
+    try:
         onnx.defs.register_schema(_simplified_layer_norm_schema())
-        if not _simplified_layer_norm_cleanup_registered:
-            # ONNX keeps the Python inference function in a static C++ registry. Some ONNX
-            # releases (e.g. 1.21) crash at exit if it outlives the interpreter, so remove it first.
-            atexit.register(_deregister_simplified_layer_norm_schema)
-            _simplified_layer_norm_cleanup_registered = True
+    except onnx.defs.SchemaError:  # another thread registered it first
+        return
+    # ONNX keeps the Python inference function in a static registry; some releases (e.g. 1.21)
+    # crash at exit if it outlives the interpreter.
+    atexit.register(_deregister_simplified_layer_norm_schema)
 
 
 def get_input_names_from_bytes(model_bytes: bytes, external_inputs_only: bool = True) -> list[str]:
@@ -845,29 +782,8 @@ def is_model_too_large_for_protobuf(model: onnx.ModelProto) -> bool:
     return model_size <= 0 or model_size > max_model_size
 
 
-def check_model(model: onnx.ModelProto, model_path: str | None = None) -> None:
-    """Check whether a model is structurally valid.
-
-    ONNX Runtime's SimplifiedLayerNormalization in the default ONNX domain is
-    accepted and validated against ONNX Runtime's schema.
-
-    Args:
-        model: Loaded in-memory ONNX model. Validated unless model_path is
-            supplied; always used to detect SimplifiedLayerNormalization.
-        model_path: Optional file-backed copy to validate. Use this for models
-            with external data or models too large for protobuf serialization.
-    """
-    register_simplified_layer_norm_schema()
-    if any(is_ort_simplified_layer_norm(node) for node in model.graph.node):
-        logger.warning(
-            f"Model uses ONNX Runtime's {SIMPLIFIED_LAYER_NORM_OP} in the default ONNX domain; "
-            "running it requires an ONNX Runtime execution provider that supports it."
-        )
-
-    if model_path is not None:
-        onnx.checker.check_model(model_path)
-        return
-
+def check_model(model: onnx.ModelProto) -> None:
+    """Checks if the given model is valid."""
     if is_model_too_large_for_protobuf(model):
         with tempfile.TemporaryDirectory() as temp_dir:
             # ONNX also looks in CWD, so we need to use a unique id
@@ -1290,13 +1206,6 @@ def _infer_types_only(model: onnx.ModelProto) -> onnx.ModelProto:
             elif node.op_type == "Split":
                 # Split schema allows multiple outputs, but the schema only specifies one output type
                 output_types = [input_types[0]] * len(node.output)
-            elif is_ort_simplified_layer_norm(node):
-                # Y is typed like scale; the optional inv_std_var uses stash_type (default FLOAT).
-                stash_type = next(
-                    (attr.i for attr in node.attribute if attr.name == "stash_type"),
-                    onnx.TensorProto.FLOAT,
-                )
-                output_types = [input_types[1], stash_type][: len(node.output)]
             else:
                 # Check if this node has subgraphs (GRAPH or GRAPHS attributes)
                 # Common nodes with subgraphs: If, Loop, Scan

@@ -14,10 +14,6 @@
 # limitations under the License.
 
 import hashlib
-import subprocess
-import sys
-import textwrap
-from pathlib import Path
 
 import numpy as np
 import onnx
@@ -162,67 +158,3 @@ def test_export_initializer_over_protobuf_limit(tmp_path, route):
     output = str(tmp_path / "output.onnx")
     save_onnx(model, output, save_as_external_data=True)
     onnx.checker.check_model(output)
-
-
-@pytest.mark.parametrize("with_newer_version", [False, True])
-def test_simplified_layer_norm_schema_survives_interpreter_exit(with_newer_version):
-    """ModelOpt's v1 schema is removed before shutdown, leaving any newer version in place.
-
-    ONNX 1.21 crashes at exit if the Python inference function outlives the interpreter.
-    """
-    code = textwrap.dedent(
-        f"""
-        import atexit
-
-        import onnx
-        from onnx.defs import OpSchema
-        from onnx.helper import make_graph, make_model, make_node, make_tensor_value_info
-
-        from modelopt.onnx.utils import register_simplified_layer_norm_schema
-
-        OP = "SimplifiedLayerNormalization"
-
-
-        def report():
-            # atexit runs handlers in reverse order, so this runs after ModelOpt's cleanup.
-            try:
-                onnx.defs.get_schema(OP, 1, "")
-                print("v1 kept")
-            except onnx.defs.SchemaError:
-                print("v1 removed")
-            print("v2 kept" if onnx.defs.has(OP, "") else "no newer version")
-
-
-        atexit.register(report)
-        register_simplified_layer_norm_schema()
-        node = make_node(OP, ["X", "scale"], ["Y"])
-        x = make_tensor_value_info("X", onnx.TensorProto.FLOAT, [4])
-        scale = make_tensor_value_info("scale", onnx.TensorProto.FLOAT, [4])
-        y = make_tensor_value_info("Y", onnx.TensorProto.UNDEFINED, None)
-        graph = make_graph([node], "g", [x, scale], [y])
-        onnx.shape_inference.infer_shapes(make_model(graph), strict_mode=True)
-        if {with_newer_version}:
-            # Another library's newer version, without a Python inference function.
-            onnx.defs.register_schema(
-                OpSchema(
-                    OP,
-                    "",
-                    2,
-                    inputs=[OpSchema.FormalParameter("X", "T")],
-                    outputs=[OpSchema.FormalParameter("Y", "T")],
-                    type_constraints=[("T", ["tensor(float)"], "")],
-                )
-            )
-        """
-    )
-    result = subprocess.run(
-        [sys.executable, "-c", code],
-        cwd=Path(__file__).resolve().parents[3],
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
-
-    assert result.returncode == 0, result.stderr
-    expected = ["v1 removed", "v2 kept" if with_newer_version else "no newer version"]
-    assert result.stdout.splitlines() == expected

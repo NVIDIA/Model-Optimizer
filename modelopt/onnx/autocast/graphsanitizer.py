@@ -60,13 +60,7 @@ class GraphSanitizer:
         self.model = model
         self.min_opset = min_opset
         self.max_ir_version = max_ir_version
-        # ONNX Runtime runs its default-domain SimplifiedLayerNormalization, so it is neither a
-        # custom op nor a TensorRT plugin; find_custom_nodes keys that exception by domain. The
-        # name stays out of standard_ops so same-named ops in other domains are handled as before.
-        onnx_utils.register_simplified_layer_norm_schema()
-        self.standard_ops = {schema.name for schema in onnx.defs.get_all_schemas()} - {
-            onnx_utils.SIMPLIFIED_LAYER_NORM_OP
-        }
+        self.standard_ops = {schema.name for schema in onnx.defs.get_all_schemas()}
         self.custom_ops = None
         self.trt_plugin_ops: set[str] = set()
         self.custom_ops_low_precision_nodes = []
@@ -119,15 +113,11 @@ class GraphSanitizer:
         custom_ops_to_cast, _ = interpret_trt_plugins_precision_flag(
             self.model,
             self.trt_plugins_precision,
-            keep_ort_ops=True,
         )
         if custom_ops_to_cast.get("fp16", {}):
-            self.model = cast_custom_ops(self.model, custom_ops_to_cast["fp16"], keep_ort_ops=True)
+            self.model = cast_custom_ops(self.model, custom_ops_to_cast["fp16"])
             self.custom_ops_low_precision_nodes = [
-                n.name
-                for n in self.model.graph.node
-                if n.op_type in custom_ops_to_cast["fp16"]
-                and not onnx_utils.is_ort_simplified_layer_norm(n)
+                n.name for n in self.model.graph.node if n.op_type in custom_ops_to_cast["fp16"]
             ]
             logger.info("Ensured custom ops precision")
 
@@ -138,10 +128,7 @@ class GraphSanitizer:
         that are not part of the standard ONNX operator set.
         """
         self.custom_ops = {
-            node.op_type
-            for node in self.model.graph.node
-            if node.op_type not in self.standard_ops
-            and not onnx_utils.is_ort_simplified_layer_norm(node)
+            node.op_type for node in self.model.graph.node if node.op_type not in self.standard_ops
         }
         self.trt_plugin_ops = set()
         if self.custom_ops:
@@ -165,9 +152,7 @@ class GraphSanitizer:
 
             # Set TensorRT plugin domain info in the graph for ORT compatibility
             if self.trt_plugin_ops:
-                self.model = set_trt_plugin_domain(
-                    self.model, self.trt_plugin_ops, keep_ort_ops=True
-                )
+                self.model = set_trt_plugin_domain(self.model, self.trt_plugin_ops)
 
             # Infer types and shapes in the graph for ORT compatibility
             self.model = infer_types_shapes_tensorrt(

@@ -457,27 +457,6 @@ class PrecisionConverter:
         graph = gs.import_onnx(model)
         traversed_tensors = []
 
-        def _is_ort_simplified_layer_norm(node):
-            return node.op == onnx_utils.SIMPLIFIED_LAYER_NORM_OP and not node.domain
-
-        def _simplified_layer_norm_shape(node, out_idx):
-            # Same rule as the ONNX schema: Y is shaped like X; inv_std_var keeps X's rank
-            # with the normalized dimensions (axis onward) reduced to 1.
-            x = node.inputs[0]
-            if isinstance(x, gs.Constant):
-                x_shape = x.values.shape
-            elif x.inputs and x.inputs[0].op == "Constant":
-                x_shape = x.inputs[0].attrs["value"].values.shape
-            else:
-                x_shape = x.shape
-            if x_shape is None:
-                return None
-            if out_idx == 0:
-                return list(x_shape)
-            axis = node.attrs.get("axis", -1)
-            axis = axis + len(x_shape) if axis < 0 else axis
-            return [1 if i >= axis else dim for i, dim in enumerate(x_shape)]
-
         def _get_np_type(node, inp, opset=onnx.defs.onnx_opset_version()):
             if node.op == "Cast":
                 return helper.tensor_dtype_to_np_dtype(node.attrs["to"])
@@ -487,10 +466,6 @@ class PrecisionConverter:
                 return node.inputs[2].dtype  # zero_point type
             elif node.op == "ConstantOfShape":
                 return node.attrs["value"].dtype
-            elif _is_ort_simplified_layer_norm(node):
-                # ORT's SimplifiedLayerNormalization types Y like scale, not like X.
-                scale = node.inputs[1] if len(node.inputs) > 1 else None
-                return (scale.dtype if scale is not None and scale.dtype else inp.dtype) or None
             elif not inp.dtype or inp.dtype == onnx.TensorProto.UNDEFINED:
                 return None
             elif node.op not in self.custom_ops:
@@ -518,43 +493,28 @@ class PrecisionConverter:
                 logger.warning(f"Failed to check if type can be propagated: {e}")
                 return False
 
-        def _propagate_cast_type_through_nodes(node, np_type, iter=1, out_idx=0):
+        def _propagate_cast_type_through_nodes(node, np_type, iter=1):
             # Return if node is of cast type (from iter=2)
             indent = "  " * iter
             if iter > 1 and any(op in node.op.lower() for op in ["cast"]):
                 return
 
-            out = node.outputs[out_idx]
+            out = node.outputs[0]
             # Return if there's no consumer node
             is_graph_output_tensor = any(out.name == n.name for n in graph.outputs)
-            # The main loop has already typed the norm's own outputs, so walk on to their
-            # consumers even when an output is also a graph output.
-            from_norm_output = iter == 1 and _is_ort_simplified_layer_norm(node)
-            if (is_graph_output_tensor and not from_norm_output) or not out.outputs:
+            if is_graph_output_tensor or not out.outputs:
                 out.dtype = np_type
                 logger.debug(f"{indent}Updated type in {out.name} to {np_type}.")
                 return
 
             # Search children nodes
             for child_node in out.outputs:
-                if _is_ort_simplified_layer_norm(child_node):
-                    # Its outputs don't follow X's type; the main loop types them and walks on.
-                    continue
                 for child_out in child_node.outputs:
                     # Continue if the type is already correct
                     if child_out.dtype and child_out.dtype == np_type:
                         logger.debug(
                             f"{indent}Type is already correct in {child_out.name}: {child_out.dtype}. Continue."
                         )
-                        # The main loop can't type custom ops, so walk on through a custom op's
-                        # already-correct output to reach untyped tensors after it.
-                        if (
-                            child_node.op in self.custom_ops
-                            and child_out.outputs
-                            and child_out.name not in traversed_tensors
-                        ):
-                            traversed_tensors.append(child_out.name)
-                            _propagate_cast_type_through_nodes(child_node, np_type, iter=iter + 1)
                         continue
 
                     # Continue if the tensor was already traversed
@@ -595,29 +555,15 @@ class PrecisionConverter:
             if not (np_type := _get_np_type(node, inp)):
                 continue
 
-            out_types = [np_type] * len(node.outputs)
-            has_inv_std_var = (
-                _is_ort_simplified_layer_norm(node)
-                and len(node.outputs) > 1
-                and node.outputs[1].name
-            )
-            if has_inv_std_var:
-                # ORT's inv_std_var output uses stash_type, not the input type.
-                out_types[1] = helper.tensor_dtype_to_np_dtype(
-                    node.attrs.get("stash_type", onnx.TensorProto.FLOAT)
-                )
-
             # Propagate tensor types to outputs
-            for out_idx, (out, out_type) in enumerate(zip(node.outputs, out_types)):
+            for out in node.outputs:
                 # Update the output type if relevant
-                if not out.dtype or _can_propagate_type(out.dtype, out_type):
-                    out.dtype = out_type
+                if not out.dtype or _can_propagate_type(out.dtype, np_type):
+                    out.dtype = np_type
 
                 # Set the output shape
                 if out.shape is None:
-                    if _is_ort_simplified_layer_norm(node):
-                        out.shape = _simplified_layer_norm_shape(node, out_idx)
-                    elif (shape := _infer_standard_op_shape(node)) is not None:
+                    if (shape := _infer_standard_op_shape(node)) is not None:
                         out.shape = shape
                     elif isinstance(inp, gs.Constant):
                         out.shape = inp.values.shape
@@ -628,9 +574,6 @@ class PrecisionConverter:
 
             # Propagate tensor types to the children nodes (until another Cast or Q node is met)
             _propagate_cast_type_through_nodes(node, np_type)
-            if has_inv_std_var:
-                # inv_std_var's consumers follow its own type, not Y's.
-                _propagate_cast_type_through_nodes(node, out_types[1], out_idx=1)
 
         return onnx_utils.export_onnx(graph)
 

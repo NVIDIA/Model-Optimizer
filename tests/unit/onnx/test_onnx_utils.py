@@ -15,8 +15,6 @@
 
 import os
 import sys
-import threading
-import time
 from unittest.mock import Mock
 
 import numpy as np
@@ -40,7 +38,6 @@ import modelopt.onnx.utils as onnx_utils
 from modelopt.onnx.quantization.gs_patching import _export_tensor_proto, _export_value_info_proto
 from modelopt.onnx.trt_utils import load_onnx_model
 from modelopt.onnx.utils import (
-    check_model,
     clear_stale_value_info,
     get_input_names_from_bytes,
     get_output_names_from_bytes,
@@ -738,253 +735,6 @@ def test_ir_version_support(tmp_path):
     )
 
 
-@pytest.fixture
-def unregistered_simplified_layer_norm():
-    """Start without ModelOpt's SimplifiedLayerNormalization schema; the code under test re-registers it."""
-    if onnx.defs.has("SimplifiedLayerNormalization", ""):
-        registered = onnx.defs.get_schema("SimplifiedLayerNormalization", "")
-        if registered.doc != onnx_utils._simplified_layer_norm_schema().doc:
-            pytest.skip("ONNX defines SimplifiedLayerNormalization itself")
-        onnx.defs.deregister_schema("SimplifiedLayerNormalization", 1, "")
-    yield
-    onnx_utils.register_simplified_layer_norm_schema()
-
-
-def test_check_model_registers_simplified_layer_norm_schema(unregistered_simplified_layer_norm):
-    assert not onnx.defs.has("SimplifiedLayerNormalization", "")
-
-    check_model(_make_simplified_layer_norm_model())
-
-    assert onnx.defs.has("SimplifiedLayerNormalization", 21, "")
-    onnx_utils.register_simplified_layer_norm_schema()  # registering again is a no-op
-    check_model(_make_simplified_layer_norm_model())
-
-
-def test_register_simplified_layer_norm_schema_from_two_threads(
-    unregistered_simplified_layer_norm, monkeypatch
-):
-    build_schema = onnx_utils._simplified_layer_norm_schema
-
-    def slow_schema():
-        # Keep the first caller between its check and its registration while the second checks.
-        time.sleep(0.2)
-        return build_schema()
-
-    monkeypatch.setattr(onnx_utils, "_simplified_layer_norm_schema", slow_schema)
-    start = threading.Barrier(2)
-    errors = []
-
-    def register():
-        start.wait()
-        try:
-            onnx_utils.register_simplified_layer_norm_schema()
-        except Exception as e:
-            errors.append(e)
-
-    threads = [threading.Thread(target=register) for _ in range(2)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-
-    assert errors == []
-    assert onnx.defs.has("SimplifiedLayerNormalization", 21, "")
-
-
-def test_simplified_layer_norm_schema_matches_onnxruntime():
-    (ort_schema,) = (
-        schema
-        for schema in get_all_operator_schema()
-        if schema.name == "SimplifiedLayerNormalization" and not schema.domain
-    )
-    schema = onnx_utils._simplified_layer_norm_schema()
-
-    def params(parameters):
-        return [(p.name, p.type_str, p.option.name) for p in parameters]
-
-    def ort_params(parameters):
-        return [(p.name, p.typeStr, p.option.name) for p in parameters]
-
-    assert schema.since_version == ort_schema.since_version
-    assert params(schema.inputs) == ort_params(ort_schema.inputs)
-    assert params(schema.outputs) == ort_params(ort_schema.outputs)
-    assert {c.type_param_str: set(c.allowed_type_strs) for c in schema.type_constraints} == {
-        c.type_param_str: set(c.allowed_type_strs) for c in ort_schema.type_constraints
-    }
-    assert {name: a.type.name for name, a in schema.attributes.items()} == {
-        name: a.type.name for name, a in ort_schema.attributes.items()
-    }
-
-
-@pytest.mark.parametrize(("axis", "inv_std_shape"), [(-1, [2, 3, 1]), (1, [2, 1, 1])])
-def test_simplified_layer_norm_shape_inference(axis, inv_std_shape):
-    onnx_utils.register_simplified_layer_norm_schema()
-    node = make_node(
-        "SimplifiedLayerNormalization", ["X", "scale"], ["Y", "inv_std_var"], axis=axis
-    )
-    graph = make_graph(
-        [node],
-        "simplified_layer_norm_inference",
-        [
-            make_tensor_value_info("X", onnx.TensorProto.FLOAT16, [2, 3, 4]),
-            make_tensor_value_info("scale", onnx.TensorProto.FLOAT16, [4]),
-        ],
-        [make_tensor_value_info("Y", onnx.TensorProto.UNDEFINED, None)],
-    )
-    model = make_model(graph, opset_imports=[make_opsetid("", 21)], ir_version=10)
-
-    inferred = onnx.shape_inference.infer_shapes(model, strict_mode=True)
-
-    types = {
-        info.name: (
-            info.type.tensor_type.elem_type,
-            [dim.dim_value for dim in info.type.tensor_type.shape.dim],
-        )
-        for info in [*inferred.graph.output, *inferred.graph.value_info]
-    }
-    assert types["Y"] == (onnx.TensorProto.FLOAT16, [2, 3, 4])
-    assert types["inv_std_var"] == (onnx.TensorProto.FLOAT, inv_std_shape)
-
-
-def _make_simplified_layer_norm_model(following_nodes=None):
-    node = make_node(
-        "SimplifiedLayerNormalization",
-        ["X", "scale"],
-        ["normalized"],
-        name="simplified_layer_norm",
-    )
-    following_nodes = following_nodes or []
-    output_name = following_nodes[-1].output[0] if following_nodes else "normalized"
-    graph = make_graph(
-        [node, *following_nodes],
-        "simplified_layer_norm_graph",
-        [make_tensor_value_info("X", onnx.TensorProto.FLOAT, [1, 4])],
-        [make_tensor_value_info(output_name, onnx.TensorProto.FLOAT, [1, 4])],
-        [onnx.numpy_helper.from_array(np.ones(4, dtype=np.float32), name="scale")],
-    )
-    return make_model(graph, opset_imports=[make_opsetid("", 21)], ir_version=10)
-
-
-@pytest.mark.parametrize("use_external_data_format", [False, True])
-def test_load_onnx_model_with_simplified_layer_norm(
-    tmp_path, monkeypatch, caplog, use_external_data_format
-):
-    # TensorRT plugin discovery parses the model before validation; keep this a CPU-only load.
-    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
-    model = _make_simplified_layer_norm_model()
-    model_path = os.path.join(tmp_path, "simplified_layer_norm.onnx")
-    onnx.save_model(
-        model,
-        model_path,
-        save_as_external_data=use_external_data_format,
-        all_tensors_to_one_file=True,
-        location="simplified_layer_norm.data",
-        size_threshold=0,
-    )
-
-    loaded_model, _, _, _, _ = load_onnx_model(
-        model_path, use_external_data_format=use_external_data_format
-    )
-
-    assert loaded_model.graph.node[0].op_type == "SimplifiedLayerNormalization"
-    assert loaded_model.graph.node[0].domain == ""
-    assert "Model uses ONNX Runtime's SimplifiedLayerNormalization" in caplog.text
-    assert onnx.defs.has("SimplifiedLayerNormalization", 21, "")
-
-
-def test_load_onnx_model_infers_simplified_layer_norm_on_first_load(
-    tmp_path, monkeypatch, unregistered_simplified_layer_norm
-):
-    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
-    model = _make_simplified_layer_norm_model([make_node("Relu", ["normalized"], ["Y"])])
-    model_path = os.path.join(tmp_path, "first_load.onnx")
-    onnx.save(model, model_path)
-
-    loaded_model, _, _, _, _ = load_onnx_model(model_path)
-
-    value_info = {info.name: info.type.tensor_type for info in loaded_model.graph.value_info}
-    assert value_info["normalized"].elem_type == onnx.TensorProto.FLOAT
-    assert [dim.dim_value for dim in value_info["normalized"].shape.dim] == [1, 4]
-
-
-def test_standalone_type_inference_of_simplified_layer_norm():
-    node = make_node("SimplifiedLayerNormalization", ["X", "scale"], ["normalized", "inv_std_var"])
-    graph = make_graph(
-        [node, make_node("Relu", ["normalized"], ["Y"]), make_node("Neg", ["inv_std_var"], ["Z"])],
-        "standalone_types",
-        [
-            make_tensor_value_info("X", onnx.TensorProto.FLOAT16, [2, 4]),
-            make_tensor_value_info("scale", onnx.TensorProto.FLOAT16, [4]),
-        ],
-        [
-            make_tensor_value_info("Y", onnx.TensorProto.UNDEFINED, None),
-            make_tensor_value_info("Z", onnx.TensorProto.UNDEFINED, None),
-        ],
-    )
-    model = make_model(graph, opset_imports=[make_opsetid("", 21)], ir_version=10)
-
-    inferred = onnx_utils.infer_types(model, use_standalone_type_inference=True)
-
-    types = {
-        info.name: info.type.tensor_type.elem_type
-        for info in [*inferred.graph.output, *inferred.graph.value_info]
-    }
-    assert types["normalized"] == onnx.TensorProto.FLOAT16
-    assert types["inv_std_var"] == onnx.TensorProto.FLOAT
-    assert types["Z"] == onnx.TensorProto.FLOAT
-
-
-def test_simplified_layer_norm_schema_is_checked():
-    model = _make_simplified_layer_norm_model()
-    model.graph.node[0].input.pop()
-
-    with pytest.raises(onnx.checker.ValidationError, match="SimplifiedLayerNormalization"):
-        check_model(model)
-
-    assert onnx.defs.has("SimplifiedLayerNormalization", 21, "")
-
-
-@pytest.mark.parametrize("use_model_path", [False, True])
-def test_simplified_layer_norm_does_not_hide_other_validation_errors(tmp_path, use_model_path):
-    invalid_relu = make_node("Relu", ["normalized", "scale"], ["Y"], name="invalid_relu")
-    model = _make_simplified_layer_norm_model([invalid_relu])
-    model_path = os.path.join(tmp_path, "invalid_simplified_layer_norm.onnx")
-    onnx.save(model, model_path)
-
-    with pytest.raises(onnx.checker.ValidationError, match="Relu"):
-        check_model(model, model_path if use_model_path else None)
-
-    assert model.graph.node[0].domain == ""
-
-
-def test_unknown_default_domain_op_fails_validation():
-    model = _make_simplified_layer_norm_model()
-    model.graph.node[0].op_type = "UnknownModelOptOp"
-
-    with pytest.raises(onnx.checker.ValidationError, match="No Op registered"):
-        check_model(model)
-
-
-def test_simplified_layer_norm_does_not_hide_missing_external_data(tmp_path):
-    model = _make_simplified_layer_norm_model()
-    model_path = os.path.join(tmp_path, "missing_external_data.onnx")
-    data_name = "missing_external_data.bin"
-    onnx.save_model(
-        model,
-        model_path,
-        save_as_external_data=True,
-        all_tensors_to_one_file=True,
-        location=data_name,
-        size_threshold=0,
-    )
-    os.remove(os.path.join(tmp_path, data_name))
-
-    with pytest.raises(onnx.checker.ValidationError):
-        check_model(model, model_path)
-
-    assert os.listdir(tmp_path) == ["missing_external_data.onnx"]
-
-
 def _make_cast_model(cast_to, output_elem_type, with_value_info=False):
     """Build a tiny X -> Cast(to=cast_to) -> Y model."""
     nodes = [make_node("Cast", ["X"], ["Y"], to=cast_to, name="cast")]
@@ -1132,3 +882,61 @@ def test_get_shapes_keep_rank_for_unknown_dims():
 
     assert onnx_utils.get_input_shapes(model) == {"t": [1, 1, 8, 1]}
     assert onnx_utils.get_output_shapes(model) == {"t": [1, 1, 8, 1]}
+
+
+@pytest.mark.parametrize("use_external_data_format", [False, True])
+def test_load_onnx_model_with_simplified_layer_norm(
+    tmp_path, monkeypatch, use_external_data_format
+):
+    """load_onnx_model accepts ONNX Runtime's default-domain SimplifiedLayerNormalization."""
+    # TensorRT plugin discovery parses the model before validation; keep this a CPU-only load.
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    graph = make_graph(
+        [
+            make_node("SimplifiedLayerNormalization", ["X", "scale"], ["normalized"]),
+            make_node("Relu", ["normalized"], ["Y"]),
+        ],
+        "simplified_layer_norm",
+        [make_tensor_value_info("X", onnx.TensorProto.FLOAT16, [1, 4])],
+        [make_tensor_value_info("Y", onnx.TensorProto.FLOAT, [1, 4])],
+        [onnx.numpy_helper.from_array(np.ones(4, dtype=np.float32), name="scale")],
+    )
+    model_path = str(tmp_path / "simplified_layer_norm.onnx")
+    onnx.save_model(
+        make_model(graph, opset_imports=[make_opsetid("", 21)], ir_version=10),
+        model_path,
+        save_as_external_data=use_external_data_format,
+        location="simplified_layer_norm.data",
+        size_threshold=0,
+    )
+
+    loaded_model, *_ = load_onnx_model(
+        model_path, use_external_data_format=use_external_data_format
+    )
+
+    assert loaded_model.graph.node[0].domain == ""
+    # Y is typed like scale, not like X.
+    (normalized,) = (vi for vi in loaded_model.graph.value_info if vi.name == "normalized")
+    assert normalized.type.tensor_type.elem_type == onnx.TensorProto.FLOAT
+
+
+def test_simplified_layer_norm_schema_matches_onnxruntime():
+    (ort_schema,) = (
+        schema
+        for schema in get_all_operator_schema()
+        if schema.name == "SimplifiedLayerNormalization" and not schema.domain
+    )
+    schema = onnx_utils._simplified_layer_norm_schema()
+
+    def params(parameters, type_attr):
+        return [(p.name, getattr(p, type_attr), p.option.name) for p in parameters]
+
+    assert schema.since_version == ort_schema.since_version
+    assert params(schema.inputs, "type_str") == params(ort_schema.inputs, "typeStr")
+    assert params(schema.outputs, "type_str") == params(ort_schema.outputs, "typeStr")
+    assert {c.type_param_str: set(c.allowed_type_strs) for c in schema.type_constraints} == {
+        c.type_param_str: set(c.allowed_type_strs) for c in ort_schema.type_constraints
+    }
+    assert {name: a.type.name for name, a in schema.attributes.items()} == {
+        name: a.type.name for name, a in ort_schema.attributes.items()
+    }
