@@ -13,9 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Recipe translation and search helpers for the Hugging Face AutoQuantize example."""
+"""AutoQuantize driven by a recipe: its stages translated into ``mtq.auto_quantize`` runs."""
 
-import argparse
 import copy
 import os
 import warnings
@@ -26,26 +25,36 @@ import torch
 from torch.utils.data import DataLoader
 
 import modelopt.torch.quantization as mtq
-from modelopt.recipe import ModelOptAutoQuantizeRecipe, load_recipe
-from modelopt.recipe.presets import KV_CACHE_NONE, KV_QUANT_CFG_CHOICES, QUANT_CFG_CHOICES
 from modelopt.torch.opt.searcher import is_directory_checkpoint
 from modelopt.torch.quantization.algorithms import AUTO_QUANTIZE_SEARCHERS
 from modelopt.torch.quantization.kv_cache_auto_quant import _forward_kl
 from modelopt.torch.quantization.model_quant import _process_search_space
+from modelopt.torch.quantization.utils.core_utils import update_quant_cfg_with_kv_cache_quant
 from modelopt.torch.utils import distributed as dist
 from modelopt.torch.utils import safe_load
 from modelopt.torch.utils.dataset_utils import create_forward_loop, model_type_is_enc_dec
-from modelopt.torch.utils.distributed import size as world_size
+from modelopt.torch.utils.distributed import distribution_plan
 
-__all__ = ["auto_quantize"]
+from .config import ModelOptAutoQuantizeRecipe
+from .loader import load_recipe
+from .presets import KV_CACHE_NONE, KV_QUANT_CFG_CHOICES, QUANT_CFG_CHOICES
+
+__all__ = [
+    "auto_quantize",
+    "auto_quantize_finalize_config",
+    "auto_quantize_finalizes",
+    "get_autoquant_memory_probe",
+    "quantize_config_explicitly_enables_kv",
+    "recipe_is_auto_quantize",
+]
 
 _FSDP2_AUTOQUANT_WARNING = (
-    "AutoQuantize with --use_fsdp2 is experimental. "
+    "AutoQuantize of an FSDP2-sharded model is experimental. "
     "Resume with the same world size, model, recipe, and calibration data."
 )
 
 
-def _get_autoquant_memory_probe(recipe: ModelOptAutoQuantizeRecipe):
+def get_autoquant_memory_probe(recipe: ModelOptAutoQuantizeRecipe):
     """Include retained reference logits and KL intermediates in batch-size probing."""
     stages = (recipe.auto_quantize, recipe.kv_auto_quantize)
     if not any(stage is not None and stage.auto_quantize_method == "kl_div" for stage in stages):
@@ -110,36 +119,36 @@ _AUTO_QUANTIZE_QFORMATS: frozenset[str] = frozenset(
 
 
 def auto_quantize(
-    args: argparse.Namespace,
     language_model: torch.nn.Module,
     calib_dataloader: DataLoader,
     aq_config,
+    *,
+    batch_size: int,
+    kv_cache_qformat: str,
     full_model: torch.nn.Module | None = None,
     fixed_quantize_config=None,
     allow_uniform_kv: bool = True,
     checkpoint: str | None = None,
+    format_shard: tuple[int, int] | None = None,
 ):
     """Recipe-driven auto_quantize, organized around an AutoQuantizeConfig.
 
     The sole AutoQuantize entry point: it is driven by the recipe's AutoQuantizeConfig and optional
     fixed PTQ config, then wraps ``mtq.auto_quantize``.
-    """
-    if args.calib_with_images:
-        raise NotImplementedError(
-            "AutoQuantize with image-text calibration is not supported yet. "
-            "Please run plain PTQ (e.g., --qformat nvfp4) with --calib_with_images."
-        )
-    assert args.inference_pipeline_parallel <= 1, (
-        "Auto Quantization is not supported for pipeline parallel size > 1"
-    )
 
+    Args:
+        batch_size: The samples in each batch of ``calib_dataloader``.
+        kv_cache_qformat: The uniform KV-cache format to apply when the recipe names none.
+        format_shard: ``(index, count)`` to score only that share of the candidate formats.
+    """
     inputs = _mtq_inputs_from_auto_quantize_config(
         aq_config,
-        args,
+        kv_cache_qformat,
         fixed_quantize_config=fixed_quantize_config,
         allow_uniform_kv=allow_uniform_kv,
     )
-    if args.use_fsdp2:
+    plan = distribution_plan(language_model)
+    if plan.is_fsdp_dense:
         warnings.warn(_FSDP2_AUTOQUANT_WARNING)
     # base-model lm_head handling (mirrors the CLI helper)
     is_base_model = (
@@ -200,7 +209,8 @@ def auto_quantize(
             "or 'aumann_shapley'"
         )
 
-    score_batch_size = args.batch_size * (world_size() if args.use_fsdp2 else 1)
+    # Every rank of a distributed plan scores a batch of its own shard of the data per step.
+    score_batch_size = batch_size * plan.world_size
     auto_quantize_kwargs: dict[str, Any] = {
         "constraints": inputs["constraints"],
         "data_loader": calib_dataloader,
@@ -224,7 +234,6 @@ def auto_quantize(
             }
         )
 
-    format_shard = getattr(args, "auto_quantize_format_shard", None)
     if format_shard is not None:
         auto_quantize_kwargs["format_shard"] = format_shard
     language_model, _ = mtq.auto_quantize(
@@ -257,7 +266,7 @@ def auto_quantize(
 
 def _mtq_inputs_from_auto_quantize_config(
     aq_config,
-    args: argparse.Namespace,
+    kv_cache_qformat: str,
     fixed_quantize_config=None,
     allow_uniform_kv: bool = True,
 ) -> dict:
@@ -266,7 +275,7 @@ def _mtq_inputs_from_auto_quantize_config(
     Single, testable place where a recipe maps to mtq inputs. ``fixed_quantize_config`` is the
     optional normal PTQ baseline for modules outside explicit search spaces. ``disabled_layers``
     and candidate cost come entirely from the recipe (no model introspection). KV cache falls back
-    to ``--kv_cache_qformat`` when the recipe omits it.
+    to ``kv_cache_qformat`` when the recipe omits it.
     """
     constraints = aq_config.constraints.model_dump(exclude_none=True)
     method_options = aq_config.method_options or {}
@@ -301,10 +310,10 @@ def _mtq_inputs_from_auto_quantize_config(
         kv_cache_quant_cfg = None
     elif aq_config.kv_cache is not None:
         kv_cache_quant_cfg = aq_config.kv_cache.model_dump()
-    elif args.kv_cache_qformat == KV_CACHE_NONE:
+    elif kv_cache_qformat == KV_CACHE_NONE:
         kv_cache_quant_cfg = None
     else:
-        kv_cache_quant_cfg = copy.deepcopy(KV_QUANT_CFG_CHOICES[args.kv_cache_qformat])
+        kv_cache_quant_cfg = copy.deepcopy(KV_QUANT_CFG_CHOICES[kv_cache_qformat])
     # Translate each candidate to its mtq preset dict and, in the same pass, guard export
     # compatibility (fails fast, before the expensive search). Custom configs matching no shipped
     # preset can't be verified, so warn rather than block.
@@ -376,7 +385,7 @@ def _match_candidate_to_preset(fmt) -> tuple[str | None, dict]:
     return None, fmt.model_dump()
 
 
-def _quantize_config_explicitly_enables_kv(quant_cfg: dict[str, Any]) -> bool:
+def quantize_config_explicitly_enables_kv(quant_cfg: dict[str, Any]) -> bool:
     """Detect explicit K/V rules while preserving their ordered override semantics."""
     names = ("k_bmm_quantizer", "v_bmm_quantizer")
     enabled_by_parent = {None: dict.fromkeys(names, False)}
@@ -402,70 +411,33 @@ def _quantize_config_explicitly_enables_kv(quant_cfg: dict[str, Any]) -> bool:
     return any(any(enabled.values()) for enabled in enabled_by_parent.values())
 
 
-def _recipe_is_auto_quantize(recipe: str | None) -> bool:
+def recipe_is_auto_quantize(recipe: str | None) -> bool:
     """True if ``recipe`` resolves to an AutoQuantize recipe (peeked before model load)."""
     return recipe is not None and isinstance(load_recipe(recipe), ModelOptAutoQuantizeRecipe)
 
 
-def _recipe_is_kv_auto_quantize(recipe: str | None) -> bool:
-    """True if ``recipe`` resolves to a KV AutoQuantize recipe (peeked before model load)."""
-    if recipe is None:
-        return False
-    loaded_recipe = load_recipe(recipe)
-    return isinstance(loaded_recipe, ModelOptAutoQuantizeRecipe) and any(
-        stage is not None and stage.constraints.cost_model == "kv_cache"
-        for stage in (loaded_recipe.auto_quantize, loaded_recipe.kv_auto_quantize)
-    )
-
-
-def _check_auto_quantize_shard_args(
-    args: argparse.Namespace, parser: argparse.ArgumentParser
-) -> None:
-    """Parse ``--auto_quantize_format_shard`` and refuse shard flags a run cannot use."""
-    if args.auto_quantize_format_shard is not None:
-        try:
-            index, count = (int(v) for v in args.auto_quantize_format_shard.split("/"))
-        except ValueError:
-            parser.error("--auto_quantize_format_shard must be INDEX/COUNT, e.g. 0/5.")
-        if not 0 <= index < count:
-            parser.error("--auto_quantize_format_shard needs 0 <= INDEX < COUNT.")
-        args.auto_quantize_format_shard = (index, count)
-    if (args.auto_quantize_format_shard is not None or args.auto_quantize_merge_shards) and not (
-        args.auto_quantize_checkpoint and _recipe_is_auto_quantize(args.recipe)
-    ):
-        parser.error(
-            "--auto_quantize_format_shard and --auto_quantize_merge_shards need a weight "
-            "AutoQuantize --recipe and --auto_quantize_checkpoint."
-        )
-    if args.auto_quantize_format_shard is not None and args.auto_quantize_merge_shards:
-        parser.error("A format shard cannot also merge shards.")
-    if args.auto_quantize_format_shard is not None and args.batch_size == 0:
-        # A probed batch size follows each shard's free memory; the merge needs equal step counts.
-        parser.error(
-            "--auto_quantize_format_shard needs an explicit --batch_size, the same in every shard."
-        )
-
-
-def _auto_quantize_finalize_config(
-    recipe: ModelOptAutoQuantizeRecipe, args: argparse.Namespace
+def auto_quantize_finalize_config(
+    recipe: ModelOptAutoQuantizeRecipe,
+    *,
+    checkpoint: str | None,
+    kv_cache_qformat: str,
+    format_shard: tuple[int, int] | None = None,
+    merge_shards: list[str] | None = None,
 ) -> dict | None:
     """The frozen quantize config to calibrate the source weights with, once the scores are saved.
 
     Refuses ``finalize_algorithm`` and format shards where the scores cannot pass between runs,
-    and merges ``--auto_quantize_merge_shards`` into ``--auto_quantize_checkpoint`` first. Returns
+    and merges the ``merge_shards`` checkpoints into ``checkpoint`` first. Returns
     None while the search still has to run, and always for a format shard.
     """
     primary = recipe.auto_quantize
     finalize = primary.finalize_algorithm is not None
-    # Off unless given, like the shard flag auto_quantize reads, for args built without them.
-    format_shard = getattr(args, "auto_quantize_format_shard", None)
-    merge_shards = getattr(args, "auto_quantize_merge_shards", None)
     if not (finalize or format_shard is not None or merge_shards):
         return None
     if (
         primary.constraints.cost_model == "kv_cache"
         or recipe.kv_auto_quantize is not None
-        or not args.auto_quantize_checkpoint
+        or not checkpoint
     ):
         raise ValueError(
             "auto_quantize.finalize_algorithm, --auto_quantize_format_shard and "
@@ -480,10 +452,10 @@ def _auto_quantize_finalize_config(
             "--auto_quantize_merge_shards run in one process; launch hf_ptq without torchrun "
             "and without --use_fsdp2."
         )
-    checkpoint = _search_checkpoint_file(args.auto_quantize_checkpoint)
+    checkpoint = _search_checkpoint_file(checkpoint)
     if merge_shards and not os.path.exists(checkpoint):
         mtq.merge_auto_quantize_checkpoints(
-            [_search_checkpoint_file(path) for path in merge_shards.split(",")], checkpoint
+            [_search_checkpoint_file(path) for path in merge_shards], checkpoint
         )
     if not finalize or format_shard is not None:
         return None
@@ -500,7 +472,7 @@ def _auto_quantize_finalize_config(
     # So are scores taken for other candidate formats, processed as the search processes them,
     # or with other scoring options, such as another KL context.
     inputs = _mtq_inputs_from_auto_quantize_config(
-        primary, args, fixed_quantize_config=recipe.quantize
+        primary, kv_cache_qformat, fixed_quantize_config=recipe.quantize
     )
     with warnings.catch_warnings():  # the search already warned about its custom formats
         warnings.simplefilter("ignore")
@@ -531,21 +503,27 @@ def _auto_quantize_finalize_config(
     )
     kv_cfg = inputs["kv_cache_quant_cfg"]
     if kv_cfg is not None:
-        quant_cfg = mtq.update_quant_cfg_with_kv_cache_quant(quant_cfg, _kv_cache_entries(kv_cfg))
+        quant_cfg = update_quant_cfg_with_kv_cache_quant(quant_cfg, _kv_cache_entries(kv_cfg))
     return quant_cfg
 
 
-def _auto_quantize_finalizes(recipe: ModelOptAutoQuantizeRecipe, args: argparse.Namespace) -> bool:
+def auto_quantize_finalizes(
+    recipe: ModelOptAutoQuantizeRecipe,
+    *,
+    checkpoint: str | None,
+    format_shard: tuple[int, int] | None = None,
+    merge_shards: list[str] | None = None,
+) -> bool:
     """Whether this run finalizes saved scores, or the shards it merges, instead of searching."""
     if (
         recipe.auto_quantize.finalize_algorithm is None
-        or args.auto_quantize_format_shard is not None
-        or not args.auto_quantize_checkpoint
+        or format_shard is not None
+        or not checkpoint
     ):
         return False
-    if args.auto_quantize_merge_shards:
+    if merge_shards:
         return True
-    checkpoint = _search_checkpoint_file(args.auto_quantize_checkpoint)
+    checkpoint = _search_checkpoint_file(checkpoint)
     return _scored_auto_quantize_state(checkpoint) is not None
 
 

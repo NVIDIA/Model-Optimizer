@@ -26,6 +26,7 @@ import torch
 from transformers import AutoConfig
 
 from modelopt.recipe import ModelOptAutoQuantizeRecipe, load_recipe
+from modelopt.recipe.auto_quantize import recipe_is_auto_quantize
 from modelopt.recipe.presets import QUANT_CFG_CHOICES
 from modelopt.torch.export import has_spec_opt
 from modelopt.torch.export.trtllm.enc_dec import is_trtllm_enc_dec_export
@@ -222,6 +223,34 @@ def resolve_distribution(args) -> tuple[DistributionPlan, Any]:
                     "or launch hf_ptq without torchrun to use it."
                 )
     return plan, hf_config
+
+
+def _check_auto_quantize_shard_args(
+    args: argparse.Namespace, parser: argparse.ArgumentParser
+) -> None:
+    """Parse ``--auto_quantize_format_shard`` and refuse shard flags a run cannot use."""
+    if args.auto_quantize_format_shard is not None:
+        try:
+            index, count = (int(v) for v in args.auto_quantize_format_shard.split("/"))
+        except ValueError:
+            parser.error("--auto_quantize_format_shard must be INDEX/COUNT, e.g. 0/5.")
+        if not 0 <= index < count:
+            parser.error("--auto_quantize_format_shard needs 0 <= INDEX < COUNT.")
+        args.auto_quantize_format_shard = (index, count)
+    if (args.auto_quantize_format_shard is not None or args.auto_quantize_merge_shards) and not (
+        args.auto_quantize_checkpoint and recipe_is_auto_quantize(args.recipe)
+    ):
+        parser.error(
+            "--auto_quantize_format_shard and --auto_quantize_merge_shards need a weight "
+            "AutoQuantize --recipe and --auto_quantize_checkpoint."
+        )
+    if args.auto_quantize_format_shard is not None and args.auto_quantize_merge_shards:
+        parser.error("A format shard cannot also merge shards.")
+    if args.auto_quantize_format_shard is not None and args.batch_size == 0:
+        # A probed batch size follows each shard's free memory; the merge needs equal step counts.
+        parser.error(
+            "--auto_quantize_format_shard needs an explicit --batch_size, the same in every shard."
+        )
 
 
 def _is_multimodal_config(config):
