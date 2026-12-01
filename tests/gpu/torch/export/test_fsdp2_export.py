@@ -466,7 +466,11 @@ def _streaming_export_matches_reference_test(rank, size, export_dir, quant_confi
         torch.distributed.barrier()
 
         _export_fsdp2_checkpoint_streaming(
-            model, torch.bfloat16, export_dir=export_dir, model_type=hf_model_type(model)
+            model,
+            torch.bfloat16,
+            export_dir=export_dir,
+            model_type=hf_model_type(model),
+            source=None,
         )
         # Rank 0 writes the index only after gathering the other ranks' manifests, so everyone
         # must arrive before the checks below read the directory.

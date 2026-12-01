@@ -34,6 +34,7 @@ from modelopt.torch.quantization.utils.core_utils import (
 )
 from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCollector
 from modelopt.torch.utils import distributed as dist
+from modelopt.torch.utils.plugins.hf_checkpoint_utils import SourceCheckpoint
 
 from .layer_utils import sync_moe_gate_up_amax
 from .model_utils import TiedWeightMap, _release_exported_tensors, get_language_model_from_vl
@@ -52,11 +53,10 @@ from .unified_export_hf import (
     _fuse_shared_input_modules,
     _prepare_moe_inputs,
     _resolve_export_dtype,
-    _source_checkpoint,
+    _resolve_source,
     _write_hf_export_config,
     collect_shared_input_modules,
     save_non_weight_artifacts,
-    unplaced_keys_for,
 )
 from .unified_export_hf_streaming import _assert_no_split_rules
 
@@ -183,7 +183,7 @@ class LayerwiseExporter:
         self._dtype = dtype
         self._bound = False
         self._finalized = False
-        self._source_key_snapshot: tuple[str, list[str]] | None = None
+        self._source: SourceCheckpoint | None = None
         self._announced_on: list[nn.Module] = []
         # A VLM calibrates its language model but exports the whole thing, so announce on
         # both: whichever of the two mtq.quantize is handed will find this exporter.
@@ -191,6 +191,11 @@ class LayerwiseExporter:
         lineage = get_language_model_from_vl(model)
         if lineage:
             self.announce(lineage[-1])
+
+    @property
+    def source(self) -> SourceCheckpoint | None:
+        """The checkpoint the model was loaded from, resolved before calibration packs a layer."""
+        return self._source
 
     @property
     def export_dir(self) -> Path:
@@ -276,9 +281,7 @@ class LayerwiseExporter:
             )
 
         # Packing removes fused source parameters; account for them while the tree is intact.
-        source = _source_checkpoint(model)
-        if source and Path(source).is_dir():
-            self._source_key_snapshot = (str(source), unplaced_keys_for(model, source))
+        self._source = _resolve_source(model)
 
         self._bound = True
 
@@ -461,8 +464,8 @@ class LayerwiseExporter:
 
         save_file(tail, str(self._export_dir / _TAIL_SHARD))
         self._write_index()
-        save_non_weight_artifacts(model, self._export_dir)
-        _write_hf_export_config(model, quant_config, self._export_dir)
+        save_non_weight_artifacts(model, self._export_dir, source=self._source)
+        _write_hf_export_config(model, quant_config, self._export_dir, source=self._source)
         for module in self._announced_on:
             if getattr(module, LAYERWISE_EXPORTER_ATTR, None) is self:
                 delattr(module, LAYERWISE_EXPORTER_ATTR)

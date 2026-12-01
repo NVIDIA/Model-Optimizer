@@ -38,6 +38,7 @@ from safetensors.torch import save_file
 from modelopt import env
 from modelopt.torch.models import is_moe
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
+    SourceCheckpoint,
     copy_non_model_files,
     copy_off_index_safetensors,
     locate_source_keys,
@@ -1745,27 +1746,30 @@ def _sanitize_generation_config_for_save(model: torch.nn.Module) -> None:
         gc.do_sample = True
 
 
-def _copy_non_model_files_from_source(model: nn.Module, export_dir: "str | Path") -> None:
+def _copy_non_model_files_from_source(
+    source: SourceCheckpoint | None, export_dir: "str | Path"
+) -> None:
     """Copy the source checkpoint's non-model files into the export, from local disk only.
 
     See ``copy_non_model_files``. Exporters never fetch from the Hub: a model loaded by Hub ID
     gets a warning instead, since its cache holds only the files loading needed.
     """
-    source = _source_checkpoint(model)
     if source is None:
         return
-    if not Path(source).is_dir():
+    if not Path(source.path).is_dir():
         warnings.warn(
-            f"The source checkpoint {source!r} is not a local directory, so its non-model files "
+            f"The source checkpoint {source.path!r} is not a local directory, so its non-model files "
             "(tokenizer, processor, remote code, chat templates, ...) were not copied into the "
             "export. Get a local copy first with modelopt.torch.export.ensure_local_checkpoint "
             "and load the model from that directory."
         )
         return
-    copy_non_model_files(source, export_dir)
+    copy_non_model_files(source.path, export_dir)
 
 
-def save_non_weight_artifacts(model: nn.Module, export_dir: Path) -> None:
+def save_non_weight_artifacts(
+    model: nn.Module, export_dir: Path, *, source: SourceCheckpoint | None
+) -> None:
     """Write config.json and generation_config.json, then copy the source's non-model files.
 
     For exporters that stream weights out themselves and never hand a state dict to
@@ -1786,7 +1790,7 @@ def save_non_weight_artifacts(model: nn.Module, export_dir: Path) -> None:
         with contextlib.suppress(Exception):
             model.generation_config.save_pretrained(str(export_dir))
 
-    _copy_non_model_files_from_source(model, export_dir)
+    _copy_non_model_files_from_source(source, export_dir)
 
 
 def export_speculative_decoding(
@@ -1812,6 +1816,8 @@ def _write_hf_export_config(
     model: nn.Module,
     hf_quant_config: dict | None,
     export_dir: Path,
+    *,
+    source: SourceCheckpoint | None,
 ) -> None:
     """Write hf_quant_config.json (if quantized) and embed quantization_config into config.json."""
     quantization_details = (hf_quant_config or {}).get("quantization", {})
@@ -1832,7 +1838,7 @@ def _write_hf_export_config(
         # Before the sanitize step: it trims trailing MTP entries from layer_types, and the
         # restore only matches a list that is still exactly the remap of the source's.
         _restore_source_layer_types(
-            config_data, _source_config_json(model), getattr(model, "config", None)
+            config_data, _source_config_json(source), getattr(model, "config", None)
         )
     sanitize_hf_config_for_deployment(config_data, model)
     if quantization_config is not None:
@@ -1884,37 +1890,73 @@ def _revert_quant_config_names_best_effort(
     return hf_quant_config
 
 
-def _source_checkpoint(model: nn.Module) -> str | None:
-    """Where the model's original checkpoint lives, or ``None`` if nothing is known.
+def _resolve_source(model: nn.Module) -> SourceCheckpoint | None:
+    """The checkpoint ``model`` was loaded from, with the tensors it has no parameter for.
 
-    Prefers ``_modelopt_source_checkpoint`` (recorded at load time by
-    ``record_unplaced_source_keys``). A model that reached export without going through that path
-    still knows its own provenance via ``config._name_or_path``, and the several places this is
-    asked must agree on the answer -- otherwise, for instance, a weight is carried but its off-index
-    tensors never reach ``exclude_modules`` because the two halves disagreed about where the
-    checkpoint was.
+    That is the checkpoint its load recorded on it (``record_unplaced_source_keys``), else its
+    ``config._name_or_path``. The several places that ask where a model's checkpoint is must agree
+    on the answer -- otherwise, for instance, a weight is carried but its off-index tensors never
+    reach ``exclude_modules`` because the two halves disagreed about where the checkpoint was -- so
+    an export resolves it once and hands it to each step.
+
+    A model loaded some other way, by a caller's own ``from_pretrained`` say, has no record of the
+    tensors it has no parameter for: they are worked out here, by the derivation the loads run. A
+    layerwise export packs the model as it goes, so it resolves its source before the first layer,
+    and that is the one taken here. The derivation needs ``model_load_utils``, which imports
+    transformers and accelerate at module scope. Where those are absent the export carries
+    nothing, with a warning.
     """
     # ``or None``: a model built with ``from_config`` has ``_name_or_path == ""``, which would
     # otherwise name the current directory.
-    return (
+    path = (
         getattr(model, "_modelopt_source_checkpoint", None)
         or getattr(getattr(model, "config", None), "_name_or_path", None)
         or None
     )
+    if path is None:
+        return None
+    path = str(path)
+    if (recorded := getattr(model, "_modelopt_unplaced_source_keys", None)) is not None:
+        return SourceCheckpoint(path, tuple(recorded))
+    # Local import breaks the cycle: layerwise_export imports this module.
+    from .layerwise_export import LAYERWISE_EXPORTER_ATTR
+
+    layerwise_source = getattr(getattr(model, LAYERWISE_EXPORTER_ATTR, None), "source", None)
+    if layerwise_source is not None and layerwise_source.path == path:
+        return layerwise_source
+    # A Hub ID has nothing on disk to read, and a checkpoint with no safetensors at all
+    # (pytorch_model.bin) nothing to carry; finding that out must not depend on the derivation's
+    # optional imports.
+    if not any(
+        Path(path, name).is_file() for name in ("model.safetensors.index.json", "model.safetensors")
+    ):
+        return SourceCheckpoint(path)
+    try:
+        from modelopt.torch.utils.plugins.model_load_utils import unplaced_source_keys
+
+        keys = unplaced_source_keys(model, path)
+    except Exception as exc:
+        warnings.warn(
+            f"Could not derive unplaced source keys ({exc}), so the export carries none. Loading "
+            "with modelopt.torch.utils.plugins.model_load_utils.load_pretrained records them."
+        )
+        return SourceCheckpoint(path)
+    return SourceCheckpoint(path, tuple(sorted(keys)))
 
 
-def _source_config_json(model: nn.Module) -> Any:
+def _source_config_json(source: SourceCheckpoint | None) -> Any:
     """The source checkpoint's ``config.json`` as parsed, or ``{}`` if it cannot be read.
 
     Read through ``resolve_checkpoint_file``, which keeps the file inside the checkpoint directory
     and bounds its size.
     """
-    ckpt = _source_checkpoint(model)
     # RuntimeError: a symlink loop on Python < 3.13, and the RecursionError of a deeply nested file.
     with contextlib.suppress(OSError, ValueError, RuntimeError):
-        if ckpt:
+        if source is not None:
             return json.loads(
-                resolve_checkpoint_file(Path(ckpt), "config.json").read_text(encoding="utf-8")
+                resolve_checkpoint_file(Path(source.path), "config.json").read_text(
+                    encoding="utf-8"
+                )
             )
     return {}
 
@@ -1957,10 +1999,10 @@ def _restore_source_layer_types(config_data: dict, source: Any, config: Any) -> 
             _restore_source_layer_types(config_data[key], source.get(key), sub_config)
 
 
-def carryable_unplaced_keys(model: nn.Module) -> list[str]:
+def carryable_unplaced_keys(source: SourceCheckpoint | None) -> list[str]:
     """Unplaced checkpoint keys a shard actually provides.
 
-    ``_modelopt_unplaced_source_keys`` answers "does the model have a parameter for this key",
+    ``source.unplaced_keys`` answers "does the model have a parameter for this key",
     which is a wider question than "is there a tensor to carry". Checkpoints routinely list keys
     no shard backs -- a stale ``rotary_emb.inv_freq`` buffer, leftovers after a
     ``conversion_mapping`` rename -- and those carry nothing. Callers that want to know whether
@@ -1969,20 +2011,16 @@ def carryable_unplaced_keys(model: nn.Module) -> list[str]:
     Best-effort by design: it is used to decide how loudly to complain, so an unreadable index
     answers "nothing to carry" rather than raising from inside a diagnostic.
     """
-    ckpt = _source_checkpoint(model)
-    if not ckpt or not Path(ckpt).is_dir():
-        return []
-    keys = unplaced_keys_for(model, ckpt)
-    if not keys:
+    if source is None or not source.unplaced_keys or not Path(source.path).is_dir():
         return []
     try:
-        located = locate_source_keys(ckpt, keys)
+        located = locate_source_keys(source.path, list(source.unplaced_keys))
     except Exception:
         return []
     return sorted(located)
 
 
-def off_index_tensor_names(model: nn.Module) -> list[str]:
+def off_index_tensor_names(source: SourceCheckpoint | None) -> list[str]:
     """Tensor names in the checkpoint's off-index weight files.
 
     Those files (GLM-4.7's ``mtp.safetensors``) are copied into the export verbatim by
@@ -1997,52 +2035,15 @@ def off_index_tensor_names(model: nn.Module) -> list[str]:
     library cannot be read: an absent exclusion is a deployment problem, but so is an export that
     dies while computing one.
     """
-    ckpt = _source_checkpoint(model)
-    if not ckpt or not Path(ckpt).is_dir():
+    if source is None or not Path(source.path).is_dir():
         return []
     try:
         names: list[str] = []
-        for file_name in off_index_safetensors_files(ckpt):
-            with safe_open(str(Path(ckpt) / file_name), framework="pt") as f:
+        for file_name in off_index_safetensors_files(source.path):
+            with safe_open(str(Path(source.path) / file_name), framework="pt") as f:
                 names.extend(f.keys())
         return sorted(set(names))
     except Exception:
-        return []
-
-
-def unplaced_keys_for(model: nn.Module, ckpt: "str | Path") -> list[str]:
-    """The source keys the model has no parameter for, as recorded when it was loaded.
-
-    The loaders that build a model for export --
-    :func:`~modelopt.torch.utils.plugins.model_load_utils.load_pretrained` and
-    ``parallel_load_and_prepare_fsdp2`` -- work this out once, at load time
-    (``record_unplaced_source_keys``), and the export only reads it back. A model loaded some other
-    way, by a caller's own ``from_pretrained`` say, has no record: the same derivation then runs
-    once, here, and is recorded so nothing derives it again.
-
-    That derivation needs ``model_load_utils``, which imports transformers and accelerate at module
-    scope. Where those are absent an unrecorded model carries nothing, with a warning; a recorded
-    one needs neither.
-    """
-    # Local import breaks the cycle: layerwise_export imports this module.
-    from .layerwise_export import LAYERWISE_EXPORTER_ATTR
-
-    exporter = getattr(model, LAYERWISE_EXPORTER_ATTR, None)
-    snapshot = getattr(exporter, "_source_key_snapshot", None)
-    if snapshot is not None and snapshot[0] == str(ckpt):
-        return list(snapshot[1])
-
-    if hasattr(model, "_modelopt_unplaced_source_keys"):
-        return list(model._modelopt_unplaced_source_keys)
-    try:
-        from modelopt.torch.utils.plugins.model_load_utils import record_unplaced_source_keys
-
-        return record_unplaced_source_keys(model, str(ckpt))
-    except Exception as exc:
-        warnings.warn(
-            f"Could not derive unplaced source keys ({exc}), so the export carries none. Loading "
-            "with modelopt.torch.utils.plugins.model_load_utils.load_pretrained records them."
-        )
         return []
 
 
@@ -2050,14 +2051,16 @@ def unplaced_keys_for(model: nn.Module, ckpt: "str | Path") -> list[str]:
 _NO_TENSOR: Any = None
 
 
-def read_unplaced_weights(model: nn.Module, *, keys_only: bool = False) -> dict[str, torch.Tensor]:
+def read_unplaced_weights(
+    source: SourceCheckpoint | None, *, keys_only: bool = False
+) -> dict[str, torch.Tensor]:
     """Read back checkpoint weights the model never loaded, so the export stays complete.
 
     A checkpoint can hold parameters the built model has no home for -- an MTP head, an auxiliary
     tower -- which means quantization never sees them and they would be missing from the exported
-    checkpoint unless they are copied across verbatim. The loader records which keys those were
-    (:attr:`_modelopt_unplaced_source_keys`) and where they came from (see :func:`unplaced_keys_for`);
-    this reads them on demand rather than holding them in memory from load to export.
+    checkpoint unless they are copied across verbatim. ``source`` names which keys those were and
+    where they came from (see :func:`_resolve_source`); this reads them on demand rather than
+    holding them in memory from load to export.
 
     Deliberately architecture-agnostic: the question asked at load time was "does the model have a
     parameter for this checkpoint key", not "is this an MTP head", so anything the model did not
@@ -2071,19 +2074,20 @@ def read_unplaced_weights(model: nn.Module, *, keys_only: bool = False) -> dict[
     state use this: the FSDP2 writer only emits ``extra_state_dict`` from rank 0, so having every
     rank materialize an MTP head (10 GB+ in bf16 on a large MoE) is host memory read and dropped.
     """
-    # These are pure filesystem checks and deliberately sit ABOVE the try below: deciding that
-    # there is nothing to carry must not depend on an optional import succeeding.
-    ckpt = _source_checkpoint(model)
-    if not ckpt or not Path(ckpt).is_dir():
-        # A hub id rather than a local path, or no provenance at all -- nothing to read. Quiet
-        # when nothing was recorded, because there is no reason to think anything is missing. But
-        # if the loader DID record unplaced keys, they are about to be dropped, and dropping them
-        # silently is the failure this whole path exists to prevent.
-        recorded = getattr(model, "_modelopt_unplaced_source_keys", None) or []
-        if recorded:
+    # Pure filesystem checks, ahead of the reads below: deciding that there is nothing to carry
+    # must not depend on reading the checkpoint.
+    if source is None:
+        return {}
+    ckpt = source.path
+    if not Path(ckpt).is_dir():
+        # A hub id rather than a local path -- nothing to read. Quiet when no key is unplaced,
+        # because there is no reason to think anything is missing. But if the loader DID record
+        # unplaced keys, they are about to be dropped, and dropping them silently is the failure
+        # this whole path exists to prevent.
+        if source.unplaced_keys:
             warnings.warn(
-                f"Could not copy {len(recorded)} unplaced source weight(s) into the export: "
-                f"the source checkpoint is not a readable directory ({ckpt}); "
+                f"Could not copy {len(source.unplaced_keys)} unplaced source weight(s) into the "
+                f"export: the source checkpoint is not a readable directory ({ckpt}); "
                 "the checkpoint will be missing them."
             )
         return {}
@@ -2096,12 +2100,10 @@ def read_unplaced_weights(model: nn.Module, *, keys_only: bool = False) -> dict[
     ):
         return {}
 
-    keys: list[str] | None = None
+    keys = list(source.unplaced_keys)
+    if not keys:
+        return {}
     try:
-        keys = unplaced_keys_for(model, ckpt)
-        if not keys:
-            return {}
-
         by_file: dict[str, list[str]] = {}
         for k, shard in locate_source_keys(ckpt, list(keys)).items():
             by_file.setdefault(shard, []).append(k)
@@ -2119,12 +2121,8 @@ def read_unplaced_weights(model: nn.Module, *, keys_only: bool = False) -> dict[
                 for k in shard_keys:
                     out[k] = f.get_tensor(k)
     except Exception as exc:
-        # ``keys`` can still be None here -- the failure may land before it is resolved (a failed
-        # import, or unplaced_source_keys itself raising). Counting it unconditionally would throw
-        # from inside the handler whose whole job is to leave the export standing.
-        count = f"{len(keys)} " if keys is not None else ""
         warnings.warn(
-            f"Could not copy {count}unplaced source weight(s) into the export ({exc}); "
+            f"Could not copy {len(keys)} unplaced source weight(s) into the export ({exc}); "
             "the checkpoint will be missing them."
         )
         return {}
@@ -2144,7 +2142,7 @@ _DISTRIBUTED_RUN_CONFIG_ATTRS = ("distributed_config", "base_model_ep_plan")
 
 
 @contextlib.contextmanager
-def _source_distributed_config_attrs(model: nn.Module):
+def _source_distributed_config_attrs(model: nn.Module, source: SourceCheckpoint | None):
     """Within the block, every config holds the run attributes its source ``config.json`` declared.
 
     transformers drops ``base_model_tp_plan`` and ``base_model_pp_plan`` when it serializes a config,
@@ -2155,11 +2153,10 @@ def _source_distributed_config_attrs(model: nn.Module):
     that cannot be read counts as having none. The run's values come back on exit, since the
     sharded model still reads them (transformers' ``tp_plan`` checks ``distributed_config``).
     """
-    source: Any = {}
-    ckpt = _source_checkpoint(model)
-    if ckpt and Path(ckpt, "config.json").is_file():
+    source_config: Any = {}
+    if source is not None and Path(source.path, "config.json").is_file():
         with contextlib.suppress(OSError, ValueError):
-            source = json.loads(Path(ckpt, "config.json").read_text())
+            source_config = json.loads(Path(source.path, "config.json").read_text())
 
     _missing = object()
     saved: list[tuple[Any, str, Any]] = []
@@ -2178,7 +2175,7 @@ def _source_distributed_config_attrs(model: nn.Module):
                 use_source(sub_config, source.get(key))
 
     try:
-        use_source(model.config, source)
+        use_source(model.config, source_config)
         yield
     finally:
         for config, attr, value in reversed(saved):
@@ -2189,14 +2186,14 @@ def _source_distributed_config_attrs(model: nn.Module):
                 setattr(config, attr, value)
 
 
-def _write_base_config(model: nn.Module, export_dir: Path) -> None:
+def _write_base_config(model: nn.Module, export_dir: Path, source: SourceCheckpoint | None) -> None:
     """Write the no-gather export's non-weight files, once every rank has written its shards.
 
     ``save_non_weight_artifacts`` writes them, as it does for the FSDP2 streaming writer; this
     keeps the config attributes an expert-parallel run sets out of config.json.
     """
-    with _source_distributed_config_attrs(model):
-        save_non_weight_artifacts(model, export_dir)
+    with _source_distributed_config_attrs(model, source):
+        save_non_weight_artifacts(model, export_dir, source=source)
 
 
 def _no_gather_export_asked() -> bool:
@@ -2251,6 +2248,7 @@ def export_hf_checkpoint(
     modelopt_session = ModelOptSession.resolve(modelopt_session, model)
     model_info = modelopt_session.model
     assert model_info is not None  # resolve refuses a session that describes no model
+    source = _resolve_source(model)
     # Weights the model never loaded (MTP head, auxiliary tower, ...) are copied straight from the
     # source so the exported checkpoint is the complete model. Merged here, ahead of the path
     # dispatch, so the gather and no-gather writers behave identically. An explicit extra_state_dict
@@ -2314,8 +2312,8 @@ def export_hf_checkpoint(
         # get_quant_config reads this to seed exclude_modules; recorded here because it runs before
         # that, and because only this point knows what was actually written rather than what was
         # merely unplaced.
-        _carried.update(read_unplaced_weights(model, keys_only=not _writes_extra))
-        return sorted({*_carried, *off_index_tensor_names(model)})
+        _carried.update(read_unplaced_weights(source, keys_only=not _writes_extra))
+        return sorted({*_carried, *off_index_tensor_names(source)})
 
     if _sharded_export:
         # Rank 0 reads the source here and sends every rank its names, so a failure of that read
@@ -2339,8 +2337,8 @@ def export_hf_checkpoint(
         exporter.finalize(extra_state_dict=extra_state_dict)
         # Into the exporter's directory, which is where finalize() wrote: export_dir may differ
         # when the recipe's layerwise.export_dir chose it.
-        if _writes_extra:
-            copy_off_index_safetensors(_source_checkpoint(model), exporter.export_dir)
+        if _writes_extra and source is not None:
+            copy_off_index_safetensors(source.path, exporter.export_dir)
         return
 
     export_dir = Path(export_dir)
@@ -2407,6 +2405,7 @@ def export_hf_checkpoint(
                 max_shard_size=max_shard_size,
                 extra_state_dict=extra_state_dict,
                 model_type=model_info.model_type,
+                source=source,
                 **kwargs,
             )
             if getattr(model, "hf_quantizer", None) is not None:
@@ -2443,7 +2442,7 @@ def export_hf_checkpoint(
                 extra_state_dict=extra_state_dict,
             )
             if rank == 0:
-                _write_base_config(model, export_dir)
+                _write_base_config(model, export_dir, source)
                 # As the streaming path below: every FSDP2 rank holds the same ModelOpt state.
                 if save_modelopt_state and ModeloptStateManager.is_converted(model):
                     torch.save(modelopt_state(model), export_dir / _MODELOPT_STATE_SAVE_NAME)
@@ -2464,6 +2463,7 @@ def export_hf_checkpoint(
                 max_shard_size=max_shard_size,
                 extra_state_dict=extra_state_dict,
                 model_type=model_info.model_type,
+                source=source,
                 **kwargs,
             )
             if getattr(model, "hf_quantizer", None) is not None:
@@ -2539,12 +2539,13 @@ def export_hf_checkpoint(
                 _unpatch_revert_weight_conversion(_patches)
 
         if rank == 0:
-            _write_hf_export_config(model, hf_quant_config, export_dir)
-            copy_off_index_safetensors(_source_checkpoint(model), export_dir)
+            _write_hf_export_config(model, hf_quant_config, export_dir, source=source)
+            if source is not None:
+                copy_off_index_safetensors(source.path, export_dir)
             if not (_offloaded or is_fsdp2_sharded or use_no_gather_writer):
                 # The streaming paths and the no-gather writer already did, from
                 # save_non_weight_artifacts.
-                _copy_non_model_files_from_source(model, export_dir)
+                _copy_non_model_files_from_source(source, export_dir)
 
     except Exception as e:
         error = e
