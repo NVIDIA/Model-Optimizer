@@ -50,7 +50,7 @@ Changelog
 
 **Deprecations**
 
-- ``modelopt.torch.export.export_mcore_gpt_to_hf`` is deprecated and will be removed in 0.51.0; it now emits a ``DeprecationWarning``. Export quantized Megatron-Core models to Hugging Face checkpoints with Megatron-Bridge (``AutoBridge.save_hf_pretrained_modelopt``) instead. Megatron-Bridge doesn't export GGML / IQ formats or EAGLE / Medusa modules (``export_extra_modules=True``) yet.
+- ``modelopt.torch.export.export_mcore_gpt_to_hf`` is deprecated and planned for removal in 0.51.0; it now emits a ``DeprecationWarning``. Where it supports the checkpoint, export quantized Megatron-Core models to Hugging Face checkpoints with Megatron-Bridge's ``AutoBridge.save_hf_pretrained_modelopt`` (in Megatron-Bridge newer than the ``nemo:26.10`` container) instead, from the quantized model chunks and the local source checkpoint (``source_path``); see the function's docstring. It doesn't export GGML / IQ formats, EAGLE / Medusa modules (``export_extra_modules=True``), weight formats it can't pack (e.g. INT8 weight-only) or a VLM whose Megatron checkpoint holds only the language model yet.
 
 **Bug Fixes**
 
