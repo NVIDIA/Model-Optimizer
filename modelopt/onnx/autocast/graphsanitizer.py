@@ -121,9 +121,12 @@ class GraphSanitizer:
             self.trt_plugins_precision,
         )
         if custom_ops_to_cast.get("fp16", {}):
-            self.model = cast_custom_ops(self.model, custom_ops_to_cast["fp16"])
+            self.model = cast_custom_ops(self.model, custom_ops_to_cast["fp16"], keep_ort_ops=True)
             self.custom_ops_low_precision_nodes = [
-                n.name for n in self.model.graph.node if n.op_type in custom_ops_to_cast["fp16"]
+                n.name
+                for n in self.model.graph.node
+                if n.op_type in custom_ops_to_cast["fp16"]
+                and not onnx_utils.is_ort_simplified_layer_norm(n)
             ]
             logger.info("Ensured custom ops precision")
 

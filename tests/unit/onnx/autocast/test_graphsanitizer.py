@@ -87,7 +87,14 @@ def test_trt_plugin_namesake_keeps_default_domain_simplified_layer_norm(monkeypa
             domain="custom.plugins",
         ),
     ]
-    graph = helper.make_graph(nodes, "mixed_domain_layer_norm", [x], [y], [scale])
+    graph = helper.make_graph(
+        nodes,
+        "mixed_domain_layer_norm",
+        [x],
+        [y],
+        [scale],
+        value_info=[helper.make_tensor_value_info("ort_out", TensorProto.FLOAT, [1, 4])],
+    )
     model = helper.make_model(
         graph,
         opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("custom.plugins", 1)],
@@ -97,13 +104,24 @@ def test_trt_plugin_namesake_keeps_default_domain_simplified_layer_norm(monkeypa
     monkeypatch.setattr(
         graphsanitizer, "infer_types_shapes_tensorrt", lambda model, *args, **kwargs: model
     )
-    sanitizer = GraphSanitizer(model)
+    sanitizer = GraphSanitizer(model, trt_plugins_precision=["SimplifiedLayerNormalization:fp16"])
 
     sanitizer.find_custom_nodes()
 
     domains = {node.name: node.domain for node in sanitizer.model.graph.node}
     assert sanitizer.trt_plugin_ops == {"SimplifiedLayerNormalization"}
     assert domains == {"ort_norm": "", "plugin_norm": "trt.plugins"}
+
+    # The plugin precision override must not cast or force the ORT node to low precision.
+    sanitizer.ensure_custom_ops_precision()
+
+    nodes = {node.name: node for node in sanitizer.model.graph.node}
+    producers = {out: node for node in sanitizer.model.graph.node for out in node.output}
+    assert list(nodes["ort_norm"].input) == ["X", "scale"]
+    assert list(nodes["ort_norm"].output) == ["ort_out"]
+    assert all(producers[name].op_type == "Cast" for name in nodes["plugin_norm"].input)
+    assert producers["Y"].op_type == "Cast"
+    assert sanitizer.custom_ops_low_precision_nodes == ["plugin_norm"]
 
 
 def create_layernorm_model(input_shape, epsilon=1e-5, axis=-1, add_scale=True, add_bias=True):

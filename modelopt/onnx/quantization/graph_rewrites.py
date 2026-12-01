@@ -26,7 +26,7 @@ from modelopt.onnx.quantization.graph_indexing import (
     get_tensor_consumer_nodes,
     match_fp8_mha_pattern,
 )
-from modelopt.onnx.utils import export_onnx
+from modelopt.onnx.utils import SIMPLIFIED_LAYER_NORM_OP, export_onnx
 
 __all__ = [
     "cast_custom_ops",
@@ -38,8 +38,14 @@ __all__ = [
 ]
 
 
-def cast_custom_ops(onnx_model: onnx.ModelProto, ops_to_cast: dict) -> onnx.ModelProto:
-    """Adds cast_to_fp16 nodes to the inputs and cast_to_fp32 to the outputs of a layer in the requested indices."""
+def cast_custom_ops(
+    onnx_model: onnx.ModelProto, ops_to_cast: dict, keep_ort_ops: bool = False
+) -> onnx.ModelProto:
+    """Adds cast_to_fp16 nodes to the inputs and cast_to_fp32 to the outputs of a layer in the requested indices.
+
+    If ``keep_ort_ops`` is set, ONNX Runtime's default-domain SimplifiedLayerNormalization nodes are
+    not cast, even if a same-named op in another domain is.
+    """
     logger.info("Casting custom ops in the requested inputs and outputs")
     name_dict = {}
 
@@ -101,7 +107,12 @@ def cast_custom_ops(onnx_model: onnx.ModelProto, ops_to_cast: dict) -> onnx.Mode
         return cast_inp
 
     graph = gs.import_onnx(onnx_model)
-    castable_nodes = [n for n in graph.nodes if n.op in ops_to_cast]
+    castable_nodes = [
+        n
+        for n in graph.nodes
+        if n.op in ops_to_cast
+        and not (keep_ort_ops and not n.domain and n.op == SIMPLIFIED_LAYER_NORM_OP)
+    ]
 
     for node in castable_nodes:
         inp_idxs = ops_to_cast[node.op]["inp"]

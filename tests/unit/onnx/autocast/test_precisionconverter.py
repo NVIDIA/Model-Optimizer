@@ -2192,6 +2192,58 @@ def test_custom_op_mode_preserves_known_scalar_custom_op_shape():
     assert [dim.dim_value for dim in output.type.tensor_type.shape.dim] == []
 
 
+def test_custom_op_mode_types_simplified_layer_norm_outputs_per_input():
+    """Y follows scale and inv_std_var follows stash_type, not X, in the custom-op path."""
+    x = helper.make_tensor_value_info("X", TensorProto.FLOAT16, [2, 4])
+    plugin_in = helper.make_tensor_value_info("plugin_in", TensorProto.FLOAT, [4])
+    scale = numpy_helper.from_array(np.ones(4, dtype=np.float32), name="scale")
+    nodes = [
+        helper.make_node(
+            "SimplifiedLayerNormalization", ["X", "scale"], ["normalized", "inv_std"], name="norm"
+        ),
+        helper.make_node("Relu", ["normalized"], ["activated"], name="relu"),
+        helper.make_node(
+            "FakePlugin", ["plugin_in"], ["plugin_out"], name="plugin", domain="test.plugins"
+        ),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "custom_op_simplified_layer_norm",
+        [x, plugin_in],
+        [
+            helper.make_tensor_value_info("activated", TensorProto.FLOAT, [2, 4]),
+            helper.make_tensor_value_info("inv_std", TensorProto.FLOAT, [2, 1]),
+            helper.make_tensor_value_info("plugin_out", TensorProto.FLOAT, [4]),
+        ],
+        [scale],
+        value_info=[helper.make_tensor_value_info("normalized", TensorProto.FLOAT, [2, 4])],
+    )
+    model = helper.make_model(
+        graph,
+        opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("test.plugins", 1)],
+        ir_version=10,
+    )
+    value_info_map, initializer_map, node_to_init_map = utils.setup_mappings(model)
+
+    converter = PrecisionConverter(
+        model,
+        value_info_map,
+        initializer_map,
+        node_to_init_map,
+        keep_io_types=True,
+        custom_ops={"FakePlugin"},
+    )
+    propagated = converter._propagate_types_shapes_custom_ops(model)
+
+    types = {
+        vi.name: vi.type.tensor_type.elem_type
+        for vi in [*propagated.graph.value_info, *propagated.graph.output]
+    }
+    assert types["normalized"] == TensorProto.FLOAT
+    assert types["activated"] == TensorProto.FLOAT
+    assert types["inv_std"] == TensorProto.FLOAT
+
+
 def _shape_of(value):
     shape = []
     for dim in value.type.tensor_type.shape.dim:

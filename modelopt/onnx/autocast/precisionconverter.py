@@ -457,6 +457,9 @@ class PrecisionConverter:
         graph = gs.import_onnx(model)
         traversed_tensors = []
 
+        def _is_ort_simplified_layer_norm(node):
+            return node.op == onnx_utils.SIMPLIFIED_LAYER_NORM_OP and not node.domain
+
         def _get_np_type(node, inp, opset=onnx.defs.onnx_opset_version()):
             if node.op == "Cast":
                 return helper.tensor_dtype_to_np_dtype(node.attrs["to"])
@@ -466,6 +469,10 @@ class PrecisionConverter:
                 return node.inputs[2].dtype  # zero_point type
             elif node.op == "ConstantOfShape":
                 return node.attrs["value"].dtype
+            elif _is_ort_simplified_layer_norm(node):
+                # ORT's SimplifiedLayerNormalization types Y like scale, not like X.
+                scale = node.inputs[1] if len(node.inputs) > 1 else None
+                return (scale.dtype if scale is not None and scale.dtype else inp.dtype) or None
             elif not inp.dtype or inp.dtype == onnx.TensorProto.UNDEFINED:
                 return None
             elif node.op not in self.custom_ops:
@@ -558,11 +565,7 @@ class PrecisionConverter:
             # Propagate tensor types to outputs
             for out_idx, out in enumerate(node.outputs):
                 out_type = np_type
-                if (
-                    out_idx == 1
-                    and node.op == onnx_utils.SIMPLIFIED_LAYER_NORM_OP
-                    and not node.domain
-                ):
+                if out_idx == 1 and _is_ort_simplified_layer_norm(node):
                     # ORT's inv_std_var output uses stash_type, not the input type.
                     out_type = helper.tensor_dtype_to_np_dtype(
                         node.attrs.get("stash_type", onnx.TensorProto.FLOAT)
