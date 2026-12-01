@@ -45,6 +45,27 @@ def _peak_gpu_mem_increase(fn, *args):
 
 class TestQTensor:
     @pytest.mark.parametrize(
+        "block_sizes", [{-1: 64}, {-1: 64, "scale_bits": 8, "scale_block_sizes": {-1: 32}}]
+    )
+    def test_qtensor_cuda_graph(self, block_sizes):
+        # A single secondary scale block keeps this regression focused on CUDA stream ordering.
+        config = QuantizerAttributeConfig(num_bits=4, block_sizes=block_sizes, fake_quant=False)
+        x = torch.randn((32, 64), device="cuda", dtype=torch.bfloat16)
+        warmup = TensorQuantizer(config).cuda()
+        expected = warmup(warmup(x))
+        torch.cuda.synchronize()
+
+        quantizer = TensorQuantizer(config).cuda()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = quantizer(quantizer(x))
+        graph.replay()
+        torch.testing.assert_close(actual, expected)
+        x.mul_(2)
+        graph.replay()
+        torch.testing.assert_close(actual, expected * 2)
+
+    @pytest.mark.parametrize(
         ("num_bits", "block_sizes"),
         [(4, {-1: 64, "scale_bits": 8, "scale_block_sizes": {-1: 256}}), (4, {-1: 64})],
     )
