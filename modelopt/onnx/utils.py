@@ -15,6 +15,8 @@
 
 """Utility functions related to onnx."""
 
+import atexit
+import contextlib
 import copy
 import io
 import os
@@ -109,6 +111,76 @@ def export_onnx(graph: gs.Graph, **kwargs) -> onnx.ModelProto:
             if value_info.name in tensors:
                 exported_graph.value_info.remove(value_info)
     return model
+
+
+# ONNX Runtime's fused RMSNorm op, used by onnx-community LLM exports; ONNX doesn't define it.
+_SIMPLIFIED_LAYER_NORM_OP = "SimplifiedLayerNormalization"
+
+
+def _infer_simplified_layer_norm(ctx: Any) -> None:
+    """Type Y like scale and shape it like X; type the optional inv_std_var from stash_type."""
+    x_type, scale_type = ctx.get_input_type(0), ctx.get_input_type(1)
+    if x_type is None or scale_type is None or not scale_type.tensor_type.elem_type:
+        return
+    y_type = onnx.TypeProto()
+    y_type.tensor_type.elem_type = scale_type.tensor_type.elem_type
+    if x_type.tensor_type.HasField("shape"):
+        y_type.tensor_type.shape.CopyFrom(x_type.tensor_type.shape)
+    ctx.set_output_type(0, y_type)
+    if ctx.get_num_outputs() > 1 and ctx.has_output(1):
+        stash_type = ctx.get_attribute("stash_type")
+        inv_std_type = onnx.TypeProto()
+        inv_std_type.tensor_type.elem_type = stash_type.i if stash_type else onnx.TensorProto.FLOAT
+        ctx.set_output_type(1, inv_std_type)
+
+
+def _simplified_layer_norm_schema() -> onnx.defs.OpSchema:
+    """ONNX Runtime's SimplifiedLayerNormalization interface, version 1."""
+    op_schema = onnx.defs.OpSchema
+    float_types = ["tensor(float16)", "tensor(float)", "tensor(double)", "tensor(bfloat16)"]
+    schema = op_schema(
+        _SIMPLIFIED_LAYER_NORM_OP,
+        "",
+        1,
+        inputs=[op_schema.FormalParameter("X", "T"), op_schema.FormalParameter("scale", "V")],
+        outputs=[
+            op_schema.FormalParameter("Y", "V"),
+            op_schema.FormalParameter(
+                "inv_std_var", "U", param_option=op_schema.FormalParameterOption.Optional
+            ),
+        ],
+        type_constraints=[
+            ("T", float_types, ""),
+            ("U", ["tensor(float)", "tensor(double)"], ""),
+            ("V", float_types, ""),
+        ],
+        attributes=[
+            op_schema.Attribute("axis", onnx.helper.make_attribute("axis", -1)),
+            op_schema.Attribute("epsilon", onnx.helper.make_attribute("epsilon", 1e-5)),
+            op_schema.Attribute("stash_type", onnx.helper.make_attribute("stash_type", 1)),
+        ],
+    )
+    schema.set_type_and_shape_inference_function(_infer_simplified_layer_norm)
+    return schema
+
+
+def _deregister_simplified_layer_norm_schema() -> None:
+    with contextlib.suppress(onnx.defs.SchemaError):
+        onnx.defs.deregister_schema(_SIMPLIFIED_LAYER_NORM_OP, 1, "")
+
+
+def register_simplified_layer_norm_schema() -> None:
+    """Register ONNX Runtime's SimplifiedLayerNormalization with ONNX once per process."""
+    if onnx.defs.has(_SIMPLIFIED_LAYER_NORM_OP, ""):
+        return
+    try:
+        onnx.defs.register_schema(_simplified_layer_norm_schema())
+    except onnx.defs.SchemaError:
+        if not onnx.defs.has(_SIMPLIFIED_LAYER_NORM_OP, ""):
+            raise
+        return  # another thread registered it first
+    # ONNX 1.21 crashes at exit if a Python inference function is still registered.
+    atexit.register(_deregister_simplified_layer_norm_schema)
 
 
 def get_input_names_from_bytes(model_bytes: bytes, external_inputs_only: bool = True) -> list[str]:
