@@ -28,6 +28,7 @@ from modelopt import env
 from modelopt.torch.quantization.utils import replace_function
 from modelopt.torch.quantization.utils.core_utils import apply_without_qdq
 
+from ..ggml.common import pin_names
 from ..nn import GroupedQuantizer, QuantModuleRegistry, SequentialQuantizer, TensorQuantizer
 from .custom import _ParallelLinear
 
@@ -197,9 +198,25 @@ class _QuantTEGroupedLinear(_ParallelLinear):
             q = wq_i[0] if isinstance(wq_i, SequentialQuantizer) else wq_i
             if not hasattr(q, "_amax") or q._amax is None:
                 continue
+            if any(pin_names(leaf) for leaf in wq_i.modules() if isinstance(leaf, TensorQuantizer)):
+                # GGML pins hold no codes to dry-run until the weights load.
+                continue
             prev_fake = getattr(q, "_fake_quant", True)
             q._fake_quant = True
+            # The dry run checks shapes only. The buffers may not hold values yet (``mto.restore()``
+            # loads the state dict after this, into empty buffers), so it runs on ones of their
+            # shapes and leaves the buffers as they were.
+            held = [
+                (buffer, buffer.clone())
+                for leaf in wq_i.modules()
+                if isinstance(leaf, TensorQuantizer)
+                for buffer in leaf.buffers(recurse=False)
+                if buffer.is_floating_point()
+            ]
             try:
+                with torch.no_grad():
+                    for buffer, _ in held:
+                        buffer.fill_(1)
                 wq_i(weight_i)  # dry-run: succeeds iff the loaded amax fits this weight
                 shape_ok = True
             except Exception as e:
@@ -221,6 +238,9 @@ class _QuantTEGroupedLinear(_ParallelLinear):
                 shape_ok = False
             finally:
                 q._fake_quant = prev_fake
+                with torch.no_grad():
+                    for buffer, value in held:
+                        buffer.copy_(value)
             if shape_ok:
                 continue  # loaded amax is valid -> keep it, do NOT recompute
             # Recompute is lossy for static recipes; never do it silently.
@@ -438,14 +458,12 @@ class _QuantTELayerNormLinear(_ParallelLinear):
             self.weight.data[rows] = unquantized.to(self.weight.dtype)
 
     @torch.no_grad()
-    def _initialize_qdq_weights(self, trainable_only, initialized):
-        if not self._is_selected_for_initialization(
-            self.weight, self.weight_quantizer, trainable_only
-        ):
+    def _initialize_qdq_weights(self, initialized):
+        if not self._is_selected_for_initialization(self.weight, self.weight_quantizer):
             return
         rows = getattr(self, "_modelopt_unquantized_output_rows", None)
         original = self.weight[rows].detach().clone() if rows is not None else None
-        super()._initialize_qdq_weights(trainable_only, initialized)
+        super()._initialize_qdq_weights(initialized)
         if original is not None:
             self.weight[rows] = original
 
