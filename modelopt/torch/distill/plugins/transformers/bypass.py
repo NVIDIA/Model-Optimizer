@@ -251,19 +251,21 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
         Each returned glob can be used as a ``quantizer_name`` in the ordinary
         ModelOpt ``quant_cfg`` list. The stacked tutorial uses this contract.
         """
-        from modelopt.torch.quantization.repair import _router_paths
+        from modelopt.torch.quantization.repair import _router_modules
 
         from ...config import BypassConfig
 
         config = config if isinstance(config, BypassConfig) else BypassConfig(**(config or {}))
         _, paths = self._selected_paths(model, config, quantized_only=False)
         patterns = []
-        root_routers = _router_paths(model) if config.modules is not None else ()
+        root_routers = _router_modules(model)
         for path in paths:
-            if any(path == router or path.startswith(router + ".") for router in root_routers):
-                continue
             owner = model.get_submodule(path)
-            routers = _router_paths(owner)
+            if owner in root_routers:
+                continue
+            routers = {
+                relative for relative, child in owner.named_modules() if child in root_routers
+            }
             # fnmatch's '*' crosses module separators; ancestor globs can re-enable routers.
             for relative, module in owner.named_modules():
                 if any(
