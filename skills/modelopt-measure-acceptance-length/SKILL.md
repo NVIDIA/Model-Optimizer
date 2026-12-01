@@ -14,20 +14,18 @@ license: Apache-2.0
 
 # Measure Acceptance Length
 
-Measure a drafter's acceptance length (AL) in a running vLLM server: vLLM reports
-speculative-decoding counters per request, and [AIPerf](https://github.com/ai-dynamo/aiperf)
-replays a benchmark dataset and saves them in each request record. Works for any
-drafter vLLM serves: a ModelOpt export, a published checkpoint, an MTP head.
-
-The result is **pooled AL**, `1 + sum(accepted draft tokens) / sum(verification steps)`
+[AIPerf](https://github.com/ai-dynamo/aiperf) replays a benchmark dataset against a running
+vLLM server and saves vLLM's per-request speculative-decoding counters in each request
+record. Report **pooled AL**, `1 + sum(accepted draft tokens) / sum(verification steps)`
 over the run — not [`specdec_bench`](https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/specdec_bench)'s
 `Average_AL` (see the last section).
 
 ## Prerequisites
 
 - vLLM 0.29.0 or later (`--per-request-spec-decode-metrics`); validated on 0.33.0.
-- AIPerf at commit `d1f80b6`, whose SPEED-Bench qualitative matches `specdec_bench`'s data
-  turn for turn; 0.14.0 resolves SPEED-Bench v1.1 instead, not yet compared:
+- AIPerf at commit `d1f80b6`, the build validated here. It resolves SPEED-Bench at revision
+  `487aa71`, from before v1.0; current `specdec_bench` and AIPerf 0.14.0 use v1.1, whose
+  qualitative split differs:
   `pip install "aiperf @ git+https://github.com/ai-dynamo/aiperf@d1f80b6f04dd3b14f1c5afd955ef1ec7d26612a7"`
 - SPEED-Bench only: a Hugging Face token whose account accepted the gated `cais/hle` terms.
 
@@ -58,7 +56,7 @@ import collections, json
 c = collections.Counter(); n = 0
 for line in open('.cache/aiperf/datasets/speed-bench/qualitative.jsonl'):
     r = json.loads(line)
-    turns = [m for m in r['messages'] if str(m.get('content', '')).strip()]  # AIPerf drops empty turns
+    turns = [m for m in r['messages'] if str(m.get('content', '')).strip()]  # AIPerf sends every non-empty message, whatever its role
     n += bool(turns); c[r['category']] += len(turns)  # one request per turn
 print(dict(sorted(c.items())), 'requests:', sum(c.values()), 'conversations:', n)"
 ```
@@ -83,12 +81,16 @@ vllm serve <target> --host 127.0.0.1 \
   it at `<org>/<repo>`.
 - No reasoning parser, so the streamed `content` that AIPerf replays as the next turn's
   history carries the whole reply, as in `specdec_bench`.
-- The last two lines reproduce `specdec_bench`'s in-process engine at concurrency 32,
-  7 draft tokens and `--max_seq_len 16384` (`max_num_seqs` = concurrency x draft
-  tokens). Keep them when the result will sit next to `specdec_bench` numbers, and
+- The last two lines match `specdec_bench`'s in-process engine at concurrency 32, 7 draft
+  tokens and `--max_seq_len 16384`: it sets `max_num_seqs` (concurrency x draft tokens) and
+  disables prefix caching, and its engine context defaults `max_num_batched_tokens` to
+  2048, where `vllm serve` defaults higher on large GPUs (16384 on GB300). `--seed 0` is
+  vLLM's default. Keep them when the result will sit next to `specdec_bench` numbers, and
   check that both logs report the same `GPU KV cache size`.
 - For `speed_bench_throughput_32k`, use `--max-model-len 40960` (32K input, 4K output and
-  4K headroom, as `specdec_bench` recommends); 16384 rejects those prompts.
+  4K headroom, as `specdec_bench` recommends); 16384 rejects those prompts. The target must
+  accept that length, and its longest chat-templated prompt plus `max_tokens` must fit;
+  never shorten prompts or the output cap to make them fit.
 
 ## Step 3 — Run AIPerf
 
@@ -125,15 +127,16 @@ import json
 expected = 1138  # --request-count
 recs = [json.loads(l) for l in open("<run-dir>/profile_export.jsonl")]
 recs = [r for r in recs if r["metadata"].get("benchmark_phase") == "profiling"]
-assert len(recs) == expected and all("spec_decode_acceptance" in r for r in recs), "incomplete run"
+ok = all("spec_decode_acceptance" in r and "error" not in r for r in recs)
+assert len(recs) == expected and ok, "incomplete run"
 acc = sum(r["spec_decode_acceptance"]["num_accepted_draft_tokens"] for r in recs)
 steps = sum(r["spec_decode_acceptance"]["num_spec_steps"] for r in recs)
 assert steps > 0, "no verification steps"
 print(1 + acc / steps)
 ```
 
-Report AL only from a complete run: the checks stop on missing requests, records without
-counters, or no verification steps. The result equals
+Report AL only from a complete run: the checks stop on missing or failed requests, records
+without counters, or no verification steps. The result equals
 `spec_decode_token_weighted_acceptance_length` in `profile_export_aiperf.json`; its
 `spec_decode_acceptance_length` is a mean over requests. Per-category AL: group by
 `metadata.source_kind`. To group the turns of one conversation use
@@ -156,9 +159,12 @@ describes the run, and compatibility; follow it.
 
 ## Compare with specdec_bench
 
-`specdec_bench` counts AL over streamed output chunks: each turn's first chunk (the prefill
-token) counts as a step, and its vLLM wrapper drops each turn's final EOS token (and a last
-chunk holding only that EOS). The two definitions therefore agree only approximately:
+Compare only runs over identical inputs: check that both tools resolved the same
+conversations and turn text (current `specdec_bench` prepares SPEED-Bench v1.1 only) before
+reading a gap. `specdec_bench` also counts AL over streamed output chunks: each turn's first
+chunk (the prefill token) counts as a step, and its vLLM wrapper drops each turn's final EOS
+token (and a last chunk holding only that EOS). The two definitions therefore agree only
+approximately:
 
 - Pooled: the mean of `Acceptance_Length_Histogram` in its `acceptance_rate.json`,
   `sum(k * n) / sum(n)`, is the counterpart of Step 4; in the validation run the prefill
