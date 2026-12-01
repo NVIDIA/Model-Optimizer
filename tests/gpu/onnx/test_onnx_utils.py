@@ -14,6 +14,9 @@
 # limitations under the License.
 
 import hashlib
+import subprocess
+import sys
+from pathlib import Path
 
 import numpy as np
 import onnx
@@ -158,3 +161,30 @@ def test_export_initializer_over_protobuf_limit(tmp_path, route):
     output = str(tmp_path / "output.onnx")
     save_onnx(model, output, save_as_external_data=True)
     onnx.checker.check_model(output)
+
+
+def test_simplified_layer_norm_schema_survives_interpreter_exit():
+    """The Python inference function must be released before shutdown; ONNX 1.21 crashes otherwise."""
+    code = "; ".join(
+        [
+            "import onnx",
+            "from onnx.helper import make_graph, make_model, make_node, make_tensor_value_info",
+            "from modelopt.onnx.utils import register_simplified_layer_norm_schema",
+            "register_simplified_layer_norm_schema()",
+            "node = make_node('SimplifiedLayerNormalization', ['X', 'scale'], ['Y'])",
+            "x = make_tensor_value_info('X', onnx.TensorProto.FLOAT, [4])",
+            "scale = make_tensor_value_info('scale', onnx.TensorProto.FLOAT, [4])",
+            "y = make_tensor_value_info('Y', onnx.TensorProto.UNDEFINED, None)",
+            "graph = make_graph([node], 'g', [x, scale], [y])",
+            "onnx.shape_inference.infer_shapes(make_model(graph), strict_mode=True)",
+        ]
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=Path(__file__).resolve().parents[3],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+
+    assert result.returncode == 0, result.stderr

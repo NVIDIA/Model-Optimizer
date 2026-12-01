@@ -14,9 +14,7 @@
 # limitations under the License.
 
 import os
-import subprocess
 import sys
-from pathlib import Path
 from unittest.mock import Mock
 
 import numpy as np
@@ -758,33 +756,6 @@ def test_check_model_registers_simplified_layer_norm_schema(unregistered_simplif
     assert onnx.defs.has("SimplifiedLayerNormalization", 21, "")
     onnx_utils.register_simplified_layer_norm_schema()  # registering again is a no-op
     check_model(_make_simplified_layer_norm_model())
-
-
-def test_simplified_layer_norm_schema_survives_interpreter_exit():
-    """The Python inference function must be released before shutdown; ONNX 1.21 crashes otherwise."""
-    code = "; ".join(
-        [
-            "import onnx",
-            "from onnx.helper import make_graph, make_model, make_node, make_tensor_value_info",
-            "from modelopt.onnx.utils import register_simplified_layer_norm_schema",
-            "register_simplified_layer_norm_schema()",
-            "node = make_node('SimplifiedLayerNormalization', ['X', 'scale'], ['Y'])",
-            "x = make_tensor_value_info('X', onnx.TensorProto.FLOAT, [4])",
-            "scale = make_tensor_value_info('scale', onnx.TensorProto.FLOAT, [4])",
-            "y = make_tensor_value_info('Y', onnx.TensorProto.UNDEFINED, None)",
-            "graph = make_graph([node], 'g', [x, scale], [y])",
-            "onnx.shape_inference.infer_shapes(make_model(graph), strict_mode=True)",
-        ]
-    )
-    result = subprocess.run(
-        [sys.executable, "-c", code],
-        cwd=Path(__file__).resolve().parents[3],
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
-
-    assert result.returncode == 0, result.stderr
 
 
 def test_simplified_layer_norm_schema_matches_onnxruntime():

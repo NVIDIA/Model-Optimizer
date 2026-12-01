@@ -460,6 +460,24 @@ class PrecisionConverter:
         def _is_ort_simplified_layer_norm(node):
             return node.op == onnx_utils.SIMPLIFIED_LAYER_NORM_OP and not node.domain
 
+        def _simplified_layer_norm_shape(node, out_idx):
+            # Same rule as the ONNX schema: Y is shaped like X; inv_std_var keeps X's rank
+            # with the normalized dimensions (axis onward) reduced to 1.
+            x = node.inputs[0]
+            if isinstance(x, gs.Constant):
+                x_shape = x.values.shape
+            elif x.inputs and x.inputs[0].op == "Constant":
+                x_shape = x.inputs[0].attrs["value"].values.shape
+            else:
+                x_shape = x.shape
+            if x_shape is None:
+                return None
+            if out_idx == 0:
+                return list(x_shape)
+            axis = node.attrs.get("axis", -1)
+            axis = axis + len(x_shape) if axis < 0 else axis
+            return [1 if i >= axis else dim for i, dim in enumerate(x_shape)]
+
         def _get_np_type(node, inp, opset=onnx.defs.onnx_opset_version()):
             if node.op == "Cast":
                 return helper.tensor_dtype_to_np_dtype(node.attrs["to"])
@@ -576,7 +594,9 @@ class PrecisionConverter:
 
                 # Set the output shape
                 if out.shape is None:
-                    if (shape := _infer_standard_op_shape(node)) is not None:
+                    if _is_ort_simplified_layer_norm(node):
+                        out.shape = _simplified_layer_norm_shape(node, out_idx)
+                    elif (shape := _infer_standard_op_shape(node)) is not None:
                         out.shape = shape
                     elif isinstance(inp, gs.Constant):
                         out.shape = inp.values.shape

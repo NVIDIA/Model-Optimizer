@@ -2244,6 +2244,60 @@ def test_custom_op_mode_types_simplified_layer_norm_outputs_per_input():
     assert types["inv_std"] == TensorProto.FLOAT
 
 
+@pytest.mark.parametrize(("axis", "inv_std_shape"), [(-1, [2, 1]), (0, [1, 1])])
+def test_custom_op_mode_shapes_simplified_layer_norm_outputs(axis, inv_std_shape):
+    """inv_std_var gets X's shape reduced from axis onward, not X's full shape."""
+    x = numpy_helper.from_array(np.ones((2, 4), dtype=np.float16), name="X")
+    scale = numpy_helper.from_array(np.ones(4, dtype=np.float32), name="scale")
+    plugin_in = helper.make_tensor_value_info("plugin_in", TensorProto.FLOAT, [4])
+    nodes = [
+        helper.make_node(
+            "SimplifiedLayerNormalization",
+            ["X", "scale"],
+            ["normalized", "inv_std"],
+            name="norm",
+            axis=axis,
+        ),
+        helper.make_node("Relu", ["inv_std"], ["inv_std_relu"], name="relu"),
+        helper.make_node(
+            "FakePlugin", ["plugin_in"], ["plugin_out"], name="plugin", domain="test.plugins"
+        ),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "custom_op_simplified_layer_norm_shapes",
+        [plugin_in],
+        [
+            helper.make_tensor_value_info("normalized", TensorProto.FLOAT, None),
+            helper.make_tensor_value_info("inv_std_relu", TensorProto.FLOAT, None),
+            helper.make_tensor_value_info("plugin_out", TensorProto.FLOAT, [4]),
+        ],
+        [x, scale],
+        # Typed but unshaped, as standalone type inference leaves it.
+        value_info=[helper.make_tensor_value_info("inv_std", TensorProto.FLOAT, None)],
+    )
+    model = helper.make_model(
+        graph,
+        opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("test.plugins", 1)],
+        ir_version=10,
+    )
+    value_info_map, initializer_map, node_to_init_map = utils.setup_mappings(model)
+
+    converter = PrecisionConverter(
+        model,
+        value_info_map,
+        initializer_map,
+        node_to_init_map,
+        keep_io_types=True,
+        custom_ops={"FakePlugin"},
+    )
+    propagated = converter._propagate_types_shapes_custom_ops(model)
+
+    values = {vi.name: vi for vi in [*propagated.graph.value_info, *propagated.graph.output]}
+    assert _shape_of(values["normalized"]) == [2, 4]
+    assert _shape_of(values["inv_std"]) == inv_std_shape
+
+
 def _shape_of(value):
     shape = []
     for dim in value.type.tensor_type.shape.dim:
