@@ -272,6 +272,15 @@ def test_compare_results_keeps_each_tools_rules_in_its_reference():
     assert "<agent>/mean/reward" in gym and "nemo-gym-analyzing-results" in gym
 
 
+def test_gym_score_texts_defer_to_the_headline_table():
+    # mean/reward is SciCode's whole-problem accuracy; calling it the headline led an agent to report 12.86, not ~47
+    gym = _text(_GUIDANCE / "references/tools/gym.md")
+    assert "headline score is the metric `<agent>/mean/reward`" not in gym
+    assert "secondary" not in _text(_GUIDANCE / "references/run-validity.md").lower()
+    compare = _text(_SKILLS / "modelopt-compare-results/references/tools/gym.md")
+    assert "Which metric is the headline" in compare
+
+
 def test_guidance_names_the_current_gym_skills():
     # Gym renamed nemo-gym-score-triage and promoted run-and-babysit-eval; the old names are one-line redirects
     gym = _text(_GUIDANCE / "references/tools/gym.md")
