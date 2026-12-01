@@ -136,7 +136,7 @@ torchrun --nproc_per_node 2 export_quantized_megatron_to_hf.py \
 ```
 
 > [!NOTE]
-> The HuggingFace unified exporter can't split weights across GPUs with tensor parallelism. For large models, use `--pp_size` on `export_quantized_megatron_to_hf.py` to shard the export across GPUs with pipeline parallelism instead.
+> With a Megatron-Bridge that provides `AutoBridge.save_hf_pretrained_modelopt` (newer than the one in `nemo:26.10`), Megatron-Bridge writes the export at any `--tp_size` / `--ep_size` / `--pp_size`, with the quantization config inline in `config.json`. Otherwise, and for GGML / IQ formats or `--export_extra_modules`, ModelOpt's Megatron exporter writes it: it can't split weights with tensor parallelism, so use `--pp_size` to shard a large model across GPUs instead.
 
 > [!TIP]
 > To recover the accuracy lost during quantization, fine-tune the quantized Megatron checkpoint (from step 1) with [Quantization Aware Distillation (QAD)](#quantization-aware-distillation-qad) before running the step 2 export.

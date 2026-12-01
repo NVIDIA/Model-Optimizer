@@ -14,6 +14,7 @@
 # limitations under the License.
 """Tests for quantize.py and export_quantized_megatron_to_hf.py scripts."""
 
+import json
 from pathlib import Path
 
 import pytest
@@ -184,8 +185,9 @@ def test_quantize_and_export(
         snippet="bridge-export" if use_readme else None,
     )
     run_example_command(export_cmd, example_path="megatron_bridge", setup_free_port=True)
-    assert (hf_export_path / "config.json").exists()
-    assert (hf_export_path / "hf_quant_config.json").exists()
+    # Either exporter writes the quantization config inline (Megatron-Bridge's writes no
+    # hf_quant_config.json).
+    assert "quantization_config" in json.loads((hf_export_path / "config.json").read_text())
     assert_exported_checkpoint_matches(hf_export_path, hf_model_path)
     if fake_hub_checkpoint.active:
         assert (hf_export_path / fake_hub_checkpoint.marker).exists()
