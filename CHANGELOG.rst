@@ -244,6 +244,7 @@ Changelog
 - Nested ``only_student_forward()`` and ``only_teacher_forward()`` contexts now preserve the enclosing execution mode, including when an inner context is disabled or raises an exception.
 - Fix Megatron Top-K/Top-P distillation gradients being multiplied by the tensor-parallel size when tensor parallelism is enabled; reported loss values are unchanged.
 - Fix Megatron Top-K/Top-P distillation running out of memory at long sequence lengths with large vocabularies: since 0.48 its full-vocabulary normalizers kept several float32 copies of the logits alive. It now adds about one copy of the logits in their own dtype, and stays accurate for logits with a large common offset.
+- Fix Megatron-Core Mamba layers that ModelOpt NAS prunes or searches decoding with stale heads after the active heads change in eval mode, or after an export that reorders the heads: decode now uses the active heads' ``-exp(A_log)``.
 
 *Misc*
 

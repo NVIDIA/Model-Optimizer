@@ -1257,6 +1257,15 @@ class _DynamicMambaMixer(DynamicModule):
         _resize_mamba_decode_cache(self)
         return super().train(mode)
 
+    def _get_decode_A_neg_exp(self) -> torch.Tensor:  # noqa: N802
+        """Newer MCore's decode ``-exp(A_log)``, from the active heads on every call.
+
+        MCore caches it once per ``eval()``, but ModelOpt can change the active heads (their number
+        or order) at any time, e.g. while a search samples subnets in eval mode.
+        """
+        a_neg_exp = -torch.exp(self.A_log.float())
+        return a_neg_exp.view(-1, 1, 1).expand(-1, self.headdim, self.d_state)
+
     def export(self) -> torch.nn.Module:
         """Export the dynamic module to a torch.nn.Module."""
         self.in_proj.export()
@@ -1272,14 +1281,17 @@ def _resize_mamba_decode_cache(mixer: torch.nn.Module) -> None:
     """Resize newer MCore's decode cache when ModelOpt changes the active head count.
 
     ModelOpt slices ``A_log``, but MCore's ``_A_neg_exp_cache`` keeps its original shape. Allocate
-    matching storage and mark it stale so MCore's ``refresh_cache()`` recomputes ``-exp(A_log)``
-    from the active heads before using the cache.
+    matching storage, and mark it stale, also at the same shape (the heads may be reordered), so
+    MCore's ``refresh_cache()`` recomputes ``-exp(A_log)`` from the active heads before using it. A
+    dynamic mixer's decode doesn't read the cache (see ``_DynamicMambaMixer._get_decode_A_neg_exp``);
+    an exported one does.
     """
-    # TODO: Consider resizing and invalidating the cache whenever ModelOpt changes the active heads.
     cache = getattr(mixer, "_A_neg_exp_cache", None)
-    if cache is not None and cache.shape != mixer.A_log.shape:
+    if cache is None:
+        return
+    if cache.shape != mixer.A_log.shape:
         mixer._A_neg_exp_cache = torch.empty_like(mixer.A_log, dtype=torch.float32)
-        mixer._A_neg_exp_cache_stale = True
+    mixer._A_neg_exp_cache_stale = True
 
 
 class _DynamicMambaLayer(DynamicModule):
