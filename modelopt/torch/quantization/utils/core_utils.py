@@ -519,6 +519,18 @@ def _set_parameter(module: nn.Module, name: str, value: nn.Parameter):
 def _fsdp2_unshard_context(fsdp_module: FSDPModule):
     """Materialize either shard state and reshard on exit; preserve existing native full views."""
     fsdp_param_group = fully_shard.state(fsdp_module)._fsdp_param_group
+    if (
+        _FSDP2_ACTIVE_PARAMS
+        and fsdp_param_group is not None
+        and not fsdp_param_group.is_unsharded
+        and any(
+            _fsdp2_owns(active, parameter)
+            for fsdp_parameter in fsdp_param_group.fsdp_params
+            for parameter in _fsdp2_state_params(fsdp_parameter)
+            for active in _FSDP2_ACTIVE_PARAMS
+        )
+    ):
+        raise ValueError("Native FSDP2 unshard cannot overlap an active rollback window")
     was_sharded = not fsdp_param_group.is_unsharded
     if was_sharded:
         fsdp_module.unshard()
@@ -654,11 +666,13 @@ def fsdp2_weight_access_and_writeback_context(
     *,
     rollback: bool = False,
 ):
-    """Gather FSDP2-owned weights as local tensors and write them back on exit.
+    """Gather FSDP2-owned parameters; ignored/expert DTensors stay sharded.
 
-    ``writeback=False`` uses native unshard/reshard. Writable ``rollback=True`` isolates aliases
-    and coordinates staging/publication failures; callers restore any values already published.
-    Calls must be serialized in matching rank order. Default writeback semantics are unchanged.
+    Writable gathered TP weights are local tensors; ``writeback=False`` uses native unshard/reshard.
+    Writable ``rollback=True`` isolates aliases and coordinates recoverable errors between
+    collectives. Unrecoverable setup/backend failures require job termination; callers restore
+    already-published values. Calls must be serialized in matching rank order.
+    Default writable semantics are unchanged.
     """
     if rollback and writeback:
         with _fsdp2_rollback_weight_access_context(module, root_model, names):
@@ -747,7 +761,14 @@ def _fsdp2_rollback_weight_access_context(module, root_model, names):
     assert not hasattr(module, "_hf_hook"), "We dont support FSDP2 with HF accelerate hooks"
     fsdp_module = _get_enclosing_fsdp_module(module, root_model, names)
     assert fsdp_module is not None, "Module is not wrapped by FSDP"
-    fsdp_device_mesh = _get_fsdp2_mesh(fsdp_module)
+    groups = tuple(_fsdp2_param_groups(fsdp_module))
+    group = fully_shard.state(fsdp_module)._fsdp_param_group
+    if group is None:
+        if not groups:
+            raise ValueError("FSDP2 rollback requires a parameter-owning group")
+        group = groups[0]
+    # Post-forward state and ignored-only selection must not change the status cohort.
+    fsdp_device_mesh = group.mesh_info.mesh
     fsdp_dim = fsdp_device_mesh.ndim
     # Collect all DTensor parameters, replacing them with local replicated copies.
     originals: dict[str, tuple] = {}
@@ -756,16 +777,16 @@ def _fsdp2_rollback_weight_access_context(module, root_model, names):
 
     failure_flag = None
 
-    def synchronize_staging_error(local_error, *, mesh=fsdp_device_mesh):
+    def synchronize_staging_error(local_error):
         nonlocal failure_flag
         if failure_flag is None:
             failure_flag = torch.zeros((), dtype=torch.int32, device=fsdp_device_mesh.device_type)
         failure_flag.fill_(local_error is not None)
-        for dimension in range(mesh.ndim):
+        for dimension in range(fsdp_device_mesh.ndim):
             torch.distributed.all_reduce(
                 failure_flag,
                 op=torch.distributed.ReduceOp.MAX,
-                group=mesh.get_group(dimension),
+                group=fsdp_device_mesh.get_group(dimension),
             )
         if failure_flag.item() and local_error is None:
             local_error = RuntimeError("FSDP2 weight-access failed on another rank")
@@ -792,9 +813,24 @@ def _fsdp2_rollback_weight_access_context(module, root_model, names):
             raise ValueError("Writable FSDP2 rollback cannot overlap an active writable window")
         # Recognize new registrations, including native full and post-forward views.
         owned = _fsdp2_owned_params(fsdp_module, refresh=True)
+        selected_modules = set(module.modules())
+        for group in groups:
+            for parameter in group.fsdp_params:
+                info = parameter._module_info
+                registrations = [
+                    (info.module, info.param_name),
+                    *zip(info.shared_modules, info.shared_param_names, strict=True),
+                ]
+                if any(owner in selected_modules for owner, _ in registrations) and any(
+                    not _fsdp2_owns(owned, owner._parameters.get(name))
+                    for owner, name in registrations
+                ):
+                    raise ValueError(
+                        "FSDP2 rollback cannot overlap staged or replaced owned registrations"
+                    )
         cached_groups = {
             id(parameter): group
-            for group in _fsdp2_param_groups(fsdp_module)
+            for group in groups
             for fsdp_parameter in group.fsdp_params
             for parameter in _fsdp2_state_params(fsdp_parameter)
         }
@@ -837,11 +873,15 @@ def _fsdp2_rollback_weight_access_context(module, root_model, names):
                     "Writable FSDP2 access requires the same sharding mesh; "
                     "open separate windows for differently sharded nested units"
                 )
+            if isinstance(parameter, DTensor) and fsdp_dim != parameter.device_mesh.ndim:
+                assert (
+                    fsdp_device_mesh.mesh_dim_names
+                    == parameter.device_mesh.mesh_dim_names[:fsdp_dim]
+                ), "FSDP2 mesh should be a slice of DTensor's device mesh."
     except BaseException as exc:
         preflight_error = exc
     # Coordinate temporary-view refusals on stable groups, including rank-asymmetric states.
-    entry_mesh = fully_shard.state(fsdp_module)._fsdp_param_group.mesh_info.mesh
-    synchronize_staging_error(preflight_error, mesh=entry_mesh)
+    synchronize_staging_error(preflight_error)
 
     active = {id(parameter): weakref.ref(parameter) for _, parameter in owned_params}
     if active:
@@ -850,11 +890,6 @@ def _fsdp2_rollback_weight_access_context(module, root_model, names):
         for name, param in gather_params:
             original_placements = param.placements
             original_device_mesh = param.device_mesh
-            if fsdp_dim != original_device_mesh.ndim:
-                assert (
-                    fsdp_device_mesh.mesh_dim_names
-                    == original_device_mesh.mesh_dim_names[:fsdp_dim]
-                ), "FSDP2 mesh should be a slice of DTensor's device mesh."
             staging_error = None
             try:
                 unsharded_dtensor = param.redistribute(
