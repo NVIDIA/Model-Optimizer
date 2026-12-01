@@ -549,7 +549,7 @@ _FSDP2_OWNED_PARAMS: "weakref.WeakKeyDictionary[nn.Module, dict[int, weakref.ref
 _FSDP2_OWNED_PARAM_GROUPS: "weakref.WeakKeyDictionary[nn.Module, dict[int, weakref.ref]]" = (
     weakref.WeakKeyDictionary()
 )
-_FSDP2_UNOWNED_PLAIN_PARAMS: "weakref.WeakKeyDictionary[nn.Module, dict[int, weakref.ref]]" = (
+_FSDP2_UNOWNED_PARAMS: "weakref.WeakKeyDictionary[nn.Module, dict[int, weakref.ref]]" = (
     weakref.WeakKeyDictionary()
 )
 _FSDP2_OWNED_MODULES: "weakref.WeakKeyDictionary[nn.Module, weakref.WeakSet[nn.Module]]" = (
@@ -563,11 +563,21 @@ def _fsdp2_owned_modules(fsdp_module: FSDPModule, groups=None):
     owners = _FSDP2_OWNED_MODULES.get(fsdp_module) if groups is None else None
     if owners is None:
         owners = weakref.WeakSet()
+        managed = set()
         for group in _fsdp2_param_groups(fsdp_module) if groups is None else groups:
             for parameter in group.fsdp_params:
                 info = parameter._module_info
                 owners.add(info.module)
                 owners.update(info.shared_modules)
+                managed.update(
+                    id(state_parameter) for state_parameter in _fsdp2_state_params(parameter)
+                )
+        _FSDP2_UNOWNED_PARAMS[fsdp_module] = {
+            id(parameter): weakref.ref(parameter)
+            for child in fsdp_module.modules()
+            for parameter in child._parameters.values()
+            if parameter is not None and id(parameter) not in managed
+        }
         _FSDP2_OWNED_MODULES[fsdp_module] = owners
     return owners
 
@@ -593,13 +603,6 @@ def _fsdp2_owned_params(fsdp_module: FSDPModule, refresh: bool = False) -> dict[
                 for state_param in _fsdp2_state_params(fsdp_param):
                     owned[id(state_param)] = weakref.ref(state_param)
                     parameter_groups[id(state_param)] = weakref.ref(group)
-        # Remember plain misses across the whole unit, not once per leaf window. DTensor misses
-        # still refresh ownership each window so newly materialized FSDP2 views are discovered.
-        _FSDP2_UNOWNED_PLAIN_PARAMS[fsdp_module] = {
-            id(parameter): weakref.ref(parameter)
-            for parameter in fsdp_module.parameters()
-            if not isinstance(parameter, DTensor) and not _fsdp2_owns(owned, parameter)
-        }
         _FSDP2_OWNED_PARAM_GROUPS[fsdp_module] = parameter_groups
         _FSDP2_OWNED_PARAMS[fsdp_module] = owned
     return owned
@@ -706,8 +709,8 @@ def fsdp2_weight_access_and_writeback_context(
     bodies make every rank fail and skip writeback.
     Publication failures stop later parameters on every rank; callers restore any values already
     published before failure and repair any registration whose restoration failed.
-    Default windows whose subtree contains no FSDP2 registration owner skip coordination. Aliased
-    values may already have changed without rollback.
+    Only confirmed unmanaged registrations skip coordination; new parameters and active staged
+    aliases participate before discovery. Aliased values may already have changed without rollback.
     ``rollback=True`` always coordinates entry, isolates singleton/replicated aliases, and coordinates
     writable staging errors.
     Its additional consensus is per parameter: a failure after one gather stops peers before the next
@@ -775,11 +778,20 @@ def _fsdp2_weight_access_and_writeback_context(module, root_model, writeback, na
 
     fsdp_device_mesh = _get_fsdp2_mesh(fsdp_module)
     fsdp_dim = fsdp_device_mesh.ndim
-    # Decide participation before fallible parameter discovery, including its cold/refresh path.
+    # Use raw registrations so new aliases participate before fallible parameter discovery.
     owners = _fsdp2_owned_modules(fsdp_module)
-    # A newly attached FSDP child must join consensus before fallible ownership refresh.
+    known_unowned = _FSDP2_UNOWNED_PARAMS.get(fsdp_module, {})
     coordinate_window = rollback or any(
-        child in owners or isinstance(child, FSDPModule) for child in module.modules()
+        child in owners
+        or any(
+            parameter is not None
+            and (
+                not _fsdp2_owns(known_unowned, parameter)
+                or any(_fsdp2_owns(active, parameter) for active in _FSDP2_ACTIVE_PARAMS)
+            )
+            for parameter in child._parameters.values()
+        )
+        for child in module.modules()
     )
 
     # Collect all DTensor parameters, replacing them with local replicated copies.
@@ -832,9 +844,10 @@ def _fsdp2_weight_access_and_writeback_context(module, root_model, writeback, na
             raise ValueError("Writable FSDP2 rollback cannot overlap an active writable window")
         # Recognize new registrations, including native full and post-forward views.
         owned = _fsdp2_owned_params(fsdp_module, refresh=rollback)
-        known_unowned = _FSDP2_UNOWNED_PLAIN_PARAMS.get(fsdp_module, {})
+        known_unowned = _FSDP2_UNOWNED_PARAMS.get(fsdp_module, {})
         if not rollback and any(
-            not _fsdp2_owns(owned, parameter) and not _fsdp2_owns(known_unowned, parameter)
+            not _fsdp2_owns(owned, parameter)
+            and (isinstance(parameter, DTensor) or not _fsdp2_owns(known_unowned, parameter))
             for parameter in module.parameters()
         ):
             owned = _fsdp2_owned_params(fsdp_module, refresh=True)
