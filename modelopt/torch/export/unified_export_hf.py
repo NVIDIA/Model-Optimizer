@@ -38,7 +38,6 @@ from safetensors.torch import save_file
 from modelopt import env
 from modelopt.torch.models import is_moe
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
-    SourceCheckpoint,
     copy_non_model_files,
     copy_off_index_safetensors,
     locate_source_keys,
@@ -85,7 +84,7 @@ except ImportError:  # transformers without the layer type renames has nothing t
 
 from modelopt.torch.opt.conversion import ModeloptStateManager, modelopt_state
 from modelopt.torch.opt.plugins.huggingface import _MODELOPT_STATE_SAVE_NAME
-from modelopt.torch.opt.session import ModelOptSession, SessionModelInfo
+from modelopt.torch.opt.session import ModelOptSession, SessionModelInfo, SourceCheckpoint
 from modelopt.torch.quantization import set_quantizer_by_cfg_context
 from modelopt.torch.quantization.algorithms import (
     _linear_attn_ba_group_key,
@@ -1890,38 +1889,30 @@ def _revert_quant_config_names_best_effort(
     return hf_quant_config
 
 
-def _resolve_source(model: nn.Module) -> SourceCheckpoint | None:
+def _resolve_source(model: nn.Module, modelopt_session: ModelOptSession) -> SourceCheckpoint | None:
     """The checkpoint ``model`` was loaded from, with the tensors it has no parameter for.
 
-    That is the checkpoint its load recorded on it (``record_unplaced_source_keys``), else its
-    ``config._name_or_path``. The several places that ask where a model's checkpoint is must agree
-    on the answer -- otherwise, for instance, a weight is carried but its off-index tensors never
-    reach ``exclude_modules`` because the two halves disagreed about where the checkpoint was -- so
-    an export resolves it once and hands it to each step.
+    That is the checkpoint the workflow's load recorded (``modelopt_session.run.source``), else the
+    one the model's config names (``_name_or_path``). The several places that ask where a model's
+    checkpoint is must agree on the answer -- otherwise, for instance, a weight is carried but its
+    off-index tensors never reach ``exclude_modules`` because the two halves disagreed about where
+    the checkpoint was -- so an export resolves it once and hands it to each step.
 
     A model loaded some other way, by a caller's own ``from_pretrained`` say, has no record of the
     tensors it has no parameter for: they are worked out here, by the derivation the loads run. A
     layerwise export packs the model as it goes, so it resolves its source before the first layer,
-    and that is the one taken here. The derivation needs ``model_load_utils``, which imports
-    transformers and accelerate at module scope. Where those are absent the export carries
-    nothing, with a warning.
+    and that is the one taken here: the workflow's (``modelopt_session``). The derivation needs
+    ``model_load_utils``, which imports transformers and accelerate at module scope. Where those
+    are absent the export carries nothing, with a warning.
     """
-    # ``or None``: a model built with ``from_config`` has ``_name_or_path == ""``, which would
-    # otherwise name the current directory.
-    path = (
-        getattr(model, "_modelopt_source_checkpoint", None)
-        or getattr(getattr(model, "config", None), "_name_or_path", None)
-        or None
-    )
+    if modelopt_session.run.source is not None:
+        return modelopt_session.run.source
+    assert modelopt_session.model is not None  # the export resolved its session
+    path = modelopt_session.model.name_or_path
     if path is None:
         return None
-    path = str(path)
-    if (recorded := getattr(model, "_modelopt_unplaced_source_keys", None)) is not None:
-        return SourceCheckpoint(path, tuple(recorded))
-    # Local import breaks the cycle: layerwise_export imports this module.
-    from .layerwise_export import LAYERWISE_EXPORTER_ATTR
-
-    layerwise_source = getattr(getattr(model, LAYERWISE_EXPORTER_ATTR, None), "source", None)
+    exporter = modelopt_session.run.layerwise_exporter
+    layerwise_source = None if exporter is None else exporter.source
     if layerwise_source is not None and layerwise_source.path == path:
         return layerwise_source
     # A Hub ID has nothing on disk to read, and a checkpoint with no safetensors at all
@@ -2248,7 +2239,7 @@ def export_hf_checkpoint(
     modelopt_session = ModelOptSession.resolve(modelopt_session, model)
     model_info = modelopt_session.model
     assert model_info is not None  # resolve refuses a session that describes no model
-    source = _resolve_source(model)
+    source = _resolve_source(model, modelopt_session)
     # Weights the model never loaded (MTP head, auxiliary tower, ...) are copied straight from the
     # source so the exported checkpoint is the complete model. Merged here, ahead of the path
     # dispatch, so the gather and no-gather writers behave identically. An explicit extra_state_dict
@@ -2324,9 +2315,7 @@ def export_hf_checkpoint(
     if _writes_extra and _carried:
         extra_state_dict = {**_carried, **(extra_state_dict or {})}
 
-    from .layerwise_export import LAYERWISE_EXPORTER_ATTR
-
-    exporter = getattr(model, LAYERWISE_EXPORTER_ATTR, None)
+    exporter = modelopt_session.run.layerwise_exporter
     if exporter is not None:
         if save_modelopt_state:
             warnings.warn(
@@ -2335,6 +2324,7 @@ def export_hf_checkpoint(
             )
         # Per-layer export wrote the shards during calibration; this writes the rest.
         exporter.finalize(extra_state_dict=extra_state_dict)
+        modelopt_session.run.layerwise_exporter = None
         # Into the exporter's directory, which is where finalize() wrote: export_dir may differ
         # when the recipe's layerwise.export_dir chose it.
         if _writes_extra and source is not None:

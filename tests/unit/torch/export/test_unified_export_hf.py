@@ -54,8 +54,14 @@ from modelopt.torch.export.unified_export_hf import (
     export_hf_checkpoint,
     read_unplaced_weights,
 )
+from modelopt.torch.opt import ModelOptSession
 from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.utils.distributed import DistributionPlan, set_distribution_plan
+
+
+def _source(model):
+    """The source an export of ``model`` given no config resolves."""
+    return _resolve_source(model, ModelOptSession.from_model(model))
 
 
 def test_multimodal_detection_accepts_null_architectures():
@@ -710,21 +716,18 @@ def test_carry_over_returns_nothing_when_the_loader_placed_everything(tmp_path):
     """
     save_file({"stray.weight": torch.zeros(2)}, str(tmp_path / "model.safetensors"))
     model = _ProvenanceModel(keys=[], ckpt=tmp_path)
-    assert read_unplaced_weights(_resolve_source(model)) == {}
+    assert read_unplaced_weights(_source(model)) == {}
 
 
 @requires_accelerate
 def test_carry_over_returns_nothing_without_provenance():
-    assert read_unplaced_weights(_resolve_source(_ProvenanceModel())) == {}
+    assert read_unplaced_weights(_source(_ProvenanceModel())) == {}
 
 
 @requires_accelerate
 def test_carry_over_returns_nothing_for_a_hub_id_rather_than_a_local_path():
     """``_name_or_path`` is often a hub id; there is nothing on disk to re-read."""
-    assert (
-        read_unplaced_weights(_resolve_source(_ProvenanceModel(name_or_path="org/Some-Model")))
-        == {}
-    )
+    assert read_unplaced_weights(_source(_ProvenanceModel(name_or_path="org/Some-Model"))) == {}
 
 
 @requires_accelerate
@@ -735,7 +738,7 @@ def test_carry_over_reads_the_recorded_keys_off_disk(tmp_path):
     )
     model = _ProvenanceModel(keys=["kept.weight"], ckpt=tmp_path)
 
-    carried = read_unplaced_weights(_resolve_source(model))
+    carried = read_unplaced_weights(_source(model))
 
     assert list(carried) == ["kept.weight"]
     assert torch.equal(carried["kept.weight"], torch.arange(4, dtype=torch.float32))
@@ -746,7 +749,7 @@ def test_carry_over_warns_and_keeps_the_export_alive_when_the_checkpoint_is_unre
     """Best-effort: the rest of the weights are already correct, so this must not abort the export."""
     model = _ProvenanceModel(keys=["kept.weight"], ckpt=tmp_path / "does-not-exist")
     with pytest.warns(UserWarning, match="Could not copy"):
-        assert read_unplaced_weights(_resolve_source(model)) == {}
+        assert read_unplaced_weights(_source(model)) == {}
 
 
 @requires_accelerate
@@ -772,7 +775,7 @@ def test_carry_over_handler_survives_failing_before_the_keys_are_known(tmp_path,
     # anything is missing, only that we could not check. What must hold is that the handler does
     # not throw from inside itself.
     with pytest.warns(UserWarning, match="Could not derive unplaced source keys"):
-        assert read_unplaced_weights(_resolve_source(model)) == {}
+        assert read_unplaced_weights(_source(model)) == {}
 
 
 def test_carry_over_is_quiet_for_a_checkpoint_with_no_safetensors(tmp_path, recwarn):
@@ -784,7 +787,7 @@ def test_carry_over_is_quiet_for_a_checkpoint_with_no_safetensors(tmp_path, recw
     (tmp_path / "pytorch_model.bin").write_bytes(b"not safetensors")
     model = _ProvenanceModel(name_or_path=tmp_path)
 
-    assert read_unplaced_weights(_resolve_source(model)) == {}
+    assert read_unplaced_weights(_source(model)) == {}
     assert [w for w in recwarn if "Could not copy" in str(w.message)] == []
 
 
@@ -806,7 +809,7 @@ def test_carry_over_is_quiet_without_the_loader_dependencies(tmp_path, monkeypat
     (tmp_path / "pytorch_model.bin").write_bytes(b"not safetensors")
     model = _ProvenanceModel(name_or_path=tmp_path)
 
-    assert read_unplaced_weights(_resolve_source(model)) == {}
+    assert read_unplaced_weights(_source(model)) == {}
     assert [w for w in recwarn if "Could not copy" in str(w.message)] == []
 
 
@@ -827,14 +830,14 @@ def test_carryable_unplaced_keys_skips_keys_no_shard_backs(tmp_path):
         "model.mtp.eh_proj.weight",  # a shard has it -- losing it matters
         "model.layers.0.self_attn.rotary_emb.inv_freq",  # nothing backs it
     ]
-    assert carryable_unplaced_keys(_resolve_source(model)) == ["model.mtp.eh_proj.weight"]
+    assert carryable_unplaced_keys(_source(model)) == ["model.mtp.eh_proj.weight"]
 
 
 def test_carryable_unplaced_keys_is_quiet_when_nothing_was_recorded():
     """No provenance, no answer -- and no exception from a diagnostic helper."""
     from modelopt.torch.export.unified_export_hf import carryable_unplaced_keys
 
-    assert carryable_unplaced_keys(_resolve_source(torch.nn.Module())) == []
+    assert carryable_unplaced_keys(_source(torch.nn.Module())) == []
 
 
 def test_carryable_unplaced_keys_works_without_the_loader_dependencies(tmp_path, monkeypatch):
@@ -861,7 +864,7 @@ def test_carryable_unplaced_keys_works_without_the_loader_dependencies(tmp_path,
         "model.mtp.eh_proj.weight",
         "model.layers.0.self_attn.rotary_emb.inv_freq",
     ]
-    assert carryable_unplaced_keys(_resolve_source(model)) == ["model.mtp.eh_proj.weight"]
+    assert carryable_unplaced_keys(_source(model)) == ["model.mtp.eh_proj.weight"]
 
 
 def test_layerwise_finalize_sees_the_carried_keys(tmp_path, monkeypatch):
@@ -920,6 +923,7 @@ def test_export_writes_the_off_index_safetensors(tmp_path, monkeypatch):
 
     class _Exporter:
         export_dir = export
+        source = None
 
         def finalize(self, extra_state_dict=None):
             return {}
@@ -945,7 +949,8 @@ def test_exporters_copy_non_model_files_from_a_local_source(tmp_path):
     (ckpt / "model.safetensors").write_text("weights")
 
     uehf._copy_non_model_files_from_source(
-        _resolve_source(_ProvenanceModel(name_or_path=ckpt)), export
+        _source(_ProvenanceModel(name_or_path=ckpt)),
+        export,
     )
 
     assert sorted(p.name for p in export.iterdir()) == ["tokenizer.json"]
@@ -985,7 +990,8 @@ def test_exporters_warn_rather_than_fetch_for_a_hub_source(tmp_path, monkeypatch
 
     with pytest.warns(UserWarning, match="ensure_local_checkpoint"):
         uehf._copy_non_model_files_from_source(
-            _resolve_source(_ProvenanceModel(name_or_path="org/model")), tmp_path
+            _source(_ProvenanceModel(name_or_path="org/model")),
+            tmp_path,
         )
     assert list(tmp_path.iterdir()) == []
 
@@ -1019,12 +1025,12 @@ def test_carries_a_key_the_index_does_not_list(tmp_path):
     model._modelopt_source_checkpoint = str(tmp_path)
     model._modelopt_unplaced_source_keys = [extra]
 
-    carried = read_unplaced_weights(_resolve_source(model))
+    carried = read_unplaced_weights(_source(model))
     assert extra in carried, f"un-indexed key dropped from the export: {sorted(carried)}"
     assert torch.equal(carried[extra], torch.full((2,), 7.0))
 
     # The guard must see it too, or it stays silent on the very weights that would be lost.
-    assert carryable_unplaced_keys(_resolve_source(model)) == [extra]
+    assert carryable_unplaced_keys(_source(model)) == [extra]
 
 
 def test_warns_when_a_recorded_key_is_in_no_shard(tmp_path):
@@ -1043,7 +1049,7 @@ def test_warns_when_a_recorded_key_is_in_no_shard(tmp_path):
     model._modelopt_unplaced_source_keys = ["ghost.weight"]
 
     with pytest.warns(UserWarning, match="in no safetensors file"):
-        assert read_unplaced_weights(_resolve_source(model)) == {}
+        assert read_unplaced_weights(_source(model)) == {}
 
 
 def test_carry_over_works_without_the_loader_dependencies(tmp_path, monkeypatch):
@@ -1075,7 +1081,7 @@ def test_carry_over_works_without_the_loader_dependencies(tmp_path, monkeypatch)
     model._modelopt_source_checkpoint = str(tmp_path)
     model._modelopt_unplaced_source_keys = ["model.mtp.eh_proj.weight"]
 
-    carried = read_unplaced_weights(_resolve_source(model))
+    carried = read_unplaced_weights(_source(model))
     assert "model.mtp.eh_proj.weight" in carried, "recorded keys must not need the loader imports"
 
 
@@ -1102,11 +1108,32 @@ def test_an_unrecorded_model_derives_its_unplaced_keys_once(tmp_path, monkeypatc
     )
     model = _ProvenanceModel(name_or_path=tmp_path)
 
-    source = _resolve_source(model)
+    source = _source(model)
     for _ in range(2):
         carried = read_unplaced_weights(source)
         assert torch.equal(carried[mtp], torch.full((2,), 5.0))
     assert derived_from == [str(tmp_path)], "derived once, then read back"
+
+
+def test_export_takes_its_source_from_the_workflows_config(tmp_path):
+    """Given a config, the export copies the files of the checkpoint the config names, here for a
+    model whose own config names none."""
+    from _test_utils.torch.transformers_models import create_tiny_llama_dir
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    from modelopt.torch.export import export_hf_checkpoint
+    from modelopt.torch.opt import SessionModelInfo, SessionRunState, SourceCheckpoint
+
+    source = create_tiny_llama_dir(tmp_path)
+    (source / "README.md").write_text("# source\n")
+    model = AutoModelForCausalLM.from_config(AutoConfig.from_pretrained(source))
+    workflow = ModelOptSession(
+        model=SessionModelInfo.of(model), run=SessionRunState(source=SourceCheckpoint(str(source)))
+    )
+
+    export_hf_checkpoint(model, export_dir=tmp_path / "export", modelopt_session=workflow)
+
+    assert (tmp_path / "export" / "README.md").read_text() == "# source\n"
 
 
 def test_source_checkpoint_is_none_for_a_model_built_from_config(tmp_path, monkeypatch):
@@ -1120,9 +1147,9 @@ def test_source_checkpoint_is_none_for_a_model_built_from_config(tmp_path, monke
     export_dir = tmp_path / "export"
     export_dir.mkdir()
 
-    _copy_non_model_files_from_source(_resolve_source(model), export_dir)
+    _copy_non_model_files_from_source(_source(model), export_dir)
 
-    assert _resolve_source(model) is None
+    assert _source(model) is None
     assert not any(export_dir.iterdir())
 
 
@@ -1151,7 +1178,7 @@ def test_distributed_export_writes_the_config_a_single_gpu_export_writes(tmp_pat
     config.text_config.base_model_ep_plan = swapped_plan
     model = SimpleNamespace(config=config, _modelopt_source_checkpoint=str(source))
 
-    _write_base_config(model, tmp_path / "export", _resolve_source(model))
+    _write_base_config(model, tmp_path / "export", _source(model))
 
     written = json.loads((tmp_path / "export" / "config.json").read_text())
     assert written == json.loads((tmp_path / "single_gpu" / "config.json").read_text())
@@ -1188,7 +1215,7 @@ def test_export_config_restores_what_transformers_renamed_on_load(tmp_path):
     model.config = config
     model._modelopt_source_checkpoint = str(source)
 
-    _write_hf_export_config(model, None, export, source=_resolve_source(model))
+    _write_hf_export_config(model, None, export, source=_source(model))
 
     assert json.loads((export / "config.json").read_text())["text_config"]["layer_types"] == names
 

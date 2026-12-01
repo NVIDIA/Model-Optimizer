@@ -25,7 +25,8 @@ import torch.nn as nn
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from modelopt.torch.models import hf_model_type, is_moe
+from modelopt.torch.models import is_moe
+from modelopt.torch.opt.session import ModelOptSession, SourceCheckpoint
 from modelopt.torch.quantization.nn import SequentialQuantizer, TensorQuantizer
 from modelopt.torch.quantization.utils.core_utils import (
     enable_weight_access_and_writeback,
@@ -34,7 +35,6 @@ from modelopt.torch.quantization.utils.core_utils import (
 )
 from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCollector
 from modelopt.torch.utils import distributed as dist
-from modelopt.torch.utils.plugins.hf_checkpoint_utils import SourceCheckpoint
 
 from .layer_utils import sync_moe_gate_up_amax
 from .model_utils import TiedWeightMap, _release_exported_tensors, get_language_model_from_vl
@@ -212,11 +212,14 @@ class LayerwiseExporter:
         if not any(m is module for m in self._announced_on):
             self._announced_on.append(module)
 
-    def bind(self, calibrated_layers: list[nn.Module]) -> None:
+    def bind(
+        self, calibrated_layers: list[nn.Module], *, modelopt_session: ModelOptSession
+    ) -> None:
         """Validate the model and snapshot what the tail pass needs.
 
         Called from calibration, after quantizer insertion and before any layer is converted
-        -- the only window where both hold.
+        -- the only window where both hold. ``modelopt_session`` is the calibration's workflow
+        config (:class:`~modelopt.torch.opt.ModelOptSession`), which says what the model is.
         """
         if self._bound:
             return
@@ -225,7 +228,8 @@ class LayerwiseExporter:
         # Tensor transforms regroup state across keys; no per-layer pass reverses that.
         _assert_no_split_rules(model)
 
-        model_type = hf_model_type(model)
+        assert modelopt_session.model is not None  # the calibration resolved its session
+        model_type = modelopt_session.model.model_type
         for _, sub_module in model.named_modules():
             if (
                 is_moe(sub_module, model_type)
@@ -281,7 +285,7 @@ class LayerwiseExporter:
             )
 
         # Packing removes fused source parameters; account for them while the tree is intact.
-        self._source = _resolve_source(model)
+        self._source = _resolve_source(model, modelopt_session)
 
         self._bound = True
 

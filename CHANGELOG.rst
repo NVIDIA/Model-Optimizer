@@ -43,7 +43,7 @@ Changelog
 - Prefix agent skill names with ``modelopt-``; existing names remain available as forwarding stubs.
 - The ``hf`` extra now supports transformers up to 5.23 (previously below 5.19), which current Megatron-Bridge requires.
 - Expert-parallel loading and export now support Muse Spark (transformers 5.20+), whose experts normalize their outputs with a post-expert norm; models from remote code with such norms load, but their export refuses the norms.
-- Add :class:`~modelopt.torch.opt.ModelOptSession`, which a script creates for a workflow and passes to each ModelOpt call as ``modelopt_session=``, so the calls share what they know about the workflow's model, such as the root model's type, rather than read it off the module they are handed.
+- Add :class:`~modelopt.torch.opt.ModelOptSession`, which a script creates for a workflow and passes to each ModelOpt call as ``modelopt_session=``, so the calls share what they know about the workflow's model, such as the root model's type, rather than read it off the module they are handed. ``load_pretrained`` fills a session in, and ``export_hf_checkpoint`` takes the load's checkpoint and a layerwise calibration's export from it.
 
 **Backward Breaking Changes**
 

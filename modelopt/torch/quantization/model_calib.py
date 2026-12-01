@@ -2457,8 +2457,9 @@ def layerwise_calibrate(
     Every knob arrives through ``calib_kwargs`` from
     :class:`LayerwiseConfig <modelopt.torch.quantization.config.LayerwiseConfig>`, which
     documents them; ``export_dir`` additionally leaves the model in export form, so it
-    must not be used for inference afterwards. ``modelopt_session`` is the workflow's
-    :class:`~modelopt.torch.opt.ModelOptSession`.
+    must not be used for inference afterwards. Its export runs with the workflow's
+    ``modelopt_session`` (:class:`~modelopt.torch.opt.ModelOptSession`) and is handed on in it,
+    for :func:`~modelopt.torch.export.export_hf_checkpoint` given the same session to finish.
     """
     modelopt_session = ModelOptSession.resolve(modelopt_session, model)
     checkpoint_dir = calib_kwargs.pop("checkpoint_dir", None)
@@ -2502,15 +2503,16 @@ def layerwise_calibrate(
     exporter = None
     finalize_hint = ""
     if export_dir is not None:
-        exporter = getattr(model, LAYERWISE_EXPORTER_ATTR, None)
+        exporter = modelopt_session.run.layerwise_exporter
         if exporter is None:
             exporter = LayerwiseExporter(model, export_dir)
+            modelopt_session.run.layerwise_exporter = exporter
             finalize_hint = (
                 f" Call finalize() on model.{LAYERWISE_EXPORTER_ATTR} to write the tail "
                 "shard, the index and the config artifacts; it does not load until then."
             )
         # Before calibration, so unsupported models fail in seconds not hours.
-        exporter.bind(calibrated_layers=list(transformer_layers))
+        exporter.bind(calibrated_layers=list(transformer_layers), modelopt_session=modelopt_session)
 
     ckpt = _CheckpointState.from_folder(
         checkpoint_dir,

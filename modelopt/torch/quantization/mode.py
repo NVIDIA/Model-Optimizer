@@ -30,6 +30,7 @@ from modelopt.torch.opt.mode import (
     _ModeRegistryCls,
 )
 from modelopt.torch.opt.searcher import ForwardLoop
+from modelopt.torch.opt.session import ModelOptSession
 
 from .compress import compress_convert, compress_restore, update_compress_metadata
 from .config import (
@@ -221,12 +222,14 @@ def wrapped_calib_func(
     forward_loop: ForwardLoop | None = None,
     func: Callable | None = None,
     supports_layerwise: bool = True,
+    modelopt_session: ModelOptSession | None = None,
 ) -> ConvertReturnType:
     """Wrap the calibration function to be compatible with the ModelOpt convert entrypoint.
 
     The calibration algorithms in ..model_calib.py are designed to be called directly with the model,
     forward_loop and the relevant kwargs and are independent of the ModelOpt framework.
-    So lets wrap them to be compatible with the ModelOpt convert entrypoint.
+    So lets wrap them to be compatible with the ModelOpt convert entrypoint. A layerwise calibration
+    runs with the workflow's ``modelopt_session`` (:class:`~modelopt.torch.opt.ModelOptSession`).
     """
     kwargs = config.model_dump()
     method = kwargs.pop("method")
@@ -274,6 +277,7 @@ def wrapped_calib_func(
                 get_qdq_activations_from_prev_layer=qdq_from_prev,
                 save_every=save_every,
                 calib_mutates_weights=calib_mutates_weights,
+                modelopt_session=modelopt_session,
                 **kwargs,
             )
         else:
@@ -373,7 +377,7 @@ class BaseCalibrateModeDescriptor(ModeDescriptor):
             "either define it or override the `convert` method!"
         )
 
-        def wrapped_func(model, config, forward_loop=None):
+        def wrapped_func(model, config, forward_loop=None, modelopt_session=None):
             # Access _calib_func as a class attribute to avoid binding
             # Check if _calib_func is defined as a class attribute
             return wrapped_calib_func(
@@ -382,6 +386,7 @@ class BaseCalibrateModeDescriptor(ModeDescriptor):
                 forward_loop,
                 func=self.__class__._calib_func,
                 supports_layerwise=self.__class__._supports_layerwise,
+                modelopt_session=modelopt_session,
             )
 
         return wrapped_func

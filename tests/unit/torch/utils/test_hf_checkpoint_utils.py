@@ -39,6 +39,7 @@ pytest.importorskip("huggingface_hub")
 hf_hub_errors = pytest.importorskip("huggingface_hub.errors")
 LocalEntryNotFoundError = hf_hub_errors.LocalEntryNotFoundError
 
+from modelopt.torch.opt import ModelOptSession
 from modelopt.torch.utils.mlflow import EXPERIMENT_JSON
 from modelopt.torch.utils.plugins import hf_checkpoint_utils
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
@@ -286,7 +287,7 @@ def test_export_config_reloads_nemotron_h_with_source_auto_map(tmp_path, native,
     model._modelopt_source_checkpoint = str(source)
     quant_config = {"quantization": {"quant_algo": "FP8", "kv_cache_quant_algo": "FP8"}}
 
-    resolved = _resolve_source(model)
+    resolved = _resolve_source(model, ModelOptSession.from_model(model))
     save_non_weight_artifacts(model, export, source=resolved)
     _write_hf_export_config(model, quant_config, export, source=resolved)
     reloaded = transformers.AutoConfig.from_pretrained(
