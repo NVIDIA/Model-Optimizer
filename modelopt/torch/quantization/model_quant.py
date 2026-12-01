@@ -1123,10 +1123,11 @@ def auto_quantize(
             If the checkpoint file exists, the search state will be restored from it, skipping the
             expensive score estimation step.
             Candidate costs are recomputed from the model on restore (scores are kept), so a
-            checkpoint saved before a cost fix solves against the current budget; the checkpoint
-            itself is not rewritten. Re-solving such a checkpoint without the model
-            (:func:`get_auto_quantize_config` with ``constraints``) warns that its costs may be
-            stale.
+            checkpoint saved before a cost fix solves against the current budget. Restoring does
+            not save the checkpoint (methods that save after solving, such as ``aumann_shapley``,
+            then save the recomputed costs). Re-solving a checkpoint saved before the fix without
+            the model (:func:`get_auto_quantize_config` with ``constraints``) warns that its costs
+            may be stale; rescore with a new checkpoint to finalize it with corrected costs.
         module_search_spaces: Optional module-specific candidate overrides. Each entry contains
             ``module_name_patterns`` (one or more glob patterns), ``quantization_formats``, and
             optional ``allow_no_quant`` (default True). A matching entry replaces the global

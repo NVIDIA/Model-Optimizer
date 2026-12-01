@@ -2053,7 +2053,7 @@ def test_auto_quantize_resume_recomputes_costs_saved_by_an_older_cost_model(tmp_
     fresh = run(checkpoint_path, ["int4_old", "int8_old"])
     with warnings.catch_warnings():
         warnings.simplefilter("error")  # a current checkpoint re-solves without a warning
-        expected = mtq.get_auto_quantize_config(fresh, budget, algorithm="max")
+        mtq.get_auto_quantize_config(fresh, budget, algorithm="max")
     stale = safe_load(checkpoint_path)
     for stats in stale["candidate_stats"].values():
         stats["costs"] = [cost / 2 for cost in stats["costs"]]
@@ -2098,7 +2098,9 @@ class _ReorderedAttentionLayer(_AttentionLayer):
         self.o_proj = torch.nn.Linear(32, 32)
 
 
-def test_auto_quantize_resume_reprices_a_grouped_layer_saved_under_another_member(tmp_path):
+def test_auto_quantize_resume_reprices_a_grouped_layer_saved_under_another_member(
+    tmp_path, monkeypatch
+):
     """A Q/K/V group is saved under its first registered member. Resumed on a model that registers
     another member first, the group is still repriced by its saved name, so stale costs saved for
     that group alone cannot change the solve."""
@@ -2135,7 +2137,20 @@ def test_auto_quantize_resume_reprices_a_grouped_layer_saved_under_another_membe
     torch.manual_seed(0)
     reordered = TransformerBlock()
     reordered.attn = _ReorderedAttentionLayer()
+    # Saved rows are repriced from the live prices, in the live order every rank shares: the
+    # resume prices each live choice once and nothing in saved-row order (no rank-local collectives).
+    priced = []
+    get_cost = QuantRecipeHparam.get_cost
+
+    def counting_get_cost(self, recipe, *args, **kwargs):
+        priced.append(recipe)
+        return get_cost(self, recipe, *args, **kwargs)
+
+    monkeypatch.setattr(QuantRecipeHparam, "get_cost", counting_get_cost)
     resumed = run(reordered, checkpoint_path)
+    monkeypatch.undo()
+    live_choices = sum(len(stats["formats"]) + 1 for stats in fresh["candidate_stats"].values())
+    assert len(priced) <= live_choices + len(fresh["candidate_stats"])
     assert resumed["candidate_stats"][qkv]["costs"] == fresh["candidate_stats"][qkv]["costs"]
     assert resumed["cost_denominator"] == pytest.approx(fresh["cost_denominator"])
     assert resumed["best"]["recipe"] == fresh["best"]["recipe"]

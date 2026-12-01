@@ -1426,11 +1426,20 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
     def _verify_resolved_constraint(self, quant_recipe_hparams) -> None:
         """Fail before calibration when resolved per-group choices cannot meet the budget."""
         no_quant_recipe = QuantRecipe(quant_cfg=None)
-        uncompressed_cost = sum(hparam.get_cost(no_quant_recipe) for hparam in quant_recipe_hparams)
-        minimum_cost = sum(
-            min(hparam.get_cost(recipe) for recipe in hparam.solver_choices)
+        # Price every live group and choice once, in the live order every rank shares (get_cost
+        # syncs over parallel groups); a resumed search reprices its saved rows from these.
+        self._live_prices = {
+            id(hparam): (
+                hparam.get_cost(no_quant_recipe),
+                {
+                    recipe.checkpoint_signature: hparam.get_cost(recipe)
+                    for recipe in hparam.solver_choices
+                },
+            )
             for hparam in quant_recipe_hparams
-        )
+        }
+        uncompressed_cost = sum(prices[0] for prices in self._live_prices.values())
+        minimum_cost = sum(min(prices[1].values()) for prices in self._live_prices.values())
 
         # The costs are summed over every group the ranks share but not over pipeline stages, whose
         # budgets are their own: a stage refusing its budget alone would leave the others waiting.
@@ -1489,23 +1498,23 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             ]
 
     def _refresh_candidate_costs(self) -> bool:
-        """Recompute restored candidates' costs from the model's weights, keeping their scores.
+        """Reprice restored candidates with the live prices, keeping their scores.
 
-        Costs depend only on the weights and formats, so a resumed search recomputes them rather
-        than trusting costs saved by an older cost model. Returns whether any cost changed.
+        Costs depend only on the weights and formats, so a resumed search uses the prices
+        _verify_resolved_constraint() took from the model rather than costs an older cost model
+        may have saved. It issues no collectives of its own: saved rows and formats, which may be
+        ordered differently on each rank, only look prices up. Returns whether any cost changed.
         """
-        no_quant_recipe = QuantRecipe(quant_cfg=None)
         changed = False
         # Every saved group, looked up by its saved name as run_search() does: a shared group's
         # first registered member may differ on resume.
         for name, stats in self.candidate_stats.items():
             hparam = get_hparam(self.model, name)
+            if not isinstance(hparam, QuantRecipeHparam) or id(hparam) not in self._live_prices:
+                raise ValueError(f"Saved AutoQuantize group {name} is not searched on resume.")
+            uncompressed_cost, prices = self._live_prices[id(hparam)]
             # Match by config identity, as the resume checks do: a display name may change.
-            choices = {recipe.checkpoint_signature: recipe for recipe in hparam.solver_choices}
-            costs = [
-                hparam.get_cost(choices[_saved_signature(fmt, hparam)]) for fmt in stats["formats"]
-            ]
-            uncompressed_cost = hparam.get_cost(no_quant_recipe)
+            costs = [prices[_saved_signature(fmt, hparam)] for fmt in stats["formats"]]
             if (
                 costs != stats.get("costs")
                 or uncompressed_cost != stats.get("uncompressed_cost")
@@ -1897,8 +1906,9 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             if self.config["verbose"]:
                 print_rank_0("AutoQuantize: Restored from checkpoint, skipping scoring")
             # Solve with costs from the model, not the saved ones, which an older cost model may
-            # have computed. The checkpoint is left as saved: a resume may read it from a read-only
-            # location, and its saved best recipe matches its saved costs.
+            # have computed. The resume does not save the checkpoint: it may be read-only, and its
+            # saved best recipe matches its saved costs (a method that saves after solving, such as
+            # aumann_shapley, then saves the repriced state with its new best recipe).
             if self._refresh_candidate_costs() and self.config["verbose"]:
                 print_rank_0("AutoQuantize: Recomputed the checkpoint's candidate costs")
             return
