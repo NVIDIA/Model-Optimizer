@@ -441,14 +441,16 @@ def _runs_callers_code(obj: Any) -> bool:
 
     Applying an entry, and configuring a quantizer, copies, compares, reads and replaces config
     values and quantizer state, which runs the code of anything within them but plain values,
-    builtin containers and modelopt objects, such as a config or a calibrator: a class or function,
-    an object of the caller's class or of a PyTorch one, such as a tensor, which converting to a
-    number can warn about, running the warning handlers, or of a class with a metaclass of its own,
-    which hashing or reading the class runs, or a builtin wrapper such as a mapping proxy over the
-    caller's mapping. What a modelopt object holds, in its attributes, slots (pydantic's state among
-    them) or items, counts too. What the scan has found clean it keeps by id, and alive so that its
-    id stays unique, until it returns: holding it longer would delay a finalizer that dropping it
-    runs, after the call falls back to the full walk.
+    builtin containers and modelopt's configs: a class or function, an object of the caller's class
+    or of a PyTorch one, such as a tensor, which converting to a number can warn about, running the
+    warning handlers, or of a class with a metaclass of its own, which hashing or reading the class
+    runs, or a builtin wrapper such as a mapping proxy over the caller's mapping. Any other object
+    counts too, modelopt's own among them: a module, which setting it as a quantizer's setting
+    registers as the quantizer's child, changing the paths named_modules lists. What a modelopt
+    config holds, in its attributes and slots (pydantic's state among them), counts too. What the
+    scan has found clean it keeps by id, and alive so that its id stays unique, until it returns:
+    holding it longer would delay a finalizer that dropping it runs, after the call falls back to
+    the full walk.
     """
     stack, seen = [obj], {}
     while stack:
@@ -467,12 +469,10 @@ def _runs_callers_code(obj: Any) -> bool:
             else:
                 stack.extend((obj.start, obj.stop, obj.step) if kind is slice else obj)
         else:
-            names = _modelopt_state_names(kind)
+            names = _modelopt_state_names(kind) if metaclass is _CONFIG_METACLASS else None
             if names is None:
                 return True
             stack.extend(_slot(obj, name) for name in names)
-            if issubclass(kind, (dict, tuple, list, set, frozenset)):
-                stack.append(tuple(obj.items() if issubclass(kind, dict) else obj))
     return False
 
 

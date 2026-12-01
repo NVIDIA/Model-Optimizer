@@ -20,6 +20,7 @@ import importlib.util
 import sys
 import warnings
 import weakref
+from collections import OrderedDict
 from types import MappingProxyType, SimpleNamespace
 
 import numpy as np
@@ -1272,6 +1273,43 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_warning_handler_sha
 
     walked = configured("[0].input_quantizer", "[0].output_quantizer", "[1].weight_quantizer")
     assert configured("0.input_quantizer", trigger, "1.weight_quantizer") == walked
+
+
+@pytest.mark.usefixtures("check_at_the_first_named_entry")
+def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_setting_registers_a_module():
+    """A named entry acts as its wildcard does after an entry's setting is a quantizer the model
+    holds, which setting it on another quantizer registers as that one's child: an entry holding
+    anything but plain values, builtin containers and modelopt's configs walks the model whole."""
+
+    def configured(weight_quantizer, member):
+        model = torch.nn.Sequential(torch.nn.Linear(4, 4))
+        model = mtq.quantize(model, _UNCALIBRATED_INT8_CFG)
+        prior = TensorQuantizer()
+        # Plain hook registries, so that none of the quantizer's state stops the scan.
+        for name, value in list(vars(prior).items()):
+            if type(value) is OrderedDict:
+                vars(prior)[name] = dict(value)
+        # Registered before the weight quantizer, so that named_modules lists it first.
+        children = list(model[0]._modules.items())
+        model[0]._modules.clear()
+        for name, child in children:
+            if name == "weight_quantizer":
+                model[0]._modules["prior"] = prior
+            model[0]._modules[name] = child
+        installed = QuantizerAttributeConfig.model_construct(num_bits=8, backend_extra_args=prior)
+        mtq.set_quantizer_by_cfg(
+            model,
+            [
+                {"quantizer_name": weight_quantizer, "cfg": installed},
+                {"quantizer_name": member, "enable": False},
+            ],
+        )
+        assert model[0].weight_quantizer._modules["backend_extra_args"] is prior
+        assert prior.is_enabled  # named_modules lists it once, as prior
+        return _quantizer_states(model)
+
+    walked = configured("[0].weight_quantizer", "[0].weight_quantizer.backend_extra_args")
+    assert configured("0.weight_quantizer", "0.weight_quantizer.backend_extra_args") == walked
 
 
 @pytest.mark.usefixtures("check_at_the_first_named_entry")
