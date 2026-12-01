@@ -1126,17 +1126,24 @@ def _fsdp2_registration_windows_job(rank, size, case, _cuda_available):
             fully_shard(model.branch[0], mesh=mesh)
         late = model.branch[0].weight
         late_before = late.to_local().clone()
-        failed = False
+        entered = False
+        failure = None
         try:
             with fsdp2_weight_access_and_writeback_context(model.branch, model), torch.no_grad():
+                entered = True
                 model.branch[0].weight.add_(1)
                 if rank == 0:
                     raise RuntimeError("window failed")
-        except RuntimeError:
-            failed = True
+        except RuntimeError as error:
+            failure = str(error)
         outcomes = [None] * size
-        torch.distributed.all_gather_object(outcomes, failed)
-        assert all(outcomes)
+        torch.distributed.all_gather_object(outcomes, (entered, failure))
+        for peer, (entered, failure) in enumerate(outcomes):
+            assert entered
+            expected = (
+                "window failed" if peer == 0 else "FSDP2 weight-access failed on another rank"
+            )
+            assert failure is not None and expected in failure
         assert model.branch[0].weight is late
         torch.testing.assert_close(late.to_local(), late_before, rtol=0, atol=0)
     for name, parameter in originals.items():
