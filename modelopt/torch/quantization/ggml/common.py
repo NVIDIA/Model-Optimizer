@@ -325,14 +325,16 @@ def check_pin_blocks(quantizer, weight: torch.Tensor, *, sharded_blocks: bool) -
     without padding and when the weight is rotated in the same Hadamard blocks.
     """
     shapes, _ = _saved_pins(quantizer)
-    for _, _, block_size in _pin_shapes(shapes, weight):
-        if sharded_blocks and block_size and weight.shape[-1] % block_size:
-            raise ValueError(
-                f"GGML pins can't be loaded at another tensor-parallel size: each rank's "
-                f"{weight.shape[-1]} input columns aren't a multiple of the {block_size}-value "
-                "block. Load the checkpoint at the tensor-parallel size it was saved at."
-            )
     saved = _saved_columns(quantizer, weight) if sharded_blocks else None
+    # Input columns of this rank's shard, and of the saved shard: padded blocks don't reshard.
+    widths = [weight.shape[-1], *([saved] if saved else [])]
+    for _, _, block_size in _pin_shapes(shapes, weight):
+        if sharded_blocks and block_size and any(width % block_size for width in widths):
+            raise ValueError(
+                f"GGML pins can't be loaded at another tensor-parallel size: the shards' input "
+                f"columns ({', '.join(map(str, widths))}) aren't all multiples of the {block_size}-"
+                "value block. Load the checkpoint at the tensor-parallel size it was saved at."
+            )
     block = _rotation_block(quantizer, weight.shape[-1]) if saved else None
     if block and weight.shape[-1] % block:
         # A configured block wider than (or not dividing) this rank's shard can't be applied.

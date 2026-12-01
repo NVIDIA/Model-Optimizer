@@ -68,7 +68,6 @@ from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.moe.experts import SequentialMLP, TEGroupedMLP
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
-from torch.distributed.checkpoint.api import CheckpointException
 
 import modelopt
 import modelopt.torch.opt as mto
@@ -2119,7 +2118,7 @@ def test_shared_expert_checkpoint_from_before_its_registration(dist_workers_size
 # Each GGML reshard the restore rejects, and what its error says.
 _REJECTED = {
     "padded_row_parallel": "can't be loaded at another",
-    "padded_to_aligned": "Global shape mismatch",
+    "padded_to_aligned": "can't be loaded at another",
     "grouped_experts": "can't be loaded at another",
     "grouped_padded_fc2": "can't be loaded at another",
     "grouped_aligned_fc2": "can't be loaded at another",
@@ -2208,12 +2207,6 @@ def _test_ggml_payload_tp_reshard_rejected(tmp_path, case, rank, size):
         seed=SEED,
     )
     target = create_model(load_tp)
-    if case == "padded_to_aligned":
-        # The saved shards hold more blocks than TP=1 asks for; Megatron's shape check rejects it.
-        restore_sharded_modelopt_state([target], tmp_path)
-        with pytest.raises(CheckpointException, match=_REJECTED[case]):
-            load_distributed_checkpoint(tmp_path, target)
-        return
     # A rank whose own pins fit raises too, rather than enter the weight load alone.
     error, match = NotImplementedError if grouped else ValueError, _REJECTED[case]
     with pytest.raises(error if rank == 0 else (error, RuntimeError), match=match):
@@ -2226,13 +2219,31 @@ def _test_ggml_payload_tp_reshard_rejected(tmp_path, case, rank, size):
             restore_like_megatron_lm([target], str(tmp_path))
         else:
             restore_sharded_modelopt_state([target], tmp_path)
-    if case in ("grouped_padded_fc2", "dense_mlm"):
-        # The rejected restore left the target converted, so a retry's restore skips it: even with a
-        # valid checkpoint at this TP size, the weight load then refuses it.
+    if case in ("grouped_padded_fc2", "dense_mlm", "padded_to_aligned"):
+        # The rejected restore left the target converted, so a retry's restore would skip it: even
+        # with a valid checkpoint at this TP size, the retry and a weight load into it raise.
         _save(tmp_path / "valid", _pinned(create_model(load_tp), config))
-        restore_sharded_modelopt_state([target], tmp_path / "valid")
+        with pytest.raises(RuntimeError, match="partly restored"):
+            restore_sharded_modelopt_state([target], tmp_path / "valid")
         with pytest.raises(RuntimeError, match="partly restored"):
             load_distributed_checkpoint(tmp_path / "valid", target)
+        # Marked on one rank only (e.g. a pipeline stage without quantized linears isn't), every
+        # rank refuses before any enters the load, through ModelOpt's restore or Bridge loader.
+        loads = [restore_sharded_modelopt_state]
+        if importlib.util.find_spec("megatron.bridge"):
+            from modelopt.torch.utils.plugins import mbridge
+
+            loads.append(
+                lambda chunks, path: mbridge.load_modelopt_megatron_checkpoint(chunks, path)
+            )
+        for load in loads:
+            fresh = create_model(load_tp)
+            fresh._modelopt_partly_restored = rank == 0
+            with (
+                patch.object(dist_checkpointing, "load", side_effect=AssertionError),
+                pytest.raises(RuntimeError, match="partly restored"),
+            ):
+                load([fresh], str(tmp_path / "valid"))
 
 
 @pytest.mark.parametrize("case", list(_REJECTED))

@@ -211,13 +211,23 @@ def _load_extra_state_from_sharded_checkpoint(
                     post_load_extra_state()
     except BaseException:
         # The model is already converted, so a retry's restore would skip it (as Megatron-Bridge's
-        # and Megatron-LM's do): its modules refuse to plan a load instead (on every rank alike).
-        for module in modules:
+        # and Megatron-LM's do): it and its modules refuse a load instead (see _refuse_partly_restored).
+        for module in [model, *modules]:
             module._modelopt_partly_restored = True
         raise
     finally:
         for module in modules:
             module._modelopt_sharded_extra_state_restore = False
+
+
+def _refuse_partly_restored(models: list[torch.nn.Module]) -> None:
+    """Raise on every rank if a restore into ``models`` failed partway on any rank (stage)."""
+    with dist.fail_together("Whether the model is partly restored"):
+        if any(getattr(m, "_modelopt_partly_restored", False) for c in models for m in c.modules()):
+            raise RuntimeError(
+                "A ModelOpt restore into this model failed after converting it, leaving it partly "
+                "restored: build the model again before restoring or loading."
+            )
 
 
 def restore_sharded_modelopt_state(
@@ -241,6 +251,7 @@ def restore_sharded_modelopt_state(
     """
     if len(model) > 1:
         raise ValueError("sharded_modelopt_state does not support virtual pipeline parallel!")
+    _refuse_partly_restored(model)
 
     modelopt_checkpoint_name = f"{checkpoint_name}/modelopt_state"
 
