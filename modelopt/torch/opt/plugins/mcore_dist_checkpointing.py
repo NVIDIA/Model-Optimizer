@@ -36,6 +36,7 @@ from megatron.core.transformer.module import Float16Module
 import modelopt
 import modelopt.torch.opt as mto
 import modelopt.torch.utils.distributed as dist
+from modelopt.torch.opt.conversion import _validate_modelopt_state
 from modelopt.torch.utils import safe_load
 from modelopt.torch.utils.network import SUPPORTED_WRAPPERS
 
@@ -600,8 +601,8 @@ def restore_sharded_modelopt_state(
             common_modelopt_state = dist_checkpointing.load_common_state_dict(
                 modelopt_checkpoint_name
             )
-
-    modelopt_load_version = common_modelopt_state["modelopt_version"]
+        _validate_modelopt_state(common_modelopt_state)
+        modelopt_load_version = common_modelopt_state["modelopt_version"]
 
     print(f"nvidia-modelopt ckpt/inst version: {modelopt_load_version}/{modelopt.__version__}")
 

@@ -2516,7 +2516,16 @@ def _test_swiglu_rows_into_a_per_tensor_target(tmp_path, rank, size):
         patch.object(dist_checkpointing, "load_common_state_dict", side_effect=OSError("sidecar")),
         patch.object(mcore_dist_checkpointing, "safe_load", side_effect=OSError("sidecar")),
     ]
-    for one_rank in (unseen, unreadable):
+    load_common, decode_common = dist_checkpointing.load_common_state_dict, decode
+
+    def without_version(load):
+        return lambda *a, **kw: {k: v for k, v in load(*a, **kw).items() if k != "modelopt_version"}
+
+    unversioned = [  # decodes, but lacks its version
+        patch.object(dist_checkpointing, "load_common_state_dict", without_version(load_common)),
+        patch.object(mcore_dist_checkpointing, "safe_load", without_version(decode_common)),
+    ]
+    for one_rank in (unseen, unreadable, unversioned):
         fresh = _gpt_model_provider(tp_size=size, hidden_size=512, activation_func="swiglu")
         with ExitStack() as stack:
             for patcher in one_rank if rank == 0 else ():
@@ -2525,7 +2534,10 @@ def _test_swiglu_rows_into_a_per_tensor_target(tmp_path, rank, size):
                 patch.object(dist_checkpointing, "load", side_effect=AssertionError)
             )
             stack.enter_context(
-                pytest.raises((OSError, ValueError, RuntimeError), match=r"others don't|sidecar")
+                pytest.raises(
+                    (OSError, ValueError, RuntimeError),
+                    match=r"others don't|sidecar|modelopt_version",
+                )
             )
             restore_sharded_modelopt_state([fresh], tmp_path)
     # Gate and up rows saved for a linear_fc1 whose extra state isn't ModelOpt's on any replica (so
