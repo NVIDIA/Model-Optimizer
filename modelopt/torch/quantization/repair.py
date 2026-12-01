@@ -75,15 +75,16 @@ def _iq_quantizer(container):
     )
 
 
-def _router_paths(unit):
+def _router_modules(root):
     # A feed-forward gate projection belongs to an expert; routing gates belong
     # directly to an MoE owner. Treat only the latter as frozen routers.
     return {
-        ".".join(filter(None, (path, name)))
-        for path, module in unit.named_modules()
+        child
+        for module in root.modules()
         if any(hasattr(module, attr) for attr in ("experts", "routed_experts"))
         for name in ("router", "gate", "shared_expert_gate", "shared_experts_gate")
-        if name in module._modules
+        if (router := module._modules.get(name)) is not None
+        for child in router.modules()
     }
 
 
@@ -225,13 +226,12 @@ def plan_iq_repair(units, *, root_model=None):
     """
     units = tuple(units)
     plans, seen_quantizers = [], set()
+    roots = (root_model,) if root_model is not None else units
+    routers = {module for root in roots for module in _router_modules(root)}
     for unit in units:
         bindings = []
-        routers = _router_paths(unit)
-        for path, module in unit.named_modules(remove_duplicate=False):
-            eligible = isinstance(module, QuantModule) and not any(
-                path == router or path.startswith(router + ".") for router in routers
-            )
+        for _, module in unit.named_modules(remove_duplicate=False):
+            eligible = isinstance(module, QuantModule) and module not in routers
             containers = module.iter_weight_quantizers_for_calibration() if eligible else ()
             for container in containers:
                 quantizer = _iq_quantizer(container)

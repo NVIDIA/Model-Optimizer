@@ -302,3 +302,18 @@ def test_iq_plan_refuses_an_unsupported_grouped_iq_container(native_iq):
         assert len(plan.bindings[0]) == 1
         assert plan.bindings[0][0].module is model[1]
     assert model[0].weight is original and model[0].weight.requires_grad
+
+
+def test_iq_plan_excludes_root_routers_from_selected_subtrees():
+    model = nn.Module()
+    model.experts = nn.ModuleList([nn.ModuleDict({"gate_proj": nn.Linear(256, 2)})])
+    model.gate = nn.Sequential(nn.Linear(256, 2))
+    mtq.quantize(model, {**_config([_iq("*weight_quantizer", "iq1_s")]), "algorithm": None})
+    expert = model.experts[0]["gate_proj"]
+    assert [
+        binding.module for binding in plan_iq_repair([model], root_model=model).bindings[0]
+    ] == [expert]
+    assert plan_iq_repair([expert], root_model=model).bindings[0][0].module is expert
+    for router in (model.gate, model.gate[0]):
+        with pytest.raises(ValueError, match="no enabled native IQ weights"):
+            plan_iq_repair([router], root_model=model)
