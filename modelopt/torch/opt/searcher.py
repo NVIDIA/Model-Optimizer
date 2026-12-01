@@ -289,6 +289,7 @@ class BaseSearcher(ABC):
 
         print_rank_0(f"Loading searcher state from {checkpoint}...")
         state_dict = safe_load(checkpoint)
+        self._loaded_checkpoint = checkpoint
         if strict:
             assert state_dict.keys() == self.state_dict().keys(), "Keys in checkpoint don't match!"
         for key, default_val in self.default_state_dict.items():
@@ -307,12 +308,25 @@ class BaseSearcher(ABC):
                 "configuration (world size, TP, EP, etc.) across search save and restore sessions."
             )
 
+        # A single process that resumed from the original single-file path (the fallback above)
+        # saves back to it: the per-rank path may not be creatable, e.g. under a file of that name.
+        loaded = getattr(self, "_loaded_checkpoint", None)
+        if loaded is not None and not dist.is_initialized() and not os.path.isfile(checkpoint):
+            checkpoint = loaded
+
         if verbose:
             print(f"Saving searcher state to {checkpoint}...")
         save_dirname, _ = os.path.split(checkpoint)
         if save_dirname:
             os.makedirs(save_dirname, exist_ok=True)
-        safe_save(self.state_dict(), checkpoint)
+        # Write a sibling and replace, so an interrupted or failed save keeps the previous state.
+        partial = f"{checkpoint}.partial{os.getpid()}"
+        try:
+            safe_save(self.state_dict(), partial)
+            os.replace(partial, checkpoint)
+        finally:
+            if os.path.exists(partial):
+                os.remove(partial)
 
 
 class LPS:

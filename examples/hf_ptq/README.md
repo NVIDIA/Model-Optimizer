@@ -625,7 +625,9 @@ A search that resumes on the model recomputes its candidates' costs (keeping the
 saved before ModelOpt 0.50 may count non-gated fused experts at half size, and the finalize rerun,
 which re-solves without the model, warns about it. To refresh such a checkpoint, remove
 `finalize_algorithm`, rerun once so the search resumes on the source model, then restore it and rerun
-to finalize.
+to finalize. Counting the experts in full raises the smallest budget the search can meet, so a
+`constraints.effective_bits` that fit before may now be refused as infeasible: raise it to a feasible
+value for the resume and the finalize run. A new checkpoint does not make the old target feasible.
 
 Gradient and `kl_div` searches can also score their formats in parallel processes, at most one
 *format shard* per searched format. Give every shard the same explicit `--batch_size` and its own

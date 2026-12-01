@@ -15,6 +15,7 @@
 
 import copy
 import io
+import os
 import warnings
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -941,6 +942,16 @@ def test_format_shards_merge_into_the_unsharded_search(tmp_path, monkeypatch, me
         safe_save(state, path)
     with pytest.raises(ValueError, match="num_calib_steps"):
         model_quant.merge_auto_quantize_checkpoints(unlabeled, str(tmp_path / "y.pth"))
+    # Shards that price a group differently, e.g. one saved before a cost fix, are refused.
+    for key, value in (("costs", None), ("weight_size", 1.0)):
+        skewed = safe_load(shards[1])
+        stats = next(iter(skewed["candidate_stats"].values()))
+        stats[key] = [cost / 2 for cost in stats["costs"]] if value is None else value
+        safe_save(skewed, tmp_path / f"skewed_{key}.pth")
+        with pytest.raises(ValueError, match="different costs"):
+            model_quant.merge_auto_quantize_shards(
+                [safe_load(shards[0]), safe_load(tmp_path / f"skewed_{key}.pth")]
+            )
     # A shard resumes its calibration and scores only under the counts that produced them.
     interrupted = safe_load(shards[0])
     interrupted["candidate_stats"] = {}  # as saved between calibration and scoring
@@ -2015,10 +2026,17 @@ def test_auto_quantize_resume_recomputes_costs_saved_by_an_older_cost_model(tmp_
     the current costs, denominator and weight sizes while keeping its scores."""
     checkpoint_path = str(tmp_path / "autoquant_stale_costs.pth")
     budget = {"effective_bits": 6.0}
+    # Custom configs (presets would keep their preset names), so the names below take effect.
+    formats = []
+    for preset in (mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG, mtq.INT8_DEFAULT_CFG):
+        cfg = copy.deepcopy(preset)
+        cfg["quant_cfg"].append({"quantizer_name": "unused_quantizer", "enable": False})
+        formats.append(cfg)
+    old, new = QuantRecipe(formats[0], name="int4_old"), QuantRecipe(formats[0], name="int4_new")
+    assert str(old) != str(new) and old.checkpoint_signature == new.checkpoint_signature
 
     def run(checkpoint, names):
         model = TransformerBlock()
-        formats = [mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG, mtq.INT8_DEFAULT_CFG]
         return mtq.auto_quantize(
             model,
             constraints={"effective_bits": 8.0},
@@ -2041,6 +2059,8 @@ def test_auto_quantize_resume_recomputes_costs_saved_by_an_older_cost_model(tmp_
         stats["uncompressed_cost"] /= 2
         del stats["weight_size"]
     stale["cost_denominator"] = fresh["cost_denominator"] / 2
+    # Saved as a single file without an extension, which a single process resumes from as is.
+    checkpoint_path = str(tmp_path / "search")
     safe_save(stale, checkpoint_path)
 
     with pytest.warns(UserWarning, match="before weight sizes were recorded"):
@@ -2056,6 +2076,8 @@ def test_auto_quantize_resume_recomputes_costs_saved_by_an_older_cost_model(tmp_
         assert stats["weight_size"] == fresh["candidate_stats"][name]["weight_size"]
         assert stats["raw_scores"] == stale["candidate_stats"][name]["raw_scores"]
     assert resumed["cost_denominator"] == pytest.approx(fresh["cost_denominator"])
+    assert os.path.isfile(checkpoint_path)  # updated in place, not replaced by a directory
+    assert not [p for p in os.listdir(tmp_path) if ".partial" in p]
     saved = safe_load(checkpoint_path)
     assert saved["cost_denominator"] == pytest.approx(fresh["cost_denominator"])
     with warnings.catch_warnings():

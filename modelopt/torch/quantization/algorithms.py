@@ -1496,10 +1496,10 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         """
         no_quant_recipe = QuantRecipe(quant_cfg=None)
         changed = False
-        for name, hparam in named_hparams(self.model, unique=True):
-            if not isinstance(hparam, QuantRecipeHparam) or name not in self.candidate_stats:
-                continue
-            stats = self.candidate_stats[name]
+        # Every saved group, looked up by its saved name as run_search() does: a shared group's
+        # first registered member may differ on resume.
+        for name, stats in self.candidate_stats.items():
+            hparam = get_hparam(self.model, name)
             # Match by config identity, as the resume checks do: a display name may change.
             choices = {recipe.checkpoint_signature: recipe for recipe in hparam.solver_choices}
             costs = [
