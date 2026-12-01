@@ -1262,7 +1262,7 @@ def _test_refused_on_one_rank_raises_on_every_rank(rank, size, fault, directory)
                 num_calib_steps=1,
                 num_score_steps=1,
                 method=method,
-                disabled_layers=None if options else ["*linear1*"],
+                disabled_layers=None if fault == "format_shard" else ["*linear1*"],
                 **options,
             )
     finally:

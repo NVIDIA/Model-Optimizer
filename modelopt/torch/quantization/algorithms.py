@@ -2249,7 +2249,7 @@ class _AutoQuantizeCandidateReplayScoringSession(_AutoQuantizeBackwardScoringSes
         return output_diffs
 
     # This rank's non-finite output gradients, held for the next step's batch check (_batches) or,
-    # after the last step, the search's end (__exit__).
+    # after the last step, the scoring's end (__exit__).
     _nonfinite_gradients: str | None = None
 
     def raise_nonfinite(self) -> None:
