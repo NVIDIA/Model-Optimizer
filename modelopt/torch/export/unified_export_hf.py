@@ -84,6 +84,7 @@ except ImportError:  # transformers without the layer type renames has nothing t
 
 from modelopt.torch.opt.conversion import ModeloptStateManager, modelopt_state
 from modelopt.torch.opt.plugins.huggingface import _MODELOPT_STATE_SAVE_NAME
+from modelopt.torch.opt.session import ModelOptSession
 from modelopt.torch.quantization import set_quantizer_by_cfg_context
 from modelopt.torch.quantization.algorithms import (
     _linear_attn_ba_group_key,
@@ -1751,12 +1752,18 @@ def export_speculative_decoding(
     model: torch.nn.Module,
     dtype: torch.dtype | None = None,
     export_dir: Path | str = tempfile.gettempdir(),
+    *,
+    modelopt_session: ModelOptSession | None = None,
 ) -> None:
-    """Export speculative decoding HuggingFace model checkpoint."""
+    """Export speculative decoding HuggingFace model checkpoint.
+
+    ``modelopt_session`` is the workflow's :class:`~modelopt.torch.opt.ModelOptSession`.
+    """
+    modelopt_session = ModelOptSession.resolve(modelopt_session, model)
     assert has_spec_opt(model), "Model is not optimized for speculative decoding."
 
     exporter: SpeculativeDecodingExporter = model.get_exporter()
-    exporter.export(export_dir, dtype)
+    exporter.export(export_dir, dtype, modelopt_session=modelopt_session)
 
 
 def _write_hf_export_config(
@@ -2163,6 +2170,8 @@ def export_hf_checkpoint(
     components: list[str] | None = None,
     extra_state_dict: dict[str, torch.Tensor] | None = None,
     max_shard_size: int | str = "10GB",
+    *,
+    modelopt_session: ModelOptSession | None = None,
     **kwargs,
 ):
     """Export quantized HuggingFace model checkpoint (transformers or diffusers).
@@ -2186,6 +2195,7 @@ def export_hf_checkpoint(
             to export. If None, all components are exported.
         extra_state_dict: Extra state dictionary to add to the exported model.
         max_shard_size: Maximum size of each safetensors shard file. Defaults to "10GB".
+        modelopt_session: The workflow's :class:`~modelopt.torch.opt.ModelOptSession`.
         **kwargs: Runtime-specific post-processing options forwarded to
             :func:`_postprocess_safetensors` for diffusion model exports.
             See its docstring for supported keys. Diffusion exports also accept
@@ -2195,6 +2205,7 @@ def export_hf_checkpoint(
             runtime compatibility; other diffusion components omit them.
             Transformers components always retain them for KV-cache scales.
     """
+    modelopt_session = ModelOptSession.resolve(modelopt_session, model)
     # Weights the model never loaded (MTP head, auxiliary tower, ...) are copied straight from the
     # source so the exported checkpoint is the complete model. Merged here, ahead of the path
     # dispatch, so the gather and no-gather writers behave identically. An explicit extra_state_dict

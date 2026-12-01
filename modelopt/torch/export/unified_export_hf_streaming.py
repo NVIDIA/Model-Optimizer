@@ -34,6 +34,7 @@ from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 
 from modelopt.torch.models import hf_model_type
+from modelopt.torch.opt.session import ModelOptSession
 from modelopt.torch.quantization.utils.core_utils import (
     _get_fsdp2_mesh,
     enable_weight_access_and_writeback,
@@ -533,7 +534,12 @@ def _assert_fsdp2_owns_every_mesh_dim(model: nn.Module) -> None:
 
 
 def collect_export_tensors(
-    model: nn.Module, dtype: torch.dtype, is_modelopt_qlora: bool, *, owner: str
+    model: nn.Module,
+    dtype: torch.dtype,
+    is_modelopt_qlora: bool,
+    *,
+    owner: str,
+    modelopt_session: ModelOptSession | None = None,
 ) -> list[tuple[str, torch.Tensor]]:
     """Pack each export unit and return this rank's ``(key, CPU tensor)`` pairs.
 
@@ -544,7 +550,10 @@ def collect_export_tensors(
 
     All the gathers finish before this returns, so the caller can write or postprocess without
     stalling anyone. Returning a list rather than a generator is what guarantees that.
+
+    ``modelopt_session`` is the workflow's :class:`~modelopt.torch.opt.ModelOptSession`.
     """
+    modelopt_session = ModelOptSession.resolve(modelopt_session, model)
     # Deferred: modelopt.torch.quantization imports modelopt.torch.export, so importing the
     # per-model PTQ module at module scope here would risk an import cycle.
     from modelopt.torch.models.step3p5.modeling_ptq import _reconstruct_fused_moe_linear

@@ -36,6 +36,7 @@ from tqdm import tqdm
 from modelopt.torch.models import list_all_possible
 from modelopt.torch.opt.config import ModeloptBaseConfig
 from modelopt.torch.opt.searcher import ForwardLoop
+from modelopt.torch.opt.session import ModelOptSession
 from modelopt.torch.quantization.utils.layerwise_calib import (
     LayerActivationCollector,
     _CheckpointState,
@@ -2443,6 +2444,8 @@ def layerwise_calibrate(
     model: nn.Module,
     forward_loop: ForwardLoop,
     calib_func: Callable,
+    *,
+    modelopt_session: ModelOptSession | None = None,
     **calib_kwargs,
 ):
     """Layerwise calibration - a layer-by-layer calibration algorithm.
@@ -2454,8 +2457,10 @@ def layerwise_calibrate(
     Every knob arrives through ``calib_kwargs`` from
     :class:`LayerwiseConfig <modelopt.torch.quantization.config.LayerwiseConfig>`, which
     documents them; ``export_dir`` additionally leaves the model in export form, so it
-    must not be used for inference afterwards.
+    must not be used for inference afterwards. ``modelopt_session`` is the workflow's
+    :class:`~modelopt.torch.opt.ModelOptSession`.
     """
+    modelopt_session = ModelOptSession.resolve(modelopt_session, model)
     checkpoint_dir = calib_kwargs.pop("checkpoint_dir", None)
     export_dir = calib_kwargs.pop("export_dir", None)
     qdq_from_prev = calib_kwargs.pop("get_qdq_activations_from_prev_layer", True)
