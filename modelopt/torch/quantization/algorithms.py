@@ -25,7 +25,7 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack, nullcontext
-from typing import Any
+from typing import Any, cast
 
 import regex as re
 import torch
@@ -51,13 +51,20 @@ from ._auto_quantize_cost import (
     _get_module_weight_numel,
     get_auto_quantize_cost_model,
     normalize_auto_quantize_constraints,
+    per_weight_searched_weights,
 )
 from .config import LayerwiseConfig, QuantizeConfig, QuantizerAttributeConfig, QuantizerCfgEntry
 from .conversion import set_quantizer_by_cfg
 from .ggml import GGML_FORMAT_REGISTRY
 from .ggml.common import PIN_OVERRIDES_WEIGHT, drop_search_scales
-from .nn import QuantLinearConvBase, QuantModule, SequentialQuantizer, TensorQuantizer
-from .utils import is_quantized_linear
+from .nn import (
+    QuantLinearConvBase,
+    QuantModule,
+    QuantModuleRegistry,
+    SequentialQuantizer,
+    TensorQuantizer,
+)
+from .utils import is_quantized_linear, quantizer_attr_names, weight_attr_names
 
 
 def _is_hf_quant_fused_experts_module(module: nn.Module) -> bool:
@@ -113,7 +120,30 @@ def _get_quantizer_attrs(module: nn.Module) -> tuple[str, ...]:
         except ImportError:
             return _FUSED_EXPERTS_QUANTIZER_ATTRS
         return _get_fused_experts_quantizer_attr_names(module)
+    if per_weight_attrs := _per_weight_quantizer_attrs(module):
+        return per_weight_attrs
     return _STD_QUANTIZER_ATTRS
+
+
+def _per_weight_quantizer_attrs(module: nn.Module) -> tuple[str, ...]:
+    """Return the quantizers of every quantized weight of an opted-in module, e.g. ``w1_*``.
+
+    One search choice sets them all. The search swaps them by attribute, so the module must look
+    them up by name whenever it runs, and set them up as plain ``TensorQuantizer`` s (a list config
+    gives a quantizer its stages). Its wrapper must be registered before AutoQuantize runs, as
+    wrappers are on import: the model is handed back unconverted on a refusal only when one is.
+    """
+    if not getattr(module, "_auto_quantize_per_weight_quantizers", False):
+        return ()
+    attrs = []
+    for name in per_weight_searched_weights(module):
+        names = quantizer_attr_names(name)
+        attrs.extend(
+            attr
+            for attr in (names.input_quantizer, names.weight_quantizer, names.output_quantizer)
+            if isinstance(getattr(module, attr, None), TensorQuantizer | SequentialQuantizer)
+        )
+    return tuple(attrs)
 
 
 def _make_fresh_quantizer_for_attr(module: nn.Module, attr_name: str) -> nn.Module:
@@ -199,6 +229,178 @@ def _iter_tensor_quantizers(module: nn.Module):
     elif isinstance(module, nn.ModuleList | SequentialQuantizer):
         for child in module:
             yield from _iter_tensor_quantizers(child)
+
+
+def _has_per_weight_modules(model: nn.Module) -> bool:
+    """Whether a module of ``model`` is, or converts to, one opted into per-weight search."""
+    return any(
+        getattr(module, "_auto_quantize_per_weight_quantizers", False)
+        # A converted module answers for itself; looking its class up again would derive a
+        # dynamic class from a dynamic class.
+        or (
+            not isinstance(module, QuantModule)
+            and getattr(
+                QuantModuleRegistry.get(type(module)), "_auto_quantize_per_weight_quantizers", False
+            )
+        )
+        for module in model.modules()
+    )
+
+
+def _quantizer_compression(quantizer: TensorQuantizer) -> float:
+    """The compression one enabled weight quantizer's format stores its weight at."""
+    effective_bits = getattr(quantizer, "_effective_bits", None)
+    num_bits = quantizer.num_bits
+    if effective_bits is not None:
+        return effective_bits / 16
+    if isinstance(num_bits, tuple):
+        return (sum(num_bits) + 1) / 16
+    if isinstance(num_bits, int):
+        return num_bits / 16
+    raise ValueError(f"Cannot infer AutoQuantize cost from num_bits={num_bits!r}.")
+
+
+def _per_weight_compression(
+    recipe: "QuantRecipe", quantizers: dict[str, nn.Module], module: nn.Module
+) -> float:
+    """The compression a candidate resolves an opted-in module's weights to, or 1.0 if none.
+
+    The module is one group at one format, so each weight, with its input and output, must be
+    quantized alike; the cost is the narrowest weight stage's, as recipes are costed.
+    """
+    # Per weight, its enabled quantizer stages by role; a role whose quantizers are all disabled,
+    # or that the weight lacks (e.g. an output quantizer), leaves it unquantized alike.
+    projections: dict[str, dict[str, list[TensorQuantizer]]] = {}
+    for attr, value in quantizers.items():
+        for role in ("input_quantizer", "weight_quantizer", "output_quantizer"):
+            if attr.endswith(role):
+                projection = projections.setdefault(attr.removesuffix(role), {})
+                if enabled := [q for q in _iter_tensor_quantizers(value) if q.is_enabled]:
+                    projection[role] = enabled
+    # Every property a config sets (signedness, range, calibrator, ...), not only those costed.
+    formats = {
+        tuple(
+            (
+                role,
+                tuple(
+                    repr(sorted(q.get_modelopt_state(properties_only=True).items()))
+                    for q in enabled
+                ),
+            )
+            for role, enabled in sorted(projection.items())
+        )
+        for projection in projections.values()
+    }
+    if len(formats) > 1:
+        raise ValueError(
+            f"AutoQuantize candidate {recipe} quantizes the weights of {type(module).__name__}, "
+            "or their inputs or outputs, in different formats; configure all of them alike."
+        )
+    enabled = next(iter(projections.values()), {}).get("weight_quantizer", [])
+    if not enabled:
+        return 1.0
+    # The recipe's effective bits override its formats' own, which a named format may lack.
+    if (effective_bits := recipe.config.effective_bits) is not None:
+        return effective_bits / 16
+    return min(map(_quantizer_compression, enabled))
+
+
+def _cfg_to_dict(v):
+    if isinstance(v, mtq_config.QuantizerAttributeConfig):
+        return {
+            "num_bits": v.num_bits,
+            **v.model_dump(exclude_defaults=True),
+        }
+    if isinstance(v, list):
+        return [_cfg_to_dict(c) for c in v]
+    return v
+
+
+def _stage_count(*quant_cfgs) -> int:
+    """The most stages any list config in ``quant_cfgs`` gives a quantizer (one without any)."""
+    return max(
+        [
+            len(rule["cfg"])
+            for quant_cfg in quant_cfgs
+            for rule in mtq_config.normalize_quant_cfg_list(quant_cfg)
+            if isinstance(rule["cfg"], list)
+        ],
+        default=1,
+    )
+
+
+def _per_weight_quantizers(
+    recipe: "QuantRecipe", module: nn.Module, name: str | None = None
+) -> dict[str, nn.Module]:
+    """``module``'s searched quantizers as ``recipe`` sets them, fresh, as replay sets them."""
+    settings = _per_weight_settings(recipe, _get_quantizer_attrs(module), module, name)
+    fresh = nn.ModuleDict({attr: _make_fresh_quantizer_for_attr(module, attr) for attr in settings})
+    set_quantizer_by_cfg(
+        fresh,
+        [
+            {
+                "quantizer_name": _literal(attr),
+                "enable": enable,
+                **({} if cfg is None else {"cfg": cfg}),
+            }
+            for attr, (cfg, enable) in settings.items()
+        ],
+    )
+    return dict(fresh)
+
+
+def _per_weight_settings(
+    recipe: "QuantRecipe",
+    attrs: Sequence[str],
+    module: nn.Module | None = None,
+    name: str | None = None,
+) -> dict[str, tuple[Any, bool]]:
+    """Each quantizer's ``(cfg, enable)`` under ``recipe``: its last rule by module-relative name.
+
+    Exact on a fresh quantizer when at most one rule configures it and its last rule is that
+    config or a disable. Given the ``module`` (at search time), refuse other rule forms (#3508);
+    without it (on replay), skip ``parent_class`` rules, which the search refused if they applied.
+    Given the module's ``name``, as for a fixed baseline, which applies model-wide, rules also
+    match the quantizers' full names.
+    """
+    rules = mtq_config.normalize_quant_cfg_list(recipe.config.quant_cfg)
+    stages = range(_stage_count(rules))
+    settings = {}
+    for attr in attrs:
+        last = None
+        configs = 0
+        names = (attr,) if name is None else (attr, f"{name}.{attr}")
+        for rule in rules:
+            pattern = rule["quantizer_name"]
+            if any(fnmatch.fnmatch(n, pattern) for n in names):
+                if (parent_class := rule.get("parent_class")) is not None:
+                    # E.g. presets' default disables for normalization layers.
+                    if module is None or not isinstance(module, QuantModuleRegistry[parent_class]):
+                        continue
+                    problem = f"applies a parent_class rule to {attr}"
+                    break
+                configs += rule["cfg"] is not None
+                last = rule
+            elif any(fnmatch.fnmatch(f"{n}.{stage}", pattern) for n in names for stage in stages):
+                problem = f"has a rule for the stages of {attr}"
+                break
+        else:
+            if last is None:
+                problem = f"has no rule for {attr}"
+            elif configs > 1:
+                problem = f"configures {attr} with more than one rule"
+            elif last["cfg"] is None and last["enable"]:
+                problem = f"enables {attr} without a config as its last rule"
+            else:
+                settings[attr] = (last["cfg"], last["enable"])
+                continue
+        owner = "" if module is None else f" of {type(module).__name__}"
+        raise ValueError(
+            f"AutoQuantize candidate {recipe} {problem}{owner}. Per-weight modules are searched with "
+            "rules that set each quantizer by its module-relative name, with one config at most "
+            "and the last rule that config or a disable."
+        )
+    return settings
 
 
 def _rewritten_weight(recipe: "QuantRecipe", name: str, module: nn.Module, attr: str, quantizer):
@@ -349,18 +551,7 @@ def _fixed_module_weight_compression(
     if effective_bits_override is not None:
         return effective_bits_override / 16
 
-    compressions = []
-    for quantizer in weight_quantizers:
-        effective_bits = getattr(quantizer, "_effective_bits", None)
-        num_bits = quantizer.num_bits
-        if effective_bits is not None:
-            compressions.append(effective_bits / 16)
-        elif isinstance(num_bits, tuple):
-            compressions.append((sum(num_bits) + 1) / 16)
-        elif isinstance(num_bits, int):
-            compressions.append(num_bits / 16)
-        else:
-            raise ValueError(f"Cannot infer AutoQuantize cost from num_bits={num_bits!r}.")
+    compressions = [_quantizer_compression(quantizer) for quantizer in weight_quantizers]
 
     if any(abs(value - compressions[0]) > 1e-12 for value in compressions[1:]):
         raise ValueError(
@@ -589,12 +780,21 @@ class QuantRecipeHparam(Hparam):
             name: tuple(_get_replay_quantizer_attr(attr) for attr in _get_quantizer_attrs(module))
             for module, name in zip(quant_modules or [], self.quant_module_names)
         }
+        # Their candidates are checked and replayed by _per_weight_settings.
+        self._per_weight_module_names = [
+            name
+            for module, name in zip(quant_modules or [], self.quant_module_names)
+            if getattr(module, "_auto_quantize_per_weight_quantizers", False)
+        ]
         assert cost_weight >= 0.0, "cost_weight must be non-negative."
         self.cost_weight = cost_weight
         self.allow_no_quant = allow_no_quant
         self.is_fixed = fixed_recipe is not None
         # A format shard scores only its own formats; None scores every choice.
         self._scored_recipes: set | None = None
+        self._ladder: list[QuantRecipe] | None = None
+        # Resolved before calibration, which rewrites quantizer layouts (e.g. block axes).
+        self._per_weight_compressions: dict[tuple[QuantRecipe, nn.Module], float] = {}
 
         # Module hashes depend on object identity, so sets can produce different orders per rank.
         self.quant_modules = list(dict.fromkeys(quant_modules or []))
@@ -624,26 +824,54 @@ class QuantRecipeHparam(Hparam):
         calibration_recipes = sorted({*self.choices, no_quant_recipe})
         self._all_quantizer_choices = {quant_recipe: {} for quant_recipe in calibration_recipes}
 
+        module_names = dict(zip(map(id, quant_modules or []), self.quant_module_names))
         quant_recipe: QuantRecipe
         for quant_recipe in calibration_recipes:
             for quant_module in self.quant_modules:
                 attr_names = _get_quantizer_attrs(quant_module)
-                if quant_recipe == fixed_recipe:
-                    self._all_quantizer_choices[quant_recipe][quant_module] = fixed_quantizers[
-                        quant_module
-                    ]
+                per_weight = getattr(quant_module, "_auto_quantize_per_weight_quantizers", False)
+                # A fixed baseline is a recipe like any other for a per-weight module, applied and
+                # replayed through the same settings.
+                if quant_recipe == fixed_recipe and not per_weight:
+                    quantizers = fixed_quantizers[quant_module]
+                    self._all_quantizer_choices[quant_recipe][quant_module] = quantizers
                     continue
-                for attr_name in attr_names:
-                    setattr(
-                        quant_module,
-                        attr_name,
-                        _make_fresh_quantizer_for_attr(quant_module, attr_name),
-                    )
-
-                set_quantizer_by_cfg(quant_module, quant_recipe.config.quant_cfg)
-                self._all_quantizer_choices[quant_recipe][quant_module] = {
+                if per_weight:
+                    # Not set_quantizer_by_cfg on the module: its submodules have groups of their own.
+                    # A fixed baseline applies model-wide, so its rules also match full names.
+                    full = module_names[id(quant_module)] if quant_recipe == fixed_recipe else None
+                    for attr, quantizer in _per_weight_quantizers(
+                        quant_recipe, quant_module, full
+                    ).items():
+                        setattr(quant_module, attr, quantizer)
+                else:
+                    for attr_name in attr_names:
+                        setattr(
+                            quant_module,
+                            attr_name,
+                            _make_fresh_quantizer_for_attr(quant_module, attr_name),
+                        )
+                    set_quantizer_by_cfg(quant_module, quant_recipe.config.quant_cfg)
+                quantizers = {
                     attr_name: getattr(quant_module, attr_name) for attr_name in attr_names
                 }
+                if per_weight:
+                    compression = _per_weight_compression(quant_recipe, quantizers, quant_module)
+                    self._per_weight_compressions[quant_recipe, quant_module] = compression
+                # A baseline may leave them unquantized on purpose; a candidate, by its patterns.
+                if (
+                    per_weight
+                    and compression == 1.0
+                    and not quant_recipe.is_no_quant
+                    and quant_recipe != fixed_recipe
+                ):
+                    warnings.warn(
+                        f"AutoQuantize candidate {quant_recipe} leaves the weights of "
+                        f"{type(quant_module).__name__} unquantized: its rules match none of the "
+                        "module's quantizer names. Rules are matched against module-relative "
+                        "names, e.g. w1_weight_quantizer, not full paths."
+                    )
+                self._all_quantizer_choices[quant_recipe][quant_module] = quantizers
 
         self.active = self.original
 
@@ -709,6 +937,23 @@ class QuantRecipeHparam(Hparam):
             if self._scored_recipes is None or recipe in self._scored_recipes:
                 recipes.append(recipe)
         return recipes
+
+    @property
+    def _cost_ladder(self) -> list[QuantRecipe]:
+        """Choices from the lowest to the highest resolved cost, stable over nominal order.
+
+        Computed once, at the same point on every rank: the cost reduces over process groups.
+        """
+        if self._ladder is None and not self._per_weight_module_names:
+            # Nominal order, as choices are sorted: no reduction over process groups needed.
+            self._ladder = list(cast("list[QuantRecipe]", self.choices))
+        if self._ladder is None:
+            # Unweighted, so a group excluded from the budget keeps its real lowest format.
+            self._ladder = sorted(
+                cast("list[QuantRecipe]", self.choices),
+                key=lambda recipe: self.get_cost(recipe, cost_weight=1.0),
+            )
+        return self._ladder
 
     @property
     def solver_choices(self) -> list[QuantRecipe]:
@@ -790,10 +1035,11 @@ class QuantRecipeHparam(Hparam):
             weight_size = (
                 _AutoQuantizeBaseSearcher._get_total_weight_size([quant_module]) * cost_weight
             )
+            compression = self._resolved_compression(recipe, quant_module)
             parallel_state = getattr(quant_module, "parallel_state", None)
 
             if parallel_state is None:
-                cost += weight_size * recipe.compression
+                cost += weight_size * compression
                 continue
 
             weight_size = DistributedProcessGroup.get_dist_syncd_obj(
@@ -811,9 +1057,15 @@ class QuantRecipeHparam(Hparam):
                 [parallel_state.data_parallel_group],
                 lambda a: a[0],
             )
-            cost += weight_size * recipe.compression
+            cost += weight_size * compression
 
         return cost
+
+    def _resolved_compression(self, recipe: QuantRecipe, quant_module: nn.Module) -> float:
+        """The recipe's compression, or what it resolves a per-weight module's weights to."""
+        if not getattr(quant_module, "_auto_quantize_per_weight_quantizers", False):
+            return recipe.compression
+        return self._per_weight_compressions[recipe, quant_module]
 
     @property
     def attrs(self) -> list[str]:
@@ -1017,11 +1269,13 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             module, QuantModule
         ):
             return True
-        # Fused MoE experts: a single ``QuantModule`` that owns N per-expert
-        # weight quantizers in an ``nn.ModuleList`` plus shared input quantizers.
-        # All N experts in a layer share one search dimension (one recipe per
-        # fused module).
-        return _is_hf_quant_fused_experts_module(module) and isinstance(module, QuantModule)
+        # Fused MoE experts (N per-expert weight quantizers in an ``nn.ModuleList``) and modules
+        # with per-weight quantizers (e.g. BMM experts): one search dimension per module.
+        if not isinstance(module, QuantModule):
+            return False
+        return _is_hf_quant_fused_experts_module(module) or bool(
+            _per_weight_quantizer_attrs(module)
+        )
 
     @staticmethod
     def _get_search_recipes(quantization_formats):
@@ -1193,8 +1447,13 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             )
 
         compressions = [
-            _fixed_module_weight_compression(module, fixed_recipe.config.effective_bits)
-            for module in quant_modules
+            # Per-weight modules at the format their weights resolve to, as when searched.
+            _per_weight_compression(
+                fixed_recipe, _per_weight_quantizers(fixed_recipe, module, name), module
+            )
+            if getattr(module, "_auto_quantize_per_weight_quantizers", False)
+            else _fixed_module_weight_compression(module, fixed_recipe.config.effective_bits)
+            for module, name in zip(quant_modules, quant_module_names)
         ]
         if any(abs(value - compressions[0]) > 1e-12 for value in compressions[1:]):
             raise ValueError(
@@ -1204,6 +1463,9 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             )
 
         compression = compressions[0]
+        per_weight = all(_per_weight_quantizer_attrs(module) for module in quant_modules)
+        if per_weight:  # its settings, inputs too, whatever its weights cost
+            return fixed_recipe
         if abs(compression - 1.0) <= 1e-12:
             return QuantRecipe(quant_cfg=None)
         if abs(compression - fixed_recipe.compression) > 1e-12:
@@ -1239,7 +1501,29 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         for name, module in model.named_modules():
             if not self._is_auto_quantize_module(module):
                 continue
-
+            if attrs := _per_weight_quantizer_attrs(module):
+                if not name:
+                    raise ValueError(
+                        f"AutoQuantize cannot search {type(module).__name__} as the root module; "
+                        "wrap it in a parent module, e.g. torch.nn.Sequential(module)."
+                    )
+                # The search swaps these handles for fresh plain ones and replay configures them
+                # by name, so each quantized weight needs its own plain handles.
+                handles = [getattr(module, attr) for attr in attrs]
+                if (
+                    len({id(handle) for handle in handles}) < len(handles)
+                    or any(
+                        type(quantizer) not in (TensorQuantizer, SequentialQuantizer)
+                        for handle in handles
+                        for quantizer in (handle, *_iter_tensor_quantizers(handle))
+                    )
+                    or per_weight_searched_weights(module) != list(weight_attr_names(module))
+                ):
+                    raise ValueError(
+                        f"AutoQuantize searches {name} ({type(module).__name__}) per weight only "
+                        "with one plain, unshared TensorQuantizer or SequentialQuantizer handle "
+                        "per quantizer of every quantized weight."
+                    )
             # Skip layers that match disabled_layers patterns
             disabled = False
             for pattern in disabled_layers:
@@ -1398,7 +1682,8 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                 continue
 
             formats, raw_scores, scores, costs = [], [], [], []
-            for recipe in hparam.solver_choices:
+            solver_choices = hparam.solver_choices
+            for recipe in (recipe for recipe in hparam._cost_ladder if recipe in solver_choices):
                 formats.append(recipe)
                 # A format shard leaves other shards' formats unscored; their merge fills them.
                 scored = self._scores_recipe(hparam, recipe)
@@ -1412,6 +1697,7 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             self.candidate_stats[name]["costs"] = costs
             self.candidate_stats[name]["module_names"] = hparam.quant_module_names
             self.candidate_stats[name]["quantizer_attrs"] = hparam.quant_module_replay_attrs
+            self.candidate_stats[name]["per_weight_modules"] = hparam._per_weight_module_names
             self.candidate_stats[name]["cost_weight"] = hparam.cost_weight
             self.candidate_stats[name]["allow_no_quant"] = hparam.allow_no_quant
             self.candidate_stats[name]["is_fixed"] = hparam.is_fixed
@@ -1619,7 +1905,10 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                 ),
             }
         )
-        self._verify_constraint(search_recipes)
+        # Opted-in modules are priced at the formats their quantizers resolve to, which the nominal
+        # check cannot see; the resolved check below covers every group.
+        if not _has_per_weight_modules(self.model):
+            self._verify_constraint(search_recipes)
         self._cost_model = cost_model
         self.insert_hparams_after_merge_rules(
             self.model,
@@ -2493,8 +2782,8 @@ class AutoQuantizeKLDivSearcher(_AutoQuantizeBaseSearcher):
         level = self.config["context_quant_level"]
         if level is None:
             return QuantRecipe(quant_cfg=None)
-        # choices are sorted by compression, so they run from lowest bits up to no-quant.
-        quantized = [recipe for recipe in hparam.choices if not recipe.is_no_quant]
+        # The ladder runs from the lowest resolved cost up to no-quant.
+        quantized = [recipe for recipe in hparam._cost_ladder if not recipe.is_no_quant]
         return quantized[min(0 if level == "lowest" else level, len(quantized) - 1)]
 
     def _shared_calibration_recipes(self, quant_recipe_hparams) -> set:
@@ -2722,16 +3011,6 @@ def get_auto_quantize_config(search_state, constraints=None, verbose=False, algo
     else:
         best_recipe = search_state["best"]["recipe"]
 
-    def _cfg_to_dict(v):
-        if isinstance(v, mtq_config.QuantizerAttributeConfig):
-            return {
-                "num_bits": v.num_bits,
-                **v.model_dump(exclude_defaults=True),
-            }
-        if isinstance(v, list):
-            return [_cfg_to_dict(c) for c in v]
-        return v
-
     fixed_quantization_config = search_state.get("fixed_quantization_config")
     quant_cfg: list[dict] = (
         copy.deepcopy(fixed_quantization_config["quant_cfg"])
@@ -2748,20 +3027,63 @@ def get_auto_quantize_config(search_state, constraints=None, verbose=False, algo
         *_FUSED_EXPERTS_REPLAY_QUANTIZER_ATTRS,
         *_NON_GATED_FUSED_EXPERTS_REPLAY_QUANTIZER_ATTRS,
     )
+    # Per-weight modules' quantizers, which a dense quantizer must not take a rule for by suffix.
+    per_weight_names = [
+        f"{module_name}.{attr}"
+        for stat in search_state["candidate_stats"].values()
+        for module_name in stat.get("per_weight_modules", ())
+        for attr in _get_replay_quantizer_attrs(stat, module_name)
+    ]
+    # Their quantizers' module-relative names, which dense modules' rules must not take as theirs.
+    named_attrs = sorted(
+        {
+            attr
+            for stat in search_state["candidate_stats"].values()
+            for module_name in stat.get("per_weight_modules", ())
+            for attr in _get_replay_quantizer_attrs(stat, module_name)
+        }
+    )
     # Track global (non per-module) recipe entries.  Last recipe wins for each pattern.
     global_entries: dict[str, dict] = {}
 
     for hparam_name, recipe in best_recipe.items():
         candidate_stat = search_state["candidate_stats"][hparam_name]
-        if candidate_stat.get("is_fixed", False):
-            continue
-        if recipe == QuantRecipe(quant_cfg=None):
-            continue
         module_names = candidate_stat["module_names"]
+        per_weight_modules = set(candidate_stat.get("per_weight_modules", ()))
+        only_per_weight = per_weight_modules == set(module_names)
         for module_name in module_names:
+            if module_name in per_weight_modules:
+                # Searched or fixed, after every global rule and from a fresh quantizer, as the
+                # search applied the recipe: no other rule reaches these quantizers.
+                attrs = _get_replay_quantizer_attrs(candidate_stat, module_name)
+                fresh = _cfg_to_dict(mtq_config.QuantizerAttributeConfig())
+                fixed_name = module_name if candidate_stat.get("is_fixed", False) else None
+                settings = _per_weight_settings(recipe, attrs, name=fixed_name)
+                for attr, (cfg, enable) in settings.items():
+                    name = _literal(f"{module_name}.{attr}")
+                    # A new quantizer object, so no earlier rule's state (e.g. a constant amax)
+                    # remains: set_quantizer_by_cfg swaps the object when a config changes its
+                    # kind, single or sequential, and reuses it otherwise.
+                    per_module_entries.extend(
+                        {"quantizer_name": name, "cfg": reset, "enable": True}
+                        for reset in (fresh, [fresh], fresh)
+                    )
+                    setting: dict[str, Any] = {"quantizer_name": name, "enable": enable}
+                    if cfg is not None:
+                        setting["cfg"] = _cfg_to_dict(cfg)
+                    per_module_entries.append(setting)
+        if candidate_stat.get("is_fixed", False) or recipe == QuantRecipe(quant_cfg=None):
+            continue
+        for module_name in module_names:
+            if module_name in per_weight_modules:
+                continue
             for quantizer_attr in _get_replay_quantizer_attrs(candidate_stat, module_name):
                 matched_cfg, matched_enable = _match_quantizer_cfg(
-                    recipe.config.quant_cfg, quantizer_attr
+                    recipe.config.quant_cfg,
+                    quantizer_attr,
+                    named_attrs,
+                    f"{module_name}.{quantizer_attr}",
+                    per_weight_names,
                 )
                 if matched_enable is not None:
                     entry: dict[str, Any] = {
@@ -2772,6 +3094,9 @@ def get_auto_quantize_config(search_state, constraints=None, verbose=False, algo
                         entry["cfg"] = _cfg_to_dict(matched_cfg)
                     per_module_entries.append(entry)
 
+        # A group of per-weight modules applied its rules to their own quantizers only.
+        if only_per_weight:
+            continue
         # Collect non-per-module entries (e.g. *[kv]_bmm_quantizer) from winning recipes.
         for recipe_entry in recipe.config.quant_cfg:
             pattern = recipe_entry["quantizer_name"]
@@ -2850,11 +3175,19 @@ def _resolve_best_recipe(search_state, constraints, verbose=False):
     return best_recipe
 
 
-def _match_quantizer_cfg(quant_cfg, quantizer_attr):
-    # Last-match-wins to mirror set_quantizer_by_cfg behavior.
-    # Patterns may be path-scoped (e.g. "*mlp*weight_quantizer") while quantizer_attr
-    # is a bare name like "weight_quantizer".  We match if the bare name matches directly
-    # OR if the pattern ends with the bare quantizer_attr (path-scoped match).
+def _literal(name: str) -> str:
+    """``name`` as an fnmatch pattern that matches only itself: replay matches names as patterns."""
+    return re.sub(r"([*?[])", r"[\1]", name)
+
+
+def _match_quantizer_cfg(
+    quant_cfg, quantizer_attr, named_attrs=(), full_name=None, per_weight_names=()
+):
+    # Last-match-wins to mirror set_quantizer_by_cfg behavior. Patterns may be path-scoped
+    # (e.g. "*mlp*weight_quantizer") while quantizer_attr is a bare name like "weight_quantizer";
+    # a pattern naming a per-weight module's quantizer (e.g. "*w1_weight_quantizer", in
+    # ``named_attrs``, or "*experts.w1_weight_quantizer", in ``per_weight_names``) only ends like
+    # it, unless it also names this quantizer's ``full_name``.
     matched = None
     matched_enable = None
     for entry in quant_cfg:
@@ -2864,8 +3197,16 @@ def _match_quantizer_cfg(quant_cfg, quantizer_attr):
         pattern = entry["quantizer_name"]
         cfg = entry.get("cfg")
         enable = entry.get("enable", True)
-        # Direct match: the bare quantizer_attr matches the whole pattern (e.g. "*weight_quantizer")
-        if fnmatch.fnmatch(quantizer_attr, pattern) or pattern.endswith(quantizer_attr):
+        if fnmatch.fnmatch(quantizer_attr, pattern) or (
+            pattern.endswith(quantizer_attr)
+            and (
+                (full_name is not None and fnmatch.fnmatch(full_name, pattern))
+                or (
+                    not any(fnmatch.fnmatch(attr, pattern) for attr in named_attrs)
+                    and not fnmatch.filter(per_weight_names, pattern)
+                )
+            )
+        ):
             matched = cfg
             matched_enable = enable
 

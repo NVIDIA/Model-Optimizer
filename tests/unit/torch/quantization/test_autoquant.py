@@ -41,10 +41,13 @@ from modelopt.torch.quantization.algorithms import (
     _AutoQuantizeGradientScoringSession,
     _get_kl_div_loss,
     _get_log_prob,
+    _match_quantizer_cfg,
     _module_search_space_signature,
     estimate_quant_compression,
 )
 from modelopt.torch.quantization.config import _base_disable_all, _default_disabled_quantizer_cfg
+from modelopt.torch.quantization.conversion import replace_quant_module, set_quantizer_by_cfg
+from modelopt.torch.quantization.nn import QuantModule, QuantModuleRegistry, TensorQuantizer
 from modelopt.torch.utils import safe_load, safe_save
 from modelopt.torch.utils.distributed import DistributedProcessGroup, ParallelState
 
@@ -1043,6 +1046,192 @@ def test_auto_quantize_disable_layers():
     )
 
     assert not best_model.mlp.input_quantizer.is_enabled
+
+
+class _BmmExperts(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.w1 = torch.nn.Parameter(torch.randn(2, 16, 32) * 0.1)
+        self.w2 = torch.nn.Parameter(torch.randn(2, 32, 16) * 0.1)
+
+    def forward(self, x):
+        return torch.bmm(torch.relu(torch.bmm(x, self.w1)), self.w2)
+
+
+class _QuantBmmExperts(QuantModule):
+    _auto_quantize_per_weight_quantizers = True
+
+    def _setup(self):
+        for name in ("w1", "w2"):
+            setattr(self, f"{name}_input_quantizer", TensorQuantizer())
+            setattr(self, f"{name}_weight_quantizer", TensorQuantizer())
+
+    def forward(self, x):
+        hidden = torch.bmm(self.w1_input_quantizer(x), self.w1_weight_quantizer(self.w1))
+        hidden = self.w2_input_quantizer(torch.relu(hidden))
+        return torch.bmm(hidden, self.w2_weight_quantizer(self.w2))
+
+
+class _BmmExpertsModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.proj = torch.nn.Linear(16, 16)
+        self.experts = _BmmExperts()
+
+    def forward(self, x):
+        return self.experts(self.proj(x))
+
+
+_W1_ONLY = [{"quantizer_name": "*w1_weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}}]
+_W1_INT8_W2_INT4 = [
+    {"quantizer_name": "*w1_weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}},
+    {"quantizer_name": "*w2_weight_quantizer", "cfg": {"num_bits": 4, "axis": 0}},
+]
+# Both cost 8 bits, but export records one format per module.
+_W1_INT8_W2_FP8 = [
+    {"quantizer_name": "*w1_weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}},
+    {"quantizer_name": "*w2_weight_quantizer", "cfg": {"num_bits": (4, 3), "axis": None}},
+]
+# Same bits and cost, but signed INT8 against unsigned UINT8.
+_W1_INT8_W2_UINT8 = [
+    {"quantizer_name": "*w1_weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}},
+    {"quantizer_name": "*w2_weight_quantizer", "cfg": {"num_bits": 8, "axis": 0, "unsigned": True}},
+]
+# Alike weights, but export reads one projection's activations as the module's format.
+_W1_INPUT_ONLY = [
+    {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}},
+    {"quantizer_name": "*w1_input_quantizer", "cfg": {"num_bits": 8, "axis": None}},
+]
+
+
+@pytest.mark.parametrize(
+    ("entries", "refusal"),
+    [
+        (_W1_ONLY, "different formats"),
+        (_W1_INT8_W2_INT4, "different formats"),
+        (_W1_INT8_W2_FP8, "different formats"),
+        (_W1_INT8_W2_UINT8, "different formats"),
+        (_W1_INPUT_ONLY, "different formats"),
+    ],
+    ids=["partial", "mixed", "same_cost", "signedness", "one_input"],
+)
+def test_auto_quantize_refuses_mixed_weight_formats_and_hands_the_model_back(entries, refusal):
+    mixed = {"quant_cfg": [{"quantizer_name": "*", "enable": False}, *entries], "algorithm": "max"}
+    QuantModuleRegistry.register({_BmmExperts: "test.BmmExperts"})(_QuantBmmExperts)
+    try:
+        model = _BmmExpertsModel()
+
+        def search(formats):
+            return mtq.auto_quantize(
+                model,
+                constraints={"effective_bits": 8.0},
+                quantization_formats=formats,
+                data_loader=[torch.randn(2, 4, 16) for _ in range(2)],
+                forward_step=lambda model, batch: model(batch),
+                loss_func=lambda output, data: output.sum(),
+                num_calib_steps=2,
+                num_score_steps=2,
+            )
+
+        with pytest.raises(ValueError, match=refusal):
+            search([(mixed, "mixed")])
+        # The refusal hands back the unconverted model, so a corrected search can run on it.
+        assert not any(isinstance(module, QuantModule) for module in model.modules())
+        model, _ = search([mtq.INT8_DEFAULT_CFG])
+        assert model.experts.w2_weight_quantizer.is_enabled
+    finally:
+        QuantModuleRegistry.unregister(_BmmExperts)
+
+
+# Each ends like the dense weight_quantizer, but names only the experts' weights.
+@pytest.mark.parametrize(
+    "override", ["*w[12]*weight_quantizer", "*experts.w1_weight_quantizer"], ids=["name", "path"]
+)
+def test_get_auto_quantize_config_scopes_named_overrides_like_live_matching(override):
+    recipe = QuantRecipe(
+        {
+            "quant_cfg": [
+                {"quantizer_name": "*", "enable": False},
+                {"quantizer_name": "weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}},
+                {"quantizer_name": override, "cfg": {"num_bits": 8, "axis": None}},
+            ],
+            "algorithm": "max",
+        },
+        name="named_override",
+    )
+    named = [
+        "w1_input_quantizer",
+        "w1_weight_quantizer",
+        "w2_input_quantizer",
+        "w2_weight_quantizer",
+    ]
+    search_state = {
+        "best": {"recipe": {"dense.quant_recipe": recipe, "experts.quant_recipe": recipe}},
+        "candidate_stats": {
+            "dense.quant_recipe": {"module_names": ["dense"]},
+            "experts.quant_recipe": {
+                "module_names": ["experts"],
+                "quantizer_attrs": {"experts": named},
+                "per_weight_modules": ["experts"],
+            },
+        },
+        "disabled_layers": [],
+    }
+    config = mtq.get_auto_quantize_config(search_state)
+
+    QuantModuleRegistry.register({_BmmExperts: "test.BmmExperts"})(_QuantBmmExperts)
+    try:
+        model = torch.nn.ModuleDict({"dense": torch.nn.Linear(16, 16), "experts": _BmmExperts()})
+        replace_quant_module(model)
+    finally:
+        QuantModuleRegistry.unregister(_BmmExperts)
+    set_quantizer_by_cfg(model, config["quant_cfg"])
+    # As live matching does, the override leaves the dense weight at axis 0.
+    assert model["dense"].weight_quantizer.axis == 0
+    if override.startswith("*w"):  # a full path matches no module-relative name
+        assert model["experts"].w1_weight_quantizer.axis is None
+
+
+def test_dense_replay_keeps_globs_that_also_name_per_weight_quantizers():
+    # Emitted globally, as on main; the opted-in experts start from new quantizers after it.
+    glob = {"quantizer_name": "*w1*weight_quantize[r]", "cfg": {"num_bits": 8, "axis": 0}}
+    recipe = QuantRecipe(
+        {"quant_cfg": [{"quantizer_name": "*", "enable": False}, glob], "algorithm": "max"},
+        name="glob",
+    )
+    named = ["w1_input_quantizer", "w1_weight_quantizer", "w2_input_quantizer"]
+    search_state = {
+        "best": {
+            "recipe": {
+                "w1dense.quant_recipe": recipe,
+                "experts.quant_recipe": QuantRecipe(quant_cfg=None),
+            }
+        },
+        "candidate_stats": {
+            "w1dense.quant_recipe": {"module_names": ["w1dense"]},
+            "experts.quant_recipe": {
+                "module_names": ["experts"],
+                "quantizer_attrs": {"experts": named},
+                "per_weight_modules": ["experts"],
+            },
+        },
+        "disabled_layers": [],
+    }
+    entries = mtq.get_auto_quantize_config(search_state)["quant_cfg"]
+    assert glob["quantizer_name"] in [entry["quantizer_name"] for entry in entries]
+
+
+def test_dense_replay_keeps_path_scoped_globs():
+    # A path-scoped glob names a dense quantizer by its suffix, as replay has always read it,
+    # also when it ends like an opted-in module's quantizer, as long as it names this one's path.
+    cfg = {"num_bits": 8, "axis": 0}
+    rules = [{"quantizer_name": "*mlp*weight_quantizer", "cfg": cfg}]
+    assert _match_quantizer_cfg(rules, "weight_quantizer") == (cfg, True)
+    named = ("mlp_weight_quantizer",)
+    assert _match_quantizer_cfg(rules, "weight_quantizer", named, "block.mlp.weight_quantizer") == (
+        cfg,
+        True,
+    )
 
 
 def test_auto_quantize_disabled_layers_no_poison():
