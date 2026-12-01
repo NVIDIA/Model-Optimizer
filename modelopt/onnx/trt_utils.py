@@ -15,6 +15,8 @@
 
 """This module contains TensorRT utils."""
 
+import contextlib
+import contextvars
 import copy
 import ctypes
 import os
@@ -47,6 +49,21 @@ MAX_IR_VERSION = 10
 
 class _TensorRTUnavailableError(RuntimeError):
     """TensorRT bindings are installed but its builder cannot initialize."""
+
+
+_TRT_FALLBACK_STATE: contextvars.ContextVar[tuple[bool, list[_TensorRTUnavailableError] | None]] = (
+    contextvars.ContextVar("modelopt_onnx_trt_fallback_state", default=(True, None))
+)
+
+
+@contextlib.contextmanager
+def _trt_fallback_scope(allow_cpu_fallback: bool):
+    errors: list[_TensorRTUnavailableError] = []
+    token = _TRT_FALLBACK_STATE.set((allow_cpu_fallback, errors))
+    try:
+        yield errors
+    finally:
+        _TRT_FALLBACK_STATE.reset(token)
 
 
 def _canonical_attr_default(raw: onnx.AttributeProto | bytes | None) -> object:
@@ -107,7 +124,9 @@ def _onnx_schema_signature(schema: onnx.defs.OpSchema) -> tuple:
 
 def _has_only_standard_onnx_ops(model: onnx.ModelProto) -> bool:
     # Resolve the ONNX schema using each node's exact domain and imported opset before normalizing
-    # ``ai.onnx`` for ORT, failing closed on duplicate or conflicting default-domain aliases.
+    # ``ai.onnx`` for ORT, failing closed on model-local functions or conflicting domain aliases.
+    if model.functions:
+        return False
     opsets: dict[str, int] = {}
     ort_opsets: dict[str, int] = {}
     for imp in model.opset_import:
@@ -148,9 +167,15 @@ def _has_only_standard_onnx_ops(model: onnx.ModelProto) -> bool:
                     return False
                 seen_ops.add(op_key)
             graphs.extend(
-                attribute.g
+                sub
                 for attribute in node.attribute
-                if attribute.type == onnx.AttributeProto.GRAPH
+                for sub in (
+                    [attribute.g]
+                    if attribute.type == onnx.AttributeProto.GRAPH
+                    else list(attribute.graphs)
+                    if attribute.type == onnx.AttributeProto.GRAPHS
+                    else ()
+                )
             )
     return True
 
@@ -475,8 +500,6 @@ def load_onnx_model(
     override_shapes: str | None = None,
     use_external_data_format: bool = False,
     intermediate_generated_files: list[str] | None = None,
-    *,
-    trt_unavailable_errors: list[_TensorRTUnavailableError] | None = None,
 ) -> tuple[onnx.ModelProto, bool, list[str], str, bool]:
     """Load ONNX model. If 'tensorrt' is installed, check if the model has custom ops and ensure it's supported by ORT.
 
@@ -552,7 +575,8 @@ def load_onnx_model(
                 static_shaped_onnx_path or onnx_path, trt_plugins
             )
         except _TensorRTUnavailableError as e:
-            if trt_plugins is not None:
+            allow_cpu_fallback, trt_unavailable_errors = _TRT_FALLBACK_STATE.get()
+            if not allow_cpu_fallback or trt_plugins is not None:
                 raise
             _ensure_standard_onnx_ops(onnx_model, e)
             if trt_unavailable_errors is not None:

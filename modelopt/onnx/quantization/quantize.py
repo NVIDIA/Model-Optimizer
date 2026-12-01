@@ -73,7 +73,9 @@ from modelopt.onnx.quantization.qdq_utils import (
     remove_input_dq_and_output_q,
 )
 from modelopt.onnx.trt_utils import (
+    _TRT_FALLBACK_STATE,
     _ensure_standard_onnx_ops,
+    _trt_fallback_scope,
     interpret_trt_plugins_precision_flag,
     load_onnx_model,
 )
@@ -167,15 +169,14 @@ def _preprocess_onnx(
     model_name = os.path.splitext(os.path.basename(onnx_path))[0]
 
     # Load the model and weights
-    trt_unavailable_errors = []
     onnx_model, has_custom_op, custom_ops, onnx_path, use_external_data_format = load_onnx_model(
         onnx_path,
         trt_plugins,
         override_shapes,
         use_external_data_format,
         intermediate_generated_files,
-        trt_unavailable_errors=trt_unavailable_errors,
     )
+    _, trt_unavailable_errors = _TRT_FALLBACK_STATE.get()
 
     # Clear stale type metadata to prevent type check failures in ORT
     if clear_stale_value_info(onnx_model):
@@ -312,6 +313,9 @@ def _preprocess_onnx(
             save_onnx(onnx_model, onnx_path, use_external_data_format)
             logger.info(f"Model is cloned to {onnx_path} after casting tensors to FP16")
             intermediate_generated_files.append(onnx_path)
+
+    if trt_unavailable_errors:
+        _ensure_standard_onnx_ops(onnx_model, trt_unavailable_errors[0])
 
     return (
         onnx_path,
@@ -769,27 +773,34 @@ def quantize(
 
     # We need to preprocess the model with naming, weight duplication etc.
     enable_shared_constants_duplication = kwargs.get("enable_shared_constants_duplication", True)
-    (
-        onnx_path,
-        onnx_model,
-        intermediate_generated_files,
-        has_custom_op,
-        has_dds_op,
-        use_external_data_format,
-        custom_ops_to_cast_fp32,
-        custom_ops_to_quantize,
-    ) = _preprocess_onnx(
-        onnx_path,
-        use_external_data_format,
-        output_path,
-        enable_shared_constants_duplication,
-        trt_plugins,
-        trt_plugins_precision,
-        override_shapes,  # type: ignore[arg-type]
-        simplify,
-        quantize_mode,
-        opset,
+    allow_cpu_fallback = (
+        any("cpu" in ep for ep in calibration_eps)
+        and trt_plugins is None
+        and not trt_plugins_precision
+        and not autotune
     )
+    with _trt_fallback_scope(allow_cpu_fallback) as trt_unavailable_errors:
+        (
+            onnx_path,
+            onnx_model,
+            intermediate_generated_files,
+            has_custom_op,
+            has_dds_op,
+            use_external_data_format,
+            custom_ops_to_cast_fp32,
+            custom_ops_to_quantize,
+        ) = _preprocess_onnx(
+            onnx_path,
+            use_external_data_format,
+            output_path,
+            enable_shared_constants_duplication,
+            trt_plugins,
+            trt_plugins_precision,
+            override_shapes,  # type: ignore[arg-type]
+            simplify,
+            quantize_mode,
+            opset,
+        )
     if autotune and _has_qdq_site(onnx_model):
         raise ValueError("Autotune requires an unquantized source model without Q/DQ nodes")
 
@@ -957,6 +968,8 @@ def quantize(
         else:
             remove_redundant_cast_nodes(onnx_model.graph)
 
+        if trt_unavailable_errors:
+            _ensure_standard_onnx_ops(onnx_model, trt_unavailable_errors[0])
         graph = _run_with_autotune_cleanup(autotune_context, gs.import_onnx, onnx_model)
         _run_with_autotune_cleanup(autotune_context, print_stat, graph)
         _run_with_autotune_cleanup(

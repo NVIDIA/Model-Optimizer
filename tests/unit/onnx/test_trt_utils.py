@@ -148,7 +148,7 @@ def test_load_onnx_model_rejects_registered_plugin(
         onnx.defs.deregister_schema(schema.name, schema.since_version, schema.domain)
 
 
-def test_has_only_standard_onnx_ops_rejects_unregistered_ai_onnx_domain():
+def test_has_only_standard_onnx_ops_rejects_unregistered_ai_onnx_and_local_functions():
     graph = helper.make_graph(
         [helper.make_node("MatMul", ["x", "w"], ["y"], domain="ai.onnx")],
         "unregistered_alias",
@@ -160,6 +160,27 @@ def test_has_only_standard_onnx_ops_rejects_unregistered_ai_onnx_domain():
         graph, opset_imports=[helper.make_opsetid("ai.onnx", 13)], ir_version=10
     )
     assert not trt_utils._has_only_standard_onnx_ops(model)
+
+    fn = helper.make_function(
+        "local.fn",
+        "IdentityFn",
+        ["x"],
+        ["y"],
+        [helper.make_node("Identity", ["x"], ["y"])],
+        opset_imports=[helper.make_opsetid("", 14)],
+    )
+    fn_model = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Identity", ["x"], ["y"])],
+            "with_local_function",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 4])],
+        ),
+        opset_imports=[helper.make_opsetid("", 14), helper.make_opsetid("local.fn", 1)],
+        functions=[fn],
+        ir_version=10,
+    )
+    assert not trt_utils._has_only_standard_onnx_ops(fn_model)
 
 
 def test_load_onnx_model_rejects_same_version_replaced_schema(tmp_path, unavailable_tensorrt):
@@ -271,7 +292,46 @@ def test_cpu_quantization_without_cuda(tmp_path, unavailable_tensorrt):
     assert np.linalg.norm(actual - expected) / np.linalg.norm(expected) < 0.1
 
 
-def test_cpu_quantization_rejects_opset_upgraded_registered_schema(tmp_path, unavailable_tensorrt):
+@pytest.mark.parametrize("calibration_eps", [["trt"], ["cuda:0"]])
+def test_quantize_without_cpu_ep_propagates_builder_failure(
+    tmp_path, unavailable_tensorrt, monkeypatch, calibration_eps
+):
+    path = _save_model(tmp_path, op_type="MatMul", opset=19)
+    path_static = tmp_path / "static.onnx"
+    model = onnx.load(path)
+    model.graph.input[0].type.tensor_type.shape.dim[0].dim_value = 2
+    onnx.save(model, path_static)
+
+    def fail_if_session_created(*args, **kwargs):
+        raise AssertionError(
+            "ORT InferenceSession must not be created when CPU EP was not requested"
+        )
+
+    monkeypatch.setattr(ort, "InferenceSession", fail_if_session_created)
+    output = tmp_path / "quantized.onnx"
+    with pytest.raises(trt_utils._TensorRTUnavailableError):
+        quantize(
+            str(path_static),
+            calibration_data=np.ones((2, 4), dtype=np.float32),
+            calibration_method="max",
+            calibration_eps=calibration_eps,
+            output_path=str(output),
+        )
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    ("since_version", "high_precision_dtype"),
+    [
+        # Selected during _preprocess_onnx() opset 13 -> 19 upgrade before calibration.
+        (19, "fp32"),
+        # Selected during post-calibration BF16 AutoCast opset 19 -> 22 upgrade before export.
+        (22, "bf16"),
+    ],
+)
+def test_cpu_quantization_rejects_opset_upgraded_registered_schema(
+    tmp_path, unavailable_tensorrt, since_version, high_precision_dtype
+):
     graph = helper.make_graph(
         [helper.make_node("Gemm", ["x", "weight"], ["y"], name="gemm")],
         "gemm_opset13",
@@ -286,10 +346,10 @@ def test_cpu_quantization_rejects_opset_upgraded_registered_schema(tmp_path, una
 
     native_gemm = onnx.defs.get_schema("Gemm", 13, "")
     parameter = onnx.defs.OpSchema.FormalParameter
-    custom_gemm_v19 = onnx.defs.OpSchema(
+    custom_gemm = onnx.defs.OpSchema(
         "Gemm",
         "",
-        19,
+        since_version,
         inputs=[
             parameter("A", "T"),
             parameter("B", "T"),
@@ -307,24 +367,26 @@ def test_cpu_quantization_rejects_opset_upgraded_registered_schema(tmp_path, una
             onnx.defs.OpSchema.Attribute("transB", helper.make_attribute("transB", 0), "transB"),
         ],
     )
-    onnx.defs.register_schema(custom_gemm_v19)
+    onnx.defs.register_schema(custom_gemm)
+    output = tmp_path / "quantized.onnx"
     try:
         # At source opset 13, Gemm still resolves to native Gemm v13.
         _, has_custom, custom_ops, _, _ = trt_utils.load_onnx_model(str(path))
         assert not has_custom and not custom_ops
 
-        # Upgrading to opset 19 during PTQ preprocessing selects the caller-registered Gemm v19.
         with pytest.raises(trt_utils._TensorRTUnavailableError):
             quantize(
                 str(path),
                 calibration_data=np.ones((4, 16), dtype=np.float32),
                 calibration_method="max",
-                calibration_eps=["cpu"],
-                output_path=str(tmp_path / "quantized.onnx"),
+                calibration_eps=["trt", "cpu"],
+                nodes_to_quantize=["gemm"],
+                high_precision_dtype=high_precision_dtype,
+                output_path=str(output),
             )
-        assert not (tmp_path / "model_opset19.onnx").exists()
+        assert not output.exists()
     finally:
-        onnx.defs.deregister_schema("Gemm", 19, "")
+        onnx.defs.deregister_schema("Gemm", since_version, "")
 
 
 def test_get_custom_layers_without_tensorrt_says_how_to_remediate(monkeypatch):
