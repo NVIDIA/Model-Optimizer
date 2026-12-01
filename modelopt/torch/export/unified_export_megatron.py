@@ -2441,9 +2441,10 @@ def export_mcore_gpt_to_hf(
 
     .. deprecated:: 0.50.0
         Planned for removal in 0.51.0. Where it supports the checkpoint, export with
-        Megatron-Bridge's ``AutoBridge.save_hf_pretrained_modelopt`` (in Megatron-Bridge newer
-        than the ``nemo:26.10`` container) instead, from the quantized model chunks and the local
-        HF source checkpoint:
+        Megatron-Bridge's ``AutoBridge.save_hf_pretrained_modelopt`` instead, from the quantized
+        model chunks and the local HF source checkpoint. It needs a Megatron-Bridge newer than the
+        one in ``nemo:26.10``: ModelOpt tests it at the commit ``examples/megatron_bridge/README.md``
+        names.
 
         .. code-block:: python
 
@@ -2451,14 +2452,17 @@ def export_mcore_gpt_to_hf(
             bridge.save_hf_pretrained_modelopt(model_chunks, export_dir, source_path=hf_path)
 
         It doesn't export these yet, so keep using this function for them: GGML / IQ formats,
-        EAGLE / Medusa modules (``export_extra_modules=True``), weight formats it can't pack
-        (e.g. INT8 weight-only), and a VLM whose Megatron checkpoint holds only the language model.
+        EAGLE modules (``export_extra_modules=True``), weight formats it can't pack (e.g. INT8
+        weight-only), and a VLM whose Megatron checkpoint holds only the language model.
+
+        Medusa export won't move to Megatron-Bridge. To export Medusa heads, keep using this
+        function in ModelOpt 0.50 or earlier.
     """
     warnings.warn(
         "export_mcore_gpt_to_hf is deprecated as of 0.50.0 and planned for removal in 0.51.0. "
         "Where it supports the checkpoint, export with Megatron-Bridge's "
         "AutoBridge.save_hf_pretrained_modelopt instead; see this function's docstring for what "
-        "it doesn't export yet (e.g. GGML / IQ formats, EAGLE / Medusa modules).",
+        "it doesn't export (e.g. GGML / IQ formats, EAGLE and Medusa modules).",
         DeprecationWarning,
         stacklevel=2,
     )
