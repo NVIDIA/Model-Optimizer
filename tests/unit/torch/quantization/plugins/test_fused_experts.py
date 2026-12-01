@@ -521,7 +521,7 @@ class TestQuantFusedExperts:
             register_fused_experts_on_the_fly(model)
         assert QuantModuleRegistry.get(_EitherLayoutExperts) is None
 
-    @pytest.mark.parametrize("odd", ["transposed", "separate_gate"])
+    @pytest.mark.parametrize("odd", ["transposed", "separate_gate", "bias"])
     @pytest.mark.parametrize("odd_first", [False, True])
     def test_one_unreadable_instance_leaves_its_class_unquantized(self, odd, odd_first):
         """The registry keeps one wrapper per class, so every instance decides it, in either
@@ -529,27 +529,41 @@ class TestQuantFusedExperts:
         pair = [_EitherLayoutExperts(**{odd: True}), _EitherLayoutExperts()]
         model = nn.ModuleList(pair if odd_first else pair[::-1])
         try:
-            with pytest.warns(UserWarning, match="Leaving them unquantized"):
+            with pytest.warns(UserWarning, match="Leaving every _EitherLayoutExperts unquantized"):
                 register_fused_experts_on_the_fly(model)
             assert QuantModuleRegistry.get(_EitherLayoutExperts) is None
         finally:
             self._cleanup_registry(_EitherLayoutExperts)
 
-    def test_a_class_registered_earlier_refuses_an_unreadable_instance_before_converting(self):
+    @pytest.mark.parametrize(
+        ("odd", "refusal"),
+        [
+            ("transposed", "store their weights transposed"),
+            ("separate_gate", "no 3-D gate_up_proj"),
+        ],
+    )
+    def test_a_class_registered_earlier_refuses_an_unreadable_instance_before_converting(
+        self, odd, refusal
+    ):
         """An earlier model registered the class; a later one with an instance the wrapper cannot
         read is refused before anything in it is converted, also on direct conversion."""
         register_fused_experts_on_the_fly(nn.Sequential(_EitherLayoutExperts()))
-        model = _TinyMoEModel()
-        model.moe.experts = _EitherLayoutExperts(transposed=True)
+        # A module converted ahead of the experts would show a half-converted model.
+        model = nn.ModuleDict(
+            {
+                "dense": nn.Linear(HIDDEN_DIM, HIDDEN_DIM),
+                "experts": _EitherLayoutExperts(**{odd: True}),
+            }
+        )
         try:
-            with pytest.raises(NotImplementedError, match="store their weights transposed"):
+            with pytest.raises(NotImplementedError, match=refusal):
                 mtq.quantize(model, copy.deepcopy(mtq.INT8_DEFAULT_CFG))
-            with pytest.raises(NotImplementedError, match="store their weights transposed"):
-                QuantModuleRegistry.convert(model.moe.experts)
+            with pytest.raises(NotImplementedError, match=refusal):
+                QuantModuleRegistry.convert(model["experts"])
         finally:
             self._cleanup_registry(_EitherLayoutExperts)
         assert not any(isinstance(m, QuantModule) for m in model.modules())
-        assert type(model.moe.experts) is _EitherLayoutExperts
+        assert type(model["experts"]) is _EitherLayoutExperts
 
     def test_undeclared_non_gated_experts_stay_unquantized_under_weight_only_ptq(self):
         """Weight-only calibration runs no forward that would show their layout, so transposed
@@ -845,7 +859,7 @@ class _EitherLayoutExperts(nn.Module):
     """Fused experts of either layout, gated (``gate_up_proj``) or not (``up_proj``), from one class,
     as a checkpoint's own modeling code may build them; no wrapper registers the class."""
 
-    def __init__(self, gated=False, transposed=False, separate_gate=False):
+    def __init__(self, gated=False, transposed=False, separate_gate=False, bias=False):
         super().__init__()
         self.num_experts = NUM_EXPERTS
         self.intermediate_dim = INTERMEDIATE_DIM
@@ -858,6 +872,9 @@ class _EitherLayoutExperts(nn.Module):
         self.down_proj = nn.Parameter(down)
         if separate_gate:  # a layout the fused-experts wrapper does not read
             self.gate_proj = nn.Parameter(torch.randn_like(first))
+        if bias:  # per-expert biases, which the fused-experts export does not write
+            self.up_proj_bias = nn.Parameter(torch.randn(NUM_EXPERTS, INTERMEDIATE_DIM))
+            self.down_proj_bias = nn.Parameter(torch.randn(NUM_EXPERTS, HIDDEN_DIM))
 
     def forward(self, hidden_states, top_k_index, top_k_weights):
         first = self.gate_up_proj if self.gated else self.up_proj

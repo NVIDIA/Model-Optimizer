@@ -1708,7 +1708,7 @@ def register_fused_experts_on_the_fly(model):
         generic = registered is not None and registered.__bases__[0] is _QuantFusedExperts
         if registered is not None and not generic:
             continue
-        if not any(_fused_experts_wrapper(module) for _, module in named):
+        if not generic and not any(_fused_experts_wrapper(module) for _, module in named):
             continue
         refused = [(n, p) for n, m in named if (p := _generic_wrapper_refusal(m))]
         if refused and generic:
@@ -1724,9 +1724,10 @@ def register_fused_experts_on_the_fly(model):
             # experts it splits gate/up along that dim -- and would write silently wrong weights
             # for experts stored otherwise. Leave the class unquantized.
             warnings.warn(
-                f"Fused MoE experts '{name}' ({mod_type.__name__}) {problem}. Leaving them "
-                "unquantized, so export_hf_checkpoint will refuse their MoE block; such a class "
-                "needs its own quantized wrapper, as GptOssExperts and Llama4TextExperts have."
+                f"Fused MoE experts '{name}' ({mod_type.__name__}) {problem}. Leaving every "
+                f"{mod_type.__name__} unquantized, so export_hf_checkpoint will refuse their MoE "
+                "block; such a class needs its own quantized wrapper, as GptOssExperts and "
+                "Llama4TextExperts have."
             )
             continue
         if not generic:
@@ -1787,6 +1788,12 @@ def _generic_wrapper_refusal(module) -> str | None:
         return (
             "have no 3-D gate_up_proj, or 3-D up_proj without a gate_proj, beside a 3-D down_proj, "
             "which the generic _QuantFusedExperts reads"
+        )
+    first = _fused_first_proj(module)
+    if any(getattr(module, f"{proj}_bias", None) is not None for proj in (first, "down_proj")):
+        return (
+            "carry per-expert biases, which the generic _QuantFusedExperts export does not write "
+            "beside the per-expert weights"
         )
     if getattr(module, "is_transposed", False) or _stored_transposed(module):
         return (
