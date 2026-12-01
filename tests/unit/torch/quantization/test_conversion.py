@@ -951,6 +951,7 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_calibrator_aliases_
     [
         ("calibrator", False),
         ("axis-property", False),
+        ("modelopt-named-axis-property", False),
         ("weakref", True),
         ("rotation", False),
         ("rotation", True),
@@ -958,6 +959,7 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_calibrator_aliases_
     ids=[
         "installed-calibrator",
         "axis-property",
+        "modelopt-named-axis-property",
         "weakref-calibrator",
         "installed-rotation",
         "rotation-entry",
@@ -968,7 +970,8 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_configured_object_s
 ):
     """A named entry acts as its wildcard does after a calibrator or rotation config of the caller's
     class, set by an earlier call or entry, or an entry whose calibrator constructor is a weak
-    reference to one, shares a layer when a later entry calls into it."""
+    reference to one, shares a layer when a later entry calls into it, as well as a calibrator class
+    that names modelopt's module as its own."""
     model = None
 
     def share():
@@ -991,6 +994,9 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_configured_object_s
             if value == 0:
                 share()
 
+    class ModeloptNamedAxisSharingCalibrator(AxisSharingCalibrator):
+        __module__ = MaxCalibrator.__module__
+
     class SharingRotation(RotateConfig):
         def model_copy(self, *args, **kwargs):
             share()
@@ -1001,10 +1007,11 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_configured_object_s
         model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
         model = mtq.quantize(model, _UNCALIBRATED_INT8_CFG)
         installed = AxisSharingCalibrator()  # what a weak reference to it constructs
-        if kind in ("calibrator", "axis-property", "weakref"):
+        if kind in ("calibrator", "axis-property", "modelopt-named-axis-property", "weakref"):
             constructor = {
                 "calibrator": SharingCalibrator,
                 "axis-property": AxisSharingCalibrator,
+                "modelopt-named-axis-property": ModeloptNamedAxisSharingCalibrator,
                 "weakref": weakref.ref(installed),
             }[kind]
             setting = {"calibrator": constructor}

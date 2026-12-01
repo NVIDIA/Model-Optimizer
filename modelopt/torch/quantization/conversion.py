@@ -18,11 +18,12 @@
 import fnmatch
 import os
 import re
+import sys
 import warnings
 import weakref
 from collections.abc import Callable
 from contextlib import contextmanager
-from types import FunctionType
+from types import FunctionType, ModuleType
 from typing import Any, cast
 
 import torch
@@ -296,10 +297,12 @@ _CONTAINER_TYPE_IDS = frozenset(map(id, _CONTAINER_TYPES))
 # A modelopt config's metaclass, pydantic's, whose classes the scan can hash and read without running
 # other code, as it can those of type.
 _CONFIG_METACLASS = type(ModeloptBaseConfig)
-# A class's own namespace, and a module's or other object's instance dict, read without running a
-# metaclass's or a class's own code.
+# A class's own namespace and name, and a module's or other object's instance dict, read without
+# running a metaclass's, a class's or a module's own code.
 _CLASS_DICT: Any = type.__dict__["__dict__"]
 _CLASS_MRO: Any = type.__dict__["__mro__"]
+_CLASS_NAME: Any = type.__dict__["__qualname__"]
+_MODULE_NAMESPACE: Any = vars(ModuleType)["__dict__"]
 _MODULE_DICT: Any = nn.Module.__dict__["__dict__"]
 _STR_ONLY = frozenset({id(str)})
 # What named_modules compares and hashes a module with, the walks look its attributes and children
@@ -347,8 +350,17 @@ def _is_plain_calibrator_class(kind: type) -> bool:
 
 
 def _of_modelopt(kind: type) -> bool:
-    module = _CLASS_DICT.__get__(kind).get("__module__")
-    return type(module) is str and module.partition(".")[0] == "modelopt"
+    # A class modelopt defines: the loaded modelopt module that its __module__ names, which any
+    # class can set, binds its name to it.
+    module_name = _CLASS_DICT.__get__(kind).get("__module__")
+    if type(module_name) is not str or module_name.partition(".")[0] != "modelopt":
+        return False
+    module, name = sys.modules.get(module_name), _CLASS_NAME.__get__(kind)
+    return (
+        type(module) is ModuleType
+        and type(name) is str
+        and _MODULE_NAMESPACE.__get__(module).get(name) is kind
+    )
 
 
 def _modelopt_state_names(kind: type) -> tuple[str, ...] | None:
