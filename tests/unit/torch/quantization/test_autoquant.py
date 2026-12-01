@@ -1193,10 +1193,16 @@ def test_get_auto_quantize_config_scopes_named_overrides_like_live_matching(over
 
 
 def test_dense_replay_keeps_path_scoped_globs():
-    # A path-scoped glob names a dense quantizer by its suffix, as replay has always read it.
+    # A path-scoped glob names a dense quantizer by its suffix, as replay has always read it,
+    # also when it ends like an opted-in module's quantizer, as long as it names this one's path.
     cfg = {"num_bits": 8, "axis": 0}
-    rules = [{"quantizer_name": "*mlp[.]weight_quantizer", "cfg": cfg}]
+    rules = [{"quantizer_name": "*mlp*weight_quantizer", "cfg": cfg}]
     assert _match_quantizer_cfg(rules, "weight_quantizer") == (cfg, True)
+    named = ("mlp_weight_quantizer",)
+    assert _match_quantizer_cfg(rules, "weight_quantizer", named, "block.mlp.weight_quantizer") == (
+        cfg,
+        True,
+    )
 
 
 def test_auto_quantize_disabled_layers_no_poison():

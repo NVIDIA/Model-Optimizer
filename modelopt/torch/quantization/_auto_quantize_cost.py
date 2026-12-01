@@ -22,7 +22,7 @@ from typing import Any, Final
 import regex as re
 import torch.nn as nn
 
-from .utils import weight_attr_names
+from .utils import quantizer_attr_names, weight_attr_names
 
 # Default target used by historical AutoQuantize calls when no explicit effective-bits
 # constraint is supplied. The value is intentionally kept for backward compatibility.
@@ -95,6 +95,21 @@ def is_routed_moe_module_name(name: str) -> bool:
     return "shared_expert" not in name and _ROUTED_MOE_EXPERT_NAME_RE.search(name) is not None
 
 
+def per_weight_searched_weights(module: nn.Module) -> list[str]:
+    """The named weights an opted-in module's search swaps and prices: those with one plain
+    (single or sequential) weight quantizer handle. Other layouts are neither searched nor costed."""
+    from .nn import SequentialQuantizer, TensorQuantizer  # local: .nn imports this package
+
+    return [
+        name
+        for name in weight_attr_names(module)
+        if isinstance(
+            getattr(module, quantizer_attr_names(name).weight_quantizer, None),
+            TensorQuantizer | SequentialQuantizer,
+        )
+    ]
+
+
 def _get_module_weight_numel(module: nn.Module) -> int:
     """Return the parameter count for a module's quantizable weights.
 
@@ -105,7 +120,7 @@ def _get_module_weight_numel(module: nn.Module) -> int:
     is not searched.
     """
     if getattr(module, "_auto_quantize_per_weight_quantizers", False):
-        return sum(getattr(module, name).numel() for name in weight_attr_names(module))
+        return sum(getattr(module, name).numel() for name in per_weight_searched_weights(module))
 
     weight = getattr(module, "weight", None)
     if weight is not None:

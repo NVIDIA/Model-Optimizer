@@ -22,9 +22,11 @@ import pytest
 import torch
 
 import modelopt.torch.quantization as mtq
+from modelopt.torch.quantization._auto_quantize_cost import _get_module_weight_numel
 from modelopt.torch.quantization.algorithms import (
     _has_per_weight_modules,
     _iter_tensor_quantizers,
+    _per_weight_quantizer_attrs,
     _resolve_best_recipe,
     _tensor_quantizer_format_signature,
 )
@@ -343,3 +345,15 @@ def test_per_weight_detection_reads_converted_modules_without_a_registry_lookup(
         assert not _has_per_weight_modules(model)
     finally:
         QuantModuleRegistry.unregister(_Linear)
+
+
+def test_a_weight_the_search_does_not_swap_is_not_priced():
+    # w2's per-expert quantizer list is no handle the search swaps, so it stays out of the budget.
+    module = torch.nn.Module()
+    module._auto_quantize_per_weight_quantizers = True
+    module.w1 = torch.nn.Parameter(torch.empty(2, 4, 8))
+    module.w1_weight_quantizer = TensorQuantizer()
+    module.w2 = torch.nn.Parameter(torch.empty(2, 8, 4))
+    module.w2_weight_quantizers = torch.nn.ModuleList([TensorQuantizer(), TensorQuantizer()])
+    assert _per_weight_quantizer_attrs(module) == ("w1_weight_quantizer",)
+    assert _get_module_weight_numel(module) == module.w1.numel()

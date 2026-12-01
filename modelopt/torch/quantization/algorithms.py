@@ -51,6 +51,7 @@ from ._auto_quantize_cost import (
     _get_module_weight_numel,
     get_auto_quantize_cost_model,
     normalize_auto_quantize_constraints,
+    per_weight_searched_weights,
 )
 from .config import LayerwiseConfig, QuantizeConfig, QuantizerAttributeConfig, QuantizerCfgEntry
 from .conversion import set_quantizer_by_cfg
@@ -63,7 +64,7 @@ from .nn import (
     SequentialQuantizer,
     TensorQuantizer,
 )
-from .utils import is_quantized_linear, quantizer_attr_names, weight_attr_names
+from .utils import is_quantized_linear, quantizer_attr_names
 
 
 def _is_hf_quant_fused_experts_module(module: nn.Module) -> bool:
@@ -135,7 +136,7 @@ def _per_weight_quantizer_attrs(module: nn.Module) -> tuple[str, ...]:
     if not getattr(module, "_auto_quantize_per_weight_quantizers", False):
         return ()
     attrs = []
-    for name in weight_attr_names(module):
+    for name in per_weight_searched_weights(module):
         names = quantizer_attr_names(name)
         attrs.extend(
             attr
@@ -3184,11 +3185,12 @@ def _match_quantizer_cfg(
         enable = entry.get("enable", True)
         if fnmatch.fnmatch(quantizer_attr, pattern) or (
             pattern.endswith(quantizer_attr)
-            and not any(fnmatch.fnmatch(attr, pattern) for attr in named_attrs)
             and (
-                full_name is None
-                or fnmatch.fnmatch(full_name, pattern)
-                or not fnmatch.filter(per_weight_names, pattern)
+                (full_name is not None and fnmatch.fnmatch(full_name, pattern))
+                or (
+                    not any(fnmatch.fnmatch(attr, pattern) for attr in named_attrs)
+                    and not fnmatch.filter(per_weight_names, pattern)
+                )
             )
         ):
             matched = cfg
