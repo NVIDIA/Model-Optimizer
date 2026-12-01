@@ -1831,6 +1831,53 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_dropped_value_share
 
 
 @pytest.mark.usefixtures("check_at_the_first_named_entry")
+def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_callback_drops_an_installed_value():
+    """A named entry acts as its wildcard does when a calibrator the caller supplies drops a value an
+    earlier entry installed, whose finalizer replaces a layer a later entry configures: the scan of
+    an entry keeps nothing it read past that entry, so the finalizer runs in the callback."""
+
+    def configured(names):
+        model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
+        model = mtq.quantize(model, _UNCALIBRATED_INT8_CFG)
+        replacement = mtq.quantize(
+            torch.nn.Sequential(torch.nn.Linear(4, 4)), _UNCALIBRATED_INT8_CFG
+        )
+        replaced, in_callback = [], []
+
+        def replace():
+            model[1] = replacement[0]
+            replaced.append(True)
+
+        class DroppingCalibrator(MaxCalibrator):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                model[0].weight_quantizer.backend_extra_args.pop("owner")
+                in_callback.append(bool(replaced))
+
+        # model_copy() is shallow, so the quantizer shares these backend arguments with the config,
+        # and they alone hold the set.
+        owner = {0}
+        installed = QuantizerAttributeConfig(num_bits=4, backend_extra_args={"owner": owner})
+        weakref.finalize(owner, replace)
+        del owner
+        mtq.set_quantizer_by_cfg(
+            model,
+            [
+                {"quantizer_name": names[0], "cfg": installed},
+                {"quantizer_name": names[1], "cfg": {"calibrator": (DroppingCalibrator, (), {})}},
+                {"quantizer_name": names[2], "enable": False},
+            ],
+        )
+        assert in_callback == [True]  # dropping the set ran the finalizer in the callback
+        assert model[1] is replacement[0]  # which the last entry then configured
+        assert not model[1].weight_quantizer.is_enabled
+        return _quantizer_states(model)
+
+    walked = configured(["[0].weight_quantizer", "[0].input_quantizer", "[1].weight_quantizer"])
+    assert configured(["0.weight_quantizer", "0.input_quantizer", "1.weight_quantizer"]) == walked
+
+
+@pytest.mark.usefixtures("check_at_the_first_named_entry")
 def test_set_quantizer_by_cfg_hashes_no_class_a_calibrator_holds():
     """The check reads what a calibrator holds, such as an MSE calibrator's quant_func, without
     hashing its class, whose metaclass can run code of its own; the full walk never hashes it."""

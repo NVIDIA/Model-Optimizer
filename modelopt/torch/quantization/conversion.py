@@ -413,7 +413,7 @@ def _dropping_runs_code(values: list[Any]) -> bool:
     return False
 
 
-def _runs_callers_code(obj: Any, seen: dict[int, Any]) -> bool:
+def _runs_callers_code(obj: Any) -> bool:
     """Whether ``set_quantizer_by_cfg`` can run the caller's code as it uses ``obj``.
 
     Applying an entry, and configuring a quantizer, copies, compares, reads and replaces config
@@ -423,10 +423,11 @@ def _runs_callers_code(obj: Any, seen: dict[int, Any]) -> bool:
     subclass, or of a class with a metaclass of its own, which hashing or reading the class runs,
     or a builtin wrapper such as a mapping proxy over the caller's mapping. What a tensor or a
     modelopt object holds, in its attributes, slots (pydantic's state among them) or items, counts
-    too. ``seen`` holds, by id, what earlier scans of the same call found clean, and keeps it alive
-    so that its id stays unique.
+    too. What the scan has found clean it keeps by id, and alive so that its id stays unique, until
+    it returns: holding it longer would delay a finalizer that dropping it runs, after the call
+    falls back to the full walk.
     """
-    stack = [obj]
+    stack, seen = [obj], {}
     while stack:
         obj = stack.pop()
         kind: type = type(obj)
@@ -686,7 +687,6 @@ def set_quantizer_by_cfg(quant_model: nn.Module, quant_cfg: RawQuantizeQuantCfgT
         for entry in quant_cfg
     )
     subtree = None if exact_entries >= _EXACT_ENTRIES_FOR_CHECK else False
-    scanned: dict[int, Any] = {}
     for entry in quant_cfg:
         quantizer_name: str = entry["quantizer_name"]
         cfg = entry["cfg"]  # None, dict, or list — always explicit after normalization
@@ -714,7 +714,7 @@ def set_quantizer_by_cfg(quant_model: nn.Module, quant_cfg: RawQuantizeQuantCfgT
                 # A model the check cannot read, such as one holding a non-module child, is walked
                 # whole, which raises as it reaches that child, after the entry's earlier matches.
                 subtree = False
-        if subtree and (parent_class is not None or _runs_callers_code(entry, scanned)):
+        if subtree and (parent_class is not None or _runs_callers_code(entry)):
             # Matching a parent_class entry runs the __getattr__ of the modules on a match's path,
             # such as a DynamicModule's, and an entry holding the caller's code runs it as it
             # applies, between its matches too: either can rewire the model, so it is walked whole
