@@ -2087,6 +2087,65 @@ def test_auto_quantize_resume_recomputes_costs_saved_by_an_older_cost_model(tmp_
         mtq.get_auto_quantize_config(saved, budget, algorithm="max")
 
 
+class _ReorderedAttentionLayer(_AttentionLayer):
+    """The same layer with k_proj registered before q_proj, as a model rebuilt another way may."""
+
+    def __init__(self):
+        torch.nn.Module.__init__(self)
+        self.k_proj = torch.nn.Linear(32, 32)
+        self.q_proj = torch.nn.Linear(32, 32)
+        self.v_proj = torch.nn.Linear(32, 32)
+        self.o_proj = torch.nn.Linear(32, 32)
+
+
+def test_auto_quantize_resume_reprices_a_grouped_layer_saved_under_another_member(tmp_path):
+    """A Q/K/V group is saved under its first registered member. Resumed on a model that registers
+    another member first, the group is still repriced by its saved name, so stale costs saved for
+    that group alone cannot change the solve."""
+    checkpoint_path = str(tmp_path / "autoquant_qkv.pth")
+    formats = [mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG, mtq.INT8_DEFAULT_CFG]
+
+    def run(model, checkpoint):
+        torch.manual_seed(0)
+        return mtq.auto_quantize(
+            model,
+            constraints={"effective_bits": 6.0},
+            quantization_formats=formats,
+            data_loader=[torch.ones(1, 4, 32)],
+            forward_step=lambda model, batch: model(batch),
+            loss_func=lambda output, data: output.sum(),
+            num_calib_steps=1,
+            num_score_steps=1,
+            checkpoint=checkpoint,
+        )[1]
+
+    torch.manual_seed(0)
+    fresh = run(TransformerBlock(), checkpoint_path)
+    qkv = "attn.q_proj.quant_recipe"
+    assert qkv in fresh["candidate_stats"]
+
+    stale = safe_load(checkpoint_path)
+    stats = stale["candidate_stats"][qkv]
+    stats["costs"] = [cost / 4 for cost in stats["costs"]]
+    stats["uncompressed_cost"] /= 4
+    del stats["weight_size"]
+    stale["cost_denominator"] = None
+    safe_save(stale, checkpoint_path)
+
+    torch.manual_seed(0)
+    reordered = TransformerBlock()
+    reordered.attn = _ReorderedAttentionLayer()
+    resumed = run(reordered, checkpoint_path)
+    assert resumed["candidate_stats"][qkv]["costs"] == fresh["candidate_stats"][qkv]["costs"]
+    assert resumed["cost_denominator"] == pytest.approx(fresh["cost_denominator"])
+    assert resumed["best"]["recipe"] == fresh["best"]["recipe"]
+    # The stale costs alone would solve differently, so the repricing decides the recipe.
+    budget = {"effective_bits": 6.0}
+    with pytest.warns(UserWarning, match="before weight sizes were recorded"):
+        stale_config = mtq.get_auto_quantize_config(stale, budget, algorithm="max")
+    assert stale_config != mtq.get_auto_quantize_config(fresh, budget, algorithm="max")
+
+
 def test_auto_quantize_checkpoint_rejects_changed_fixed_ptq_baseline(tmp_path):
     checkpoint_path = str(tmp_path / "autoquant_fixed_baseline_checkpoint.pth")
 
