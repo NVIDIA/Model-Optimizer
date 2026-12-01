@@ -70,6 +70,7 @@ __all__ = [
     "is_fsdp2_model",
     "is_initialized",
     "is_master",
+    "naming_deferred_collectives",
     "rank",
     "recorded_distribution_plan",
     "reinstall_a2a_forwards",
@@ -648,24 +649,41 @@ def deferring_collectives() -> Iterator[list[_Deferred]]:
         _deferred_collectives = outer
 
 
+_deferral_name = ""
+
+
+@contextmanager
+def naming_deferred_collectives(name: str) -> Iterator[None]:
+    """Name the collectives :func:`run_or_defer` defers in the block, e.g. by the module they set up."""
+    global _deferral_name
+    outer, _deferral_name = _deferral_name, name
+    try:
+        yield
+    finally:
+        _deferral_name = outer
+
+
 def run_or_defer(collective: Callable[[], Any], signature: tuple) -> None:
     """Run ``collective`` now, or inside :func:`deferring_collectives` when its caller runs them.
 
     ``signature`` starts with the global ranks of the collective's group, then what its peers must
-    agree on (e.g. the tensor's shape and dtype); plain values only.
+    agree on (e.g. the tensor's shape and dtype); plain values only. A deferred one also records the
+    name :func:`naming_deferred_collectives` gives it.
     """
     if _deferred_collectives is None:
         collective()
     else:
-        _deferred_collectives.append((signature, collective))
+        _deferred_collectives.append(((*signature, _deferral_name), collective))
 
 
 def run_deferred(label: str, deferred: list[_Deferred]) -> None:
     """Run ``deferred`` once the members of each group agree on its collectives, in order.
 
     Collective over the default process group. A rank that deferred other collectives for a group
-    than its peers (e.g. one adapter fewer) would otherwise wait in one they never start: every
-    rank raises instead, before any runs one.
+    than its peers (e.g. one adapter fewer, or another one) would otherwise wait in one they never
+    start, or pair different tensors: every rank raises instead, before any runs one. Each rank
+    runs its collectives group by group, in one order of the groups on every rank, so ranks in
+    overlapping groups never wait on each other in a cycle.
     """
 
     def same_schedule(schedules: list[list[tuple]]) -> list[tuple]:
@@ -679,7 +697,8 @@ def run_deferred(label: str, deferred: list[_Deferred]) -> None:
         return schedules[0]
 
     all_reduce(label, lambda: [signature for signature, _ in deferred], same_schedule)
-    for _, collective in deferred:
+    # Stable: each group's collectives keep the order its members agreed on.
+    for _, collective in sorted(deferred, key=lambda entry: entry[0][0]):
         collective()
 
 

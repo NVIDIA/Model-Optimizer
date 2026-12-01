@@ -2158,13 +2158,13 @@ def _test_shared_expert_checkpoint_from_before_its_registration(tmp_path, rank, 
         assert torch.equal(params[name], param), name
     # QuantLoRA's adapters broadcast across the TP group as they are restored. A sidecar that rank 0
     # alone can't read, or reads without its version, raises on every rank before any restores its
-    # modes; so do adapters that rank 0 alone fails to prepare, before any broadcasts, and a rank 0
-    # that matches one adapter target fewer than its TP peer (its own replay still succeeds).
+    # modes; so do adapters that rank 0 alone fails to prepare, before any broadcasts, and TP peers
+    # that each skip another adapter target (as many, alike in shape; both replays still succeed).
     load_common = dist_checkpointing.load_common_state_dict
     match_case = fnmatch.fnmatchcase
 
-    def missing_one_target(name, pattern):
-        skipped = rank == 0 and name == "decoder.layers.0.mlp.shared_experts.linear_fc1"
+    def another_target(name, pattern):
+        skipped = name == f"decoder.layers.{rank}.mlp.shared_experts.linear_fc1"
         return match_case(name, pattern) and not skipped
 
     def unversioned(*args, **kwargs):
@@ -2175,7 +2175,7 @@ def _test_shared_expert_checkpoint_from_before_its_registration(tmp_path, rank, 
         (dist_checkpointing, "load_common_state_dict", _failing_on_rank_0(load_common), "rank 0"),
         (dist_checkpointing, "load_common_state_dict", unversioned, "modelopt_version"),
         (_QuantLoRALinear, "_setup", _failing_on_rank_0(_QuantLoRALinear._setup), "rank 0"),
-        (fnmatch, "fnmatchcase", missing_one_target, "defer different collectives"),
+        (fnmatch, "fnmatchcase", another_target, "defer different collectives"),
     ]:
         with patch.object(owner, name, fn), pytest.raises((ValueError, RuntimeError), match=match):
             restore_sharded_modelopt_state([create_model()], tmp_path)

@@ -620,3 +620,21 @@ def test_the_routed_experts_state_is_found_by_its_expert_parallel_group():
     assert expert_parallel_state(model) is None
     model.experts._parallel_state = expert = _state(expert_parallel=True)
     assert expert_parallel_state(model) is expert
+
+
+def test_deferred_collectives_run_group_by_group(monkeypatch):
+    """Ranks in overlapping groups run their deferred collectives in one order of the groups."""
+    # Each group agrees on its collectives, but run as deferred (rank 0: (0, 2) then (0, 1); rank 1:
+    # (1, 2) then (0, 1); rank 2: (0, 2) then (1, 2)), every rank would wait on the next.
+    peers = {1: [(1, 2), (0, 1)], 2: [(0, 2), (1, 2)]}
+    ran = []
+    with dist.deferring_collectives() as deferred:
+        for group in [(0, 2), (0, 1)]:
+            dist.run_or_defer(partial(ran.append, group), (group,))
+
+    def all_reduce(label, fn, combine):
+        return combine([fn()] + [[(group, "") for group in peers[r]] for r in (1, 2)])
+
+    monkeypatch.setattr(dist, "all_reduce", all_reduce)
+    dist.run_deferred("Deferred collectives", deferred)
+    assert ran == [(0, 1), (0, 2)]
