@@ -1158,15 +1158,15 @@ def test_te_grouped_vs_sequential_default_amax(dist_workers_size_1, quant_cfg):
     )
 
 
-def _per_channel_rows(linear, leaf, amax):
-    """A per-channel amax's global output channels (column-parallel ones split across expert TP)."""
+def _grouped_amax(linear, leaf, amax, value):
+    """``amax`` holding ``value``; per channel, scaled by each global output channel (exact in BF16)."""
     if leaf.axis is None or leaf.block_sizes or amax.numel() == 1:
-        return 0
-    first = amax.shape[0] * get_expert_tensor_parallel_rank()
-    if not isinstance(linear, _MegatronTEGroupedColumnParallelLinear):
-        first = 0
-    rows = torch.arange(first, first + amax.shape[0], device=amax.device, dtype=amax.dtype)
-    return rows.view(-1, *[1] * (amax.dim() - 1)) / 1024
+        return torch.full_like(amax, value)
+    first = 0
+    if isinstance(linear, _MegatronTEGroupedColumnParallelLinear):
+        first = amax.shape[0] * get_expert_tensor_parallel_rank()
+    rows = torch.arange(first + 1, first + 1 + amax.shape[0], device=amax.device, dtype=amax.dtype)
+    return rows.view(-1, *[1] * (amax.dim() - 1)) * 2 ** (value - 1)
 
 
 def _set_te_grouped_weight_quantizer_state(model, ep_rank, num_local_experts):
@@ -1180,8 +1180,8 @@ def _set_te_grouped_weight_quantizer_state(model, ep_rank, num_local_experts):
             for leaf in leaves:
                 amax = getattr(leaf, "_amax", None)
                 if amax is not None:
-                    amax.fill_(1.0 + ep_rank * num_local_experts + local_expert_idx)
-                    amax.add_(_per_channel_rows(linear, leaf, amax))
+                    value = 1.0 + ep_rank * num_local_experts + local_expert_idx
+                    amax.copy_(_grouped_amax(linear, leaf, amax, value))
                 global_amax = getattr(leaf, "_global_amax", None)
                 if global_amax is not None:
                     global_amax.fill_(1.0 + ep_rank * num_local_experts + local_expert_idx)
@@ -1201,8 +1201,8 @@ def _assert_te_grouped_weight_quantizer_state(model, expected_amax, expect_globa
                     "TEGrouped per-expert weight quantizer amax was not restored"
                 )
                 checked += 1
-                expected = torch.full_like(amax, expected_amax[local_expert_idx])
-                assert torch.equal(amax, expected + _per_channel_rows(linear, leaf, amax))
+                expected = _grouped_amax(linear, leaf, amax, expected_amax[local_expert_idx])
+                assert torch.equal(amax, expected)
                 global_amax = getattr(leaf, "_global_amax", None)
                 if expect_global_amax:
                     assert global_amax is not None, (
@@ -1267,8 +1267,10 @@ def _test_te_grouped_sharded_state_dict_reshard_helper(
     save_etp_size=None,
     load_etp_size=None,
     override_modelopt_tp_group=False,
+    gated=False,
 ):
     """Round-trip TEGroupedMLP amax through a topology change."""
+    shape = {"activation_func": "swiglu"} if gated else {}
     num_experts = 4
     save_num_local_experts = num_experts // save_ep_size
     initialize_for_megatron(
@@ -1286,6 +1288,7 @@ def _test_te_grouped_sharded_state_dict_reshard_helper(
         moe_grouped_gemm=True,
         transformer_impl="transformer_engine",
         num_moe_experts=num_experts,
+        **shape,
     )
     forward = get_forward(source, batch_size=8)
     for module in source.modules():
@@ -1317,8 +1320,17 @@ def _test_te_grouped_sharded_state_dict_reshard_helper(
         moe_grouped_gemm=True,
         transformer_impl="transformer_engine",
         num_moe_experts=num_experts,
+        **shape,
     )
+    # Megatron-Bridge restores the modelopt_state into a model whose weights are not loaded yet.
+    for name, param in target.named_parameters():
+        if re.search(r"\.experts\.linear_fc\d\.weight\d+$", name):
+            param.data.fill_(float("nan"))
     target_models = [target]
+    if gated:
+        with pytest.raises(ValueError, match="gated grouped experts"):
+            restore_sharded_modelopt_state(target_models, checkpoint_path)
+        return
     restore_sharded_modelopt_state(target_models, checkpoint_path)
     target = target_models[0]
     if override_modelopt_tp_group:
@@ -1395,6 +1407,23 @@ def test_te_grouped_sharded_state_dict_reshard(
             quant_cfg,
             expect_global_amax,
             tmp_path,
+        )
+    )
+
+
+def test_te_grouped_gated_per_channel_reshard_rejected(dist_workers_size_2, tmp_path):
+    """Gated experts' per-channel amax doesn't follow their weight's gate and up rows to another TP size."""
+    dist_workers_size_2.run(
+        partial(
+            _test_te_grouped_sharded_state_dict_reshard_helper,
+            2,
+            1,
+            1,
+            1,
+            mtq.INT8_DEFAULT_CFG,
+            False,
+            tmp_path,
+            gated=True,
         )
     )
 

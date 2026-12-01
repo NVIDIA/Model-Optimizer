@@ -85,7 +85,12 @@ from ..utils import sync_moe_expert_amax
 from ..utils.layerwise_calib import LayerActivationCollector
 from .custom import CUSTOM_MODEL_PLUGINS, _ParallelLinear
 from .gated_delta_net import GatedDeltaNetStateQuantMixin
-from .transformer_engine import _QuantTEGroupedLinear, _QuantTELayerNormLinear, _QuantTELinear
+from .transformer_engine import (
+    _per_channel_amax_misfits,
+    _QuantTEGroupedLinear,
+    _QuantTELayerNormLinear,
+    _QuantTELinear,
+)
 
 try:
     from megatron.core.transformer.experimental_attention_variant.dsa import DSAttention
@@ -1398,6 +1403,25 @@ _EXPERT_QUANTIZER = re.compile(r"weight_quantizer\.(\d+)(?=\.|$)")
 class _QuantMegatronTEGroupedLinear(_QuantTEGroupedLinear, _MegatronParallelLinear):
     def modelopt_post_load_extra_state(self):
         _initialize_grouped_weight_quantizer_state(self)
+
+    def modelopt_post_restore(self, prefix: str = ""):
+        # A gated linear_fc1's weight is sharded by gate and up rows, its per-channel amax by plain
+        # rows: at another expert TP size they'd load on different rows.
+        if (
+            self._is_column_parallel
+            and self.config.gated_linear_unit
+            and isinstance(self.weight_quantizer, GroupedQuantizer)
+            and any(
+                _per_channel_amax_misfits(self.weight_quantizer[i], getattr(self, f"weight{i}"))
+                for i in range(self.num_gemms)
+            )
+        ):
+            raise ValueError(
+                f"{prefix}: the per-channel weight quantizer state of gated grouped experts can't "
+                "be loaded at another expert tensor-parallel size: load it at the size it was "
+                "saved at."
+            )
+        super().modelopt_post_restore(prefix=prefix)
 
     def _held_experts_state(self, extra_states: list) -> dict | None:
         """The extra state of this rank's experts, each expert's from the EP rank that saved it.

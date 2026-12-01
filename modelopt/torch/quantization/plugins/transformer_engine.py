@@ -111,13 +111,24 @@ class _QuantTELinear(_ParallelLinear):
     _quantized_linear_fn = te_quantized_linear_fn
 
 
-def _per_channel_amax_fits(quantizer: TensorQuantizer, weight: torch.Tensor) -> bool:
-    """Whether ``quantizer``'s per-channel amax (if any) has one entry per channel of ``weight``."""
-    amax, axis = getattr(quantizer, "_amax", None), quantizer.axis
-    if amax is None or axis is None or quantizer.block_sizes:
-        return True
-    axes = (axis,) if isinstance(axis, int) else axis
-    return amax.numel() == math.prod(weight.shape[a] for a in axes)
+def _per_channel_amax_shape(quantizer: TensorQuantizer, weight: torch.Tensor) -> torch.Size | None:
+    """The shape ``quantizer``'s per-channel amax has for ``weight``, None if it has none."""
+    axis = quantizer.axis
+    if getattr(quantizer, "_amax", None) is None or axis is None or quantizer.block_sizes:
+        return None
+    axes = {a % weight.dim() for a in ((axis,) if isinstance(axis, int) else axis)}
+    return torch.Size(weight.shape[d] if d in axes else 1 for d in range(weight.dim()))
+
+
+def _per_channel_amax_misfits(quantizer: torch.nn.Module, weight: torch.Tensor) -> list:
+    """``quantizer``'s leaves whose per-channel amax hasn't one entry per channel of ``weight``."""
+    misfits = []
+    for leaf in quantizer.modules():
+        if isinstance(leaf, TensorQuantizer):
+            shape = _per_channel_amax_shape(leaf, weight)
+            if shape is not None and leaf._amax.numel() != math.prod(shape):
+                misfits.append(leaf)
+    return misfits
 
 
 # Register the public te.pytorch.GroupedLinear class
@@ -211,6 +222,14 @@ class _QuantTEGroupedLinear(_ParallelLinear):
             if any(pin_names(leaf) for leaf in wq_i.modules() if isinstance(leaf, TensorQuantizer)):
                 # GGML pins hold no codes to dry-run until the weights load.
                 continue
+            # A per-channel amax restored at another TP size, which the per-channel kernels would
+            # index past its end (a device-side assert). Its values load with the weights, so it
+            # takes this weight's shape only, without reading the (maybe not yet loaded) weight.
+            misfits = _per_channel_amax_misfits(wq_i, weight_i)
+            for leaf in misfits:
+                leaf._amax = leaf._amax.new_empty(_per_channel_amax_shape(leaf, weight_i))
+            if misfits:
+                continue
             prev_fake = getattr(q, "_fake_quant", True)
             q._fake_quant = True
             # The dry run checks shapes only. The buffers may not hold values yet (``mto.restore()``
@@ -224,14 +243,6 @@ class _QuantTEGroupedLinear(_ParallelLinear):
                 if buffer.is_floating_point()
             ]
             try:
-                # The per-channel kernels index amax by channel unchecked, reading past a smaller
-                # one (e.g. saved at a larger TP size) into a device-side assert.
-                if not all(
-                    _per_channel_amax_fits(leaf, weight_i)
-                    for leaf in wq_i.modules()
-                    if isinstance(leaf, TensorQuantizer)
-                ):
-                    raise RuntimeError("amax size doesn't match the weight's channels")
                 with torch.no_grad():
                     for buffer, _ in held:
                         buffer.fill_(1)
