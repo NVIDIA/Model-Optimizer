@@ -155,6 +155,14 @@ def _has_only_standard_onnx_ops(model: onnx.ModelProto) -> bool:
     return True
 
 
+def _ensure_standard_onnx_ops(model: onnx.ModelProto, cause: Exception) -> None:
+    if not _has_only_standard_onnx_ops(model):
+        raise _TensorRTUnavailableError(
+            "Cannot inspect custom ONNX operators without a usable TensorRT runtime "
+            "and CUDA device for plugin discovery."
+        ) from cause
+
+
 def _is_static_plugin(plugin_path: str) -> bool:
     """Check if a plugin is statically linked against 'libnvinfer'.
 
@@ -467,6 +475,8 @@ def load_onnx_model(
     override_shapes: str | None = None,
     use_external_data_format: bool = False,
     intermediate_generated_files: list[str] | None = None,
+    *,
+    trt_unavailable_errors: list[_TensorRTUnavailableError] | None = None,
 ) -> tuple[onnx.ModelProto, bool, list[str], str, bool]:
     """Load ONNX model. If 'tensorrt' is installed, check if the model has custom ops and ensure it's supported by ORT.
 
@@ -544,11 +554,9 @@ def load_onnx_model(
         except _TensorRTUnavailableError as e:
             if trt_plugins is not None:
                 raise
-            if not _has_only_standard_onnx_ops(onnx_model):
-                raise _TensorRTUnavailableError(
-                    "Cannot inspect custom ONNX operators without a usable TensorRT runtime "
-                    "and CUDA device for plugin discovery."
-                ) from e
+            _ensure_standard_onnx_ops(onnx_model, e)
+            if trt_unavailable_errors is not None:
+                trt_unavailable_errors.append(e)
             logger.warning("%s Continuing with standard ONNX operators.", e)
             custom_layers, all_tensor_info = [], {}
         has_custom_op = bool(custom_layers)

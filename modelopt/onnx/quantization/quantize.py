@@ -72,7 +72,11 @@ from modelopt.onnx.quantization.qdq_utils import (
     remove_graph_input_q,
     remove_input_dq_and_output_q,
 )
-from modelopt.onnx.trt_utils import interpret_trt_plugins_precision_flag, load_onnx_model
+from modelopt.onnx.trt_utils import (
+    _ensure_standard_onnx_ops,
+    interpret_trt_plugins_precision_flag,
+    load_onnx_model,
+)
 from modelopt.onnx.utils import (
     BASE_MIN_OPSET,
     QDQ_PRECISION_MIN_OPSET,
@@ -163,12 +167,14 @@ def _preprocess_onnx(
     model_name = os.path.splitext(os.path.basename(onnx_path))[0]
 
     # Load the model and weights
+    trt_unavailable_errors = []
     onnx_model, has_custom_op, custom_ops, onnx_path, use_external_data_format = load_onnx_model(
         onnx_path,
         trt_plugins,
         override_shapes,
         use_external_data_format,
         intermediate_generated_files,
+        trt_unavailable_errors=trt_unavailable_errors,
     )
 
     # Clear stale type metadata to prevent type check failures in ORT
@@ -243,6 +249,8 @@ def _preprocess_onnx(
                     new_opset_imports.append(onnx.helper.make_opsetid(domain, version))
             onnx_model.ClearField("opset_import")
             onnx_model.opset_import.extend(new_opset_imports)
+        if trt_unavailable_errors:
+            _ensure_standard_onnx_ops(onnx_model, trt_unavailable_errors[0])
         onnx_path = os.path.join(output_dir, f"{model_name}_opset{target_opset}.onnx")
         save_onnx(onnx_model, onnx_path, use_external_data_format)
         logger.info(f"Model is cloned to {onnx_path} with opset_version {target_opset}")

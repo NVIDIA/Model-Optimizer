@@ -271,6 +271,62 @@ def test_cpu_quantization_without_cuda(tmp_path, unavailable_tensorrt):
     assert np.linalg.norm(actual - expected) / np.linalg.norm(expected) < 0.1
 
 
+def test_cpu_quantization_rejects_opset_upgraded_registered_schema(tmp_path, unavailable_tensorrt):
+    graph = helper.make_graph(
+        [helper.make_node("Gemm", ["x", "weight"], ["y"], name="gemm")],
+        "gemm_opset13",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 16])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 16])],
+        initializer=[numpy_helper.from_array(np.eye(16, dtype=np.float32), "weight")],
+    )
+    path = tmp_path / "model.onnx"
+    onnx.save(
+        helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)], ir_version=10), path
+    )
+
+    native_gemm = onnx.defs.get_schema("Gemm", 13, "")
+    parameter = onnx.defs.OpSchema.FormalParameter
+    custom_gemm_v19 = onnx.defs.OpSchema(
+        "Gemm",
+        "",
+        19,
+        inputs=[
+            parameter("A", "T"),
+            parameter("B", "T"),
+            parameter("C", "T", param_option=onnx.defs.OpSchema.FormalParameterOption.Optional),
+        ],
+        outputs=[parameter("Y", "T")],
+        type_constraints=[
+            (tc.type_param_str, list(tc.allowed_type_strs), "")
+            for tc in native_gemm.type_constraints
+        ],
+        attributes=[
+            onnx.defs.OpSchema.Attribute("alpha", helper.make_attribute("alpha", 2.0), "alpha"),
+            onnx.defs.OpSchema.Attribute("beta", helper.make_attribute("beta", 1.0), "beta"),
+            onnx.defs.OpSchema.Attribute("transA", helper.make_attribute("transA", 0), "transA"),
+            onnx.defs.OpSchema.Attribute("transB", helper.make_attribute("transB", 0), "transB"),
+        ],
+    )
+    onnx.defs.register_schema(custom_gemm_v19)
+    try:
+        # At source opset 13, Gemm still resolves to native Gemm v13.
+        _, has_custom, custom_ops, _, _ = trt_utils.load_onnx_model(str(path))
+        assert not has_custom and not custom_ops
+
+        # Upgrading to opset 19 during PTQ preprocessing selects the caller-registered Gemm v19.
+        with pytest.raises(trt_utils._TensorRTUnavailableError):
+            quantize(
+                str(path),
+                calibration_data=np.ones((4, 16), dtype=np.float32),
+                calibration_method="max",
+                calibration_eps=["cpu"],
+                output_path=str(tmp_path / "quantized.onnx"),
+            )
+        assert not (tmp_path / "model_opset19.onnx").exists()
+    finally:
+        onnx.defs.deregister_schema("Gemm", 19, "")
+
+
 def test_get_custom_layers_without_tensorrt_says_how_to_remediate(monkeypatch):
     monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
 
