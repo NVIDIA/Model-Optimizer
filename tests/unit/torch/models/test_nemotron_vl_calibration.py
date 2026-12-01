@@ -17,7 +17,7 @@
 
 Two layers are covered: the forward itself, with its fallback for wrappers without
 ``extract_feature``, and the hook through which a calibration loop reaches it by model type.
-``tests/examples/hf_ptq/test_example_utils.py`` covers the loop that calls the hook.
+``tests/unit/torch/utils/test_vlm_dataset_utils.py`` covers the loop that calls the hook.
 """
 
 from types import SimpleNamespace
@@ -128,7 +128,7 @@ def test_accepted_kwargs_filters_a_fixed_signature():
 # The omni tests above exit through the fallback and never reach the InternVL branch, where two
 # bool masks index tensors that a sharded ``device_map`` can place on other GPUs. This group
 # runs CPU-only, so the topology is simulated rather than allocated -- the convention
-# ``test_example_utils.py`` already uses for ``torch.cuda.device_count``.
+# ``test_model_load_utils.py`` already uses for ``torch.cuda.device_count``.
 
 
 def _device_of(tensor):

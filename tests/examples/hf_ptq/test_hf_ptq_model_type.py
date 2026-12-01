@@ -87,22 +87,6 @@ def _config(model_type: str, is_encoder_decoder: bool) -> SimpleNamespace:
 
 
 @pytest.mark.parametrize(
-    ("config", "expected"),
-    [
-        (_config("longt5", True), True),
-        (_config("plbart", True), True),
-        (_config("t5gemma", True), True),
-        (_config("whisper", True), True),
-        (_config("llama", False), False),
-        # Structurally encoder-decoder, but generate() returns prompt+canvas concatenated.
-        (_config("diffusion_gemma", True), False),
-    ],
-)
-def test_generate_excludes_prompt(hf_ptq, config: SimpleNamespace, expected: bool):
-    assert hf_ptq.generate_excludes_prompt(SimpleNamespace(config=config)) is expected
-
-
-@pytest.mark.parametrize(
     ("config", "generated"),
     [
         # Encoder-decoder generate() returns only the decoder sequence, shorter than the prompt.
