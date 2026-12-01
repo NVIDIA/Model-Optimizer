@@ -35,7 +35,12 @@ from modelopt.torch.quantization.algorithms import (
 )
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.conversion import replace_quant_module
-from modelopt.torch.quantization.nn import QuantModule, QuantModuleRegistry, TensorQuantizer
+from modelopt.torch.quantization.nn import (
+    QuantModule,
+    QuantModuleRegistry,
+    SequentialQuantizer,
+    TensorQuantizer,
+)
 from modelopt.torch.utils import safe_load
 
 
@@ -698,10 +703,26 @@ def test_disabled_layers_naming_quantizers_of_a_searched_per_weight_module_repla
     assert _formats(replayed, ("experts",)) == _formats(model, ("experts",))
 
 
-def test_a_dense_groups_stage_rules_leave_fixed_per_weight_stages_alone():
-    # The experts keep the baseline's two-stage weights; the dense winner disables a stage.
+class _QuantTwoStageExperts(_QuantExperts):
+    """Weights a wrapper sets up in two stages, which conversion makes plain quantizers."""
+
+    def _setup(self):
+        super()._setup()
+        for name in ("w1", "w2"):
+            stages = SequentialQuantizer(TensorQuantizer(), TensorQuantizer())
+            setattr(self, f"{name}_weight_quantizer", stages)
+
+
+@pytest.mark.parametrize("stages_from", ["list_config", "wrapper"])
+def test_a_dense_groups_stage_rules_leave_fixed_per_weight_stages_alone(stages_from):
+    # The experts keep the baseline's weights; the dense winner disables a stage.
     two_stages = [{"num_bits": 8, "axis": 0}, {"num_bits": 8, "axis": 0}]
-    baseline = _deny({"quantizer_name": "*experts.w[12]_weight_quantizer", "cfg": two_stages})
+    if stages_from == "list_config":
+        baseline = _deny({"quantizer_name": "*experts.w[12]_weight_quantizer", "cfg": two_stages})
+    else:  # enable-only, over the wrapper's stages
+        baseline = _deny({"quantizer_name": "*experts.w[12]_weight_quantizer*", "enable": True})
+        QuantModuleRegistry.unregister(_Experts)
+        QuantModuleRegistry.register({_Experts: "test.PerWeightExperts"})(_QuantTwoStageExperts)
     dense = _deny(
         {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}},
         {"quantizer_name": "*weight_quantizer.1", "enable": False},

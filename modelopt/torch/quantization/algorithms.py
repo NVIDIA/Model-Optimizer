@@ -128,8 +128,9 @@ def _per_weight_quantizer_attrs(module: nn.Module) -> tuple[str, ...]:
     """Return the quantizers of every quantized weight of an opted-in module, e.g. ``w1_*``.
 
     One search choice sets them all. The search swaps them by attribute, so the module must look
-    them up by name whenever it runs, and set them up as plain ``TensorQuantizer`` s: conversion
-    replaces one a wrapper builds sequential, and a list config gives a quantizer its stages.
+    them up by name whenever it runs, and set them up as plain ``TensorQuantizer`` s (a list config
+    gives a quantizer its stages). Its wrapper must be registered before AutoQuantize runs, as
+    wrappers are on import: the model is handed back unconverted on a refusal only when one is.
     """
     if not getattr(module, "_auto_quantize_per_weight_quantizers", False):
         return ()
@@ -1505,7 +1506,7 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         compression = compressions[0]
         if abs(compression - 1.0) <= 1e-12:
             return QuantRecipe(quant_cfg=None)
-        per_weight = any(_per_weight_quantizer_attrs(module) for module in quant_modules)
+        per_weight = all(_per_weight_quantizer_attrs(module) for module in quant_modules)
         # Per-weight modules are priced at the format their weights resolve to, not the recipe's.
         if not per_weight and abs(compression - fixed_recipe.compression) > 1e-12:
             raise ValueError(
@@ -3126,8 +3127,7 @@ def get_auto_quantize_config(search_state, constraints=None, verbose=False, algo
                 attrs = _get_replay_quantizer_attrs(candidate_stat, module_name)
                 fresh = _cfg_to_dict(mtq_config.QuantizerAttributeConfig())
                 for attr, (cfg, enable) in _per_weight_settings(recipe, attrs).items():
-                    # Literal: replay matches quantizer names as fnmatch patterns.
-                    name = re.sub(r"([*?[])", r"[\1]", f"{module_name}.{attr}")
+                    name = _literal(f"{module_name}.{attr}")
                     per_module_entries.append(
                         {"quantizer_name": name, "cfg": fresh, "enable": True}
                     )
@@ -3183,6 +3183,16 @@ def get_auto_quantize_config(search_state, constraints=None, verbose=False, algo
     # modules override default disables such as ``*lm_head*``.
     quant_cfg.extend(global_entries.values())
     quant_cfg.extend(per_module_entries)
+    # First, the state the search started its per-weight quantizers from: conversion's default
+    # rule makes each a plain quantizer, also one a wrapper set up sequential, which a fixed group
+    # keeps; the search then disabled them all.
+    conversion_default = {"num_bits": 8, "axis": None, "enable": False}
+    quant_cfg[:0] = [
+        {"quantizer_name": _literal(f"{module_name}.{attr}"), "cfg": conversion_default}
+        for stat in search_state["candidate_stats"].values()
+        for module_name in stat.get("per_weight_modules", ())
+        for attr in _get_replay_quantizer_attrs(stat, module_name)
+    ]
     if algorithm is None:
         warnings.warn(
             "get_auto_quantize_config: returned config uses algorithm='max'. "
@@ -3240,6 +3250,11 @@ def _resolve_best_recipe(search_state, constraints, verbose=False):
         )
 
     return best_recipe
+
+
+def _literal(name: str) -> str:
+    """``name`` as an fnmatch pattern that matches only itself: replay matches names as patterns."""
+    return re.sub(r"([*?[])", r"[\1]", name)
 
 
 def _match_quantizer_cfg(
