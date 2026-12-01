@@ -28,7 +28,7 @@ Changelog
 *Quantization - Export & Deployment*
 
 - ``examples/hf_ptq/convert_ggml_to_int8.py`` now also converts GGML exports that hold other formats (FP8, NVFP4, KV cache quantization): their GGML layers become ModelOpt ``INT8_PB_WO`` layers beside the rest of the export, which vLLM newer than 0.34.0 serves. Exports with only GGML layers still become compressed-tensors, and fused MoE experts now convert in both.
-- ``register_quant_backend`` takes an optional ``export_converter``: a function that converts, in place, the quantizers of a custom quantization backend into ones that the export writes, such as static NVFP4 weight quantizers holding the backend's scales. The Hugging Face checkpoint export of a transformers model (``export_hf_checkpoint``, except a layerwise export, and ``examples/llm_qat/export.py``) runs it before it builds the quantization config and packs the weights, so such a model exports without a conversion step of its own.
+- ``register_quant_backend`` takes an optional ``export_converter``: a function that converts, in place, the quantizers of a custom quantization backend into ones that the export writes, such as static NVFP4 weight quantizers holding the backend's scales. The Hugging Face checkpoint exports of a transformers model (``export_hf_checkpoint``, ``examples/llm_qat/export.py`` and ``export_speculative_decoding``) run it before they build the quantization config and pack the weights, so such a model exports without a conversion step of its own. A sharded (FSDP2 or expert-parallel), offloaded or layerwise export refuses such a model.
 
 *Quantization - Recipes*
 

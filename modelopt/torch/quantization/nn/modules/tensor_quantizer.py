@@ -96,16 +96,23 @@ def register_quant_backend(
             See :class:`modelopt.torch.quantization.config.QuantizerAttributeConfig`
             for details on choosing from the registered backends via the ``backend`` and
             ``backend_extra_args`` fields.
-        export_converter: Optional. A callable that takes a model and converts, in place, the
-            quantizers of this backend into ones that the export writes, such as a static NVFP4
-            weight quantizer holding the backend's scales, since the export does not know the
-            backend's format. The Hugging Face checkpoint export of a transformers model
-            (``export_hf_checkpoint``, except a layerwise export, and ``examples/llm_qat/export.py``)
-            calls it as it prepares the model, before it builds the quantization config and packs
-            the weights, in each process whose model has an enabled quantizer of this backend. It
-            gets the model as that export holds it, with sharded weights under FSDP2 and weights
-            on the meta device in an offloaded export; a converter that cannot convert those
-            should raise. The export changes the model in place too.
+        export_converter: Optional. A callable that takes a model and, in place, converts every
+            enabled quantizer of this backend into a built-in one that the export writes (such as
+            a static NVFP4 weight quantizer holding the backend's scales) or disables it, since the
+            export does not know the backend's format. The Hugging Face checkpoint exports of a
+            transformers model call it as they prepare a model with an enabled quantizer of this
+            backend, before they build the quantization config and pack the weights:
+            ``export_hf_checkpoint``, ``examples/llm_qat/export.py`` and
+            ``export_speculative_decoding``, which exports the whole model before it keeps the
+            draft model's weights. A sharded (FSDP2 or expert-parallel), offloaded or layerwise
+            export refuses such a model instead, before any converter runs, and the export raises
+            if an enabled quantizer of a backend with a converter is left after the converters
+            run. Like the rest of the export, the converter changes the model in place. The
+            converted quantizers are then exported as any built-in ones: for example, NVFP4 layers
+            that take the same input, such as q/k/v or gate/up, get the largest of their global
+            scales so that serving can fuse them, and the block scales of the others are
+            requantized to it, so a converter that needs exact scales should give those layers
+            one global amax.
     """
     if not isinstance(name, str) or not name:
         raise ValueError("Backend name must be a non-empty string.")

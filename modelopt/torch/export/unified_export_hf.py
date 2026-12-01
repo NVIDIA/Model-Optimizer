@@ -1054,14 +1054,31 @@ def _convert_custom_backends(model: nn.Module) -> None:
 
     See ``export_converter`` of :func:`~modelopt.torch.quantization.nn.register_quant_backend`.
     Each converter runs once, and only while an enabled quantizer still uses its backend, so a
-    converter that also converts another backend's quantizers leaves that backend's unused.
+    converter that also converts another backend's quantizers leaves nothing for that backend's
+    converter.
+
+    A sharded or offloaded model is refused before any converter runs. Under FSDP2 every rank
+    holds the same quantizers, so every rank refuses; the expert-parallel export runs this inside
+    :func:`_process_together`, which raises on every rank if any rank fails.
     """
-    if not _QUANT_BACKEND_EXPORT_CONVERTERS:
+    if not _QUANT_BACKEND_EXPORT_CONVERTERS or not (backends := _backends_to_convert(model)):
         return
+    if any(_hf_shard_flags(model)) or has_accelerate_offload(model):
+        raise NotImplementedError(
+            f"The quantizers of the backends {sorted(backends)} need their export converters, "
+            "which the export does not run on a sharded (FSDP2 or expert-parallel) or offloaded "
+            "model. Export the model from a single process, without offload."
+        )
     converted: set[str] = set()
     while pending := sorted(_backends_to_convert(model) - converted):
         converted.add(pending[0])
         _QUANT_BACKEND_EXPORT_CONVERTERS[pending[0]](model)
+    if left := _backends_to_convert(model):
+        raise RuntimeError(
+            f"Enabled quantizers of the backends {sorted(left)} are left after their export "
+            "converters ran. A converter must convert or disable every enabled quantizer of its "
+            "backend."
+        )
 
 
 def _prepare_model_for_export(model, dtype, is_modelopt_qlora):
@@ -1208,7 +1225,10 @@ def _export_transformers_checkpoint(
         quant_config: config information to export hf_quant_cfg.json
 
     Raises:
-        NotImplementedError: if the model has accelerate offload hooks.
+        NotImplementedError: if the model has accelerate offload hooks, or is sharded or offloaded
+            and an enabled quantizer uses a custom backend with an export converter.
+        RuntimeError: if an enabled quantizer of a backend with an export converter is left after
+            the converters run.
     """
     dtype, tied_map, quant_config = _prepare_model_for_export(model, dtype, is_modelopt_qlora)
 
