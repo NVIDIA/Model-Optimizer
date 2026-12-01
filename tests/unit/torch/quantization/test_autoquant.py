@@ -1219,7 +1219,10 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
             loss_func=lambda output, data: output.sum(),
             num_calib_steps=2,
             num_score_steps=2,
-            method="aumann_shapley" if rank1_file == "other_scoring" else None,
+            # aumann_shapley's own entry check passes the model, and so its plan, on.
+            method=(
+                "aumann_shapley" if rank1_file in ("other_scoring", "under_another_plan") else None
+            ),
             checkpoint=str(checkpoint),
         )
 
@@ -1351,7 +1354,8 @@ def _test_resume_files_that_record_no_writer(rank, size, directory, layout):
     # theirs resume, but a tensor-parallel rank's own shards cannot be told from another rank's.
     torch.manual_seed(0)
     weights = SimpleLinear().state_dict()
-    torch.manual_seed(rank)
+    # Tensor-parallel ranks the same data: their files hold alike calibrations, refused by layout.
+    torch.manual_seed(0 if layout == "tensor_parallel" else rank)
     data_loader = [SimpleLinear().get_input() for _ in range(2)]
 
     def search(forward_step):
@@ -1553,7 +1557,10 @@ def test_checkpoint_save_keeps_the_checkpoint_mode(tmp_path):
 
 @pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX symlink support")
 def test_checkpoint_save_writes_through_no_link(tmp_path):
-    """Links planted at the staged name a save once used, or at its path, redirect nothing."""
+    """Links planted at the staged name a save once used, or at its path, redirect nothing.
+
+    A staged file that a save stopped before its rename left is removed.
+    """
     victim = tmp_path / "victim"
     victim.write_bytes(b"kept")
     path = tmp_path / "search.pth"

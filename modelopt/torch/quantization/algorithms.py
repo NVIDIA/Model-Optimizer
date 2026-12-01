@@ -30,7 +30,7 @@ import warnings
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Callable, Sequence
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, nullcontext, suppress
 from typing import Any
 
 import regex as re
@@ -959,9 +959,10 @@ def _save_together(searcher: BaseSearcher, verbose: bool, label: str) -> None:
             if verbose:
                 print(f"Saving searcher state to {path}...")
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-            # What a save stopped before its rename left beside the file.
+            # Left by a save stopped before its rename, where this rank can remove it.
             for stale in glob.glob(f"{glob.escape(path)}.*.saving"):
-                os.remove(stale)
+                with suppress(OSError):
+                    os.remove(stale)
             # A new file of its own: a name another user could have linked elsewhere would write
             # through the link. The rename then replaces any link at the path, never follows it.
             with open(staged, "xb") as f:
