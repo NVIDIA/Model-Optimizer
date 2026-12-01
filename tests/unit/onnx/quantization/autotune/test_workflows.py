@@ -35,6 +35,12 @@ def _save_checkpoint(model, state_path: Path, quant_type: str, baseline_ms: floa
     return state_path.read_bytes()
 
 
+_POSIX_ONLY_SYMLINK = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows collapses '..' lexically before resolving directory symlinks",
+)
+
+
 @pytest.mark.parametrize(
     ("saved_type", "requested_type", "mode"),
     [
@@ -42,8 +48,8 @@ def _save_checkpoint(model, state_path: Path, quant_type: str, baseline_ms: floa
         ("fp8", "int8", "explicit_state"),
         ("fp8", None, "auto_discovered_default"),
         ("int8", "fp8", "parent_relative_dir"),
-        ("int8", "fp8", "symlink_parent_relative_dir"),
-        ("int8", "fp8", "symlink_parent_relative_state"),
+        pytest.param("int8", "fp8", "symlink_parent_relative_dir", marks=_POSIX_ONLY_SYMLINK),
+        pytest.param("int8", "fp8", "symlink_parent_relative_state", marks=_POSIX_ONLY_SYMLINK),
     ],
 )
 def test_workflow_rejects_incompatible_quant_type(
