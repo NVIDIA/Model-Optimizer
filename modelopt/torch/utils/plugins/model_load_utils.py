@@ -2460,11 +2460,8 @@ def _refuse_unquantizable_experts(expert_modules) -> None:
     """
     # Imported here: the HF quantization plugin loads under import_plugin, so a release it cannot
     # load leaves this module's other loaders working; only this refusal needs it.
-    from modelopt.torch.quantization.nn import QuantModuleRegistry
     from modelopt.torch.quantization.plugins.huggingface import (
         _eager_only_experts,
-        _fused_experts_wrapper,
-        _generic_wrapper_refusal,
         _transposed_experts,
     )
 
@@ -2478,21 +2475,6 @@ def _refuse_unquantizable_experts(expert_modules) -> None:
             f"Expert-parallel PTQ cannot quantize {', '.join(transposed)}: these experts store their "
             "weights transposed, which the grouped quantization leaves unquantized. Quantize the "
             "model without expert parallelism."
-        )
-    # Experts the generic wrapper refuses get none, so quantization would leave them unquantized.
-    unwrapped = {
-        type(module).__name__: problem
-        for module in expert_modules
-        if QuantModuleRegistry.get(type(module)) is None
-        and _fused_experts_wrapper(module) is not None
-        and (problem := _generic_wrapper_refusal(module))
-    }
-    if unwrapped:
-        problem = unwrapped[min(unwrapped)]
-        raise NotImplementedError(
-            f"Expert-parallel PTQ cannot quantize {', '.join(sorted(unwrapped))}: these experts "
-            f"{problem}, so quantization leaves them unquantized. Quantize the model without "
-            "expert parallelism."
         )
     wrapped = _eager_only_experts(expert_modules)
     if wrapped:

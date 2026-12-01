@@ -68,12 +68,7 @@ from modelopt.torch.quantization.model_calib import (
     finish_stats_collection,
     local_hessian_calibrate,
 )
-from modelopt.torch.quantization.nn import (
-    QuantModule,
-    QuantModuleRegistry,
-    SequentialQuantizer,
-    TensorQuantizer,
-)
+from modelopt.torch.quantization.nn import QuantModuleRegistry, SequentialQuantizer, TensorQuantizer
 from modelopt.torch.quantization.plugins.huggingface import (
     _fused_experts_wrapper,
     _is_fused_experts_module,
@@ -498,91 +493,19 @@ class TestQuantFusedExperts:
             register_fused_experts_on_the_fly(model)
         assert QuantModuleRegistry.get(_TransposedExperts) is None
 
-    @pytest.mark.parametrize(
-        ("transposed", "declare", "warning"),
-        [
-            (True, "intermediate_dim", "store their weights transposed"),
-            (True, "intermediate_size", "store their weights transposed"),
-        ],
-        ids=["transposed", "transposed_by_size"],
-    )
-    def test_non_gated_experts_need_a_declared_size_that_shows_their_layout(
-        self, transposed, declare, warning
-    ):
-        """A non-gated container's shapes agree in either orientation: the generic wrapper takes
-        it only when its declared intermediate size shows the (out_dim, in_dim) layout."""
-        experts = _EitherLayoutExperts(transposed=transposed)
+    @pytest.mark.parametrize("declare", ["intermediate_dim", "intermediate_size"])
+    def test_transposed_non_gated_experts_are_told_by_their_declared_size(self, declare):
+        """A non-gated container's shapes agree in either orientation; stored transposed, its
+        declared intermediate size gives it away, and it is left unquantized, as calibration may
+        never run its forward to catch it."""
+        experts = _EitherLayoutExperts(transposed=True)
         experts.intermediate_dim = None  # set but unknown: intermediate_size may still tell
-        if declare is not None:
-            setattr(experts, declare, INTERMEDIATE_DIM)
+        setattr(experts, declare, INTERMEDIATE_DIM)
         model = nn.Module()
         model.experts = experts
-        with pytest.warns(UserWarning, match=warning):
+        with pytest.warns(UserWarning, match="store their weights transposed"):
             register_fused_experts_on_the_fly(model)
         assert QuantModuleRegistry.get(_EitherLayoutExperts) is None
-
-    @pytest.mark.parametrize("odd", ["transposed", "separate_gate", "bias"])
-    @pytest.mark.parametrize("odd_first", [False, True])
-    def test_one_unreadable_instance_leaves_its_class_unquantized(self, odd, odd_first):
-        """The registry keeps one wrapper per class, so every instance decides it, in either
-        order."""
-        pair = [_EitherLayoutExperts(**{odd: True}), _EitherLayoutExperts()]
-        model = nn.ModuleList(pair if odd_first else pair[::-1])
-        try:
-            with pytest.warns(UserWarning, match="Leaving every _EitherLayoutExperts unquantized"):
-                register_fused_experts_on_the_fly(model)
-            assert QuantModuleRegistry.get(_EitherLayoutExperts) is None
-        finally:
-            self._cleanup_registry(_EitherLayoutExperts)
-
-    @pytest.mark.parametrize(
-        ("odd", "refusal"),
-        [
-            ("transposed", "store their weights transposed"),
-            ("separate_gate", "no 3-D gate_up_proj"),
-        ],
-    )
-    def test_a_class_registered_earlier_refuses_an_unreadable_instance_before_converting(
-        self, odd, refusal
-    ):
-        """An earlier model registered the class; a later one with an instance the wrapper cannot
-        read is refused before anything in it is converted, also on direct conversion."""
-        register_fused_experts_on_the_fly(nn.Sequential(_EitherLayoutExperts()))
-        # A module converted ahead of the experts would show a half-converted model.
-        model = nn.ModuleDict(
-            {
-                "dense": nn.Linear(HIDDEN_DIM, HIDDEN_DIM),
-                "experts": _EitherLayoutExperts(**{odd: True}),
-            }
-        )
-        try:
-            with pytest.raises(NotImplementedError, match=refusal):
-                mtq.quantize(model, copy.deepcopy(mtq.INT8_DEFAULT_CFG))
-            with pytest.raises(NotImplementedError, match=refusal):
-                QuantModuleRegistry.convert(model["experts"])
-        finally:
-            self._cleanup_registry(_EitherLayoutExperts)
-        assert not any(isinstance(m, QuantModule) for m in model.modules())
-        assert type(model["experts"]) is _EitherLayoutExperts
-
-    def test_undeclared_non_gated_experts_stay_unquantized_under_weight_only_ptq(self):
-        """Weight-only calibration runs no forward that would show their layout, so transposed
-        experts declaring no size must not be quantized and exported as per-expert linears."""
-        experts = _EitherLayoutExperts(transposed=True)
-        del experts.intermediate_dim
-        model = nn.ModuleDict({"dense": nn.Linear(HIDDEN_DIM, HIDDEN_DIM), "experts": experts})
-        weight_only = {
-            "quant_cfg": [
-                {"quantizer_name": "*", "enable": False},
-                {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}},
-            ],
-            "algorithm": "max",
-        }
-        with pytest.warns(UserWarning, match="declare no intermediate_dim"):
-            mtq.quantize(model, weight_only)
-        assert QuantModuleRegistry.get(_EitherLayoutExperts) is None
-        assert type(model["experts"]) is _EitherLayoutExperts
-        assert model["dense"].weight_quantizer.is_enabled
 
     def test_a_transposed_containers_moe_block_is_refused_at_export(self):
         """Left unquantized, a transposed container reaches the export inside an MoE block it
@@ -859,7 +782,7 @@ class _EitherLayoutExperts(nn.Module):
     """Fused experts of either layout, gated (``gate_up_proj``) or not (``up_proj``), from one class,
     as a checkpoint's own modeling code may build them; no wrapper registers the class."""
 
-    def __init__(self, gated=False, transposed=False, separate_gate=False, bias=False):
+    def __init__(self, gated=False, transposed=False):
         super().__init__()
         self.num_experts = NUM_EXPERTS
         self.intermediate_dim = INTERMEDIATE_DIM
@@ -870,11 +793,6 @@ class _EitherLayoutExperts(nn.Module):
             first, down = first.transpose(1, 2).contiguous(), down.transpose(1, 2).contiguous()
         setattr(self, "gate_up_proj" if gated else "up_proj", nn.Parameter(first))
         self.down_proj = nn.Parameter(down)
-        if separate_gate:  # a layout the fused-experts wrapper does not read
-            self.gate_proj = nn.Parameter(torch.randn_like(first))
-        if bias:  # per-expert biases, which the fused-experts export does not write
-            self.up_proj_bias = nn.Parameter(torch.randn(NUM_EXPERTS, INTERMEDIATE_DIM))
-            self.down_proj_bias = nn.Parameter(torch.randn(NUM_EXPERTS, HIDDEN_DIM))
 
     def forward(self, hidden_states, top_k_index, top_k_weights):
         first = self.gate_up_proj if self.gated else self.up_proj

@@ -832,16 +832,6 @@ class _QuantFusedExperts(_QuantFunctionalMixin):
                 "set _eager_only = True so that its models calibrate on the eager forward."
             )
 
-    @classmethod
-    def convert(cls, module: nn.Module, **setup_kwargs):
-        """Refuse, before the class swap, an instance the generic wrapper cannot read.
-
-        The registry keeps the wrapper per class, which other instances may have decided.
-        """
-        if cls.__bases__[0] is _QuantFusedExperts and (problem := _generic_wrapper_refusal(module)):
-            raise NotImplementedError(f"{type(module).__name__}: these fused MoE experts {problem}")
-        return super().convert(module, **setup_kwargs)
-
     @property
     def _first_proj_attr(self) -> str:
         """The 3-D weight feeding each expert's first ``F.linear``: ``gate_up_proj`` or ``up_proj``.
@@ -1697,42 +1687,32 @@ def register_fused_experts_on_the_fly(model):
     Skips modules that are already registered (e.g. Llama4TextExperts, GptOssExperts
     have their own explicit registrations with different quantization strategies).
     """
-    # Every instance of a class decides it, before any is converted: the registry keeps one wrapper
-    # per class, also one an earlier model registered.
-    instances: dict[type, list[tuple[str, nn.Module]]] = {}
+    visited_types = set()
     for name, module in model.named_modules():
-        instances.setdefault(type(module), []).append((name, module))
+        mod_type = type(module)
 
-    for mod_type, named in instances.items():
-        registered = QuantModuleRegistry.get(mod_type)
-        generic = registered is not None and registered.__bases__[0] is _QuantFusedExperts
-        if registered is not None and not generic:
+        if mod_type in visited_types or QuantModuleRegistry.get(mod_type) is not None:
             continue
-        if not generic and not any(_fused_experts_wrapper(module) for _, module in named):
-            continue
-        refused = [(n, p) for n, m in named if (p := _generic_wrapper_refusal(m))]
-        if refused and generic:
-            name, problem = refused[0]
-            raise NotImplementedError(
-                f"Fused MoE experts '{name}' ({mod_type.__name__}) {problem}, but their class is "
-                "registered with it from other instances; quantize them in a separate process."
-            )
-        if refused:
-            name, problem = refused[0]
-            # `_fused_experts_wrapper` matches on parameter SHAPE only. The fused-experts export
-            # (export/moe_utils.py) reads each expert's weight as (out_dim, in_dim) -- for gated
-            # experts it splits gate/up along that dim -- and would write silently wrong weights
-            # for experts stored otherwise. Leave the class unquantized.
+
+        visited_types.add(mod_type)
+
+        wrapper = _fused_experts_wrapper(module)
+        if wrapper is not None and _transposed_experts([module]):
+            # `_fused_experts_wrapper` matches on parameter SHAPE only, so it also claims a
+            # transposed `(num_experts, in_dim, out_dim)` container. The fused-experts export
+            # (export/moe_utils.py) then reads each expert's weight as (out_dim, in_dim) -- for gated
+            # experts it splits gate/up along the wrong axis -- and writes silently wrong weights.
+            # Leave it unquantized.
             warnings.warn(
-                f"Fused MoE experts '{name}' ({mod_type.__name__}) {problem}. Leaving every "
-                f"{mod_type.__name__} unquantized, so export_hf_checkpoint will refuse their MoE "
+                f"Fused MoE experts '{name}' ({mod_type.__name__}) store their weights transposed "
+                "(num_experts, in_dim, out_dim), which the generic _QuantFusedExperts export path "
+                "does not support: it reads each expert's weight as (out_dim, in_dim). Leaving "
+                "them unquantized, so export_hf_checkpoint will refuse their MoE "
                 "block; such a class needs its own quantized wrapper, as GptOssExperts and "
                 "Llama4TextExperts have."
             )
             continue
-        if not generic:
-            name, module = named[0]
-            wrapper = _fused_experts_wrapper(module)
+        if wrapper is not None:
             print(
                 f"\033[1mDetected fused MoE experts '{name}' of type {mod_type.__name__}, "
                 f"registering with {wrapper.__name__}.\033[0m"
@@ -1747,8 +1727,8 @@ def _transposed_experts(modules) -> list[str]:
     stored ``(num_experts, out_dim, in_dim)``, its first projection takes the dim ``down_proj`` puts
     out, which stored transposed it never does. A non-gated one's shapes agree either way, so its
     declared ``intermediate_dim`` (or ``intermediate_size``) tells: stored transposed, ``up_proj``
-    takes it in. The generic wrapper takes a non-gated container only when that size shows its
-    layout (see :func:`_generic_wrapper_refusal`).
+    takes it in. A non-gated container that declares neither is taken as stored
+    ``(num_experts, out_dim, in_dim)``, as transformers' are.
     """
     return sorted(
         {
@@ -1760,13 +1740,6 @@ def _transposed_experts(modules) -> list[str]:
     )
 
 
-def _declared_intermediate_size(module) -> int | None:
-    for attr in ("intermediate_dim", "intermediate_size"):
-        if isinstance(value := getattr(module, attr, None), int):
-            return value
-    return None
-
-
 def _stored_transposed(module) -> bool:
     name = _fused_first_proj(module)
     if name is None:
@@ -1774,44 +1747,14 @@ def _stored_transposed(module) -> bool:
     first = getattr(module, name)
     if first.shape[-1] != module.down_proj.shape[1]:
         return True
-    intermediate = _declared_intermediate_size(module)
-    return name == "up_proj" and first.shape[-1] == intermediate != first.shape[1]
-
-
-def _generic_wrapper_refusal(module) -> str | None:
-    """Why the generic :class:`_QuantFusedExperts` cannot take ``module``, or ``None``.
-
-    It reads a fused ``gate_up_proj`` or ``up_proj`` beside ``down_proj``, each expert's weight as
-    ``(out_dim, in_dim)``, and exports no biases. A non-gated container's shapes agree in either
-    orientation, so it must declare an intermediate size that shows its layout.
-    """
-    if _fused_experts_wrapper(module) is None:
-        return (
-            "have no 3-D gate_up_proj, or 3-D up_proj without a gate_proj, beside a 3-D down_proj, "
-            "which the generic _QuantFusedExperts reads"
-        )
-    first = _fused_first_proj(module)
-    if any(getattr(module, f"{proj}_bias", None) is not None for proj in (first, "down_proj")):
-        return (
-            "carry per-expert biases, which the generic _QuantFusedExperts export would leave "
-            "fused beside the per-expert weights it writes"
-        )
-    if getattr(module, "is_transposed", False) or _stored_transposed(module):
-        return (
-            "store their weights transposed (num_experts, in_dim, out_dim), which the generic "
-            "_QuantFusedExperts export path does not support: it reads each expert's weight as "
-            "(out_dim, in_dim)"
-        )
-    if _fused_first_proj(module) == "up_proj":
-        up = module.up_proj
-        if not up.shape[1] == _declared_intermediate_size(module) != up.shape[-1]:
-            return (
-                "are non-gated, whose shapes agree in either orientation, and declare no "
-                "intermediate_dim (or intermediate_size) that tells their orientation apart (or "
-                "their up_proj is square); the generic _QuantFusedExperts reads each expert's "
-                "weight as (out_dim, in_dim)"
-            )
-    return None
+    intermediate = getattr(module, "intermediate_dim", None)
+    if not isinstance(intermediate, int):
+        intermediate = getattr(module, "intermediate_size", None)
+    return (
+        name == "up_proj"
+        and isinstance(intermediate, int)
+        and first.shape[-1] == intermediate != first.shape[1]
+    )
 
 
 def _eager_only_experts(modules) -> list[str]:
