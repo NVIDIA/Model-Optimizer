@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import io
 
 import pytest
@@ -135,9 +136,11 @@ def test_quantize_graph_qat_save_restore():
     graph_module(example).square().mean().backward()
     assert not torch.equal(batch_norm.running_mean, running_mean)
     assert all(param.grad is not None for param in model.parameters())
+    copied = copy.deepcopy(graph_module)  # in train mode
     graph_module.eval()
     example = example[:1]  # the batch is dynamic
     expected = graph_module(example)
+    torch.testing.assert_close(copied.eval()(example), expected)
 
     buffer = io.BytesIO()
     mto.save(graph_module, buffer)

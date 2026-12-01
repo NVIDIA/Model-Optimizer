@@ -332,6 +332,15 @@ def _iter_leaf_quantizers(quantizer):
     yield quantizer
 
 
+def _unowned_quantizers(module: nn.Module, prefix: str = ""):
+    """Yield ``(name, quantizer)`` for the quantizers below ``module`` that no QuantModule owns."""
+    for name, child in module.named_children():
+        if isinstance(child, AnyQuantizer):
+            yield prefix + name, child
+        elif not isinstance(child, QuantModule):
+            yield from _unowned_quantizers(child, f"{prefix}{name}.")
+
+
 def _quantizer_state_device(module: nn.Module) -> torch.device | None:
     """The device ``module`` keeps its quantizer state on: that of a weight quantizer's amax.
 
@@ -571,6 +580,13 @@ def max_calibrate(
                     sync_quantizer_amax_across_dp_ep(
                         child, module.parallel_state, name, child_name, device
                     )
+        elif isinstance(parallel_state := getattr(module, "parallel_state", None), ParallelState):
+            # A model that holds quantizers outside any QuantModule (e.g. graph placement's) declares
+            # the parallel state of those quantizers.
+            for quantizer_name, quantizer in _unowned_quantizers(module):
+                sync_quantizer_amax_across_dp_ep(
+                    quantizer, parallel_state, name, quantizer_name, device=None
+                )
     # Step 3: TP sync
     # Objective: the quantization parameters when TP = 8 then changed to TP=4 then back to TP=8 should be the same
 
