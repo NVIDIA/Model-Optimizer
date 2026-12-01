@@ -30,6 +30,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 import transformers
+from packaging.version import Version
 from transformers import HfArgumentParser, PreTrainedModel, Trainer, TrainerCallback
 from transformers import modeling_utils as tf_modeling_utils
 
@@ -179,6 +180,7 @@ def _save_pretrained_with_checks(self, save_directory, *args, **kwargs):
 
 # [Fix for huggingface bug] deepspeed zero3 training backend only loads params into the model from
 # state_dict, but not buffers. So lets explicitly load the buffers into the model from state_dict.
+# transformers 5.23 loads buffers itself, broadcast from rank 0 whose state_dict alone holds values.
 def _load_params_and_buffers_into_zero3_model(model_to_load, state_dict, load_config=None):
     buffer_names = [name for name, _ in model_to_load.named_buffers()]
     buffer_state_dict = {k: v for k, v in state_dict.items() if k in buffer_names}
@@ -196,11 +198,12 @@ pretrained_model_patch_methods = [
 ]
 
 register_for_patching("transformers", PreTrainedModel, pretrained_model_patch_methods)
-register_for_patching(
-    "transformers",
-    tf_modeling_utils,
-    [("_load_state_dict_into_zero3_model", _load_params_and_buffers_into_zero3_model)],
-)
+if Version(transformers.__version__) < Version("5.23"):
+    register_for_patching(
+        "transformers",
+        tf_modeling_utils,
+        [("_load_state_dict_into_zero3_model", _load_params_and_buffers_into_zero3_model)],
+    )
 
 
 @dataclasses.dataclass
