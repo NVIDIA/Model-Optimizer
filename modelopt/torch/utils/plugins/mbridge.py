@@ -58,6 +58,7 @@ from modelopt.torch.opt.plugins.mcore_dist_checkpointing import (
     _forget_checkpoint_layout,
     _pinned_module_keys,
     _read_checkpoint_layout,
+    _refuse_partly_restored_alike,
     forget_megatron_checkpoint_layout,
     restore_sharded_modelopt_state,
 )
@@ -430,6 +431,8 @@ def read_megatron_checkpoint_layout(
     every rank after the load; otherwise later saves keep the checkpoint's layout, alike on every rank
     (a 0.49.0rc0 checkpoint's thus loads at the TP size it was saved at).
     """
+    # Every chunk as given: narrowed to a VLM's language model, a mark on its root would be missed.
+    _refuse_partly_restored_alike(unwrap_model(model))
     if ckpt_step is None and not _alike(
         f"Whether {megatron_path} is a checkpoint directory",
         lambda: is_checkpoint_iteration_directory(megatron_path),
@@ -468,6 +471,8 @@ def load_modelopt_megatron_checkpoint(
         know where it landed.
     """
     # _load_model_weights_from_checkpoint does not resolve the latest iter_* directory, so resolve it explicitly
+    # Every chunk as given: narrowed to a VLM's language model, a mark on its root would be missed.
+    _refuse_partly_restored_alike(unwrap_model(model))
     # Resolved once, alike on every rank: every later step takes this path, not the tracker again.
     checkpoint_path = _resolved_alike(f"Which checkpoint at {megatron_path} to load", megatron_path)
 
@@ -511,8 +516,7 @@ def load_modelopt_megatron_checkpoint(
     chunks = unwrap_model(model)
     # Megatron-Bridge's restore skips a converted model (e.g. sparsified, or loaded into before), so
     # every rank must take the same branch below: a mix raises on all.
-    # Also refuses, on every rank, a chunk an earlier failed restore left partly restored.
-    converted = _converted_alike(chunks[0], chunks)
+    converted = _converted_alike(chunks[0])
     modules = [module for chunk in chunks for module in chunk.modules()]
     # Already quantized: its layout is read instead.
     quantized = converted and any(hasattr(m, "modelopt_read_checkpoint_layout") for m in modules)

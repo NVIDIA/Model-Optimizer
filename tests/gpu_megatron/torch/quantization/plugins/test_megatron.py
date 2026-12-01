@@ -2211,6 +2211,23 @@ def _test_shared_expert_checkpoint_from_before_its_registration(tmp_path, rank, 
             mbridge.load_modelopt_megatron_checkpoint(
                 chunks, str(tmp_path), restore_modelopt_state=False
             )
+        # So does one whose VLM root is marked on rank 1 only, though the language-model-only
+        # checkpoint narrows the load to the (unmarked) language model.
+        vlm = _VLMWrapper(create_model())
+        checkpointing = sys.modules[restore_sharded_modelopt_state.__module__]
+        setattr(vlm, checkpointing._PARTLY_RESTORED, rank == 1)
+        for load, kwargs in [
+            (mbridge.load_modelopt_megatron_checkpoint, {"restore_modelopt_state": False}),
+            (mbridge.read_megatron_checkpoint_layout, {}),
+        ]:
+            with (
+                patch.object(
+                    mbridge, "_load_model_weights_from_checkpoint", side_effect=AssertionError
+                ),
+                patch.object(mbridge, "_read_checkpoint_layout", side_effect=AssertionError),
+                pytest.raises((ValueError, RuntimeError), match="build the model again"),
+            ):
+                load([vlm], str(tmp_path), **kwargs)
     # Planned without singleton_local_shards, its weight keeps Megatron's own (unsuffixed) key.
     shared = target.decoder.layers[0].mlp.shared_experts
     fc1 = shared.sharded_state_dict("x.", metadata={"singleton_local_shards": False})

@@ -653,11 +653,17 @@ def _forget_checkpoint_layout(model: torch.nn.Module):
             forget()
 
 
-def _converted_alike(model: torch.nn.Module, chunks: list[torch.nn.Module] | None = None) -> bool:
-    """Whether ``model`` is converted by ModelOpt, on every rank alike: a mix raises on all.
+def _refuse_partly_restored_alike(models: list[torch.nn.Module]) -> None:
+    """Raise on every rank if any rank's ``models`` hold a partly restored module."""
+    dist.all_reduce(
+        "Whether the model is partly restored",
+        lambda: _refuse_partly_restored(models),
+        combine=lambda _: None,
+    )
 
-    Also raises on every rank if any of ``chunks`` (default: ``model``) is partly restored.
-    """
+
+def _converted_alike(model: torch.nn.Module) -> bool:
+    """Whether ``model`` is converted by ModelOpt, on every rank alike: a mix raises on all."""
 
     def converted_alike(converted: list[bool]) -> bool:
         if len(set(converted)) > 1:
@@ -668,7 +674,7 @@ def _converted_alike(model: torch.nn.Module, chunks: list[torch.nn.Module] | Non
         return converted[0]
 
     def is_converted() -> bool:
-        _refuse_partly_restored(chunks or [model])
+        _refuse_partly_restored([model])
         return mto.ModeloptStateManager.is_converted(model)
 
     return dist.all_reduce("Whether the model is converted", is_converted, combine=converted_alike)
