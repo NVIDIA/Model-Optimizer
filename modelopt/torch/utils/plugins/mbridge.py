@@ -379,12 +379,25 @@ def load_modelopt_megatron_checkpoint(
         )
 
     # Restore the ModelOpt state before loading weights.
-    # has_modelopt_state / load_modelopt_state resolves the latest iter_* directory
+    # From the iter_* directory resolved above, whose weights load.
     chunks = unwrap_model(model)
     converted = _converted_alike(chunks[0])
     if restore_modelopt_state:
-        if has_modelopt_state(megatron_path):
-            load_modelopt_state(model, megatron_path)
+
+        def alike(found: list[bool]) -> bool:
+            if len(set(found)) > 1:
+                raise ValueError(
+                    f"Some ranks see ModelOpt state in {checkpoint_path}, others don't."
+                )
+            return found[0]
+
+        # Agreed on, in the iteration whose weights load, so no rank restores while another raises.
+        if dist.all_reduce(
+            f"Whether {checkpoint_path} has ModelOpt state",
+            lambda: has_modelopt_state(checkpoint_path),
+            combine=alike,
+        ):
+            load_modelopt_state(model, checkpoint_path)
         elif any("_quantizer." in key for key in checkpoint_keys):
             # The quantizers cannot be rebuilt without the state, and the loader ignores the
             # leftover amax tensors, so the model would silently load unquantized.

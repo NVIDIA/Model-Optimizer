@@ -1052,7 +1052,7 @@ def _swiglu_layout(module, state, saved=None) -> tuple[bool, dict[str, tuple[int
                 )
             # A tensor the checkpoint holds (``saved``) with more than one value, whose axis its
             # state doesn't record.
-            if name not in saved_numels and math.prod((saved or {}).get(name, ())) > 1:
+            if shape is None and math.prod((saved or {}).get(name, ())) > 1:
                 raise ValueError(
                     f"The checkpoint saves {name}, but its ModelOpt state records no shape for it."
                 )

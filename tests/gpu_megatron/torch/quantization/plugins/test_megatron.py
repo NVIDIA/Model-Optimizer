@@ -2109,6 +2109,16 @@ def _test_swiglu_weight_quantizer_tp_reshard(
                 pytest.raises((OSError, RuntimeError), match="unreadable"),
             ):
                 read([target], str(weights))
+        # So does a lookup of the checkpoint's ModelOpt state that fails, or sees none, on one rank.
+        for lookup in ({"side_effect": OSError("sidecar")}, {"return_value": False}):
+            with (
+                patch.object(loader, "has_modelopt_state", **lookup)
+                if rank == 0
+                else nullcontext(),
+                patch.object(dist_checkpointing, "load", side_effect=AssertionError),
+                pytest.raises((OSError, ValueError, RuntimeError), match=r"sidecar|others don't"),
+            ):
+                load_modelopt_megatron_checkpoint([target], str(tmp_path))
         with (
             patch.object(dist_checkpointing, "load", side_effect=AssertionError),
             pytest.raises((ValueError, RuntimeError), match="at least one model chunk"),
@@ -2467,25 +2477,29 @@ def _test_swiglu_rows_into_a_per_tensor_target(tmp_path, rank, size):
         ):
             restore_sharded_modelopt_state([target], square[id(saved)])
 
-    # Or whose state decodes but records no metadata for the amax the checkpoint holds: rejected,
-    # keeping the layout noted before (here the SwiGLU layout's).
-    def decode_without_amax(payload):
-        state = decode(payload)
-        leaf = (state.get("modelopt_quantizer_state") or {}).get("weight_quantizer")
-        if leaf:
-            leaf["_pytorch_state_metadata"]["buffers"].pop("_amax", None)
-        return state
-
+    # Or whose state decodes but records no metadata for the amax the checkpoint holds, also with a
+    # legacy size for it (a count, not its axis): rejected, keeping the layout noted before (here
+    # the SwiGLU layout's).
     target = quantized(FP8_PER_INPUT, ffn_hidden_size=256, tp_size=1)
     fc1s = [m.linear_fc1 for m in target.modules() if isinstance(m, _QuantMegatronMLP)]
-    for fc1 in fc1s:
-        fc1.modelopt_apply_checkpoint_layout((False, None))
-    with (
-        patch.object(mcore_dist_checkpointing, "safe_load", decode_without_amax),
-        pytest.raises(ValueError, match="records no shape"),
-    ):
-        restore_sharded_modelopt_state([target], square[id(FP8_PC)])
-    assert fc1s and all(fc1._legacy_swiglu_quantizer_state is False for fc1 in fc1s)
+    for legacy_numels in ({}, {"weight_quantizer._amax": 512}):
+
+        def decode_without_amax(payload, legacy_numels=legacy_numels):
+            state = decode(payload)
+            leaf = (state.get("modelopt_quantizer_state") or {}).get("weight_quantizer")
+            if leaf:
+                leaf["_pytorch_state_metadata"]["buffers"].pop("_amax", None)
+                state["modelopt_swiglu_legacy_numels"] = legacy_numels
+            return state
+
+        for fc1 in fc1s:
+            fc1.modelopt_apply_checkpoint_layout((False, None))
+        with (
+            patch.object(mcore_dist_checkpointing, "safe_load", decode_without_amax),
+            pytest.raises(ValueError, match="records no shape"),
+        ):
+            restore_sharded_modelopt_state([target], square[id(FP8_PC)])
+        assert fc1s and all(fc1._legacy_swiglu_quantizer_state is False for fc1 in fc1s)
 
 
 def test_swiglu_rows_into_a_per_tensor_target(dist_workers_size_2, tmp_path):
