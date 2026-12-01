@@ -2479,22 +2479,20 @@ def _refuse_unquantizable_experts(expert_modules) -> None:
             "weights transposed, which the grouped quantization leaves unquantized. Quantize the "
             "model without expert parallelism."
         )
-    # Non-gated experts whose declared size does not show their layout get no generic wrapper.
-    unwrapped = sorted(
-        {
-            type(module).__name__
-            for module in expert_modules
-            if QuantModuleRegistry.get(type(module)) is None
-            and _fused_experts_wrapper(module) is not None
-            and _generic_wrapper_refusal(module)
-        }
-    )
+    # Experts the generic wrapper refuses get none, so quantization would leave them unquantized.
+    unwrapped = {
+        type(module).__name__: problem
+        for module in expert_modules
+        if QuantModuleRegistry.get(type(module)) is None
+        and _fused_experts_wrapper(module) is not None
+        and (problem := _generic_wrapper_refusal(module))
+    }
     if unwrapped:
+        problem = unwrapped[min(unwrapped)]
         raise NotImplementedError(
-            f"Expert-parallel PTQ cannot quantize {', '.join(unwrapped)}: these non-gated experts "
-            "declare no intermediate_dim (or intermediate_size) that shows their weight layout, so "
-            "quantization leaves them unquantized. Declare it in their modeling code, or quantize "
-            "the model without expert parallelism."
+            f"Expert-parallel PTQ cannot quantize {', '.join(sorted(unwrapped))}: these experts "
+            f"{problem}, so quantization leaves them unquantized. Quantize the model without "
+            "expert parallelism."
         )
     wrapped = _eager_only_experts(expert_modules)
     if wrapped:

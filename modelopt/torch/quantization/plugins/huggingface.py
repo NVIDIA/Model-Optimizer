@@ -1779,10 +1779,11 @@ def _stored_transposed(module) -> bool:
 
 
 def _generic_wrapper_refusal(module) -> str | None:
-    """Why the generic :class:`_QuantFusedExperts` cannot take ``module``'s weights, or ``None``.
+    """Why the generic :class:`_QuantFusedExperts` cannot take ``module``, or ``None``.
 
-    It reads each expert's weight as ``(out_dim, in_dim)``. A non-gated container's shapes agree
-    in either orientation, so it must declare an intermediate size that shows its layout.
+    It reads a fused ``gate_up_proj`` or ``up_proj`` beside ``down_proj``, each expert's weight as
+    ``(out_dim, in_dim)``, and exports no biases. A non-gated container's shapes agree in either
+    orientation, so it must declare an intermediate size that shows its layout.
     """
     if _fused_experts_wrapper(module) is None:
         return (
@@ -1792,8 +1793,8 @@ def _generic_wrapper_refusal(module) -> str | None:
     first = _fused_first_proj(module)
     if any(getattr(module, f"{proj}_bias", None) is not None for proj in (first, "down_proj")):
         return (
-            "carry per-expert biases, which the generic _QuantFusedExperts export does not write "
-            "beside the per-expert weights"
+            "carry per-expert biases, which the generic _QuantFusedExperts export would leave "
+            "fused beside the per-expert weights it writes"
         )
     if getattr(module, "is_transposed", False) or _stored_transposed(module):
         return (
