@@ -880,3 +880,34 @@ def test_get_shapes_keep_rank_for_unknown_dims():
 
     assert onnx_utils.get_input_shapes(model) == {"t": [1, 1, 8, 1]}
     assert onnx_utils.get_output_shapes(model) == {"t": [1, 1, 8, 1]}
+
+
+def test_tensor_node_index_matches_graph_after_bypassing_casts():
+    float_type = onnx.TensorProto.FLOAT
+    nodes = [
+        make_node("Relu", ["x"], ["a"], name="relu"),
+        make_node("Cast", ["a"], ["a_cast"], name="same_type_cast", to=float_type),
+        make_node("Add", ["a_cast", "a_cast"], ["b"], name="add"),
+        make_node("Neg", ["b"], ["c"], name="neg"),
+        make_node("Cast", ["b"], ["out"], name="output_cast", to=float_type),
+        make_node("Add", ["out", "c"], ["out2"], name="add_out"),
+    ]
+    graph = make_graph(
+        nodes,
+        "casts",
+        [make_tensor_value_info("x", float_type, [2])],
+        [make_tensor_value_info(name, float_type, [2]) for name in ("out", "out2")],
+    )
+    model = make_model(graph, opset_imports=[make_opsetid("", 17)])
+    tensor_names = {name for node in graph.node for name in [*node.input, *node.output]}
+    index = onnx_utils._TensorNodeIndex(model.graph)
+
+    for cast_position in (1, 4):
+        onnx_utils._bypass_cast_node(model, model.graph.node[cast_position], index)
+        for name in tensor_names:
+            assert sorted(n.name for n in index.consumers(name)) == sorted(
+                n.name for n in onnx_utils.get_consumer_nodes(model, name)
+            )
+            assert sorted(n.name for n in index.producers(name)) == sorted(
+                n.name for n in onnx_utils.get_producer_nodes(model, name)
+            )

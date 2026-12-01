@@ -21,6 +21,7 @@ import os
 import sys
 import tempfile
 import uuid
+from collections import defaultdict
 from collections.abc import Iterator
 from typing import Any
 
@@ -1431,6 +1432,50 @@ def get_producer_nodes(model: onnx.ModelProto, tensor_name: str) -> list[onnx.No
     return [n for n in model.graph.node if tensor_name in n.output]
 
 
+class _TensorNodeIndex:
+    """The nodes that consume and produce each tensor, kept current through replacements.
+
+    Nodes added to or removed from the graph afterwards are not tracked. After a replacement the
+    lists are no longer in graph order.
+    """
+
+    def __init__(self, graph: onnx.GraphProto):
+        self._consumers: defaultdict[str, dict[int, onnx.NodeProto]] = defaultdict(dict)
+        self._producers: defaultdict[str, dict[int, onnx.NodeProto]] = defaultdict(dict)
+        for node in graph.node:
+            for name in node.input:
+                self._consumers[name][id(node)] = node
+            for name in node.output:
+                self._producers[name][id(node)] = node
+
+    def consumers(self, tensor_name: str) -> list[onnx.NodeProto]:
+        return list(self._consumers.get(tensor_name, {}).values())
+
+    def producers(self, tensor_name: str) -> list[onnx.NodeProto]:
+        return list(self._producers.get(tensor_name, {}).values())
+
+    def replace_input(self, node: onnx.NodeProto, old_name: str, new_name: str) -> None:
+        self._replace(node, node.input, self._consumers, old_name, new_name)
+
+    def replace_output(self, node: onnx.NodeProto, old_name: str, new_name: str) -> None:
+        self._replace(node, node.output, self._producers, old_name, new_name)
+
+    @staticmethod
+    def _replace(
+        node: onnx.NodeProto,
+        names,
+        nodes_by_tensor: defaultdict[str, dict[int, onnx.NodeProto]],
+        old_name: str,
+        new_name: str,
+    ) -> None:
+        positions = [position for position, name in enumerate(names) if name == old_name]
+        for position in positions:
+            names[position] = new_name
+        if positions:
+            del nodes_by_tensor[old_name][id(node)]
+            nodes_by_tensor[new_name][id(node)] = node
+
+
 def _build_tensor_type_map(model: onnx.ModelProto) -> dict[str, int]:
     """Build an O(1) name-to-element-type lookup from all graph tensors."""
     type_map: dict[str, int] = {}
@@ -1487,16 +1532,6 @@ def _get_tensor_type_by_name(
     raise Exception(f"did not find tensor {tensor_name}")
 
 
-def _replace_tensor_name(
-    consumers: list[onnx.NodeProto], original_tensor_name: str, new_tensor_name: str
-) -> None:
-    """Replace occurrences of a tensor name in the given consumers' inputs with a new tensor name."""
-    for consumer in consumers:
-        for idx, inp in enumerate(consumer.input):
-            if inp == original_tensor_name:
-                consumer.input[idx] = new_tensor_name
-
-
 def _is_same_type_cast(
     model: onnx.ModelProto, node: onnx.NodeProto, type_map: dict[str, int] | None = None
 ) -> bool:
@@ -1506,7 +1541,7 @@ def _is_same_type_cast(
     return bool(input_types) and all(inp_type == output_type for inp_type in input_types)
 
 
-def _is_sequential_cast(model: onnx.ModelProto, node: onnx.NodeProto) -> bool:
+def _is_sequential_cast(index: _TensorNodeIndex, node: onnx.NodeProto) -> bool:
     assert node.op_type == "Cast"
     output_type = get_cast_to_type(node)
 
@@ -1518,7 +1553,7 @@ def _is_sequential_cast(model: onnx.ModelProto, node: onnx.NodeProto) -> bool:
         onnx.TensorProto.FLOAT16,
         onnx.TensorProto.BFLOAT16,
     ]
-    consumers = [n for n in get_consumer_nodes(model, node.output[0]) if n.op_type == "Cast"]
+    consumers = [n for n in index.consumers(node.output[0]) if n.op_type == "Cast"]
 
     # If the first cast has additional consumers, we should not remove it
     if len(consumers) != 1:
@@ -1535,7 +1570,13 @@ def _is_sequential_cast(model: onnx.ModelProto, node: onnx.NodeProto) -> bool:
     )
 
 
-def _bypass_cast_node(model: onnx.ModelProto, node: onnx.NodeProto) -> None:
+def _bypass_cast_node(
+    model: onnx.ModelProto, node: onnx.NodeProto, index: _TensorNodeIndex
+) -> None:
+    """Reconnect the graph around a Cast node that the caller removes afterwards.
+
+    ``index`` is updated in place.
+    """
     # handling only a single input and output, as we only remove cast nodes
     assert len(node.input) == 1
     assert len(node.output) == 1
@@ -1549,21 +1590,16 @@ def _bypass_cast_node(model: onnx.ModelProto, node: onnx.NodeProto) -> None:
     # If the removed cast node is producing a network output, update the producer of the cast input so
     # the network output name is preserved.
     if is_output_producer:
-        producers = get_producer_nodes(model, input_tensor)
-        for producer in producers:
-            for i, prod_out in enumerate(producer.output):
-                if prod_out == input_tensor:
-                    producer.output[i] = output_tensor
-                    consumers = get_consumer_nodes(model, prod_out)
-                    if len(consumers) > 1:
-                        _replace_tensor_name(consumers, prod_out, output_tensor)
+        for producer in index.producers(input_tensor):
+            index.replace_output(producer, input_tensor, output_tensor)
+            consumers = index.consumers(input_tensor)
+            if len(consumers) > 1:
+                for consumer in consumers:
+                    index.replace_input(consumer, input_tensor, output_tensor)
     else:
         # Reconnect consumers of the cast output to use the cast input instead
-        consumers = get_consumer_nodes(model, output_tensor)
-        for consumer in consumers:
-            for i, input_name in enumerate(consumer.input):
-                if input_name == output_tensor:
-                    consumer.input[i] = input_tensor
+        for consumer in index.consumers(output_tensor):
+            index.replace_input(consumer, output_tensor, input_tensor)
 
 
 _DQ_OPS = {"DequantizeLinear", "TRT_FP8DequantizeLinear"}
@@ -1606,6 +1642,7 @@ def fold_q_fp16_to_fp32_casts(onnx_model: onnx.ModelProto) -> onnx.ModelProto:
             consumer_map.setdefault(inp, []).append(node)
     initializers = {init.name: init for init in onnx_model.graph.initializer}
 
+    index = _TensorNodeIndex(onnx_model.graph)
     to_remove = []
     for node in onnx_model.graph.node:
         if node.op_type != "Cast":
@@ -1621,7 +1658,7 @@ def fold_q_fp16_to_fp32_casts(onnx_model: onnx.ModelProto) -> onnx.ModelProto:
             if len(q_node.input) >= 2 and q_node.input[1] in initializers:
                 _scale_fp32_to_fp16(initializers[q_node.input[1]])
 
-        _bypass_cast_node(onnx_model, node)
+        _bypass_cast_node(onnx_model, node, index)
         to_remove.append(node)
 
     logger.debug(f"Folded {len(to_remove)} Cast(FP16->FP32) -> Q patterns")
@@ -1630,12 +1667,12 @@ def fold_q_fp16_to_fp32_casts(onnx_model: onnx.ModelProto) -> onnx.ModelProto:
     return onnx_model
 
 
-def _is_foldable_constant_cast_pattern(model: onnx.ModelProto, node: onnx.NodeProto) -> bool:
+def _is_foldable_constant_cast_pattern(index: _TensorNodeIndex, node: onnx.NodeProto) -> bool:
     """Check if a Constant -> Cast pattern can be folded."""
     assert node.op_type == "Cast"
-    cast_producers = get_producer_nodes(model, node.input[0])
+    cast_producers = index.producers(node.input[0])
     if len(cast_producers) == 1 and cast_producers[0].op_type == "Constant":
-        consumers = get_consumer_nodes(model, cast_producers[0].output[0])
+        consumers = index.consumers(cast_producers[0].output[0])
         return len(consumers) == 1
     return False
 
@@ -1715,31 +1752,32 @@ def remove_redundant_casts(onnx_model: onnx.ModelProto) -> onnx.ModelProto:
         onnx.ModelProto: Model with redundant casts removed.
     """
     type_map = _build_tensor_type_map(onnx_model)
+    index = _TensorNodeIndex(onnx_model.graph)
     nodes_to_remove = []
     for node in onnx_model.graph.node:
         if node.op_type == "Cast":
             # Find cast nodes that don't change precision
             if _is_same_type_cast(onnx_model, node, type_map):
                 nodes_to_remove.append(node)
-                _bypass_cast_node(onnx_model, node)
+                _bypass_cast_node(onnx_model, node, index)
                 logger.debug(f"Found redundant same-type cast: {node.name}")
                 continue
 
             # Find sequential casts that don't change precision
-            if _is_sequential_cast(onnx_model, node):
+            if _is_sequential_cast(index, node):
                 nodes_to_remove.append(node)
-                _bypass_cast_node(onnx_model, node)
+                _bypass_cast_node(onnx_model, node, index)
                 logger.debug(f"Found removable double-cast: {node.name}")
                 continue
 
             # Find foldable Constant -> Cast. Initializers are handled by _convert_initializers.
-            if _is_foldable_constant_cast_pattern(onnx_model, node):
+            if _is_foldable_constant_cast_pattern(index, node):
                 nodes_to_remove.append(node)
-                cast_producers = get_producer_nodes(onnx_model, node.input[0])
+                cast_producers = index.producers(node.input[0])
                 assert len(cast_producers) == 1 and cast_producers[0].op_type == "Constant"
                 constant_producer = cast_producers[0]
                 _convert_constant_values(onnx_model, constant_producer, node)
-                _bypass_cast_node(onnx_model, node)
+                _bypass_cast_node(onnx_model, node, index)
                 logger.debug(f"Found foldable Constant->Cast pattern, removing {node.name}")
 
     logger.debug(f"Removing redundant casts: {[n.name for n in nodes_to_remove]}")
@@ -1820,6 +1858,7 @@ def fold_dq_fp32_to_fp16_casts(onnx_model: onnx.ModelProto) -> onnx.ModelProto:
             value_info_map[scale_name].type.tensor_type.elem_type = onnx.TensorProto.FLOAT16
         retyped_dq_outputs.add(scale_name)
 
+    index = _TensorNodeIndex(onnx_model.graph)
     nodes_to_remove = []
     for node in onnx_model.graph.node:
         if node.op_type != "Cast":
@@ -1838,7 +1877,7 @@ def fold_dq_fp32_to_fp16_casts(onnx_model: onnx.ModelProto) -> onnx.ModelProto:
 
         _retype_dq_chain(producer)
 
-        _bypass_cast_node(onnx_model, node)
+        _bypass_cast_node(onnx_model, node, index)
         nodes_to_remove.append(node)
 
         dq_output_name = producer.output[0]
@@ -1898,6 +1937,7 @@ def fold_qdq_scale_fp16_to_fp32_casts(onnx_model: onnx.ModelProto) -> onnx.Model
 
     type_map = _build_tensor_type_map(onnx_model)
 
+    index = _TensorNodeIndex(onnx_model.graph)
     nodes_to_remove: list[onnx.NodeProto] = []
     dq_outputs_retyped: set[str] = set()
     visited_casts: set[int] = set()
@@ -1927,7 +1967,7 @@ def fold_qdq_scale_fp16_to_fp32_casts(onnx_model: onnx.ModelProto) -> onnx.Model
             continue
 
         # Bypass the cast so the scale stays FP16
-        _bypass_cast_node(onnx_model, cast_node)
+        _bypass_cast_node(onnx_model, cast_node, index)
         nodes_to_remove.append(cast_node)
         visited_casts.add(id(cast_node))
 
