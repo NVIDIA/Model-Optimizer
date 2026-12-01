@@ -106,3 +106,22 @@ def _test_swiglu_weight_mask_tp_reshard(tmp_path, legacy, rank, size):
 def test_swiglu_weight_mask_tp_reshard(dist_workers_size_2, tmp_path, legacy):
     """A gated linear_fc1's mask loads on its rows at another TP size; one saved before still loads."""
     dist_workers_size_2.run(partial(_test_swiglu_weight_mask_tp_reshard, tmp_path, legacy))
+
+
+def _test_resparsify_after_legacy_export(rank, size):
+    initialize_for_megatron(seed=1234)
+    model = get_mcore_gpt_model().cuda()
+    mts.sparsify(model, "sparse_magnitude")
+    # As restored from a checkpoint saved before the SwiGLU mask layout.
+    for module in model.modules():
+        if hasattr(module, "_swiglu_weight_mask"):
+            module._swiglu_weight_mask = False
+    mts.export(model)
+    mts.sparsify(model, "sparse_magnitude")
+    layouts = [m._swiglu_weight_mask for m in model.modules() if hasattr(m, "_swiglu_weight_mask")]
+    assert layouts and all(layouts)
+
+
+def test_resparsify_after_legacy_export(dist_workers_size_2):
+    """Sparsifying again after the final export saves masks in the layout its metadata records."""
+    dist_workers_size_2.run(_test_resparsify_after_legacy_export)

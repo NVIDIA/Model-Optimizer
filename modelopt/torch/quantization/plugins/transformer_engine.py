@@ -126,11 +126,12 @@ def _per_channel_amax_misfits(quantizer: torch.nn.Module, weight: torch.Tensor) 
     for leaf in quantizer.modules():
         if isinstance(leaf, TensorQuantizer):
             shape = _per_channel_amax_shape(leaf, weight)
-            # One entry (e.g. a constant_amax pin) applies to every channel. A disabled quantizer's
-            # amax isn't used, and keeps the shape it was saved with.
+            # One entry (e.g. a constant_amax pin) applies to every channel. A quantizer that doesn't
+            # quantize (disabled or quantization off) doesn't use its amax: it keeps its saved shape.
             if (
                 shape is not None
                 and leaf.is_enabled
+                and leaf._if_quant
                 and leaf._amax.numel() not in (1, math.prod(shape))
             ):
                 misfits.append(leaf)
