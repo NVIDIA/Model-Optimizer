@@ -78,14 +78,16 @@ Statistical methods
 Resampling at fixed response budgets
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-For each allocation, we make 50,000 draws from 294 eligible SciCode subtasks and eight saved
-runs. Each draw selects 280/R subtasks and R runs, giving 280 responses per model for R = 1, 2, 4,
-or 8 repetitions. We sample subtask and run IDs independently, without replacement within each
-draw. Every selected subtask uses the same selected runs. At eight repetitions, all saved runs
-are included and the subtask set still varies.
+For each allocation, we simulate 50,000 evaluations using 294 eligible SciCode subtasks
+and eight saved runs. For R = 1, 2, 4, or 8 repetitions, draw 280/R subtask IDs with replacement
+and independently select R run IDs without replacement. This gives 280 sampled scores per model.
+Use the same selected runs for all subtasks in a simulated evaluation. If a subtask is drawn
+twice, its saved scores count twice. At eight repetitions, each evaluation uses all eight runs
+and the sampled subtasks still vary.
 
 We use NumPy's random generator with seed ``20261201``. We compute Candidate accuracy for each
-draw and report the mean in percent and the sample standard deviation in percentage points.
+simulated evaluation and report the mean in percent and the sample standard deviation in
+percentage points.
 
 Subtask order for the cap-hit plot
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

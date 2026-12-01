@@ -217,17 +217,17 @@ you use:
   paired analysis when you can match the question IDs.
 
 Is question-level analysis reliable on real benchmarks compared with repetition-level analysis?
-We compare the two approaches by spending the same response budget on more unique questions or
+We compare the two approaches by spending the same response budget on more questions or
 more repetitions per question, then measuring how much the resulting scores vary.
-On SciCode, we randomly sample from the 294 eligible subtasks and eight saved runs. Each draw
-uses 280 responses per model, from 280 subtasks with one repetition to 35 subtasks with eight
-repetitions. The subtask set varies at every repetition count. Across these draws, Candidate
-accuracy had a lower standard deviation (SD) with more subtasks and fewer repetitions.
+For SciCode, we sample with replacement from the 294 eligible subtasks and select distinct runs
+from the eight saved runs. Each simulated evaluation uses 280 saved scores per model, from
+280 subtask draws with one repetition to 35 subtask draws with eight repetitions. Candidate
+accuracy had a lower standard deviation (SD) when we drew more subtasks with fewer repetitions.
 The choice of analysis level may depend on the benchmark and metric. See the
 :ref:`fixed-budget analysis <evaluation-fixed-response-budgets>` in the Reproducibility Notes.
 
 .. figure:: images/budget-allocation-scicode-accuracy.svg
-   :alt: Mean Candidate accuracy on SciCode with shading showing one standard deviation above and below the mean across random draws. At 280 responses per model, the spread is smaller with more subtasks and fewer repetitions.
+   :alt: Mean Candidate accuracy on SciCode with shading showing one standard deviation above and below the mean across random draws. At 280 sampled scores per model, the spread is smaller with more subtask draws and fewer repetitions.
    :width: 640px
 
 .. _evaluation-collect-data:
