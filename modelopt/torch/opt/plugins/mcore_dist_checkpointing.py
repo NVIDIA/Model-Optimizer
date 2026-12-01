@@ -223,11 +223,14 @@ def _load_extra_state_from_sharded_checkpoint(
 def _refuse_partly_restored(models: list[torch.nn.Module], single_chunk: bool = False) -> None:
     """Raise on every rank if a restore into ``models`` failed partway on any rank (stage).
 
-    With ``single_chunk``, also if any rank passes more than one chunk.
+    With ``single_chunk``, also if any rank passes other than exactly one chunk.
     """
     with dist.fail_together("Whether the model is partly restored"):
-        if single_chunk and len(models) > 1:
-            raise ValueError("sharded_modelopt_state does not support virtual pipeline parallel!")
+        if single_chunk and len(models) != 1:
+            raise ValueError(
+                f"sharded_modelopt_state takes exactly one model chunk (got {len(models)}): it "
+                "does not support virtual pipeline parallel!"
+            )
         if any(getattr(m, "_modelopt_partly_restored", False) for c in models for m in c.modules()):
             raise RuntimeError(
                 "A ModelOpt restore into this model failed after converting it, leaving it partly "
