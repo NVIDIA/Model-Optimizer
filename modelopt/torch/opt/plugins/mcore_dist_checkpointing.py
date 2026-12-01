@@ -220,9 +220,14 @@ def _load_extra_state_from_sharded_checkpoint(
             module._modelopt_sharded_extra_state_restore = False
 
 
-def _refuse_partly_restored(models: list[torch.nn.Module]) -> None:
-    """Raise on every rank if a restore into ``models`` failed partway on any rank (stage)."""
+def _refuse_partly_restored(models: list[torch.nn.Module], single_chunk: bool = False) -> None:
+    """Raise on every rank if a restore into ``models`` failed partway on any rank (stage).
+
+    With ``single_chunk``, also if any rank passes more than one chunk.
+    """
     with dist.fail_together("Whether the model is partly restored"):
+        if single_chunk and len(models) > 1:
+            raise ValueError("sharded_modelopt_state does not support virtual pipeline parallel!")
         if any(getattr(m, "_modelopt_partly_restored", False) for c in models for m in c.modules()):
             raise RuntimeError(
                 "A ModelOpt restore into this model failed after converting it, leaving it partly "
@@ -249,9 +254,7 @@ def restore_sharded_modelopt_state(
         is set to `True` (was not set before) in megatron-core-0.15.0. This flag affects the
         sharded state_dict format and must be consistent between saving and loading.
     """
-    if len(model) > 1:
-        raise ValueError("sharded_modelopt_state does not support virtual pipeline parallel!")
-    _refuse_partly_restored(model)
+    _refuse_partly_restored(model, single_chunk=True)
 
     modelopt_checkpoint_name = f"{checkpoint_name}/modelopt_state"
 

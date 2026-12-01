@@ -2244,6 +2244,13 @@ def _test_ggml_payload_tp_reshard_rejected(tmp_path, case, rank, size):
                 pytest.raises(RuntimeError, match="partly restored"),
             ):
                 load([fresh], str(tmp_path / "valid"))
+        # So does a second chunk on one rank only, which this restore doesn't take.
+        chunks = [create_model(load_tp) for _ in range(rank + 1)]
+        with (
+            patch.object(dist_checkpointing, "load", side_effect=AssertionError),
+            pytest.raises((ValueError, RuntimeError), match="virtual pipeline parallel"),
+        ):
+            restore_sharded_modelopt_state(chunks, tmp_path / "valid")
 
 
 @pytest.mark.parametrize("case", list(_REJECTED))
