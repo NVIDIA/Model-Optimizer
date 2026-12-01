@@ -857,7 +857,13 @@ class QuantRecipeHparam(Hparam):
                 if per_weight:
                     compression = _per_weight_compression(quant_recipe, quantizers, quant_module)
                     self._per_weight_compressions[quant_recipe, quant_module] = compression
-                if per_weight and compression == 1.0 and not quant_recipe.is_no_quant:
+                # A baseline may leave them unquantized on purpose; a candidate, by its patterns.
+                if (
+                    per_weight
+                    and compression == 1.0
+                    and not quant_recipe.is_no_quant
+                    and quant_recipe != fixed_recipe
+                ):
                     warnings.warn(
                         f"AutoQuantize candidate {quant_recipe} leaves the weights of "
                         f"{type(quant_module).__name__} unquantized: its rules match none of the "
