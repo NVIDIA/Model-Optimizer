@@ -1497,12 +1497,21 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             if not isinstance(hparam, QuantRecipeHparam) or name not in self.candidate_stats:
                 continue
             stats = self.candidate_stats[name]
-            choices = {str(recipe): recipe for recipe in hparam.solver_choices}
-            costs = [hparam.get_cost(choices[str(fmt)]) for fmt in stats["formats"]]
+            # Match by config identity, as the resume checks do: a display name may change.
+            choices = {recipe.checkpoint_signature: recipe for recipe in hparam.solver_choices}
+            costs = [
+                hparam.get_cost(choices[_saved_signature(fmt, hparam)]) for fmt in stats["formats"]
+            ]
             uncompressed_cost = hparam.get_cost(no_quant_recipe)
             if costs != stats.get("costs") or uncompressed_cost != stats.get("uncompressed_cost"):
                 stats["costs"], stats["uncompressed_cost"] = costs, uncompressed_cost
                 changed = True
+        # The denominator is saved with the costs (a solve stores it), so refresh it before the
+        # checkpoint is marked current; a model-free re-solve reads it as is.
+        if self.cost_denominator is not None:
+            denominator = self._get_total_weight_size_from_candidate_stats(self.candidate_stats)
+            changed = changed or denominator != self.cost_denominator
+            self.cost_denominator = denominator
         changed = changed or self.cost_model_version != AUTO_QUANTIZE_COST_MODEL_VERSION
         self.cost_model_version = AUTO_QUANTIZE_COST_MODEL_VERSION
         return changed
@@ -2090,6 +2099,17 @@ _SHARD_INVARIANT_STATE = (
 )
 
 
+def _saved_signature(fmt, hparam) -> str:
+    """A saved candidate format's config identity; a format saved as its label is looked up by it."""
+    signature = getattr(fmt, "checkpoint_signature", None)
+    if signature is not None:
+        return signature
+    for recipe in hparam.solver_choices:
+        if str(recipe) == str(fmt):
+            return recipe.checkpoint_signature
+    raise ValueError(f"Saved candidate format {fmt} is not searched; start a new checkpoint.")
+
+
 def _require_current_costs(states: Sequence[dict], action: str) -> None:
     """Refuse saved costs from an older cost model, which only a search with the model recomputes."""
     for state in states:
@@ -2112,7 +2132,9 @@ def merge_auto_quantize_shards(shard_states: Sequence[dict]) -> dict:
             f"Merge needs one checkpoint per format shard (0..count-1, count), got {ids}."
         )
     shards = [state for _, state in sorted(zip(ids, shard_states), key=lambda pair: pair[0])]
-    _require_current_costs(shards, "Merging format shards")
+    # The merge does not solve: shards from one older cost model merge as before (cost_model_version
+    # is shard-invariant) and keep that version, so one model-backed resume refreshes the costs and
+    # a model-free re-solve refuses them until then.
     for key in ("num_calib_steps", "num_score_steps"):
         # Unrecorded counts would compare equal across shards whose scores scale differently.
         if any(state.get(key) is None for state in shards):

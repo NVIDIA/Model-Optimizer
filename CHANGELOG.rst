@@ -53,6 +53,8 @@ Changelog
 
 **Backward Breaking Changes**
 
+- AutoQuantize search checkpoints now record the cost-model version that priced their candidates. Resuming a search on the model recomputes the costs (scores are kept); ``get_auto_quantize_config`` with new ``constraints``, including the HF PTQ ``finalize_algorithm`` rerun, refuses a checkpoint saved before this release. Resume it once on the model or start a new checkpoint; see ``examples/hf_ptq/README.md``.
+
 **Deprecations**
 
 **Bug Fixes**

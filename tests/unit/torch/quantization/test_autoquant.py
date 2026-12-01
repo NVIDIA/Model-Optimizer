@@ -2009,17 +2009,20 @@ def test_tensor_parallel_kl_keeps_small_differences_over_a_large_shared_kl(cpu_d
 
 
 def test_auto_quantize_resume_recomputes_costs_saved_by_an_older_cost_model(tmp_path):
-    """A checkpoint whose costs an older cost model computed (e.g. one that left out half of each
-    non-gated expert) solves against the current costs on resume and keeps its scores; without
-    the model it is refused, alone or as a format shard."""
+    """A checkpoint whose costs and budget denominator an older cost model computed (e.g. one that
+    left out half of each non-gated expert) is refused by a model-free re-solve, merges as a legacy
+    shard set, and on resume, even with renamed formats, solves and saves the current costs and
+    denominator while keeping its scores."""
     checkpoint_path = str(tmp_path / "autoquant_stale_costs.pth")
+    budget = {"effective_bits": 6.0}
 
-    def run(checkpoint):
+    def run(checkpoint, names):
         model = TransformerBlock()
+        formats = [mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG, mtq.INT8_DEFAULT_CFG]
         return mtq.auto_quantize(
             model,
             constraints={"effective_bits": 8.0},
-            quantization_formats=[mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG, mtq.INT8_DEFAULT_CFG],
+            quantization_formats=list(zip(formats, names)),
             data_loader=[model.get_input()],
             forward_step=lambda model, batch: model(batch),
             loss_func=lambda output, data: output.sum(),
@@ -2028,26 +2031,34 @@ def test_auto_quantize_resume_recomputes_costs_saved_by_an_older_cost_model(tmp_
             checkpoint=checkpoint,
         )[1]
 
-    fresh = run(checkpoint_path)
+    fresh = run(checkpoint_path, ["int4_old", "int8_old"])
     stale = safe_load(checkpoint_path)
     for stats in stale["candidate_stats"].values():
         stats["costs"] = [cost / 2 for cost in stats["costs"]]
         stats["uncompressed_cost"] /= 2
+    stale["cost_denominator"] = fresh["cost_denominator"] / 2
     stale["cost_model_version"] = None
     safe_save(stale, checkpoint_path)
 
     with pytest.raises(ValueError, match="cost model version"):
-        mtq.get_auto_quantize_config(stale, {"effective_bits": 6.0})
+        mtq.get_auto_quantize_config(stale, budget)
+    merged = model_quant.merge_auto_quantize_shards([{**stale, "format_shard": (0, 1)}])
+    assert merged["cost_model_version"] is None
     with pytest.raises(ValueError, match="cost model version"):
-        model_quant.merge_auto_quantize_shards([{**stale, "format_shard": (0, 1)}])
+        mtq.get_auto_quantize_config(merged, budget)
 
-    resumed = run(checkpoint_path)
+    # Renaming the formats keeps their identity, so the resume matches them to their saved scores.
+    resumed = run(checkpoint_path, ["int4_new", "int8_new"])
     for name, stats in resumed["candidate_stats"].items():
         assert stats["costs"] == fresh["candidate_stats"][name]["costs"]
         assert stats["raw_scores"] == stale["candidate_stats"][name]["raw_scores"]
     assert resumed["cost_denominator"] == pytest.approx(fresh["cost_denominator"])
-    assert resumed["best"]["recipe"] == fresh["best"]["recipe"]
-    assert safe_load(checkpoint_path)["cost_model_version"] is not None
+    saved = safe_load(checkpoint_path)
+    assert saved["cost_model_version"] is not None
+    assert saved["cost_denominator"] == pytest.approx(fresh["cost_denominator"])
+    assert mtq.get_auto_quantize_config(saved, budget) == mtq.get_auto_quantize_config(
+        fresh, budget
+    )
 
 
 def test_auto_quantize_checkpoint_rejects_changed_fixed_ptq_baseline(tmp_path):

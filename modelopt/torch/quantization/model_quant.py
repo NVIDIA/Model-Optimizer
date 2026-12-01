@@ -1123,8 +1123,9 @@ def auto_quantize(
             If the checkpoint file exists, the search state will be restored from it, skipping the
             expensive score estimation step.
             Candidate costs are recomputed from the model on restore, so a checkpoint saved
-            before a cost-model fix still solves against the current budget; re-solving or
-            merging shards without the model refuses such a checkpoint until it is resumed once.
+            before a cost-model fix still solves against the current budget; re-solving it
+            without the model (:func:`get_auto_quantize_config` with ``constraints``) is refused
+            until it is resumed once.
         module_search_spaces: Optional module-specific candidate overrides. Each entry contains
             ``module_name_patterns`` (one or more glob patterns), ``quantization_formats``, and
             optional ``allow_no_quant`` (default True). A matching entry replaces the global
