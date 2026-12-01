@@ -668,6 +668,60 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_an_earlier_entry_rele
     assert configured("1.weight_quantizer") == walked
 
 
+@pytest.mark.usefixtures("check_at_the_first_named_entry")
+@pytest.mark.parametrize("leading", ["temporary-override", "parent-class-getter"])
+def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_leading_entry_runs_the_models_code(
+    leading,
+):
+    """A named entry acts as its wildcard does when a leading wildcard entry runs the model's code
+    (a quantizer's own set_from_attribute_config that then removes itself, or the root's
+    __getattr__ that matching a parent_class runs) which leaves a value only the loop holds, whose
+    release shares a layer as the named entry rebinds what it read: the call checks the model
+    before any entry applies, and a parent_class entry walks it whole."""
+
+    def configured(weight_quantizer):
+        armed = []
+
+        class Sentinel:
+            def __del__(self):
+                model[1] = model[0]  # named_modules skips the second name
+
+        class Root(torch.nn.Sequential):
+            def __getattr__(self, name):
+                if armed and vars(armed[0])["cfg"] is not None:
+                    # Only the loop's cfg keeps the sentinel once the entry's cfg is cleared.
+                    vars(vars(armed[0])["cfg"])["sentinel"] = Sentinel()
+                    vars(armed[0])["cfg"] = None
+                return super().__getattr__(name)
+
+        model = Root(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
+        model = mtq.quantize(model, _UNCALIBRATED_INT8_CFG)
+        quantizer = model[0].weight_quantizer
+        first = {"quantizer_name": "[0].weight_quantizer", "cfg": {"num_bits": 8}}
+        if leading == "temporary-override":
+
+            def set_from_attribute_config(attribute_cfg):
+                del quantizer.set_from_attribute_config  # the model is stock again
+                type(quantizer).set_from_attribute_config(quantizer, attribute_cfg)
+                # Only the loop's attributes keep the sentinel.
+                vars(attribute_cfg)["sentinel"] = Sentinel()
+
+            quantizer.set_from_attribute_config = set_from_attribute_config
+        else:
+            first = QuantizerCfgEntry(
+                quantizer_name="[0].weight_quantizer", parent_class="nn.Linear", cfg={"num_bits": 8}
+            )
+            armed.append(first)
+        mtq.set_quantizer_by_cfg(
+            model, [first, {"quantizer_name": weight_quantizer, "cfg": {"num_bits": 4}}]
+        )
+        assert model[1] is model[0]  # the release shared the layer
+        return _quantizer_states(model)
+
+    walked = configured("[1].weight_quantizer")
+    assert configured("1.weight_quantizer") == walked
+
+
 def test_set_quantizer_by_cfg_matches_a_filter_function_name():
     """An entry whose name is a filter function, which only an unvalidated entry can hold, matches
     the quantizers it accepts, as it did before."""

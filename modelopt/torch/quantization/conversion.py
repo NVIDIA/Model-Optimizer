@@ -687,35 +687,36 @@ def set_quantizer_by_cfg(quant_model: nn.Module, quant_cfg: RawQuantizeQuantCfgT
     """
     quant_cfg = normalize_quant_cfg_list(quant_cfg)
     # Whether wildcard-free names walk only their subtree, which follows the model's _modules,
-    # decided at the first one of a call with enough of them: not where fnmatch ignores case, nor
-    # where named_modules can list other paths or a quantizer can run the caller's code, nor while
-    # PyTorch's global registration hooks, a mode other than a device context, or the Python
-    # dispatcher are set: configuring a quantizer runs them, and they can rewire the model mid-call.
-    # Code run from elsewhere, such as a warnings or logging handler, a finalizer, another thread, a
-    # patched function or a custom op kernel, must not rewire it.
+    # decided once, before any entry applies, for a call with enough of them: not where fnmatch
+    # ignores case, nor where named_modules can list other paths or the model can run the caller's
+    # code, nor while PyTorch's global registration hooks, a mode other than a device context, or
+    # the Python dispatcher are set: configuring a quantizer runs them, and they can rewire the
+    # model mid-call. Code run from elsewhere, such as a warnings or logging handler, a finalizer,
+    # another thread, a patched function or a custom op kernel, must not rewire it. Checking before
+    # any entry applies keeps the caller's code out of the entries that walk the whole model ahead
+    # of the first name too, where it could leave a value whose release rewires the model after a
+    # later check.
     exact_entries = sum(map(_names_one_quantizer, quant_cfg))
-    subtree = None if exact_entries >= _EXACT_ENTRIES_FOR_CHECK else False
-    for entry in quant_cfg:
-        # Each entry is scanned, and the model checked, before the entry's fields are read: reading
-        # them, as in testing its parent_class for truth, can run the caller's code. An entry
-        # holding the caller's code runs it as it applies, between its matches too, and can leave
-        # what the loop releases only as the next entry rebinds what it read, which can run it
-        # again: either can rewire the model, so from such an entry on, before the check too, the
-        # call walks it whole. The check reads only the name in a plain state, as the count does,
-        # and what earlier entries left on the quantizers.
-        if subtree is not False and _runs_callers_code(entry):
+    subtree = False
+    if exact_entries >= _EXACT_ENTRIES_FOR_CHECK:
+        try:
+            subtree = (
+                _CASE_SENSITIVE_NAMES
+                and not _runs_global_hooks()
+                and _allows_subtree_walk(quant_model)
+            )
+        except Exception:
+            # A model the check cannot read, such as one holding a non-module child, is walked
+            # whole, which raises as it reaches that child, as it did.
             subtree = False
-        if subtree is None and _names_one_quantizer(entry):
-            try:
-                subtree = (
-                    _CASE_SENSITIVE_NAMES
-                    and not _runs_global_hooks()
-                    and _allows_subtree_walk(quant_model)
-                )
-            except Exception:
-                # A model the check cannot read, such as one holding a non-module child, is walked
-                # whole, which raises as it reaches that child, after the entry's earlier matches.
-                subtree = False
+    for entry in quant_cfg:
+        # Each entry is scanned before its fields are read: reading them, as in testing its
+        # parent_class for truth, can run the caller's code. An entry holding the caller's code runs
+        # it as it applies, between its matches too, and can leave what the loop releases only as
+        # the next entry rebinds what it read, which can run it again: either can rewire the model,
+        # so the call walks it whole from such an entry on.
+        if subtree and _runs_callers_code(entry):
+            subtree = False
         quantizer_name: str = entry["quantizer_name"]
         cfg = entry["cfg"]  # None, dict, or list — always explicit after normalization
         enable: bool = entry["enable"]  # always explicit after normalization
@@ -723,8 +724,7 @@ def set_quantizer_by_cfg(quant_model: nn.Module, quant_cfg: RawQuantizeQuantCfgT
         if parent_class_name:
             # Matching a parent_class entry runs the __getattr__ of the modules on a match's path,
             # such as a DynamicModule's, which can rewire the model too.
-            if subtree:
-                subtree = False
+            subtree = False
             try:
                 parent_class = QuantModuleRegistry[parent_class_name]
             except KeyError:
