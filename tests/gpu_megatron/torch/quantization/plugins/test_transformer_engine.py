@@ -162,7 +162,7 @@ def test_grouped_post_restore_resizes_per_channel_amax_off_cuda():
         assert quantizer.amax.shape == (model.net.weight0.shape[0], 1)
 
 
-@pytest.mark.parametrize("bypass", ["disable", "disable_quant"])
+@pytest.mark.parametrize("bypass", ["disable", "disable_quant", "use_constant_amax"])
 def test_grouped_restore_keeps_disabled_quantizer_amax(bypass):
     """An unused amax keeps its saved shape, even if it no longer fits the axis."""
     model_quant, model_ref = TEGroupedLinear().cuda(), TEGroupedLinear().cuda()
@@ -171,7 +171,11 @@ def test_grouped_restore_keeps_disabled_quantizer_amax(bypass):
     if bypass == "disable_quant":
         for quantizer in model_quant.net.weight_quantizer:
             quantizer.disable_quant()
-    attributes = {"axis": 1, **({"enable": False} if bypass == "disable" else {})}
+    attributes = {"axis": 1}
+    if bypass == "disable":
+        attributes["enable"] = False
+    elif bypass == "use_constant_amax":
+        attributes["use_constant_amax"] = True
     set_quantizer_attributes_partial(model_quant, "*weight_quantizer*", attributes)
 
     mto.restore_from_modelopt_state(model_ref, mto.modelopt_state(model_quant))
