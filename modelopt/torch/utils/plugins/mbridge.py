@@ -41,6 +41,7 @@ from torch.distributed.checkpoint import FileSystemReader
 from transformers import AutoConfig, AutoTokenizer
 
 from modelopt.torch.export.plugins.mcore_common import all_mcore_hf_export_mapping
+from modelopt.torch.opt.plugins.mcore_dist_checkpointing import _refuse_partly_restored
 from modelopt.torch.utils import print_rank_0, warn_rank_0
 from modelopt.torch.utils.plugins.megatron_layer_specs import te_hybrid_stack_spec_sequential_mlp
 
@@ -243,6 +244,7 @@ def load_modelopt_megatron_checkpoint(
         otherwise the modules passed in. Callers that then move the ModelOpt state need this to
         know where it landed.
     """
+    _refuse_partly_restored(unwrap_model(model))
     # _load_model_weights_from_checkpoint does not resolve the latest iter_* directory, so resolve it explicitly
     checkpoint_path = _get_modelopt_checkpoint_path(megatron_path)
 
