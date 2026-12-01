@@ -150,8 +150,13 @@ def init_benchmark_instance(
         return None
 
 
-def _resolve_dir_path(path: str | Path) -> Path:
-    """Resolve directory symlinks before '..' while rejecting existing non-directory parents."""
+_FOLLOW_SYMLINKS_BEFORE_PARENT = os.name != "nt"
+
+
+def _resolve_dir_path(path: str | Path, *, _depth: int = 0) -> Path:
+    """Resolve missing '..' hops while preserving OS symlink semantics and rejecting non-dir parents."""
+    if _depth > 40:
+        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path))
     raw = Path(path)
     cur = Path(raw.anchor) if raw.is_absolute() else Path.cwd()
     parts = raw.parts[1:] if raw.is_absolute() else raw.parts
@@ -160,10 +165,16 @@ def _resolve_dir_path(path: str | Path) -> Path:
             cur = cur.parent
             continue
         nxt = cur / part
+        if _FOLLOW_SYMLINKS_BEFORE_PARENT and nxt.is_symlink():
+            target = Path(os.readlink(nxt))
+            cur = _resolve_dir_path(
+                target if target.is_absolute() else cur / target, _depth=_depth + 1
+            )
+            continue
         if nxt.exists() and not nxt.is_dir():
             raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(nxt))
-        cur = nxt.resolve(strict=False) if nxt.is_symlink() else nxt
-    return cur.resolve(strict=False)
+        cur = nxt
+    return cur
 
 
 def _resolve_state_path(state_file: str | Path) -> Path:
