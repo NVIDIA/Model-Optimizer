@@ -94,11 +94,12 @@ def _command(script, num_gpus, options, *, snippet=None):
             "ep_size",
         ),
         # Dense VLM: only the language model is quantized, vision is copied through. Keeps the
-        # FP8 script-to-checkpoint coverage.
+        # FP8 script-to-checkpoint coverage. No KV cache, so the full-VLM checkpoint exports through
+        # Megatron-Bridge, which must still save the vision tower it restored.
         (
             create_tiny_qwen3vl_dir,
             {},
-            {"recipe": "general/ptq/fp8_default-kv_fp8"},
+            {"quant_cfg": "fp8"},
             False,
             "tp_size",
             "pp_size",
@@ -188,7 +189,13 @@ def test_quantize_and_export(
     # Either exporter writes the quantization config inline (Megatron-Bridge's writes no
     # hf_quant_config.json).
     assert "quantization_config" in json.loads((hf_export_path / "config.json").read_text())
-    assert_exported_checkpoint_matches(hf_export_path, hf_model_path)
+    is_vlm = "vision_config" in (hf_model_path / "config.json").read_text()
+    if is_vlm:
+        assert not (hf_export_path / "hf_quant_config.json").exists()  # Megatron-Bridge's export
+    # Vision tower and projector (model.visual.*) come through bit-exact.
+    assert_exported_checkpoint_matches(
+        hf_export_path, hf_model_path, bit_exact_prefixes=("model.visual.",) if is_vlm else ()
+    )
     if fake_hub_checkpoint.active:
         assert (hf_export_path / fake_hub_checkpoint.marker).exists()
 
@@ -226,7 +233,6 @@ def test_quantize_and_export(
         **{fakequant_export_parallelism: num_gpus},
     )
     run_example_command(fakequant_cmd, example_path="megatron_bridge", setup_free_port=True)
-    is_vlm = "vision_config" in (hf_model_path / "config.json").read_text()
     assert_exported_checkpoint_matches(
         fakequant_path,
         hf_model_path,
@@ -237,7 +243,8 @@ def test_quantize_and_export(
     recipe = yaml.safe_load((fakequant_path / "quant_recipe.yaml").read_text())
     quantizers = recipe["quantizers"]
     state = torch.load(fakequant_path / "quantizer_state.pth", weights_only=True)
-    assert any(name.endswith("k_bmm_quantizer") for name in quantizers)
+    if "kv" in quantization_args.get("recipe", ""):
+        assert any(name.endswith("k_bmm_quantizer") for name in quantizers)
     assert {key.rpartition(".")[0] for key in state} <= quantizers.keys()
 
 

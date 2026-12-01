@@ -250,7 +250,10 @@ def bridge_export_unsupported(
             int(any(uses_iq_quantization(unwrap_model(chunk)) for chunk in model)),
         ],
         dtype=torch.int,
-        device=torch.cuda.current_device(),
+        # NCCL reduces CUDA tensors; gloo (e.g. a CPU test group) CPU ones.
+        device="cuda"
+        if torch.distributed.is_initialized() and torch.distributed.get_backend() == "nccl"
+        else "cpu",
     )
     if torch.distributed.is_initialized():
         torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.MAX)
@@ -271,6 +274,33 @@ def bridge_export_unsupported(
     except RuntimeError as e:
         return f"Megatron-Bridge can't export some quantizers ({e})", False
     return None, False
+
+
+def use_bridge_export(
+    bridge, model: list, args: argparse.Namespace, language_model_only: bool
+) -> bool:
+    """Whether Megatron-Bridge writes the unified export, else ModelOpt's Megatron exporter.
+
+    Decided alike on every rank, which all raise if the exporter it falls to can't run at this
+    parallelism (also when --modelopt_megatron_exporter or --export_extra_modules selects it).
+    """
+    unsupported, ggml = bridge_export_unsupported(bridge, model, args, language_model_only)
+    if unsupported is None:
+        return True
+    if ggml and (args.tp_size != 1 or args.pp_size != 1):
+        raise ValueError(
+            f"Megatron-Bridge's quantized export doesn't apply ({unsupported}), and ModelOpt's "
+            "Megatron exporter writes GGML / IQ formats at --tp_size 1 and --pp_size 1 only: "
+            "export with --tp_size 1 --pp_size 1."
+        )
+    if args.tp_size != 1:
+        raise ValueError(
+            f"Megatron-Bridge's quantized export doesn't apply ({unsupported}), and ModelOpt's "
+            "Megatron exporter needs --tp_size 1: export with --tp_size 1 (and --pp_size / "
+            "--ep_size to shard the model)."
+        )
+    print_rank_0(f"Exporting with ModelOpt's Megatron exporter: {unsupported}.")
+    return False
 
 
 def export_bridge_hf(bridge, model: list, args: argparse.Namespace) -> None:
@@ -324,11 +354,6 @@ def main(args: argparse.Namespace):
     trust_remote_code = is_safe_repo(
         trust_remote_code=args.trust_remote_code, hf_path=args.local_checkpoint_path
     )
-    if args.tp_size != 1 and (args.export_extra_modules or args.modelopt_megatron_exporter):
-        raise ValueError(
-            "--export_extra_modules and --modelopt_megatron_exporter use ModelOpt's Megatron "
-            "exporter, which needs --tp_size 1."
-        )
     if args.vllm_fakequant_export and args.modelopt_megatron_exporter:
         raise ValueError(
             "--modelopt_megatron_exporter selects the unified export's exporter; it doesn't apply "
@@ -375,25 +400,10 @@ def main(args: argparse.Namespace):
     if args.vllm_fakequant_export:
         print_rank_0(f"Exporting vLLM fake-quant checkpoint to {args.export_unified_hf_path}...")
         export_vllm_fakequant(bridge, model, args.export_unified_hf_path)
+    elif use_bridge_export(bridge, model, args, language_model_only):
+        export_bridge_hf(bridge, model, args)
     else:
-        unsupported, ggml = bridge_export_unsupported(bridge, model, args, language_model_only)
-        if unsupported is None:
-            export_bridge_hf(bridge, model, args)
-        elif ggml and (args.tp_size != 1 or args.pp_size != 1):
-            raise ValueError(
-                f"Megatron-Bridge's quantized export doesn't apply ({unsupported}), and ModelOpt's "
-                "Megatron exporter writes GGML / IQ formats at --tp_size 1 and --pp_size 1 only: "
-                "export with --tp_size 1 --pp_size 1."
-            )
-        elif args.tp_size != 1:
-            raise ValueError(
-                f"Megatron-Bridge's quantized export doesn't apply ({unsupported}), and ModelOpt's "
-                "Megatron exporter needs --tp_size 1: export with --tp_size 1 (and --pp_size / "
-                "--ep_size to shard the model)."
-            )
-        else:
-            print_rank_0(f"Exporting with ModelOpt's Megatron exporter: {unsupported}.")
-            export_unified_hf(unwrapped_model, args, trust_remote_code)
+        export_unified_hf(unwrapped_model, args, trust_remote_code)
     args.checkpoint_exported = True
     print_rank_0(f"Exported HuggingFace checkpoint to {args.export_unified_hf_path}")
 
