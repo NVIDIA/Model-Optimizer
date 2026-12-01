@@ -1468,7 +1468,6 @@ def auto_quantize(
             )
         # Every candidate, before the search calibrates any: calibrate() would refuse mid-search.
         _refuse_awq_on_a_sharded_fsdp2_model(model, algo, candidate=name)
-        _refuse_unsupported_distributed_calibration(model, algo)
         _refuse_layerwise_dirs(recipe, rewrites_weights)
 
     # Select the appropriate searcher based on method
@@ -1513,6 +1512,12 @@ def auto_quantize(
 
     def check_setup() -> tuple[tuple | None, _ExpertMesh | None]:
         nonlocal ep_mesh
+        # Every candidate, before the search calibrates any: the groups each rank's routed experts
+        # name are that rank's own.
+        for quant_cfg, name in all_processed_formats:
+            _refuse_unsupported_distributed_calibration(
+                model, QuantRecipe(quant_cfg, name=name).config.algorithm
+            )
         # Before anything converts the model: an expert-parallel plan without its mesh raises here.
         ep_mesh = (
             expert_parallel_mesh(model) if plan is not None and plan.is_expert_parallel else None
@@ -1527,9 +1532,9 @@ def auto_quantize(
             )
         return _plan_signature(model), mesh
 
-    # Each rank checks its plan and its experts' mesh in one collective: a rank refusing alone, e.g.
-    # one missing the mesh or naming other experts' groups, would leave the others waiting in the
-    # search.
+    # Each rank checks its candidates' calibrations, its plan and its experts' mesh in one
+    # collective: a rank refusing alone, e.g. one missing the mesh or whose experts name other
+    # groups, would leave the others waiting in the search.
     if dist.is_distributed_run():
         dist.all_reduce("AutoQuantize setup", check_setup, _refuse_unlike_meshes)
     else:
