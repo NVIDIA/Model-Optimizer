@@ -207,6 +207,7 @@ Changelog
 - Fix the Hugging Face export of a quantized Wan VAE (``AutoencoderKLWan``), which declared NVFP4 or FP8 in its ``quantization_config`` but saved its ``Conv3d`` weights unquantized: NVFP4 weights are now packed with their scales, other formats raise an error, and ``examples/diffusers`` quantizes only the decoder convolutions that text-to-video calibration runs. Re-quantize affected VAEs with the updated example: a VAE restored with ``--restore-from`` from an older example checkpoint keeps its uncalibrated encoder quantizers, and exporting it now raises.
 - The Hugging Face export of a diffusers model now raises an error, instead of writing a checkpoint without ``input_scale``, when a component's static input quantizers (e.g. NVFP4 or FP8) were never calibrated, as with Wan 2.2's ``transformer_2`` calibrated with ``--n-steps 1``. Calibrate with enough denoising steps to run every quantized component and re-export.
 - Unified HF export now writes model-hub tensor names for models with 3-D weights that do not stack experts. GGML exports of MoE models whose conversion mapping fuses experts, and models with a short convolution such as GLM-5.3-Flash, fell back to transformers' in-memory names, which vLLM cannot load. Re-export affected checkpoints.
+- Fix Hugging Face exports of a model downloaded with ``huggingface_hub`` 1.32 or later into the configured Hugging Face cache (``HF_HUB_CACHE``) missing ``tokenizer.json`` and other files the Hub stores with Git LFS (e.g. ``tokenizer.model``), and the Kimi-K3 and DeepSeek-V4 NVFP4 converters failing on such a model. Copy the missing files from the source checkpoint into affected exports (or re-export them) and rerun failed conversions.
 
 *ONNX*
 
@@ -243,6 +244,7 @@ Changelog
 - Nested ``only_student_forward()`` and ``only_teacher_forward()`` contexts now preserve the enclosing execution mode, including when an inner context is disabled or raises an exception.
 - Fix Megatron Top-K/Top-P distillation gradients being multiplied by the tensor-parallel size when tensor parallelism is enabled; reported loss values are unchanged.
 - Fix Megatron Top-K/Top-P distillation running out of memory at long sequence lengths with large vocabularies: since 0.48 its full-vocabulary normalizers kept several float32 copies of the logits alive. It now adds about one copy of the logits in their own dtype, and stays accurate for logits with a large common offset.
+- Fix Megatron-Core Mamba layers that ModelOpt NAS prunes or searches decoding with stale heads after the active heads change in eval mode, or after an export that reorders the heads: decode now uses the active heads' ``-exp(A_log)``.
 
 *Misc*
 
