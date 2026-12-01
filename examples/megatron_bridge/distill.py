@@ -48,6 +48,7 @@ from megatron.bridge.training.config import (
     ValidationConfig,
 )
 from megatron.bridge.training.distill import distill
+from megatron.bridge.training.post_training.checkpointing import has_modelopt_state
 from megatron.bridge.training.post_training.distillation import ModelOptDistillConfig
 from megatron.bridge.utils.vocab_utils import calculate_padded_vocab_size
 from trainable_params import configure_trainable_parameters
@@ -88,11 +89,6 @@ from modelopt.torch.utils.mlflow import Tool, masked_args
 from modelopt.torch.utils.plugins.mbridge import (
     is_vlm_config,
     load_modelopt_megatron_checkpoint,
-    megatron_checkpoint_has_ggml_pins,
-    megatron_checkpoint_modes,
-    megatron_resume_checkpoint,
-    read_megatron_checkpoint_layout,
-    resolve_megatron_checkpoint,
     set_moe_expert_layout,
     use_moe_grouped_gemm,
 )
@@ -680,56 +676,6 @@ class FakeQuantWeightCache(Callback):
         self._scope.close()
 
 
-def _student_checkpoint(args: argparse.Namespace) -> tuple[str | None, bool, bool, bool]:
-    """The student checkpoint, resolved once alike on every rank, whether it has ModelOpt state,
-    whether that state quantizes it, and whether it has GGML pins.
-
-    Each rank selects it from its own view of the file system (no Megatron-Bridge collective), so
-    ranks that can't read it, or disagree, all raise before any acts on it: it selects the
-    student's MoE layout and whether the restore hook takes the (collective) layout read.
-    """
-    if args.student_megatron_path is None:
-        return None, False, False, False
-    path = resolve_megatron_checkpoint(args.student_megatron_path)
-    modes = megatron_checkpoint_modes(path)
-    quantized = any("quantize" in mode for mode in modes)
-    has_state = any(mode != "kd_loss" for mode in modes)
-    return path, has_state, quantized, quantized and megatron_checkpoint_has_ggml_pins(path)
-
-
-def _resume_from(checkpoint_dir: str, quantized: bool, pinned: bool) -> str | None:
-    """Megatron-Bridge's ``checkpoint.load`` for a run saving to ``checkpoint_dir``.
-
-    A quantized student (``pinned``: with GGML pins) resumes the ``iter_*`` checkpoint the ranks
-    agreed on, as is, so the root's tracker can't move it; it must have GGML pins exactly if the
-    student does (its quantizers are their only destinations). With none agreed, the run doesn't
-    resume, not from one that appears later. Its resume from a ``release`` checkpoint is rejected
-    on every rank (OMNIML-6311): Megatron-Bridge resumes one as a release only through the root's
-    tracker, which it reads after these checks. Any other student resumes as Megatron-Bridge does.
-    """
-    if not quantized:
-        return checkpoint_dir
-    checkpoint = megatron_resume_checkpoint(checkpoint_dir)
-    if checkpoint is None:
-        return None
-    if os.path.basename(checkpoint) == "release":
-        raise ValueError(
-            f"Resuming QAD of a quantized student from the release checkpoint {checkpoint} isn't "
-            "supported with this Megatron-Bridge version. Resume from an iter_* checkpoint "
-            "instead, or start a new run from the release: pass it as --student_megatron_path with "
-            "a new --output_dir (this loads its weights and ModelOpt state only, not its optimizer, "
-            "scheduler or iteration)."
-        )
-    if megatron_checkpoint_has_ggml_pins(checkpoint) != pinned:
-        raise ValueError(
-            f"The checkpoint to resume, {checkpoint}, {'lacks' if pinned else 'has'} GGML pins "
-            f"but --student_megatron_path {'has' if pinned else 'lacks'} them: they aren't from the "
-            "same QAD run. Pass the --student_megatron_path this run started from, or a new "
-            "--output_dir to start a new run."
-        )
-    return checkpoint
-
-
 def main(args: argparse.Namespace, owns_the_run: bool = True):
     """Build the student and teacher providers, then run Megatron-Bridge distillation."""
     # --student_hf_path stays as given. The student is built and exported from the local copy of
@@ -740,8 +686,8 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
     )
     # NullTokenizer's EOD defaults to vocab_size - 1, which pre-tokenized data never contains.
     eod_id = _document_eod_id(args) if args.document_boundaries else None
-    student_checkpoint, student_has_modelopt_state, student_quantized, student_pinned = (
-        _student_checkpoint(args)
+    student_has_modelopt_state = args.student_megatron_path is not None and has_modelopt_state(
+        args.student_megatron_path
     )
     if args.fake_quant_weight_cache and not student_has_modelopt_state:
         raise ValueError("--fake_quant_weight_cache needs a quantized --student_megatron_path.")
@@ -760,7 +706,6 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
         else not args.no_moe_grouped_gemm
     )
     checkpoint_dir = os.path.join(args.output_dir, "checkpoints")
-    resume_load = _resume_from(checkpoint_dir, student_quantized, student_pinned)
     tensorboard_dir = os.path.join(args.output_dir, "tb_logs")
 
     # Build student and teacher model providers
@@ -887,20 +832,13 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
                 f"Loading student weights from Megatron checkpoint {args.student_megatron_path}"
             )
             student = unwrap_model(model_chunks[0])
-            assert student_checkpoint is not None  # resolved from --student_megatron_path
-            # The checkpoint probed above, as selected then: not resolved again.
-            loaded = load_modelopt_megatron_checkpoint([student], student_checkpoint, resolved=True)
+            loaded = load_modelopt_megatron_checkpoint([student], args.student_megatron_path)
             if is_vlm and student_has_modelopt_state and loaded[0] is student:
                 # PTQ stores the state on the VLM root (it quantizes and saves the whole VLM), but
                 # only ``language_model`` is distilled and checkpointed here, so move it there to
                 # keep the quantizers across the QAD checkpoint's save / restore. Resuming from a
                 # language-model-only checkpoint already restores it there.
                 ModeloptStateManager.transfer_state_dict(student, student.language_model)
-            if student_pinned and resume_load is not None:
-                # Megatron-Bridge's resume, the next load, skips the layout read for the now
-                # quantized student; read it here (e.g. a run from before an upgrade), from the
-                # checkpoint the resume loads.
-                read_megatron_checkpoint_layout([student], resume_load)
             return model_chunks
 
         distill_provider.register_pre_wrap_hook(_restore_student_hook, prepend=True)
@@ -1062,7 +1000,7 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
                 args.save_interval if args.save_interval is not None else args.eval_interval
             ),
             save=checkpoint_dir,
-            load=resume_load,  # Resume from this directory (if exists)
+            load=checkpoint_dir,  # Resume from this directory (if exists)
             most_recent_k=args.checkpoint_keep_last,  # Keeps most recent checkpoints (-1 keeps all)
             ckpt_format="torch_dist",
             async_save=not args.no_async_save,

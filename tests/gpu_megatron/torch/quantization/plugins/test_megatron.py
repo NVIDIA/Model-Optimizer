@@ -2247,12 +2247,11 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
         elif loader == "mbridge":
             from megatron.bridge.training.checkpointing import _load_base_checkpoint
             from megatron.bridge.training.config import CheckpointConfig
-            from megatron.bridge.training.setup import _should_load_checkpoint
             from megatron.core.process_groups_config import ProcessGroupCollection
 
             from modelopt.torch.utils.plugins.mbridge import read_megatron_checkpoint_layout
 
-            # As distill.py does before Bridge resumes: nothing from a root without a tracker file.
+            # Before Bridge resumes from a root without a tracker file: nothing to read.
             read_megatron_checkpoint_layout([target], weights)
             assert not target.decoder.layers[0].mlp.linear_fc1._legacy_ggml_pin_layout
             torch.distributed.barrier()
@@ -2330,71 +2329,27 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
                 pytest.raises(RuntimeError, match="no restorable ModelOpt state"),
             ):
                 load_modelopt_megatron_checkpoint([_create_rc0_target(size)], weights)
-            # A caller's probed selection (as distill.py's) loads as selected, also once a tracker
-            # appears at the trackerless root after the probe: nothing resolves it again.
+            # Megatron-Bridge's own load of a quantized model reads its layout first.
             move_tracker(None)
-            probed = mbridge.resolve_megatron_checkpoint(weights)
-            assert Path(probed).name == "iter_0000001"
-            move_tracker(2)
-            with (
-                patch.object(mbridge, "_local_checkpoint_path", side_effect=AssertionError),
-                patch.object(mbridge, "restore_sharded_modelopt_state", side_effect=AssertionError),
-                patch.object(
-                    mbridge, "_load_model_weights_from_checkpoint", side_effect=AssertionError
-                ),
-                pytest.raises(RuntimeError, match="no restorable ModelOpt state"),
-            ):
-                load_modelopt_megatron_checkpoint([_create_rc0_target(size)], probed, resolved=True)
-            # Also a checkpoint stored at the bare root, once a tracker there names an iteration.
-            root = tmp_path / "root_checkpoint"
-            _save(root, source)
-            probed = mbridge.resolve_megatron_checkpoint(str(root))
-            assert probed == str(root)
-            torch.distributed.barrier()
-            if rank == 0:
-                (root / "latest_checkpointed_iteration.txt").write_text("2")
-            torch.distributed.barrier()
-            loaded_from = []
-            with (
-                patch.object(mbridge, "_local_checkpoint_path", side_effect=AssertionError),
-                patch.object(
-                    mbridge,
-                    "_load_model_weights_from_checkpoint",
-                    lambda path, model: loaded_from.append(path),
-                ),
-            ):
-                load_modelopt_megatron_checkpoint([_create_rc0_target(size)], probed, resolved=True)
-            assert loaded_from == [str(root)]
-            # So do Megatron-Bridge's own resume and the layout read before it, given the checkpoint
-            # the ranks agreed (as distill.py does), once the tracker moves on or goes.
-            move_tracker(1)
-            resume = mbridge.megatron_resume_checkpoint(weights)
-            assert Path(resume).name == "iter_0000001"
-            for moved in (2, None):
-                move_tracker(moved)
-                # Megatron-Bridge's resume gate still enters the resume, of that checkpoint.
-                config = CheckpointConfig(save=weights, load=resume, ckpt_format="torch_dist")
-                assert _should_load_checkpoint(
-                    SimpleNamespace(checkpoint=config, peft=None, _checkpoint_load_required=False),
-                    SimpleNamespace(checkpointing_context={}),
-                )
-                mbridge.forget_megatron_checkpoint_layout([target])
-                read_megatron_checkpoint_layout([target], resume)
-                assert target.decoder.layers[0].mlp.linear_fc1._legacy_ggml_pin_layout
-                for module in target.modules():
-                    for name, buffer in module.named_buffers(recurse=False):
-                        if name.startswith(PINNED_PAYLOAD_PREFIX):
-                            buffer.zero_()
-                            module._quantizer_cache = None
-                loaded, checkpoint_name, *_ = _load_base_checkpoint(
-                    resume,
-                    config,
-                    sharded_state_dict=target.sharded_state_dict(prefix=""),
-                    pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
-                )
-                assert checkpoint_name == resume
-                target.load_state_dict(loaded)
-                _assert_pins(target, expected)
+            resume = str(tmp_path / "weights" / "iter_0000001")
+            config = CheckpointConfig(save=weights, load=resume, ckpt_format="torch_dist")
+            mbridge.forget_megatron_checkpoint_layout([target])
+            read_megatron_checkpoint_layout([target], resume)
+            assert target.decoder.layers[0].mlp.linear_fc1._legacy_ggml_pin_layout
+            for module in target.modules():
+                for name, buffer in module.named_buffers(recurse=False):
+                    if name.startswith(PINNED_PAYLOAD_PREFIX):
+                        buffer.zero_()
+                        module._quantizer_cache = None
+            loaded, checkpoint_name, *_ = _load_base_checkpoint(
+                resume,
+                config,
+                sharded_state_dict=target.sharded_state_dict(prefix=""),
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+            )
+            assert checkpoint_name == resume
+            target.load_state_dict(loaded)
+            _assert_pins(target, expected)
             move_tracker(1)
             target = load_distributed_checkpoint(tmp_path / "weights" / "iter_0000001", target)
         else:
