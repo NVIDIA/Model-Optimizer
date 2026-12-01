@@ -330,6 +330,7 @@ def read_megatron_checkpoint_layout(
     or load clears it, as either can stop on one rank only. Call ``forget_megatron_checkpoint_layout``
     on every rank after the load; otherwise later saves keep the checkpoint's layout.
     """
+    _refuse_partly_restored(unwrap_model(model), equal_chunk_count=True)
     path = megatron_path if ckpt_step is None else get_checkpoint_name(megatron_path, ckpt_step)
 
     def is_checkpoint() -> list[bool]:
@@ -367,7 +368,7 @@ def load_modelopt_megatron_checkpoint(
         otherwise the modules passed in. Callers that then move the ModelOpt state need this to
         know where it landed.
     """
-    _refuse_partly_restored(unwrap_model(model))
+    _refuse_partly_restored(unwrap_model(model), equal_chunk_count=True)
     # _load_model_weights_from_checkpoint does not resolve the latest iter_* directory, so resolve it explicitly
     checkpoint_path, (language_model_only, ckpt_grouped, ckpt_sequential, ckpt_quantized) = (
         _checkpoint_holds(model, megatron_path)

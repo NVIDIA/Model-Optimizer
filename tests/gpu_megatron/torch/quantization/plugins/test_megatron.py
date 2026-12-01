@@ -2118,6 +2118,12 @@ def _test_swiglu_weight_quantizer_tp_reshard(
                     pytest.raises((OSError, ValueError, RuntimeError), match=error),
                 ):
                     read([target], str(weights))
+            # Or that passes another number of model chunks, read one at a time.
+            with (
+                patch.object(dist_checkpointing, "load", side_effect=AssertionError),
+                pytest.raises(ValueError, match="different numbers of model chunks"),
+            ):
+                read([target] if rank == 0 else [target, other], str(weights))
         # So does a lookup of the checkpoint's ModelOpt state that fails, or sees none, on one rank.
         for lookup in ({"side_effect": OSError("sidecar")}, {"return_value": False}):
             with (
@@ -2496,6 +2502,32 @@ def _test_swiglu_rows_into_a_per_tensor_target(tmp_path, rank, size):
         pytest.raises(ValueError, match="records no shape"),
     ):
         restore_sharded_modelopt_state([fresh], sequential)
+    # A fresh restore whose ModelOpt state one rank doesn't see, or can't read: every rank raises
+    # before the extra state's load.
+    exists = mcore_dist_checkpointing.os.path.exists
+    unseen = [
+        patch.object(
+            mcore_dist_checkpointing.os.path,
+            "exists",
+            lambda path: not str(path).endswith("modelopt_state") and exists(path),
+        )
+    ]
+    unreadable = [
+        patch.object(dist_checkpointing, "load_common_state_dict", side_effect=OSError("sidecar")),
+        patch.object(mcore_dist_checkpointing, "safe_load", side_effect=OSError("sidecar")),
+    ]
+    for one_rank in (unseen, unreadable):
+        fresh = _gpt_model_provider(tp_size=size, hidden_size=512, activation_func="swiglu")
+        with ExitStack() as stack:
+            for patcher in one_rank if rank == 0 else ():
+                stack.enter_context(patcher)
+            stack.enter_context(
+                patch.object(dist_checkpointing, "load", side_effect=AssertionError)
+            )
+            stack.enter_context(
+                pytest.raises((OSError, ValueError, RuntimeError), match=r"others don't|sidecar")
+            )
+            restore_sharded_modelopt_state([fresh], tmp_path)
     # Gate and up rows saved for a linear_fc1 whose extra state isn't ModelOpt's on any replica (so
     # no layout is read for it): its load would plan its own keys, so it's rejected too.
     te_state = pickle.dumps({"recipe": SimpleNamespace(), "extra_fp8_variables": {}})
@@ -2550,6 +2582,19 @@ def _test_swiglu_rows_into_a_per_tensor_target(tmp_path, rank, size):
         ):
             restore_sharded_modelopt_state([target], square[id(FP8_PC)])
         assert fc1s and all(fc1._legacy_swiglu_quantizer_state is False for fc1 in fc1s)
+    # Also the fresh restore without a leaf's entry above, whose gate and up rows hold one value
+    # each (two linear_fc1 rows).
+    tiny = tmp_path / "two_leaves_tiny"
+    with _saving_swiglu_rows():
+        _save(tiny, quantized(two_leaves, ffn_hidden_size=1, tp_size=1))
+    fresh = _gpt_model_provider(
+        tp_size=1, hidden_size=512, activation_func="swiglu", ffn_hidden_size=1
+    )
+    with (
+        patch.object(mcore_dist_checkpointing, "_load_extra_state", fetch_without_leaf),
+        pytest.raises(ValueError, match="records no shape"),
+    ):
+        restore_sharded_modelopt_state([fresh], tiny)
 
 
 def test_swiglu_rows_into_a_per_tensor_target(dist_workers_size_2, tmp_path):

@@ -1027,7 +1027,8 @@ def _swiglu_layout(module, state, saved=None) -> tuple[bool, dict[str, tuple[int
     for name, shape in (saved or {}).items() if gated else ():
         buffer = re.sub(r"_[wv]$", "", name)
         if _PER_ROW_STATE.match(f"linear_fc1.{buffer}") and buffer in numels:
-            if buffer not in saved_shapes and math.prod(shape) > 1:
+            # Gate and up rows prove row state, even of one value each.
+            if buffer not in saved_shapes and (name != buffer or math.prod(shape) > 1):
                 raise ValueError(
                     f"The checkpoint saves {name}, but its ModelOpt state records no shape for it."
                 )

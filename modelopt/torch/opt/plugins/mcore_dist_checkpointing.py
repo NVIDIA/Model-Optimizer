@@ -514,10 +514,13 @@ def forget_megatron_checkpoint_layout(model: torch.nn.Module | list[torch.nn.Mod
         _forget_checkpoint_layout(chunk)
 
 
-def _refuse_partly_restored(models: list[torch.nn.Module], single_chunk: bool = False) -> None:
+def _refuse_partly_restored(
+    models: list[torch.nn.Module], single_chunk: bool = False, equal_chunk_count: bool = False
+) -> None:
     """Raise on every rank if a restore into ``models`` failed partway on any rank (stage).
 
-    With ``single_chunk``, also if any rank passes other than exactly one chunk; else if none.
+    With ``single_chunk``, also if any rank passes other than exactly one chunk; else if none. With
+    ``equal_chunk_count``, also if ranks pass different numbers of chunks (read one at a time).
     """
     with dist.fail_together("Whether the model is partly restored"):
         if single_chunk and len(models) != 1:
@@ -532,6 +535,14 @@ def _refuse_partly_restored(models: list[torch.nn.Module], single_chunk: bool = 
                 "A ModelOpt restore into this model failed after converting it, leaving it partly "
                 "restored: build the model again before restoring or loading."
             )
+    if equal_chunk_count:
+
+        def alike(counts: list[int]) -> int:
+            if len(set(counts)) > 1:
+                raise ValueError(f"Ranks pass different numbers of model chunks {set(counts)}.")
+            return counts[0]
+
+        dist.all_reduce("How many model chunks to read into", lambda: len(models), combine=alike)
 
 
 def restore_sharded_modelopt_state(
@@ -563,18 +574,32 @@ def restore_sharded_modelopt_state(
         # the checkpoint itself, so this also replaces an earlier layout for a weights-only one.
         _read_checkpoint_layout([model[0]], checkpoint_name, prefix)
         return
-    # Early return if the checkpoint does not exist.
-    if not os.path.exists(modelopt_checkpoint_name):
+
+    def alike(found: list[bool]) -> bool:
+        if len(set(found)) > 1:
+            raise ValueError(f"Some ranks see {modelopt_checkpoint_name}, others don't.")
+        return found[0]
+
+    # Early return if the checkpoint does not exist, on every rank alike.
+    if not dist.all_reduce(
+        f"Whether {modelopt_checkpoint_name} exists",
+        lambda: os.path.exists(modelopt_checkpoint_name),
+        combine=alike,
+    ):
         return
 
     # Loading the common modelopt_state (replicated on all ranks).
     # Detect format: legacy checkpoints store common state in a standalone common.pt file;
     # newer sharded checkpoints store it as a ShardedObject inside the torch_dist checkpoint.
-    legacy_common_path = os.path.join(modelopt_checkpoint_name, COMMON_STATE_FNAME)
-    if os.path.exists(legacy_common_path):
-        common_modelopt_state = safe_load(legacy_common_path)
-    else:
-        common_modelopt_state = dist_checkpointing.load_common_state_dict(modelopt_checkpoint_name)
+    # Read locally: a rank that fails must not leave its peers in the extra state's load.
+    with dist.fail_together(f"Reading {modelopt_checkpoint_name}"):
+        legacy_common_path = os.path.join(modelopt_checkpoint_name, COMMON_STATE_FNAME)
+        if os.path.exists(legacy_common_path):
+            common_modelopt_state = safe_load(legacy_common_path)
+        else:
+            common_modelopt_state = dist_checkpointing.load_common_state_dict(
+                modelopt_checkpoint_name
+            )
 
     modelopt_load_version = common_modelopt_state["modelopt_version"]
 
