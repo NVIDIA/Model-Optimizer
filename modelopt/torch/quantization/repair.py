@@ -249,10 +249,10 @@ def plan_iq_repair(units, *, root_model=None):
         plans.append(tuple(bindings))
     if not plans:
         raise ValueError("Bypass requires at least one eligible boundary")
-    _validate_ownership((root_model,) if root_model is not None else units, plans)
+    _validate_ownership(roots, plans)
     parameter_owners = {
         key: parameter
-        for root in ((root_model,) if root_model is not None else units)
+        for root in roots
         for key, parameter in _fsdp2_persistent_parameters(root).items()
     }
     flags = []

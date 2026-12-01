@@ -36,7 +36,7 @@ from modelopt.torch.quantization.utils.core_utils import (
 try:
     from accelerate import cpu_offload, disk_offload
     from accelerate import hooks as accelerate_hooks
-    from accelerate.hooks import AlignDevicesHook, ModelHook, add_hook_to_module
+    from accelerate.hooks import AlignDevicesHook, ModelHook, SequentialHook, add_hook_to_module
     from accelerate.utils import set_module_tensor_to_device
 
 except ImportError:
@@ -964,8 +964,6 @@ def test_iq_plan_checks_resident_offload_mapping_backings(mapping_mode, monkeypa
             owner.weight = nn.Parameter(resident_values[index])
     if mapping_mode == "sequential_shared_slot":
         # The first hook is independent; the second publishes through the frozen owner.
-        from accelerate.hooks import SequentialHook
-
         hidden = AlignDevicesHook(execution_device="cpu", offload=True, weights_map=mappings[1])
         hidden.original_devices = {"weight": torch.device("cpu")}
         model[0]._hf_hook = SequentialHook(model[0]._hf_hook, SequentialHook(hidden))

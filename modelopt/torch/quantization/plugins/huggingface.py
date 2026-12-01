@@ -844,7 +844,11 @@ class _QuantFusedExperts(_QuantFunctionalMixin):
 
     @property
     def _first_proj_weight_quantizers_attr(self) -> str:
-        return f"{self._first_proj_attr}_weight_quantizers"
+        name = f"{self._first_proj_attr}_weight_quantizers"
+        # Older non-gated checkpoints retained the gated container name.
+        if not hasattr(self, name) and hasattr(self, "gate_up_proj_weight_quantizers"):
+            return "gate_up_proj_weight_quantizers"
+        return name
 
     def _modelopt_unconverted_submodules(self) -> tuple[str, ...]:
         """The quantizers: ModelOpt's ``save_pretrained`` keeps their state out of weight conversion.

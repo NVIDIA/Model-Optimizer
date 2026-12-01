@@ -267,9 +267,19 @@ def test_legacy_first_projection_quantizer_is_detected_by_export():
         weight_attr_names,
     )
 
+    # The optional HF wrapper owns the calibration iterator used by real restored models.
+    pytest.importorskip("transformers")
+    from modelopt.torch.quantization.plugins.huggingface import _QuantFusedExperts
+
+    class LegacyExperts(_QuantFusedExperts):
+        _first_proj_attr = "up_proj"
+
     module = nn.Module()
-    module._first_proj_attr = "up_proj"
-    module.up_proj = nn.Parameter(torch.randn(2, 256))
+    module.num_experts = 1
+    module.up_proj = nn.Parameter(torch.randn(1, 2, 256))
+    module = LegacyExperts.convert(module)
+    module.up_proj_input_quantizer.disable()
+    del module.up_proj_weight_quantizers
     quantizer = TensorQuantizer(
         QuantizerAttributeConfig(num_bits="iq1_s", backend="ggml", block_sizes={-1: 256})
     )
@@ -279,6 +289,25 @@ def test_legacy_first_projection_quantizer_is_detected_by_export():
     assert get_quantization_format(module) == "iq1_s"
     assert get_weight_block_size(module, "up_proj") == 256
     assert uses_iq_quantization(module)
+
+    weights = list(module.iter_weights_for_calibration())
+    assert len(weights) == 1 and weights[0][1] is quantizer
+    torch.testing.assert_close(weights[0][0], module.up_proj[0])
+    assert list(module.iter_weight_quantizers_for_calibration()) == [quantizer]
+    plan = plan_iq_repair([module])
+    assert len(plan.bindings[0]) == 1 and plan.bindings[0][0].quantizer is quantizer
+    # Functional export must reach its explicit GGML-backend refusal, not miss the iterator.
+    from modelopt.torch.export.quantized_weight_export import (
+        _UnsupportedQuantizedWeightExportFormatError,
+        capture_quantized_weight_export_state,
+        get_quantized_weight_export_spec,
+    )
+
+    for exporter in (capture_quantized_weight_export_state, get_quantized_weight_export_spec):
+        with pytest.raises(
+            _UnsupportedQuantizedWeightExportFormatError, match="custom quantization"
+        ):
+            exporter(module, "up_proj")
 
 
 @pytest.mark.parametrize("native_iq", [False, True])
