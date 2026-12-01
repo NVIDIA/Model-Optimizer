@@ -1262,7 +1262,7 @@ def _one_rank_fails_processing_job(rank, size, tmp_dir):
     set_distribution_plan(model, DistributionPlan(size, ep_size=size))
     failure = NotImplementedError("rank 1's experts mix quantized and unquantized ones")
 
-    def process(*args):
+    def process(*args, **kwargs):
         if rank == 1:
             raise failure
         return {}

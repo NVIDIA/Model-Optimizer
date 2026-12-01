@@ -83,7 +83,7 @@ def main(args):
 
     try:
         post_state_dict, hf_quant_config = _export_transformers_checkpoint(
-            model, is_modelopt_qlora=is_qlora
+            model, is_modelopt_qlora=is_qlora, model_type=mto.SessionModelInfo.of(model).model_type
         )
 
         with open(f"{base_model_dir}/hf_quant_config.json", "w") as file:

@@ -63,6 +63,7 @@ from modelopt.torch.export.unified_export_hf_streaming import (
     _make_tensor_sink,
     _StreamingShardWriter,
 )
+from modelopt.torch.models import hf_model_type
 
 BLOCK = 16
 
@@ -1127,7 +1128,7 @@ def test_export_weight_specific_rename_keeps_config_aligned(tmp_path, quantized_
         exporter.export_layer(0, model.model.layers[0])
         config = exporter.finalize()
     elif export_mode == "streaming":
-        state, config = _export_transformers_checkpoint(model)
+        state, config = _export_transformers_checkpoint(model, model_type=hf_model_type(model))
         _stream_tensors(model, state, tmp_path)
         config = _revert_quant_config_names_best_effort(model, config)
     else:

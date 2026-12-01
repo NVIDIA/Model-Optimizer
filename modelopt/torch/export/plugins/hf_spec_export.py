@@ -129,7 +129,8 @@ class SpeculativeDecodingExporter(ABC):
     ):
         """Export the model to the deployment format.
 
-        ``modelopt_session`` is the workflow's :class:`~modelopt.torch.opt.ModelOptSession`.
+        ``modelopt_session`` is the workflow's :class:`~modelopt.torch.opt.ModelOptSession`, whose
+        facts the export uses rather than reading them off the model.
         """
         raise NotImplementedError("Subclasses must implement this method.")
 
@@ -285,6 +286,7 @@ class EagleExporter(SpeculativeDecodingExporter):
     ):
         """Export the model to the deployment format."""
         modelopt_session = ModelOptSession.resolve(modelopt_session, self.model)
+        assert modelopt_session.model is not None  # resolve refuses a session without one
         # Make export dir
         export_dir = Path(export_dir)
         export_dir.mkdir(parents=True, exist_ok=True)
@@ -293,7 +295,9 @@ class EagleExporter(SpeculativeDecodingExporter):
         if has_quant_opt(self.model):
             from ..unified_export_hf import _export_transformers_checkpoint
 
-            full_sd, hf_quant_config = _export_transformers_checkpoint(self.model, dtype)
+            full_sd, hf_quant_config = _export_transformers_checkpoint(
+                self.model, dtype, model_type=modelopt_session.model.model_type
+            )
         else:
             full_sd, hf_quant_config = self.model.state_dict(), None
 
@@ -480,6 +484,7 @@ class DFlashExporter(SpeculativeDecodingExporter):
     ):
         """Export the DFlash draft model to deployment format."""
         modelopt_session = ModelOptSession.resolve(modelopt_session, self.model)
+        assert modelopt_session.model is not None  # resolve refuses a session without one
         export_dir = Path(export_dir)
         export_dir.mkdir(parents=True, exist_ok=True)
 
@@ -488,7 +493,9 @@ class DFlashExporter(SpeculativeDecodingExporter):
             from ..unified_export_hf import _export_transformers_checkpoint
 
             module_names = tuple(name for name, _ in self.model.named_modules())
-            full_sd, hf_quant_config = _export_transformers_checkpoint(self.model, dtype)
+            full_sd, hf_quant_config = _export_transformers_checkpoint(
+                self.model, dtype, model_type=modelopt_session.model.model_type
+            )
             if hf_quant_config is not None:
                 revert_quant_config_names(
                     hf_quant_config.get("quantization", {}),

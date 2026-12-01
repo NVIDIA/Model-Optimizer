@@ -40,6 +40,7 @@ from modelopt.torch.export.unified_export_hf import (
     requantize_resmooth_fused_llm_layers,
 )
 from modelopt.torch.export.unified_export_hf_streaming import _export_fsdp2_checkpoint_streaming
+from modelopt.torch.models import hf_model_type
 from modelopt.torch.quantization.utils import (
     core_utils,
     enable_weight_access_and_writeback,
@@ -193,8 +194,10 @@ def _fuse_layers(rank, size, quant_config, bias):
         model.apply_embed = True
         non_fsdp_model.apply_embed = True
 
-        requantize_resmooth_fused_llm_layers(model)
-        requantize_resmooth_fused_llm_layers(non_fsdp_model)
+        requantize_resmooth_fused_llm_layers(model, model_type=hf_model_type(model))
+        requantize_resmooth_fused_llm_layers(
+            non_fsdp_model, model_type=hf_model_type(non_fsdp_model)
+        )
 
         torch.distributed.barrier()
 
@@ -236,8 +239,10 @@ def _export_quantized_weight_test(rank, size, quant_config, bias):
         model.apply_embed = True
         non_fsdp_model.apply_embed = True
 
-        requantize_resmooth_fused_llm_layers(model)
-        requantize_resmooth_fused_llm_layers(non_fsdp_model)
+        requantize_resmooth_fused_llm_layers(model, model_type=hf_model_type(model))
+        requantize_resmooth_fused_llm_layers(
+            non_fsdp_model, model_type=hf_model_type(non_fsdp_model)
+        )
 
         torch.distributed.barrier()
 
@@ -460,7 +465,9 @@ def _streaming_export_matches_reference_test(rank, size, export_dir, quant_confi
         mtq.quantize(reference, quant_config, calib_fn)
         torch.distributed.barrier()
 
-        _export_fsdp2_checkpoint_streaming(model, torch.bfloat16, export_dir=export_dir)
+        _export_fsdp2_checkpoint_streaming(
+            model, torch.bfloat16, export_dir=export_dir, model_type=hf_model_type(model)
+        )
         # Rank 0 writes the index only after gathering the other ranks' manifests, so everyone
         # must arrive before the checks below read the directory.
         torch.distributed.barrier()
@@ -480,7 +487,9 @@ def _streaming_export_matches_reference_test(rank, size, export_dir, quant_confi
             merged.update(load_file(str(export_dir / fname)))
         assert set(merged) == set(weight_map), "the index and the shard contents disagree"
 
-        ref, _ = _export_transformers_checkpoint(reference, torch.bfloat16)
+        ref, _ = _export_transformers_checkpoint(
+            reference, torch.bfloat16, model_type=hf_model_type(reference)
+        )
         assert set(merged) == set(ref), (
             f"only merged {sorted(set(merged) - set(ref))}, "
             f"only reference {sorted(set(ref) - set(merged))}"

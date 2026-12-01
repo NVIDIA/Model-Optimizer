@@ -315,7 +315,10 @@ class LayerwiseExporter:
         # Order matters at both seams: scales derive from amax, so they must be final
         # before packing, and the restack consumes packed per-expert tensors.
         _prepare_moe_inputs(
-            layer_module, self._ctx.dtype, self._ctx.is_modelopt_qlora, self._ctx.model_type
+            layer_module,
+            self._ctx.dtype,
+            self._ctx.is_modelopt_qlora,
+            model_type=self._ctx.model_type,
         )
         self._unify_shared_quantization_params(layer_module, layer_inputs)
 

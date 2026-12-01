@@ -31,7 +31,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 import modelopt.torch.opt as mto
-from modelopt.torch.models import hf_model_type, is_moe
+from modelopt.torch.models import is_moe
 from modelopt.torch.opt.session import ModelOptSession
 from modelopt.torch.quantization.conversion import quantizer_state
 from modelopt.torch.quantization.model_calib import enable_stats_collection, finish_stats_collection
@@ -406,6 +406,7 @@ def _resmooth_experts_for_export(
     state_dict: dict[str, Any] | None,
     *,
     inplace: bool = False,
+    model_type: str | None,
 ) -> tuple[dict[str, tuple[torch.Tensor, torch.Tensor | None]], set[str]]:
     """Prepare AWQ weights for vLLM fakequant export when several linears share one input quantizer.
 
@@ -435,7 +436,6 @@ def _resmooth_experts_for_export(
 
     names = module_name_maps(model) if inplace else None
 
-    model_type = hf_model_type(model)
     id_to_name: dict[int, str] = {id(m): n for n, m in model.named_modules()}
     out: dict[str, tuple[torch.Tensor, torch.Tensor | None]] = {}
     requant_weights: set[str] = set()
@@ -658,9 +658,12 @@ def export_hf_vllm_fq_checkpoint(
             a time using ``enable_weight_access_and_writeback``, avoiding full state
             dict materialization. This is destructive — model weights are permanently
             modified and weight quantizers are not re-enabled after export.
-        modelopt_session: The workflow's :class:`~modelopt.torch.opt.ModelOptSession`.
+        modelopt_session: The workflow's :class:`~modelopt.torch.opt.ModelOptSession`, whose facts
+            the export uses rather than reading them off ``model``.
     """
     modelopt_session = ModelOptSession.resolve(modelopt_session, model)
+    assert modelopt_session.model is not None  # resolve refuses a session without one
+    model_type = modelopt_session.model.model_type
     export_dir = Path(export_dir)
     export_dir.mkdir(parents=True, exist_ok=True)
 
@@ -670,7 +673,9 @@ def export_hf_vllm_fq_checkpoint(
     with torch.inference_mode():
         if inplace_mem_efficient:
             # Resmooth shared-input groups, then fakequant (state dict and/or params).
-            pqs_overrides, requant_weights = _resmooth_experts_for_export(model, None, inplace=True)
+            pqs_overrides, requant_weights = _resmooth_experts_for_export(
+                model, None, inplace=True, model_type=model_type
+            )
             # Inplace path: iterate decoder layers, one offload<->onload per layer.
             decoder_layers = LayerActivationCollector.get_decoder_layers(model)
             if decoder_layers is None:
@@ -700,7 +705,7 @@ def export_hf_vllm_fq_checkpoint(
             state_dict = model.state_dict()
             # Resmooth shared-input groups, then fakequant (state dict and/or params).
             pqs_overrides, requant_weights = _resmooth_experts_for_export(
-                model, state_dict, inplace=False
+                model, state_dict, inplace=False, model_type=model_type
             )
 
             # Default path: fakequant into the resmoothed state_dict copy (do not refresh
