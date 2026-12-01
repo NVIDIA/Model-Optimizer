@@ -34,7 +34,10 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
     DeepseekV4RotaryEmbedding,
 )
 
-from modelopt.torch.export.shard_cast_utils import dequantize_fp8_ue8m0_to_bf16
+from modelopt.torch.export.shard_cast_utils import (
+    dequantize_fp8_ue8m0_to_bf16,
+    quantize_bf16_to_fp8_ue8m0,
+)
 from modelopt.torch.quantization.qtensor import MXFP4QTensor
 from modelopt.torch.quantization.utils import replace_function
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
@@ -451,3 +454,97 @@ class DeepSeekV4MTPAdapter(NativeMTPAdapter):
                     target.shape, target.dtype, weight.contiguous().view(torch.uint8)
                 ).dequantize(scale=scale.view(torch.uint8), block_sizes={-1: 32})
         target.copy_(weight)
+
+    @classmethod
+    def validate_export_config(cls, mtp, training_config):
+        """Check the normalized settings that affect the native sliding-attention draft."""
+        if training_config.get("model_type") != DeepseekV4Config.model_type:
+            raise NativeMTPCheckpointError("Expected DeepSeek-V4 model_type in saved mtp_config")
+        try:
+            trained = DeepseekV4Config(**training_config)
+        except (TypeError, ValueError, KeyError) as exc:
+            raise NativeMTPCheckpointError(f"Invalid DeepSeek-V4 mtp_config: {exc}") from exc
+
+        native = mtp.config
+        fields = (
+            "num_hidden_layers",
+            "num_nextn_predict_layers",
+            "layer_types",
+            "mlp_layer_types",
+            "hidden_size",
+            "vocab_size",
+            "tie_word_embeddings",
+            "num_attention_heads",
+            "num_key_value_heads",
+            "head_dim",
+            "q_lora_rank",
+            "o_groups",
+            "o_lora_rank",
+            "sliding_window",
+            "attention_bias",
+            "attention_dropout",
+            "max_position_embeddings",
+            "qk_rope_head_dim",
+            "moe_intermediate_size",
+            "n_routed_experts",
+            "n_shared_experts",
+            "num_experts_per_tok",
+            "scoring_func",
+            "norm_topk_prob",
+            "routed_scaling_factor",
+            "hidden_act",
+            "swiglu_limit",
+            "mlp_bias",
+            "rms_norm_eps",
+            "hc_mult",
+            "hc_sinkhorn_iters",
+            "hc_eps",
+        )
+        mismatches = [
+            field for field in fields if getattr(trained, field) != getattr(native, field)
+        ]
+        if trained.rope_parameters["main"] != native.rope_parameters["main"]:
+            mismatches.append("rope_parameters.main")
+        if mismatches:
+            raise NativeMTPCheckpointError(
+                f"Saved mtp_config differs from the native MTP config: {', '.join(mismatches)}"
+            )
+
+    @classmethod
+    def export_tensors(cls, model_path, mtp, state, *, device):
+        """Yield trained tensors in native DSV4 layouts, including quantization scales."""
+        native_map = indexed_weight_map(model_path)
+        with ExitStack() as stack:
+            native = cls._checkpoint_tensors(
+                model_path, native_map, cls._load_targets(mtp, None, native_map), stack
+            )
+            for key, value in cls._native_tensors(state, mtp.config):
+                source_tensor, source_scale = native[key]
+                fmt = source_tensor.get_dtype()
+                dtype = {"F32": torch.float32, "F16": torch.float16}.get(fmt, torch.bfloat16)
+                value = value.to(device=device, dtype=dtype).contiguous()
+                if source_scale is None:
+                    encoded = value
+                elif fmt == "F8_E4M3":
+                    encoded, scale = quantize_bf16_to_fp8_ue8m0(value)
+                else:
+                    low, high = torch.aminmax(value)
+                    if not (torch.isfinite(low) & torch.isfinite(high)):
+                        raise NativeMTPCheckpointError(f"Non-finite MXFP4 input for {key}")
+                    quantized, scale = MXFP4QTensor.quantize(value, block_size=32)
+                    # Through UE8M0 exponent 125 (byte 252), all E2M1 values fit in BF16.
+                    if (scale > 252).any() and not torch.isfinite(
+                        quantized.dequantize(scale=scale, block_sizes={-1: 32})
+                    ).all():
+                        raise NativeMTPCheckpointError(
+                            f"MXFP4 output decodes non-finitely for {key}"
+                        )
+                    encoded = quantized._quantized_data.view(
+                        torch.int8 if fmt == "I8" else torch.uint8
+                    )
+                yield key, encoded
+                if source_scale is not None:
+                    scale = scale.reshape(source_scale.get_shape()).view(
+                        torch.uint8 if source_scale.get_dtype() == "U8" else torch.float8_e8m0fnu
+                    )
+                    yield key.removesuffix(".weight") + ".scale", scale
