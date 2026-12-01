@@ -832,6 +832,16 @@ class _QuantFusedExperts(_QuantFunctionalMixin):
                 "set _eager_only = True so that its models calibrate on the eager forward."
             )
 
+    @classmethod
+    def convert(cls, module: nn.Module, **setup_kwargs):
+        """Refuse, before the class swap, an instance the generic wrapper cannot read.
+
+        The registry keeps the wrapper per class, which other instances may have decided.
+        """
+        if cls.__bases__[0] is _QuantFusedExperts and (problem := _generic_wrapper_refusal(module)):
+            raise NotImplementedError(f"{type(module).__name__}: these fused MoE experts {problem}")
+        return super().convert(module, **setup_kwargs)
+
     @property
     def _first_proj_attr(self) -> str:
         """The 3-D weight feeding each expert's first ``F.linear``: ``gate_up_proj`` or ``up_proj``.
@@ -894,11 +904,6 @@ class _QuantFusedExperts(_QuantFunctionalMixin):
                 f"{type(self).__name__} quantizes expert weights stored (num_experts, out_dim, "
                 "in_dim), but these experts are marked is_transposed."
             )
-        # The registry keeps the generic wrapper per class, which it took from other instances.
-        if type(self).__bases__[0] is _QuantFusedExperts and (
-            problem := _generic_wrapper_refusal(self)
-        ):
-            raise NotImplementedError(f"{type(self).__name__}: these fused MoE experts {problem}")
         self._fused_first_proj_attr = self._first_proj_attr
         n = self.num_experts
         setattr(self, self._first_proj_input_quantizer_attr, TensorQuantizer())
@@ -1692,18 +1697,26 @@ def register_fused_experts_on_the_fly(model):
     Skips modules that are already registered (e.g. Llama4TextExperts, GptOssExperts
     have their own explicit registrations with different quantization strategies).
     """
-    # Every instance of a class decides it: the registry keeps one wrapper per class.
+    # Every instance of a class decides it, before any is converted: the registry keeps one wrapper
+    # per class, also one an earlier model registered.
     instances: dict[type, list[tuple[str, nn.Module]]] = {}
     for name, module in model.named_modules():
-        if QuantModuleRegistry.get(type(module)) is None:
-            instances.setdefault(type(module), []).append((name, module))
+        instances.setdefault(type(module), []).append((name, module))
 
     for mod_type, named in instances.items():
-        name, module = named[0]
-        wrapper = _fused_experts_wrapper(module)
-        if wrapper is None:
+        registered = QuantModuleRegistry.get(mod_type)
+        generic = registered is not None and registered.__bases__[0] is _QuantFusedExperts
+        if registered is not None and not generic:
+            continue
+        if not any(_fused_experts_wrapper(module) for _, module in named):
             continue
         refused = [(n, p) for n, m in named if (p := _generic_wrapper_refusal(m))]
+        if refused and generic:
+            name, problem = refused[0]
+            raise NotImplementedError(
+                f"Fused MoE experts '{name}' ({mod_type.__name__}) {problem}, but their class is "
+                "registered with it from other instances; quantize them in a separate process."
+            )
         if refused:
             name, problem = refused[0]
             # `_fused_experts_wrapper` matches on parameter SHAPE only. The fused-experts export
@@ -1716,11 +1729,14 @@ def register_fused_experts_on_the_fly(model):
                 "needs its own quantized wrapper, as GptOssExperts and Llama4TextExperts have."
             )
             continue
-        print(
-            f"\033[1mDetected fused MoE experts '{name}' of type {mod_type.__name__}, "
-            f"registering with {wrapper.__name__}.\033[0m"
-        )
-        QuantModuleRegistry.register({mod_type: f"hf.{mod_type.__name__}"})(wrapper)
+        if not generic:
+            name, module = named[0]
+            wrapper = _fused_experts_wrapper(module)
+            print(
+                f"\033[1mDetected fused MoE experts '{name}' of type {mod_type.__name__}, "
+                f"registering with {wrapper.__name__}.\033[0m"
+            )
+            QuantModuleRegistry.register({mod_type: f"hf.{mod_type.__name__}"})(wrapper)
 
 
 def _transposed_experts(modules) -> list[str]:
@@ -1767,6 +1783,11 @@ def _generic_wrapper_refusal(module) -> str | None:
     It reads each expert's weight as ``(out_dim, in_dim)``. A non-gated container's shapes agree
     in either orientation, so it must declare an intermediate size that shows its layout.
     """
+    if _fused_experts_wrapper(module) is None:
+        return (
+            "have no 3-D gate_up_proj, or 3-D up_proj without a gate_proj, beside a 3-D down_proj, "
+            "which the generic _QuantFusedExperts reads"
+        )
     if getattr(module, "is_transposed", False) or _stored_transposed(module):
         return (
             "store their weights transposed (num_experts, in_dim, out_dim), which the generic "
