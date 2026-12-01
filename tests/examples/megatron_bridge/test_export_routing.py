@@ -15,23 +15,20 @@
 """Which exporter export_quantized_megatron_to_hf.py picks, alike on every rank."""
 
 import argparse
-import importlib
-import sys
-from pathlib import Path
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
+from _test_utils.examples.megatron_example_runner import _load_example_module
 from _test_utils.torch.distributed.utils import spawn_multiprocess_job
 
-_EXAMPLE_DIR = Path(__file__).resolve().parents[3] / "examples" / "megatron_bridge"
+import modelopt.torch.quantization as mtq
 
 
 def _export_script():
-    if str(_EXAMPLE_DIR) not in sys.path:
-        sys.path.insert(0, str(_EXAMPLE_DIR))
-    return importlib.import_module("export_quantized_megatron_to_hf")
+    return _load_example_module("export_quantized_megatron_to_hf.py", "megatron_bridge")
 
 
 def _args(**kwargs):
@@ -44,23 +41,40 @@ class _Bridge:
         raise AssertionError("not reached")
 
 
-def _one_rank_lacks_the_writer(rank, size):
+def _int8_weight_only_linear():
+    linear = torch.nn.Linear(16, 16)
+    mtq.quantize(linear, mtq.INT8_WEIGHT_ONLY_CFG, lambda m: m(torch.randn(2, 16)))
+    return linear
+
+
+def _rank_1_only(case, rank, size):
     export = _export_script()
+    # Imported in the worker, so the pytest process never loads Megatron-Bridge.
     import megatron.bridge.models.conversion.modelopt_utils as modelopt_utils
 
-    bridge = _Bridge() if rank == 0 else SimpleNamespace()
+    bridge, model = _Bridge(), torch.nn.Linear(4, 4)
+    if rank == 1 and case == "no_writer":
+        bridge = SimpleNamespace()
+    if case == "unexportable_weight":
+        # On every rank: calibration syncs ranges across ranks. Only rank 1 then holds it.
+        int8_weight_only = _int8_weight_only_linear()  # a format Bridge's writer can't pack
+        model = int8_weight_only if rank == 1 else model
     with patch.object(
         modelopt_utils,
         "check_exportable_quantizers",
         side_effect=AssertionError("entered Megatron-Bridge's preflight"),
     ):
-        assert not export.use_bridge_export(bridge, [torch.nn.Linear(4, 4)], _args(), False)
+        assert not export.use_bridge_export(bridge, [model], _args(), False)
 
 
 @pytest.mark.timeout(120)
-def test_a_rank_without_the_bridge_writer_sends_every_rank_to_modelopt():
-    """Rank 1 lacks Megatron-Bridge's writer: both ranks fall back, and neither enters its preflight."""
-    spawn_multiprocess_job(2, _one_rank_lacks_the_writer)
+@pytest.mark.parametrize("case", ["no_writer", "unexportable_weight"])
+def test_one_rank_without_bridge_support_sends_every_rank_to_modelopt(case):
+    """Rank 1 alone lacks Bridge support: every rank falls back before Bridge's preflight.
+
+    Rank 1 lacks Megatron-Bridge's writer, or holds a weight it can't pack (INT8 weight-only).
+    """
+    spawn_multiprocess_job(2, partial(_rank_1_only, case))
 
 
 def test_a_forced_modelopt_export_of_an_iq_checkpoint_needs_tp_and_pp_1():

@@ -73,6 +73,8 @@ from modelopt.torch.export.plugins.vllm_fakequant_megatron import (
     check_mcore_vllm_fakequant_quantizers,
 )
 from modelopt.torch.export.quant_utils import uses_iq_quantization
+from modelopt.torch.export.quantized_weight_export import get_quantized_weight_export_spec
+from modelopt.torch.quantization.utils import weight_attr_names
 from modelopt.torch.utils import print_args, print_rank_0
 from modelopt.torch.utils.mlflow import Tool, masked_args
 from modelopt.torch.utils.plugins.mbridge import (
@@ -222,6 +224,23 @@ def export_vllm_fakequant(bridge, model: list, export_dir: str) -> None:
     dist.barrier()
 
 
+def unexportable_weight(model: list) -> str | None:
+    """A quantized weight on this rank whose format Megatron-Bridge's writer can't pack, if any.
+
+    Megatron-Bridge packs each weight with ModelOpt's functional export, which supports fewer
+    formats (e.g. not INT4 AWQ or INT8 weight-only) than ModelOpt's Megatron exporter; this runs
+    its metadata-only check over every quantized weight before anything is written.
+    """
+    for chunk in model:
+        for name, module in unwrap_model(chunk).named_modules():
+            for weight_name in weight_attr_names(module):
+                try:
+                    get_quantized_weight_export_spec(module, weight_name)
+                except (NotImplementedError, RuntimeError) as e:
+                    return f"{name}.{weight_name}: {e}"
+    return None
+
+
 def bridge_export_unsupported(
     bridge, model: list, args: argparse.Namespace, language_model_only: bool
 ) -> tuple[str | None, bool]:
@@ -232,7 +251,8 @@ def bridge_export_unsupported(
     ``AutoBridge.save_hf_pretrained_modelopt`` and doesn't cover GGML / IQ formats, extra modules
     (EAGLE / Medusa / MTP), or a VLM's language-model-only checkpoint (it saves the in-memory
     vision tower, which that checkpoint doesn't hold; ModelOpt's exporter copies it from the HF
-    source). Older Megatron-Bridge versions also reject some quantizers (e.g. KV-cache ones).
+    source), and packs fewer weight formats (see :func:`unexportable_weight`). Older
+    Megatron-Bridge versions also reject some quantizers (e.g. KV-cache ones).
     """
     try:
         from megatron.bridge.models.conversion.modelopt_utils import check_exportable_quantizers
@@ -248,6 +268,7 @@ def bridge_export_unsupported(
             ),
             int(language_model_only),
             int(any(uses_iq_quantization(unwrap_model(chunk)) for chunk in model)),
+            int((weight := unexportable_weight(model)) is not None),
         ],
         dtype=torch.int,
         # NCCL reduces CUDA tensors; gloo (e.g. a CPU test group) CPU ones.
@@ -257,7 +278,7 @@ def bridge_export_unsupported(
     )
     if torch.distributed.is_initialized():
         torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.MAX)
-    no_writer, language_model_only, ggml = (bool(flag) for flag in flags.tolist())
+    no_writer, language_model_only, ggml, unexportable = (bool(flag) for flag in flags.tolist())
     if args.modelopt_megatron_exporter:
         return "--modelopt_megatron_exporter", ggml
     if no_writer:
@@ -268,6 +289,9 @@ def bridge_export_unsupported(
         return "a VLM's language-model-only checkpoint (e.g. from QAD)", ggml
     if ggml:
         return "the checkpoint has GGML / IQ formats", True
+    if unexportable:
+        detail = f": {weight}" if weight is not None else " on another rank"
+        return f"Megatron-Bridge can't pack some quantized weights{detail}", False
     try:
         # Collective: raises on every rank if any rank holds a quantizer it can't export.
         check_exportable_quantizers(model)
