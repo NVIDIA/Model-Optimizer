@@ -1081,6 +1081,7 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_warning_formats_a_w
         ("short-list", "0.output_quantizer"),
         ("short-list", "[0].output_quantizer"),
         ("scalar-conversion", "0.output_quantizer"),
+        ("tracer", "0.output_quantizer"),
     ],
 )
 def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_warning_handler_shares_a_layer(
@@ -1088,7 +1089,8 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_warning_handler_sha
 ):
     """A named entry acts as its wildcard does when a warning handler shares a layer: run for a list
     config shorter than a SequentialQuantizer, whether a named or a wildcard entry warns, or as
-    pinning amax converts a tensor that requires grad to a number."""
+    pinning amax converts a tensor that requires grad to a number, or builds a tensor under
+    torch.jit.trace."""
 
     def configured(input_quantizer, output_quantizer, weight_quantizer):
         model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
@@ -1096,14 +1098,29 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_warning_handler_sha
         if warning == "short-list":
             model[0].output_quantizer = SequentialQuantizer(TensorQuantizer(), TensorQuantizer())
             cfg = [{"num_bits": 8}]
-        else:
+        elif warning == "scalar-conversion":
             # A config built without validation keeps the tensor.
             cfg = QuantizerAttributeConfig.model_construct(
                 num_bits=8, constant_amax=torch.tensor(1.0, requires_grad=True)
             )
+        else:
+            cfg = {"num_bits": 8, "axis": None, "constant_amax": 1.0}
 
-        def share(*args, **kwargs):
-            model[1] = model[0]  # named_modules skips the second name
+        def share(message, category, *args, **kwargs):
+            # torch.jit.trace also warns that it is deprecated, before the call.
+            if warning != "tracer" or issubclass(category, torch.jit.TracerWarning):
+                model[1] = model[0]  # named_modules skips the second name
+
+        def apply():
+            mtq.set_quantizer_by_cfg(
+                model,
+                [
+                    # The first named entry checks the model, before the warning.
+                    {"quantizer_name": input_quantizer, "enable": True},
+                    {"quantizer_name": output_quantizer, "cfg": cfg},
+                    {"quantizer_name": weight_quantizer, "enable": False},
+                ],
+            )
 
         # PyTorch warns of the conversion once per process unless told to warn always.
         warn_always = torch.is_warn_always_enabled()
@@ -1112,15 +1129,10 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_warning_handler_sha
             warnings.showwarning = share
             torch.set_warn_always(True)
             try:
-                mtq.set_quantizer_by_cfg(
-                    model,
-                    [
-                        # The first named entry checks the model, before the warning.
-                        {"quantizer_name": input_quantizer, "enable": True},
-                        {"quantizer_name": output_quantizer, "cfg": cfg},
-                        {"quantizer_name": weight_quantizer, "enable": False},
-                    ],
-                )
+                if warning == "tracer":
+                    torch.jit.trace(lambda x: apply() or x + 0, torch.ones(1), check_trace=False)
+                else:
+                    apply()
             finally:
                 torch.set_warn_always(warn_always)
         assert model[1] is model[0]  # the handler ran

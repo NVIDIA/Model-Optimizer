@@ -762,6 +762,14 @@ def set_quantizer_by_cfg(quant_model: nn.Module, quant_cfg: RawQuantizeQuantCfgT
                 and _replaces_or_warns(quant_model, quantizer_name, attributes, parent_class)
             ):
                 subtree = False
+            # Pinning amax builds a tensor and stores it, the only tensor operations configuring runs,
+            # and building one can warn, as under torch.jit.trace: the rest of the call walks the
+            # model whole.
+            if subtree and any(
+                getattr(a, "constant_amax", None) is not None
+                for a in (attributes if isinstance(attributes, list) else [attributes])
+            ):
+                subtree = False
             if _set_quantizer_attributes_full(
                 quant_model, quantizer_name, attributes, parent_class, subtree=bool(subtree)
             ):
