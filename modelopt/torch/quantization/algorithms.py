@@ -128,7 +128,8 @@ def _per_weight_quantizer_attrs(module: nn.Module) -> tuple[str, ...]:
     """Return the quantizers of every quantized weight of an opted-in module, e.g. ``w1_*``.
 
     One search choice sets them all. The search swaps them by attribute, so the module must look
-    them up by name whenever it runs.
+    them up by name whenever it runs, and set them up as plain ``TensorQuantizer`` s: conversion
+    replaces one a wrapper builds sequential, and a list config gives a quantizer its stages.
     """
     if not getattr(module, "_auto_quantize_per_weight_quantizers", False):
         return ()
@@ -981,6 +982,9 @@ class QuantRecipeHparam(Hparam):
 
         Computed once, at the same point on every rank: the cost reduces over process groups.
         """
+        if self._ladder is None and not self._per_weight_module_names:
+            # Nominal order, as choices are sorted: no reduction over process groups needed.
+            self._ladder = list(cast("list[QuantRecipe]", self.choices))
         if self._ladder is None:
             # Unweighted, so a group excluded from the budget keeps its real lowest format.
             self._ladder = sorted(
@@ -1501,7 +1505,9 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         compression = compressions[0]
         if abs(compression - 1.0) <= 1e-12:
             return QuantRecipe(quant_cfg=None)
-        if abs(compression - fixed_recipe.compression) > 1e-12:
+        per_weight = any(_per_weight_quantizer_attrs(module) for module in quant_modules)
+        # Per-weight modules are priced at the format their weights resolve to, not the recipe's.
+        if not per_weight and abs(compression - fixed_recipe.compression) > 1e-12:
             raise ValueError(
                 "The fixed quantize baseline resolves some unmatched modules to a different "
                 "numerical format than its effective_bits cost. Use one uniform PTQ format as "
@@ -1539,6 +1545,18 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                     f"AutoQuantize cannot search {type(module).__name__} as the root module; wrap "
                     "it in a parent module, e.g. torch.nn.Sequential(module)."
                 )
+            for attr in _per_weight_quantizer_attrs(module):
+                handle = getattr(module, attr)
+                for quantizer in (handle, *_iter_tensor_quantizers(handle)):
+                    # The search swaps each handle for a fresh plain one; replay configures the
+                    # original in place, so a subclass would behave differently on each.
+                    if type(quantizer) not in (TensorQuantizer, SequentialQuantizer):
+                        raise ValueError(
+                            f"AutoQuantize cannot search {name}.{attr}, a "
+                            f"{type(quantizer).__name__}: the search replaces per-weight "
+                            "quantizers with plain TensorQuantizers. Use TensorQuantizer or "
+                            "SequentialQuantizer handles."
+                        )
             if _per_weight_quantizer_attrs(module):
                 # A standard module's candidates configure its whole subtree, this one included.
                 parts = name.split(".")
@@ -3108,7 +3126,8 @@ def get_auto_quantize_config(search_state, constraints=None, verbose=False, algo
                 attrs = _get_replay_quantizer_attrs(candidate_stat, module_name)
                 fresh = _cfg_to_dict(mtq_config.QuantizerAttributeConfig())
                 for attr, (cfg, enable) in _per_weight_settings(recipe, attrs).items():
-                    name = f"{module_name}.{attr}"
+                    # Literal: replay matches quantizer names as fnmatch patterns.
+                    name = re.sub(r"([*?[])", r"[\1]", f"{module_name}.{attr}")
                     per_module_entries.append(
                         {"quantizer_name": name, "cfg": fresh, "enable": True}
                     )

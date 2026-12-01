@@ -16,6 +16,7 @@
 """AutoQuantize invariants for modules opted into per-weight search, across methods and flows."""
 
 import copy
+from collections import OrderedDict
 
 import pytest
 import torch
@@ -25,12 +26,15 @@ import modelopt.torch.quantization as mtq
 from modelopt.torch.quantization import _auto_quantize_shapley as shapley
 from modelopt.torch.quantization.algorithms import (
     QuantRecipe,
+    QuantRecipeHparam,
+    _has_per_weight_modules,
     _iter_tensor_quantizers,
     _per_weight_compression,
     _resolve_best_recipe,
     _tensor_quantizer_format_signature,
 )
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
+from modelopt.torch.quantization.conversion import replace_quant_module
 from modelopt.torch.quantization.nn import QuantModule, QuantModuleRegistry, TensorQuantizer
 from modelopt.torch.utils import safe_load
 
@@ -594,7 +598,13 @@ def test_a_root_per_weight_module_is_refused_before_calibration():
     assert not any(isinstance(module, QuantModule) for module in experts.modules())
 
 
-def _with_experts_fixed_at_int8(stages=1, role="weight", cfg=None, **kwargs):
+_INT8_EXPERT_WEIGHTS = {
+    "quantizer_name": "*experts.w[12]_weight_quantizer",
+    "cfg": {"num_bits": 8, "axis": 0},
+}
+
+
+def _with_experts_fixed_at_int8(stages=1, role="weight", cfg=None, extra=None, **kwargs):
     data = [torch.randn(2, 4, 16) for _ in range(2)]
     int8 = {"num_bits": 8, "axis": 0 if role == "weight" else None}
     return mtq.auto_quantize(
@@ -604,7 +614,8 @@ def _with_experts_fixed_at_int8(stages=1, role="weight", cfg=None, **kwargs):
             {
                 "quantizer_name": f"*experts.w[12]_{role}_quantizer",
                 "cfg": cfg or (int8 if stages == 1 else [int8] * stages),
-            }
+            },
+            *([extra] if extra else []),
         ),
         module_search_spaces=[
             {"module_name_patterns": ["dense"], "quantization_formats": [_CANDIDATES["int8"]]}
@@ -646,6 +657,15 @@ def test_a_fixed_per_weight_module_takes_a_multi_format_list_config():
     assert _formats(replayed, ("experts",)) == _formats(model, ("experts",))
 
 
+def test_a_fixed_per_weight_module_is_priced_at_its_weights_not_the_baselines_lowest_bits():
+    # INT4 inputs give the baseline a 4-bit nominal cost, but the weights it fixes are INT8.
+    _, state = _with_experts_fixed_at_int8(
+        role="input", cfg={"num_bits": 4, "axis": None}, extra=_INT8_EXPERT_WEIGHTS
+    )
+    stats = state["candidate_stats"]["experts.quant_recipe"]
+    assert stats["costs"] == [stats["uncompressed_cost"] / 2]
+
+
 def test_a_fixed_per_weight_baseline_disabling_some_stages_is_refused():
     # Scoring would apply the enabled stage; export reads the disabled first stage as the whole.
     data = [torch.randn(2, 4, 16) for _ in range(2)]
@@ -681,6 +701,7 @@ def test_disabled_layers_naming_quantizers_of_a_searched_per_weight_module_repla
 def test_a_dense_groups_stage_rules_leave_fixed_per_weight_stages_alone():
     # The experts keep the baseline's two-stage weights; the dense winner disables a stage.
     two_stages = [{"num_bits": 8, "axis": 0}, {"num_bits": 8, "axis": 0}]
+    baseline = _deny({"quantizer_name": "*experts.w[12]_weight_quantizer", "cfg": two_stages})
     dense = _deny(
         {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}},
         {"quantizer_name": "*weight_quantizer.1", "enable": False},
@@ -689,9 +710,7 @@ def test_a_dense_groups_stage_rules_leave_fixed_per_weight_stages_alone():
     model, state = mtq.auto_quantize(
         _Model(),
         constraints={"effective_bits": 16.0},
-        fixed_quantization_config=_deny(
-            {"quantizer_name": "*experts.w[12]_weight_quantizer", "cfg": two_stages}
-        ),
+        fixed_quantization_config=baseline,
         module_search_spaces=[
             {
                 "module_name_patterns": ["dense"],
@@ -767,3 +786,71 @@ def test_an_expert_groups_stage_rules_leave_dense_baseline_stages_alone():
     )
     replayed = _replayed(mtq.get_auto_quantize_config(state))
     assert _formats(replayed, ("dense",)) == _formats(model, ("dense",))
+
+
+class _HardDisabledQuantizer(TensorQuantizer):
+    """A handle that behaves differently from the plain quantizer the search would swap in."""
+
+
+def test_per_weight_quantizer_subclasses_are_refused_before_calibration():
+    class _QuantHardExperts(_QuantExperts):
+        def _setup(self):
+            super()._setup()
+            self.w1_input_quantizer = _HardDisabledQuantizer()
+
+    QuantModuleRegistry.unregister(_Experts)
+    QuantModuleRegistry.register({_Experts: "test.PerWeightExperts"})(_QuantHardExperts)
+    with pytest.raises(ValueError, match="_HardDisabledQuantizer"):
+        _search("gradient", ["int8"], 16.0)
+
+
+def test_groups_without_per_weight_modules_keep_the_nominal_ladder(monkeypatch):
+    model, _ = _search("gradient", ["int8", "int4_weight_only"], 16.0)
+    [hparam] = model.dense._hparams_for_scoring
+    hparam._ladder = None
+    # Resolved costs reduce over process groups; dense groups need none of them.
+    monkeypatch.setattr(QuantRecipeHparam, "get_cost", lambda *args, **kwargs: 1 / 0)
+    assert hparam._cost_ladder == list(hparam.choices)
+
+
+def test_per_weight_replay_names_modules_literally():
+    def build():
+        torch.manual_seed(0)
+        return torch.nn.Sequential(
+            OrderedDict([("dense", torch.nn.Linear(16, 16)), ("experts[0]", _Experts())])
+        )
+
+    data = [torch.randn(2, 4, 16) for _ in range(2)]
+    _, state = mtq.auto_quantize(
+        build(),
+        constraints={"effective_bits": 8.0},
+        quantization_formats=[(copy.deepcopy(_CANDIDATES["int8"]), "int8")],
+        data_loader=data,
+        forward_step=lambda model, batch: model(batch),
+        loss_func=lambda output, batch: output.sum(),
+        num_calib_steps=2,
+        num_score_steps=2,
+    )
+    replayed = mtq.quantize(build(), mtq.get_auto_quantize_config(state), lambda m: m(data[0]))
+    experts = replayed.get_submodule("experts[0]")
+    assert experts.w1_weight_quantizer.is_enabled and experts.w2_weight_quantizer.is_enabled
+
+
+def test_per_weight_detection_reads_converted_modules_without_a_registry_lookup():
+    # A converted class that keeps its original forward (as Megatron's do) would otherwise be
+    # looked up as registered and derive a dynamic class from a dynamic class.
+    class _Linear(torch.nn.Linear):
+        def forward(self, x):
+            return super().forward(x)
+
+    class _QuantLinear(QuantModule):
+        def _setup(self):
+            self.weight_quantizer = TensorQuantizer()
+
+    QuantModuleRegistry.register({_Linear: "test.KeepsForwardLinear"})(_QuantLinear)
+    try:
+        model = torch.nn.Sequential(_Linear(8, 8))
+        replace_quant_module(model)
+        assert not _has_per_weight_modules(model)
+    finally:
+        QuantModuleRegistry.unregister(_Linear)
