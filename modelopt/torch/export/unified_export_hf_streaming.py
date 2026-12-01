@@ -42,6 +42,7 @@ from modelopt.torch.quantization.utils.core_utils import (
 )
 from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCollector
 from modelopt.torch.utils import distributed as _dist
+from modelopt.torch.utils.plugins.hf_checkpoint_utils import SourceCheckpoint
 
 from .model_utils import _release_exported_tensors, get_export_units
 from .quant_aware_conversion import _build_reverse_rules, build_reverse_name_mapper
@@ -310,6 +311,7 @@ def _export_transformers_checkpoint_streaming(
     extra_state_dict: dict[str, torch.Tensor] | None = None,
     *,
     model_type: str | None,
+    source: SourceCheckpoint | None,
     **kwargs,
 ) -> tuple[None, dict[str, Any]]:
     """Export a disk/CPU-offloaded model by streaming tensors layer-by-layer to shard files.
@@ -338,6 +340,7 @@ def _export_transformers_checkpoint_streaming(
         extra_state_dict: tensors the model itself never holds (e.g. MTP weights, which HF
             leaves orphaned) and which would otherwise be missing from the export.
         model_type: the workflow's model type (:class:`~modelopt.torch.opt.SessionModelInfo`).
+        source: the checkpoint the model was loaded from, whose non-model files the export copies.
 
     Returns:
         ``(None, quant_config)``. No state dict is returned because none is ever
@@ -510,7 +513,7 @@ def _export_transformers_checkpoint_streaming(
 
     writer.finalize()
 
-    save_non_weight_artifacts(model, export_dir)
+    save_non_weight_artifacts(model, export_dir, source=source)
 
     return None, quant_config
 
@@ -641,6 +644,7 @@ def _export_fsdp2_checkpoint_streaming(
     extra_state_dict: dict[str, torch.Tensor] | None = None,
     *,
     model_type: str | None,
+    source: SourceCheckpoint | None,
     **kwargs: Any,
 ) -> tuple[None, dict[str, Any]]:
     """Export an FSDP2 model by writing each rank's own layers straight to its own files.
@@ -650,7 +654,8 @@ def _export_fsdp2_checkpoint_streaming(
     than the whole checkpoint. Rank 0 names the shards
     and writes the index at the end. Returns ``(None, quant_config)`` -- no state dict is built, and
     the caller writes ``hf_quant_config.json``. ``model_type`` is the workflow's model type
-    (:class:`~modelopt.torch.opt.SessionModelInfo`).
+    (:class:`~modelopt.torch.opt.SessionModelInfo`), and ``source`` the checkpoint the model was loaded
+    from, whose non-model files the export copies.
     """
     export_dir = Path(export_dir)
     my_rank, world = _dist.rank(), _dist.size()
@@ -725,6 +730,6 @@ def _export_fsdp2_checkpoint_streaming(
         gathered = [closed]
     if my_rank == 0:
         name_shards_and_write_index(export_dir, gathered)
-        save_non_weight_artifacts(model, export_dir)
+        save_non_weight_artifacts(model, export_dir, source=source)
 
     return None, quant_config

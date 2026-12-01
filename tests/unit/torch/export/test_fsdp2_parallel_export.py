@@ -86,7 +86,7 @@ def test_streaming_export_matches_resident_path(tmp_path):
 
     d = tmp_path
     _export_fsdp2_checkpoint_streaming(
-        model, torch.bfloat16, export_dir=d, model_type=hf_model_type(model)
+        model, torch.bfloat16, export_dir=d, model_type=hf_model_type(model), source=None
     )
     streamed = _load_all(d)
 
@@ -115,7 +115,7 @@ def test_streaming_export_of_a_sharded_w4a8_model(tmp_path, gloo_world_of_one):
     model = _tiny_quantized_llama(mtq.W4A8_AWQ_BETA_CFG, hidden_size=128, mesh=gloo_world_of_one)
 
     _export_fsdp2_checkpoint_streaming(
-        model, torch.bfloat16, export_dir=tmp_path, model_type=hf_model_type(model)
+        model, torch.bfloat16, export_dir=tmp_path, model_type=hf_model_type(model), source=None
     )
 
     streamed = _load_all(tmp_path)
@@ -128,7 +128,7 @@ def test_streaming_export_drops_tied_alias_and_writes_config(tmp_path):
     model = _tiny_quantized_llama()
     d = tmp_path
     _export_fsdp2_checkpoint_streaming(
-        model, torch.bfloat16, export_dir=d, model_type=hf_model_type(model)
+        model, torch.bfloat16, export_dir=d, model_type=hf_model_type(model), source=None
     )
 
     loaded = _load_all(d)
@@ -154,7 +154,7 @@ def test_streaming_export_drops_tied_alias_without_hf_tie_map(tmp_path, monkeypa
     )
 
     _export_fsdp2_checkpoint_streaming(
-        model, torch.bfloat16, export_dir=tmp_path, model_type=hf_model_type(model)
+        model, torch.bfloat16, export_dir=tmp_path, model_type=hf_model_type(model), source=None
     )
 
     loaded = _load_all(tmp_path)
@@ -167,7 +167,12 @@ def test_streaming_export_subsplits_by_max_shard_size(tmp_path):
     model = _tiny_quantized_llama()
     d = tmp_path
     _export_fsdp2_checkpoint_streaming(
-        model, torch.bfloat16, export_dir=d, max_shard_size=2048, model_type=hf_model_type(model)
+        model,
+        torch.bfloat16,
+        export_dir=d,
+        max_shard_size=2048,
+        model_type=hf_model_type(model),
+        source=None,
     )
 
     index = json.loads((d / "model.safetensors.index.json").read_text())
@@ -183,7 +188,12 @@ def test_streaming_export_extra_state_dict_mtp(tmp_path):
     extra = {"model.layers.99.mtp.weight": torch.randn(8, 8, dtype=torch.bfloat16)}
     d = tmp_path
     _export_fsdp2_checkpoint_streaming(
-        model, torch.bfloat16, export_dir=d, extra_state_dict=extra, model_type=hf_model_type(model)
+        model,
+        torch.bfloat16,
+        export_dir=d,
+        extra_state_dict=extra,
+        model_type=hf_model_type(model),
+        source=None,
     )
 
     loaded = _load_all(d)
@@ -207,7 +217,11 @@ def _two_rank_streaming_export(rank, size, export_dir):
         # other rank skipped.
         model = _tiny_quantized_llama(tie=False, mesh=init_device_mesh("cpu", (size,)))
         _export_fsdp2_checkpoint_streaming(
-            model, torch.bfloat16, export_dir=export_dir, model_type=hf_model_type(model)
+            model,
+            torch.bfloat16,
+            export_dir=export_dir,
+            model_type=hf_model_type(model),
+            source=None,
         )
         torch.distributed.barrier()
     finally:

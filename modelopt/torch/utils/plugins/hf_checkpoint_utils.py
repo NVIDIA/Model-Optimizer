@@ -32,6 +32,7 @@ import shutil
 import stat
 import warnings
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -720,6 +721,19 @@ def locate_source_keys(ckpt: "str | Path", keys: list[str]) -> dict[str, str]:
             f"of {ckpt} (e.g. {min(remaining)}); they cannot be carried into the export."
         )
     return located
+
+
+@dataclass(frozen=True)
+class SourceCheckpoint:
+    """The checkpoint a model was loaded from, as its export needs to know it.
+
+    ``path`` is the checkpoint: a local directory, or a Hub ID, which nothing is read from.
+    ``unplaced_keys`` are its tensors the model has no parameter for, such as an MTP head, which
+    the export copies over unchanged.
+    """
+
+    path: str
+    unplaced_keys: tuple[str, ...] = ()
 
 
 def copy_off_index_safetensors(

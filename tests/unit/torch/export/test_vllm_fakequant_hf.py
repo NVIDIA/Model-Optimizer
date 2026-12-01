@@ -44,7 +44,7 @@ def test_carry_over_unplaced_weights_writes_extra_shard_and_reindexes(tmp_path, 
     }
     monkeypatch.setattr(vfq, "read_unplaced_weights", lambda model: extra)
 
-    vfq._carry_over_unplaced_weights(tmp_path, model=torch.nn.Module())
+    vfq._carry_over_unplaced_weights(tmp_path, source=None)
 
     shard_path = tmp_path / "model-carried-over.safetensors"
     assert shard_path.exists()
@@ -82,7 +82,7 @@ def test_carry_over_unplaced_weights_extends_an_existing_sharded_index(tmp_path,
     extra = {"mtp.eh_proj.weight": torch.full((2, 2), 3.0)}
     monkeypatch.setattr(vfq, "read_unplaced_weights", lambda model: extra)
 
-    vfq._carry_over_unplaced_weights(tmp_path, model=torch.nn.Module())
+    vfq._carry_over_unplaced_weights(tmp_path, source=None)
 
     weight_map = json.loads((tmp_path / "model.safetensors.index.json").read_text())["weight_map"]
     assert weight_map["a.weight"] == "model-00001-of-00002.safetensors"
@@ -100,7 +100,7 @@ def test_carry_over_unplaced_weights_is_a_true_noop_when_nothing_to_carry(tmp_pa
     save_file({"model.embed.weight": torch.zeros(4, 4)}, str(tmp_path / "model.safetensors"))
     monkeypatch.setattr(vfq, "read_unplaced_weights", lambda model: {})
 
-    vfq._carry_over_unplaced_weights(tmp_path, model=torch.nn.Module())
+    vfq._carry_over_unplaced_weights(tmp_path, source=None)
 
     assert not (tmp_path / "model-carried-over.safetensors").exists()
     assert not (tmp_path / "model.safetensors.index.json").exists()

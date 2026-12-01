@@ -245,6 +245,7 @@ def test_sanitize_hf_config_for_deployment_trims_nextn_layer_types():
 def test_export_config_reloads_nemotron_h_with_source_auto_map(tmp_path, native, keep_tokenizer):
     transformers = pytest.importorskip("transformers")
     from modelopt.torch.export.unified_export_hf import (
+        _resolve_source,
         _write_hf_export_config,
         save_non_weight_artifacts,
     )
@@ -285,8 +286,9 @@ def test_export_config_reloads_nemotron_h_with_source_auto_map(tmp_path, native,
     model._modelopt_source_checkpoint = str(source)
     quant_config = {"quantization": {"quant_algo": "FP8", "kv_cache_quant_algo": "FP8"}}
 
-    save_non_weight_artifacts(model, export)
-    _write_hf_export_config(model, quant_config, export)
+    resolved = _resolve_source(model)
+    save_non_weight_artifacts(model, export, source=resolved)
+    _write_hf_export_config(model, quant_config, export, source=resolved)
     reloaded = transformers.AutoConfig.from_pretrained(
         export, trust_remote_code=True, local_files_only=True
     )
