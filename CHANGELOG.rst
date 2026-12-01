@@ -289,6 +289,7 @@ Changelog
 - Fix Megatron Top-K/Top-P distillation gradients being multiplied by the tensor-parallel size when tensor parallelism is enabled; reported loss values are unchanged.
 - Fix Megatron Top-K/Top-P distillation running out of memory at long sequence lengths with large vocabularies: since 0.48 its full-vocabulary normalizers kept several float32 copies of the logits alive. It now adds about one copy of the logits in their own dtype, and stays accurate for logits with a large common offset.
 - Fix a gated (SwiGLU) MLP's per-row ``linear_fc1`` weight quantizer state (e.g. FP8 per-channel, INT4 AWQ) loading on the wrong rows when a Megatron checkpoint is restored at another tensor parallelism through ModelOpt's restores; they now also read the SwiGLU layout a later release will save. Saves keep the existing layout unless a previously read checkpoint layout is still active (``forget_megatron_checkpoint_layout`` clears it).
+- Fix Megatron-Core Mamba layers that ModelOpt NAS prunes or searches decoding with stale heads after the active heads change in eval mode, or after an export that reorders the heads: decode now uses the active heads' ``-exp(A_log)``.
 
 *Misc*
 
