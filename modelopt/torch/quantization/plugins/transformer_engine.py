@@ -214,12 +214,7 @@ class _QuantTEGroupedLinear(_ParallelLinear):
             weight_i = getattr(self, f"weight{i}", None)
             if weight_i is None:
                 continue
-            if weight_i.device.type != "cuda":
-                continue  # export loads weights on CPU; the fp4 dry-run needs CUDA — keep loaded amax
             wq_i = self.weight_quantizer[i]
-            q = wq_i[0] if isinstance(wq_i, SequentialQuantizer) else wq_i
-            if not hasattr(q, "_amax") or q._amax is None:
-                continue
             if any(pin_names(leaf) for leaf in wq_i.modules() if isinstance(leaf, TensorQuantizer)):
                 # GGML pins hold no codes to dry-run until the weights load.
                 continue
@@ -229,7 +224,10 @@ class _QuantTEGroupedLinear(_ParallelLinear):
             misfits = _per_channel_amax_misfits(wq_i, weight_i)
             for leaf in misfits:
                 leaf._amax = leaf._amax.new_empty(_per_channel_amax_shape(leaf, weight_i))
-            if misfits:
+            if misfits or weight_i.device.type != "cuda":
+                continue  # export loads weights on CPU; the fp4 dry-run needs CUDA — keep loaded amax
+            q = wq_i[0] if isinstance(wq_i, SequentialQuantizer) else wq_i
+            if not hasattr(q, "_amax") or q._amax is None:
                 continue
             prev_fake = getattr(q, "_fake_quant", True)
             q._fake_quant = True

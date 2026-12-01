@@ -76,8 +76,10 @@ class _SparseMegatronMLP(_MegatronMLP):
     def _setup(self):
         super()._setup()
         # Whether a gated linear_fc1's mask is planned in Megatron's SwiGLU layout (gate and up rows
-        # under their own keys, correct at any TP size). Checkpoints saved before keep one key.
-        self._swiglu_weight_mask = True
+        # under their own keys, correct at any TP size). Checkpoints saved before keep one key. A
+        # later mode's conversion (e.g. quantization) runs this again: keep the restored choice.
+        if "_swiglu_weight_mask" not in self.__dict__:
+            self._swiglu_weight_mask = True
 
     def _is_swiglu_state(self, key, sharded_tensor) -> bool:
         if key.endswith("linear_fc1._weight_mask"):

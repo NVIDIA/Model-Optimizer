@@ -145,6 +145,22 @@ def test_grouped_post_restore_preserves_weight_amax(pinned_per_channel):
         torch.testing.assert_close(quantizer.amax, expected)
 
 
+def test_grouped_post_restore_resizes_per_channel_amax_off_cuda():
+    """A per-channel amax restored at another TP size takes the weight's channels on any device."""
+    model = TEGroupedLinear().cuda()
+    data = model.get_input().cuda()
+    mtq.quantize(model, copy.deepcopy(mtq.INT8_DEFAULT_CFG), lambda module: module(data))
+    model.cpu()
+    for quantizer in model.net.weight_quantizer:
+        quantizer.reset_amax()
+        quantizer.amax = torch.ones(model.net.weight0.shape[0] // 2, 1)  # saved at twice the TP
+
+    model.net.modelopt_post_restore()
+
+    for quantizer in model.net.weight_quantizer:
+        assert quantizer.amax.shape == (model.net.weight0.shape[0], 1)
+
+
 @pytest.mark.parametrize("share_weight_quantizer", [False, True])
 def test_fold_weight_grouped_linear(share_weight_quantizer):
     model = TEGroupedLinear().cuda()

@@ -13,24 +13,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 from functools import partial
 
 import pytest
 import torch
 from _test_utils.torch.megatron.models import MegatronModel, get_mcore_gpt_model
 from _test_utils.torch.megatron.utils import (
+    get_forward,
     initialize_for_megatron,
     load_distributed_checkpoint,
     save_distributed_checkpoint,
     sharded_state_dict_test_helper,
 )
 from _test_utils.torch.sparsity.utils import sample_subnet_with_sparsity
-from megatron.core.parallel_state import (
-    destroy_model_parallel,
-    get_tensor_model_parallel_group,
-    get_tensor_model_parallel_rank,
-)
+from megatron.core.parallel_state import destroy_model_parallel, get_tensor_model_parallel_group
 
+import modelopt.torch.quantization as mtq
 import modelopt.torch.sparsity as mts
 from modelopt.torch.opt.conversion import ModeloptStateManager, apply_mode
 from modelopt.torch.opt.plugins import restore_sharded_modelopt_state, save_sharded_modelopt_state
@@ -63,20 +62,27 @@ def _fc1_masks(model):
 
 
 def _test_swiglu_weight_mask_tp_reshard(tmp_path, legacy, rank, size):
-    initialize_for_megatron(tensor_model_parallel_size=2, seed=1234)
-    source = get_mcore_gpt_model(tensor_model_parallel_size=2).cuda()
+    # The old layout loads right at the same TP size only. Sparsity and quantization stacked at
+    # TP > 1 also save the mask without its TP sharding (OMNIML-6311), so that case uses TP=1.
+    save_tp = 1 if legacy else 2
+    initialize_for_megatron(tensor_model_parallel_size=save_tp, seed=1234)
+    source = get_mcore_gpt_model(tensor_model_parallel_size=save_tp).cuda()
     mts.sparsify(source, "sparse_magnitude")
+    if legacy:
+        # A later mode's replay converts the MLP again, which must keep the restored mask layout.
+        mtq.quantize(source, copy.deepcopy(mtq.FP8_DEFAULT_CFG), get_forward(source))
     # Megatron's order: all gate rows, then all up rows (each rank holds its own gate and up rows).
     expected = {}
     for name, mask in _fc1_masks(source).items():
-        shards = [torch.empty_like(mask) for _ in range(size)]
+        shards = [torch.empty_like(mask) for _ in range(save_tp)]
         torch.distributed.all_gather(shards, mask, group=get_tensor_model_parallel_group())
         expected[name] = torch.cat(
             [s.chunk(2)[0] for s in shards] + [s.chunk(2)[1] for s in shards]
         )
     if legacy:
         # Saved as before: one key for the whole mask, and no record of the SwiGLU layout.
-        ModeloptStateManager(source)._last_metadata.pop("megatron_swiglu_weight_mask", None)
+        for _, _, metadata in ModeloptStateManager(source).modes_with_states():
+            metadata.pop("megatron_swiglu_weight_mask", None)
         for module in source.modules():
             if hasattr(module, "_swiglu_weight_mask"):
                 module._swiglu_weight_mask = False
@@ -86,20 +92,14 @@ def _test_swiglu_weight_mask_tp_reshard(tmp_path, legacy, rank, size):
     del source
     destroy_model_parallel()
 
-    # The old layout loads right at the same TP size only.
-    load_tp = 2 if legacy else 1
-    initialize_for_megatron(tensor_model_parallel_size=load_tp, seed=1234)
-    target = get_mcore_gpt_model(tensor_model_parallel_size=load_tp).cuda()
+    initialize_for_megatron(tensor_model_parallel_size=1, seed=1234)
+    target = get_mcore_gpt_model(tensor_model_parallel_size=1).cuda()
     restore_sharded_modelopt_state([target], tmp_path)
     target = load_distributed_checkpoint(tmp_path, target)
     masks = _fc1_masks(target)
     assert masks.keys() == expected.keys()
-    tp_rank = get_tensor_model_parallel_rank()
     for name, mask in masks.items():
-        gate, up = expected[name].chunk(2)
-        assert torch.equal(
-            mask, torch.cat([gate.chunk(load_tp)[tp_rank], up.chunk(load_tp)[tp_rank]])
-        )
+        assert torch.equal(mask, expected[name])
 
 
 @pytest.mark.parametrize("legacy", [False, True])
