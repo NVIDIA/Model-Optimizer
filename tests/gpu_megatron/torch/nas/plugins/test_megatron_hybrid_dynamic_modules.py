@@ -123,8 +123,17 @@ def _test_mamba_search_space(rank, size):
 
     # Make sure forward pass works on min and centroid subnets
     prompt_tokens = torch.randint(0, vocab_size, (batch_size, max_sequence_length)).cuda()
+    model.eval()
     for sample_func in [min, max, centroid]:
         mtn.sample(model, sample_func)
+        # Newer MCore's decode reads -exp(A_log) of the active heads, also when the subnet changes
+        # in eval mode (no train()/eval() call in between).
+        with torch.no_grad():
+            for layer in model.decoder.layers:
+                if hasattr(layer.mixer, "_get_decode_A_neg_exp"):
+                    decode_a = layer.mixer._get_decode_A_neg_exp()
+                    expected = -torch.exp(layer.mixer.A_log.float())
+                    assert torch.equal(decode_a[:, 0, 0], expected), sample_func
         output = run_mcore_inference(model, prompt_tokens, model.hidden_size)
         assert output.shape == (batch_size, max_sequence_length, vocab_size)
 
