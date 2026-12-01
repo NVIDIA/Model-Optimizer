@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import copy
+import importlib.util
 import math
 import pickle
 import re
@@ -2225,6 +2226,13 @@ def _test_ggml_payload_tp_reshard_rejected(tmp_path, case, rank, size):
             restore_like_megatron_lm([target], str(tmp_path))
         else:
             restore_sharded_modelopt_state([target], tmp_path)
+    if case in ("grouped_padded_fc2", "dense_mlm"):
+        # The rejected restore left the target converted, so a retry's restore skips it: even with a
+        # valid checkpoint at this TP size, the weight load then refuses it.
+        _save(tmp_path / "valid", _pinned(create_model(load_tp), config))
+        restore_sharded_modelopt_state([target], tmp_path / "valid")
+        with pytest.raises(RuntimeError, match="partly restored"):
+            load_distributed_checkpoint(tmp_path / "valid", target)
 
 
 @pytest.mark.parametrize("case", list(_REJECTED))
@@ -2290,15 +2298,37 @@ def _test_ggml_expert_pins_at_another_ep(tmp_path, save_ep, rank, size):
     found = sources(target)
     assert found
     assert all(source == (None if expert < 2 else [expert]) for expert, source in found), found
-    # A missing or foreign expert state on rank 0, first or not, raises on every rank.
-    for expert, payload in [(1, b"not ModelOpt's"), (1, None), (0, pickle.dumps({})), (0, None)]:
+    # A missing or foreign expert state on rank 0, first or not, raises on every rank; also through
+    # Megatron-Bridge's loader, whose restore loads the extra state through ModelOpt's.
+    cases = [(1, b"not ModelOpt's"), (1, None), (0, pickle.dumps({})), (0, None)]
+    runs = [(case, restore_sharded_modelopt_state) for case in cases]
+    if importlib.util.find_spec("megatron.bridge"):
+        from modelopt.torch.utils.plugins import mbridge
+
+        def bridge_restore(chunks, path):
+            with patch.object(
+                mbridge, "_load_model_weights_from_checkpoint", side_effect=AssertionError
+            ):
+                mbridge.load_modelopt_megatron_checkpoint(chunks, str(path))
+
+        runs.append((cases[1], bridge_restore))
+    for (expert, payload), restore in runs:
         model = create_model(load_ep, pinned_sources=None)
         suffix = f"linear_fc1._extra_state{expert or ''}"
         with (
             _replacing_extra_state(suffix, payload, {0}),
             pytest.raises((ValueError, RuntimeError), match=f"local expert {expert}"),
         ):
-            restore_sharded_modelopt_state([model], tmp_path)
+            restore([model], tmp_path)
+    # A plan that fails on rank 0 only raises on every rank before any enters the checkpoint's load.
+    model = create_model(load_ep, pinned_sources=None)
+    with (
+        patch.object(model, "sharded_state_dict", side_effect=RuntimeError("no plan"))
+        if rank == 0
+        else nullcontext(),
+        pytest.raises(RuntimeError, match="no plan"),
+    ):
+        restore_sharded_modelopt_state([model], tmp_path)
 
 
 @pytest.mark.parametrize("save_ep", [1, 2])

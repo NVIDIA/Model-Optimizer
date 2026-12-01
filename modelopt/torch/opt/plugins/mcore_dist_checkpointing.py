@@ -159,36 +159,40 @@ def _load_extra_state_from_sharded_checkpoint(
         is set to `True` (was not set before) in megatron-core-0.15.0. This flag affects the
         sharded state_dict format and must be consistent between saving and loading.
     """
-    sharded_state_dict = model.sharded_state_dict(prefix=prefix)
-    # Tell each module that asks whether Megatron shards its weight through a factory (e.g. by
-    # component), which its own sharded_state_dict() can't see.
-    for name, module in model.named_modules():
-        note_weight_sharding = getattr(module, "modelopt_note_weight_sharding", None)
-        # A wrapped linear (e.g. Megatron-Bridge LoRA's ``to_wrap``) keeps the wrapper's keys.
-        name = re.sub(r"\.to_wrap(?=\.|$)", "", name)
-        weight = sharded_state_dict.get(f"{prefix}{name}.weight")
-        if callable(note_weight_sharding) and weight is not None:
-            note_weight_sharding(by_factory=isinstance(weight, ShardedTensorFactory))
-    extra_sharded_state_dict = {k: v for k, v in sharded_state_dict.items() if "_extra_state" in k}
-    extra_state_dict = dist_checkpointing.load(
-        extra_sharded_state_dict,
-        checkpoint_name,
-        TorchDistLoadShardedStrategy(),
-        strict=StrictHandling.LOG_UNEXPECTED,
-    )
-    extra_state_dict_no_prefix = {}
-
-    for k, v in extra_state_dict.items():
-        if k.startswith(prefix):
-            extra_state_dict_no_prefix[k[len(prefix) :]] = v
-
-    # Tells the modules whose sharded plan differs (grouped experts' _extra_state<i>) it's this pass.
     modules = [m for m in model.modules() if hasattr(m, "modelopt_set_extra_state_callbacks")]
-    for module in modules:
-        module._modelopt_sharded_extra_state_restore = True
-    # A module may reject its state (e.g. GGML pins at a tensor-parallel size they can't load at):
-    # every rank then raises, so none enters the weight load alone.
     try:
+        # Planning is local: a rank whose plan fails must not leave its peers in the load.
+        with dist.fail_together("ModelOpt's extra-state plan"):
+            sharded_state_dict = model.sharded_state_dict(prefix=prefix)
+            # Tell each module that asks whether Megatron shards its weight through a factory (e.g.
+            # by component), which its own sharded_state_dict() can't see.
+            for name, module in model.named_modules():
+                note_weight_sharding = getattr(module, "modelopt_note_weight_sharding", None)
+                # A wrapped linear (e.g. Megatron-Bridge LoRA's ``to_wrap``) keeps the wrapper's keys.
+                name = re.sub(r"\.to_wrap(?=\.|$)", "", name)
+                weight = sharded_state_dict.get(f"{prefix}{name}.weight")
+                if callable(note_weight_sharding) and weight is not None:
+                    note_weight_sharding(by_factory=isinstance(weight, ShardedTensorFactory))
+        extra_sharded_state_dict = {
+            k: v for k, v in sharded_state_dict.items() if "_extra_state" in k
+        }
+        extra_state_dict = dist_checkpointing.load(
+            extra_sharded_state_dict,
+            checkpoint_name,
+            TorchDistLoadShardedStrategy(),
+            strict=StrictHandling.LOG_UNEXPECTED,
+        )
+        extra_state_dict_no_prefix = {}
+
+        for k, v in extra_state_dict.items():
+            if k.startswith(prefix):
+                extra_state_dict_no_prefix[k[len(prefix) :]] = v
+
+        # Tells the modules whose plan differs (grouped experts' _extra_state<i>) it's this pass.
+        for module in modules:
+            module._modelopt_sharded_extra_state_restore = True
+        # A module may reject its state (e.g. GGML pins at a tensor-parallel size they can't load
+        # at): every rank then raises, so none enters the weight load alone.
         with dist.fail_together("ModelOpt's per-module state"):
             model.load_state_dict(extra_state_dict_no_prefix, strict=False)
 
@@ -205,6 +209,12 @@ def _load_extra_state_from_sharded_checkpoint(
                 post_load_extra_state = getattr(module, "modelopt_post_load_extra_state", None)
                 if callable(post_load_extra_state):
                     post_load_extra_state()
+    except BaseException:
+        # The model is already converted, so a retry's restore would skip it (as Megatron-Bridge's
+        # and Megatron-LM's do): its modules refuse to plan a load instead (on every rank alike).
+        for module in modules:
+            module._modelopt_partly_restored = True
+        raise
     finally:
         for module in modules:
             module._modelopt_sharded_extra_state_restore = False

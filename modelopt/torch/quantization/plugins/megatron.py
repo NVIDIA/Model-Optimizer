@@ -601,7 +601,13 @@ class _MegatronParallelLinear(_ParallelLinear):
             for leaf in quantizer.modules()
             if isinstance(leaf, TensorQuantizer)
         ]
-        if self._check_pin_reshard(leaves):
+        try:
+            reshard = self._check_pin_reshard(leaves)
+        except Exception:
+            # Converted already, whichever restore this is: refuse to plan a load (see below).
+            self._modelopt_partly_restored = True
+            raise
+        if reshard:
             for weight, leaf in leaves:
                 resize_pins(leaf, weight)
         super().modelopt_post_restore(prefix=prefix)
@@ -630,7 +636,16 @@ class _MegatronParallelLinear(_ParallelLinear):
         """
         return False
 
+    def _refuse_partly_restored(self):
+        """Raise if a restore into this module failed partway (a retry's restore would skip it)."""
+        if getattr(self, "_modelopt_partly_restored", False):
+            raise RuntimeError(
+                "A ModelOpt restore into this model failed after converting it, leaving it partly "
+                "restored: build the model again before restoring or loading."
+            )
+
     def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
+        self._refuse_partly_restored()
         # Ensure metadata has dp_cp_group to avoid None subscript errors
         metadata = ensure_metadata_has_dp_cp_group(metadata)
 
@@ -1127,6 +1142,7 @@ class _QuantMegatronTEGroupedLinear(_QuantTEGroupedLinear, _MegatronParallelLine
         persist and reshard to any EP. Shared, whole-linear quantizer buffers (e.g.
         ``input_quantizer``) keep the plain replicated path.
         """
+        self._refuse_partly_restored()
         metadata = ensure_metadata_has_dp_cp_group(metadata)
         singleton_local_shards = bool((metadata or {}).get("singleton_local_shards", False))
 
