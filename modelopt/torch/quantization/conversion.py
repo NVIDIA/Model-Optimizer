@@ -323,8 +323,11 @@ _UNSCANNED_QUANTIZER_STATE = frozenset(k for k in vars(nn.Module()) if "hook" in
     "_calibrator",
     "_quantizer_cache",
 }
-# A call checks the model, at its first exact entry, only when it holds this many: on a model of
-# mostly quantizers the check costs about a dozen walks, more where quantizers hold more state.
+# The frames the full walk can add beyond the check's own and a level's.
+_RECURSION_MARGIN = 32
+# A call checks the model, before any entry applies, only when it holds this many exact entries:
+# on a model of mostly quantizers the check costs about a dozen walks, more where quantizers hold
+# more state.
 _EXACT_ENTRIES_FOR_CHECK = 64
 # The names of the state the scan reads, for each modelopt class it met.
 _MODELOPT_STATE_NAMES: dict[type, tuple[str, ...]] = {}
@@ -483,17 +486,30 @@ def _allows_subtree_walk(model: nn.Module) -> bool:
     final newline, in a dict, and keeps ``nn.Module``'s lookups (``named_modules``, ``_modules``)
     and ``object``'s attribute lookup, ``__class__``, equality and hash, which then list exactly the
     paths a subtree walk follows, and where every quantizer is a modelopt quantizer, holding only
-    such quantizers or state that cannot run the caller's code. The check itself runs no code of the
-    model's, nor of what it holds.
+    such quantizers or state that cannot run the caller's code. And where the tree is shallow enough
+    for ``named_modules()``, which recurses once a level from about the depth of this call: a deeper
+    one raises ``RecursionError`` partway through the full walk, which a subtree walk can miss. The
+    check itself runs no code of the model's, nor of what it holds.
     """
+    frame, depth = sys._getframe(), 0
+    while frame is not None:
+        frame, depth = frame.f_back, depth + 1
+    max_depth = sys.getrecursionlimit() - depth - _RECURSION_MARGIN
     seen = set()
     # For each class, by id so that no metaclass hashes it: the class, whether it redefines a lookup,
     # and whether it is modelopt's.
     classes: dict[int, tuple[type, bool, bool]] = {}
     calibrator_classes: dict[int, tuple[type, bool]] = {}  # the same, whether a plain calibrator's
-    stack = [model]
+    # The dicts that list modules' children, and those configuring a quantizer writes into: its
+    # state, buffers and parameters, and its calibrator's state. One that is both would change, as
+    # configuring writes it, the paths named_modules lists, or give it a child it raises on.
+    children_dicts: set[int] = set()
+    written_dicts: set[int] = set()
+    stack = [(model, 0)]
     while stack:
-        module = stack.pop()
+        module, level = stack.pop()
+        if level > max_depth:
+            return False
         kind = type(module)
         if id(kind) not in classes:
             str_keyed = _str_keyed(kind)
@@ -528,8 +544,12 @@ def _allows_subtree_walk(model: nn.Module) -> bool:
             for name in children
         ):
             return False
+        children_dicts.add(id(children))
         if isinstance(module, (TensorQuantizer, SequentialQuantizer)):
             calibrator = state.get("_calibrator")
+            written_dicts.update(map(id, (state, state.get("_buffers"), state.get("_parameters"))))
+            if calibrator is not None:
+                written_dicts.add(id(_slot(calibrator, "__dict__")))
             calibrator_kind = type(calibrator)
             if id(calibrator_kind) not in calibrator_classes:
                 calibrator_classes[id(calibrator_kind)] = (
@@ -567,8 +587,8 @@ def _allows_subtree_walk(model: nn.Module) -> bool:
             ):
                 return False
         seen.add(module)
-        stack.extend(child for child in children.values() if child is not None)
-    return True
+        stack.extend((child, level + 1) for child in children.values() if child is not None)
+    return children_dicts.isdisjoint(written_dicts)
 
 
 def _runs_global_hooks() -> bool:
@@ -703,10 +723,10 @@ def set_quantizer_by_cfg(quant_model: nn.Module, quant_cfg: RawQuantizeQuantCfgT
     # code, nor while PyTorch's global registration hooks, a mode other than a device context, or
     # the Python dispatcher are set: configuring a quantizer runs them, and they can rewire the
     # model mid-call. Code run from elsewhere, such as a warnings or logging handler, a finalizer,
-    # another thread, a patched function or a custom op kernel, must not rewire it. Checking before
-    # any entry applies keeps the caller's code out of the entries that walk the whole model ahead
-    # of the first name too, where it could leave a value whose release rewires the model after a
-    # later check.
+    # another thread, a trace or profile function, a patched function or a custom op kernel, must
+    # not rewire the model or raise. Checking before any entry applies keeps the caller's code out
+    # of the entries that walk the whole model ahead of the first name too, where it could leave a
+    # value whose release rewires the model after a later check.
     exact_entries = sum(map(_names_one_quantizer, quant_cfg))
     subtree = False
     if exact_entries >= _EXACT_ENTRIES_FOR_CHECK:

@@ -767,6 +767,67 @@ def test_set_quantizer_by_cfg_leaves_the_models_walk_open_when_configuring_raise
     assert next(model.walk)[0] == "1"  # the walk resumes after the quantizer that raised
 
 
+@pytest.mark.usefixtures("check_at_the_first_named_entry")
+@pytest.mark.parametrize(
+    ("tree", "named", "wildcards"),
+    [
+        (
+            "too-deep",
+            ("weight_quantizer", "input_quantizer"),
+            ("[w]eight_quantizer", "[i]nput_quantizer"),
+        ),
+        (
+            "calibrator-state-as-children",
+            ("0.weight_quantizer", "1.weight_quantizer"),
+            ("[0].weight_quantizer", "[1].weight_quantizer"),
+        ),
+    ],
+)
+def test_set_quantizer_by_cfg_raises_where_the_full_walk_raises(tree, named, wildcards):
+    """Named entries raise where their wildcards do, after the same matches applied, when the full
+    walk cannot finish: on a module tree too deep for named_modules, which recurses once a level, or
+    on one whose children are a calibrator's state, which setting the axis writes a number into. The
+    check leaves both to the full walk, so the first entry applies and the second never does."""
+
+    def configured(first, second):
+        if tree == "too-deep":
+            model = torch.nn.Module()
+            model.weight_quantizer = TensorQuantizer()
+            model.input_quantizer = TensorQuantizer()
+            module = model
+            for _ in range(sys.getrecursionlimit()):
+                module.add_module("deeper", torch.nn.Module())
+                module = module.deeper
+            entries = [
+                {"quantizer_name": first, "enable": False},
+                {"quantizer_name": second, "enable": False},
+            ]
+            error = RecursionError
+        else:
+            model = torch.nn.Sequential(
+                torch.nn.Linear(4, 4), torch.nn.Linear(4, 4), torch.nn.Module()
+            )
+            model = mtq.quantize(model, _UNCALIBRATED_INT8_CFG)
+            model[0].weight_quantizer._calibrator.__dict__ = model[2]._modules
+            entries = [
+                {"quantizer_name": first, "cfg": {"num_bits": 4, "axis": 0}},
+                {"quantizer_name": second, "enable": False},
+            ]
+            error = AttributeError
+        with pytest.raises(error):
+            mtq.set_quantizer_by_cfg(model, entries)
+        quantizers = (
+            (model.weight_quantizer, model.input_quantizer)
+            if tree == "too-deep"
+            else (model[0].weight_quantizer, model[1].weight_quantizer)
+        )
+        return [(q.is_enabled, q.num_bits) for q in quantizers]
+
+    walked = configured(*wildcards)
+    assert walked[1][0]  # the second entry never applied
+    assert configured(*named) == walked
+
+
 def _quantizer_states(model):
     """Every quantizer's state, by name."""
     return {
