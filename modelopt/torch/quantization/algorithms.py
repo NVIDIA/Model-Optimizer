@@ -19,6 +19,7 @@ import copy
 import fnmatch
 import functools
 import gc
+import glob
 import hashlib
 import numbers
 import os
@@ -890,8 +891,8 @@ def _quantization_formats_signature(quant_recipes) -> tuple[str, ...]:
 def _comparable(value: Any) -> Any:
     """``value`` as lists, strings and integers, a dict as its ordered items and a float as its text.
 
-    So ranks compare what they restored exactly, order included, a NaN they each restored equal to
-    itself, and the result sends with ``weights_only``.
+    So the digest of its ``repr`` that ranks compare on resume covers every value they restored,
+    order included, where a tensor's own ``repr`` would elide most of them.
     """
     if isinstance(value, torch.Tensor):
         value = value.tolist()
@@ -921,11 +922,11 @@ def _parallel_groups(parallel_state: ParallelState) -> dict[str, DistributedProc
 
 
 def _parallel_layout(hparams: Sequence["QuantRecipeHparam"], module_names: dict[int, str]) -> tuple:
-    """Which shard of its weights each searched module holds on this rank.
+    """Each searched module's tensor-, expert- and data-parallel groups, by their ranks in order.
 
-    Module by module, its tensor-, expert- and data-parallel groups by their ranks in order. A group
-    of one rank shards nothing and is left out, so a search in one process under a one-rank process
-    group, as a single-GPU FSDP2 load runs, matches one without.
+    With the rank that wrote it, a file's layout tells which shard of each module's weights its
+    calibration is of. A group of one rank shards nothing and is left out, so a search in one
+    process under a one-rank process group, as a single-GPU FSDP2 load runs, matches one without.
     """
     layout = []
     for hparam in hparams:
@@ -943,33 +944,35 @@ def _parallel_layout(hparams: Sequence["QuantRecipeHparam"], module_names: dict[
 def _save_together(searcher: BaseSearcher, verbose: bool, label: str) -> None:
     """Save each rank's checkpoint file; a write failing on any rank leaves every rank's old one.
 
-    Each rank writes beside its file in one collective, its path unset or not, and renames it over
-    the file in another once every rank has written: a write failing on one rank, e.g. on a full
-    disk, would otherwise leave the others' files a save ahead of its own. A rename failing on one
-    rank, or a job stopped between the renames, can still leave the files a save apart; every rank
-    then refuses to resume them (``_resume_together``).
+    Each rank writes beside its file in one collective, and renames it over the file in another
+    once every rank has written: a write failing on one rank, e.g. on a full disk, would otherwise
+    leave the others' files a save ahead of its own. A rename failing on one rank, or a job stopped
+    between the renames, can still leave the files a save apart; every rank then refuses to resume
+    them (``_resume_together``).
     """
     path = searcher._get_checkpoint_path()
-    staged = None if path is None else f"{path}.{uuid.uuid4().hex}.saving"
+    if path is None:  # on every rank alike: every rank checkpoints or none does
+        return
+    staged = f"{path}.{uuid.uuid4().hex}.saving"
     try:
         with fail_together(label):
-            if path is not None and staged is not None:
-                if verbose:
-                    print(f"Saving searcher state to {path}...")
-                os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-                # A new file of its own: a name another user could have linked elsewhere would
-                # write through the link. The rename then replaces any link at the path, never
-                # follows it.
-                with open(staged, "xb") as f:
-                    # A re-save keeps its mode.
-                    if os.path.isfile(path) and not os.path.islink(path):
-                        os.chmod(staged, stat.S_IMODE(os.stat(path).st_mode))
-                    safe_save(searcher.state_dict(), f)
+            if verbose:
+                print(f"Saving searcher state to {path}...")
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            # What a save stopped before its rename left beside the file.
+            for stale in glob.glob(f"{glob.escape(path)}.*.saving"):
+                os.remove(stale)
+            # A new file of its own: a name another user could have linked elsewhere would write
+            # through the link. The rename then replaces any link at the path, never follows it.
+            with open(staged, "xb") as f:
+                # A re-save keeps its mode.
+                if os.path.isfile(path) and not os.path.islink(path):
+                    os.chmod(staged, stat.S_IMODE(os.stat(path).st_mode))
+                safe_save(searcher.state_dict(), f)
         with fail_together(f"{label} (rename)"):
-            if path is not None and staged is not None:
-                os.replace(staged, path)
+            os.replace(staged, path)
     except BaseException:
-        if staged is not None and os.path.exists(staged):
+        if os.path.exists(staged):
             os.remove(staged)
         raise
 
@@ -1184,9 +1187,6 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             config["format_shard"] = (index, count)
         return config
 
-    def _check_search_inputs(self, constraints, config) -> None:
-        """Refuse inputs the method cannot take; in validate_search_input's collective."""
-
     def validate_search_input(self, constraints, config, model: nn.Module | None = None) -> None:
         """Validate method-specific inputs before quantizing the model."""
         # Refuse scores of another method or scoring options before the model is converted, so the
@@ -1199,7 +1199,6 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
 
         def resume_point():
             nonlocal loaded
-            self._check_search_inputs(constraints, config)
             loaded = self.load_search_checkpoint()
             state = self.state_dict()
             # On several ranks, a file another rank wrote holds other quantizer states, such as other

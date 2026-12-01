@@ -53,7 +53,7 @@ Changelog
 
 **Backward Breaking Changes**
 
-- A distributed ``mtq.auto_quantize`` weight search now resumes only when every rank holds its own file from the same run, world size, distribution plan and parallel groups and searches the same layers, so pipeline-parallel searches, whose stages search different layers, no longer resume, a run that shards weights over tensor or expert parallelism no longer resumes a calibrated file written before this release, and one process no longer resumes a file that a run of several ranks wrote. Start over with a new checkpoint path, or re-solve the saved scores with ``mtq.get_auto_quantize_config(search_state, constraints)``, which picks formats only for the layers the file scored, a pipeline stage's own, though its config's patterns can match other stages' modules.
+- A distributed ``mtq.auto_quantize`` weight search now resumes only when every rank holds its own file from the same run, world size, distribution plan and parallel groups. Pipeline-parallel searches, tensor- or expert-parallel runs given a file written before this release, and one process given a file several ranks wrote no longer resume: start over with a new checkpoint path, or re-solve the saved scores with ``mtq.get_auto_quantize_config(search_state, constraints)``.
 
 **Deprecations**
 
