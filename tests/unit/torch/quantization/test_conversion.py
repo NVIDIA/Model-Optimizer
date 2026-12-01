@@ -739,6 +739,34 @@ def test_set_quantizer_by_cfg_matches_a_filter_function_name():
     assert model[0].input_quantizer.is_enabled
 
 
+def test_set_quantizer_by_cfg_leaves_the_models_walk_open_when_configuring_raises():
+    """A call that raises while configuring a match leaves the iterator the model's named_modules
+    returned open for its owner, as before: the full walk iterates it directly."""
+
+    class Retaining(torch.nn.Sequential):
+        def named_modules(self, *args, **kwargs):
+            self.walk = super().named_modules(*args, **kwargs)
+            return self.walk
+
+    class Raising(TensorQuantizer):
+        armed = False  # constructing a quantizer configures it too
+
+        def set_from_attribute_config(self, *args, **kwargs):
+            if type(self).armed:
+                raise RuntimeError("configuring failed")
+            super().set_from_attribute_config(*args, **kwargs)
+
+    model = Retaining(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
+    model = mtq.quantize(model, _UNCALIBRATED_INT8_CFG)
+    model[0].weight_quantizer = Raising()
+    Raising.armed = True
+    with pytest.raises(RuntimeError, match="configuring failed"):
+        mtq.set_quantizer_by_cfg(
+            model, [{"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8}}]
+        )
+    assert next(model.walk)[0] == "1"  # the walk resumes after the quantizer that raised
+
+
 def _quantizer_states(model):
     """Every quantizer's state, by name."""
     return {

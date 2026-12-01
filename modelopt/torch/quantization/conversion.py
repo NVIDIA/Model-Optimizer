@@ -618,20 +618,31 @@ def _candidate_modules(
 ):
     """The ``(name, module)`` pairs ``wildcard_or_filter_func`` can match, in module order.
 
-    With ``subtree``, a wildcard-free name walks only the part of ``quant_model`` that can hold its
-    matches: each per-module entry of a finalized AutoQuantize search names one quantizer, and on a
-    large MoE there are tens of thousands of them, so walking the whole model for each costs hours.
+    For a full walk, the model's own ``named_modules()`` iterator, which iterating directly leaves
+    to its owner when configuring a match raises, as it did. With ``subtree``, a wildcard-free name
+    walks only the part of ``quant_model`` that can hold its matches.
+    """
+    name = wildcard_or_filter_func
+    if not (subtree and isinstance(name, str) and name and not _WILDCARD_RE.search(name)):
+        return quant_model.named_modules()
+    return _subtree_modules(quant_model, name)
+
+
+def _subtree_modules(quant_model: nn.Module, name: str):
+    """The modules below the atom of wildcard-free ``name`` that can hold its matches.
+
+    Each per-module entry of a finalized AutoQuantize search names one quantizer, and on a large MoE
+    there are tens of thousands of them, so walking the whole model for each costs hours.
     Normalizing a fused-experts name only singularizes a ``*_quantizer[s]`` atom and drops the index
     after it, so a quantizer matching ``name`` has its atoms up to the first ``*_quantizer`` one and
     lies below that atom or its plural. The path is looked up live, so replaced quantizers count.
     That walks the whole container named by that atom: an indexed name under a singular container,
     such as one expert of Transformer Engine's grouped ``weight_quantizer``, also matches the stage of
-    that index in every other expert, so one such entry per expert costs the experts squared.
+    that index in every other expert, so one such entry per expert costs the experts squared. Where
+    a parent registers both the atom and its plural, they are offered in registration order, which
+    reads all the parent's children: a parent registering many such pairs costs its children for
+    each entry naming one of them.
     """
-    name = wildcard_or_filter_func
-    if not (subtree and isinstance(name, str) and name and not _WILDCARD_RE.search(name)):
-        yield from quant_model.named_modules()
-        return
     atoms = name.split(".")
     head = next(
         (i for i, atom in enumerate(atoms) if _SINGULAR_QUANTIZER_ATOM_RE.search(atom)),
