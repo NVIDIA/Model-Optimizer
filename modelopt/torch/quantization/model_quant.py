@@ -1122,12 +1122,15 @@ def auto_quantize(
         checkpoint: (Optional) Path to checkpoint file for saving/restoring auto_quantize search state.
             If the checkpoint file exists, the search state will be restored from it, skipping the
             expensive score estimation step.
-            Candidate costs are recomputed from the model on restore (scores are kept), so a
-            checkpoint saved before a cost fix solves against the current budget. Restoring does
-            not save the checkpoint (methods that save after solving, such as ``aumann_shapley``,
-            then save the recomputed costs). Re-solving a checkpoint saved before the fix without
-            the model (:func:`get_auto_quantize_config` with ``constraints``) warns that its costs
-            may be stale; rescore with a new checkpoint to finalize it with corrected costs.
+            Weight costs are recomputed from the model on restore (scores are kept), so a
+            checkpoint saved before a cost fix solves against the current budget. The cost refresh
+            itself does not write the checkpoint; a search may still save it, e.g. to finish
+            calibration or scoring, or after solving (``aumann_shapley``, ``cost_model="kv_cache"``).
+            The returned search state carries the recomputed costs, so Python callers can finalize
+            from it directly. Re-solving a checkpoint saved before the fix without the model
+            (:func:`get_auto_quantize_config` with ``constraints``, as HF PTQ's finalize rerun does)
+            warns that its costs may be stale; such file-only workflows should rescore into a new
+            checkpoint to finalize with corrected costs.
         module_search_spaces: Optional module-specific candidate overrides. Each entry contains
             ``module_name_patterns`` (one or more glob patterns), ``quantization_formats``, and
             optional ``allow_no_quant`` (default True). A matching entry replaces the global

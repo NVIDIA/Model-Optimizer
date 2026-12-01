@@ -622,8 +622,9 @@ cost model come from the checkpoint, so change those with a new one. From Python
 `mtq.get_auto_quantize_config(search_state, constraints, algorithm=...)` returns the finalized config.
 
 A search that resumes on the model solves with its candidates' costs recomputed from the model
-(keeping the scores); the resume does not save the checkpoint, though `aumann_shapley` saves after it
-solves. A checkpoint saved before ModelOpt 0.50 may
+(keeping the scores); the cost refresh itself does not write the checkpoint, though a search may still
+save it (to finish calibration or scoring, or after solving with `aumann_shapley` or the `kv_cache` cost
+model). A checkpoint saved before ModelOpt 0.50 may
 count non-gated fused experts at half size, and the finalize rerun, which re-solves it without the
 model, warns about it; to finalize with corrected costs, rerun the search with a new
 `--auto_quantize_checkpoint` (format shards included: rescore each shard, then merge). Counting the experts in full shifts the smallest `constraints.effective_bits` the search can meet

@@ -2161,6 +2161,65 @@ def test_auto_quantize_resume_reprices_a_grouped_layer_saved_under_another_membe
     assert stale_config != mtq.get_auto_quantize_config(fresh, budget, algorithm="max")
 
 
+def _resume_with_a_shorter_saved_ladder_job(rank, world_size, tmp_path):
+    import torch.distributed as dist
+
+    def run(checkpoint):
+        torch.manual_seed(0)
+        return mtq.auto_quantize(
+            TransformerBlock(),
+            constraints={"effective_bits": 6.0},
+            quantization_formats=[mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG, mtq.INT8_DEFAULT_CFG],
+            data_loader=[torch.ones(1, 4, 32)],
+            forward_step=lambda model, batch: model(batch),
+            loss_func=lambda output, data: output.sum(),
+            num_calib_steps=1,
+            num_score_steps=1,
+            checkpoint=checkpoint,
+        )[1]
+
+    # In a distributed run each rank saves and restores its own file, autoquant<rank>.pth.
+    checkpoint = str(tmp_path / "autoquant.pth")
+    fresh = run(checkpoint)
+    if rank == 1:
+        # Drop a format this rank's search did not select from one saved row: its saved ladder is
+        # now shorter than rank 0's for that group.
+        rank_file = str(tmp_path / "autoquant1.pth")
+        saved = safe_load(rank_file)
+        name, index = next(
+            (name, i)
+            for name, stats in saved["candidate_stats"].items()
+            for i, fmt in enumerate(stats["formats"])
+            if fmt != fresh["best"]["recipe"][name] and fmt.compression < 1
+        )
+        stats = saved["candidate_stats"][name]
+        length = len(stats["formats"])
+        for key, value in stats.items():
+            if isinstance(value, list) and len(value) == length:
+                del value[index]
+        safe_save(saved, rank_file)
+
+    # Every live choice is priced in the live order on both ranks (get_cost syncs over the data
+    # parallel group), so the resume completes and the retained candidates carry the same prices.
+    resumed = run(checkpoint)
+    prices = {
+        (name, str(fmt)): cost
+        for name, stats in resumed["candidate_stats"].items()
+        for fmt, cost in zip(stats["formats"], stats["costs"])
+    }
+    gathered = [None] * world_size
+    dist.all_gather_object(gathered, prices)
+    assert len(gathered[1]) == len(gathered[0]) - 1
+    assert all(gathered[0][key] == cost for key, cost in gathered[1].items())
+    assert resumed["best"]["recipe"] == fresh["best"]["recipe"]
+
+
+def test_auto_quantize_resume_with_a_shorter_saved_ladder_on_one_rank(cpu_dist_workers, tmp_path):
+    """Ranks resuming from checkpoints whose saved ladders differ still price the live choices in
+    the same order, so the resume completes and both ranks see the same prices."""
+    cpu_dist_workers.run(_resume_with_a_shorter_saved_ladder_job, tmp_path=tmp_path)
+
+
 def test_auto_quantize_checkpoint_rejects_changed_fixed_ptq_baseline(tmp_path):
     checkpoint_path = str(tmp_path / "autoquant_fixed_baseline_checkpoint.pth")
 
