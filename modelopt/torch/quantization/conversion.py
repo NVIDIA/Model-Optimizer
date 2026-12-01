@@ -715,70 +715,79 @@ def set_quantizer_by_cfg(quant_model: nn.Module, quant_cfg: RawQuantizeQuantCfgT
             # which can rewire the model, so it is walked whole from this entry on. Entries before
             # the check walk it whole, and the check reads what they left on its quantizers.
             subtree = False
-        quantizer_name: str = entry["quantizer_name"]
-        cfg = entry["cfg"]  # None, dict, or list — always explicit after normalization
-        enable: bool = entry["enable"]  # always explicit after normalization
-        parent_class_name = entry.get("parent_class")
-        if parent_class_name:
-            # Matching a parent_class entry runs the __getattr__ of the modules on a match's path,
-            # such as a DynamicModule's, which can rewire the model too.
-            if subtree:
-                subtree = False
-            try:
-                parent_class = QuantModuleRegistry[parent_class_name]
-            except KeyError:
-                raise ValueError(
-                    f"parent_class {parent_class_name!r} not found in QuantModuleRegistry. "
-                    "Make sure the class has a registered quantized equivalent."
-                ) from None
-        else:
-            parent_class = None
-        exact = _is_exact(quantizer_name)
+        # The entry applies in a call of its own, so that what applying it read is released as the
+        # call returns, before the next entry's check, as releasing it can run code that rewires
+        # the model.
+        subtree = _apply_cfg_entry(quant_model, entry, subtree)
 
-        if cfg is None:
-            # No cfg: only toggle the enable state, leave all other attributes unchanged.
-            set_quantizer_attributes_partial(
-                quant_model,
-                quantizer_name,
-                {"enable": enable},
-                parent_class,
-                _subtree=bool(subtree),
-            )
+
+def _apply_cfg_entry(quant_model: nn.Module, entry: Any, subtree: bool | None) -> bool | None:
+    """Apply one ``set_quantizer_by_cfg`` entry; return whether later named entries walk a subtree."""
+    quantizer_name: str = entry["quantizer_name"]
+    cfg = entry["cfg"]  # None, dict, or list — always explicit after normalization
+    enable: bool = entry["enable"]  # always explicit after normalization
+    parent_class_name = entry.get("parent_class")
+    if parent_class_name:
+        # Matching a parent_class entry runs the __getattr__ of the modules on a match's path,
+        # such as a DynamicModule's, which can rewire the model too.
+        if subtree:
+            subtree = False
+        try:
+            parent_class = QuantModuleRegistry[parent_class_name]
+        except KeyError:
+            raise ValueError(
+                f"parent_class {parent_class_name!r} not found in QuantModuleRegistry. "
+                "Make sure the class has a registered quantized equivalent."
+            ) from None
+    else:
+        parent_class = None
+    exact = _is_exact(quantizer_name)
+
+    if cfg is None:
+        # No cfg: only toggle the enable state, leave all other attributes unchanged.
+        set_quantizer_attributes_partial(
+            quant_model,
+            quantizer_name,
+            {"enable": enable},
+            parent_class,
+            _subtree=bool(subtree),
+        )
+    else:
+        # Has cfg: apply full replacement with the explicit enable value.
+        if isinstance(cfg, QuantizerAttributeConfig):
+            attributes = cfg.model_copy(update={"enable": enable})
+        elif isinstance(cfg, dict):
+            attributes = QuantizerAttributeConfig(**cfg, enable=enable)
         else:
-            # Has cfg: apply full replacement with the explicit enable value.
-            if isinstance(cfg, QuantizerAttributeConfig):
-                attributes = cfg.model_copy(update={"enable": enable})
-            elif isinstance(cfg, dict):
-                attributes = QuantizerAttributeConfig(**cfg, enable=enable)
-            else:
-                attributes = [
-                    c.model_copy(update={"enable": enable})
-                    if isinstance(c, QuantizerAttributeConfig)
-                    else QuantizerAttributeConfig(**c, enable=enable)
-                    for c in cfg
-                ]
-            # Replacing a quantizer runs its parent's __setattr__, such as a DynamicModule's, and a
-            # warning runs the warning or logging handlers, which can rewire the model too: found
-            # before an exact entry applies, which then walks the model whole, and as a wildcard
-            # entry, which walks it whole anyway, applies.
-            if (
-                subtree
-                and exact
-                and _replaces_or_warns(quant_model, quantizer_name, attributes, parent_class)
-            ):
-                subtree = False
-            # Pinning amax builds a tensor and stores it, the only tensor operations configuring runs,
-            # and building one can warn, as under torch.jit.trace: the rest of the call walks the
-            # model whole.
-            if subtree and any(
-                getattr(a, "constant_amax", None) is not None
-                for a in (attributes if isinstance(attributes, list) else [attributes])
-            ):
-                subtree = False
-            if _set_quantizer_attributes_full(
-                quant_model, quantizer_name, attributes, parent_class, subtree=bool(subtree)
-            ):
-                subtree = False
+            attributes = [
+                c.model_copy(update={"enable": enable})
+                if isinstance(c, QuantizerAttributeConfig)
+                else QuantizerAttributeConfig(**c, enable=enable)
+                for c in cfg
+            ]
+        # Replacing a quantizer runs its parent's __setattr__, such as a DynamicModule's, and a
+        # warning runs the warning or logging handlers, which can rewire the model too: found
+        # before an exact entry applies, which then walks the model whole, and as a wildcard
+        # entry, which walks it whole anyway, applies.
+        if (
+            subtree
+            and exact
+            and _replaces_or_warns(quant_model, quantizer_name, attributes, parent_class)
+        ):
+            subtree = False
+        # Pinning amax builds a tensor and stores it, the only tensor operations configuring runs,
+        # and building one can warn, as under torch.jit.trace: the rest of the call walks the
+        # model whole.
+        if subtree and any(
+            getattr(a, "constant_amax", None) is not None
+            for a in (attributes if isinstance(attributes, list) else [attributes])
+        ):
+            subtree = False
+        if _set_quantizer_attributes_full(
+            quant_model, quantizer_name, attributes, parent_class, subtree=bool(subtree)
+        ):
+            subtree = False
+    return subtree
 
 
 _FUSED_EXPERTS_QUANTIZER_LIST_RE = re.compile(

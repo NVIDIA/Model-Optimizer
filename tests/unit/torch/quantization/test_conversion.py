@@ -619,6 +619,44 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_reading_an_entry_shar
     assert configured("0.input_quantizer", "1.weight_quantizer") == walked
 
 
+@pytest.mark.usefixtures("check_at_the_first_named_entry")
+def test_set_quantizer_by_cfg_finds_named_quantizers_after_an_earlier_entry_releases_a_value():
+    """A named entry acts as its wildcard does when a value an earlier entry read, and its
+    quantizer held until that entry overwrote it, is released, and its destructor shares a layer:
+    what an entry read is released before the next entry's check."""
+
+    def configured(weight_quantizer):
+        model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
+        model = mtq.quantize(model, _UNCALIBRATED_INT8_CFG)
+
+        class Selector:
+            def __bool__(self):
+                vars(first)["parent_class"] = None
+                return False
+
+            def __del__(self):
+                model[1] = model[0]  # named_modules skips the second name
+
+        selector = Selector()
+        model[0].weight_quantizer.backend_extra_args = {"selector": selector}
+        # Testing the parent_class clears it, and the full config overwrites the backend arguments.
+        first = QuantizerCfgEntry.model_construct(
+            quantizer_name="[0].weight_quantizer",
+            cfg={"num_bits": 8},
+            enable=True,
+            parent_class=selector,
+        )
+        del selector
+        mtq.set_quantizer_by_cfg(
+            model, [first, {"quantizer_name": weight_quantizer, "enable": False}]
+        )
+        assert model[1] is model[0]  # the destructor shared the layer
+        return _quantizer_states(model)
+
+    walked = configured("[1].weight_quantizer")
+    assert configured("1.weight_quantizer") == walked
+
+
 def test_set_quantizer_by_cfg_matches_a_filter_function_name():
     """An entry whose name is a filter function, which only an unvalidated entry can hold, matches
     the quantizers it accepts, as it did before."""
