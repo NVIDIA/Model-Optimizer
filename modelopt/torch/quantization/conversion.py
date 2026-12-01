@@ -323,8 +323,9 @@ _UNSCANNED_QUANTIZER_STATE = frozenset(k for k in vars(nn.Module()) if "hook" in
     "_calibrator",
     "_quantizer_cache",
 }
-# The frames the full walk can add beyond the check's own and a level's.
-_RECURSION_MARGIN = 32
+# How much deeper than the check the walks of a call can start: the check walks the model whole
+# from that much deeper.
+_RECURSION_MARGIN = 8
 # A call checks the model, before any entry applies, only when it holds this many exact entries:
 # on a model of mostly quantizers the check costs about a dozen walks, more where quantizers hold
 # more state.
@@ -486,15 +487,13 @@ def _allows_subtree_walk(model: nn.Module) -> bool:
     final newline, in a dict, and keeps ``nn.Module``'s lookups (``named_modules``, ``_modules``)
     and ``object``'s attribute lookup, ``__class__``, equality and hash, which then list exactly the
     paths a subtree walk follows, and where every quantizer is a modelopt quantizer, holding only
-    such quantizers or state that cannot run the caller's code. And where the tree is shallow enough
-    for ``named_modules()``, which recurses once a level from about the depth of this call: a deeper
-    one raises ``RecursionError`` partway through the full walk, which a subtree walk can miss. The
-    check itself runs no code of the model's, nor of what it holds.
+    such quantizers or state that cannot run the caller's code. And where the full walk finishes:
+    ``named_modules()`` recurses once a level, so on a deep tree, or from a deep stack, it raises
+    ``RecursionError`` partway through, which a subtree walk can miss. Once the rest has passed,
+    the check walks the model whole, as the full walk would, from a few frames deeper than any walk
+    of the call, so that what the stack holds, C frames included, counts. The check itself runs no
+    code of the model's, nor of what it holds.
     """
-    frame, depth = sys._getframe(), 0
-    while frame is not None:
-        frame, depth = frame.f_back, depth + 1
-    max_depth = sys.getrecursionlimit() - depth - _RECURSION_MARGIN
     seen = set()
     # For each class, by id so that no metaclass hashes it: the class, whether it redefines a lookup,
     # and whether it is modelopt's.
@@ -505,11 +504,9 @@ def _allows_subtree_walk(model: nn.Module) -> bool:
     # configuring writes it, the paths named_modules lists, or give it a child it raises on.
     children_dicts: set[int] = set()
     written_dicts: set[int] = set()
-    stack = [(model, 0)]
+    stack = [model]
     while stack:
-        module, level = stack.pop()
-        if level > max_depth:
-            return False
+        module = stack.pop()
         kind = type(module)
         if id(kind) not in classes:
             str_keyed = _str_keyed(kind)
@@ -589,8 +586,20 @@ def _allows_subtree_walk(model: nn.Module) -> bool:
             ):
                 return False
         seen.add(module)
-        stack.extend((child, level + 1) for child in children.values() if child is not None)
-    return children_dicts.isdisjoint(written_dicts)
+        stack.extend(child for child in children.values() if child is not None)
+    if not children_dicts.isdisjoint(written_dicts):
+        return False
+    _walk_whole(model, _RECURSION_MARGIN)  # raises where the full walk would
+    return True
+
+
+def _walk_whole(model: nn.Module, frames: int) -> None:
+    # Walks the model as named_modules() lists it, from ``frames`` frames deeper than this call.
+    if frames:
+        _walk_whole(model, frames - 1)
+        return
+    for _ in model.named_modules():
+        pass
 
 
 def _runs_global_hooks() -> bool:
@@ -739,8 +748,9 @@ def set_quantizer_by_cfg(quant_model: nn.Module, quant_cfg: RawQuantizeQuantCfgT
                 and _allows_subtree_walk(quant_model)
             )
         except Exception:
-            # A model the check cannot read, such as one holding a non-module child, is walked
-            # whole, which raises as it reaches that child, as it did.
+            # A model the check cannot read, such as one holding a non-module child, or that the
+            # full walk raises on, as on a tree too deep for named_modules, is walked whole, which
+            # raises as it reaches that point, as it did.
             subtree = False
     for entry in quant_cfg:
         # Each entry is scanned before its fields are read: reading them, as in testing its

@@ -16,6 +16,7 @@
 """Tests of how ``set_quantizer_by_cfg`` finds the quantizers its entries name."""
 
 import contextlib
+import functools
 import importlib.util
 import sys
 import warnings
@@ -485,9 +486,10 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_in_one_walk(
         "late-wildcard",
     )
     if case_sensitive and layout in fast:
-        # Only the "*" entry walks the model, and the entries from the first replacement on.
+        # Only the check, once, and the "*" entry walk the model, and the entries from the first
+        # replacement on.
         late_walks = 3 if layout == "late-wildcard" else 0
-        assert walks == 1 + late_walks + len(quant_cfg) - first_replacing
+        assert walks == 2 + late_walks + len(quant_cfg) - first_replacing
     else:
         # Every entry walks the model: where fnmatch ignores case, or named_modules can list other
         # paths than the model registers, or the model keeps them out of a plain dict, or a
@@ -1536,6 +1538,52 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_callback_drops_an_i
 
     walked = configured(["[0].weight_quantizer", "[0].input_quantizer", "[1].weight_quantizer"])
     assert configured(["0.weight_quantizer", "0.input_quantizer", "1.weight_quantizer"]) == walked
+
+
+@pytest.mark.usefixtures("check_at_the_first_named_entry")
+def test_set_quantizer_by_cfg_acts_as_the_full_walk_from_a_deep_caller():
+    """Named entries act as their wildcards do when called from deep in a stack whose C frames take
+    recursion slots too, as an lru_cache wrapper's do on CPython 3.11: on a tree that fits what the
+    Python frames above leave, both apply the same entries and raise the same error, if any."""
+
+    def configured(first, second):
+        outcome = {}
+
+        @functools.cache
+        def caller(levels):
+            if levels:
+                return caller(levels - 1)
+            frame, frames = sys._getframe(), 0
+            while frame is not None:
+                frame, frames = frame.f_back, frames + 1
+            model = torch.nn.Module()
+            model.weight_quantizer = TensorQuantizer()
+            model.input_quantizer = TensorQuantizer()
+            module = model
+            for _ in range(sys.getrecursionlimit() - frames - 64):
+                module.add_module("deeper", torch.nn.Module())
+                module = module.deeper
+            try:
+                mtq.set_quantizer_by_cfg(
+                    model,
+                    [
+                        {"quantizer_name": first, "enable": False},
+                        {"quantizer_name": second, "enable": False},
+                    ],
+                )
+            except RecursionError as error:
+                outcome["error"] = type(error)
+            outcome["states"] = (
+                model.weight_quantizer.is_enabled,
+                model.input_quantizer.is_enabled,
+            )
+            return 0
+
+        caller(sys.getrecursionlimit() // 4)
+        return outcome
+
+    walked = configured("[w]eight_quantizer", "[i]nput_quantizer")
+    assert configured("weight_quantizer", "input_quantizer") == walked
 
 
 @pytest.mark.usefixtures("check_at_the_first_named_entry")
