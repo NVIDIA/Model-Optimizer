@@ -498,6 +498,8 @@ For multiple nodes, run the launcher on each node with `--num_nodes`,
 
 To resume, add `training.resume_from_checkpoint=/path/to/mtp-training/checkpoint-N`
 to the same command, keeping the original model path and training settings.
+If a rank's random number generator (RNG) state file is missing, training can
+resume with a different sequence of hidden-state mixing samples on that rank.
 
 ## Support Matrix
 
