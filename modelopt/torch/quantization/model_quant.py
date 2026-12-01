@@ -1194,12 +1194,12 @@ def auto_quantize(
         are, with the same loss, except where the order of the floating-point sums tips a near tie.
         A process that batches the data otherwise can pick other formats, e.g. under a loss
         averaged over each batch's tokens. Every rank must pass the same arguments, rules and
-        checkpoint files of one run. A check that refuses the search on one rank, e.g. of its own
-        checkpoint file, refuses it on every rank. On an FSDP2 model the ranks also fetch each batch
-        together, so a data loader that fails, or runs out first, on one rank fails every rank. A
-        rank whose forward, loss or backward fails, e.g. out of memory, or whose data loader fails
-        on another model, leaves the others waiting, in that step's collectives or the search's next
-        one, for the launcher (torchrun) to tear the job down.
+        checkpoint files of one run. On an FSDP2 model the ranks fetch each batch together, so a
+        data loader that fails, or runs out first, on one rank fails every rank, as do one rank's
+        non-finite gradients. Several of the search's checks, e.g. of a pipeline stage's budget,
+        also refuse it on every rank when one rank fails them. Other failures on one rank, e.g. out
+        of memory in a forward or backward, leave the others waiting, in that step's collectives or
+        the search's next one, for the launcher (torchrun) to tear the job down.
 
     .. note::
 

@@ -734,65 +734,69 @@ class QuantRecipeHparam(Hparam):
         """Raises an error since this is not a useful abstraction for AutoQuantize."""
         raise NotImplementedError
 
-    def score_parallel_state(
-        self, score_module: nn.Module
-    ) -> tuple[ParallelState | None, nn.Module | None]:
-        """The groups ``score_module``'s score is summed over, and the quant module lending them.
-
-        A score module without groups of its own takes its first quantized child's.
-        """
-        parallel_state = getattr(score_module, "parallel_state", None)
-        if parallel_state is not None:
-            return parallel_state, None
-        # TODO: Prefer parallel_state owned by the score module; this temporary fallback inherits
-        # the first quantized child's state and assumes all grouped quant modules share the same
-        # parallel groups.
-        return next(
-            (
-                (state, module)
-                for module in self.quant_modules
-                if (state := getattr(module, "parallel_state", None)) is not None
-            ),
-            (None, None),
-        )
-
     def get_score(self, recipe: QuantRecipe) -> float:
         """Get the score for a given recipe."""
-        total_score = 0
+        # Each rank's scores, added up per set of process groups, then summed over them once. Every
+        # rank joins every set's sum, with zero where its batches never ran a module: skipping a sum
+        # would pair its next one with its peers' sum of this one.
+        sums: dict[tuple | None, list] = {}
         for score_module in self.score_modules:
             importance = self._importance_dict[recipe][score_module]
-            parallel_state, quant_module = self.score_parallel_state(score_module)
-            if quant_module is not None:
-                if (
-                    torch.distributed.is_initialized()
-                    and score_module not in self._warned_parallel_state_fallbacks
-                ):
-                    warnings.warn(
-                        "Distributed training is initialized but no parallel_state is set for "
-                        f"score module {type(score_module)}. Using parallel_state from its first "
-                        f"quantized child {type(quant_module)}. All grouped quant modules must "
-                        "share the same parallel groups."
-                    )
-                    self._warned_parallel_state_fallbacks.add(score_module)
-
+            parallel_state = getattr(score_module, "parallel_state", None)
             if parallel_state is None:
-                if importance is not None:
-                    total_score += importance.cpu().item()
-                continue
-
-            # A rank whose batches never ran the module still joins the sum, with zero: skipping it
-            # would pair its next sum with its peers' sum of this one.
-            importance = importance.cpu() if importance is not None else torch.zeros(())
-            importance = DistributedProcessGroup.get_dist_syncd_obj(
-                importance,
-                [
-                    parallel_state.tensor_parallel_group,
-                    parallel_state.data_parallel_group,
-                    parallel_state.expert_model_parallel_group,
-                ],
-                sum,
+                # TODO: Prefer parallel_state owned by the score module; this temporary fallback
+                # inherits the first quantized child's state and assumes all grouped quant modules
+                # share the same parallel groups.
+                parallel_state_source = next(
+                    (
+                        (module, state)
+                        for module in self.quant_modules
+                        if (state := getattr(module, "parallel_state", None)) is not None
+                    ),
+                    None,
+                )
+                if parallel_state_source is not None:
+                    quant_module, parallel_state = parallel_state_source
+                    if (
+                        torch.distributed.is_initialized()
+                        and score_module not in self._warned_parallel_state_fallbacks
+                    ):
+                        warnings.warn(
+                            "Distributed training is initialized but no parallel_state is set for "
+                            f"score module {type(score_module)}. Using parallel_state from its first "
+                            f"quantized child {type(quant_module)}. All grouped quant modules must "
+                            "share the same parallel groups."
+                        )
+                        self._warned_parallel_state_fallbacks.add(score_module)
+            groups = (
+                None
+                if parallel_state is None
+                else tuple(
+                    group.group
+                    for group in (
+                        parallel_state.tensor_parallel_group,
+                        parallel_state.data_parallel_group,
+                        parallel_state.expert_model_parallel_group,
+                    )
+                )
             )
-            total_score += importance.item()
+            entry = sums.setdefault(groups, [parallel_state, 0.0])
+            if importance is not None:
+                entry[1] += importance.cpu().item()
+
+        total_score = 0.0
+        for parallel_state, score in sums.values():
+            if parallel_state is not None:
+                score = DistributedProcessGroup.get_dist_syncd_obj(
+                    score,
+                    [
+                        parallel_state.tensor_parallel_group,
+                        parallel_state.data_parallel_group,
+                        parallel_state.expert_model_parallel_group,
+                    ],
+                    sum,
+                )
+            total_score += score
         return total_score
 
     def get_cost(self, recipe: QuantRecipe, cost_weight: float | None = None) -> float:
@@ -1479,20 +1483,24 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             # solver-selectable for this hparam. Fixed formats must remain in the cost model.
             self.candidate_stats[name]["uncompressed_cost"] = hparam.get_cost(no_quant_recipe)
 
-    # Whether the search's forwards run collectives of their own (before_search).
+    # Whether the ranks step their batches together (before_search): FSDP2's forwards gather shards.
     _forwards_synchronize = False
 
     def _batches(self, num_steps: int, check_step: Callable[[], None] | None = None):
-        """Up to ``num_steps`` of the data loader's batches.
+        """Up to ``num_steps`` of the data loader's batches, each step after ``check_step``.
 
         Where the forwards run collectives of their own, FSDP2's gathers, a rank whose loader runs out
         first would leave the others in them: there, the ranks step together (``_lockstep_batches``).
+        Elsewhere ``check_step`` fails this rank alone, at the next step.
         """
         data_loader = self.config["data_loader"]
         if self._forwards_synchronize:
             yield from _lockstep_batches(data_loader, num_steps, "AutoQuantize batch", check_step)
-        else:
-            yield from (batch for _, batch in zip(range(num_steps), data_loader))
+            return
+        for _, batch in zip(range(num_steps), data_loader):
+            if check_step is not None:
+                check_step()
+            yield batch
 
     def _run_func(self, func, num_iters=1, desc="", check_step=None):
         for data in tqdm(self._batches(num_iters, check_step), desc=desc, total=num_iters):
@@ -1657,7 +1665,7 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         self.active_moe_expert_ratio = self.config["active_moe_expert_ratio"]
         self.disabled_layers = self.config["disabled_layers"]
         self.cost_denominator = getattr(self, "cost_denominator", None)
-        # Where the forwards run collectives of their own, every rank must run as many (_batches).
+        # FSDP2's forwards gather shards, so every rank must run as many (_batches).
         self._forwards_synchronize = is_distributed_run() and is_fsdp2_model(self.model)
 
         module_search_spaces = self._normalize_module_search_spaces(
@@ -1761,14 +1769,14 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                     f"This shard's checkpoint was computed with {key}={getattr(self, key)}, not "
                     f"{self.config[key]}; resume it with the same counts or a new checkpoint."
                 )
-        calibration_recipes: list[QuantRecipe] = []
         # A weight or shard count one rank refuses alone would leave the others in the first
         # calibration.
         with fail_together("AutoQuantize source weights"):
             # A pipeline stage searches its own layers, and can search fewer formats than a shard
             # count its peers can split.
-            other_shards = self._other_shards_recipes(quant_recipe_hparams, search_recipes)
-            calibration_recipes.extend(r for r in search_recipes if r not in other_shards)
+            other_shards_recipes = self._other_shards_recipes(quant_recipe_hparams, search_recipes)
+            calibration_recipes = [r for r in search_recipes if r not in other_shards_recipes]
+
             source_weights = self._snapshot_source_weights(
                 quant_recipe_hparams, calibration_recipes
             )
@@ -2241,8 +2249,9 @@ class _AutoQuantizeCandidateReplayScoringSession(_AutoQuantizeBackwardScoringSes
                     output_diffs[hparam] = recipe_diffs
         return output_diffs
 
-    # A rank's non-finite output gradients, raised on every rank by the next step's batch check
-    # where the ranks step together (_batches), else once all have scored (__exit__).
+    # A rank's non-finite output gradients, raised by the next step's batch check (_batches): on
+    # every rank where the ranks step together, else on this rank; after the last step, on every
+    # rank once all have scored (__exit__).
     _nonfinite_gradients: str | None = None
 
     def raise_nonfinite(self) -> None:
@@ -2272,8 +2281,8 @@ class _AutoQuantizeCandidateReplayScoringSession(_AutoQuantizeBackwardScoringSes
                 "cuDNN SDPA backward on fully masked attention rows is one possible cause; "
                 "try torch.backends.cuda.enable_cudnn_sdp(False) before rerunning auto_quantize."
             )
-            # On several ranks, raised on every rank together (raise_nonfinite): raised here, in
-            # this rank's backward, it would leave the others in their collectives.
+            # On several ranks, raised at the next step (raise_nonfinite): raised here, in this
+            # rank's backward, it would leave the others in FSDP2's gathers.
             if is_distributed_run():
                 self._nonfinite_gradients = message
                 return

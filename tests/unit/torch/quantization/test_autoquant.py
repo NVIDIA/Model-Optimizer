@@ -1362,6 +1362,36 @@ def test_fsdp2_step_refused_on_one_rank_raises_on_every_rank(cpu_dist_workers, f
     cpu_dist_workers.run(_test_fsdp2_step_refused_on_one_rank, fault=fault)
 
 
+def _test_nonfinite_gradients_on_every_rank(rank, size):
+    torch.manual_seed(0)
+    model = SimpleLinear()
+    torch.manual_seed(rank)
+    data_loader = [SimpleLinear.get_input() for _ in range(4)]
+    scored = []
+
+    def loss_func(output, _):
+        scored.append(None)
+        # On every rank, as a cause in the model gives them, e.g. fully masked rows in cuDNN SDPA.
+        return output.sum() * float("inf")
+
+    with bounded_collectives(), pytest.raises(RuntimeError, match="Non-finite output gradients"):
+        mtq.auto_quantize(
+            model,
+            constraints={"effective_bits": 11.0},
+            quantization_formats=[mtq.INT8_DEFAULT_CFG],
+            data_loader=data_loader,
+            forward_step=lambda model, batch: model(batch),
+            loss_func=loss_func,
+            num_calib_steps=1,
+            num_score_steps=len(data_loader),
+        )
+    assert len(scored) == 1  # failed at the next step, not once every step scored
+
+
+def test_nonfinite_gradients_off_fsdp2_fail_the_next_step(cpu_dist_workers):
+    cpu_dist_workers.run(_test_nonfinite_gradients_on_every_rank)
+
+
 def _test_data_parallel_moe_score_module(rank, size):
     torch.manual_seed(1234)
     model = _ScoredMoeModel()
