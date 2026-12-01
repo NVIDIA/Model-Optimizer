@@ -136,7 +136,7 @@ torchrun --nproc_per_node 2 export_quantized_megatron_to_hf.py \
 ```
 
 > [!NOTE]
-> With a Megatron-Bridge that provides `AutoBridge.save_hf_pretrained_modelopt` (newer than the one in `nemo:26.10`), Megatron-Bridge writes the export at any `--tp_size` / `--ep_size` / `--pp_size`, with the quantization config inline in `config.json`. Otherwise, and for GGML / IQ formats or `--export_extra_modules`, ModelOpt's Megatron exporter writes it: it can't split weights with tensor parallelism, so use `--pp_size` to shard a large model across GPUs instead.
+> Megatron-Bridge writes the export at any `--tp_size` / `--ep_size` / `--pp_size`, with the quantization config inline in `config.json`, when it provides `AutoBridge.save_hf_pretrained_modelopt` (newer than the one in `nemo:26.10`) and can export every enabled quantizer: KV-cache quantizers (e.g. `--kv_cache_quant fp8` or a `*-kv_fp8*` recipe) need a Megatron-Bridge with #7057. Otherwise, and for GGML / IQ formats, `--export_extra_modules` or a VLM's language-model-only QAD checkpoint, ModelOpt's Megatron exporter writes it and `--tp_size` above 1 raises: use `--pp_size` (or `--ep_size`) to shard a large model across GPUs instead, except for GGML / IQ formats, which export at `--tp_size 1 --pp_size 1` only.
 
 > [!TIP]
 > To recover the accuracy lost during quantization, fine-tune the quantized Megatron checkpoint (from step 1) with [Quantization Aware Distillation (QAD)](#quantization-aware-distillation-qad) before running the step 2 export.
@@ -641,7 +641,7 @@ torchrun --nproc_per_node 2 prune_minitron.py \
 
 ## Sanity-Check Generation
 
-[generate_vllm.py](generate_vllm.py) runs a quick generation check on an exported HuggingFace checkpoint using vLLM — a useful smoke test for a **quantized**, **pruned**, or **distilled** model to confirm it still produces coherent text. For quantized checkpoints, vLLM auto-detects the ModelOpt quantization from the exported `hf_quant_config.json`, so no extra flags are needed:
+[generate_vllm.py](generate_vllm.py) runs a quick generation check on an exported HuggingFace checkpoint using vLLM — a useful smoke test for a **quantized**, **pruned**, or **distilled** model to confirm it still produces coherent text. For quantized checkpoints, vLLM auto-detects the ModelOpt quantization from the `quantization_config` in the exported `config.json` (ModelOpt's Megatron exporter also writes `hf_quant_config.json`), so no extra flags are needed:
 
 <!-- modelopt-snippet: bridge-generation -->
 ```bash

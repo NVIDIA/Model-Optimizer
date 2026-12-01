@@ -239,3 +239,70 @@ def test_quantize_and_export(
     state = torch.load(fakequant_path / "quantizer_state.pth", weights_only=True)
     assert any(name.endswith("k_bmm_quantizer") for name in quantizers)
     assert {key.rpartition(".")[0] for key in state} <= quantizers.keys()
+
+
+@pytest.mark.timeout(420)
+def test_bridge_export_matches_modelopt_exporter(tmp_path: Path, num_gpus):
+    """The CLI's Megatron-Bridge export at TP=num_gpus matches ModelOpt's exporter bit for bit."""
+    hf_model_path = create_tiny_qwen3_dir(
+        tmp_path, with_tokenizer=True, **dict(_DENSE_KWARGS, head_dim=64)
+    )
+    megatron_path = tmp_path / "quantized_megatron"
+    quantize_cmd = _command(
+        "quantize.py",
+        num_gpus,
+        {
+            "hf_model_name_or_path": hf_model_path,
+            # No KV-cache quantizers, which the pinned Megatron-Bridge rejects.
+            "quant_cfg": "nvfp4",
+            "tp_size": num_gpus,
+            "calib_dataset_name": "cnn_dailymail",
+            "calib_num_samples": 4,
+            "calib_batch_size": 2,
+            "seq_length": 16,
+            "export_megatron_path": megatron_path,
+        },
+    )
+    quantize_cmd.append("--skip_generate")
+    run_example_command(quantize_cmd, example_path="megatron_bridge", setup_free_port=True)
+
+    exports = {}
+    for name, options, flags in [
+        ("bridge", {"tp_size": num_gpus}, []),
+        ("modelopt", {"pp_size": num_gpus}, ["--modelopt_megatron_exporter"]),
+    ]:
+        exports[name] = tmp_path / f"hf_{name}"
+        export_cmd = _command(
+            "export_quantized_megatron_to_hf.py",
+            num_gpus,
+            {
+                "hf_model_name_or_path": hf_model_path,
+                "megatron_path": megatron_path,
+                "export_unified_hf_path": exports[name],
+                **options,
+            },
+        )
+        export_cmd.extend(flags)
+        run_example_command(export_cmd, example_path="megatron_bridge", setup_free_port=True)
+    # Only ModelOpt's exporter writes the sidecar: its absence shows the export reached Megatron-Bridge.
+    assert not (exports["bridge"] / "hf_quant_config.json").exists()
+    assert (exports["modelopt"] / "hf_quant_config.json").exists()
+
+    bridge, modelopt = (load_safetensors_dir(exports[name]) for name in ("bridge", "modelopt"))
+    assert bridge.keys() == modelopt.keys()
+    packed = [name for name in bridge if name.endswith(".weight_scale")]
+    assert packed, "no NVFP4-packed weights exported"
+    for name in packed:
+        weight = name.removesuffix("_scale")
+        assert bridge[weight].dtype == torch.uint8
+        assert {f"{weight}_scale_2", name.replace("weight_scale", "input_scale")} <= bridge.keys()
+    for name, tensor in bridge.items():
+        expected = modelopt[name]
+        assert tensor.dtype == expected.dtype and tensor.shape == expected.shape, name
+        bits = (lambda t: t.view(torch.uint8)) if tensor.element_size() == 1 else (lambda t: t)
+        assert torch.equal(bits(tensor), bits(expected)), name
+    configs = [
+        json.loads((exports[name] / "config.json").read_text())["quantization_config"]
+        for name in ("bridge", "modelopt")
+    ]
+    assert configs[0]["quant_algo"] == configs[1]["quant_algo"] == "NVFP4"

@@ -272,6 +272,10 @@ def test_qad(tmp_path: Path, num_gpus, create_student, lora_rank, full_rank):
     )
     run_example_command(export_cmd, example_path="megatron_bridge", setup_free_port=True)
     quant_config = json.loads((hf_export_path / "config.json").read_text())["quantization_config"]
+    if is_vlm:
+        # A VLM's language-model-only QAD checkpoint holds no vision tower, which only ModelOpt's
+        # exporter copies from the HF source: the export must take that path (its sidecar shows it).
+        assert (hf_export_path / "hf_quant_config.json").exists()
     if lora_rank:
         assert not (hf_export_path / "adapter_config.json").exists()
         index = json.loads((hf_export_path / "model.safetensors.index.json").read_text())

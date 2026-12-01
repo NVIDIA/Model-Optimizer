@@ -249,7 +249,7 @@ Non-default arguments:
 
 ### 4. Export
 
-Convert the quantized Megatron checkpoint to a deployable unified HuggingFace checkpoint (**~7 min on 1 node, 0.5 GB200 GPU-hours**). With a Megatron-Bridge newer than the one in `nemo:26.10`, Megatron-Bridge writes the export at any parallelism (e.g. `--ep_size 4` instead of `--pp_size 4`); otherwise ModelOpt's exporter loads at TP=1, so use pipeline parallelism to shard across GPUs.
+Convert the quantized Megatron checkpoint to a deployable unified HuggingFace checkpoint (**~7 min on 1 node, 0.5 GB200 GPU-hours**). This recipe quantizes the KV cache to FP8, which Megatron-Bridge's export carries only with Megatron-Bridge #7057 or newer; with an older Megatron-Bridge (including the one in `nemo:26.10`), ModelOpt's exporter writes it at TP=1, so use pipeline parallelism to shard across GPUs.
 
 <details>
 <summary>Export command (click to expand)</summary>
