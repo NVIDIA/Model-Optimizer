@@ -51,6 +51,7 @@ See `README.md` in this directory for more details.
 
 import argparse
 import json
+import warnings
 from pathlib import Path
 
 import torch
@@ -227,14 +228,19 @@ def export_unified_hf(unwrapped_model, args: argparse.Namespace, trust_remote_co
         f"Exporting to HuggingFace (unified) checkpoint at {args.export_unified_hf_path}..."
     )
     # TODO: Gemma3-VL is not in export_mcore_gpt_to_hf's per-arch mappings yet.
-    export_mcore_gpt_to_hf(
-        unwrapped_model,
-        args.local_checkpoint_path,
-        export_extra_modules=export_extra_modules,
-        dtype=torch.bfloat16,
-        export_dir=args.export_unified_hf_path,
-        trust_remote_code=trust_remote_code,
-    )
+    # This script picks the exporter, so its users get no deprecation warning they can't act on.
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore", "export_mcore_gpt_to_hf is deprecated", DeprecationWarning
+        )
+        export_mcore_gpt_to_hf(
+            unwrapped_model,
+            args.local_checkpoint_path,
+            export_extra_modules=export_extra_modules,
+            dtype=torch.bfloat16,
+            export_dir=args.export_unified_hf_path,
+            trust_remote_code=trust_remote_code,
+        )
 
 
 def main(args: argparse.Namespace):

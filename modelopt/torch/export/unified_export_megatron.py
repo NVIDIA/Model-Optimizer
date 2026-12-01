@@ -2438,7 +2438,20 @@ def export_mcore_gpt_to_hf(
         dtype: The weights data type to export the unquantized layers.
         export_dir: The target export path.
         clamp_kv_cache_scales: Whether to clamp FP8 KV cache scaling factors to at least 1.0.
+
+    .. deprecated:: 0.50.0
+        Use Megatron-Bridge's ``AutoBridge.save_hf_pretrained_modelopt`` instead. It doesn't
+        export GGML / IQ formats or EAGLE / Medusa modules yet.
     """
+    warnings.warn(
+        "export_mcore_gpt_to_hf is deprecated as of 0.50.0 and will be removed in 0.51.0. Export "
+        "quantized Megatron-Core models with Megatron-Bridge instead, e.g. "
+        "AutoBridge.from_hf_pretrained(path).save_hf_pretrained_modelopt(model, export_dir, "
+        "source_path=path). Megatron-Bridge doesn't export GGML / IQ formats or EAGLE / Medusa "
+        "modules (export_extra_modules=True) yet; those still need this function.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     exporter = GPTModelExporter(
         model,
         pretrained_model_name_or_path,
