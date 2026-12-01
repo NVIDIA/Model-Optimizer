@@ -52,6 +52,7 @@ from .quant_utils import (
 )
 from .registry import ExportContext
 from .unified_export_hf import (
+    _convert_custom_backends,
     _dispatch_export_handler,
     _prepare_model_for_export,
     _prepare_moe_inputs,
@@ -356,6 +357,7 @@ def _export_transformers_checkpoint_streaming(
     names = module_name_maps(model)
 
     # --- Same model-level setup as _export_transformers_checkpoint ---
+    _convert_custom_backends(model)
     dtype = _resolve_export_dtype(model, dtype)
     _prepare_moe_inputs(model, dtype, is_modelopt_qlora)
 
