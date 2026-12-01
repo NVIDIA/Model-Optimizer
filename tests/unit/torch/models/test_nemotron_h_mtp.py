@@ -40,7 +40,7 @@ from transformers import (
 import modelopt.torch.quantization as mtq
 from modelopt.torch.export.quant_utils import get_activation_scaling_factor, postprocess_state_dict
 from modelopt.torch.export.unified_export_hf import _process_quantized_modules
-from modelopt.torch.models import _onfly_decompress, hf
+from modelopt.torch.models import _onfly_decompress, hf, hf_model_type
 from modelopt.torch.models.nemotron_h import mtp as adapter
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.conversion import set_quantizer_by_cfg_context
@@ -361,7 +361,7 @@ def test_loading_calibration_and_export(
         projection = model.get_submodule(projection_name)
         assert projection.input_quantizer.amax.max() > 0
         expected_scale = get_activation_scaling_factor(projection).squeeze().clone()
-        _process_quantized_modules(model, torch.bfloat16)
+        _process_quantized_modules(model, torch.bfloat16, model_type=hf_model_type(model))
         exported = postprocess_state_dict(model.state_dict(), maxbound=448, quantization=None)
         torch.testing.assert_close(exported[f"{projection_name}.input_scale"], expected_scale)
 

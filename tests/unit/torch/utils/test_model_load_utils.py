@@ -104,7 +104,7 @@ import modelopt.torch.utils.distributed as dist
 import modelopt.torch.utils.moe as moe
 from modelopt.torch.export.quant_aware_conversion import build_reverse_name_mapper
 from modelopt.torch.export.unified_export_hf import _llm_dummy_forward
-from modelopt.torch.models import _onfly_decompress, get_spec
+from modelopt.torch.models import _onfly_decompress, get_spec, hf_model_type
 from modelopt.torch.quantization.plugins import accelerate as accelerate_plugin
 from modelopt.torch.quantization.plugins.accelerate import init_quantized_weights
 from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCollector
@@ -625,7 +625,7 @@ def test_nemotron_vl_dummy_forward_gathers_the_root(tmp_path, gloo_group):
     _tiny_llava_checkpoint(tmp_path)
     model = _fsdp2_load(tmp_path)
     model.config.architectures = ["NemotronTestVL"]  # takes the Nemotron-VL branch
-    _llm_dummy_forward(model)
+    _llm_dummy_forward(model, model_type=hf_model_type(model))
     assert all(isinstance(p, DTensor) for p in model.model.language_model.embed_tokens.parameters())
 
 

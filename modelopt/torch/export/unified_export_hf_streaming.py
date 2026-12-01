@@ -33,7 +33,6 @@ from safetensors.torch import save_file
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 
-from modelopt.torch.models import hf_model_type
 from modelopt.torch.opt.session import ModelOptSession
 from modelopt.torch.quantization.utils.core_utils import (
     _get_fsdp2_mesh,
@@ -309,6 +308,8 @@ def _export_transformers_checkpoint_streaming(
     export_dir: Path | str = ".",
     max_shard_size: int | str = "10GB",
     extra_state_dict: dict[str, torch.Tensor] | None = None,
+    *,
+    model_type: str | None,
     **kwargs,
 ) -> tuple[None, dict[str, Any]]:
     """Export a disk/CPU-offloaded model by streaming tensors layer-by-layer to shard files.
@@ -336,6 +337,7 @@ def _export_transformers_checkpoint_streaming(
         max_shard_size: shard size limit, as bytes or a string such as ``"10GB"``.
         extra_state_dict: tensors the model itself never holds (e.g. MTP weights, which HF
             leaves orphaned) and which would otherwise be missing from the export.
+        model_type: the workflow's model type (:class:`~modelopt.torch.opt.SessionModelInfo`).
 
     Returns:
         ``(None, quant_config)``. No state dict is returned because none is ever
@@ -358,13 +360,13 @@ def _export_transformers_checkpoint_streaming(
 
     # --- Same model-level setup as _export_transformers_checkpoint ---
     dtype = _resolve_export_dtype(model, dtype)
-    _prepare_moe_inputs(model, dtype, is_modelopt_qlora)
+    _prepare_moe_inputs(model, dtype, is_modelopt_qlora, model_type=model_type)
 
-    requantize_resmooth_fused_llm_layers(model)
+    requantize_resmooth_fused_llm_layers(model, model_type=model_type)
 
     quant_config = get_quant_config(model, is_modelopt_qlora=is_modelopt_qlora)
 
-    _warn_on_unsynced_moe_gate_up(model)
+    _warn_on_unsynced_moe_gate_up(model, model_type=model_type)
 
     # --- Per-tensor constants ---
     kv_cache_max_bound = 448
@@ -429,7 +431,7 @@ def _export_transformers_checkpoint_streaming(
         model=model,
         dtype=dtype,
         is_modelopt_qlora=is_modelopt_qlora,
-        model_type=hf_model_type(model),
+        model_type=model_type,
     )
     seen_keys: set[str] = set()
 
@@ -551,9 +553,25 @@ def collect_export_tensors(
     All the gathers finish before this returns, so the caller can write or postprocess without
     stalling anyone. Returning a list rather than a generator is what guarantees that.
 
-    ``modelopt_session`` is the workflow's :class:`~modelopt.torch.opt.ModelOptSession`.
+    ``modelopt_session`` is the workflow's :class:`~modelopt.torch.opt.ModelOptSession`, whose facts
+    the packing uses rather than reading them off ``model``.
     """
     modelopt_session = ModelOptSession.resolve(modelopt_session, model)
+    assert modelopt_session.model is not None  # resolve refuses a session without one
+    return _collect_export_tensors(
+        model, dtype, is_modelopt_qlora, owner=owner, model_type=modelopt_session.model.model_type
+    )
+
+
+def _collect_export_tensors(
+    model: nn.Module,
+    dtype: torch.dtype,
+    is_modelopt_qlora: bool,
+    *,
+    owner: str,
+    model_type: str | None,
+) -> list[tuple[str, torch.Tensor]]:
+    """:func:`collect_export_tensors` with the workflow's model type."""
     # Deferred: modelopt.torch.quantization imports modelopt.torch.export, so importing the
     # per-model PTQ module at module scope here would risk an import cycle.
     from modelopt.torch.models.step3p5.modeling_ptq import _reconstruct_fused_moe_linear
@@ -574,7 +592,7 @@ def collect_export_tensors(
         model=model,
         dtype=dtype,
         is_modelopt_qlora=is_modelopt_qlora,
-        model_type=hf_model_type(model),
+        model_type=model_type,
     )
     owned: list[tuple[str, torch.Tensor]] = []
     seen_keys: set[str] = set()
@@ -621,6 +639,8 @@ def _export_fsdp2_checkpoint_streaming(
     export_dir: Path | str = ".",
     max_shard_size: int | str = "10GB",
     extra_state_dict: dict[str, torch.Tensor] | None = None,
+    *,
+    model_type: str | None,
     **kwargs: Any,
 ) -> tuple[None, dict[str, Any]]:
     """Export an FSDP2 model by writing each rank's own layers straight to its own files.
@@ -629,14 +649,17 @@ def _export_fsdp2_checkpoint_streaming(
     only its owner keeps and writes it, so a rank buffers its own share (~model / world) rather
     than the whole checkpoint. Rank 0 names the shards
     and writes the index at the end. Returns ``(None, quant_config)`` -- no state dict is built, and
-    the caller writes ``hf_quant_config.json``.
+    the caller writes ``hf_quant_config.json``. ``model_type`` is the workflow's model type
+    (:class:`~modelopt.torch.opt.SessionModelInfo`).
     """
     export_dir = Path(export_dir)
     my_rank, world = _dist.rank(), _dist.size()
 
     # Setup only -- no global packing pass. Each layer is packed below once it has been gathered,
     # so the packer always sees a whole weight exactly as a single-process export would.
-    dtype, tied_map, quant_config = _prepare_model_for_export(model, dtype, is_modelopt_qlora)
+    dtype, tied_map, quant_config = _prepare_model_for_export(
+        model, dtype, is_modelopt_qlora, model_type=model_type
+    )
 
     kv_cache_max_bound = 448
     kv_cache_format = _get_kv_cache_postprocess_config(quant_config["quantization"])
@@ -667,7 +690,9 @@ def _export_fsdp2_checkpoint_streaming(
 
     # Every gather is done before this returns, so no rank waits on any other below: all ranks
     # postprocess and write their own share at the same time, and a slow writer delays nobody.
-    owned = collect_export_tensors(model, dtype, is_modelopt_qlora, owner="share")
+    owned = _collect_export_tensors(
+        model, dtype, is_modelopt_qlora, owner="share", model_type=model_type
+    )
     for full_key, tensor in owned:
         if full_key in seen_keys:
             continue

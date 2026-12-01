@@ -36,7 +36,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from modelopt import env
-from modelopt.torch.models import hf_model_type, is_moe
+from modelopt.torch.models import is_moe
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
     copy_non_model_files,
     copy_off_index_safetensors,
@@ -84,7 +84,7 @@ except ImportError:  # transformers without the layer type renames has nothing t
 
 from modelopt.torch.opt.conversion import ModeloptStateManager, modelopt_state
 from modelopt.torch.opt.plugins.huggingface import _MODELOPT_STATE_SAVE_NAME
-from modelopt.torch.opt.session import ModelOptSession
+from modelopt.torch.opt.session import ModelOptSession, SessionModelInfo
 from modelopt.torch.quantization import set_quantizer_by_cfg_context
 from modelopt.torch.quantization.algorithms import (
     _linear_attn_ba_group_key,
@@ -508,16 +508,18 @@ def _fusion_update_context(model: nn.Module, modules: list[nn.Module], names=Non
     return fsdp2_aware_weight_update(model, modules, names=names)
 
 
-def _llm_dummy_forward(model: torch.nn.Module) -> None:
-    """Run a dummy forward that reaches every fusable linear of an LLM or VLM language model."""
-    model_hf_type = hf_model_type(model)
+def _llm_dummy_forward(model: torch.nn.Module, *, model_type: str | None) -> None:
+    """Run a dummy forward that reaches every fusable linear of an LLM or VLM language model.
+
+    ``model_type`` is the workflow's model type (:class:`~modelopt.torch.opt.SessionModelInfo`).
+    """
     fake_input = torch.ones([1, 2], dtype=torch.long).to(model.device)
     decoder_fake_input = fake_input
 
     # Check if this is a VL model that needs special input handling
     is_vl_model = is_multimodal_model(model)
 
-    if model_hf_type == "whisper":
+    if model_type == "whisper":
         # For Whisper models, we need to pass a fake input with the specific sequence length
         from transformers import AutoFeatureExtractor
 
@@ -561,10 +563,12 @@ def _llm_dummy_forward(model: torch.nn.Module) -> None:
         model(fake_input)
 
 
-def requantize_resmooth_fused_llm_layers(model: torch.nn.Module):
-    """Group modules that take the same input and register shared parameters in module."""
+def requantize_resmooth_fused_llm_layers(model: torch.nn.Module, *, model_type: str | None):
+    """Group modules that take the same input and register shared parameters in module.
+
+    ``model_type`` is the workflow's model type (:class:`~modelopt.torch.opt.SessionModelInfo`).
+    """
     quantization_format = get_quantization_format(model)
-    model_hf_type = hf_model_type(model)
     module_names = set()
     # Built once: every fusion below resolves module names through it.
     names = module_name_maps(model)
@@ -575,25 +579,25 @@ def requantize_resmooth_fused_llm_layers(model: torch.nn.Module):
     #    the later gate up fusion.
     # Fuse pre_quant_scale to the linear weights if possible
     if quantization_format is not None and "nvfp4_awq" in quantization_format.lower():
-        fuse_prequant_to_linear(model, model_type=model_hf_type)
+        fuse_prequant_to_linear(model, model_type=model_type)
 
     # Pre-process MoE experts
     for name, module in model.named_modules():
         module_names.add(name)
 
         # For MoE models update pre_quant_scale to average pre_quant_scale amongst experts
-        if is_moe(module, model_hf_type) and (
+        if is_moe(module, model_type) and (
             quantization_format is not QUANTIZATION_NONE
             and ("awq" in quantization_format or quantization_format == QUANTIZATION_NVFP4_SVDQUANT)
         ):
             # update_experts_avg_prequant_scale(module)
-            grouped_experts = get_experts_list(module, model_hf_type)
+            grouped_experts = get_experts_list(module, model_type)
             for modules in grouped_experts:
                 with _fusion_update_context(model, modules, names):
                     preprocess_linear_fusion(modules, resmooth_only=True)
 
     input_to_linear, output_to_layernorm = collect_shared_input_modules(
-        model, lambda: _llm_dummy_forward(model), collect_layernorms=True
+        model, lambda: _llm_dummy_forward(model, model_type=model_type), collect_layernorms=True
     )
 
     fused_linears = _fuse_shared_input_modules(
@@ -948,23 +952,22 @@ def _prepare_moe_inputs(
     model: nn.Module,
     dtype: torch.dtype,
     is_modelopt_qlora: bool,
-    model_type: str | None = None,
+    *,
+    model_type: str | None,
 ) -> None:
     """Handle input quantizers of experts that are not calibrated.
 
     Each MoE block is dispatched by its experts container to the matching preparation
     handler.
 
-    ``model_type`` is the root model's HF model type. Callers that pass a sub-tree
-    rather than the root model (layerwise export passes one decoder layer) must supply
-    it, since a decoder layer carries no reliable ``config.model_type`` of its own and
-    the expert-naming lookup would otherwise fail to resolve.
+    ``model_type`` is the workflow's model type (:class:`~modelopt.torch.opt.SessionModelInfo`),
+    which also holds for a sub-tree such as the one decoder layer the layerwise export passes.
     """
     prepare_ctx = ExportContext(
         model=model,
         dtype=dtype,
         is_modelopt_qlora=is_modelopt_qlora,
-        model_type=model_type if model_type is not None else hf_model_type(model),
+        model_type=model_type,
     )
     for name, sub_module in model.named_modules():
         if is_moe(sub_module, prepare_ctx.model_type) and hasattr(sub_module, "experts"):
@@ -978,13 +981,13 @@ def _prepare_moe_inputs(
             handler(name, sub_module, prepare_ctx)
 
 
-def _warn_on_unsynced_moe_gate_up(model: nn.Module) -> None:
+def _warn_on_unsynced_moe_gate_up(model: nn.Module, *, model_type: str | None) -> None:
     """Safety net for gate/up weight quantizer amaxes that resmoothing did not reach.
 
     ``requantize_resmooth_fused_llm_layers`` can miss experts that the dummy forward
     never activated, or that use non-standard expert naming.
     """
-    synced = sync_moe_gate_up_amax(model)
+    synced = sync_moe_gate_up_amax(model, model_type)
     if synced:
         warnings.warn(
             f"Found {synced} MoE expert gate/up projection pair(s) with mismatched "
@@ -999,6 +1002,8 @@ def _process_quantized_modules(
     dtype: torch.dtype,
     is_modelopt_qlora: bool = False,
     keep_fused_experts: bool = False,
+    *,
+    model_type: str | None,
 ) -> None:
     """Process all quantized modules in model, export weights in-place.
 
@@ -1010,6 +1015,7 @@ def _process_quantized_modules(
         dtype: The data type for weight conversion.
         is_modelopt_qlora: Whether the model is a modelopt-trained QLoRA model.
             If True, modules with base_layer attribute are skipped.
+        model_type: The workflow's model type (:class:`~modelopt.torch.opt.SessionModelInfo`).
     """
     # No per-module dedup cache: tied duplicates are dropped by name in postprocess_state_dict.
     # The handlers pack whatever weight they are handed, and nothing here materializes a shard --
@@ -1026,7 +1032,7 @@ def _process_quantized_modules(
         model=model,
         dtype=dtype,
         is_modelopt_qlora=is_modelopt_qlora,
-        model_type=hf_model_type(model),
+        model_type=model_type,
         keep_fused_experts=keep_fused_experts,
     )
 
@@ -1038,21 +1044,21 @@ def _process_quantized_modules(
             _dispatch_export_handler(name, sub_module, ctx)
 
 
-def _prepare_model_for_export(model, dtype, is_modelopt_qlora):
+def _prepare_model_for_export(model, dtype, is_modelopt_qlora, *, model_type: str | None):
     """Run the shared export setup. Packing the weights is a separate step.
 
     Both export paths call this so they cannot drift. Returns the dtype, the tied-weight map and
-    the quant config.
+    the quant config. ``model_type`` is the workflow's (:class:`~modelopt.torch.opt.SessionModelInfo`).
     """
     dtype = _resolve_export_dtype(model, dtype)
     # One tied-weight map for the whole export (amax sync + final dedup in postprocess_state_dict).
     # Sourced from HF's name-based all_tied_weights_keys, so it is correct even under FSDP/offload.
     tied_map = TiedWeightMap(model)
-    _prepare_moe_inputs(model, dtype, is_modelopt_qlora)
+    _prepare_moe_inputs(model, dtype, is_modelopt_qlora, model_type=model_type)
 
     # Resmooth and requantize fused layers
     # TODO: Handle mixed precision
-    requantize_resmooth_fused_llm_layers(model)
+    requantize_resmooth_fused_llm_layers(model, model_type=model_type)
 
     # Offloaded models need their weights materialized layer-by-layer, which this
     # whole-state-dict path cannot do; export_hf_checkpoint() streams them instead.
@@ -1072,7 +1078,7 @@ def _prepare_model_for_export(model, dtype, is_modelopt_qlora):
 
     quant_config = get_quant_config(model, is_modelopt_qlora=is_modelopt_qlora)
 
-    _warn_on_unsynced_moe_gate_up(model)
+    _warn_on_unsynced_moe_gate_up(model, model_type=model_type)
 
     # Merge per-side input_quantizer amaxes BEFORE export, so the retained tied weight's single
     # input_scale covers every side's activation range (else the dropped side clips at inference).
@@ -1087,20 +1093,30 @@ def _prepare_model_for_export(model, dtype, is_modelopt_qlora):
 
 
 def pack_quantized_weights(
-    model, dtype, is_modelopt_qlora: bool = False, keep_fused_experts: bool = False
+    model,
+    dtype,
+    is_modelopt_qlora: bool = False,
+    keep_fused_experts: bool = False,
+    *,
+    model_type: str | None,
 ) -> None:
     """Quantize every module's weight in place, then rebuild the fused MoE linears.
 
     ``keep_fused_experts`` is for the no-gather distributed FSDP2 export: it leaves MoE experts
     fused and sharded through the fold, so each rank materializes only its LOCAL experts instead
-    of all N on every rank. The per-expert split happens later, in the writer.
+    of all N on every rank. The per-expert split happens later, in the writer. ``model_type`` is
+    the workflow's model type (:class:`~modelopt.torch.opt.SessionModelInfo`).
     """
     # Deferred: modelopt.torch.quantization imports modelopt.torch.export, so importing the
     # per-model PTQ module at module scope here would risk an import cycle.
     from modelopt.torch.models.step3p5.modeling_ptq import _reconstruct_fused_moe_linear
 
     _process_quantized_modules(
-        model, dtype, is_modelopt_qlora, keep_fused_experts=keep_fused_experts
+        model,
+        dtype,
+        is_modelopt_qlora,
+        keep_fused_experts=keep_fused_experts,
+        model_type=model_type,
     )
     _reconstruct_fused_moe_linear(model)
 
@@ -1120,7 +1136,11 @@ def _hf_shard_flags(model: nn.Module) -> tuple[bool, bool]:
 
 
 def _process_hf_model_for_export(
-    model: nn.Module, dtype: torch.dtype | None = None, is_modelopt_qlora: bool = False
+    model: nn.Module,
+    dtype: torch.dtype | None = None,
+    is_modelopt_qlora: bool = False,
+    *,
+    model_type: str | None,
 ) -> dict[str, Any]:
     """Fold a quantized HF model's quantizers into its weights in place; return its quant config.
 
@@ -1130,10 +1150,14 @@ def _process_hf_model_for_export(
     there the fused MoE experts stay fused, since each rank folds only its local shard, and the
     writer then splits each rank's experts into per-expert tensors.
     """
-    dtype, _, quant_config = _prepare_model_for_export(model, dtype, is_modelopt_qlora)
+    dtype, _, quant_config = _prepare_model_for_export(
+        model, dtype, is_modelopt_qlora, model_type=model_type
+    )
     # Only the no-gather writer calls this, and only for a sharded model, so the experts stay fused
     # without reading the plan a second time.
-    pack_quantized_weights(model, dtype, is_modelopt_qlora, keep_fused_experts=True)
+    pack_quantized_weights(
+        model, dtype, is_modelopt_qlora, keep_fused_experts=True, model_type=model_type
+    )
     return quant_config
 
 
@@ -1154,6 +1178,8 @@ def _export_transformers_checkpoint(
     model: nn.Module,
     dtype: torch.dtype | None = None,
     is_modelopt_qlora: bool = False,
+    *,
+    model_type: str | None,
     **kwargs,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Exports the torch model to the packed checkpoint with original HF naming.
@@ -1174,6 +1200,7 @@ def _export_transformers_checkpoint(
     Args:
         model: the full torch model to export. The actual quantized model may be a submodule.
         dtype: the weights data type to export the unquantized layers or the default model data type if None.
+        model_type: the workflow's model type (:class:`~modelopt.torch.opt.SessionModelInfo`).
 
     Returns:
         post_state_dict: Dict containing quantized weights. Under FSDP2 this is populated on
@@ -1183,20 +1210,24 @@ def _export_transformers_checkpoint(
     Raises:
         NotImplementedError: if the model has accelerate offload hooks.
     """
-    dtype, tied_map, quant_config = _prepare_model_for_export(model, dtype, is_modelopt_qlora)
+    dtype, tied_map, quant_config = _prepare_model_for_export(
+        model, dtype, is_modelopt_qlora, model_type=model_type
+    )
 
     if is_fsdp2_model(model):
         # Imported here rather than at module scope: the streaming exporter imports the
         # shared prep helpers from this module, so a top-level import would be circular.
-        from .unified_export_hf_streaming import collect_export_tensors
+        from .unified_export_hf_streaming import _collect_export_tensors
 
         # Packs each unit once it has been gathered, and keeps every unit on rank 0 -- which
         # therefore holds the whole model, so this needs the checkpoint to fit in host RAM.
         quantized_state_dict = dict(
-            collect_export_tensors(model, dtype, is_modelopt_qlora, owner="rank0")
+            _collect_export_tensors(
+                model, dtype, is_modelopt_qlora, owner="rank0", model_type=model_type
+            )
         )
     else:
-        pack_quantized_weights(model, dtype, is_modelopt_qlora)
+        pack_quantized_weights(model, dtype, is_modelopt_qlora, model_type=model_type)
         quantized_state_dict = model.state_dict()
 
     # We define kv cache scale as amax / 448 for both FP8 and NVFP4 KV cache quantization.
@@ -1359,6 +1390,8 @@ def _export_diffusers_checkpoint(
     max_shard_size: int | str = "10GB",
     export_attention_quantizers: bool | None = None,
     save_modelopt_state: bool = False,
+    *,
+    model_info: SessionModelInfo,
     **kwargs,
 ) -> None:
     """Internal: Export diffusion(-like) model/pipeline checkpoint.
@@ -1381,6 +1414,8 @@ def _export_diffusers_checkpoint(
             None preserves these keys for FLUX.1 and omits them for other diffusion
             components. Transformers components always retain them for KV-cache scales.
         save_modelopt_state: Whether to save ModelOpt state with HF checkpointing enabled.
+        model_info: The workflow's model (:class:`~modelopt.torch.opt.SessionModelInfo`): ``pipe``,
+            whose components each have their own, or the one component exported.
         **kwargs: Runtime-specific post-processing options forwarded to
             :func:`_postprocess_safetensors`. See its docstring for details.
     """
@@ -1481,7 +1516,13 @@ def _export_diffusers_checkpoint(
                 )
 
             # Process quantized modules (convert weights, register scales)
-            _process_quantized_modules(component, component_dtype, is_modelopt_qlora=False)
+            component_info = model_info.components.get(component_name, model_info)
+            _process_quantized_modules(
+                component,
+                component_dtype,
+                is_modelopt_qlora=False,
+                model_type=component_info.model_type,
+            )
 
             # Promote quantizer-owned tensors (AWQ pre_quant_scale and SVDQuant
             # LoRA factors) onto the module so they survive
@@ -1757,7 +1798,8 @@ def export_speculative_decoding(
 ) -> None:
     """Export speculative decoding HuggingFace model checkpoint.
 
-    ``modelopt_session`` is the workflow's :class:`~modelopt.torch.opt.ModelOptSession`.
+    ``modelopt_session`` is the workflow's :class:`~modelopt.torch.opt.ModelOptSession`, whose facts
+    the export uses rather than reading them off ``model``.
     """
     modelopt_session = ModelOptSession.resolve(modelopt_session, model)
     assert has_spec_opt(model), "Model is not optimized for speculative decoding."
@@ -2195,7 +2237,8 @@ def export_hf_checkpoint(
             to export. If None, all components are exported.
         extra_state_dict: Extra state dictionary to add to the exported model.
         max_shard_size: Maximum size of each safetensors shard file. Defaults to "10GB".
-        modelopt_session: The workflow's :class:`~modelopt.torch.opt.ModelOptSession`.
+        modelopt_session: The workflow's :class:`~modelopt.torch.opt.ModelOptSession`, whose facts
+            the export uses rather than reading them off ``model``.
         **kwargs: Runtime-specific post-processing options forwarded to
             :func:`_postprocess_safetensors` for diffusion model exports.
             See its docstring for supported keys. Diffusion exports also accept
@@ -2206,6 +2249,8 @@ def export_hf_checkpoint(
             Transformers components always retain them for KV-cache scales.
     """
     modelopt_session = ModelOptSession.resolve(modelopt_session, model)
+    model_info = modelopt_session.model
+    assert model_info is not None  # resolve refuses a session that describes no model
     # Weights the model never loaded (MTP head, auxiliary tower, ...) are copied straight from the
     # source so the exported checkpoint is the complete model. Merged here, ahead of the path
     # dispatch, so the gather and no-gather writers behave identically. An explicit extra_state_dict
@@ -2312,6 +2357,7 @@ def export_hf_checkpoint(
             components,
             max_shard_size,
             save_modelopt_state=save_modelopt_state,
+            model_info=model_info,
             **kwargs,
         )
         return
@@ -2360,6 +2406,7 @@ def export_hf_checkpoint(
                 export_dir=export_dir,
                 max_shard_size=max_shard_size,
                 extra_state_dict=extra_state_dict,
+                model_type=model_info.model_type,
                 **kwargs,
             )
             if getattr(model, "hf_quantizer", None) is not None:
@@ -2381,7 +2428,7 @@ def export_hf_checkpoint(
             # Folds in place; the model is sharded here, so the MoE experts stay fused and each rank
             # folds only its local experts. The writer then splits each rank's experts into
             # per-expert tensors.
-            hf_quant_config = _process_together(model, dtype, _qlora)
+            hf_quant_config = _process_together(model, dtype, _qlora, model_info.model_type)
             if getattr(model, "hf_quantizer", None) is not None:
                 model.hf_quantizer = None
             reverted = distributed_save_hf_checkpoint(
@@ -2416,6 +2463,7 @@ def export_hf_checkpoint(
                 export_dir=export_dir,
                 max_shard_size=max_shard_size,
                 extra_state_dict=extra_state_dict,
+                model_type=model_info.model_type,
                 **kwargs,
             )
             if getattr(model, "hf_quantizer", None) is not None:
@@ -2426,7 +2474,7 @@ def export_hf_checkpoint(
                 hf_quant_config = _revert_quant_config_names_best_effort(model, hf_quant_config)
         else:
             post_state_dict, hf_quant_config = _export_transformers_checkpoint(
-                model, dtype, **kwargs
+                model, dtype, model_type=model_info.model_type, **kwargs
             )
 
             # Remove hf_quantizer from model so post_state_dict can be exported.
@@ -2576,7 +2624,7 @@ def _agree_on_fused_expert_quantization(model: nn.Module) -> None:
 
 
 def _process_together(
-    model: nn.Module, dtype: torch.dtype | None, is_modelopt_qlora: bool
+    model: nn.Module, dtype: torch.dtype | None, is_modelopt_qlora: bool, model_type: str | None
 ) -> dict[str, Any]:
     """:func:`_process_hf_model_for_export` on every rank, raising on all of them if any failed.
 
@@ -2587,7 +2635,9 @@ def _process_together(
     quant_config: list[dict[str, Any]] = []
 
     def processed() -> bool:
-        quant_config.append(_process_hf_model_for_export(model, dtype, is_modelopt_qlora))
+        quant_config.append(
+            _process_hf_model_for_export(model, dtype, is_modelopt_qlora, model_type=model_type)
+        )
         return True
 
     all_reduce("export processed", processed, all)

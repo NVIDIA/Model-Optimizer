@@ -19,8 +19,6 @@ import importlib
 from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
-from .specs import hf_model_type
-
 if TYPE_CHECKING:
     from modelopt.torch.opt.session import ModelOptSession
 
@@ -115,12 +113,10 @@ def prepare_model_for_calibration(
 ) -> None:
     """Run the optional model-specific hook that augments the default calibration forward.
 
-    ``modelopt_session`` is the workflow's :class:`~modelopt.torch.opt.ModelOptSession`.
+    The hook is the one of the workflow's model type, from ``modelopt_session``
+    (:class:`~modelopt.torch.opt.ModelOptSession`), or read off ``model`` when none is given.
     """
-    _resolve(modelopt_session, model)
-    hook = _get_hook(
-        getattr(getattr(model, "config", None), "model_type", None), "prepare_for_calibration"
-    )
+    hook = _get_hook(_model_type(model, modelopt_session), "prepare_for_calibration")
     if hook is not None:
         hook(model)
 
@@ -130,21 +126,23 @@ def forward_calibration_batch(
 ) -> bool:
     """Run one calibration batch through the model plugin's own forward.
 
+    The forward is the one of the workflow's model type, from ``modelopt_session``
+    (:class:`~modelopt.torch.opt.ModelOptSession`), or read off ``model`` when none is given.
     Returns False when the model has no such forward, or its plugin declines this model: the
-    caller then runs the model's plain forward. ``modelopt_session`` is the workflow's
-    :class:`~modelopt.torch.opt.ModelOptSession`.
+    caller then runs the model's plain forward.
     """
-    _resolve(modelopt_session, model)
-    hook = _get_hook(hf_model_type(model), "forward_calibration_batch")
+    hook = _get_hook(_model_type(model, modelopt_session), "forward_calibration_batch")
     return hook is not None and hook(model, batch)
 
 
-def _resolve(modelopt_session: "ModelOptSession | None", model) -> "ModelOptSession":
-    """The workflow's session, as a public hook's first step resolves it."""
+def _model_type(model, modelopt_session: "ModelOptSession | None") -> str | None:
+    """The workflow's model type: a public hook's first step."""
     # Deferred: modelopt.torch.opt imports far more than these hooks need.
     from modelopt.torch.opt.session import ModelOptSession
 
-    return ModelOptSession.resolve(modelopt_session, model)
+    model_info = ModelOptSession.resolve(modelopt_session, model).model
+    assert model_info is not None  # resolve refuses a session without one
+    return model_info.model_type
 
 
 def load_calibration_processor(model_type, checkpoint_path: str, trust_remote_code: bool):

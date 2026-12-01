@@ -54,7 +54,7 @@ from modelopt.torch.export.quant_utils import (
     process_layer_quant_config,
 )
 from modelopt.torch.export.unified_export_hf import _prepare_moe_inputs
-from modelopt.torch.models import is_moe
+from modelopt.torch.models import hf_model_type, is_moe
 from modelopt.torch.opt.conversion import ApplyModeError
 from modelopt.torch.quantization.algorithms import _AutoQuantizeBaseSearcher
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
@@ -509,7 +509,9 @@ class TestQuantFusedExperts:
         assert is_moe(model.moe)
 
         with pytest.raises(NotImplementedError):
-            _prepare_moe_inputs(model, torch.float16, is_modelopt_qlora=False)
+            _prepare_moe_inputs(
+                model, torch.float16, is_modelopt_qlora=False, model_type=hf_model_type(model)
+            )
 
     def test_a_state_saved_with_transposed_experts_quantized_no_longer_restores(self):
         """An earlier release quantized such a container, wrongly. Restoring that state now finds its

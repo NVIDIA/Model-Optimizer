@@ -69,6 +69,7 @@ from modelopt.torch.export.unified_export_hf import (
     _process_quantized_modules,
     export_hf_checkpoint,
 )
+from modelopt.torch.models import hf_model_type
 from modelopt.torch.utils.distributed import DistributionPlan, ParallelState, set_distribution_plan
 from modelopt.torch.utils.plugins.model_load_utils import _record_ep_replicas
 
@@ -503,7 +504,7 @@ def _quantize_with_reference(model, quant_cfg):
     batch = torch.randint(0, model.config.vocab_size, (2, 8))
     mtq.quantize(model, quant_cfg, lambda m: m(batch))
     ref = copy.deepcopy(model)
-    want, _ = _export_transformers_checkpoint(ref, torch.bfloat16)
+    want, _ = _export_transformers_checkpoint(ref, torch.bfloat16, model_type=hf_model_type(ref))
     want = revert_weight_conversion_quant_aware(ref, dict(want))
     assert any(v.dtype in (torch.float8_e4m3fn, torch.uint8) for v in want.values())
     return want
@@ -1206,7 +1207,7 @@ def test_packing_an_fsdp2_model_outside_the_no_gather_writer_is_refused(
     model = _fsdp2_shard(_load(_save(_llama_config(), tmp_path / "src")), gloo_world_of_one)
 
     with pytest.raises(RuntimeError, match="cannot pack an FSDP2-sharded model"):
-        _process_quantized_modules(model, torch.bfloat16)
+        _process_quantized_modules(model, torch.bfloat16, model_type=hf_model_type(model))
 
 
 def test_nogather_export_saves_modelopt_state(gloo_world_of_one, tmp_path):
