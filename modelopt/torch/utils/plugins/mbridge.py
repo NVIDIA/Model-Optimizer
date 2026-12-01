@@ -270,19 +270,22 @@ def _checkpoint_keys(checkpoint_path: str) -> list[str]:
     return list(FileSystemReader(checkpoint_path).read_metadata().state_dict_metadata)
 
 
-def _resolved_checkpoint_keys(megatron_path: str) -> tuple[str, list[str]]:
-    """The checkpoint at ``megatron_path`` (its latest ``iter_*``, unless one) and its keys.
+_GROUPED_EXPERTS = re.compile(r"experts\.linear_fc[12]\.weight\d")
 
-    Agreed on: a rank that resolves another checkpoint, or fails, makes every rank raise, so none
-    waits in a later collective.
+
+def _checkpoint_holds(model, megatron_path: str) -> tuple[str, tuple[bool, bool, bool, bool]]:
+    """The checkpoint at ``megatron_path`` (its latest ``iter_*``, unless one), and what it holds.
+
+    That is, whether it holds ``model``'s language model only, grouped experts, sequential experts
+    and quantizer tensors. Agreed on: a rank that resolves another checkpoint, reads other keys there
+    (e.g. another node's local copy), or fails, makes every rank raise, so none takes another branch
+    or waits in a later collective.
     """
 
-    def alike(paths: list[str]) -> str:
-        if len(set(paths)) > 1:
-            raise ValueError(
-                f"Ranks resolve {megatron_path} to different checkpoints {set(paths)}."
-            )
-        return paths[0]
+    def alike(found: list) -> Any:
+        if len(set(found)) > 1:
+            raise ValueError(f"Ranks see {megatron_path} as different checkpoints {set(found)}.")
+        return found[0]
 
     # E.g. one rank resolving a newer iteration as it's published.
     checkpoint_path = dist.all_reduce(
@@ -290,8 +293,17 @@ def _resolved_checkpoint_keys(megatron_path: str) -> tuple[str, list[str]]:
         lambda: _get_modelopt_checkpoint_path(megatron_path),
         combine=alike,
     )
-    with dist.fail_together(f"Which modules {checkpoint_path} holds"):
-        return checkpoint_path, _checkpoint_keys(checkpoint_path)
+
+    def holds() -> tuple[bool, bool, bool, bool]:
+        keys = _checkpoint_keys(checkpoint_path)
+        return (
+            _language_model_only(model, keys),
+            any(_GROUPED_EXPERTS.search(key) for key in keys),
+            any(".local_experts." in key for key in keys),
+            any("_quantizer." in key for key in keys),
+        )
+
+    return checkpoint_path, dist.all_reduce(f"What {checkpoint_path} holds", holds, combine=alike)
 
 
 def _language_model_only(model: list[MegatronModule], checkpoint_keys: list[str]) -> bool:
@@ -333,7 +345,7 @@ def read_megatron_checkpoint_layout(
             f"{path} is no checkpoint directory: pass the exact checkpoint the load takes (e.g. its "
             "iter_* directory), or its root with ckpt_step."
         )
-    if _language_model_only(model, _resolved_checkpoint_keys(path)[1]):
+    if _checkpoint_holds(model, path)[1][0]:
         model = [get_language_model(m)[0] for m in unwrap_model(model)]
     _read_checkpoint_layout(unwrap_model(model), path, prefix="")
 
@@ -357,20 +369,19 @@ def load_modelopt_megatron_checkpoint(
     """
     _refuse_partly_restored(unwrap_model(model))
     # _load_model_weights_from_checkpoint does not resolve the latest iter_* directory, so resolve it explicitly
-    checkpoint_path, checkpoint_keys = _resolved_checkpoint_keys(megatron_path)
-    if _language_model_only(model, checkpoint_keys):
+    checkpoint_path, (language_model_only, ckpt_grouped, ckpt_sequential, ckpt_quantized) = (
+        _checkpoint_holds(model, megatron_path)
+    )
+    if language_model_only:
         print_rank_0("Language-model-only checkpoint: loading into the VLM's `.language_model`.")
         model = [get_language_model(m)[0] for m in unwrap_model(model)]
 
     # The expert layout is baked into the checkpoint and the two layouts use different key names,
     # so a model built with the other one would load its experts as random init: the load is
     # non-strict. Fires only when the layout is positively identified, so unknown naming is silent.
-    grouped_re = re.compile(r"experts\.linear_fc[12]\.weight\d")
-    ckpt_grouped = any(grouped_re.search(key) for key in checkpoint_keys)
-    ckpt_sequential = any(".local_experts." in key for key in checkpoint_keys)
     param_names = [name for m in unwrap_model(model) for name, _ in m.named_parameters()]
     model_has_experts = any(".experts." in name for name in param_names)
-    model_grouped = any(grouped_re.search(name) for name in param_names)
+    model_grouped = any(_GROUPED_EXPERTS.search(name) for name in param_names)
     if torch.distributed.is_initialized():
         # checkpoint_keys is global but named_parameters() is this PP stage only, so a stage
         # holding no MoE layer would otherwise raise on its own and hang the ranks that do not.
@@ -412,7 +423,7 @@ def load_modelopt_megatron_checkpoint(
             combine=alike,
         ):
             load_modelopt_state(model, checkpoint_path)
-        elif any("_quantizer." in key for key in checkpoint_keys):
+        elif ckpt_quantized:
             # The quantizers cannot be rebuilt without the state, and the loader ignores the
             # leftover amax tensors, so the model would silently load unquantized.
             raise RuntimeError(

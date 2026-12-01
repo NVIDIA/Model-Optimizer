@@ -2100,7 +2100,8 @@ def _test_swiglu_weight_quantizer_tp_reshard(
         assert mlps and not any(m.linear_fc1._legacy_swiglu_quantizer_state for m in mlps)
         # So is a read whose checkpoint keys one rank can't read, or a load with no model chunk on
         # one rank: every rank raises before the checkpoint load.
-        # Or that resolves to another checkpoint there (e.g. an iteration published meanwhile).
+        # Or that resolves to another checkpoint there (e.g. an iteration published meanwhile), or
+        # reads other keys at the same one (e.g. another node's local copy, here none).
         for read in (read_megatron_checkpoint_layout, load_weights):
             for name, mock, error in (
                 ("_checkpoint_keys", {"side_effect": OSError("unreadable")}, "unreadable"),
@@ -2109,6 +2110,7 @@ def _test_swiglu_weight_quantizer_tp_reshard(
                     {"return_value": str(resaved_here)},
                     "different checkpoints",
                 ),
+                ("_checkpoint_keys", {"return_value": []}, "different checkpoints"),
             ):
                 with (
                     patch.object(loader, name, **mock) if rank == 0 else nullcontext(),
@@ -2466,6 +2468,34 @@ def _test_swiglu_rows_into_a_per_tensor_target(tmp_path, rank, size):
     ):
         restore_sharded_modelopt_state([per_row], tmp_path)
     assert all(fc1._legacy_swiglu_quantizer_state is True for fc1 in fc1s)
+    # So is a fresh restore's state without the entry of a leaf the checkpoint saves (here the second
+    # of two per-row leaves alike in shape, FP8 then INT8), which it'd rebuild from the first's.
+    two_leaves = copy.deepcopy(FP8_PC)
+    weight = next(
+        e for e in two_leaves["quant_cfg"] if e.get("quantizer_name") == "*weight_quantizer"
+    )
+    weight["cfg"] = [{**weight["cfg"], "axis": 0}, {"num_bits": 8, "axis": 0}]
+    sequential = tmp_path / "two_leaves"
+    with _saving_swiglu_rows():
+        _save(sequential, quantized(two_leaves))
+    fetch = mcore_dist_checkpointing._load_extra_state
+
+    def fetch_without_leaf(*args, **kwargs):
+        shards, states = fetch(*args, **kwargs)
+        for key in [k for k in states if k.endswith("linear_fc1._extra_state")]:
+            state = decode(states[key].detach().cpu().numpy().tobytes())
+            del state["modelopt_quantizer_state"]["weight_quantizer.1"]
+            buffer = io.BytesIO()
+            torch.save(state, buffer)
+            states[key] = torch.frombuffer(bytearray(buffer.getvalue()), dtype=torch.uint8)
+        return shards, states
+
+    fresh = _gpt_model_provider(tp_size=size, hidden_size=512, activation_func="swiglu")
+    with (
+        patch.object(mcore_dist_checkpointing, "_load_extra_state", fetch_without_leaf),
+        pytest.raises(ValueError, match="records no shape"),
+    ):
+        restore_sharded_modelopt_state([fresh], sequential)
     # Gate and up rows saved for a linear_fc1 whose extra state isn't ModelOpt's on any replica (so
     # no layout is read for it): its load would plan its own keys, so it's rejected too.
     te_state = pickle.dumps({"recipe": SimpleNamespace(), "extra_fp8_variables": {}})

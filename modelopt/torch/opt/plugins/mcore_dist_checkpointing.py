@@ -224,9 +224,20 @@ def _load_extra_state_from_sharded_checkpoint(
                 if isinstance(apply_layout, Exception):
                     raise apply_layout
             read = {id(module): layout for _, module, layout in deferred}
-            _check_saved_tensors(
-                model, shards, _saved_quantizer_tensors(checkpoint_name), layouts=read
-            )
+            saved = _saved_quantizer_tensors(checkpoint_name)
+            # The checks a converted model's layout read makes too (e.g. a recorded shape for each
+            # tensor saved under a module, whose state could rebuild that buffer from another's).
+            for name, module in model.named_modules():
+                check = getattr(module, "modelopt_read_checkpoint_layout", None)
+                shard = shards.get(f"{name}._extra_state")
+                if callable(check) and shard is not None:
+                    state = _decoded_extra_state(
+                        extra_state_dict_no_prefix.get(f"{name}._extra_state")
+                    )
+                    if state is not None:
+                        start = shard.key[: -len("_extra_state")]
+                        check(state, check_only=True, saved=saved.get(start, {}))
+            _check_saved_tensors(model, shards, saved, layouts=read)
             # What each module rebuilt from its saved metadata (its buffers, and how each per-row
             # one is shaped and sharded) and the layout it read, for _agree_layouts; also a module
             # whose state this rank lacks, so its peers that read one disagree.
@@ -404,6 +415,17 @@ def _checkpoint_name(name: str) -> str:
     return re.sub(r"\.to_wrap(?=\.|$)", "", name)
 
 
+def _decoded_extra_state(state) -> dict | None:
+    """ModelOpt's saved extra state ``state``, decoded; None for none, or Transformer Engine's.
+
+    Transformer Engine pickles its FP8 metadata (a pickle starts with byte 0x80), e.g. for a module
+    ModelOpt didn't convert: no layout to read. ModelOpt saves its own with torch.save (a zip);
+    anything else can't be decoded and raises.
+    """
+    payload = state.detach().cpu().numpy().tobytes() if isinstance(state, torch.Tensor) else b""
+    return safe_load(payload) if payload and not payload.startswith(b"\x80") else None
+
+
 def _read_checkpoint_layout(
     models: list[torch.nn.Module], checkpoint_name: str | Path, prefix: str
 ):
@@ -431,18 +453,9 @@ def _read_checkpoint_layout(
                     continue
                 # Reported even with no layout to read, so peers that read one disagree with it.
                 layouts[_checkpoint_object(shards[key])] = None
-                state = extra_state_dict.get(key)
-                payload = (
-                    state.detach().cpu().numpy().tobytes()
-                    if isinstance(state, torch.Tensor)
-                    else b""
-                )
-                # Transformer Engine pickles its FP8 metadata (a pickle starts with b"\x80"), e.g.
-                # for a module ModelOpt didn't convert: no layout to read. ModelOpt saves its own
-                # with torch.save (a zip); anything else can't be decoded and raises on every rank.
-                if not payload or payload.startswith(b"\x80"):
+                state = _decoded_extra_state(extra_state_dict.get(key))
+                if state is None:
                     continue
-                state = safe_load(payload)
                 start = shards[key].key[: -len("_extra_state")]
                 layout = read_layout(state, check_only=True, saved=saved.get(start, {}))
                 read[id(module)] = layout
