@@ -125,9 +125,14 @@ def test_qad(tmp_path: Path, num_gpus, create_student, lora_rank, full_rank):
         ["torchrun", f"--nproc_per_node={tp_size}", "quantize.py", "--skip_generate"]
         + (["--output_qdq_weight"] if full_rank else []),
         hf_model_name_or_path=hf_model_path,
-        recipe="general/ptq/nvfp4_default-kv_fp8"
+        recipe=None
+        if is_vlm
+        else "general/ptq/nvfp4_default-kv_fp8"
         if lora_rank
         else "general/ptq/fp8_default-kv_fp8",
+        # The VLM quantizes no KV cache, which Megatron-Bridge's export can carry, so only the
+        # language-model-only routing keeps its export below on ModelOpt's exporter.
+        quant_cfg="fp8" if is_vlm else None,
         lora_rank=lora_rank,
         tp_size=tp_size,
         pp_size=1,
@@ -326,5 +331,6 @@ def test_qad(tmp_path: Path, num_gpus, create_student, lora_rank, full_rank):
         )
         recipe = yaml.safe_load((fakequant_path / "quant_recipe.yaml").read_text())
         state = torch.load(fakequant_path / "quantizer_state.pth", weights_only=True)
-        assert any(name.endswith("k_bmm_quantizer") for name in recipe["quantizers"])
+        if not is_vlm:  # the VLM quantizes no KV cache
+            assert any(name.endswith("k_bmm_quantizer") for name in recipe["quantizers"])
         assert {key.rpartition(".")[0] for key in state} <= recipe["quantizers"].keys()

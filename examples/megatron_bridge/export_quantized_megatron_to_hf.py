@@ -72,7 +72,7 @@ from modelopt.torch.export import ensure_local_checkpoint, export_mcore_gpt_to_h
 from modelopt.torch.export.plugins.vllm_fakequant_megatron import (
     check_mcore_vllm_fakequant_quantizers,
 )
-from modelopt.torch.quantization.nn import TensorQuantizer
+from modelopt.torch.export.quant_utils import uses_iq_quantization
 from modelopt.torch.utils import print_args, print_rank_0
 from modelopt.torch.utils.mlflow import Tool, masked_args
 from modelopt.torch.utils.plugins.mbridge import (
@@ -229,34 +229,42 @@ def bridge_export_unsupported(
 
     Returns the reason (None if it can) and whether the checkpoint has GGML / IQ formats, which
     ModelOpt's Megatron exporter writes at TP=1 and PP=1 only. Megatron-Bridge's export needs
-    ``AutoBridge.save_hf_pretrained_modelopt`` and doesn't cover GGML / IQ formats (weight
-    quantizers with a ``backend``), extra modules (EAGLE / Medusa / MTP), or a VLM's
-    language-model-only checkpoint (it saves the in-memory vision tower, which that checkpoint
-    doesn't hold; ModelOpt's exporter copies it from the HF source). Older Megatron-Bridge versions
-    also reject some quantizers (e.g. KV-cache ones).
+    ``AutoBridge.save_hf_pretrained_modelopt`` and doesn't cover GGML / IQ formats, extra modules
+    (EAGLE / Medusa / MTP), or a VLM's language-model-only checkpoint (it saves the in-memory
+    vision tower, which that checkpoint doesn't hold; ModelOpt's exporter copies it from the HF
+    source). Older Megatron-Bridge versions also reject some quantizers (e.g. KV-cache ones).
     """
-    if args.modelopt_megatron_exporter:
-        return "--modelopt_megatron_exporter", False
-    if not hasattr(bridge, "save_hf_pretrained_modelopt"):
-        return "this Megatron-Bridge has no save_hf_pretrained_modelopt", False
-    if args.export_extra_modules:
-        return "--export_extra_modules", False
-    if language_model_only:
-        return "a VLM's language-model-only checkpoint (e.g. from QAD)", False
-    backends = any(
-        isinstance(module, TensorQuantizer) and module.is_enabled and module.backend is not None
-        for chunk in model
-        for module in unwrap_model(chunk).modules()
+    try:
+        from megatron.bridge.models.conversion.modelopt_utils import check_exportable_quantizers
+    except ImportError:  # a Megatron-Bridge without the quantized export
+        check_exportable_quantizers = None
+    # Every rank's facts, agreed in one collective before any rank decides (pipeline stages hold
+    # different layers, and ranks may differ in what they import).
+    flags = torch.tensor(
+        [
+            int(
+                check_exportable_quantizers is None
+                or not hasattr(bridge, "save_hf_pretrained_modelopt")
+            ),
+            int(language_model_only),
+            int(any(uses_iq_quantization(unwrap_model(chunk)) for chunk in model)),
+        ],
+        dtype=torch.int,
+        device=torch.cuda.current_device(),
     )
     if torch.distributed.is_initialized():
-        # Pipeline stages hold different layers: decide alike on every rank.
-        flag = torch.tensor([int(backends)], dtype=torch.int, device=torch.cuda.current_device())
-        torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MAX)
-        backends = bool(flag.item())
-    if backends:
+        torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.MAX)
+    no_writer, language_model_only, ggml = (bool(flag) for flag in flags.tolist())
+    if args.modelopt_megatron_exporter:
+        return "--modelopt_megatron_exporter", ggml
+    if no_writer:
+        return "this Megatron-Bridge has no save_hf_pretrained_modelopt", ggml
+    if args.export_extra_modules:
+        return "--export_extra_modules", ggml
+    if language_model_only:
+        return "a VLM's language-model-only checkpoint (e.g. from QAD)", ggml
+    if ggml:
         return "the checkpoint has GGML / IQ formats", True
-    from megatron.bridge.models.conversion.modelopt_utils import check_exportable_quantizers
-
     try:
         # Collective: raises on every rank if any rank holds a quantizer it can't export.
         check_exportable_quantizers(model)
