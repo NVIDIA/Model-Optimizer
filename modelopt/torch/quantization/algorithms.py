@@ -3186,9 +3186,12 @@ def get_auto_quantize_config(search_state, constraints=None, verbose=False, algo
     # First, the state the search started its per-weight quantizers from: conversion's default
     # rule makes each a plain quantizer, also one a wrapper set up sequential, which a fixed group
     # keeps; the search then disabled them all.
-    conversion_default = {"num_bits": 8, "axis": None, "enable": False}
     quant_cfg[:0] = [
-        {"quantizer_name": _literal(f"{module_name}.{attr}"), "cfg": conversion_default}
+        {
+            "quantizer_name": _literal(f"{module_name}.{attr}"),
+            "cfg": {"num_bits": 8, "axis": None},
+            "enable": False,
+        }
         for stat in search_state["candidate_stats"].values()
         for module_name in stat.get("per_weight_modules", ())
         for attr in _get_replay_quantizer_attrs(stat, module_name)

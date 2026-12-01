@@ -713,12 +713,15 @@ class _QuantTwoStageExperts(_QuantExperts):
             setattr(self, f"{name}_weight_quantizer", stages)
 
 
-@pytest.mark.parametrize("stages_from", ["list_config", "wrapper"])
+@pytest.mark.parametrize("stages_from", ["list_config", "wrapper", "no_leading_disable"])
 def test_a_dense_groups_stage_rules_leave_fixed_per_weight_stages_alone(stages_from):
     # The experts keep the baseline's weights; the dense winner disables a stage.
     two_stages = [{"num_bits": 8, "axis": 0}, {"num_bits": 8, "axis": 0}]
     if stages_from == "list_config":
         baseline = _deny({"quantizer_name": "*experts.w[12]_weight_quantizer", "cfg": two_stages})
+    elif stages_from == "no_leading_disable":  # the search's disable-all still precedes it
+        rule = {"quantizer_name": "*experts.w[12]_weight_quantizer", "cfg": two_stages}
+        baseline = {"quant_cfg": [rule], "algorithm": "max"}
     else:  # enable-only, over the wrapper's stages
         baseline = _deny({"quantizer_name": "*experts.w[12]_weight_quantizer*", "enable": True})
         QuantModuleRegistry.unregister(_Experts)
