@@ -664,6 +664,10 @@ def forget_megatron_checkpoint_layout(model: torch.nn.Module | list[torch.nn.Mod
         _forget_checkpoint_layout(chunk)
 
 
+# Set on a model whose fresh restore failed after converting it (see restore_sharded_modelopt_state).
+_PARTLY_RESTORED = "_modelopt_partly_restored"
+
+
 def restore_sharded_modelopt_state(
     model: list[torch.nn.Module],
     checkpoint_name: str | Path,
@@ -692,9 +696,17 @@ def restore_sharded_modelopt_state(
             )
         return 1
 
+    def chunk_count() -> int:
+        if any(getattr(chunk, _PARTLY_RESTORED, False) for chunk in model):
+            raise ValueError(
+                "An earlier restore_sharded_modelopt_state into this model failed after converting "
+                "it, leaving it partly restored: build the model again before restoring."
+            )
+        return len(model)
+
     # Agreed before any rank enters a collective: a rank that rejects its chunks alone would strand
     # its peers in the next one.
-    dist.all_reduce("The number of model chunks to restore", lambda: len(model), one_chunk)
+    dist.all_reduce("The number of model chunks to restore", chunk_count, one_chunk)
 
     modelopt_checkpoint_name = f"{checkpoint_name}/modelopt_state"
 
@@ -752,16 +764,24 @@ def restore_sharded_modelopt_state(
     # Every rank replays the same modes (agreed above), so a failure is usually alike on every rank;
     # one that fails on one rank only still raises on every rank before the extra-state load.
     # Collectives the modes defer (e.g. QuantLoRA's adapter broadcasts) run once every rank did.
+    # A failure from here on leaves the model converted but not restored, which a retry would take
+    # for an already restored one: it is marked so a retry raises instead (on every rank alike).
     restored: list[torch.nn.Module] = []
-    with dist.deferring_collectives() as deferred:
-        dist.all_reduce(
-            "Restoring ModelOpt's modes",
-            lambda: restored.append(
-                mto.restore_from_modelopt_state(model[0], common_modelopt_state)
-            ),
-            combine=lambda _: None,
+    try:
+        with dist.deferring_collectives() as deferred:
+            dist.all_reduce(
+                "Restoring ModelOpt's modes",
+                lambda: restored.append(
+                    mto.restore_from_modelopt_state(model[0], common_modelopt_state)
+                ),
+                combine=lambda _: None,
+            )
+        dist.run_deferred("ModelOpt's deferred collectives", deferred)
+        model[0] = restored[0]
+        _load_extra_state_from_sharded_checkpoint(
+            model[0], checkpoint_name, prefix, metadata=metadata
         )
-    dist.run_deferred("ModelOpt's deferred collectives", deferred)
-    model[0] = restored[0]
-
-    _load_extra_state_from_sharded_checkpoint(model[0], checkpoint_name, prefix, metadata=metadata)
+    except BaseException:
+        for chunk in {id(m): m for m in [model[0], *restored]}.values():
+            setattr(chunk, _PARTLY_RESTORED, True)
+        raise

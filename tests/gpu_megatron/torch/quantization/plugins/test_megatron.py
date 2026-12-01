@@ -2177,8 +2177,13 @@ def _test_shared_expert_checkpoint_from_before_its_registration(tmp_path, rank, 
         (_QuantLoRALinear, "_setup", _failing_on_rank_0(_QuantLoRALinear._setup), "rank 0"),
         (fnmatch, "fnmatchcase", another_target, "defer different collectives"),
     ]:
+        rejected = create_model()
         with patch.object(owner, name, fn), pytest.raises((ValueError, RuntimeError), match=match):
-            restore_sharded_modelopt_state([create_model()], tmp_path)
+            restore_sharded_modelopt_state([rejected], tmp_path)
+    # The last one failed after converting the model: restoring it again raises, rather than taking
+    # it for an already restored one and skipping its adapters.
+    with pytest.raises(ValueError, match="build the model again"):
+        restore_sharded_modelopt_state([rejected], tmp_path)
     # Planned without singleton_local_shards, its weight keeps Megatron's own (unsuffixed) key.
     shared = target.decoder.layers[0].mlp.shared_experts
     fc1 = shared.sharded_state_dict("x.", metadata={"singleton_local_shards": False})
