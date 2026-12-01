@@ -30,6 +30,7 @@ Changelog
 *Quantization - Export & Deployment*
 
 - ``examples/hf_ptq/convert_ggml_to_int8.py`` now also converts GGML exports that hold other formats (FP8, NVFP4, KV cache quantization): their GGML layers become ModelOpt ``INT8_PB_WO`` layers beside the rest of the export, which vLLM newer than 0.34.0 serves. Exports with only GGML layers still become compressed-tensors, and fused MoE experts now convert in both.
+- NVFP4 AWQ export now folds every ``pre_quant_scale`` it can into the norm or linear producing that input, for any model, compensating the router and experts that read the same input; a model whose scales all fold, such as Nemotron-3-Nano, exports as a plain ``NVFP4`` checkpoint that vLLM and SGLang load. GQA attention's scale is averaged over the heads that share a KV head to fold.
 
 *Quantization - Recipes*
 

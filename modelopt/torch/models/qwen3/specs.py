@@ -15,7 +15,7 @@
 
 """Qwen3 (dense) specs (HF model type ``qwen3``)."""
 
-from ..specs import ExportSpec, ModelSpec, register
+from ..specs import ModelSpec, register
 
 __all__: list[str] = []
 
@@ -23,12 +23,5 @@ register(
     ModelSpec(
         model_type="qwen3",
         min_transformers_version="5.5",
-        export_spec=ExportSpec(
-            # AWQ pre_quant_scale fusion: fold o_proj into v_proj, down_proj into up_proj.
-            pqs_fuse_rules=(
-                (("Qwen3Attention",), "v_proj", "o_proj"),
-                (("Qwen3MLP",), "up_proj", "down_proj"),
-            ),
-        ),
     )
 )
