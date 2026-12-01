@@ -147,7 +147,10 @@ def get_args() -> argparse.Namespace:
     parser.add_argument(
         "--export_extra_modules",
         action="store_true",
-        help=("Export EAGLE modules (ModelOpt's Megatron exporter only, at --tp_size 1)."),
+        help=(
+            "Write the EAGLE draft module as a separate draft checkpoint instead of the model "
+            "(ModelOpt's Megatron exporter only, at --tp_size 1)."
+        ),
     )
     parser.add_argument(
         "--modelopt_megatron_exporter",
