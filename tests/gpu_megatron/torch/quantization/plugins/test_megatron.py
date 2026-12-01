@@ -77,7 +77,6 @@ import modelopt
 import modelopt.torch.opt as mto
 import modelopt.torch.peft as mtpeft
 import modelopt.torch.quantization as mtq
-import modelopt.torch.quantization.plugins.megatron as megatron_plugin
 import modelopt.torch.sparsity as mts
 from modelopt.recipe import load_recipe
 from modelopt.torch.opt.dynamic import DynamicModule
@@ -2067,7 +2066,8 @@ def _test_swiglu_weight_quantizer_tp_reshard(
                 raise RuntimeError("second chunk")
             return reader(module, *args, **kwargs)
 
-        for read in (read_megatron_checkpoint_layout, load_modelopt_megatron_checkpoint):
+        load_weights = partial(load_modelopt_megatron_checkpoint, restore_modelopt_state=False)
+        for read in (read_megatron_checkpoint_layout, load_weights):
             with (
                 patch.object(
                     _MegatronParallelLinear,
@@ -2081,12 +2081,12 @@ def _test_swiglu_weight_quantizer_tp_reshard(
                 m.linear_fc1._legacy_swiglu_quantizer_state
                 for m in target.modules()
                 if isinstance(m, _QuantMegatronMLP)
-            ), read.__name__
+            ), read
             assert not any(
                 getattr(m.linear_fc1, "_legacy_swiglu_quantizer_state", None)
                 for m in other.modules()
                 if isinstance(m, _QuantMegatronMLP)
-            ), read.__name__
+            ), read
         target = load_distributed_checkpoint(weights, target)
         for name, state in _swiglu_fc1_row_state(target, layer_offset=offset).items():
             gate, up = expected[name]
@@ -2098,6 +2098,19 @@ def _test_swiglu_weight_quantizer_tp_reshard(
             read_megatron_checkpoint_layout([target], str(weights.parent))
         mlps = [m for m in target.modules() if isinstance(m, _QuantMegatronMLP)]
         assert mlps and not any(m.linear_fc1._legacy_swiglu_quantizer_state for m in mlps)
+        # So is a load ModelOpt's loader rejects before its weight load (quantizer tensors without
+        # their state to restore), or a read whose checkpoint keys one rank can't read.
+        with pytest.raises(RuntimeError, match="no restorable ModelOpt state"):
+            load_modelopt_megatron_checkpoint([target], str(weights.parent))
+        with (
+            patch.object(loader, "_checkpoint_keys", side_effect=OSError("unreadable"))
+            if rank == 0
+            else nullcontext(),
+            patch.object(dist_checkpointing, "load", side_effect=AssertionError),
+            pytest.raises((OSError, RuntimeError), match="unreadable"),
+        ):
+            read_megatron_checkpoint_layout([target], str(weights))
+        assert not any(m.linear_fc1._legacy_swiglu_quantizer_state for m in mlps)
         # A weight load that fails with the checkpoint's (other TP size's) layout read leaves the
         # model saving its own values in its own layout, which a plain Megatron load at this TP size
         # (no layout read) reads.
@@ -2116,7 +2129,7 @@ def _test_swiglu_weight_quantizer_tp_reshard(
             patch.object(loader, "_load_model_weights_from_checkpoint", fail_in_weight_load),
             pytest.raises(RuntimeError, match="weight load"),
         ):
-            load_modelopt_megatron_checkpoint([target], str(weights.parent))
+            load_weights([target], str(weights.parent))
         resaved = tmp_path / "resaved"
         resaved.mkdir(exist_ok=True)
         save_distributed_checkpoint(resaved, target)
@@ -2146,19 +2159,22 @@ def _test_swiglu_weight_quantizer_tp_reshard(
         for chunk in (target, other):
             sys.modules[restore_sharded_modelopt_state.__module__]._forget_checkpoint_layout(chunk)
         with patch.object(loader, "_load_model_weights_from_checkpoint", check_chunks):
-            load_modelopt_megatron_checkpoint([target, other], str(weights.parent))
-        # A replica (here a DP peer of the same linears) that has no reader would plan them apart
-        # from its peers: every rank raises before any layout changes.
+            load_weights([target, other], str(weights.parent))
+        # A replica (here a DP peer of the same linears) that ModelOpt doesn't read would plan them
+        # apart from its peers: every rank raises before any layout changes.
+        check = _MegatronParallelLinear.modelopt_check_saved_tensors
         try:
             if rank == 1:
                 del _MegatronParallelLinear.modelopt_read_checkpoint_layout
+                del _MegatronParallelLinear.modelopt_check_saved_tensors
             with (
                 patch.object(loader, "_load_model_weights_from_checkpoint", lambda *_: None),
                 pytest.raises(ValueError, match="reads differently"),
             ):
-                load_modelopt_megatron_checkpoint([target], str(weights.parent))
+                load_weights([target], str(weights.parent))
         finally:
             _MegatronParallelLinear.modelopt_read_checkpoint_layout = reader
+            _MegatronParallelLinear.modelopt_check_saved_tensors = check
         assert not any(
             getattr(m.linear_fc1, "_legacy_swiglu_quantizer_state", None)
             for m in target.modules()
@@ -2168,13 +2184,16 @@ def _test_swiglu_weight_quantizer_tp_reshard(
         # A pipeline stage whose linears read no layout holds none of the other stage's checkpoint
         # objects: the other stage still reads its layout.
         reader = _MegatronParallelLinear.modelopt_read_checkpoint_layout
+        check = _MegatronParallelLinear.modelopt_check_saved_tensors
         sys.modules[restore_sharded_modelopt_state.__module__]._forget_checkpoint_layout(target)
         try:
             if get_pipeline_model_parallel_rank() == 1:
                 del _MegatronParallelLinear.modelopt_read_checkpoint_layout
+                del _MegatronParallelLinear.modelopt_check_saved_tensors
             restore_sharded_modelopt_state([target], tmp_path)
         finally:
             _MegatronParallelLinear.modelopt_read_checkpoint_layout = reader
+            _MegatronParallelLinear.modelopt_check_saved_tensors = check
         mlps = [m for m in target.modules() if isinstance(m, _QuantMegatronMLP)]
         assert mlps and all(
             bool(m.linear_fc1._legacy_swiglu_quantizer_state)
@@ -2239,6 +2258,16 @@ def _test_swiglu_weight_quantizer_tp_reshard(
             pytest.raises(RuntimeError, match="plan") if rank == 0 else nullcontext(),
         ):
             target.sharded_state_dict()
+        # So does one as a restore reads the layout into this converted model: every rank raises
+        # before the checkpoint load.
+        with (
+            patch.object(_QuantMegatronMLP, "sharded_state_dict", fail_at_last_mlp)
+            if rank == 0
+            else nullcontext(),
+            patch.object(dist_checkpointing, "load", side_effect=AssertionError),
+            pytest.raises(RuntimeError, match="plan"),
+        ):
+            restore_sharded_modelopt_state([target], tmp_path)
         pending = tmp_path / "pending"
         pending.mkdir(exist_ok=True)
         save_distributed_checkpoint(pending, target)
@@ -2333,25 +2362,44 @@ def _test_swiglu_rows_into_a_per_tensor_target(tmp_path, rank, size):
         if isinstance(m, _QuantMegatronMLP)
     )
 
-    # A leaf saved under other keys than the layout its state records selects (e.g. a mixed-leaf
-    # checkpoint): plain keys read as the SwiGLU layout. Rejected, keeping the layout read before.
     plain = tmp_path / "plain"
-    plain.mkdir(exist_ok=True)
-    save_distributed_checkpoint(plain, source)
-    save_sharded_modelopt_state([source], plain)
+    _save(plain, source)
     per_row = _gpt_model_provider(tp_size=size, hidden_size=512, activation_func="swiglu")
     mtq.quantize(per_row, copy.deepcopy(FP8_PC), get_forward(per_row))
     restore_sharded_modelopt_state([per_row], plain)
     fc1s = [m.linear_fc1 for m in per_row.modules() if isinstance(m, _QuantMegatronMLP)]
     assert fc1s and all(fc1._legacy_swiglu_quantizer_state is True for fc1 in fc1s)
-    swiglu_layout = megatron_plugin._swiglu_layout
-    megatron_plugin._swiglu_layout = lambda module, state: (False, None)
-    try:
-        with pytest.raises(ValueError, match="its load would request"):
-            restore_sharded_modelopt_state([per_row], plain)
-    finally:
-        megatron_plugin._swiglu_layout = swiglu_layout
-    assert all(fc1._legacy_swiglu_quantizer_state is True for fc1 in fc1s)
+
+    def quantized(config, ffn_hidden_size=None):
+        model = _gpt_model_provider(
+            tp_size=size, hidden_size=512, activation_func="swiglu", ffn_hidden_size=ffn_hidden_size
+        )
+        mtq.quantize(model, copy.deepcopy(config), get_forward(model))
+        return model
+
+    # A leaf saved under other keys than the layout its state records selects: a sequential
+    # quantizer's per-row leaf as gate and up rows, its per-tensor leaf under its own key, into a
+    # model whose second leaf has rows too. Rejected, keeping the layout read before.
+    w4a8 = copy.deepcopy(mtq.W4A8_AWQ_BETA_CFG)
+    w4a8["algorithm"] = "max"
+    mixed = tmp_path / "mixed"
+    with _saving_swiglu_rows():
+        _save(mixed, quantized(w4a8))
+    weight = next(e for e in w4a8["quant_cfg"] if e.get("quantizer_name") == "*weight_quantizer")
+    weight["cfg"] = [weight["cfg"][0], {**weight["cfg"][1], "axis": 0}]
+    both_rows = quantized(w4a8)
+    mixed_fc1s = [m.linear_fc1 for m in both_rows.modules() if isinstance(m, _QuantMegatronMLP)]
+    for fc1 in mixed_fc1s:
+        fc1.modelopt_apply_checkpoint_layout((True, {}))
+    with pytest.raises(ValueError, match="its load would request"):
+        restore_sharded_modelopt_state([both_rows], mixed)
+    assert mixed_fc1s and all(fc1._legacy_swiglu_quantizer_state is True for fc1 in mixed_fc1s)
+    # Saved per input channel by a square linear_fc1 (as many columns as rows): as many values, under
+    # the same key and global shape, as a model quantized per output row loads. Rejected.
+    per_input = tmp_path / "per_input"
+    _save(per_input, quantized(FP8_PER_INPUT, ffn_hidden_size=256))
+    with pytest.raises(ValueError, match="along another axis"):
+        restore_sharded_modelopt_state([quantized(FP8_PC, ffn_hidden_size=256)], per_input)
     # Gate and up rows saved for a linear_fc1 whose extra state isn't ModelOpt's on any replica (so
     # no layout is read for it): its load would plan its own keys, so it's rejected too.
     te_state = pickle.dumps({"recipe": SimpleNamespace(), "extra_fp8_variables": {}})
@@ -2519,10 +2567,22 @@ def _test_layout_read_of_odd_extra_state(tmp_path, rank, size):
     _save(tmp_path, model)
     mcore_dist_checkpointing = sys.modules[restore_sharded_modelopt_state.__module__]
     fetch = mcore_dist_checkpointing._load_extra_state
-    # Transformer Engine's pickled extra state (from a module ModelOpt didn't convert) is skipped.
+    # Transformer Engine's pickled extra state (from a module ModelOpt didn't convert) is skipped...
     te_state = pickle.dumps({"recipe": SimpleNamespace(), "extra_fp8_variables": {}})
-    with _replacing_extra_state("linear_fc1._extra_state", te_state, {0, 1}):
+    with _replacing_extra_state("linear_qkv._extra_state", te_state, {0, 1}):
         restore_sharded_modelopt_state([model], tmp_path)
+    # ...but a gated linear_fc1's rows saved with it on every replica, at a TP size no state records,
+    # are rejected, keeping the layout read before.
+    with (
+        _replacing_extra_state("linear_fc1._extra_state", te_state, {0, 1}),
+        pytest.raises(ValueError, match="records the tensor parallelism"),
+    ):
+        restore_sharded_modelopt_state([model], tmp_path)
+    assert all(
+        m.linear_fc1._legacy_swiglu_quantizer_state
+        for m in model.modules()
+        if isinstance(m, _QuantMegatronMLP)
+    )
     # Extra state neither ModelOpt's nor a pickle, on one rank, makes every rank raise.
     with (
         _replacing_extra_state("linear_fc1._extra_state", b"corrupt bytes", {0}),
@@ -2645,9 +2705,9 @@ def _test_layout_read_of_odd_extra_state(tmp_path, rank, size):
             if isinstance(m, _QuantMegatronMLP)
         )
         if on_every_rank:
-            # The failed restore converted the model without that buffer: retried with the intact
-            # checkpoint, which now only reads its layout, it still has nowhere to load the tensor.
-            with pytest.raises((ValueError, RuntimeError), match="no buffer"):
+            # The failed restore converted the model without that buffer, so a retry with the intact
+            # checkpoint refuses it.
+            with pytest.raises(RuntimeError, match="partly restored"):
                 restore_sharded_modelopt_state(fresh, tmp_path)
 
     # A peer that rebuilds a gated linear_fc1's per-row amax as one value (here rank 0's state saved
@@ -2710,7 +2770,7 @@ def _test_layout_read_of_odd_extra_state(tmp_path, rank, size):
         )
 
     # A rank with no layout to read for a module (e.g. Transformer Engine's pickled state) whose peer
-    # reads one (here the TP=4 layout above) also makes every rank raise: they'd plan it differently.
+    # reads one (here the TP=4 layout above) also makes every rank raise.
     def fetch_pickled(*args, **kwargs):
         states = fetch(*args, **kwargs)
         states[1]["decoder.layers.0.mlp.linear_fc1._extra_state"] = torch.frombuffer(
@@ -2725,7 +2785,7 @@ def _test_layout_read_of_odd_extra_state(tmp_path, rank, size):
             "_load_extra_state",
             fetch_pickled if rank == 0 else fetch_other_size,
         ),
-        pytest.raises(ValueError, match="reads differently"),
+        pytest.raises(ValueError if rank == 0 else RuntimeError, match="tensor parallelism"),
     ):
         restore_sharded_modelopt_state([model], tmp_path)
     assert not any(

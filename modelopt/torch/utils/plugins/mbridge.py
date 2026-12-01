@@ -309,7 +309,10 @@ def read_megatron_checkpoint_layout(
             f"{path} is no checkpoint directory: pass the exact checkpoint the load takes (e.g. its "
             "iter_* directory), or its root with ckpt_step."
         )
-    if _language_model_only(model, _checkpoint_keys(path)):
+    # Read locally: a rank that fails must not leave its peers in the layout read.
+    with dist.fail_together(f"Which modules {path} holds"):
+        language_model_only = _language_model_only(model, _checkpoint_keys(path))
+    if language_model_only:
         model = [get_language_model(m)[0] for m in unwrap_model(model)]
     _read_checkpoint_layout(unwrap_model(model), path, prefix="")
 
@@ -373,10 +376,7 @@ def load_modelopt_megatron_checkpoint(
     # Restore the ModelOpt state before loading weights.
     # has_modelopt_state / load_modelopt_state resolves the latest iter_* directory
     chunks = unwrap_model(model)
-    if _converted_alike(chunks[0]):
-        # Megatron-Bridge's restore skips an already converted model: its modules only read how this
-        # checkpoint laid out their state (e.g. a gated linear_fc1's per-row state at another TP).
-        _read_checkpoint_layout(chunks, checkpoint_path, prefix="")
+    converted = _converted_alike(chunks[0])
     if restore_modelopt_state:
         if has_modelopt_state(megatron_path):
             load_modelopt_state(model, megatron_path)
@@ -388,6 +388,11 @@ def load_modelopt_megatron_checkpoint(
                 "The state was dropped when the checkpoint was written -- re-run the step that "
                 "produced it."
             )
+    if converted:
+        # Megatron-Bridge's restore skips an already converted model: its modules only read how this
+        # checkpoint laid out their state (e.g. a gated linear_fc1's per-row state at another TP),
+        # once the checks above passed, so a rejected load leaves the layout read before.
+        _read_checkpoint_layout(chunks, checkpoint_path, prefix="")
     # Every rank then forgets the layout it read, whatever failed: a save writes the model's own.
     try:
         _load_model_weights_from_checkpoint(checkpoint_path, model)

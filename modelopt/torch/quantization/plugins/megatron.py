@@ -698,6 +698,12 @@ class _MegatronParallelLinear(_ParallelLinear):
                     f"its load would request {sorted(requested)} (e.g. leaves saved in different "
                     "layouts, or no ModelOpt state recording its layout)."
                 )
+            if found and layout is None:
+                # Its rows are in the saving ranks' order, which only a read layout tells.
+                raise ValueError(
+                    f"The checkpoint saves this gated linear_fc1's {buffer}, but no ModelOpt state "
+                    "of it records the tensor parallelism it was saved at."
+                )
         for name in saved:
             buffer = re.sub(r"_[wv]$", "", name)
             if not _PER_ROW_STATE.match(f"linear_fc1.{buffer}"):
@@ -997,19 +1003,33 @@ def _swiglu_layout(module, state) -> tuple[bool, dict[str, tuple[int, int]] | No
     # TP size.
     if "modelopt_swiglu_quantizer_state" in state:
         return False, None
-    saved_numels = {
-        f"{name}.{buffer}": math.prod(meta["shape"])
+    saved_shapes = {
+        f"{name}.{buffer}": tuple(meta["shape"])
         for name, substate in (state.get("modelopt_quantizer_state") or {}).items()
         if name.split(".")[0] == "weight_quantizer"
         for buffer, meta in substate.get("_pytorch_state_metadata", {}).get("buffers", {}).items()
         if buffer in ("_amax", "_scale") and "shape" in meta
     }
+    saved_numels = {name: math.prod(shape) for name, shape in saved_shapes.items()}
     # Saved in an older checkpoint's layout (see quant_module_get_extra_state).
     saved_numels.update(state.get("modelopt_swiglu_legacy_numels", {}))
     # State saved at another TP size, by key: tp_size * numel // saved_numel ranks saved it.
     numels = _weight_quantizer_numels(module)
     for name, rows in _swiglu_row_buffers(module).items():
         _check_saved_numel(name, rows, numels[name], saved_numels.get(name), _tp_size(module))
+    mlp = module.__dict__.get("_modelopt_mlp")
+    if mlp is not None and mlp.config.gated_linear_unit:
+        # Column-parallel, so each row's shape is the same at any TP size: one saved along another
+        # axis (e.g. per input channel of a square linear_fc1) can have as many values, saved under
+        # the same key and global shape, but they aren't this buffer's rows.
+        for name, buffer in module.weight_quantizer.named_buffers(prefix="weight_quantizer"):
+            saved = saved_shapes.get(name)
+            if _PER_ROW_STATE.match(f"linear_fc1.{name}") and saved is not None:
+                if saved[1:] != tuple(buffer.shape[1:]):
+                    raise ValueError(
+                        f"The checkpoint saved {name} as {list(saved)}, along another axis than "
+                        f"this gated linear_fc1's {list(buffer.shape)}: quantize it alike."
+                    )
     return True, {
         name: (numels[name], saved)
         for name, saved in saved_numels.items()
