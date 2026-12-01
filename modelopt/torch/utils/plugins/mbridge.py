@@ -511,7 +511,8 @@ def load_modelopt_megatron_checkpoint(
     chunks = unwrap_model(model)
     # Megatron-Bridge's restore skips a converted model (e.g. sparsified, or loaded into before), so
     # every rank must take the same branch below: a mix raises on all.
-    converted = _converted_alike(chunks[0])
+    # Also refuses, on every rank, a chunk an earlier failed restore left partly restored.
+    converted = _converted_alike(chunks[0], chunks)
     modules = [module for chunk in chunks for module in chunk.modules()]
     # Already quantized: its layout is read instead.
     quantized = converted and any(hasattr(m, "modelopt_read_checkpoint_layout") for m in modules)

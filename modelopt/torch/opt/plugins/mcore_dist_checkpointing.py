@@ -170,8 +170,11 @@ _PARTLY_RESTORED = "_modelopt_partly_restored"
 
 
 def _refuse_partly_restored(models: list[torch.nn.Module]) -> None:
-    """Raise for a model a failed restore left converted but not restored: no load may take it."""
-    if any(getattr(m, _PARTLY_RESTORED, False) for m in models):
+    """Raise for a model a failed restore left converted but not restored: no load may take it.
+
+    Checks every module of ``models`` (e.g. every chunk, and a VLM's language model within one).
+    """
+    if any(getattr(m, _PARTLY_RESTORED, False) for model in models for m in model.modules()):
         raise ValueError(
             "An earlier restore_sharded_modelopt_state into this model failed after converting it, "
             "leaving it partly restored: build the model again before restoring or loading."
@@ -650,8 +653,11 @@ def _forget_checkpoint_layout(model: torch.nn.Module):
             forget()
 
 
-def _converted_alike(model: torch.nn.Module) -> bool:
-    """Whether ``model`` is converted by ModelOpt, on every rank alike: a mix raises on all."""
+def _converted_alike(model: torch.nn.Module, chunks: list[torch.nn.Module] | None = None) -> bool:
+    """Whether ``model`` is converted by ModelOpt, on every rank alike: a mix raises on all.
+
+    Also raises on every rank if any of ``chunks`` (default: ``model``) is partly restored.
+    """
 
     def converted_alike(converted: list[bool]) -> bool:
         if len(set(converted)) > 1:
@@ -662,7 +668,7 @@ def _converted_alike(model: torch.nn.Module) -> bool:
         return converted[0]
 
     def is_converted() -> bool:
-        _refuse_partly_restored([model])
+        _refuse_partly_restored(chunks or [model])
         return mto.ModeloptStateManager.is_converted(model)
 
     return dist.all_reduce("Whether the model is converted", is_converted, combine=converted_alike)

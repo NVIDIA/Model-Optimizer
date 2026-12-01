@@ -2199,6 +2199,18 @@ def _test_shared_expert_checkpoint_from_before_its_registration(tmp_path, rank, 
                 pytest.raises(ValueError, match="build the model again"),
             ):
                 load([rejected], str(tmp_path))
+        # A weights-only load whose second chunk is that model on rank 1 only raises on every
+        # rank before planning any weights.
+        chunks = [create_model(), rejected if rank == 1 else create_model()]
+        with (
+            patch.object(
+                mbridge, "_load_model_weights_from_checkpoint", side_effect=AssertionError
+            ),
+            pytest.raises((ValueError, RuntimeError), match="build the model again"),
+        ):
+            mbridge.load_modelopt_megatron_checkpoint(
+                chunks, str(tmp_path), restore_modelopt_state=False
+            )
     # Planned without singleton_local_shards, its weight keeps Megatron's own (unsuffixed) key.
     shared = target.decoder.layers[0].mlp.shared_experts
     fc1 = shared.sharded_state_dict("x.", metadata={"singleton_local_shards": False})
