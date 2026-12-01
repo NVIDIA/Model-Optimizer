@@ -64,7 +64,7 @@ mto.restore(model, "cnn_qat_best.pth")
 model.to(device)
 ```
 
-See the full script [torchvision_qat.py](./torchvision_qat.py) for all boilerplate (argument parsing, DDP setup, logging, etc.).
+See the full script [torchvision_qat.py](./torchvision_qat.py) for all boilerplate (argument parsing, DDP setup from the `torchrun` environment, logging, etc.).
 
 > **_NOTE:_** The example above uses [mto.save](https://nvidia.github.io/Model-Optimizer/guides/2_save_load.html#saving-modelopt-models) and [mto.restore](https://nvidia.github.io/Model-Optimizer/guides/2_save_load.html#restoring-modelopt-models) for saving and restoring ModelOpt modified models. These functions handle the model weights as well as the quantizer states. Please see [saving & restoring](https://nvidia.github.io/Model-Optimizer/guides/2_save_load.html) to learn more.
 
@@ -95,7 +95,7 @@ torchrun --nproc_per_node <num_gpus> torchvision_qat.py \
     --output-dir ./resnet50_qat_output
 ```
 
-For single-GPU training, you can run:
+For single-GPU training, you can run (on GPU 0):
 
 ```sh
 python torchvision_qat.py \
@@ -107,10 +107,9 @@ python torchvision_qat.py \
     --lr 1e-4 \
     --print-freq 50 \
     --output-dir ./resnet50_qat_output
-    --gpu 0 # Specify the GPU ID
 ```
 
-> **_TIP:_** For single-GPU runs, you can also use the `CUDA_VISIBLE_DEVICES` environment variable to control GPU visibility. For instance, `CUDA_VISIBLE_DEVICES=1 python torchvision_qat.py ... --gpu 0` will run the script on physical GPU 1, as PyTorch will see it as `cuda:0`.
+> **_TIP:_** For single-GPU runs, you can also use the `CUDA_VISIBLE_DEVICES` environment variable to control GPU visibility. For instance, `CUDA_VISIBLE_DEVICES=1 python torchvision_qat.py ...` will run the script on physical GPU 1, as PyTorch will see it as `cuda:0`.
 
 ### Graph-based quantizer placement
 
