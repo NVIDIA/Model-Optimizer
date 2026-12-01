@@ -19,7 +19,6 @@ import copy
 import fnmatch
 import functools
 import gc
-import glob
 import hashlib
 import numbers
 import os
@@ -30,7 +29,7 @@ import warnings
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Callable, Sequence
-from contextlib import ExitStack, nullcontext, suppress
+from contextlib import ExitStack, nullcontext
 from typing import Any
 
 import regex as re
@@ -959,10 +958,6 @@ def _save_together(searcher: BaseSearcher, verbose: bool, label: str) -> None:
             if verbose:
                 print(f"Saving searcher state to {path}...")
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-            # Left by a save stopped before its rename, where this rank can remove it.
-            for stale in glob.glob(f"{glob.escape(path)}.*.saving"):
-                with suppress(OSError):
-                    os.remove(stale)
             # A new file of its own: a name another user could have linked elsewhere would write
             # through the link. The rename then replaces any link at the path, never follows it.
             with open(staged, "xb") as f:
@@ -1223,17 +1218,20 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                     "process, pass its search state and constraints to get_auto_quantize_config(), "
                     "e.g. get_auto_quantize_config(state, {'effective_bits': 4.8})."
                 )
-            # Another plan gives a rank other experts, or another share of the dense part.
+            # Another plan, or none, gives a rank other experts, or another share of the dense part.
+            # Older files, recording no world size, record no plan either and resume.
             plan = None if model is None else _plan_signature(model)
+            recorded = state["distribution_plan"]
             if (
                 is_distributed_run()
                 and model is not None
                 and (state["quantizer_states"] or state["candidate_stats"])
-                and state["distribution_plan"] not in (None, plan)
+                and recorded != plan
+                and (recorded is not None or state["checkpoint_world_size"] is not None)
             ):
                 raise ValueError(
                     "The AutoQuantize checkpoint was written under (world size, expert-parallel "
-                    f"degree, dense layout) {state['distribution_plan']}, not {plan}. Resume "
+                    f"degree, dense layout) {recorded}, not {plan}. Resume "
                     "with the same ones, or use a new checkpoint path."
                 )
             # Everything restored but the solved result and what is each rank's own (its rank,
@@ -2140,15 +2138,14 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                             )
                         set_quantizer_state_dict(self.model, saved["state_dict"])
                     if _rewrites_weights(recipe):
-                        self.restore_unconverted = None  # the replayed codes rewrite weights
                         self._replay_pinned_codes(quant_recipe_hparams)
                     if self.config["verbose"]:
                         print_rank_0(f"AutoQuantize: Restored calibration for {recipe}")
                     continue
 
                 # Free the weights conversion replaced before calibrating, as before scoring.
-                # Restoring a file's calibration, above, changes no weights: a refusal of its
-                # payload still hands the unconverted model back.
+                # Restoring a file's calibration, above, changes no weights, nor does replaying its
+                # codes: a refusal of a later payload still hands the unconverted model back.
                 self.restore_unconverted = None
                 # Lets reduce the number of calibration steps for AWQ since it takes longer
                 num_calib_steps = (

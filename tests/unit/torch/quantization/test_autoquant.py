@@ -54,7 +54,12 @@ from modelopt.torch.quantization.algorithms import (
 )
 from modelopt.torch.quantization.config import _base_disable_all, _default_disabled_quantizer_cfg
 from modelopt.torch.utils import safe_load, safe_save
-from modelopt.torch.utils.distributed import DistributedProcessGroup, ParallelState
+from modelopt.torch.utils.distributed import (
+    DistributedProcessGroup,
+    DistributionPlan,
+    ParallelState,
+    set_distribution_plan,
+)
 
 
 class _AttentionLayer(torch.nn.Module):
@@ -1252,6 +1257,8 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
     elif rank1_file == "under_another_plan":  # e.g. an expert-parallel run's
         path = directory / f"rank{rank}.pth"
         safe_save({**safe_load(path), "distribution_plan": (size, size, "replicate")}, path)
+    elif rank1_file == "under_no_plan":
+        pass  # resumed under a plan, below
     elif rank1_file == "under_other_groups":  # its groups' sizes, but one module's shard another
         path = directory / f"rank{rank}.pth"
         layout = safe_load(path)["parallel_layout"]
@@ -1302,7 +1309,7 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
         )
     elif rank1_file == "of_a_larger_run":
         error, match = ValueError, "written by a run of 4 ranks"
-    elif rank1_file == "under_another_plan":
+    elif rank1_file in ("under_another_plan", "under_no_plan"):
         error, match = ValueError, "written under"
     elif rank1_file == "of_rank_0":
         error, match = (
@@ -1325,6 +1332,8 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
     else:
         error, match = ValueError, "checkpoint at the same progress"
     model = SimpleLinear()
+    if rank1_file == "under_no_plan":
+        set_distribution_plan(model, DistributionPlan(size))
     with bounded_collectives(), pytest.raises(error, match=match):
         search(model=model)
     # Refused once the search converted the model, which it hands back to search again.
@@ -1346,6 +1355,7 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
         "of_rank_0",
         "of_a_larger_run",
         "under_another_plan",
+        "under_no_plan",
         "under_other_groups",
         "bad_payload",
         "missing_tensors",
@@ -1370,9 +1380,11 @@ def _test_resume_files_that_record_no_writer(rank, size, directory, layout):
     torch.manual_seed(0 if layout == "tensor_parallel" else rank)
     data_loader = [SimpleLinear().get_input() for _ in range(2)]
 
-    def search(forward_step):
+    def search(forward_step, plan=None):
         model = SimpleLinear()
         model.load_state_dict(weights)
+        if plan is not None:
+            set_distribution_plan(model, plan)
         for module in model.modules():
             if isinstance(module, torch.nn.Linear) and layout == "tensor_parallel":
                 module._parallel_state = ParallelState(-1, tensor_parallel_group=None)
@@ -1403,8 +1415,9 @@ def _test_resume_files_that_record_no_writer(rank, size, directory, layout):
         if layout == "tensor_parallel":
             with pytest.raises(ValueError, match="records no parallel layout"):
                 search(no_forward)
-        else:
-            assert search(no_forward)["candidate_stats"] == searched["candidate_stats"]
+        else:  # also under a plan, which the files predate
+            resumed = search(no_forward, DistributionPlan(size))
+            assert resumed["candidate_stats"] == searched["candidate_stats"]
 
 
 @pytest.mark.parametrize("layout", ["replicated", "tensor_parallel"])
@@ -1571,14 +1584,14 @@ def test_checkpoint_save_keeps_the_checkpoint_mode(tmp_path):
 def test_checkpoint_save_writes_through_no_link(tmp_path):
     """Links planted at the staged name a save once used, or at its path, redirect nothing.
 
-    A staged file that a save stopped before its rename left is removed.
+    A staged name the save did not create, e.g. a concurrent save's, is left alone.
     """
     victim = tmp_path / "victim"
     victim.write_bytes(b"kept")
     path = tmp_path / "search.pth"
     (tmp_path / "search.pth.saving").symlink_to(victim)
-    stale = tmp_path / "search.pth.0123.saving"  # left by a save stopped before its rename
-    stale.write_bytes(b"stale")
+    other = tmp_path / "search.pth.0123.saving"
+    other.write_bytes(b"other")
     path.symlink_to(victim)
     searcher = SimpleNamespace(
         _get_checkpoint_path=lambda: str(path), state_dict=lambda: {"step": 1}
@@ -1587,7 +1600,7 @@ def test_checkpoint_save_writes_through_no_link(tmp_path):
     assert victim.read_bytes() == b"kept"
     assert not path.is_symlink()
     assert safe_load(path) == {"step": 1}
-    assert not stale.exists()
+    assert other.read_bytes() == b"other"
 
 
 def _test_refused_on_one_rank_raises_on_every_rank(rank, size, fault, directory):
