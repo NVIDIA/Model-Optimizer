@@ -31,8 +31,6 @@ from modelopt.onnx.quantization.autotune.utils import (
     validate_file_path,
 )
 from modelopt.onnx.quantization.autotune.workflows import (
-    _resolve_dir_path,
-    _resolve_state_path,
     init_benchmark_instance,
     region_pattern_autotuning_workflow,
 )
@@ -100,7 +98,6 @@ def run_autotune() -> int:
     model_path = validate_file_path(args.onnx_path, "Model file")
     validate_file_path(args.qdq_baseline, "QDQ baseline model")
     output_dir = Path(args.output_dir)
-    resolved_state_file: str | None = args.state_file
 
     log_benchmark_config(args)
     trtexec_args = getattr(args, "trtexec_benchmark_args", None)
@@ -121,17 +118,13 @@ def run_autotune() -> int:
         return 1
 
     try:
-        output_dir = _resolve_dir_path(args.output_dir)
-        resolved_state_file = (
-            str(_resolve_state_path(args.state_file)) if args.state_file is not None else None
-        )
         node_filter_list = get_node_filter_list(args.node_filter_list)
         region_pattern_autotuning_workflow(
             model_or_path=str(model_path),
             output_dir=output_dir,
             num_schemes_per_region=args.num_schemes,
             pattern_cache_file=args.pattern_cache_file,
-            state_file=resolved_state_file,
+            state_file=args.state_file,
             quant_type=args.quant_type if getattr(args, "_explicit_quant_type", False) else None,
             default_dq_dtype=args.default_dq_dtype,
             qdq_baseline_model=args.qdq_baseline,
@@ -147,7 +140,7 @@ def run_autotune() -> int:
 
     except KeyboardInterrupt:
         logger.warning("\nInterrupted by user")
-        state_file = resolved_state_file or output_dir / "autotuner_state.yaml"
+        state_file = args.state_file or output_dir / "autotuner_state.yaml"
         logger.info(f"Progress saved to: {state_file}")
         return 130
 

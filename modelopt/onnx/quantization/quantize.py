@@ -346,7 +346,6 @@ def _find_nodes_to_quantize_autotune(
 
     try:
         from modelopt.onnx.quantization.autotune.workflows import (
-            _resolve_dir_path,
             init_benchmark_instance,
             region_pattern_autotuning_workflow,
         )
@@ -374,7 +373,7 @@ def _find_nodes_to_quantize_autotune(
         temporary_output_dir = tempfile.TemporaryDirectory(prefix="modelopt_autotune_")
         resolved_output_dir = Path(temporary_output_dir.name)
     else:
-        resolved_output_dir = _resolve_dir_path(output_dir)
+        resolved_output_dir = Path(output_dir)
 
     def model_transform(model: onnx.ModelProto) -> onnx.ModelProto:
         return _convert_to_runtime_precision(

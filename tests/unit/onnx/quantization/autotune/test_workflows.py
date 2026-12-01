@@ -37,7 +37,7 @@ def _save_checkpoint(model, state_path: Path, quant_type: str, baseline_ms: floa
 
 _POSIX_ONLY_SYMLINK = pytest.mark.skipif(
     sys.platform == "win32",
-    reason="Windows collapses '..' lexically before resolving directory symlinks",
+    reason="POSIX resolves symlinks before '..' and does not require Windows symlink privileges",
 )
 
 
@@ -55,7 +55,7 @@ _POSIX_ONLY_SYMLINK = pytest.mark.skipif(
 def test_workflow_rejects_incompatible_quant_type(
     monkeypatch, tmp_path, saved_type, requested_type, mode
 ):
-    """Conflicting explicit or auto-discovered checkpoints fail without mutating files."""
+    """Conflicting explicit or auto-discovered checkpoints fail without mutating checkpoint files."""
     simple_conv_model = _test_models._create_simple_conv_onnx_model()
     if mode.startswith("symlink_parent_relative"):
         real_root = tmp_path / "real"
@@ -107,7 +107,7 @@ def test_workflow_rejects_incompatible_quant_type(
         )
 
     assert state.read_bytes() == before
-    assert not (tmp_path / "missing_hop").exists()
+    assert not (results_dir / "optimized_final.onnx").exists()
     if mode.startswith("symlink_parent_relative"):
         assert not (tmp_path / "results").exists()
     assert not mkdtemp_calls
@@ -241,35 +241,35 @@ def test_workflow_rechecks_checkpoint_made_reachable_by_dir_setup(monkeypatch, t
     assert not (results_dir / "optimized_final.onnx").exists()
 
 
-@pytest.mark.parametrize("target", ["output_dir", "state_file"])
+@_POSIX_ONLY_SYMLINK
 @pytest.mark.parametrize(
-    "via_symlink",
-    [False, pytest.param(True, marks=_POSIX_ONLY_SYMLINK)],
-    ids=["literal", "symlink_target"],
+    "case",
+    ["dangling_symlink_output", "unreachable_explicit_state", "regular_file_parent_output"],
 )
-def test_workflow_rejects_non_directory_parent_before_parent_traversal(
-    monkeypatch, tmp_path, target, via_symlink
+def test_workflow_preserves_native_posix_broken_paths_without_redirecting(
+    monkeypatch, tmp_path, case
 ):
-    """Traversing '..' across a regular file (directly or via symlink target) raises NotADirectoryError."""
+    """Broken POSIX paths fail natively without redirecting writes into an unrelated checkpoint."""
     simple_conv_model = _test_models._create_simple_conv_onnx_model()
-    blocker = tmp_path / "blocker.txt"
-    blocker.write_text("not a directory", encoding="utf-8")
     results_dir = tmp_path / "results"
     results_dir.mkdir()
     state = results_dir / "autotuner_state.yaml"
     before = _save_checkpoint(simple_conv_model, state, "int8")
     monkeypatch.setattr(workflows, "benchmark_onnx_model", lambda *args, **kwargs: 1.0)
 
-    if via_symlink:
+    if case == "dangling_symlink_output":
         alias = tmp_path / "alias"
-        alias.symlink_to(blocker / ".." / "results")
-        bad_dir = alias
+        alias.symlink_to(tmp_path / "missing" / ".." / "results")
+        out_arg, state_arg = alias, None
+    elif case == "unreachable_explicit_state":
+        out_arg = tmp_path / "other_out"
+        state_arg = str(tmp_path / "missing" / ".." / "results" / "autotuner_state.yaml")
     else:
-        bad_dir = blocker / ".." / "results"
+        blocker = tmp_path / "blocker.txt"
+        blocker.write_text("not a directory", encoding="utf-8")
+        out_arg, state_arg = blocker / ".." / "results", None
 
-    out_arg = bad_dir if target == "output_dir" else tmp_path / "clean_out"
-    state_arg = str(bad_dir / "autotuner_state.yaml") if target == "state_file" else None
-    with pytest.raises(NotADirectoryError):
+    with pytest.raises(OSError):
         workflows.region_pattern_autotuning_workflow(
             simple_conv_model,
             output_dir=out_arg,
@@ -282,120 +282,31 @@ def test_workflow_rejects_non_directory_parent_before_parent_traversal(
     assert not (results_dir / "optimized_final.onnx").exists()
 
 
-@_POSIX_ONLY_SYMLINK
-def test_resolve_dir_path_rejects_symlink_loop(tmp_path):
-    """Cyclic symlinks fail cleanly with ELOOP instead of recursing unboundedly."""
-    loop_a = tmp_path / "loop_a"
-    loop_b = tmp_path / "loop_b"
-    loop_a.symlink_to(loop_b)
-    loop_b.symlink_to(loop_a)
-    with pytest.raises(OSError):
-        workflows._resolve_dir_path(loop_a / "results")
-
-
-def test_windows_native_symlink_parent_traversal_and_quantize_dir_alignment(monkeypatch, tmp_path):
-    """Windows semantics collapse link/.. lexically, and calibrated PTQ shares that resolved output_dir."""
-    import importlib
-    from types import SimpleNamespace
-
-    onnx_quantize = importlib.import_module("modelopt.onnx.quantization.quantize")
-
+@pytest.mark.skipif(sys.platform != "win32", reason="Exercises native Windows lexical '..' lookup")
+@pytest.mark.parametrize("target", ["output_dir", "state_file"])
+def test_windows_native_regular_file_parent_hop_validates_checkpoint(monkeypatch, tmp_path, target):
+    """On Windows, blocker.txt\\..\\results resolves natively to results and validates its checkpoint."""
     simple_conv_model = _test_models._create_simple_conv_onnx_model()
-    real_root = tmp_path / "real"
-    real_sub = real_root / "subdir"
-    real_sub.mkdir(parents=True)
-    native_results = tmp_path / "results"
-    native_results.mkdir()
-    state = native_results / "autotuner_state.yaml"
+    blocker = tmp_path / "blocker.txt"
+    blocker.write_text("not a directory", encoding="utf-8")
+    results_dir = tmp_path / "results"
+    results_dir.mkdir()
+    state = results_dir / "autotuner_state.yaml"
     before = _save_checkpoint(simple_conv_model, state, "int8")
+    monkeypatch.setattr(workflows, "benchmark_onnx_model", lambda *args, **kwargs: 1.0)
 
-    link = tmp_path / "link"
-    try:
-        link.symlink_to(real_sub, target_is_directory=True)
-    except OSError:
-        pytest.skip("Directory symlink creation is unavailable in this environment")
-
-    # Exercise native Windows lexical '..' collapse both on real Windows and cross-platform CI.
-    if sys.platform != "win32":
-        monkeypatch.setattr(workflows, "_FOLLOW_SYMLINKS_BEFORE_PARENT", False)
-    link_results = link / ".." / "results"
-    assert workflows._resolve_dir_path(link_results) == native_results
+    hop_results = blocker / ".." / "results"
+    out_arg = hop_results if target == "output_dir" else tmp_path / "other_out"
+    state_arg = str(hop_results / "autotuner_state.yaml") if target == "state_file" else None
 
     with pytest.raises(ValueError, match=r"int8.*fp8"):
         workflows.region_pattern_autotuning_workflow(
             simple_conv_model,
-            output_dir=link_results,
+            output_dir=out_arg,
+            state_file=state_arg,
             num_schemes_per_region=1,
             quant_type="fp8",
         )
+
     assert state.read_bytes() == before
-    assert not (real_root / "results").exists()
-
-    # Calibrated PTQ's _find_nodes_to_quantize_autotune must pass and retain the same resolved output_dir.
-    seen_dirs: list[Path] = []
-    fake_autotuner = SimpleNamespace(
-        get_ort_quantization_config=lambda: ([], [], [], []),
-        config=SimpleNamespace(performance_threshold=1.0),
-    )
-    monkeypatch.setattr(workflows, "init_benchmark_instance", lambda **kwargs: object())
-    monkeypatch.setattr(
-        workflows,
-        "region_pattern_autotuning_workflow",
-        lambda *a, **kw: seen_dirs.append(kw["output_dir"]) or fake_autotuner,
-    )
-    monkeypatch.setattr(onnx_quantize, "_convert_to_runtime_precision", lambda m, **kw: m)
-
-    ctx = onnx_quantize._find_nodes_to_quantize_autotune(
-        simple_conv_model,
-        quantize_mode="int8",
-        trt_plugins=None,
-        output_dir=str(link_results),
-    )
-    assert seen_dirs == [native_results]
-    assert ctx.output_dir == native_results
-
-
-@pytest.mark.parametrize("interrupt", [False, True], ids=["success", "interrupt"])
-def test_cli_logs_resolved_paths_on_success_and_interrupt(monkeypatch, tmp_path, interrupt):
-    """CLI reports resolved output_dir and state_file paths rather than raw missing-hop strings."""
-    simple_conv_model = _test_models._create_simple_conv_onnx_model()
-    model_path = tmp_path / "model.onnx"
-    onnx.save(simple_conv_model, model_path)
-    raw_out = tmp_path / "missing_hop" / ".." / "results"
-    raw_state = tmp_path / "missing_hop" / ".." / "results" / "custom_state.yaml"
-    resolved_out = (tmp_path / "results").resolve(strict=False)
-    resolved_state = resolved_out / "custom_state.yaml"
-
-    logged: list[str] = []
-    monkeypatch.setattr(autotune_cli.logger, "info", lambda msg, *a, **kw: logged.append(str(msg)))
-    monkeypatch.setattr(autotune_cli, "init_benchmark_instance", lambda **kwargs: object())
-    if interrupt:
-        monkeypatch.setattr(
-            autotune_cli,
-            "region_pattern_autotuning_workflow",
-            lambda **kwargs: (_ for _ in ()).throw(KeyboardInterrupt()),
-        )
-    else:
-        monkeypatch.setattr(workflows, "benchmark_onnx_model", lambda *args, **kwargs: 0.7)
-
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "modelopt.onnx.quantization.autotune",
-            "--onnx_path",
-            str(model_path),
-            "--output_dir",
-            str(raw_out),
-            "--state_file",
-            str(raw_state),
-            "--schemes_per_region",
-            "1",
-        ],
-    )
-
-    rc = autotune_cli.run_autotune()
-    assert rc == (130 if interrupt else 0)
-    assert not (tmp_path / "missing_hop").exists()
-    expected = str(resolved_state) if interrupt else str(resolved_out)
-    assert any(expected in msg and "missing_hop" not in msg for msg in logged)
+    assert not (results_dir / "optimized_final.onnx").exists()
