@@ -52,18 +52,30 @@ class _TensorRTUnavailableError(RuntimeError):
 def _ort_schema_signature(schema) -> tuple:
     return (
         schema.since_version,
-        tuple((inp.name, inp.typeStr, int(inp.option)) for inp in schema.inputs),
-        tuple((out.name, out.typeStr, int(out.option)) for out in schema.outputs),
-        tuple(sorted((k, int(v.type), bool(v.required)) for k, v in schema.attributes.items())),
+        tuple((inp.name, inp.typeStr, getattr(inp.option, "name", None)) for inp in schema.inputs),
+        tuple((out.name, out.typeStr, getattr(out.option, "name", None)) for out in schema.outputs),
+        tuple(
+            sorted(
+                (k, getattr(v.type, "name", None), bool(v.required))
+                for k, v in schema.attributes.items()
+            )
+        ),
     )
 
 
 def _onnx_schema_signature(schema: onnx.defs.OpSchema) -> tuple:
     return (
         schema.since_version,
-        tuple((inp.name, inp.type_str, int(inp.option)) for inp in schema.inputs),
-        tuple((out.name, out.type_str, int(out.option)) for out in schema.outputs),
-        tuple(sorted((k, int(v.type), bool(v.required)) for k, v in schema.attributes.items())),
+        tuple((inp.name, inp.type_str, getattr(inp.option, "name", None)) for inp in schema.inputs),
+        tuple(
+            (out.name, out.type_str, getattr(out.option, "name", None)) for out in schema.outputs
+        ),
+        tuple(
+            sorted(
+                (k, getattr(v.type, "name", None), bool(v.required))
+                for k, v in schema.attributes.items()
+            )
+        ),
     )
 
 
