@@ -300,9 +300,16 @@ def _per_weight_compression(
                 projection = projections.setdefault(attr.removesuffix(role), {})
                 if enabled := [q for q in _iter_tensor_quantizers(value) if q.is_enabled]:
                     projection[role] = enabled
+    # Every property a config sets (signedness, range, calibrator, ...), not only those costed.
     formats = {
         tuple(
-            (role, tuple(map(_tensor_quantizer_format_signature, enabled)))
+            (
+                role,
+                tuple(
+                    repr(sorted(q.get_modelopt_state(properties_only=True).items()))
+                    for q in enabled
+                ),
+            )
             for role, enabled in sorted(projection.items())
         )
         for projection in projections.values()
@@ -355,11 +362,13 @@ def _refuse_disabling_fixed_quantizers(
     """
     for module, name in zip(modules, names):
         attrs = _per_weight_quantizer_attrs(module)
-        # Each quantizer and the stages a list config gave it, as replay names them.
+        # Each quantizer and the stages a list config gave it, as replay names them, that the
+        # baseline enables: the search keeps them whatever the group's weights resolve to.
         quantizer_names = [
             f"{name}.{attr}{f'.{child}' if child else ''}"
             for attr in attrs
-            for child, _ in getattr(module, attr).named_modules()
+            for child, quantizer in getattr(module, attr).named_modules()
+            if any(q.is_enabled for q in _iter_tensor_quantizers(quantizer))
         ]
         for pattern in disabled_layers:
             if not fnmatch.fnmatch(name, pattern) and fnmatch.filter(quantizer_names, pattern):
@@ -1603,10 +1612,9 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                 )
                 _quant_recipes = [resolved_fixed_recipe]
                 allow_no_quant = False
-                if not resolved_fixed_recipe.is_no_quant:
-                    _refuse_disabling_fixed_quantizers(
-                        quant_modules, quant_module_names, disabled_layers
-                    )
+                _refuse_disabling_fixed_quantizers(
+                    quant_modules, quant_module_names, disabled_layers
+                )
             else:
                 _quant_recipes = quant_recipes
                 allow_no_quant = True
@@ -1726,9 +1734,13 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
     def _save_unless_read_only(self, what: str) -> None:
         """Save the search checkpoint; a resumed read-only one keeps ``what`` in memory only."""
         path = self._get_checkpoint_path()
-        if path is not None and os.access(
-            path if os.path.exists(path) else os.path.dirname(path) or ".", os.W_OK
-        ):
+        if path is None:
+            return
+        # The nearest existing path: saving creates the missing directories under it.
+        existing = os.path.abspath(path)
+        while not os.path.exists(existing):
+            existing = os.path.dirname(existing)
+        if os.access(existing, os.W_OK):
             self.save_search_checkpoint(verbose=self.config.get("verbose", False))
         else:
             warnings.warn(
@@ -1759,8 +1771,10 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             # Keep the no-quant cost as denominator metadata even when no-quant is not
             # solver-selectable for this hparam. Fixed formats must remain in the cost model.
             stats["uncompressed_cost"] = hparam.get_cost(no_quant_recipe)
-        # The solve recomputes the denominator from these costs; a restored one may be stale.
-        self.cost_denominator = None
+        # A restored denominator may be stale; offline re-solves read it before these costs.
+        self.cost_denominator = self._get_total_weight_size_from_candidate_stats(
+            self.candidate_stats
+        )
         self.cost_version = _COST_VERSION
 
     def _run_func(self, func, num_iters=1, desc=""):
@@ -1963,7 +1977,10 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                 ),
             }
         )
-        self._verify_constraint(search_recipes)
+        # Opted-in modules are priced at the formats their quantizers resolve to, which the nominal
+        # check cannot see; the resolved check below covers every group.
+        if not _has_per_weight_modules(self.model):
+            self._verify_constraint(search_recipes)
         self._cost_model = cost_model
         self.insert_hparams_after_merge_rules(
             self.model,
@@ -2111,9 +2128,19 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         if self.candidate_stats:
             if self.config["verbose"]:
                 print_rank_0("AutoQuantize: Restored from checkpoint, skipping scoring")
-            before = self._costs()
+            before = self._costs(), self.cost_denominator
+            try:  # A version offline solves refuse is saved even when no cost changes.
+                _refuse_stale_costs(self.state_dict())
+                refused_offline = False
+            except ValueError:
+                refused_offline = True
             self._refresh_candidate_costs()
-            if self._costs() != before:
+            # A checkpoint saved before the solve has no denominator to keep current.
+            if (
+                refused_offline
+                or self._costs() != before[0]
+                or before[1] not in (None, self.cost_denominator)
+            ):
                 # Saved, so offline re-solves of this checkpoint read the refreshed costs.
                 self._save_unless_read_only("its refreshed costs")
             return

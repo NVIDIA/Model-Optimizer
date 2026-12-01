@@ -315,15 +315,18 @@ def test_a_candidate_leaving_per_weight_modules_unquantized_warns():
 
 @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores modes")
 @pytest.mark.parametrize("method", ["gradient", "aumann_shapley"])
-@pytest.mark.parametrize("stale_costs", [False, True])
-def test_a_search_resumes_from_a_read_only_checkpoint(tmp_path, stale_costs, method):
+@pytest.mark.parametrize("stale", [None, "costs", "denominator"])
+def test_a_search_resumes_from_a_read_only_checkpoint(tmp_path, stale, method):
     checkpoint = tmp_path / "scores" / "search.pth"
     _, state = _search(method, list(_CANDIDATES), 9.0, checkpoint=str(checkpoint))
     saved = safe_load(checkpoint)
     del saved["cost_version"]  # as saved before costs were versioned
-    if stale_costs:  # its resume refreshes the costs, which it cannot save here
+    # Its resume refreshes what is stale, which it cannot save here.
+    if stale == "costs":
         stats = saved["candidate_stats"]["experts.quant_recipe"]
         stats["costs"] = [cost / 2 for cost in stats["costs"]]
+    elif stale == "denominator":
+        saved["cost_denominator"] *= 2
     safe_save(saved, checkpoint)
     checkpoint.chmod(0o444)
     checkpoint.parent.chmod(0o555)
@@ -337,7 +340,14 @@ def test_a_search_resumes_from_a_read_only_checkpoint(tmp_path, stale_costs, met
     assert resumed["best"]["recipe"] == state["best"]["recipe"]
     # Only state worth keeping warns: changed costs, or the solve Aumann-Shapley re-saves.
     warned = any("read-only" in str(w.message) for w in caught)
-    assert warned == (stale_costs or method == "aumann_shapley")
+    assert warned == (stale is not None or method == "aumann_shapley")
+
+
+def test_a_search_without_a_checkpoint_does_not_warn_about_one():
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _search("aumann_shapley", list(_CANDIDATES), 9.0)
+    assert not any("read-only" in str(w.message) for w in caught)
 
 
 def test_path_rules_of_other_groups_leave_fixed_per_weight_modules_at_their_baseline():
@@ -419,6 +429,19 @@ def test_one_block_format_on_weights_of_different_rank_is_searched():
         QuantModuleRegistry.unregister(_MixedRank)
     stats = state["candidate_stats"]["0.quant_recipe"]
     assert min(stats["costs"]) == stats["uncompressed_cost"] / 2
+
+
+def test_the_effective_bits_target_is_checked_against_the_format_applied():
+    # The outer enable applies INT4; the nested one, which the nominal estimate reads, does not.
+    _CANDIDATES["outer_enable"] = _deny(
+        {"quantizer_name": "*weight_quantizer", "enable": True, "cfg": {**_INT4_W, "enable": False}}
+    )
+    try:
+        _, state = _search("gradient", ["outer_enable"], 12.0)
+    finally:
+        del _CANDIDATES["outer_enable"]
+    stats = state["candidate_stats"]["experts.quant_recipe"]
+    assert min(stats["costs"]) == stats["uncompressed_cost"] / 4
 
 
 def test_a_recipes_effective_bits_prices_a_named_weight_format():
@@ -576,15 +599,15 @@ def test_a_root_per_weight_module_is_refused_before_calibration():
     assert not any(isinstance(module, QuantModule) for module in experts.modules())
 
 
-def _with_experts_fixed_at_int8(stages=1, **kwargs):
+def _with_experts_fixed_at_int8(stages=1, role="weight", **kwargs):
     data = [torch.randn(2, 4, 16) for _ in range(2)]
-    int8 = {"num_bits": 8, "axis": 0}
+    int8 = {"num_bits": 8, "axis": 0 if role == "weight" else None}
     return mtq.auto_quantize(
         _Model(),
         constraints={"effective_bits": 16.0},
         fixed_quantization_config=_deny(
             {
-                "quantizer_name": "*experts.w[12]_weight_quantizer",
+                "quantizer_name": f"*experts.w[12]_{role}_quantizer",
                 "cfg": int8 if stages == 1 else [int8] * stages,
             }
         ),
@@ -601,16 +624,21 @@ def _with_experts_fixed_at_int8(stages=1, **kwargs):
 
 
 @pytest.mark.parametrize(
-    ("stages", "pattern"),
-    [(1, "*w2*"), (2, "experts.w1_weight_quantizer.1")],
-    ids=["weight", "stage"],
+    ("stages", "role", "pattern"),
+    [
+        (1, "weight", "*w2*"),
+        (2, "weight", "experts.w1_weight_quantizer.1"),
+        # Weights left unquantized: the search still keeps the baseline's input quantizers.
+        (1, "input", "experts.w1_input_quantizer"),
+    ],
+    ids=["weight", "stage", "inputs_only"],
 )
 def test_disabled_layers_naming_quantizers_of_a_fixed_per_weight_module_are_refused(
-    stages, pattern
+    stages, role, pattern
 ):
     # Replay would disable what the search kept at the fixed baseline's INT8.
     with pytest.raises(ValueError, match="disabled_layers pattern"):
-        _with_experts_fixed_at_int8(stages, disabled_layers=[pattern])
+        _with_experts_fixed_at_int8(stages, role, disabled_layers=[pattern])
 
 
 def test_disabled_layers_naming_quantizers_of_a_searched_per_weight_module_replay_exactly():

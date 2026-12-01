@@ -1144,6 +1144,11 @@ _W1_INT8_W2_FP8 = [
     {"quantizer_name": "*w1_weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}},
     {"quantizer_name": "*w2_weight_quantizer", "cfg": {"num_bits": (4, 3), "axis": None}},
 ]
+# Same bits and cost, but signed INT8 against unsigned UINT8.
+_W1_INT8_W2_UINT8 = [
+    {"quantizer_name": "*w1_weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}},
+    {"quantizer_name": "*w2_weight_quantizer", "cfg": {"num_bits": 8, "axis": 0, "unsigned": True}},
+]
 # Alike weights, but export reads one projection's activations as the module's format.
 _W1_INPUT_ONLY = [
     {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}},
@@ -1170,11 +1175,12 @@ _FIRST_STAGE_OFF = [
         (_W1_ONLY, "different formats"),
         (_W1_INT8_W2_INT4, "different formats"),
         (_W1_INT8_W2_FP8, "different formats"),
+        (_W1_INT8_W2_UINT8, "different formats"),
         (_W1_INPUT_ONLY, "different formats"),
         (_NESTED, "more than one rule"),
         (_FIRST_STAGE_OFF, "rule for the stages"),
     ],
-    ids=["partial", "mixed", "same_cost", "one_input", "nested", "first_stage_off"],
+    ids=["partial", "mixed", "same_cost", "signedness", "one_input", "nested", "first_stage_off"],
 )
 def test_auto_quantize_refuses_mixed_weight_formats_and_hands_the_model_back(entries, refusal):
     mixed = {"quant_cfg": [{"quantizer_name": "*", "enable": False}, *entries], "algorithm": "max"}
@@ -1423,6 +1429,48 @@ def test_stale_costs_of_non_gated_experts_are_refused_offline(merge, recorded):
             merge_auto_quantize_shards([state])
         else:
             mtq.get_auto_quantize_config(state, constraints={"effective_bits": 8.0})
+
+
+def test_a_resume_saves_a_checkpoint_offline_solves_refuse_for_its_cost_version(tmp_path):
+    """A checkpoint saved before costs were versioned is refused offline by its experts' name; its
+    resume saves it at the current version even when no cost changes."""
+
+    class _Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            torch.manual_seed(0)
+            self.mixer = torch.nn.Module()
+            self.mixer.experts = torch.nn.Linear(16, 16)  # a gated name-alike: costs stay put
+            self.out = torch.nn.Linear(16, 16)
+
+        def forward(self, x):
+            return self.out(self.mixer.experts(x))
+
+    checkpoint = str(tmp_path / "search.pth")
+
+    def search():
+        return mtq.auto_quantize(
+            torch.nn.Sequential(_Model()),
+            constraints={"effective_bits": 8.0},
+            quantization_formats=[mtq.INT8_DEFAULT_CFG],
+            data_loader=[torch.randn(2, 16) for _ in range(2)],
+            forward_step=lambda model, batch: model(batch),
+            loss_func=lambda output, batch: output.sum(),
+            num_calib_steps=1,
+            num_score_steps=1,
+            checkpoint=checkpoint,
+        )
+
+    search()
+    saved = safe_load(checkpoint)
+    del saved["cost_version"]
+    for stats in saved["candidate_stats"].values():
+        del stats["quantizer_attrs"]
+    safe_save(saved, checkpoint)
+    with pytest.raises(ValueError, match="resume the search"):
+        mtq.get_auto_quantize_config(safe_load(checkpoint), {"effective_bits": 8.0})
+    search()
+    mtq.get_auto_quantize_config(safe_load(checkpoint), {"effective_bits": 8.0})
 
 
 def test_stale_costs_excluded_from_the_budget_are_re_solved_offline():
