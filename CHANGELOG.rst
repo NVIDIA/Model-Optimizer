@@ -48,7 +48,9 @@ Changelog
 
 **Backward Breaking Changes**
 
-- Writable FSDP2 weight-access windows now skip writeback when any participating rank's body fails, and ranks whose bodies succeeded also raise ``RuntimeError``. Callers that catch a body exception must no longer rely on gathered edits being published; restore any aliased or previously published values from caller-owned backups. Temporary gathered parameters now preserve the original parameter's ``requires_grad`` flag instead of always enabling gradients.
+- Writable FSDP2 weight-access windows now skip writeback when any participating rank's body fails, and ranks whose bodies succeeded also raise ``RuntimeError``. Callers catching those exceptions must restore aliased or already-published values from their own backups.
+- Writable FSDP2 weight-access windows refuse owners with different sharding groups; open separate writable windows for those owners.
+- Temporary gathered FSDP2 parameters preserve the original parameter's ``requires_grad`` flag instead of always enabling gradients.
 
 **Deprecations**
 
