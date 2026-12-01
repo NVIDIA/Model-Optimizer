@@ -2152,11 +2152,12 @@ def _has_pre_quant_scale(module: nn.Module, weight_names: list[str]) -> bool:
 
     AWQ leaves it on every input quantizer of the module, or fuses it into a sibling and marks the
     module (loaders accept the missing tensor there). Without AWQ (max calibration) there is none,
-    even though the INT4 label is ``*_AWQ``. Fused experts never get one: AWQ skips them and
-    ``_export_fused_experts`` does not write the scale even if an input quantizer held one.
+    even though the INT4 label is ``*_AWQ``. Fused experts have one on the input every expert shares,
+    written for each expert's first projection; AWQ folds ``down_proj``'s into the ``up_proj`` weights.
     """
     if any(hasattr(module, f"{wn}_weight_quantizers") for wn in weight_names):
-        return False
+        first = getattr(module, "_first_proj_attr", "gate_up_proj")
+        return hasattr(getattr(module, f"{first}_input_quantizer", None), "_pre_quant_scale")
     return getattr(module, "fused_with_prequant", False) or (
         bool(weight_names)
         and all(
