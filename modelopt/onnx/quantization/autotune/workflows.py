@@ -20,7 +20,6 @@ optimization of ONNX models using pattern-based region analysis and TensorRT per
 """
 
 import fnmatch
-import os
 import shutil
 import tempfile
 from collections.abc import Callable
@@ -238,12 +237,12 @@ def region_pattern_autotuning_workflow(
     """
     output_dir_is_temp = output_dir is None
     if output_dir is not None:
-        output_dir = Path(os.path.abspath(output_dir))
-    state_path = (
-        Path(os.path.abspath(state_file))
-        if state_file is not None
-        else (output_dir / "autotuner_state.yaml" if output_dir is not None else None)
-    )
+        output_dir = Path(output_dir).resolve(strict=False)
+    if state_file is not None:
+        state_input = Path(state_file)
+        state_path: Path | None = state_input.parent.resolve(strict=False) / state_input.name
+    else:
+        state_path = output_dir / "autotuner_state.yaml" if output_dir is not None else None
     requested_quant_type = quant_type if state_file is not None else (quant_type or "int8")
     effective_quant_type = requested_quant_type or "int8"
 

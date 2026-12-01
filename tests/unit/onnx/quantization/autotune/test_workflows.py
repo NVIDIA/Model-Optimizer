@@ -42,6 +42,8 @@ def _save_checkpoint(model, state_path: Path, quant_type: str, baseline_ms: floa
         ("fp8", "int8", "explicit_state"),
         ("fp8", None, "auto_discovered_default"),
         ("int8", "fp8", "parent_relative_dir"),
+        ("int8", "fp8", "symlink_parent_relative_dir"),
+        ("int8", "fp8", "symlink_parent_relative_state"),
     ],
 )
 def test_workflow_rejects_incompatible_quant_type(
@@ -49,7 +51,18 @@ def test_workflow_rejects_incompatible_quant_type(
 ):
     """Conflicting explicit or auto-discovered checkpoints fail without mutating files."""
     simple_conv_model = _test_models._create_simple_conv_onnx_model()
-    results_dir = tmp_path / "results" if mode == "parent_relative_dir" else tmp_path
+    if mode.startswith("symlink_parent_relative"):
+        real_root = tmp_path / "real"
+        real_subdir = real_root / "subdir"
+        real_subdir.mkdir(parents=True)
+        results_dir = real_root / "results"
+        link = tmp_path / "link"
+        link.symlink_to(real_subdir, target_is_directory=True)
+        link_results = link / ".." / "results"
+    elif mode == "parent_relative_dir":
+        results_dir = tmp_path / "results"
+    else:
+        results_dir = tmp_path
     results_dir.mkdir(exist_ok=True)
     state = results_dir / "autotuner_state.yaml"
     before = _save_checkpoint(simple_conv_model, state, saved_type)
@@ -61,12 +74,21 @@ def test_workflow_rejects_incompatible_quant_type(
         tempfile, "mkdtemp", lambda *a, **kw: mkdtemp_calls.append(1) or real_mkdtemp(*a, **kw)
     )
 
-    out_arg = (
-        tmp_path / "missing_hop" / ".." / "results"
-        if mode == "parent_relative_dir"
-        else (None if mode == "explicit_state" else results_dir)
-    )
-    state_arg = str(state) if mode == "explicit_state" else None
+    if mode == "parent_relative_dir":
+        out_arg = tmp_path / "missing_hop" / ".." / "results"
+        state_arg = None
+    elif mode == "symlink_parent_relative_dir":
+        out_arg = link_results
+        state_arg = None
+    elif mode == "symlink_parent_relative_state":
+        out_arg = None
+        state_arg = str(link_results / "autotuner_state.yaml")
+    elif mode == "explicit_state":
+        out_arg = None
+        state_arg = str(state)
+    else:
+        out_arg = results_dir
+        state_arg = None
     expected_req = requested_type or "int8"
 
     with pytest.raises(ValueError, match=rf"{saved_type}.*{expected_req}"):
@@ -80,18 +102,28 @@ def test_workflow_rejects_incompatible_quant_type(
 
     assert state.read_bytes() == before
     assert not (tmp_path / "missing_hop").exists()
+    if mode.startswith("symlink_parent_relative"):
+        assert not (tmp_path / "results").exists()
     assert not mkdtemp_calls
 
 
+@pytest.mark.parametrize(
+    ("extra_args", "expected_rc"),
+    [
+        ([], 0),
+        (["--quant_type", "int8"], 1),
+    ],
+    ids=["omitted_inherits_fp8", "explicit_int8_rejected"],
+)
 def test_cli_and_workflow_inherit_saved_type_when_explicit_state_omits_quant_type(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, extra_args, expected_rc
 ):
-    """An explicit --state_file without --quant_type inherits the checkpoint's saved type."""
+    """CLI explicit --state_file inherits omitted --quant_type and rejects conflicting --quant_type."""
     simple_conv_model = _test_models._create_simple_conv_onnx_model()
     model_path = tmp_path / "model.onnx"
     onnx.save(simple_conv_model, model_path)
     state_path = tmp_path / "fp8_state.yaml"
-    _save_checkpoint(simple_conv_model, state_path, "fp8", baseline_ms=0.8)
+    before = _save_checkpoint(simple_conv_model, state_path, "fp8", baseline_ms=0.8)
     out_dir = tmp_path / "resume_out"
 
     monkeypatch.setattr(workflows, "benchmark_onnx_model", lambda *args, **kwargs: 0.7)
@@ -109,14 +141,20 @@ def test_cli_and_workflow_inherit_saved_type_when_explicit_state_omits_quant_typ
             str(state_path),
             "--schemes_per_region",
             "1",
+            *extra_args,
         ],
     )
 
-    assert autotune_cli.run_autotune() == 0
-    resumed = QDQAutotuner(simple_conv_model)
-    resumed.initialize(Config())
-    resumed.load_state(str(state_path))
-    assert resumed.config.default_quant_type == "fp8"
+    assert autotune_cli.run_autotune() == expected_rc
+    if expected_rc == 0:
+        assert (out_dir / "optimized_final.onnx").exists()
+        resumed = QDQAutotuner(simple_conv_model)
+        resumed.initialize(Config())
+        resumed.load_state(str(state_path))
+        assert resumed.config.default_quant_type == "fp8"
+    else:
+        assert state_path.read_bytes() == before
+        assert not (out_dir / "optimized_final.onnx").exists()
 
 
 @pytest.mark.parametrize(
