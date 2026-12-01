@@ -219,16 +219,15 @@ you use:
 Is question-level analysis reliable on real benchmarks compared with repetition-level analysis?
 We compare the two approaches by spending the same response budget on more unique questions or
 more repetitions per question, then measuring how much the resulting scores vary.
-On SciCode, more subtasks with fewer repetitions gave more consistent Candidate accuracy
-estimates at the same response budget. At each repetition count, we split the saved responses
-into eight groups of 280 responses per model. Each group covers 280 subtasks at one repetition,
-down to 35 subtasks at eight repetitions. The plot shows how much accuracy varied across the
-groups.
+On SciCode, we randomly sample from the 294 eligible subtasks and eight saved runs. Each draw
+uses 280 responses per model, from 280 subtasks with one repetition to 35 subtasks with eight
+repetitions. The subtask set varies at every repetition count. Across these draws, Candidate
+accuracy had a lower standard deviation (SD) with more subtasks and fewer repetitions.
 The choice of analysis level may depend on the benchmark and metric. See the
 :ref:`fixed-budget analysis <evaluation-fixed-response-budgets>` in the Reproducibility Notes.
 
 .. figure:: images/budget-allocation-scicode-accuracy.svg
-   :alt: Mean Candidate accuracy on SciCode with shading showing one observed standard deviation on either side of the mean. At 280 responses per model, the estimate varies less with more subtasks and fewer repetitions.
+   :alt: Mean Candidate accuracy on SciCode with shading showing one standard deviation above and below the mean across random draws. At 280 responses per model, the spread is smaller with more subtasks and fewer repetitions.
    :width: 640px
 
 .. _evaluation-collect-data:
@@ -251,6 +250,11 @@ See the :ref:`cap-hit p-value calculation <evaluation-scicode-cap-hit-p-values>`
 A large drop in cap-hit rate from Baseline to Candidate may be detectable with only a few
 repetitions. Use a small pilot to estimate the size of the difference for your checkpoints
 and plan how many subtasks and repetitions to run.
+
+In a staged evaluation, analyze all responses collected so far at each stage, including the
+pilot. During experimentation, stopping at the first p < 0.05 can speed up decisions at the
+cost of a higher risk of a false positive. For final evaluation results, set the response count
+before looking at any results.
 
 .. image:: images/scicode-cap-data-volume.svg
    :alt: SciCode cap-hit rate evidence excluding the 44 recovery-training subtasks: blue points increase coverage from ten to 294 subtasks with one repetition; green points add repetitions on all 294 subtasks, reaching 2,352 responses per model. The ten-subtask subset has no observed cap hits and no informative bootstrap interval. The lower panel shows permutation p-values.

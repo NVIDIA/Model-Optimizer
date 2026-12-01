@@ -75,28 +75,28 @@ Statistical methods
 
 .. _evaluation-fixed-response-budgets:
 
-Observed variation at fixed response budgets
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Resampling at fixed response budgets
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-For a budget of B responses per model and R repetitions, each score averages B/R questions with
-R repetitions each. We split the saved question order into consecutive groups of B/R questions
-and the repetition order into blocks of R. Each response appears once per allocation; both models
-use matching groups. This gives eight group scores for each allocation, without random resampling.
-Each score uses 280 responses per model.
+For each allocation, we make 50,000 draws from 294 eligible SciCode subtasks and eight saved
+runs. Each draw selects 280/R subtasks and R runs, giving 280 responses per model for R = 1, 2, 4,
+or 8 repetitions. We sample subtask and run IDs independently, without replacement within each
+draw. Every selected subtask uses the same selected runs. At eight repetitions, all saved runs
+are included and the subtask set still varies.
 
-We shuffle the sorted IDs of the 294 eligible SciCode subtasks with seed ``20261124``. The
-fixed-budget analyses use the first 280 subtasks in that order to allow exact grouping
-across 1, 2, 4, and 8 repetitions. The SciCode cap-hit plot uses prefixes of the same
-order. The dotted reference in the SciCode accuracy plot uses all 294 subtasks with
-eight repetitions.
-We report the mean and sample SD across the group scores. Accuracy means are percentages.
-SDs are in percentage points. The mean across groups (solid line) stays fixed because every
-allocation partitions the same saved response pool.
+We use NumPy's random generator with seed ``20261201``. We compute Candidate accuracy for each
+draw and report the mean in percent and the sample standard deviation in percentage points.
+
+Subtask order for the cap-hit plot
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For the cap-hit plot, shuffle the sorted IDs of the 294 eligible subtasks with seed
+``20261124`` and select prefixes of that order.
 
 Saved metrics
 -------------
 
-We save the means, observed standard deviations, confidence intervals, and p-values as CSV
+We save the means, standard deviations, confidence intervals, and p-values as CSV
 summaries:
 
 - **SciCode: candidate accuracy at fixed response budgets** — data used in the
