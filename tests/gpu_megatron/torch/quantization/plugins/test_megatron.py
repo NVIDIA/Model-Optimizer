@@ -15,6 +15,7 @@
 
 import copy
 import fnmatch
+import importlib.util
 import itertools
 import math
 import pickle
@@ -2181,9 +2182,23 @@ def _test_shared_expert_checkpoint_from_before_its_registration(tmp_path, rank, 
         with patch.object(owner, name, fn), pytest.raises((ValueError, RuntimeError), match=match):
             restore_sharded_modelopt_state([rejected], tmp_path)
     # The last one failed after converting the model: restoring it again raises, rather than taking
-    # it for an already restored one and skipping its adapters.
+    # it for an already restored one and skipping its adapters; so do the layout-only reads and
+    # Megatron-Bridge's loader, before planning any weights.
     with pytest.raises(ValueError, match="build the model again"):
         restore_sharded_modelopt_state([rejected], tmp_path)
+    if importlib.util.find_spec("megatron.bridge") is not None:
+        mbridge = importlib.import_module("modelopt.torch.utils.plugins.mbridge")
+        for load in (
+            mbridge.load_modelopt_megatron_checkpoint,
+            mbridge.read_megatron_checkpoint_layout,
+        ):
+            with (
+                patch.object(
+                    mbridge, "_load_model_weights_from_checkpoint", side_effect=AssertionError
+                ),
+                pytest.raises(ValueError, match="build the model again"),
+            ):
+                load([rejected], str(tmp_path))
     # Planned without singleton_local_shards, its weight keeps Megatron's own (unsuffixed) key.
     shared = target.decoder.layers[0].mlp.shared_experts
     fc1 = shared.sharded_state_dict("x.", metadata={"singleton_local_shards": False})

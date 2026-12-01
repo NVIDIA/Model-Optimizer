@@ -165,6 +165,19 @@ def _plan_extra_state(
     return {k: v for k, v in sharded_state_dict.items() if "_extra_state" in k}
 
 
+# Set on a model whose fresh restore failed after converting it (see restore_sharded_modelopt_state).
+_PARTLY_RESTORED = "_modelopt_partly_restored"
+
+
+def _refuse_partly_restored(models: list[torch.nn.Module]) -> None:
+    """Raise for a model a failed restore left converted but not restored: no load may take it."""
+    if any(getattr(m, _PARTLY_RESTORED, False) for m in models):
+        raise ValueError(
+            "An earlier restore_sharded_modelopt_state into this model failed after converting it, "
+            "leaving it partly restored: build the model again before restoring or loading."
+        )
+
+
 def _load_sharded_extra_state(
     models: list[torch.nn.Module],
     checkpoint_name: str | Path,
@@ -180,6 +193,7 @@ def _load_sharded_extra_state(
     plans: list[dict[str, Any]] = []
 
     def plan_chunks() -> int:
+        _refuse_partly_restored(models)
         plans.extend(_plan_extra_state(m, prefix, weighted) for m in models)
         return len(plans)
 
@@ -647,11 +661,11 @@ def _converted_alike(model: torch.nn.Module) -> bool:
             )
         return converted[0]
 
-    return dist.all_reduce(
-        "Whether the model is converted",
-        lambda: mto.ModeloptStateManager.is_converted(model),
-        combine=converted_alike,
-    )
+    def is_converted() -> bool:
+        _refuse_partly_restored([model])
+        return mto.ModeloptStateManager.is_converted(model)
+
+    return dist.all_reduce("Whether the model is converted", is_converted, combine=converted_alike)
 
 
 def forget_megatron_checkpoint_layout(model: torch.nn.Module | list[torch.nn.Module]) -> None:
@@ -662,10 +676,6 @@ def forget_megatron_checkpoint_layout(model: torch.nn.Module | list[torch.nn.Mod
     """
     for chunk in model if isinstance(model, list) else [model]:
         _forget_checkpoint_layout(chunk)
-
-
-# Set on a model whose fresh restore failed after converting it (see restore_sharded_modelopt_state).
-_PARTLY_RESTORED = "_modelopt_partly_restored"
 
 
 def restore_sharded_modelopt_state(
@@ -696,17 +706,9 @@ def restore_sharded_modelopt_state(
             )
         return 1
 
-    def chunk_count() -> int:
-        if any(getattr(chunk, _PARTLY_RESTORED, False) for chunk in model):
-            raise ValueError(
-                "An earlier restore_sharded_modelopt_state into this model failed after converting "
-                "it, leaving it partly restored: build the model again before restoring."
-            )
-        return len(model)
-
     # Agreed before any rank enters a collective: a rank that rejects its chunks alone would strand
     # its peers in the next one.
-    dist.all_reduce("The number of model chunks to restore", chunk_count, one_chunk)
+    dist.all_reduce("The number of model chunks to restore", lambda: len(model), one_chunk)
 
     modelopt_checkpoint_name = f"{checkpoint_name}/modelopt_state"
 
