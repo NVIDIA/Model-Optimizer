@@ -126,21 +126,47 @@ def _test_mamba_search_space(rank, size):
     model.eval()
     for sample_func in [min, max, centroid]:
         mtn.sample(model, sample_func)
-        # Newer MCore's decode reads -exp(A_log) of the active heads, also when the subnet changes
-        # in eval mode (no train()/eval() call in between).
-        with torch.no_grad():
-            for layer in model.decoder.layers:
-                if hasattr(layer.mixer, "_get_decode_A_neg_exp"):
-                    decode_a = layer.mixer._get_decode_A_neg_exp()
-                    expected = -torch.exp(layer.mixer.A_log.float())
-                    assert torch.equal(decode_a[:, 0, 0], expected), sample_func
+        # A decode step uses the active heads, also when the subnet changes in eval mode.
+        _assert_decode_uses_active_heads(model)
         output = run_mcore_inference(model, prompt_tokens, model.hidden_size)
         assert output.shape == (batch_size, max_sequence_length, vocab_size)
 
-    # Make sure export and forward pass works on centroid model
+    # Reorder each mixer's heads (same count) in eval mode, then export: the exported mixer's
+    # decode must use the reordered heads too. The inference first leaves MCore's decode cache
+    # refreshed for the full heads in their original order.
+    mtn.sample(model, max)
+    run_mcore_inference(model, prompt_tokens, model.hidden_size)
+    for layer in model.decoder.layers:
+        num_heads = layer.mixer.get_hparam("mamba_num_heads")
+        num_heads.enforce_order(
+            torch.arange(num_heads.max).view(mamba_num_groups, -1).flip(1).flatten()
+        )
+
+    # Make sure export and forward pass works on the reordered model
     mtn.export(model)
+    _assert_decode_uses_active_heads(model)
     _ = run_mcore_inference(model, prompt_tokens, model.hidden_size)
     assert not any(named_dynamic_modules(model))
+
+
+def _assert_decode_uses_active_heads(model):
+    """A single-token decode step matches one computed from a fresh ``-exp(A_log)``."""
+    for layer in model.decoder.layers:
+        mixer = layer.mixer
+        if not hasattr(mixer, "_get_decode_A_neg_exp"):  # an MCore without the decode cache
+            continue
+        conv_shape, ssm_shape = mixer.mamba_state_shapes_per_request()
+        width = 2 * mixer.d_inner_local_tp + 2 * mixer.ngroups_local_tp * mixer.d_state
+        zxbcdt = torch.randn(1, 1, width + mixer.nheads_local_tp, device="cuda")
+        conv_state = torch.randn(1, *conv_shape, device="cuda")
+        ssm_state = torch.randn(1, *ssm_shape, device="cuda")
+        outputs = []
+        # Grad mode computes -exp(A_log) afresh; no_grad in eval mode reads the decode cache.
+        for grad in (False, True):
+            with torch.set_grad_enabled(grad):
+                out = mixer.ssm_decode(zxbcdt.clone(), conv_state.clone(), ssm_state.clone())
+            outputs.append(out.detach())
+        assert torch.equal(outputs[0], outputs[1])
 
 
 @pytest.mark.timeout(150)  # usually ~70s, but up to 123s on slow runners
