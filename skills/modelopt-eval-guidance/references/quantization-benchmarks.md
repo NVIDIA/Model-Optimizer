@@ -46,8 +46,6 @@ the full suite.
 
 - **AA-LCR** is the most sensitive task in the set. Include it whenever the checkpoint supports the required
   context length (a maximum model length of 131072).
-- **Do not lower repeat or sample counts** for quantization comparisons: fewer repeats let noise mask real regressions.
-  The values are the tool's benchmark configuration.
 - **Judge and user-simulator endpoints** (AA-LCR, HLE, AA-Omniscience, Tau2-Bench Telecom) must stay fixed
   across the baseline and quantized runs. A judge that is retired or replaced
   makes earlier scores from the old judge unusable as a baseline: rerun both sides with the new judge, and treat the

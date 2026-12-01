@@ -11,12 +11,11 @@ For each baseline task:
    card and on Artificial Analysis (<https://artificialanalysis.ai/>); use
    either credible source. A score for a sibling size, release, or precision is
    not an exact-model reference.
-2. Match model variant, benchmark and version, metric, reasoning/thinking mode,
-   prompt and chat template, sampling and token budget, sample count, and
-   evaluation protocol as closely as possible. Record the external score,
-   source URL, and every known protocol difference. Do not treat a mismatched
-   result as directly comparable; find a closer source or mark the task
-   externally unverified.
+2. Check that the published score measures the same thing as the run, with the
+   tool's comparability checklist (its reference names the skill). Record the
+   external score, source URL, and every known protocol difference. Do not
+   treat a mismatched result as directly comparable; find a closer source or
+   mark the task externally unverified.
 3. Put both scores on a 0-100 scale, then calculate, for higher-is-better
    metrics:
 
@@ -41,15 +40,12 @@ external corroboration was available. Only a `failed` external check blocks the
 comparison.
 
 If any task fails, do not report the quantized evaluation as successful and do
-not apply the candidate-delta gate to that baseline. If the tool has a score-triage skill (its reference names
-it), use it for the investigation; this check only decides whether the baseline is credible. Investigate disabled
-reasoning/thinking, reasoning parser or adapter handling, prompt/chat-template
-differences, sampling or token-budget differences, benchmark version, dataset revision or question set,
-judge, metric, incomplete samples, and serving failures. Rerun a corrected baseline, validate
-it, and repeat this check before comparing the candidate.
+not apply the candidate-delta gate to that baseline. Investigate with the tool's
+results-analysis skill (its reference names it); this check only decides whether
+the baseline is credible. Rerun a corrected baseline, validate it, and repeat
+this check before comparing the candidate.
 
-For score harvesting, use the score field the evaluation tool defines for the benchmark (its reference says where;
-do not rely on ad hoc greps of result files). The same score is in the run's MLflow metrics (see
+Take the baseline score from the score field the evaluation tool defines for the
+benchmark (its reference says which, and how it maps to the published metric),
+or from the run's MLflow metrics (see
 [run-validity.md](run-validity.md#reading-results-from-mlflow)).
-
-For baseline-versus-candidate deltas, use the `modelopt-compare-results` skill after each run passes validation.

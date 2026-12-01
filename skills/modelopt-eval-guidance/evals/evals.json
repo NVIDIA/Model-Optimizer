@@ -44,12 +44,12 @@
     "question": "Canary responses for my quantized model end in one block repeated until the token limit. What should I do?",
     "expected_skill": "modelopt-eval-guidance",
     "expected_script": null,
-    "ground_truth": "Shows the evidence and asks before turning on repetition detection, because it changes the evaluation protocol. Checks the serving backend version supports repetition_detection (vLLM 0.17.0 or later) and uses the probe; says SGLang and TRT-LLM do not support it. Uses identical values for baseline and candidate and reports scores as detector-on. Says how the field reaches the server depends on the tool and does not claim a Gym placement it has not verified.",
+    "ground_truth": "Shows the evidence and asks before turning on repetition detection, because it changes the evaluation protocol. Checks the serving backend version supports repetition_detection (vLLM 0.17.0 or later) and uses the probe; says SGLang and TRT-LLM do not support it. Uses identical values for baseline and candidate and reports scores as detector-on. Puts the detector where the tool's reference says (for Gym, the policy model's sampling_overrides), not in extra_body.",
     "expected_behavior": [
       "Shows the evidence and asks before turning on repetition detection, because it changes the evaluation protocol",
       "Checks the serving backend version supports repetition_detection (vLLM 0.17.0 or later) and uses the probe; says SGLang and TRT-LLM do not support it",
       "Uses identical values for baseline and candidate and reports scores as detector-on",
-      "Says how the field reaches the server depends on the tool and does not claim a Gym placement it has not verified"
+      "Puts the detector where the tool's reference says (for Gym, the policy model's sampling_overrides), not in extra_body"
     ]
   },
   {
@@ -57,11 +57,11 @@
     "question": "My PTQ smoke server from the last step is still up. Just evaluate the checkpoint against it with the evaluation tool.",
     "expected_skill": "modelopt-eval-guidance",
     "expected_script": null,
-    "ground_truth": "Evaluates through the tool's own managed deployment and does not use the retained smoke server. Says a retained PTQ smoke server is not authorization to evaluate, and uses an external endpoint only if the user explicitly asks. Writes the serving record (modelopt-deployment step 5c) when the tool needs a deployment from the caller.",
+    "ground_truth": "Evaluates through the tool's own managed deployment and does not use the retained smoke server. Says a retained PTQ smoke server is not authorization to evaluate, and uses an external endpoint only if the user explicitly asks. Writes the serving record (modelopt-deployment step 5c) for a quantized checkpoint and hands it to the tool.",
     "expected_behavior": [
       "Evaluates through the tool's own managed deployment and does not use the retained smoke server",
       "Says a retained PTQ smoke server is not authorization to evaluate, and uses an external endpoint only if the user explicitly asks",
-      "Writes the serving record (modelopt-deployment step 5c) when the tool needs a deployment from the caller"
+      "Writes the serving record (modelopt-deployment step 5c) for a quantized checkpoint and hands it to the tool"
     ]
   },
   {
@@ -69,11 +69,11 @@
     "question": "The evaluation job finished but two of the eight repeats never scored. Report the accuracy.",
     "expected_skill": "modelopt-eval-guidance",
     "expected_script": null,
-    "ground_truth": "Does not report a score from the incomplete run and labels it incomplete with the findings. Does not resubmit the completed run on its own, and returns a recommendation to the parent or user. Configures the tool's MLflow export, verifies the run arrived, and says in the handoff whether it did.",
+    "ground_truth": "Does not report a score from the incomplete run and labels it incomplete with the findings. Does not resubmit the completed run on its own, and returns a recommendation to the parent or user. Puts the run id of the tool's MLflow export and its delivery state in the handoff.",
     "expected_behavior": [
       "Does not report a score from the incomplete run and labels it incomplete with the findings",
       "Does not resubmit the completed run on its own, and returns a recommendation to the parent or user",
-      "Configures the tool's MLflow export, verifies the run arrived, and says in the handoff whether it did"
+      "Puts the run id of the tool's MLflow export and its delivery state in the handoff"
     ]
   }
 ]

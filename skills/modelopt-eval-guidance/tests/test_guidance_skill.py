@@ -269,7 +269,13 @@ def test_compare_results_keeps_each_tools_rules_in_its_reference():
     nel = _text(_SKILLS / "modelopt-compare-results/references/tools/nel.md")
     assert "Score Extraction" in nel and "run-validation.md" in nel
     gym = _text(_SKILLS / "modelopt-compare-results/references/tools/gym.md")
-    assert "<agent>/mean/reward" in gym and "nemo-gym-score-triage" in gym
+    assert "<agent>/mean/reward" in gym and "nemo-gym-analyzing-results" in gym
+
+
+def test_guidance_names_the_current_gym_skills():
+    # Gym renamed nemo-gym-score-triage and promoted run-and-babysit-eval; the old names are one-line redirects
+    gym = _text(_GUIDANCE / "references/tools/gym.md")
+    assert "nemo-gym-run-and-babysit-eval" in gym and "nemo-gym-analyzing-results" in gym
 
 
 def test_recipe_search_points_at_each_tools_evaluation_skills():

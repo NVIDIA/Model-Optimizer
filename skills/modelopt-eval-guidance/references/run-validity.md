@@ -1,8 +1,8 @@
 # Run Validity
 
-Use this after a Gym run finishes and before any score is compared. Whether the run is healthy and
-complete (logs, coverage, judge and sandbox faults, reasoning parsing, recovery) is decided by the evaluation
-tool: take its verdict from the tool's reference. This file holds only what the quantized-versus-baseline comparison adds.
+Use this after a run finishes and before any score is compared. Whether the run is healthy and complete is
+decided by the evaluation tool: take its verdict (its reference says where). This file holds only what the
+quantized-versus-baseline comparison adds.
 
 ## Before any score is compared
 
@@ -26,7 +26,6 @@ model's own result.
   attribution to quantization inconclusive.
 - **Reruns:** never silently drop timed-out trials or raise only one side's limits. Use matched settings, keep the
   original results, label the protocol change, and get the parent's or user's approval first.
-- **Keep protocol limits fixed.** Report a prompt, history or output that does not fit the deployed context.
 
 ## What counts as an evaluation fault is the tool's rule
 
