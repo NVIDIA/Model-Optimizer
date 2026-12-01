@@ -91,10 +91,10 @@ def _has_only_standard_onnx_ops(model: onnx.ModelProto) -> bool:
                     for s in ort_schemas.get(op_key, ())
                     if opset is not None and s.since_version <= opset
                 ]
-                if not candidates:
+                if opset is None or not candidates:
                     return False
                 ort_selected = max(candidates, key=lambda s: s.since_version)
-                onnx_selected = onnx.defs.get_schema(node.op_type, opset, domain)  # type: ignore[arg-type]
+                onnx_selected = onnx.defs.get_schema(node.op_type, opset, domain)
                 if _onnx_schema_signature(onnx_selected) != _ort_schema_signature(ort_selected):
                     return False
                 seen_ops.add(op_key)
