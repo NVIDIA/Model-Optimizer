@@ -178,12 +178,24 @@ def _load_sharded_extra_state(
     ``weighted``, the modules whose weight the same plans load (see :func:`_plan_extra_state`).
     """
     plans: list[dict[str, Any]] = []
-    # Planning is local: a rank whose plan fails must not leave its peers in the checkpoint's load.
-    dist.all_reduce(
-        "ModelOpt's extra-state plan",
-        lambda: plans.extend(_plan_extra_state(m, prefix, weighted) for m in models),
-        combine=lambda _: None,
-    )
+
+    def plan_chunks() -> int:
+        plans.extend(_plan_extra_state(m, prefix, weighted) for m in models)
+        return len(plans)
+
+    def same_count(counts: list[int]) -> int:
+        # One collective load per chunk: ranks with different numbers of chunks would load out of
+        # step. (Their keys may differ, e.g. by pipeline stage.)
+        if len(set(counts)) > 1:
+            raise ValueError(
+                f"The ranks load ModelOpt's extra state into different numbers of model chunks "
+                f"({counts}): pass every rank's own chunks, alike in number."
+            )
+        return counts[0]
+
+    # Planning is local: a rank whose plan fails, or that plans a different number of loads, must
+    # not leave its peers in the checkpoint's load.
+    dist.all_reduce("ModelOpt's extra-state plan", plan_chunks, combine=same_count)
     extra_state_dicts = []
     for plan in plans:
         if shards is not None:

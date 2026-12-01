@@ -2292,6 +2292,12 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
             # Two chunks (as with VPP) keep their layout through a later read or load that rejects.
             (other,) = load_modelopt_megatron_checkpoint([_create_rc0_target(size)], str(tmp_path))
             read_megatron_checkpoint_layout([target, other], weights)
+            # Ranks with different numbers of chunks all raise before any loads extra state.
+            with (
+                patch.object(dist_checkpointing, "load", side_effect=AssertionError),
+                pytest.raises(ValueError, match="different numbers of model chunks"),
+            ):
+                read_megatron_checkpoint_layout([target, other][: rank + 1], weights)
             for reject in (read_megatron_checkpoint_layout, load_modelopt_megatron_checkpoint):
                 with pytest.raises(ValueError, match="no buffers for"):
                     reject([target, unpinned], weights)
