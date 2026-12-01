@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import copy
+import fnmatch
 import itertools
 import math
 import pickle
@@ -2157,8 +2158,14 @@ def _test_shared_expert_checkpoint_from_before_its_registration(tmp_path, rank, 
         assert torch.equal(params[name], param), name
     # QuantLoRA's adapters broadcast across the TP group as they are restored. A sidecar that rank 0
     # alone can't read, or reads without its version, raises on every rank before any restores its
-    # modes; so do adapters that rank 0 alone fails to prepare, before any broadcasts.
+    # modes; so do adapters that rank 0 alone fails to prepare, before any broadcasts, and a rank 0
+    # that matches one adapter target fewer than its TP peer (its own replay still succeeds).
     load_common = dist_checkpointing.load_common_state_dict
+    match_case = fnmatch.fnmatchcase
+
+    def missing_one_target(name, pattern):
+        skipped = rank == 0 and name == "decoder.layers.0.mlp.shared_experts.linear_fc1"
+        return match_case(name, pattern) and not skipped
 
     def unversioned(*args, **kwargs):
         state = load_common(*args, **kwargs)
@@ -2168,6 +2175,7 @@ def _test_shared_expert_checkpoint_from_before_its_registration(tmp_path, rank, 
         (dist_checkpointing, "load_common_state_dict", _failing_on_rank_0(load_common), "rank 0"),
         (dist_checkpointing, "load_common_state_dict", unversioned, "modelopt_version"),
         (_QuantLoRALinear, "_setup", _failing_on_rank_0(_QuantLoRALinear._setup), "rank 0"),
+        (fnmatch, "fnmatchcase", missing_one_target, "defer different collectives"),
     ]:
         with patch.object(owner, name, fn), pytest.raises((ValueError, RuntimeError), match=match):
             restore_sharded_modelopt_state([create_model()], tmp_path)
@@ -2336,7 +2344,9 @@ def _test_ggml_rc0_pin_layout_same_tp(tmp_path, loader, rank, size):
             ):
                 load_modelopt_megatron_checkpoint([_create_rc0_target(size)], weights)
             # Megatron-Bridge's own load of a quantized model reads its layout first, both given the
-            # same exact checkpoint: a tracker that moves on in between changes neither.
+            # same exact iteration: the tracker moving from it to iteration 2 (saved in the current
+            # layout) in between changes neither.
+            move_tracker(1)
             config = CheckpointConfig(save=weights, load=resume, ckpt_format="torch_dist")
             mbridge.forget_megatron_checkpoint_layout([target])
             read_megatron_checkpoint_layout([target], resume)

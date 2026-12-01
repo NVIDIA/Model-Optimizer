@@ -761,8 +761,7 @@ def restore_sharded_modelopt_state(
             ),
             combine=lambda _: None,
         )
-    for collective in deferred:
-        collective()
+    dist.run_deferred("ModelOpt's deferred collectives", deferred)
     model[0] = restored[0]
 
     _load_extra_state_from_sharded_checkpoint(model[0], checkpoint_name, prefix, metadata=metadata)

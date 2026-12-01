@@ -73,6 +73,7 @@ __all__ = [
     "rank",
     "recorded_distribution_plan",
     "reinstall_a2a_forwards",
+    "run_deferred",
     "run_or_defer",
     "set_distribution_plan",
     "shard_dataloader",
@@ -628,12 +629,13 @@ def all_reduce(label: str, fn: Callable[[], _V], combine: Callable[[list[_V]], _
     return combine([_decoded(rank_payload) for _, rank_payload, _ in gathered])
 
 
-_deferred_collectives: list[Callable[[], Any]] | None = None
+_Deferred = tuple[tuple, Callable[[], Any]]
+_deferred_collectives: list[_Deferred] | None = None
 
 
 @contextmanager
-def deferring_collectives() -> Iterator[list[Callable[[], Any]]]:
-    """Collect the collectives :func:`run_or_defer` gets in the block, for the caller to run later.
+def deferring_collectives() -> Iterator[list[_Deferred]]:
+    """Collect the collectives :func:`run_or_defer` gets in the block, for :func:`run_deferred`.
 
     E.g. once :func:`all_reduce` agrees the block succeeded on every rank, so no rank waits in one
     for a peer that failed before reaching it.
@@ -646,12 +648,39 @@ def deferring_collectives() -> Iterator[list[Callable[[], Any]]]:
         _deferred_collectives = outer
 
 
-def run_or_defer(collective: Callable[[], Any]) -> None:
-    """Run ``collective`` now, or inside :func:`deferring_collectives` when its caller runs them."""
+def run_or_defer(collective: Callable[[], Any], signature: tuple) -> None:
+    """Run ``collective`` now, or inside :func:`deferring_collectives` when its caller runs them.
+
+    ``signature`` starts with the global ranks of the collective's group, then what its peers must
+    agree on (e.g. the tensor's shape and dtype); plain values only.
+    """
     if _deferred_collectives is None:
         collective()
     else:
-        _deferred_collectives.append(collective)
+        _deferred_collectives.append((signature, collective))
+
+
+def run_deferred(label: str, deferred: list[_Deferred]) -> None:
+    """Run ``deferred`` once the members of each group agree on its collectives, in order.
+
+    Collective over the default process group. A rank that deferred other collectives for a group
+    than its peers (e.g. one adapter fewer) would otherwise wait in one they never start: every
+    rank raises instead, before any runs one.
+    """
+
+    def same_schedule(schedules: list[list[tuple]]) -> list[tuple]:
+        for group in sorted({signature[0] for schedule in schedules for signature in schedule}):
+            members = [[sig for sig in schedules[r] if sig[0] == group] for r in group]
+            if any(member != members[0] for member in members):
+                raise ValueError(
+                    f"{label}: the ranks of group {list(group)} defer different collectives "
+                    f"({[len(member) for member in members]} of them): their models differ."
+                )
+        return schedules[0]
+
+    all_reduce(label, lambda: [signature for signature, _ in deferred], same_schedule)
+    for _, collective in deferred:
+        collective()
 
 
 @contextmanager

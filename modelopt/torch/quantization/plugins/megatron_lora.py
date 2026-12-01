@@ -92,7 +92,13 @@ class _MegatronQuantLoRALinear(_QuantLoRALinear):
                         self.lora_A.data,
                         src=torch.distributed.get_global_rank(self.lora_tp_group, 0),
                         group=self.lora_tp_group,
-                    )
+                    ),
+                    (
+                        tuple(torch.distributed.get_process_group_ranks(self.lora_tp_group)),
+                        "lora_A",
+                        tuple(self.lora_A.shape),
+                        str(self.lora_A.dtype),
+                    ),
                 )
 
     @staticmethod

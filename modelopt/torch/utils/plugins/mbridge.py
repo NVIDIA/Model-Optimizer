@@ -419,9 +419,11 @@ def read_megatron_checkpoint_layout(
 
     Megatron-Bridge's and Megatron-LM's own loaders skip ModelOpt's restore for a quantized model, so
     they plan its keys in the model's own layout. Call this immediately before such a load, with the
-    exact checkpoint the load takes: its directory (e.g. ``iter_0000100``), or its root with the
-    ``ckpt_step`` the load also gets. A root whose tracker selects the checkpoint is rejected, since
-    the tracker can move between this read and the load. Each module reads the checkpoint's layout
+    exact iteration the load takes: its ``iter_*`` directory (also as Megatron-Bridge's
+    ``checkpoint.load``), or its root with the ``ckpt_step`` the load also gets. A root whose tracker
+    selects the checkpoint is rejected, since the tracker can move between this read and the load.
+    Not for resuming a ``release`` checkpoint: Megatron-Bridge applies release semantics only to one
+    its root's tracker selects, not to a directory given as is. Each module reads the checkpoint's layout
     from its extra state, restoring nothing. The layout stays until the next read or
     ``forget_megatron_checkpoint_layout`` (ModelOpt's loader forgets it after its load): no plan or
     load clears it, as either can stop on one rank only. Call ``forget_megatron_checkpoint_layout`` on
