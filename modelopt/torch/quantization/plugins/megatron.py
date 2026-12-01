@@ -698,11 +698,21 @@ class _MegatronParallelLinear(_ParallelLinear):
                     f"its load would request {sorted(requested)} (e.g. leaves saved in different "
                     "layouts, or no ModelOpt state recording its layout)."
                 )
-            if found and layout is None:
-                # Its rows are in the saving ranks' order, which only a read layout tells.
+        if layout is None:
+            # Saved rows' order and axis only a read layout tells: any non-scalar state may hold
+            # rows (in the saving ranks' order, or a square layer's other axis), whatever this
+            # module's own buffer is.
+            unplaced = sorted(
+                name
+                for name in saved
+                if _PER_ROW_STATE.match(f"linear_fc1.{(buffer := re.sub(r'_[wv]$', '', name))}")
+                and buffer in buffers
+                and buffers[buffer].numel() > 1
+            )
+            if unplaced:
                 raise ValueError(
-                    f"The checkpoint saves this gated linear_fc1's {buffer}, but no ModelOpt state "
-                    "of it records the tensor parallelism it was saved at."
+                    f"The checkpoint saves this gated linear_fc1's {unplaced}, but no ModelOpt "
+                    "state of it records the tensor parallelism or axis it was saved at."
                 )
         for name in saved:
             buffer = re.sub(r"_[wv]$", "", name)
@@ -1015,8 +1025,16 @@ def _swiglu_layout(module, state) -> tuple[bool, dict[str, tuple[int, int]] | No
     saved_numels.update(state.get("modelopt_swiglu_legacy_numels", {}))
     # State saved at another TP size, by key: tp_size * numel // saved_numel ranks saved it.
     numels = _weight_quantizer_numels(module)
-    for name, rows in _swiglu_row_buffers(module).items():
+    saved_tp_sizes = {
         _check_saved_numel(name, rows, numels[name], saved_numels.get(name), _tp_size(module))
+        for name, rows in _swiglu_row_buffers(module).items()
+    }
+    if len(saved_tp_sizes) > 1:
+        # One checkpoint, saved at one TP size: its buffers would be planned at different ones.
+        raise ValueError(
+            f"The checkpoint's sizes of this gated linear_fc1's per-row state imply different "
+            f"tensor parallelism sizes {sorted(saved_tp_sizes)}."
+        )
     mlp = module.__dict__.get("_modelopt_mlp")
     if mlp is not None and mlp.config.gated_linear_unit:
         # Column-parallel, so each row's shape is the same at any TP size: one saved along another
@@ -1093,11 +1111,11 @@ def _tp_size(module) -> int:
     return get_pg_size(group)
 
 
-def _check_saved_numel(name: str, rows: int, numel: int, saved: int | None, tp_size: int):
-    """Raise unless a legacy checkpoint's ``saved`` size of per-row state ``name`` places its rows.
+def _check_saved_numel(name: str, rows: int, numel: int, saved: int | None, tp_size: int) -> int:
+    """The TP size a legacy checkpoint saved per-row state ``name`` at, from its ``saved`` size.
 
-    That is, as ``_legacy_swiglu_factory`` plans them: ``rows`` gate and up rows of this rank's
-    ``numel``, saved by a whole number of ranks, in blocks both sizes hold whole.
+    Raise unless it places the rows as ``_legacy_swiglu_factory`` plans them: ``rows`` gate and up
+    rows of this rank's ``numel``, saved by a whole number of ranks, in blocks both sizes hold whole.
     """
     saved_tp_size = tp_size * numel // saved if saved and saved > 0 else 0
     if not saved_tp_size or saved_tp_size * saved != tp_size * numel:
@@ -1111,6 +1129,7 @@ def _check_saved_numel(name: str, rows: int, numel: int, saved: int | None, tp_s
             f"{name}'s {rows} gate and up rows don't split into the blocks of the checkpoint's "
             f"tensor parallelism {saved_tp_size}."
         )
+    return saved_tp_size
 
 
 def _weight_quantizer_numels(module) -> dict[str, int]:
