@@ -13,13 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""``setup_external_draft`` wiring in the speculative-decoding entrypoint.
+"""Model setup and resume wiring in the speculative-decoding entrypoint.
 
 Lives under ``tests/unit`` rather than ``tests/examples/`` so CI runs it on every
 change: the example lanes cover a fixed allowlist.
 """
 
 import importlib.util
+import json
 import sys
 import types
 from pathlib import Path
@@ -29,8 +30,23 @@ import torch
 
 transformers = pytest.importorskip("transformers")
 
+from _test_utils.torch.speculative.dflash import get_dflash_config
+from _test_utils.torch.speculative.mtp import (
+    TinyMTPAdapter,
+    write_dsv4_mtp_checkpoint,
+    write_native_mtp_checkpoint,
+)
+from _test_utils.torch.transformers_models import get_tiny_tokenizer
+
 import modelopt.torch.speculative as mtsp
-from modelopt.recipe.config import ModelOptExternalDraftRecipe
+from modelopt.recipe import load_recipe
+from modelopt.recipe.config import (
+    ModelOptDFlashRecipe,
+    ModelOptEagleRecipe,
+    ModelOptExternalDraftRecipe,
+    ModelOptMedusaRecipe,
+)
+from modelopt.torch.speculative.mtp import adapter as adapter_registry
 
 _EXAMPLE_DIR = Path(__file__).resolve().parents[3] / "examples" / "speculative_decoding"
 
@@ -104,31 +120,345 @@ def _training_args():
     return types.SimpleNamespace(training_seq_len=128, device=torch.device("cpu"), cp_size=1)
 
 
-def test_resume_of_a_converted_checkpoint_does_not_reconvert(main_mod, stub_tokenizers, tmp_path):
+@pytest.fixture
+def native_setup(main_mod, tmp_path, monkeypatch):
+    monkeypatch.setitem(adapter_registry._ADAPTERS, TinyMTPAdapter.name, TinyMTPAdapter)
+    # HF argument normalization writes this variable; keep it local to the test.
+    monkeypatch.setenv("FSDP_CPU_RAM_EFFICIENT_LOADING", "false")
+    tokenizer = get_tiny_tokenizer()
+    source = write_native_mtp_checkpoint(tmp_path, vocab_size=len(tokenizer))
+    tokenizer.save_pretrained(source)
+    recipe = load_recipe(
+        "models/deepseek-ai/DeepSeek-V4-Pro/speculative_decoding/mtp_boost",
+        overrides=[
+            f"model.model_name_or_path={source}",
+            f"data.offline_data_path={tmp_path / 'offline'}",
+            f"training.output_dir={tmp_path / 'output'}",
+            f"mtp.mtp_adapter={TinyMTPAdapter.name}",
+            "mtp.mtp_use_torch_compile=false",
+            "training.bf16=false",
+            "training.tf32=false",
+            "training.report_to=[]",
+        ],
+    )
+    args = main_mod.HfTrainingArguments(**recipe.training.model_dump(), use_cpu=True)
+    return recipe, args
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_native_mtp_setup(main_mod, native_setup, monkeypatch, rank):
+    """Recipe FSDP2 settings load frozen targets and materialize nonzero-rank parameters."""
+    recipe, args = native_setup
+    monkeypatch.setattr(main_mod, "is_master", lambda: rank == 0)
+    assert recipe.training.fsdp_config["version"] == 2
+    assert args.fsdp_plugin_args["fsdp_version"] == 2
+    assert args.fsdp_plugin_args["cpu_ram_efficient_loading"] is True
+    create = main_mod.mtsp.create_native_mtp_boost_model
+    constructed_on = []
+
+    def capture_construction(*a, **kwargs):
+        model = create(*a, **kwargs)
+        constructed_on.append(kwargs["device"])
+        assert all(p.is_meta == (rank != 0) for p in model.parameters())
+        return model
+
+    monkeypatch.setattr(main_mod.mtsp, "create_native_mtp_boost_model", capture_construction)
+    model, tokenizer = main_mod.setup_native_mtp(recipe, args)
+    assert constructed_on == ["meta" if rank else "cpu"]
+    assert model.mtp_config.mtp_adapter == TinyMTPAdapter.name
+    assert len(tokenizer) == model.config.vocab_size
+    assert all(p.device.type == "cpu" for p in model.parameters())
+    assert all(p.requires_grad for p in model.eagle_module.parameters())
+    for module in (model.embed_tokens, model.lm_head, model.norm):
+        assert all(not p.requires_grad for p in module.parameters())
+    if rank == 0:
+        torch.testing.assert_close(model.embed_tokens.weight, model.lm_head.weight, rtol=0, atol=0)
+        monkeypatch.delenv("FSDP_TRANSFORMER_CLS_TO_WRAP", raising=False)
+        plugin = main_mod.FullyShardedDataParallelPlugin(**args.fsdp_plugin_args)
+        assert plugin.transformer_cls_names_to_wrap is None
+        main_mod._validate_native_mtp_fsdp(plugin, model)
+
+
+def test_native_mtp_materializes_tied_weights_once(main_mod, native_setup, tmp_path, monkeypatch):
+    pytest.importorskip("transformers.models.deepseek_v4.modeling_deepseek_v4")
+    recipe, args = native_setup
+    native = tmp_path / "tied"
+    native.mkdir()
+    tokenizer = get_tiny_tokenizer()
+    write_dsv4_mtp_checkpoint(native, tied=True, vocab_size=len(tokenizer))
+    tokenizer.save_pretrained(native)
+    recipe.model.model_name_or_path = str(native)
+    recipe.mtp.mtp_adapter = "deepseek_v4"
+    monkeypatch.setattr(main_mod, "is_master", lambda: False)
+    model, _ = main_mod.setup_native_mtp(recipe, args)
+    assert model.embed_tokens.weight is model.lm_head.weight
+    assert model.lm_head.weight.device.type == "cpu"
+
+
+@pytest.mark.parametrize(
+    ("section", "field", "value"),
+    [
+        ("data", "offline_data_path", None),
+        ("training", "cp_size", 2),
+        ("training", "remove_unused_columns", True),
+        ("training", "ar_validate_steps", 1),
+        ("data", "draft_vocab_cache", "unused"),
+        ("model", "config_overrides", {"hidden_size": 8}),
+        ("data", "offline_feature_key_mapping", None),
+        ("data", "offline_feature_key_mapping", {"raw": "draft_hidden_states"}),
+        ("model", "model_name_or_path", None),
+        ("training", "fsdp_config", {"version": 1}),
+        ("training", "fsdp_config", {"version": 2, "auto_wrap_policy": "NO_WRAP"}),
+        ("training", "fsdp_config", {"version": 2, "state_dict_type": "SHARDED_STATE_DICT"}),
+        ("training", "fsdp_config", {"version": 2, "activation_checkpointing": True}),
+        (
+            "training",
+            "fsdp_config",
+            {"version": 2, "transformer_layer_cls_to_wrap": ["Linear"]},
+        ),
+    ],
+)
+def test_native_mtp_rejects_unsupported_setup(main_mod, native_setup, section, field, value):
+    recipe, args = native_setup
+    if section == "training":
+        setattr(args, field, value)
+        if field == "fsdp_config":
+            args.fsdp_plugin_args = args._process_fsdp_args()
+    else:
+        values = getattr(recipe, section).model_dump()
+        values[field] = value
+        setattr(recipe, section, type(getattr(recipe, section)).model_validate(values))
+    with pytest.raises(ValueError):
+        model, _ = main_mod.setup_native_mtp(recipe, args)
+        # Wrapping is validated against the effective plugin before Trainer starts training.
+        plugin = main_mod.FullyShardedDataParallelPlugin(**args.fsdp_plugin_args)
+        main_mod._validate_native_mtp_fsdp(plugin, model)
+
+
+@pytest.mark.parametrize(
+    ("dp_shard_size", "external_fsdp", "world_size"), [(2, False, 1), (1, True, 1), (1, False, 2)]
+)
+def test_native_mtp_requires_explicit_sharding_config(
+    main_mod, native_setup, monkeypatch, dp_shard_size, external_fsdp, world_size
+):
+    recipe, args = native_setup
+    args.fsdp_plugin_args = None
+    args.dp_shard_size = dp_shard_size
+    monkeypatch.setattr(args.distributed_state, "num_processes", world_size)
+    monkeypatch.setenv("ACCELERATE_USE_FSDP", str(external_fsdp).lower())
+    with pytest.raises(ValueError):
+        main_mod.setup_native_mtp(recipe, args)
+
+
+@pytest.mark.parametrize("launch_type", ["MULTI_CPU", "DEEPSPEED", "MULTI_GPU"])
+def test_native_mtp_requires_active_fsdp2(main_mod, native_setup, monkeypatch, launch_type):
+    recipe, args = native_setup
+    monkeypatch.setattr(args.distributed_state, "num_processes", 2)
+    monkeypatch.setattr(args.distributed_state, "distributed_type", launch_type)
+    monkeypatch.setattr(main_mod, "_parse_cli", lambda: ("unused", False, []))
+    monkeypatch.setattr(main_mod, "load_recipe", lambda *a, **kw: recipe)
+    monkeypatch.setattr(main_mod, "HfTrainingArguments", lambda **kw: args)
+    if launch_type != "MULTI_GPU":
+        monkeypatch.setattr(
+            main_mod.mtsp,
+            "create_native_mtp_boost_model",
+            lambda *a, **kw: pytest.fail("Unsupported launches must fail before model loading"),
+        )
+    # A GPU launch can request FSDP2 even if Trainer ends up with plain DDP.
+    monkeypatch.setattr(main_mod, "make_speculative_data_module", lambda *a, **kw: {})
+    trainer = types.SimpleNamespace(
+        accelerator=types.SimpleNamespace(state=types.SimpleNamespace(), is_fsdp2=False),
+        is_fsdp_enabled=False,
+    )
+    monkeypatch.setattr(main_mod, "EagleTrainerWithAccLog", lambda **kw: trainer)
+    with pytest.raises(ValueError, match="FSDP2"):
+        main_mod.train()
+
+
+@pytest.mark.parametrize("rank", [0, 2])
+def test_native_mtp_dry_run_has_one_global_writer(main_mod, native_setup, monkeypatch, rank):
+    recipe, args = native_setup
+    args.fsdp_plugin_args = None
+    args.dp_shard_size = 1
+    monkeypatch.setattr(args.distributed_state, "num_processes", 4)
+    monkeypatch.setattr(main_mod, "is_master", lambda: rank == 0)
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", "4")
+    monkeypatch.setattr(main_mod, "_parse_cli", lambda: ("unused", True, []))
+    monkeypatch.setattr(main_mod, "load_recipe", lambda *a, **kw: recipe)
+    monkeypatch.setattr(main_mod, "HfTrainingArguments", lambda **kw: args)
+    if rank:
+        monkeypatch.setattr(
+            main_mod.mtsp,
+            "create_native_mtp_boost_model",
+            lambda *a, **kw: pytest.fail("Nonwriting dry-run ranks must not load a model"),
+        )
+    main_mod.train()
+    assert (Path(args.output_dir) / "model.safetensors").exists() == (rank == 0)
+
+
+@pytest.mark.parametrize(
+    ("artifact", "automatic"),
+    [
+        ("trainer_state.json", False),
+        ("optimizer.pt", False),
+        ("rng_state_1.pth", False),
+        ("model.safetensors.index.json", False),
+        ("index_shard", False),
+        ("auto_directory", True),
+        ("fsdp_shards", False),
+        ("missing_optimizer.pt", True),
+        ("missing_scheduler.pt", False),
+        ("directory_optimizer.pt", False),
+        ("missing_trainer_state.json", False),
+        ("directory_trainer_state.json", True),
+        ("missing_model.safetensors", True),
+        ("directory_model.safetensors", False),
+    ],
+)
+def test_native_mtp_resume_rejects_invalid_artifacts(
+    main_mod, native_setup, tmp_path, monkeypatch, artifact, automatic
+):
+    recipe, args = native_setup
+    output = tmp_path / "output"
+    checkpoint = output / "checkpoint-2"
+    checkpoint.mkdir(parents=True)
+    for required in ("trainer_state.json", "scheduler.pt", "optimizer.pt", "model.safetensors"):
+        (checkpoint / required).touch()
+    outside = tmp_path / "outside"
+    outside.write_text("{}")
+    if artifact == "auto_directory":
+        checkpoint.rename(tmp_path / "original")
+        checkpoint.symlink_to(tmp_path, target_is_directory=True)
+    elif artifact == "fsdp_shards":
+        (checkpoint / "pytorch_model_fsdp_0").mkdir()
+    elif artifact == "index_shard":
+        (checkpoint / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"weight": "../../outside"}})
+        )
+    elif artifact.startswith(("missing_", "directory_")):
+        kind, name = artifact.split("_", 1)
+        (checkpoint / name).unlink()
+        if kind == "directory":
+            (checkpoint / name).mkdir()
+    else:
+        (checkpoint / artifact).unlink(missing_ok=True)
+        (checkpoint / artifact).symlink_to(outside)
+    args.resume_from_checkpoint = None if automatic else str(checkpoint)
+    monkeypatch.setattr(main_mod, "_parse_cli", lambda: ("unused", False, []))
+    monkeypatch.setattr(main_mod, "load_recipe", lambda *a, **kw: recipe)
+    monkeypatch.setattr(main_mod, "HfTrainingArguments", lambda **kw: args)
+    monkeypatch.setattr(
+        main_mod.mtsp,
+        "create_native_mtp_boost_model",
+        lambda *a, **kw: pytest.fail("Resume artifacts must be checked before loading the model"),
+    )
+    with pytest.raises(ValueError):
+        main_mod.train()
+
+
+def test_native_mtp_resume_accepts_contained_shards(main_mod, tmp_path):
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    (checkpoint / "shard.safetensors").touch()
+    (checkpoint / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"weight": "shard.safetensors"}})
+    )
+    (checkpoint / "optimizer.pt").touch()
+    (checkpoint / "scheduler.pt").touch()
+    (checkpoint / "trainer_state.json").write_text('{"global_step": 2}')
+    # Explicit resume paths need not live under the new run's output directory.
+    main_mod._validate_native_mtp_resume(checkpoint, fsdp=False)
+    # FSDP requires its full model state even when HF weights are present.
+    (checkpoint / "optimizer.bin").touch()
+    with pytest.raises(ValueError):
+        main_mod._validate_native_mtp_resume(checkpoint, fsdp=True)
+    (checkpoint / "pytorch_model_fsdp.bin").touch()
+    main_mod._validate_native_mtp_resume(checkpoint, fsdp=True)
+
+
+@pytest.mark.parametrize(
+    ("mode", "recipe_cls", "config"),
+    [
+        ("medusa", ModelOptMedusaRecipe, {"medusa_num_heads": 2}),
+        ("eagle", ModelOptEagleRecipe, {"eagle_use_torch_compile": False}),
+        ("dflash", ModelOptDFlashRecipe, get_dflash_config()),
+    ],
+)
+def test_converted_model_setup_round_trip(main_mod, tmp_path, mode, recipe_cls, config):
+    """Fresh/FSDP setup converts the base; HF resume preserves the saved draft weights."""
+    tokenizer = get_tiny_tokenizer()
+    base = _tiny_causal_lm(vocab_size=len(tokenizer))
+    source = tmp_path / "base"
+    base.save_pretrained(source)
+    tokenizer.save_pretrained(source)
+    recipe = recipe_cls.model_validate(
+        {
+            "metadata": {"description": "setup round trip"},
+            "model": {"model_name_or_path": str(source)},
+            mode: config,
+        }
+    )
+    model, tokenizer = main_mod.setup_converted_model(recipe, _training_args(), None, mode=mode)
+    with torch.no_grad():
+        for parameter in model.parameters():
+            if parameter.requires_grad:
+                parameter.add_(0.25)
+    checkpoint = tmp_path / "checkpoint"
+    model.save_pretrained(checkpoint)
+    tokenizer.save_pretrained(checkpoint)
+    restored, restored_tokenizer = main_mod.setup_converted_model(
+        recipe, _training_args(), str(checkpoint), mode=mode
+    )
+    assert set(dict(main_mod.modelopt_state(restored)["modelopt_state_dict"])) == {mode}
+    torch.testing.assert_close(restored.state_dict(), model.state_dict(), rtol=0, atol=0)
+    assert restored_tokenizer.get_vocab() == tokenizer.get_vocab()
+
+    # A distributed checkpoint has no consolidated HF weights; Trainer will load its shards.
+    sharded_checkpoint = tmp_path / "sharded"
+    (sharded_checkpoint / "pytorch_model_fsdp_0").mkdir(parents=True)
+    rebuilt, _ = main_mod.setup_converted_model(
+        recipe, _training_args(), str(sharded_checkpoint), mode=mode
+    )
+    assert set(dict(main_mod.modelopt_state(rebuilt)["modelopt_state_dict"])) == {mode}
+    torch.testing.assert_close(
+        rebuilt.get_input_embeddings().weight, base.get_input_embeddings().weight, rtol=0, atol=0
+    )
+
+
+def test_resume_of_a_converted_checkpoint_does_not_reconvert(main_mod, tmp_path):
     """A checkpoint this mode writes carries modelopt_state, so it restores already converted.
 
     Converting it a second time raises ``TypeError: Cannot create a consistent method
     resolution order``, so any HF-format resume died at startup.
     """
-    draft = _tiny_causal_lm()
+    tokenizer = get_tiny_tokenizer()
+    draft = _tiny_causal_lm(vocab_size=len(tokenizer))
     mtsp.convert(draft, [("external", {})])
     draft.save_pretrained(tmp_path / "ckpt")
+    tokenizer.save_pretrained(tmp_path / "ckpt")
 
     restored = transformers.AutoModelForCausalLM.from_pretrained(tmp_path / "ckpt")
     assert main_mod.ModeloptStateManager.is_converted(restored), (
         "checkpoint did not restore as converted; this test no longer covers the bug"
     )
 
-    base = _tiny_causal_lm(hidden=2 * HIDDEN)
+    base = _tiny_causal_lm(vocab_size=len(tokenizer), hidden=2 * HIDDEN)
+    base.save_pretrained(tmp_path / "base")
+    tokenizer.save_pretrained(tmp_path / "base")
+    recipe = _recipe(offline_data_path="/tmp/hidden")
+    recipe.model.model_name_or_path = str(tmp_path / "base")
+    recipe.model.use_fake_base_for_offline = True
+    recipe.draft_model_name_or_path = str(tmp_path / "ckpt")
     out, _ = main_mod.setup_external_draft(
-        _recipe(offline_data_path="/tmp/hidden"),
-        _training_args(),
-        base_model=base,
-        draft=restored,
+        recipe, _training_args(), checkpoint=str(tmp_path / "ckpt")
     )
-    assert out is restored
+    assert main_mod.ModeloptStateManager.is_converted(out)
+    torch.testing.assert_close(out.state_dict(), draft.state_dict(), rtol=0, atol=0)
     # The head is not part of the draft's own state, so a resume must re-attach it.
-    assert out._base_lm_head is not None
+    torch.testing.assert_close(
+        out._base_lm_head.weight, base.get_output_embeddings().weight, rtol=0, atol=0
+    )
 
 
 def test_exported_architecture_survives_a_resume(main_mod, stub_tokenizers, tmp_path):

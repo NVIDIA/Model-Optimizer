@@ -273,10 +273,12 @@ class DeepSeekV4MTPAdapter(NativeMTPAdapter):
                 # Rebuild destination views after replacing the meta parameters.
                 for key, target in cls._load_targets(mtp, base, weight_map).items():
                     cls._load_weight(target, *sources[key])
-                if base is not None and config.tie_word_embeddings:
-                    if not torch.equal(base.embed_tokens.weight, base.lm_head.weight):
-                        raise NativeMTPCheckpointError("Tied embedding and head weights disagree")
-                    base.lm_head.weight = base.embed_tokens.weight
+            if base is not None and config.tie_word_embeddings:
+                if device.type != "meta" and not torch.equal(
+                    base.embed_tokens.weight, base.lm_head.weight
+                ):
+                    raise NativeMTPCheckpointError("Tied embedding and head weights disagree")
+                base.lm_head.weight = base.embed_tokens.weight
 
         # Non-persistent RoPE must be real even on meta-only FSDP ranks.
         mtp._maybe_init_rope("cpu" if device.type == "meta" else device)

@@ -31,11 +31,22 @@
 
 import argparse
 import dataclasses
+import json
 import os
+from contextlib import nullcontext
+from pathlib import Path
 
 import fsdp2_buffer_patch
 import torch
 import transformers
+from accelerate.utils import (
+    DistributedType,
+    FullyShardedDataParallelPlugin,
+    find_tied_parameters,
+    retie_parameters,
+    set_module_tensor_to_device,
+)
+from accelerate.utils.fsdp_utils import fsdp2_prepare_auto_wrap_policy
 from eagle_utils import (
     DFlashFSDP2ShardedSDExportCallback,
     EagleTrainerWithAccLog,
@@ -45,6 +56,8 @@ from eagle_utils import (
     patch_ring_attention_for_ttt,
 )
 from rich.pretty import pprint
+from torch.distributed.fsdp import StateDictType
+from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
 from transformers.trainer_utils import get_last_checkpoint
 
 import modelopt.torch.opt as mto
@@ -55,6 +68,7 @@ from modelopt.recipe.config import (
     ModelOptEagleRecipe,
     ModelOptExternalDraftRecipe,
     ModelOptMedusaRecipe,
+    ModelOptMTPRecipe,
     ModelOptSpeculativeRecipeBase,
 )
 from modelopt.torch.opt.conversion import ModeloptStateManager, modelopt_state
@@ -70,8 +84,9 @@ from modelopt.torch.speculative.plugins.master_weight_adamw import VerifyMasterW
 from modelopt.torch.speculative.plugins.modeling_fakebase import find_final_norm_path
 from modelopt.torch.speculative.utils import load_vlm_or_llm, patch_transformers5_params_loading
 from modelopt.torch.utils import print_rank_0
-from modelopt.torch.utils.distributed import is_master, local_rank
+from modelopt.torch.utils.distributed import is_master
 from modelopt.torch.utils.logging import warn_rank_0
+from modelopt.torch.utils.plugins.hf_checkpoint_utils import resolve_checkpoint_file
 
 torch.manual_seed(0)
 mto.enable_huggingface_checkpointing()
@@ -106,7 +121,7 @@ def _parse_cli() -> tuple[str, bool, list[str]]:
         required=True,
         help=(
             "Path to a modelopt speculative-decoding recipe YAML "
-            "(speculative_eagle / speculative_dflash / speculative_medusa)."
+            "(speculative_eagle / speculative_dflash / speculative_medusa / speculative_mtp)."
         ),
     )
     p.add_argument(
@@ -181,8 +196,83 @@ def _is_hf_format_checkpoint(checkpoint: str | None) -> bool:
     return any(os.path.isfile(os.path.join(checkpoint, f)) for f in hf_files)
 
 
+def _load_model_and_tokenizer(recipe, training_args, *, checkpoint=None):
+    """Load the recipe's base model or restore a consolidated HF checkpoint."""
+    if checkpoint is not None:
+        with patch_transformers5_params_loading():
+            model = load_vlm_or_llm(
+                checkpoint,
+                dtype="auto",
+                trust_remote_code=recipe.model.trust_remote_code,
+                config_overrides=recipe.model.config_overrides,
+            )
+        tokenizer = transformers.AutoTokenizer.from_pretrained(
+            checkpoint, trust_remote_code=recipe.model.trust_remote_code
+        )
+        return model, tokenizer
+
+    model_name_or_path = recipe.model.model_name_or_path
+    if model_name_or_path is None:
+        raise ValueError(
+            "model.model_name_or_path must be set in the recipe YAML or via a dotlist override."
+        )
+    # External drafts always use cached base outputs, including dry runs without a data path.
+    use_offline_training = (
+        isinstance(recipe, ModelOptExternalDraftRecipe) or recipe.data.mode != "online"
+    )
+    # To avoid OOM for large models, we load and convert model on CPU first.
+    # Model will be moved to GPU during HF trainer.init().
+    model = load_vlm_or_llm(
+        model_name_or_path,
+        use_fake_base=recipe.model.use_fake_base_for_offline,
+        use_offline_training=use_offline_training,
+        dtype="auto",
+        device_map="cpu",
+        trust_remote_code=recipe.model.trust_remote_code,
+        config_overrides=recipe.model.config_overrides,
+    )
+    tokenizer = transformers.AutoTokenizer.from_pretrained(
+        model_name_or_path,
+        model_max_length=training_args.training_seq_len,
+        trust_remote_code=recipe.model.trust_remote_code,
+    )
+    return model, tokenizer
+
+
+def setup_converted_model(recipe, training_args, checkpoint, *, mode):
+    """Restore an HF draft or convert the base before a fresh/FSDP-resumed run."""
+    if _is_hf_format_checkpoint(checkpoint):
+        return _load_model_and_tokenizer(recipe, training_args, checkpoint=checkpoint)
+    if checkpoint:
+        print_rank_0(
+            f"Checkpoint {checkpoint} is not in HF format (FSDP distributed checkpoint). "
+            f"Loading base model and resuming via Trainer."
+        )
+    model, tokenizer = _load_model_and_tokenizer(recipe, training_args)
+    if mode == "dflash":
+        # Fall back to tokenizer.mask_token_id when not set in the recipe; require one of the two.
+        if recipe.dflash.dflash_mask_token_id is None:
+            recipe.dflash.dflash_mask_token_id = getattr(tokenizer, "mask_token_id", None)
+        if recipe.dflash.dflash_mask_token_id is None:
+            raise ValueError(
+                "dflash.dflash_mask_token_id is required: set it in the recipe YAML "
+                "or use a tokenizer that defines mask_token_id."
+            )
+    mtsp.convert(model, [(mode, getattr(recipe, mode).model_dump())])
+    if mode == "eagle":
+        mtsp.plugins.HFEagleModel.load_draft_vocab_cache(model, recipe.data.draft_vocab_cache)
+    return model, tokenizer
+
+
 def setup_external_draft(
-    recipe, training_args, base_model, draft=None, dry_run=False, base_tokenizer=None
+    recipe,
+    training_args,
+    base_model=None,
+    draft=None,
+    dry_run=False,
+    base_tokenizer=None,
+    *,
+    checkpoint=None,
 ):
     """Convert an external draft and wire it to the base model.
 
@@ -198,12 +288,12 @@ def setup_external_draft(
     already converted -- the validations and the head attachment below still run.
 
     Args:
-        base_model: the target, kept only for its lm_head and vocabulary.
+        base_model: the target, kept only for its lm_head and vocabulary; loaded here when None.
         draft: the already-loaded draft on the resume path; loaded here when None.
         dry_run: recipe validation only; skips the data-source requirement, as the
             ``data.data_path`` check in :func:`train` does.
-        base_tokenizer: the base's tokenizer when the caller already loaded it; the fresh
-            path has it, the resume path does not and leaves this None.
+        base_tokenizer: the base's tokenizer when the caller already loaded it.
+        checkpoint: HF draft checkpoint to restore; FSDP shards are restored by Trainer.
     """
     if recipe.draft_model_name_or_path is None:
         raise ValueError(
@@ -228,7 +318,11 @@ def setup_external_draft(
             "standalone model scored against cached base outputs, and nothing in this mode "
             f"shards the sequence. Got cp_size={training_args.cp_size}; set it to 1."
         )
+    if base_model is None:
+        base_model, base_tokenizer = _load_model_and_tokenizer(recipe, training_args)
     base_vocab_size = base_model.config.vocab_size
+    if draft is None and _is_hf_format_checkpoint(checkpoint):
+        draft, _ = _load_model_and_tokenizer(recipe, training_args, checkpoint=checkpoint)
     if draft is None:
         draft = transformers.AutoModelForCausalLM.from_pretrained(
             recipe.draft_model_name_or_path,
@@ -323,12 +417,152 @@ def setup_external_draft(
     return draft, tokenizer
 
 
+def _validate_native_mtp_fsdp(plugin, model=None):
+    if plugin is None:
+        return
+    if plugin.fsdp_version != 2:
+        raise ValueError("Native MTP distributed sharding requires FSDP2.")
+    if plugin.state_dict_type != StateDictType.FULL_STATE_DICT:
+        raise ValueError("Native MTP requires FULL_STATE_DICT training checkpoints.")
+    if plugin.activation_checkpointing or plugin.ignored_modules:
+        raise ValueError(
+            "Native MTP manages its own checkpointing and precision groups; "
+            "use activation_checkpointing=false and no ignored_modules."
+        )
+    if plugin.auto_wrap_policy is not transformer_auto_wrap_policy:
+        raise ValueError("Native MTP requires TRANSFORMER_BASED_WRAP, as in the MTP recipe.")
+    if model is not None:
+        # Accelerate 1.12 resolves the model's default wrapping classes in this step.
+        plugin.set_auto_wrap_policy(model)
+        policy = fsdp2_prepare_auto_wrap_policy(plugin, model)
+        if {module for module in model.modules() if policy(module)} != {model.eagle_module}:
+            raise ValueError("Native MTP requires auto wrapping of only the MTP module.")
+
+
+def _validate_native_mtp_resume(checkpoint, *, fsdp, output_dir=None):
+    """Check Trainer resume artifacts before either Trainer or Accelerate reads them."""
+    root = Path(checkpoint).resolve(strict=True)
+    if output_dir is not None and not root.is_relative_to(Path(output_dir).resolve()):
+        raise ValueError("Automatically selected checkpoint is outside output_dir.")
+    if fsdp:
+        required = ("pytorch_model_fsdp.bin", "optimizer.bin")
+    elif _is_hf_format_checkpoint(checkpoint) or (root / "pytorch_model.bin.index.json").is_file():
+        required = ("optimizer.pt",)
+    else:
+        raise ValueError(f"Native MTP resume requires Trainer model weights in {root}.")
+    # Trainer can restore global_step even when it skips optimizer and scheduler restoration.
+    for name in (*required, "scheduler.pt", "trainer_state.json"):
+        if not (root / name).is_file():
+            raise ValueError(f"Native MTP resume requires a regular file at {root / name}.")
+    for entry in root.iterdir():
+        if entry.is_dir():
+            if entry.name.startswith("pytorch_model_fsdp"):
+                raise ValueError("Native MTP resume requires a FULL_STATE_DICT checkpoint.")
+            continue
+        # Include optimizer, scheduler, RNG and Trainer state, not just model weights.
+        if entry.suffix == ".json":
+            path = resolve_checkpoint_file(root, entry.name)
+        else:
+            path = resolve_checkpoint_file(root, entry.name, max_bytes=None)
+        if entry.name in ("model.safetensors.index.json", "pytorch_model.bin.index.json"):
+            with path.open() as stream:
+                index = json.load(stream)
+            weight_map = index.get("weight_map") if isinstance(index, dict) else None
+            if (
+                not isinstance(weight_map, dict)
+                or not weight_map
+                or not all(isinstance(shard, str) for shard in weight_map.values())
+            ):
+                raise ValueError(f"Invalid checkpoint weight_map in {entry.name}.")
+            for shard in set(weight_map.values()):
+                resolve_checkpoint_file(root, shard, max_bytes=None)
+
+
+def setup_native_mtp(recipe, training_args, *, checkpoint=None, dry_run=False):
+    """Reconstruct native MTP; Trainer restores training weights and optimizer on resume."""
+    if not dry_run and recipe.data.mode != "offline":
+        raise ValueError("Native MTP training requires data.offline_data_path.")
+    if training_args.cp_size != 1:
+        raise ValueError("Native MTP does not support context parallelism; set cp_size=1.")
+    if training_args.remove_unused_columns:
+        raise ValueError("Native MTP requires training.remove_unused_columns=false.")
+    if training_args.ar_validate_steps > 0 or recipe.data.draft_vocab_cache:
+        raise ValueError(
+            "Native MTP does not support EAGLE AR validation or draft vocabulary mapping."
+        )
+    if recipe.model.config_overrides:
+        raise ValueError(
+            "Native MTP reads its architecture from the checkpoint; config_overrides is unsupported."
+        )
+    mapping = recipe.data.offline_feature_key_mapping
+    if not dry_run and (
+        mapping is None
+        or set(mapping.values()) != {"draft_hidden_states", "base_model_hidden_states"}
+        or len(mapping) != 2
+    ):
+        raise ValueError(
+            "Native MTP needs offline_feature_key_mapping for draft_hidden_states and base_model_hidden_states."
+        )
+    if recipe.model.model_name_or_path is None:
+        raise ValueError("model.model_name_or_path must name the original native checkpoint.")
+    fsdp_args = training_args.fsdp_plugin_args or {}
+    # Before Trainer promotes the launcher to FSDP, Accelerate reports the MULTI_* device type.
+    launch_type = getattr(training_args.distributed_state, "distributed_type", DistributedType.NO)
+    use_fsdp = (
+        bool(fsdp_args)
+        and launch_type.startswith("MULTI_")
+        and launch_type != DistributedType.MULTI_CPU
+    )
+    if not dry_run and training_args.world_size > 1 and not use_fsdp:
+        raise ValueError(
+            "Multi-process native MTP training requires an accelerator launch with FSDP2 settings in the recipe."
+        )
+    if not fsdp_args and (
+        (training_args.dp_shard_size or 1) > 1
+        or os.environ.get("ACCELERATE_USE_FSDP", "false").lower() == "true"
+    ):
+        raise ValueError("Multi-process native MTP training requires FSDP2 settings in the recipe.")
+    if fsdp_args and fsdp_args.get("fsdp_version") != 2:
+        raise ValueError("Native MTP distributed sharding requires FSDP2.")
+    plugin = FullyShardedDataParallelPlugin(**fsdp_args) if fsdp_args else None
+    _validate_native_mtp_fsdp(plugin)
+    if checkpoint and not dry_run:
+        _validate_native_mtp_resume(
+            checkpoint,
+            fsdp=use_fsdp,
+            output_dir=training_args.output_dir
+            if not training_args.resume_from_checkpoint
+            else None,
+        )
+    empty_rank = plugin is not None and plugin.cpu_ram_efficient_loading and not is_master()
+    model = mtsp.create_native_mtp_boost_model(
+        recipe.model.model_name_or_path,
+        device="meta" if empty_rank else "cpu",
+        **recipe.mtp.model_dump(),
+    )
+    if empty_rank:
+        # Accelerate maps optimizer parameters by storage address before FSDP2 sharding.
+        # Meta parameters all have address zero; allocate distinct empty storage, retaining RoPE buffers.
+        tied = find_tied_parameters(model)
+        for name, parameter in model.named_parameters():
+            set_module_tensor_to_device(
+                model, name, "cpu", value=torch.empty_like(parameter, device="cpu")
+            )
+        retie_parameters(model, tied)
+    tokenizer = transformers.AutoTokenizer.from_pretrained(
+        recipe.model.model_name_or_path,
+        model_max_length=training_args.training_seq_len,
+        trust_remote_code=recipe.model.trust_remote_code,
+    )
+    return model, tokenizer
+
+
 def train():
     config_path, dry_run, overrides = _parse_cli()
     recipe = load_recipe(config_path, overrides=overrides)
     if not isinstance(recipe, ModelOptSpeculativeRecipeBase):
         raise ValueError(
-            f"main.py expects a speculative-decoding recipe (eagle / dflash / medusa / external); "
+            f"main.py expects a speculative-decoding recipe (eagle / dflash / medusa / external / mtp); "
             f"got {type(recipe).__name__} from {config_path!r}."
         )
 
@@ -336,6 +570,13 @@ def train():
     # reconstructed as an HF dataclass so it can be handed to transformers.Trainer.
     training_args = HfTrainingArguments(**recipe.training.model_dump())
     init_distributed_env(training_args)
+
+    if isinstance(recipe, ModelOptMTPRecipe) and training_args.cp_size != 1:
+        raise ValueError("Native MTP does not support context parallelism; set cp_size=1.")
+
+    # Nonwriting dry-run ranks never enter FSDP preparation to receive initialized weights.
+    if dry_run and not is_master():
+        return
 
     if not dry_run and recipe.data.mode in ("online", "streaming") and not recipe.data.data_path:
         raise ValueError(f"data.mode={recipe.data.mode!r} requires data.data_path.")
@@ -361,115 +602,22 @@ def train():
 
     checkpoint = training_args.resume_from_checkpoint or last_checkpoint
 
-    use_offline_training = recipe.data.mode != "online"
-    if isinstance(recipe, ModelOptExternalDraftRecipe):
-        # This mode has no online path (see setup_external_draft), and the shipped recipe
-        # carries no data-source field, so mode resolves to "online" under --dry_run.
-        # Deriving the flag from it there would make load_vlm_or_llm ignore
-        # use_fake_base_for_offline and materialise every base decoder layer on every
-        # rank, and would route a VLM base to the real multimodal model, whose parent
-        # config has no vocab_size for validate_against_base to read.
-        use_offline_training = True
-
-    # Resume path depends on the existing checkpoint's on-disk format: consolidated HF
-    # weights load via from_pretrained; FSDP sharded checkpoints load the base model and
-    # resume through the Trainer.
-    checkpoint_is_hf = _is_hf_format_checkpoint(checkpoint)
-
-    if checkpoint_is_hf:
-        assert checkpoint is not None  # guaranteed by checkpoint_is_hf
-        with patch_transformers5_params_loading():
-            model = load_vlm_or_llm(
-                checkpoint,
-                dtype="auto",
-                trust_remote_code=recipe.model.trust_remote_code,
-                config_overrides=recipe.model.config_overrides,
-            )
-        tokenizer = transformers.AutoTokenizer.from_pretrained(
-            checkpoint, trust_remote_code=recipe.model.trust_remote_code
+    if isinstance(recipe, ModelOptMTPRecipe):
+        model, tokenizer = setup_native_mtp(
+            recipe, training_args, checkpoint=checkpoint, dry_run=dry_run
         )
-        if isinstance(recipe, ModelOptExternalDraftRecipe):
-            # The restored draft is already converted (the checkpoint carries
-            # modelopt_state.pth), but the base lm_head it is scored against is not part
-            # of its state, so it still has to be re-attached. The base is not on this
-            # path at all, so load it here; use_fake_base_for_offline keeps that cheap.
-            if recipe.model.model_name_or_path is None:
-                raise ValueError(
-                    "model.model_name_or_path must be set to resume an external-draft run: "
-                    "the base model supplies the lm_head the draft is scored against."
-                )
-            # Same arguments as the fresh path below; use_offline_training is pinned
-            # True for this recipe above.
-            base_model = load_vlm_or_llm(
-                recipe.model.model_name_or_path,
-                use_fake_base=recipe.model.use_fake_base_for_offline,
-                use_offline_training=use_offline_training,
-                dtype="auto",
-                device_map="cpu",
-                trust_remote_code=recipe.model.trust_remote_code,
-                config_overrides=recipe.model.config_overrides,
-            )
-            model, tokenizer = setup_external_draft(
-                recipe, training_args, base_model=base_model, draft=model, dry_run=dry_run
-            )
+    elif isinstance(recipe, ModelOptMedusaRecipe):
+        model, tokenizer = setup_converted_model(recipe, training_args, checkpoint, mode="medusa")
+    elif isinstance(recipe, ModelOptEagleRecipe):
+        model, tokenizer = setup_converted_model(recipe, training_args, checkpoint, mode="eagle")
+    elif isinstance(recipe, ModelOptDFlashRecipe):
+        model, tokenizer = setup_converted_model(recipe, training_args, checkpoint, mode="dflash")
+    elif isinstance(recipe, ModelOptExternalDraftRecipe):
+        model, tokenizer = setup_external_draft(
+            recipe, training_args, checkpoint=checkpoint, dry_run=dry_run
+        )
     else:
-        if checkpoint:
-            print_rank_0(
-                f"Checkpoint {checkpoint} is not in HF format (FSDP distributed checkpoint). "
-                f"Loading base model and resuming via Trainer."
-            )
-        model_name_or_path = recipe.model.model_name_or_path
-        if model_name_or_path is None:
-            raise ValueError(
-                "model.model_name_or_path must be set in the recipe YAML or via a dotlist override."
-            )
-        # To avoid OOM for large models, we load and convert model on CPU first.
-        # Model will be moved to GPU during HF trainer.init().
-        model = load_vlm_or_llm(
-            model_name_or_path,
-            use_fake_base=recipe.model.use_fake_base_for_offline,
-            use_offline_training=use_offline_training,
-            dtype="auto",
-            device_map="cpu",
-            trust_remote_code=recipe.model.trust_remote_code,
-            config_overrides=recipe.model.config_overrides,
-        )
-        tokenizer = transformers.AutoTokenizer.from_pretrained(
-            model_name_or_path,
-            model_max_length=training_args.training_seq_len,
-            trust_remote_code=recipe.model.trust_remote_code,
-        )
-        if isinstance(recipe, ModelOptMedusaRecipe):
-            medusa_cfg: dict = recipe.medusa.model_dump()
-            mtsp.convert(model, [("medusa", medusa_cfg)])
-        elif isinstance(recipe, ModelOptEagleRecipe):
-            eagle_cfg: dict = recipe.eagle.model_dump()
-            mtsp.convert(model, [("eagle", eagle_cfg)])
-            # Load draft vocab cache
-            mtsp.plugins.HFEagleModel.load_draft_vocab_cache(model, recipe.data.draft_vocab_cache)
-        elif isinstance(recipe, ModelOptDFlashRecipe):
-            # Fall back to tokenizer.mask_token_id when not set in the recipe; require one of the two.
-            if recipe.dflash.dflash_mask_token_id is None:
-                recipe.dflash.dflash_mask_token_id = getattr(tokenizer, "mask_token_id", None)
-            if recipe.dflash.dflash_mask_token_id is None:
-                raise ValueError(
-                    "dflash.dflash_mask_token_id is required: set it in the recipe YAML "
-                    "or use a tokenizer that defines mask_token_id."
-                )
-            dflash_cfg: dict = recipe.dflash.model_dump()
-            mtsp.convert(model, [("dflash", dflash_cfg)])
-        elif isinstance(recipe, ModelOptExternalDraftRecipe):
-            # This mode inverts the usual relationship: we train a pretrained draft, and
-            # `model` loaded above is the base, kept only for its lm_head and vocabulary.
-            model, tokenizer = setup_external_draft(
-                recipe,
-                training_args,
-                base_model=model,
-                dry_run=dry_run,
-                base_tokenizer=tokenizer,
-            )
-        else:
-            raise ValueError(f"Unsupported speculative recipe type: {type(recipe).__name__}")
+        raise ValueError(f"Unsupported speculative recipe type: {type(recipe).__name__}")
 
     # On the HF-format restore path above, DFlash's modify() ran with the base model still on
     # meta, so the draft has no device, dtype or rotary buffer yet. Re-apply them here, before
@@ -480,16 +628,13 @@ def train():
         model.restore_draft_precision()
 
     if dry_run:
-        # is_master() is unreliable here: we return before the HF Trainer inits torch.distributed,
-        # so use local_rank() (env-based) to keep a single writer to output_dir.
-        if local_rank() == 0:
-            os.makedirs(training_args.output_dir, exist_ok=True)
-            model.save_pretrained(training_args.output_dir)
-            tokenizer.save_pretrained(training_args.output_dir)
-            print_rank_0(
-                f"[dry-run] saved ModelOpt HF checkpoint (untrained draft head) to "
-                f"{training_args.output_dir}"
-            )
+        os.makedirs(training_args.output_dir, exist_ok=True)
+        model.save_pretrained(training_args.output_dir)
+        tokenizer.save_pretrained(training_args.output_dir)
+        print_rank_0(
+            f"[dry-run] saved ModelOpt HF checkpoint (untrained draft head) to "
+            f"{training_args.output_dir}"
+        )
         return
 
     print_rank_0("Loading dataset...")
@@ -570,6 +715,15 @@ def train():
         **data_module,
     )
 
+    if isinstance(recipe, ModelOptMTPRecipe):
+        if training_args.world_size > 1 and not (
+            trainer.is_fsdp_enabled and trainer.accelerator.is_fsdp2
+        ):
+            raise ValueError(
+                "Multi-process native MTP training requires an active FSDP2 plugin in Trainer."
+            )
+        _validate_native_mtp_fsdp(getattr(trainer.accelerator.state, "fsdp_plugin", None), model)
+
     if os.environ.get("PATCH_FSDP2_BUFFERS_TF457") == "1":
         fsdp2_buffer_patch.patch_accelerator(trainer.accelerator)
 
@@ -601,7 +755,12 @@ def train():
     fsdp2_buffer_patch.log_param_dtypes(trainer.model)
 
     print_rank_0("Start training...")
-    trainer.train(resume_from_checkpoint=checkpoint)
+    with (
+        model.eagle_module.fsdp2_context()
+        if isinstance(recipe, ModelOptMTPRecipe) and trainer.is_fsdp_enabled
+        else nullcontext()
+    ):
+        trainer.train(resume_from_checkpoint=checkpoint)
     trainer.save_state()
     trainer.save_model(training_args.output_dir)
 

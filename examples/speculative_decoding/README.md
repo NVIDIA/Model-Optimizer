@@ -22,6 +22,8 @@ This example focuses on training with Hugging Face. To train with Megatron‑LM,
 | External Draft Training | Train a standalone pretrained LM as the draft, not a grafted head | \[[Link](#training-a-standalone-external-draft-model)\] |
 | After Training | Evaluation, export and deployment | \[[Link](#model-validation)\] |
 | Advanced Usage | Data synthesis, vocab compression, and configuration | \[[Link](#advanced-usage)\] |
+| Native MTP Boosting | Shared training flow and adding a model adapter | \[[Link](#native-mtp-boosting)\] |
+| DeepSeek-V4 Pro MTP Boosting | Example using a native model checkpoint | \[[Link](#example-deepseek-v4-pro-mtp-boosting)\] |
 | Support Matrix | Supported models for speculative decoding training | \[[Link](#support-matrix)\] |
 | Speculation Module Checkpoints | View pre-trained speculation modules ready to deploy! | \[[Link](#speculation-module-checkpoints)\] |
 | Resources | Extra links to relevant resources | \[[Link](#resources)\] |
@@ -430,23 +432,72 @@ See `main.py` for the full example including tokenizer setup, dataset loading, a
 
 ### Native MTP Boosting
 
-Native multi-token prediction (MTP) boosting fine-tunes a model's existing MTP
-module using target-model supervision. Only the MTP module is trained. LK lambda
-is the default loss; set `mtp_loss_type="soft_target_ce"` to use cross-entropy.
+Multi-token prediction (MTP) boosting fine-tunes a model's existing MTP module using
+cached hidden states from the target model. Only the MTP weights are updated; the
+full target backbone is not needed during offline training.
 
-The [Python API](../../modelopt/torch/speculative/mtp/adapter.py) supports native
-DeepSeek-V4 Pro checkpoints through the built-in adapter. It loads the MTP and
-frozen target components without loading the backbone. Other models require a
-custom adapter.
+The workflow is to prepare hidden states, train with an
+[MTP recipe](../../modelopt_recipes/general/speculative_decoding/mtp_boost.yaml),
+and save the boosted MTP weights in a training checkpoint.
+Training reuses the EAGLE flow, with LK loss by default and optional hidden-state
+mixing across prediction rounds.
 
-```python
-from modelopt.torch.speculative import create_native_mtp_boost_model
+To support another model, add:
 
-model = create_native_mtp_boost_model("/path/to/DeepSeek-V4-Pro")
+- An [`MTPModule`](../../modelopt/torch/speculative/plugins/modeling_mtp.py) that
+  connects the model's MTP forward pass to the shared training flow. Reuse existing
+  Transformers components where possible.
+- A [`NativeMTPAdapter`](../../modelopt/torch/speculative/mtp/adapter.py) that
+  recognizes the checkpoint and loads its MTP and frozen target components.
+  It handles any required dequantization using ModelOpt.
+- Adapter registration and a recipe mapping the model's cached features to the
+  training inputs. The [DeepSeek-V4 implementation](../../modelopt/torch/speculative/plugins/modeling_dsv4_mtp.py)
+  provides an example.
+
+The shared pipeline handles training, checkpoint saving, and resume. Native MTP
+supports offline training with `cp_size=1`. Multi-process training requires FSDP2
+in the recipe, with MTP auto-wrapping and `FULL_STATE_DICT` checkpoints.
+The MTP module manages its own activation checkpointing.
+
+### Example: DeepSeek-V4 Pro MTP Boosting
+
+Start with a local native DeepSeek-V4 Pro checkpoint and a Transformers build with
+DeepSeek-V4 support. This flow was validated with Transformers 5.14.1 and Accelerate
+1.15.0; it requires a newer Transformers build than this example's general
+`requirements.txt` permits. Use the DSV4-compatible build instead of that pin.
+
+The standard EAGLE collectors omit the multi-stream state required by DSV4 MTP.
+Save one `.pt` record per sequence with `input_ids` and `loss_mask` of shape
+`[seq_len]`. Capture both tensors from the same target-model forward pass and
+remove the batch dimension before saving.
+
+- `target_mtp_hidden_states` is the output of the final backbone decoder block,
+  just before `hc_head` combines the streams. This is the native MTP recurrent
+  input, with shape `[seq_len, hc_mult, hidden_size]`.
+- `target_lm_head_hidden_states` is the output of the final normalization after
+  `hc_head`, immediately before `lm_head`. Its shape is `[seq_len, hidden_size]`.
+
+The [DSV4 recipe](../../modelopt_recipes/models/deepseek-ai/DeepSeek-V4-Pro/speculative_decoding/mtp_boost.yaml)
+sets up the feature mapping, LK loss, hidden-state mixing, and FSDP2. The adapter
+converts the native quantized weights for training automatically.
+
+From the repository root, run:
+
+```bash
+bash examples/speculative_decoding/launch_train.sh \
+  --config models/deepseek-ai/DeepSeek-V4-Pro/speculative_decoding/mtp_boost \
+  model.model_name_or_path=/path/to/DeepSeek-V4-Pro \
+  data.offline_data_path=/path/to/hidden_states \
+  training.output_dir=/path/to/mtp-training
 ```
 
-When training from offline hidden-state data with Hugging Face Trainer, set
-`remove_unused_columns=False` so the collator receives the hidden-state features.
+For multiple nodes, run the launcher on each node with `--num_nodes`,
+`--head_node_ip`, and `--machine_rank`.
+
+To resume, add `training.resume_from_checkpoint=/path/to/mtp-training/checkpoint-N`
+to the same command, keeping the original model path and training settings.
+If a rank's random number generator (RNG) state file is missing, training can
+resume with a different sequence of hidden-state mixing samples on that rank.
 
 ## Support Matrix
 

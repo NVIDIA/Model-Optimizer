@@ -59,6 +59,8 @@ class DataArguments(BaseModel):
     mode: Literal["online", "offline", "streaming", "sparse"] | None = None
     data_path: str | None = None
     offline_data_path: str | None = None
+    # Dump-key -> model feature-name mapping; defaults to the EAGLE schema.
+    offline_feature_key_mapping: dict[str, str] | None = None
     # Dumped top-k teacher deployment policy (external draft mode); see sparse_data.py.
     sparse_data_path: str | None = None
     # Oversample sources by their ``source`` field, e.g. {"cnn": 5.0}. Weight by tokens,
@@ -81,6 +83,18 @@ class DataArguments(BaseModel):
     # vLLM captures each layer once, so there is no distinct extra plane for the base hidden
     # and the final plane must serve both roles.
     final_aux_is_base_hidden: bool = False
+
+    @field_validator("offline_feature_key_mapping")
+    @classmethod
+    def _check_feature_targets(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        reserved = {"input_ids", "attention_mask", "loss_mask", "labels", "base_hidden_prenorm"}
+        if value and len(set(value.values())) != len(value):
+            raise ValueError("offline_feature_key_mapping must have unique destinations")
+        if value and (conflicts := reserved.intersection(value.values())):
+            raise ValueError(
+                f"offline_feature_key_mapping cannot overwrite batch fields: {sorted(conflicts)}"
+            )
+        return value
 
     @field_validator("sample_size")
     @classmethod
