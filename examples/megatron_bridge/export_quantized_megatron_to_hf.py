@@ -249,6 +249,27 @@ def unexportable_weight(model: list) -> str | None:
     return None
 
 
+def bridge_rejected_by_quantized_export(bridge) -> str | None:
+    """The model bridge ``save_hf_pretrained_modelopt`` refuses up front, or None.
+
+    It refuses bridges without standalone HF export and bridges that post-process the exported
+    weights (e.g. Nemotron 3.5 Super VL's), which a quantized export can't do yet.
+    """
+    # TODO: drop the post-processing check once Megatron-Bridge supports quantization-safe export
+    # post-processing (OMNIML-6311).
+    try:
+        model_bridge_type = type(bridge._model_bridge)
+    except (AttributeError, ValueError, NotImplementedError):  # no resolvable model bridge
+        return None
+    base = MegatronModelBridge.postprocess_hf_export_weights
+    if (
+        not getattr(model_bridge_type, "SUPPORTS_HF_PRETRAINED_EXPORT", True)
+        or getattr(model_bridge_type, "postprocess_hf_export_weights", base) is not base
+    ):
+        return model_bridge_type.__name__
+    return None
+
+
 def bridge_export_unsupported(
     bridge, model: list, args: argparse.Namespace, language_model_only: bool
 ) -> tuple[str | None, bool]:
@@ -259,8 +280,9 @@ def bridge_export_unsupported(
     ``AutoBridge.save_hf_pretrained_modelopt`` and doesn't cover GGML / IQ formats, extra modules
     (EAGLE / Medusa / MTP), or a VLM's language-model-only checkpoint (it saves the in-memory
     vision tower, which that checkpoint doesn't hold; ModelOpt's exporter copies it from the HF
-    source), and packs fewer weight formats (see :func:`unexportable_weight`). Older
-    Megatron-Bridge versions also reject some quantizers (e.g. KV-cache ones).
+    source), or models whose bridge it rejects (see :func:`bridge_rejected_by_quantized_export`), and
+    packs fewer weight formats (see :func:`unexportable_weight`). Older Megatron-Bridge versions
+    also reject some quantizers (e.g. KV-cache ones).
     """
     try:
         from megatron.bridge.models.conversion.modelopt_utils import check_exportable_quantizers
@@ -299,6 +321,9 @@ def bridge_export_unsupported(
         return "--export_extra_modules", ggml
     if language_model_only:
         return "a VLM's language-model-only checkpoint (e.g. from QAD)", ggml
+    # The same model bridge on every rank.
+    if (rejected := bridge_rejected_by_quantized_export(bridge)) is not None:
+        return f"Megatron-Bridge's quantized export rejects {rejected}", ggml
     if ggml:
         return "the checkpoint has GGML / IQ formats", True
     if unexportable:
