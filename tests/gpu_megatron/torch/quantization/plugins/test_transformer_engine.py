@@ -118,7 +118,8 @@ def test_quantize(model_cls, config):
     quantize_model_and_forward(model, config, calib_data)
 
 
-def test_grouped_post_restore_preserves_weight_amax():
+@pytest.mark.parametrize("pinned_per_channel", [False, True])
+def test_grouped_post_restore_preserves_weight_amax(pinned_per_channel):
     """Grouped restore must not clear calibrated state for non-representative experts."""
     model = TEGroupedLinear().cuda()
     with torch.no_grad():
@@ -126,10 +127,16 @@ def test_grouped_post_restore_preserves_weight_amax():
             getattr(model.net, f"weight{index}").fill_(0.25 + index)
 
     data = model.get_input().cuda()
-    mtq.quantize(model, copy.deepcopy(mtq.FP8_DEFAULT_CFG), lambda module: module(data))
+    config = mtq.INT8_DEFAULT_CFG if pinned_per_channel else mtq.FP8_DEFAULT_CFG
+    mtq.quantize(model, copy.deepcopy(config), lambda module: module(data))
 
     quantizers = model.net.weight_quantizer
     assert isinstance(quantizers, GroupedQuantizer)
+    if pinned_per_channel:
+        # A per-channel quantizer's one-entry amax (e.g. a constant_amax pin) fits every channel.
+        for index, quantizer in enumerate(quantizers):
+            quantizer.reset_amax()
+            quantizer.amax = torch.tensor(2.0 + index, device="cuda")
     before_restore = [quantizer.amax.clone() for quantizer in quantizers]
 
     model.net.modelopt_post_restore()
