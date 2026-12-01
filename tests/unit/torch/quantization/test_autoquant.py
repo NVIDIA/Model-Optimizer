@@ -1327,8 +1327,10 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
     model = SimpleLinear()
     with bounded_collectives(), pytest.raises(error, match=match):
         search(model=model)
-    if rank1_file == "under_other_groups":  # refused once the search converted the model
-        with bounded_collectives():  # which it hands back, to search again on a new path
+    # Refused once the search converted the model, which it hands back to search again.
+    converted = ("under_other_groups", "legacy_other_calibration", "bad_payload", "missing_tensors")
+    if rank1_file in converted:
+        with bounded_collectives():
             search(directory / "fresh", model=model)
 
 

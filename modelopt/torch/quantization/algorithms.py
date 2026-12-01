@@ -2105,8 +2105,6 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             source_weights = self._snapshot_source_weights(
                 quant_recipe_hparams, calibration_recipes
             )
-        # Free the weights conversion replaced before calibration and scoring.
-        self.restore_unconverted = None
         QuantRecipe.disable_folding_pqs_to_weights()
 
         # Iterate over the search recipes and calibrate the quantizers for each recipe
@@ -2142,11 +2140,16 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                             )
                         set_quantizer_state_dict(self.model, saved["state_dict"])
                     if _rewrites_weights(recipe):
+                        self.restore_unconverted = None  # the replayed codes rewrite weights
                         self._replay_pinned_codes(quant_recipe_hparams)
                     if self.config["verbose"]:
                         print_rank_0(f"AutoQuantize: Restored calibration for {recipe}")
                     continue
 
+                # Free the weights conversion replaced before calibrating, as before scoring.
+                # Restoring a file's calibration, above, changes no weights: a refusal of its
+                # payload still hands the unconverted model back.
+                self.restore_unconverted = None
                 # Lets reduce the number of calibration steps for AWQ since it takes longer
                 num_calib_steps = (
                     self.config["num_calib_steps"]
@@ -2194,6 +2197,7 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                 hparam.restore_active_quantizers()
         # Host memory the size of the rewritten weights; scoring does not read it.
         del source_weights
+        self.restore_unconverted = None
 
         if calibrated_new:
             self.save_search_checkpoint(verbose=self.config["verbose"])
