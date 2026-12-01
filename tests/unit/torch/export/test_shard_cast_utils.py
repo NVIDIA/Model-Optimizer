@@ -81,6 +81,32 @@ def test_native_fp8_roundtrip_partial_zero_and_scale_boundary_blocks(block, tmp_
     torch.testing.assert_close(above_scales[:-1], (expected_scales[:-1] + 1)[:, None].expand(-1, 2))
 
 
+def test_native_fp8_export_with_flush_denormal():
+    weight = torch.zeros(128, 256, dtype=torch.bfloat16)
+    weight[:, 128:] = torch.finfo(torch.bfloat16).tiny
+    if not torch.set_flush_denormal(True):
+        pytest.skip("CPU does not support flushing denormals")
+    try:
+        encoded, scales = quantize_bf16_to_fp8_ue8m0(weight)
+    finally:
+        torch.set_flush_denormal(False)
+
+    expected = torch.zeros(128, 256)
+    expected[:, 128:] = 2
+    torch.testing.assert_close(encoded.float(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(scales, torch.zeros(1, 2, dtype=torch.uint8))
+
+
+def test_native_fp8_export_releases_row_padding():
+    weight = torch.ones(1, 512, dtype=torch.bfloat16)
+    encoded, scales = quantize_bf16_to_fp8_ue8m0(weight)
+    storage_bytes = encoded.untyped_storage().nbytes()
+    assert storage_bytes == encoded.nbytes
+    torch.testing.assert_close(
+        dequantize_fp8_ue8m0_to_bf16(encoded, scales), weight, rtol=0, atol=0
+    )
+
+
 @pytest.mark.parametrize(
     "value",
     [

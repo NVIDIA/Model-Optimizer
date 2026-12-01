@@ -24,7 +24,7 @@ from pathlib import Path
 
 import torch
 
-from modelopt.torch.quantization.qtensor import FP8QTensor, MXFP4QTensor, NVFP4QTensor
+from modelopt.torch.quantization.qtensor import MXFP4QTensor, NVFP4QTensor
 from modelopt.torch.quantization.utils import reduce_block_amax, reduce_block_padding
 from modelopt.torch.quantization.utils.numeric_utils import (
     E2M1_MAX,
@@ -109,7 +109,8 @@ def quantize_bf16_to_fp8_ue8m0(
     if not isinstance(block, int) or block <= 0:
         raise ValueError(f"FP8 block size must be a positive integer, got {block}")
     blocks = {-2: block, -1: block}
-    amax = reduce_block_amax(reduce_block_padding(weight, blocks), blocks).float()
+    padded = reduce_block_padding(weight, blocks)
+    amax = reduce_block_amax(padded, blocks).float()
     # At exponent 120, FP8 rounds 248 up to 256, which decodes to overflowing 2**128.
     if not (torch.isfinite(amax) & (amax < math.ldexp(248.0, 120))).all():
         raise ValueError("BF16 weights must be finite and remain finite after native FP8 rounding")
@@ -118,10 +119,20 @@ def quantize_bf16_to_fp8_ue8m0(
     mantissa, exponent = torch.frexp(amax)
     exponent = (exponent - max_exponent + (mantissa > max_mantissa)).clamp(min=-E8M0_BIAS)
     exponent.masked_fill_(amax == 0, -E8M0_BIAS)
+    # The reciprocal stays normal in FP32 even when the scale is subnormal (2**-127).
     with torch.cuda.device_of(weight):
-        scales = torch.ldexp(torch.ones_like(amax), exponent)
-    quantized, _ = FP8QTensor.quantize(weight.float(), scales=scales, block_sizes=blocks)
-    return quantized._quantized_data.contiguous(), (exponent + E8M0_BIAS).to(torch.uint8)
+        reciprocal = torch.ldexp(torch.ones_like(amax), -exponent)
+    row_blocks, col_blocks = amax.shape
+    blocked = padded.reshape(row_blocks, block, col_blocks, block)
+    quantized = (blocked * reciprocal[:, None, :, None]).to(
+        torch.float8_e4m3fn, memory_format=torch.contiguous_format
+    )
+    quantized = quantized.view(padded.shape)
+    if padded.shape != weight.shape:
+        # A row-only crop can be contiguous while still retaining the padded storage.
+        rows, cols = weight.shape
+        quantized = quantized[:rows, :cols].clone(memory_format=torch.contiguous_format)
+    return quantized, (exponent + E8M0_BIAS).to(torch.uint8)
 
 
 def dequantize_mxfp4_to_bf16(
