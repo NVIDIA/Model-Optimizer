@@ -320,13 +320,6 @@ _UNSCANNED_QUANTIZER_STATE = frozenset(k for k in vars(nn.Module()) if "hook" in
     "_calibrator",
     "_quantizer_cache",
 }
-# The quantizer state that configuring a quantizer overwrites, and so drops: each config field's
-# attribute, under the names set_from_attribute_config stores it as, and the block sizes a forward
-# consumed. The calibrator, which configuring replaces, is checked apart.
-_OVERWRITTEN_QUANTIZER_STATE = (
-    frozenset(f"_{field}" for field in QuantizerAttributeConfig.model_fields)
-    | {"_disabled", "_dynamic", "backend", "backend_extra_args", "_consumed_block_sizes"}
-) - {"_calibrator"}
 # A call checks the model, at its first exact entry, only when it holds this many: on a model of
 # mostly quantizers the check costs about a dozen walks, more where quantizers hold more state.
 _EXACT_ENTRIES_FOR_CHECK = 64
@@ -387,16 +380,17 @@ def _slot(obj: Any, name: str) -> Any:
 
 
 def _dropping_runs_code(values: list[Any]) -> bool:
-    """Whether dropping ``values``, and what only they hold, can run code.
+    """Whether reading or dropping ``values``, and what only they hold, can run code.
 
     Dropping an object runs a finalizer that a weak reference to it keeps, or its destructor. So the
     values must hold only plain values and builtin containers, none of them weakly referenced.
     Anything else counts as running code: a function or an object of the caller's class, such as an
     MSE calibrator's ``quant_func``, and a tensor or a NumPy array, which can hold the caller's
     objects where no scan reaches, as on its storage, in its autograd state or in its dtype's
-    metadata. A calibrator holds tensors once it calibrates, so configuring a calibrated model walks
-    it whole; a checkpoint restore and AutoQuantize's finalize replay configure their quantizers
-    before calibration. Classes are compared by id, since hashing one can run its metaclass's code.
+    metadata. A quantizer and its calibrator hold tensors once they calibrate, so configuring a
+    calibrated model walks it whole; a checkpoint restore and AutoQuantize's finalize replay
+    configure their quantizers before calibration. Classes are compared by id, since hashing one can
+    run its metaclass's code.
     """
     stack, seen = list(values), set()
     while stack:
@@ -476,7 +470,6 @@ def _allows_subtree_walk(model: nn.Module) -> bool:
     model's, nor of what it holds.
     """
     seen = set()
-    scanned: dict[int, Any] = {}
     # For each class, by id so that no metaclass hashes it: the class, whether it redefines a lookup,
     # and whether it is modelopt's.
     classes: dict[int, tuple[type, bool, bool]] = {}
@@ -540,19 +533,20 @@ def _allows_subtree_walk(model: nn.Module) -> bool:
                         or _dropping_runs_code([_slot(calibrator, "__dict__")])
                     )
                 )
-                # And configuring it drops the values it overwrites.
+                # Configuring it reads its state and overwrites settings, which drops their old
+                # values, as well as a buffer or parameter registered under a setting's name, or an
+                # amax a static block-scale quantizer recasts as it pins amax.
                 or _dropping_runs_code(
-                    [v for k, v in state.items() if k in _OVERWRITTEN_QUANTIZER_STATE]
+                    [v for k, v in state.items() if k not in _UNSCANNED_QUANTIZER_STATE]
                 )
-                or _runs_callers_code(
-                    [v for k, v in state.items() if k not in _UNSCANNED_QUANTIZER_STATE], scanned
-                )
-                # A SequentialQuantizer configures its members.
+                # A SequentialQuantizer configures its members, which it lists by index: a member
+                # under a setting's name would be dropped as configuring overwrites the setting.
                 or not all(
                     member is None
                     or issubclass(type(member), (TensorQuantizer, SequentialQuantizer))
                     for member in children.values()
                 )
+                or not all(name.isdigit() for name in children)
             ):
                 return False
         seen.add(module)

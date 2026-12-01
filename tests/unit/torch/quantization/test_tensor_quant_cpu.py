@@ -49,6 +49,7 @@ from modelopt.torch.quantization.conversion import create_and_replace_svdquant_l
 from modelopt.torch.quantization.ggml.common import _CacheKey
 from modelopt.torch.quantization.nn import (
     SequentialQuantizer,
+    StaticBlockScaleQuantizer,
     TensorQuantizer,
     register_quant_backend,
     unregister_quant_backend,
@@ -1752,15 +1753,18 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_warning_handler_sha
         "symbolic-size",
         "quant-func-destructor",
         "metadata-array",
-        "backend-extra-args",
+        "static-amax",
+        "named-member",
     ],
 )
 def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_dropped_value_shares_a_layer(target):
     """A named entry acts as its wildcard does when configuring a quantizer drops a value whose
     finalizer shares a layer: its stock calibrator, the storage of the amax that calibrator
-    collected, a symbolic size the calibrator holds, or a tensor in the backend arguments the entry
-    overwrites. Or a value whose destructor does: an MSE calibrator's quant_func, or what an array a
-    calibrator keeps holds in its dtype's metadata."""
+    collected, a symbolic size the calibrator holds, the half-precision amax a static block-scale
+    quantizer replaces with a float32 one as the entry pins amax, or a member the quantizer
+    registers under the name of a setting the entry overwrites. Or a value whose destructor does: an
+    MSE calibrator's quant_func, or what an array a calibrator keeps holds in its dtype's
+    metadata."""
 
     def configured(weight_quantizer, sub_quantizer):
         model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
@@ -1797,15 +1801,24 @@ def test_set_quantizer_by_cfg_finds_named_quantizers_after_a_dropped_value_share
             dtype = np.dtype(np.float32, metadata={"owner": Destructs()})
             calibrator._amaxs.append(np.zeros(1, dtype=dtype))
             del calibrator, dtype
-        elif target == "backend-extra-args":
-            held = torch.ones(1)
-            quantizer.backend_extra_args = {"scale": held}
+        elif target == "named-member":
+            # Configuring sets the block sizes to None, which drops a member registered there.
+            del quantizer.__dict__["_block_sizes"]
+            held = TensorQuantizer()
+            quantizer.add_module("_block_sizes", held)
+        elif target == "static-amax":
+            StaticBlockScaleQuantizer.from_tensor_quantizer(quantizer)
+            held = torch.ones((), dtype=torch.float16)
+            quantizer.register_buffer("_amax", held)
         finalizer = None if held is None else weakref.finalize(held, share)
         del quantizer, held
+        cfg = {"num_bits": 4}
+        if target == "static-amax":
+            cfg["constant_amax"] = 1.0
         mtq.set_quantizer_by_cfg(
             model,
             [
-                {"quantizer_name": weight_quantizer, "cfg": {"num_bits": 4}},
+                {"quantizer_name": weight_quantizer, "cfg": cfg},
                 {"quantizer_name": sub_quantizer, "enable": False},
             ],
         )
