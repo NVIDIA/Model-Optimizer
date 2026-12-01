@@ -45,8 +45,6 @@ from example_utils import (
     create_vlm_calibration_loop,
     exports_tensorrt_llm_checkpoint,
     generate_excludes_prompt,
-    get_model,
-    get_tokenizer,
     keep_the_experts_implementation,
     layerwise_export_requested,
     mlflow_run,
@@ -124,7 +122,7 @@ from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
     copy_non_model_files,
     ensure_local_checkpoint,
 )
-from modelopt.torch.utils.plugins.model_load_utils import load_pretrained
+from modelopt.torch.utils.plugins.model_load_utils import get_model, get_tokenizer, load_pretrained
 from modelopt.torch.utils.vlm_dataset_utils import get_vlm_dataset_dataloader
 
 RAND_SEED = 1234

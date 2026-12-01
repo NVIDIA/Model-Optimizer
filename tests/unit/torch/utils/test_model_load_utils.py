@@ -56,8 +56,10 @@ import transformers.modeling_utils as modeling_utils
 import transformers.quantizers.quantizer_finegrained_fp8 as quantizer_fp8
 from _test_utils.torch.transformers_models import (
     _TinyQwen35Tokenizer,
+    create_tiny_qwen3_moe_dir,
     get_tiny_llama,
     get_tiny_muse_spark_config,
+    get_tiny_nemotron_h,
     get_tiny_qwen3_5_moe_vl,
     get_tiny_qwen3_5_vl,
     get_tiny_qwen3_5_vl_offline,
@@ -104,7 +106,7 @@ import modelopt.torch.utils.distributed as dist
 import modelopt.torch.utils.moe as moe
 from modelopt.torch.export.quant_aware_conversion import build_reverse_name_mapper
 from modelopt.torch.export.unified_export_hf import _llm_dummy_forward
-from modelopt.torch.models import _onfly_decompress, get_spec
+from modelopt.torch.models import PTQSpec, _onfly_decompress, get_spec
 from modelopt.torch.quantization.plugins import accelerate as accelerate_plugin
 from modelopt.torch.quantization.plugins.accelerate import init_quantized_weights
 from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCollector
@@ -6097,3 +6099,553 @@ def test_an_expert_converter_it_cannot_fuse_stops_the_load(pre_5_10_transformers
     with pytest.raises(RuntimeError, match="could not fuse transformers' expert dequant"):
         model_load_utils._patch_finegrained_fp8_dequant()
     assert _patched_state() == stock
+
+
+# --------------------------------------------------------------------------- get_model
+
+
+def _write_safetensors(path, tensors):
+    save_file(tensors, str(path), metadata={"format": "pt"})
+
+
+@pytest.mark.parametrize("loader", ["native", "auto"])
+@pytest.mark.parametrize("trust_remote_code", [False, True])
+def test_mtp_preparation_matches_loader(tmp_path, loader, trust_remote_code):
+    """A native architecture and a remote auto_map must prepare the class actually loaded."""
+    native = pytest.importorskip("transformers.models.nemotron_h.modeling_nemotron_h")
+    mtp_adapter = pytest.importorskip("modelopt.torch.models.nemotron_h.mtp")
+    source = get_tiny_nemotron_h(
+        layers_block_type=["attention" if "attention" in native.MIXER_TYPES else "full_attention"],
+        num_hidden_layers=1,
+        hybrid_override_pattern="*",
+        use_mamba_kernels=False,
+        attn_implementation="eager",
+        dtype=torch.float32,
+        num_nextn_predict_layers=1,
+        mtp_layers_block_type=["attention", "moe"],
+    )
+    source.mtp = mtp_adapter._NemotronHMTP(source.config)
+    with torch.no_grad():
+        for parameter in source.parameters():
+            parameter.uniform_(-0.1, 0.1)
+    source.config.architectures = ["NemotronHForCausalLM"]
+    source.config.auto_map = {"AutoModelForCausalLM": "modeling_remote.RemoteNemotronH"}
+    source.config.save_pretrained(tmp_path)
+    _write_safetensors(tmp_path / "model.safetensors", source.state_dict())
+    (tmp_path / "modeling_remote.py").write_text(
+        "from transformers import NemotronHForCausalLM\n"
+        "class RemoteNemotronH(NemotronHForCausalLM):\n"
+        "    pass\n"
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        if loader == "native":
+            model = model_load_utils.get_model(
+                str(tmp_path), device="cpu", trust_remote_code=trust_remote_code
+            )
+        else:
+            model = load_pretrained(
+                str(tmp_path),
+                AutoModelForCausalLM,
+                model_type=source.config.model_type,
+                trust_remote_code=trust_remote_code,
+            )
+    expected_class = (
+        "RemoteNemotronH" if loader == "auto" and trust_remote_code else "NemotronHForCausalLM"
+    )
+    assert type(model).__name__ == expected_class
+    assert model.state_dict().keys() == source.state_dict().keys()
+    for name, value in source.state_dict().items():
+        torch.testing.assert_close(model.state_dict()[name], value, rtol=0, atol=0)
+    assert not any("MTP weights may remain unquantized" in str(w.message) for w in caught)
+
+
+def test_get_model_loads_with_the_requested_experts_implementation(tmp_path):
+    """hf_ptq's --experts_implementation reaches the fused experts: eager calibrates them as earlier
+    releases did, where transformers would pick grouped_mm for this model."""
+    path = create_tiny_qwen3_moe_dir(tmp_path)
+    model = model_load_utils.get_model(str(path), device="cpu", experts_implementation="eager")
+    assert model.config._experts_implementation == "eager"
+
+
+@pytest.mark.parametrize("failure_at", [1, 2])
+def test_get_model_preserves_preparation_error(monkeypatch, tmp_path, failure_at):
+    config = LlamaConfig(architectures=["LlamaForCausalLM"])
+    monkeypatch.setattr(model_load_utils.AutoConfig, "from_pretrained", lambda *a, **k: config)
+    calls = 0
+
+    def prepare(*args, model_class):
+        nonlocal calls
+        calls += 1
+        assert args == (config.model_type, str(tmp_path), False)
+        assert model_class.__name__ == "LlamaForCausalLM"
+        if calls == failure_at:
+            raise ValueError("MTP preparation failed")
+        return nullcontext()
+
+    # get_model calls it around the meta build, load_pretrained around the real load.
+    monkeypatch.setattr(models_hf, "prepare_model_for_loading", prepare)
+    with pytest.raises(ValueError, match="MTP preparation failed"):
+        model_load_utils.get_model(str(tmp_path), device="cpu")
+    assert calls == failure_at
+
+
+# --------------------------------------------------------------------------- _resolve_init_config
+
+
+def _remote_config():
+    # Config whose class module lives under "transformers_modules" (remote code).
+    cls = type("_RemoteConfig", (), {"__module__": "transformers_modules.ckpt.config"})
+    return cls()
+
+
+def test_resolve_init_config_rederives_for_remote_config():
+    builtin_cfg = SimpleNamespace()
+    with mock.patch.object(
+        model_load_utils.AutoConfig, "from_pretrained", return_value=builtin_cfg
+    ) as from_pretrained:
+        out = model_load_utils._resolve_init_config(
+            _remote_config(), object, "/ckpt", {"trust_remote_code": True}
+        )
+    assert out is builtin_cfg
+    from_pretrained.assert_called_once_with("/ckpt")  # trust_remote_code stripped
+
+
+def test_resolve_init_config_keeps_non_remote_config():
+    cfg = SimpleNamespace()  # module is "types", not remote
+    with mock.patch.object(model_load_utils.AutoConfig, "from_pretrained") as from_pretrained:
+        assert model_load_utils._resolve_init_config(cfg, object, "/ckpt", {}) is cfg
+    from_pretrained.assert_not_called()
+
+
+def test_resolve_init_config_falls_back_when_rederive_raises():
+    cfg = _remote_config()
+    with mock.patch.object(
+        model_load_utils.AutoConfig, "from_pretrained", side_effect=ValueError()
+    ):
+        assert model_load_utils._resolve_init_config(cfg, object, "/ckpt", {}) is cfg
+
+
+@pytest.mark.parametrize(
+    (
+        "architecture",
+        "model_type",
+        "model_class_name",
+        "expected_config_dtype_kwarg",
+        "unexpected_config_dtype_kwarg",
+    ),
+    [
+        ("DeciLMForCausalLM", "nemotron-nas", "AutoModelForCausalLM", "torch_dtype", "dtype"),
+        ("DeciLMForCausalLM", "deci", "AutoModelForCausalLM", "torch_dtype", "dtype"),
+        ("LlamaForCausalLM", "llama", "LlamaForCausalLM", "dtype", "torch_dtype"),
+    ],
+)
+def test_get_model_uses_expected_dtype_kwarg(
+    monkeypatch,
+    tmp_path,
+    architecture,
+    model_type,
+    model_class_name,
+    expected_config_dtype_kwarg,
+    unexpected_config_dtype_kwarg,
+):
+    calls = {}
+    hf_config = SimpleNamespace(
+        architectures=[architecture],
+        dtype=torch.float16,
+        model_type=model_type,
+        torch_dtype=torch.bfloat16,
+    )
+
+    class FakeModel(torch.nn.Module):  # load_pretrained records its plan on every module
+        def eval(self):
+            calls["eval"] = True
+
+    class FakeAutoModelForCausalLM:
+        @staticmethod
+        def from_config(config, **kwargs):
+            calls["from_config"] = kwargs
+            assert config is hf_config
+            assert kwargs[expected_config_dtype_kwarg] is torch.float16
+            assert unexpected_config_dtype_kwarg not in kwargs
+            assert "max_memory" not in kwargs
+            return FakeModel()
+
+        @staticmethod
+        def from_pretrained(*args, output_loading_info=False, **kwargs):
+            calls["from_pretrained"] = kwargs
+            assert "dtype" not in kwargs
+            assert kwargs["torch_dtype"] is torch.float16
+            m = FakeModel()
+            return (m, {"unexpected_keys": []}) if output_loading_info else m
+
+    class FakeLlamaForCausalLM(FakeAutoModelForCausalLM):
+        _from_config = FakeAutoModelForCausalLM.from_config
+
+        @staticmethod
+        def from_pretrained(*args, output_loading_info=False, **kwargs):
+            calls["from_pretrained"] = kwargs
+            assert kwargs["dtype"] == "auto"
+            assert "torch_dtype" not in kwargs
+            m = FakeModel()
+            return (m, {"unexpected_keys": []}) if output_loading_info else m
+
+    monkeypatch.setattr(
+        model_load_utils.AutoConfig,
+        "from_pretrained",
+        lambda *args, **kwargs: hf_config,
+    )
+    if model_class_name == "AutoModelForCausalLM":
+        monkeypatch.setattr(model_load_utils, "AutoModelForCausalLM", FakeAutoModelForCausalLM)
+        monkeypatch.delattr(model_load_utils.transformers, architecture, raising=False)
+    else:
+        monkeypatch.setattr(model_load_utils.transformers, model_class_name, FakeLlamaForCausalLM)
+    monkeypatch.setattr(
+        model_load_utils, "init_empty_weights", lambda include_buffers: nullcontext()
+    )
+    monkeypatch.setattr(model_load_utils, "get_max_memory", lambda: {0: 1024})
+    monkeypatch.setattr(
+        model_load_utils, "infer_auto_device_map", lambda model, max_memory: {"": 0}
+    )
+
+    model = model_load_utils.get_model(str(tmp_path), device="cpu", trust_remote_code=True)
+
+    assert isinstance(model, FakeModel)
+    assert calls["eval"]
+    if expected_config_dtype_kwarg == "torch_dtype":
+        assert calls["from_config"]["trust_remote_code"] is True
+    else:
+        assert "trust_remote_code" not in calls["from_config"]
+    assert calls["from_pretrained"]["trust_remote_code"] is True
+
+
+@pytest.mark.parametrize(
+    ("model_type", "architecture", "device_count", "use_seq_device_map", "expected_device_map"),
+    [
+        # DiffusionGemma ties encoder/decoder weights; "auto" can split a tied pair
+        # across GPUs, so multi-GPU loads must fall back to "sequential".
+        ("diffusion_gemma", "DiffusionGemmaForConditionalGeneration", 2, False, "sequential"),
+        # Single GPU cannot split a tied pair, so it keeps the unrestricted "auto" map.
+        ("diffusion_gemma", "DiffusionGemmaForConditionalGeneration", 1, False, "auto"),
+        # "gemma" is a substring of "diffusiongemma"; other Gemmas must not match.
+        ("gemma3", "Gemma3ForCausalLM", 2, False, "auto"),
+        # T5 and BART cannot take a device map at all, whatever the run asks for.
+        ("t5", "T5ForConditionalGeneration", 2, False, None),
+        ("t5", "T5ForConditionalGeneration", 2, True, None),
+        ("bart", "BartForConditionalGeneration", 2, False, None),
+        # A wrapper that cannot take "auto" loads on one device, unless the run asks for sequential.
+        ("NemotronH_Nano_VL_V2", "NemotronH_Nano_VL_V2", 2, False, None),
+        ("NemotronH_Nano_VL_V2", "NemotronH_Nano_VL_V2", 2, True, "sequential"),
+    ],
+)
+def test_get_model_device_map(
+    monkeypatch,
+    tmp_path,
+    model_type,
+    architecture,
+    device_count,
+    use_seq_device_map,
+    expected_device_map,
+):
+    calls = {}
+    hf_config = SimpleNamespace(
+        architectures=[architecture],
+        dtype=torch.float16,
+        model_type=model_type,
+        torch_dtype=torch.bfloat16,
+    )
+
+    class FakeModel(torch.nn.Module):  # load_pretrained records its plan on every module
+        def eval(self):
+            calls["eval"] = True
+
+        def parameters(self):
+            return iter(())
+
+    class FakeArchitecture:
+        @staticmethod
+        def _from_config(config, **kwargs):
+            return FakeModel()
+
+        @staticmethod
+        def from_pretrained(*args, output_loading_info=False, **kwargs):
+            calls["from_pretrained"] = kwargs
+            m = FakeModel()
+            return (m, {"unexpected_keys": []}) if output_loading_info else m
+
+    monkeypatch.setattr(
+        model_load_utils.AutoConfig, "from_pretrained", lambda *args, **kwargs: hf_config
+    )
+    # Set rather than delete: ``transformers`` lazy-imports, so a deleted real class
+    # (e.g. Gemma3ForCausalLM) reappears on the next ``hasattr`` and the real one loads.
+    # raising=False: DiffusionGemma may not exist in the installed transformers.
+    monkeypatch.setattr(
+        model_load_utils.transformers, architecture, FakeArchitecture, raising=False
+    )
+    monkeypatch.setattr(
+        model_load_utils, "init_empty_weights", lambda include_buffers: nullcontext()
+    )
+    monkeypatch.setattr(model_load_utils, "get_max_memory", lambda: {0: 1024})
+    monkeypatch.setattr(
+        model_load_utils, "infer_auto_device_map", lambda model, max_memory: {"": 0}
+    )
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: device_count)
+
+    model_load_utils.get_model(
+        str(tmp_path),
+        device="cuda",
+        trust_remote_code=True,
+        use_seq_device_map=use_seq_device_map,
+    )
+
+    assert calls["from_pretrained"]["device_map"] == expected_device_map
+    # Sequential caps per-GPU memory; "auto" must stay unrestricted.
+    if expected_device_map == "sequential":
+        assert calls["from_pretrained"]["max_memory"] == {0: 1024 * 0.8}
+    elif not use_seq_device_map:
+        assert "max_memory" not in calls["from_pretrained"]
+
+
+@pytest.mark.parametrize(
+    (
+        "architecture",
+        "remote_config",
+        "builtin_config_error",
+        "trust_remote_code",
+        "expect_bundled",
+    ),
+    [
+        ("DeepseekV3ForCausalLM", False, None, True, True),
+        ("DeepseekV3ForCausalLM", False, None, False, False),
+        # Dense Nemotron-H: the built-in class cannot parse the remote config -> bundled code.
+        ("NemotronHForCausalLM", True, KeyError("-"), True, True),
+        # MoE Nemotron-H (or a newer Transformers): the built-in config parses -> built-in class.
+        ("NemotronHForCausalLM", True, None, True, False),
+        # An unrelated failure (e.g. Hub retrieval) is not an incompatibility: it propagates.
+        ("NemotronHForCausalLM", True, OSError("hub down"), True, None),
+    ],
+)
+def test_get_model_selects_bundled_or_builtin_class(
+    monkeypatch,
+    tmp_path,
+    *,
+    architecture,
+    remote_config,
+    builtin_config_error,
+    trust_remote_code,
+    expect_bundled,
+):
+    """--trust_remote_code selects bundled code for DeepSeek and for a config the built-in
+    class cannot represent; otherwise the built-in class is used."""
+    used = {}
+    config_cls = type(
+        "_Config",
+        (SimpleNamespace,),
+        {"__module__": "transformers_modules.ckpt.config" if remote_config else __name__},
+    )
+    hf_config = config_cls(
+        architectures=[architecture],
+        dtype=torch.bfloat16,
+        model_type="nemotron_h" if "NemotronH" in architecture else "deepseek_v3",
+        torch_dtype=torch.bfloat16,
+    )
+
+    def _load_config(*args, **kwargs):
+        # The re-derivation of a built-in config is the call made without trust_remote_code.
+        if builtin_config_error and not kwargs.get("trust_remote_code"):
+            raise builtin_config_error
+        return hf_config
+
+    class FakeModel(torch.nn.Module):  # load_pretrained records its plan on every module
+        def eval(self):
+            return None
+
+    def _record(tag):
+        class Fake:
+            @staticmethod
+            def from_config(config, **kwargs):
+                used["path"] = tag
+                return FakeModel()
+
+            _from_config = from_config
+
+            @staticmethod
+            def from_pretrained(*args, output_loading_info=False, **kwargs):
+                used["path"] = tag
+                m = FakeModel()
+                return (m, {"unexpected_keys": []}) if output_loading_info else m
+
+        return Fake
+
+    monkeypatch.setattr(model_load_utils.AutoConfig, "from_pretrained", _load_config)
+    monkeypatch.setattr(model_load_utils, "AutoModelForCausalLM", _record("bundled"))
+    monkeypatch.setattr(
+        model_load_utils.transformers, architecture, _record("builtin"), raising=False
+    )
+    monkeypatch.setattr(models_hf, "prepare_model_for_loading", lambda *a, **k: nullcontext())
+    monkeypatch.setattr(
+        model_load_utils, "init_empty_weights", lambda include_buffers: nullcontext()
+    )
+    monkeypatch.setattr(model_load_utils, "get_max_memory", lambda: {0: 1024})
+    monkeypatch.setattr(
+        model_load_utils, "infer_auto_device_map", lambda model, max_memory: {"": 0}
+    )
+
+    if expect_bundled is None:
+        with pytest.raises(OSError):
+            model_load_utils.get_model(
+                str(tmp_path), device="cpu", trust_remote_code=trust_remote_code
+            )
+        return
+    model_load_utils.get_model(str(tmp_path), device="cpu", trust_remote_code=trust_remote_code)
+
+    assert used["path"] == ("bundled" if expect_bundled else "builtin")
+
+
+# --------------------------------------------------------------------------- get_tokenizer
+
+
+class _StubTokenizer:
+    """Minimal stand-in for a PreTrainedTokenizer."""
+
+    def __init__(self, pad_token, eos_token="<|eos|>"):
+        self.pad_token = pad_token
+        self.eos_token = eos_token
+
+
+@pytest.mark.parametrize(
+    ("pad_token", "eos_token", "expected_pad"),
+    [
+        # Valid existing pad token must be preserved unchanged.
+        ("<|endoftext|>", "<|im_end|>", "<|endoftext|>"),
+        # <unk> as pad must also be preserved (only None triggers the fallback).
+        ("<unk>", "<|im_end|>", "<unk>"),
+        # Missing pad token falls back to eos_token.
+        (None, "<|im_end|>", "<|im_end|>"),
+    ],
+)
+def test_get_tokenizer_pad_token(monkeypatch, pad_token, eos_token, expected_pad):
+    stub = _StubTokenizer(pad_token=pad_token, eos_token=eos_token)
+    monkeypatch.setattr(model_load_utils.AutoTokenizer, "from_pretrained", lambda *a, **k: stub)
+    tok = model_load_utils.get_tokenizer("/fake/path")
+    assert tok.pad_token == expected_pad
+
+
+@pytest.mark.parametrize(
+    ("device", "world_size", "device_map"),
+    [
+        ("cuda:1", 4, {"": "cuda:1"}),
+        (torch.device("cuda:1"), 4, {"": "cuda:1"}),
+        ("cuda:1", 1, "auto"),
+        (torch.device("cpu"), 1, "cpu"),
+    ],
+    ids=["str", "torch_device", "single_process", "cpu"],
+)
+def test_a_rank_device_pins_the_whole_model_to_it(
+    monkeypatch, tmp_path, device, world_size, device_map
+):
+    """Under torchrun each rank asks for its own cuda:<local_rank>; "auto" would let every rank's
+    accelerate pick the same idle GPU. A single process spreads the model over the GPUs, whatever
+    GPU it names, and keeps it on a CPU it names, as the torch.device hf_ptq's run hands in. Only a
+    single process's load is held to a memory limit sized over the node's GPUs: the pinned map would
+    ignore one."""
+    LlamaConfig(architectures=["LlamaForCausalLM"], **_TINY).save_pretrained(tmp_path)
+    # No GPU on the node holds the model, so sizing it over the node limits its memory.
+    monkeypatch.setattr(model_load_utils, "get_max_memory", lambda: {0: 0, "cpu": 1 << 40})
+    placed = []
+
+    plan = DistributionPlan(world_size)
+
+    def load_pretrained(ckpt_path, auto_class, **kwargs):
+        assert kwargs["distribution"] == plan
+        placed.append((kwargs["device_map"], "max_memory" in kwargs))
+        return torch.nn.Linear(1, 1)
+
+    monkeypatch.setattr(model_load_utils, "load_pretrained", load_pretrained)
+
+    model_load_utils.get_model(str(tmp_path), device=device, distribution=plan)
+
+    assert placed == [(device_map, world_size == 1)]
+
+
+@pytest.mark.parametrize(
+    "checkpoint",
+    ["pack-quantized", "mxfp4", "sequential-map"],
+)
+def test_every_load_path_keeps_the_rank_pin(monkeypatch, tmp_path, checkpoint):
+    """A pack-quantized or MXFP4 checkpoint loads through a path of its own, and a model spec can
+    ask for a sequential map on a multi-GPU node; each would otherwise place every rank's copy over
+    the same GPUs."""
+    quantization_config = {
+        "pack-quantized": {"quant_method": "compressed-tensors", "format": "pack-quantized"},
+        "mxfp4": {"quant_method": "mxfp4"},
+    }.get(checkpoint)
+    LlamaConfig(
+        architectures=["LlamaForCausalLM"], quantization_config=quantization_config, **_TINY
+    ).save_pretrained(tmp_path)
+    if checkpoint == "sequential-map":
+        monkeypatch.setattr(
+            "modelopt.torch.models.get_ptq_spec",
+            lambda model_type: PTQSpec(sequential_device_map="its weights are tied"),
+        )
+        monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(model_load_utils, "_unpack_compressed_linear_weights", lambda *args: None)
+    placed = []
+
+    def load_pretrained(ckpt_path, auto_class, **kwargs):
+        placed.append(kwargs["device_map"])
+        return torch.nn.Linear(1, 1)
+
+    monkeypatch.setattr(model_load_utils, "load_pretrained", load_pretrained)
+
+    model_load_utils.get_model(str(tmp_path), device="cuda:1", distribution=DistributionPlan(4))
+
+    assert placed == [{"": "cuda:1"}]
+
+
+@pytest.mark.parametrize(
+    ("device", "kwargs", "match"),
+    [
+        ("cuda:1", {"use_seq_device_map": True}, "--use_seq_device_map"),
+        # "auto" would let every rank's accelerate pick the same idle GPU.
+        ("cuda", {}, "names no GPU"),
+    ],
+    ids=["sequential_map", "unindexed_device"],
+)
+def test_a_placement_over_shared_gpus_is_refused_where_each_rank_holds_its_own_copy(
+    tmp_path, device, kwargs, match
+):
+    LlamaConfig(architectures=["LlamaForCausalLM"], **_TINY).save_pretrained(tmp_path)
+
+    with pytest.raises(ValueError, match=match):
+        model_load_utils.get_model(
+            str(tmp_path), device=device, distribution=DistributionPlan(4), **kwargs
+        )
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [DistributionPlan(4, ep_size=4), DistributionPlan(4, dense="fsdp")],
+    ids=["expert_parallel", "fsdp"],
+)
+def test_a_plan_that_shards_the_model_is_refused(monkeypatch, tmp_path, plan):
+    """get_model loads a whole model on every rank; a plan that shards it goes to load_pretrained."""
+    LlamaConfig(architectures=["LlamaForCausalLM"], **_TINY).save_pretrained(tmp_path)
+    monkeypatch.setattr(model_load_utils, "load_pretrained", lambda *a, **k: pytest.fail("loaded"))
+
+    with pytest.raises(ValueError, match="shards the model over the ranks"):
+        model_load_utils.get_model(str(tmp_path), device="cuda:1", distribution=plan)
+
+
+def test_without_a_plan_the_load_decides_and_refuses_sharding_knobs_it_cannot_honor(
+    monkeypatch, tmp_path
+):
+    """get_model hands load_pretrained only a plan its caller gave. Without one the load decides
+    as before, so a MODELOPT_* knob asking to shard over a launch whose process group is not set up
+    is refused, rather than ignored for a one-rank plan."""
+    LlamaConfig(architectures=["LlamaForCausalLM"], **_TINY).save_pretrained(tmp_path)
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setenv("MODELOPT_FSDP_SIZE", "world")
+
+    with pytest.raises(RuntimeError, match="MODELOPT_FSDP_SIZE=world ask to shard"):
+        model_load_utils.get_model(str(tmp_path), device="cuda:0")
