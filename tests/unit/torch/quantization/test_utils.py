@@ -1114,8 +1114,16 @@ def _fsdp2_registration_windows_job(rank, size, case, _cuda_available):
     else:
         with fsdp2_weight_access_and_writeback_context(model.first, model):
             pass
-        model.branch = torch.nn.Sequential(torch.nn.Linear(8, 8, bias=False))
-        fully_shard(model.branch[0], mesh=mesh)
+        if case == "late_alias":
+            model.branch = torch.nn.Sequential(torch.nn.Module())
+            model.branch[0].weight = model.first.weight
+        elif case == "late_sibling":
+            model.late_owner = torch.nn.Sequential(torch.nn.Linear(8, 8, bias=False))
+            fully_shard(model.late_owner, mesh=mesh)
+            model.branch = torch.nn.Sequential(model.late_owner[0])
+        else:
+            model.branch = torch.nn.Sequential(torch.nn.Linear(8, 8, bias=False))
+            fully_shard(model.branch[0], mesh=mesh)
         late = model.branch[0].weight
         late_before = late.to_local().clone()
         failed = False
@@ -1137,7 +1145,15 @@ def _fsdp2_registration_windows_job(rank, size, case, _cuda_available):
 
 
 @pytest.mark.parametrize(
-    "case", ["tied_rollback", "readonly_overlap", "late_child", "sibling_native"]
+    "case",
+    [
+        "tied_rollback",
+        "readonly_overlap",
+        "late_child",
+        "sibling_native",
+        "late_alias",
+        "late_sibling",
+    ],
 )
 def test_fsdp2_registration_windows_preserve_persistent_shards(cpu_dist_workers, case):
     cpu_dist_workers.run(_shared_group_override_restores_prior_attributes)
