@@ -265,6 +265,22 @@ class TestLogLevelWiring:
         assert recorded_level["level"] == _l.DEBUG
         assert seen["log_level"] == "DEBUG"
 
+    def test_score_eps_flag_propagates(self, tmp_path, monkeypatch):
+        onnx_path = tmp_path / "m.onnx"
+        onnx_path.write_bytes(b"\x00")
+        seen: dict = {}
+
+        def fake_score(**kwargs):
+            seen.update(kwargs)
+            return self._stub_result()
+
+        monkeypatch.setattr(cli, "score", fake_score)
+        monkeypatch.setattr(cli, "configure_logging", lambda level, log_file=None: None)
+        cli.main(["--onnx_path", str(onnx_path)])
+        assert seen["score_eps"] is None
+        cli.main(["--onnx_path", str(onnx_path), "--score_eps", "cuda:0", "cpu"])
+        assert seen["score_eps"] == ["cuda:0", "cpu"]
+
 
     def test_lowercase_log_level_accepted_and_upper_cased(self, tmp_path, monkeypatch):
         """Upstream ``modelopt.onnx.quantization.__main__`` accepts lower and

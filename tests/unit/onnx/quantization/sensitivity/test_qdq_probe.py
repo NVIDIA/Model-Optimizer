@@ -17,6 +17,8 @@
 
 from __future__ import annotations
 
+import sys
+
 import numpy as np
 import onnx
 import pytest
@@ -142,3 +144,18 @@ class TestCalibrateOnceScore:
         assert result["num_score_samples"] == 4
         assert result["scores"]
         assert onnx.load(f"{checkpoint}.qdq_max.onnx").graph.node
+
+    def test_score_eps_used_for_scoring_passes(self, onnx_path, monkeypatch):
+        score_mod = sys.modules[score.__module__]
+        seen = []
+        real_run = score_mod._run_inference
+
+        def spy(path, calib_dict, eps):
+            seen.append(list(eps))
+            return real_run(path, calib_dict, ["cpu"])
+
+        monkeypatch.setattr(score_mod, "_run_inference", spy)
+        result = self._score(onnx_path, score_eps=["cuda:0", "cpu"])
+        assert result["score_eps"] == ["cuda:0", "cpu"]
+        assert len(seen) > 1
+        assert all(eps == ["cuda:0", "cpu"] for eps in seen)

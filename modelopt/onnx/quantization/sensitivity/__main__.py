@@ -233,6 +233,16 @@ def get_parser() -> argparse.ArgumentParser:
         help="Score probes on the first N calibration samples (calibration uses all of them).",
     )
     parser.add_argument(
+        "--score_eps",
+        type=str,
+        nargs="+",
+        default=None,
+        help=(
+            "ORT execution providers for the scoring passes. Defaults to --calibration_eps. "
+            "Use 'cuda:0 cpu' to avoid a TensorRT engine build per probe."
+        ),
+    )
+    parser.add_argument(
         "--log_level",
         type=str,
         default="INFO",
@@ -292,6 +302,7 @@ def main(argv: list[str] | None = None) -> int:
         checkpoint_path=output_json,
         scan_mode=args.scan_mode,
         num_score_samples=args.num_score_samples,
+        score_eps=args.score_eps,
     )
     payload = {"onnx_path": os.path.abspath(args.onnx_path), **result}
     os.makedirs(os.path.dirname(os.path.abspath(output_json)) or ".", exist_ok=True)

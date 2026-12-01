@@ -221,6 +221,7 @@ def score(
     checkpoint_path: str | None = None,
     scan_mode: str = "calibrate_once",
     num_score_samples: int | None = None,
+    score_eps: list[str] | None = None,
 ) -> dict:
     """Rank quantization targets by their impact on model output.
 
@@ -277,6 +278,9 @@ def score(
         scan_mode: One of :class:`ScanMode` values -- ``"calibrate_once"`` or ``"per_target"``.
         num_score_samples: Score probes on only the first N calibration samples. Calibration
             always uses every sample. ``None`` scores on all of them.
+        score_eps: ORT execution providers for the reference and per-target scoring passes.
+            ``None`` reuses ``calibration_eps``. With ``"trt"`` every probe pays a TensorRT engine
+            build, so ``["cuda:0", "cpu"]`` is much faster for node-granularity scans.
 
     Returns:
         A dict with keys:
@@ -344,6 +348,7 @@ def score(
             "target_precision": target_precision,
             "scan_mode": scan_mode,
             "num_score_samples": min(num_samples, num_score_samples or num_samples),
+            "score_eps": score_eps_list,
             "complete": complete,
         }
 
@@ -360,6 +365,7 @@ def score(
 
     metric_fn = _METRIC_FUNCS[metric]
     calibration_eps_list = list(calibration_eps)
+    score_eps_list = list(score_eps) if score_eps else calibration_eps_list
     active_level = getattr(logging, log_level.upper(), logging.INFO)
     if len(completed_targets) >= len(targets):
         save_checkpoint(complete=True)
@@ -371,7 +377,7 @@ def score(
     with _quiet_sublogs_during_probe(active_level):
         # (log_level_str, capture) unused for the one-shot reference forward pass -- if it fails,
         # the whole score() call fails and the traceback carries the detail.
-        ref_outputs = _run_inference(onnx_path, score_dict, calibration_eps_list)
+        ref_outputs = _run_inference(onnx_path, score_dict, score_eps_list)
 
     def quantize_probe(output_path: str, probe_log_level: str, **quantize_kwargs) -> None:
         quantize(
@@ -441,7 +447,7 @@ def score(
                     else:
                         quantize_probe(probe_path, probe_log_level, **quantize_kwargs)
                     # inference inherits the raised level so its INFO chatter stays out of the log.
-                    quant_outputs = _run_inference(probe_path, score_dict, calibration_eps_list)
+                    quant_outputs = _run_inference(probe_path, score_dict, score_eps_list)
                     if builder is not None:
                         _remove_onnx(probe_path)
             except Exception as e:
