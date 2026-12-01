@@ -556,10 +556,20 @@ class PrecisionConverter:
                 continue
 
             # Propagate tensor types to outputs
-            for out in node.outputs:
+            for out_idx, out in enumerate(node.outputs):
+                out_type = np_type
+                if (
+                    out_idx == 1
+                    and node.op == onnx_utils.SIMPLIFIED_LAYER_NORM_OP
+                    and not node.domain
+                ):
+                    # ORT's inv_std_var output uses stash_type, not the input type.
+                    out_type = helper.tensor_dtype_to_np_dtype(
+                        node.attrs.get("stash_type", onnx.TensorProto.FLOAT)
+                    )
                 # Update the output type if relevant
-                if not out.dtype or _can_propagate_type(out.dtype, np_type):
-                    out.dtype = np_type
+                if not out.dtype or _can_propagate_type(out.dtype, out_type):
+                    out.dtype = out_type
 
                 # Set the output shape
                 if out.shape is None:

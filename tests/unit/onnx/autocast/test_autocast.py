@@ -95,29 +95,45 @@ def test_invalid_model_path():
 
 
 @pytest.mark.parametrize("calibrate_per_node", [False, True])
-def test_convert_ort_simplified_layer_norm(tmp_path, monkeypatch, calibrate_per_node):
-    """ORT's default-domain SimplifiedLayerNormalization converts without intermediate value_info."""
+@pytest.mark.parametrize("with_contrib_op", [False, True])
+def test_convert_ort_simplified_layer_norm(
+    tmp_path, monkeypatch, calibrate_per_node, with_contrib_op
+):
+    """ORT's default-domain SimplifiedLayerNormalization converts without intermediate value_info.
+
+    With a contrib op in the graph, AutoCast propagates types through its custom-op path, which
+    must keep the FP32 ``inv_std_var`` output when the normalization runs in FP16.
+    """
     rng = np.random.default_rng(0)
+    norm_outputs = ["normalized", "inv_std"] if with_contrib_op else ["normalized"]
     nodes = [
         onnx.helper.make_node(
-            "SimplifiedLayerNormalization", ["X", "scale"], ["normalized"], epsilon=1e-5
+            "SimplifiedLayerNormalization", ["X", "scale"], norm_outputs, epsilon=1e-5
         ),
         onnx.helper.make_node("Relu", ["normalized"], ["activated"]),
         onnx.helper.make_node("MatMul", ["activated", "W"], ["Y"]),
     ]
+    outputs = [onnx.helper.make_tensor_value_info("Y", onnx.TensorProto.FLOAT, [2, 8])]
+    initializers = [
+        onnx.numpy_helper.from_array(np.ones(8, dtype=np.float32), name="scale"),
+        onnx.numpy_helper.from_array(rng.random((8, 8), dtype=np.float32), name="W"),
+    ]
+    opset_imports = [onnx.helper.make_opsetid("", 21)]
+    if with_contrib_op:
+        nodes.append(
+            onnx.helper.make_node("BiasGelu", ["inv_std", "bias"], ["Z"], domain="com.microsoft")
+        )
+        outputs.append(onnx.helper.make_tensor_value_info("Z", onnx.TensorProto.FLOAT, [2, 1]))
+        initializers.append(onnx.numpy_helper.from_array(np.zeros(1, dtype=np.float32), "bias"))
+        opset_imports.append(onnx.helper.make_opsetid("com.microsoft", 1))
     graph = onnx.helper.make_graph(
         nodes,
         "simplified_layer_norm_graph",
         [onnx.helper.make_tensor_value_info("X", onnx.TensorProto.FLOAT, [2, 8])],
-        [onnx.helper.make_tensor_value_info("Y", onnx.TensorProto.FLOAT, [2, 8])],
-        [
-            onnx.numpy_helper.from_array(np.ones(8, dtype=np.float32), name="scale"),
-            onnx.numpy_helper.from_array(rng.random((8, 8), dtype=np.float32), name="W"),
-        ],
+        outputs,
+        initializers,
     )
-    model = onnx.helper.make_model(
-        graph, opset_imports=[onnx.helper.make_opsetid("", 21)], ir_version=10
-    )
+    model = onnx.helper.make_model(graph, opset_imports=opset_imports, ir_version=10)
     model_path = tmp_path / "simplified_layer_norm.onnx"
     onnx.save(model, model_path)
     monkeypatch.setattr(graphsanitizer, "TRT_PYTHON_AVAILABLE", False)
@@ -132,15 +148,19 @@ def test_convert_ort_simplified_layer_norm(tmp_path, monkeypatch, calibrate_per_
     norm = next(n for n in converted.graph.node if n.op_type == "SimplifiedLayerNormalization")
     assert norm.domain == ""
     assert all(opset.domain != "trt.plugins" for opset in converted.opset_import)
+    if with_contrib_op:
+        value_types = {vi.name: vi.type.tensor_type.elem_type for vi in converted.graph.value_info}
+        assert value_types[norm.output[1]] == onnx.TensorProto.FLOAT
     onnx.checker.check_model(converted)
     inputs = {"X": rng.random((2, 8), dtype=np.float32)}
     expected = ort.InferenceSession(
         model.SerializeToString(), providers=["CPUExecutionProvider"]
-    ).run(None, inputs)[0]
+    ).run(None, inputs)
     actual = ort.InferenceSession(
         converted.SerializeToString(), providers=["CPUExecutionProvider"]
-    ).run(None, inputs)[0]
-    np.testing.assert_allclose(actual, expected, rtol=1e-2, atol=1e-2)
+    ).run(None, inputs)
+    for actual_output, expected_output in zip(actual, expected, strict=True):
+        np.testing.assert_allclose(actual_output, expected_output, rtol=1e-2, atol=1e-2)
 
 
 def test_convert_contrib_op_without_tensorrt(tmp_path, monkeypatch):

@@ -33,6 +33,7 @@ from onnx.helper import (
 from onnx_graphsurgeon.exporters.onnx_exporter import OnnxExporter
 from onnxruntime.capi._pybind_state import get_all_operator_schema
 
+import modelopt.onnx.trt_utils as trt_utils
 import modelopt.onnx.utils as onnx_utils
 from modelopt.onnx.quantization.gs_patching import _export_tensor_proto, _export_value_info_proto
 from modelopt.onnx.trt_utils import load_onnx_model
@@ -748,18 +749,13 @@ def unregistered_simplified_layer_norm():
 
 
 def test_check_model_registers_simplified_layer_norm_schema(unregistered_simplified_layer_norm):
-    node = make_node("Relu", ["X"], ["Y"])
-    graph = make_graph(
-        [node],
-        "standard_graph",
-        [make_tensor_value_info("X", onnx.TensorProto.FLOAT, [1])],
-        [make_tensor_value_info("Y", onnx.TensorProto.FLOAT, [1])],
-    )
+    assert not onnx.defs.has("SimplifiedLayerNormalization", "")
 
-    check_model(make_model(graph, opset_imports=[make_opsetid("", 21)], ir_version=10))
-    onnx_utils.register_simplified_layer_norm_schema()  # registering again is a no-op
+    check_model(_make_simplified_layer_norm_model())
 
     assert onnx.defs.has("SimplifiedLayerNormalization", 21, "")
+    onnx_utils.register_simplified_layer_norm_schema()  # registering again is a no-op
+    check_model(_make_simplified_layer_norm_model())
 
 
 def test_simplified_layer_norm_schema_matches_onnxruntime():
@@ -837,7 +833,11 @@ def _make_simplified_layer_norm_model(following_nodes=None):
 
 
 @pytest.mark.parametrize("use_external_data_format", [False, True])
-def test_load_onnx_model_with_simplified_layer_norm(tmp_path, caplog, use_external_data_format):
+def test_load_onnx_model_with_simplified_layer_norm(
+    tmp_path, monkeypatch, caplog, use_external_data_format
+):
+    # TensorRT plugin discovery parses the model before validation; keep this a CPU-only load.
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
     model = _make_simplified_layer_norm_model()
     model_path = os.path.join(tmp_path, "simplified_layer_norm.onnx")
     onnx.save_model(
@@ -860,8 +860,9 @@ def test_load_onnx_model_with_simplified_layer_norm(tmp_path, caplog, use_extern
 
 
 def test_load_onnx_model_infers_simplified_layer_norm_on_first_load(
-    tmp_path, unregistered_simplified_layer_norm
+    tmp_path, monkeypatch, unregistered_simplified_layer_norm
 ):
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
     model = _make_simplified_layer_norm_model([make_node("Relu", ["normalized"], ["Y"])])
     model_path = os.path.join(tmp_path, "first_load.onnx")
     onnx.save(model, model_path)
