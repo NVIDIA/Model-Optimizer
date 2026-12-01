@@ -162,24 +162,30 @@ def test_grouped_post_restore_resizes_per_channel_amax_off_cuda():
         assert quantizer.amax.shape == (model.net.weight0.shape[0], 1)
 
 
-@pytest.mark.parametrize("bypass", ["disable", "disable_quant", "use_constant_amax"])
-def test_grouped_restore_keeps_disabled_quantizer_amax(bypass):
-    """An unused amax keeps its saved shape, even if it no longer fits the axis."""
+@pytest.mark.parametrize(
+    "case", ["disable", "disable_quant", "use_constant_amax", "fp8_other_axis"]
+)
+def test_grouped_restore_keeps_disabled_quantizer_amax(case):
+    """A saved amax the weight still takes (or doesn't use) keeps its shape on an unchanged restore."""
     model_quant, model_ref = TEGroupedLinear().cuda(), TEGroupedLinear().cuda()
     data = model_quant.get_input().cuda()
-    mtq.quantize(model_quant, copy.deepcopy(mtq.INT8_DEFAULT_CFG), lambda module: module(data))
-    if bypass == "disable_quant":
+    config = mtq.FP8_PER_CHANNEL_PER_TOKEN_CFG if case == "fp8_other_axis" else mtq.INT8_DEFAULT_CFG
+    mtq.quantize(model_quant, copy.deepcopy(config), lambda module: module(data))
+    if case == "disable_quant":
         for quantizer in model_quant.net.weight_quantizer:
             quantizer.disable_quant()
+    # The configured axis no longer describes the saved amax, which the kernels still broadcast.
     attributes = {"axis": 1}
-    if bypass == "disable":
+    if case == "disable":
         attributes["enable"] = False
-    elif bypass == "use_constant_amax":
+    elif case == "use_constant_amax":
         attributes["use_constant_amax"] = True
     set_quantizer_attributes_partial(model_quant, "*weight_quantizer*", attributes)
 
     mto.restore_from_modelopt_state(model_ref, mto.modelopt_state(model_quant))
     model_ref.load_state_dict(model_quant.state_dict())
+    for restored, saved in zip(model_ref.net.weight_quantizer, model_quant.net.weight_quantizer):
+        assert torch.equal(restored.amax, saved.amax)
 
 
 @pytest.mark.parametrize("share_weight_quantizer", [False, True])

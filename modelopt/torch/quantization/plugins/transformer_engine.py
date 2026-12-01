@@ -16,7 +16,6 @@
 """Support quantization for Transformer Engine layers."""
 
 import inspect
-import math
 import warnings
 
 import torch
@@ -112,32 +111,32 @@ class _QuantTELinear(_ParallelLinear):
 
 
 def _per_channel_amax_shape(quantizer: TensorQuantizer, weight: torch.Tensor) -> torch.Size | None:
-    """The shape ``quantizer``'s per-channel amax has for ``weight``, None if it has none."""
-    axis = quantizer.axis
-    if getattr(quantizer, "_amax", None) is None or axis is None or quantizer.block_sizes:
+    """The shape ``quantizer``'s per-channel amax takes for ``weight``, None if its own already fits.
+
+    Judged by the buffer's own layout (its channel dims, of size > 1), as the kernels broadcast it,
+    not by the configured axis. A one-entry amax (e.g. a constant_amax pin) fits every weight.
+    """
+    amax = getattr(quantizer, "_amax", None)
+    if amax is None or quantizer.block_sizes or amax.numel() == 1 or amax.dim() != weight.dim():
         return None
-    axes = {a % weight.dim() for a in ((axis,) if isinstance(axis, int) else axis)}
-    return torch.Size(weight.shape[d] if d in axes else 1 for d in range(weight.dim()))
+    if all(a in (1, w) for a, w in zip(amax.shape, weight.shape)):
+        return None
+    return torch.Size(1 if a == 1 else w for a, w in zip(amax.shape, weight.shape))
 
 
 def _per_channel_amax_misfits(quantizer: torch.nn.Module, weight: torch.Tensor) -> list:
-    """``quantizer``'s leaves whose per-channel amax hasn't one entry per channel of ``weight``."""
-    misfits = []
-    for leaf in quantizer.modules():
-        if isinstance(leaf, TensorQuantizer):
-            shape = _per_channel_amax_shape(leaf, weight)
-            # One entry (e.g. a constant_amax pin) applies to every channel. A quantizer that doesn't
-            # quantize with its amax (disabled, quantization off, or use_constant_amax) keeps the
-            # shape it was saved with.
-            if (
-                shape is not None
-                and leaf.is_enabled
-                and leaf._if_quant
-                and not leaf._use_constant_amax
-                and leaf._amax.numel() not in (1, math.prod(shape))
-            ):
-                misfits.append(leaf)
-    return misfits
+    """``quantizer``'s leaves whose per-channel amax doesn't fit the channels of ``weight``."""
+    # A quantizer that doesn't quantize with its amax (disabled, quantization off, or
+    # use_constant_amax) keeps the shape it was saved with.
+    return [
+        leaf
+        for leaf in quantizer.modules()
+        if isinstance(leaf, TensorQuantizer)
+        and leaf.is_enabled
+        and leaf._if_quant
+        and not leaf._use_constant_amax
+        and _per_channel_amax_shape(leaf, weight) is not None
+    ]
 
 
 # Register the public te.pytorch.GroupedLinear class
