@@ -511,9 +511,8 @@ def randomize_weights_onnx_bytes(onnx_bytes: bytes, seed: int = 0) -> bytes:
                 avg = weight_metadata.get(init.name + "_avg")
                 var = weight_metadata.get(init.name + "_var")
                 if avg and var:
-                    numpy_array = np.random.normal(float(avg), float(var), size=init.dims).astype(
-                        dtype
-                    )
+                    std = np.sqrt(float(var))
+                    numpy_array = np.random.normal(float(avg), std, size=init.dims).astype(dtype)
                     tensor = onnx.numpy_helper.from_array(numpy_array, init.name)
                     model.graph.initializer[idx].CopyFrom(tensor)
 

@@ -527,6 +527,22 @@ def test_random_onnx_weights():
         assert abs(value - randomized_avg_var_dict[key]) < 0.1
 
 
+def test_random_onnx_weights_preserve_variance():
+    weights = np.tile(np.array([1.0, 5.0], dtype=np.float32), (64, 32))
+    initializer = onnx.numpy_helper.from_array(weights, "weight")
+    graph = make_graph([], "test_graph", [], [], [initializer])
+    model_bytes = make_model(graph).SerializeToString()
+
+    model_without_weights = remove_weights_data(model_bytes)
+    randomized = randomize_weights_onnx_bytes(model_without_weights, seed=7)
+    randomized_weights = onnx.numpy_helper.to_array(
+        onnx.load_from_string(randomized).graph.initializer[0]
+    )
+
+    assert abs(float(randomized_weights.mean()) - float(weights.mean())) < 0.25
+    assert abs(float(randomized_weights.var()) - float(weights.var())) < 0.5
+
+
 def test_reproducible_random_weights():
     model, args, kwargs = get_tiny_resnet_and_input()
     assert not kwargs
