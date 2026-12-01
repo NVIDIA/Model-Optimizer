@@ -15,6 +15,7 @@
 
 """Utility functions related to onnx."""
 
+import atexit
 import copy
 import io
 import os
@@ -153,6 +154,11 @@ def _infer_simplified_layer_norm(ctx: Any) -> None:
     ctx.set_output_type(1, inv_std_type)
 
 
+_SIMPLIFIED_LAYER_NORM_DOC = (
+    "RMS normalization: LayerNormalization without mean subtraction or bias."
+)
+
+
 def _simplified_layer_norm_schema() -> onnx.defs.OpSchema:
     """Describe the operator contract of ONNX Runtime's SimplifiedLayerNormalization, version 1.
 
@@ -165,7 +171,7 @@ def _simplified_layer_norm_schema() -> onnx.defs.OpSchema:
         SIMPLIFIED_LAYER_NORM_OP,
         "",
         1,
-        "RMS normalization: LayerNormalization without mean subtraction or bias.",
+        _SIMPLIFIED_LAYER_NORM_DOC,
         inputs=[
             schema_type.FormalParameter("X", "T", "Tensor to normalize."),
             schema_type.FormalParameter("scale", "V", "Per-element scale."),
@@ -206,15 +212,33 @@ def _simplified_layer_norm_schema() -> onnx.defs.OpSchema:
     return schema
 
 
+_simplified_layer_norm_cleanup_registered = False
+
+
+def _deregister_simplified_layer_norm_schema() -> None:
+    """Remove ModelOpt's schema; leave one that ONNX defines itself."""
+    if (
+        onnx.defs.has(SIMPLIFIED_LAYER_NORM_OP, "")
+        and onnx.defs.get_schema(SIMPLIFIED_LAYER_NORM_OP, "").doc == _SIMPLIFIED_LAYER_NORM_DOC
+    ):
+        onnx.defs.deregister_schema(SIMPLIFIED_LAYER_NORM_OP, 1, "")
+
+
 def register_simplified_layer_norm_schema() -> None:
     """Make ONNX accept ONNX Runtime's default-domain SimplifiedLayerNormalization.
 
     Registers a schema with type and shape inference so ``onnx.checker`` and ONNX shape inference
-    handle the operator. The schema stays registered for the rest of the process. Calling this
+    handle the operator. The schema stays registered until the interpreter exits. Calling this
     again, or after an ONNX release that defines the operator itself, does nothing.
     """
+    global _simplified_layer_norm_cleanup_registered
     if not onnx.defs.has(SIMPLIFIED_LAYER_NORM_OP, ""):
         onnx.defs.register_schema(_simplified_layer_norm_schema())
+        if not _simplified_layer_norm_cleanup_registered:
+            # ONNX keeps the Python inference function in a static C++ registry. Some ONNX
+            # releases (e.g. 1.21) crash at exit if it outlives the interpreter, so remove it first.
+            atexit.register(_deregister_simplified_layer_norm_schema)
+            _simplified_layer_norm_cleanup_registered = True
 
 
 def get_input_names_from_bytes(model_bytes: bytes, external_inputs_only: bool = True) -> list[str]:

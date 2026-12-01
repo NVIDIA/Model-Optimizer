@@ -119,6 +119,7 @@ class GraphSanitizer:
         custom_ops_to_cast, _ = interpret_trt_plugins_precision_flag(
             self.model,
             self.trt_plugins_precision,
+            keep_ort_ops=True,
         )
         if custom_ops_to_cast.get("fp16", {}):
             self.model = cast_custom_ops(self.model, custom_ops_to_cast["fp16"], keep_ort_ops=True)

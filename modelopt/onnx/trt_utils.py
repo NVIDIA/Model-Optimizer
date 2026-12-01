@@ -490,6 +490,7 @@ def interpret_trt_plugins_precision_flag(
     onnx_model: onnx.ModelProto,
     trt_plugins_precision: list[str],
     quantize_mode: str = "int8",
+    keep_ort_ops: bool = False,
 ) -> tuple[dict, dict]:
     """Convert custom ops precision flag to dictionaries with custom op and I/O indices to be cast/quantized.
 
@@ -497,6 +498,8 @@ def interpret_trt_plugins_precision_flag(
         onnx_model: ONNX model to detect with nodes need to be cast/quantized.
         trt_plugins_precision: List indicating the precision for each custom op.
         quantize_mode: String indicating the quantization mode.
+        keep_ort_ops: Ignore ONNX Runtime's default-domain SimplifiedLayerNormalization nodes when
+            matching a same-named op type.
 
     Returns:
         Dictionary with custom ops to cast containing the I/O indices to cast.
@@ -518,7 +521,12 @@ def interpret_trt_plugins_precision_flag(
         )
         # Split only on the first ":" to get 'op_type'
         op_type, precision = trt_plugin_precision.split(":", 1)
-        custom_op_nodes = [node for node in graph.nodes if node.op == op_type]
+        custom_op_nodes = [
+            node
+            for node in graph.nodes
+            if node.op == op_type
+            and not (keep_ort_ops and not node.domain and node.op == SIMPLIFIED_LAYER_NORM_OP)
+        ]
         if not custom_op_nodes:
             logger.warning(f"No nodes of type {op_type} were found. Skipping.")
             continue

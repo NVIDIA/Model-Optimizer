@@ -77,7 +77,10 @@ def test_trt_plugin_namesake_keeps_default_domain_simplified_layer_norm(monkeypa
     scale = numpy_helper.from_array(np.ones(4, dtype=np.float32), name="scale")
     nodes = [
         helper.make_node(
-            "SimplifiedLayerNormalization", ["X", "scale"], ["ort_out"], name="ort_norm"
+            "SimplifiedLayerNormalization",
+            ["X", "scale"],
+            ["ort_out", "inv_std"],
+            name="ort_norm",
         ),
         helper.make_node(
             "SimplifiedLayerNormalization",
@@ -91,7 +94,7 @@ def test_trt_plugin_namesake_keeps_default_domain_simplified_layer_norm(monkeypa
         nodes,
         "mixed_domain_layer_norm",
         [x],
-        [y],
+        [y, helper.make_tensor_value_info("inv_std", TensorProto.FLOAT, [1, 1])],
         [scale],
         value_info=[helper.make_tensor_value_info("ort_out", TensorProto.FLOAT, [1, 4])],
     )
@@ -104,7 +107,10 @@ def test_trt_plugin_namesake_keeps_default_domain_simplified_layer_norm(monkeypa
     monkeypatch.setattr(
         graphsanitizer, "infer_types_shapes_tensorrt", lambda model, *args, **kwargs: model
     )
-    sanitizer = GraphSanitizer(model, trt_plugins_precision=["SimplifiedLayerNormalization:fp16"])
+    # Per-I/O override sized for the one-output plugin; the two-output ORT node must not count.
+    sanitizer = GraphSanitizer(
+        model, trt_plugins_precision=["SimplifiedLayerNormalization:[fp16,fp16]:[fp16]"]
+    )
 
     sanitizer.find_custom_nodes()
 
@@ -118,7 +124,7 @@ def test_trt_plugin_namesake_keeps_default_domain_simplified_layer_norm(monkeypa
     nodes = {node.name: node for node in sanitizer.model.graph.node}
     producers = {out: node for node in sanitizer.model.graph.node for out in node.output}
     assert list(nodes["ort_norm"].input) == ["X", "scale"]
-    assert list(nodes["ort_norm"].output) == ["ort_out"]
+    assert list(nodes["ort_norm"].output) == ["ort_out", "inv_std"]
     assert all(producers[name].op_type == "Cast" for name in nodes["plugin_norm"].input)
     assert producers["Y"].op_type == "Cast"
     assert sanitizer.custom_ops_low_precision_nodes == ["plugin_norm"]
