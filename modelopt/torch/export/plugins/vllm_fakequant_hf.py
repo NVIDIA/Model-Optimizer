@@ -32,7 +32,7 @@ from safetensors.torch import save_file
 
 import modelopt.torch.opt as mto
 from modelopt.torch.models import is_moe
-from modelopt.torch.opt.session import ModelOptSession
+from modelopt.torch.opt.session import ModelOptSession, SourceCheckpoint
 from modelopt.torch.quantization.conversion import quantizer_state
 from modelopt.torch.quantization.model_calib import enable_stats_collection, finish_stats_collection
 from modelopt.torch.quantization.nn import (
@@ -50,10 +50,7 @@ from modelopt.torch.quantization.utils.core_utils import (
 )
 from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCollector
 from modelopt.torch.utils import get_unwrapped_name, safe_save
-from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
-    SourceCheckpoint,
-    copy_off_index_safetensors,
-)
+from modelopt.torch.utils.plugins.hf_checkpoint_utils import copy_off_index_safetensors
 
 from ..layer_utils import get_experts_list
 from ..quant_utils import get_quantization_format
@@ -667,7 +664,7 @@ def export_hf_vllm_fq_checkpoint(
     modelopt_session = ModelOptSession.resolve(modelopt_session, model)
     assert modelopt_session.model is not None  # resolve refuses a session without one
     model_type = modelopt_session.model.model_type
-    source = _resolve_source(model)
+    source = _resolve_source(model, modelopt_session)
     export_dir = Path(export_dir)
     export_dir.mkdir(parents=True, exist_ok=True)
 

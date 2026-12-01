@@ -105,6 +105,7 @@ import modelopt.torch.utils.moe as moe
 from modelopt.torch.export.quant_aware_conversion import build_reverse_name_mapper
 from modelopt.torch.export.unified_export_hf import _llm_dummy_forward
 from modelopt.torch.models import _onfly_decompress, get_spec, hf_model_type
+from modelopt.torch.opt import ModelOptSession, SourceCheckpoint
 from modelopt.torch.quantization.plugins import accelerate as accelerate_plugin
 from modelopt.torch.quantization.plugins.accelerate import init_quantized_weights
 from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCollector
@@ -2496,6 +2497,23 @@ def test_every_rank_loads_the_plan_rank0_was_handed(cpu_dist_workers, tmp_path, 
     cpu_dist_workers.run(
         _every_rank_loads_rank0s_plan_job, ckpt=str(tmp_path), handed=handed, placed=placed
     )
+
+
+def test_a_load_fills_in_its_workflows_config(tmp_path):
+    """The load describes the model it loaded in the workflow's config, for the workflow's later
+    calls, and refuses a config that already describes a model before it reads anything."""
+    LlamaForCausalLM(LlamaConfig(**_TINY)).save_pretrained(tmp_path)
+    workflow = ModelOptSession()
+
+    model = load_pretrained(str(tmp_path), modelopt_session=workflow)
+
+    assert workflow.model.hf_config is model.config
+    assert workflow.run.source == SourceCheckpoint(
+        str(tmp_path), tuple(model._modelopt_unplaced_source_keys)
+    )
+    assert workflow.distributed.plan == DistributionPlan()
+    with pytest.raises(ValueError, match="already describes a model"):
+        load_pretrained(str(tmp_path / "missing"), modelopt_session=workflow)
 
 
 def _fetched_in_step(ckpt_path, **hub_options):

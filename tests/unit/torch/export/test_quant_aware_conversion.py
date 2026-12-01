@@ -64,6 +64,7 @@ from modelopt.torch.export.unified_export_hf_streaming import (
     _StreamingShardWriter,
 )
 from modelopt.torch.models import hf_model_type
+from modelopt.torch.opt import ModelOptSession
 
 BLOCK = 16
 
@@ -1124,7 +1125,7 @@ def test_export_weight_specific_rename_keeps_config_aligned(tmp_path, quantized_
     original_head = model.lm_head.weight.detach().clone()
     if export_mode == "layerwise":
         exporter = LayerwiseExporter(model, tmp_path)
-        exporter.bind(list(model.model.layers))
+        exporter.bind(list(model.model.layers), modelopt_session=ModelOptSession.from_model(model))
         exporter.export_layer(0, model.model.layers[0])
         config = exporter.finalize()
     elif export_mode == "streaming":

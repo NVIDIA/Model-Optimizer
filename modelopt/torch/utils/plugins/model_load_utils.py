@@ -74,6 +74,7 @@ from transformers.models.auto.modeling_auto import MODEL_FOR_IMAGE_TEXT_TO_TEXT_
 
 from modelopt import env
 from modelopt.torch.export.model_utils import get_language_model_from_vl
+from modelopt.torch.opt.session import ModelOptSession, SessionModelInfo, SourceCheckpoint
 from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCollector
 from modelopt.torch.utils import distributed as dist
 from modelopt.torch.utils import moe
@@ -992,12 +993,18 @@ def load_pretrained(
     *,
     model_type: str | None = None,
     distribution: DistributionPlan | None = None,
+    modelopt_session: ModelOptSession | None = None,
     **kwargs,
 ) -> nn.Module:
     """Load a Hugging Face model for ModelOpt to optimize and export, whole or distributed.
 
     ``distribution`` is the :class:`~modelopt.torch.utils.distributed.DistributionPlan` to load by:
-    every rank takes rank 0's or, when rank 0 passes none, :func:`resolve_distribution_plan`'s.
+    every rank takes rank 0's or, when rank 0 passes none, the plan of ``modelopt_session``, else
+    :func:`resolve_distribution_plan`'s.
+
+    ``modelopt_session`` is the :class:`~modelopt.torch.opt.ModelOptSession` of the workflow the model
+    is loaded for, which describes no model yet. The load fills it in: the model, the checkpoint
+    with the tensors the model has no parameter for, and the plan, for the workflow's later calls.
 
     * ``ep_size > 1``: :func:`load_and_prepare_ep` shards an MoE's routed experts over the process
       group as they load, with the dense part replicated or FSDP2-sharded as the plan says. It
@@ -1038,6 +1045,15 @@ def load_pretrained(
     """
     # Importing modelopt.torch.models registers every model spec; only callers of this need them.
     from modelopt.torch.models.hf import prepare_model_for_loading
+
+    if modelopt_session is not None:
+        if modelopt_session.model is not None:
+            raise ValueError(
+                "The ModelOptSession passed in already describes a model: a workflow's session "
+                "describes one model, so load another model in a session of its own."
+            )
+        if distribution is None:
+            distribution = modelopt_session.distributed.plan
 
     # A launch whose processes set no group up (hf_ptq without --use_fsdp2): each loads alone.
     alone = dist.is_distributed_launch() and not dist.is_initialized()
@@ -1264,6 +1280,10 @@ def load_pretrained(
             f"{len(unplaced)} checkpoint tensor(s) the model has no parameter for "
             f"(e.g. {unplaced[0]}); the export will carry them over unchanged."
         )
+    if modelopt_session is not None:
+        modelopt_session.model = SessionModelInfo.of(model)
+        modelopt_session.run.source = SourceCheckpoint(str(ckpt_path), tuple(unplaced))
+        modelopt_session.distributed.plan = plan
     return model
 
 

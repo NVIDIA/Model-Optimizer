@@ -66,7 +66,12 @@ from .kv_cache_auto_quant import (
 )
 from .kv_cache_auto_quant import _validate_search_inputs as _validate_kv_cache_search_inputs
 from .lora import has_quant_lora
-from .mode import QuantizeModeRegistry, _rank_local_calibrations, get_modelike_from_algo_cfg
+from .mode import (
+    CalibrateModeRegistry,
+    QuantizeModeRegistry,
+    _rank_local_calibrations,
+    get_modelike_from_algo_cfg,
+)
 from .nn import AnyQuantizer, QuantModule, SequentialQuantizer, TensorQuantizer
 from .qtensor import QTensorWrapper
 from .utils import is_quantized, weight_attr_names
@@ -238,7 +243,9 @@ def calibrate(
         forward_loop: A callable which takes the model as argument and forwards calibration data
             through the model. This is not required for weight-only quantization with the ``"max"``
             algorithm.
-        modelopt_session: The workflow's :class:`~modelopt.torch.opt.ModelOptSession`.
+        modelopt_session: The workflow's :class:`~modelopt.torch.opt.ModelOptSession`. A layerwise
+            calibration with ``layerwise.export_dir`` hands its export on in it, for
+            :func:`~modelopt.torch.export.export_hf_checkpoint` given the same session to finish.
 
     Returns: The calibrated pytorch model.
     """
@@ -290,11 +297,16 @@ def calibrate(
     }
     model.eval()
 
+    modes = get_modelike_from_algo_cfg(algorithm)
     with forward_with_reshard(model):
         apply_mode(
             model,
-            mode=get_modelike_from_algo_cfg(algorithm),
-            mode_kwargs={"forward_loop": forward_loop},
+            mode=modes,
+            mode_kwargs=[
+                {"forward_loop": forward_loop}
+                | ({"modelopt_session": modelopt_session} if _takes_modelopt_session(mode) else {})
+                for mode, _ in modes
+            ],
         )
 
     for name, module in model.named_modules():
@@ -599,7 +611,8 @@ def quantize(
                 Calibration does not require forwarding the entire dataset through the model.
                 Please subsample the dataset or reduce the number of batches if needed.
 
-        modelopt_session: The workflow's :class:`~modelopt.torch.opt.ModelOptSession`.
+        modelopt_session: The workflow's :class:`~modelopt.torch.opt.ModelOptSession`, which the
+            calibration runs with (:func:`calibrate`).
 
     Returns: A pytorch model which has been quantized and calibrated.
     """
@@ -620,6 +633,14 @@ def quantize(
     return calibrate(
         model, config.get("algorithm"), forward_loop=forward_loop, modelopt_session=modelopt_session
     )
+
+
+def _takes_modelopt_session(mode: str) -> bool:
+    """Whether a calibration mode's ``convert`` takes the workflow's ``modelopt_session``.
+
+    The built-in modes do; a custom mode's own ``convert`` may predate it.
+    """
+    return "modelopt_session" in inspect.signature(CalibrateModeRegistry[mode].convert).parameters
 
 
 # TODO: create a config interface for auto_quantize and expose setting

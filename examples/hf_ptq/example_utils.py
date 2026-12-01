@@ -51,6 +51,7 @@ from modelopt.torch.models.hf import (
     prefers_bundled_code,
     prepare_model_for_loading,
 )
+from modelopt.torch.opt import ModelOptSession
 from modelopt.torch.quantization.mode import get_modelike_from_algo_cfg
 from modelopt.torch.speculative.utils import is_speculative_config
 from modelopt.torch.utils import distributed as dist_utils
@@ -662,6 +663,7 @@ def get_model(
     max_cpu_memory_gb=None,
     max_gpu_memory_gb=None,
     distribution: DistributionPlan | None = None,
+    modelopt_session: ModelOptSession | None = None,
 ):
     print(f"Initializing model from {ckpt_path}")
     # The plan to load the whole model by on every rank; a single process's by default. Only a plan
@@ -793,6 +795,7 @@ def get_model(
             AutoModelForCausalLM,
             model_type=hf_config.model_type,
             **routing,
+            modelopt_session=modelopt_session,
             device_map=device_map,
             **model_kwargs,
         )
@@ -805,6 +808,7 @@ def get_model(
                 AutoModelForCausalLM,
                 model_type=hf_config.model_type,
                 **routing,
+                modelopt_session=modelopt_session,
                 device_map=pinned or "auto",
                 trust_remote_code=trust_remote_code,
                 dtype="auto",
@@ -833,6 +837,7 @@ def get_model(
             AutoModelForCausalLM,
             model_type=hf_config.model_type,
             **routing,
+            modelopt_session=modelopt_session,
             device_map="cpu" if on_cpu else pinned or "sequential",
             **model_kwargs,
         )
@@ -941,6 +946,7 @@ def get_model(
             auto_model_module,
             model_type=hf_config.model_type,
             **routing,
+            modelopt_session=modelopt_session,
             device_map=device_map,
             **model_kwargs2,
         )
