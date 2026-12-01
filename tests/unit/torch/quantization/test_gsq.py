@@ -107,6 +107,31 @@ def test_iq_gsq_preserves_the_paired_gptq_baseline_and_selects_a_legal_checkpoin
     torch.testing.assert_close(model(inputs), refined_output)
 
 
+@pytest.mark.parametrize("num_bits", ["iq1_m", "iq2_s"])
+def test_iq_gsq_gives_each_row_a_gain_of_one_under_gptqs_hessian(num_bits, iq_gsq_config):
+    # GSQ's least-squares refinement shrinks each row again; GPTQ's row gain undoes that.
+    generator = torch.Generator().manual_seed(0)
+    model = torch.nn.Linear(512, 16, bias=False)
+    model.weight.data.copy_(torch.randn(16, 512, generator=generator) / 16)
+    original = model.weight.detach().double().clone()
+    inputs = torch.randn(256, 512, generator=generator)
+    inputs += 0.5 * torch.randn(256, 1, generator=generator)
+    iq_gsq_config["quant_cfg"][1]["cfg"]["num_bits"] = num_bits
+    result = quantize_iq_gsq(model, iq_gsq_config, lambda m: m(inputs), num_steps=(50,))
+    gptq_payload = pinned_packed_weight(model.weight_quantizer, num_bits).clone()
+    result.activate(model, 50)
+
+    payload = pinned_packed_weight(model.weight_quantizer, num_bits)
+    assert not torch.equal(payload, gptq_payload)
+    decoded = IQ_FORMAT_REGISTRY[num_bits].dequantize(
+        payload, torch.tensor(original.shape), dtype=torch.float64
+    )
+    hessian = inputs.double().T @ inputs.double()
+    hessian.diagonal().add_(0.3 * hessian.diagonal().mean())
+    gain = ((decoded @ hessian) * original).sum(-1) / ((original @ hessian) * original).sum(-1)
+    torch.testing.assert_close(gain, torch.ones_like(gain), rtol=0, atol=2e-3)
+
+
 @pytest.mark.parametrize("layout", ["weight", "projections"])
 def test_iq_gsq_rejects_expert_weights_before_conversion_or_calibration(layout, iq_gsq_config):
     model = torch.nn.Sequential(torch.nn.Linear(256, 1, bias=False), torch.nn.Module())
