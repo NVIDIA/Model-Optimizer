@@ -191,8 +191,17 @@ def test_quantize_and_export(
     # hf_quant_config.json).
     assert "quantization_config" in json.loads((hf_export_path / "config.json").read_text())
     is_vlm = "vision_config" in (hf_model_path / "config.json").read_text()
-    if is_vlm:
-        assert not (hf_export_path / "hf_quant_config.json").exists()  # Megatron-Bridge's export
+    if "kv" not in quantization_args.get("recipe", ""):
+        # No KV cache: Megatron-Bridge must have written it, not ModelOpt's exporter as fallback.
+        assert not (hf_export_path / "hf_quant_config.json").exists()
+    if quantization_args.get("quant_cfg") == "nvfp4":
+        # Routed experts (grouped in Megatron) come out NVFP4-packed, not unquantized.
+        exported = load_safetensors_dir(hf_export_path)
+        experts = [k for k in exported if ".experts." in k and k.endswith(".weight")]
+        assert experts, "no routed expert weights exported"
+        for name in experts:
+            assert exported[name].dtype == torch.uint8, name
+            assert {f"{name}_scale", f"{name}_scale_2"} <= exported.keys(), name
     # Vision tower and projector (model.visual.*) come through bit-exact.
     assert_exported_checkpoint_matches(
         hf_export_path, hf_model_path, bit_exact_prefixes=("model.visual.",) if is_vlm else ()
