@@ -4208,7 +4208,7 @@ def test_routed_experts_under_a_fused_experts_wrapper(wrapper, outcome):
         QuantModuleRegistry.unregister(_Experts)
 
 
-@pytest.mark.parametrize("layout", ["says-so", "by-its-shapes", "standard"])
+@pytest.mark.parametrize("layout", ["says-so", "by-its-shapes", "standard", "non-gated"])
 def test_transposed_experts_are_refused(layout):
     """The grouped quantization leaves experts stored transposed (GPT-OSS's) unquantized: the model
     would be quantized everywhere but its experts. Quantization tells them by their flag or, for
@@ -4221,7 +4221,10 @@ def test_transposed_experts_are_refused(layout):
             module.num_experts = 4
             if layout == "by-its-shapes":  # (num_experts, in_dim, out_dim)
                 module.gate_up_proj = nn.Parameter(torch.zeros(4, 2, 4))
-    refused = pytest.raises(NotImplementedError, match="cannot quantize _Experts: these experts")
+            if layout == "non-gated":  # no declared size tells its orientation
+                del module.gate_up_proj
+                module.up_proj = nn.Parameter(torch.zeros(4, 2, 2))
+    refused = pytest.raises(NotImplementedError, match="cannot quantize _Experts: these")
 
     with refused if layout != "standard" else nullcontext():
         _refuse_unquantizable_experts(experts)

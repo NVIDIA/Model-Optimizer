@@ -1778,8 +1778,9 @@ def _generic_wrapper_refusal(module) -> str | None:
         if not up.shape[1] == _declared_intermediate_size(module) != up.shape[-1]:
             return (
                 "are non-gated, whose shapes agree in either orientation, and declare no "
-                "intermediate_dim (or intermediate_size) that shows their weights are stored "
-                "(num_experts, out_dim, in_dim), as the generic _QuantFusedExperts reads them"
+                "intermediate_dim (or intermediate_size) that tells their orientation apart (or "
+                "their up_proj is square); the generic _QuantFusedExperts reads each expert's "
+                "weight as (out_dim, in_dim)"
             )
     return None
 
