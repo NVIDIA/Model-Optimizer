@@ -2244,6 +2244,49 @@ def test_custom_op_mode_types_simplified_layer_norm_outputs_per_input():
     assert types["inv_std"] == TensorProto.FLOAT
 
 
+def test_custom_op_mode_types_simplified_layer_norm_custom_consumer():
+    """A walk from an FP16 producer stops at the norm, so Y's custom consumer keeps scale's type."""
+    x = helper.make_tensor_value_info("X", TensorProto.FLOAT16, [2, 4])
+    scale = numpy_helper.from_array(np.ones(4, dtype=np.float32), name="scale")
+    nodes = [
+        helper.make_node("Identity", ["X"], ["x_id"], name="identity"),
+        helper.make_node("SimplifiedLayerNormalization", ["x_id", "scale"], ["Y"], name="norm"),
+        helper.make_node("FakePlugin", ["Y"], ["Z"], name="plugin", domain="test.plugins"),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "custom_op_simplified_layer_norm_consumer",
+        [x],
+        [helper.make_tensor_value_info("Z", TensorProto.FLOAT, [2, 4])],
+        [scale],
+        value_info=[helper.make_tensor_value_info("Y", TensorProto.FLOAT, [2, 4])],
+    )
+    model = helper.make_model(
+        graph,
+        opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("test.plugins", 1)],
+        ir_version=10,
+    )
+    value_info_map, initializer_map, node_to_init_map = utils.setup_mappings(model)
+
+    converter = PrecisionConverter(
+        model,
+        value_info_map,
+        initializer_map,
+        node_to_init_map,
+        keep_io_types=True,
+        custom_ops={"FakePlugin"},
+    )
+    propagated = converter._propagate_types_shapes_custom_ops(model)
+
+    types = {
+        vi.name: vi.type.tensor_type.elem_type
+        for vi in [*propagated.graph.value_info, *propagated.graph.output]
+    }
+    assert types["x_id"] == TensorProto.FLOAT16
+    assert types["Y"] == TensorProto.FLOAT
+    assert types["Z"] == TensorProto.FLOAT
+
+
 @pytest.mark.parametrize(("axis", "inv_std_shape"), [(-1, [2, 1]), (0, [1, 1])])
 def test_custom_op_mode_shapes_simplified_layer_norm_outputs(axis, inv_std_shape):
     """inv_std_var gets X's shape reduced from axis onward, not X's full shape."""

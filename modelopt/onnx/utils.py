@@ -216,11 +216,13 @@ _simplified_layer_norm_cleanup_registered = False
 
 
 def _deregister_simplified_layer_norm_schema() -> None:
-    """Remove ModelOpt's schema; leave one that ONNX defines itself."""
-    if (
-        onnx.defs.has(SIMPLIFIED_LAYER_NORM_OP, "")
-        and onnx.defs.get_schema(SIMPLIFIED_LAYER_NORM_OP, "").doc == _SIMPLIFIED_LAYER_NORM_DOC
-    ):
+    """Remove ModelOpt's version-1 schema; leave any other registration in place."""
+    try:
+        # Look up version 1 itself: a newer version registered later would otherwise hide it.
+        schema = onnx.defs.get_schema(SIMPLIFIED_LAYER_NORM_OP, 1, "")
+    except onnx.defs.SchemaError:
+        return
+    if schema.since_version == 1 and schema.doc == _SIMPLIFIED_LAYER_NORM_DOC:
         onnx.defs.deregister_schema(SIMPLIFIED_LAYER_NORM_OP, 1, "")
 
 

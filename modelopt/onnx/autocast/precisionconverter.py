@@ -534,6 +534,9 @@ class PrecisionConverter:
 
             # Search children nodes
             for child_node in out.outputs:
+                if _is_ort_simplified_layer_norm(child_node):
+                    # Its outputs don't follow X's type; the main loop types them and walks on.
+                    continue
                 for child_out in child_node.outputs:
                     # Continue if the type is already correct
                     if child_out.dtype and child_out.dtype == np_type:
