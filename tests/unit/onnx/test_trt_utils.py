@@ -37,7 +37,15 @@ def unavailable_tensorrt(monkeypatch):
     return trt
 
 
-def _save_model(tmp_path, op_type="MatMul", domain="", opset=13, nested=False, external=False):
+def _save_model(
+    tmp_path,
+    op_type="MatMul",
+    domain="",
+    opset=13,
+    extra_opset_imports=(),
+    nested=False,
+    external=False,
+):
     node = helper.make_node(op_type, ["x", "weight"], ["y"], domain=domain, name="operation")
     shape = ["batch", 4]
     output = helper.make_tensor_value_info("y", TensorProto.FLOAT, shape)
@@ -56,9 +64,13 @@ def _save_model(tmp_path, op_type="MatMul", domain="", opset=13, nested=False, e
     if nested:
         initializers.append(numpy_helper.from_array(np.array(True), "condition"))
     graph = helper.make_graph([node], "cpu_only", inputs, [output], initializer=initializers)
-    imports = [helper.make_opsetid("", opset)]
-    if domain:
-        imports.append(helper.make_opsetid(domain, 1))
+    if domain == "ai.onnx" and not nested:
+        imports = [helper.make_opsetid("ai.onnx", opset)]
+    else:
+        imports = [helper.make_opsetid("", opset)]
+        if domain:
+            imports.append(helper.make_opsetid(domain, opset if domain == "ai.onnx" else 1))
+    imports.extend(helper.make_opsetid(dom, ver) for dom, ver in extra_opset_imports)
     model = helper.make_model(graph, opset_imports=imports, ir_version=10)
     path = tmp_path / "model.onnx"
     onnx.save_model(
@@ -94,17 +106,21 @@ def test_load_onnx_model_without_cuda(
 
 
 @pytest.mark.parametrize(
-    ("op_type", "domain", "since_version", "opset"),
+    ("op_type", "domain", "since_version", "opset", "extra_opsets"),
     [
-        ("IdentityConv", "", 1, 13),
-        ("IdentityConv", "test.plugins", 1, 13),
+        ("IdentityConv", "", 1, 13, ()),
+        ("IdentityConv", "test.plugins", 1, 13, ()),
         # Caller-registered schema reusing a built-in ONNX op name between native versions 9 and 13.
-        ("MatMul", "", 12, 12),
+        ("MatMul", "", 12, 12, ()),
+        # Conflicting ai.onnx alias import must not mask a default-domain custom schema at opset 12.
+        ("MatMul", "", 12, 12, (("ai.onnx", 13),)),
+        # Caller-registered schema under the literal ai.onnx domain must be queried before normalizing.
+        ("MatMul", "ai.onnx", 13, 13, ()),
     ],
 )
 @pytest.mark.parametrize("nested", [False, True], ids=["top-level", "inactive-if-branch"])
 def test_load_onnx_model_rejects_registered_plugin(
-    tmp_path, unavailable_tensorrt, op_type, domain, since_version, opset, nested
+    tmp_path, unavailable_tensorrt, op_type, domain, since_version, opset, extra_opsets, nested
 ):
     parameter = onnx.defs.OpSchema.FormalParameter
     schema = onnx.defs.OpSchema(
@@ -117,12 +133,33 @@ def test_load_onnx_model_rejects_registered_plugin(
     )
     onnx.defs.register_schema(schema)
     try:
-        path = _save_model(tmp_path, op_type=op_type, domain=domain, opset=opset, nested=nested)
+        path = _save_model(
+            tmp_path,
+            op_type=op_type,
+            domain=domain,
+            opset=opset,
+            extra_opset_imports=extra_opsets,
+            nested=nested,
+        )
         onnx.checker.check_model(str(path), check_custom_domain=True)
         with pytest.raises(trt_utils._TensorRTUnavailableError):
             trt_utils.load_onnx_model(str(path))
     finally:
         onnx.defs.deregister_schema(schema.name, schema.since_version, schema.domain)
+
+
+def test_has_only_standard_onnx_ops_rejects_unregistered_ai_onnx_domain():
+    graph = helper.make_graph(
+        [helper.make_node("MatMul", ["x", "w"], ["y"], domain="ai.onnx")],
+        "unregistered_alias",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 4])],
+        [numpy_helper.from_array(np.eye(4, dtype=np.float32), "w")],
+    )
+    model = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("ai.onnx", 13)], ir_version=10
+    )
+    assert not trt_utils._has_only_standard_onnx_ops(model)
 
 
 def test_load_onnx_model_rejects_same_version_replaced_schema(tmp_path, unavailable_tensorrt):
@@ -136,6 +173,15 @@ def test_load_onnx_model_rejects_same_version_replaced_schema(tmp_path, unavaila
     onnx.save(
         helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)], ir_version=10), path
     )
+
+    # First verify native Softmax (with axis omitted) succeeds via the CPU fallback.
+    loaded, has_custom, custom_ops, _, _ = trt_utils.load_onnx_model(str(path))
+    assert not has_custom and not custom_ops
+    session = ort.InferenceSession(loaded.SerializeToString(), providers=["CPUExecutionProvider"])
+    values = np.array([[1.0, 2.0, 3.0, 4.0], [4.0, 3.0, 2.0, 1.0]], dtype=np.float32)
+    actual = session.run(None, {"x": values})[0]
+    expected = np.exp(values) / np.exp(values).sum(axis=-1, keepdims=True)
+    np.testing.assert_allclose(actual, expected, rtol=1e-6)
 
     native = onnx.defs.get_schema("Softmax", 13, "")
     parameter = onnx.defs.OpSchema.FormalParameter

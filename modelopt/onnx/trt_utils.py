@@ -106,11 +106,19 @@ def _onnx_schema_signature(schema: onnx.defs.OpSchema) -> tuple:
 
 
 def _has_only_standard_onnx_ops(model: onnx.ModelProto) -> bool:
-    # Compare the ONNX schema selected at the model's imported opset against ORT's native schema
-    # history so caller-registered schemas (including those reusing a built-in name) are rejected.
-    opsets = {
-        ("" if imp.domain == "ai.onnx" else imp.domain): imp.version for imp in model.opset_import
-    }
+    # Resolve the ONNX schema using each node's exact domain and imported opset before normalizing
+    # ``ai.onnx`` for ORT, failing closed on duplicate or conflicting default-domain aliases.
+    opsets: dict[str, int] = {}
+    ort_opsets: dict[str, int] = {}
+    for imp in model.opset_import:
+        ort_domain = "" if imp.domain == "ai.onnx" else imp.domain
+        if imp.domain in opsets or (
+            ort_domain in ort_opsets and ort_opsets[ort_domain] != imp.version
+        ):
+            return False
+        opsets[imp.domain] = imp.version
+        ort_opsets[ort_domain] = imp.version
+
     ort_schemas: dict[tuple[str, str], list] = {}
     for schema in get_all_operator_schema():
         if schema.domain in ("", "ai.onnx.ml"):
@@ -120,19 +128,22 @@ def _has_only_standard_onnx_ops(model: onnx.ModelProto) -> bool:
     graphs = [model.graph]
     while graphs:
         for node in graphs.pop().node:
-            domain = "" if node.domain == "ai.onnx" else node.domain
-            op_key = (domain, node.op_type)
+            op_key = (node.domain, node.op_type)
             if op_key not in seen_ops:
-                opset = opsets.get(domain)
+                opset = opsets.get(node.domain)
+                ort_domain = "" if node.domain == "ai.onnx" else node.domain
                 candidates = [
                     s
-                    for s in ort_schemas.get(op_key, ())
+                    for s in ort_schemas.get((ort_domain, node.op_type), ())
                     if opset is not None and s.since_version <= opset
                 ]
                 if opset is None or not candidates:
                     return False
+                try:
+                    onnx_selected = onnx.defs.get_schema(node.op_type, opset, node.domain)
+                except onnx.defs.SchemaError:
+                    return False
                 ort_selected = max(candidates, key=lambda s: s.since_version)
-                onnx_selected = onnx.defs.get_schema(node.op_type, opset, domain)
                 if _onnx_schema_signature(onnx_selected) != _ort_schema_signature(ort_selected):
                     return False
                 seen_ops.add(op_key)
