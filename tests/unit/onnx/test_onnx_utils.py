@@ -501,6 +501,28 @@ def _get_avg_var_of_weights(model):
     return avg_var_dict
 
 
+@pytest.mark.parametrize(
+    "tensor_type", [onnx.TensorProto.FLOAT16, onnx.TensorProto.FLOAT, onnx.TensorProto.DOUBLE]
+)
+def test_strip_typed_initializer(tensor_type):
+    init = make_tensor("w", tensor_type, [2, 2], [1, 3, 3, 1])
+    output = make_tensor_value_info("out", tensor_type, [2, 2])
+    model = make_model(
+        make_graph([make_node("Identity", ["w"], ["out"])], "test", [], [output], [init])
+    )
+
+    stripped = remove_weights_data(model.SerializeToString())
+    stripped_model = onnx.load_from_string(stripped)
+    data_field = onnx.helper.tensor_dtype_to_field(tensor_type)
+    assert not getattr(stripped_model.graph.initializer[0], data_field)
+    stats = {p.key: float(p.value) for p in stripped_model.metadata_props}
+    assert stats == {"w_avg": 2.0, "w_var": 1.0}
+
+    restored = onnx.load_from_string(randomize_weights_onnx_bytes(stripped))
+    onnx.checker.check_model(restored)
+    assert np.isfinite(onnx.numpy_helper.to_array(restored.graph.initializer[0])).all()
+
+
 def test_random_onnx_weights():
     model, args, kwargs = get_tiny_resnet_and_input()
     assert not kwargs

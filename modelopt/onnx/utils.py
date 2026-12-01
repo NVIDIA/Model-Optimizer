@@ -451,19 +451,27 @@ def gen_random_inputs(
 
 
 def remove_weights_data(onnx_bytes: bytes) -> bytes:
-    """Removes raw weight data from the onnx model."""
+    """Removes inline weight data from the onnx model."""
     logger.info("Removing weights data from ONNX model")
     model = onnx.load_from_string(onnx_bytes)
     inits = model.graph.initializer
     weights_removed = 0
 
-    for idx, init in enumerate(inits):
+    for init in inits:
         # Only remove arrays with dimension larger than 1
-        if len(init.dims) > 1:
+        if len(init.dims) > 1 and init.data_location != onnx.TensorProto.EXTERNAL:
             dtype = onnx.helper.tensor_dtype_to_np_dtype(init.data_type)
             if dtype in ["float16", "float32", "float64"]:
                 # Setting up some metadata to randomize the weights later
-                np_tensor = np.frombuffer(init.raw_data, dtype=dtype)
+                data_field = onnx.helper.tensor_dtype_to_field(init.data_type)
+                if init.HasField("raw_data"):
+                    np_tensor = np.frombuffer(init.raw_data, dtype=dtype)
+                elif getattr(init, data_field):
+                    np_tensor = onnx.numpy_helper.to_array(init)
+                else:
+                    continue
+                if np_tensor.size == 0:
+                    continue
                 meta = model.metadata_props.add()
                 meta.key = init.name + "_avg"
                 meta.value = str(np.average(np_tensor))
@@ -474,7 +482,8 @@ def remove_weights_data(onnx_bytes: bytes) -> bytes:
 
                 # Note that, onnx.checker will fail due to data cleaning
                 # We should not check the model till weights are reassigned
-                model.graph.initializer[idx].raw_data = b""
+                init.ClearField("raw_data")
+                init.ClearField(data_field)
                 weights_removed += 1
 
     logger.debug(f"Removed weights data from {weights_removed} tensors")

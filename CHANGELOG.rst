@@ -79,6 +79,8 @@ Changelog
 
 *Misc*
 
+- Stripping ONNX weights stored in typed tensor fields now removes the values and records their statistics. Restoring the weights from these models previously produced NaNs.
+
 0.49.0 (2026-12-xx)
 ^^^^^^^^^^^^^^^^^^^
 
