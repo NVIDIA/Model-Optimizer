@@ -228,7 +228,7 @@ def native_weight_partition(quantizer, view, source=None):
             tail = (
                 (fmt.block_bytes,)
                 if name == payload_name
-                else (value.shape[-1],)
+                else tuple(value.shape[len(grid) :])
                 if name.endswith("_source")
                 else ()
             )

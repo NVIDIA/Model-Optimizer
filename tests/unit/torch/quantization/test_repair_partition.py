@@ -42,7 +42,8 @@ from modelopt.torch.quantization.utils.native_weight import (
 
 @pytest.mark.parametrize("name", [*sorted(IQ_FORMAT_REGISTRY), "q8_0"])
 @pytest.mark.parametrize("dim", [0, 1])
-def test_native_partition_preserves_pinned_projection(name, dim):
+@pytest.mark.parametrize("legacy_source", [False, True], ids=["cast-keys", "legacy"])
+def test_native_partition_preserves_pinned_projection(name, dim, legacy_source):
 
     torch.manual_seed(59)
     fmt = GGML_FORMAT_REGISTRY[name]
@@ -56,10 +57,18 @@ def test_native_partition_preserves_pinned_projection(name, dim):
     )
     search = fmt.payload_scales(packed.reshape(-1, fmt.block_bytes)) if fmt.payload_scales else None
     pin_packed_weight(quantizer, name, packed, importance, source=weight, search_scales=search)
+    if legacy_source:
+        for key, value in list(quantizer.named_buffers()):
+            if key.endswith("_source"):
+                quantizer._set_buffer(key, value[..., 0].clone())
     expected = fmt.dequantize(packed, shape, dtype=torch.float32)
     view = NativeWeightPartition((4, 512), dim, 1, 2, split_factor=2 if dim == 0 else 1)
     local = view.select(weight)
     fields, _, _ = native_weight_partition(quantizer, view, source=local)
+    if legacy_source:
+        for key, value in fields.items():
+            if key.endswith("_source"):
+                assert tuple(value.shape) == (local.shape[0], local.shape[1] // fmt.block_size)
     for key, value in fields.items():
         quantizer._set_buffer(key, value) if isinstance(value, torch.Tensor) else setattr(
             quantizer, key, value
