@@ -148,7 +148,12 @@ def _iq_metadata(device, format_name):
             grid = iq2_xs_grid(device)
         else:
             grid = iq2_xxs_grid(device)
-        return grid.clone() if torch.is_inference(grid) else grid, fmt.block_bytes
+        if torch.is_inference(grid):
+            grid = grid.clone()
+        if grid.is_cuda:
+            # Cache hits may launch on other streams; finish the one-time fill first.
+            torch.cuda.current_stream(device).synchronize()
+        return grid, fmt.block_bytes
 
 
 def decode_iq_levels(packed, format_name, shape):
@@ -206,19 +211,16 @@ class _BlockScales(torch.autograd.Function):
         (levels,) = ctx.saved_tensors
         # Match native reconstruction's broadcast-multiply reduction, including
         # its projection-dtype dW before conversion to FP32. Bound the temporary
-        # product without changing the final group reduction dimension.
+        # product by whole scale groups, independent of the scale tensor's layout.
         if not ctx.needs_input_grad[1]:
             return None, None, None
-        width = ctx.scale_shape[-1] if ctx.scale_shape else 1
-        shape = (-1, width, ctx.group)
-        gradient, levels = gradient.reshape(shape), levels.reshape(shape)
+        gradient, levels = gradient.reshape(-1, ctx.group), levels.reshape(-1, ctx.group)
         result = torch.empty(ctx.scale_shape, device=levels.device, dtype=ctx.scale_dtype)
-        rows = result.reshape(-1, width)
-        chunk_size = max(1, 1048576 // (width * ctx.group))
-        for start in range(0, len(rows), chunk_size):
+        groups = result.view(-1)
+        chunk_size = max(1, 1048576 // ctx.group)
+        for start in range(0, len(groups), chunk_size):
             chunk = slice(start, start + chunk_size)
-            product = gradient[chunk].float() * levels[chunk].float()
-            rows[chunk] = product.sum(dim=-1, keepdim=True).reshape_as(rows[chunk])
+            groups[chunk] = (gradient[chunk].float() * levels[chunk].float()).sum(dim=-1)
         return None, result, None
 
 

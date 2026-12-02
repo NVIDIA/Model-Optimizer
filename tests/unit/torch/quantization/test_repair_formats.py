@@ -18,7 +18,7 @@
 
 import builtins
 import copy
-import importlib
+import importlib.util
 from types import SimpleNamespace
 
 import pytest
@@ -240,10 +240,12 @@ def test_native_iq_kernel_exports_are_available_without_dispatch(monkeypatch):
         return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", require_optional_dependency)
-    # Reload the public package to exercise its imports with Triton unavailable.
-    importlib.reload(kernels)
+    # Run the package initializer in a fresh namespace; reload would keep earlier exports.
+    spec = importlib.util.find_spec(kernels.__name__)
+    fresh = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fresh)
     assert all(
-        callable(getattr(kernels, name))
+        callable(getattr(fresh, name, None))
         for name in ("iq_linear", "apply_block_scales", "decode_iq_levels")
     )
 

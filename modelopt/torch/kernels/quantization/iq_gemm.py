@@ -16,6 +16,7 @@
 """Packed GGML projections with bounded tile storage in both autograd directions."""
 
 import math
+import operator
 
 import torch
 import triton
@@ -205,7 +206,9 @@ class _IQLinear(torch.autograd.Function):
                     enable_fp_fusion=False,
                     **meta,
                 )
-        ctx.save_for_backward(x if ctx.needs_input_grad[2] else None, packed, steps, grid)
+        # Bias-only VJPs need no kernel operands, which may be inference tensors.
+        if ctx.needs_input_grad[0] or ctx.needs_input_grad[2]:
+            ctx.save_for_backward(x if ctx.needs_input_grad[2] else None, packed, steps, grid)
         ctx.meta, ctx.shape, ctx.input_shape = meta, shape, inputs.shape
         ctx.has_bias = bias is not None
         return output.view(*inputs.shape[:-1], n)
@@ -214,7 +217,6 @@ class _IQLinear(torch.autograd.Function):
     def backward(ctx, gradient):
         if torch.is_grad_enabled():
             raise RuntimeError("Packed IQ linear supports only first-order gradients.")
-        x, packed, steps, grid = ctx.saved_tensors
         n, k = ctx.shape
         db = None
         if ctx.has_bias and ctx.needs_input_grad[5]:
@@ -230,6 +232,7 @@ class _IQLinear(torch.autograd.Function):
                 )
         if not (ctx.needs_input_grad[0] or ctx.needs_input_grad[2]):
             return None, None, None, None, None, db
+        x, packed, steps, grid = ctx.saved_tensors
         gradient = gradient.contiguous().view(-1, n)
         m = gradient.shape[0]
         dx, ds = None, None
@@ -270,7 +273,8 @@ def iq_linear(inputs, packed, steps, format_name, weight_shape, bias=None):
     width (32 columns per tile) or backpropagated input width (64 columns per tile).
     """
     fmt = IQ_FORMAT_REGISTRY[format_name]
-    shape = tuple(weight_shape)
+    # Triton would treat tensor dimensions as pointers; reject fractional ones.
+    shape = tuple(map(operator.index, weight_shape))
     if (
         len(shape) != 2
         or min(shape) <= 0

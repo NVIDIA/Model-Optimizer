@@ -33,6 +33,7 @@ from torch.distributed.tensor.debug import CommDebugMode
 from torch.nn import functional as F
 
 import modelopt.torch.quantization as mtq
+from modelopt.torch.kernels.quantization import apply_block_scales, decode_iq_levels, iq_linear
 from modelopt.torch.quantization.ggml import IQ_FORMAT_REGISTRY
 from modelopt.torch.quantization.ggml.common import pin_packed_weight, pinned_packed_weight
 from modelopt.torch.quantization.repair import IQRepairPolicy, plan_iq_repair
@@ -60,7 +61,6 @@ def _iq(path, name):
 def test_packed_iq_linear_matches_native_vjp(name, input_grad, dtype, capsys, off_device):
     # Packed kernels require optional Triton; materialized replay also supports CPU.
     pytest.importorskip("triton")
-    from modelopt.torch.kernels.quantization import apply_block_scales, decode_iq_levels, iq_linear
 
     if not torch.cuda.is_available():
         pytest.skip("Packed IQ projection math requires CUDA")
@@ -216,7 +216,6 @@ def test_packed_iq_linear_matches_native_vjp(name, input_grad, dtype, capsys, of
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Native IQ projection requires CUDA")
 def test_native_iq_bias_only_and_first_order_autograd():
     pytest.importorskip("triton")
-    from modelopt.torch.kernels.quantization import apply_block_scales, iq_linear
 
     levels = torch.arange(16, device="cuda", dtype=torch.int8)
     scale = torch.tensor(0.75, device="cuda", requires_grad=True)
@@ -224,15 +223,32 @@ def test_native_iq_bias_only_and_first_order_autograd():
     torch.testing.assert_close(weight, (levels.float() * scale).half())
     (dscale,) = torch.autograd.grad(weight.sum(), scale)
     torch.testing.assert_close(dscale, levels.float().sum())
+    # A flat scale vector is one wide row; its scale-gradient scratch must stay bounded.
+    levels = torch.randint(-8, 8, (4096, 4096), device="cuda", dtype=torch.int8)
+    scales = torch.rand(levels.numel() // 16, device="cuda", requires_grad=True)
+    weight = apply_block_scales(levels, scales, torch.float16)
+    upstream = torch.randn_like(weight)
+    torch.cuda.reset_peak_memory_stats()
+    baseline = torch.cuda.memory_allocated()
+    (dscales,) = torch.autograd.grad(weight, scales, upstream)
+    assert torch.cuda.max_memory_allocated() - baseline < 32 << 20
+    expected = (upstream.float() * levels.float()).reshape(-1, 16).sum(-1)
+    torch.testing.assert_close(dscales, expected, rtol=0, atol=0)
+    del levels, scales, weight, upstream, dscales, expected
 
     fmt = IQ_FORMAT_REGISTRY["iq1_s"]
     shape = (2048, 256)
-    packed = torch.zeros((shape[0], fmt.block_bytes), dtype=torch.uint8, device="cuda")
+    # Bias-only VJPs must not save operands, which may be inference tensors.
+    with torch.inference_mode():
+        packed = torch.zeros((shape[0], fmt.block_bytes), dtype=torch.uint8, device="cuda")
     steps = torch.ones((shape[0], fmt.block_size // fmt.int8_group_size), device="cuda")
     bias = torch.zeros(shape[0], device="cuda", dtype=torch.float16, requires_grad=True)
     for token_shape in ((), (32, 64)):
         x = torch.ones((*token_shape, shape[1]), dtype=bias.dtype, device=bias.device)
-        output = iq_linear(x, packed, steps, "iq1_s", shape, bias)
+        # Integer-valued tensor dimensions are launch integers, not Triton pointers.
+        output = iq_linear(x, packed, steps, "iq1_s", torch.tensor(shape), bias)
+        expected = iq_linear(x, packed, steps, "iq1_s", shape, bias.detach())
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
         loss = output.sum()
         torch.cuda.reset_peak_memory_stats()
         baseline = torch.cuda.memory_allocated()
@@ -243,7 +259,7 @@ def test_native_iq_bias_only_and_first_order_autograd():
             assert peak_extra < output.numel() * output.element_size()
 
     x = x[:1, :1].detach().requires_grad_()
-    output = iq_linear(x, packed, steps, "iq1_s", shape)
+    output = iq_linear(x, packed.clone(), steps, "iq1_s", shape)
     with pytest.raises(RuntimeError, match="first-order"):
         torch.autograd.grad(output.square().sum() + x.square().sum(), x, create_graph=True)
 
