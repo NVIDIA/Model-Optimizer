@@ -79,12 +79,20 @@ class CalibrationDataProvider(CalibrationDataReader):
                 "Model input count and calibration data doesn't match."
             )
             for input_name in input_names:
-                assert input_name in calibration_data
+                if input_name not in calibration_data:
+                    raise ValueError(f"Calibration data is missing model input '{input_name}'.")
             logger.debug(f"Multi-tensor calibration data with {len(calibration_data)} inputs")
         else:
             raise ValueError(
                 f"calibration data must be numpy array or dict, got {type(calibration_data)}"
             )
+        for input_name in input_names:
+            data_rank, model_rank = calibration_data[input_name].ndim, len(input_shapes[input_name])
+            if data_rank != model_rank:
+                raise ValueError(
+                    f"Calibration data for input '{input_name}' has rank {data_rank}, but the model"
+                    f" expects rank {model_rank}. Stack calibration samples along axis 0."
+                )
 
         # Create list of model inputs with appropriate batch size
         n_itr = int(calibration_data[input_names[0]].shape[0] / input_shapes[input_names[0]][0])

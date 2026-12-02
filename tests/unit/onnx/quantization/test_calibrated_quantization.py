@@ -374,3 +374,34 @@ def test_legacy_calibrated_imports_are_removed(module_name, removed_symbol):
 def test_future_autotune_exports_get_quantized_tensors():
     autotune = importlib.import_module("modelopt.onnx.quantization.autotune")
     assert hasattr(autotune, "get_quantized_tensors")
+
+
+@pytest.mark.parametrize(
+    ("calibration_data", "error"),
+    [
+        pytest.param(
+            {"input": _CALIBRATION_DATA.flatten()},
+            "Calibration data for input 'input' has rank 1, but the model expects rank 2",
+            id="rank-mismatch",
+        ),
+        pytest.param(
+            {"inputs": _CALIBRATION_DATA},
+            "Calibration data is missing model input 'input'",
+            id="missing-input",
+        ),
+    ],
+)
+def test_invalid_calibration_data_names_the_input(tmp_path, calibration_data, error):
+    input_path = tmp_path / "matmul.onnx"
+    onnx.save_model(_make_matmul_model(), input_path)
+
+    with pytest.raises(ValueError, match=error):
+        moq.quantize(
+            str(input_path),
+            quantize_mode="int8",
+            calibration_data=calibration_data,
+            calibration_eps=["cpu"],
+            high_precision_dtype="fp32",
+            passes=[],
+            enable_gemv_detection_for_trt=False,
+        )
