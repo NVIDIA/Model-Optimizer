@@ -142,6 +142,9 @@ def auto_quantize(
     Args:
         batch_size: The samples in each batch of ``calib_dataloader``.
         kv_cache_qformat: The uniform KV-cache format to apply when the recipe names none.
+        checkpoint: Where the search saves its scores, and resumes from them. A format shard, and a
+            recipe whose ``finalize_algorithm`` defers calibration, need one: a later run's
+            :func:`auto_quantize_finalize_config` reads the scores back from it.
         format_shard: ``(index, count)`` to score only that share of the candidate formats, in one
             process, as :func:`auto_quantize_finalize_config` requires of format shards.
     """
