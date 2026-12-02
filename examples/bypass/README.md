@@ -11,7 +11,7 @@ student = mtd.bypass(student, teacher, train_batches)
 mto.save(student, "student.pt")
 ```
 
-The default recipe is 512 global updates, Lion with betas `(0.9, 0.99)` and zero weight decay, global batch 8, microbatch 1, 32,768-token inputs, peak `max_lr=0.001`, 5% warmup, cosine decay to zero, gradient clipping at 1, and seed 42. Warmup is `ceil(num_steps * warmup_fraction)`. Each boundary uses MSE normalized over all valid feature elements in the complete global batch. Finalization keeps the final state.
+The default recipe is 512 global updates, Lion with betas `(0.9, 0.99)` and zero weight decay, global batch 8, microbatch 1, inputs of at most 32,768 tokens, peak `max_lr=0.001`, 5% warmup, cosine decay toward zero (the last update keeps a nonzero rate), gradient clipping at 1, and seed 42. Warmup is `ceil(num_steps * warmup_fraction)`. Each boundary uses MSE normalized over all valid feature elements in the complete global batch. Finalization keeps the final state.
 
 The Transformers integration requires a **stable 5.23.x** release and is qualified in its own CI environment. ModelOpt's existing `[hf]` extra and general CI matrix retain their current Transformers range. Ordinary callable Torch models can use Bypass without Transformers.
 
