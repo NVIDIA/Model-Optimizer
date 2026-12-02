@@ -510,14 +510,15 @@ def test_fsdp2_streaming_export_matches_reference(dist_workers, tmp_path, quant_
     )
 
 
-def _one_rank_has_suspended_fsdp_offload_job(rank, size, tmp_dir, direct, writer):
+def _one_rank_has_suspended_fsdp_offload_job(rank, size, tmp_dir, direct, writer, wrapped):
     # Accelerate is optional; this worker is only launched after the guarded parent test.
     from accelerate import cpu_offload
 
     from modelopt.torch.export import export_hf_vllm_fq_checkpoint
 
     model = get_tiny_llama(dtype=torch.float32).cuda().eval()
-    fully_shard(model.model.layers[0])
+    if wrapped:
+        fully_shard(model.model.layers[0])
     set_distribution_plan(model, DistributionPlan(size, dense="fsdp"))
     if not direct or rank == 0:
         cpu_offload(
@@ -567,10 +568,11 @@ def _one_rank_has_suspended_fsdp_offload_job(rank, size, tmp_dir, direct, writer
     assert not tmp_dir.exists()
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize("writer", ["hf", "vllm"])
 @pytest.mark.parametrize("direct", [False, True])
 def test_fsdp_export_refuses_one_ranks_suspended_offload_before_mutation(
-    need_2_gpus, dist_workers, tmp_path, direct, writer, monkeypatch
+    need_2_gpus, dist_workers, tmp_path, direct, writer, wrapped, monkeypatch
 ):
     pytest.importorskip("accelerate")
     pytest.importorskip("transformers")
@@ -581,4 +583,5 @@ def test_fsdp_export_refuses_one_ranks_suspended_offload_before_mutation(
         tmp_dir=tmp_path / "export",
         direct=direct,
         writer=writer,
+        wrapped=wrapped,
     )

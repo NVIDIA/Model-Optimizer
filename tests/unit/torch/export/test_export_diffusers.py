@@ -211,7 +211,7 @@ def test_export_diffusers_pipeline_config(tmp_path, tiny_pipeline, selection, ac
             name = "transformer" if hasattr(pipe, "transformer") else "unet"
             owner = getattr(pipe, name)
             accelerate.cpu_offload(owner, execution_device="cpu", offload_buffers=True)
-            stack.enter_context(enable_weight_access_and_writeback(owner, owner))
+            stack.enter_context(enable_weight_access_and_writeback(owner, owner, writeback=False))
             before = {key: value.detach().clone() for key, value in owner.state_dict().items()}
             if name in expected_components:
                 with pytest.raises(NotImplementedError, match="weight-access window"):
