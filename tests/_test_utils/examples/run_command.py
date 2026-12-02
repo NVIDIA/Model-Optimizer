@@ -133,8 +133,8 @@ def _finish_capture(process, executable, control, reader, clean_pipe, capture_fa
 def _run_capturing(
     cmd_parts: list[str],
     cwd: Path,
-    env: dict[str, str],
     *,
+    extra_env: dict[str, str] | None = None,
     cleanup_process_group: bool = False,
     timeout: float | None = None,
     log: TextIO | None = None,
@@ -146,6 +146,8 @@ def _run_capturing(
     outliving the command keeps the pipe open, hanging the read and discarding every log line.
     When a log is supplied, capture to that file instead of accumulating output in memory.
     Use discard_output when a backend may echo credentials; still drain its pipe for cleanup proof.
+    ``extra_env`` is for non-sensitive overrides only; credentials are inherited from the ambient
+    process environment so they never live in Python frame locals.
     """
     with contextlib.ExitStack() as resources:
         control = None
@@ -168,18 +170,30 @@ def _run_capturing(
                 *cmd_parts,
             ]
             pass_fds = (fd,)
-        process = subprocess.Popen(
-            command,
-            cwd=cwd,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8" if log is not None else None,
-            errors="replace",
-            start_new_session=True,
-            pass_fds=pass_fds,
-        )
+        launch_error = None
+        try:
+            process = subprocess.Popen(
+                command,
+                cwd=cwd,
+                env=({**os.environ, **extra_env} if extra_env else None),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8" if log is not None else None,
+                errors="replace",
+                start_new_session=True,
+                pass_fds=pass_fds,
+            )
+        except OSError as exc:
+            # Drop Popen frames so inherited credentials in env do not appear under --showlocals.
+            launch_error = (type(exc), exc.errno, exc.strerror, exc.filename, exc.filename2)
+        if launch_error is not None:
+            exc_type, err_no, strerror, filename, filename2 = launch_error
+            if filename2 is not None:
+                raise exc_type(err_no, strerror, filename, None, filename2)
+            if filename is not None:
+                raise exc_type(err_no, strerror, filename)
+            raise exc_type(err_no, strerror)
         if control is not None:
             child_channel.close()
         return _capture_output(
@@ -274,16 +288,20 @@ def run_example_command(
     cmd_parts: list[str],
     example_path: str,
     setup_free_port: bool = False,
-    env: dict[str, str] | None = None,
+    *,
+    extra_env: dict[str, str] | None = None,
 ) -> str:
-    """Run an example command, raising ``TransientError`` on a transient failure so the test reruns."""
+    """Run an example command, raising ``TransientError`` on a transient failure so the test reruns.
+
+    ``extra_env`` is for non-sensitive overrides (such as ``CUDA_VISIBLE_DEVICES``); credentials
+    must be inherited from the ambient process environment rather than passed as a dict.
+    """
     print(f"[{example_path}] Running command: {cmd_parts}")
-    in_process = _in_process_runner if env is None else None
-    if _in_process_runner is not None and env is not None:
-        # The in-process runner uses the ambient environment, so a caller-supplied env would be
+    in_process = _in_process_runner if extra_env is None else None
+    if _in_process_runner is not None and extra_env is not None:
+        # The in-process runner uses the ambient environment, so caller overrides would be
         # silently dropped. Fall back to a subprocess rather than run with the wrong environment.
-        warnings.warn(f"[{example_path}] env= given; running this step as a subprocess")
-    env = os.environ.copy() if env is None else env
+        warnings.warn(f"[{example_path}] extra_env= given; running this step as a subprocess")
     cwd = MODELOPT_ROOT / "examples" / example_path
 
     if in_process is not None:
@@ -302,14 +320,14 @@ def run_example_command(
         assert result is not None, "an in-process runner must return output, not fall back"
         return result
 
+    step_extra_env = dict(extra_env) if extra_env is not None else None
     if setup_free_port:
         # The port helper imports torch.distributed, which standalone runners do not need.
         from _test_utils.torch.distributed.utils import get_free_port
 
-        # Subprocess steps only: an in-process runner picks its own free port, since env is a
-        # copy it never sees.
-        env["MASTER_PORT"] = str(get_free_port())
-    returncode, output = _run_capturing(cmd_parts, cwd, env)
+        # Subprocess steps only: an in-process runner uses the ambient environment.
+        step_extra_env = {**(step_extra_env or {}), "MASTER_PORT": str(get_free_port())}
+    returncode, output = _run_capturing(cmd_parts, cwd, extra_env=step_extra_env)
     if returncode == 0:
         return output
     error = subprocess.CalledProcessError(returncode, cmd_parts, output=output)
@@ -331,5 +349,4 @@ def run_hf_ptq_command(*, model: str, quant: str | None = None, vlm: bool = Fals
     cmd_parts = extend_cmd_parts(cmd_parts, **kwargs)
     # Run a single-GPU TRT-LLM deploy's executor in the script's process. By default it spawns an
     # MPI worker that imports TRT-LLM again, adding ~20s to every deploy.
-    env = {**os.environ, "TLLM_WORKER_USE_SINGLE_PROCESS": "1"}
-    run_example_command(cmd_parts, "hf_ptq", env=env)
+    run_example_command(cmd_parts, "hf_ptq", extra_env={"TLLM_WORKER_USE_SINGLE_PROCESS": "1"})

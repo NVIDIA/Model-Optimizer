@@ -364,8 +364,10 @@ def test_yaml_errors_report_location_not_values(tmp_path, variant):
             "draft_revision requires base_model",
         ),
         (
-            "test_llama:\n  - model_id: org/draft\n    base_model: org/base\n"
-            "    draft_revision: main\n    backends:\n      trtllm: {}\n",
+            (
+                "test_llama:\n  - model_id: org/draft\n    base_model: org/base\n"
+                "    draft_revision: main\n    backends:\n      trtllm: {}\n"
+            ),
             "40-char HF revision",
         ),
     ],

@@ -198,7 +198,10 @@ def test_image_command_sets_private_output(monkeypatch, tmp_path, override_yaml,
         ("vllm", "distributed_executor_backend", "ray", True),  # cluster-owned actors
         ("vllm", "distributed_executor_backend", "external_launcher", True),
         ("vllm", "distributed_executor_backend", "mp", False),  # local children
+        ("vllm", "distributed_executor_backend", None, False),  # explicit YAML null
         ("trtllm", "context_parallel_size", 4, True),
+        ("trtllm", "device_ids", [1], True),
+        ("trtllm", "device_ids", None, False),
         ("trtllm", "gpus_per_node", 8, False),
         ("sglang", "ep_size", 2, False),  # expert parallel shares the TP ranks
     ],
@@ -220,6 +223,35 @@ def test_sglang_layernorm_sp_defaults_ep_size_to_tp():
         engine_kwargs={"enable_layernorm_sp": True},
     )
     assert deployer._engine_arguments()["ep_size"] == 4
+
+
+def test_vllm_uni_executor_requires_tp1():
+    ModelDeployer(
+        backend="vllm",
+        model_id="test/model",
+        tensor_parallel_size=1,
+        engine_kwargs={"distributed_executor_backend": "uni"},
+    )
+    with pytest.raises(ValueError, match="uni executor"):
+        ModelDeployer(
+            backend="vllm",
+            model_id="test/model",
+            tensor_parallel_size=2,
+            engine_kwargs={"distributed_executor_backend": "uni"},
+        )
+
+
+def test_config_unlink_error_does_not_mask_cleanup_error(monkeypatch):
+    def _fail_capture(*_args, **_kwargs):
+        raise deploy_utils.ProcessGroupCleanupError("workers survived")
+
+    def _fail_unlink(_path):
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(deploy_utils, "_run_capturing", _fail_capture)
+    monkeypatch.setattr(deploy_utils.os, "unlink", _fail_unlink)
+    with pytest.raises(deploy_utils.ProcessGroupCleanupError, match="workers survived"):
+        _run_deploy_via_subprocess("vllm", model_id="test/model")
 
 
 def test_tokenizer_source_honors_engine_overrides(tmp_path):

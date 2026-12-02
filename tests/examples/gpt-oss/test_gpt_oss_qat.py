@@ -390,7 +390,7 @@ def test_gpt_oss_sft_toy(tiny_gpt_oss_path, tmp_path):
             "True",
         ],
         "gpt-oss",
-        env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+        extra_env={"CUDA_VISIBLE_DEVICES": ""},
     )
 
     assert output_dir.exists(), "SFT output directory should exist after training"

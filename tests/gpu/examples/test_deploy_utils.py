@@ -67,6 +67,14 @@ def test_text_deploy_private_output(monkeypatch, tmp_path, capsys, private):
         assert secret in captured
 
 
+def _probe_env(tests_dir: str, **extra: str) -> dict[str, str]:
+    """Build a child pytest environment without outer PYTEST_ADDOPTS."""
+    env = {k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS"}
+    env["PYTHONPATH"] = os.pathsep.join([tests_dir, env.get("PYTHONPATH", "")])
+    env.update(extra)
+    return env
+
+
 def test_private_override_constructor_failure_hides_secret_under_showlocals(tmp_path):
     secret = "sentinel-private-auth-token"
     override_path = tmp_path / "override.yaml"
@@ -109,10 +117,6 @@ def test_private_override_constructor_failure_hides_secret_under_showlocals(tmp_
         encoding="utf-8",
     )
     tests_dir = str(Path(__file__).resolve().parents[2])
-    env = {
-        **os.environ,
-        "PYTHONPATH": os.pathsep.join([tests_dir, os.environ.get("PYTHONPATH", "")]),
-    }
     completed = subprocess.run(
         [
             sys.executable,
@@ -126,7 +130,7 @@ def test_private_override_constructor_failure_hides_secret_under_showlocals(tmp_
             str(probe_test),
         ],
         cwd=tmp_path,
-        env=env,
+        env=_probe_env(tests_dir),
         capture_output=True,
         text=True,
         check=False,
@@ -197,10 +201,6 @@ def test_private_override_collection_failure_hides_secret_under_showlocals(tmp_p
         encoding="utf-8",
     )
     tests_dir = str(Path(__file__).resolve().parents[2])
-    env = {
-        **os.environ,
-        "PYTHONPATH": os.pathsep.join([tests_dir, os.environ.get("PYTHONPATH", "")]),
-    }
     completed = subprocess.run(
         [
             sys.executable,
@@ -217,7 +217,7 @@ def test_private_override_collection_failure_hides_secret_under_showlocals(tmp_p
             str(probe_test),
         ],
         cwd=tmp_path,
-        env=env,
+        env=_probe_env(tests_dir),
         capture_output=True,
         text=True,
         check=False,
@@ -230,6 +230,7 @@ def test_private_override_collection_failure_hides_secret_under_showlocals(tmp_p
 
 def test_private_mkstemp_failure_hides_secret_under_showlocals(tmp_path):
     secret = "sentinel-mkstemp-auth-token"
+    hf_secret = "sentinel-inherited-hf-token"
     override_path = tmp_path / "override.yaml"
     override_path.write_text(
         "backends:\n"
@@ -277,10 +278,6 @@ def test_private_mkstemp_failure_hides_secret_under_showlocals(tmp_path):
         encoding="utf-8",
     )
     tests_dir = str(Path(__file__).resolve().parents[2])
-    env = {
-        **os.environ,
-        "PYTHONPATH": os.pathsep.join([tests_dir, os.environ.get("PYTHONPATH", "")]),
-    }
     completed = subprocess.run(
         [
             sys.executable,
@@ -293,7 +290,7 @@ def test_private_mkstemp_failure_hides_secret_under_showlocals(tmp_path):
             str(probe_test),
         ],
         cwd=tmp_path,
-        env=env,
+        env=_probe_env(tests_dir, HF_TOKEN=hf_secret),
         capture_output=True,
         text=True,
         check=False,
@@ -302,3 +299,79 @@ def test_private_mkstemp_failure_hides_secret_under_showlocals(tmp_path):
     assert completed.returncode != 0
     assert "No space left on device" in combined
     assert secret not in combined
+    assert hf_secret not in combined
+
+
+@pytest.mark.parametrize("adapter", ["capture", "run_example", "text", "image"])
+def test_launch_failure_hides_inherited_hf_token_under_showlocals(tmp_path, adapter):
+    """Real Popen launch failures must not leak HF_TOKEN even as the first key of a short env."""
+    if adapter in ("text", "image") and sys.platform != "linux":
+        pytest.skip("Deployment process supervision requires Linux")
+    hf_secret = "sentinel-popen-first-key-hf-token"
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    missing_exe = str(tmp_path / "missing-launch-binary")
+    probe_test = tmp_path / "test_launch_probe.py"
+    if adapter == "capture":
+        probe_body = (
+            "from _test_utils.examples.run_command import _run_capturing\n"
+            "def test_launch(tmp_path):\n"
+            f"    _run_capturing([{missing_exe!r}], tmp_path, extra_env={{'PYTHONPATH': str(tmp_path)}})\n"
+        )
+    elif adapter == "run_example":
+        probe_body = (
+            "from _test_utils.examples.run_command import run_example_command\n"
+            "def test_launch():\n"
+            f"    run_example_command([{missing_exe!r}], 'hf_ptq')\n"
+        )
+    elif adapter == "text":
+        probe_body = (
+            "from _test_utils import deploy_utils\n"
+            "from _test_utils.examples import run_command\n"
+            "def test_launch(monkeypatch):\n"
+            f"    monkeypatch.setattr(run_command.sys, 'executable', {missing_exe!r})\n"
+            "    deploy_utils._run_deploy_via_subprocess('vllm', model_id='test/model', private_output=True)\n"
+        )
+    else:
+        probe_body = (
+            "from _test_utils import image_deploy_utils\n"
+            "from _test_utils.examples import run_command\n"
+            "def test_launch(monkeypatch, tmp_path):\n"
+            f"    monkeypatch.setattr(run_command.sys, 'executable', {missing_exe!r})\n"
+            "    deployer = image_deploy_utils.ImageModelDeployer(\n"
+            "        model_id='test/image', backend='trtllm', revision='0' * 40,\n"
+            "        pipeline_class='QwenImagePipeline', engine_version='1.4.0rc3',\n"
+            "        input_config={'prompt': 'a red teapot'},\n"
+            "        sampling_kwargs={'width': 64, 'height': 64, 'num_images_per_prompt': 1},\n"
+            "        private_output=True,\n"
+            "    )\n"
+            "    deployer.run(tmp_path)\n"
+        )
+    probe_test.write_text(probe_body, encoding="utf-8")
+    tests_dir = str(Path(__file__).resolve().parents[2])
+    # Put HF_TOKEN first in a minimal child environment so --showlocals cannot truncate it away.
+    short_env = {"HF_TOKEN": hf_secret}
+    for key in ("PATH", "SYSTEMROOT", "COMSPEC", "TEMP", "TMP"):
+        if key in os.environ:
+            short_env[key] = os.environ[key]
+    short_env["PYTHONPATH"] = tests_dir
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-c",
+            str(tmp_path / "pytest.ini"),
+            "--showlocals",
+            "--full-trace",
+            str(probe_test),
+        ],
+        cwd=tmp_path,
+        env=short_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    combined = completed.stdout + completed.stderr
+    assert completed.returncode != 0
+    assert "FileNotFoundError" in combined
+    assert hf_secret not in combined

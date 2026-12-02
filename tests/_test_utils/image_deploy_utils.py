@@ -191,7 +191,6 @@ class ImageModelDeployer:
                 returncode, output = _run_capturing(
                     command,
                     Path.cwd(),
-                    os.environ.copy(),
                     cleanup_process_group=True,
                     timeout=6900,
                     discard_output=self.private_output,

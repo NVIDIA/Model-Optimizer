@@ -14,7 +14,6 @@
 # limitations under the License.
 import dataclasses
 import json
-import os
 
 import pytest
 import torch
@@ -170,7 +169,7 @@ def test_ptq_qwen3_moe_sharded(tmp_path, launch_args, launch_env, min_transforme
             *launch_args,
         ],
         "hf_ptq",
-        env={**os.environ, **launch_env},
+        extra_env=launch_env,
     )
 
     config = json.loads((export_dir / "config.json").read_text())

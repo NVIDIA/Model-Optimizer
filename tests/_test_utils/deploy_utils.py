@@ -15,7 +15,6 @@
 
 import asyncio
 import base64
-import contextlib
 import copy
 import io
 import json
@@ -100,12 +99,9 @@ def _write_worker_config(config_path: str, payload: dict, private_output: bool) 
 def _run_deploy_via_subprocess(backend: str, **parameters) -> None:
     """Keep engine settings out of the child process arguments and failure tracebacks."""
     tests_dir = Path(__file__).resolve().parents[1]
-    env = {
-        **os.environ,
-        "PYTHONPATH": os.pathsep.join(
-            [str(tests_dir), str(tests_dir.parent), os.environ.get("PYTHONPATH", "")]
-        ),
-    }
+    pythonpath = os.pathsep.join(
+        [str(tests_dir), str(tests_dir.parent), os.environ.get("PYTHONPATH", "")]
+    )
     launcher = []
     if backend == "trtllm":
         launcher = [
@@ -120,6 +116,7 @@ def _run_deploy_via_subprocess(backend: str, **parameters) -> None:
     # the worker config: it controls the parent's capture, not the deployment.
     private_output = parameters.pop("private_output", False)
     config_path = None
+    active_error = False
     try:
         fd, config_path = tempfile.mkstemp(suffix=".json")
         os.close(fd)
@@ -130,16 +127,32 @@ def _run_deploy_via_subprocess(backend: str, **parameters) -> None:
         payload = None
         cmd = [*launcher, sys.executable, "-m", "_test_utils.deploy_utils", config_path]
         returncode, output = _run_capturing(
-            cmd, cwd=tests_dir, env=env, cleanup_process_group=True, discard_output=private_output
+            cmd,
+            cwd=tests_dir,
+            extra_env={"PYTHONPATH": pythonpath},
+            cleanup_process_group=True,
+            discard_output=private_output,
         )
         if returncode:
             raise subprocess.CalledProcessError(returncode, cmd, output=output)
+    except BaseException:
+        active_error = True
+        raise
     finally:
         if private_output:
             parameters.clear()
         if config_path is not None:
-            with contextlib.suppress(FileNotFoundError):
+            try:
                 os.unlink(config_path)
+            except FileNotFoundError:
+                pass
+            except OSError as unlink_err:
+                if not active_error:
+                    raise
+                print(
+                    f"Warning: failed to remove temporary config {config_path}: {unlink_err}",
+                    file=sys.stderr,
+                )
 
 
 # Common test prompts for all backends
@@ -157,25 +170,28 @@ COMMON_PROMPTS = [
 # values that leave count, placement and ownership unchanged.
 _TOPOLOGY_BY_BACKEND = {
     "vllm": {
-        "pipeline_parallel_size": {1},
-        "data_parallel_size": {1},
-        "prefill_context_parallel_size": {1},
-        "nnodes": {1},
-        "node_rank": {0},
-        "distributed_executor_backend": {"mp", "uni"},
+        "pipeline_parallel_size": (1,),
+        "data_parallel_size": (1,),
+        "prefill_context_parallel_size": (1,),
+        "nnodes": (1,),
+        "node_rank": (0,),
+        "device_ids": (None,),
+        "distributed_executor_backend": ("mp", "uni", None),
     },
     "sglang": {
-        "pp_size": {1},
-        "dp_size": {1},
-        "nnodes": {1},
-        "node_rank": {0},
-        "base_gpu_id": {0},
-        "gpu_id_step": {1},
+        "pp_size": (1,),
+        "dp_size": (1,),
+        "nnodes": (1,),
+        "node_rank": (0,),
+        "base_gpu_id": (0,),
+        "gpu_id_step": (1,),
+        "device_ids": (None,),
     },
     "trtllm": {
-        "pipeline_parallel_size": {1},
-        "context_parallel_size": {1},
-        "moe_cluster_parallel_size": {1},
+        "pipeline_parallel_size": (1,),
+        "context_parallel_size": (1,),
+        "moe_cluster_parallel_size": (1,),
+        "device_ids": (None,),
     },
 }
 
@@ -291,11 +307,23 @@ class ModelDeployer:
                 != self.tensor_parallel_size
             ):
                 raise ValueError("Layernorm sequence parallelism requires EP=TP; override both")
+        if (
+            self.backend == "vllm"
+            and self.engine_kwargs.get("distributed_executor_backend") == "uni"
+            and self.tensor_parallel_size != 1
+        ):
+            raise ValueError(
+                "The uni executor starts one worker; use tensor_parallel_size 1 or the mp executor"
+            )
         topology_allowed = _TOPOLOGY_BY_BACKEND.get(self.backend, {})
         if unsupported := {
             key: self.engine_kwargs[key]
             for key in topology_allowed.keys() & self.engine_kwargs.keys()
-            if self.engine_kwargs[key] not in topology_allowed[key]
+            if not any(
+                self.engine_kwargs[key] == allowed
+                and type(self.engine_kwargs[key]) is type(allowed)
+                for allowed in topology_allowed[key]
+            )
         }:
             raise ValueError(
                 f"Rank-count, device-placement or executor engine option(s) "

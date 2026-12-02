@@ -56,7 +56,6 @@ def test_run_capturing_does_not_block_on_a_survivor_holding_the_pipe(monkeypatch
                     "sleep 60 & echo $! > survivor.pid; echo out; sleep 0.3; kill -9 $$",
                 ],
                 tmp_path,
-                os.environ.copy(),
             )
 
         survivor = int(pid_file.read_text())
@@ -107,7 +106,10 @@ if pid == 0:
     if sys.argv[3] == "close":
         os.close(1)
         os.close(2)
-    pathlib.Path(sys.argv[1]).write_text(str(os.getpid()))
+    target = pathlib.Path(sys.argv[1])
+    tmp = target.with_suffix(".tmp")
+    tmp.write_text(str(os.getpid()))
+    os.replace(tmp, target)
     time.sleep(60)
     os._exit(0)
 while not pathlib.Path(sys.argv[1]).exists():
@@ -139,7 +141,6 @@ if sys.argv[2] == "timeout":
                     "close" if escaped == "close" else "hold",
                 ],
                 tmp_path,
-                os.environ.copy(),
                 cleanup_process_group=True,
                 timeout=timeout,
             )
@@ -167,9 +168,7 @@ if sys.argv[2] == "timeout":
 def test_run_capturing_missing_executable(tmp_path):
     executable = str(tmp_path / "missing-command")
     with pytest.raises(FileNotFoundError) as error:
-        run_command._run_capturing(
-            [executable], tmp_path, os.environ.copy(), cleanup_process_group=True
-        )
+        run_command._run_capturing([executable], tmp_path, cleanup_process_group=True)
     assert error.value.filename == executable
 
 
@@ -187,11 +186,16 @@ import os
 import pathlib
 import sys
 import time
-pathlib.Path(sys.argv[2]).write_text(str(os.getpid()))
+def _publish(path_str):
+    target = pathlib.Path(path_str)
+    tmp = target.with_suffix(".tmp")
+    tmp.write_text(str(os.getpid()))
+    os.replace(tmp, target)
+_publish(sys.argv[2])
 pid = os.fork()
 if pid == 0:
     os.setsid()
-    pathlib.Path(sys.argv[1]).write_text(str(os.getpid()))
+    _publish(sys.argv[1])
     time.sleep(60)
     os._exit(0)
 time.sleep(60)
@@ -213,7 +217,6 @@ time.sleep(60)
             run_command._run_capturing(
                 [sys.executable, "-c", script, str(pid_file), str(leader_file)],
                 tmp_path,
-                os.environ.copy(),
                 cleanup_process_group=True,
             )
         assert pid_file.exists()

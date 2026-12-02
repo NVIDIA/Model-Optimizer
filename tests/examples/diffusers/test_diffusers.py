@@ -14,7 +14,6 @@
 # limitations under the License.
 
 import json
-import os
 from pathlib import Path
 from typing import NamedTuple
 
@@ -380,16 +379,15 @@ def test_diffusion_trt_torch(
         "--num-inference-steps",
         "2",
     ]
-    env = None
+    extra_env = None
     if torch_compile:
         cmd_args.append("--torch-compile")
         # The script compiles with mode="max-autotune"; benchmarking Triton GEMM/conv templates is
         # a large share of the run on these tiny models and covers nothing in the example. Passing
-        # env= also keeps this step in a subprocess, where the Inductor settings and cudagraphs
+        # extra_env= also keeps this step in a subprocess, where the Inductor settings and cudagraphs
         # belong rather than in the shared pytest process.
-        env = {
-            **os.environ,
+        extra_env = {
             "TORCHINDUCTOR_MAX_AUTOTUNE_GEMM_BACKENDS": "ATEN",
             "TORCHINDUCTOR_MAX_AUTOTUNE_CONV_BACKENDS": "ATEN",
         }
-    run_example_command(cmd_args, "diffusers/quantization", env=env)
+    run_example_command(cmd_args, "diffusers/quantization", extra_env=extra_env)

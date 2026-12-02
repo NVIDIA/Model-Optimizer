@@ -12,8 +12,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import os
-
 import pytest
 import torch
 from _test_utils.examples.run_command import extend_cmd_parts, run_example_command
@@ -117,10 +115,8 @@ def test_unified_hf_export_and_check_safetensors(
     # Run the command
     # current transformers T5 model seem to be incompatible with multiple GPUs
     # https://github.com/huggingface/transformers/issues/30280
-    env = os.environ.copy()
-    if expected_suffix.startswith("t5_tiny"):
-        env["CUDA_VISIBLE_DEVICES"] = "0"
-    run_example_command(cmd_parts, "hf_ptq", env=env)
+    extra_env = {"CUDA_VISIBLE_DEVICES": "0"} if expected_suffix.startswith("t5_tiny") else None
+    run_example_command(cmd_parts, "hf_ptq", extra_env=extra_env)
 
     # Now we expect a file named model.safetensors in output_dir
     generated_file = output_dir / "model.safetensors"
