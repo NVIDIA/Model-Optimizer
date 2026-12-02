@@ -15,6 +15,7 @@
 
 import copy
 import io
+import os
 import warnings
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -294,9 +295,10 @@ def test_auto_quantize_cost_model_excludes_module_name_patterns():
     )
 
 
-def test_active_moe_cost_model_counts_fused_experts_without_weight():
+@pytest.mark.parametrize("first_proj", ["gate_up_proj", "up_proj"])
+def test_active_moe_cost_model_counts_fused_experts_without_weight(first_proj):
     fused_experts = torch.nn.Module()
-    fused_experts.gate_up_proj = torch.nn.Parameter(torch.empty(2, 3, 5))
+    setattr(fused_experts, first_proj, torch.nn.Parameter(torch.empty(2, 3, 5)))
     fused_experts.down_proj = torch.nn.Parameter(torch.empty(2, 5, 3))
     cost_model = get_auto_quantize_cost_model("active_moe")
     cost_constraints = {
@@ -304,10 +306,9 @@ def test_active_moe_cost_model_counts_fused_experts_without_weight():
         EXCLUDED_MODULE_NAME_PATTERNS_KEY: ["*visual*"],
     }
 
-    # Fused experts expose no `.weight`; their size is summed across all parameters.
-    assert _get_module_weight_numel(fused_experts) == (
-        fused_experts.gate_up_proj.numel() + fused_experts.down_proj.numel()
-    )
+    # Fused experts expose no `.weight`; their size is summed across both projections,
+    # gated (gate_up_proj) or not (up_proj).
+    assert _get_module_weight_numel(fused_experts) == 2 * fused_experts.down_proj.numel()
     # Routed MoE experts are scaled by the active-expert ratio; excluded modules drop to zero.
     assert cost_model.module_cost_weight(["layers.0.mlp.experts"], cost_constraints) == 0.25
     assert cost_model.module_cost_weight(["model.visual.blocks.0.attn.qkv"], cost_constraints) == 0
@@ -941,6 +942,16 @@ def test_format_shards_merge_into_the_unsharded_search(tmp_path, monkeypatch, me
         safe_save(state, path)
     with pytest.raises(ValueError, match="num_calib_steps"):
         model_quant.merge_auto_quantize_checkpoints(unlabeled, str(tmp_path / "y.pth"))
+    # Shards that price a group differently, e.g. one saved before a cost fix, are refused.
+    for key, value in (("costs", None), ("weight_size", 1.0)):
+        skewed = safe_load(shards[1])
+        stats = next(iter(skewed["candidate_stats"].values()))
+        stats[key] = [cost / 2 for cost in stats["costs"]] if value is None else value
+        safe_save(skewed, tmp_path / f"skewed_{key}.pth")
+        with pytest.raises(ValueError, match="different costs"):
+            model_quant.merge_auto_quantize_shards(
+                [safe_load(shards[0]), safe_load(tmp_path / f"skewed_{key}.pth")]
+            )
     # A shard resumes its calibration and scores only under the counts that produced them.
     interrupted = safe_load(shards[0])
     interrupted["candidate_stats"] = {}  # as saved between calibration and scoring
@@ -2006,6 +2017,209 @@ def test_tensor_parallel_kl_keeps_small_differences_over_a_large_shared_kl(cpu_d
     of a tensor-parallel LM head stay fp32 so the scores keep the candidates' small differences
     through each batch's KL and the sum over batches; a bf16 KL rounds them away."""
     cpu_dist_workers.run(_tensor_parallel_kl_job)
+
+
+def test_auto_quantize_resume_recomputes_costs_saved_by_an_older_cost_model(tmp_path):
+    """A checkpoint saved before weight sizes were recorded, whose costs and budget denominator an
+    older cost model computed (e.g. one that left out half of each non-gated expert), warns when
+    re-solved without the model and merges as before. Resumed on the model, even from a single
+    extensionless file with renamed formats, it solves with the current costs and denominator and
+    its saved scores, and is left unchanged."""
+    checkpoint_path = str(tmp_path / "autoquant_stale_costs.pth")
+    budget = {"effective_bits": 6.0}
+    # Custom configs (presets would keep their preset names), so the names below take effect.
+    formats = []
+    for preset in (mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG, mtq.INT8_DEFAULT_CFG):
+        cfg = copy.deepcopy(preset)
+        cfg["quant_cfg"].append({"quantizer_name": "unused_quantizer", "enable": False})
+        formats.append(cfg)
+    old, new = QuantRecipe(formats[0], name="int4_old"), QuantRecipe(formats[0], name="int4_new")
+    assert str(old) != str(new) and old.checkpoint_signature == new.checkpoint_signature
+
+    def run(checkpoint, names):
+        model = TransformerBlock()
+        return mtq.auto_quantize(
+            model,
+            constraints={"effective_bits": 8.0},
+            quantization_formats=list(zip(formats, names)),
+            data_loader=[model.get_input()],
+            forward_step=lambda model, batch: model(batch),
+            loss_func=lambda output, data: output.sum(),
+            num_calib_steps=1,
+            num_score_steps=1,
+            checkpoint=checkpoint,
+        )[1]
+
+    fresh = run(checkpoint_path, ["int4_old", "int8_old"])
+    with warnings.catch_warnings():
+        # A current checkpoint re-solves without a warning of its own; other libraries' deprecation
+        # warnings (e.g. PuLP's solver) are not this test's concern.
+        warnings.simplefilter("error", UserWarning)
+        mtq.get_auto_quantize_config(fresh, budget, algorithm="max")
+    stale = safe_load(checkpoint_path)
+    for stats in stale["candidate_stats"].values():
+        stats["costs"] = [cost / 2 for cost in stats["costs"]]
+        stats["uncompressed_cost"] /= 2
+        del stats["weight_size"]
+    stale["cost_denominator"] = fresh["cost_denominator"] / 2
+    # Saved as a single file without an extension, which a single process resumes from as is.
+    checkpoint_path = str(tmp_path / "search")
+    safe_save(stale, checkpoint_path)
+
+    with pytest.warns(UserWarning, match="before weight sizes were recorded"):
+        mtq.get_auto_quantize_config(stale, budget, algorithm="max")
+    merged = model_quant.merge_auto_quantize_shards([{**stale, "format_shard": (0, 1)}])
+    with pytest.warns(UserWarning, match="before weight sizes were recorded"):
+        mtq.get_auto_quantize_config(merged, budget, algorithm="max")
+
+    # Renaming the formats keeps their identity, so the resume matches them to their saved scores.
+    resumed = run(checkpoint_path, ["int4_new", "int8_new"])
+    for name, stats in resumed["candidate_stats"].items():
+        assert stats["costs"] == fresh["candidate_stats"][name]["costs"]
+        assert stats["weight_size"] == fresh["candidate_stats"][name]["weight_size"]
+        assert stats["raw_scores"] == stale["candidate_stats"][name]["raw_scores"]
+    assert resumed["cost_denominator"] == pytest.approx(fresh["cost_denominator"])
+    assert resumed["best"]["recipe"] == fresh["best"]["recipe"]
+    # The checkpoint is left as saved, e.g. on a read-only mount; offline it still warns.
+    assert os.path.isfile(checkpoint_path)
+    saved = safe_load(checkpoint_path)
+    assert all("weight_size" not in stats for stats in saved["candidate_stats"].values())
+    assert saved["cost_denominator"] == pytest.approx(stale["cost_denominator"])
+    with pytest.warns(UserWarning, match="before weight sizes were recorded"):
+        mtq.get_auto_quantize_config(saved, budget, algorithm="max")
+
+
+class _ReorderedAttentionLayer(_AttentionLayer):
+    """The same layer with k_proj registered before q_proj, as a model rebuilt another way may."""
+
+    def __init__(self):
+        torch.nn.Module.__init__(self)
+        self.k_proj = torch.nn.Linear(32, 32)
+        self.q_proj = torch.nn.Linear(32, 32)
+        self.v_proj = torch.nn.Linear(32, 32)
+        self.o_proj = torch.nn.Linear(32, 32)
+
+
+def test_auto_quantize_resume_reprices_a_grouped_layer_saved_under_another_member(
+    tmp_path, monkeypatch
+):
+    """A Q/K/V group is saved under its first registered member. Resumed on a model that registers
+    another member first, the group is still repriced by its saved name, so stale costs saved for
+    that group alone cannot change the solve."""
+    checkpoint_path = str(tmp_path / "autoquant_qkv.pth")
+    formats = [mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG, mtq.INT8_DEFAULT_CFG]
+
+    def run(model, checkpoint):
+        torch.manual_seed(0)
+        return mtq.auto_quantize(
+            model,
+            constraints={"effective_bits": 6.0},
+            quantization_formats=formats,
+            data_loader=[torch.ones(1, 4, 32)],
+            forward_step=lambda model, batch: model(batch),
+            loss_func=lambda output, data: output.sum(),
+            num_calib_steps=1,
+            num_score_steps=1,
+            checkpoint=checkpoint,
+        )[1]
+
+    torch.manual_seed(0)
+    fresh = run(TransformerBlock(), checkpoint_path)
+    qkv = "attn.q_proj.quant_recipe"
+    assert qkv in fresh["candidate_stats"]
+
+    stale = safe_load(checkpoint_path)
+    stats = stale["candidate_stats"][qkv]
+    stats["costs"] = [cost / 4 for cost in stats["costs"]]
+    stats["uncompressed_cost"] /= 4
+    del stats["weight_size"]
+    stale["cost_denominator"] = None
+    safe_save(stale, checkpoint_path)
+
+    torch.manual_seed(0)
+    reordered = TransformerBlock()
+    reordered.attn = _ReorderedAttentionLayer()
+    # Saved rows are repriced from the live prices, in the live order every rank shares: the
+    # resume prices each live choice once and nothing in saved-row order (no rank-local collectives).
+    priced = []
+    get_cost = QuantRecipeHparam.get_cost
+
+    def counting_get_cost(self, recipe, *args, **kwargs):
+        priced.append(recipe)
+        return get_cost(self, recipe, *args, **kwargs)
+
+    monkeypatch.setattr(QuantRecipeHparam, "get_cost", counting_get_cost)
+    resumed = run(reordered, checkpoint_path)
+    monkeypatch.undo()
+    live_choices = sum(len(stats["formats"]) + 1 for stats in fresh["candidate_stats"].values())
+    assert len(priced) <= live_choices + len(fresh["candidate_stats"])
+    assert resumed["candidate_stats"][qkv]["costs"] == fresh["candidate_stats"][qkv]["costs"]
+    assert resumed["cost_denominator"] == pytest.approx(fresh["cost_denominator"])
+    assert resumed["best"]["recipe"] == fresh["best"]["recipe"]
+    # The stale costs alone would solve differently, so the repricing decides the recipe.
+    budget = {"effective_bits": 6.0}
+    with pytest.warns(UserWarning, match="before weight sizes were recorded"):
+        stale_config = mtq.get_auto_quantize_config(stale, budget, algorithm="max")
+    assert stale_config != mtq.get_auto_quantize_config(fresh, budget, algorithm="max")
+
+
+def _resume_with_a_shorter_saved_ladder_job(rank, world_size, tmp_path):
+    import torch.distributed as dist
+
+    def run(checkpoint):
+        torch.manual_seed(0)
+        return mtq.auto_quantize(
+            TransformerBlock(),
+            constraints={"effective_bits": 6.0},
+            quantization_formats=[mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG, mtq.INT8_DEFAULT_CFG],
+            data_loader=[torch.ones(1, 4, 32)],
+            forward_step=lambda model, batch: model(batch),
+            loss_func=lambda output, data: output.sum(),
+            num_calib_steps=1,
+            num_score_steps=1,
+            checkpoint=checkpoint,
+        )[1]
+
+    # In a distributed run each rank saves and restores its own file, autoquant<rank>.pth.
+    checkpoint = str(tmp_path / "autoquant.pth")
+    fresh = run(checkpoint)
+    if rank == 1:
+        # Drop a format this rank's search did not select from one saved row: its saved ladder is
+        # now shorter than rank 0's for that group.
+        rank_file = str(tmp_path / "autoquant1.pth")
+        saved = safe_load(rank_file)
+        name, index = next(
+            (name, i)
+            for name, stats in saved["candidate_stats"].items()
+            for i, fmt in enumerate(stats["formats"])
+            if fmt != fresh["best"]["recipe"][name] and fmt.compression < 1
+        )
+        stats = saved["candidate_stats"][name]
+        length = len(stats["formats"])
+        for value in stats.values():
+            if isinstance(value, list) and len(value) == length:
+                del value[index]
+        safe_save(saved, rank_file)
+
+    # Every live choice is priced in the live order on both ranks (get_cost syncs over the data
+    # parallel group), so the resume completes and the retained candidates carry the same prices.
+    resumed = run(checkpoint)
+    prices = {
+        (name, str(fmt)): cost
+        for name, stats in resumed["candidate_stats"].items()
+        for fmt, cost in zip(stats["formats"], stats["costs"])
+    }
+    gathered = [None] * world_size
+    dist.all_gather_object(gathered, prices)
+    assert len(gathered[1]) == len(gathered[0]) - 1
+    assert all(gathered[0][key] == cost for key, cost in gathered[1].items())
+    assert resumed["best"]["recipe"] == fresh["best"]["recipe"]
+
+
+def test_auto_quantize_resume_with_a_shorter_saved_ladder_on_one_rank(cpu_dist_workers, tmp_path):
+    """Ranks resuming from checkpoints whose saved ladders differ still price the live choices in
+    the same order, so the resume completes and both ranks see the same prices."""
+    cpu_dist_workers.run(_resume_with_a_shorter_saved_ladder_job, tmp_path=tmp_path)
 
 
 def test_auto_quantize_checkpoint_rejects_changed_fixed_ptq_baseline(tmp_path):

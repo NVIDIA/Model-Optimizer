@@ -1426,11 +1426,20 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
     def _verify_resolved_constraint(self, quant_recipe_hparams) -> None:
         """Fail before calibration when resolved per-group choices cannot meet the budget."""
         no_quant_recipe = QuantRecipe(quant_cfg=None)
-        uncompressed_cost = sum(hparam.get_cost(no_quant_recipe) for hparam in quant_recipe_hparams)
-        minimum_cost = sum(
-            min(hparam.get_cost(recipe) for recipe in hparam.solver_choices)
+        # Price every live group and choice once, in the live order every rank shares (get_cost
+        # syncs over parallel groups); a resumed search reprices its saved rows from these.
+        self._live_prices = {
+            id(hparam): (
+                hparam.get_cost(no_quant_recipe),
+                {
+                    recipe.checkpoint_signature: hparam.get_cost(recipe)
+                    for recipe in hparam.solver_choices
+                },
+            )
             for hparam in quant_recipe_hparams
-        )
+        }
+        uncompressed_cost = sum(prices[0] for prices in self._live_prices.values())
+        minimum_cost = sum(min(prices[1].values()) for prices in self._live_prices.values())
 
         # The costs are summed over every group the ranks share but not over pipeline stages, whose
         # budgets are their own: a stage refusing its budget alone would leave the others waiting.
@@ -1482,6 +1491,44 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             # Keep the no-quant cost as denominator metadata even when no-quant is not
             # solver-selectable for this hparam. Fixed formats must remain in the cost model.
             self.candidate_stats[name]["uncompressed_cost"] = hparam.get_cost(no_quant_recipe)
+            # The group's (cost-weighted) weight size as this cost model counts it. Searches saved
+            # before it was recorded may count fused experts short; see _warn_on_unsized_costs.
+            self.candidate_stats[name]["weight_size"] = self.candidate_stats[name][
+                "uncompressed_cost"
+            ]
+
+    def _refresh_candidate_costs(self) -> bool:
+        """Reprice restored candidates with the live prices, keeping their scores.
+
+        Costs depend only on the weights and formats, so a resumed search uses the prices
+        _verify_resolved_constraint() took from the model rather than costs an older cost model
+        may have saved. It issues no collectives of its own: saved rows and formats, which may be
+        ordered differently on each rank, only look prices up. Returns whether any cost changed.
+        """
+        changed = False
+        # Every saved group, looked up by its saved name as run_search() does: a shared group's
+        # first registered member may differ on resume.
+        for name, stats in self.candidate_stats.items():
+            hparam = get_hparam(self.model, name)
+            if not isinstance(hparam, QuantRecipeHparam) or id(hparam) not in self._live_prices:
+                raise ValueError(f"Saved AutoQuantize group {name} is not searched on resume.")
+            uncompressed_cost, prices = self._live_prices[id(hparam)]
+            # Match by config identity, as the resume checks do: a display name may change.
+            costs = [prices[_saved_signature(fmt, hparam)] for fmt in stats["formats"]]
+            if (
+                costs != stats.get("costs")
+                or uncompressed_cost != stats.get("uncompressed_cost")
+                or uncompressed_cost != stats.get("weight_size")
+            ):
+                stats["costs"], stats["uncompressed_cost"] = costs, uncompressed_cost
+                stats["weight_size"] = uncompressed_cost
+                changed = True
+        # A solve recomputes the denominator; refresh the restored one too, as it is kept with them.
+        if self.cost_denominator is not None:
+            denominator = self._get_total_weight_size_from_candidate_stats(self.candidate_stats)
+            changed = changed or denominator != self.cost_denominator
+            self.cost_denominator = denominator
+        return changed
 
     # Whether the ranks step their batches together (_batches), set in before_search.
     _forwards_synchronize = False
@@ -1858,6 +1905,12 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         if self.candidate_stats:
             if self.config["verbose"]:
                 print_rank_0("AutoQuantize: Restored from checkpoint, skipping scoring")
+            # Solve with costs from the model, not the saved ones, which an older cost model may
+            # have computed. The resume does not save the checkpoint: it may be read-only, and its
+            # saved best recipe matches its saved costs (a method that saves after solving, such as
+            # aumann_shapley, then saves the repriced state with its new best recipe).
+            if self._refresh_candidate_costs() and self.config["verbose"]:
+                print_rank_0("AutoQuantize: Recomputed the checkpoint's candidate costs")
             return
 
         self.estimate_sensitivity_scores()
@@ -2056,6 +2109,36 @@ _SHARD_INVARIANT_STATE = (
 )
 
 
+def _saved_signature(fmt, hparam) -> str:
+    """A saved candidate format's config identity; a format saved as its label is looked up by it."""
+    signature = getattr(fmt, "checkpoint_signature", None)
+    if signature is not None:
+        return signature
+    for recipe in hparam.solver_choices:
+        if str(recipe) == str(fmt):
+            return recipe.checkpoint_signature
+    raise ValueError(f"Saved candidate format {fmt} is not searched; start a new checkpoint.")
+
+
+def _warn_on_unsized_costs(search_state: dict) -> None:
+    """Warn when a search state predates recorded weight sizes, whose costs may count experts short.
+
+    Only a search on the model can recompute costs: resuming ``auto_quantize`` with the checkpoint
+    solves with recomputed costs, and a new search records the sizes.
+    """
+    if any("weight_size" not in stats for stats in search_state["candidate_stats"].values()):
+        warnings.warn(
+            "This AutoQuantize search state was saved before weight sizes were recorded; its costs "
+            "may count non-gated fused experts at half size. Resume auto_quantize on the model "
+            "with this checkpoint to solve with recomputed costs, or rerun the search with a new "
+            "checkpoint to re-solve it without the model.",
+            stacklevel=3,
+        )
+
+
+_COST_KEYS = ("costs", "uncompressed_cost", "weight_size")
+
+
 def merge_auto_quantize_shards(shard_states: Sequence[dict]) -> dict:
     """Combine the states of every format shard of one search into an unsharded search state."""
     ids = [tuple(state.get("format_shard") or ()) for state in shard_states]
@@ -2087,6 +2170,8 @@ def merge_auto_quantize_shards(shard_states: Sequence[dict]) -> dict:
             target = merged["candidate_stats"][name]
             if [str(f) for f in stats["formats"]] != [str(f) for f in target["formats"]]:
                 raise ValueError(f"Format shards list different formats for {name}.")
+            if any(stats.get(key) != target.get(key) for key in _COST_KEYS):
+                raise ValueError(f"Format shards hold different costs for {name}.")
             for i, score in enumerate(stats["raw_scores"]):
                 current = target["raw_scores"][i]
                 if score is None or current == score:
@@ -2920,6 +3005,7 @@ def get_auto_quantize_config(search_state, constraints=None, verbose=False, algo
 def _resolve_best_recipe(search_state, constraints, verbose=False):
     effective_bits = constraints["effective_bits"]
     compression = effective_bits / 16.0
+    _warn_on_unsized_costs(search_state)
     candidate_stats = search_state["candidate_stats"]
     total_weight_size = search_state.get("cost_denominator") or sum(
         s.get("uncompressed_cost", max(s["costs"])) for s in candidate_stats.values()
