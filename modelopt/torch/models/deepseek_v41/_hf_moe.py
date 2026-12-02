@@ -140,10 +140,10 @@ class V41FusedExperts(nn.Module):
 
 
 class V41MoE(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, layer_id):
         super().__init__()
         self.config = config
-        component = DeepseekV41MoEConfig.from_hf_config(config)
+        component = DeepseekV41MoEConfig.from_hf_config(config, layer=layer_id)
         self.gate = _V41Router(component, None)
         self.experts = V41FusedExperts(config)
         self.shared_experts = _V41Expert(component, None, None)

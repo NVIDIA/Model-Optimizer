@@ -30,6 +30,7 @@ from ._hf_math import (
     rotary,
     select_candidates,
     sparse_attention,
+    stable_topk,
 )
 from .moe import _fp8_inputs
 
@@ -182,7 +183,7 @@ class V41Indexer(nn.Module):
                         self.config.candidate_topk_blocks,
                         block_size,
                     )
-                indices = scores.topk(result.shape[-1], -1, sorted=False).indices.sort(-1).values
+                indices = stable_topk(scores, result.shape[-1])
                 result[:, start:stop] = torch.where(
                     (indices < lengths[:, start:stop])
                     & ~torch.isneginf(scores.gather(-1, indices)),

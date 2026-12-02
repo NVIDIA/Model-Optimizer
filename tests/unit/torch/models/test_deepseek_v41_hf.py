@@ -334,7 +334,10 @@ def test_v41_hf_two_layer_text_is_causal_differentiable_and_cache_equivalent(rat
     assert resumed.past_key_values.get_seq_length() == 6
     resumed.past_key_values.crop(1)
     assert resumed.past_key_values.get_seq_length() == 1
+    # HF 5.23 generation calls crop(0) to remove zero tokens; reset() is the clearing API.
     resumed.past_key_values.crop(0)
+    assert resumed.past_key_values.get_seq_length() == 1
+    resumed.past_key_values.reset()
     assert resumed.past_key_values.get_seq_length() == 0
     normalized = model(ids, labels=ids, num_items_in_batch=10).loss
     torch.testing.assert_close(
@@ -401,10 +404,22 @@ def test_v41_hf_cache_retains_padding_when_continuation_omits_mask(ratio):
 
 def test_v41_hf_fused_moe_preserves_published_router_and_predown_weighting():
     torch.manual_seed(9)
-    config = _tiny_hf_config(0, swiglu_limit=0.1)
+    config = _tiny_hf_config(
+        0,
+        swiglu_limit=0.1,
+        checkpoint_quantized_projections=[
+            "lm_head",
+            "model.layers.0.ffn.experts.1.w2",
+            "model.layers.1.ffn.shared_experts.w2",
+        ],
+    )
     model = DeepseekV41ForCausalLM(config)
     fused = model.model.layers[0].ffn
-    reference = DeepseekV41MoE(config)
+    # Full-model projection names are only meaningful for one explicitly selected layer.
+    with pytest.raises(ValueError, match="layer"):
+        DeepseekV41MoE(config)
+    reference = DeepseekV41MoE(config, layer=0)
+    assert reference.config.checkpoint_quantized_projections == ("experts.1.w2",)
     assert get_expert_linear_names(reference, config.model_type) == ["w1", "w2", "w3"]
     with pytest.raises(NotImplementedError):
         get_expert_linear_names(fused, config.model_type)
@@ -704,20 +719,24 @@ def test_v41_native_ep_dispatch_preserves_predown_weights_and_fp32_output(v41_di
     v41_dispatch_workers.run(_v41_weighted_dispatch_job)
 
 
-@pytest.mark.parametrize("ratio", [1, 2])
-def test_v41_compressed_attention_is_independent_of_left_padding(ratio):
+@pytest.mark.parametrize(("ratio", "tied"), [(1, False), (2, False), (1, True), (2, True)])
+def test_v41_compressed_attention_is_independent_of_left_padding(ratio, tied):
     torch.manual_seed(61)
     model = DeepseekV41ForCausalLM(_tiny_hf_config(ratio)).eval()
+    if tied:
+        # Every valid index score is zero, so selection is decided only by the top-k tie-break.
+        model.model.layers[0].attn.indexer.weights_proj.weight.data.zero_()
     ids = torch.tensor([[3, 7, 11, 5, 8, 4]])
     expected = model(ids).logits
     # Accelerate moves arguments at each decoder boundary, including shared KV ownership.
     for layer in model.model.layers:
         layer.register_forward_pre_hook(lambda module, args: send_to_device(args, "cpu"))
-    padded = F.pad(ids, (1, 0))
-    mask = padded != 0
-    positions = (mask.long().cumsum(-1) - 1).clamp_min(0)
-    actual = model(padded, attention_mask=mask, position_ids=positions).logits[:, 1:]
-    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+    for width in (1, 6):
+        padded = F.pad(ids, (width, 0))
+        mask = torch.arange(padded.shape[1]) >= width
+        positions = (mask.long().cumsum(-1) - 1).clamp_min(0)
+        actual = model(padded, attention_mask=mask[None], position_ids=positions[None])
+        torch.testing.assert_close(actual.logits[:, width:], expected, rtol=1e-5, atol=1e-6)
 
 
 def test_v41_rejects_incompatible_candidate_owners_and_native_ep_loading(tmp_path):
@@ -830,6 +849,10 @@ def test_v41_native_config_overrides(tmp_path):
     )
     assert "layers.*.engram" not in loaded.base_model_fsdp_plan
     assert unused == {"unused": 2}
+    # Native loading applies the vision override after construction; the router must follow it.
+    vision = DeepseekV41Config.from_pretrained(tmp_path, vision_config={"hidden_size": 1024})
+    assert vision.vision_routing_bias
+    assert DeepseekV41Config.from_pretrained(tmp_path, vision_routing_bias=True).vision_routing_bias
 
 
 def test_v41_configured_output_attentions():
@@ -887,9 +910,50 @@ def test_v41_sparse_attention_bounds_saved_and_recomputed_activations(monkeypatc
     inputs = (query, kv, sink, indices)
     assert set(saved) <= {0, *(v.untyped_storage().data_ptr() for v in inputs)}
     torch.testing.assert_close(actual, expected)
-    for grad, reference in zip(
-        torch.autograd.grad(actual, inputs[:3], upstream), gradients, strict=True
-    ):
+    full_kv_fills = []
+
+    class CountFullKVFills(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            output = func(*args, **(kwargs or {}))
+            if func.overloadpacket in (torch.ops.aten.new_zeros, torch.ops.aten.zeros_like):
+                full_kv_fills.append(output.shape == kv.shape)
+            return output
+
+    with CountFullKVFills():
+        actual_gradients = torch.autograd.grad(actual, inputs[:3], upstream)
+    # Tiles accumulate into one KV gradient rather than zero-filling a full KV per tile.
+    assert sum(full_kv_fills) == 1
+    for grad, reference in zip(actual_gradients, gradients, strict=True):
+        torch.testing.assert_close(grad, reference)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_v41_lm_head_bounds_fp32_weight_copies(dtype, monkeypatch):
+    torch.manual_seed(67)
+    head = math_module.V41LMHead(16, 37, bias=False, dtype=dtype)
+    hidden = torch.randn(2, 3, 16, dtype=dtype, requires_grad=True)
+    upstream = torch.randn(2, 3, 37)
+    expected = F.linear(hidden.float(), head.weight.float())
+    gradients = torch.autograd.grad(expected, (hidden, head.weight), upstream)
+    budget = 5 * 16
+    monkeypatch.setattr(math_module, "_LM_HEAD_ELEMENTS", budget, raising=False)
+    largest = []
+
+    class LargestFP32Copy(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            output = func(*args, **(kwargs or {}))
+            if func is torch.ops.aten._to_copy.default and output.ndim == 2:
+                largest.append(output.numel())
+            return output
+
+    with LargestFP32Copy():
+        actual = head(hidden)
+        actual_gradients = torch.autograd.grad(actual, (hidden, head.weight), upstream)
+    assert actual.dtype == torch.float32
+    if dtype != torch.float32:
+        assert max(largest) <= budget
+    torch.testing.assert_close(actual, expected)
+    for grad, reference in zip(actual_gradients, gradients, strict=True):
         torch.testing.assert_close(grad, reference)
 
 

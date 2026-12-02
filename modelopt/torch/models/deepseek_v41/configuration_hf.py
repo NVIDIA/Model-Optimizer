@@ -133,7 +133,6 @@ class DeepseekV41Config(PreTrainedConfig):
         for name, default in defaults.items():
             setattr(self, name, values.pop(name, default))
         self.vision_config = values.pop("vision_config", None)
-        self.vision_routing_bias = self.vision_routing_bias or bool(self.vision_config)
         self.checkpoint_quantization_config = values.pop(
             "quantization_config", values.pop("checkpoint_quantization_config", None)
         )
@@ -154,6 +153,8 @@ class DeepseekV41Config(PreTrainedConfig):
         return (config, unused) if return_unused else config
 
     def _refresh_text_architecture(self):
+        # Native loading applies overrides such as vision_config after construction.
+        self.vision_routing_bias = self.vision_routing_bias or bool(self.vision_config)
         self._validate_text_architecture()
         self.base_model_fsdp_plan = dict(type(self).base_model_fsdp_plan)
         for name, layer_ids in (

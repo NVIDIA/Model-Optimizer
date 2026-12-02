@@ -28,6 +28,7 @@ for correctness and repair workloads, not production serving.
 import copy
 import re
 from collections.abc import Mapping
+from contextlib import contextmanager
 
 import torch
 import torch.nn.functional as F
@@ -106,8 +107,13 @@ class DeepseekV41RecomputeCache(Cache):
                 setattr(self, name, value.repeat_interleave(repeats, dim=0))
 
     def crop(self, max_length):
-        """Crop to an absolute length, or remove a negative count of trailing tokens."""
-        length = max_length if max_length >= 0 else max(0, self.get_seq_length() + max_length)
+        """Remove ``-max_length`` trailing tokens; a positive value is a legacy absolute length.
+
+        As in HF 5.23, ``crop(0)`` removes nothing; use :meth:`reset` to clear the prefix.
+        """
+        if max_length == 0:
+            return
+        length = max_length if max_length > 0 else max(0, self.get_seq_length() + max_length)
         length = min(length, self.get_seq_length())
         for name in ("input_ids", "inputs_embeds", "position_ids", "attention_mask"):
             value = getattr(self, name)
@@ -127,7 +133,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         super().__init__()
         self.config, self.layer_id = config, layer_id
         self.attn = V41Attention(config, layer_id)
-        self.ffn = V41MoE(config)
+        self.ffn = V41MoE(config, layer_id)
         self.engram = V41Engram(config, layer_id) if layer_id in config.engram_layer_ids else None
         self.attn_norm = V41RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.ffn_norm = V41RMSNorm(config.hidden_size, config.rms_norm_eps)
@@ -442,6 +448,11 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel, GenerationMixin):
     @classmethod
     def _supports_default_dynamic_cache(cls):
         return False
+
+    @contextmanager
+    def _optimize_model_for_decode(self):
+        # HF would switch CUDA grouped_mm to generic batched_mm, which drops V4.1 pre-down weighting.
+        yield
 
     def get_input_embeddings(self):
         """Return the backbone token embedding table."""

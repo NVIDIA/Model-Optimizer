@@ -24,13 +24,14 @@ import math
 import torch
 import torch.nn.functional as F
 from torch import nn
-from torch.utils.checkpoint import checkpoint
+from torch.autograd.function import once_differentiable
 
 from .moe import _fp8_inputs
 
 __all__ = []
 
 _SPARSE_ATTENTION_ELEMENTS = 8 * 1024 * 1024
+_LM_HEAD_ELEMENTS = 64 * 1024 * 1024
 
 
 def fp4_inputs(value, group_size=32, e4m3_scale=False):
@@ -69,12 +70,47 @@ class V41Linear(nn.Linear):
         return F.linear(value.to(self.weight.dtype), self.weight)
 
 
+class _FP32Logits(torch.autograd.Function):
+    """FP32 logits that cast one vocabulary tile of a low-precision head at a time."""
+
+    @staticmethod
+    def forward(ctx, hidden, weight):
+        ctx.save_for_backward(hidden, weight)
+        logits = hidden.new_empty(*hidden.shape[:-1], weight.shape[0])
+        start = 0
+        for tile in weight.split(max(1, _LM_HEAD_ELEMENTS // weight.shape[1])):
+            logits[..., start : start + tile.shape[0]] = F.linear(hidden, tile.float())
+            start += tile.shape[0]
+        return logits
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad):
+        hidden, weight = ctx.saved_tensors
+        grad_hidden = torch.zeros_like(hidden) if ctx.needs_input_grad[0] else None
+        grad_weight = torch.empty_like(weight) if ctx.needs_input_grad[1] else None
+        start = 0
+        for tile in weight.split(max(1, _LM_HEAD_ELEMENTS // weight.shape[1])):
+            tile_grad = grad[..., start : start + tile.shape[0]]
+            if grad_hidden is not None:
+                grad_hidden += tile_grad @ tile.float()
+            if grad_weight is not None:
+                grad_weight[start : start + tile.shape[0]] = (
+                    tile_grad.flatten(0, -2).T @ hidden.flatten(0, -2)
+                ).to(weight.dtype)
+            start += tile.shape[0]
+        return grad_hidden, grad_weight
+
+
 class V41LMHead(nn.Linear):
     def forward(self, hidden_states):
         if getattr(self, "checkpoint_quantized", False):
             hidden_states = _fp8_inputs(hidden_states)
         with torch.autocast(hidden_states.device.type, enabled=False):
-            return F.linear(hidden_states.float(), self.weight.float())
+            hidden_states = hidden_states.float()
+            if self.weight.dtype == torch.float32:
+                return F.linear(hidden_states, self.weight)
+            return _FP32Logits.apply(hidden_states, self.weight)
 
 
 class V41GroupedProjection(nn.Module):
@@ -166,6 +202,16 @@ def hyper_post(value, residual, post, comb):
     return (post.unsqueeze(-1) * value.float().unsqueeze(-2) + mixed).to(value.dtype)
 
 
+def stable_topk(scores, k):
+    """Return ascending top-k indices; cutoff ties prefer lower indices regardless of row width."""
+    cutoff = scores.topk(k, -1).values[..., -1:]
+    above = scores > cutoff
+    tied = scores == cutoff
+    keep = above | (tied & (tied.cumsum(-1) <= k - above.sum(-1, keepdim=True)))
+    order = torch.arange(scores.shape[-1], device=scores.device)
+    return torch.where(keep, order, scores.shape[-1]).topk(k, -1, largest=False).values
+
+
 def select_candidates(scores, lengths, topk, block_size):
     width = scores.shape[-1]
     blocked = (
@@ -177,8 +223,8 @@ def select_candidates(scores, lengths, topk, block_size):
     blocked = blocked.masked_fill(
         torch.arange(blocked.shape[-1], device=scores.device) == newest, torch.inf
     )
-    values, indices = blocked.topk(min(topk, blocked.shape[-1]), -1)
-    return indices.masked_fill(values == -torch.inf, -1)
+    indices = stable_topk(blocked, min(topk, blocked.shape[-1]))
+    return indices.masked_fill(blocked.gather(-1, indices) == -torch.inf, -1)
 
 
 def sparse_attention(query, kv, sink, indices):
@@ -188,23 +234,76 @@ def sparse_attention(query, kv, sink, indices):
     )
     if sequence <= chunk:
         return _sparse_attention_tile(query, kv, sink, indices)
-    output = []
-    repair = torch.is_grad_enabled() and any(t.requires_grad for t in (query, kv, sink))
-    for start in range(0, sequence, chunk):
-        args = (query[:, start : start + chunk], kv, sink, indices[:, start : start + chunk])
-        # Recompute gathered keys in backward instead of saving one gather for every tile.
-        if repair:
-            tile = checkpoint(
-                _sparse_attention_tile, *args, use_reentrant=False, preserve_rng_state=False
+    if torch.is_grad_enabled() and any(t.requires_grad for t in (query, kv, sink)):
+        return _TiledSparseAttention.apply(query, kv, sink, indices, chunk)
+    return torch.cat(
+        [
+            _sparse_attention_tile(
+                query[:, start : start + chunk], kv, sink, indices[:, start : start + chunk]
             )
-        else:
-            tile = _sparse_attention_tile(*args)
-        output.append(tile)
-    return torch.cat(output, dim=1)
+            for start in range(0, sequence, chunk)
+        ],
+        dim=1,
+    )
+
+
+class _TiledSparseAttention(torch.autograd.Function):
+    """Recompute each tile's gathered keys in backward and accumulate one KV gradient."""
+
+    @staticmethod
+    def forward(ctx, query, kv, sink, indices, chunk):
+        ctx.save_for_backward(query, kv, sink, indices)
+        ctx.chunk = chunk
+        return torch.cat(
+            [
+                _sparse_attention_tile(
+                    query[:, start : start + chunk], kv, sink, indices[:, start : start + chunk]
+                )
+                for start in range(0, query.shape[1], chunk)
+            ],
+            dim=1,
+        )
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad):
+        query, kv, sink, indices = ctx.saved_tensors
+        needs = ctx.needs_input_grad[:3]
+        grad_query = torch.empty_like(query) if needs[0] else None
+        grad_kv = torch.zeros_like(kv) if needs[1] else None
+        grad_sink = torch.zeros_like(sink) if needs[2] else None
+        rows = torch.arange(kv.shape[0], device=kv.device)[:, None, None]
+        for start in range(0, query.shape[1], ctx.chunk):
+            tile = slice(start, start + ctx.chunk)
+            selected = indices[:, tile].clamp_min(0)
+            with torch.enable_grad():
+                inputs = [
+                    value.detach().requires_grad_(need)
+                    for value, need in zip(
+                        (query[:, tile], kv[rows, selected], sink), needs, strict=True
+                    )
+                ]
+                output = _attend(inputs[0], inputs[1], inputs[2], indices[:, tile])
+                grads = iter(
+                    torch.autograd.grad(
+                        output, [t for t in inputs if t.requires_grad], grad[:, tile]
+                    )
+                )
+            if grad_query is not None:
+                grad_query[:, tile] = next(grads)
+            if grad_kv is not None:
+                grad_kv.index_put_((rows, selected), next(grads), accumulate=True)
+            if grad_sink is not None:
+                grad_sink += next(grads)
+        return grad_query, grad_kv, grad_sink, None, None
 
 
 def _sparse_attention_tile(query, kv, sink, indices):
     selected = kv[torch.arange(kv.shape[0], device=kv.device)[:, None, None], indices.clamp_min(0)]
+    return _attend(query, selected, sink, indices)
+
+
+def _attend(query, selected, sink, indices):
     with torch.autocast(query.device.type, enabled=False):
         selected = selected.float()
         scores = torch.einsum("bshd,bskd->bshk", query.float(), selected) / math.sqrt(

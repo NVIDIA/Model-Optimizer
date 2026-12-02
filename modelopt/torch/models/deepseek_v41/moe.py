@@ -21,6 +21,7 @@ Architecture reference: deepseek-ai/DeepSeek-V4.1-Flash, revision
 and inference/kernel.py (act_quant). No reference implementation is imported.
 """
 
+import re
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields, replace
 from typing import ClassVar
@@ -68,8 +69,12 @@ class DeepseekV41MoEConfig:
         return {"model_type": self.model_type, **asdict(self)}
 
     @classmethod
-    def from_hf_config(cls, config):
-        """Extract component facts from a published HF root/text config or dictionary."""
+    def from_hf_config(cls, config, *, layer=None):
+        """Extract component facts from a published HF root/text config or dictionary.
+
+        Full-model ``checkpoint_quantized_projections`` (e.g. ``model.layers.3.ffn.experts.0.w1``
+        or ``lm_head``) require ``layer``; only that layer's MoE projections are kept.
+        """
         if isinstance(config, cls):
             return config
         raw = config if isinstance(config, Mapping) else vars(config)
@@ -77,6 +82,17 @@ class DeepseekV41MoEConfig:
         text = text if isinstance(text, Mapping) else vars(text)
         values = {item.name: text[item.name] for item in fields(cls) if item.name in text}
         values.setdefault("vision_routing_bias", bool(raw.get("vision_config")))
+        projections = []
+        for path in values.get("checkpoint_quantized_projections", ()):
+            if re.fullmatch(r"(experts\.\d+|shared_experts)\.w[123]", path):
+                projections.append(path)
+            elif layer is None:
+                raise ValueError(
+                    f"Full-model V4.1 checkpoint projection {path!r} requires an explicit layer."
+                )
+            elif path.startswith(prefix := f"model.layers.{layer}.ffn."):
+                projections.append(path.removeprefix(prefix))
+        values["checkpoint_quantized_projections"] = projections
         return cls(**values)
 
 
@@ -211,10 +227,13 @@ class DeepseekV41MoE(nn.Module):
     repair units, e.g. ``units=["moe"]`` on a caller-owned container.
     """
 
-    def __init__(self, config, *, device=None, dtype=None):
-        """Build one component with ordinary floating linear weights, optionally on meta."""
+    def __init__(self, config, *, layer=None, device=None, dtype=None):
+        """Build one component with ordinary floating linear weights, optionally on meta.
+
+        ``layer`` selects one decoder layer's projections from a full native HF config.
+        """
         super().__init__()
-        self.config = DeepseekV41MoEConfig.from_hf_config(config)
+        self.config = DeepseekV41MoEConfig.from_hf_config(config, layer=layer)
         self.num_experts = self.config.n_routed_experts
         self.gate = _V41Router(self.config, device)
         self.experts = nn.ModuleList(
@@ -257,7 +276,9 @@ class DeepseekV41MoE(nn.Module):
         return result.to(hidden_states.dtype).reshape_as(hidden_states)
 
     @classmethod
-    def from_checkpoint(cls, config, state_dict, *, prefix="", device=None, dtype=torch.bfloat16):
+    def from_checkpoint(
+        cls, config, state_dict, *, prefix="", layer=None, device=None, dtype=torch.bfloat16
+    ):
         """Extract one supplied MoE mapping, reconstructing raw BF16/FP8/FP4 weights.
 
         Pass the published prefix, e.g. ``layers.7.ffn.``. FP8/FP4 projections
@@ -273,7 +294,7 @@ class DeepseekV41MoE(nn.Module):
             raise ValueError(
                 "Mixed-device V4.1 checkpoint tensors require an explicit destination device."
             )
-        model = cls(config, device="meta", dtype=dtype)
+        model = cls(config, layer=layer, device="meta", dtype=dtype)
         parameters = dict(model.named_parameters())
         expected = set()
         decoded = {}
