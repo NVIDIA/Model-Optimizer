@@ -401,7 +401,10 @@ def test_compressed_staging_preserves_public_save_restore(tmp_path, mixed):
     assert isinstance(packed_restored[0].weight, QTensorWrapper)
     torch.testing.assert_close(packed_restored(inputs), expected, rtol=0, atol=0)
     sibling_codes = model[1].weight.get_qtensor()._quantized_data.view(torch.uint8).clone()
-    prepare_packed_weights_for_tp(model[0] if mixed else model)
+    model[0]._use_real_quant_gemm = True
+    metadata = prepare_packed_weights_for_tp(model[0] if mixed else model)
+    assert metadata["" if mixed else "0"]["real_quant_gemm"] is True
+    assert model[0]._use_real_quant_gemm is False
     torch.testing.assert_close(model(inputs), expected, rtol=0, atol=0)
     codes = model[0].weight_quantizer._native_weight_codes.clone()
     quantizer = model[0].weight_quantizer
@@ -423,6 +426,7 @@ def test_compressed_staging_preserves_public_save_restore(tmp_path, mixed):
         )
     assert not isinstance(restored[0].weight, QTensorWrapper)
     assert not restored[0].weight.requires_grad
+    assert restored[0]._use_real_quant_gemm is False
     assert get_pinned_native_weight(restored[0].weight_quantizer, restored[0].weight) is not None
     assert torch.equal(restored[0].weight_quantizer._native_weight_codes, codes)
     torch.testing.assert_close(restored(inputs), expected, rtol=0, atol=0)
