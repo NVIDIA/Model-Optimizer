@@ -526,7 +526,9 @@ def _one_rank_has_suspended_fsdp_offload_job(rank, size, tmp_dir, direct, writer
         )
     with ExitStack() as stack:
         if rank == 0:
-            stack.enter_context(enable_weight_access_and_writeback(model.model.layers[1], model))
+            stack.enter_context(
+                enable_weight_access_and_writeback(model.model.layers[1].mlp.down_proj, model)
+            )
         parameters = tuple(model.parameters())
         refused = False
         with bounded_collectives(5):
