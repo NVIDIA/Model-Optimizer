@@ -118,7 +118,7 @@ from modelopt.torch.utils.moe import _EP_MIN_TRANSFORMERS, _ep_floor
 from modelopt.torch.utils.plugins import hf_checkpoint_utils, model_load_utils
 from modelopt.torch.utils.plugins.model_load_utils import (
     _auto_class,
-    _ckpt_quant_format,
+    _ckpt_is_pack_quantized,
     _ckpt_quant_method,
     _conversion_plan,
     _convert_keys,
@@ -4579,13 +4579,18 @@ def test_quant_method_comes_from_the_config_or_a_vlms_text_config(config, expect
         SimpleNamespace(
             llm_config=SimpleNamespace(quantization_config=SimpleNamespace(format="pack-quantized"))
         ),
+        SimpleNamespace(
+            quantization_config={"format": "float-quantized"},
+            text_config=SimpleNamespace(quantization_config={"format": "pack-quantized"}),
+        ),
     ],
-    ids=["dict", "vlm-text-config", "vlm-llm-config"],
+    ids=["dict", "vlm-text-config", "vlm-llm-config", "another-format-on-top"],
 )
-def test_quant_format_is_read_where_the_quant_method_is(config):
-    """get_model loads a pack-quantized checkpoint by its own path whichever config level names the
-    format, a VLM's LLM config included, as for the quant method."""
-    assert _ckpt_quant_format(config) == "pack-quantized"
+def test_a_pack_quantized_format_counts_at_any_config_level(config):
+    """get_model loads a pack-quantized checkpoint by its own path, which unpacks the weights,
+    whichever config level names the format, a VLM's LLM config included, and whatever format
+    another level names."""
+    assert _ckpt_is_pack_quantized(config)
 
 
 @pytest.mark.parametrize(

@@ -1611,7 +1611,7 @@ def get_model(
     # from_pretrained; the specialized loaders build their own calls.
     if _disk_offload and (
         is_speculative_config(hf_config)
-        or _ckpt_quant_format(hf_config) == "pack-quantized"
+        or _ckpt_is_pack_quantized(hf_config)
         or _ckpt_quant_method(hf_config) == "mxfp4"
     ):
         warnings.warn(
@@ -1630,7 +1630,7 @@ def get_model(
             device_map=device_map,
             **model_kwargs,
         )
-    elif _ckpt_quant_format(hf_config) == "pack-quantized":
+    elif _ckpt_is_pack_quantized(hf_config):
         # Imported here: the HF quantization plugin loads under import_plugin, so a release it
         # cannot load leaves this module's other loaders working; only this load path needs it.
         from modelopt.torch.quantization.plugins.huggingface import patch_compressed_linear_loading
@@ -1776,7 +1776,7 @@ def get_model(
             **model_kwargs2,
         )
     model.eval()
-    if _ckpt_quant_format(hf_config) == "pack-quantized":
+    if _ckpt_is_pack_quantized(hf_config):
         _unpack_compressed_linear_weights(model, ckpt_path)
 
     # If device_map was disabled (None), manually move model to target device
@@ -3631,19 +3631,20 @@ def _ckpt_quant_method(cfg, ckpt_path: str | None = None):
     return None
 
 
-def _ckpt_quant_format(cfg) -> str | None:
-    """The checkpoint's native quantization ``format``, e.g. ``"pack-quantized"``, or ``None``.
+def _ckpt_is_pack_quantized(cfg) -> bool:
+    """Whether any config level names the ``pack-quantized`` format, whose weights need unpacking.
 
-    Read at the levels :func:`_ckpt_quant_method` reads: the top config, then a VLM's
-    ``text_config`` (Kimi K2.5's) or ``llm_config``, each a dict or a config object.
+    Reads the levels :func:`_ckpt_quant_method` reads: the top config, a VLM's ``text_config``
+    (Kimi K2.5's) and ``llm_config``, each a dict or a config object. Any level counts, whatever
+    format another level names: packed weights load wrong without the unpacking.
     """
     for c in config_levels(cfg):
         qc = getattr(c, "quantization_config", None)
         fmt = qc.get("format") if isinstance(qc, dict) else getattr(qc, "format", None)
-        if fmt:
-            # A config object may carry an enum, whose str() is not its value.
-            return str(getattr(fmt, "value", fmt))
-    return None
+        # A config object may carry an enum, whose str() is not its value.
+        if str(getattr(fmt, "value", fmt)) == "pack-quantized":
+            return True
+    return False
 
 
 def _config_json_quantization(ckpt_path: str | None) -> dict | None:
