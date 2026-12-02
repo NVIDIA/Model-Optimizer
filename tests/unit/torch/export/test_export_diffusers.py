@@ -16,6 +16,7 @@
 import copy
 import inspect
 import json
+from contextlib import ExitStack
 from fnmatch import fnmatch
 from pathlib import Path
 from types import SimpleNamespace
@@ -59,6 +60,7 @@ from modelopt.torch.export.diffusers_utils import (
 )
 from modelopt.torch.export.unified_export_hf import _postprocess_safetensors, export_hf_checkpoint
 from modelopt.torch.quantization.nn import TensorQuantizer
+from modelopt.torch.quantization.utils import enable_weight_access_and_writeback
 
 
 def _load_config(config_path):
@@ -192,7 +194,8 @@ def tiny_pipeline(request, tmp_path, tiny_tokenizer):
     [("wan22", "default"), ("wan22", "all"), ("wan22", "transformer_2"), ("sdxl", "all")],
     indirect=["tiny_pipeline"],
 )
-def test_export_diffusers_pipeline_config(tmp_path, tiny_pipeline, selection):
+@pytest.mark.parametrize("active_window", [False, True])
+def test_export_diffusers_pipeline_config(tmp_path, tiny_pipeline, selection, active_window):
     pipe, settings = tiny_pipeline
     component_names = {name for name, component in pipe.components.items() if component is not None}
     components = None if selection == "default" else sorted(component_names)
@@ -201,7 +204,22 @@ def test_export_diffusers_pipeline_config(tmp_path, tiny_pipeline, selection):
     expected_components = component_names if components is None else set(components)
     export_dir = tmp_path / "export_pipeline"
 
-    export_hf_checkpoint(pipe, export_dir=export_dir, components=components)
+    with ExitStack() as stack:
+        if active_window:
+            # Accelerate is optional; validate actual offload ownership when available.
+            accelerate = pytest.importorskip("accelerate")
+            name = "transformer" if hasattr(pipe, "transformer") else "unet"
+            owner = getattr(pipe, name)
+            accelerate.cpu_offload(owner, execution_device="cpu", offload_buffers=True)
+            stack.enter_context(enable_weight_access_and_writeback(owner, owner))
+            before = {key: value.detach().clone() for key, value in owner.state_dict().items()}
+            if name in expected_components:
+                with pytest.raises(NotImplementedError, match="weight-access window"):
+                    export_hf_checkpoint(pipe, export_dir=export_dir, components=components)
+                assert not any(export_dir.glob("*"))
+                torch.testing.assert_close(owner.state_dict(), before)
+                return
+        export_hf_checkpoint(pipe, export_dir=export_dir, components=components)
 
     model_index = _load_config(export_dir / "model_index.json")
     for setting in settings:

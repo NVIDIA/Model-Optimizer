@@ -103,7 +103,10 @@ from modelopt.torch.quantization.utils import (
     module_name_maps,
     quantizer_attr_names,
 )
-from modelopt.torch.quantization.utils.core_utils import has_accelerate_offload
+from modelopt.torch.quantization.utils.core_utils import (
+    _has_suspended_accelerate_offload,
+    has_accelerate_offload,
+)
 from modelopt.torch.utils import print_rank_0
 from modelopt.torch.utils.dataset_utils import _disable_use_cache
 from modelopt.torch.utils.distributed import (
@@ -1081,12 +1084,47 @@ def _convert_custom_backends(model: nn.Module) -> None:
         )
 
 
+_FSDP_ACCELERATE_EXPORT_ERROR = (
+    "Reload the FSDP2 model without Accelerate CPU/disk offload before export. "
+    "Closing a weight-access window leaves the offload hooks installed."
+)
+
+
+def _check_export_offload(model, *, whole_state=False):
+    """Agree before dispatching an FSDP2 export or detaching a live offload hook."""
+    fsdp = is_fsdp2_model(model) if isinstance(model, nn.Module) else False
+
+    def incompatible():
+        return (
+            has_accelerate_offload(model, include_suspended=True)
+            if fsdp or whole_state
+            else _has_suspended_accelerate_offload(model)
+        )
+
+    refused = all_reduce("accelerate offload", incompatible, any) if fsdp else incompatible()
+    if not refused:
+        return
+    if fsdp:
+        raise NotImplementedError(_FSDP_ACCELERATE_EXPORT_ERROR)
+    if whole_state:
+        raise NotImplementedError(
+            "_export_transformers_checkpoint does not support disk/CPU-offloaded models. "
+            "Use export_hf_checkpoint() which dispatches to _export_transformers_checkpoint_streaming. "
+            "Close any active weight-access window first."
+        )
+    raise NotImplementedError(
+        "Close active offload weight-access windows before exporting the model."
+    )
+
+
 def _prepare_model_for_export(model, dtype, is_modelopt_qlora):
     """Run the shared export setup. Packing the weights is a separate step.
 
     Both export paths call this so they cannot drift. Returns the dtype, the tied-weight map and
     the quant config.
     """
+    _check_export_offload(model, whole_state=True)
+
     _convert_custom_backends(model)
     dtype = _resolve_export_dtype(model, dtype)
     # One tied-weight map for the whole export (amax sync + final dedup in postprocess_state_dict).
@@ -1097,14 +1135,6 @@ def _prepare_model_for_export(model, dtype, is_modelopt_qlora):
     # Resmooth and requantize fused layers
     # TODO: Handle mixed precision
     requantize_resmooth_fused_llm_layers(model)
-
-    # Offloaded models need their weights materialized layer-by-layer, which this
-    # whole-state-dict path cannot do; export_hf_checkpoint() streams them instead.
-    if has_accelerate_offload(model):
-        raise NotImplementedError(
-            "_export_transformers_checkpoint does not support disk/CPU-offloaded models. "
-            "Use export_hf_checkpoint() which dispatches to _export_transformers_checkpoint_streaming."
-        )
 
     # Remove all hooks from the model
     try:
@@ -1446,6 +1476,14 @@ def _export_diffusers_checkpoint(
     }
 
     # Refuse before any component is fused, packed or written.
+    suspended = [
+        name for name, comp in module_components.items() if _has_suspended_accelerate_offload(comp)
+    ]
+    if suspended:
+        raise NotImplementedError(
+            "Close offload weight-access windows before exporting diffusion components: "
+            + ", ".join(suspended)
+        )
     uncalibrated = {
         name: module_names
         for name, comp in module_components.items()
@@ -2281,7 +2319,9 @@ def export_hf_checkpoint(
         # An offloaded model would take the streaming path below, which is not expert-parallel-aware:
         # every rank would write its own experts over the others', with no error. Offload is set up
         # per rank, so the ranks decide together and refuse alike, before anything is folded.
-        if all_reduce("accelerate offload", lambda: has_accelerate_offload(model), any):
+        if all_reduce(
+            "accelerate offload", lambda: has_accelerate_offload(model, include_suspended=True), any
+        ):
             raise NotImplementedError(
                 "An expert-parallel export cannot take the offloaded streaming path: it is not "
                 "expert-parallel-aware, and every rank would write its own experts over the "
@@ -2289,6 +2329,7 @@ def export_hf_checkpoint(
             )
         # Each rank holds only its own experts' quantizers, so they are agreed on before any folds.
         _agree_on_fused_expert_quantization(model)
+    _check_export_offload(model)
     # Either form of sharding, including the hybrid where both hold: a model can be FSDP2-dense AND
     # expert-parallel, so these are tracked separately rather than as an either/or.
     _sharded_export = _ep_sharded or _fsdp2_sharded
