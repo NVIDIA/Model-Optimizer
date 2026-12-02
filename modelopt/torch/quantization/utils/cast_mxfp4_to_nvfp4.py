@@ -47,7 +47,7 @@ from modelopt.torch.quantization.utils.numeric_utils import (
     mxfp4_to_nvfp4_global_amax,
     mxfp4_to_nvfp4_per_block_amax,
 )
-from modelopt.torch.utils import print_rank_0, warn_rank_0
+from modelopt.torch.utils import print_rank_0
 
 __all__ = [
     "apply_to_model",
@@ -309,8 +309,10 @@ def apply_to_model(
         f"[cast_mxfp4_to_nvfp4] overrode {matched}/{n_total_layers} weight quantizers from {source_checkpoint_path}"
     )
     if missed:
-        warn_rank_0(
-            f"[cast_mxfp4_to_nvfp4] {len(missed)} layers had no matching module. "
+        # A print, as in the example: a warning filter set to raise would raise on rank 0 alone,
+        # after the matched quantizers were overridden.
+        print_rank_0(
+            f"[cast_mxfp4_to_nvfp4] warning: {len(missed)} layers had no matching module. "
             f"First few: {missed[:5]}"
         )
     layer_pct = 100.0 * n_lossless_layers / n_total_layers if n_total_layers else 100.0
