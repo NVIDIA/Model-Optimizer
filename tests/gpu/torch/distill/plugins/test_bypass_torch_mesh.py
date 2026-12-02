@@ -89,7 +89,8 @@ def _snapshot(model):
         (
             module,
             {
-                name: dict(value)
+                # Ordered pairs: a refusal must not reorder hooks it removed and reinserted.
+                name: list(value.items())
                 for name, value in vars(module).items()
                 if "_hook" in name and isinstance(value, dict)
             },
@@ -101,6 +102,7 @@ def _snapshot(model):
         name: (name in model.__dict__, getattr(model, name, None))
         for name in (
             "_modelopt_bypass_torch_mesh",
+            "_modelopt_bypass_torch_metadata",
             "_modelopt_bypass_placement",
             "_mesh_manager",
             "_device_mesh",
@@ -135,6 +137,10 @@ def _snapshot(model):
             {
                 name: (hasattr(module, name), getattr(module, name, None))
                 for name in (
+                    # Packed staging journals these policy fields and must restore them.
+                    "_fake_quant",
+                    "_enable_pre_quant_scale",
+                    "_rotate",
                     "_native_tp_activation_layout",
                     "_native_tp_activation_fields",
                     "_native_tp_activation_checkpoint",
@@ -217,7 +223,7 @@ def _assert_unchanged(model, snapshot):
             torch.testing.assert_close(local, values[name], rtol=0, atol=0)
     for module, original in hooks:
         current_hooks = {
-            name: dict(value)
+            name: list(value.items())
             for name, value in vars(module).items()
             if "_hook" in name and isinstance(value, dict)
         }
@@ -301,14 +307,35 @@ def _torch_mesh_state_worker(rank, size, route, state):
         _assert_unchanged(model, snapshot)
         return
     fields = state.startswith("adopt_fields")
-    experts = state == "adopt_fields_experts"
+    experts = state in ("adopt_fields_experts", "ep_tied", "ep_dispatch_peer", "ep_rowwise_down")
     mesh = (
         DeviceMesh.from_group(_mesh_group(), "cpu", mesh_dim_names=("tp",))
         if route == "raw"
         else _native_mesh(expert_parallel=experts)
     )
-    model = _tiny_model(experts=experts)
-    if state in ("plan_peer", "replica_size", "stage_peer"):
+    model = _tiny_model(num_hidden_layers=2 if state == "ep_tied" else 1, experts=experts)
+    if state == "assign_plain":
+        # A checkpoint callback may not replace placed DTensors with unsharded tensors.
+        full = {name: value.clone() for name, value in model.state_dict().items()}
+        with bounded_collectives(10), pytest.raises(ValueError, match="placement") as refusal:
+            TransformersBypassAdapter(mesh).parallelize(
+                model, initialize=lambda m: m.load_state_dict(full, assign=True)
+            )
+        errors = [None] * size
+        dist.all_gather_object(errors, str(refusal.value))
+        assert errors[0] == errors[1]
+        assert "_modelopt_bypass_placement" not in model.__dict__
+        return
+    if state in (
+        "plan_peer",
+        "replica_size",
+        "stage_peer",
+        "empty_plan",
+        "hook_target",
+        "ep_tied",
+        "ep_dispatch_peer",
+        "ep_rowwise_down",
+    ):
         # HF configuration and a packed owner on an unplanned module exercise
         # refusal before HF installs any parameters or hooks.
         if state == "stage_peer":
@@ -325,6 +352,42 @@ def _torch_mesh_state_worker(rank, size, route, state):
             layer.weight = QTensorWrapper(native)
             layer.weight_quantizer._pass_through_bwd = rank == 0
             diagnostic = "backward policy"
+        elif state in (
+            "empty_plan",
+            "hook_target",
+            "ep_tied",
+            "ep_dispatch_peer",
+            "ep_rowwise_down",
+        ):
+            overrides = {
+                # HF would shard earlier projections before rejecting a parameterless hook.
+                "hook_target": {"tp_plan": {"model.layers.*.mlp.act_fn": "colwise"}},
+                # Partial expert widths cannot meet the whole-expert gate/up projection.
+                "ep_rowwise_down": {"ep_plan": {"model.layers.*.mlp.experts.down_proj": "rowwise"}},
+            }.get(state, {})
+            if state == "empty_plan":
+                model._tp_plan = {}
+            elif state == "ep_tied":
+                layers = model.model.layers
+                layers[1].mlp.experts.gate_up_proj = layers[0].mlp.experts.gate_up_proj
+            elif state == "ep_dispatch_peer" and rank == 0:
+
+                class Dispatcher:
+                    def install_forward(self, module, **kwargs):
+                        pass
+
+                model.model.layers[0].mlp.experts._modelopt_ep_dispatch = Dispatcher()
+            if route == "native" or overrides:
+                model.config.distributed_config = DistributedConfig(
+                    tp_size=2, fsdp_size=1, ep_size=2 if experts else 1, **overrides
+                )
+            diagnostic = {
+                "empty_plan": "nonempty",
+                "hook_target": "out_features",
+                "ep_tied": "tied",
+                "ep_dispatch_peer": "agree",
+                "ep_rowwise_down": "whole-expert",
+            }[state]
         else:
             model.config.distributed_config = DistributedConfig(
                 tp_size=2,
@@ -375,6 +438,9 @@ def _torch_mesh_state_worker(rank, size, route, state):
     assert isinstance(model.model.layers[0].self_attn.q_proj.weight, DTensor)
     if state == "packed_override":
         assert tuple(layer.weight.to_local().shape) == (32, 16)
+        # The override must also shard the pinned FP8 codes, not only the logical master.
+        codes = native._quantized_data.view(torch.uint8)[:, rank * 16 : (rank + 1) * 16]
+        assert torch.equal(layer.weight_quantizer._native_weight_codes.flatten(), codes.flatten())
         saved = adapter.context.parallel_metadata[id(model)]["packed"]
         assert saved["model.layers.0.self_attn.q_proj"]["fake_quant"] is False
         adapter = TransformersBypassAdapter(mesh)
@@ -550,6 +616,13 @@ def _torch_mesh_state_worker(rank, size, route, state):
     + [
         ("raw", "packed_override"),
         ("raw", "plan_peer"),
+        ("raw", "empty_plan"),
+        ("raw", "hook_target"),
+        ("native", "hook_target"),
+        ("native", "ep_tied"),
+        ("native", "ep_dispatch_peer"),
+        ("native", "ep_rowwise_down"),
+        ("native", "assign_plain"),
         ("native", "plan_peer"),
         ("native", "replica_size"),
         ("raw", "stage_peer"),

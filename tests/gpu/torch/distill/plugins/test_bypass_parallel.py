@@ -688,6 +688,18 @@ def _native_context_replica_worker(rank, size):
         "cpu", shape, mesh_dim_names=("pp", "dp_replicate", "cp", "efsdp", "ep")
     )
     manager = TransformersDeviceMesh(dense, expert)
+    if size == 4:
+        # Shared pipeline/replica axes must name the same rank groups in both views.
+        mismatched = TransformersDeviceMesh(
+            init_device_mesh(
+                "cpu", (1, 2, 1, 2), mesh_dim_names=("pp", "dp_replicate", "fsdp", "tp")
+            ),
+            init_device_mesh(
+                "cpu", (2, 1, 1, 2), mesh_dim_names=("pp", "dp_replicate", "efsdp", "ep")
+            ),
+        )
+        with pytest.raises(ValueError, match="rank groups"):
+            native_mesh_context(mismatched)
     for context in (native_mesh_context(manager), raw_torch_mesh_context(dense)):
         assert context.dp_size == 2 * shards
         assert context.context_mesh.size() == 2

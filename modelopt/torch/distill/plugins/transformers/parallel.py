@@ -24,7 +24,7 @@ import copy
 import re
 
 import torch
-from torch.distributed.tensor import DTensor, Replicate
+from torch.distributed.tensor import DTensor, Replicate, Shard
 
 from modelopt.torch.quantization.nn import SequentialQuantizer, TensorQuantizer
 from modelopt.torch.quantization.qtensor import QTensorWrapper
@@ -99,8 +99,10 @@ def native_mesh_context(manager):
     dense, expert = manager.get_mesh(dense_axes), manager.get_mesh(expert_axes)
     if not torch.equal(dense.mesh.flatten().sort().values, expert.mesh.flatten().sort().values):
         raise ValueError("Dense and expert meshes must contain the same model ranks")
-    if cp is not None and _axis_rank_groups(dense, "cp") != _axis_rank_groups(expert, "cp"):
-        raise ValueError("Dense and expert CP rank groups must match")
+    # Shared pipeline, replica and CP axes must name the same rank groups in both views.
+    for axis in dense_axes[:-2]:
+        if _axis_rank_groups(dense, axis) != _axis_rank_groups(expert, axis):
+            raise ValueError(f"Dense and expert {axis} rank groups must match")
     fsdp, tp, ep, efsdp = (manager.get_mesh(axis) for axis in ("fsdp", "tp", "ep", "efsdp"))
     if ep.size() * efsdp.size() != fsdp.size() * tp.size() or (
         ep.size() > 1 and ep.size() % tp.size()
@@ -189,6 +191,9 @@ def validate_hf_tensor_parallelism(model, mesh, plan=None):
                 if not model._expand_parallel_plan({rule: override[rule]}):
                     raise ValueError(f"Unknown TP override {rule!r}")
         plan = model._expand_parallel_plan(rules)
+    if not plan and _size(mesh) > 1:
+        # An empty plan would install no TP while the caller records the model as placed.
+        raise ValueError("Requested tensor parallelism requires a nonempty TP plan.")
     parameters = dict(model.named_parameters(remove_duplicate=False))
     try:
         # HF applies entries in order and would mutate earlier parameters before a bad style.
@@ -230,6 +235,7 @@ def validate_hf_tensor_parallelism(model, mesh, plan=None):
                         raise ValueError(
                             f"Native HF TP forward style for {name!r} disagrees with {key!r}."
                         )
+                _probe_forward(model, modules[name], plan[name], styles[name], mesh)
                 continue
         raise ValueError(
             f"Native HF TP requires expanded parameter-key plans; unsupported key {name!r}."
@@ -254,7 +260,7 @@ def _validate_hf_plan_aliases(model, plan, modules, parameters, *, rules=None):
                 )
             ):
                 raise ValueError(
-                    f"Native HF TP does not support placing tied/shared owner alias {name!r}."
+                    f"Native HF placement does not support placing tied/shared owner alias {name!r}."
                 )
 
     placed = {id(parameters[name]): name for name in plan if name in parameters}
@@ -265,6 +271,17 @@ def _validate_hf_plan_aliases(model, plan, modules, parameters, *, rules=None):
             planned_owner, _, planned_slot = primary.rpartition(".")
             if modules[owner] is not modules[planned_owner] or slot != planned_slot:
                 raise ValueError(f"Native HF TP cannot split tied parameter alias {name!r}.")
+
+
+def _probe_forward(model, module, style_name, style, mesh):
+    """Install a module style on a detached copy: HF would fail only after earlier shards."""
+    probe = copy.copy(module)
+    for name, value in vars(module).items():
+        if isinstance(value, dict):
+            setattr(probe, name, type(value)(value))
+    if style_name == "mla_kv_a_proj":
+        probe.config = model.config.get_text_config()
+    style.install_forward(probe, mesh)
 
 
 def _synchronize_placement_state(context, *state):
@@ -279,6 +296,8 @@ def _synchronize_validation(context, error):
 
 
 def _expert_partitions(model, plan, context, adopted):
+    from transformers.distributed.tensor_parallel import ALL_PARALLEL_STYLES
+
     modules = dict(model.named_modules(remove_duplicate=False))
     partitions, global_ids = [], {}
     size, rank = context.expert_mesh.size(), context.expert_mesh.get_local_rank()
@@ -293,6 +312,17 @@ def _expert_partitions(model, plan, context, adopted):
         weights = [p for p in module.parameters(recurse=False) if p.ndim >= 3]
         if not weights:
             raise ValueError("Native HF expert plans require fused parameters with an expert axis.")
+        for slot, weight in module.named_parameters(recurse=False):
+            key = f"{name}.{slot}"
+            # Dispatched experts chain their projections locally; each must own whole experts.
+            if weight.ndim >= 3 and (
+                key not in plan
+                or _probe_placement(
+                    module, slot, ALL_PARALLEL_STYLES[plan[key]], context.expert_mesh, key
+                )
+                != Shard(0)
+            ):
+                raise ValueError(f"Native EP dispatch requires whole-expert shards for {key!r}.")
         count = weights[0].shape[0]
         if count % size:
             raise ValueError("Native expert counts must divide evenly across their owner mesh.")
@@ -586,6 +616,13 @@ def parallelize_native_transformers(model, context, *, initialize=None):
                         placed_inputs=placed_inputs,
                         check_installed=adopted,
                     )
+                elif (
+                    plan is tp_plan
+                    and not adopted
+                    and context.tensor_mesh.size() > 1
+                    and name in modules
+                ):
+                    _probe_forward(model, modules[name], style, ALL_PARALLEL_STYLES[style], mesh)
         if not adopted:
             validate_tp_replicated_inputs(model, placed_inputs, aliases, metadata_only=True)
             # HF retains merged original rules, while expansion drops secondary module owners.
@@ -596,6 +633,7 @@ def parallelize_native_transformers(model, context, *, initialize=None):
                 ).fullmatch
                 tp_rules = {name: style for name, style in tp_rules.items() if not is_expert(name)}
             _validate_hf_plan_aliases(model, tp_plan, modules, parameters, rules=tp_rules)
+            _validate_hf_plan_aliases(model, ep_plan, modules, parameters)
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
     try:
@@ -604,6 +642,10 @@ def parallelize_native_transformers(model, context, *, initialize=None):
         _synchronize_placement_state(
             context,
             tuple(tuple(plan.items()) for plan in plans),
+            # Model-owned dispatchers replace HF's transport, so every rank must install them.
+            tuple(
+                (name, type(strategy).__qualname__) for name, strategy in dispatch_overrides.items()
+            ),
             config.ep_implementation,
             (config.fsdp_cpu_offload, config.fsdp_mixed_precision)
             if not adopted and context.data_mesh.size() > 1
@@ -656,9 +698,21 @@ def parallelize_native_transformers(model, context, *, initialize=None):
             module._is_hooked = True
             module._modelopt_custom_ep_dispatch = True
     if initialize is not None:
+        placed = {
+            name: (parameter.device_mesh, parameter.placements)
+            for name, parameter in model.named_parameters(remove_duplicate=False)
+            if isinstance(parameter, DTensor)
+        }
         error = None
         try:
             initialize(model)
+            # A checkpoint loaded with assign=True can replace placed DTensors.
+            for name, parameter in model.named_parameters(remove_duplicate=False):
+                if name in placed and (
+                    not isinstance(parameter, DTensor)
+                    or (parameter.device_mesh, parameter.placements) != placed[name]
+                ):
+                    raise ValueError(f"Initialization changed the TP/EP placement of {name!r}.")
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
         _synchronize_validation(context, error)

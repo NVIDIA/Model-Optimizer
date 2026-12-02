@@ -141,7 +141,11 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
         self._providers = weakref.WeakKeyDictionary()
 
     def parallelize(self, model, *, initialize=None):
-        """Stage native fields before caller-owned HF TP/EP/FSDP, or validate adoption."""
+        """Stage native fields before caller-owned HF TP/EP/FSDP, or validate adoption.
+
+        ``initialize`` loads weights after native placement. If it fails or changes a placed
+        parameter, every rank refuses; rebuild the model before retrying.
+        """
         self._model_facts.pop(model, None)
         if self.context is None:
             raise ValueError("parallelize requires the caller's actual device_mesh")

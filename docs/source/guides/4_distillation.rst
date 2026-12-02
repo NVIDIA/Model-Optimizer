@@ -25,7 +25,8 @@ a more powerful teacher model using :mod:`modelopt.torch.distill <modelopt.torch
 
 Transformers Bypass placement requires stable Transformers 5.23.x. In a dedicated
 environment install ``nvidia-modelopt`` and ``transformers~=5.23.0``
-together. The general ``hf`` extra currently pins an earlier Transformers range.
+together. The general ``hf`` extra also admits earlier Transformers releases, so it does not
+guarantee 5.23.x.
 
 .. _distillation-conversion:
 
