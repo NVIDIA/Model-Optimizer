@@ -1113,6 +1113,11 @@ def _test_export_pp2_quant_config_spans_stages(
             ("INT8_WEIGHT_ONLY_CFG", "W4A16_NVFP4_CFG"),
             (NotImplementedError, "int8_wo"),
         ),
+        # Nor can it split 2-D block scales.
+        (
+            ("FP8_2D_BLOCKWISE_WEIGHT_ONLY_CFG", "W4A16_NVFP4_CFG"),
+            (NotImplementedError, "fp8_pb_wo"),
+        ),
         # Format detection itself fails on one stage only.
         (("W4A16_NVFP4_CFG", "MXFP6_DEFAULT_CFG"), (RuntimeError, "Unsupported quantizer")),
     ],
@@ -1121,8 +1126,14 @@ def test_unified_export_megatron_pp2_quant_config_spans_stages(
     dist_workers_size_2, tmp_path, stage_cfgs, error
 ):
     """The quantization config and its checks cover every stage, not just the writer's."""
-    # INT4's 128-wide blocks need hidden_size >= 128.
-    model_dir = create_tiny_llama_dir(tmp_path, hidden_size=128, intermediate_size=128)
+    # INT4's 128-wide blocks and FP8's 128x128 tiles need every projection 128-aligned.
+    model_dir = create_tiny_llama_dir(
+        tmp_path,
+        hidden_size=128,
+        intermediate_size=128,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+    )
     dist_workers_size_2.run(
         partial(
             _test_export_pp2_quant_config_spans_stages,
@@ -1134,8 +1145,9 @@ def test_unified_export_megatron_pp2_quant_config_spans_stages(
     )
 
 
-def test_export_format_scan_follows_packing():
-    """The preflight sees every grouped expert's format, but not a tied output layer's copy."""
+@pytest.mark.parametrize("first_expert_enabled", [True, False])
+def test_export_format_scan_follows_packing(first_expert_enabled):
+    """The preflight resolves grouped experts as packing does, and skips a tied output layer."""
 
     def quantizer(num_bits, block_size, scale_bits=None):
         block_sizes = {-1: block_size}
@@ -1143,8 +1155,11 @@ def test_export_format_scan_follows_packing():
             block_sizes.update(type="dynamic", scale_bits=scale_bits)
         return TensorQuantizer(QuantizerAttributeConfig(num_bits=num_bits, block_sizes=block_sizes))
 
+    first_expert = quantizer((2, 1), 16, (4, 3))
+    if not first_expert_enabled:
+        first_expert.disable()
     experts = torch.nn.Linear(128, 2, bias=False)
-    experts.weight_quantizer = GroupedQuantizer(quantizer((2, 1), 16, (4, 3)), quantizer(4, 128))
+    experts.weight_quantizer = GroupedQuantizer(first_expert, quantizer(4, 128))
     output_layer = torch.nn.Linear(128, 2, bias=False)
     output_layer.weight_quantizer = quantizer((4, 3), 32, (8, 0))
     exporter = object.__new__(GPTModelExporter)
@@ -1153,7 +1168,11 @@ def test_export_format_scan_follows_packing():
     exporter.model.output_layer = output_layer
     exporter.model.share_embeddings_and_output_weights = True
 
-    assert exporter._local_quantization_formats() == (["w4a16_nvfp4", "int4_awq"], [])
+    formats, unpackable = exporter._local_quantization_formats()
+    assert "int4_awq" in formats
+    assert "mxfp8" not in formats
+    # Packing records one format for all of a module's experts.
+    assert unpackable
 
 
 def test_qkv_slicing_records_hf_excludes_for_unquantized_fused_qkv():
