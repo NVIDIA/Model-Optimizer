@@ -23,6 +23,10 @@ a more powerful teacher model using :mod:`modelopt.torch.distill <modelopt.torch
 *To find out more about Distillation and related concepts, please refer to the below section*
 :ref:`Distillation Concepts <distillation-concepts>`.
 
+Transformers Bypass placement requires stable Transformers 5.23.x. In a dedicated
+environment install ``nvidia-modelopt`` and ``transformers~=5.23.0``
+together. The general ``hf`` extra currently pins an earlier Transformers range.
+
 .. _distillation-conversion:
 
 Convert and integrate
