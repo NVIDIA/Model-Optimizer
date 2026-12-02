@@ -185,10 +185,11 @@ def test_the_vl_image_preview_generates_with_the_kwargs_it_is_handed(
     monkeypatch, tmp_path, generation_kwargs
 ):
     """run_vl_preview_generation hands the kwargs it is given to the model's chat(), in its config."""
-    from PIL import Image
+    # Pillow is optional: only the image preview needs it.
+    pil_image = pytest.importorskip("PIL.Image")
 
     (tmp_path / "images").mkdir()
-    Image.new("RGB", (4, 4)).save(tmp_path / "images" / "example1a.jpeg")
+    pil_image.new("RGB", (4, 4)).save(tmp_path / "images" / "example1a.jpeg")
     monkeypatch.setattr(
         hf_generate.AutoImageProcessor, "from_pretrained", lambda *args, **kwargs: lambda images: {}
     )
@@ -222,11 +223,12 @@ def test_the_ranks_of_a_sharded_model_skip_the_image_preview_together(
     """Each node reads the sample images from its own checkout, which may have none: the repository
     ships none. A rank that previewed alone would wait for its peers in lockstep, so a rank with an
     image skips when a peer has none, and when no rank has one, they all skip without stopping."""
-    from PIL import Image
+    # Pillow is optional: only the image preview needs it, its sample-image lookup included.
+    pil_image = pytest.importorskip("PIL.Image")
 
     if has_image:
         (tmp_path / "images").mkdir()
-        Image.new("RGB", (4, 4)).save(tmp_path / "images" / "example1a.jpeg")
+        pil_image.new("RGB", (4, 4)).save(tmp_path / "images" / "example1a.jpeg")
     monkeypatch.setattr(
         hf_generate.AutoImageProcessor, "from_pretrained", lambda *args, **kwargs: lambda images: {}
     )
