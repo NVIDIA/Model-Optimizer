@@ -68,6 +68,7 @@ from .quant_format import (
     QUANTIZATION_FP8_PB_WO,
     QUANTIZATION_NONE,
     QUANTIZATION_NVFP4,
+    QUANTIZATION_NVFP4_AWQ,
     QUANTIZATION_W4A16_MXFP4,
     QUANTIZATION_W4A16_NVFP4,
 )
@@ -656,10 +657,15 @@ class GPTModelExporter:
     def _get_state_dict(self):
         model = self.model
 
-        # Before caching anything. Grouped experts are gathered over the EP group below, so agree
-        # there; nothing else in this build is collective.
+        # Before caching anything. Only grouped experts are gathered (over the EP group) in this
+        # build, so agree there; every other layout builds rank-locally. EP peers hold the same
+        # layers, so they take the same branch.
         found = self._has_pre_quant_scale(draft=False)
-        if torch.distributed.is_initialized() and get_expert_model_parallel_world_size() > 1:
+        if (
+            torch.distributed.is_initialized()
+            and get_expert_model_parallel_world_size() > 1
+            and any(hasattr(m, "num_gemms") for m in model.modules())
+        ):
             flag = torch.tensor([int(found)], device=torch.cuda.current_device())
             torch.distributed.all_reduce(
                 flag, op=torch.distributed.ReduceOp.MAX, group=get_expert_model_parallel_group()
@@ -1377,13 +1383,18 @@ class GPTModelExporter:
         """Whether ``module`` holds a pre_quant_scale, which the export would drop.
 
         AWQ / SmoothQuant fold its inverse into the weight, and a disabled input quantizer still
-        applies it, so even weight-only AWQ (W4A16) would export wrong weights. A disabled scale
-        (after resmoothing) counts too: format resolution still reads its FP4 layers as AWQ.
+        applies it, so even weight-only AWQ (W4A16) would export wrong weights. A scale disabled
+        by resmoothing only counts on FP4 layers, which format resolution then reads as AWQ, a
+        format this exporter writes no quantization config for.
         """
         # Every quantizer in the subtree, not just ``input_quantizer``: grouped and fused modules
         # name theirs differently.
         return any(
-            isinstance(m, TensorQuantizer) and hasattr(m, "_pre_quant_scale")
+            (isinstance(m, TensorQuantizer) and m.pre_quant_scale is not None)
+            or (
+                hasattr(getattr(m, "input_quantizer", None), "_pre_quant_scale")
+                and self._get_quantization_format(m) == QUANTIZATION_NVFP4_AWQ
+            )
             for m in module.modules()
         )
 

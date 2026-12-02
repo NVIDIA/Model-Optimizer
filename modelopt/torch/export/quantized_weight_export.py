@@ -364,9 +364,9 @@ def _resolve_quantized_weight_export_inputs(
             f"Functional export does not support rotated quantizers for {weight_name!r}"
         )
     # AWQ / SmoothQuant fold its inverse into the weight; a disabled quantizer still applies it.
-    # A disabled scale (after resmoothing) counts too, as format resolution does for FP4.
+    # A scale disabled by resmoothing is fine here, except FP4 resolves it to unsupported AWQ.
     if any(
-        isinstance(quantizer, TensorQuantizer) and hasattr(quantizer, "_pre_quant_scale")
+        isinstance(quantizer, TensorQuantizer) and quantizer.pre_quant_scale is not None
         for quantizer in (weight_quantizer, input_quantizer)
     ):
         raise _UnsupportedQuantizedWeightExportFormatError(

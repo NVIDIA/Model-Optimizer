@@ -63,7 +63,6 @@ from modelopt.torch.export.quantized_weight_export import (
 )
 from modelopt.torch.export.unified_export_megatron import GPTModelExporter
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
-from modelopt.torch.quantization.model_calib import disable_pre_quant_scale_and_resmooth
 from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.speculative.eagle.default_config import default_eagle_config
 from modelopt.torch.speculative.plugins.megatron_eagle import _DynamicEagleGPTModel
@@ -422,6 +421,14 @@ def _test_sequential_experts_export_at_ep(model_dir, tmp_path, rank, size):
     export_mcore_gpt_to_hf(model, model_dir, dtype=torch.bfloat16, export_dir=str(export_dir))
     assert not stale.exists()
 
+    # Direct access to SequentialMLP experts stays rank-local: it needs no peer.
+    exporter = GPTModelExporter(model, model_dir)
+    if rank == 0:
+        with patch.object(
+            torch.distributed, "all_reduce", side_effect=AssertionError("waits for a peer")
+        ):
+            assert exporter.layer_state_dicts
+
     # Each rank's experts must land under their global ids, from whichever shard holds them.
     weight_map = json.loads((export_dir / "model.safetensors.index.json").read_text())["weight_map"]
     for layer_id, layer in enumerate(model.decoder.layers):
@@ -502,15 +509,6 @@ def _test_export_rejects_weight_only_awq(model_dir, tmp_path, rank, size):
         with pytest.raises(NotImplementedError, match="pre_quant_scale"):
             exporter.layer_state_dicts
 
-    # Resmoothing keeps a disabled scale, which FP4 format resolution would still read as AWQ.
-    for module in model.modules():
-        if getattr(getattr(module, "input_quantizer", None), "pre_quant_scale", None) is not None:
-            disable_pre_quant_scale_and_resmooth(module)
-    with pytest.raises(NotImplementedError, match="pre_quant_scale"):
-        export_mcore_gpt_to_hf(
-            model, model_dir, dtype=torch.bfloat16, export_dir=str(tmp_path / "resmoothed")
-        )
-
     # A draft-only export writes none of the base's scaled weights, so a BF16 draft passes. Only
     # the check runs: the EAGLE draft export itself currently fails (EagleModule has no ``fc``).
     model = mtsp.convert(
@@ -551,6 +549,26 @@ def test_export_pp2_rejects_pre_quant_scale_on_one_stage(dist_workers_size_2, tm
     dist_workers_size_2.run(
         partial(_test_export_pp2_rejects_pre_quant_scale_on_one_stage, model_dir, tmp_path)
     )
+
+
+@pytest.mark.parametrize(("num_bits", "refused"), [((2, 1), True), ((4, 3), False)])
+def test_retained_pre_quant_scale_refused_only_for_fp4(num_bits, refused):
+    """Resmoothing keeps a disabled scale; FP4 format resolution still reads that layer as AWQ."""
+    linear = torch.nn.Linear(32, 16, bias=False)
+    linear.weight_quantizer = TensorQuantizer(
+        QuantizerAttributeConfig(
+            num_bits=num_bits,
+            block_sizes={-1: 16, "type": "dynamic", "scale_bits": (4, 3)}
+            if num_bits == (2, 1)
+            else None,
+        )
+    )
+    linear.input_quantizer = TensorQuantizer()
+    linear.input_quantizer.disable()
+    linear.input_quantizer.pre_quant_scale = torch.ones(32)
+    linear.input_quantizer._enable_pre_quant_scale = False
+    exporter = object.__new__(GPTModelExporter)
+    assert exporter._drops_pre_quant_scale(linear) is refused
 
 
 def _test_direct_state_ep2_rejects_pre_quant_scale_on_one_rank(model_dir, rank, size):
