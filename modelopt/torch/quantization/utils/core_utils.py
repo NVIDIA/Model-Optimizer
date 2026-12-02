@@ -990,38 +990,45 @@ def _fsdp2_rollback_weight_access_context(module, root_model, names):
 
 @contextmanager
 def enable_weight_access_and_writeback(
-    module, root_model, names: "ModuleNames | None" = None, writeback: bool = True
+    module,
+    root_model,
+    names: "ModuleNames | None" = None,
+    writeback: bool = True,
+    *,
+    rollback: bool = False,
 ):
-    """Enable weight access and writeback for a module.
+    """Materialize FSDP2, HF TP or Accelerate weights and publish edits on exit.
 
-    Useful for modules with weight not intact such as Linear layer in FSDP wrapped model or
-    HF accelerate offloaded models (CPU or disk). Under FSDP2 only the parameters FSDP2 manages
-    are gathered (see :func:`fsdp2_weight_access_and_writeback_context`).
+    ``rollback=True`` enables coordinated FSDP2 staging. Callers restore edited values from
+    their own backups; the context yields no undo callback. Other routes retain their native
+    behavior regardless of ``rollback``. Reuse ``names`` to avoid repeated whole-model scans.
+    FSDP2 access is limited to the enclosing unit and its managed descendants.
 
     Args:
-        module: The module to access weights for.
-        root_model: The root model containing the module.
-        names: Pre-built name maps from :func:`module_name_maps`. Without this, every call
-            rebuilds them, which is O(N^2) in total when called in a loop -- significant CPU
-            overhead on large models, particularly Sparse MoE architectures where each expert
-            is its own module.
-        writeback: Whether modified weights must be written back to the owning sharded/offload
-            representation when exiting the context.
+        module: Module whose weights the caller needs.
+        root_model: Logical model root used to find enclosing FSDP2 owners.
+        names: Optional reusable index built from ``root_model``; rebuild after topology changes.
+        writeback: Request the route's native writeback. Default FSDP2 also publishes on
+            body failure; Accelerate CPU aliases can retain edits even when False.
+            Callers needing value restoration must keep their own backups.
+        rollback: Enable coordinated FSDP2 staging; other routes retain native behavior.
     """
     if _get_enclosing_fsdp_module(module, root_model, names) is not None:
-        context = fsdp2_weight_access_and_writeback_context(module, root_model, writeback, names)
+        context = fsdp2_weight_access_and_writeback_context(
+            module, root_model, writeback, names, rollback=rollback
+        )
     elif is_quantized_parallel_linear(module) and hasattr(
         module, "enable_weight_access_and_writeback"
     ):
-        # HF transformers TP sharded linear layer
         context = module.enable_weight_access_and_writeback()
-    elif hasattr(module, "_hf_hook"):
+    elif has_accelerate_offload(module, include_suspended=True):
         from ..plugins.accelerate import weight_access_and_writeback_context
 
-        context = weight_access_and_writeback_context(module, writeback)
+        context = weight_access_and_writeback_context(
+            module, writeback, root_model=root_model, names=names
+        )
     else:
         context = nullcontext()
-
     with context:
         yield
 
@@ -1029,9 +1036,11 @@ def enable_weight_access_and_writeback(
 def requires_weight_materialization(module, root_model, names: "ModuleNames | None" = None) -> bool:
     """Whether ``module``'s own weights are currently unreadable and need a window.
 
-    Mirrors the dispatch in :func:`enable_weight_access_and_writeback`, so callers
-    deciding *whether* to open a window agree with what opening one would do. Two things
-    must hold: the module owns tensors that are not directly readable right now
+    Checks the module's own weight owners; the dispatcher also accepts composite modules
+    with offloaded descendants. Gated export callers visit descendants separately, so checking
+    descendants here would repeatedly materialize containers and their children.
+    Two things must hold: the module owns tensors that are
+    not directly readable right now
     (offloaded to meta, or a sharded ``DTensor``), and a context exists that can
     materialize them. Modules already materialized are excluded -- re-entering a window
     would re-run export handlers over already-packed weights.

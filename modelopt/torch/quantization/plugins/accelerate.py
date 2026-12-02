@@ -17,51 +17,87 @@
 import inspect
 import os
 import warnings
+from collections import OrderedDict, UserDict
 from contextlib import contextmanager
+from itertools import chain
 from typing import TYPE_CHECKING, Any
 
 import torch
 import transformers
 from accelerate import init_empty_weights, load_checkpoint_and_dispatch
+from accelerate.hooks import AlignDevicesHook, SequentialHook
 from accelerate.utils import get_max_memory, infer_auto_device_map
 from accelerate.utils.dataclasses import CustomDtype
-from accelerate.utils.offload import PrefixedDataset
+from accelerate.utils.offload import OffloadedWeightsLoader, PrefixedDataset
 
 import modelopt.torch.quantization as mtq
 
 from ..nn import TensorQuantizer
 from ..utils.core_utils import _get_accelerate_offload_hook as _get_offload_hook
+from ..utils.core_utils import _iter_accelerate_offload_hooks
 
 if TYPE_CHECKING:
-    from accelerate.hooks import AlignDevicesHook
+    from ..utils.core_utils import ModuleNames
 
 __all__ = ["init_quantized_weights"]
 
 
-def _writeback_params_to_weights_map(module, align_hook):
+def _weights_map_and_prefix(align_hook):
+    weights_map = align_hook.weights_map
+    prefix = ""
+    while type(weights_map) is PrefixedDataset:
+        prefix = weights_map.prefix + prefix
+        weights_map = weights_map.dataset
+    return weights_map, prefix
+
+
+def _resident_weights_map(weights_map):
+    if type(weights_map) is OffloadedWeightsLoader:
+        weights_map = weights_map.state_dict
+    if type(weights_map) is UserDict:
+        weights_map = weights_map.data
+    if type(weights_map) not in (dict, OrderedDict):
+        raise ValueError("Accelerate weight access cannot safely inspect this offload mapping")
+    return weights_map
+
+
+def _managed_tensors(module, recurse=False):
+    """Inspect persistence at each registering owner, without Accelerate 1.6's set mutation."""
+    yield from module.named_parameters(recurse=recurse, remove_duplicate=False)
+    for name, tensor in module.named_buffers(recurse=recurse, remove_duplicate=False):
+        path, _, local_name = name.rpartition(".")
+        owner = module.get_submodule(path)
+        if local_name not in owner._non_persistent_buffers_set:
+            yield name, tensor
+
+
+def _needs_materialize(module, hook):
+    tensors = list(module.parameters(recurse=hook.place_submodules))
+    if not tensors and hook.offload_buffers:
+        tensors = [tensor for _, tensor in _managed_tensors(module, recurse=hook.place_submodules)]
+    # Native pre_forward reloads every managed slot, including resident caller replacements.
+    if any(tensor.is_meta for tensor in tensors) and not all(tensor.is_meta for tensor in tensors):
+        raise ValueError("Offload weight access cannot onload partly resident tensors")
+    return any(tensor.is_meta for tensor in tensors)
+
+
+def _writeback_params_to_weights_map(module, align_hook, journal):
     """Write all non-meta parameters and buffers back to the hook's CPU weights_map."""
     buffer_names = {name for name, _ in module.named_buffers()}
+    dataset, prefix = _weights_map_and_prefix(align_hook)
+    w_map = _resident_weights_map(dataset)
     for name, tensor in module.state_dict(keep_vars=True).items():
         if tensor.device.type == "meta":
             continue
-        if isinstance(align_hook.weights_map, PrefixedDataset):
-            key = align_hook.weights_map.prefix + name
-            w_map = align_hook.weights_map.dataset.state_dict
-        else:
-            w_map = align_hook.weights_map
-            key = name
+        key = prefix + name
         if key in w_map:
-            w_map[key] = tensor.detach().to(w_map[key].device, dtype=w_map[key].dtype)
-        elif (
-            isinstance(align_hook.weights_map, PrefixedDataset)
-            and hasattr(align_hook.weights_map.dataset, "index")
-            and key in align_hook.weights_map.dataset.index
-        ):
+            value = tensor.detach().to(w_map[key].device, dtype=w_map[key].dtype)
+        elif isinstance(dataset, OffloadedWeightsLoader) and key in dataset.index:
             # Disk-offloaded weight: promote into state_dict so the next
             # pre_forward picks up the modified tensor instead of the stale
             # on-disk version.  OffloadedWeightsLoader.__getitem__ gives
             # state_dict priority over index, so this is sufficient.
-            w_map[key] = tensor.detach().cpu()
+            value = tensor.detach().cpu()
             warnings.warn(
                 "Accelerate disk-offload writeback is currently kept in CPU state_dict; "
                 "writing updates back to disk offload files is TODO.",
@@ -71,7 +107,11 @@ def _writeback_params_to_weights_map(module, align_hook):
         elif align_hook.offload_buffers and name in buffer_names:
             # A buffer first registered inside the context, such as a GPTQ payload pin: without a
             # backing value the hook cannot reload it after offloading the module again.
-            w_map[key] = tensor.detach().cpu()
+            value = tensor.detach().cpu()
+        else:
+            continue
+        journal.append((w_map, key, w_map.get(key)))
+        w_map[key] = value
 
 
 def _own_quantizers(module):
@@ -88,7 +128,7 @@ _CALIBRATORS = ("_calibrator", "_bias_calibrator")
 
 
 def _quantizer_tensors(module):
-    """``(key, tensor)`` for the state of ``module``'s own quantizers and their calibrators."""
+    """``(key, tensor, registry)`` for the state of ``module``'s own quantizers and their calibrators."""
     for quantizer in _own_quantizers(module):
         sources = {"_parameters": quantizer._parameters, "_buffers": quantizer._buffers}
         for source in _CALIBRATORS:
@@ -97,7 +137,7 @@ def _quantizer_tensors(module):
         for source, tensors in sources.items():
             for name, tensor in tensors.items():
                 if isinstance(tensor, torch.Tensor):
-                    yield (id(quantizer), source, name), tensor
+                    yield (id(quantizer), source, name), tensor, tensors
 
 
 @contextmanager
@@ -140,87 +180,345 @@ def _carry_quantizers_with_offload(hook):
     if getattr(hook, "_modelopt_carries_quantizers", False):
         return
     pre_forward, post_forward = hook.pre_forward, hook.post_forward
-    onloaded: dict[tuple, tuple[torch.Tensor, torch.Tensor, int]] = {}
+    onloaded = {}
+    resident_keys = set()
+    aborted = False
+
+    def abort_carried(module):
+        nonlocal aborted
+        aborted = True
+        for key, (tensor, master, _, registry) in onloaded.items():
+            tensor.data = master
+            registry[key[-1]] = tensor
+        onloaded.clear()
+        for key, tensor, _ in _quantizer_tensors(module):
+            if key not in resident_keys and tensor.device.type not in ("cpu", "meta"):
+                tensor.data = tensor.data.cpu()
+        for quantizer in _own_quantizers(module):
+            quantizer._quantizer_cache = None
 
     def carrying_pre_forward(module, *args, **kwargs):
+        nonlocal aborted
+        if hook.offload:
+            aborted = False
+            resident_keys.clear()
+            resident_keys.update(
+                key
+                for key, tensor, _ in _quantizer_tensors(module)
+                if tensor.device.type not in ("cpu", "meta")
+            )
         with _offload_buffer_persistence(module, hook):
             result = pre_forward(module, *args, **kwargs)
         if hook.offload:
-            for key, tensor in _quantizer_tensors(module):
+            for key, tensor, registry in _quantizer_tensors(module):
                 if tensor.device.type == "cpu":
                     master = tensor.data
                     tensor.data = master.to(hook.execution_device)
-                    onloaded[key] = (tensor, master, tensor._version)
+                    if tensor.device != master.device:
+                        onloaded[key] = (tensor, master, tensor._version, registry)
         return result
 
     def carrying_post_forward(module, output):
-        with _offload_buffer_persistence(module, hook):
-            output = post_forward(module, output)
-        if hook.offload:
-            for key, tensor in _quantizer_tensors(module):
-                # meta: a hook that places submodules offloaded it already.
-                if tensor.device.type in ("cpu", "meta"):
-                    continue
-                entry = onloaded.pop(key, None)
-                if entry is None or entry[0] is not tensor:
-                    tensor.data = tensor.data.cpu()
-                    continue
-                master = entry[1]
-                if key[1] not in _CALIBRATORS or entry[2] != tensor._version:
-                    if master.shape != tensor.shape or master.dtype != tensor.dtype:
-                        tensor.data = tensor.data.cpu()
+        try:
+            with _offload_buffer_persistence(module, hook):
+                output = post_forward(module, output)
+            if hook.offload and not aborted:
+                for key, tensor, _ in _quantizer_tensors(module):
+                    # meta: a hook that places submodules offloaded it already.
+                    if tensor.device.type in ("cpu", "meta"):
                         continue
-                    # Into the existing master: a new CPU tensor costs 8x as much in page faults.
-                    master.copy_(tensor.data)
-                tensor.data = master
-            for quantizer in _own_quantizers(module):
-                quantizer._quantizer_cache = None
-        return output
+                    entry = onloaded.get(key)
+                    if entry is None or entry[0] is not tensor:
+                        if entry is not None:
+                            entry[0].data = entry[1]
+                        tensor.data = tensor.data.cpu()
+                        onloaded.pop(key, None)
+                        continue
+                    master = entry[1]
+                    if key[1] not in _CALIBRATORS or entry[2] != tensor._version:
+                        if master.shape != tensor.shape or master.dtype != tensor.dtype:
+                            tensor.data = tensor.data.cpu()
+                            onloaded.pop(key, None)
+                            continue
+                        # Into the existing master: a new CPU tensor costs 8x as much in page faults.
+                        master.copy_(tensor.data)
+                    tensor.data = master
+                    onloaded.pop(key, None)
+                for key, (tensor, master, _, registry) in onloaded.items():
+                    if registry.get(key[-1]) is not tensor:
+                        tensor.data = master
+                onloaded.clear()
+                for quantizer in _own_quantizers(module):
+                    quantizer._quantizer_cache = None
+            return output
+        except BaseException as exc:
+            if hook.offload:
+                try:
+                    abort_carried(module)
+                except BaseException as cleanup_error:
+                    exc.add_note(
+                        f"Carried quantizer cleanup failed: {type(cleanup_error).__name__}"
+                    )
+            raise
 
     hook.pre_forward, hook.post_forward = carrying_pre_forward, carrying_post_forward
+    hook._modelopt_abort_carried_quantizers = abort_carried
     hook._modelopt_carries_quantizers = True
 
 
 @contextmanager
-def weight_access_and_writeback_context(module, writeback: bool = True):
-    """Context manager for weight access and writeback for modules managed by accelerate.
+def weight_access_and_writeback_context(
+    module, writeback: bool = True, *, root_model=None, names: "ModuleNames | None" = None
+):
+    """Materialize offloaded owners, including descendants of composite modules.
 
-    Handles CPU-offloaded and disk-offloaded models. Iterates over the module and all
-    its descendants, materializing weights from any offload hook found. If ``writeback``
-    is True, writes materialized tensors back on exit. ``pre_forward`` is skipped on
-    modules whose weights are already
-    materialized (not on meta) to avoid overwriting them with stale CPU copies.
+    On failure, restore backing maps and pre-window registrations and skip writeback.
+    Callers restore in-place or already-published values from their own backups.
+    The logical root identifies suspended sibling owners of shared descendants.
+    Reusable ``names`` must index that same root and be rebuilt after topology changes.
     """
-    assert hasattr(module, "_hf_hook")
+    assert any(hasattr(child, "_hf_hook") for child in module.modules())
 
     materialized: list[tuple[torch.nn.Module, AlignDevicesHook, bool]] = []
     for mod in module.modules():
         if not hasattr(mod, "_hf_hook"):
             continue
-        hook = _get_offload_hook(mod._hf_hook)
-        if hook is None:
+        pending = [mod._hf_hook]
+        hooks = []
+        while pending:
+            candidate = pending.pop()
+            if isinstance(candidate, SequentialHook):
+                pending.extend(reversed(candidate.hooks))
+            elif (hook := _get_offload_hook(candidate, include_suspended=True)) is not None:
+                hooks.append(hook)
+        if not hooks:
             continue
-        # The shared detector also serves export preflight; writeback still needs a backing map.
+        if len(hooks) > 1:
+            raise ValueError("Weight access does not support multiple offload hooks on one owner")
+        materialized.append((mod, hooks[0], False))
+
+    for _, hook, _ in materialized:
+        if writeback and hook.offload:
+            _resident_weights_map(_weights_map_and_prefix(hook)[0])
         assert len(hook.weights_map) > 0
-        # Only call pre_forward if weights need materializing; already-materialized
-        # weights would be overwritten with stale CPU state_dict values.
-        needs_materialize = any(p.device.type == "meta" for p in mod.parameters())
-        if needs_materialize or (hook.offload_buffers and hook.place_submodules):
-            _carry_quantizers_with_offload(hook)
-        if needs_materialize:
-            hook.pre_forward(mod)
-        hook.offload = False
-        materialized.append((mod, hook, needs_materialize))
+
+    def registration_slots(owner, recurse, include_buffers=True, *, include_modules=False):
+        slots: set[tuple[str, int, str | None]] = set()
+        for child in owner.modules() if recurse else (owner,):
+            if include_modules:
+                slots.add(("module", id(child), None))
+            for name, tensor in chain(
+                child._parameters.items(), child._buffers.items() if include_buffers else ()
+            ):
+                if tensor is not None and name not in child._non_persistent_buffers_set:
+                    slots.add(("registration", id(child), name))
+                    slots.add(("tensor", id(tensor), None))
+        return slots
+
+    def backing_slots(owner, hook):
+        dataset, prefix = _weights_map_and_prefix(hook)
+        try:
+            mapping = _resident_weights_map(dataset)
+        except ValueError:
+            # Opaque maps are admitted only for reads, which cannot publish their entries.
+            return set()
+        return {
+            ("backing", id(mapping), prefix + name) for name, _ in _managed_tensors(owner, True)
+        }
+
+    guarded = [
+        (mod, hook)
+        for mod, hook, _ in materialized
+        if hook.offload and (hook.place_submodules or writeback)
+    ]
+    suspended = set()
+    if guarded:
+        scope = module if root_model is None else root_model
+        owners = scope.modules() if names is None else names.name_to_module.values()
+        for owner in owners:
+            candidate = getattr(owner, "_hf_hook", None)
+            if isinstance(candidate, AlignDevicesHook):
+                # Native hooks dominate calibration; avoid a generator per inactive owner.
+                if (
+                    candidate.offload
+                    or candidate.weights_map is None
+                    or not hasattr(candidate, "original_devices")
+                ):
+                    continue
+                hooks = (candidate,)
+            elif isinstance(candidate, SequentialHook):
+                hooks = tuple(
+                    hook
+                    for hook in _iter_accelerate_offload_hooks(candidate, include_suspended=True)
+                    if not hook.offload
+                )
+                if not hooks:
+                    continue
+            else:
+                continue
+            suspended.update(registration_slots(owner, True, include_modules=True))
+            for hook in hooks:
+                suspended.update(backing_slots(owner, hook))
+
+    def refuse_overlap():
+        if not suspended:
+            return
+        for mod, hook in guarded:
+            # Publication owns new slots too, including distinct owners sharing a map/key.
+            touched = registration_slots(
+                mod,
+                writeback or hook.place_submodules,
+                writeback or hook.offload_buffers,
+                include_modules=writeback,
+            )
+            if writeback:
+                touched.update(backing_slots(mod, hook))
+            if touched & suspended:
+                raise ValueError("Offload access would replace or publish an active descendant")
+
+    refuse_overlap()
+
+    materialized = [
+        (mod, hook, hook.offload and _needs_materialize(mod, hook)) for mod, hook, _ in materialized
+    ]
+
+    entered = []
+    ready = False
+    error = None
+    propagating = False
+    journal = []
+    registrations = [
+        (
+            mod,
+            mod._parameters,
+            mod._parameters.copy(),
+            mod._buffers,
+            mod._buffers.copy(),
+            mod._non_persistent_buffers_set,
+            mod._non_persistent_buffers_set.copy(),
+        )
+        for mod in module.modules()
+    ]
+    originals = {
+        id(tensor): (tensor, tensor.data)
+        for _, _, parameters, _, buffers, _, _ in registrations
+        for tensor in chain(parameters.values(), buffers.values())
+        # Unmanaged lazy children may initialize in the body; replaying empty storage corrupts them.
+        if tensor is not None and not torch.nn.parameter.is_lazy(tensor)
+    }
+    ties = {
+        id(hook.tied_params_map): (
+            hook.tied_params_map,
+            {pointer: values.copy() for pointer, values in hook.tied_params_map.items()},
+        )
+        for _, hook, _ in materialized
+        if hook.tied_params_map is not None
+    }
+
+    def restore():
+        rollback_error = None
+
+        def attempt(action, *args):
+            nonlocal rollback_error
+            try:
+                action(*args)
+            except BaseException as exc:
+                if rollback_error is None:
+                    rollback_error = exc
+                else:
+                    rollback_error.add_note(f"Accelerate weight-access rollback failed: {exc!r}")
+
+        for weights_map, key, original in reversed(journal):
+            if original is None:
+                attempt(weights_map.pop, key, None)
+            else:
+                attempt(weights_map.__setitem__, key, original)
+        with torch.no_grad():
+            for tensor, data in originals.values():
+                attempt(setattr, tensor, "data", data)
+        for (
+            mod,
+            registry,
+            parameters,
+            buffer_registry,
+            buffers,
+            nonpersistent,
+            exclusions,
+        ) in registrations:
+            # Bypass custom setters while restoring the original registry and its metadata.
+            for target, values in ((registry, parameters), (buffer_registry, buffers)):
+                for name in values:
+                    mod.__dict__.pop(name, None)
+                if isinstance(target, OrderedDict):
+                    OrderedDict.clear(target)
+                    for name, value in values.items():
+                        OrderedDict.__setitem__(target, name, value)
+                else:
+                    dict.clear(target)
+                    dict.update(target, values)
+            mod._parameters = registry
+            mod._buffers = buffer_registry
+            set.clear(nonpersistent)
+            set.update(nonpersistent, exclusions)
+            mod._non_persistent_buffers_set = nonpersistent
+        for mapping, values in ties.values():
+            mapping.clear()
+            mapping.update({pointer: entries.copy() for pointer, entries in values.items()})
+        if rollback_error is not None:
+            raise rollback_error
 
     try:
+        for mod, hook, needs_materialize in materialized:
+            if not hook.offload:
+                continue
+            if needs_materialize or (hook.offload_buffers and hook.place_submodules):
+                _carry_quantizers_with_offload(hook)
+            # An enclosing hook may already have loaded this owner's parameters.
+            loads = _needs_materialize(mod, hook)
+            # pre_forward can fail after loading only part of this owner's tensors.
+            entered.append((mod, hook, loads))
+            if loads:
+                hook.pre_forward(mod)
+            hook.offload = False
+        ready = True
         yield
+        if writeback:
+            # Buffer registration in the body must not shadow another live publication slot.
+            refuse_overlap()
+    except BaseException as exc:
+        error = exc
+        propagating = True
+        raise
     finally:
-        for mod, hook, was_materialized in materialized:
+        if ready and writeback and error is None:
+            # Publish every backing slot before a nested hook can replace shared tensors by meta.
+            for mod, hook, _ in reversed(entered):
+                try:
+                    _writeback_params_to_weights_map(mod, hook, journal)
+                except BaseException as exc:
+                    if error is None:
+                        error = exc
+                    else:
+                        error.add_note(f"Accelerate weight-access cleanup failed: {exc!r}")
+        for mod, hook, was_materialized in reversed(entered):
             hook.offload = True
-            if writeback:
-                _writeback_params_to_weights_map(mod, hook)
-            if was_materialized:
-                hook.post_forward(mod, None)
+            try:
+                if was_materialized:
+                    if error is not None and hasattr(hook, "_modelopt_abort_carried_quantizers"):
+                        hook._modelopt_abort_carried_quantizers(mod)
+                    hook.post_forward(mod, None)
+            except BaseException as exc:
+                if error is None:
+                    error = exc
+                else:
+                    error.add_note(f"Accelerate weight-access cleanup failed: {exc!r}")
+        if error is not None:
+            try:
+                restore()
+            except BaseException as exc:
+                error.add_note(f"Accelerate weight-access rollback failed: {exc!r}")
+        if error is not None and not propagating:
+            raise error
 
 
 @contextmanager
