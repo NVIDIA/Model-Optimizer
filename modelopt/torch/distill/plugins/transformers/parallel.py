@@ -13,12 +13,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Validate native tensor-parallel geometry before placing quantizer fields."""
+"""Validate native tensor-parallel geometry before placing quantizer fields.
+
+Validation probes sharding on meta tensors and checks quantizer field geometry from metadata.
+An unpacked pinned weight is additionally decoded once, so a stale pin is refused before
+any parameter changes.
+"""
 
 import copy
 
 import torch
-from torch.distributed.tensor import DTensor, Replicate
+from torch.distributed.tensor import DTensor
 
 from modelopt.torch.quantization.nn import SequentialQuantizer, TensorQuantizer
 from modelopt.torch.quantization.qtensor import QTensorWrapper
@@ -37,25 +42,33 @@ from ..._bypass_parallel import (
     validate_tp_quantizer_aliases,
     validate_tp_replicated_inputs,
 )
+from .bypass import _require_transformers
 
 __all__ = []
 
 
 def _validate_axis_order(mesh):
+    if mesh.ndim != 1:
+        raise ValueError("Native HF TP requires a one-dimensional TP mesh")
     if _size(mesh) > 1 and mesh.get_coordinate()[0] != torch.distributed.get_rank(mesh.get_group()):
         raise ValueError("Native mesh coordinates must match process-group rank order")
 
 
-def apply_hf_tensor_parallelism(model, mesh, plan=None):
-    """Apply the exact stable-5.23 native TP interface."""
+def apply_hf_tensor_parallelism(model, mesh, plan):
+    """Apply the exact plan returned by :func:`validate_hf_tensor_parallelism`."""
+    _require_transformers()
     from transformers.distributed.tensor_parallel import apply_tensor_parallelism
 
-    plan = model._expand_parallel_plan(model.tp_plan) if plan is None else plan
     return apply_tensor_parallelism(model, mesh, plan)
 
 
 def validate_hf_tensor_parallelism(model, mesh, plan=None):
-    """Validate resolved HF physical ownership before packed staging or native hooks."""
+    """Validate and return the resolved HF plan before packed staging or native hooks.
+
+    Without ``plan``, this resolves ``model.tp_plan`` with any ``distributed_config.tp_plan``
+    override. Apply only the returned plan.
+    """
+    _require_transformers()
     from transformers.distributed.tensor_parallel import ALL_PARALLEL_STYLES
 
     _validate_axis_order(mesh)
@@ -76,14 +89,19 @@ def validate_hf_tensor_parallelism(model, mesh, plan=None):
                     raise ValueError(f"Unknown TP override {rule!r}")
         plan = model._expand_parallel_plan(rules)
     parameters = dict(model.named_parameters(remove_duplicate=False))
+    try:
+        # HF applies entries in order and would mutate earlier parameters before a bad style.
+        styles = {name: ALL_PARALLEL_STYLES[style] for name, style in plan.items()}
+    except KeyError as exc:
+        raise ValueError(f"Unknown native HF TP style {exc}") from None
     aliases, placed_inputs = {}, set()
-    for full, style in plan.items():
+    for full in plan:
         if full in parameters:
             owner, _, name = full.rpartition(".")
             _validate_parameter_geometry(
                 modules[owner],
                 name,
-                ALL_PARALLEL_STYLES[style],
+                styles[full],
                 mesh,
                 full,
                 aliases,
@@ -101,6 +119,16 @@ def validate_hf_tensor_parallelism(model, mesh, plan=None):
                 for parameter, _ in modules[name].named_parameters(recurse=False)
             ]
             if (expanded or owned_parameters) and all(key in plan for key in owned_parameters):
+                for key in owned_parameters:
+                    # The forward hook assumes its own parameter layout; compare layouts, not names.
+                    slot = key.rpartition(".")[2]
+                    hooked = _probe_placement(modules[name], slot, styles[name], mesh, key)
+                    if hooked is not None and hooked != _probe_placement(
+                        modules[name], slot, styles[key], mesh, key
+                    ):
+                        raise ValueError(
+                            f"Native HF TP forward style for {name!r} disagrees with {key!r}."
+                        )
                 continue
         raise ValueError(
             f"Native HF TP requires expanded parameter-key plans; unsupported key {name!r}."
@@ -138,6 +166,35 @@ def _validate_hf_plan_aliases(model, plan, modules, parameters, *, rules=None):
                 raise ValueError(f"Native HF TP cannot split tied parameter alias {name!r}.")
 
 
+def _logical_parameter(module, name):
+    parameter = module._parameters[name]
+    native = parameter.get_qtensor() if isinstance(parameter, QTensorWrapper) else None
+    if native is not None:
+        from modelopt.torch.quantization.repair_partition import _NATIVE_TP_CODECS
+
+        if type(native) not in _NATIVE_TP_CODECS:
+            raise ValueError("This packed codec needs its own native TP partitioner")
+        return parameter, native, native.metadata["shape"], native.metadata["dtype"]
+    return parameter, None, parameter.shape, parameter.dtype
+
+
+@torch.inference_mode(False)
+def _probe_placement(module, name, style, mesh, full_name):
+    """Shard a meta copy of one logical parameter; ``None`` means the style keeps it local."""
+    _, _, shape, dtype = _logical_parameter(module, name)
+    probe = copy.copy(module)
+    probe._parameters = dict(module._parameters)
+    probe._buffers = dict(module._buffers)
+    probe._modules = dict(module._modules)
+    probe._parameters[name] = torch.nn.Parameter(
+        torch.empty(shape, dtype=dtype, device="meta"), requires_grad=False
+    )
+    style.validate_param(probe, name, mesh, parameter_name=full_name)
+    style.shard_param(probe, name, mesh)
+    sharded = probe._parameters[name]
+    return sharded.placements[0] if isinstance(sharded, DTensor) else None
+
+
 @torch.inference_mode(False)
 def _validate_parameter_geometry(
     module,
@@ -149,45 +206,11 @@ def _validate_parameter_geometry(
     *,
     allow_expert_axis=False,
     placed_inputs=None,
-    check_installed=False,
 ):
-    """Resolve the installed HF style on a storage-free logical parameter."""
-    parameter = module._parameters[name]
-    native = parameter.get_qtensor() if isinstance(parameter, QTensorWrapper) else None
-    if native is not None:
-        from modelopt.torch.quantization.repair_partition import _NATIVE_TP_CODECS
-
-        if type(native) not in _NATIVE_TP_CODECS:
-            raise ValueError("This packed codec needs its own native TP partitioner")
-    shape = native.metadata["shape"] if native is not None else parameter.shape
-    dtype = native.metadata["dtype"] if native is not None else parameter.dtype
-    probe = copy.copy(module)
-    probe._parameters = dict(module._parameters)
-    probe._buffers = dict(module._buffers)
-    probe._modules = dict(module._modules)
-    probe._parameters[name] = torch.nn.Parameter(
-        torch.empty(shape, dtype=dtype, device="meta"), requires_grad=False
-    )
-    style.validate_param(probe, name, mesh, parameter_name=full_name)
-    style.shard_param(probe, name, mesh)
-    sharded = probe._parameters[name]
-    if check_installed:
-        expected = sharded.placements[0] if isinstance(sharded, DTensor) else Replicate()
-        actual = Replicate()
-        if isinstance(parameter, DTensor):
-            axis = mesh.mesh_dim_names[0]
-            if axis in (parameter.device_mesh.mesh_dim_names or ()):
-                installed_mesh = parameter.device_mesh[axis]
-                _validate_axis_order(installed_mesh)
-                actual = parameter.placements[parameter.device_mesh.mesh_dim_names.index(axis)]
-                if not torch.equal(installed_mesh.mesh, mesh.mesh):
-                    raise ValueError("Adopted parameter mesh differs from its resolved plan")
-        if actual != expected:
-            raise ValueError(
-                f"Resolved plan disagrees with installed TP/EP placement for {full_name}"
-            )
-        return
-    if not isinstance(sharded, DTensor):
+    """Resolve the HF style's placement and validate quantizer fields before mutation."""
+    parameter, native, shape, _ = _logical_parameter(module, name)
+    placement = _probe_placement(module, name, style, mesh, full_name)
+    if placement is None:
         return
     bindings = {
         weight: (quantizers, inputs)
@@ -195,9 +218,7 @@ def _validate_parameter_geometry(
     }
     if name not in bindings:
         return
-    view = native_tp_weight_view(
-        name, shape, sharded.placements[0], mesh, allow_expert_axis=allow_expert_axis
-    )
+    view = native_tp_weight_view(name, shape, placement, mesh, allow_expert_axis=allow_expert_axis)
     if view is None:
         return
     validate_tp_output_quantizer(
@@ -236,6 +257,7 @@ def _validate_parameter_geometry(
                 source = parameter[index] if parameter.ndim == 3 and name != "weight" else parameter
                 if get_pinned_native_weight(quantizer, source) is None:
                     raise ValueError("Pinned native source changed before partitioning.")
+                # Prove the local pin round-trips now; placement decodes it again after sharding.
                 native_weight_partition(quantizer, view, view.select(source))
             if aliases is not None:
                 validate_tp_quantizer_aliases(quantizer, view, aliases, packed=native is not None)

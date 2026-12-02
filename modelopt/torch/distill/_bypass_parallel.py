@@ -65,6 +65,20 @@ class BypassMeshContext:
     tp_quantizer_layouts: dict = field(default_factory=dict)
     parallel_metadata: dict = field(default_factory=dict)
 
+    def __post_init__(self):
+        # Flattening creates process groups with every world rank, so construct the context
+        # on all ranks. Later model-subset agreement must not create groups.
+        mesh = self.device_mesh
+        if (
+            self.process_group is None
+            and mesh is not None
+            and mesh.ndim > 1
+            and dist.is_initialized()
+            and mesh.size() != dist.get_world_size()
+        ):
+            name = "modelopt_bypass_model_" + "_".join(mesh.mesh_dim_names)
+            self.process_group = mesh._flatten(name).get_group()
+
     @property
     def dp_size(self):
         """Number of unique sample lanes, independent of overlapping expert ownership."""
@@ -75,11 +89,7 @@ def _model_group(context):
     if context.process_group is not None:
         return context.process_group
     mesh = context.device_mesh
-    if mesh.size() == dist.get_world_size():
-        return None
-    if mesh.ndim == 1:
-        return mesh.get_group()
-    return mesh._flatten("modelopt_bypass_model_" + "_".join(mesh.mesh_dim_names)).get_group()
+    return None if mesh.size() == dist.get_world_size() else mesh.get_group()
 
 
 def _all_rank_values(context, value):
@@ -236,18 +246,31 @@ def plan_tp_input_quantizer_fields(quantizer, view, aliases, *, metadata_only=Fa
 
 
 def validate_tp_replicated_inputs(model, placed_inputs, aliases, *, metadata_only=False):
-    """Register independent unplaced input consumers without inventing a physical shard."""
+    """Register unplaced consumers without inventing a physical shard."""
     for module in model.modules():
         output = getattr(module, "output_quantizer", None)
         if output is not None:
             plan_tp_input_quantizer_fields(output, None, aliases, metadata_only=metadata_only)
-        for _, _, input_name in quantized_weight_bindings(module):
-            if (id(module), input_name) not in placed_inputs:
-                plan_tp_input_quantizer_fields(
-                    getattr(module, input_name, None), None, aliases, metadata_only=metadata_only
-                )
+        for _, quantizers_name, input_name in quantized_weight_bindings(module):
+            if (id(module), input_name) in placed_inputs:
+                continue
+            plan_tp_input_quantizer_fields(
+                getattr(module, input_name, None), None, aliases, metadata_only=metadata_only
+            )
+            # Unsharded weights keep their full fields, so shared quantizers cannot be sliced.
+            container = getattr(module, quantizers_name, None)
+            for member in () if container is None else container.modules():
+                if isinstance(member, TensorQuantizer):
+                    fields = {
+                        name: value
+                        for name, value in {**member._buffers, **member._parameters}.items()
+                        if isinstance(value, torch.Tensor)
+                    }
+                    _share_tp_quantizer_fields(member, None, fields, aliases)
 
 
+@torch.inference_mode(False)
+@torch.no_grad()
 def _tp_quantizer_layouts(model):
     """Plan each physical weight's native fields from its actual Torch placement."""
     plans, aliases, placed_inputs = [], {}, set()
@@ -285,7 +308,7 @@ def _tp_quantizer_layouts(model):
                     for member in output.modules()
                     if isinstance(member, TensorQuantizer)
                     and member.is_static_block_quant
-                    and getattr(member, "_original_shape", (None,))[-1] == view.shape[0]
+                    and (getattr(member, "_original_shape", None) or (None,))[-1] == view.shape[0]
                 )
             local = None
             members = (
@@ -326,17 +349,18 @@ def _tp_quantizer_layouts(model):
                 and input_quantizer.is_static_block_quant
                 and view.dim == 1
                 and view.size > 1
-                and getattr(input_quantizer, "_original_shape", (None,))[-1] == view.shape[-1]
+                and (getattr(input_quantizer, "_original_shape", None) or (None,))[-1]
+                == view.shape[-1]
             )
             if fields or reset:
                 assert isinstance(input_quantizer, TensorQuantizer)
-                plans.append(
-                    (input_quantizer, fields, {}, bool(input_quantizer.is_static_block_quant))
-                )
+                plans.append((input_quantizer, fields, {}, reset))
     validate_tp_replicated_inputs(model, placed_inputs, aliases)
     return plans
 
 
+@torch.inference_mode(False)
+@torch.no_grad()
 def prepare_quantizer_partitions(model, context):
     """Validate every field plan collectively before applying any native field changes."""
     plans, error = [], None
