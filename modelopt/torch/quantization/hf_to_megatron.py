@@ -13,203 +13,161 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Translate a transformers-targeted ``quant_cfg`` to Megatron-Core module names.
+"""Translate a transformers-targeted ``quant_cfg`` to Megatron-Core quantizer names.
 
 Recipes name transformers modules (``q_proj``, ``gate_proj``, ``lm_head``) while Megatron-Core
-renames and fuses them (``linear_qkv``, ``linear_fc1``, ``output_layer``). Megatron-Bridge's mapping
-registry records that relation per architecture: :func:`module_mappings_from_registry` reads it and
-:func:`translate_quant_cfg_to_megatron` applies it to a ``quant_cfg``. This module does not import
-Megatron-Bridge; ``modelopt.torch.utils.plugins.mbridge.module_mappings_from_bridge`` is the entry
-point that takes a bridge.
+renames and fuses them (``linear_qkv``, ``linear_fc1``, ``output_layer``). Megatron-Bridge converts
+each Megatron weight from known transformers parameters: :func:`quantizer_counterparts` turns those
+pairs into pairs of quantizers and :func:`translate_quant_cfg_to_megatron` applies them to a
+``quant_cfg``. This module does not import Megatron-Bridge;
+``modelopt.torch.utils.plugins.mbridge.weight_counterparts_from_bridge`` reads the pairs of a model
+off its bridge.
 """
 
 import fnmatch
+import functools
 import itertools
 import re
 from collections import defaultdict
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from .config import QuantizerCfgEntry, RawQuantizeQuantCfgType, normalize_quant_cfg_list
+from .conversion import _normalize_fused_experts_quantizer_name
 
-__all__ = ["ModuleMapping", "module_mappings_from_registry", "translate_quant_cfg_to_megatron"]
+__all__ = [
+    "WeightCounterpart",
+    "quantizer_counterparts",
+    "translate_quant_cfg_to_megatron",
+    "unpaired_quantizers",
+]
 
-_LINEAR_SUFFIXES = ("weight_quantizer", "input_quantizer", "output_quantizer")
 _KV_SUFFIXES = ("q_bmm_quantizer", "k_bmm_quantizer", "v_bmm_quantizer")
-# Wildcards other than the layer index stand for experts. They are enumerated over a spread of one,
-# two and three digit indices, so a glob that picks experts by position selects some of them but
-# not all; ``_expert_indices`` adds the numbers a glob names experts with.
-_EXPERT_INDICES = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 99, 100, 255, 1000)
-_NUMBER_SPELLING = re.compile(r"(?:\d|\[[^\]]+\]|\?)+")
-# Only the language-model decoder's layer index is enumerated; modules indexed by another layer
-# container (vision towers, MTP layers) are left to the original entries.
-_DECODER_LAYERS = re.compile(r"^(?:language_model\.)?decoder\.layers\.\*")
+_GATED_DELTA_NET_SUFFIXES = ("gdn_state_quantizer", "gdn_w_quantizer")
+# A grouped experts module keeps the weight of its local expert ``k`` as ``weight<k>``.
+_GROUPED_WEIGHT = re.compile(r"\.weight(\d+)$")
 # The Megatron export splits GatedDeltaNet's fused ``in_proj`` and writes ``in_proj_a`` and
 # ``in_proj_b`` unquantized whatever the fused quantizer does (``_gated_delta_net_slicing``). Recipes
 # exclude them while quantizing the other pieces, so the fused quantizer follows the other pieces.
-_UNQUANTIZED_ON_EXPORT = re.compile(r"\.in_proj_[ab]$")
+_UNQUANTIZED_ON_EXPORT = re.compile(r"\.in_proj_[ab]\.weight$")
+# A layer or expert index: a whole dotted segment of digits.
+_INDEX = re.compile(r"(?<=\.)\d+(?=\.|$)")
 
 
 @dataclass(frozen=True)
-class ModuleMapping:
-    """A Megatron module template and the transformers modules fused into it.
+class WeightCounterpart:
+    """A Megatron weight and the transformers parameters it is converted from.
 
-    ``*`` stands for an index and the first one is the decoder layer index. With ``hf_params`` the
-    transformers names are fused parameters (``experts.gate_up_proj``) rather than modules.
+    ``megatron`` names the weight in the model being quantized (this rank's layers and experts),
+    ``hf`` the transformers parameters with their global numbering (``...q_proj.weight``, or a fused
+    one such as ``...experts.gate_up_proj``) and ``expert`` the global index of its expert, if any.
     """
 
     megatron: str
     hf: tuple[str, ...]
-    hf_params: bool = False
-    suffixes: tuple[str, ...] = _LINEAR_SUFFIXES
+    expert: int | None = None
 
 
-def _strip_weight(param: str) -> str | None:
-    """Return the module of a ``<module>.weight`` (or grouped ``.weight*``) name, else None."""
-    for suffix in (".weight", ".weight*"):
-        if param.endswith(suffix):
-            return param.removesuffix(suffix)
-    return None
+def quantizer_counterparts(weights: Iterable[WeightCounterpart]) -> dict[str, tuple[str, ...]]:
+    """Pair the quantizers of the modules owning ``weights`` with the transformers ones they stand for.
 
-
-def module_mappings_from_registry(registry: Any) -> list[ModuleMapping]:
-    """Read the module-level mappings off a Megatron-Bridge ``MegatronMappingRegistry``.
-
-    Only ``registry.mappings`` is read (each item's ``megatron_param`` and ``hf_param``), so any
-    object of that shape works. Mappings that are not module weights, or that are indexed by a
-    layer container other than the language-model decoder's (e.g. nested MTP layers), are skipped.
-    Each attention ``linear_qkv`` also yields its ``core_attention``, which hosts the KV-cache
-    quantizers of the transformers attention module.
+    A module's ``weight`` pairs its weight, input and output quantizers. The weight of a grouped
+    experts module's local expert ``k`` (``weight<k>``) pairs ``weight_quantizer.<k>``, and the
+    module's input and output quantizers stand for those of all its experts. Megatron keeps an
+    attention's KV-cache quantizers on its ``core_attention``, transformers on the module owning
+    ``o_proj``; a GatedDeltaNet's state quantizers sit on the module owning its fused ``in_proj``.
     """
-    mappings: dict[ModuleMapping, None] = {}
-    for mapping in registry.mappings:
-        hf_names = mapping.hf_param
-        hf_names = tuple(hf_names.values()) if isinstance(hf_names, dict) else (hf_names,)
-        megatron = _strip_weight(mapping.megatron_param)
-        modules = [_strip_weight(name) for name in hf_names]
-        hf = tuple(name if module is None else module for name, module in zip(hf_names, modules))
-        if megatron is None or any("**" in name for name in (megatron, *hf)):
-            continue
-        if megatron.count("*") and not _DECODER_LAYERS.match(megatron):
-            continue
-        mappings[ModuleMapping(megatron, hf, hf_params=None in modules)] = None
-        if megatron.endswith(".self_attention.linear_qkv"):
-            attention = ModuleMapping(
-                megatron.removesuffix(".linear_qkv") + ".core_attention",
-                (hf[0].rpartition(".")[0],),
-                suffixes=_KV_SUFFIXES,
-            )
-            mappings[attention] = None
-    return list(mappings)
-
-
-@dataclass(frozen=True)
-class _Quantizer:
-    """A Megatron quantizer and the transformers quantizers it stands for."""
-
-    name: str
-    mapping: ModuleMapping
-    suffix: str
-    layer: int | None  # local layer index
-    experts: tuple[int, ...]
-    hf: tuple[str, ...]
-
-
-def _fill(template: str, indices: Sequence[int]) -> str:
-    for index in indices:
-        template = template.replace("*", str(index), 1)
-    return template
-
-
-def _numbers_named_by(glob: str) -> set[int]:
-    """The numbers a glob spells; of a character class or ``?`` (``[34][56]``) the first and last."""
-    numbers: set[int] = set()
-    for spelling in _NUMBER_SPELLING.findall(glob):
-        if spelling.isdigit():
-            numbers.add(int(spelling))
+    pairs: dict[str, dict[str, None]] = defaultdict(dict)
+    for weight in weights:
+        grouped = _GROUPED_WEIGHT.search(weight.megatron)
+        if grouped:
+            module = weight.megatron[: grouped.start()]
+            weight_quantizer = f"{module}.weight_quantizer.{grouped[1]}"
+        elif weight.megatron.endswith(".weight"):
+            module = weight.megatron.removesuffix(".weight")
+            weight_quantizer = f"{module}.weight_quantizer"
         else:
-            spelled = [n for n in range(10_000) if fnmatch.fnmatchcase(str(n), spelling)]
-            numbers.update(spelled[:1] + spelled[-1:])
-    return numbers
-
-
-def _expert_indices(entries: Sequence[QuantizerCfgEntry]) -> list[int]:
-    """The expert indices to enumerate: the usual spread plus the numbers globs name experts with."""
-    named: set[int] = set()
-    for entry in entries:
-        if entry.get("parent_class") is None and "expert" in entry["quantizer_name"]:
-            named |= _numbers_named_by(entry["quantizer_name"])
-    return sorted({*_EXPERT_INDICES, *named})
-
-
-def _instances(
-    mapping: ModuleMapping, layer_indices: Sequence[int], experts: Sequence[int]
-) -> Iterator[tuple[int | None, tuple[int, ...], tuple[int, ...]]]:
-    """Yield the (local layer, expert indices, transformers indices) of a mapping's modules."""
-    wildcards = mapping.megatron.count("*")
-    if not wildcards:
-        yield None, (), ()
-        return
-    for local in range(len(layer_indices)):
-        for expert in itertools.product(experts, repeat=wildcards - 1):
-            yield local, expert, (layer_indices[local], *expert)
-
-
-def _hf_quantizer_names(
-    mapping: ModuleMapping, indices: Sequence[int], suffix: str, experts: Sequence[int]
-) -> list[str]:
-    names = []
-    for hf in mapping.hf:
-        if len(mapping.hf) > 1 and _UNQUANTIZED_ON_EXPORT.search(hf):
             continue
-        wildcards = hf.count("*")
-        used = indices[:wildcards]  # a packed experts parameter has no expert index of its own
-        for extra in itertools.product(experts, repeat=wildcards - len(used)):
-            module = _fill(hf, (*used, *extra))
-            if not mapping.hf_params:
-                names.append(f"{module}.{suffix}")
-            elif suffix != "output_quantizer":  # a fused parameter has weight/input quantizers only
-                base, _, param = module.rpartition(".")
-                names.append(f"{base}.{param}_{suffix}")
-    return list(dict.fromkeys(names))
+        pairs[weight_quantizer].update(dict.fromkeys(_hf_quantizers(weight, "weight_quantizer")))
+        for suffix in ("input_quantizer", "output_quantizer"):
+            pairs[f"{module}.{suffix}"].update(dict.fromkeys(_hf_quantizers(weight, suffix)))
+        owners = {hf.removesuffix(".weight").rpartition(".")[0] for hf in weight.hf}
+        parent, _, child = module.rpartition(".")
+        if len(owners) != 1:
+            continue
+        (owner,) = owners
+        if child == "linear_proj" and parent.endswith("self_attention"):
+            for suffix in _KV_SUFFIXES:
+                pairs[f"{parent}.core_attention.{suffix}"][f"{owner}.{suffix}"] = None
+        elif child == "in_proj" and len(weight.hf) > 1:
+            for suffix in _GATED_DELTA_NET_SUFFIXES:
+                pairs[f"{parent}.{suffix}"][f"{owner}.{suffix}"] = None
+    return {name: tuple(hf) for name, hf in pairs.items() if hf}
 
 
-def _megatron_quantizers(
-    mappings: Sequence[ModuleMapping], layer_indices: Sequence[int], experts: Sequence[int]
-) -> list[_Quantizer]:
-    quantizers = []
-    for mapping in mappings:
-        for layer, expert, hf_indices in _instances(mapping, layer_indices, experts):
-            module = _fill(mapping.megatron, () if layer is None else (layer, *expert))
-            for suffix in mapping.suffixes:
-                hf = _hf_quantizer_names(mapping, hf_indices, suffix, experts)
-                if hf:
-                    quantizers.append(
-                        _Quantizer(f"{module}.{suffix}", mapping, suffix, layer, expert, tuple(hf))
-                    )
-    return quantizers
+def _hf_quantizers(weight: WeightCounterpart, suffix: str) -> list[str]:
+    """The transformers ``suffix`` quantizers of ``weight``'s transformers parameters."""
+    names = []
+    for hf in weight.hf:
+        if len(weight.hf) > 1 and _UNQUANTIZED_ON_EXPORT.search(hf):
+            continue
+        if hf.endswith(".weight"):
+            names.append(f"{hf.removesuffix('.weight')}.{suffix}")
+        elif suffix != "output_quantizer":  # a fused parameter has weight and input quantizers only
+            quantizer = f"{hf}_{suffix}"
+            # Fused experts keep one quantizer per expert, as ``<param>_weight_quantizers.<k>``.
+            names.append(quantizer if weight.expert is None else f"{quantizer}s.{weight.expert}")
+    return names
 
 
-def _matcher(entry: QuantizerCfgEntry) -> Callable[[str], Any] | None:
+def unpaired_quantizers(
+    quantizer_names: Iterable[str], counterparts: Mapping[str, Sequence[str]]
+) -> list[str]:
+    """The quantizers ``counterparts`` misses, e.g. those of a module no transformers weight maps to.
+
+    A quantizer counts as paired when it, its container or all it contains is.
+    """
+    paired = set(counterparts)
+    containers = {name.rpartition(".")[0] for name in counterparts}
+    return [
+        name
+        for name in quantizer_names
+        if name not in paired and name not in containers and name.rpartition(".")[0] not in paired
+    ]
+
+
+@functools.cache
+def _forms(name: str) -> tuple[str, ...]:
+    """The names ``set_quantizer_by_cfg`` matches a quantizer by: its own and, for a per-expert one, its list's."""
+    normalized = _normalize_fused_experts_quantizer_name(name)
+    return (name,) if normalized == name else (name, normalized)
+
+
+def _matcher(entry: QuantizerCfgEntry) -> Callable[[str], bool] | None:
     """Match like ``set_quantizer_by_cfg``; None for ``parent_class`` entries, which are class-based."""
     if entry.get("parent_class"):
         return None
-    return re.compile(fnmatch.translate(entry["quantizer_name"])).match
+    match = re.compile(fnmatch.translate(entry["quantizer_name"])).match
+
+    @functools.cache
+    def matches(name: str) -> bool:
+        return any(match(form) for form in _forms(name))
+
+    return matches
 
 
 def _resolve(
-    entries: Sequence[QuantizerCfgEntry], matchers: Sequence[Callable | None], names: Sequence[str]
+    actions: Sequence[tuple[bool, Any]], matchers: Sequence[Callable | None], names: Sequence[str]
 ) -> tuple[bool, Any] | None:
-    """The (enable, cfg) the entries leave a quantizer in, applied in order like ``set_quantizer_by_cfg``.
+    """The (enable, cfg) the entries' ``actions`` leave a quantizer in, applied in order.
 
-    An entry applies when it matches any of the quantizer's ``names``.
+    An entry applies, like in ``set_quantizer_by_cfg``, when it matches any of the ``names``.
     """
     state = None
-    for entry, match in zip(entries, matchers):
+    for (enable, cfg), match in zip(actions, matchers):
         if match is not None and any(match(name) for name in names):
-            cfg = entry["cfg"] if entry["cfg"] is not None else (state[1] if state else None)
-            state = (entry["enable"], cfg)
+            state = (enable, cfg if cfg is not None else (state[1] if state else None))
     return state
 
 
@@ -228,114 +186,159 @@ def _describe(state: tuple[bool, Any] | None) -> str:
     return f"enabled {[c.model_dump(exclude_unset=True) for c in cfgs]}"[:100]
 
 
-def _check_fused_consistency(
+def _check_pieces_alike(
     entries: Sequence[QuantizerCfgEntry],
     matchers: Sequence[Callable | None],
-    quantizers: Sequence[_Quantizer],
+    counterparts: Mapping[str, Sequence[str]],
 ) -> None:
-    """Raise if the entries leave the transformers pieces of a fused quantizer in different states.
+    """Raise if the entries leave the transformers pieces of one Megatron quantizer in different states.
 
     An entry that matches the Megatron name applies to every piece, so it can realign them.
     """
-    conflicts: dict[tuple[str, str], list[tuple[_Quantizer, list]]] = defaultdict(list)
-    for quantizer in quantizers:
-        if len(quantizer.hf) > 1:
-            states = [_resolve(entries, matchers, (name, quantizer.name)) for name in quantizer.hf]
+    actions = [(entry["enable"], entry["cfg"]) for entry in entries]
+    conflicts: dict[str, list[tuple[str, Sequence[str], list]]] = defaultdict(list)
+    for name, pieces in counterparts.items():
+        if len(pieces) > 1:
+            states = [_resolve(actions, matchers, (piece, name)) for piece in pieces]
             if not all(_alike(state, states[0]) for state in states[1:]):
-                conflicts[(quantizer.mapping.megatron, quantizer.suffix)].append(
-                    (quantizer, states)
-                )
+                conflicts[_INDEX.sub("*", name)].append((name, pieces, states))
     if not conflicts:
         return
     lines = []
-    for (template, suffix), found in conflicts.items():
-        quantizer, states = found[0]
+    for shape, found in conflicts.items():
+        name, pieces, states = found[0]
         by_state: dict[str, list[str]] = defaultdict(list)
-        for name, state in zip(quantizer.hf, states):
-            by_state[_describe(state)].append(name)
-        pieces = "".join(
+        for piece, state in zip(pieces, states):
+            by_state[_describe(state)].append(piece)
+        described = "".join(
             f"\n      {state}: {', '.join(names[:3])}"
             + (f" and {len(names) - 3} more" if len(names) > 3 else "")
             for state, names in by_state.items()
         )
-        lines.append(
-            f"  {template}.{suffix} ({len(found)} instance(s)), e.g. {quantizer.name}:{pieces}"
-        )
+        lines.append(f"  {shape} ({len(found)} instance(s)), e.g. {name}:{described}")
     raise ValueError(
-        "Megatron-Core fuses transformers modules that the quant_cfg configures differently, which "
-        "one fused quantizer cannot express. Configure the pieces alike, or exclude all of them:\n"
-        + "\n".join(lines)
+        "One Megatron-Core quantizer stands for transformers quantizers that the quant_cfg "
+        "configures differently, e.g. the q/k/v_proj Megatron fuses or the experts one grouped "
+        "quantizer serves. Configure the pieces alike, or exclude all of them:\n" + "\n".join(lines)
     )
 
 
-def _globs(missing: Sequence[_Quantizer], num_layers: int, experts: Sequence[int]) -> list[str]:
-    """Megatron globs selecting exactly ``missing``: a ``*`` for the layer when all layers are in."""
-    groups: dict[tuple[str, str], dict[int | None, set]] = defaultdict(lambda: defaultdict(set))
-    for quantizer in missing:
-        groups[(quantizer.mapping.megatron, quantizer.suffix)][quantizer.layer].add(
-            quantizer.experts
+class _Universe:
+    """The quantizers of the Megatron model, by shape: the name with each index as ``*``."""
+
+    def __init__(self, names: Iterable[str]):
+        self.shapes: dict[str, list[str]] = defaultdict(list)
+        for name in names:
+            self.shapes[_INDEX.sub("*", name)].append(name)
+        self._overlapping: dict[str, list[str]] = {}
+
+    def reaches_others(self, glob: str, shape: str, chosen: set[str]) -> bool:
+        """Whether ``glob``, written for ``shape``, also selects a quantizer outside ``chosen``.
+
+        A ``*`` spans dots, so a glob can reach quantizers of another shape. Whether it reaches a
+        shape does not depend on that shape's indices, so one name per shape tells.
+        """
+        if shape not in self._overlapping:
+            match = re.compile(fnmatch.translate(shape)).match
+            self._overlapping[shape] = [
+                other
+                for other, names in self.shapes.items()
+                if other != shape and any(match(form) for form in _forms(names[0]))
+            ]
+        match = re.compile(fnmatch.translate(glob)).match
+        return any(
+            name not in chosen and any(match(form) for form in _forms(name))
+            for other in self._overlapping[shape]
+            for name in self.shapes[other]
         )
+
+
+def _key(indices: Sequence[str], wild: Sequence[int]) -> tuple[str, ...]:
+    return tuple("*" if position in wild else index for position, index in enumerate(indices))
+
+
+def _fill(shape: str, indices: Sequence[str]) -> str:
+    head, *parts = shape.split("*")
+    return head + "".join(index + part for index, part in zip(indices, parts))
+
+
+def _globs(selected: Sequence[str], universe: _Universe) -> list[str]:
+    """Globs that select exactly ``selected`` among the quantizers of ``universe``.
+
+    Per shape, the fewest globs come from keeping just the indices that tell the selected
+    quantizers from the others: none when all of the shape are selected.
+    """
+    chosen = set(selected)
+    by_shape: dict[str, list[str]] = defaultdict(list)
+    for name in selected:
+        by_shape[_INDEX.sub("*", name)].append(name)
     globs = []
-    for (template, suffix), by_layer in groups.items():
-        every_expert = set(itertools.product(experts, repeat=max(template.count("*") - 1, 0)))
-        if any(selected != every_expert for selected in by_layer.values()):
-            raise ValueError(
-                f"A quant_cfg entry picks experts of {template} by index. Megatron-Core numbers "
-                "experts per rank, so select all experts or none."
-            )
-        layers = sorted(layer for layer in by_layer if layer is not None)
-        every_layer = None in by_layer or len(layers) == num_layers
-        modules = [template] if every_layer else [_fill(template, (layer,)) for layer in layers]
-        globs.extend(f"*{module}.{suffix}" for module in modules)
+    for shape, names in by_shape.items():
+        peers = universe.shapes[shape]
+        indices = {name: _INDEX.findall(name) for name in peers}
+        positions = range(shape.count("*"))
+        best: tuple[tuple[int, ...], set[tuple[str, ...]]] | None = None
+        for count in range(len(positions), -1, -1):
+            for wild in itertools.combinations(positions, count):
+                keys = {_key(indices[name], wild) for name in names}
+                if (best is None or len(keys) < len(best[1])) and all(
+                    peer in chosen for peer in peers if _key(indices[peer], wild) in keys
+                ):
+                    best = (wild, keys)
+            if best is not None and len(best[1]) == 1:
+                break
+        assert best is not None  # keeping every index selects each name alone
+        wild, keys = best
+        for key in sorted(keys):
+            glob = _fill(shape, key)
+            if universe.reaches_others(glob, shape, chosen):
+                globs.extend(name for name in names if _key(indices[name], wild) == key)
+            else:
+                globs.append(glob)
     return globs
 
 
 def translate_quant_cfg_to_megatron(
-    quant_cfg: RawQuantizeQuantCfgType,
-    mappings: Sequence[ModuleMapping],
-    layer_indices: Sequence[int],
+    quant_cfg: RawQuantizeQuantCfgType, counterparts: Mapping[str, Sequence[str]]
 ) -> list[QuantizerCfgEntry]:
-    """Translate a ``quant_cfg`` that names transformers modules to Megatron-Core module names.
+    """Translate a ``quant_cfg`` that names transformers modules to Megatron-Core quantizer names.
 
-    Every original entry is kept in place. After it come copies for the Megatron quantizers that
-    the entry selects through their transformers names but its own glob does not match, so
-    entries that already match, such as Megatron-spelled ones and ``parent_class`` ones, pass
-    through unchanged. Quantizers that no mapping covers (e.g. ``softmax_quantizer``) are matched
-    by the original glob only.
+    ``counterparts`` pairs each quantizer of the Megatron model with the transformers quantizers it
+    stands for (:func:`quantizer_counterparts`). Every original entry is kept in place. After it
+    come globs for the Megatron quantizers the entry selects through their transformers names but
+    not by its own glob, so entries that already match, such as Megatron-spelled ones and
+    ``parent_class`` ones, pass through unchanged. The globs select exactly those quantizers.
 
-    A fused Megatron quantizer, e.g. ``linear_qkv`` for ``q/k/v_proj``, has a single state, so the
-    entries must leave all its transformers pieces in the same state once all are applied (an entry
-    that matches the Megatron name applies to every piece, and disabled pieces are alike). The
-    exception is GatedDeltaNet's ``in_proj_a`` and ``in_proj_b``: the export writes them unquantized
-    anyway, so they are not pieces and entries that name only them have no effect.
-
-    A layer index in a glob (``*layers.7.*``) is a transformers (global) one and the copies follow
-    ``layer_indices`` accordingly, but the original entry still matches this rank's local indices,
-    so such globs are unreliable under pipeline parallelism. Experts cannot be picked by index.
+    A Megatron quantizer that stands for several transformers ones, e.g. ``linear_qkv``'s for
+    ``q/k/v_proj`` or a grouped experts module's input quantizer for its experts', has a single
+    state, so the entries must leave all its transformers pieces in the same state once all are
+    applied (an entry that matches the Megatron name applies to every piece, and disabled pieces are
+    alike). GatedDeltaNet's ``in_proj_a`` and ``in_proj_b`` are not pieces: the export writes them
+    unquantized anyway, so entries that name only them have no effect.
 
     Args:
         quant_cfg: The ``quant_cfg`` in any form :func:`normalize_quant_cfg_list` accepts.
-        mappings: The architecture's module mappings, e.g. from :func:`module_mappings_from_registry`.
-        layer_indices: The global decoder layer index of each of this rank's local layers, in order.
+        counterparts: Each Megatron quantizer and the transformers quantizers it stands for.
 
     Raises:
-        ValueError: If the entries leave the pieces of a fused module in different states, or pick
-            experts of an experts module by index.
+        ValueError: If the entries leave the pieces of one Megatron quantizer in different states.
     """
     entries = normalize_quant_cfg_list(quant_cfg)
     matchers = [_matcher(entry) for entry in entries]
-    experts = _expert_indices(entries)
-    quantizers = _megatron_quantizers(mappings, layer_indices, experts)
-    _check_fused_consistency(entries, matchers, quantizers)
+    _check_pieces_alike(entries, matchers, counterparts)
+    universe = _Universe(counterparts)
 
     translated = []
     for entry, match in zip(entries, matchers):
         translated.append(entry)
         if match is None:
             continue
-        missing = [q for q in quantizers if not match(q.name) and any(match(name) for name in q.hf)]
+        selected = [
+            name
+            for name, pieces in counterparts.items()
+            if not match(name) and any(match(piece) for piece in pieces)
+        ]
         translated.extend(
-            entry.model_copy(update={"quantizer_name": glob})
-            for glob in _globs(missing, len(layer_indices), experts)
+            entry.model_copy(update={"quantizer_name": glob}) for glob in _globs(selected, universe)
         )
     return translated

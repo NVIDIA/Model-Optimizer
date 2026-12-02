@@ -39,9 +39,8 @@
 # Rules are written for both Hugging Face (hf_ptq) and Megatron-Core (Megatron-Bridge) module
 # names. Where the two differ -- attention, lm_head and the MTP block -- both spellings are
 # listed; each is inert on the other framework's model. examples/megatron_bridge/quantize.py
-# translates the Hugging Face attention and lm_head rules, so their Megatron-Core spellings are not
-# needed there; they are kept for backward compatibility with flows that apply recipes as written.
-# The MTP block is not translated: its Megatron-Core rules are still needed.
+# translates the Hugging Face rules, so the Megatron-Core spellings are not needed there; they are
+# kept for backward compatibility with flows that apply recipes as written.
 
 # modelopt-schema: modelopt.recipe.config.ModelOptPTQRecipe
 imports:
@@ -136,6 +135,7 @@ quantize:
       cfg:
         $import: nvfp4
     # Megatron-Core MTP block 1 is mtp.layers.0.mtp_model_layer.layers.1.
+    # Kept for backward compatibility only; see the header.
     - quantizer_name: '*mtp_model_layer.layers.1.mlp.experts.*weight_quantizer'
       cfg:
         $import: nvfp4_static

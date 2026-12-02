@@ -553,8 +553,8 @@ checkpoint's** quant config verbatim:
   Rules list both Hugging Face and Megatron-Core spellings where they differ (attention
   `linear_qkv`/`linear_proj`, `output_layer`, the MTP `mtp_model_layer.layers`), so the same
   recipe applies under `examples/megatron_bridge/quantize.py`; there, static NVFP4 weights need
-  `--tp_size 1`. `quantize.py` translates the Hugging Face attention and `lm_head` rules itself,
-  so only the MTP spellings are needed there; the others are kept for backward compatibility.
+  `--tp_size 1`. `quantize.py` translates the Hugging Face rules itself, so the Megatron-Core
+  spellings are kept for backward compatibility only.
 - **`models/nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16/ptq/nvfp4_w4a16`** mirrors the GGUF **Q4_K_M** bit
   allocation of the Nemotron-H hybrid, mapped onto NVFP4/FP8 **per layer**:
   Q4_K/Q5_0 linears → NVFP4 W4A4 (attention q/k/v/o kept uniform so export can

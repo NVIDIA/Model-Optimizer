@@ -37,6 +37,7 @@ from megatron.bridge.training.utils.checkpoint_utils import (
     is_checkpoint_iteration_directory,
 )
 from megatron.bridge.utils.instantiate_utils import register_allowed_target_prefix
+from megatron.core import parallel_state
 from megatron.core.models.gpt import GPTModel
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
@@ -55,7 +56,7 @@ from modelopt.torch.opt.plugins.mcore_dist_checkpointing import (
     _refuse_partly_restored,
     forget_megatron_checkpoint_layout,
 )
-from modelopt.torch.quantization.hf_to_megatron import ModuleMapping, module_mappings_from_registry
+from modelopt.torch.quantization.hf_to_megatron import WeightCounterpart
 from modelopt.torch.utils import print_rank_0, warn_rank_0
 from modelopt.torch.utils.plugins.megatron_layer_specs import (
     hybrid_stack_spec_grouped_mlp,
@@ -77,11 +78,11 @@ __all__ = [
     "is_vlm_config",
     "load_mbridge_model_from_hf",
     "load_modelopt_megatron_checkpoint",
-    "module_mappings_from_bridge",
     "read_megatron_checkpoint_layout",
     "resolve_modelopt_megatron_checkpoint",
     "set_moe_expert_layout",
     "use_moe_grouped_gemm",
+    "weight_counterparts_from_bridge",
 ]
 
 
@@ -268,13 +269,70 @@ def load_mbridge_model_from_hf(
     return bridge, provider, model, unwrapped_model, tokenizer
 
 
-def module_mappings_from_bridge(bridge: AutoBridge) -> list[ModuleMapping]:
-    """Module-level Hugging Face to Megatron mappings of ``bridge``'s architecture.
+_WEIGHT_PARAM = re.compile(r"weight\d*")
+_EXPERT_WEIGHT = re.compile(
+    r"^(?P<moe>.+?)\.experts\.(?:local_experts\.(?P<local>\d+)\.|.*\.weight(?P<grouped>\d+)$)"
+)
 
-    These feed :func:`~modelopt.torch.quantization.hf_to_megatron.translate_quant_cfg_to_megatron`.
+
+def weight_counterparts_from_bridge(
+    bridge: AutoBridge, model: torch.nn.Module
+) -> list[WeightCounterpart]:
+    """Each weight of ``model`` that ``bridge`` converts from transformers parameters, with those.
+
+    ``model`` is this rank's model as it is quantized. Each weight is looked up in the
+    architecture's mapping registry under the name the bridge's export gives it, with
+    pipeline-parallel layers and expert-parallel experts numbered globally, so every module the
+    bridge converts is paired, in whatever layer container it sits (decoder, MTP, vision tower).
+    The result feeds :func:`~modelopt.torch.quantization.hf_to_megatron.quantizer_counterparts`.
     """
     # AutoBridge has no public accessor for the architecture's mapping registry.
-    return module_mappings_from_registry(bridge._model_bridge.mapping_registry())
+    registry = bridge._model_bridge.mapping_registry()
+    pipelined = (
+        parallel_state.model_parallel_is_initialized()
+        and parallel_state.get_pipeline_model_parallel_world_size() > 1
+    )
+    counterparts = []
+    for module_name, module in model.named_modules():
+        params = [
+            name
+            for name, _ in module.named_parameters(recurse=False)
+            if _WEIGHT_PARAM.fullmatch(name)
+        ]
+        if not params and getattr(module, "weight", False) is None:
+            params = ["weight"]  # an output layer tied to the embedding still stands for lm_head
+        for param in params:
+            name = f"{module_name}.{param}"
+            global_name, expert = _global_weight_name(model, name, pipelined)
+            mapping = registry.megatron_to_hf_lookup(global_name)
+            if mapping is not None:
+                hf = mapping.hf_param
+                hf = tuple(hf.values()) if isinstance(hf, dict) else (hf,)
+                counterparts.append(WeightCounterpart(name, hf, expert))
+    return counterparts
+
+
+def _global_weight_name(
+    model: torch.nn.Module, name: str, pipelined: bool
+) -> tuple[str, int | None]:
+    """``name`` numbered like the bridge's export numbers it, and the global index of its expert."""
+    global_name, index = name, None
+    expert = _EXPERT_WEIGHT.match(name)
+    if expert:
+        local = int(expert["local"] if expert["local"] is not None else expert["grouped"])
+        indices = getattr(model.get_submodule(expert["moe"]), "local_expert_indices", None)
+        index = indices[local] if indices is not None else local
+        if expert["local"] is not None:
+            global_name = name.replace(f".local_experts.{local}.", f".local_experts.{index}.", 1)
+        else:
+            global_name = f"{name.removesuffix(expert['grouped'])}{index}"
+    # The export renumbers the first layer container from its layers' ``layer_number``.
+    layer = re.match(r"^(.+?\.layers\.)(\d+)\.", name) if pipelined else None
+    if layer is not None:
+        number = getattr(model.get_submodule(layer[0][:-1]), "layer_number", None)
+        if number is not None:
+            global_name = f"{layer[1]}{number - 1}{global_name[layer.end(2) :]}"
+    return global_name, index
 
 
 def _checkpoint_keys(checkpoint_path: str) -> list[str]:
