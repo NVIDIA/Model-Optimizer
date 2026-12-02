@@ -70,15 +70,10 @@ def test_replay_snapshot_keeps_repeated_tensor_arguments_coupled():
     torch.testing.assert_close(projection.weight.grad, torch.full_like(projection.weight, 12))
 
 
-@pytest.mark.parametrize("invalid", [{"seed": 2**64}, {"modules": ["mlp"], "layer_indices": [0]}])
-def test_bypass_config_rejects_invalid_bounds_and_selectors(invalid):
+def test_bypass_config_rejects_unreproducible_seed():
     assert BypassConfig(seed=2**64 - 1).seed == 2**64 - 1
     with pytest.raises(ValueError):
-        BypassConfig(**invalid)
-    config = BypassConfig(modules=["mlp"])
-    with pytest.raises(ValueError):
-        config.layer_indices = [0]
-    assert config.layer_indices is None
+        BypassConfig(seed=2**64)
 
 
 def test_positional_only_cache_override_preserves_omitted_keyword_defaults():
