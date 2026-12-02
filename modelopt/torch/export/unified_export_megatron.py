@@ -40,6 +40,7 @@ from modelopt.torch.quantization.nn.modules.tensor_quantizer import (
     GroupedQuantizer,
     TensorQuantizer,
 )
+from modelopt.torch.quantization.utils import representative_weight_quantizer
 from modelopt.torch.utils import import_plugin, warn_rank_0
 from modelopt.torch.utils.distributed import gather_state_dicts
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
@@ -123,6 +124,13 @@ __all__ = [
     "export_mcore_gpt_to_hf",
     "import_mcore_gpt_from_hf",
 ]
+
+# TODO: OMNIML-5980 - decide whether to export pre_quant_scale from Megatron; until then refuse it.
+_PRE_QUANT_SCALE_UNSUPPORTED = (
+    "AWQ / SmoothQuant (pre_quant_scale) export from Megatron is not supported. Quantize and "
+    "export the Hugging Face model instead (examples/hf_ptq/hf_ptq.py or "
+    "modelopt.torch.export.export_hf_checkpoint)."
+)
 
 
 class GPTModelExporter:
@@ -300,6 +308,8 @@ class GPTModelExporter:
         save_directory: str | os.PathLike,
     ):
         """Save a EAGLE or Medusa checkpoints which can be deployed by vLLM and TensorRT-LLM."""
+        if self._any_rank(self._has_pre_quant_scale(self._export_roots(draft=True))):
+            raise NotImplementedError(_PRE_QUANT_SCALE_UNSUPPORTED)
         # We use the last PP rank to write the config because
         # medusa_heads and eagle_module only exist in the last stage.
         pp_rank = get_pipeline_model_parallel_rank()
@@ -379,6 +389,9 @@ class GPTModelExporter:
                 "Exporting quantized MTP e_proj / h_proj is not supported; "
                 "disable quantization of the MTP layer (e.g. '*mtp*')."
             )
+        # Pipeline stages hold different layers, so agree before any rank raises.
+        if self._any_rank(self._has_pre_quant_scale(self._export_roots(draft=False))):
+            raise NotImplementedError(_PRE_QUANT_SCALE_UNSUPPORTED)
         # One layer-shard writer per pipeline stage: other TP / DP / EP ranks hold the same layers
         # (EP>1 ranks hold no gathered experts at all), and writing them too would race on the same
         # files. Unlike is_writer_rank (one global writer of save_directory metadata), this has no
@@ -621,25 +634,62 @@ class GPTModelExporter:
     @property
     def state_dict(self):
         """Return the real quantized state_dict of the base model."""
+        self._check_export_mode(draft=False)
         if len(self._state_dict) == 0:
             self._get_state_dict()
         return self._state_dict
 
     @property
     def layer_state_dicts(self):
+        self._check_export_mode(draft=False)
         if len(self._layer_state_dicts) == 0:
             self._get_state_dict()
         return self._layer_state_dicts
 
     @property
     def extra_state_dict(self):
+        self._check_export_mode(draft=True)
         if len(self._state_dict) == 0:
+            # Before caching anything. Drafts sit on the last stage and gather nothing.
+            if self._has_pre_quant_scale(self._export_roots(draft=True)):
+                raise NotImplementedError(_PRE_QUANT_SCALE_UNSUPPORTED)
             self._get_medusa_heads_state_dict()
             self._get_eagle_module_state_dict()
         return self._state_dict
 
+    def _check_export_mode(self, draft: bool):
+        """Refuse reading the other export than the one this exporter was built for.
+
+        ``export_extra_modules`` picks the rule book in ``__init__``, and both builds share the
+        caches, so the other build would use the wrong names and return the cached one.
+        """
+        if self.export_extra_modules != draft:
+            raise ValueError(
+                f"This exporter was built with export_extra_modules={self.export_extra_modules}; "
+                f"create one with export_extra_modules={draft} to read that export."
+            )
+
     def _get_state_dict(self):
         model = self.model
+
+        # Before caching anything, over what this build writes (the live MTP is exported by
+        # save_pretrained separately). Only grouped experts are gathered (over the EP group) here,
+        # so agree there; every other layout builds rank-locally. EP peers hold the same layers,
+        # so they take the same branch.
+        roots = self._export_roots(draft=False, mtp=False)
+        found = self._has_pre_quant_scale(roots)
+        if (
+            torch.distributed.is_initialized()
+            and get_expert_model_parallel_world_size() > 1
+            and any(hasattr(m, "num_gemms") for root in roots for m in root.modules())
+        ):
+            flag = torch.tensor([int(found)], device=torch.cuda.current_device())
+            torch.distributed.all_reduce(
+                flag, op=torch.distributed.ReduceOp.MAX, group=get_expert_model_parallel_group()
+            )
+            found = bool(flag.item())
+        if found:
+            raise NotImplementedError(_PRE_QUANT_SCALE_UNSUPPORTED)
 
         # Embedding. MCore also builds `embedding` on the MTP stage, so gating on hasattr
         # alone would emit a second, orphaned copy of the vocab embedding when PP > 1.
@@ -1343,11 +1393,54 @@ class GPTModelExporter:
         input_scale = get_activation_scaling_factor(module)
         if input_scale is not None:
             name_to_value["input_scale"] = input_scale
-            # TODO (chenhany): support AWQ with pre_quant_scale
-            if hasattr(module.input_quantizer, "_pre_quant_scale"):
-                raise ValueError("Detect pre_quant_scale! SmoothQuant/AWQ are not yet supported!")
 
         return name_to_value, qformat, block_size
+
+    def _drops_pre_quant_scale(self, module: torch.nn.Module) -> bool:
+        """Whether ``module`` holds a pre_quant_scale, which the export would drop.
+
+        AWQ / SmoothQuant fold its inverse into the weight, and a disabled input quantizer still
+        applies it, so even weight-only AWQ (W4A16) would export wrong weights. A scale disabled
+        by resmoothing only counts on FP4 layers, which format resolution reads as AWQ (a format
+        this exporter writes no quantization config for), and GGML ones, which it refuses. Read
+        from the weight quantizer directly: the format resolver raises on the GGML case, which
+        would skip the cross-rank agreement.
+        """
+
+        def retained_fp4_or_ggml(m):
+            weight_quantizer = representative_weight_quantizer(m)
+            return (
+                hasattr(getattr(m, "input_quantizer", None), "_pre_quant_scale")
+                and isinstance(weight_quantizer, TensorQuantizer)
+                and weight_quantizer.is_enabled
+                and (
+                    weight_quantizer.num_bits == (2, 1) or weight_quantizer.num_bits in GGML_FORMATS
+                )
+            )
+
+        # Every quantizer in the subtree, not just ``input_quantizer``: grouped and fused modules
+        # name theirs differently.
+        return any(
+            (isinstance(m, TensorQuantizer) and m.pre_quant_scale is not None)
+            or retained_fp4_or_ggml(m)
+            for m in module.modules()
+        )
+
+    def _export_roots(self, draft: bool, mtp: bool = True) -> list[torch.nn.Module]:
+        """This rank's top-level modules that an export writes.
+
+        ``draft`` selects the EAGLE / Medusa modules (``save_pretrained_extra_modules``) rather
+        than the base model (``save_pretrained``); neither export writes the other. ``mtp=False``
+        leaves out the live MTP, which only ``save_pretrained`` writes, not the lazy base build.
+        """
+        return [
+            module
+            for name, module in self.model.named_children()
+            if (name in ("eagle_module", "medusa_heads")) == draft and (mtp or name != "mtp")
+        ]
+
+    def _has_pre_quant_scale(self, roots: list[torch.nn.Module]) -> bool:
+        return any(self._drops_pre_quant_scale(module) for module in roots)
 
     def _any_rank_uses_iq_quantization(self) -> bool:
         """Whether any rank's local stage holds a GGML layer.
