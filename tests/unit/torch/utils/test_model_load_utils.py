@@ -6626,6 +6626,33 @@ def test_every_load_path_keeps_the_rank_pin(monkeypatch, tmp_path, checkpoint):
         assert quantization_configs[0].dequantize
 
 
+@pytest.mark.parametrize("level", ["top", "llm_config"])
+def test_a_cpu_load_of_a_packed_checkpoint_stays_on_the_cpu(monkeypatch, tmp_path, level):
+    """The packed load path keeps a CPU request on the CPU, whichever config level names the
+    format, rather than an "auto" map that would place weights on a visible GPU."""
+    packed = {"quant_method": "compressed-tensors", "format": "pack-quantized"}
+    config = LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        quantization_config=packed if level == "top" else None,
+        **_TINY,
+    )
+    if level == "llm_config":
+        config.llm_config = LlamaConfig(quantization_config=packed, **_TINY)
+    monkeypatch.setattr(model_load_utils.AutoConfig, "from_pretrained", lambda *a, **k: config)
+    monkeypatch.setattr(model_load_utils, "_unpack_compressed_linear_weights", lambda *args: None)
+    placed = []
+
+    def load_pretrained(ckpt_path, auto_class, **kwargs):
+        placed.append(kwargs["device_map"])
+        return torch.nn.Linear(1, 1)
+
+    monkeypatch.setattr(model_load_utils, "load_pretrained", load_pretrained)
+
+    model_load_utils.get_model(str(tmp_path), device="cpu")
+
+    assert placed == ["cpu"]
+
+
 @pytest.mark.parametrize(
     ("device", "kwargs", "match"),
     [

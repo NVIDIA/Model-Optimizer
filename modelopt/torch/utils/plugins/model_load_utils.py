@@ -1641,7 +1641,7 @@ def get_model(
                 AutoModelForCausalLM,
                 model_type=hf_config.model_type,
                 **routing,
-                device_map=pinned or "auto",
+                device_map="cpu" if on_cpu else pinned or "auto",
                 trust_remote_code=trust_remote_code,
                 dtype="auto",
                 **experts_kwargs,
