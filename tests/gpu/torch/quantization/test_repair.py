@@ -83,7 +83,7 @@ def test_packed_iq_linear_matches_native_vjp(name, input_grad, dtype, capsys, of
         )
         policy = IQRepairPolicy()
         try:
-            policy.prepare(model)
+            policy.prepare_plan(plan_iq_repair([model]), 0)
             state = model.weight_quantizer._local_repair_state
             fmt = IQ_FORMAT_REGISTRY[name]
             native = fmt.dequantize(state.native_payload(), torch.tensor(shape), dtype=dtype)
