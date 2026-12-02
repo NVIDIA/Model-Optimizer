@@ -2134,32 +2134,47 @@ def test_every_rank_takes_the_plan_rank0_decided(
     )
 
 
-def _one_rank_cannot_see_the_checkpoint_job(rank, size, ckpt, load):
+def _one_rank_cannot_see_the_checkpoint_job(rank, size, ckpt, how):
     isdir = os.path.isdir
+    read_config = model_load_utils._read_config
+    reads = []
+
+    def reading(path, *args, **kwargs):
+        reads.append(path)
+        return read_config(path, *args, **kwargs)
+
     with (
         bounded_collectives(),
         mock.patch("os.path.isdir", lambda path: (rank == 0 or path != ckpt) and isdir(path)),
+        mock.patch.object(model_load_utils, "_read_config", reading),
     ):
         try:
-            if load:
+            if how == "plan":
+                resolve_distribution_plan(ckpt)
+            elif how == "load":
                 load_pretrained(ckpt, distribution=DistributionPlan(size), device_map="cpu")
             else:
-                resolve_distribution_plan(ckpt)
+                blank = LlamaConfig(**_TINY)
+                blank.model_type = ""
+                load_pretrained(ckpt, config=blank, device_map="cpu")
         except RuntimeError as error:
             raised = str(error)
         else:
             raised = "no error"
     # Rank 1's own error, carried to rank 0, rather than rank 0 timing out in the next collective.
     assert "which this rank cannot see" in raised, raised
+    # Nor does a load read the checkpoint's config past a peer's failed fetch: its trusted code may
+    # synchronize ranks that are already failing.
+    assert how == "plan" or not reads, (rank, reads)
 
 
-@pytest.mark.parametrize("load", [False, True], ids=["plan", "load"])
-def test_a_rank_that_cannot_see_the_checkpoint_fails_every_rank(cpu_dist_workers, tmp_path, load):
-    """Deciding the plan, or loading by a handed one: rank 0 would otherwise wait for the rank that
-    raised in the next collective, the plan's broadcast or the load's checks. The group is the
-    caller's and the error is caught, so nothing else ends rank 0's wait."""
+@pytest.mark.parametrize("how", ["plan", "load", "load-blank-type"])
+def test_a_rank_that_cannot_see_the_checkpoint_fails_every_rank(cpu_dist_workers, tmp_path, how):
+    """Deciding the plan, or loading by a handed one or a decided one: rank 0 would otherwise wait
+    for the rank that raised in the next collective, the plan's broadcast or the load's checks. The
+    group is the caller's and the error is caught, so nothing else ends rank 0's wait."""
     LlamaConfig(**_TINY).save_pretrained(tmp_path)
-    cpu_dist_workers.run(_one_rank_cannot_see_the_checkpoint_job, ckpt=str(tmp_path), load=load)
+    cpu_dist_workers.run(_one_rank_cannot_see_the_checkpoint_job, ckpt=str(tmp_path), how=how)
 
 
 # ------------------------------------------------------------------------------ loading by the plan
