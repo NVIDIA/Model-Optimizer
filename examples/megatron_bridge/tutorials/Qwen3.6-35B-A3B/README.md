@@ -249,7 +249,7 @@ Non-default arguments:
 
 ### 4. Export
 
-Convert the quantized Megatron checkpoint to a deployable unified HuggingFace checkpoint (**~7 min on 1 node, 0.5 GB200 GPU-hours**). The unified exporter loads at TP=1, so use pipeline parallelism to shard across GPUs.
+Convert the quantized Megatron checkpoint to a deployable unified HuggingFace checkpoint (**~7 min on 1 node, 0.5 GB200 GPU-hours**). The QAD checkpoint below holds only the language model (QAD distills the VLM's language model alone), so ModelOpt's exporter writes the export, copying the vision tower from the source model: it loads at TP=1, so use pipeline parallelism to shard across GPUs. Megatron-Bridge's export at any parallelism applies to full PTQ checkpoints only, and with this recipe's FP8 KV cache it needs Megatron-Bridge #7057 or newer (newer than the one in `nemo:26.10`).
 
 <details>
 <summary>Export command (click to expand)</summary>
