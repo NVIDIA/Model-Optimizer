@@ -33,7 +33,7 @@ import modelopt.torch.quantization.repair_formats as repair_formats
 from modelopt.torch.kernels import quantization as kernels
 from modelopt.torch.quantization.ggml import IQ_FORMAT_REGISTRY
 from modelopt.torch.quantization.ggml.common import pin_packed_weight, pinned_packed_weight
-from modelopt.torch.quantization.repair import IQRepairPolicy
+from modelopt.torch.quantization.repair import IQRepairPolicy, plan_iq_repair
 from modelopt.torch.quantization.repair_formats import IQScaleState, _native_scale_kernels
 from modelopt.torch.quantization.utils import export_torch_mode
 
@@ -330,7 +330,7 @@ def test_packed_replay_gate_preserves_weight_quantizer_behavior(monkeypatch, beh
     policy = IQRepairPolicy()
     handle = None
     try:
-        policy.prepare(model)
+        policy.prepare_plan(plan_iq_repair([model]), 0)
         quantizer = model.weight_quantizer
         if behavior == "disabled":
             quantizer.disable()
@@ -379,7 +379,7 @@ def test_packed_replay_gate_preserves_weight_quantizer_behavior(monkeypatch, beh
     monkeypatch.undo()
     quantizer.enable()
     try:
-        policy.prepare(model)
+        policy.prepare_plan(plan_iq_repair([model]), 0)
         fresh = quantizer._local_repair_state
         assert fresh.projection_counts == {}
         model(inputs.to(model._parameters["weight"].dtype))
@@ -396,7 +396,7 @@ def test_activation_hooks_observe_repaired_weight_context(monkeypatch, stage, sc
     policy = IQRepairPolicy()
     handle = None
     try:
-        policy.prepare(model)
+        policy.prepare_plan(plan_iq_repair([model]), 0)
         with torch.no_grad():
             model.weight_quantizer._local_repair_state.global_delta.fill_(1)
         target = getattr(model, stage + "_quantizer")
@@ -461,7 +461,7 @@ def test_grouped_replay_refuses_unsupported_layout_before_cuda_dispatch(monkeypa
     mtq.quantize(model, _config([_iq("*weight_quantizer", "iq1_s")]))
     policy = IQRepairPolicy()
     try:
-        policy.prepare(model)
+        policy.prepare_plan(plan_iq_repair([model]), 0)
         quantizers = [module.weight_quantizer for module in model]
         inputs = torch.randn(3, 256)
         offsets = torch.tensor([1, 2, 3, 3], dtype=torch.int32)
@@ -505,7 +505,7 @@ def test_dense_state_preserves_native_projection_dtype_and_bias(monkeypatch, uns
     mtq.quantize(model, _config([_iq("weight_quantizer", "iq1_s")]))
     policy = IQRepairPolicy()
     try:
-        policy.prepare(model)
+        policy.prepare_plan(plan_iq_repair([model]), 0)
         state = model.weight_quantizer._local_repair_state
         inputs = torch.randn(2, 4, 256, dtype=torch.bfloat16).transpose(0, 1)
         bias = model.bias
@@ -535,7 +535,7 @@ def test_active_repair_export_retains_base_linear_path(monkeypatch):
     mtq.quantize(model, _config([_iq("weight_quantizer", "iq1_s")]))
     policy = IQRepairPolicy()
     try:
-        policy.prepare(model)
+        policy.prepare_plan(plan_iq_repair([model]), 0)
         model.weight_quantizer.disable()
         inputs = torch.randn(3, 256, requires_grad=True)
         expected = F.linear(inputs, model._parameters["weight"], model.bias)
@@ -566,7 +566,7 @@ def test_packed_replay_without_optional_triton_retains_materialized_output(monke
     mtq.quantize(model, _config([_iq("weight_quantizer", "iq1_s")]))
     policy = IQRepairPolicy()
     try:
-        policy.prepare(model)
+        policy.prepare_plan(plan_iq_repair([model]), 0)
         inputs = torch.randn(3, 256, requires_grad=True)
         expected = model(inputs)
         original_import = builtins.__import__

@@ -627,7 +627,7 @@ def test_grouped_iq_projection_matches_uneven_native_experts(name, dtype):
     mtq.quantize(model, _config([_iq("*weight_quantizer", name)]), None)
     policy = IQRepairPolicy()
     try:
-        policy.prepare(model)
+        policy.prepare_plan(plan_iq_repair([model]), 0)
         states = [m.weight_quantizer._local_repair_state for m in model]
         packeds = [s.packed for s in states]
         original_codes = [p.clone() for p in packeds]
@@ -708,7 +708,7 @@ def test_automatic_packed_projection_matches_native_fields(name, noncurrent, mon
     mtq.quantize(model, _config([_iq("*weight_quantizer", name)]), None)
     policy = IQRepairPolicy()
     try:
-        fields = policy.prepare(model)
+        fields = policy.prepare_plan(plan_iq_repair([model]), 0)
         state = model.weight_quantizer._local_repair_state
         x = torch.randn(8, 4096, device=device, dtype=torch.bfloat16, requires_grad=True)
         production_qualified = _packed_projection_qualified(x, name, state.weight_shape)
@@ -819,7 +819,7 @@ def test_automatic_grouped_projection_preserves_native_fields(
     mtq.quantize(bank, _config([_iq("*weight_quantizer", name)]), None)
     policy = IQRepairPolicy()
     try:
-        fields = policy.prepare(bank)
+        fields = policy.prepare_plan(plan_iq_repair([bank]), 0)
         quantizers = [m.weight_quantizer for m in bank]
         x = torch.randn(8, 4096, device=device, dtype=torch.bfloat16, requires_grad=True)
         ends = torch.tensor([5, 5, 8, 8], device=device, dtype=torch.int32)
@@ -908,7 +908,7 @@ def test_automatic_grouped_projection_preserves_native_fields(
         # version counters; pointer-table caching must not inspect those counters.
         policy.close()
         with torch.inference_mode():
-            policy.prepare(bank)
+            policy.prepare_plan(plan_iq_repair([bank]), 0)
             assert all(torch.is_inference(q._local_repair_state.packed) for q in quantizers)
             inference_output = repair_grouped_linear(quantizers, x, ends)
             assert inference_output is not None
@@ -962,7 +962,7 @@ def test_hf_grouped_projection_preserves_native_fields(name, capsys, monkeypatch
     assert experts.config._experts_implementation == "grouped_mm"
     policy = IQRepairPolicy()
     try:
-        fields = policy.prepare(block)
+        fields = policy.prepare_plan(plan_iq_repair([block]), 0)
         up_states = [q._local_repair_state for q in experts.gate_up_proj_weight_quantizers]
         down_states = [q._local_repair_state for q in experts.down_proj_weight_quantizers]
         assert all(state.projection_counts == {} for state in [*up_states, *down_states])

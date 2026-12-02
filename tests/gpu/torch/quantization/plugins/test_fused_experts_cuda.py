@@ -23,7 +23,7 @@ import modelopt.torch.quantization as mtq
 import modelopt.torch.quantization.plugins.huggingface as hf_plugin
 import modelopt.torch.quantization.repair_formats as repair_formats
 from modelopt.torch.quantization import tensor_quant
-from modelopt.torch.quantization.repair import IQRepairPolicy
+from modelopt.torch.quantization.repair import IQRepairPolicy, plan_iq_repair
 
 # As the plugin and the unit tests treat it: grouped_mm is intercepted where transformers has it.
 try:
@@ -165,7 +165,7 @@ def test_grouped_iq_repair_batches_native_scale_graphs(name, dtype, monkeypatch)
     policy = IQRepairPolicy()
     handle = None
     try:
-        policy.prepare(experts)
+        policy.prepare_plan(plan_iq_repair([experts]), 0)
         quantizers = experts.gate_up_proj_weight_quantizers
         states = [q._local_repair_state for q in quantizers]
         assert all(state.projection_counts == {} for state in states)
@@ -251,7 +251,7 @@ def test_grouped_iq_repair_uses_bank_device(monkeypatch):
             experts = next(
                 m for m in model.modules() if isinstance(m, hf_plugin._QuantFusedExperts)
             )
-            policy.prepare(experts)
+            policy.prepare_plan(plan_iq_repair([experts]), 0)
             quantizers = experts.gate_up_proj_weight_quantizers
             weight = experts.gate_up_proj
             fields = tuple(p for q in quantizers for p in q._local_repair_state.parameters())
