@@ -39,6 +39,9 @@ quantize:
     - quantizer_name: '*mixer.shared_experts*weight_quantizer'
       enable: true
       cfg: {$import: nvfp4_four_over_six}
+    # MCore names of the two entries above: not needed by examples/megatron_bridge/quantize.py,
+    # which translates those; kept for backward compatibility with flows that apply recipes as
+    # written.
     - quantizer_name: '*mlp.experts*weight_quantizer'
       enable: true
       cfg: {$import: nvfp4_four_over_six}
@@ -63,7 +66,9 @@ quantize:
       enable: true
       cfg:
         num_bits: e4m3
-    # lm_head (output_layer) W4A16 4/6 weight-only.
+    # lm_head (output_layer) W4A16 4/6 weight-only. The output_layer entry is not needed by
+    # examples/megatron_bridge/quantize.py, which translates the lm_head one; kept for backward
+    # compatibility with flows that apply recipes as written.
     - quantizer_name: 'output_layer.weight_quantizer'
       enable: true
       cfg: {$import: nvfp4_four_over_six}

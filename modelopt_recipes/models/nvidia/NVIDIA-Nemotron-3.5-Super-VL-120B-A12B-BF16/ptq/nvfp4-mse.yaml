@@ -38,7 +38,10 @@
 #
 # Rules are written for both Hugging Face (hf_ptq) and Megatron-Core (Megatron-Bridge) module
 # names. Where the two differ -- attention, lm_head and the MTP block -- both spellings are
-# listed; each is inert on the other framework's model.
+# listed; each is inert on the other framework's model. examples/megatron_bridge/quantize.py
+# translates the Hugging Face attention and lm_head rules, so their Megatron-Core spellings are not
+# needed there; they are kept for backward compatibility with flows that apply recipes as written.
+# The MTP block is not translated: its Megatron-Core rules are still needed.
 
 # modelopt-schema: modelopt.recipe.config.ModelOptPTQRecipe
 imports:
@@ -98,6 +101,7 @@ quantize:
       cfg:
         $import: fp8
     # Megatron-Core attention: q/k/v_proj are fused into linear_qkv, o_proj is linear_proj.
+    # Kept for backward compatibility only; see the header.
     - quantizer_name: '*self_attention.linear_qkv.weight_quantizer'
       cfg:
         $import: fp8
@@ -161,8 +165,9 @@ quantize:
       enable: true
       cfg:
         $import: fp8
-    # Megatron-Core lm_head. Effective only with untied embeddings: for a tied output_layer the
-    # Megatron checkpoint save drops its quantizer state, so it reloads and exports BF16.
+    # Megatron-Core lm_head, kept for backward compatibility only (see the header). Effective only
+    # with untied embeddings: for a tied output_layer the Megatron checkpoint save drops its
+    # quantizer state, so it reloads and exports BF16.
     - quantizer_name: '*output_layer.weight_quantizer'
       enable: true
       cfg:

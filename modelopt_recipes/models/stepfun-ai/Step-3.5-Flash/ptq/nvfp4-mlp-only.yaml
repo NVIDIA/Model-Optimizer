@@ -54,6 +54,8 @@ quantize:
       enable: false
     - quantizer_name: '*mixer.conv1d*'
       enable: false
+    # Megatron-Core lm_head: not needed by examples/megatron_bridge/quantize.py, which translates
+    # `*lm_head*`; kept for backward compatibility with flows that apply recipes as written.
     - quantizer_name: '*output_layer*'
       enable: false
     - quantizer_name: '*proj_out.*'

@@ -47,6 +47,8 @@
 # The same recipe also drives Megatron-Bridge `quantize.py`, where the dense MLP is
 # `mlp.linear_fc1` / `mlp.linear_fc2`. Those patterns need a literal `mlp.linear_fc`, so they
 # skip `mlp.shared_experts.linear_fc*` and `mlp.experts.local_experts.<i>.linear_fc*`.
+# `quantize.py` translates the Hugging Face dense-MLP patterns to these names, so they are not
+# needed there; they are kept for backward compatibility with flows that apply recipes as written.
 #
 # The shared `default_disabled_quantizers` unit is deliberately not imported.
 # Of its patterns only `*visual*` changes anything here; every other one either matches no
@@ -102,7 +104,8 @@ quantize:
     - quantizer_name: '*mlp.down_proj*input_quantizer'
       cfg:
         $import: nvfp4
-    # Dense MLP, Megatron-Bridge names (fc1 = fused gate_proj + up_proj).
+    # Dense MLP, Megatron-Bridge names (fc1 = fused gate_proj + up_proj); kept for backward
+    # compatibility only, see the header.
     - quantizer_name: '*mlp.linear_fc1*weight_quantizer'
       cfg:
         $import: nvfp4

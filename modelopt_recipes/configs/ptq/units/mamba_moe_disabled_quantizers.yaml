@@ -28,6 +28,9 @@
     enable: false
   - quantizer_name: '*o_proj*'
     enable: false
+  # Megatron-Core attention: not needed by examples/megatron_bridge/quantize.py, which translates
+  # the q/k/v/o_proj entries above; kept for backward compatibility with flows that apply recipes
+  # as written.
   - quantizer_name: '*self_attention.linear_qkv*'
     enable: false
   - quantizer_name: '*self_attention.linear_proj*'
