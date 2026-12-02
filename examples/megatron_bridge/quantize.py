@@ -18,13 +18,13 @@ Megatron-Bridge model (loaded from HF).
 The process is as follows:
   1. Load a pretrained HuggingFace model into a Megatron-Core model via Megatron-Bridge.
   2. Apply ModelOpt quantization (fake-quant) with calibration on a few samples from a dataset.
-     The quantization format is specified either by a short --quant_cfg alias or a --recipe YAML.
+     The quantization format is specified by --quant_cfg or a PTQ / AutoQuantize --recipe YAML.
   3. (Optional) Compress weights to a real low-bit representation.
   4. Save the quantized model as a Megatron checkpoint (with ModelOpt state). The checkpoint can be
      reloaded for further training (QAT / distillation) or converted to a HuggingFace (unified)
      checkpoint for deployment with `export_quantized_megatron_to_hf.py` (for TensorRT-LLM / vLLM / SGLang).
 
-Tensor / pipeline / expert parallelism are all supported here — the Megatron checkpoint is saved
+Fixed PTQ supports tensor / pipeline / expert parallelism — the Megatron checkpoint is saved
 sharded and can be re-sharded on load (e.g. `export_quantized_megatron_to_hf.py` reloads it at TP=1 for the HF export).
 
 Example usage to quantize Qwen3-8B to NVFP4 on 2 GPUs (Tensor Parallelism = 2):
@@ -64,12 +64,14 @@ from pathlib import Path
 
 import torch
 from megatron.bridge.models.hf_pretrained.utils import is_safe_repo
+from megatron.core import parallel_state
+from megatron_autoquant import run_auto_quantize, validate_auto_quantize
 from mlflow_utils import NON_PARAMS, add_mlflow_args, mlflow_run, resolve_mlflow_args
 from transformers import AutoProcessor
 
 import modelopt.torch.quantization as mtq
 import modelopt.torch.utils.distributed as dist
-from modelopt.recipe import ModelOptPTQRecipe, load_recipe
+from modelopt.recipe import ModelOptAutoQuantizeRecipe, ModelOptPTQRecipe, load_recipe
 from modelopt.recipe.presets import (
     KV_CACHE_NONE,
     KV_QUANT_CFG_CHOICES,
@@ -77,6 +79,7 @@ from modelopt.recipe.presets import (
     RecipeSupersededAction,
 )
 from modelopt.torch.export import ensure_local_checkpoint
+from modelopt.torch.quantization.hf_to_megatron import module_mappings_from_registry
 from modelopt.torch.utils import print_args, print_rank_0, warn_rank_0
 from modelopt.torch.utils.dataset_utils import get_supported_datasets
 from modelopt.torch.utils.mlflow import Tool, masked_args, resolved_recipe_texts
@@ -86,10 +89,11 @@ from modelopt.torch.utils.plugins.mbridge import (
     use_moe_grouped_gemm,
 )
 from modelopt.torch.utils.plugins.megatron_calibration import (
+    get_megatron_calibration_dataloader,
     get_megatron_calibration_forward_loop,
     get_megatron_vlm_calibration_forward_loop,
 )
-from modelopt.torch.utils.plugins.megatron_generate import megatron_generate
+from modelopt.torch.utils.plugins.megatron_generate import megatron_generate, megatron_prefill
 from modelopt.torch.utils.vlm_dataset_utils import get_supported_vlm_datasets
 
 # Default calibration datasets when --calib_dataset_name is not set
@@ -100,10 +104,6 @@ DEFAULT_VLM_CALIB_DATASET = "nemotron_vlm_dataset_v2"
 # YAMLs (shared with the hf_ptq examples via modelopt.recipe.presets). --quant_cfg
 # additionally accepts any full config name from ``mtq.config.choices`` (e.g.
 # ``FP8_DEFAULT_CFG``); see get_quant_config below.
-
-# TODO: Add AutoQuantize (mtq.auto_quantize) support to automatically search a per-layer mix of
-# quantization formats that meets a target compression / accuracy constraint, instead of applying a
-# single fixed --quant_cfg / --recipe to the whole model.
 
 
 QUANTIZE = Tool(
@@ -165,11 +165,16 @@ def get_args() -> argparse.Namespace:
 
     # Quantization arguments
     parser.add_argument(
+        "--auto_quantize_checkpoint",
+        default=None,
+        help="AutoQuantize search-state path, separate from the QAD model checkpoint; required for finalize_algorithm.",
+    )
+    parser.add_argument(
         "--recipe",
         type=str,
         default=None,
         help=(
-            "PTQ recipe YAML file or builtin name (e.g. 'general/ptq/fp8_default-kv_fp8'). "
+            "PTQ or AutoQuantize recipe YAML file or builtin name (e.g. 'general/ptq/fp8_default-kv_fp8'). "
             "When set, --quant_cfg, --kv_cache_quant and --weight_only are ignored; the recipe "
             "is authoritative for quant_cfg, algorithm, and KV-cache config."
         ),
@@ -284,6 +289,19 @@ def get_args() -> argparse.Namespace:
     if args.lora_rank and args.compress:
         parser.error("--lora_rank requires fake quantization; cannot be combined with --compress")
 
+    recipe = load_recipe(args.recipe) if args.recipe else None
+    if isinstance(recipe, ModelOptAutoQuantizeRecipe):
+        validate_auto_quantize(
+            recipe, pp_size=args.pp_size, cp_size=args.cp_size, compress=args.compress
+        )
+        if (
+            recipe.auto_quantize.finalize_algorithm is not None
+            and not args.auto_quantize_checkpoint
+        ):
+            parser.error("An AutoQuantize finalize_algorithm requires --auto_quantize_checkpoint.")
+    elif args.auto_quantize_checkpoint is not None:
+        parser.error("--auto_quantize_checkpoint requires an AutoQuantize --recipe.")
+
     # Flipped by main() once the Megatron checkpoint is on disk. The MLflow provenance
     # pointer is gated on it rather than on --export_megatron_path existing, which proves
     # nothing: print_quant_summary creates that directory before the save.
@@ -337,7 +355,20 @@ def get_quant_config(args: argparse.Namespace) -> dict:
     return mtq_config
 
 
+def _autoquant_forward_backward(model, batch):
+    tokens = batch["input_ids"]
+    labels = tokens.roll(-1, dims=1)
+    positions = torch.arange(tokens.shape[1], device=tokens.device).expand_as(tokens)
+    loss_mask = torch.zeros_like(tokens, dtype=torch.float32)
+    loss_mask[:, :-1] = batch["attention_mask"][:, 1:]
+    # Keep the full sequence (SP alignment), and let Megatron's CE consume TP-sharded logits.
+    losses = model(tokens, positions, None, labels=labels, runtime_gather_output=False)
+    (losses * loss_mask).sum().div(loss_mask.sum().clamp_min(1)).backward()
+
+
 def main(args: argparse.Namespace):
+    recipe = load_recipe(args.recipe) if args.recipe else None
+    autoquant_recipe = recipe if isinstance(recipe, ModelOptAutoQuantizeRecipe) else None
     # --hf_model_name_or_path stays as given. Later steps read the local copy of the whole
     # checkpoint in local_checkpoint_path; hub_model_id is the Hub ID, or None for a local path.
     args.hub_model_id, args.local_checkpoint_path = ensure_local_checkpoint(
@@ -350,7 +381,7 @@ def main(args: argparse.Namespace):
     moe_grouped_gemm = use_moe_grouped_gemm(
         args.local_checkpoint_path,
         trust_remote_code=trust_remote_code,
-        force_sequential=args.no_moe_grouped_gemm,
+        force_sequential=args.no_moe_grouped_gemm or autoquant_recipe is not None,
     )
 
     bridge, _provider, model, unwrapped_model, tokenizer = load_mbridge_model_from_hf(
@@ -403,79 +434,129 @@ def main(args: argparse.Namespace):
         )
     print_rank_0(f"Using calibration dataset: {args.calib_dataset_name}")
 
-    mtq_config = get_quant_config(args)
-
-    # Quantize only the language model: disable quantizers on every top-level submodule that is not
-    # the language model (vision tower + projector). Skip aliases of language-model submodules (e.g.
-    # Qwen's ``self.decoder = language_model.decoder``) so the LM's own layers stay enabled.
-    if is_vlm:
-        lm_module_ids = {id(m) for m in language_model.modules()}
-        non_lm_children = sorted(
-            name
-            for name, child in unwrapped_model.named_children()
-            if name != "language_model" and id(child) not in lm_module_ids
-        )
-        for name in non_lm_children:
-            # Anchor to the child subtree (top-level child of the quantized root) so a short non-LM
-            # name cannot accidentally match a language-model quantizer path by substring.
-            mtq_config["quant_cfg"].append({"quantizer_name": f"{name}.*", "enable": False})
-        print_rank_0(f"Disabling quantizers on non-language-model submodules: {non_lm_children}")
-
-    # KV-cache quantization is incompatible with weight compression. Validate on the *resolved*
-    # config (KV-cache quantizers are named ``*[kv]_bmm_quantizer``) so this also covers
-    # recipe-driven KV-cache configs, not just the --kv_cache_quant flag.
-    if args.compress and any(
-        isinstance(entry, dict) and "bmm_quantizer" in str(entry.get("quantizer_name", ""))
-        for entry in mtq.normalize_quant_cfg_list(mtq_config["quant_cfg"])
-    ):
-        raise ValueError("--compress cannot be combined with KV-cache quantization.")
-
-    print_rank_0(f"Quantizing the model with: {args.recipe or args.quant_cfg}")
-    if "awq" in str(mtq_config.get("algorithm")):
+    if autoquant_recipe is not None:
         print_rank_0(
-            "AWQ calibration can take longer than other methods; reduce --calib_num_samples to speed it up."
+            "AutoQuantize uses SequentialMLP experts and the recipe controls all precision settings."
         )
-
-    # Dynamic and weight-only configs need no activation statistics, so skip both the
-    # (potentially expensive) calibration dataset download and the calibration forward pass.
-    if not mtq.need_calibration(mtq_config):
-        warn_rank_0("Dynamic or weight-only quantization detected; skipping calibration.")
-        forward_loop = None
-    elif not use_image_calib:
-        text_forward_loop = get_megatron_calibration_forward_loop(
+        if is_vlm or use_image_calib:
+            raise ValueError("Bridge AutoQuantize currently supports text-only language models.")
+        if args.seq_length < 2 or args.calib_num_samples < 1 or args.calib_batch_size < 1:
+            raise ValueError("AutoQuantize needs seq_length >= 2 and positive calibration sizes.")
+        loader = get_megatron_calibration_dataloader(
             tokenizer,
             dataset_name=args.calib_dataset_name,
             num_samples=args.calib_num_samples,
             seq_length=args.seq_length,
             batch_size=args.calib_batch_size,
-            pack=True,  # Megatron pretraining-style global-stream document packing
+            pack=True,
         )
 
-        # Run text prefill on the language model: we quantize the root (a VLM root forward expects
-        # vision inputs), but text calibration must drive the inner LM. For plain LMs these are the same.
-        def forward_loop(_model=None):
-            text_forward_loop(language_model)
-    else:
-        # VLMs: drive the full VLM forward on image-text pairs so the language model's quantizers
-        # see vision-conditioned activations (we still quantize the LM only).
-        processor = AutoProcessor.from_pretrained(
-            args.local_checkpoint_path, trust_remote_code=trust_remote_code
-        )
-        forward_loop = get_megatron_vlm_calibration_forward_loop(
-            unwrapped_model,  # full VLM (vision encoder + projector + language model)
-            processor,
-            dataset_name=args.calib_dataset_name,
-            num_samples=args.calib_num_samples,
-            batch_size=args.calib_batch_size,
-        )
+        def forward_step(module, batch):
+            return megatron_prefill(module, batch["input_ids"])
 
-    if hasattr(unwrapped_model, "calibration_mode"):
-        # Some model wrappers (e.g. distillation/speculative) gate calibration behind a flag.
-        unwrapped_model.calibration_mode = True
-        mtq.quantize(unwrapped_model, mtq_config, forward_loop)
-        unwrapped_model.calibration_mode = False
+        ready = run_auto_quantize(
+            language_model,
+            autoquant_recipe,
+            loader,
+            mappings=module_mappings_from_registry(bridge._model_bridge.mapping_registry()),
+            layer_indices=[layer.layer_number - 1 for layer in language_model.decoder.layers],
+            forward_step=forward_step,
+            forward_backward_step=_autoquant_forward_backward,
+            checkpoint=args.auto_quantize_checkpoint,
+            score_batch_size=args.calib_batch_size * parallel_state.get_data_parallel_world_size(),
+            provenance={
+                name: getattr(args, name)
+                for name in (
+                    "hf_model_name_or_path",
+                    "tp_size",
+                    "ep_size",
+                    "pp_size",
+                    "cp_size",
+                    "calib_dataset_name",
+                    "calib_num_samples",
+                    "calib_batch_size",
+                    "seq_length",
+                )
+            },
+        )
+        if not ready:
+            return
     else:
-        mtq.quantize(unwrapped_model, mtq_config, forward_loop)
+        mtq_config = get_quant_config(args)
+
+        # Quantize only the language model: disable quantizers on every top-level submodule that is not
+        # the language model (vision tower + projector). Skip aliases of language-model submodules (e.g.
+        # Qwen's ``self.decoder = language_model.decoder``) so the LM's own layers stay enabled.
+        if is_vlm:
+            lm_module_ids = {id(m) for m in language_model.modules()}
+            non_lm_children = sorted(
+                name
+                for name, child in unwrapped_model.named_children()
+                if name != "language_model" and id(child) not in lm_module_ids
+            )
+            for name in non_lm_children:
+                # Anchor to the child subtree (top-level child of the quantized root) so a short non-LM
+                # name cannot accidentally match a language-model quantizer path by substring.
+                mtq_config["quant_cfg"].append({"quantizer_name": f"{name}.*", "enable": False})
+            print_rank_0(
+                f"Disabling quantizers on non-language-model submodules: {non_lm_children}"
+            )
+
+        # KV-cache quantization is incompatible with weight compression. Validate on the *resolved*
+        # config (KV-cache quantizers are named ``*[kv]_bmm_quantizer``) so this also covers
+        # recipe-driven KV-cache configs, not just the --kv_cache_quant flag.
+        if args.compress and any(
+            isinstance(entry, dict) and "bmm_quantizer" in str(entry.get("quantizer_name", ""))
+            for entry in mtq.normalize_quant_cfg_list(mtq_config["quant_cfg"])
+        ):
+            raise ValueError("--compress cannot be combined with KV-cache quantization.")
+
+        print_rank_0(f"Quantizing the model with: {args.recipe or args.quant_cfg}")
+        if "awq" in str(mtq_config.get("algorithm")):
+            print_rank_0(
+                "AWQ calibration can take longer than other methods; reduce --calib_num_samples to speed it up."
+            )
+
+        # Dynamic and weight-only configs need no activation statistics, so skip both the
+        # (potentially expensive) calibration dataset download and the calibration forward pass.
+        if not mtq.need_calibration(mtq_config):
+            warn_rank_0("Dynamic or weight-only quantization detected; skipping calibration.")
+            forward_loop = None
+        elif not use_image_calib:
+            text_forward_loop = get_megatron_calibration_forward_loop(
+                tokenizer,
+                dataset_name=args.calib_dataset_name,
+                num_samples=args.calib_num_samples,
+                seq_length=args.seq_length,
+                batch_size=args.calib_batch_size,
+                pack=True,  # Megatron pretraining-style global-stream document packing
+            )
+
+            # Run text prefill on the language model: we quantize the root (a VLM root forward expects
+            # vision inputs), but text calibration must drive the inner LM. For plain LMs these are the same.
+            def forward_loop(_model=None):
+                text_forward_loop(language_model)
+        else:
+            # VLMs: drive the full VLM forward on image-text pairs so the language model's quantizers
+            # see vision-conditioned activations (we still quantize the LM only).
+            processor = AutoProcessor.from_pretrained(
+                args.local_checkpoint_path, trust_remote_code=trust_remote_code
+            )
+            forward_loop = get_megatron_vlm_calibration_forward_loop(
+                unwrapped_model,  # full VLM (vision encoder + projector + language model)
+                processor,
+                dataset_name=args.calib_dataset_name,
+                num_samples=args.calib_num_samples,
+                batch_size=args.calib_batch_size,
+            )
+
+        if hasattr(unwrapped_model, "calibration_mode"):
+            # Some model wrappers (e.g. distillation/speculative) gate calibration behind a flag.
+            unwrapped_model.calibration_mode = True
+            mtq.quantize(unwrapped_model, mtq_config, forward_loop)
+            unwrapped_model.calibration_mode = False
+        else:
+            mtq.quantize(unwrapped_model, mtq_config, forward_loop)
 
     if args.output_qdq_weight:
         mtq.initialize_qdq_weights(unwrapped_model)

@@ -34,6 +34,7 @@ from _test_utils.torch.megatron.modelopt_state import (
 from _test_utils.torch.transformers_models import (
     create_tiny_qwen3_5_moe_vl_dir,
     create_tiny_qwen3_dir,
+    create_tiny_qwen3_moe_dir,
 )
 from torch.distributed.checkpoint import FileSystemReader
 
@@ -334,3 +335,131 @@ def test_qad(tmp_path: Path, num_gpus, create_student, lora_rank, full_rank):
         if not is_vlm:  # the VLM quantizes no KV cache
             assert any(name.endswith("k_bmm_quantizer") for name in recipe["quantizers"])
         assert {key.rpartition(".")[0] for key in state} <= recipe["quantizers"].keys()
+
+
+@pytest.mark.timeout(720)
+@pytest.mark.parametrize("moe", [False, True], ids=["dense-kl", "moe-gradient"])
+def test_autoquant_ggml_checkpoint_for_qad(tmp_path: Path, num_gpus, moe):
+    """Search, finalize fresh source weights, and retain IQ calibration through native QAD."""
+    if num_gpus < 1:
+        pytest.skip("Megatron-Bridge QAD requires a CUDA GPU")
+    create_model = create_tiny_qwen3_moe_dir if moe else create_tiny_qwen3_dir
+    hf_path = create_model(
+        tmp_path,
+        with_tokenizer=True,
+        **({"moe_intermediate_size": 256} if moe else {}),
+        hidden_size=256,
+        intermediate_size=256,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        head_dim=64,
+        num_hidden_layers=2,
+    )
+    data = tmp_path / "calibration.jsonl"
+    data.write_text(
+        "\n".join(json.dumps({"text": "A small calibration example. " * 20}) for _ in range(4))
+    )
+    recipe = tmp_path / "autoquant.yaml"
+    recipe.write_text("""# modelopt-schema: modelopt.recipe.config.ModelOptAutoQuantizeRecipe
+imports:
+  iq2: configs/numerics/iq2_xxs
+quantize:
+  quant_cfg: [{quantizer_name: '*', enable: false}]
+auto_quantize:
+  constraints: {effective_bits: 2.0625}
+  auto_quantize_method: kl_div
+  method_options: {context_quant_level: lowest}
+  score_size: 2
+  cost_excluded_layers: ['*self_attn*', '*self_attention*', '*lm_head*', '*output_layer*']
+  module_search_spaces:
+    - module_name_patterns: ['*mlp*']
+      allow_no_quant: false
+      candidate_formats:
+        - quant_cfg:
+            - {quantizer_name: '*', enable: false}
+            - {quantizer_name: '*weight_quantizer', cfg: {$import: iq2}}
+          algorithm:
+            - method: gptq
+              block_size: 256
+              importance_weighted: true
+              layerwise: {enable: true, get_qdq_activations_from_prev_layer: false}
+            - {method: imatrix}
+  finalize_algorithm:
+    - {method: gptq, block_size: 256, importance_weighted: true, layerwise: {enable: true}}
+    - {method: imatrix}
+""")
+    config = yaml.safe_load(recipe.read_text())
+    config["auto_quantize"]["kv_cache"] = {
+        "quant_cfg": [
+            {
+                "quantizer_name": "model.layers.*.self_attn.[kv]_bmm_quantizer",
+                "cfg": {"num_bits": [4, 3], "axis": None},
+            }
+        ],
+        "algorithm": "max",
+    }
+    if moe:
+        config["auto_quantize"]["auto_quantize_method"] = "gradient"
+        config["auto_quantize"].pop("method_options")
+    recipe.write_text(
+        "# modelopt-schema: modelopt.recipe.config.ModelOptAutoQuantizeRecipe\n"
+        + yaml.safe_dump(config)
+    )
+    student = tmp_path / "student"
+    quantize = extend_cmd_parts(
+        ["torchrun", "--nproc_per_node=1", "quantize.py", "--skip_generate", "--output_qdq_weight"],
+        hf_model_name_or_path=hf_path,
+        recipe=recipe,
+        auto_quantize_checkpoint=tmp_path / "scores",
+        export_megatron_path=student,
+        calib_dataset_name=data,
+        calib_num_samples=4,
+        calib_batch_size=1,
+        seq_length=16,
+    )
+    run_example_command(quantize, example_path="megatron_bridge", setup_free_port=True)
+    assert not (student / "latest_checkpointed_iteration.txt").exists()
+    run_example_command(quantize, example_path="megatron_bridge", setup_free_port=True)
+    assert_has_modelopt_state(student)
+    initial = _load_checkpoint_tensors(max(student.glob("iter_*")))
+    pins = {k: v for k, v in initial.items() if "_ggml_pinned_" in k or "_ggml_importance_" in k}
+    assert any("k_bmm_quantizer._amax" in key for key in initial)
+    assert pins and any("_ggml_importance_" in k for k in pins)
+    output = tmp_path / "qad"
+    distill = extend_cmd_parts(
+        [
+            "torchrun",
+            "--nproc_per_node=1",
+            "distill.py",
+            "--use_mock_data",
+            "--no_moe_grouped_gemm",
+        ],
+        student_hf_path=hf_path,
+        teacher_hf_path=hf_path,
+        student_megatron_path=student,
+        output_dir=output,
+        tp_size=1,
+        pp_size=1,
+        seq_length=16,
+        mbs=1,
+        gbs=2,
+        train_iters=1,
+        lr=1e-3,
+        min_lr=1e-3,
+        lr_warmup_iters=0,
+        logit_kl_top_k=8,
+        save_interval=1,
+        eval_iters=1,
+        eval_interval=1,
+    )
+    run_example_command(distill, example_path="megatron_bridge", setup_free_port=True)
+    assert_has_modelopt_state(output / "checkpoints")
+    restored = _load_checkpoint_tensors(output / "checkpoints/iter_0000001")
+    for key, value in pins.items():
+        torch.testing.assert_close(value, restored[key], rtol=0, atol=0, msg=key)
+        if "_ggml_importance_" in key:
+            assert restored[key].dtype == torch.float32
+    trained_weights = {key for key in initial if key.endswith(".weight") and ".mlp." in key}
+    assert trained_weights and any(
+        not torch.equal(initial[key], restored[key]) for key in trained_weights
+    ), "Native QAD must update a student MLP weight"

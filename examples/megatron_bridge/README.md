@@ -143,6 +143,45 @@ torchrun --nproc_per_node 2 export_quantized_megatron_to_hf.py \
 
 To see the full usage for advanced configurations, run `torchrun --nproc_per_node 1 quantize.py --help` (or `export_quantized_megatron_to_hf.py --help`).
 
+### AutoQuantize for QAD
+
+Pass an AutoQuantize recipe to search precision directly on the Megatron model:
+
+<!-- modelopt-snippet: bridge-autoquant -->
+```bash
+torchrun --nproc_per_node 2 quantize.py \
+    --hf_model_name_or_path "${MODEL:-Qwen/Qwen3-8B}" \
+    --recipe general/auto_quantize/nvfp4_fp8_at_5p4bits \
+    --tp_size 2 --pp_size 1 --cp_size 1 \
+    --auto_quantize_checkpoint "${OUTPUT_ROOT:-/output}/autoquant/scores" \
+    --export_megatron_path "${OUTPUT_ROOT:-/output}/autoquant/student"
+```
+
+The recipe controls candidate formats, module search spaces, scoring method/options,
+fixed-format layers, and budget exclusions. HF-named selectors are translated through
+Bridge's architecture mapping registry; candidates themselves use module-relative
+quantizer names. The search currently supports text-only language models, gradient
+or KL scoring, and a weight budget at PP=1 and CP=1. MoE search uses SequentialMLP
+experts. KV-cache search and compressed output are refused; a uniform recipe
+`auto_quantize.kv_cache` is applied after weight selection. Existing fixed PTQ
+recipes keep their behavior.
+
+For GGML recipes with `auto_quantize.finalize_algorithm` (sequential GPTQ + imatrix),
+run the **same command twice**. The first invocation saves search scores only;
+it does not create a QAD model checkpoint. The second invocation loads fresh source
+weights, re-solves the saved scores, applies the chosen formats and final calibration,
+and saves the Megatron checkpoint. `--auto_quantize_checkpoint` is required for
+this flow. Its per-rank files and Bridge provenance sidecars must remain together;
+changing the source, recipe, calibration arguments, or parallel layout needs a new
+search path. Keep source weights and calibration data unchanged between runs.
+
+The saved student is uncompressed and retains ModelOpt quantization state. Use
+`distill.py --student_megatron_path <export_megatron_path>` with the original HF
+architecture and BF16 teacher, as in [QAD](#quantization-aware-distillation-qad).
+Add `--output_qdq_weight` when preparing decoded initial weights for QAD.
+This searches natively in Megatron; it does not import HF search-state files or
+establish support for a model architecture Bridge cannot construct.
+
 ### Vision-Language Models (VLMs)
 
 For a vision-language model (e.g. Qwen3.5-VL, Gemma3-VL), `quantize.py` automatically quantizes only the **language model** and leaves the vision tower and vision-language projector in full precision, then saves the full VLM back as a Megatron checkpoint. The calibration modality is inferred from `--calib_dataset_name`:

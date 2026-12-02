@@ -25,6 +25,7 @@ REPO = Path(__file__).resolve().parents[3]
 README = REPO / "examples/megatron_bridge/README.md"
 
 EXCLUDED = {
+    "bridge-autoquant": "Search-to-QAD CLI handoff is covered by test_qad.py::test_autoquant_ggml_checkpoint_for_qad.",
     "bridge-quantize": "Executed by test_quantize_export.py::test_quantize_and_export[readme].",
     "bridge-export": "Executed by test_quantize_export.py::test_quantize_and_export[readme].",
     "bridge-distill": "Executed by test_distill.py::test_distill_llm_hf_export.",
