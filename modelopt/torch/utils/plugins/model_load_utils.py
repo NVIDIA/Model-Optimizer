@@ -747,19 +747,6 @@ def _read_config(path, auto_class, trust_remote_code: bool = False, **hub_option
     return AutoConfig.from_pretrained(path, trust_remote_code=trust_remote_code, **hub_options)
 
 
-def _hook_type(model_type, config, path, auto_class, trust_remote_code: bool, **hub_options):
-    """The model type whose loading hook :func:`load_pretrained` runs.
-
-    ``model_type`` unless ``None``, else ``config``'s, else, for a config with no type, the
-    checkpoint's.
-    """
-    if model_type is not None:
-        return model_type
-    return getattr(config, "model_type", None) or (
-        _read_config(path, auto_class, trust_remote_code, **hub_options).model_type
-    )
-
-
 def _init_quantized_weights() -> bool:
     """Whether ``init_quantized_weights`` patched ``from_pretrained`` to quantize and place."""
     return getattr(AutoModelForCausalLM.from_pretrained, "_modelopt_init_quantized_weights", False)
@@ -1216,8 +1203,8 @@ def load_pretrained(
                 kwargs["hf_config"] = hf_config
                 prepared = False
             chosen = hf_config if hf_config is not None else config
-            model_type = _hook_type(
-                None, chosen, ckpt_path, auto_class, trust_remote_code, **hub_options
+            model_type = getattr(chosen, "model_type", None) or (
+                _read_config(ckpt_path, auto_class, trust_remote_code, **hub_options).model_type
             )
         load_kwargs = (
             {}
@@ -1915,14 +1902,13 @@ def _decide_distribution(
     dense,
     trust_remote_code: bool,
     auto_class,
-    hook_type: "Callable[[], str]",
+    hook_type: str,
 ) -> DistributionPlan:
     """The plan :func:`resolve_distribution_plan` returns, decided by this rank alone.
 
-    ``hook_type`` gives the model type whose loading hook the load runs, which a ``model_type``
+    ``hook_type`` is the model type whose loading hook the load runs, which a ``model_type``
     passed to :func:`load_pretrained` can set apart from ``hf_config``'s: the hook, not the config,
-    says whether the load builds an MTP head. It is called only when that decides the plan, as it
-    may read the checkpoint's config.
+    says whether the load builds an MTP head.
     """
     # Importing modelopt.torch.models registers every model spec, as in load_pretrained.
     from modelopt.torch.models.hf import checkpoint_has_mtp
@@ -1949,9 +1935,8 @@ def _decide_distribution(
     # would leave an expert-parallel MoE whole on every rank unasked, and is refused below.
     asked_to_replicate = ep_asked and ep_size == 1 and dense == "replicate"
     if asked_to_replicate:
-        # Nothing about the model changes it, so return before the hook lookup, which may read the
-        # checkpoint's config, and the meta build, after which rank 0 loaded Nemotron-3-Super with
-        # its routed experts uninitialized.
+        # Nothing about the model changes it, so return before the meta build, after which rank 0
+        # loaded Nemotron-3-Super with its routed experts uninitialized.
         print_rank_0(
             f"{hf_config.model_type}: ep_size=1 and dense='replicate' as asked, so every rank "
             "holds the whole model."
@@ -1976,7 +1961,7 @@ def _decide_distribution(
     if (
         ep_size in ("auto", 1)
         and dense in ("auto", "replicate")
-        and checkpoint_has_mtp(hook_type(), ckpt_path)
+        and checkpoint_has_mtp(hook_type, ckpt_path)
     ):
         # Neither sharded load builds the MTP head the checkpoint carries (_sharded_load_kwargs
         # refuses it), so with nothing asking to shard, plan the whole load, which builds it.
@@ -2237,8 +2222,7 @@ def resolve_distribution_plan(
     selected loading hook builds, and neither sharded load does, is planned whole on every rank
     unless the knobs ask to shard it; MTP tensors no hook builds are carried through and still shard.
     ``model_type`` selects that hook, as :func:`load_pretrained` takes it: when ``None``, the
-    config's type, or the checkpoint's for a config with none; no hook for a type without one,
-    ``""`` included.
+    config's type; no hook for a type without one, a blank type included.
     """
     # Each rank reads the checkpoint for itself. One that cannot must fail every rank here, rather
     # than leave the others waiting in a broadcast below for a rank that already raised.
@@ -2322,26 +2306,11 @@ def resolve_distribution_plan(
 
         dist.all_reduce("model spec", spec_stated, all)
 
-    def hook_type() -> str:
-        try:
-            return _hook_type(
-                model_type,
-                hf_config,
-                ckpt_path,
-                auto_class,
-                trust_remote_code,
-                token=token,
-                cache_dir=cache_dir,
-                local_files_only=local_files_only,
-            )
-        except Exception:
-            if config is None:
-                raise
-            # A config handed in with a blank type, for a checkpoint whose own config cannot be
-            # read, whether missing, malformed or with remote code that does not import: no hook can
-            # be inferred, so plan by the config handed in, as without the lookup. The load then
-            # looks the hook up itself, and fails there as it would have.
-            return ""
+    # Planning runs none of the checkpoint's code to find the hook: a config handed in with a blank
+    # type finds none, as one of a type without a hook.
+    hook_type = model_type
+    if hook_type is None:
+        hook_type = getattr(hf_config, "model_type", None) or ""
 
     plan = dist.broadcast_from(
         "plan",

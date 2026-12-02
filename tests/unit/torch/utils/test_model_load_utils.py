@@ -1322,61 +1322,28 @@ def test_the_mtp_decision_follows_the_loading_hook_load_pretrained_runs(
         assert set(loaders) == {"ep"}
 
 
-@needs_ep_transformers
-def test_a_config_without_a_type_plans_by_the_checkpoints_loading_hook(
-    run_as, serve, loaders, a_gpu, monkeypatch, tmp_path
-):
-    """Handed a config with a blank ``model_type`` and no ``model_type`` override, ``load_pretrained``
-    runs the hook of the checkpoint's own type, so the plan follows that hook too: it loads the MTP
-    head whole rather than by the FSDP2 plan GPU memory would pick, which the load refuses."""
-    monkeypatch.setenv("MODELOPT_EP_DEGREE", "1")
-    run_as(4)
-    serve(_tiny_nemotron_h_moe())
-    _index_checkpoint(tmp_path)
-    monkeypatch.setattr(model_load_utils, "_gpu_memory", lambda: 1)
-    blank = _tiny_nemotron_h_moe()
-    blank.model_type = ""
-    hooked = []
-
-    def whole_load(hook_type, *args, **kwargs):
-        hooked.append(hook_type)
-        raise _WholeLoadReachedError
-
-    monkeypatch.setattr(models_hf, "prepare_model_for_loading", whole_load)
-
-    with pytest.raises(_WholeLoadReachedError):
-        load_pretrained(str(tmp_path), config=blank)
-    assert hooked == ["nemotron_h"]
-    assert loaders == {}
-
-
 @pytest.mark.parametrize(
-    ("world_size", "layout", "plan", "unimportable"),
+    ("world_size", "layout", "plan"),
     [
-        (1, {}, DistributionPlan(), False),
-        (2, {"ep_size": 1, "dense": "replicate"}, DistributionPlan(2), False),
-        (2, {}, DistributionPlan(2, dense="fsdp"), False),
-        (2, {"trust_remote_code": True}, DistributionPlan(2, dense="fsdp"), True),
+        (1, {}, DistributionPlan()),
+        (2, {"ep_size": 1, "dense": "replicate"}, DistributionPlan(2)),
+        (2, {}, DistributionPlan(2, dense="fsdp")),
     ],
-    ids=["one-rank", "replication-asked", "auto", "auto-unimportable-remote-config"],
+    ids=["one-rank", "replication-asked", "auto"],
 )
 def test_a_config_without_a_type_is_planned_without_the_checkpoints_config(
-    run_as, monkeypatch, tmp_path, world_size, layout, plan, unimportable
+    run_as, monkeypatch, tmp_path, world_size, layout, plan
 ):
-    """A config handed in with a blank ``model_type`` is planned from itself where the checkpoint has
-    no config of its own, or one that cannot be read, as remote code that does not import: one rank
-    has nothing to shard, a replication both settings ask for loads whole already, and left to
-    decide, with no type to find a loading hook by, it is planned as one without; here GPU memory
-    shards it with FSDP2."""
-    if unimportable:
-        (tmp_path / "config.json").write_text(
-            json.dumps({"model_type": "unimportable", "auto_map": {"AutoConfig": "conf.Conf"}})
-        )
-        (tmp_path / "conf.py").write_text("import modelopt_test_package_that_is_not_installed\n")
-        with pytest.raises(ImportError):
-            AutoConfig.from_pretrained(str(tmp_path), trust_remote_code=True)
+    """A config handed in with a blank ``model_type`` is planned from itself, as on ``main``: the
+    checkpoint's config, which may be missing or run the checkpoint's code, is not read to find a
+    loading hook. One rank has nothing to shard, a replication both settings ask for loads whole
+    already, and left to decide, with no type to find a hook by, it is planned as one without; here
+    GPU memory shards it with FSDP2."""
     run_as(world_size)
     monkeypatch.setattr(model_load_utils, "_gpu_memory", lambda: 1)
+    monkeypatch.setattr(
+        model_load_utils, "_read_config", lambda *a, **k: pytest.fail("read the checkpoint config")
+    )
     blank = LlamaConfig(**_TINY)
     blank.model_type = ""
 
