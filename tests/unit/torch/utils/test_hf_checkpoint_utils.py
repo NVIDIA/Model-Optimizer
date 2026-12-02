@@ -361,6 +361,9 @@ def test_export_config_keeps_source_field_names_for_source_auto_map(
             super().__init__(**kwargs)
 
     setattr(LoadedConfig, rename_table, {"llm_config": "text_config"})
+    if rename_table == "attribute_map":
+        # An unused rename table set to None must not stop the other one from applying.
+        LoadedConfig._legacy_field_names = None
     model = torch.nn.Module()
     exported_auto_map = {"AutoConfig": f"configuration_source.{exported_class}"}
     model.config = LoadedConfig(text_config=llm_config, auto_map=exported_auto_map)

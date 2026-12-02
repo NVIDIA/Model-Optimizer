@@ -31,7 +31,7 @@ import re
 import shutil
 import stat
 import warnings
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -214,10 +214,12 @@ def _restore_source_field_names(
         or target != _auto_config_target(source_config.get("auto_map"))
     ):
         return
-    renames = {
-        **getattr(model_config, "attribute_map", {}),
-        **getattr(model_config, "_legacy_field_names", {}),
-    }
+    renames: dict[str, Any] = {}
+    # A config may set either table to ``None`` to mean "no renames".
+    for table_name in ("attribute_map", "_legacy_field_names"):
+        table = getattr(model_config, table_name, None)
+        if isinstance(table, Mapping):
+            renames.update(table)
     for source_name, name in renames.items():
         if (
             source_name in source_config
