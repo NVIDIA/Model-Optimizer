@@ -31,6 +31,7 @@ import json
 import math
 import os
 import sys
+import threading
 import warnings
 from contextlib import ExitStack, contextmanager, nullcontext
 from types import SimpleNamespace
@@ -56,8 +57,10 @@ import transformers.quantizers.quantizer_finegrained_fp8 as quantizer_fp8
 from _test_utils.torch.transformers_models import (
     _TinyQwen35Tokenizer,
     get_tiny_llama,
+    get_tiny_muse_spark_config,
     get_tiny_qwen3_5_moe_vl,
     get_tiny_qwen3_5_vl,
+    get_tiny_qwen3_5_vl_offline,
     get_tiny_qwen3_moe,
 )
 from packaging.version import Version
@@ -86,13 +89,20 @@ from transformers import (
     T5Config,
     WhisperConfig,
 )
-from transformers.core_model_loading import Concatenate, MergeModulelist, WeightConverter
+from transformers.conversion_mapping import get_model_conversion_mapping
+from transformers.core_model_loading import (
+    Concatenate,
+    MergeModulelist,
+    WeightConverter,
+    WeightTransform,
+)
 from transformers.distributed import DistributedConfig
 
 import modelopt.torch.models.hf as models_hf
 import modelopt.torch.quantization as mtq
 import modelopt.torch.utils.distributed as dist
 import modelopt.torch.utils.moe as moe
+from modelopt.torch.export.quant_aware_conversion import build_reverse_name_mapper
 from modelopt.torch.export.unified_export_hf import _llm_dummy_forward
 from modelopt.torch.models import _onfly_decompress, get_spec
 from modelopt.torch.quantization.plugins import accelerate as accelerate_plugin
@@ -110,11 +120,15 @@ from modelopt.torch.utils.plugins.model_load_utils import (
     _convert_keys,
     _ep_aware_caching_allocator_warmup,
     _ep_dense_meta_load,
+    _ep_kept_plan,
+    _ep_plan_refusal,
     _experts_sharded_over,
     _fsdp2_shard_dense,
+    _hf_keeps_ep_apart,
     _load_ep_dense_distributed,
     _make_expert_param_matcher,
     _meta_model_factory,
+    _one_ep_load_at_a_time,
     _refuse_unquantizable_experts,
     _resolve_target,
     _seed_parallel_states,
@@ -289,7 +303,7 @@ _PUBLISHED_LAYOUT = {
 }
 
 
-def _tiny_llava_checkpoint(path, drop=()):
+def _tiny_llava_checkpoint(path, drop=(), tie=False):
     text = LlamaConfig(
         vocab_size=64,
         hidden_size=32,
@@ -297,7 +311,7 @@ def _tiny_llava_checkpoint(path, drop=()):
         num_hidden_layers=2,
         num_attention_heads=4,
         num_key_value_heads=2,
-        tie_word_embeddings=False,
+        tie_word_embeddings=tie,
     )
     vision = CLIPVisionConfig(
         hidden_size=16,
@@ -308,6 +322,7 @@ def _tiny_llava_checkpoint(path, drop=()):
         patch_size=14,
     )
     config = LlavaConfig(text_config=text, vision_config=vision, image_token_index=63)
+    config.tie_word_embeddings = tie
     config.architectures = ["LlavaForConditionalGeneration"]
     config.dtype = torch.float32  # the meta build defaults to bfloat16 otherwise
     torch.manual_seed(0)
@@ -364,10 +379,164 @@ def test_published_layout_vlm_loads_every_weight(tmp_path, gloo_group):
     assert model._weight_conversions, "renamings the published layout needs were not recorded"
 
 
+def _as_on_transformers_5_5(monkeypatch):
+    """Loads as a Transformers without ``was_used`` (5.5) does: the loader finds no ``was_used``,
+    and ``from_pretrained`` records every conversion. Returns the class to load by."""
+    monkeypatch.setattr(model_load_utils, "_tracks_used_conversions", lambda: False)
+    # A newer from_pretrained keeps the conversions was_used names: all of them here.
+    monkeypatch.setattr(WeightTransform, "was_used", lambda self: True, raising=False)
+    return LlavaForConditionalGeneration
+
+
+@pytest.mark.parametrize("loader", ["fsdp2", "whole"])
+def test_the_record_is_the_conversions_the_load_matched(tmp_path, request, monkeypatch, loader):
+    """A load records only the conversions it converted a key with, on every Transformers version.
+
+    Each load meets a tied ``lm_head`` it doesn't convert: FSDP2 a copy of it its index leaves out,
+    which it places but never reads, and a head bias with no parameter, which it only carries over;
+    the whole-model load (as on 5.5, without ``was_used``) no head tensor at all. Recorded anyway,
+    the head's rename renames ``lm_head`` in the export (to ``language_model.model.lm_head`` for
+    Gemma3). The whole-model load also reads a projector its index leaves out, and keeps its rename.
+    """
+    fsdp2 = loader == "fsdp2"
+    ref = _tiny_llava_checkpoint(tmp_path, drop=() if fsdp2 else ("lm_head.",), tie=True)
+    state = load_file(str(tmp_path / "model.safetensors"))
+    (tmp_path / "model.safetensors").unlink()
+    if fsdp2:
+        state["language_model.lm_head.bias"] = torch.zeros(64)
+        off_index = {"language_model.lm_head.weight"}
+    else:
+        off_index = {k for k in state if k.startswith("multi_modal_projector.")}
+    shard = "model-00001-of-00001.safetensors"
+    save_file(state, str(tmp_path / shard), metadata={"format": "pt"})
+    index = {"metadata": {}, "weight_map": {k: shard for k in state if k not in off_index}}
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps(index))
+    if fsdp2:
+        request.getfixturevalue("gloo_group")
+        model = _fsdp2_load(tmp_path)
+        assert model._modelopt_unplaced_source_keys == ["language_model.lm_head.bias"]
+        head = model.lm_head.weight
+        head = head.full_tensor() if isinstance(head, DTensor) else head
+        assert torch.equal(head.detach(), ref.get_input_embeddings().weight.detach())
+    else:
+        model = load_pretrained(str(tmp_path), _as_on_transformers_5_5(monkeypatch))
+        ref_projector = ref.model.multi_modal_projector
+        for name, param in model.model.multi_modal_projector.named_parameters():
+            assert torch.equal(param, ref_projector.get_parameter(name)), name
+
+    to_source = build_reverse_name_mapper(model)
+    recorded, model._weight_conversions = (
+        model._weight_conversions,
+        get_model_conversion_mapping(ref),
+    )
+    every = build_reverse_name_mapper(model)  # every conversion, as recorded before
+    model._weight_conversions = recorded
+    assert to_source("lm_head") == "lm_head"
+    assert every("lm_head") != "lm_head"
+    # The load ran the language model's rename, so its record reverts a weight's key to the one the
+    # checkpoint stores (reverting every conversion adds a second ``model.`` from 5.23). 5.5's
+    # mapping, a lone unanchored rename, cannot reach it: there the record reverts as every one does.
+    stored = next(k for k in state if ".layers.0.mlp." in k)
+    language = "model.language_model.layers.0.mlp"
+    if Version(transformers.__version__) < Version("5.18"):
+        assert to_source(language) == every(language) != language
+    else:
+        to_key = build_reverse_name_mapper(model, tensor_keys=True)
+        assert to_key(language + stored.split(".mlp", 1)[1]) == stored
+    # 5.5's Llava mapping has no projector rename; where there is one, the load ran it.
+    projector = "model.multi_modal_projector.linear_1"
+    renamed = every(projector) != projector
+    assert to_source(projector) == ("multi_modal_projector.linear_1" if renamed else projector)
+
+
+def test_overlapping_loads_each_keep_their_hooks(tmp_path, monkeypatch):
+    """Without ``was_used`` (5.5) a load installs process-wide hooks: model preparation (such as
+    Nemotron-H's) and the conversion hook. One that ends first must not take them from one that
+    is still loading."""
+    _tiny_llava_checkpoint(tmp_path, drop=("lm_head.",), tie=True)
+    loader = _as_on_transformers_5_5(monkeypatch)
+    stock = vars(WeightTransform)["rename_source_key"]
+    active, mine, seen = {"hook": None}, {}, {}
+    b_preparing, a_done = threading.Event(), threading.Event()
+
+    @contextmanager
+    def prepare(*args, **kwargs):  # swaps a process-wide hook in and back, as Nemotron-H's does
+        saved, active["hook"] = active["hook"], mine.setdefault(threading.get_ident(), object())
+        if threading.current_thread() is not threading.main_thread():
+            b_preparing.set()
+        try:
+            yield
+        finally:
+            active["hook"] = saved
+
+    models = []
+    other = threading.Thread(target=lambda: models.append(load_pretrained(str(tmp_path), Probe)))
+
+    class Probe:
+        @staticmethod
+        def from_pretrained(*args, **kwargs):
+            if threading.current_thread() is threading.main_thread():  # A, mid-load, starts B
+                other.start()
+                b_preparing.wait(0.2)  # B waits for A; unserialized, it would be preparing by now
+            else:
+                a_done.wait(5)
+            seen[threading.get_ident()] = active["hook"] is mine[threading.get_ident()]
+            return loader.from_pretrained(*args, **kwargs)
+
+    monkeypatch.setattr(models_hf, "prepare_model_for_loading", prepare)
+    models.append(load_pretrained(str(tmp_path), Probe))
+    a_done.set()
+    other.join(30)
+    assert len(models) == 2 and all(seen.values()) and len(seen) == 2
+    assert active["hook"] is None
+    assert vars(WeightTransform)["rename_source_key"] is stock
+    for model in models:
+        assert build_reverse_name_mapper(model)("lm_head") == "lm_head"
+
+
 def test_unsourced_parameter_raises(tmp_path, gloo_group):
     _tiny_llava_checkpoint(tmp_path, drop=("model.multi_modal_projector.",))
     with pytest.raises(RuntimeError, match="get no tensor from the checkpoint"):
         _fsdp2_load(tmp_path)
+
+
+@pytest.mark.parametrize("off_index", [(), ("model.language_model.norm.weight",)])
+def test_vlm_keys_its_text_submodel_renames_away_load_as_named(
+    tmp_path, gloo_group, monkeypatch, off_index
+):
+    """A VLM picks up its text sub-model's prefix rule (``model.language_model.`` -> ``model.``,
+    as Qwen3.5 registers on Transformers 5.5); keys that already name a parameter must keep it,
+    and the export must not revert the rule none of them loaded through. A key the index omits is
+    not read, so a parameter only it would supply is reported missing, not left unloaded."""
+    ref = get_tiny_qwen3_5_vl_offline()
+    # The model's own names, not what save_pretrained's reverse mapping would store.
+    state = {n: t.clone().contiguous() for n, t in ref.state_dict().items()}
+    assert any(n.startswith("model.language_model.layers.") for n in state)
+    shard = "model-00001-of-00001.safetensors"
+    save_file(state, str(tmp_path / shard), metadata={"format": "pt"})
+    index = {"metadata": {}, "weight_map": {k: shard for k in state if k not in off_index}}
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps(index))
+    (tmp_path / "config.json").write_text(json.dumps(ref.config.to_dict()))
+    get_mapping = model_load_utils.get_model_conversion_mapping
+    rule = core_model_loading.WeightRenaming(r"^model.language_model.", r"model.")
+
+    def with_text_submodel_rule(model, *args, **kwargs):
+        return [*get_mapping(model, *args, **kwargs), rule]
+
+    monkeypatch.setattr(model_load_utils, "get_model_conversion_mapping", with_text_submodel_rule)
+    if off_index:
+        with pytest.raises(RuntimeError, match=off_index[0]):
+            _fsdp2_load(tmp_path)
+        return
+    model = _fsdp2_load(tmp_path)
+
+    ref_params = dict(ref.named_parameters())
+    for name, param in model.named_parameters():
+        loaded = param.full_tensor() if isinstance(param, DTensor) else param
+        assert torch.equal(loaded.detach(), ref_params[name].detach()), name
+    # Every key keeps its own name, so the load converted nothing: neither the injected rule nor
+    # the copy Transformers 5.5 registers is recorded for the export to revert.
+    assert model._weight_conversions == []
 
 
 def test_tied_lm_head_without_stored_tie_map_loads(tmp_path, gloo_group, monkeypatch):
@@ -1047,6 +1216,192 @@ def test_an_moe_the_expert_parallel_load_refuses_is_decided_without_it(
         assert resolve_distribution_plan(str(tmp_path))[0] == DistributionPlan(2)
 
 
+def _tiny_nemotron_h_moe():
+    native = pytest.importorskip("transformers.models.nemotron_h.configuration_nemotron_h")
+    return native.NemotronHConfig(
+        layers_block_type=["moe"],
+        n_routed_experts=8,
+        moe_intermediate_size=8,
+        moe_shared_expert_intermediate_size=8,
+        hidden_size=16,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        vocab_size=32,
+        use_mamba_kernels=False,
+    )
+
+
+def _index_checkpoint(path, mtp: bool = True) -> None:
+    """Index ``path``'s tensors, with a two-block Nemotron-H MTP head's when ``mtp``."""
+    keys = ["mtp.layers.0.eh_proj.weight", "mtp.layers.1.final_layernorm.weight"] if mtp else []
+    (path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys([*keys, "lm_head.weight"], "model-1.safetensors")})
+    )
+
+
+@needs_ep_transformers
+@pytest.mark.parametrize(
+    ("knobs", "has_mtp", "gpu", "plan"),
+    [
+        ({}, False, None, DistributionPlan(4, 4)),
+        ({}, True, None, DistributionPlan(4)),
+        ({"MODELOPT_EP_DEGREE": "1"}, True, 1, DistributionPlan(4)),
+        ({"MODELOPT_EP_DEGREE": "1", "MODELOPT_FSDP_SIZE": "1"}, True, None, DistributionPlan(4)),
+        ({"MODELOPT_EP_DEGREE": "4"}, True, None, DistributionPlan(4, 4)),
+    ],
+    ids=["no-mtp", "auto", "too-big-for-one-gpu", "both-ask-to-replicate", "ep-asked"],
+)
+def test_a_checkpoint_carrying_an_mtp_head_is_decided_whole(
+    run_as, serve, monkeypatch, tmp_path, knobs, has_mtp, gpu, plan
+):
+    """Neither sharded load builds the MTP head a Nemotron-H checkpoint carries, and both refuse it.
+    Left to decide, the plan loads such a checkpoint whole on every rank, which builds and quantizes
+    the head, rather than an expert-parallel or, by GPU memory, FSDP2 plan the load then refuses; an
+    EP degree asked for is kept, for the load to refuse naming the way out."""
+    for knob, value in knobs.items():
+        monkeypatch.setenv(knob, value)
+    run_as(4)
+    serve(_tiny_nemotron_h_moe())
+    _index_checkpoint(tmp_path, has_mtp)
+    monkeypatch.setattr(model_load_utils, "_gpu_memory", lambda: gpu)
+    if plan == DistributionPlan(4) and has_mtp:
+        # Planned whole for the head, before any model is built: building one on the meta device
+        # leaves rank 0 to load the experts uninitialized.
+        monkeypatch.setattr(model_load_utils, "build_meta_causal_lm", None)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert resolve_distribution_plan(str(tmp_path))[0] == plan
+    warned = [w for w in caught if "MTP head" in str(w.message)]
+    # A replication both knobs ask for is the caller's choice, and gets no warning.
+    assert bool(warned) is (plan == DistributionPlan(4) and "MODELOPT_FSDP_SIZE" not in knobs)
+
+
+class _WholeLoadReachedError(Exception):
+    """Stops a whole-model load at its loading hook."""
+
+
+@needs_ep_transformers
+@pytest.mark.parametrize(
+    ("checkpoint_type", "model_type", "whole"),
+    [
+        ("nemotron_h", "toy_moe", False),
+        ("nemotron_h", "", False),
+        ("qwen3_moe", "nemotron_h", True),
+    ],
+    ids=["hook-free-override", "empty-override", "mtp-hook-override"],
+)
+def test_the_mtp_decision_follows_the_loading_hook_load_pretrained_runs(
+    run_as, serve, loaders, a_gpu, monkeypatch, tmp_path, checkpoint_type, model_type, whole
+):
+    """``load_pretrained``'s ``model_type`` picks the loading hook, which says whether the load
+    builds an MTP head, so the plan follows it rather than the checkpoint config's type: a
+    checkpoint whose hook builds none still shards, and one whose hook builds it loads whole."""
+    run_as(4)
+    if checkpoint_type == "nemotron_h":
+        serve(_tiny_nemotron_h_moe())
+    else:
+        serve(Qwen3MoeConfig(**{**_TINY, "num_experts": 8, "moe_intermediate_size": 8}))
+    _index_checkpoint(tmp_path)
+    monkeypatch.setattr(model_load_utils, "_gpu_memory", lambda: None)
+    hooked = []
+
+    def whole_load(hook_type, *args, **kwargs):
+        hooked.append(hook_type)
+        raise _WholeLoadReachedError
+
+    monkeypatch.setattr(models_hf, "prepare_model_for_loading", whole_load)
+
+    if whole:
+        with pytest.raises(_WholeLoadReachedError):
+            load_pretrained(str(tmp_path), model_type=model_type)
+        assert hooked == [model_type]
+        assert loaders == {}
+    else:
+        load_pretrained(str(tmp_path), model_type=model_type)
+        assert set(loaders) == {"ep"}
+
+
+@needs_ep_transformers
+def test_a_config_without_a_type_plans_by_the_checkpoints_loading_hook(
+    run_as, serve, loaders, a_gpu, monkeypatch, tmp_path
+):
+    """Handed a config with a blank ``model_type`` and no ``model_type`` override, ``load_pretrained``
+    runs the hook of the checkpoint's own type, so it plans by that hook too, read before planning:
+    it loads the MTP head whole rather than by the FSDP2 plan GPU memory would pick, which the load
+    refuses."""
+    monkeypatch.setenv("MODELOPT_EP_DEGREE", "1")
+    run_as(4)
+    serve(_tiny_nemotron_h_moe())
+    _index_checkpoint(tmp_path)
+    monkeypatch.setattr(model_load_utils, "_gpu_memory", lambda: 1)
+    blank = _tiny_nemotron_h_moe()
+    blank.model_type = ""
+    hooked = []
+
+    def whole_load(hook_type, *args, **kwargs):
+        hooked.append(hook_type)
+        raise _WholeLoadReachedError
+
+    monkeypatch.setattr(models_hf, "prepare_model_for_loading", whole_load)
+
+    with pytest.raises(_WholeLoadReachedError):
+        load_pretrained(str(tmp_path), config=blank)
+    assert hooked == ["nemotron_h"]
+    assert loaders == {}
+
+
+@pytest.mark.parametrize(
+    ("world_size", "layout", "plan"),
+    [
+        (1, {}, DistributionPlan()),
+        (2, {"ep_size": 1, "dense": "replicate"}, DistributionPlan(2)),
+        (2, {}, DistributionPlan(2, dense="fsdp")),
+    ],
+    ids=["one-rank", "replication-asked", "auto"],
+)
+def test_a_config_without_a_type_is_planned_without_the_checkpoints_config(
+    run_as, monkeypatch, tmp_path, world_size, layout, plan
+):
+    """A config handed in with a blank ``model_type`` is planned from itself, as on ``main``: the
+    checkpoint's config, which may be missing or run the checkpoint's code, is not read to find a
+    loading hook. One rank has nothing to shard, a replication both settings ask for loads whole
+    already, and left to decide, with no type to find a hook by, it is planned as one without; here
+    GPU memory shards it with FSDP2."""
+    run_as(world_size)
+    monkeypatch.setattr(model_load_utils, "_gpu_memory", lambda: 1)
+    monkeypatch.setattr(
+        model_load_utils, "_read_config", lambda *a, **k: pytest.fail("read the checkpoint config")
+    )
+    blank = LlamaConfig(**_TINY)
+    blank.model_type = ""
+
+    assert resolve_distribution_plan(str(tmp_path), config=blank, **layout)[0] == plan
+
+
+@needs_ep_transformers
+@pytest.mark.parametrize(
+    "knobs",
+    [{"MODELOPT_EP_DEGREE": "2"}, {"MODELOPT_EP_DEGREE": "1", "MODELOPT_FSDP_SIZE": "world"}],
+    ids=["ep-asked", "fsdp-asked"],
+)
+def test_a_layout_the_knobs_ask_to_shard_still_refuses_an_mtp_checkpoint(
+    run_as, serve, loaders, process_group, monkeypatch, tmp_path, knobs
+):
+    """The MTP fallback replaces only a layout left to decide. With no plan handed in, one the knobs
+    ask to shard is kept, and the load refuses the checkpoint rather than load it whole unasked."""
+    for knob, value in knobs.items():
+        monkeypatch.setenv(knob, value)
+    run_as(2, rank=1)
+    serve(_tiny_nemotron_h_moe())
+    _index_checkpoint(tmp_path)
+    monkeypatch.setattr(model_load_utils, "_gpu_memory", lambda: None)
+
+    with pytest.raises(NotImplementedError, match="cannot build the MTP head"):
+        load_pretrained(str(tmp_path))
+    assert loaders == {}
+
+
 def _prepares_as_its_spec_states(model_type):
     """A stand-in for ``model_type``'s spec ``prepare`` that patches nothing: it puts the plan the spec
     states on the text config, where the real ``prepare`` attaches it, and returns the config, as the
@@ -1198,6 +1553,31 @@ def test_transformers_own_kimi_k25_port_of_an_unquantized_checkpoint_is_planned_
     assert plan == DistributionPlan(4, 4, "replicate")
     assert type(prepared) is Kimi_K25Config
     assert prepared.text_config.base_model_ep_plan == config.text_config.base_model_ep_plan
+
+
+@pytest.mark.skipif(
+    not hasattr(transformers, "MuseSparkConfig"),
+    reason="Muse Spark, with its post-expert norm, ships in later transformers",
+)
+def test_the_plan_counts_a_replica_under_the_experts_whole(run_as, serve, gpu_memory, tmp_path):
+    """A rank holds its share of the routed experts but the whole of each post-expert norm under
+    them, which the plan replicates: with a GPU between the two footprints, the dense part shards."""
+    config = serve(get_tiny_muse_spark_config())
+    model = model_load_utils.build_meta_causal_lm(
+        str(tmp_path), False, None, copy.deepcopy(config), auto_class=AutoModelForImageTextToText
+    )
+    nbytes = {n: p.numel() * p.element_size() for n, p in model.named_parameters()}
+    whole = sum(nbytes.values())
+    experts = sum(b for n, b in nbytes.items() if ".mlp.experts." in n)
+    norms = sum(b for n, b in nbytes.items() if ".post_expert_norm." in n)
+    assert norms
+    # Above the footprint with the norms counted as shards, below it with them whole.
+    gpu_memory(math.ceil((whole - experts // 2) / model_load_utils._REPLICATED_SHARE))
+    run_as(2)
+
+    plan, _ = resolve_distribution_plan(str(tmp_path))
+
+    assert plan == DistributionPlan(2, 2, "fsdp")
 
 
 def _remote_kimi():
@@ -1754,32 +2134,51 @@ def test_every_rank_takes_the_plan_rank0_decided(
     )
 
 
-def _one_rank_cannot_see_the_checkpoint_job(rank, size, ckpt, load):
+def _one_rank_cannot_see_the_checkpoint_job(rank, size, ckpt, how):
     isdir = os.path.isdir
+    # The subfolder row hides only the subfolder, under a root every rank sees.
+    hidden = os.path.join(ckpt, "sub") if how == "load-hidden-subfolder" else ckpt
+    read_config = model_load_utils._read_config
+    reads = []
+
+    def reading(path, *args, **kwargs):
+        reads.append(path)
+        return read_config(path, *args, **kwargs)
+
     with (
         bounded_collectives(),
-        mock.patch("os.path.isdir", lambda path: (rank == 0 or path != ckpt) and isdir(path)),
+        mock.patch("os.path.isdir", lambda path: (rank == 0 or path != hidden) and isdir(path)),
+        mock.patch.object(model_load_utils, "_read_config", reading),
     ):
         try:
-            if load:
+            if how == "plan":
+                resolve_distribution_plan(ckpt)
+            elif how == "load":
                 load_pretrained(ckpt, distribution=DistributionPlan(size), device_map="cpu")
             else:
-                resolve_distribution_plan(ckpt)
+                blank = LlamaConfig(**_TINY)
+                blank.model_type = ""
+                sub = {"subfolder": "sub"} if hidden != ckpt else {}
+                load_pretrained(ckpt, config=blank, device_map="cpu", **sub)
         except RuntimeError as error:
             raised = str(error)
         else:
             raised = "no error"
     # Rank 1's own error, carried to rank 0, rather than rank 0 timing out in the next collective.
     assert "which this rank cannot see" in raised, raised
+    # Nor does a load read the checkpoint's config past a peer's failed fetch: its trusted code may
+    # synchronize ranks that are already failing.
+    assert how == "plan" or not reads, (rank, reads)
 
 
-@pytest.mark.parametrize("load", [False, True], ids=["plan", "load"])
-def test_a_rank_that_cannot_see_the_checkpoint_fails_every_rank(cpu_dist_workers, tmp_path, load):
-    """Deciding the plan, or loading by a handed one: rank 0 would otherwise wait for the rank that
-    raised in the next collective, the plan's broadcast or the load's checks. The group is the
-    caller's and the error is caught, so nothing else ends rank 0's wait."""
+@pytest.mark.parametrize("how", ["plan", "load", "load-blank-type", "load-hidden-subfolder"])
+def test_a_rank_that_cannot_see_the_checkpoint_fails_every_rank(cpu_dist_workers, tmp_path, how):
+    """Deciding the plan, or loading by a handed one or a decided one: rank 0 would otherwise wait
+    for the rank that raised in the next collective, the plan's broadcast or the load's checks. The
+    group is the caller's and the error is caught, so nothing else ends rank 0's wait."""
     LlamaConfig(**_TINY).save_pretrained(tmp_path)
-    cpu_dist_workers.run(_one_rank_cannot_see_the_checkpoint_job, ckpt=str(tmp_path), load=load)
+    LlamaConfig(**_TINY).save_pretrained(tmp_path / "sub")
+    cpu_dist_workers.run(_one_rank_cannot_see_the_checkpoint_job, ckpt=str(tmp_path), how=how)
 
 
 # ------------------------------------------------------------------------------ loading by the plan
@@ -2302,6 +2701,61 @@ def test_every_rank_loads_the_plan_rank0_was_handed(cpu_dist_workers, tmp_path, 
     cpu_dist_workers.run(
         _every_rank_loads_rank0s_plan_job, ckpt=str(tmp_path), handed=handed, placed=placed
     )
+
+
+def _only_rank0_reads_the_loading_hook_job(rank, size, ckpt):
+    blank = LlamaConfig(**_TINY)
+    blank.model_type = ""
+    # The same hook on both ranks: rank 0 reads it from the checkpoint, rank 1 is handed it.
+    passed = {} if rank == 0 else {"model_type": "llama"}
+    with bounded_collectives(), mock.patch.object(torch.cuda, "is_available", return_value=False):
+        model = load_pretrained(ckpt, config=blank, device_map="cpu", **passed)
+    assert distribution_plan(model) == DistributionPlan(2), rank
+
+
+def test_a_loading_hook_only_one_rank_reads_leaves_the_ranks_in_step(cpu_dist_workers, tmp_path):
+    """Over real collectives, bounded. A config with a blank type has the load read the checkpoint's
+    type for its hook before planning; a rank handed the type reads nothing, and must still take
+    the same collective steps as one that reads, or one waits in a step the other never joins."""
+    LlamaForCausalLM(LlamaConfig(**_TINY)).save_pretrained(tmp_path)
+    cpu_dist_workers.run(_only_rank0_reads_the_loading_hook_job, ckpt=str(tmp_path))
+
+
+def _ranks_on_different_hooks_job(rank, size, ckpt, mtp):
+    # Rank 0 loads by the checkpoint's own hook; rank 1 asks for none.
+    passed = {} if rank == 0 else {"model_type": ""}
+    loaded = []
+
+    def weight_load(*args, **kwargs):
+        loaded.append(rank)
+        raise _WholeLoadReachedError
+
+    with bounded_collectives(), mock.patch.object(torch.cuda, "is_available", return_value=False):
+        if not mtp:
+            model = load_pretrained(ckpt, device_map="cpu", **passed)
+            assert distribution_plan(model) == DistributionPlan(2), rank
+            return
+        with (
+            mock.patch.object(models_hf, "prepare_model_for_loading", weight_load),
+            pytest.raises(ValueError, match=r"Rank\(s\) \[0\] would build this checkpoint's MTP"),
+        ):
+            load_pretrained(ckpt, device_map="cpu", **passed)
+    assert not loaded, rank
+
+
+@pytest.mark.parametrize(
+    "mtp", [pytest.param(True, marks=needs_ep_transformers), False], ids=["mtp-head", "hook-free"]
+)
+def test_ranks_differing_on_the_mtp_head_are_refused_together(cpu_dist_workers, tmp_path, mtp):
+    """Over real collectives, bounded. Every rank takes rank 0's plan but builds it by its own
+    loading hook: ranks differing on whether it builds the checkpoint's MTP head are refused on
+    every rank before either loads a weight, while two hooks that build the same model still load."""
+    if mtp:
+        _tiny_nemotron_h_moe().save_pretrained(tmp_path)
+        _index_checkpoint(tmp_path)
+    else:
+        LlamaForCausalLM(LlamaConfig(**_TINY)).save_pretrained(tmp_path)
+    cpu_dist_workers.run(_ranks_on_different_hooks_job, ckpt=str(tmp_path), mtp=mtp)
 
 
 def _fetched_in_step(ckpt_path, **hub_options):
@@ -2859,25 +3313,18 @@ def test_an_automatic_expert_parallel_layout_says_so_when_it_refuses_a_placement
     assert loaders == {}
 
 
-@pytest.mark.parametrize(
-    ("checkpoint", "match"),
-    [("quantized", "dequantize"), ("mtp", "MTP head")],
-    ids=["quantized", "mtp"],
-)
 def test_a_measured_layout_names_the_way_back_when_it_refuses_a_checkpoint(
-    run_as, serve, loaders, process_group, monkeypatch, tmp_path, checkpoint, match
+    run_as, serve, loaders, process_group, monkeypatch, tmp_path
 ):
     """Nothing asked for the layout rank 0's GPU memory chose, so a checkpoint the FSDP2 load cannot
-    take is refused with the way to load it whole, as every refusal of that load says."""
+    take is refused with the way to load it whole, as every refusal of that load says. (One carrying
+    an MTP head is planned whole instead: test_a_checkpoint_carrying_an_mtp_head_is_decided_whole.)"""
     run_as(2, rank=1)
     config = serve(LlamaConfig(**_TINY))
     monkeypatch.setattr(model_load_utils, "_gpu_memory", lambda: 1)
-    if checkpoint == "quantized":
-        config.quantization_config = {"quant_method": "fp8"}
-    else:
-        monkeypatch.setattr(models_hf, "checkpoint_has_mtp", lambda *a: True)
+    config.quantization_config = {"quant_method": "fp8"}
 
-    with pytest.raises(NotImplementedError, match=match) as refused:
+    with pytest.raises(NotImplementedError, match="dequantize") as refused:
         load_pretrained(str(tmp_path))
     assert "MODELOPT_FSDP_SIZE=1" in str(refused.value)
     assert loaders == {}
@@ -3390,6 +3837,62 @@ def test_a_plan_whose_expert_containers_match_no_module_is_refused(ep_world_of_t
         load_and_prepare_ep("org/model", DistributionPlan(2, ep_size=2), hf_config=config)
 
 
+def test_an_expert_parallel_load_during_another_is_refused_before_it_hooks_anything(
+    ep_world_of_two, monkeypatch
+):
+    """Two loads hooking transformers at once would each take the other's hooks for the originals it
+    restores, and their collectives would pair with each other's: a second load is refused before
+    any collective, mesh or hook of its own, nor does it set the class-wide block-fp8 dequant dtype
+    the first one reads."""
+    hooked = []
+    all_reduce = dist.all_reduce
+    monkeypatch.setattr(
+        dist,
+        "all_reduce",
+        lambda *args, **kwargs: hooked.append("collective") or all_reduce(*args, **kwargs),
+    )
+
+    class _Loader:
+        @staticmethod
+        def from_pretrained(path, **kwargs):
+            hooked.append("from_pretrained")
+
+    monkeypatch.setattr(
+        model_load_utils,
+        "_ep_aware_caching_allocator_warmup",
+        lambda *args, **kwargs: hooked.append("warmup") or nullcontext(),
+    )
+    for hook in ("_ep_dense_meta_load", "_experts_sharded_over"):
+        monkeypatch.setattr(
+            model_load_utils,
+            hook,
+            lambda *args, hook=hook, **kwargs: hooked.append(hook) or nullcontext(),
+        )
+    monkeypatch.setattr(
+        model_load_utils,
+        "_patch_finegrained_fp8_dequant",
+        lambda *args, **kwargs: hooked.append("fp8-dtype"),
+    )
+    monkeypatch.setattr(model_load_utils, "_ckpt_quant_method", lambda *args, **kwargs: "fp8")
+    monkeypatch.setattr(model_load_utils.moe, "require_transformers", lambda *args, **kwargs: None)
+    monkeypatch.setattr(model_load_utils, "_auto_class", lambda *args, **kwargs: _Loader)
+    monkeypatch.setattr(
+        "torch.distributed.device_mesh.init_device_mesh",
+        lambda *args, **kwargs: hooked.append("mesh") or _Mesh(),
+    )
+    config = SimpleNamespace(
+        model_type=_NO_SPEC,
+        base_model_ep_plan={"layers.*.mlp.experts.*.gate_up_proj": "grouped_gemm"},
+    )
+
+    with (
+        _one_ep_load_at_a_time(),
+        pytest.raises(RuntimeError, match="another expert-parallel load is in progress"),
+    ):
+        load_and_prepare_ep("org/model", DistributionPlan(2, ep_size=2), hf_config=config)
+    assert hooked == []
+
+
 def test_routed_experts_without_experts_in_their_names_are_refused(ep_world_of_two, monkeypatch):
     """Calibration tells routed experts by an ``experts`` in their names, and reduces the weight amax
     of any other module over the expert-parallel group, merging the scales of different experts."""
@@ -3631,7 +4134,9 @@ def test_a_loaded_model_keeps_its_sharding_styles_out_of_its_saved_config(
 
     (model,) = built
     assert model.config.base_model_ep_plan == Qwen3MoeConfig.base_model_ep_plan
-    assert "torch_a2a_experts" in set(model.tp_plan.values())
+    # transformers 5.19+ keeps the expert plan apart from the tensor-parallel one.
+    plan = getattr(model, "ep_plan", None) or model.tp_plan
+    assert "torch_a2a_experts" in set(plan.values())
     assert model._device_mesh is mesh
     assert model.config._experts_implementation == "torch_a2a"
     assert not any("experts_implementation" in key for key in model.config.to_dict())
@@ -4087,25 +4592,51 @@ def test_an_fp8_config_object_is_read_against_the_checkpoints_own_config(
     assert _ckpt_quant_method(config, str(tmp_path)) == expected
 
 
-def test_from_pretrained_builds_its_mesh_from_the_ep_mesh_it_is_given():
+def test_from_pretrained_builds_its_mesh_from_the_ep_mesh_it_is_given(monkeypatch):
     """Newer transformers ignores ``from_pretrained``'s ``device_mesh`` and builds a world-sized one,
     which shards the experts over every rank when EP is below the world size. During the load it gets
-    the EP mesh instead, and its own builder is back afterwards, even when the load raises."""
+    the EP mesh instead, any other load is left alone, a second EP load meanwhile is refused, and
+    transformers' own hooks are back afterwards, even when the load raises."""
     mixin = _transformers_mesh_builder()
     if mixin is None:
         pytest.skip("this transformers honors from_pretrained's device_mesh")
+    own_mesh = object()
+    monkeypatch.setattr(mixin, "initialize_distributed_mesh", lambda config: (None, own_mesh))
     builder = mixin.initialize_distributed_mesh
+    distributor = getattr(mixin, "DistributedMixin", object)
+    distribute = vars(distributor).get("maybe_distribute_model")
     ep_mesh = SimpleNamespace(device_type="cpu")
     config = DistributedConfig(enable_expert_parallel=True, tp_plan="auto", tp_size=2)
-    with _experts_sharded_over(ep_mesh):
+    other = DistributedConfig(tp_size=2)
+    other_model = SimpleNamespace(tp_plan={"layers.*.mlp.up_proj": "colwise"}, ep_plan={})
+    with _one_ep_load_at_a_time(), _experts_sharded_over(ep_mesh, config):
         _, device_map, device_mesh = PreTrainedModel.prepare_distribute_model(config)
+        assert mixin.initialize_distributed_mesh(other) == (None, own_mesh)
+        assert PreTrainedModel.maybe_distribute_model(other_model, other, None) is other_model
+        assert other_model.tp_plan == {"layers.*.mlp.up_proj": "colwise"}
+        patched = mixin.initialize_distributed_mesh
+        with (
+            pytest.raises(RuntimeError, match="in progress"),
+            _one_ep_load_at_a_time(),
+            _experts_sharded_over(ep_mesh, other),
+        ):
+            pass
+        assert mixin.initialize_distributed_mesh is patched
 
+    if _hf_keeps_ep_apart():  # transformers 5.19+ hands back a mesh manager
+        device_mesh = device_mesh.get_mesh("tp")
     assert device_mesh is ep_mesh
     assert device_map == torch.device("cpu")
     assert mixin.initialize_distributed_mesh is builder
-    with pytest.raises(RuntimeError), _experts_sharded_over(ep_mesh):
+    assert vars(distributor).get("maybe_distribute_model") is distribute
+    with (
+        pytest.raises(RuntimeError),
+        _one_ep_load_at_a_time(),
+        _experts_sharded_over(ep_mesh, config),
+    ):
         raise RuntimeError("the load failed")
     assert mixin.initialize_distributed_mesh is builder
+    assert vars(distributor).get("maybe_distribute_model") is distribute
 
 
 @pytest.mark.parametrize(
@@ -4134,8 +4665,16 @@ def test_from_pretrained_builds_its_mesh_from_the_ep_mesh_it_is_given():
             {"enable_expert_parallel": True, "tp_size": 2},
             "auto",
         ),
+        # 5.19 on
+        (["tp_size", "tp_plan", "enable_expert_parallel", "ep_size"], True, {"tp_size": 2}, None),
     ],
-    ids=["no-tp-plan-field", "tp-plan-field", "own-mesh-builder", "own-mesh-builder-no-tp-plan"],
+    ids=[
+        "no-tp-plan-field",
+        "tp-plan-field",
+        "own-mesh-builder",
+        "own-mesh-builder-no-tp-plan",
+        "ep-size-field",
+    ],
 )
 def test_each_load_argument_goes_where_this_transformers_takes_it(
     ep_world_of_two, monkeypatch, fields, builds_its_mesh, config, tp_plan
@@ -5004,6 +5543,40 @@ def test_transformers_reserves_only_the_per_rank_footprint(
     assert reserved == [(stock_bytes, _GPU), (per_rank_bytes, _GPU)]
 
 
+def test_a_post_expert_norm_is_kept_and_both_estimates_take_it_whole():
+    """Muse Spark's plan (transformers 5.20+) replicates the norm each expert's output takes,
+    summing its gradient over the expert-parallel group: the load keeps it, and a dense module's
+    of that style is dropped, as its gradient would sum over ranks that saw other tokens. The norm
+    loads with the experts but whole on every rank, which both memory estimates take from the
+    declared plan, also where the experts' weights are styled below their container, so the load's
+    swapped plan names no container the norm sits under."""
+    plan = {
+        "layers.*.mlp.experts.w.gate_up_proj": "grouped_gemm",
+        "layers.*.mlp.experts.w.down_proj": "grouped_gemm",
+        "layers.*.mlp.experts.post_expert_norm": "replicated_with_grad_allreduce",
+        "layers.*.mlp.experts": "ep_dispatch_experts",
+        "layers.*.self_attn.q_norm": "replicated_with_grad_allreduce",
+    }
+    assert _ep_plan_refusal(plan) is None
+    assert _ep_kept_plan(plan) == {k: v for k, v in plan.items() if "q_norm" not in k}
+    is_replica = model_load_utils._ep_replica_matcher(plan)
+    assert is_replica("model.layers.0.mlp.experts.post_expert_norm.weight")
+    assert not is_replica("model.layers.0.mlp.experts.w.gate_up_proj")
+    assert not is_replica("model.layers.0.self_attn.q_norm.weight")
+    if not hasattr(modeling_utils, "get_total_byte_count"):
+        return
+    model = _TinyMoe()
+    norm = nn.Module()
+    norm.weight = nn.Parameter(torch.zeros(8))
+    model.model.layers[0].mlp.experts.post_expert_norm = norm
+    # As load_and_prepare_ep sizes it: the swapped plan, with the decision's replicas.
+    swapped = model_load_utils._swapped_ep_plan(plan)
+    with _ep_aware_caching_allocator_warmup(4, swapped, is_replica=is_replica):
+        total = modeling_utils.get_total_byte_count(model, model.device_map(), None)
+
+    assert total == {_GPU: _EXPERT_BYTES // 4 + _DENSE_BYTES + _BUFFER_BYTES + 4 * 8}
+
+
 @needs_sizing_hook
 def test_a_tp_planned_dense_param_keeps_its_tp_share_while_the_rest_stays_on_meta(monkeypatch):
     """transformers places a TP-planned param itself, never asking where the dense part goes, so it
@@ -5164,7 +5737,13 @@ def _reference(weight, scale_inv, block):
     return weight.float() * scale
 
 
+# A block-FP8 weight reaches the dequant in fp8, or in bf16 when transformers loads a tensor that no
+# converter renames in the model dtype (DeepSeek-V3's kv_a_proj_with_mqa); bf16 holds fp8 exactly.
+loaded_in = pytest.mark.parametrize("loaded_in", [None, torch.bfloat16], ids=["fp8", "bf16"])
+
+
 @needs_float8
+@loaded_in
 @pytest.mark.parametrize(
     ("shape", "block", "configured", "grid"),
     [
@@ -5193,7 +5772,7 @@ def _reference(weight, scale_inv, block):
     ],
 )
 def test_dequant_matches_the_blockwise_reference(
-    pre_5_10_transformers, shape, block, configured, grid
+    pre_5_10_transformers, shape, block, configured, grid, loaded_in
 ):
     """``configured`` is the quantization config's block size, ``grid`` the scale grid when it is not
     that block's ceil grid. ``grid-divides-the-rows``: 9 rows of 4-row blocks make a 3-row grid,
@@ -5203,7 +5782,9 @@ def test_dequant_matches_the_blockwise_reference(
     weight, scale_inv = _block_fp8(shape, grid or _ceil_grid(shape, block))
     model_load_utils._patch_finegrained_fp8_dequant(torch.float32)
 
-    out = _dequant_op(configured)._dequantize_one(weight, scale_inv)
+    out = _dequant_op(configured)._dequantize_one(
+        weight if loaded_in is None else weight.to(loaded_in), scale_inv
+    )
 
     assert torch.equal(out, _reference(weight, scale_inv, block))
 
@@ -5321,9 +5902,17 @@ def test_the_expert_converter_leads_with_a_merge_that_dequantizes_each_expert(
         FineGrainedFP8Config(weight_block_size=(4, 4), dequantize=True), pre_quantized=True
     )
 
+    # transformers 5.21+ also takes the model, whose experts keep no scale param, so it dequantizes.
+    args = ()
+    if "model" in inspect.signature(quantizer.update_weight_conversions).parameters:
+        model = nn.Module()
+        model.mlp = nn.Module()
+        model.mlp.experts = nn.Module()
+        model.mlp.experts.gate_up_proj = nn.Parameter(torch.empty(3, 24, 12))
+        args = (model,)
     [converter] = [
         conv
-        for conv in quantizer.update_weight_conversions([experts])
+        for conv in quantizer.update_weight_conversions([experts], *args)
         if conv.target_patterns == ["mlp.experts.gate_up_proj"]
     ]
 
@@ -5333,9 +5922,9 @@ def test_the_expert_converter_leads_with_a_merge_that_dequantizes_each_expert(
         for p, name in enumerate(("gate_proj", "up_proj"))
     }
     tensors = {}  # what the loader collects for each of the converter's source patterns
-    for name, pairs in blocks.items():
-        tensors[f"mlp.experts.*.{name}.weight$"] = [weight for weight, _ in pairs]
-        tensors[f"mlp.experts.*.{name}.weight_scale_inv$"] = [scale_inv for _, scale_inv in pairs]
+    for pattern in converter.source_patterns:
+        pairs = blocks["gate_proj" if "gate_proj" in pattern else "up_proj"]
+        tensors[pattern] = [pair["weight_scale_inv" in pattern] for pair in pairs]
     for op in converter.operations:
         tensors = op.convert(
             tensors,
@@ -5469,13 +6058,14 @@ def test_undoing_the_patch_restores_stock_transformers(pre_5_10_transformers, mo
 
 
 @needs_float8
+@loaded_in
 @pytest.mark.parametrize(
     ("shape", "grid"),
     [((576, 7168), (5, 56)), ((192, 256), (2, 2)), ((512, 256), (4, 2))],
     ids=["partial", "partial-dividing-the-grid", "whole"],
 )
 def test_from_5_10_1_its_own_dequant_also_takes_partial_last_blocks(
-    pre_5_10_transformers, monkeypatch, shape, grid
+    pre_5_10_transformers, monkeypatch, shape, grid, loaded_in
 ):
     """Upstream fixed the expert converter there and emits the destination dtype, so its dequant is
     kept and only wrapped. A partial last block (DeepSeek-V3's 576-row kv_a_proj_with_mqa under a
@@ -5489,7 +6079,9 @@ def test_from_5_10_1_its_own_dequant_also_takes_partial_last_blocks(
     weight, scale_inv = _block_fp8(shape, grid)
 
     model_load_utils._patch_finegrained_fp8_dequant(torch.bfloat16)
-    out = _dequant_op((128, 128))._dequantize_one(weight, scale_inv, torch.float32)
+    out = _dequant_op((128, 128))._dequantize_one(
+        weight if loaded_in is None else weight.to(loaded_in), scale_inv, torch.float32
+    )
 
     assert torch.equal(out, _reference(weight, scale_inv, (128, 128)))
     assert vars(FineGrainedFP8HfQuantizer).get("update_weight_conversions", _MISSING) is hook

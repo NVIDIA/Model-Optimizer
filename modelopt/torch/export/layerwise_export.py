@@ -48,6 +48,7 @@ from .quant_utils import (
 )
 from .registry import ExportContext, PrepareMoEInputsRegistry
 from .unified_export_hf import (
+    _backends_to_convert,
     _dispatch_export_handler,
     _fuse_shared_input_modules,
     _prepare_moe_inputs,
@@ -138,6 +139,12 @@ def assert_formats_supported(module: nn.Module, scope: str) -> None:
 
 def assert_layerwise_export_supported(model: nn.Module) -> None:
     """Raise unless per-layer export is valid for this model."""
+    if backends := _backends_to_convert(model):
+        raise NotImplementedError(
+            f"layerwise export does not run the export converters that the quantizers of the "
+            f"backends {sorted(backends)} need. Export the model with export_hf_checkpoint() "
+            "after a calibration without layerwise export."
+        )
     assert_formats_supported(model, "before calibration")
 
     tied = _tied_quantized_modules(model)
