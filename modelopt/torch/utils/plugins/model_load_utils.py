@@ -1915,13 +1915,14 @@ def _decide_distribution(
     dense,
     trust_remote_code: bool,
     auto_class,
-    hook_type: str,
+    hook_type: "Callable[[], str]",
 ) -> DistributionPlan:
     """The plan :func:`resolve_distribution_plan` returns, decided by this rank alone.
 
-    ``hook_type`` is the model type whose loading hook the load runs, which a ``model_type`` passed
-    to :func:`load_pretrained` can set apart from ``hf_config``'s: the hook, not the config, says
-    whether the load builds an MTP head.
+    ``hook_type`` gives the model type whose loading hook the load runs, which a ``model_type``
+    passed to :func:`load_pretrained` can set apart from ``hf_config``'s: the hook, not the config,
+    says whether the load builds an MTP head. It is called only when that decides the plan, as it
+    may read the checkpoint's config.
     """
     # Importing modelopt.torch.models registers every model spec, as in load_pretrained.
     from modelopt.torch.models.hf import checkpoint_has_mtp
@@ -1966,7 +1967,7 @@ def _decide_distribution(
     if (
         ep_size in ("auto", 1)
         and dense in ("auto", "replicate")
-        and checkpoint_has_mtp(hook_type, ckpt_path)
+        and checkpoint_has_mtp(hook_type(), ckpt_path)
     ):
         # Neither sharded load builds the MTP head the checkpoint carries (_sharded_load_kwargs
         # refuses it), so with nothing asking to shard, plan the whole load, which builds it.
@@ -2327,7 +2328,7 @@ def resolve_distribution_plan(
             dense,
             trust_remote_code,
             auto_class,
-            _hook_type(
+            lambda: _hook_type(
                 model_type,
                 hf_config,
                 ckpt_path,

@@ -1346,6 +1346,15 @@ def test_a_config_without_a_type_plans_by_the_checkpoints_loading_hook(
     assert loaders == {}
 
 
+def test_one_rank_plans_a_config_without_a_type_without_reading_the_checkpoints(tmp_path):
+    """One rank has nothing to shard, so the plan needs no loading hook: a config handed in with a
+    blank ``model_type`` is planned without reading the checkpoint's, which may have none."""
+    blank = LlamaConfig(**_TINY)
+    blank.model_type = ""
+
+    assert resolve_distribution_plan(str(tmp_path), config=blank)[0] == DistributionPlan()
+
+
 @needs_ep_transformers
 @pytest.mark.parametrize(
     "knobs",
