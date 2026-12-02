@@ -341,6 +341,21 @@ def test_native_partition_preserves_threshold_policy(policy):
         assert "_amax" not in fields
 
 
+@pytest.mark.parametrize("shape", [(8,), (1, 8)])
+@pytest.mark.parametrize("dim", [0, 1])
+def test_native_partition_slices_broadcast_column_thresholds(shape, dim):
+    weight = torch.randn(8, 8)
+    quantizer = TensorQuantizer(QuantizerAttributeConfig(num_bits=(4, 3), axis=-1))
+    quantizer.amax = weight.abs().amax(0).reshape(shape)
+    view = NativeWeightPartition((8, 8), dim, 1, 2)
+    fields, _, _ = native_weight_partition(quantizer, view)
+    local = copy.deepcopy(quantizer)
+    local._set_buffer("_amax", fields["_amax"])
+    torch.testing.assert_close(
+        local(view.select(weight)), view.select(quantizer(weight)), rtol=0, atol=0
+    )
+
+
 @pytest.mark.parametrize("axis", [0, 1, -1, -2, (0,), (-2,), (0, 1), (-1, -2), None])
 @pytest.mark.parametrize("dim", [0, 1])
 def test_dynamic_partition_requires_local_threshold_reductions(axis, dim):
@@ -733,6 +748,29 @@ def test_rowwise_flattened_singleton_blocks_follow_physical_indices():
     q.disable_calib()
     view = NativeWeightPartition((3, 2), 1, 0, 2)
     torch.testing.assert_close(activation_partition(q, view)["_amax"], q.amax[::2])
+
+
+def test_rowwise_positive_block_reentry_uses_recorded_layout():
+    q = TensorQuantizer(QuantizerAttributeConfig(num_bits=8, block_sizes={1: 2}))
+    q.enable_calib()
+    inputs = torch.randn(3, 8)
+    q(inputs)
+    q.load_calib_amax()
+    q.disable_calib()
+    expected = q(inputs)[:, :4]
+    view = NativeWeightPartition((4, 8), 1, 0, 2)
+    for name, value in activation_partition(q, view).items():
+        if isinstance(value, torch.Tensor):
+            q._set_buffer(name, value)
+        else:
+            setattr(q, name, value)
+    # Placement drops the global block reshape cache before the next local forward.
+    for name in ("_block_reshape_size", "_original_shape", "_padding", "_slices"):
+        q.__dict__.pop(name, None)
+    assert activation_partition(q, view) == {}
+    with pytest.raises(ValueError):
+        activation_partition(q, NativeWeightPartition((4, 8), 1, 1, 2))
+    torch.testing.assert_close(q(inputs[:, :4]), expected, rtol=0, atol=0)
 
 
 def test_rowwise_consumed_per_channel_blocks_restore_with_shard():

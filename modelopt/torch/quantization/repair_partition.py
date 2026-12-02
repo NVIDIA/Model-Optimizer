@@ -206,6 +206,9 @@ def native_weight_partition(quantizer, view, source=None):
                 )
             elif value.ndim == 2 and value.shape[view.dim] == view.shape[view.dim]:
                 value = view.select(value)
+            elif value.ndim == 1 and view.dim == 1 and value.shape[0] == view.shape[1]:
+                # A vector broadcasts along input columns, like its (1, columns) form.
+                value = view.select(value.reshape(1, -1)).flatten()
         fields[name] = value
     if quantizer.backend == "ggml":
         fmt = GGML_FORMAT_REGISTRY[quantizer.num_bits]
@@ -648,8 +651,16 @@ def activation_partition(quantizer, view):
         raise ValueError("Composite TP inputs require an explicit physical-view adapter.")
     blocks = _activation_blocks(quantizer)
     original_shape = getattr(quantizer, "_original_shape", ())
-    if not original_shape and any(
-        isinstance(axis, int) and axis >= 0 and block is not None for axis, block in blocks.items()
+    layout = (view.shape[-1], view.rank, view.size, view.split_factor)
+    previous = getattr(quantizer, "_native_tp_activation_layout", None)
+    # Placement drops the block reshape cache; its recorded layout proves the fields are local.
+    if (
+        not original_shape
+        and previous is None
+        and any(
+            isinstance(axis, int) and axis >= 0 and block is not None
+            for axis, block in blocks.items()
+        )
     ):
         raise ValueError("Positive activation block axes require original calibration geometry.")
     channel_block = blocks.get(-1) or blocks.get(len(original_shape) - 1)
@@ -661,8 +672,6 @@ def activation_partition(quantizer, view):
             # A valid dynamic-block forward applies this block to its final axis.
             channel_block = sizes[0]
     _validate_rowwise_activation_statistics(quantizer, view, blocks, channel_block)
-    layout = (view.shape[-1], view.rank, view.size, view.split_factor)
-    previous = getattr(quantizer, "_native_tp_activation_layout", None)
     checkpoint_fields = _activation_checkpoint_fields(quantizer, view, blocks)
     if previous is not None:
         if previous != layout:
