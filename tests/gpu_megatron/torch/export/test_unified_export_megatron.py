@@ -63,7 +63,7 @@ from modelopt.torch.export.quantized_weight_export import (
 )
 from modelopt.torch.export.unified_export_megatron import GPTModelExporter
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
-from modelopt.torch.quantization.nn import TensorQuantizer
+from modelopt.torch.quantization.nn import GroupedQuantizer, TensorQuantizer
 from modelopt.torch.speculative.eagle.default_config import default_eagle_config
 from modelopt.torch.speculative.plugins.megatron_eagle import _DynamicEagleGPTModel
 from modelopt.torch.speculative.plugins.megatron_medusa import _DynamicMedusaGPTModel
@@ -1108,6 +1108,11 @@ def _test_export_pp2_quant_config_spans_stages(
             ("INT4_BLOCKWISE_WEIGHT_ONLY_CFG", "W4A16_NVFP4_CFG"),
             (NotImplementedError, "int4_awq"),
         ),
+        # _qkv_slicing can't split per-channel scales.
+        (
+            ("INT8_WEIGHT_ONLY_CFG", "W4A16_NVFP4_CFG"),
+            (NotImplementedError, "int8_wo"),
+        ),
         # Format detection itself fails on one stage only.
         (("W4A16_NVFP4_CFG", "MXFP6_DEFAULT_CFG"), (RuntimeError, "Unsupported quantizer")),
     ],
@@ -1127,6 +1132,28 @@ def test_unified_export_megatron_pp2_quant_config_spans_stages(
             error,
         )
     )
+
+
+def test_export_format_scan_follows_packing():
+    """The preflight sees every grouped expert's format, but not a tied output layer's copy."""
+
+    def quantizer(num_bits, block_size, scale_bits=None):
+        block_sizes = {-1: block_size}
+        if scale_bits is not None:
+            block_sizes.update(type="dynamic", scale_bits=scale_bits)
+        return TensorQuantizer(QuantizerAttributeConfig(num_bits=num_bits, block_sizes=block_sizes))
+
+    experts = torch.nn.Linear(128, 2, bias=False)
+    experts.weight_quantizer = GroupedQuantizer(quantizer((2, 1), 16, (4, 3)), quantizer(4, 128))
+    output_layer = torch.nn.Linear(128, 2, bias=False)
+    output_layer.weight_quantizer = quantizer((4, 3), 32, (8, 0))
+    exporter = object.__new__(GPTModelExporter)
+    exporter.model = torch.nn.Module()
+    exporter.model.decoder = torch.nn.Sequential(experts)
+    exporter.model.output_layer = output_layer
+    exporter.model.share_embeddings_and_output_weights = True
+
+    assert exporter._local_quantization_formats() == (["w4a16_nvfp4", "int4_awq"], [])
 
 
 def test_qkv_slicing_records_hf_excludes_for_unquantized_fused_qkv():
