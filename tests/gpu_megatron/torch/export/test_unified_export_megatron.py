@@ -691,6 +691,12 @@ def _test_unified_export_megatron(
     hf_config_dir = model_dir
 
     tmp_export_dir = tmp_path / "export"
+    if quant_config == "MXFP8_DEFAULT_CFG":
+        # No quantization config is mapped for MXFP8: refuse rather than write unlabeled weights.
+        with pytest.raises(NotImplementedError, match="mxfp8"):
+            export_mcore_gpt_to_hf(model, hf_config_dir, export_dir=str(tmp_export_dir))
+        assert not tmp_export_dir.exists()
+        return
     export_mcore_gpt_to_hf(
         model,
         hf_config_dir,
@@ -753,6 +759,7 @@ def _test_unified_export_megatron(
         ("llama", None, "FP8_DEFAULT_CFG", None),
         ("llama", None, "FP8_DEFAULT_CFG", "FP8_KV_CFG"),
         ("llama", None, "MXFP4_MLP_WEIGHT_ONLY_CFG", None),
+        ("llama", None, "MXFP8_DEFAULT_CFG", None),
         ("llama", "eagle", None, None),
         ("llama", "medusa", None, None),
         ("qwen3vl", None, None, None),
@@ -1036,6 +1043,59 @@ def _test_export_pp2_mtp_no_duplicate_tensors(tmp_path, model_dir, rank, size):
 def test_unified_export_megatron_pp2_mtp_no_duplicate_tensors(dist_workers_size_2, tmp_path):
     model_dir = create_tiny_llama_dir(tmp_path)
     dist_workers_size_2.run(partial(_test_export_pp2_mtp_no_duplicate_tensors, tmp_path, model_dir))
+
+
+def _test_export_pp2_quant_config_spans_stages(model_dir, export_dir, last_stage_cfg, rank, size):
+    config = transformers.AutoConfig.from_pretrained(model_dir)
+    model = get_mcore_gpt_model(
+        tensor_model_parallel_size=1,
+        pipeline_model_parallel_size=size,
+        initialize_megatron=True,
+        num_layers=config.num_hidden_layers,
+        hidden_size=config.hidden_size,
+        num_attention_heads=config.num_attention_heads,
+        num_query_groups=config.num_key_value_heads,
+        ffn_hidden_size=config.intermediate_size,
+        max_sequence_length=config.max_position_embeddings,
+        vocab_size=config.vocab_size,
+        activation_func="swiglu",
+        normalization="RMSNorm",
+        transformer_impl="modelopt",
+    ).cuda()
+    is_last_stage = rank == size - 1
+    # Weight-only calibration: activation scales would need a pipelined forward.
+    cfg_name = last_stage_cfg if is_last_stage and last_stage_cfg else "FP8_DEFAULT_CFG"
+    mtq.quantize(model, getattr(mtq, cfg_name))
+    mtq.disable_quantizer(
+        model, "*" if is_last_stage and last_stage_cfg is None else "*input_quantizer"
+    )
+
+    if last_stage_cfg is None:
+        # Only the first stage is quantized, but the last one writes the config.
+        export_mcore_gpt_to_hf(model, model_dir, dtype=torch.bfloat16, export_dir=str(export_dir))
+        hf_quant_config = json.loads((export_dir / "hf_quant_config.json").read_text())
+        assert hf_quant_config["quantization"]["quant_algo"] == "FP8"
+    else:
+        # The config writer's format has no config: every rank refuses before writing.
+        with pytest.raises(NotImplementedError, match="mxfp8"):
+            export_mcore_gpt_to_hf(model, model_dir, export_dir=str(export_dir))
+        assert not export_dir.exists()
+
+
+@pytest.mark.parametrize("last_stage_cfg", [None, "MXFP8_DEFAULT_CFG"])
+def test_unified_export_megatron_pp2_quant_config_spans_stages(
+    dist_workers_size_2, tmp_path, last_stage_cfg
+):
+    """The quantization config follows every stage's format, not just the writer stage's."""
+    model_dir = create_tiny_llama_dir(tmp_path)
+    dist_workers_size_2.run(
+        partial(
+            _test_export_pp2_quant_config_spans_stages,
+            model_dir,
+            tmp_path / "export",
+            last_stage_cfg,
+        )
+    )
 
 
 def test_qkv_slicing_records_hf_excludes_for_unquantized_fused_qkv():

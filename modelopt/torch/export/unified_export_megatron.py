@@ -345,7 +345,6 @@ class GPTModelExporter:
         is_last_stage_main_rank = pp_rank == pp_size - 1 and tp_rank == 0
         is_writer_rank = self._is_sidecar_writer_rank(is_last_stage_main_rank)
 
-        quantization_format = self._get_quantization_format(self.model)
         if self._any_rank_uses_iq_quantization():
             # Both sizes below are identical on every rank, and the GGML flag is agreed across
             # ranks, so these raise everywhere or nowhere. Raising on only a subset would strand
@@ -386,9 +385,7 @@ class GPTModelExporter:
         ep_rank = get_expert_model_parallel_rank()
         is_stage_layer_writer = tp_rank == 0 and get_data_parallel_rank() == 0 and ep_rank == 0
 
-        # Main export process
-        layer_state_dicts = self.layer_state_dicts
-
+        quantization_format = self._gather_quantization_format(is_writer_rank)
         quantization = None
         if quantization_format in (
             QUANTIZATION_FP8_PB_REAL,
@@ -405,6 +402,18 @@ class GPTModelExporter:
             quantization = "W4A16_MXFP4"
         elif quantization_format in GGML_FORMATS:
             quantization = quantization_format.upper()
+        # The format is agreed across ranks, so every rank raises here, before anything is written.
+        if quantization_format != QUANTIZATION_NONE and quantization is None:
+            raise NotImplementedError(
+                f"Megatron export does not support the {quantization_format!r} quantization format "
+                "and would write its weights without a quantization config. Export with "
+                "Megatron-Bridge (AutoBridge.save_hf_pretrained_modelopt), or quantize and export "
+                "the Hugging Face model instead (examples/hf_ptq/hf_ptq.py or "
+                "modelopt.torch.export.export_hf_checkpoint)."
+            )
+
+        # Main export process
+        layer_state_dicts = self.layer_state_dicts
 
         if is_last_stage_main_rank:
             if is_writer_rank:
@@ -1387,6 +1396,22 @@ class GPTModelExporter:
 
     def _get_quantization_format(self, module: torch.nn.Module):
         return get_quantization_format(module)
+
+    def _gather_quantization_format(self, is_writer_rank: bool) -> str | None:
+        """Return the format that names the export's quantization config, agreed across ranks.
+
+        That is the config writer's own format or, if its stage holds no quantized layer, the
+        first quantized stage's, so the other stages' quantized weights still get a config.
+        """
+        local = self._get_quantization_format(self.model)
+        if not torch.distributed.is_initialized():
+            return local
+        per_rank: list = [None] * torch.distributed.get_world_size()
+        torch.distributed.all_gather_object(
+            per_rank, (local, is_writer_rank, get_pipeline_model_parallel_rank())
+        )
+        fmt, _, _ = min(per_rank, key=lambda r: (r[0] == QUANTIZATION_NONE, not r[1], r[2]))
+        return fmt
 
     def _get_weight_scales(self, quantized_state: dict[str, Any], qformat: str):
         weight_scale = quantized_state.pop("weight_scale", None)
