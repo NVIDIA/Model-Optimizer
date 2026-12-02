@@ -1318,6 +1318,57 @@ def test_the_mtp_decision_follows_the_loading_hook_load_pretrained_runs(
         assert set(loaders) == {"ep"}
 
 
+@needs_ep_transformers
+def test_a_config_without_a_type_plans_by_the_checkpoints_loading_hook(
+    run_as, serve, loaders, a_gpu, monkeypatch, tmp_path
+):
+    """Handed a config with a blank ``model_type`` and no ``model_type`` override, ``load_pretrained``
+    runs the hook of the checkpoint's own type, so the plan follows that hook too: it loads the MTP
+    head whole rather than by the FSDP2 plan GPU memory would pick, which the load refuses."""
+    monkeypatch.setenv("MODELOPT_EP_DEGREE", "1")
+    run_as(4)
+    serve(_tiny_nemotron_h_moe())
+    _index_checkpoint(tmp_path)
+    monkeypatch.setattr(model_load_utils, "_gpu_memory", lambda: 1)
+    blank = _tiny_nemotron_h_moe()
+    blank.model_type = ""
+    hooked = []
+
+    def whole_load(hook_type, *args, **kwargs):
+        hooked.append(hook_type)
+        raise _WholeLoadReachedError
+
+    monkeypatch.setattr(models_hf, "prepare_model_for_loading", whole_load)
+
+    with pytest.raises(_WholeLoadReachedError):
+        load_pretrained(str(tmp_path), config=blank)
+    assert hooked == ["nemotron_h"]
+    assert loaders == {}
+
+
+@needs_ep_transformers
+@pytest.mark.parametrize(
+    "knobs",
+    [{"MODELOPT_EP_DEGREE": "2"}, {"MODELOPT_EP_DEGREE": "1", "MODELOPT_FSDP_SIZE": "world"}],
+    ids=["ep-asked", "fsdp-asked"],
+)
+def test_a_layout_the_knobs_ask_to_shard_still_refuses_an_mtp_checkpoint(
+    run_as, serve, loaders, process_group, monkeypatch, tmp_path, knobs
+):
+    """The MTP fallback replaces only a layout left to decide. With no plan handed in, one the knobs
+    ask to shard is kept, and the load refuses the checkpoint rather than load it whole unasked."""
+    for knob, value in knobs.items():
+        monkeypatch.setenv(knob, value)
+    run_as(2, rank=1)
+    serve(_tiny_nemotron_h_moe())
+    _index_checkpoint(tmp_path)
+    monkeypatch.setattr(model_load_utils, "_gpu_memory", lambda: None)
+
+    with pytest.raises(NotImplementedError, match="cannot build the MTP head"):
+        load_pretrained(str(tmp_path))
+    assert loaders == {}
+
+
 def _prepares_as_its_spec_states(model_type):
     """A stand-in for ``model_type``'s spec ``prepare`` that patches nothing: it puts the plan the spec
     states on the text config, where the real ``prepare`` attaches it, and returns the config, as the

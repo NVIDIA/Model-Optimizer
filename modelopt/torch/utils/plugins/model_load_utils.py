@@ -747,6 +747,19 @@ def _read_config(path, auto_class, trust_remote_code: bool = False, **hub_option
     return AutoConfig.from_pretrained(path, trust_remote_code=trust_remote_code, **hub_options)
 
 
+def _hook_type(model_type, config, path, auto_class, trust_remote_code: bool, **hub_options):
+    """The model type whose loading hook :func:`load_pretrained` runs.
+
+    ``model_type`` unless ``None``, else ``config``'s, else, for a config with no type, the
+    checkpoint's.
+    """
+    if model_type is not None:
+        return model_type
+    return getattr(config, "model_type", None) or (
+        _read_config(path, auto_class, trust_remote_code, **hub_options).model_type
+    )
+
+
 def _init_quantized_weights() -> bool:
     """Whether ``init_quantized_weights`` patched ``from_pretrained`` to quantize and place."""
     return getattr(AutoModelForCausalLM.from_pretrained, "_modelopt_init_quantized_weights", False)
@@ -1203,8 +1216,8 @@ def load_pretrained(
                 kwargs["hf_config"] = hf_config
                 prepared = False
             chosen = hf_config if hf_config is not None else config
-            model_type = getattr(chosen, "model_type", None) or (
-                _read_config(ckpt_path, auto_class, trust_remote_code, **hub_options).model_type
+            model_type = _hook_type(
+                None, chosen, ckpt_path, auto_class, trust_remote_code, **hub_options
             )
         load_kwargs = (
             {}
@@ -2219,8 +2232,9 @@ def resolve_distribution_plan(
     decision or set to 1, with a warning saying why. A checkpoint carrying an MTP head that the
     selected loading hook builds, and neither sharded load does, is planned whole on every rank
     unless the knobs ask to shard it; MTP tensors no hook builds are carried through and still shard.
-    ``model_type`` selects that hook, as :func:`load_pretrained` takes it: the config's type when
-    ``None``, and no hook for a type without one, ``""`` included.
+    ``model_type`` selects that hook, as :func:`load_pretrained` takes it: when ``None``, the
+    config's type, or the checkpoint's for a config with none; no hook for a type without one,
+    ``""`` included.
     """
     # Each rank reads the checkpoint for itself. One that cannot must fail every rank here, rather
     # than leave the others waiting in a broadcast below for a rank that already raised.
@@ -2313,7 +2327,16 @@ def resolve_distribution_plan(
             dense,
             trust_remote_code,
             auto_class,
-            hf_config.model_type if model_type is None else model_type,
+            _hook_type(
+                model_type,
+                hf_config,
+                ckpt_path,
+                auto_class,
+                trust_remote_code,
+                token=token,
+                cache_dir=cache_dir,
+                local_files_only=local_files_only,
+            ),
         ),
     )
     if plan != DistributionPlan():
