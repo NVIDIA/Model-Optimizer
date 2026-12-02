@@ -20,7 +20,6 @@ import io
 import json
 import logging
 import os
-import random
 import shutil
 import time
 import uuid
@@ -30,7 +29,6 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import torch
 import torch.distributed as dist
 from torch.distributed.tensor import DTensor
@@ -304,20 +302,15 @@ def _data_identity(loader, max_batches):
 
 
 def _rng_state(devices):
-    state = np.random.get_state()
+    # Like the runner, own only Torch/CUDA RNG; Python/NumPy stay with the caller.
     return {
         "torch": torch.get_rng_state(),
-        "python": random.getstate(),
-        "numpy": (state[0], state[1].tolist(), *state[2:]),
         "cuda": {device: torch.cuda.get_rng_state(device) for device in devices},
     }
 
 
 def _restore_rng_state(state):
     torch.set_rng_state(state["torch"])
-    random.setstate(state["python"])
-    numpy = state["numpy"]
-    np.random.set_state((numpy[0], np.array(numpy[1], dtype=np.uint32), *numpy[2:]))
     for device, value in state["cuda"].items():
         torch.cuda.set_rng_state(value, device)
 
