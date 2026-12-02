@@ -2,7 +2,7 @@
 
 ## Can KTO method escape doomed reasoning loops?
 
-This ablation tests whether QAKTO can escape a doomed reasoning loop that the QAD baseline has already entered.
+This ablation tests whether QAKTO reduces cap hits and doomed reasoning loops when continuing a response where the QAD baseline has started looping.
 
 We selected SciCode subtask 2.1 because QAD produced doomed reasoning loops on it.
 It does not require outputs from other subtasks, so we can study the loop in isolation.
