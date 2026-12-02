@@ -73,11 +73,11 @@ register_allowed_target_prefix("modelopt.")
 __all__ = [
     "forget_megatron_checkpoint_layout",
     "get_language_model",
-    "is_language_model_only_checkpoint",
     "is_vlm_config",
     "load_mbridge_model_from_hf",
     "load_modelopt_megatron_checkpoint",
     "read_megatron_checkpoint_layout",
+    "resolve_modelopt_megatron_checkpoint",
     "set_moe_expert_layout",
     "use_moe_grouped_gemm",
 ]
@@ -307,12 +307,18 @@ def _checkpoint_holds(model, megatron_path: str) -> tuple[str, tuple[bool, bool,
     return checkpoint_path, dist.all_reduce(f"What {checkpoint_path} holds", holds, combine=alike)
 
 
-def is_language_model_only_checkpoint(model: list[MegatronModule], megatron_path: str) -> bool:
-    """Whether VLM ``model``'s checkpoint at ``megatron_path`` holds only its language model.
+def resolve_modelopt_megatron_checkpoint(
+    model: list[MegatronModule], megatron_path: str
+) -> tuple[str, bool]:
+    """The iteration a load of ``megatron_path`` takes, and whether it holds a language model only.
 
-    E.g. a QAD checkpoint from ``distill.py``. Agreed on every rank; reads checkpoint metadata only.
+    That is, only the VLM ``model``'s language model, e.g. a QAD checkpoint from ``distill.py``.
+    Agreed on every rank; reads checkpoint metadata only. Pass the returned iteration directory to
+    :func:`load_modelopt_megatron_checkpoint`, so a newer iteration published in between can't be
+    loaded instead of the one inspected here.
     """
-    return _checkpoint_holds(model, megatron_path)[1][0]
+    checkpoint_path, (language_model_only, *_) = _checkpoint_holds(model, megatron_path)
+    return checkpoint_path, language_model_only
 
 
 def _language_model_only(model: list[MegatronModule], checkpoint_keys: list[str]) -> bool:

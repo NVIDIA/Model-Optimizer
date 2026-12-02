@@ -83,10 +83,10 @@ from modelopt.torch.export.quantized_weight_export import get_quantized_weight_e
 from modelopt.torch.utils import print_args, print_rank_0
 from modelopt.torch.utils.mlflow import Tool, masked_args
 from modelopt.torch.utils.plugins.mbridge import (
-    is_language_model_only_checkpoint,
     is_vlm_config,
     load_mbridge_model_from_hf,
     load_modelopt_megatron_checkpoint,
+    resolve_modelopt_megatron_checkpoint,
     use_moe_grouped_gemm,
 )
 
@@ -360,6 +360,26 @@ def use_bridge_export(bridge, model: list, args: argparse.Namespace) -> bool:
     return False
 
 
+def load_quantized_checkpoint(bridge, model: list, args: argparse.Namespace) -> None:
+    """Load the quantized Megatron checkpoint into ``model``.
+
+    Megatron-Bridge saves the whole in-memory model, and a VLM's QAD checkpoint holds only the
+    language model: for its Megatron-Bridge export, the HF weights (with the vision tower) load
+    first and the checkpoint over them. The checkpoint iteration is resolved once for both steps.
+    """
+    checkpoint_path, language_model_only = resolve_modelopt_megatron_checkpoint(
+        model, args.megatron_path
+    )
+    # The vLLM fake-quant export loaded the HF weights already, and ModelOpt's exporter, when
+    # selected up front, copies the vision tower from the HF source itself.
+    if language_model_only and not (
+        args.vllm_fakequant_export or args.modelopt_megatron_exporter or args.export_extra_modules
+    ):
+        bridge.load_hf_weights(model, args.local_checkpoint_path)
+    print_rank_0(f"Loading quantized Megatron checkpoint from {checkpoint_path}...")
+    load_modelopt_megatron_checkpoint(model, checkpoint_path)
+
+
 def export_bridge_hf(bridge, model: list, args: argparse.Namespace) -> None:
     """Export the quantized model to a unified HF checkpoint with Megatron-Bridge (any TP/EP/PP)."""
     print_rank_0(
@@ -423,7 +443,6 @@ def main(args: argparse.Namespace):
     if args.vllm_fakequant_export and args.export_extra_modules:
         raise ValueError("--export_extra_modules is not supported with --vllm_fakequant_export.")
 
-    is_vlm = is_vlm_config(args.local_checkpoint_path, trust_remote_code=trust_remote_code)
     # Build the model structure from HF
     bridge, _provider, model, _unwrapped_model, _tokenizer = load_mbridge_model_from_hf(
         hf_model_name_or_path=args.local_checkpoint_path,
@@ -443,23 +462,15 @@ def main(args: argparse.Namespace):
             "pipeline_dtype": torch.bfloat16,
         },
         init_model_parallel=True,
-        # The weights come from the Megatron checkpoint, loaded below (over the HF weights for a
-        # VLM's vLLM fake-quant export).
-        load_weights=args.vllm_fakequant_export and is_vlm,
+        # The weights come from the Megatron checkpoint. Megatron-Bridge saves the whole in-memory
+        # model, and a VLM's QAD checkpoint holds only the language model, so load the HF vision
+        # tower first.
+        load_weights=args.vllm_fakequant_export
+        and is_vlm_config(args.local_checkpoint_path, trust_remote_code=trust_remote_code),
     )
-    # Megatron-Bridge saves the whole in-memory model, and a VLM's QAD checkpoint holds only the
-    # language model: load the HF weights (with the vision tower) first, and the checkpoint over them.
-    if (
-        is_vlm
-        and not args.vllm_fakequant_export
-        and is_language_model_only_checkpoint(model, args.megatron_path)
-    ):
-        bridge.load_hf_weights(model, args.local_checkpoint_path)
-
     # Load the quantized checkpoint (with the correct layer spec) rather than reconstructing it from the checkpoint
     # config, which avoids the non-serializable layer-spec issue for MoE / Mamba models.
-    print_rank_0(f"Loading quantized Megatron checkpoint from {args.megatron_path}...")
-    load_modelopt_megatron_checkpoint(model, args.megatron_path)
+    load_quantized_checkpoint(bridge, model, args)
     unwrapped_model = unwrap_model(model[0])
     mtq.merge_quant_lora(unwrapped_model)
 
