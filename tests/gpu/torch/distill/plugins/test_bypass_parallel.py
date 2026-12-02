@@ -228,7 +228,8 @@ def _replicated_field_worker(rank, size, expert, full_boundary=False):
     runtime.student = student
     policy, expected_policy = IQRepairPolicy(), IQRepairPolicy()
     try:
-        fields, expected_fields = policy.prepare(student), expected_policy.prepare(reference)
+        fields = policy.prepare_plan(plan_iq_repair([student]), 0)
+        expected_fields = expected_policy.prepare_plan(plan_iq_repair([reference]), 0)
         if full_boundary:
             # Explicit False declares native partial VJPs, not unknown full-loss replicas.
             runtime.layouts = {
@@ -982,11 +983,11 @@ def _unequal_documents_worker(rank, size, padding_failure=False):
     expected_gradients = []
     original_step = Lion.step
 
-    def observed_step(optimizer, closure=None):
+    def observed_step(optimizer):
         expected_gradients.append(
             [p.grad.clone() for group in optimizer.param_groups for p in group["params"]]
         )
-        return original_step(optimizer, closure)
+        return original_step(optimizer)
 
     def run(model, target, adapter, data, runtime=None):
         plan = plan_iq_repair([model.mlp], root_model=model)
@@ -1183,13 +1184,13 @@ def _unique_batch_worker(rank, size, axis, unequal):
     gradients, norms = [], []
     original_step = Lion.step
 
-    def observed_step(optimizer, closure=None):
+    def observed_step(optimizer):
         values = [
             p.grad.detach().clone() for group in optimizer.param_groups for p in group["params"]
         ]
         gradients.append(values)
         norms.append(sum(g.square().sum() for g in values).sqrt())
-        return original_step(optimizer, closure)
+        return original_step(optimizer)
 
     Lion.step = observed_step
     try:
@@ -1542,7 +1543,8 @@ def _validation_refusal_worker(rank, size, problem):
         if problem == "finalization_format":
             assert "native IQ format changed during repair" in str(refusal.value)
             assert bool(mutations) == (rank == 1)
-        if problem in ("global_batch", "finalization_format", "train_mask", "validation_mask"):
+        # A rank-local finalization refusal names the failure only on its own rank.
+        if problem in ("global_batch", "train_mask", "validation_mask"):
             errors = [None] * size
             dist.all_gather_object(errors, str(refusal.value), group=group)
             assert len(set(errors)) == 1
