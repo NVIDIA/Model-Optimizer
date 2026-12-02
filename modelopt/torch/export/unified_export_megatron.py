@@ -1516,13 +1516,13 @@ class GPTModelExporter:
         The config's format is the writer's own first one or, if its stage holds no quantized
         layer, the first quantized stage's. Also refuses a pre_quant_scale on any rank.
         """
+        # Never raises, unlike format resolution (e.g. on a GGML layer that kept its scale).
+        has_pre_quant_scale = self._has_pre_quant_scale(self._export_roots(draft=False))
         try:
-            has_pre_quant_scale = self._has_pre_quant_scale(self._export_roots(draft=False))
             formats, unpackable = self._local_quantization_formats()
             error = ""
         except Exception as e:  # an unsupported quantizer; raising here alone would strand peers
-            has_pre_quant_scale, formats, unpackable = False, [], []
-            error = f"{type(e).__name__}: {e}"
+            formats, unpackable, error = [], [], f"{type(e).__name__}: {e}"
         per_rank = allgather(
             (
                 formats[0] if formats else QUANTIZATION_NONE,
@@ -1534,10 +1534,10 @@ class GPTModelExporter:
                 has_pre_quant_scale,
             )
         )
-        if errors := [r[5] for r in per_rank if r[5]]:
-            raise RuntimeError(errors[0])
         if any(r[6] for r in per_rank):
             raise NotImplementedError(_PRE_QUANT_SCALE_UNSUPPORTED)
+        if errors := [r[5] for r in per_rank if r[5]]:
+            raise RuntimeError(errors[0])
         fmt = min(per_rank, key=lambda r: (r[0] == QUANTIZATION_NONE, not r[1], r[2]))[0]
         return (
             fmt,

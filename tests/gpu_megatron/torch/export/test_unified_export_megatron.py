@@ -594,6 +594,40 @@ def test_retained_pre_quant_scale_refused_where_format_reads_it(weight_cfg, refu
     assert exporter._drops_pre_quant_scale(linear) is refused
 
 
+def test_retained_pre_quant_scale_refused_behind_a_supported_layer(tmp_path):
+    """The scale refusal wins over the format scan, which raises on a GGML layer that kept one."""
+    fp8 = torch.nn.Linear(256, 2, bias=False)
+    fp8.weight_quantizer = TensorQuantizer(QuantizerAttributeConfig(num_bits=(4, 3)))
+    ggml_linear = torch.nn.Linear(256, 2, bias=False)
+    ggml_linear.weight_quantizer = TensorQuantizer(
+        QuantizerAttributeConfig(
+            num_bits=_GGML_QFORMAT,
+            block_sizes={-1: getattr(ggml, f"{_GGML_QFORMAT.upper()}_BLOCK_SIZE")},
+            backend="ggml",
+        )
+    )
+    ggml_linear.input_quantizer = TensorQuantizer()
+    ggml_linear.input_quantizer.disable()
+    ggml_linear.input_quantizer.pre_quant_scale = torch.ones(256)
+    ggml_linear.input_quantizer._enable_pre_quant_scale = False
+    exporter = object.__new__(GPTModelExporter)
+    exporter.model = torch.nn.Sequential(fp8, ggml_linear)
+    exporter.rules = {}
+
+    with (
+        patch.object(exporter, "_is_sidecar_writer_rank", return_value=False),
+        patch.object(uem, "get_pipeline_model_parallel_rank", return_value=0),
+        patch.object(uem, "get_pipeline_model_parallel_world_size", return_value=1),
+        patch.object(uem, "get_tensor_model_parallel_rank", return_value=0),
+        patch.object(uem, "get_tensor_model_parallel_world_size", return_value=1),
+        patch.object(uem, "get_expert_model_parallel_rank", return_value=0),
+        patch.object(uem, "get_data_parallel_rank", return_value=0),
+        pytest.raises(NotImplementedError, match="pre_quant_scale"),
+    ):
+        exporter.save_pretrained(str(tmp_path / "export"), "unused")
+    assert not (tmp_path / "export").exists()
+
+
 def _test_direct_state_ignores_mtp_only_pre_quant_scale(model_dir, tmp_path, rank, size):
     model = _get_tiny_llama_gpt(model_dir, tensor_model_parallel_size=size, mtp_num_layers=1)
     model = mtq.quantize(model, {**mtq.INT4_AWQ_CFG, "algorithm": "max"}, get_forward(model))
