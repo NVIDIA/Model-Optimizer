@@ -16,8 +16,10 @@
 """Tests of how ``set_quantizer_by_cfg`` finds the quantizers its entries name."""
 
 import contextlib
+import fnmatch
 import functools
 import importlib.util
+import re
 import sys
 import warnings
 import weakref
@@ -881,6 +883,43 @@ def test_set_quantizer_by_cfg_calls_named_modules_from_where_it_did(entry):
     model = fits(mtq.set_quantizer_by_cfg, low)
     assert model is not None  # it fits from where it did
     assert model.weight_quantizer.num_bits == 4 or not model.weight_quantizer.is_enabled
+
+
+def test_set_quantizer_by_cfg_applies_a_named_entry_wherever_the_full_walk_does(monkeypatch):
+    """A named entry applies from as deep in the stack as the full walk applies it, with the
+    matcher's caches cold: the shortcut's checks of the entry, which match a few frames deeper and
+    compile the pattern on first use, fall back to the full walk where they run out of stack."""
+    monkeypatch.setattr(quant_conversion, "_CASE_SENSITIVE_NAMES", True)
+
+    def num_bits(levels, check_at):
+        monkeypatch.setattr(quant_conversion, "_EXACT_ENTRIES_FOR_CHECK", check_at)
+        model = torch.nn.Sequential(torch.nn.Linear(4, 4))
+        model = mtq.quantize(model, _UNCALIBRATED_INT8_CFG)
+        fnmatch._compile_pattern.cache_clear()
+        re.purge()
+
+        def caller(levels):
+            if levels:
+                return caller(levels - 1)
+            try:
+                mtq.set_quantizer_by_cfg(
+                    model, [{"quantizer_name": "0.weight_quantizer", "cfg": {"num_bits": 4}}]
+                )
+                return model[0].weight_quantizer.num_bits
+            except RecursionError:
+                return None
+
+        try:
+            return caller(levels)
+        except RecursionError:  # too deep to reach the call at all
+            return None
+
+    walked_whole = sys.maxsize  # a call never names that many quantizers, so is never checked
+    low, high = 1, sys.getrecursionlimit()  # the deepest caller the full walk applies it from
+    while low < high:
+        middle = (low + high + 1) // 2
+        low, high = (middle, high) if num_bits(middle, walked_whole) == 4 else (low, middle - 1)
+    assert num_bits(low, 1) == 4
 
 
 def _quantizer_states(model):

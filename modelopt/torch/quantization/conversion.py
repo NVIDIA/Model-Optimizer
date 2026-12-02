@@ -752,8 +752,13 @@ def set_quantizer_by_cfg(quant_model: nn.Module, quant_cfg: RawQuantizeQuantCfgT
         # it as it applies, between its matches too, and can leave what the loop releases only as
         # the next entry rebinds what it read, which can run it again: either can rewire the model,
         # so the call walks it whole from such an entry on.
-        if subtree and _runs_callers_code(entry):
-            subtree = False
+        if subtree:
+            # The checks of an entry, which only the shortcut makes, run deeper than the full walk
+            # and can run out of stack where it would not: the model is then walked whole.
+            try:
+                subtree = not _runs_callers_code(entry)
+            except RecursionError:
+                subtree = False
         quantizer_name: str = entry["quantizer_name"]
         cfg = entry["cfg"]  # None, dict, or list — always explicit after normalization
         enable: bool = entry["enable"]  # always explicit after normalization
@@ -799,12 +804,13 @@ def set_quantizer_by_cfg(quant_model: nn.Module, quant_cfg: RawQuantizeQuantCfgT
             # warning runs the warning or logging handlers, which can rewire the model too: found
             # before an exact entry applies, which then walks the model whole, and as a wildcard
             # entry, which walks it whole anyway, applies.
-            if (
-                subtree
-                and exact
-                and _replaces_or_warns(quant_model, quantizer_name, attributes, parent_class)
-            ):
-                subtree = False
+            if subtree and exact:
+                try:
+                    subtree = not _replaces_or_warns(
+                        quant_model, quantizer_name, attributes, parent_class
+                    )
+                except RecursionError:  # it matches, compiling the pattern, deeper than a setter
+                    subtree = False
             # Pinning amax builds a tensor and stores it, the only tensor operations configuring runs,
             # and building one can warn, as under torch.jit.trace: the rest of the call walks the
             # model whole.
