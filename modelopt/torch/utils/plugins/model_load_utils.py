@@ -1141,6 +1141,15 @@ def load_pretrained(
         ckpt_path = os.path.join(ckpt_path, subfolder)
     trust_remote_code = kwargs.get("trust_remote_code", False)
     hf_config = kwargs.get("hf_config")
+    chosen = hf_config if hf_config is not None else config
+    blank_type = chosen is not None and not getattr(chosen, "model_type", None)
+    if decided and model_type is None and blank_type:
+        # A config with a blank type loads by the checkpoint's hook, read below in any case: read
+        # it before planning, on every rank, so the plan follows that hook too.
+        with _refused_together("loading hook", alone):
+            model_type = _read_config(
+                ckpt_path, auto_class, trust_remote_code, **hub_options
+            ).model_type
     if decided:
         plan, hf_config = resolve_distribution_plan(
             ckpt_path,

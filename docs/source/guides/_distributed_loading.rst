@@ -42,7 +42,8 @@ there is one (an unquantized checkpoint, a later transformers); none when both k
 replication. An EP degree above 1 that a knob or argument asks for stands, and the load refuses
 what it cannot take. A plan that leaves an expert-parallel MoE whole on every rank, which no knob
 asked for, is refused, naming the ways out; ``MODELOPT_EP_DEGREE=1`` with ``MODELOPT_FSDP_SIZE=1``
-asks for it.
+asks for it. The exception is a checkpoint carrying an MTP head that neither sharded load builds:
+left to decide, it loads whole on every rank (see below).
 
 A refusal on any rank raises on every rank, before the load, and says how to load the model whole:
 ``MODELOPT_FSDP_SIZE=1`` for a plan the load decided, or
