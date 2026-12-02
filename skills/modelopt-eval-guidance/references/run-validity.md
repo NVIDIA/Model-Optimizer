@@ -1,8 +1,8 @@
 # Run Validity
 
-Use this after a run finishes and before any score is compared. Whether the run is healthy and complete is
-decided by the evaluation tool: take its verdict (its reference says where). This file holds only what the
-quantized-versus-baseline comparison adds.
+Use this after a run finishes and before any score is reported or compared. Whether the run is healthy and complete
+is decided by the evaluation tool: take its verdict (its reference says where). This file holds only what ModelOpt
+adds, for a single BF16 or quantized run and for a quantized-versus-baseline comparison.
 
 ## Before any score is compared
 
@@ -13,7 +13,8 @@ quantized-versus-baseline comparison adds.
 
 ## Timeout and output-limit accounting
 
-Take these counts from the tool's own run summary and report them for **both sides** before the score:
+Take these counts from the tool's own run summary and report them before the score, for **both sides** of a
+comparison:
 limit-stopped responses over observed responses, repetition stops ([doom loops](doom-loops.md)) counted
 separately, timed-out trials over expected trials, and the coverage denominator. A rising rate on the quantized
 side is a quality signal, so it belongs in the comparison even when the tool counts those responses as the

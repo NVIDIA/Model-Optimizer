@@ -1,6 +1,6 @@
 ---
 name: modelopt-eval-guidance
-description: What ModelOpt adds when NeMo Gym evaluates a quantized checkpoint - which quantization-sensitive benchmarks to run, the required check of the baseline against its published score, the doom-loop decision, the serving recipe of the export, and what the baseline-versus-candidate comparison needs from each run. Use it next to the Gym evaluation skills whenever a baseline or candidate is evaluated through Gym; Gym composes the config, runs the evaluation and judges its health.
+description: What ModelOpt adds when NeMo Gym evaluates a checkpoint, BF16 or quantized - the required check of a score against its published one, the run-validity and limit counts, the doom-loop decision, and for a quantized checkpoint which quantization-sensitive benchmarks to run, the serving recipe of the export and what the baseline-versus-candidate comparison needs from each run. Use it next to the Gym evaluation skills whenever a model, baseline or candidate is evaluated through Gym; Gym composes the config, runs the evaluation and judges its health.
 license: Apache-2.0
 ---
 
@@ -8,9 +8,9 @@ license: Apache-2.0
 
 NeMo Gym's own skills run the evaluation: the config (model card, sampling, output budget, repeats, and a quantized
 variant's config), submit, babysit, recover, the health verdict, the MLflow export and the analysis of a score. Follow
-them for all of that. This skill holds only what Gym does not carry: what ModelOpt adds around a quantized checkpoint
-and its comparison with the baseline. Runs of the default tool are self-contained in `modelopt-evaluation` and
-`modelopt-launching-evals` and do not load it.
+them for all of that. This skill holds only what Gym does not carry: what ModelOpt adds to the evaluation of a BF16 or
+quantized checkpoint and to a baseline-versus-candidate comparison. Runs of the default tool are self-contained in
+`modelopt-evaluation` and `modelopt-launching-evals` and do not load it.
 
 ## What to read, in order
 
@@ -18,12 +18,13 @@ and its comparison with the baseline. Runs of the default tool are self-containe
    [references/tools/index.md](references/tools/index.md)). Do not guess its name. It names the Gym skill that covers
    each duty and the Gym facts the files below need.
 1. **When choosing benchmarks for a quantized checkpoint:**
-   [quantization-benchmarks.md](references/quantization-benchmarks.md).
+   [quantization-benchmarks.md](references/quantization-benchmarks.md). A BF16 run takes the benchmarks the task names.
 2. **When a model repeats itself until the token limit:** [doom-loops.md](references/doom-loops.md).
-3. **After each run finishes, before any score is compared:** [run-validity.md](references/run-validity.md)
-   (take Gym's verdict; report per-side limit counts).
-4. **Before accepting a baseline for a baseline-versus-candidate comparison:**
-   [external-baseline-check.md](references/external-baseline-check.md), then `modelopt-compare-results`.
+3. **After each run finishes, before any score is reported or compared:** [run-validity.md](references/run-validity.md)
+   (take Gym's verdict; report the limit counts).
+4. **Before accepting a BF16 score, or a baseline for a baseline-versus-candidate comparison:**
+   [external-baseline-check.md](references/external-baseline-check.md); for a comparison, then
+   `modelopt-compare-results`.
 
 ## Rules for every Gym evaluation
 
@@ -38,4 +39,5 @@ and its comparison with the baseline. Runs of the default tool are self-containe
 - **Never report scores from an incomplete or invalid run.** When Gym's verdict is not an accept, label the result
   incomplete or invalid, apply no delta gate, and return the findings (see [run-validity.md](references/run-validity.md)).
 - **MLflow.** Put the run id of Gym's export of the results to MLflow, and its delivery state, in the handoff.
-- **Report timeout and output-limit counts** for both sides of a comparison, as `modelopt-compare-results` asks.
+- **Report timeout and output-limit counts** for every run, and for both sides of a comparison as
+  `modelopt-compare-results` asks.
