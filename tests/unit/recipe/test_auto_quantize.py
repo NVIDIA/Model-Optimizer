@@ -16,6 +16,7 @@
 """Tests for ``modelopt.recipe.auto_quantize``."""
 
 import json
+import warnings
 from types import SimpleNamespace
 
 import pytest
@@ -321,7 +322,16 @@ def test_kl_padding_exclusion_is_scoped_to_kv_autoquant(monkeypatch, search_doma
 
 
 @pytest.mark.parametrize("domain", ["weight", "kv_cache"])
-def test_autoquant_retains_fsdp2_warning(monkeypatch, domain):
+@pytest.mark.parametrize(
+    ("plan", "score_steps"),
+    [(DistributionPlan(2, dense="fsdp"), 4), (DistributionPlan(2), 8)],
+    ids=["fsdp2", "replicated"],
+)
+def test_autoquant_counts_score_size_over_the_ranks_only_under_fsdp2(
+    monkeypatch, domain, plan, score_steps
+):
+    """Under FSDP2, which the search warns is experimental, score_size counts the samples of all
+    ranks; a rank holding a replica scores score_size samples of its own."""
     model = torch.nn.Module()
     inputs = {
         "search_domain": domain,
@@ -344,15 +354,17 @@ def test_autoquant_retains_fsdp2_warning(monkeypatch, domain):
         return search_model, {}
 
     monkeypatch.setattr(autoquant.mtq, "auto_quantize", search)
-    set_distribution_plan(model, DistributionPlan(2, dense="fsdp"))
+    set_distribution_plan(model, plan)
 
-    with pytest.warns(UserWarning, match="experimental"):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
         searched = autoquant.auto_quantize(
             model, [None] * 8, SimpleNamespace(), batch_size=1, kv_cache_qformat="none"
         )
     assert searched is model
+    assert any("experimental" in str(w.message) for w in caught) == plan.is_fsdp_dense
     assert observed["num_calib_steps"] == 8
-    assert observed["num_score_steps"] == 4
+    assert observed["num_score_steps"] == score_steps
 
 
 def test_autoquant_recipe_forwards_aumann_shapley_options():

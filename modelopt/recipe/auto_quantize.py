@@ -134,7 +134,10 @@ def auto_quantize(
     """Recipe-driven auto_quantize, organized around an AutoQuantizeConfig.
 
     The sole AutoQuantize entry point: it is driven by the recipe's AutoQuantizeConfig and optional
-    fixed PTQ config, then wraps ``mtq.auto_quantize``.
+    fixed PTQ config, then wraps ``mtq.auto_quantize``. The search runs on text batches: image-text
+    calibration data is not supported. Over several ranks it needs the dense weights FSDP2-sharded,
+    as hf_ptq's ``--use_fsdp2`` shards them: it reduces no score across ranks that each hold a
+    replica, which could then choose different formats.
 
     Args:
         batch_size: The samples in each batch of ``calib_dataloader``.
@@ -209,8 +212,9 @@ def auto_quantize(
             "or 'aumann_shapley'"
         )
 
-    # Every rank of a distributed plan scores a batch of its own shard of the data per step.
-    score_batch_size = batch_size * plan.world_size
+    # Under FSDP2 each rank scores a batch of its own shard of the data per step, and score_size
+    # counts the samples of all ranks; otherwise a process scores score_size samples itself.
+    score_batch_size = batch_size * (plan.world_size if plan.is_fsdp_dense else 1)
     auto_quantize_kwargs: dict[str, Any] = {
         "constraints": inputs["constraints"],
         "data_loader": calib_dataloader,
