@@ -787,7 +787,8 @@ def test_offloaded_quantizer_releases_carried_state_on_failure(failure_stage, mo
             raise RuntimeError("body failed")
         if failure_stage == "rebind":
             quantizer.pre_quant_scale.data = torch.full((4,), 3.0)
-            quantizer._calibrator._calib_amax.data = torch.tensor(4.0)
+            # A CUDA rebinding keeps ``_version``; the carried master must still be updated.
+            quantizer._calibrator._calib_amax.data = torch.tensor(4.0, device="cuda")
         else:
             quantizer._calibrator._calib_amax.add_(1)
             if failure_stage == "cleanup":

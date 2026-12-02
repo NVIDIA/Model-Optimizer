@@ -41,6 +41,10 @@ if TYPE_CHECKING:
 __all__ = ["init_quantized_weights"]
 
 
+# Overlap marker for a suspended owner whose backing destination cannot be resolved.
+_OPAQUE_BACKING = ("backing", None, None)
+
+
 def _weights_map_and_prefix(align_hook):
     weights_map = align_hook.weights_map
     prefix = ""
@@ -86,7 +90,8 @@ def _weight_writeback_entries(module, align_hook):
     dataset, prefix = _weights_map_and_prefix(align_hook)
     w_map = _resident_weights_map(dataset)
     for name, tensor in module.state_dict(keep_vars=True).items():
-        if tensor.device.type == "meta":
+        # get_extra_state() can contribute non-tensor entries, which have no backing slot.
+        if not isinstance(tensor, torch.Tensor) or tensor.device.type == "meta":
             continue
         key = prefix + name
         if key in w_map:
@@ -109,7 +114,7 @@ def _weight_writeback_entries(module, align_hook):
             value = tensor.detach().cpu()
         else:
             continue
-        yield w_map, key, value
+        yield w_map, key, value, tensor
 
 
 def _own_quantizers(module):
@@ -185,7 +190,7 @@ def _carry_quantizers_with_offload(hook):
     def abort_carried(module):
         nonlocal aborted
         aborted = True
-        for key, (tensor, master, _, registry) in onloaded.items():
+        for key, (tensor, master, _, _, registry) in onloaded.items():
             tensor.data = master
             registry[key[-1]] = tensor
         onloaded.clear()
@@ -213,7 +218,13 @@ def _carry_quantizers_with_offload(hook):
                     master = tensor.data
                     tensor.data = master.to(hook.execution_device)
                     if tensor.device != master.device:
-                        onloaded[key] = (tensor, master, tensor._version, registry)
+                        onloaded[key] = (
+                            tensor,
+                            master,
+                            tensor._version,
+                            tensor.data_ptr(),
+                            registry,
+                        )
         return result
 
     def carrying_post_forward(module, output):
@@ -233,7 +244,12 @@ def _carry_quantizers_with_offload(hook):
                         onloaded.pop(key, None)
                         continue
                     master = entry[1]
-                    if key[1] not in _CALIBRATORS or entry[2] != tensor._version:
+                    # ``.data`` rebinding keeps ``_version``, so compare the storage binding too.
+                    if (
+                        key[1] not in _CALIBRATORS
+                        or entry[2] != tensor._version
+                        or entry[3] != tensor.data_ptr()
+                    ):
                         if master.shape != tensor.shape or master.dtype != tensor.dtype:
                             tensor.data = tensor.data.cpu()
                             onloaded.pop(key, None)
@@ -242,7 +258,7 @@ def _carry_quantizers_with_offload(hook):
                         master.copy_(tensor.data)
                     tensor.data = master
                     onloaded.pop(key, None)
-                for key, (tensor, master, _, registry) in onloaded.items():
+                for key, (tensor, master, _, _, registry) in onloaded.items():
                     if registry.get(key[-1]) is not tensor:
                         tensor.data = master
                 onloaded.clear()
@@ -273,7 +289,8 @@ def weight_access_and_writeback_context(
     On failure, restore backing maps and pre-window registrations and skip writeback.
     Callers restore in-place or already-published values from their own backups.
     The logical root identifies suspended sibling owners of shared descendants.
-    Reusable ``names`` must index that same root and be rebuilt after topology changes.
+    Reusable ``names`` must index that same root and be rebuilt after topology changes; a stale
+    index can also hide suspended owners from the overlap refusal, not only slow lookups.
     """
     assert any(hasattr(child, "_hf_hook") for child in module.modules())
 
@@ -311,8 +328,9 @@ def weight_access_and_writeback_context(
         try:
             mapping = _resident_weights_map(dataset)
         except ValueError:
-            # Opaque maps are admitted only for reads, which cannot publish their entries.
-            return set()
+            # Opaque maps are admitted only for reads. Their destinations are unknown, so a
+            # suspended opaque owner conflicts with any nested publication (see refuse_overlap).
+            return {_OPAQUE_BACKING}
         return {
             ("backing", id(mapping), prefix + name) for name, _ in _managed_tensors(owner, True)
         }
@@ -370,6 +388,7 @@ def weight_access_and_writeback_context(
             )
             if writeback:
                 touched.update(backing_slots(mod, hook))
+                touched.add(_OPAQUE_BACKING)
             if touched & suspended:
                 raise ValueError("Offload access would replace or publish an active descendant")
 
@@ -502,10 +521,17 @@ def weight_access_and_writeback_context(
                     refuse_overlap()
                     if any(
                         ("backing", id(mapping), key) in suspended
-                        for mapping, key, _ in publication
+                        for mapping, key, _, _ in publication
                     ):
                         raise ValueError("Offload writeback would publish an active backing slot")
-                    for mapping, key, value in publication:
+                    sources = {}
+                    for mapping, key, _, source in publication:
+                        previous = sources.setdefault((id(mapping), key), source)
+                        if previous is not source:
+                            raise ValueError(
+                                "Offload writeback has conflicting sources for one backing slot"
+                            )
+                    for mapping, key, value, _ in publication:
                         journal.append((mapping, key, mapping.get(key)))
                         mapping[key] = value
                 except BaseException as exc:

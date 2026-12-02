@@ -16,6 +16,7 @@
 import pickle
 from collections import UserDict
 from collections.abc import Mapping
+from contextlib import nullcontext
 
 import pytest
 import torch
@@ -827,20 +828,80 @@ def test_weight_access_refuses_partly_resident_owner(writeback, buffer_only):
     torch.testing.assert_close(owner.weight, torch.full((4, 4), 7.0))
 
 
-def test_nested_suspended_owner_does_not_require_writable_backing():
+@pytest.mark.parametrize("sibling_writer", [False, True])
+def test_nested_suspended_owner_does_not_require_writable_backing(sibling_writer):
     class ReadableWeights(UserDict):
         pass
 
+    class InheritedPrefix(PrefixedDataset):
+        pass
+
     owner = nn.Linear(4, 4, bias=False)
-    backing = ReadableWeights({"weight": owner.weight.detach().clone()})
+    original = owner.weight.detach().clone()
+    backing = ReadableWeights({"weight": original.clone()})
+    sibling = nn.Linear(4, 4, bias=False)
+    shared = {"0.weight": original.clone()}
+    root = nn.ModuleDict({"owner": owner, "sibling": sibling})
     add_hook_to_module(
-        owner, AlignDevicesHook(execution_device="cpu", offload=True, weights_map=backing)
+        owner,
+        AlignDevicesHook(
+            execution_device="cpu",
+            offload=True,
+            # An opaque wrapper can still resolve to the sibling's exact backing slot.
+            weights_map=InheritedPrefix(shared, "0.") if sibling_writer else backing,
+        ),
     )
-    with offload_weight_access(owner, writeback=False):
+    add_hook_to_module(
+        sibling,
+        AlignDevicesHook(
+            execution_device="cpu", offload=True, weights_map=PrefixedDataset(shared, "0.")
+        ),
+    )
+    with offload_weight_access(owner, writeback=False, root_model=root):
         parameter = owner.weight
-        with offload_weight_access(owner):
+        with offload_weight_access(owner, root_model=root):
             assert owner.weight is parameter
-    assert owner.weight.is_meta
+        if sibling_writer:
+            with (
+                pytest.raises(ValueError, match="active descendant"),
+                offload_weight_access(sibling, root_model=root),
+            ):
+                pytest.fail("Nested publication yielded beside an opaque suspended owner")
+            assert sibling.weight.is_meta and sibling._hf_hook.offload
+        else:
+            # Reads that cannot publish remain available beside an opaque suspended owner.
+            with offload_weight_access(sibling, writeback=False, root_model=root):
+                torch.testing.assert_close(sibling.weight, original)
+    torch.testing.assert_close(shared["0.weight"], original)
+    assert owner.weight.is_meta and sibling.weight.is_meta
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_composite_writeback_publishes_one_source_per_backing_slot(conflict):
+    class StatefulLinear(nn.Linear):
+        def get_extra_state(self):
+            # Non-tensor extra state is part of state_dict but has no backing slot.
+            return {"step": 1}
+
+        def set_extra_state(self, state):
+            pass
+
+    model = nn.Sequential(StatefulLinear(4, 4, bias=False), nn.Linear(4, 4, bias=False))
+    original = model[0].weight.detach().clone()
+    backing = {"weight": original.clone()}
+    for owner in model:
+        add_hook_to_module(
+            owner, AlignDevicesHook(execution_device="cpu", offload=True, weights_map=backing)
+        )
+    published = nn.Parameter(original + 7)
+    with (
+        pytest.raises(ValueError, match="conflicting sources") if conflict else nullcontext(),
+        offload_dispatch(model, model),
+    ):
+        model[0].weight = published
+        model[1].weight = nn.Parameter(original + 11) if conflict else published
+    torch.testing.assert_close(backing["weight"], original if conflict else original + 7)
+    assert all(owner.weight.is_meta and owner._hf_hook.offload for owner in model)
 
 
 def test_failed_weight_access_preserves_unmanaged_lazy_initialization():
