@@ -1785,7 +1785,10 @@ def get_model(
         model = model.to(device)
 
     if torch.device(device).type == "cuda" and not _is_model_on_gpu(model):
-        warn_rank_0("Some parameters are not on a GPU. Calibration can be slow or hit OOM.")
+        # A print, as in the example: a warning filter set to raise would raise on rank 0 alone.
+        print_rank_0(
+            "Warning: Some parameters are not on a GPU. Calibration can be slow or hit OOM"
+        )
 
     return model
 
