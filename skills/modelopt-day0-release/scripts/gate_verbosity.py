@@ -17,9 +17,10 @@
 
 Decides whether a candidate's average output length is within threshold of its
 baseline. Pure decision logic in ``evaluate_verbosity`` (unit-tested); ``main``
-harvests token counts either from a tool's result directories on disk (``nel_adapter``) or,
-for any tool that exports to MLflow, from MLflow runs (``--baseline-mlflow`` /
-``--candidate-mlflow``; metric names are in each tool's adapter module).
+harvests token counts either from a tool's result directories on disk (``--baseline`` /
+``--candidate``; each tool's adapter module knows its own layout, and the first adapter that
+finds its files in a side reads it) or, for any tool that exports to MLflow, from MLflow runs
+(``--baseline-mlflow`` / ``--candidate-mlflow``; metric names are in each tool's adapter module).
 
 Read ``response_stats.avg_completion_tokens``. The ``reasoning.*_tokens`` fields
 are always 0 (only the reasoning/content split is missing, not the total) and the
@@ -343,6 +344,29 @@ def _mlflow_http(uri):
     return get_run, get_artifact
 
 
+def harvest_dirs(side, glob=None, exclude="", diagnostics=None):
+    """Collect ``{task: [(avg_completion_tokens, successful_count), ...]}`` from a side's result directories.
+
+    Each adapter looks for its own files under ``side`` (``glob`` defaults to the adapter's own run-dir
+    pattern); the first that finds any reads the side, and ``diagnostics["adapter"]`` names it. When none
+    does, ``no_files_matched`` lists every pattern tried, so a wrong root reads as one.
+    """
+    tried = []
+    for adapter in _ADAPTERS:
+        diag = {}
+        out = adapter.harvest(side, glob or adapter.DEFAULT_GLOB, exclude, diag)
+        if diag.get("found_metrics_files"):
+            if diagnostics is not None:
+                diagnostics.update(diag)
+                diagnostics["adapter"] = adapter.__name__
+            return out
+        tried.append(diag.get("no_files_matched"))
+    if diagnostics is not None:
+        diagnostics.update(diag)
+        diagnostics["no_files_matched"] = tried
+    return {}
+
+
 def main(argv=None):
     """CLI entry point: harvest both sides from eval artifacts and print the verdict."""
     p = argparse.ArgumentParser(description="Day-0 verbosity gate")
@@ -358,7 +382,11 @@ def main(argv=None):
         default=os.environ.get("MLFLOW_TRACKING_URI", ""),
         help="MLflow tracking server (default: $MLFLOW_TRACKING_URI); read-only access",
     )
-    p.add_argument("--glob", default="eval_*", help="run-dir glob within each side")
+    p.add_argument(
+        "--glob",
+        default=None,
+        help="run-dir glob within each side (default: each tool adapter's own run-dir pattern)",
+    )
     p.add_argument(
         "--exclude",
         default="",
@@ -435,8 +463,8 @@ def main(argv=None):
         baseline = harvest_mlflow(base_runs, get_run, get_artifact, diag["baseline"])
         candidate = harvest_mlflow(cand_runs, get_run, get_artifact, diag["candidate"])
     else:
-        baseline = harvest(args.baseline, args.glob, args.exclude, diag["baseline"])
-        candidate = harvest(args.candidate, args.glob, args.exclude, diag["candidate"])
+        baseline = harvest_dirs(args.baseline, args.glob, args.exclude, diag["baseline"])
+        candidate = harvest_dirs(args.candidate, args.glob, args.exclude, diag["candidate"])
     # Tasks present on neither side because harvest dropped every run for them --
     # via --exclude, or because no run had a usable token count. (unreadable_metrics
     # is keyed by path, so a task name is not recoverable from it.)
