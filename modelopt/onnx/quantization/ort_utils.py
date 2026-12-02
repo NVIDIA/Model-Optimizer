@@ -546,11 +546,14 @@ def create_inference_session(
     onnx_path_or_model: str | bytes,
     calibration_eps: list[str],
     input_shapes_profile: Sequence[dict[str, str]] | None = None,
+    intra_op_num_threads: int | None = None,
 ):
     """Create an ORT InferenceSession."""
     logger.info("Creating ORT InferenceSession")
     sess_options = ort.SessionOptions()
     sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    if intra_op_num_threads:
+        sess_options.intra_op_num_threads = intra_op_num_threads
     if input_shapes_profile is not None:
         # Input-shapes-profile is used by NvTensorRtRtx EP and also usable by TRT EP.
         # Input-shapes-profile is passed in provider-options which require that length of

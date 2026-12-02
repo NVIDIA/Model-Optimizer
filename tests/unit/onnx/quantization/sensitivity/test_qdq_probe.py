@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 
 import numpy as np
@@ -159,3 +160,17 @@ class TestCalibrateOnceScore:
         assert result["score_eps"] == ["cuda:0", "cpu"]
         assert len(seen) > 1
         assert all(eps == ["cuda:0", "cpu"] for eps in seen)
+
+    def test_scoring_sessions_use_affinity_thread_count(self, onnx_path, monkeypatch):
+        score_mod = sys.modules[score.__module__]
+        threads = []
+        real_create = score_mod.create_inference_session
+
+        def spy(path, eps, **kwargs):
+            threads.append(kwargs.get("intra_op_num_threads"))
+            return real_create(path, eps, **kwargs)
+
+        monkeypatch.setattr(score_mod, "create_inference_session", spy)
+        self._score(onnx_path)
+        assert threads
+        assert set(threads) == {len(os.sched_getaffinity(0))}

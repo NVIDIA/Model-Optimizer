@@ -280,7 +280,7 @@ def score(
             always uses every sample. ``None`` scores on all of them.
         score_eps: ORT execution providers for the reference and per-target scoring passes.
             ``None`` reuses ``calibration_eps``. With ``"trt"`` every probe pays a TensorRT engine
-            build, so ``["cuda:0", "cpu"]`` is much faster for node-granularity scans.
+            build, so ``["cpu"]`` is much faster for node-granularity scans.
 
     Returns:
         A dict with keys:
@@ -679,7 +679,11 @@ def _run_inference(
     Returns:
         List of numpy arrays, one per graph output, each shaped ``(num_samples, ...)``.
     """
-    session = create_inference_session(onnx_path, calibration_eps)
+    # ORT's default pool sizes to the host's physical cores and pins threads to them, which
+    # fails and oversubscribes inside a cpuset-limited container (~5x slower CPU scoring).
+    session = create_inference_session(
+        onnx_path, calibration_eps, intra_op_num_threads=len(os.sched_getaffinity(0))
+    )
     num_output = len(session.get_outputs())
     num_samples = _num_samples(calib_dict)
     per_output: list[list[np.ndarray]] = [[] for _ in range(num_output)]

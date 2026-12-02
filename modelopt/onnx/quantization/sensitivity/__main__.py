@@ -239,7 +239,7 @@ def get_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "ORT execution providers for the scoring passes. Defaults to --calibration_eps. "
-            "Use 'cuda:0 cpu' to avoid a TensorRT engine build per probe."
+            "Use 'cpu' to avoid a TensorRT engine build per probe."
         ),
     )
     parser.add_argument(
