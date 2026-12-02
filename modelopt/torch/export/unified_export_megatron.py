@@ -1367,7 +1367,9 @@ class GPTModelExporter:
         AWQ / SmoothQuant fold its inverse into the weight, and a disabled input quantizer still
         applies it, so even weight-only AWQ (W4A16) would export wrong weights.
         """
-        return any(
+        # Every quantizer in the subtree, not just ``input_quantizer``: grouped and fused modules
+        # name theirs differently. Non-Module stand-ins hold no quantizer tree to scan.
+        return isinstance(module, torch.nn.Module) and any(
             isinstance(m, TensorQuantizer) and m.pre_quant_scale is not None
             for m in module.modules()
         )
