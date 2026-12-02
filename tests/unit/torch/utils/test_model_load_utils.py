@@ -1350,13 +1350,23 @@ def test_a_config_without_a_type_plans_by_the_checkpoints_loading_hook(
     assert loaders == {}
 
 
-def test_one_rank_plans_a_config_without_a_type_without_reading_the_checkpoints(tmp_path):
-    """One rank has nothing to shard, so the plan needs no loading hook: a config handed in with a
-    blank ``model_type`` is planned without reading the checkpoint's, which may have none."""
+@pytest.mark.parametrize(
+    ("world_size", "layout"),
+    [(1, {}), (2, {"ep_size": 1, "dense": "replicate"})],
+    ids=["one-rank", "replication-asked"],
+)
+def test_a_plan_no_loading_hook_can_change_reads_no_checkpoint_config(
+    run_as, tmp_path, world_size, layout
+):
+    """One rank has nothing to shard, and a replication both settings ask for loads whole already, so
+    neither plan needs the loading hook: a config handed in with a blank ``model_type`` is planned
+    without reading the checkpoint's, which may have none."""
+    run_as(world_size)
     blank = LlamaConfig(**_TINY)
     blank.model_type = ""
 
-    assert resolve_distribution_plan(str(tmp_path), config=blank)[0] == DistributionPlan()
+    plan = resolve_distribution_plan(str(tmp_path), config=blank, **layout)[0]
+    assert plan == DistributionPlan(world_size)
 
 
 @needs_ep_transformers

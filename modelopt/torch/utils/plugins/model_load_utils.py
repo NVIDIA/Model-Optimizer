@@ -1948,6 +1948,15 @@ def _decide_distribution(
     # A replication both knobs ask for is the caller's choice, and loads; one reached from "auto"
     # would leave an expert-parallel MoE whole on every rank unasked, and is refused below.
     asked_to_replicate = ep_asked and ep_size == 1 and dense == "replicate"
+    if asked_to_replicate:
+        # Nothing about the model changes it, so return before the hook lookup, which may read the
+        # checkpoint's config, and the meta build, after which rank 0 loaded Nemotron-3-Super with
+        # its routed experts uninitialized.
+        print_rank_0(
+            f"{hf_config.model_type}: ep_size=1 and dense='replicate' as asked, so every rank "
+            "holds the whole model."
+        )
+        return DistributionPlan(world_size)
     if (
         (auto_class not in (None, AutoModelForCausalLM) or _init_quantized_weights())
         and ep_size in ("auto", 1)
@@ -1970,16 +1979,13 @@ def _decide_distribution(
         and checkpoint_has_mtp(hook_type(), ckpt_path)
     ):
         # Neither sharded load builds the MTP head the checkpoint carries (_sharded_load_kwargs
-        # refuses it), so with nothing asking to shard, plan the whole load, which builds it. A
-        # replication both knobs ask for returns here too: deciding on would build the model on rank
-        # 0's meta device, after which rank 0 loaded Nemotron-3-Super with its experts uninitialized.
-        if not asked_to_replicate:
-            warn_rank_0(
-                f"{hf_config.model_type}: every rank loads the whole model, since this checkpoint "
-                "carries an MTP head, which neither the expert-parallel nor the FSDP2 load builds. "
-                "Each rank needs a whole copy to fit its GPU, and host memory on each node for the "
-                "copies its ranks stage while they load; fewer ranks per node eases the latter."
-            )
+        # refuses it), so with nothing asking to shard, plan the whole load, which builds it.
+        warn_rank_0(
+            f"{hf_config.model_type}: every rank loads the whole model, since this checkpoint "
+            "carries an MTP head, which neither the expert-parallel nor the FSDP2 load builds. "
+            "Each rank needs a whole copy to fit its GPU, and host memory on each node for the "
+            "copies its ranks stage while they load; fewer ranks per node eases the latter."
+        )
         return DistributionPlan(world_size)
     # Building writes to the config it builds from, and only rank 0 decides: build from a copy, so
     # the config returned with the plan, which a sharded load builds from, is alike on every rank.
@@ -2052,7 +2058,7 @@ def _decide_distribution(
             f"{knob}={ep_size} must divide the routed experts {hf_config.model_type} shards "
             f"({num_experts})."
         )
-    if refusal is not None and ep_size == 1 and not asked_to_replicate:
+    if refusal is not None and ep_size == 1:
         # It loads as a dense model does, whole on every rank or FSDP2-sharded, whether the decision
         # or the caller set the EP degree to 1: say why its experts are not sharded, and the fix
         # where the load names one. A replication both knobs ask for is the caller's choice.
@@ -2118,12 +2124,7 @@ def _decide_distribution(
         raise NotImplementedError(
             f"The dense part of {hf_config.model_type} cannot be sharded {unshardable}.{remedy}"
         )
-    if experts and asked_to_replicate:
-        print_rank_0(
-            f"{hf_config.model_type}: ep_size=1 and dense='replicate' as asked, so every rank "
-            "holds the whole MoE."
-        )
-    elif experts and refusal is None and ep_size == 1 and dense == "replicate":
+    if experts and refusal is None and ep_size == 1 and dense == "replicate":
         # The ways out besides sharding the experts, then what the FSDP2 load takes: inside the
         # list, that caveat would read as part of the ways after it.
         others = (
@@ -2230,7 +2231,7 @@ def resolve_distribution_plan(
     (:attr:`~modelopt.torch.models.EPSpec.prepare`). A plan that
     leaves an expert-parallel MoE whole on every rank raises, unless both knobs ask for exactly
     that: ``ep_size=1`` with ``dense="replicate"`` (``MODELOPT_EP_DEGREE=1`` and
-    ``MODELOPT_FSDP_SIZE=1``) replicates it, noting that every rank holds the whole MoE. An MoE the
+    ``MODELOPT_FSDP_SIZE=1``) replicates it, as it does any model, before anything is built. An MoE the
     expert-parallel load cannot take is planned as a dense model is, at an EP degree left to the
     decision or set to 1, with a warning saying why. A checkpoint carrying an MTP head that the
     selected loading hook builds, and neither sharded load does, is planned whole on every rank
