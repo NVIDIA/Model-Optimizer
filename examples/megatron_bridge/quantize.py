@@ -370,7 +370,7 @@ def warn_unpaired_quantizers(model, counterparts: dict) -> None:
         shapes = sorted({re.sub(r"(?<=\.)\d+(?=\.|$)", "*", name) for name in unpaired})
         warnings.warn(
             f"{len(unpaired)} quantizers stand for no Hugging Face module, so only quant_cfg "
-            f"entries with Megatron-Core names reach them: {', '.join(shapes[:10])}"
+            f"entries that match their Megatron-Core names reach them: {', '.join(shapes[:10])}"
         )
 
 

@@ -316,6 +316,10 @@ def test_packed_experts_parameter_maps_onto_either_experts_layout(rows):
         for name in weights
         if name.endswith("weight_quantizer.1") or ".local_experts.1." in name
     }
+    # Transformers gives the fused parameter no output quantizer; Megatron's still pairs.
+    outputs = {f"{name.partition('.weight_quantizer')[0]}.output_quantizer" for name in weights}
+    assert unpaired_quantizers(outputs, counterparts) == []
+    assert _apply([_entry("*gate_up_proj_output_quantizer")], counterparts, counterparts) == outputs
 
 
 @pytest.mark.parametrize(

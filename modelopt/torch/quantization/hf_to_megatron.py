@@ -114,10 +114,14 @@ def _hf_quantizers(weight: WeightCounterpart, suffix: str) -> list[str]:
             continue
         if hf.endswith(".weight"):
             names.append(f"{hf.removesuffix('.weight')}.{suffix}")
-        elif suffix != "output_quantizer":  # a fused parameter has weight and input quantizers only
-            quantizer = f"{hf}_{suffix}"
-            # Fused experts keep one quantizer per expert, as ``<param>_weight_quantizers.<k>``.
-            names.append(quantizer if weight.expert is None else f"{quantizer}s.{weight.expert}")
+            continue
+        # A parameter outside a linear module, such as fused experts, names its quantizers after
+        # itself. Fused experts keep one quantizer per expert, as ``<param>_weight_quantizers.<k>``.
+        # Transformers gives such a parameter no output quantizer, so the Megatron one pairs with
+        # the name it would have.
+        quantizer = f"{hf}_{suffix}"
+        per_expert = weight.expert is not None and suffix != "output_quantizer"
+        names.append(f"{quantizer}s.{weight.expert}" if per_expert else quantizer)
     return names
 
 

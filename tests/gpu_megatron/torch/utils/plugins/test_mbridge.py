@@ -269,7 +269,9 @@ def _test_quantizers_pair_with_transformers_ones(source, expected, rank, size):
         if isinstance(module, (TensorQuantizer, SequentialQuantizer))
     ]
     assert quantizers
-    assert unpaired_quantizers(quantizers, counterparts) == []
+    # A failure in a spawned worker shows no assertion introspection, so name the unpaired ones.
+    unpaired = unpaired_quantizers(quantizers, counterparts)
+    assert not unpaired, unpaired
     for pattern, hf in expected.items():
         found = [(name, match) for name in counterparts if (match := re.fullmatch(pattern, name))]
         assert found, pattern
@@ -351,6 +353,10 @@ def _projs(prefix, names, suffix="weight_quantizer"):
             {
                 r"decoder\.layers\.(\d+)\.mlp\.experts\.linear_fc1\.weight_quantizer\.(\d+)": (
                     r"model.layers.\1.mlp.experts.gate_up_proj_weight_quantizers.\2",
+                ),
+                # Transformers gives the fused parameter no output quantizer.
+                r"decoder\.layers\.(\d+)\.mlp\.experts\.linear_fc2\.output_quantizer": (
+                    r"model.layers.\1.mlp.experts.down_proj_output_quantizer",
                 ),
             },
             id="gpt_oss",

@@ -305,9 +305,13 @@ def weight_counterparts_from_bridge(
             name = f"{module_name}.{param}"
             global_name, expert = _global_weight_name(model, name, pipelined)
             mapping = registry.megatron_to_hf_lookup(global_name)
-            if mapping is not None:
-                hf = mapping.hf_param
-                hf = tuple(hf.values()) if isinstance(hf, dict) else (hf,)
+            if mapping is None:
+                continue
+            hf = mapping.hf_param
+            hf = tuple(hf.values()) if isinstance(hf, dict) else (hf,)
+            # A weight with no transformers source (Megatron-Bridge's InitOnlyMapping, e.g. an MTP
+            # hyper-connection) names a synthetic key; its module stands for no transformers one.
+            if not any(key.endswith(".__init_only__") for key in hf):
                 counterparts.append(WeightCounterpart(name, hf, expert))
     return counterparts
 
