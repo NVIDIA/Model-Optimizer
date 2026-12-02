@@ -83,6 +83,7 @@ from transformers import (
     LlamaPreTrainedModel,
     LlavaConfig,
     LlavaForConditionalGeneration,
+    Mxfp4Config,
     Phi4MultimodalConfig,
     PreTrainedModel,
     Qwen2_5_VLConfig,
@@ -6190,7 +6191,7 @@ def test_get_model_loads_with_the_requested_experts_implementation(tmp_path):
 
 @pytest.mark.parametrize("failure_at", [1, 2])
 def test_get_model_preserves_preparation_error(monkeypatch, tmp_path, failure_at):
-    config = LlamaConfig(architectures=["LlamaForCausalLM"])
+    config = LlamaConfig(architectures=["LlamaForCausalLM"], **_TINY)
     monkeypatch.setattr(model_load_utils.AutoConfig, "from_pretrained", lambda *a, **k: config)
     calls = 0
 
@@ -6597,11 +6598,15 @@ def test_every_load_path_keeps_the_rank_pin(monkeypatch, tmp_path, checkpoint):
             lambda model_type: PTQSpec(sequential_device_map="its weights are tied"),
         )
         monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
-    monkeypatch.setattr(model_load_utils, "_unpack_compressed_linear_weights", lambda *args: None)
-    placed = []
+    unpacked = []
+    monkeypatch.setattr(
+        model_load_utils, "_unpack_compressed_linear_weights", lambda *args: unpacked.append(args)
+    )
+    placed, quantization_configs = [], []
 
     def load_pretrained(ckpt_path, auto_class, **kwargs):
         placed.append(kwargs["device_map"])
+        quantization_configs.append(kwargs.get("quantization_config"))
         return torch.nn.Linear(1, 1)
 
     monkeypatch.setattr(model_load_utils, "load_pretrained", load_pretrained)
@@ -6609,6 +6614,11 @@ def test_every_load_path_keeps_the_rank_pin(monkeypatch, tmp_path, checkpoint):
     model_load_utils.get_model(str(tmp_path), device="cuda:1", distribution=DistributionPlan(4))
 
     assert placed == [{"": "cuda:1"}]
+    # The general path pins the copy too; what tells the checkpoints apart is what else they get.
+    assert bool(unpacked) == (checkpoint == "pack-quantized")
+    if checkpoint == "mxfp4":
+        assert isinstance(quantization_configs[0], Mxfp4Config)
+        assert quantization_configs[0].dequantize
 
 
 @pytest.mark.parametrize(
