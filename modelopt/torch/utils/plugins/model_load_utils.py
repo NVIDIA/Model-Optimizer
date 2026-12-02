@@ -1779,13 +1779,15 @@ def get_model(
             **model_kwargs2,
         )
     model.eval()
-    if _ckpt_is_pack_quantized(hf_config):
-        _unpack_compressed_linear_weights(model, ckpt_path)
 
-    # If device_map was disabled (None), manually move model to target device
+    # If device_map was disabled (None), manually move model to target device. Before unpacking:
+    # the unpacking puts each weight on its module's device, so it lands where the model runs.
     if device_map is None and not on_cpu:
         print_rank_0(f"Moving model to {device} device...")
         model = model.to(device)
+
+    if _ckpt_is_pack_quantized(hf_config):
+        _unpack_compressed_linear_weights(model, ckpt_path)
 
     if torch.device(device).type == "cuda" and not _is_model_on_gpu(model):
         # A print, as in the example: a warning filter set to raise would raise on rank 0 alone.

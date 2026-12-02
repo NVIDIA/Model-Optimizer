@@ -6655,8 +6655,8 @@ def test_a_cpu_load_of_a_packed_checkpoint_stays_on_the_cpu(monkeypatch, tmp_pat
 
 def test_a_packed_checkpoint_keeps_a_specs_request_for_no_device_map(monkeypatch, tmp_path):
     """A model spec that loads without a device map, as Nemotron-H Omni's, whose packed metadata
-    sits in llm_config, keeps that on the packed path, and the model then moves whole to its
-    device, as on the general path, rather than an "auto" map that the move would then undo."""
+    sits in llm_config, keeps that on the packed path. The model then moves whole to its device,
+    as on the general path, and only then unpacks, so the weights land on that device."""
     config = LlamaConfig(architectures=["LlamaForCausalLM"], **_TINY)
     config.llm_config = LlamaConfig(
         quantization_config={"quant_method": "compressed-tensors", "format": "pack-quantized"},
@@ -6667,12 +6667,14 @@ def test_a_packed_checkpoint_keeps_a_specs_request_for_no_device_map(monkeypatch
         "modelopt.torch.models.get_ptq_spec",
         lambda model_type: PTQSpec(no_auto_device_map="its wrapper takes no map"),
     )
-    monkeypatch.setattr(model_load_utils, "_unpack_compressed_linear_weights", lambda *args: None)
-    placed, moved = [], []
+    placed, steps = [], []
+    monkeypatch.setattr(
+        model_load_utils, "_unpack_compressed_linear_weights", lambda *args: steps.append("unpack")
+    )
 
     class _Model(torch.nn.Linear):
         def to(self, *args, **kwargs):
-            moved.append(args)
+            steps.append(("move", *args))
             return self
 
     def load_pretrained(ckpt_path, auto_class, **kwargs):
@@ -6684,7 +6686,7 @@ def test_a_packed_checkpoint_keeps_a_specs_request_for_no_device_map(monkeypatch
     model_load_utils.get_model(str(tmp_path), device="cuda:0")
 
     assert placed == [None]
-    assert moved == [("cuda:0",)]
+    assert steps == [("move", "cuda:0"), "unpack"]
 
 
 @pytest.mark.parametrize(
