@@ -1538,7 +1538,7 @@ def _test_resume_under_another_weight_placement(rank, size, directory):
         model = tensor_parallel_model(
             RowwiseParallel(input_layouts=Replicate(), output_layouts=Replicate())
         )
-        with pytest.raises(ValueError, match="other parallel groups or weight shards"):
+        with pytest.raises(ValueError, match="records other weight shards"):
             search(model, no_forward)
     assert not mto.ModeloptStateManager.is_converted(model)
 
@@ -1955,38 +1955,6 @@ def test_fsdp2_kl_div_scores_alike_on_every_rank(cpu_dist_workers):
     cpu_dist_workers.run(_test_fsdp2_kl_div_scores)
 
 
-def _test_fsdp2_resumes_a_layout_recording_no_weight_layouts(rank, size, directory):
-    def search(forward_step):
-        torch.manual_seed(0)
-        model = SimpleLinear()
-        fully_shard(model, mesh=init_device_mesh("cpu", (size,)))
-        torch.manual_seed(rank)
-        return mtq.auto_quantize(
-            model,
-            constraints={"effective_bits": 11.0},
-            quantization_formats=[mtq.INT8_DEFAULT_CFG],
-            data_loader=[SimpleLinear.get_input() for _ in range(size)],
-            forward_step=forward_step,
-            loss_func=lambda output, _: output.sum(),
-            num_calib_steps=size,
-            num_score_steps=size,
-            checkpoint=str(directory),
-        )[1]
-
-    def no_forward(model, batch):
-        raise AssertionError("a resumed search ran a forward")
-
-    searched = search(lambda model, batch: model(batch))
-    # Each module's name and groups alone, as layouts were recorded before weights' own were.
-    path = directory / f"rank{rank}.pth"
-    state = safe_load(path)
-    layout = tuple((name, groups) for name, groups, *_ in state["parallel_layout"])
-    safe_save({**state, "parallel_layout": layout}, path)
-    with bounded_collectives():
-        resumed = search(no_forward)
-    assert resumed["candidate_stats"] == searched["candidate_stats"]
-
-
 def _test_fsdp2_folds_a_selected_smoothquant_format(rank, size):
     torch.manual_seed(0)
     model = SimpleLinear()
@@ -2056,7 +2024,7 @@ def _test_tensor_parallel_resume_of_a_file_recording_no_weight_layouts(
         searched = search(tensor_parallel_model())[1]
         path = directory / f"rank{rank}.pth"
         state = safe_load(path)
-        if written == "before_weight_layouts":  # each weight's own layout not yet recorded
+        if written == "as_plain_shards":  # as a load that leaves the weight a plain tensor records
             layout = tuple((name, groups) for name, groups, *_ in state["parallel_layout"])
             assert layout != state["parallel_layout"]  # the DTensor's recorded
             state["parallel_layout"] = layout
@@ -2069,7 +2037,7 @@ def _test_tensor_parallel_resume_of_a_file_recording_no_weight_layouts(
         torch.distributed.barrier()
         model = tensor_parallel_model()
         refused = {
-            "before_weight_layouts": "no layout of a DTensor weight's shards",
+            "as_plain_shards": "no layout of a DTensor weight's shards",
             "by_0_49": "records no parallel layout",
         }
         with pytest.raises(ValueError, match=refused[written]):
@@ -2082,26 +2050,19 @@ def _test_tensor_parallel_resume_of_a_file_recording_no_weight_layouts(
     )
 
 
-@pytest.mark.parametrize("written", ["before_weight_layouts", "by_0_49"])
+@pytest.mark.parametrize("written", ["as_plain_shards", "by_0_49"])
 def test_tensor_parallel_resume_of_a_file_recording_no_weight_layouts_is_refused(
     cpu_dist_workers, tmp_path, written
 ):
-    """A file written before each weight's own layout was recorded holds no tensor-parallel
-    DTensor's mesh and placements, which this run's layout does, and one written by 0.49 records no
-    layout at all: neither can show it holds this rank's shards, so every rank refuses it, handing
-    back the unconverted model. get_auto_quantize_config still re-solves the file's scores."""
+    """A file that records the weight as plain shards, as a load that leaves it a plain tensor
+    writes, holds no tensor-parallel DTensor's mesh and placements, which this run's layout does,
+    and one written by 0.49 records no layout at all: neither can show it holds this rank's shards,
+    so every rank refuses it, handing back the unconverted model. get_auto_quantize_config still
+    re-solves the file's scores."""
     cpu_dist_workers.run(
         _test_tensor_parallel_resume_of_a_file_recording_no_weight_layouts,
         directory=tmp_path,
         written=written,
-    )
-
-
-def test_fsdp2_resumes_a_layout_recording_no_weight_layouts(cpu_dist_workers, tmp_path):
-    """FSDP2's own shards hold calibration every rank shares, so a checkpoint recording no weight
-    layouts for them resumes, with no forward."""
-    cpu_dist_workers.run(
-        _test_fsdp2_resumes_a_layout_recording_no_weight_layouts, directory=tmp_path
     )
 
 

@@ -1150,11 +1150,12 @@ def _parallel_layout(
     """Each searched module's tensor-, expert- and data-parallel groups, by their ranks in order.
 
     Also the mesh and placements of each counted weight that is a DTensor tensor or expert
-    parallelism shards: those FSDP2 alone shards, by id in ``fsdp2_alone``, hold calibration every
-    rank shares, as plain weights do. With the rank that wrote it, a file's layout tells which shard
-    of each module's weights its calibration is of. A group or mesh of one rank shards nothing and
-    is left out, so a search in one process under a one-rank process group, as a single-GPU FSDP2
-    load runs, matches one without.
+    parallelism shards, as the same groups can shard a weight along another dim. FSDP2 calibrates
+    the weights it alone shards, by id in ``fsdp2_alone``, whole, so their placements are left out.
+    With the rank that wrote it, a file's layout tells which shard of each module's weights its
+    calibration is of. A group or mesh of one rank shards nothing and is left out, so a search in
+    one process under a one-rank process group, as a single-GPU FSDP2 load runs, matches one
+    without.
     """
     layout = []
     for hparam in hparams:
@@ -1182,9 +1183,7 @@ def _parallel_layout(
                 )
             )
             name = module_names.get(id(module))
-            # Plain weights and FSDP2's own shards add nothing to the module's groups, so a layout
-            # recorded before each weight's own was recorded still matches, and its checkpoints
-            # still resume.
+            # The weights' entries only where one has a placement to record.
             layout.append((name, groups, weights) if any(weights) else (name, groups))
     return tuple(layout)
 
@@ -2352,10 +2351,9 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                     )
                 raise ValueError(
                     "The AutoQuantize checkpoint records other weight shards than this rank's, or "
-                    "no layout of a DTensor weight's shards, as one written before each weight's "
-                    "layout was recorded, or under a transformers release that loads the weights "
-                    "as plain shards, does. Use a new checkpoint path, or re-solve its scores with "
-                    "get_auto_quantize_config()."
+                    "no layout of a DTensor weight's shards, as one written under a transformers "
+                    "release that loads the weights as plain shards does. Use a new checkpoint "
+                    "path, or re-solve its scores with get_auto_quantize_config()."
                 )
         if is_distributed_run():
             # A file that records no run (written before it was recorded) proves its calibration one
