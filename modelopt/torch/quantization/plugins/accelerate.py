@@ -33,7 +33,6 @@ from accelerate.utils.offload import OffloadedWeightsLoader, PrefixedDataset
 import modelopt.torch.quantization as mtq
 
 from ..nn import TensorQuantizer
-from ..utils.core_utils import _get_accelerate_offload_hook as _get_offload_hook
 from ..utils.core_utils import _iter_accelerate_offload_hooks
 
 if TYPE_CHECKING:
@@ -73,7 +72,7 @@ def _managed_tensors(module, recurse=False):
 
 def _needs_materialize(module, hook):
     tensors = list(module.parameters(recurse=hook.place_submodules))
-    if not tensors and hook.offload_buffers:
+    if hook.offload_buffers:
         tensors = [tensor for _, tensor in _managed_tensors(module, recurse=hook.place_submodules)]
     # Native pre_forward reloads every managed slot, including resident caller replacements.
     if any(tensor.is_meta for tensor in tensors) and not all(tensor.is_meta for tensor in tensors):
@@ -81,8 +80,8 @@ def _needs_materialize(module, hook):
     return any(tensor.is_meta for tensor in tensors)
 
 
-def _writeback_params_to_weights_map(module, align_hook, journal):
-    """Write all non-meta parameters and buffers back to the hook's CPU weights_map."""
+def _weight_writeback_entries(module, align_hook):
+    """Prepare native writeback entries from one state-dict enumeration."""
     buffer_names = {name for name, _ in module.named_buffers()}
     dataset, prefix = _weights_map_and_prefix(align_hook)
     w_map = _resident_weights_map(dataset)
@@ -110,8 +109,7 @@ def _writeback_params_to_weights_map(module, align_hook, journal):
             value = tensor.detach().cpu()
         else:
             continue
-        journal.append((w_map, key, w_map.get(key)))
-        w_map[key] = value
+        yield w_map, key, value
 
 
 def _own_quantizers(module):
@@ -283,14 +281,7 @@ def weight_access_and_writeback_context(
     for mod in module.modules():
         if not hasattr(mod, "_hf_hook"):
             continue
-        pending = [mod._hf_hook]
-        hooks = []
-        while pending:
-            candidate = pending.pop()
-            if isinstance(candidate, SequentialHook):
-                pending.extend(reversed(candidate.hooks))
-            elif (hook := _get_offload_hook(candidate, include_suspended=True)) is not None:
-                hooks.append(hook)
+        hooks = list(_iter_accelerate_offload_hooks(mod._hf_hook, include_suspended=True))
         if not hooks:
             continue
         if len(hooks) > 1:
@@ -332,6 +323,7 @@ def weight_access_and_writeback_context(
         if hook.offload and (hook.place_submodules or writeback)
     ]
     suspended = set()
+    suspended_owners = []
     if guarded:
         scope = module if root_model is None else root_model
         owners = scope.modules() if names is None else names.name_to_module.values()
@@ -356,13 +348,18 @@ def weight_access_and_writeback_context(
                     continue
             else:
                 continue
+            suspended_owners.append((owner, hooks))
+
+    def refuse_overlap():
+        nonlocal suspended
+        if not suspended_owners:
+            return
+        # An active outer body or a state-dict hook can add publication slots after entry.
+        suspended = set()
+        for owner, hooks in suspended_owners:
             suspended.update(registration_slots(owner, True, include_modules=True))
             for hook in hooks:
                 suspended.update(backing_slots(owner, hook))
-
-    def refuse_overlap():
-        if not suspended:
-            return
         for mod, hook in guarded:
             # Publication owns new slots too, including distinct owners sharing a map/key.
             touched = registration_slots(
@@ -377,6 +374,8 @@ def weight_access_and_writeback_context(
                 raise ValueError("Offload access would replace or publish an active descendant")
 
     refuse_overlap()
+    # Publication refreshes from the live owners, so do not retain entry footprint sets.
+    suspended.clear()
 
     materialized = [
         (mod, hook, hook.offload and _needs_materialize(mod, hook)) for mod, hook, _ in materialized
@@ -482,24 +481,35 @@ def weight_access_and_writeback_context(
             hook.offload = False
         ready = True
         yield
-        if writeback:
-            # Buffer registration in the body must not shadow another live publication slot.
-            refuse_overlap()
     except BaseException as exc:
         error = exc
         propagating = True
         raise
     finally:
         if ready and writeback and error is None:
-            # Publish every backing slot before a nested hook can replace shared tensors by meta.
+            # Validate the actual state-dict keys before any map publication or native offload.
+            publication = []
             for mod, hook, _ in reversed(entered):
                 try:
-                    _writeback_params_to_weights_map(mod, hook, journal)
+                    publication.extend(_weight_writeback_entries(mod, hook))
                 except BaseException as exc:
                     if error is None:
                         error = exc
                     else:
                         error.add_note(f"Accelerate weight-access cleanup failed: {exc!r}")
+            if error is None:
+                try:
+                    refuse_overlap()
+                    if any(
+                        ("backing", id(mapping), key) in suspended
+                        for mapping, key, _ in publication
+                    ):
+                        raise ValueError("Offload writeback would publish an active backing slot")
+                    for mapping, key, value in publication:
+                        journal.append((mapping, key, mapping.get(key)))
+                        mapping[key] = value
+                except BaseException as exc:
+                    error = exc
         for mod, hook, was_materialized in reversed(entered):
             hook.offload = True
             try:
