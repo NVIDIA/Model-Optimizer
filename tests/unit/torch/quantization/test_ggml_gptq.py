@@ -24,6 +24,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+from _test_utils.torch.distributed.utils import bounded_collectives
 from _test_utils.torch.quantization.models import TOY_MOE_EXPERTS, TOY_MOE_HIDDEN, ToyMoE
 
 import modelopt.torch.opt as mto
@@ -794,6 +795,24 @@ def _two_layers():
     return torch.nn.Sequential(
         torch.nn.Linear(512, 512, bias=False), torch.nn.Linear(512, 256, bias=False)
     )
+
+
+def _source_weight_refused_on_one_rank_job(rank, size):
+    model = _two_layers()
+    if rank == 1:  # a view of the other weight, which rewriting it would change too
+        model[1].weight = torch.nn.Parameter(model[0].weight.data[:256])
+    inputs = torch.randn(4, 512, generator=torch.Generator().manual_seed(rank))
+    error, match = (
+        (NotImplementedError, "shares its storage")
+        if rank == 1
+        else (RuntimeError, "rank 1 failed to compute AutoQuantize source weights")
+    )
+    with bounded_collectives(), pytest.raises(error, match=match):
+        _search(model, inputs, [_recipe(GPTQ, "iq2_xxs"), _recipe("max", "iq2_s")], 16.0)
+
+
+def test_source_weight_refused_on_one_rank_raises_on_every_rank(cpu_dist_workers):
+    cpu_dist_workers.run(_source_weight_refused_on_one_rank_job)
 
 
 def _raw_scores(state, recipe_name):

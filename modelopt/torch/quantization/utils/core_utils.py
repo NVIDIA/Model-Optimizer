@@ -522,6 +522,18 @@ def _set_parameter(module: nn.Module, name: str, value: nn.Parameter):
 def _fsdp2_unshard_context(fsdp_module: FSDPModule):
     """Unshard an FSDP2 module without replacing individual DTensor parameters."""
     fsdp_param_group = fully_shard.state(fsdp_module)._fsdp_param_group
+    if (
+        _FSDP2_ACTIVE_PARAMS
+        and fsdp_param_group is not None
+        and not fsdp_param_group.is_unsharded
+        and any(
+            _fsdp2_owns(active, parameter)
+            for fsdp_parameter in fsdp_param_group.fsdp_params
+            for parameter in _fsdp2_state_params(fsdp_parameter)
+            for active in _FSDP2_ACTIVE_PARAMS
+        )
+    ):
+        raise ValueError("Native FSDP2 unshard cannot overlap an active rollback window")
     was_sharded = fsdp_param_group.is_sharded
     if was_sharded:
         fsdp_module.unshard()
@@ -548,6 +560,7 @@ def _fsdp2_param_groups(module: nn.Module):
 _FSDP2_OWNED_PARAMS: "weakref.WeakKeyDictionary[nn.Module, dict[int, weakref.ref]]" = (
     weakref.WeakKeyDictionary()
 )
+_FSDP2_ACTIVE_PARAMS: list[dict[int, weakref.ref]] = []
 
 
 def _fsdp2_owned_params(fsdp_module: FSDPModule, refresh: bool = False) -> dict[int, weakref.ref]:
@@ -653,18 +666,22 @@ def fsdp2_weight_access_and_writeback_context(
     root_model: nn.Module,
     writeback: bool = True,
     names: "ModuleNames | None" = None,
+    *,
+    rollback: bool = False,
 ):
-    """Context manager for FSDP2 weight access and writeback.
+    """Gather FSDP2-owned parameters; ignored/expert DTensors stay sharded.
 
-    Gathers sharded DTensor parameters across FSDP/HSDP shards so they can be
-    read or modified. Works for both leaf modules (single ``weight``) and
-    composite modules like decoder layers (all ``named_parameters``). Only the
-    parameters FSDP2 manages are gathered: a DTensor it does not own (an
-    expert-parallel weight ``fully_shard`` was told to ignore, say) stays sharded.
-
-    If TP is implemented with DTensor, the weight will be a local tensor of the
-    TP DTensor under this context.
+    Writable gathered TP weights are local tensors; ``writeback=False`` uses native unshard/reshard.
+    Writable ``rollback=True`` isolates aliases and coordinates recoverable errors between
+    collectives. Unrecoverable setup/backend failures require job termination; callers restore
+    already-published values. Calls must be serialized in matching rank order.
+    Default writable semantics are unchanged.
     """
+    if rollback and writeback:
+        with _fsdp2_rollback_weight_access_context(module, root_model, names):
+            yield
+        return
+
     assert not hasattr(module, "_hf_hook"), "We dont support FSDP2 with HF accelerate hooks"
     fsdp_module = _get_enclosing_fsdp_module(module, root_model, names)
     assert fsdp_module is not None, "Module is not wrapped by FSDP"
@@ -740,6 +757,234 @@ def fsdp2_weight_access_and_writeback_context(
                 ).to_local()
             )
             _set_parameter(module, name, original_param)
+
+
+@contextmanager
+def _fsdp2_rollback_weight_access_context(module, root_model, names):
+    assert not hasattr(module, "_hf_hook"), "We dont support FSDP2 with HF accelerate hooks"
+    fsdp_module = _get_enclosing_fsdp_module(module, root_model, names)
+    assert fsdp_module is not None, "Module is not wrapped by FSDP"
+    groups = tuple(_fsdp2_param_groups(fsdp_module))
+    group = fully_shard.state(fsdp_module)._fsdp_param_group
+    if group is None:
+        if not groups:
+            raise ValueError("FSDP2 rollback requires a parameter-owning group")
+        group = groups[0]
+    # Post-forward state and ignored-only selection must not change the status cohort.
+    fsdp_device_mesh = group.mesh_info.mesh
+    fsdp_dim = fsdp_device_mesh.ndim
+    # Collect all DTensor parameters, replacing them with local replicated copies.
+    originals: dict[str, tuple] = {}
+    ready = propagating = False
+    error = None
+
+    failure_flag = None
+
+    def synchronize_staging_error(local_error):
+        nonlocal failure_flag
+        if failure_flag is None:
+            failure_flag = torch.zeros((), dtype=torch.int32, device=fsdp_device_mesh.device_type)
+        failure_flag.fill_(local_error is not None)
+        for dimension in range(fsdp_device_mesh.ndim):
+            torch.distributed.all_reduce(
+                failure_flag,
+                op=torch.distributed.ReduceOp.MAX,
+                group=fsdp_device_mesh.get_group(dimension),
+            )
+        if failure_flag.item() and local_error is None:
+            local_error = RuntimeError("FSDP2 weight-access failed on another rank")
+        if local_error is not None:
+            raise local_error
+
+    def record_error(exc):
+        nonlocal error
+        if error is None:
+            error = exc
+        elif exc is not error:
+            error.add_note(f"FSDP2 weight-access cleanup also failed: {exc!r}")
+
+    owned_params = []
+    gather_params = []
+    parameter_names = {}
+    preflight_error = None
+    try:
+        if _FSDP2_ACTIVE_PARAMS and any(
+            _fsdp2_owns(active, parameter)
+            for parameter in module.parameters()
+            for active in _FSDP2_ACTIVE_PARAMS
+        ):
+            raise ValueError("Writable FSDP2 rollback cannot overlap an active writable window")
+        # Recognize new registrations, including native full and post-forward views.
+        owned = _fsdp2_owned_params(fsdp_module, refresh=True)
+        selected_modules = set(module.modules())
+        for group in groups:
+            for parameter in group.fsdp_params:
+                info = parameter._module_info
+                registrations = [
+                    (info.module, info.param_name),
+                    *zip(info.shared_modules, info.shared_param_names, strict=True),
+                ]
+                if any(owner in selected_modules for owner, _ in registrations) and any(
+                    not _fsdp2_owns(owned, owner._parameters.get(name))
+                    for owner, name in registrations
+                ):
+                    raise ValueError(
+                        "FSDP2 rollback cannot overlap staged or replaced owned registrations"
+                    )
+        cached_groups = {
+            id(parameter): group
+            for group in groups
+            for fsdp_parameter in group.fsdp_params
+            for parameter in _fsdp2_state_params(fsdp_parameter)
+        }
+        parameter_groups = {}
+        for name, parameter in module.named_parameters(remove_duplicate=False):
+            if _fsdp2_owns(owned, parameter):
+                if id(parameter) not in parameter_names:
+                    group = cached_groups[id(parameter)]
+                    owned_params.append((name, parameter))
+                    parameter_groups[id(parameter)] = group
+                    parameter_names[id(parameter)] = []
+                parameter_names[id(parameter)].append(name)
+        gather_params = [
+            (name, parameter)
+            for name, parameter in owned_params
+            if isinstance(parameter, torch.distributed.tensor.DTensor)
+        ]
+        state_groups = set(parameter_groups.values())
+        temporary = {
+            id(parameter.unsharded_param)
+            for group in state_groups
+            if group.is_unsharded
+            for parameter in group.fsdp_params
+        }
+        if temporary and any(id(parameter) in temporary for parameter in module.parameters()):
+            raise ValueError("Writable FSDP2 access requires reshard() before entering the window")
+        # A DTensor's trailing mesh dimensions may belong to HSDP rather than TP.
+        for _, parameter in owned_params:
+            mesh = parameter_groups[id(parameter)].mesh_info.mesh
+            if mesh.ndim != fsdp_dim or any(
+                torch.distributed.get_process_group_ranks(mesh.get_group(dimension))
+                != torch.distributed.get_process_group_ranks(fsdp_device_mesh.get_group(dimension))
+                for dimension in range(fsdp_dim)
+            ):
+                raise ValueError(
+                    "Writable FSDP2 access requires the same sharding mesh; "
+                    "open separate windows for differently sharded nested units"
+                )
+            if isinstance(parameter, DTensor) and fsdp_dim != parameter.device_mesh.ndim:
+                assert (
+                    fsdp_device_mesh.mesh_dim_names
+                    == parameter.device_mesh.mesh_dim_names[:fsdp_dim]
+                ), "FSDP2 mesh should be a slice of DTensor's device mesh."
+    except BaseException as exc:
+        preflight_error = exc
+    # Coordinate temporary-view refusals on stable groups, including rank-asymmetric states.
+    synchronize_staging_error(preflight_error)
+
+    active = {id(parameter): weakref.ref(parameter) for _, parameter in owned_params}
+    if active:
+        _FSDP2_ACTIVE_PARAMS.append(active)
+    try:
+        for name, param in gather_params:
+            original_placements = param.placements
+            original_device_mesh = param.device_mesh
+            staging_error = None
+            try:
+                unsharded_dtensor = param.redistribute(
+                    placements=[Replicate()] * fsdp_dim + list(original_placements[fsdp_dim:]),
+                    device_mesh=original_device_mesh,
+                )
+                unsharded_tensor = unsharded_dtensor.to_local()
+                # Singleton/replicated gathers can alias the persistent shard: isolate body edits.
+                if (
+                    unsharded_tensor.untyped_storage().data_ptr()
+                    == param.to_local().untyped_storage().data_ptr()
+                ):
+                    unsharded_dtensor = unsharded_dtensor.clone()
+                    unsharded_tensor = unsharded_dtensor.to_local()
+                # CPU offload gathers on the host; mirror to the execution device for forward.
+                needs_gpu_copy = unsharded_tensor.device.type == "cpu" and torch.cuda.is_available()
+                gpu_tensor = (
+                    unsharded_tensor.to(torch.cuda.current_device())
+                    if needs_gpu_copy
+                    else unsharded_tensor
+                )
+                cpu_writeback_tensor = unsharded_tensor if needs_gpu_copy else None
+                originals[name] = (
+                    param,
+                    unsharded_dtensor,
+                    original_placements,
+                    original_device_mesh,
+                    cpu_writeback_tensor,
+                    gpu_tensor,
+                )
+                staged_param = nn.Parameter(gpu_tensor, requires_grad=param.requires_grad)
+                active[id(staged_param)] = weakref.ref(staged_param)
+                for alias in parameter_names[id(param)]:
+                    _set_parameter(module, alias, staged_param)
+            except BaseException as exc:
+                staging_error = exc
+            synchronize_staging_error(staging_error)
+        ready = True
+        yield
+    except BaseException as exc:
+        error, propagating = exc, True
+        raise
+    finally:
+        if ready:
+            # Coordinate after publication too: the final local shard copy may fail on one rank.
+            for (
+                original_param,
+                unsharded_dtensor,
+                original_placements,
+                original_device_mesh,
+                cpu_writeback_tensor,
+                gpu_tensor,
+            ) in originals.values():
+                try:
+                    staging_error = error
+                    if staging_error is None and cpu_writeback_tensor is not None:
+                        try:
+                            cpu_writeback_tensor.data.copy_(
+                                gpu_tensor.data.to(cpu_writeback_tensor.device)
+                            )
+                        except BaseException as exc:
+                            staging_error = exc
+                    synchronize_staging_error(staging_error)
+                    # Repartitioning a replicated FSDP dimension is local; peers synchronize below.
+                    shard = unsharded_dtensor.redistribute(
+                        placements=original_placements, device_mesh=original_device_mesh
+                    ).to_local()
+                    original_param.to_local().data.copy_(shard)
+                except BaseException as exc:
+                    record_error(exc)
+                try:
+                    synchronize_staging_error(error)
+                except BaseException as exc:
+                    record_error(exc)
+                if error is not None:
+                    break
+        # Entry failures never publish partial temporaries. Every registration is restored
+        # independently of entry, body, and repartitioning failures.
+        for original in originals.values():
+            for name in parameter_names[id(original[0])]:
+                try:
+                    _set_parameter(module, name, original[0])
+                except BaseException as exc:
+                    record_error(exc)
+        try:
+            synchronize_staging_error(error)
+        except BaseException as exc:
+            record_error(exc)
+        if active:
+            _FSDP2_ACTIVE_PARAMS.pop()
+        originals.clear()
+        original = staged_param = unsharded_dtensor = unsharded_tensor = None
+        cpu_writeback_tensor = gpu_tensor = None
+        shard = None
+        if error is not None and not propagating:
+            raise error
 
 
 @contextmanager
