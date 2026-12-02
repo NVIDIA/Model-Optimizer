@@ -184,8 +184,6 @@ class GPTModelExporter:
 
         self._state_dict = OrderedDict()
         self._layer_state_dicts = OrderedDict()
-        # Which build ("base" / "draft") the caches hold; None until one completes.
-        self._state_dict_owner: str | None = None
         # Keys of the SequentialMLP experts held by this rank (all ranks' differ at EP>1).
         self._local_expert_keys: set[str] = set()
         self._hf_pretrained_model_name = pretrained_model_name_or_path
@@ -636,38 +634,40 @@ class GPTModelExporter:
     @property
     def state_dict(self):
         """Return the real quantized state_dict of the base model."""
-        self._build_state_dicts("base")
+        self._check_export_mode(draft=False)
+        if len(self._state_dict) == 0:
+            self._get_state_dict()
         return self._state_dict
 
     @property
     def layer_state_dicts(self):
-        self._build_state_dicts("base")
+        self._check_export_mode(draft=False)
+        if len(self._layer_state_dicts) == 0:
+            self._get_state_dict()
         return self._layer_state_dicts
 
     @property
     def extra_state_dict(self):
-        self._build_state_dicts("draft")
-        return self._state_dict
-
-    def _build_state_dicts(self, owner: str):
-        """Fill the caches with the ``owner`` ("base" / "draft") export unless they already hold it.
-
-        Both builds write ``_state_dict``, so a cache holding the other one (or a failed build) is
-        rebuilt rather than returned.
-        """
-        if self._state_dict_owner == owner:
-            return
-        self._state_dict_owner = None
-        self._state_dict, self._layer_state_dicts = OrderedDict(), OrderedDict()
-        if owner == "base":
-            self._get_state_dict()
-        else:
+        self._check_export_mode(draft=True)
+        if len(self._state_dict) == 0:
             # Before caching anything. Drafts sit on the last stage and gather nothing.
             if self._has_pre_quant_scale(self._export_roots(draft=True)):
                 raise NotImplementedError(_PRE_QUANT_SCALE_UNSUPPORTED)
             self._get_medusa_heads_state_dict()
             self._get_eagle_module_state_dict()
-        self._state_dict_owner = owner
+        return self._state_dict
+
+    def _check_export_mode(self, draft: bool):
+        """Refuse reading the other export than the one this exporter was built for.
+
+        ``export_extra_modules`` picks the rule book in ``__init__``, and both builds share the
+        caches, so the other build would use the wrong names and return the cached one.
+        """
+        if self.export_extra_modules != draft:
+            raise ValueError(
+                f"This exporter was built with export_extra_modules={self.export_extra_modules}; "
+                f"create one with export_extra_modules={draft} to read that export."
+            )
 
     def _get_state_dict(self):
         model = self.model

@@ -517,6 +517,9 @@ def _test_export_rejects_weight_only_awq(model_dir, tmp_path, rank, size):
     exporter = GPTModelExporter(model, model_dir, export_extra_modules=True)
     assert not exporter._has_pre_quant_scale(exporter._export_roots(draft=True))
     assert exporter._has_pre_quant_scale(exporter._export_roots(draft=False))
+    # Its EAGLE rule book can't write the base, so base reads are refused.
+    with pytest.raises(ValueError, match="export_extra_modules"):
+        exporter.state_dict
 
 
 def test_export_rejects_weight_only_awq(dist_workers_size_1, tmp_path):
@@ -590,31 +593,6 @@ def test_retained_pre_quant_scale_refused_where_format_reads_it(weight_cfg, refu
     assert exporter._drops_pre_quant_scale(linear) is refused
 
 
-def test_base_and_draft_state_reads_keep_separate_caches():
-    """Both builds write one cache, so a read must rebuild rather than return the other's."""
-    exporter = object.__new__(GPTModelExporter)
-    exporter._state_dict, exporter._layer_state_dicts = {}, {}
-    exporter._state_dict_owner = None
-    exporter.model = torch.nn.Module()  # no draft or base modules to check for scales
-
-    def build_base():
-        exporter._state_dict["base.weight"] = torch.zeros(1)
-        exporter._layer_state_dicts[1] = exporter._state_dict
-
-    def build_draft():
-        exporter._state_dict["eagle_module.fc.weight"] = torch.zeros(1)
-
-    with (
-        patch.object(exporter, "_get_state_dict", build_base),
-        patch.object(exporter, "_get_eagle_module_state_dict", build_draft),
-        patch.object(exporter, "_get_medusa_heads_state_dict", lambda: None),
-    ):
-        assert list(exporter.extra_state_dict) == ["eagle_module.fc.weight"]
-        assert list(exporter.state_dict) == ["base.weight"]
-        assert list(exporter.extra_state_dict) == ["eagle_module.fc.weight"]
-        assert list(exporter.layer_state_dicts[1]) == ["base.weight"]
-
-
 def _test_direct_state_ignores_mtp_only_pre_quant_scale(model_dir, tmp_path, rank, size):
     model = _get_tiny_llama_gpt(model_dir, tensor_model_parallel_size=size, mtp_num_layers=1)
     model = mtq.quantize(model, {**mtq.INT4_AWQ_CFG, "algorithm": "max"}, get_forward(model))
@@ -628,7 +606,13 @@ def _test_direct_state_ignores_mtp_only_pre_quant_scale(model_dir, tmp_path, ran
         mtp_linear.weight.shape[1], device="cuda"
     )
     # The lazy base build doesn't write the live MTP, so the scale doesn't block it ...
-    assert GPTModelExporter(model, model_dir).layer_state_dicts
+    exporter = GPTModelExporter(model, model_dir)
+    layers = exporter.layer_state_dicts
+    assert layers
+    # A base exporter refuses the draft export (other rule book) and keeps its cache.
+    with pytest.raises(ValueError, match="export_extra_modules"):
+        exporter.extra_state_dict
+    assert exporter.layer_state_dicts is layers
     # ... but save_pretrained exports the MTP too, so it refuses.
     with pytest.raises(NotImplementedError, match="pre_quant_scale"):
         export_mcore_gpt_to_hf(
@@ -643,10 +627,10 @@ def test_direct_state_ignores_mtp_only_pre_quant_scale(dist_workers_size_1, tmp_
     )
 
 
-def _test_direct_state_ep2_rejects_pre_quant_scale_on_one_rank(model_dir, rank, size):
+def _get_tiny_nemotron_h_grouped_ep(model_dir, size):
     config = transformers.AutoConfig.from_pretrained(model_dir)
     initialize_for_megatron(expert_model_parallel_size=size)
-    model = get_mcore_hybrid_model(
+    return get_mcore_hybrid_model(
         expert_model_parallel_size=size,
         num_layers=config.num_hidden_layers,
         hybrid_layer_pattern=config.hybrid_override_pattern,
@@ -667,6 +651,10 @@ def _test_direct_state_ep2_rejects_pre_quant_scale_on_one_rank(model_dir, rank, 
         normalization="RMSNorm",
         transformer_impl="transformer_engine",
     ).cuda()
+
+
+def _test_direct_state_ep2_rejects_pre_quant_scale_on_one_rank(model_dir, rank, size):
+    model = _get_tiny_nemotron_h_grouped_ep(model_dir, size)
     model = mtq.quantize(model, {**mtq.FP8_DEFAULT_CFG, "algorithm": "max"})
     if rank == 0:
         experts = next(m for m in model.modules() if hasattr(m, "num_gemms"))
@@ -688,6 +676,29 @@ def test_direct_state_ep2_rejects_pre_quant_scale_on_one_rank(dist_workers_size_
     model_dir = create_tiny_nemotron_h_dir(tmp_path)
     dist_workers_size_2.run(
         partial(_test_direct_state_ep2_rejects_pre_quant_scale_on_one_rank, model_dir)
+    )
+
+
+def _test_direct_state_ep2_one_rank_draft_read_keeps_base_cache(model_dir, rank, size):
+    model = _get_tiny_nemotron_h_grouped_ep(model_dir, size)
+    exporter = GPTModelExporter(model, model_dir)
+    layers = exporter.layer_state_dicts  # grouped experts: collective over the EP group
+    if rank == 0:
+        with pytest.raises(ValueError, match="export_extra_modules"):
+            exporter.extra_state_dict
+    # Both ranks still hold the base build, so neither re-enters the EP collectives.
+    with (
+        patch.object(torch.distributed, "all_reduce", side_effect=AssertionError("rebuilt")),
+        patch.object(uem, "gather_state_dicts", side_effect=AssertionError("rebuilt")),
+    ):
+        assert exporter.layer_state_dicts is layers
+
+
+def test_direct_state_ep2_one_rank_draft_read_keeps_base_cache(dist_workers_size_2, tmp_path):
+    """A rank-local read of the other export can't make one EP peer rebuild the base alone."""
+    model_dir = create_tiny_nemotron_h_dir(tmp_path)
+    dist_workers_size_2.run(
+        partial(_test_direct_state_ep2_one_rank_draft_read_keeps_base_cache, model_dir)
     )
 
 
