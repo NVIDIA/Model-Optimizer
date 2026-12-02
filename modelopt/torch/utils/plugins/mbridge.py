@@ -15,10 +15,12 @@
 """Megatron-Bridge plugins for using with Model-Optimizer."""
 
 import re
+from collections.abc import Callable
 from functools import cache, partial
 from typing import Any
 
 import torch
+import transformers
 from megatron.bridge import AutoBridge
 from megatron.bridge.models.gpt_provider import GPTModelProvider
 from megatron.bridge.models.hf_pretrained.utils import is_safe_repo
@@ -45,7 +47,9 @@ from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.utils import unwrap_model
 from torch.distributed.checkpoint import FileSystemReader
-from transformers import AutoConfig, AutoTokenizer
+from transformers import AutoConfig, AutoTokenizer, PretrainedConfig
+from transformers.conversion_mapping import get_model_conversion_mapping
+from transformers.core_model_loading import WeightConverter, WeightRenaming, rename_source_key
 
 import modelopt.torch.utils.distributed as dist
 from modelopt.torch.export.plugins.mcore_common import all_mcore_hf_export_mapping
@@ -284,10 +288,12 @@ def weight_counterparts_from_bridge(
     architecture's mapping registry under the name the bridge's export gives it, with
     pipeline-parallel layers and expert-parallel experts numbered globally, so every module the
     bridge converts is paired, in whatever layer container it sits (decoder, MTP, vision tower).
+    The registry names checkpoint keys, each renamed to the parameter transformers loads it into.
     The result feeds :func:`~modelopt.torch.quantization.hf_to_megatron.quantizer_counterparts`.
     """
     # AutoBridge has no public accessor for the architecture's mapping registry.
     registry = bridge._model_bridge.mapping_registry()
+    rename = _transformers_names(bridge)
     pipelined = (
         parallel_state.model_parallel_is_initialized()
         and parallel_state.get_pipeline_model_parallel_world_size() > 1
@@ -312,8 +318,31 @@ def weight_counterparts_from_bridge(
             # A weight with no transformers source (Megatron-Bridge's InitOnlyMapping, e.g. an MTP
             # hyper-connection) names a synthetic key; its module stands for no transformers one.
             if not any(key.endswith(".__init_only__") for key in hf):
+                hf = tuple(dict.fromkeys(map(rename, hf)))
                 counterparts.append(WeightCounterpart(name, hf, expert))
     return counterparts
+
+
+def _transformers_names(bridge: AutoBridge) -> Callable[[str], str]:
+    """Rename a checkpoint key to the parameter transformers loads it into, the name recipes see.
+
+    Transformers can load a checkpoint into differently named parameters: it fuses the experts of
+    most MoE models into one (``experts.gate_up_proj``) and renames NemotronH's ``backbone`` to
+    ``model``. This applies the renaming ``from_pretrained`` does, read off the architecture's
+    transformers class built on the meta device. An architecture transformers has no class for
+    (remote code) keeps the checkpoint's names.
+    """
+    hf_pretrained = bridge.hf_pretrained
+    config = hf_pretrained if isinstance(hf_pretrained, PretrainedConfig) else hf_pretrained.config
+    model_class = getattr(transformers, (config.architectures or [""])[0], None)
+    if model_class is None:
+        return lambda key: key
+    with torch.device("meta"):
+        model = model_class._from_config(config)
+    conversions = get_model_conversion_mapping(model)
+    renamings = [c for c in conversions if isinstance(c, WeightRenaming)]
+    converters = [c for c in conversions if isinstance(c, WeightConverter)]
+    return cache(lambda key: rename_source_key(key, renamings, converters)[0])
 
 
 def _global_weight_name(

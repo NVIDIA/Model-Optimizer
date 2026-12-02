@@ -296,8 +296,9 @@ def _projs(prefix, names, suffix="weight_quantizer"):
                 r"decoder\.layers\.(\d+)\.self_attention\.core_attention\.k_bmm_quantizer": (
                     r"model.layers.\1.self_attn.k_bmm_quantizer",
                 ),
-                r"decoder\.layers\.(\d+)\.mlp\.experts\.linear_fc1\.weight_quantizer\.(\d+)": _projs(
-                    r"model.layers.\1.mlp.experts.\2", ("gate", "up")
+                # Transformers loads the experts' gate_proj and up_proj into one fused parameter.
+                r"decoder\.layers\.(\d+)\.mlp\.experts\.linear_fc1\.weight_quantizer\.(\d+)": (
+                    r"model.layers.\1.mlp.experts.gate_up_proj_weight_quantizers.\2",
                 ),
             },
             id="qwen3_moe",
@@ -315,17 +316,18 @@ def _projs(prefix, names, suffix="weight_quantizer"):
         pytest.param(
             partial(create_tiny_nemotron_h_dir, with_tokenizer=True),
             {
+                # Transformers loads the checkpoint's backbone as model, and fuses the experts.
                 r"decoder\.layers\.(\d+)\.mixer\.in_proj\.weight_quantizer": (
-                    r"backbone.layers.\1.mixer.in_proj.weight_quantizer",
+                    r"model.layers.\1.mixer.in_proj.weight_quantizer",
                 ),
                 r"decoder\.layers\.(\d+)\.self_attention\.linear_qkv\.weight_quantizer": _projs(
-                    r"backbone.layers.\1.mixer", "qkv"
+                    r"model.layers.\1.mixer", "qkv"
                 ),
                 r"decoder\.layers\.(\d+)\.self_attention\.core_attention\.k_bmm_quantizer": (
-                    r"backbone.layers.\1.mixer.k_bmm_quantizer",
+                    r"model.layers.\1.mixer.k_bmm_quantizer",
                 ),
-                r"decoder\.layers\.(\d+)\.mlp\.experts\.linear_fc1\.weight_quantizer\.(\d+)": _projs(
-                    r"backbone.layers.\1.mixer.experts.\2", ("up",)
+                r"decoder\.layers\.(\d+)\.mlp\.experts\.linear_fc1\.weight_quantizer\.(\d+)": (
+                    r"model.layers.\1.mixer.experts.up_proj_weight_quantizers.\2",
                 ),
             },
             id="nemotron_h",
@@ -369,8 +371,9 @@ def test_every_quantizer_pairs_with_a_transformers_one(
     """Megatron-Bridge pairs each quantizer of a Megatron model with the transformers ones it stands for.
 
     Recipe translation rests on these pairs, so a quantizer left without one would be reachable by
-    Megatron-Core names only; the pairs checked pin each architecture's own naming (NemotronH's
-    MLP is ``mixer.up_proj``, a VLM nests its language model).
+    Megatron-Core names only; the pairs checked pin each architecture's own naming as transformers
+    loads it (NemotronH's MLP is ``mixer.up_proj``, experts are fused, a VLM nests its language
+    model).
     """
     source = create_model(tmp_path)
     dist_workers_size_1.run(partial(_test_quantizers_pair_with_transformers_ones, source, expected))
