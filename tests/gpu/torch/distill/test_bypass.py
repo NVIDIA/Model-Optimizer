@@ -210,7 +210,9 @@ def test_bypass_refuses_aliases_and_cleans_failed_replay():
     shared = copy.deepcopy(student)
     shared.moe.input_quantizer = shared.mlp.input_quantizer
     shared.mlp.input_quantizer._if_calib = True
-    with pytest.raises(ValueError, match="Selected Bypass state shares a quantizer owner"):
+    with pytest.raises(
+        ValueError, match="Selected Bypass quantizers are shared with another owner"
+    ):
         mtd.bypass(shared, teacher, batches, {"num_steps": 0})
     assert shared.mlp.input_quantizer._if_calib
     teacher.mlp.weight = nn.Parameter(student.mlp.weight.detach())
