@@ -1320,7 +1320,7 @@ def load_pretrained(
 
 def get_tokenizer(ckpt_path, trust_remote_code=False, **kwargs) -> PreTrainedTokenizerBase:
     """Load the checkpoint's tokenizer; one without a pad token pads with its EOS token."""
-    print(f"Initializing tokenizer from {ckpt_path}")
+    print_rank_0(f"Initializing tokenizer from {ckpt_path}")
 
     tokenizer = AutoTokenizer.from_pretrained(
         ckpt_path, trust_remote_code=trust_remote_code, **kwargs
@@ -1499,7 +1499,7 @@ def get_model(
     from modelopt.torch.models import get_ptq_spec, hf_model_type
     from modelopt.torch.models.hf import prefers_bundled_code, prepare_model_for_loading
 
-    print(f"Initializing model from {ckpt_path}")
+    print_rank_0(f"Initializing model from {ckpt_path}")
     # The plan to load the whole model by on every rank; a single process's by default. Only a plan
     # the caller gave reaches load_pretrained: without one it decides itself as before, and refuses
     # MODELOPT_* knobs asking to shard over a launch whose process group is not set up.
@@ -1552,7 +1552,7 @@ def get_model(
         raise RuntimeError(f"Failed to load model configuration from {ckpt_path}") from e
     ptq = get_ptq_spec(hf_model_type(hf_config))
     if ptq.no_auto_device_map is not None:
-        print(f"Loading without an automatic device map: {ptq.no_auto_device_map}.")
+        print_rank_0(f"Loading without an automatic device map: {ptq.no_auto_device_map}.")
         device_map = None
     if attn_implementation is not None:
         config_kwargs["attn_implementation"] = attn_implementation
@@ -1574,7 +1574,7 @@ def get_model(
         and torch.cuda.device_count() > 1
         and ptq.sequential_device_map is not None
     ):
-        print(f"Using device_map='sequential': {ptq.sequential_device_map}.")
+        print_rank_0(f"Using device_map='sequential': {ptq.sequential_device_map}.")
         use_seq_device_map = True
 
     if use_seq_device_map and pinned:
@@ -1591,7 +1591,7 @@ def get_model(
         model_kwargs["max_memory"] = max_memory
 
     if ptq.no_device_map is not None:
-        print(f"Loading without a device map: {ptq.no_device_map}.")
+        print_rank_0(f"Loading without a device map: {ptq.no_device_map}.")
         device_map = None
 
     # Only the general load path below threads max_memory/offload_folder into
@@ -1728,7 +1728,7 @@ def get_model(
             if max_cpu_memory_gb is not None:
                 max_memory["cpu"] = int(max_cpu_memory_gb * 1024**3)
             model_kwargs["max_memory"] = max_memory
-            print(
+            print_rank_0(
                 "Disk-offload mode enabled. "
                 f"Memory budgets: {_fmt_max_memory(max_memory)}\n"
                 f"Offload folder: {offload_folder}\n"
@@ -1743,7 +1743,7 @@ def get_model(
                     if isinstance(_device, int):
                         max_memory[_device] *= gpu_mem_percentage
 
-                print(
+                print_rank_0(
                     "Model does not fit to the GPU mem. "
                     f"We apply the following memory limit for calibration: \n{max_memory}\n"
                     "If you hit GPU OOM issue, please adjust `gpu_mem_percentage` or "
@@ -1768,11 +1768,11 @@ def get_model(
 
     # If device_map was disabled (None), manually move model to target device
     if device_map is None and not on_cpu:
-        print(f"Moving model to {device} device...")
+        print_rank_0(f"Moving model to {device} device...")
         model = model.to(device)
 
     if torch.device(device).type == "cuda" and not _is_model_on_gpu(model):
-        print("Warning: Some parameters are not on a GPU. Calibration can be slow or hit OOM")
+        warn_rank_0("Some parameters are not on a GPU. Calibration can be slow or hit OOM.")
 
     return model
 
