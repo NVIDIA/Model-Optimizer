@@ -17,7 +17,6 @@
 
 import copy
 import json
-import random
 import statistics
 import subprocess
 import sys
@@ -25,7 +24,6 @@ import time
 from collections import OrderedDict
 from contextlib import ExitStack
 
-import numpy as np
 import pytest
 import torch
 from torch import nn
@@ -205,7 +203,7 @@ def test_bypass_refuses_aliases_and_cleans_failed_replay():
                 student,
                 teacher,
                 [malformed],
-                {"num_steps": 1, "global_batch_size": 2, "sequence_length": 4},
+                {"num_steps": 1, "global_batch_size": 2, "sequence_length": 2},
             )
     teacher.mlp.weight = nn.Parameter(student.mlp.weight.detach())
     with pytest.raises(ValueError):
@@ -237,9 +235,7 @@ def test_bypass_refuses_aliases_and_cleans_failed_replay():
     assert not any("repair" in n for n, _ in student.named_modules())
 
 
-@pytest.mark.parametrize(
-    "reader", ["reused_storage", "shared_positions", "positional_cache", "default_positional_cache"]
-)
+@pytest.mark.parametrize("reader", ["reused_storage", "shared_positions", "cache_keyword"])
 def test_bypass_preserves_reader_samples_and_shared_positions(reader):
     student, teacher, batches = _problem()
     batches = [batch[:, :2].clone() for batch in batches[:2]]
@@ -247,7 +243,7 @@ def test_bypass_preserves_reader_samples_and_shared_positions(reader):
     handle = teacher.mlp.register_forward_pre_hook(
         lambda module, args: observed.append(args[0].clone())
     )
-    if reader in ("positional_cache", "default_positional_cache"):
+    if reader == "cache_keyword":
         original_forward = teacher.forward
 
         def forward(hidden_states, use_cache=True):
@@ -255,21 +251,13 @@ def test_bypass_preserves_reader_samples_and_shared_positions(reader):
             return original_forward(hidden_states)
 
         teacher.forward = forward
-        if reader == "default_positional_cache":
-
-            def positional_forward(hidden_states, use_cache=True, /):
-                return forward(hidden_states, use_cache)
-
-            teacher.forward = positional_forward
 
     def read():
         staging = torch.empty_like(batches[0])
         for batch in batches:
             if reader == "reused_storage":
                 yield staging.copy_(batch)
-            elif reader == "positional_cache":
-                yield (batch, True)
-            elif reader == "default_positional_cache":
+            elif reader == "cache_keyword":
                 yield (batch,)
             else:
                 yield {"hidden_states": batch, "position_ids": torch.arange(2)}
@@ -334,7 +322,7 @@ def test_bypass_rejects_misaligned_loss_masks_before_slicing(heldout):
 )
 def test_bypass_normalizes_valid_elements_over_the_whole_update(monkeypatch, mask_kind):
     from modelopt.torch.distill._bypass_optimizer import Lion
-    from modelopt.torch.quantization.repair import IQRepairPolicy
+    from modelopt.torch.quantization.repair import IQRepairPolicy, plan_iq_repair
 
     student, teacher, batches = _problem()
     reference = copy.deepcopy(student)
@@ -363,7 +351,7 @@ def test_bypass_normalizes_valid_elements_over_the_whole_update(monkeypatch, mas
         return
     policy = IQRepairPolicy()
     try:
-        fields = policy.prepare(reference.mlp)
+        fields = policy.prepare_plan(plan_iq_repair([reference.mlp]), 0)
         # Match projection shapes so this isolates normalization from BLAS batch-shape roundoff.
         prediction = torch.cat([reference.mlp(sample) for sample in x.split(1)])
         target = torch.cat([teacher.mlp(sample) for sample in x.split(1)]).detach()
@@ -541,9 +529,9 @@ def test_public_bypass_preserves_caller_state_and_seeds_initial_reader(fail, tea
             self.draws = []
 
         def draw(self):
-            values = (random.random(), np.random.random(), torch.rand(()).item())
-            self.draws.append(values)
-            return sum(values) * 0.01
+            value = torch.rand(()).item()
+            self.draws.append(value)
+            return value * 0.01
 
         def __iter__(self):
             self.draw()
@@ -557,12 +545,8 @@ def test_public_bypass_preserves_caller_state_and_seeds_initial_reader(fail, tea
 
     previous = None
     for caller_seed in (101, 203):
-        random.seed(caller_seed)
-        np.random.seed(caller_seed)
         torch.manual_seed(caller_seed)
         caller = (
-            random.getstate(),
-            np.random.get_state(),
             torch.get_rng_state(),
             torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
         )
@@ -583,14 +567,9 @@ def test_public_bypass_preserves_caller_state_and_seeds_initial_reader(fail, tea
             name: parameter.requires_grad for name, parameter in teacher.named_parameters()
         } == teacher_flags
         assert all(module.training == mode for module, mode in teacher_modes.items())
-        assert random.getstate() == caller[0]
-        actual_numpy = np.random.get_state()
-        assert actual_numpy[0] == caller[1][0]
-        np.testing.assert_array_equal(actual_numpy[1], caller[1][1])
-        assert actual_numpy[2:] == caller[1][2:]
-        assert torch.equal(torch.get_rng_state(), caller[2])
+        assert torch.equal(torch.get_rng_state(), caller[0])
         assert all(
-            torch.equal(torch.cuda.get_rng_state(i), state) for i, state in enumerate(caller[3])
+            torch.equal(torch.cuda.get_rng_state(i), state) for i, state in enumerate(caller[1])
         )
         if previous is not None:
             draws, state = previous
@@ -790,8 +769,7 @@ def test_public_bypass_retries_backup_recovery_before_restoring_caller_state():
         torch.testing.assert_close(student.state_dict(), before, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("failure", ["format", "publication"])
-def test_bypass_finalization_failure_preserves_documented_boundary_commits(failure):
+def test_bypass_finalization_failure_preserves_documented_boundary_commits():
     accelerate = pytest.importorskip("accelerate")
     student, teacher, batches = _problem()
     before = copy.deepcopy(student.state_dict())
@@ -803,23 +781,13 @@ def test_bypass_finalization_failure_preserves_documented_boundary_commits(failu
     publication_error = RuntimeError("deliberate second-boundary publication failure")
     armed = True
 
-    def change_format(module, args, output):
-        nonlocal armed
-        if armed:
-            armed = False
-            module.weight_quantizer.num_bits = "iq1_s"
-
     def fail_publication(module, state_dict, prefix, metadata):
         nonlocal armed
         if armed:
             armed = False
             raise publication_error
 
-    handle = (
-        student.moe.register_forward_hook(change_format)
-        if failure == "format"
-        else student.moe.register_state_dict_post_hook(fail_publication)
-    )
+    handle = student.moe.register_state_dict_post_hook(fail_publication)
     caught = None
     try:
         mtd.bypass(
@@ -833,10 +801,7 @@ def test_bypass_finalization_failure_preserves_documented_boundary_commits(failu
     finally:
         handle.remove()
     assert not armed
-    if failure == "format":
-        assert isinstance(caught, ValueError)
-    else:
-        assert caught is publication_error
+    assert caught is publication_error
     assert not any(hasattr(module, "_local_repair_state") for module in student.modules())
     assert all(module.training == mode for module, mode in modes.items())
     assert {
@@ -845,8 +810,5 @@ def test_bypass_finalization_failure_preserves_documented_boundary_commits(failu
     torch.testing.assert_close(teacher.state_dict(), teacher_before, rtol=0, atol=0)
     with mtq.utils.enable_weight_access_and_writeback(student, student, writeback=False):
         torch.testing.assert_close(student.moe.weight, before["moe.weight"], rtol=0, atol=0)
-        if failure == "format":
-            torch.testing.assert_close(student.mlp.weight, before["mlp.weight"], rtol=0, atol=0)
-        else:
-            assert not torch.equal(student.mlp.weight, before["mlp.weight"])
-            assert pinned_packed_weight(student.mlp.weight_quantizer, "iq1_m") is not None
+        assert not torch.equal(student.mlp.weight, before["mlp.weight"])
+        assert pinned_packed_weight(student.mlp.weight_quantizer, "iq1_m") is not None

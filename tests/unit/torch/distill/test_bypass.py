@@ -16,6 +16,7 @@
 """Independent mathematical checks for Bypass updates."""
 
 import copy
+import math
 from contextlib import nullcontext
 
 import pytest
@@ -239,5 +240,8 @@ def test_lion_conflicting_gradients_and_effective_schedule():
         optimizer.state[parameter]["exp_avg"], torch.tensor([0.0188, -0.0386])
     )
     config = BypassConfig(num_steps=23, max_lr=0.001, warmup_fraction=0.1)
-    for step, expected in {1: 0.001 / 3, 2: 0.002 / 3, 3: 0.001, 13: 0.0005, 23: 0.0}.items():
+    last = 0.001 * (1 + math.cos(math.pi * 0.95)) / 2
+    for step, expected in {1: 0.001 / 3, 3: 0.001, 4: 0.001, 14: 0.0005, 23: last}.items():
         assert learning_rate(config, step) == pytest.approx(expected, abs=1e-12)
+    # Every update, including the only one, trains with a nonzero learning rate.
+    assert learning_rate(BypassConfig(num_steps=1, warmup_fraction=0), 1) == 0.001

@@ -13,14 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Lion on bounded FP32 native-field chunks and a direct peak learning rate."""
+"""Lion on FP32 native-field masters and a direct peak learning rate."""
 
 import math
 
 import torch
 from torch.optim import Optimizer
-
-_LION_CHUNK_ELEMENTS = 1 << 18
 
 
 class Lion(Optimizer):
@@ -31,41 +29,18 @@ class Lion(Optimizer):
         if not math.isfinite(lr) or lr < 0:
             raise ValueError("Lion learning rate must be finite and nonnegative")
         super().__init__(params, {"lr": lr, "betas": (0.9, 0.99), "weight_decay": 0.0})
-        for group in self.param_groups:
-            for parameter in group["params"]:
-                if parameter.dtype != torch.float32 or not parameter.is_contiguous():
-                    raise ValueError("Bypass Lion requires contiguous FP32 native-field masters")
 
     @torch.no_grad()
-    def step(self, closure=None):
+    def step(self):
         """Apply Lion's direction and moment coefficients without modifying gradients."""
-        loss = None
-        if closure is not None:
-            with torch.enable_grad():
-                loss = closure()
-        for group in self.param_groups:
-            for p in group["params"]:
-                if p.grad is not None and (p.grad.is_sparse or not p.grad.is_contiguous()):
-                    raise ValueError("Bypass Lion requires contiguous dense gradients")
         for group in self.param_groups:
             beta1, beta2 = group["betas"]
-            for parameter in group["params"]:
-                if parameter.grad is None:
+            for p in group["params"]:
+                if p.grad is None:
                     continue
-                state = self.state[parameter]
-                if "exp_avg" not in state:
-                    state["exp_avg"] = torch.zeros_like(parameter)
-                value, gradient, momentum = (
-                    parameter.view(-1),
-                    parameter.grad.view(-1),
-                    state["exp_avg"].view(-1),
-                )
-                for start in range(0, parameter.numel(), _LION_CHUNK_ELEMENTS):
-                    chunk = slice(start, start + _LION_CHUNK_ELEMENTS)
-                    direction = momentum[chunk].mul(beta1).add_(gradient[chunk], alpha=1 - beta1)
-                    value[chunk].add_(direction.sign_(), alpha=-group["lr"])
-                    momentum[chunk].mul_(beta2).add_(gradient[chunk], alpha=1 - beta2)
-        return loss
+                m = self.state[p].setdefault("exp_avg", torch.zeros_like(p))
+                p.add_(m.mul(beta1).add_(p.grad, alpha=1 - beta1).sign_(), alpha=-group["lr"])
+                m.mul_(beta2).add_(p.grad, alpha=1 - beta2)
 
 
 def learning_rate(config, step):
@@ -73,12 +48,7 @@ def learning_rate(config, step):
     warmup = min(config.num_steps, math.ceil(config.num_steps * config.warmup_fraction))
     if step <= warmup:
         return config.max_lr * step / max(1, warmup)
-    fraction = (step - warmup) / max(1, config.num_steps - warmup)
-    factor = (
-        (1 + math.cos(math.pi * fraction)) / 2
-        if config.scheduler == "cosine"
-        else 1 - fraction
-        if config.scheduler == "linear"
-        else 1.0
-    )
+    # Decay starts at the first post-warmup update, so the last update keeps a nonzero LR.
+    fraction = (step - 1 - warmup) / max(1, config.num_steps - warmup)
+    factor = (1 + math.cos(math.pi * fraction)) / 2 if config.scheduler == "cosine" else 1.0
     return config.max_lr * factor

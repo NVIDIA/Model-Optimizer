@@ -36,46 +36,26 @@ def bypass(
     config=None,
     *,
     validation_dataloader=None,
-    device_mesh=None,
 ) -> nn.Module:
     """Optimize IQ native scales on streamed frozen teacher boundary inputs.
+
+    Finalization commits boundaries in order, so a failure there may leave earlier boundaries
+    committed. Caller modes and teacher gradient flags are restored on every exit.
 
     Args:
         student: Existing ModelOpt IQ PTQ model; frozen formats may coexist.
         teacher: Separate original-weight callable with matching boundary paths.
-        train_dataloader: Unique sample batches that exactly fill each global update.
-            Dict batches accept boolean/integer ``valid_mask`` or ``loss_mask``,
-            in that order, with nonzero meaning valid rather than a token weight.
-            Otherwise, ``attention_mask`` must be 2D boolean/integer. Floating or
-            4D attention masks require an explicit validity mask. Weighted masks
-            are unsupported; other metadata does not define the loss mask.
-            Batches are snapshotted before the next reader call. Named model inputs
-            and loss masks have a leading sample axis; other 1D dict metadata is
-            shared across samples. Represent auxiliary sample vectors as ``[batch, 1]``.
-            Global Python/NumPy/CPU RNG and CUDA RNG on resident model devices are
-            seeded and restored. Readers using other CUDA devices must own their
-            generators; reader generators and worker state advance independently.
-        config: A :class:`BypassConfig`, a dict, or None for the established defaults.
+        train_dataloader: Unique sample batches that exactly fill each global update. Dict
+            batches may carry a boolean/integer ``valid_mask``, ``loss_mask`` or 2D
+            ``attention_mask``; nonzero marks a valid token.
+        config: A :class:`BypassConfig`, a dict, or None for the defaults.
         validation_dataloader: Optional held-out batches for finalized-student valid-token MSE.
-            Diagnostic failures propagate after committing training updates to the student.
-            Zero-step preflight skips validation as well as training.
-        device_mesh: Caller-owned placement mesh, adopted by supported integrations.
-
-    Finalization commits boundaries in order. Any failure during finalization may
-    leave earlier boundaries committed; reload a saved checkpoint before retrying.
-    Persistent owner restoration failures may also retain temporary repair state;
-    discard the affected model and reload it before reuse. Cleanup failures are
-    attached to the primary exception when one is already propagating.
 
     Returns:
-        The supplied student, finalized for ordinary ModelOpt save/export. Temporary
-        fields and hooks are removed unless owner restoration fails; caller modes
-        and teacher gradient flags are restored on every exit.
+        The supplied student, finalized for ordinary ModelOpt save/export.
     """
     config = config if isinstance(config, BypassConfig) else BypassConfig(**(config or {}))
-    if device_mesh is not None or (
-        torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1
-    ):
+    if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
         raise ValueError("Distributed Bypass requires its native placement integration")
     if getattr(getattr(student, "config", None), "model_type", None):
         raise ValueError("Transformers Bypass requires its 5.23.x integration")

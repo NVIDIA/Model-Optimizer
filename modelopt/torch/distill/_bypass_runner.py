@@ -16,17 +16,12 @@
 """Full-global-batch IQ Bypass updates over streamed independent boundaries."""
 
 import logging
-import random
+from contextlib import ExitStack
 from functools import partial
 
-import numpy as np
 import torch
 
-from modelopt.torch.quantization.repair import (
-    IQRepairPolicy,
-    _validate_ownership,
-    _validate_quantizer,
-)
+from modelopt.torch.quantization.repair import IQRepairPolicy
 from modelopt.torch.quantization.utils.core_utils import (
     enable_weight_access_and_writeback,
     module_name_maps,
@@ -36,7 +31,6 @@ from ._bypass_capture import mse_statistics
 from ._bypass_optimizer import Lion, learning_rate
 
 _LOG = logging.getLogger(__name__)
-_OPTIMIZERS = {"lion": Lion}
 
 
 class _BypassRunner:
@@ -133,19 +127,12 @@ class _BypassRunner:
                 if p.is_cuda
             }
         )
-        python_state, numpy_state = random.getstate(), np.random.get_state()
-        try:
-            with torch.random.fork_rng(devices=devices):
-                random.seed(self.config.seed)
-                np.random.seed(self.config.seed % 2**32)
-                torch.random.default_generator.manual_seed(self.config.seed)
-                for device in devices:
-                    with torch.cuda.device(device):
-                        torch.cuda.manual_seed(self.config.seed)
-                return self._run(train_dataloader, validation_dataloader, devices)
-        finally:
-            random.setstate(python_state)
-            np.random.set_state(numpy_state)
+        with torch.random.fork_rng(devices=devices):
+            torch.random.default_generator.manual_seed(self.config.seed)
+            for device in devices:
+                with torch.cuda.device(device):
+                    torch.cuda.manual_seed(self.config.seed)
+            return self._run(train_dataloader, validation_dataloader, devices)
 
     def _run(self, train_dataloader, validation_dataloader, devices):
         batches = iter(train_dataloader)
@@ -160,7 +147,6 @@ class _BypassRunner:
             for module in self.teacher.modules()
             for name, parameter in module.named_parameters(recurse=False, remove_duplicate=False)
         ]
-        error = None
         try:
             self.student.eval()
             self.teacher.eval().requires_grad_(False)
@@ -170,9 +156,7 @@ class _BypassRunner:
                 with self._weight_access(unit.name, writeback=False):
                     fields = policy.prepare_plan(self.plan, index)
                 self.fields[unit.name] = fields
-                self.optimizers[unit.name] = _OPTIMIZERS[self.config.optimizer](
-                    fields, lr=self.config.max_lr
-                )
+                self.optimizers[unit.name] = Lion(fields, lr=self.config.max_lr)
             for step in range(1, self.config.num_steps + 1):
                 window = first if step == 1 else self._window(batches)
                 for optimizer in self.optimizers.values():
@@ -180,17 +164,6 @@ class _BypassRunner:
                 with torch.profiler.record_function("modelopt.bypass.update"):
                     self._update(self._measure(window, training=True), step)
                 window.clear()
-            states = {
-                binding: state
-                for policy in self.policies.values()
-                for binding, state, _, _ in policy.adapters
-            }
-            for binding, state in states.items():
-                _validate_quantizer(binding.quantizer)
-                if binding.quantizer.num_bits != state.name:
-                    raise ValueError("The native IQ format changed during repair")
-            _validate_ownership((self.student,), (states,))
-            del states
             for name, policy in self.policies.items():
                 policy.finalize_(
                     weight_access=partial(self._weight_access, name),
@@ -202,27 +175,14 @@ class _BypassRunner:
                     {n: (e / c).item() if c.item() else None for n, (e, c) in statistics.items()},
                 )
             return self.student
-        except BaseException as exc:
-            error = exc
-            raise
         finally:
-            cleanup_error = None
-            for name, policy in self.policies.items():
-                try:
-                    if policy._pending_rollback is not None:
-                        policy._restore_publication(partial(self._weight_access, name), None)
-                    policy.close()
-                except BaseException as exc:
-                    if cleanup_error is None:
-                        cleanup_error = exc
-                    else:
-                        cleanup_error.add_note(f"Another Bypass policy cleanup failed: {exc!r}")
-            for module, name, flag in teacher_flags:
-                module.get_parameter(name).requires_grad_(flag)
-            for module, mode in modes.items():
-                module.training = mode
-            if cleanup_error is not None:
-                if error is not None:
-                    error.add_note(f"Bypass cleanup also failed: {cleanup_error!r}")
-                else:
-                    raise cleanup_error
+            try:
+                # Every policy recovers even if another fails; failures chain to the primary.
+                with ExitStack() as cleanup:
+                    for name, policy in reversed(self.policies.items()):
+                        cleanup.callback(policy.recover, partial(self._weight_access, name))
+            finally:
+                for module, name, flag in teacher_flags:
+                    module.get_parameter(name).requires_grad_(flag)
+                for module, mode in modes.items():
+                    module.training = mode
