@@ -32,8 +32,8 @@ from modelopt.torch.distill._bypass_capture import (
     validate_unit_ownership,
 )
 from modelopt.torch.distill._bypass_optimizer import Lion, learning_rate
-from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.distill.plugins.transformers.bypass import TransformersBypassAdapter
+from modelopt.torch.quantization.nn import TensorQuantizer
 
 
 @pytest.mark.parametrize("invalid_kind", ["missing", "scalar", "scalar_tuple"])
