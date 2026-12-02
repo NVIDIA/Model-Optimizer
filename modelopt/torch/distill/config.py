@@ -149,8 +149,9 @@ class ExportStudentConfig(ModeloptBaseConfig):
 class BypassConfig(ModeloptBaseConfig):
     """Streaming native IQ scale repair on frozen teacher boundary inputs.
 
-    ``modules`` contains exact paths; ``layer_indices`` selects logical decoder
-    positions in the Transformers integration. If both are given, their selections intersect.
+    ``modules`` contains exact paths; ``layer_indices`` selects logical decoder positions.
+    The decoder-aware Transformers adapter intersects the two selections when both are given;
+    the ordinary-Torch adapter accepts ``modules`` only and refuses ``layer_indices``.
     The training loader must supply enough unique data for every global update without recycling.
     """
 
