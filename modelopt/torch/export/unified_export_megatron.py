@@ -124,6 +124,13 @@ __all__ = [
     "import_mcore_gpt_from_hf",
 ]
 
+# TODO: OMNIML-5980 - decide whether to export pre_quant_scale from Megatron; until then refuse it.
+_PRE_QUANT_SCALE_UNSUPPORTED = (
+    "AWQ / SmoothQuant (pre_quant_scale) export from Megatron is not supported. Quantize and "
+    "export the Hugging Face model instead (examples/hf_ptq/hf_ptq.py or "
+    "modelopt.torch.export.export_hf_checkpoint)."
+)
+
 
 class GPTModelExporter:
     """Megatron Core GPTModel Exporter.
@@ -300,6 +307,8 @@ class GPTModelExporter:
         save_directory: str | os.PathLike,
     ):
         """Save a EAGLE or Medusa checkpoints which can be deployed by vLLM and TensorRT-LLM."""
+        if self._any_rank(self._drops_pre_quant_scale(self.model)):
+            raise NotImplementedError(_PRE_QUANT_SCALE_UNSUPPORTED)
         # We use the last PP rank to write the config because
         # medusa_heads and eagle_module only exist in the last stage.
         pp_rank = get_pipeline_model_parallel_rank()
@@ -379,6 +388,9 @@ class GPTModelExporter:
                 "Exporting quantized MTP e_proj / h_proj is not supported; "
                 "disable quantization of the MTP layer (e.g. '*mtp*')."
             )
+        # Pipeline stages hold different layers, so agree before any rank raises.
+        if self._any_rank(self._drops_pre_quant_scale(self.model)):
+            raise NotImplementedError(_PRE_QUANT_SCALE_UNSUPPORTED)
         # One layer-shard writer per pipeline stage: other TP / DP / EP ranks hold the same layers
         # (EP>1 ranks hold no gathered experts at all), and writing them too would race on the same
         # files. Unlike is_writer_rank (one global writer of save_directory metadata), this has no
@@ -1303,6 +1315,9 @@ class GPTModelExporter:
         Returns:
             Tuple: state_dict, quantization format, and block_size of the module.
         """
+        # Rank-local; save_pretrained already refused this on every rank.
+        if self._drops_pre_quant_scale(module):
+            raise NotImplementedError(_PRE_QUANT_SCALE_UNSUPPORTED)
         name_to_value = {}
         qformat: str = self._get_quantization_format(module)
         if qformat is None and "norm" not in prefix:
@@ -1343,11 +1358,19 @@ class GPTModelExporter:
         input_scale = get_activation_scaling_factor(module)
         if input_scale is not None:
             name_to_value["input_scale"] = input_scale
-            # TODO (chenhany): support AWQ with pre_quant_scale
-            if hasattr(module.input_quantizer, "_pre_quant_scale"):
-                raise ValueError("Detect pre_quant_scale! SmoothQuant/AWQ are not yet supported!")
 
         return name_to_value, qformat, block_size
+
+    def _drops_pre_quant_scale(self, module: torch.nn.Module) -> bool:
+        """Whether ``module`` holds a pre_quant_scale, which the export would drop.
+
+        AWQ / SmoothQuant fold its inverse into the weight, and a disabled input quantizer still
+        applies it, so even weight-only AWQ (W4A16) would export wrong weights.
+        """
+        return any(
+            isinstance(m, TensorQuantizer) and m.pre_quant_scale is not None
+            for m in module.modules()
+        )
 
     def _any_rank_uses_iq_quantization(self) -> bool:
         """Whether any rank's local stage holds a GGML layer.

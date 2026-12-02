@@ -467,6 +467,35 @@ def test_mla_export_keeps_hf_head_dim(dist_workers_size_1, tmp_path):
     dist_workers_size_1.run(partial(_test_mla_export_keeps_hf_head_dim, model_dir))
 
 
+def _test_export_rejects_weight_only_awq(model_dir, tmp_path, rank, size):
+    config = transformers.AutoConfig.from_pretrained(model_dir)
+    model = get_mcore_gpt_model(
+        tensor_model_parallel_size=size,
+        initialize_megatron=True,
+        num_layers=config.num_hidden_layers,
+        hidden_size=config.hidden_size,
+        num_attention_heads=config.num_attention_heads,
+        num_query_groups=config.num_key_value_heads,
+        ffn_hidden_size=config.intermediate_size,
+        max_sequence_length=config.max_position_embeddings,
+        vocab_size=config.vocab_size,
+        normalization="RMSNorm",
+        transformer_impl="modelopt",
+    ).cuda()
+    model = mtq.quantize(model, mtq.INT4_AWQ_CFG, get_forward(model))
+    with pytest.raises(NotImplementedError, match="pre_quant_scale"):
+        export_mcore_gpt_to_hf(
+            model, model_dir, dtype=torch.bfloat16, export_dir=str(tmp_path / "export")
+        )
+
+
+def test_export_rejects_weight_only_awq(dist_workers_size_1, tmp_path):
+    """W4A16 AWQ folds 1 / pre_quant_scale into weights that export would write without it."""
+    # INT4 AWQ quantizes in blocks of 128 input features.
+    model_dir = create_tiny_llama_dir(tmp_path, hidden_size=128, intermediate_size=256)
+    dist_workers_size_1.run(partial(_test_export_rejects_weight_only_awq, model_dir, tmp_path))
+
+
 @pytest.mark.parametrize("qformat", GGML_FORMAT_NAMES)
 def test_megatron_ggml_export_rejects_pipeline_parallelism(qformat):
     """GGML packing requires PP=1 so the fused-MoE rejection reaches every rank.

@@ -470,6 +470,16 @@ def test_export_allows_disabled_input_quantizer_that_rotates_back():
     assert get_quantized_weight_export_spec(module).quantization_format == "w4a16_mxfp4"
 
 
+@pytest.mark.parametrize("quantization_format", ["fp8_pc_pt", "fp8_pb_wo"])
+def test_export_rejects_pre_quant_scale(quantization_format):
+    """FP8 formats don't otherwise check pre_quant_scale, with or without input quantization."""
+    module = _capture_linear(quantization_format)
+    module.input_quantizer.pre_quant_scale = torch.full((256,), 2.0)
+
+    with pytest.raises(NotImplementedError, match="pre_quant_scale"):
+        get_quantized_weight_export_spec(module)
+
+
 def test_export_rejects_sequential_input_quantizers():
     module = _capture_linear("w4a16_mxfp4")
     enabled = TensorQuantizer(QuantizerAttributeConfig(num_bits=(4, 3)))
