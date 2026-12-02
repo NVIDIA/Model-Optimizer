@@ -2441,13 +2441,14 @@ def export_mcore_gpt_to_hf(
 
     .. deprecated:: 0.50.0
         Planned for removal in 0.51.0. Where it supports the checkpoint, export with
-        Megatron-Bridge's ``AutoBridge.save_hf_pretrained_modelopt`` instead. For a complete
-        checkpoint, use ``examples/megatron_bridge/export_quantized_megatron_to_hf.py``: it checks
-        what Megatron-Bridge can export, falls back to this function where it can't, and copies
-        the source's non-model files. ``save_hf_pretrained_modelopt`` needs a Megatron-Bridge newer
-        than the one in ``nemo:26.10``; ModelOpt tests it at the commit
-        ``examples/megatron_bridge/README.md`` names. To call it directly, from the quantized model
-        chunks and the local HF source checkpoint:
+        Megatron-Bridge's ``AutoBridge.save_hf_pretrained_modelopt`` instead.
+        ``examples/megatron_bridge/export_quantized_megatron_to_hf.py`` does this and copies the
+        source's non-model files. It checks only what Megatron-Bridge can export: otherwise it
+        falls back to this function, which exports the checkpoint only within its own limits (see
+        below). ``save_hf_pretrained_modelopt`` needs a Megatron-Bridge newer than the one in
+        ``nemo:26.10``; ModelOpt tests it at the commit ``examples/megatron_bridge/README.md``
+        names. To call it directly, from the quantized model chunks and the local HF source
+        checkpoint:
 
         .. code-block:: python
 
@@ -2458,7 +2459,7 @@ def export_mcore_gpt_to_hf(
             if torch.distributed.get_rank() == 0:
                 copy_non_model_files(hf_path, export_dir)
 
-        It doesn't export these yet, so keep using this function for them:
+        Megatron-Bridge doesn't export these yet:
 
         * GGML / IQ formats;
         * EAGLE modules (``export_extra_modules=True``);
@@ -2467,6 +2468,12 @@ def export_mcore_gpt_to_hf(
           Nemotron 3.5 Super VL);
         * KV-cache quantizers, with a Megatron-Bridge older than NVIDIA-NeMo/Megatron-Bridge#7057
           (including the commit the README names).
+
+        This function covers them only for the architectures in its rule tables
+        (``modelopt/torch/export/plugins/mcore_*.py``), at TP=1 (GGML / IQ formats also at PP=1),
+        and with a weight format it records in the quantization metadata. For example, it has no
+        rules for a language-model-only Gemma3-VL checkpoint, and writes no quantization metadata
+        when only KV-cache quantizers are enabled.
 
         Neither path exports these:
 
