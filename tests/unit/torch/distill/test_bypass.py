@@ -39,15 +39,20 @@ def test_optional_unset_inputs_preserve_batch_size_and_sequence_budget(input_nam
     batch[input_name] = torch.randn(2, 3, 4)
     adapter = ModuleBypassAdapter()
     assert adapter.batch_size(batch) == 2
-    adapter.validate_batch(batch, BypassConfig(sequence_length=3))
+    for budget in (3, 4):
+        adapter.validate_batch(batch, BypassConfig(sequence_length=budget))
     with pytest.raises(ValueError, match="sequence_length"):
-        adapter.validate_batch(batch, BypassConfig(sequence_length=4))
+        adapter.validate_batch(batch, BypassConfig(sequence_length=2))
+    # Custom keyword inputs use the same primary input as batch_size.
+    with pytest.raises(ValueError, match="sequence_length"):
+        adapter.validate_batch({"x": batch[input_name]}, BypassConfig(sequence_length=2))
     assert all(item[input_name].shape == (1, 3, 4) for item in adapter.microbatches(batch, 1))
     del batch["cache_position"]
     batch[input_name] = None if invalid_kind == "missing" else torch.tensor(0)
     invalid = (torch.tensor(0),) if invalid_kind == "scalar_tuple" else batch
     with pytest.raises(ValueError):
         adapter.validate_batch(invalid, BypassConfig(sequence_length=3))
+    with pytest.raises(ValueError):
         adapter.batch_size(invalid)
 
 
@@ -74,23 +79,6 @@ def test_bypass_config_rejects_unreproducible_seed():
     assert BypassConfig(seed=2**64 - 1).seed == 2**64 - 1
     with pytest.raises(ValueError):
         BypassConfig(seed=2**64)
-
-
-def test_positional_only_cache_override_preserves_omitted_keyword_defaults():
-    class CacheAware(torch.nn.Module):
-        def forward(self, inputs, use_cache=True, /, *, marker=None):
-            assert use_cache is False
-            return inputs + 1
-
-    inputs = torch.ones(1, 2)
-    model = CacheAware()
-
-    def observe(module, args, kwargs):
-        assert not kwargs, "An omitted keyword default was made explicit"
-
-    with model.register_forward_pre_hook(observe, with_kwargs=True):
-        actual = ModuleBypassAdapter().forward_teacher(model, (inputs,), {})
-    torch.testing.assert_close(actual, inputs + 1)
 
 
 @pytest.mark.parametrize("chunk_elements", [1 << 16, 1 << 24])
@@ -158,7 +146,8 @@ def test_teacher_stream_leaves_replay_grad_mode_to_consumer(training, fail):
         "storage",
         "buffer",
         "quantizer",
-        "teacher",
+        "teacher_tied",
+        "teacher_module",
         "teacher_storage",
         "router",
     ],
@@ -185,8 +174,12 @@ def test_capture_boundary_ownership_is_checked_before_replay(sharing):
         quantizer = TensorQuantizer()
         student[0].add_module("input_quantizer", quantizer)
         student[1].add_module("input_quantizer", quantizer)
-    elif sharing == "teacher":
+    elif sharing == "teacher_tied":
+        # The frozen teacher may tie weights between boundaries.
         teacher[1].weight = teacher[0].weight
+        units += [BypassUnit("1", "1", "1")]
+    elif sharing == "teacher_module":
+        teacher[1] = teacher[0] = torch.nn.Identity()
         units += [BypassUnit("1", "1", "1")]
     elif sharing == "teacher_storage":
         student[0].weight = torch.nn.Parameter(teacher[0].weight.detach())
@@ -199,7 +192,7 @@ def test_capture_boundary_ownership_is_checked_before_replay(sharing):
     before = tuple(
         (name, id(value)) for name, value in student.named_parameters(remove_duplicate=False)
     )
-    with nullcontext() if sharing == "valid" else pytest.raises(ValueError):
+    with nullcontext() if sharing in ("valid", "teacher_tied") else pytest.raises(ValueError):
         validate_unit_ownership(student, teacher, units)
     assert (
         tuple((name, id(value)) for name, value in student.named_parameters(remove_duplicate=False))

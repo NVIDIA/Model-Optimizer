@@ -149,23 +149,17 @@ class ExportStudentConfig(ModeloptBaseConfig):
 class BypassConfig(ModeloptBaseConfig):
     """Streaming native IQ scale repair on frozen teacher boundary inputs.
 
-    ``modules`` contains exact paths; ``layer_indices`` selects logical decoder positions.
-    The decoder-aware Transformers adapter intersects the two selections when both are given;
-    the ordinary-Torch adapter accepts ``modules`` only and refuses ``layer_indices``.
+    ``modules`` contains exact boundary paths; ``sequence_length`` is the maximum input length.
     The training loader must supply enough unique data for every global update without recycling.
     """
 
     num_steps: int = ModeloptField(default=512, ge=0, description="Complete global-batch updates.")
-    optimizer: Literal["lion"] = ModeloptField(
-        default="lion", description="Optimizer used for IQ scale masters."
-    )
     max_lr: float = ModeloptField(default=0.001, gt=0, allow_inf_nan=False)
     warmup_fraction: float = ModeloptField(default=0.05, ge=0, le=1, allow_inf_nan=False)
-    scheduler: Literal["cosine", "linear", "constant"] = ModeloptField(default="cosine")
+    scheduler: Literal["cosine", "constant"] = ModeloptField(default="cosine")
     global_batch_size: int = ModeloptField(default=8, gt=0)
     micro_batch_size: int = ModeloptField(default=1, gt=0)
     sequence_length: int = ModeloptField(default=32768, gt=0)
     max_grad_norm: float = ModeloptField(default=1.0, gt=0, allow_inf_nan=False)
     seed: int = ModeloptField(default=42, ge=0, le=2**64 - 1)
     modules: list[str] | None = ModeloptField(default=None)
-    layer_indices: list[int] | None = ModeloptField(default=None)

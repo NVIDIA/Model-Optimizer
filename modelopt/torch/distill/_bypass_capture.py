@@ -44,7 +44,6 @@ class BypassUnit:
     name: str
     student_path: str
     teacher_path: str
-    output_selector: tuple[str | int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -55,15 +54,11 @@ class CaptureRecord:
     kwargs: dict[str, Any]
     target: torch.Tensor
     valid_mask: torch.Tensor | None = None
-    output_selector: tuple[str | int, ...] = ()
-    replay_state: Any = None
 
 
-def select_output(output, selector=()):
-    """Select a tensor output without guessing among model-specific side results."""
-    for key in selector:
-        output = output[key]
-    if not selector and isinstance(output, (tuple, list)):
+def select_output(output):
+    """Select a boundary's leading Tensor output."""
+    if isinstance(output, (tuple, list)):
         output = output[0]
     if not isinstance(output, torch.Tensor):
         raise ValueError("A Bypass boundary must select a Tensor output")
@@ -141,12 +136,10 @@ def validate_unit_ownership(student, teacher, units):
         for name in (*owner._parameters, *owner._buffers)
         for slot in slots.get((owner, name), ())
     }
-    owned, teacher_owners = set(), set()
-    for unit, module, teacher_module in resolved:
-        for tensor in _ownership_tensors(teacher_module, backings):
-            if id(tensor) in teacher_owners:
-                raise ValueError("Teacher Bypass boundaries share ownership")
-            teacher_owners.add(id(tensor))
+    # Hooks on one teacher module instance would route its records to every such boundary.
+    if len({id(teacher_module) for _, _, teacher_module in resolved}) < len(resolved):
+        raise ValueError("Bypass boundaries share a teacher module")
+    for _, module, _ in resolved:
         if any(
             teacher_slots.intersection(slots.get((owner, name), ()))
             for owner in module.modules()
@@ -154,9 +147,6 @@ def validate_unit_ownership(student, teacher, units):
         ):
             raise ValueError("Student Bypass state shares a teacher publication slot")
         for tensor in _ownership_tensors(module, backings):
-            if id(tensor) in owned:
-                raise ValueError("Student Bypass boundaries share ownership")
-            owned.add(id(tensor))
             for key, start, stop in _storage_spans(tensor):
                 if any(start < end and begin < stop for begin, end in teacher_storage.get(key, ())):
                     raise ValueError("Student Bypass state aliases teacher storage")
@@ -258,8 +248,6 @@ class ModuleBypassAdapter:
 
     def resolve_units(self, student, teacher, config):
         """Use explicit paths or disjoint named MLP/MoE owners containing IQ weights."""
-        if config.layer_indices is not None:
-            raise ValueError("layer_indices requires a decoder-aware Bypass adapter")
         paths = config.modules
         if paths is None:
             candidates = [
@@ -307,23 +295,13 @@ class ModuleBypassAdapter:
 
         return tree_map(snapshot, (args, kwargs))
 
-    def snapshot_unit_state(self, unit, module, batch):
-        """Allow a model family to capture side inputs before its teacher boundary."""
-        return None
-
     def capture(self, unit, args, kwargs, output, batch):
         """Detach a current target; consumption finishes before teacher forward continues."""
-        return CaptureRecord(
-            args,
-            kwargs,
-            select_output(output, unit.output_selector).detach(),
-            _valid_token_mask(batch),
-            unit.output_selector,
-        )
+        return CaptureRecord(args, kwargs, select_output(output).detach(), _valid_token_mask(batch))
 
     def replay(self, module, record):
         """Replay once on already detached inputs, avoiding another activation copy."""
-        return select_output(module(*record.args, **record.kwargs), record.output_selector)
+        return select_output(module(*record.args, **record.kwargs))
 
     def batch_size(self, batch):
         """Read the sample axis from model inputs rather than arbitrary mask tensors."""
@@ -346,6 +324,7 @@ class ModuleBypassAdapter:
     def validate_batch(self, batch, config):
         """Check declared context budgets for tokens or sequence-shaped hidden states."""
         _valid_token_mask(batch)
+        # Select the same primary input as batch_size, named model inputs first.
         values = (
             next(
                 (
@@ -353,26 +332,22 @@ class ModuleBypassAdapter:
                     for name in ("input_ids", "inputs_embeds", "hidden_states")
                     if batch.get(name) is not None
                 ),
-                None,
+                batch.values(),
             )
             if isinstance(batch, dict)
             else batch
         )
-        if isinstance(values, tuple):
+        if not isinstance(values, torch.Tensor):
             values = next((v for v in values if isinstance(v, torch.Tensor) and v.ndim), None)
         length = (
             values.shape[1]
             if isinstance(values, torch.Tensor)
             and values.ndim >= 2
-            and (
-                values.ndim >= 3
-                or isinstance(batch, dict)
-                or not (values.is_floating_point() or values.is_complex())
-            )
+            and (values.ndim >= 3 or not (values.is_floating_point() or values.is_complex()))
             else None
         )
-        if length is not None and length != config.sequence_length:
-            raise ValueError("Training input length must match Bypass sequence_length")
+        if length is not None and length > config.sequence_length:
+            raise ValueError("Training input length exceeds Bypass sequence_length")
         if self.batch_size(batch) < 1:
             raise ValueError("Bypass batches cannot be empty")
 
@@ -424,27 +399,8 @@ class ModuleBypassAdapter:
 
     def forward_teacher(self, teacher, args, kwargs):
         """Preserve the supplied callable's real forward and outer hooks."""
-        signature = inspect.signature(teacher.forward)
-        parameters = signature.parameters
-        if "use_cache" in parameters:
-            positional = [
-                name
-                for name, parameter in parameters.items()
-                if parameter.kind in (parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD)
-            ]
-            if "use_cache" in positional and (index := positional.index("use_cache")) < len(args):
-                args = (*args[:index], False, *args[index + 1 :])
-            elif parameters["use_cache"].kind == inspect.Parameter.POSITIONAL_ONLY:
-                bound = signature.bind(*args, **kwargs)
-                for name, parameter in parameters.items():
-                    if name == "use_cache":
-                        break
-                    if name not in bound.arguments:
-                        bound.arguments[name] = parameter.default
-                bound.arguments["use_cache"] = False
-                args, kwargs = bound.args, bound.kwargs
-            else:
-                kwargs = {**kwargs, "use_cache": False}
+        if "use_cache" in inspect.signature(teacher.forward).parameters:
+            kwargs = {**kwargs, "use_cache": False}
         return teacher(*args, **kwargs)
 
     def teacher_microbatch(self, teacher, units, batch, consume):
@@ -457,14 +413,11 @@ class ModuleBypassAdapter:
         handles, pending = [], {}
 
         def before(unit, module, args, kwargs):
-            saved = self.snapshot_inputs(args, kwargs)
-            state = self.snapshot_unit_state(unit, module, batch)
-            pending.setdefault(unit.name, []).append((*saved, state))
+            pending.setdefault(unit.name, []).append(self.snapshot_inputs(args, kwargs))
 
         def after(unit, module, args, kwargs, output):
-            args, kwargs, state = pending[unit.name].pop()
-            record = replace(self.capture(unit, args, kwargs, output, batch), replay_state=state)
-            consume(unit, record)
+            args, kwargs = pending[unit.name].pop()
+            consume(unit, self.capture(unit, args, kwargs, output, batch))
 
         try:
             for unit in units:
