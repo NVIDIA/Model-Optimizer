@@ -50,7 +50,11 @@ def test_run_capturing_does_not_block_on_a_survivor_holding_the_pipe(monkeypatch
     try:
         with pytest.warns(UserWarning, match="descendants holding its output pipe"):
             returncode, output = run_command._run_capturing(
-                ["bash", "-c", f"sleep 60 & echo $! > {pid_file}; echo out; sleep 0.3; kill -9 $$"],
+                [
+                    "bash",
+                    "-c",
+                    "sleep 60 & echo $! > survivor.pid; echo out; sleep 0.3; kill -9 $$",
+                ],
                 tmp_path,
                 os.environ.copy(),
             )
@@ -111,6 +115,18 @@ while not pathlib.Path(sys.argv[1]).exists():
 if sys.argv[2] == "timeout":
     time.sleep(60)
 """
+    if timeout is not None:
+        real_wait = run_command._wait_without_reaping
+
+        def _wait_after_detach(process, wait_timeout, capture_failed):
+            ready_deadline = time.monotonic() + 5.0
+            while not pid_file.exists() and time.monotonic() < ready_deadline:
+                if process.poll() is not None or capture_failed.is_set():
+                    break
+                time.sleep(0.01)
+            return real_wait(process, wait_timeout, capture_failed)
+
+        monkeypatch.setattr(run_command, "_wait_without_reaping", _wait_after_detach)
     try:
         with pytest.raises(run_command.DetachedWorkerError):
             run_command._run_capturing(

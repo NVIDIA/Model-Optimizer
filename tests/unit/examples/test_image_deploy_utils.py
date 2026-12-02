@@ -79,7 +79,7 @@ def test_static_nvfp4_accepts_valid_scales(tmp_path):
     "bad_scale",
     [
         {"weight_scale": torch.full((4, 4), torch.nan).to(torch.float8_e4m3fn)},
-        {"weight_scale": torch.ones(4, 1)},  # too few blocks per output row
+        {"weight_scale": torch.ones(4, 1).to(torch.float8_e4m3fn)},  # too few blocks per output row
         {"weight_scale": torch.ones(4, 4, dtype=torch.int64)},  # block scales are F8_E4M3
         {"weight_scale_2": torch.ones(4)},  # global scale must be a single scalar
         {"weight_scale_2": torch.ones(1, dtype=torch.float16)},  # global scale is FP32

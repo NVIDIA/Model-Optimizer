@@ -174,3 +174,85 @@ def test_image_command_sets_private_output(monkeypatch, tmp_path, override_yaml,
         assert "private_output" not in command.config
     finally:
         fixture.close()
+
+
+@pytest.mark.parametrize(
+    ("backend", "field", "value", "rejected"),
+    [
+        ("vllm", "pipeline_parallel_size", 2, True),
+        ("vllm", "prefill_context_parallel_size", 2, True),
+        ("vllm", "pipeline_parallel_size", 1, False),
+        ("sglang", "dp_size", 2, True),
+        ("sglang", "base_gpu_id", 1, True),  # shifts which devices the ranks use
+        ("sglang", "gpu_id_step", 2, True),  # skips devices between ranks
+        ("sglang", "base_gpu_id", 0, False),
+        ("vllm", "distributed_executor_backend", "ray", True),  # cluster-owned actors
+        ("vllm", "distributed_executor_backend", "external_launcher", True),
+        ("vllm", "distributed_executor_backend", "mp", False),  # local children
+        ("trtllm", "context_parallel_size", 4, True),
+        ("trtllm", "gpus_per_node", 8, False),
+        ("sglang", "ep_size", 2, False),  # expert parallel shares the TP ranks
+    ],
+)
+def test_text_deploy_topology_overrides(backend, field, value, rejected):
+    kwargs = {"tensor_parallel_size": 2, "engine_kwargs": {field: value}}
+    if rejected:
+        with pytest.raises(ValueError, match="this harness cannot perform"):
+            ModelDeployer(backend=backend, model_id="test/model", **kwargs)
+    else:
+        ModelDeployer(backend=backend, model_id="test/model", **kwargs)
+
+
+def test_sglang_layernorm_sp_defaults_ep_size_to_tp():
+    deployer = ModelDeployer(
+        backend="sglang",
+        model_id="test/model",
+        tensor_parallel_size=4,
+        engine_kwargs={"enable_layernorm_sp": True},
+    )
+    assert deployer._engine_arguments()["ep_size"] == 4
+
+
+def test_tokenizer_source_honors_engine_overrides(tmp_path):
+    deployer = ModelDeployer(
+        backend="sglang",
+        model_id="test/model",
+        base_model="test/target",
+        engine_kwargs={"tokenizer_path": "/staged/tokenizer"},
+    )
+    assert deployer._tokenizer_source() == "/staged/tokenizer"
+    revised = ModelDeployer(
+        backend="trtllm",
+        model_id="test/model",
+        engine_kwargs={
+            "tokenizer": "other/tok",
+            "revision": "model-rev",
+            "tokenizer_revision": "tok-rev",
+        },
+    )
+    assert revised._tokenizer_source() == "other/tok"
+    assert revised._resolved_load_kwargs("other/tok", for_tokenizer=True) == {
+        "trust_remote_code": False,
+        "revision": "tok-rev",
+    }
+    assert revised._resolved_load_kwargs("test/model") == {
+        "trust_remote_code": False,
+        "revision": "model-rev",
+    }
+    # A separate tokenizer repo without tokenizer_revision does not inherit model revision.
+    separate = ModelDeployer(
+        backend="trtllm",
+        model_id="test/model",
+        engine_kwargs={"tokenizer": "other/tok", "revision": "model-rev"},
+    )
+    assert separate._resolved_load_kwargs("other/tok", for_tokenizer=True) == {
+        "trust_remote_code": False,
+    }
+    # A local-path source cannot take a Hub revision.
+    local = ModelDeployer(backend="vllm", model_id="test/model", engine_kwargs={"revision": "x"})
+    assert "revision" not in local._resolved_load_kwargs(str(tmp_path), for_tokenizer=True)
+    assert local._resolved_load_kwargs("test/model", for_tokenizer=True) == {
+        "trust_remote_code": False,
+        "revision": "x",
+    }
+    assert local._tokenizer_source() == "test/model"

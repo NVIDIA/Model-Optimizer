@@ -43,11 +43,12 @@ def _reap_workers(pgid, deadline):
             if os.waitpid(pid, os.WNOHANG)[0] != 0:
                 continue
             try:
-                if os.getpgid(pid) == pgid:
-                    continue
+                child_pgid = os.getpgid(pid)
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 continue  # it exited between the waitpid probe and this scan
+            if child_pgid == pgid:
+                continue
             escaped = True
         time.sleep(0.01)
     raise TimeoutError("Deployment workers did not exit")

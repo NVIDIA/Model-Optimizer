@@ -98,6 +98,8 @@ def _run_deploy_via_subprocess(backend: str, **parameters) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as config:
             json.dump({"backend": backend, **parameters}, config)
+        if private_output:
+            parameters.clear()
         cmd = [*launcher, sys.executable, "-m", "_test_utils.deploy_utils", config_path]
         returncode, output = _run_capturing(
             cmd, cwd=tests_dir, env=env, cleanup_process_group=True, discard_output=private_output
@@ -273,11 +275,16 @@ class ModelDeployer:
             or self.model_id
         )
 
-    def _resolved_load_kwargs(self, source):
-        """trust_remote_code, plus the engine's model revision for Hub references."""
+    def _resolved_load_kwargs(self, source, *, for_tokenizer=False):
+        """trust_remote_code, plus the engine's model or tokenizer revision for Hub references."""
         kwargs = {"trust_remote_code": self.trust_remote_code}
-        if not Path(source).exists() and self.engine_kwargs.get("revision"):
-            kwargs["revision"] = self.engine_kwargs["revision"]
+        if not Path(source).exists():
+            if for_tokenizer and (tok_rev := self.engine_kwargs.get("tokenizer_revision")):
+                kwargs["revision"] = tok_rev
+            elif (not for_tokenizer or source == (self.base_model or self.model_id)) and (
+                rev := self.engine_kwargs.get("revision")
+            ):
+                kwargs["revision"] = rev
         return kwargs
 
     def _bind_sglang_draft(self, kwargs):
@@ -318,6 +325,8 @@ class ModelDeployer:
             **engine_tp_kwargs(self.backend, self.tensor_parallel_size),
             **copy.deepcopy(self.engine_kwargs),
         }
+        if self.backend == "sglang" and kwargs.get("enable_layernorm_sp"):
+            kwargs.setdefault("ep_size", self.tensor_parallel_size)
         if self.base_model:
             # test_eagle may replace the checkpoint ID with its local path after collection.
             if self.backend == "sglang":
@@ -436,7 +445,7 @@ class ModelDeployer:
             else:
                 source = self._tokenizer_source()
                 tokenizer = AutoTokenizer.from_pretrained(
-                    source, **self._resolved_load_kwargs(source)
+                    source, **self._resolved_load_kwargs(source, for_tokenizer=True)
                 )
                 prompts = (
                     [
@@ -555,7 +564,9 @@ class ModelDeployer:
             from transformers import AutoTokenizer
 
             source = self._tokenizer_source()
-            tokenizer = AutoTokenizer.from_pretrained(source, **self._resolved_load_kwargs(source))
+            tokenizer = AutoTokenizer.from_pretrained(
+                source, **self._resolved_load_kwargs(source, for_tokenizer=True)
+            )
             raw_prompts = [self.input_config["prompt"]] if self.input_config else COMMON_PROMPTS
             conversations = [[{"role": "user", "content": prompt}] for prompt in raw_prompts]
             generation_kwargs = (
