@@ -39,8 +39,6 @@ import torch.nn as nn
 import transformers
 import transformers.distributed as hf_distributed
 import transformers.modeling_utils as hf_modeling_utils
-from accelerate import infer_auto_device_map, init_empty_weights
-from accelerate.utils import get_max_memory
 from huggingface_hub import snapshot_download
 from packaging.version import parse
 
@@ -432,6 +430,7 @@ def build_meta_causal_lm(
         # Honor the override even when the caller passed in a pre-fetched config.
         hf_config._attn_implementation = attn_implementation
     dtype = getattr(hf_config, "dtype", None) or torch.bfloat16
+    from accelerate import init_empty_weights  # only real callers of this function need it
 
     model_factory = auto_class if auto_class is not None else _meta_model_factory(hf_config)
     # Where transformers records the class a remote-code build registers: in the auto class built
@@ -1492,6 +1491,10 @@ def get_model(
     ``distribution`` holds its own copy on ``device``, which names its GPU. A plan that shards the
     model is refused: :func:`load_pretrained` loads it.
     """
+    # Only callers of this need accelerate, an optional dependency, as for build_meta_causal_lm.
+    from accelerate import infer_auto_device_map, init_empty_weights
+    from accelerate.utils import get_max_memory
+
     # Importing modelopt.torch.models registers every model spec; only callers of this need them.
     from modelopt.torch.models import get_ptq_spec, hf_model_type
     from modelopt.torch.models.hf import prefers_bundled_code, prepare_model_for_loading
