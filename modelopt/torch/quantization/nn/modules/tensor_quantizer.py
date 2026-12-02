@@ -76,7 +76,7 @@ __all__ = [
 
 
 QuantBackendEntrypoint = Callable[[torch.Tensor, "TensorQuantizer"], torch.Tensor]
-QuantBackendExportConverter = Callable[[nn.Module], Any]
+QuantBackendExportConverter = Callable[[nn.Module], None]
 
 _QUANT_FUNCTIONAL_BACKENDS: dict[str, QuantBackendEntrypoint] = {}
 _QUANT_BACKEND_EXPORT_CONVERTERS: dict[str, QuantBackendExportConverter] = {}
@@ -107,7 +107,8 @@ def register_quant_backend(
             draft model's weights. A sharded (FSDP2 or expert-parallel), offloaded or layerwise
             export refuses such a model instead, before any converter runs, and the export raises
             if an enabled quantizer of a backend with a converter is left after the converters
-            run. Like the rest of the export, the converter changes the model in place. The
+            run. Like the rest of the export, the converter changes the model in place, and it
+            returns nothing, since the caller of the export keeps the same model. The
             converted quantizers are then exported as any built-in ones: for example, NVFP4 layers
             that take the same input, such as q/k/v or gate/up, get the largest of their global
             scales so that serving can fuse them, and the block scales of the others are
