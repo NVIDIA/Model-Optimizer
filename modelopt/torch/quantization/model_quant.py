@@ -1187,6 +1187,25 @@ def auto_quantize(
 
     .. note::
 
+        On a model distributed over several ranks -- data-parallel or FSDP2-sharded -- every rank
+        calls ``auto_quantize`` on its own share of the data, and must run the same number of
+        calibration and scoring batches. The scores are summed over the ranks, so every rank
+        picks the same formats. Where each candidate's calibration syncs its statistics over the
+        ranks, those are the formats one process would pick scoring every rank's batches as they
+        are, with the same loss, except where the order of the floating-point sums tips a near tie.
+        A process that batches the data otherwise can pick other formats, e.g. under a loss
+        averaged over each batch's tokens. Every rank must pass the same arguments, rules and
+        checkpoint files of one run. On an FSDP2 model the ranks fetch each batch together, so a
+        data loader that fails to start or to give a batch (except under the ``"kv_cache"`` cost
+        model), or runs out first, on one rank fails every rank. One rank's non-finite gradients
+        fail every rank, on an FSDP2 model at the next step and otherwise once all have scored.
+        Several of the search's checks, e.g. of a pipeline stage's budget, also refuse it on every
+        rank when one rank fails them. Other failures on one rank, e.g. out of memory in a forward
+        or backward, leave the others waiting, in that step's collectives or the search's next one,
+        for the launcher (torchrun) to tear the job down.
+
+    .. note::
+
         The ``auto_quantize`` API and algorithm is experimental and subject to change. ``auto_quantize`` searched models
         might not be readily deployable to TensorRT-LLM yet.
 

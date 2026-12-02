@@ -15,6 +15,7 @@
 
 import copy
 import importlib.util
+import io
 import math
 import pickle
 import re
@@ -54,13 +55,16 @@ from _test_utils.torch.quantization.quantize_common import (
     verify_kv_cache_amax_sync,
 )
 from megatron.core import dist_checkpointing
+from megatron.core.dist_checkpointing.mapping import ShardedTensorFactory
 from megatron.core.models.common.language_module.language_module import LanguageModule
 from megatron.core.models.gpt import GPTModel
 from megatron.core.parallel_state import (
     destroy_model_parallel,
     get_data_parallel_group,
     get_expert_model_parallel_rank,
+    get_pipeline_model_parallel_rank,
     get_tensor_model_parallel_group,
+    get_tensor_model_parallel_rank,
 )
 from megatron.core.tensor_parallel.layers import ColumnParallelLinear, RowParallelLinear
 from megatron.core.transformer import MegatronModule, TransformerConfig
@@ -71,6 +75,7 @@ from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
 
 import modelopt
 import modelopt.torch.opt as mto
+import modelopt.torch.peft as mtpeft
 import modelopt.torch.quantization as mtq
 from modelopt.recipe import load_recipe
 from modelopt.torch.opt.dynamic import DynamicModule
@@ -83,12 +88,17 @@ from modelopt.torch.quantization.ggml.common import PINNED_IMPORTANCE_PREFIX, PI
 from modelopt.torch.quantization.nn import QuantModuleRegistry, SequentialQuantizer, TensorQuantizer
 from modelopt.torch.quantization.nn.modules.quant_linear import RealQuantLinear
 from modelopt.torch.quantization.plugins.megatron import (
+    _has_swiglu_rows,
     _initialize_grouped_weight_quantizer_state,
+    _MegatronParallelLinear,
     _output_layer_extra_state_has_data,
     _output_layer_untied,
+    _QuantMegatronMLP,
     _QuantMegatronTEGroupedLinear,
     _QuantTEMCoreRowParallelLinear,
     _resolve_output_layer_untied,
+    _swiglu_layout,
+    _swiglu_row_buffers,
     get_mcore_layerwise_calibration_layers,
     keep_gpt_output_layer_extra_state,
     megatron_replace_quant_module_hook,
@@ -306,6 +316,8 @@ def _gpt_model_provider(
     transformer_impl="local",
     activation_func="squared_relu",
     moe_shared_expert_intermediate_size=None,
+    pp_size=1,
+    ffn_hidden_size=None,
     # Hybrid mamba MOE parameters
     is_hybrid=False,
     hybrid_layer_pattern=None,
@@ -336,10 +348,11 @@ def _gpt_model_provider(
         else:
             model = get_mcore_gpt_model(
                 tensor_model_parallel_size=tp_size,
+                pipeline_model_parallel_size=pp_size,
                 expert_model_parallel_size=ep_size,
                 expert_tensor_parallel_size=etp_size,
                 num_layers=4,
-                ffn_hidden_size=None,
+                ffn_hidden_size=ffn_hidden_size,
                 num_attention_heads=8,
                 activation_func=activation_func,
                 transformer_impl=transformer_impl,
@@ -1827,6 +1840,646 @@ def _replacing_extra_state(suffix, payload, ranks):
 
     with patch.object(dist_checkpointing, "load", load_replacing):
         yield
+
+
+FP8_PC = mtq.FP8_PER_CHANNEL_PER_TOKEN_CFG
+# linear_fc1's weight amax per input channel, [1, in]: no rows, though saved viewed as [rows, -1].
+FP8_PER_INPUT = copy.deepcopy(FP8_PC)
+FP8_PER_INPUT["quant_cfg"] += [
+    {"quantizer_name": "*weight_quantizer", "enable": False},
+    {"quantizer_name": "*linear_fc1.weight_quantizer", "cfg": {"num_bits": (4, 3), "axis": 1}},
+]
+
+
+def _swiglu_fc1_row_state(model, layer_offset=0):
+    """Each gated linear_fc1's per-row weight quantizer buffers and LoRA B, as ``[rows, -1]``."""
+    states = {}
+    for name, module in model.named_modules():
+        if name.endswith("mlp.linear_fc1"):
+            # Name it by its global layer, which a pipeline stage numbers from layer_offset.
+            name = re.sub(r"layers\.(\d+)", lambda m: f"layers.{int(m[1]) + layer_offset}", name)
+            rows = module.weight.shape[0]
+            tensors = dict(module.weight_quantizer.named_buffers(prefix="weight_quantizer"))
+            if hasattr(module, "lora_B"):
+                tensors["lora_B"] = module.lora_B
+            for tensor_name, tensor in tensors.items():
+                if tensor.dim() > 0 and tensor.shape[0] >= rows and tensor.shape[0] % rows == 0:
+                    states[f"{name}.{tensor_name}"] = tensor.detach().reshape(rows, -1)
+    return states
+
+
+def _swiglu_marked(model):
+    """The modules whose extra state marks quantizer state saved in Megatron's SwiGLU layout."""
+    return {
+        name
+        for name, module in model.named_modules()
+        if hasattr(module, "modelopt_get_extra_state_callbacks")
+        and "modelopt_swiglu_quantizer_state" in quant_module_get_extra_state(module)
+    }
+
+
+@contextmanager
+def _saving_like_modelopt_0_48(model):
+    """Save as ModelOpt 0.48 did: only LoRA's B in Megatron's SwiGLU layout, so no layout record."""
+    with patch.object(
+        _QuantMegatronMLP,
+        "_is_swiglu_state",
+        lambda self, key, sharded_tensor: re.match(r".*linear_fc1\.lora_B$", key) is not None,
+    ):
+        yield
+
+
+def _saving_swiglu_rows():
+    """Save per-row state in Megatron's SwiGLU layout, as a later release will by default."""
+    return patch.object(sys.modules[_QuantMegatronMLP.__module__], "_SAVE_SWIGLU_ROWS", True)
+
+
+def _saved_keys(model):
+    """The checkpoint keys ``model``'s save plan writes."""
+    keys = set()
+    for v in model.sharded_state_dict().values():
+        built = v.build() if isinstance(v, ShardedTensorFactory) else v
+        keys |= {getattr(t, "key", "") for t in (built if isinstance(built, list) else [built])}
+    return keys
+
+
+def _fc1_layouts(model, attr="_legacy_swiglu_quantizer_state"):
+    """Each gated linear_fc1's noted checkpoint layout (``attr``), None for none."""
+    return [
+        getattr(m.linear_fc1, attr, None)
+        for m in model.modules()
+        if isinstance(m, _QuantMegatronMLP)
+    ]
+
+
+@contextmanager
+def _rank0_fault(rank, patchers, match):
+    """``patchers`` on rank 0 only, the checkpoint load forbidden: every rank raises ``match``."""
+    with ExitStack() as stack:
+        for patcher in patchers if rank == 0 else ():
+            stack.enter_context(patcher)
+        stack.enter_context(patch.object(dist_checkpointing, "load", side_effect=AssertionError))
+        stack.enter_context(pytest.raises((OSError, ValueError, RuntimeError), match=match))
+        yield
+
+
+def _rewriting_fc1_state(rewrite):
+    """Have the restores read each gated linear_fc1's decoded extra state through ``rewrite``."""
+    plugin = sys.modules[restore_sharded_modelopt_state.__module__]
+    fetch, decode = plugin._load_extra_state, plugin.safe_load
+
+    def fetch_rewritten(*args, **kwargs):
+        shards, states = fetch(*args, **kwargs)
+        for key in [k for k in states if k.endswith("linear_fc1._extra_state")]:
+            buffer = io.BytesIO()
+            torch.save(rewrite(decode(states[key].detach().cpu().numpy().tobytes())), buffer)
+            states[key] = torch.frombuffer(bytearray(buffer.getvalue()), dtype=torch.uint8)
+        return shards, states
+
+    return patch.object(plugin, "_load_extra_state", fetch_rewritten)
+
+
+def _test_swiglu_weight_quantizer_tp_reshard(
+    tmp_path, config, legacy, compress, lora, save_tp, load_tp, load_pp, rank, size, mbridge=False
+):
+    initialize_for_megatron(tensor_model_parallel_size=save_tp, seed=SEED)
+    # 256 linear_fc1 rows, 128 per TP=2 rank: per input channel, its 512 columns are 4 per row.
+    shape = {
+        "activation_func": "swiglu",
+        "ffn_hidden_size": 128 if config == FP8_PER_INPUT else None,
+    }
+    source = _gpt_model_provider(save_tp, 512, **shape)
+    mtq.quantize(source, copy.deepcopy(config), get_forward(source))
+    if compress:
+        # Only linear_fc1: compressed linear_proj scales can't change TP size.
+        mtq.compress(source, {"compress": {"*": False, "*linear_fc1*": True}})
+    if lora:
+        mtq.enable_quant_lora(source, {"rank": 4})
+        with torch.no_grad():
+            for module in source.modules():
+                if hasattr(module, "lora_B"):
+                    module.lora_B.normal_()
+    # Each per-row state of the whole linear_fc1, as all gate rows, then all up rows.
+    expected = {}
+    for name, state in _swiglu_fc1_row_state(source).items():
+        shards = [torch.empty_like(state) for _ in range(save_tp)]
+        torch.distributed.all_gather(shards, state, group=get_tensor_model_parallel_group())
+        expected[name] = [torch.cat([shard.chunk(2)[i] for shard in shards]) for i in range(2)]
+    # Per-input-channel state has no rows: saving keeps it under its own key.
+    per_row = config != FP8_PER_INPUT
+    assert expected or not per_row
+    if compress and config == mtq.INT4_AWQ_CFG:
+        # A legacy size that splits its scale's per-row entries into blocks can't place its rows.
+        fc1 = next(m.linear_fc1 for m in source.modules() if isinstance(m, _QuantMegatronMLP))
+        rows = fc1.weight.shape[0]
+        numels = {
+            name: buffer.numel() // rows if name.endswith("._scale") else buffer.numel()
+            for name, buffer in fc1.weight_quantizer.named_buffers(prefix="weight_quantizer")
+            if name in _swiglu_row_buffers(fc1)
+        }
+        with pytest.raises(ValueError, match="don't split"):
+            _swiglu_layout(fc1, {"modelopt_swiglu_legacy_numels": numels})
+    # Only a gated linear_fc1 with per-row state saves the SwiGLU layout, when asked, and marks it.
+    fc1s = {name for name, _ in source.named_modules() if name.endswith("mlp.linear_fc1")}
+    assert not _swiglu_marked(source)
+    with _saving_swiglu_rows():
+        assert _swiglu_marked(source) == (fc1s if per_row else set())
+    with nullcontext() if legacy else _saving_swiglu_rows():
+        save_distributed_checkpoint(tmp_path, source)
+        save_sharded_modelopt_state([source], tmp_path)
+    # A weights-only checkpoint: an iteration of a root without a tracker file.
+    weights = tmp_path / "weights" / "iter_0000001"
+    if mbridge:
+        weights.mkdir(parents=True, exist_ok=True)
+        with nullcontext() if legacy else _saving_swiglu_rows():
+            save_distributed_checkpoint(weights, source)
+    torch.distributed.barrier()
+    del source
+    destroy_model_parallel()
+
+    initialize_for_megatron(
+        tensor_model_parallel_size=load_tp, pipeline_model_parallel_size=load_pp, seed=SEED
+    )
+
+    create_target = partial(_gpt_model_provider, load_tp, 512, pp_size=load_pp, **shape)
+
+    target = create_target()
+    tp_rank = get_tensor_model_parallel_rank()
+    layers_per_stage = len(target.decoder.layers)
+    offset = get_pipeline_model_parallel_rank() * layers_per_stage
+    stage = {
+        k
+        for k in expected
+        if offset <= int(re.search(r"layers\.(\d+)", k)[1]) < offset + layers_per_stage
+    }
+    # Loaded again into the same model, which reads the checkpoint's layout again.
+    if mbridge:
+        # Imported here: the module imports Megatron-Bridge, which the other cases don't need.
+        import modelopt.torch.utils.plugins.mbridge as loader
+
+        read_layout = loader.read_megatron_checkpoint_layout
+        forget = loader.forget_megatron_checkpoint_layout
+        load_modelopt_megatron_checkpoint = loader.load_modelopt_megatron_checkpoint
+    for i in range(3 if mbridge else 2):
+        if i:
+            # Changed in place, so the checks see what the next load wrote.
+            with torch.no_grad():
+                for state in _swiglu_fc1_row_state(target, layer_offset=offset).values():
+                    state.mul_(2)
+        if mbridge and i < 2:
+            # The second load, into the converted model, loads its weights only.
+            (target,) = load_modelopt_megatron_checkpoint(
+                [target],
+                str(weights.parent if i else tmp_path),
+                restore_modelopt_state=i == 0,
+            )
+        elif mbridge:
+            # The read before Megatron-Bridge's own load, of the exact checkpoint, into two chunks.
+            (other,) = load_modelopt_megatron_checkpoint([create_target()], str(tmp_path))
+            read_layout([target, other], str(weights))
+            assert all(_fc1_layouts(target) + _fc1_layouts(other))
+            target = load_distributed_checkpoint(weights, target)
+        else:
+            # Into a converted model, the restore only reads the layout: it loads no state.
+            with (
+                patch.object(target, "load_state_dict", side_effect=AssertionError)
+                if i
+                else nullcontext()
+            ):
+                restore_sharded_modelopt_state([target], tmp_path)
+            target = load_distributed_checkpoint(tmp_path, target)
+        states = _swiglu_fc1_row_state(target, layer_offset=offset)
+        assert states.keys() == stage
+        for name, state in states.items():
+            gate, up = expected[name]
+            local = torch.cat([gate.chunk(load_tp)[tp_rank], up.chunk(load_tp)[tp_rank]])
+            assert torch.equal(state, local), name
+    plugin = sys.modules[restore_sharded_modelopt_state.__module__]
+    if mbridge:
+        # Once forgotten, the model saves in its own layout, which a plain Megatron load reads.
+        forget([target, other])
+        held = {k: v.clone() for k, v in _swiglu_fc1_row_state(target, layer_offset=offset).items()}
+        resaved_here = tmp_path / "resaved_here"
+        resaved_here.mkdir(exist_ok=True)
+        save_distributed_checkpoint(resaved_here, target)
+        plain = load_distributed_checkpoint(resaved_here, other)
+        for name, state in _swiglu_fc1_row_state(plain, layer_offset=offset).items():
+            assert torch.equal(state, held[name]), name
+        # A chunk that rejects the checkpoint leaves every chunk's earlier layout (or none).
+        reader = _MegatronParallelLinear.modelopt_read_checkpoint_layout
+        second = set(other.modules())
+        plugin._forget_checkpoint_layout(other)
+        read_layout([target], str(weights))
+
+        def reject_in_second_chunk(module, *args, **kwargs):
+            if module in second:
+                raise RuntimeError("second chunk")
+            return reader(module, *args, **kwargs)
+
+        with (
+            patch.object(
+                _MegatronParallelLinear, "modelopt_read_checkpoint_layout", reject_in_second_chunk
+            ),
+            pytest.raises(RuntimeError, match="second chunk"),
+        ):
+            read_layout([target, other], str(weights))
+        assert all(_fc1_layouts(target)) and not any(_fc1_layouts(other))
+        # A root, not the exact checkpoint the load takes, is rejected before any layout is read.
+        plugin._forget_checkpoint_layout(target)
+        with pytest.raises(ValueError, match="no checkpoint directory"):
+            read_layout([target], str(weights.parent))
+        # Rank 0 seeing the checkpoint differently (iteration, keys, chunks, ModelOpt state) or
+        # failing to read it makes every rank raise before the checkpoint load.
+        load_weights = partial(load_modelopt_megatron_checkpoint, restore_modelopt_state=False)
+        unreadable = patch.object(loader, "_checkpoint_keys", side_effect=OSError("unreadable"))
+        elsewhere = patch.object(
+            loader, "_get_modelopt_checkpoint_path", return_value=str(resaved_here)
+        )
+        no_keys = patch.object(loader, "_checkpoint_keys", return_value=[])
+        no_state = patch.object(loader, "has_modelopt_state", return_value=False)
+        for read, chunks, path, patchers, match in (
+            (read_layout, [target], weights, [unreadable], "unreadable"),
+            (load_weights, [target], weights, [elsewhere], "different checkpoints"),
+            (read_layout, [target], weights, [no_keys], "different checkpoints"),
+            (load_weights, [target, other] if rank else [target], weights, [], "numbers of model"),
+            (load_weights, [target] if rank else [], weights, [], "at least one model chunk"),
+            (load_modelopt_megatron_checkpoint, [target], tmp_path, [no_state], "others don't"),
+        ):
+            with _rank0_fault(rank, patchers, match):
+                read(chunks, str(path))
+        assert not any(_fc1_layouts(target))
+        # A load rejected before its weight load keeps the (other TP size's) layout read before.
+        read_layout([target], str(weights))
+        ratios = _fc1_layouts(target, "_legacy_swiglu_tp_ratios")
+        assert all(ratios)
+        with pytest.raises(RuntimeError, match="no restorable ModelOpt state"):
+            load_modelopt_megatron_checkpoint([target], str(resaved_here))
+        assert _fc1_layouts(target, "_legacy_swiglu_tp_ratios") == ratios
+        # A weight load that fails after the layout read forgets it.
+        with (
+            patch.object(
+                loader, "_load_model_weights_from_checkpoint", side_effect=RuntimeError("load")
+            ),
+            pytest.raises(RuntimeError, match="load"),
+        ):
+            load_weights([target], str(weights))
+        assert not any(_fc1_layouts(target))
+    # Once it forgets the layout it read, a model saves as before: own keys, unmarked.
+    plugin._forget_checkpoint_layout(target)
+    keys = _saved_keys(target)
+    assert {name for name in stage if ".weight_quantizer." in name} <= keys
+    assert not any(re.search(r"linear_fc1\.weight_quantizer\..*_[wv]$", k) for k in keys)
+    assert not _swiglu_marked(target)
+    if legacy and not mbridge and save_tp != load_tp:
+        # A same-TP weights-only checkpoint's layout replaces the other TP size's read before.
+        same_tp = tmp_path / "same_tp"
+        _save(same_tp, target, modelopt_state=False)
+        held = {k: v.clone() for k, v in _swiglu_fc1_row_state(target, layer_offset=offset).items()}
+        restore_sharded_modelopt_state([target], tmp_path)
+        with torch.no_grad():
+            for state in _swiglu_fc1_row_state(target).values():
+                state.zero_()
+        restore_sharded_modelopt_state([target], same_tp)
+        target = load_distributed_checkpoint(same_tp, target)
+        for name, state in _swiglu_fc1_row_state(target, layer_offset=offset).items():
+            assert torch.equal(state, held[name]), name
+        # A save in the read legacy layout writes the model's (rolled) values, which load again.
+        restore_sharded_modelopt_state([target], tmp_path)
+        for state in _swiglu_fc1_row_state(target).values():
+            state.copy_(state.roll(1, 0))
+        held = _swiglu_fc1_row_state(target, layer_offset=offset)
+        # A plan failing on one rank as a restore reads the layout makes every rank raise first.
+        failing = patch.object(
+            _QuantMegatronMLP, "sharded_state_dict", side_effect=RuntimeError("plan")
+        )
+        with _rank0_fault(rank, [failing], "plan"):
+            restore_sharded_modelopt_state([target], tmp_path)
+        pending = tmp_path / "pending"
+        _save(pending, target)
+        reloaded = create_target()
+        restore_sharded_modelopt_state([reloaded], pending)
+        reloaded = load_distributed_checkpoint(pending, reloaded)
+        states = _swiglu_fc1_row_state(reloaded, layer_offset=offset)
+        assert states.keys() == held.keys()
+        for name, state in states.items():
+            assert torch.equal(state, held[name]), name
+
+
+def _test_native_load_of_a_checkpoint_saved_as_before(tmp_path, rank, size):
+    initialize_for_megatron(tensor_model_parallel_size=size, seed=SEED)
+    source = _gpt_model_provider(tp_size=size, hidden_size=512, activation_func="swiglu")
+    mtq.quantize(source, copy.deepcopy(FP8_PC), get_forward(source))
+    # Saved by default as ModelOpt did before Megatron's SwiGLU layout: the same keys, no record.
+    with _saving_like_modelopt_0_48(source):
+        before = _saved_keys(source)
+        save_distributed_checkpoint(tmp_path, source)
+    assert _saved_keys(source) == before
+    assert not _swiglu_marked(source)
+    expected = _swiglu_fc1_row_state(source)
+    # Megatron's own loaders load it at the same TP size into a quantized model, reading no layout.
+    target = _gpt_model_provider(tp_size=size, hidden_size=512, activation_func="swiglu")
+    mtq.quantize(target, copy.deepcopy(FP8_PC), get_forward(target))
+    target = load_distributed_checkpoint(tmp_path, target)
+    states = _swiglu_fc1_row_state(target)
+    assert expected and states.keys() == expected.keys()
+    for name, state in states.items():
+        assert torch.equal(state, expected[name]), name
+
+
+def test_native_load_of_a_checkpoint_saved_as_before(dist_workers_size_2, tmp_path):
+    """A native same-TP load into a quantized model reads a checkpoint saved before this change."""
+    dist_workers_size_2.run(partial(_test_native_load_of_a_checkpoint_saved_as_before, tmp_path))
+
+
+def _test_swiglu_rejected_checkpoints(tmp_path, rank, size):
+    initialize_for_megatron(tensor_model_parallel_size=size, seed=SEED)
+    plugin = sys.modules[restore_sharded_modelopt_state.__module__]
+
+    def quantized(config=None, ffn_hidden_size=None, tp_size=size):
+        model = _gpt_model_provider(
+            tp_size, 512, activation_func="swiglu", ffn_hidden_size=ffn_hidden_size
+        )
+        if config is not None:
+            mtq.quantize(model, copy.deepcopy(config), get_forward(model))
+        return model
+
+    def rejects(match, checkpoint, model=None, *patchers):
+        """Restoring ``checkpoint`` (into a fresh model by default) raises ``match`` everywhere."""
+        with ExitStack() as stack:
+            for patcher in patchers:
+                stack.enter_context(patcher)
+            stack.enter_context(
+                pytest.raises((ValueError, RuntimeError, pickle.UnpicklingError), match=match)
+            )
+            restore_sharded_modelopt_state([quantized() if model is None else model], checkpoint)
+
+    def rewritten(no_shape=False, numels=None, drop=None, per_tensor=False, ranks=(0, 1)):
+        """linear_fc1 states without amax shape, with sizes ``numels``, ``drop``, or per tensor."""
+
+        def rewrite(state):
+            leaves = state["modelopt_quantizer_state"]
+            if no_shape:
+                leaves["weight_quantizer"]["_pytorch_state_metadata"]["buffers"].pop("_amax")
+            if numels is not None:
+                state["modelopt_swiglu_legacy_numels"] = numels
+            leaves.pop(drop, None)
+            if per_tensor:
+                leaf = leaves["weight_quantizer"]
+                leaf["_axis"] = None
+                leaf["_pytorch_state_metadata"]["buffers"]["_amax"]["shape"] = torch.Size([])
+            return state
+
+        return _rewriting_fc1_state(rewrite) if rank in ranks else nullcontext()
+
+    def amax_numel(model, leaf=""):
+        fc1 = next(m.linear_fc1 for m in model.modules() if isinstance(m, _QuantMegatronMLP))
+        return dict(fc1.named_buffers())[f"weight_quantizer.{leaf}_amax"].numel()
+
+    source = quantized(FP8_PC)
+    swiglu, plain = tmp_path / "swiglu", tmp_path / "plain"
+    with _saving_swiglu_rows():
+        _save(swiglu, source)
+    _save(plain, source)
+    # Converted per tensor, its linear_fc1 amax has no rows: its load requests a plain _amax.
+    rejects("without rows", swiglu, quantized(mtq.FP8_DEFAULT_CFG))
+    per_row = quantized(FP8_PC)
+    restore_sharded_modelopt_state([per_row], plain)
+    # Transformer Engine's pickled extra state is skipped, but not with linear_fc1 rows saved.
+    te_state = pickle.dumps({"recipe": SimpleNamespace(), "extra_fp8_variables": {}})
+    with _replacing_extra_state("linear_qkv._extra_state", te_state, {0, 1}):
+        restore_sharded_modelopt_state([per_row], plain)
+    te_fc1 = _replacing_extra_state("linear_fc1._extra_state", te_state, {0, 1})
+    rejects("records the tensor parallelism", plain, per_row, te_fc1)
+    # Undecodable state, or a layout its peers read differently (TP=4), on rank 0 raises on all.
+    corrupt = _replacing_extra_state("linear_fc1._extra_state", b"corrupt bytes", {0})
+    rejects("Weights only load failed", plain, per_row, corrupt)
+    tp4 = {"weight_quantizer._amax": amax_numel(per_row) // 2}
+    rejects("reads differently", plain, per_row, rewritten(numels=tp4, ranks=(0,)))
+    # Or on a replica ModelOpt doesn't read (rank 1), or rebuilds per tensor (rank 0).
+    unread = [
+        patch.object(_MegatronParallelLinear, m, None)
+        for m in ("modelopt_read_checkpoint_layout", "modelopt_check_saved_tensors")
+    ]
+    rejects("reads differently", plain, per_row, *(unread if rank else []))
+    rejects("reads differently", plain, None, rewritten(per_tensor=True, ranks=(0,)))
+    # No recorded shape for a saved leaf (gate and up rows here; legacy below): kept layout.
+    rejects("records no shape", swiglu, per_row, rewritten(no_shape=True))
+    assert all(layout is True for layout in _fc1_layouts(per_row))
+    # Fresh: an unusable size on rank 0, or no buffer for a saved tensor; then a refused retry.
+    zero = {"weight_quantizer._amax": 0}
+    rejects("usable size", plain, None, rewritten(numels=zero, ranks=(0,)))
+    fresh = quantized()
+    rejects("no buffer", plain, fresh, rewritten(no_shape=True))
+    rejects("partly restored", plain, fresh)
+    # Fresh: ModelOpt state rank 0 doesn't see, or reads without its version.
+    exists = plugin.os.path.exists
+    load_common, decode = dist_checkpointing.load_common_state_dict, plugin.safe_load
+
+    def without_version(load):
+        return lambda *a, **kw: {k: v for k, v in load(*a, **kw).items() if k != "modelopt_version"}
+
+    for patchers in (
+        [
+            patch.object(
+                plugin.os.path, "exists", lambda p: "modelopt_state" not in str(p) and exists(p)
+            )
+        ],
+        [
+            patch.object(
+                dist_checkpointing, "load_common_state_dict", without_version(load_common)
+            ),
+            patch.object(plugin, "safe_load", without_version(decode)),
+        ],
+    ):
+        with _rank0_fault(rank, patchers, r"others don't|modelopt_version"):
+            restore_sharded_modelopt_state([quantized()], plain)
+
+    # Sequential leaves saved in mixed layouts (split rows, plain per-tensor) into two per-row
+    # leaves, or whose sizes imply different TP sizes (the first's TP=4): rejected, layout kept.
+    w4a8 = copy.deepcopy(mtq.W4A8_AWQ_BETA_CFG)
+    w4a8["algorithm"] = "max"
+    mixed, own = tmp_path / "mixed", tmp_path / "own"
+    with _saving_swiglu_rows():
+        _save(mixed, quantized(w4a8))
+    weight = next(e for e in w4a8["quant_cfg"] if e.get("quantizer_name") == "*weight_quantizer")
+    weight["cfg"] = [weight["cfg"][0], {**weight["cfg"][1], "axis": 0}]
+    both_rows = quantized(w4a8)
+    _save(own, both_rows)
+    restore_sharded_modelopt_state([both_rows], own)
+    rejects("its load would request", mixed, both_rows)
+    assert all(layout is True for layout in _fc1_layouts(both_rows))
+    tp4 = {"weight_quantizer.0._amax": amax_numel(both_rows, "0.") // 2}
+    rejects("different tensor parallelism sizes", own, both_rows, rewritten(numels=tp4))
+
+    # A square linear_fc1 (TP=1) saves per-row and per-input amax alike: each into the other, with
+    # no readable state, or with a legacy size but no shape, is rejected.
+    torch.distributed.barrier()
+    destroy_model_parallel()
+    initialize_for_megatron(tensor_model_parallel_size=1, seed=SEED)
+    square = {}
+    for config in (FP8_PC, FP8_PER_INPUT):
+        square[id(config)] = tmp_path / f"square_{len(square)}"
+        _save(square[id(config)], quantized(config, ffn_hidden_size=256, tp_size=1))
+    key = "decoder.layers.0.mlp.linear_fc1.weight_quantizer._amax"
+    metadata = [dist_checkpointing.load_tensors_metadata(str(p))[key] for p in square.values()]
+    assert len({meta.global_shape for meta in metadata}) == 1
+    for saved, loaded in ((FP8_PC, FP8_PER_INPUT), (FP8_PER_INPUT, FP8_PC)):
+        target = quantized(loaded, ffn_hidden_size=256, tp_size=1)
+        rejects("along another axis", square[id(saved)], target)
+        no_fc1_state = _replacing_extra_state("linear_fc1._extra_state", None, {0, 1})
+        rejects("records the tensor parallelism or axis", square[id(saved)], target, no_fc1_state)
+    target = quantized(FP8_PER_INPUT, ffn_hidden_size=256, tp_size=1)
+    sized = rewritten(no_shape=True, numels={"weight_quantizer._amax": 512})
+    rejects("records no shape", square[id(FP8_PC)], target, sized)
+    assert not any(_fc1_layouts(target))
+    # Fresh, without the second of two same-shape leaves (one value per half): rejected.
+    two_leaves = copy.deepcopy(FP8_PC)
+    weight = next(
+        e for e in two_leaves["quant_cfg"] if e.get("quantizer_name") == "*weight_quantizer"
+    )
+    weight["cfg"] = [{**weight["cfg"], "axis": 0}, {"num_bits": 8, "axis": 0}]
+    tiny = tmp_path / "tiny"
+    with _saving_swiglu_rows():
+        _save(tiny, quantized(two_leaves, ffn_hidden_size=1, tp_size=1))
+    tiny_model = quantized(ffn_hidden_size=1, tp_size=1)
+    rejects("records no shape", tiny, tiny_model, rewritten(drop="weight_quantizer.1"))
+
+
+def test_swiglu_rejected_checkpoints(dist_workers_size_2, tmp_path):
+    """Checkpoints a gated linear_fc1's rows can't load from are rejected on every rank."""
+    dist_workers_size_2.run(partial(_test_swiglu_rejected_checkpoints, tmp_path))
+
+
+def test_trtllm_nvfp4_scale_has_no_swiglu_rows():
+    """TRT-LLM's NVFP4 scale is flat uint8 in CUTLASS's tile order: it keeps its plain key."""
+    rows = 128
+    assert _has_swiglu_rows(torch.empty(rows * 4, dtype=torch.bfloat16), rows)
+    assert not _has_swiglu_rows(torch.empty(rows * 4, dtype=torch.uint8), rows)
+
+
+@pytest.mark.parametrize(
+    ("config", "legacy", "compress", "lora", "save_tp", "load_tp", "load_pp"),
+    [
+        pytest.param(FP8_PC, False, False, False, 2, 1, 1, id="fp8_per_channel"),
+        pytest.param(FP8_PC, True, False, False, 1, 2, 1, id="fp8_per_channel-legacy-tp1to2"),
+        pytest.param(FP8_PC, True, False, False, 2, 1, 2, id="fp8_per_channel-legacy-tp2to1-pp2"),
+        pytest.param(mtq.INT4_AWQ_CFG, False, True, False, 2, 1, 1, id="int4_awq-compressed"),
+        pytest.param(mtq.INT4_AWQ_CFG, True, True, False, 2, 1, 1, id="int4_awq-compressed-legacy"),
+        pytest.param(FP8_PC, True, False, True, 2, 2, 1, id="fp8_per_channel-lora-legacy"),
+        pytest.param(FP8_PER_INPUT, False, False, False, 2, 2, 1, id="fp8_per_input_channel"),
+    ],
+)
+def test_swiglu_weight_quantizer_tp_reshard(
+    dist_workers_size_2, tmp_path, config, legacy, compress, lora, save_tp, load_tp, load_pp
+):
+    """A gated linear_fc1's per-row weight quantizer state reloads at another TP size."""
+    dist_workers_size_2.run(
+        partial(
+            _test_swiglu_weight_quantizer_tp_reshard,
+            tmp_path,
+            config,
+            legacy,
+            compress,
+            lora,
+            save_tp,
+            load_tp,
+            load_pp,
+        )
+    )
+
+
+def test_swiglu_legacy_checkpoint_through_mbridge(dist_workers_size_2, tmp_path):
+    """ModelOpt's Megatron-Bridge loader loads a legacy TP=2 checkpoint into a TP=1 model, then
+    again weights only, without its modelopt_state or a tracker file; then the read before
+    Megatron-Bridge's own loader loads it; then a load that fails after its read."""
+    pytest.importorskip("megatron.bridge")
+    dist_workers_size_2.run(
+        partial(
+            _test_swiglu_weight_quantizer_tp_reshard,
+            tmp_path,
+            FP8_PC,
+            True,
+            False,
+            False,
+            2,
+            1,
+            1,
+            mbridge=True,
+        )
+    )
+
+
+def _test_peft_lora_on_gated_fc1(tmp_path, rank, size):
+    initialize_for_megatron(tensor_model_parallel_size=size, seed=SEED)
+    lora = {
+        "adapter_type": "lora",
+        "adapter_name": "default",
+        "adapter_cfg": {
+            "*": {"rank": 8, "scale": 1, "enable": False},
+            "*linear_fc1*": {"rank": 8, "scale": 1, "enable": True},
+        },
+    }
+    # Only the LoRA B adapter's weight quantizer, inside linear_fc1, has per-row state.
+    config = copy.deepcopy(FP8_PC)
+    config["quant_cfg"] += [
+        {"quantizer_name": "*lora_a*", "enable": False},
+        {"quantizer_name": "*mlp.linear_fc1.weight_quantizer", "enable": False},
+    ]
+    source = _gpt_model_provider(tp_size=size, hidden_size=512, activation_func="swiglu")
+    mtpeft.update_model(source, lora)
+    with torch.no_grad():
+        for name, param in source.named_parameters():
+            if "lora_b" in name:
+                param.normal_()
+    mtq.quantize(source, config, get_forward(source))
+    expected = {n: b.clone() for n, b in source.named_buffers() if "lora_b" in n and "_amax" in n}
+    assert expected
+    _save(tmp_path, source)
+    target = _gpt_model_provider(tp_size=size, hidden_size=512, activation_func="swiglu")
+    restore_sharded_modelopt_state([target], tmp_path)
+    target = load_distributed_checkpoint(tmp_path, target)
+    buffers = dict(target.named_buffers())
+    for name, buffer in expected.items():
+        assert torch.equal(buffers[name], buffer), name
+
+
+def test_peft_lora_on_gated_fc1(dist_workers_size_2, tmp_path):
+    """A PEFT LoRA adapter's weight quantizer inside a gated linear_fc1 keeps its own layout."""
+    dist_workers_size_2.run(partial(_test_peft_lora_on_gated_fc1, tmp_path))
+
+
+def _test_bridge_lora_on_quantized_gated_fc1(tmp_path, rank, size):
+    # Imported here: only this test needs Megatron-Bridge.
+    from megatron.bridge.peft.lora import LoRA
+
+    initialize_for_megatron(tensor_model_parallel_size=size, seed=SEED)
+    model = _gpt_model_provider(tp_size=size, hidden_size=512, activation_func="swiglu")
+    mtq.quantize(model, copy.deepcopy(FP8_PC), get_forward(model))
+    # Megatron-Bridge's LoRA wraps the quantized linear_fc1 (as `to_wrap`).
+    model = LoRA(target_modules=["linear_fc1"], dim=8)(model, training=True)
+    fc1 = model.decoder.layers[0].mlp.linear_fc1.to_wrap
+    with _saving_swiglu_rows():
+        keys = _saved_keys(model)
+        assert any(k.endswith("layers.0.mlp.linear_fc1.weight_quantizer._amax_w") for k in keys)
+        # ...and its extra state records that layout.
+        assert "modelopt_swiglu_quantizer_state" in quant_module_get_extra_state(fc1)
+    # A legacy checkpoint loads into the wrapped model: its linear_fc1 reads the layout.
+    legacy = tmp_path / "legacy"
+    with _saving_like_modelopt_0_48(model):
+        _save(legacy, model)
+    restore_sharded_modelopt_state([model], legacy)
+    # Checked as loaded: the wrapper's load_state_dict doesn't map its state back to `to_wrap`.
+    loaded = dist_checkpointing.load(model.sharded_state_dict(prefix=""), str(legacy))
+    amax = fc1.weight_quantizer._amax
+    saved = loaded["decoder.layers.0.mlp.linear_fc1.weight_quantizer._amax"]
+    assert torch.equal(saved.view_as(amax).cpu(), amax.cpu())
+
+
+def test_bridge_lora_on_quantized_gated_fc1(dist_workers_size_2, tmp_path):
+    """A gated linear_fc1 wrapped by Megatron-Bridge's LoRA saves its per-row state, and loads a
+    legacy checkpoint's."""
+    pytest.importorskip("megatron.bridge")
+    dist_workers_size_2.run(partial(_test_bridge_lora_on_quantized_gated_fc1, tmp_path))
 
 
 def _test_ggml_payload_sharded_state_dict(tmp_path, preparation, grouped, hidden_size, rank, size):
