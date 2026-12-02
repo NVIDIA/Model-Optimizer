@@ -26,7 +26,7 @@ from modelopt.torch.utils.network import ModelLike
 
 from .loss_balancers import DistillationLossBalancer
 
-__all__ = ["ExportStudentConfig", "KDLossConfig", "LayerwiseKDConfig"]
+__all__ = ["BypassConfig", "ExportStudentConfig", "KDLossConfig", "LayerwiseKDConfig"]
 
 Criterion: TypeAlias = Loss | dict[tuple[str, str], Loss]
 

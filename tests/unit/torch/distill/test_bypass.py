@@ -21,6 +21,7 @@ from contextlib import nullcontext
 import pytest
 import torch
 
+from modelopt.torch.distill import BypassConfig
 from modelopt.torch.distill._bypass_capture import (
     _MSE_CHUNK_ELEMENTS,
     BypassUnit,
@@ -28,7 +29,7 @@ from modelopt.torch.distill._bypass_capture import (
     mse_statistics,
     validate_unit_ownership,
 )
-from modelopt.torch.distill.config import BypassConfig
+from modelopt.torch.distill._bypass_optimizer import Lion, learning_rate
 from modelopt.torch.quantization.nn import TensorQuantizer
 
 
@@ -222,3 +223,21 @@ def test_capture_boundary_ownership_is_checked_before_replay(sharing):
         tuple((name, id(value)) for name, value in student.named_parameters(remove_duplicate=False))
         == before
     )
+
+
+def test_lion_conflicting_gradients_and_effective_schedule():
+    parameter = torch.nn.Parameter(torch.tensor([1.0, -1.0]))
+    optimizer = Lion([parameter], lr=0.001)
+    parameter.grad = torch.tensor([2.0, -4.0])
+    optimizer.step()
+    torch.testing.assert_close(parameter, torch.tensor([0.999, -0.999]))
+    torch.testing.assert_close(optimizer.state[parameter]["exp_avg"], torch.tensor([0.02, -0.04]))
+    parameter.grad = torch.tensor([-0.1, 0.1])
+    optimizer.step()
+    torch.testing.assert_close(parameter, torch.tensor([0.998, -0.998]))
+    torch.testing.assert_close(
+        optimizer.state[parameter]["exp_avg"], torch.tensor([0.0188, -0.0386])
+    )
+    config = BypassConfig(num_steps=23, max_lr=0.001, warmup_fraction=0.1)
+    for step, expected in {1: 0.001 / 3, 2: 0.002 / 3, 3: 0.001, 13: 0.0005, 23: 0.0}.items():
+        assert learning_rate(config, step) == pytest.approx(expected, abs=1e-12)
