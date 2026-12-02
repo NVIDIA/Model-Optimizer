@@ -117,6 +117,62 @@ def test_quantize_graph_attention(build):
     torch.testing.assert_close(graph_module(example), model(example))
 
 
+class _TrainOnlyCodeBlock(torch.nn.Module):
+    """A residual block with train-only code: an auxiliary head and in-place dropout."""
+
+    def __init__(self, momentum=0.1):
+        super().__init__()
+        self.conv1 = torch.nn.Conv2d(16, 16, 3, padding=1)
+        self.bn = torch.nn.BatchNorm2d(16, momentum=momentum)
+        self.conv2 = torch.nn.Conv2d(16, 16, 3, padding=1)
+        self.drop = torch.nn.Dropout(0.5, inplace=True)
+        self.aux = torch.nn.Conv2d(16, 4, 1)
+
+    def forward(self, x):
+        y = torch.relu(self.bn(self.conv1(x)) + x)
+        out = self.drop(self.conv2(y))
+        return (out, self.aux(y)) if self.training else out
+
+
+def test_quantize_graph_trains_train_only_code():
+    model = _TrainOnlyCodeBlock()
+    example = torch.randn(4, 16, 8, 8)
+    graph_module = mtq.quantize_graph(
+        model,
+        mtq.INT8_DEFAULT_CFG,
+        (example,),
+        lambda m: m(example),
+        dynamic_batch=True,
+        log_level="WARNING",
+    )
+    eval_quantizers = {n.target for n in graph_module.graph.nodes if "quantizer" in str(n.target)}
+    assert "conv2.input_quantizer" in eval_quantizers
+
+    graph_module.train()
+    train_quantizers = {n.target for n in graph_module.graph.nodes if "quantizer" in str(n.target)}
+    assert train_quantizers == eval_quantizers
+    out, aux = graph_module(example)
+    assert (out == 0).float().mean() == pytest.approx(0.5, abs=0.1)  # in-place dropout
+    aux.sum().backward()
+    assert all(param.grad is not None for param in model.aux.parameters())
+
+    graph_module.eval()
+    torch.testing.assert_close(graph_module(example), model.eval()(example), rtol=0.1, atol=0.1)
+
+
+def test_quantize_graph_refuses_train_mode_it_cannot_export():
+    # A cumulative moving average divides by its counter, which export cannot trace in train mode.
+    model = _TrainOnlyCodeBlock(momentum=None).eval()
+    example = torch.randn(4, 16, 8, 8)
+    graph_module = mtq.quantize_graph(
+        model, mtq.INT8_DEFAULT_CFG, (example,), lambda m: m(example), log_level="WARNING"
+    )
+    with pytest.raises(NotImplementedError, match="could not be exported in train mode"):
+        graph_module.train()
+    assert not graph_module.training
+    graph_module(example)
+
+
 def test_quantize_graph_qat_save_restore():
     model, example = build_se_residual_model()
     example = example.repeat(2, 1, 1, 1)
