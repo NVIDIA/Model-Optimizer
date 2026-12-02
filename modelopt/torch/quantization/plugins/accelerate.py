@@ -73,15 +73,9 @@ def _offloaded_tensor_backings(module):
     """Inspect retained backings and publication slots for meta or resident registrations."""
     backings, slots = {}, {}
     for owner in module.modules():
-        hooks = [getattr(owner, "_hf_hook", None)]
-        while hooks:
-            hook = hooks.pop()
-            if isinstance(hook, SequentialHook):
-                hooks.extend(reversed(hook.hooks))
-                continue
-            hook = _get_offload_hook(hook, include_suspended=True)
-            if hook is None:
-                continue
+        for hook in _iter_accelerate_offload_hooks(
+            getattr(owner, "_hf_hook", None), include_suspended=True
+        ):
             weights_map, prefix = _weights_map_and_prefix(hook)
             resident = None
             # Writeback publishes the complete state_dict, including resident descendants.
