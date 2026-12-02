@@ -269,6 +269,7 @@ def test_packed_staging_rolls_back_all_modules(monkeypatch, failure):
             pre_scale,
         )
         assert not hasattr(q, "_native_weight_meta")
+        assert not hasattr(q, "_native_tp_staged")
 
 
 @pytest.mark.parametrize("policy", ["uncalibrated", "scale_only", "constant", "dynamic"])
@@ -417,9 +418,10 @@ def test_compressed_staging_preserves_public_save_restore(tmp_path, mixed):
     torch.testing.assert_close(model(inputs), expected, rtol=0, atol=0)
     codes = model[0].weight_quantizer._native_weight_codes.clone()
     quantizer = model[0].weight_quantizer
-    pin_native_weight(
-        quantizer, get_pinned_native_weight(quantizer, model[0].weight), model[0].weight
-    )
+    native = get_pinned_native_weight(quantizer, model[0].weight)
+    # The documented recalibration flow clears the pin before re-pinning it.
+    del quantizer._native_weight_meta
+    pin_native_weight(quantizer, native, model[0].weight)
     path = tmp_path / "compressed-staged.pt"
     mto.save(model, path)
     restored = mto.restore(

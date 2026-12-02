@@ -225,9 +225,7 @@ def update_compress_metadata(model: nn.Module, config: CompressConfig, metadata:
         for name, module in model.named_modules()
         if isinstance(module, RealQuantLinear)
         and not isinstance(module.weight, QTensorWrapper)
-        and (getattr(module.weight_quantizer, "_native_weight_meta", None) or {}).get(
-            "native_scale_buffers"
-        )
+        and getattr(module.weight_quantizer, "_native_tp_staged", False)
     }
 
 

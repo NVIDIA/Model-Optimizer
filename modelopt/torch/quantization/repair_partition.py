@@ -143,8 +143,6 @@ def _pinned_native_fields(quantizer, view, fields, source):
     staged = copy.copy(quantizer)
     staged._buffers = dict(quantizer._buffers)
     pin_native_weight(staged, native, source)
-    if meta.get("native_scale_buffers"):
-        staged._native_weight_meta["native_scale_buffers"] = True
     fields.update(
         {
             name: value
@@ -321,7 +319,13 @@ def prepare_packed_weights_for_tp(model):
             raise ValueError("One native quantizer cannot own multiple physical packed weights.")
         candidates.append((name, module, quantizer, native, key))
     metadata, journal, masters, representations = {}, [], {}, {}
-    names = ("_fake_quant", "_enable_pre_quant_scale", "_rotate", "_native_weight_meta")
+    names = (
+        "_fake_quant",
+        "_enable_pre_quant_scale",
+        "_rotate",
+        "_native_weight_meta",
+        "_native_tp_staged",
+    )
     try:
         for name, module, quantizer, native, key in candidates:
             scale = quantizer._scale
@@ -363,7 +367,8 @@ def prepare_packed_weights_for_tp(model):
                 quantizer._enable_pre_quant_scale = False
                 quantizer.disable_rotate()
                 pin_native_weight(quantizer, native, master)
-                quantizer._native_weight_meta["native_scale_buffers"] = True
+                # The weight is now a logical master, independently of later pin refreshes.
+                quantizer._native_tp_staged = True
                 masters[key] = torch.nn.Parameter(master, requires_grad=False)
             metadata[name] = dict(representations[key])
             metadata[name]["real_quant_gemm"] = getattr(module, "_use_real_quant_gemm", None)
