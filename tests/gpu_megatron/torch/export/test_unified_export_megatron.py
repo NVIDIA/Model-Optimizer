@@ -33,7 +33,7 @@ from _test_utils.torch.export.unified_checkpoint import (
     load_safetensors_dir,
 )
 from _test_utils.torch.megatron.models import get_mcore_gpt_model, get_mcore_hybrid_model
-from _test_utils.torch.megatron.utils import get_forward
+from _test_utils.torch.megatron.utils import get_forward, initialize_for_megatron
 from _test_utils.torch.transformers_models import (
     create_tiny_deepseek_v3_dir,
     create_tiny_glm5_next_dir,
@@ -494,6 +494,14 @@ def _test_export_rejects_weight_only_awq(model_dir, tmp_path, rank, size):
             model, model_dir, dtype=torch.bfloat16, export_dir=str(tmp_path / "export")
         )
 
+    # Direct state access refuses before caching anything, so a retry refuses again.
+    exporter = GPTModelExporter(model, model_dir)
+    for _ in range(2):
+        with pytest.raises(NotImplementedError, match="pre_quant_scale"):
+            exporter.state_dict
+        with pytest.raises(NotImplementedError, match="pre_quant_scale"):
+            exporter.layer_state_dicts
+
     # Resmoothing keeps a disabled scale, which FP4 format resolution would still read as AWQ.
     for module in model.modules():
         if getattr(getattr(module, "input_quantizer", None), "pre_quant_scale", None) is not None:
@@ -509,9 +517,8 @@ def _test_export_rejects_weight_only_awq(model_dir, tmp_path, rank, size):
         model, [("eagle", {"eagle_architecture_config": deepcopy(default_eagle_config)})]
     )
     exporter = GPTModelExporter(model, model_dir, export_extra_modules=True)
-    exporter._reject_pre_quant_scale(draft=True)
-    with pytest.raises(NotImplementedError, match="pre_quant_scale"):
-        exporter._reject_pre_quant_scale(draft=False)
+    assert not exporter._has_pre_quant_scale(draft=True)
+    assert exporter._has_pre_quant_scale(draft=False)
 
 
 def test_export_rejects_weight_only_awq(dist_workers_size_1, tmp_path):
@@ -543,6 +550,54 @@ def test_export_pp2_rejects_pre_quant_scale_on_one_stage(dist_workers_size_2, tm
     model_dir = create_tiny_llama_dir(tmp_path, hidden_size=128, intermediate_size=256)
     dist_workers_size_2.run(
         partial(_test_export_pp2_rejects_pre_quant_scale_on_one_stage, model_dir, tmp_path)
+    )
+
+
+def _test_direct_state_ep2_rejects_pre_quant_scale_on_one_rank(model_dir, rank, size):
+    config = transformers.AutoConfig.from_pretrained(model_dir)
+    initialize_for_megatron(expert_model_parallel_size=size)
+    model = get_mcore_hybrid_model(
+        expert_model_parallel_size=size,
+        num_layers=config.num_hidden_layers,
+        hybrid_layer_pattern=config.hybrid_override_pattern,
+        hidden_size=config.hidden_size,
+        num_attention_heads=config.num_attention_heads,
+        num_query_groups=config.num_key_value_heads,
+        ffn_hidden_size=config.intermediate_size,
+        max_sequence_length=config.max_position_embeddings,
+        vocab_size=config.vocab_size,
+        mamba_state_dim=config.ssm_state_size,
+        mamba_num_heads=config.mamba_num_heads,
+        mamba_head_dim=config.mamba_head_dim,
+        mamba_num_groups=config.n_groups,
+        num_moe_experts=config.n_routed_experts,
+        moe_ffn_hidden_size=config.moe_intermediate_size,
+        moe_shared_expert_intermediate_size=config.moe_shared_expert_intermediate_size,
+        moe_grouped_gemm=True,
+        normalization="RMSNorm",
+        transformer_impl="transformer_engine",
+    ).cuda()
+    model = mtq.quantize(model, {**mtq.FP8_DEFAULT_CFG, "algorithm": "max"})
+    if rank == 0:
+        experts = next(m for m in model.modules() if hasattr(m, "num_gemms"))
+        experts.input_quantizer.pre_quant_scale = torch.ones(1, device="cuda")
+    exporter = GPTModelExporter(model, model_dir)
+    # A rank-local refusal in the expert loop would leave the peer in the expert gather; make
+    # reaching that gather fail instead of hang.
+    with (
+        patch.object(
+            uem, "gather_state_dicts", side_effect=AssertionError("entered expert gather")
+        ),
+        pytest.raises(NotImplementedError, match="pre_quant_scale"),
+    ):
+        exporter.state_dict
+
+
+def test_direct_state_ep2_rejects_pre_quant_scale_on_one_rank(dist_workers_size_2, tmp_path):
+    """Direct state access agrees with its expert-parallel peers before the grouped-expert gather."""
+    model_dir = create_tiny_nemotron_h_dir(tmp_path)
+    dist_workers_size_2.run(
+        partial(_test_direct_state_ep2_rejects_pre_quant_scale_on_one_rank, model_dir)
     )
 
 

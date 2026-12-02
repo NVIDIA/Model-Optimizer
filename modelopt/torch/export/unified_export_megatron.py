@@ -307,7 +307,8 @@ class GPTModelExporter:
         save_directory: str | os.PathLike,
     ):
         """Save a EAGLE or Medusa checkpoints which can be deployed by vLLM and TensorRT-LLM."""
-        self._reject_pre_quant_scale(draft=True)
+        if self._any_rank(self._has_pre_quant_scale(draft=True)):
+            raise NotImplementedError(_PRE_QUANT_SCALE_UNSUPPORTED)
         # We use the last PP rank to write the config because
         # medusa_heads and eagle_module only exist in the last stage.
         pp_rank = get_pipeline_model_parallel_rank()
@@ -387,7 +388,9 @@ class GPTModelExporter:
                 "Exporting quantized MTP e_proj / h_proj is not supported; "
                 "disable quantization of the MTP layer (e.g. '*mtp*')."
             )
-        self._reject_pre_quant_scale(draft=False)
+        # Pipeline stages hold different layers, so agree before any rank raises.
+        if self._any_rank(self._has_pre_quant_scale(draft=False)):
+            raise NotImplementedError(_PRE_QUANT_SCALE_UNSUPPORTED)
         # One layer-shard writer per pipeline stage: other TP / DP / EP ranks hold the same layers
         # (EP>1 ranks hold no gathered experts at all), and writing them too would race on the same
         # files. Unlike is_writer_rank (one global writer of save_directory metadata), this has no
@@ -643,12 +646,27 @@ class GPTModelExporter:
     @property
     def extra_state_dict(self):
         if len(self._state_dict) == 0:
+            # Before caching anything. Drafts sit on the last stage and gather nothing.
+            if self._has_pre_quant_scale(draft=True):
+                raise NotImplementedError(_PRE_QUANT_SCALE_UNSUPPORTED)
             self._get_medusa_heads_state_dict()
             self._get_eagle_module_state_dict()
         return self._state_dict
 
     def _get_state_dict(self):
         model = self.model
+
+        # Before caching anything. Grouped experts are gathered over the EP group below, so agree
+        # there; nothing else in this build is collective.
+        found = self._has_pre_quant_scale(draft=False)
+        if torch.distributed.is_initialized() and get_expert_model_parallel_world_size() > 1:
+            flag = torch.tensor([int(found)], device=torch.cuda.current_device())
+            torch.distributed.all_reduce(
+                flag, op=torch.distributed.ReduceOp.MAX, group=get_expert_model_parallel_group()
+            )
+            found = bool(flag.item())
+        if found:
+            raise NotImplementedError(_PRE_QUANT_SCALE_UNSUPPORTED)
 
         # Embedding. MCore also builds `embedding` on the MTP stage, so gating on hasattr
         # alone would emit a second, orphaned copy of the vocab embedding when PP > 1.
@@ -1312,9 +1330,6 @@ class GPTModelExporter:
         Returns:
             Tuple: state_dict, quantization format, and block_size of the module.
         """
-        # Rank-local; save_pretrained already refused this on every rank.
-        if self._drops_pre_quant_scale(module):
-            raise NotImplementedError(_PRE_QUANT_SCALE_UNSUPPORTED)
         name_to_value = {}
         qformat: str = self._get_quantization_format(module)
         if qformat is None and "norm" not in prefix:
@@ -1366,25 +1381,23 @@ class GPTModelExporter:
         (after resmoothing) counts too: format resolution still reads its FP4 layers as AWQ.
         """
         # Every quantizer in the subtree, not just ``input_quantizer``: grouped and fused modules
-        # name theirs differently. Non-Module stand-ins hold no quantizer tree to scan.
-        return isinstance(module, torch.nn.Module) and any(
+        # name theirs differently.
+        return any(
             isinstance(m, TensorQuantizer) and hasattr(m, "_pre_quant_scale")
             for m in module.modules()
         )
 
-    def _reject_pre_quant_scale(self, draft: bool):
-        """Raise on every rank if a module this export writes holds a pre_quant_scale.
+    def _has_pre_quant_scale(self, draft: bool) -> bool:
+        """Whether this rank's modules that the export writes hold a pre_quant_scale.
 
-        ``draft`` selects the EAGLE / Medusa modules (written by ``save_pretrained_extra_modules``)
-        rather than the base model. Pipeline stages hold different layers, so agree first.
+        ``draft`` selects the EAGLE / Medusa modules (``save_pretrained_extra_modules``) rather
+        than the base model (``save_pretrained``); neither export writes the other.
         """
-        roots = [
-            module
+        return any(
+            self._drops_pre_quant_scale(module)
             for name, module in self.model.named_children()
             if (name in ("eagle_module", "medusa_heads")) == draft
-        ]
-        if self._any_rank(any(self._drops_pre_quant_scale(module) for module in roots)):
-            raise NotImplementedError(_PRE_QUANT_SCALE_UNSUPPORTED)
+        )
 
     def _any_rank_uses_iq_quantization(self) -> bool:
         """Whether any rank's local stage holds a GGML layer.
