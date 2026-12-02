@@ -25,7 +25,7 @@ from torch.distributed.tensor.placement_types import _StridedShard
 
 from .ggml.common import _pin_shapes, _rotation_block, check_pin_blocks
 from .ggml.registry import GGML_FORMAT_REGISTRY
-from .nn import QuantModule, TensorQuantizer
+from .nn import TensorQuantizer
 from .qtensor import FP8QTensor, NVFP4QTensor, QTensorWrapper
 from .qtensor.nvfp4_tensor import cutlass_fp4_scale_to_modelopt_fp4_scale
 from .utils.native_weight import (
@@ -278,6 +278,13 @@ def prepare_packed_weights_for_tp(model, *, synchronize=None):
     Atomic rollback retains the original packed parameters until all layers succeed;
     peak staging storage includes those payloads, new masters/pins and decoder scratch.
     Megatron distributed checkpointing does not support staged packed weights.
+
+    Args:
+        model: Model whose packed weights are staged in place.
+        synchronize: Optional agreement callback. Every rank calls it exactly once, with
+            ``None`` after local success or a ``"Type: message"`` string after a local
+            failure. It must raise when any peer reported an error; that raise rolls back
+            this rank's staging, so all ranks either keep or discard it together.
     """
     journal = []
     names = (
@@ -403,22 +410,6 @@ def _stage_packed_weights(model, journal, names):
         if hasattr(module, "_use_real_quant_gemm"):
             module._use_real_quant_gemm = False
     return metadata
-
-
-def quantized_weight_bindings(module):
-    """Name each physical weight and the quantizers that follow its ownership."""
-    if not isinstance(module, QuantModule):
-        return ()
-    if hasattr(module, "_first_proj_weight_quantizers_attr"):
-        return (
-            (
-                module._first_proj_attr,
-                module._first_proj_weight_quantizers_attr,
-                module._first_proj_input_quantizer_attr,
-            ),
-            ("down_proj", "down_proj_weight_quantizers", "down_proj_input_quantizer"),
-        )
-    return (("weight", "weight_quantizer", "input_quantizer"),)
 
 
 def native_tp_weight_view(name, shape, placement, mesh, *, allow_expert_axis=False):
@@ -653,6 +644,8 @@ def activation_partition(quantizer, view):
     """Align row-parallel input fields; legacy flattened blocks require original geometry."""
     if view.dim != 1 or view.size == 1:
         return {}
+    if not isinstance(quantizer, TensorQuantizer):
+        raise ValueError("Composite TP inputs require an explicit physical-view adapter.")
     blocks = _activation_blocks(quantizer)
     original_shape = getattr(quantizer, "_original_shape", ())
     if not original_shape and any(

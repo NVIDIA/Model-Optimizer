@@ -30,7 +30,7 @@ from modelopt.torch.quantization import repair_partition
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY, IQ_FORMAT_REGISTRY
 from modelopt.torch.quantization.ggml.common import pin_packed_weight
-from modelopt.torch.quantization.nn import TensorQuantizer
+from modelopt.torch.quantization.nn import SequentialQuantizer, TensorQuantizer
 from modelopt.torch.quantization.qtensor import FP8QTensor, NVFP4QTensor, QTensorWrapper
 from modelopt.torch.quantization.repair_partition import (
     NativeWeightPartition,
@@ -547,9 +547,14 @@ def test_native_partition_preflight_uses_only_metadata(format_name, dim, failure
     source = native.dequantize(
         scale=scale, double_scale=double_scale, block_sizes=quantizer.block_sizes
     )
+    view = NativeWeightPartition((8, 32), dim, 1, 2)
+    if not dynamic and failure is None:
+        # Before pinning, only a packed weight that staging will pin may omit thresholds.
+        with pytest.raises(ValueError, match="calibrated thresholds"):
+            validate_native_weight_partition(quantizer, view)
+        validate_native_weight_partition(quantizer, view, packed=True)
     pin_native_weight(quantizer, native, source)
     quantizer.to("meta")
-    view = NativeWeightPartition((8, 32), dim, 1, 2)
     supported = not dynamic or (format_name == "fp8" and dim == 0)
     if supported:
         validate_native_weight_partition(quantizer, view)
@@ -716,6 +721,8 @@ def test_rowwise_ambiguous_or_nonlocal_reductions():
     q = TensorQuantizer(QuantizerAttributeConfig(block_sizes={1: 4}))
     with pytest.raises(ValueError):
         activation_partition(q, view)
+    with pytest.raises(ValueError):
+        activation_partition(SequentialQuantizer(TensorQuantizer(), TensorQuantizer()), view)
 
 
 def test_rowwise_flattened_singleton_blocks_follow_physical_indices():
