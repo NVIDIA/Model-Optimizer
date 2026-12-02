@@ -1145,34 +1145,62 @@ def test_unified_export_megatron_pp2_quant_config_spans_stages(
     )
 
 
-@pytest.mark.parametrize("first_expert_enabled", [True, False])
-def test_export_format_scan_follows_packing(first_expert_enabled):
-    """The preflight resolves grouped experts as packing does, and skips a tied output layer."""
+def _quantizer(num_bits, block_sizes, scale_bits=None):
+    if scale_bits is not None:
+        block_sizes = {**block_sizes, "type": "dynamic", "scale_bits": scale_bits}
+    return TensorQuantizer(QuantizerAttributeConfig(num_bits=num_bits, block_sizes=block_sizes))
 
-    def quantizer(num_bits, block_size, scale_bits=None):
-        block_sizes = {-1: block_size}
-        if scale_bits is not None:
-            block_sizes.update(type="dynamic", scale_bits=scale_bits)
-        return TensorQuantizer(QuantizerAttributeConfig(num_bits=num_bits, block_sizes=block_sizes))
 
-    first_expert = quantizer((2, 1), 16, (4, 3))
-    if not first_expert_enabled:
-        first_expert.disable()
-    experts = torch.nn.Linear(128, 2, bias=False)
-    experts.weight_quantizer = GroupedQuantizer(first_expert, quantizer(4, 128))
-    output_layer = torch.nn.Linear(128, 2, bias=False)
-    output_layer.weight_quantizer = quantizer((4, 3), 32, (8, 0))
+_W4A16_NVFP4 = ((2, 1), {-1: 16}, (4, 3))
+_INT4 = (4, {-1: 128})
+_FP8_2D = ((4, 3), {-1: 128, -2: 128})
+
+
+@pytest.mark.parametrize(
+    ("experts", "mixed"),
+    [((_W4A16_NVFP4, _W4A16_NVFP4), False), ((_W4A16_NVFP4, _INT4), True), ((None, _INT4), True)],
+)
+def test_export_format_scan_follows_packing(experts, mixed):
+    """The preflight sees the weights as packing does.
+
+    It resolves each grouped expert through its own weight and quantizer, skips a tied output
+    layer, and checks only the projections whose rows packing splits.
+    """
+
+    def linear(quantizer_args):
+        module = torch.nn.Linear(128, 128, bias=False)
+        module.weight_quantizer = _quantizer(*quantizer_args)
+        return module
+
+    # TEGroupedLinear's layout: numbered expert weights and no ``weight``.
+    grouped = torch.nn.Module()
+    grouped.num_gemms = len(experts)
+    for i, expert in enumerate(experts):
+        grouped.register_parameter(f"weight{i}", torch.nn.Parameter(torch.randn(128, 128)))
+    grouped.weight_quantizer = GroupedQuantizer(
+        *(_quantizer(*e) if e else _quantizer(*_INT4) for e in experts)
+    )
+    if experts[0] is None:
+        grouped.weight_quantizer[0].disable()
+
     exporter = object.__new__(GPTModelExporter)
     exporter.model = torch.nn.Module()
-    exporter.model.decoder = torch.nn.Sequential(experts)
-    exporter.model.output_layer = output_layer
+    exporter.model.decoder = torch.nn.ModuleDict(
+        {
+            "experts": grouped,
+            # GatedDeltaNet's in_proj is split by rows, Mamba's isn't.
+            "self_attention": torch.nn.ModuleDict({"in_proj": linear(_FP8_2D)}),
+            "mixer": torch.nn.ModuleDict({"in_proj": linear(_FP8_2D)}),
+        }
+    )
+    exporter.model.output_layer = linear(((4, 3), {-1: 32}, (8, 0)))
     exporter.model.share_embeddings_and_output_weights = True
 
     formats, unpackable = exporter._local_quantization_formats()
-    assert "int4_awq" in formats
+    assert formats.count("w4a16_nvfp4") + formats.count("int4_awq") == sum(map(bool, experts))
     assert "mxfp8" not in formats
-    # Packing records one format for all of a module's experts.
-    assert unpackable
+    assert len(unpackable) == 1 + mixed
+    assert not hasattr(grouped, "weight")
 
 
 def test_qkv_slicing_records_hf_excludes_for_unquantized_fused_qkv():

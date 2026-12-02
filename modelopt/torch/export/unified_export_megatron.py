@@ -1473,16 +1473,22 @@ class GPTModelExporter:
                     continue
                 formats += module_formats
                 proj = name.rsplit(".", 1)[-1]
+                # Packing splits these weights' rows: QKV, gate / up, GatedDeltaNet / KDA in_proj.
+                row_sliced = (
+                    proj == "linear_qkv"
+                    or (gated and proj == "linear_fc1")
+                    or name.endswith("self_attention.in_proj")
+                )
                 # Grouped-expert packing records one format and block size for all experts.
                 if len({(f, b) for f, b, _ in layouts}) > 1:
                     unpackable.append(
                         f"{proj} experts in mixed formats {[f for f, _, _ in layouts]}"
                     )
-                # Row slicing (QKV, gate / up) can't split 2-D block scales, nor QKV per-channel ones.
+                # Row slicing can't split 2-D block scales, nor _qkv_slicing per-channel ones.
                 for fmt, _, quantizer in layouts:
                     if fmt == QUANTIZATION_NONE:
                         continue
-                    if (proj == "linear_qkv" or (gated and proj == "linear_fc1")) and any(
+                    if row_sliced and any(
                         isinstance(dim, int) and dim not in (-1, 1)
                         for dim in getattr(quantizer, "block_sizes", None) or {}
                     ):
@@ -1498,20 +1504,27 @@ class GPTModelExporter:
     def _weight_layouts(self, module: torch.nn.Module) -> list[tuple[str | None, int, Any]]:
         """Return the (format, block size, quantizer) each of ``module``'s weights is packed with.
 
-        Grouped experts are resolved as _grouped_mlp_slicing packs them, one quantizer at a time.
+        Grouped experts are resolved as _grouped_mlp_slicing packs them: each expert's weight and
+        quantizer bound in turn.
         """
         grouped = getattr(module, "weight_quantizer", None)
         if not isinstance(grouped, GroupedQuantizer):
             fmt = self._get_quantization_format(module)
             return [(fmt, get_weight_block_size(module), grouped)]
+        has_weight, weight = hasattr(module, "weight"), getattr(module, "weight", None)
         layouts = []
         try:
-            for quantizer in grouped:
-                module.weight_quantizer = quantizer
+            for i in range(getattr(module, "num_gemms", len(grouped))):
+                module.weight = getattr(module, f"weight{i}")
+                module.weight_quantizer = quantizer = grouped[min(i, len(grouped) - 1)]
                 fmt = self._get_quantization_format(module)
                 layouts.append((fmt, get_weight_block_size(module), quantizer))
         finally:
             module.weight_quantizer = grouped
+            if has_weight:
+                module.weight = weight
+            elif hasattr(module, "weight"):
+                delattr(module, "weight")
         return layouts
 
     def _get_weight_scales(self, quantized_state: dict[str, Any], qformat: str):
