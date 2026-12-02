@@ -515,8 +515,8 @@ def _test_export_rejects_weight_only_awq(model_dir, tmp_path, rank, size):
         model, [("eagle", {"eagle_architecture_config": deepcopy(default_eagle_config)})]
     )
     exporter = GPTModelExporter(model, model_dir, export_extra_modules=True)
-    assert not exporter._has_pre_quant_scale(draft=True)
-    assert exporter._has_pre_quant_scale(draft=False)
+    assert not exporter._has_pre_quant_scale(exporter._export_roots(draft=True))
+    assert exporter._has_pre_quant_scale(exporter._export_roots(draft=False))
 
 
 def test_export_rejects_weight_only_awq(dist_workers_size_1, tmp_path):
@@ -551,24 +551,96 @@ def test_export_pp2_rejects_pre_quant_scale_on_one_stage(dist_workers_size_2, tm
     )
 
 
-@pytest.mark.parametrize(("num_bits", "refused"), [((2, 1), True), ((4, 3), False)])
-def test_retained_pre_quant_scale_refused_only_for_fp4(num_bits, refused):
-    """Resmoothing keeps a disabled scale; FP4 format resolution still reads that layer as AWQ."""
-    linear = torch.nn.Linear(32, 16, bias=False)
-    linear.weight_quantizer = TensorQuantizer(
-        QuantizerAttributeConfig(
-            num_bits=num_bits,
-            block_sizes={-1: 16, "type": "dynamic", "scale_bits": (4, 3)}
-            if num_bits == (2, 1)
-            else None,
-        )
-    )
+_GGML_QFORMAT = GGML_FORMAT_NAMES[0]
+
+
+@pytest.mark.parametrize(
+    ("weight_cfg", "refused"),
+    [
+        pytest.param(
+            {"num_bits": (2, 1), "block_sizes": {-1: 16, "type": "dynamic", "scale_bits": (4, 3)}},
+            True,
+            id="fp4",
+        ),
+        pytest.param({"num_bits": (4, 3)}, False, id="fp8"),
+        pytest.param(
+            {
+                "num_bits": _GGML_QFORMAT,
+                "block_sizes": {-1: getattr(ggml, f"{_GGML_QFORMAT.upper()}_BLOCK_SIZE")},
+                "backend": "ggml",
+            },
+            True,
+            id="ggml",
+        ),
+    ],
+)
+def test_retained_pre_quant_scale_refused_where_format_reads_it(weight_cfg, refused):
+    """Resmoothing keeps a disabled scale, which FP4 resolution reads as AWQ and GGML refuses.
+
+    The check must answer rather than raise as the GGML format resolver does, so that the ranks
+    still agree before anyone raises.
+    """
+    linear = torch.nn.Linear(256, 2, bias=False)
+    linear.weight_quantizer = TensorQuantizer(QuantizerAttributeConfig(**weight_cfg))
     linear.input_quantizer = TensorQuantizer()
     linear.input_quantizer.disable()
-    linear.input_quantizer.pre_quant_scale = torch.ones(32)
+    linear.input_quantizer.pre_quant_scale = torch.ones(256)
     linear.input_quantizer._enable_pre_quant_scale = False
     exporter = object.__new__(GPTModelExporter)
     assert exporter._drops_pre_quant_scale(linear) is refused
+
+
+def test_base_and_draft_state_reads_keep_separate_caches():
+    """Both builds write one cache, so a read must rebuild rather than return the other's."""
+    exporter = object.__new__(GPTModelExporter)
+    exporter._state_dict, exporter._layer_state_dicts = {}, {}
+    exporter._state_dict_owner = None
+    exporter.model = torch.nn.Module()  # no draft or base modules to check for scales
+
+    def build_base():
+        exporter._state_dict["base.weight"] = torch.zeros(1)
+        exporter._layer_state_dicts[1] = exporter._state_dict
+
+    def build_draft():
+        exporter._state_dict["eagle_module.fc.weight"] = torch.zeros(1)
+
+    with (
+        patch.object(exporter, "_get_state_dict", build_base),
+        patch.object(exporter, "_get_eagle_module_state_dict", build_draft),
+        patch.object(exporter, "_get_medusa_heads_state_dict", lambda: None),
+    ):
+        assert list(exporter.extra_state_dict) == ["eagle_module.fc.weight"]
+        assert list(exporter.state_dict) == ["base.weight"]
+        assert list(exporter.extra_state_dict) == ["eagle_module.fc.weight"]
+        assert list(exporter.layer_state_dicts[1]) == ["base.weight"]
+
+
+def _test_direct_state_ignores_mtp_only_pre_quant_scale(model_dir, tmp_path, rank, size):
+    model = _get_tiny_llama_gpt(model_dir, tensor_model_parallel_size=size, mtp_num_layers=1)
+    model = mtq.quantize(model, {**mtq.INT4_AWQ_CFG, "algorithm": "max"}, get_forward(model))
+    mtp_linear = next(
+        m
+        for m in model.mtp.modules()
+        if isinstance(getattr(m, "input_quantizer", None), TensorQuantizer)
+        and getattr(m, "weight", None) is not None
+    )
+    mtp_linear.input_quantizer.pre_quant_scale = torch.ones(
+        mtp_linear.weight.shape[1], device="cuda"
+    )
+    # The lazy base build doesn't write the live MTP, so the scale doesn't block it ...
+    assert GPTModelExporter(model, model_dir).layer_state_dicts
+    # ... but save_pretrained exports the MTP too, so it refuses.
+    with pytest.raises(NotImplementedError, match="pre_quant_scale"):
+        export_mcore_gpt_to_hf(
+            model, model_dir, dtype=torch.bfloat16, export_dir=str(tmp_path / "export")
+        )
+
+
+def test_direct_state_ignores_mtp_only_pre_quant_scale(dist_workers_size_1, tmp_path):
+    model_dir = create_tiny_llama_dir(tmp_path, hidden_size=128, intermediate_size=256)
+    dist_workers_size_1.run(
+        partial(_test_direct_state_ignores_mtp_only_pre_quant_scale, model_dir, tmp_path)
+    )
 
 
 def _test_direct_state_ep2_rejects_pre_quant_scale_on_one_rank(model_dir, rank, size):
