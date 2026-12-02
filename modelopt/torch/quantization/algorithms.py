@@ -1272,6 +1272,19 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                     f"degree, dense layout) {recorded}, not {plan}. Resume "
                     "with the same ones, or use a new checkpoint path."
                 )
+            # Its run's ID tells a file from another run's at the same point, which ranks restoring
+            # their own calibrations would mix. Older files, recording no world size, record no ID
+            # either and resume.
+            if (
+                is_distributed_run()
+                and (state["quantizer_states"] or state["candidate_stats"])
+                and state["checkpoint_world_size"] is not None
+                and state["search_id"] is None
+            ):
+                raise ValueError(
+                    f"Rank {rank()}'s AutoQuantize checkpoint records no run ID. Restore each "
+                    "rank's own file from the same search, or use a new checkpoint path."
+                )
             # Everything restored but the solved result and what is each rank's own (its rank,
             # groups and calibrations, by format), as a digest: compared only for equality.
             restored = _comparable(
@@ -2528,8 +2541,12 @@ def merge_auto_quantize_shards(shard_states: Sequence[dict]) -> dict:
             raise ValueError(f"No format shard scored every format of {name}.")
         stats["scores"] = _monotone_scores(stats["raw_scores"])
     # Every shard's run, in shard order: ranks resuming merged files compare it (resume_point), as
-    # equal scores need not mean one run's calibrations.
-    merged["search_id"] = ",".join(str(state.get("search_id")) for state in shards)
+    # equal scores need not mean one run's calibrations. Shards that record no world size, written
+    # before runs were recorded, record no run either, and neither does their merge.
+    runs = [state.get("search_id") for state in shards]
+    if merged.get("checkpoint_world_size") is not None and None in runs:
+        raise ValueError(f"Format shard {runs.index(None)} records no run ID; rerun it.")
+    merged["search_id"] = None if None in runs else ",".join(map(str, runs))
     merged["format_shard"] = None
     merged["best"] = {"recipe": {}, "constraints": {}, "score": float("inf"), "is_satisfied": False}
     return merged

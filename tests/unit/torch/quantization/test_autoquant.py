@@ -1042,6 +1042,25 @@ def test_format_shards_merge_into_the_unsharded_search(tmp_path, monkeypatch, me
         [shards[0], tmp_path / "rerun1.pth"], str(tmp_path / "rerun.pth")
     )
     assert safe_load(tmp_path / "rerun.pth")["search_id"] != safe_load(merged)["search_id"]
+    # A shard that records no run, as none this release writes, is refused, not merged as "None".
+    unrun = {k: v for k, v in safe_load(tmp_path / "rerun1.pth").items() if k != "search_id"}
+    safe_save(unrun, tmp_path / "unrun1.pth")
+    with pytest.raises(ValueError, match="records no run ID"):
+        model_quant.merge_auto_quantize_checkpoints(
+            [shards[0], tmp_path / "unrun1.pth"], str(tmp_path / "unrun.pth")
+        )
+    # Shards 0.49 wrote, recording no writer or run, merge into a file recording no run either, so
+    # its resume takes a new search ID, not one every such merge would share.
+    legacy = [tmp_path / f"legacy{index}.pth" for index in range(len(shards))]
+    for shard, path in zip(shards, legacy):
+        state = safe_load(shard)
+        for key in ("checkpoint_rank", "checkpoint_world_size", "distribution_plan"):
+            state.pop(key)
+        for key in ("parallel_layout", "search_id"):
+            state.pop(key)
+        safe_save(state, path)
+    model_quant.merge_auto_quantize_checkpoints(legacy, str(tmp_path / "legacy.pth"))
+    assert safe_load(tmp_path / "legacy.pth")["search_id"] is None
     with pytest.raises(ValueError, match="format shard"):
         search(shards[0])
     _, state = search(merged, score_steps=1)  # unsharded, the counts may change to re-solve
@@ -1244,7 +1263,8 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
 
     rng = torch.get_rng_state()
     search()
-    if rank1_file == "other_run":  # the same search again: only the search's ID tells them apart
+    # The same search again: only the search's ID tells them apart.
+    if rank1_file in ("other_run", "other_run_no_ids"):
         torch.set_rng_state(rng)
         search(directory / "other_run")
     if rank1_file == "legacy_other_calibration":  # the other on new data
@@ -1279,7 +1299,7 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
             path.unlink()
         elif rank1_file == "truncated":  # by an interrupted save
             path.write_bytes(path.read_bytes()[:64])
-        elif rank1_file in ("other_run", "legacy_other_calibration"):
+        elif rank1_file in ("other_run", "other_run_no_ids", "legacy_other_calibration"):
             (directory / "other_run" / "rank1.pth").replace(path)
         elif rank1_file == "bad_payload":  # readable, missing one quantizer's state
             state = safe_load(path)
@@ -1317,6 +1337,9 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
                 for stats in state["candidate_stats"].values():
                     stats["scores"] = [None if s is None else s + 1.0 for s in stats["scores"]]
             safe_save(state, path)
+    if rank1_file == "other_run_no_ids":  # and neither rank's file records its run
+        path = directory / f"rank{rank}.pth"
+        safe_save({k: v for k, v in safe_load(path).items() if k != "search_id"}, path)
     # Rank 1 alone would calibrate or score again, refuse its setup or fail to load its file, while
     # rank 0 went on: every rank raises instead, rank 0 naming rank 1's failure to load.
     if rank1_file == "truncated":
@@ -1348,6 +1371,8 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
             if rank == 1
             else (RuntimeError, "rank 1 failed to compute AutoQuantize restored calibration")
         )
+    elif rank1_file == "other_run_no_ids":
+        error, match = ValueError, "records no run ID"
     else:
         error, match = ValueError, "checkpoint at the same progress"
     model = SimpleLinear()
@@ -1377,6 +1402,7 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
         "other_scoring",
         "other_scores",
         "other_run",
+        "other_run_no_ids",
         "of_rank_0",
         "of_rank_0_no_writer",
         "of_a_larger_run",
