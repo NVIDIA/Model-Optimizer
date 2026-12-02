@@ -14,6 +14,7 @@ test_muse_spark_dflash2:
         sm_versions: [100, 103]
         engine_kwargs:
           trust_remote_code: true
+          revision: 75271573ed1e94a216d2e69a988c3354a4b69208
           moe_expert_parallel_size: 4
           moe_config:
             backend: TRTLLM
@@ -33,7 +34,7 @@ test_muse_spark_dflash2:
           max_tokens: 128
           return_perf_metrics: true
       sglang:
-        # Uses lmsysorg/sglang:dev-muse-spark-open or a build with equivalent Muse/DFlash2 support.
+        # Upstream image: lmsysorg/sglang:dev-muse-spark-open (validated on B300 TP4/EP4 with lmsysorg/sglang:v0.5.23).
         engine_kwargs:
           quantization: modelopt_fp4
           moe_runner_backend: flashinfer_trtllm

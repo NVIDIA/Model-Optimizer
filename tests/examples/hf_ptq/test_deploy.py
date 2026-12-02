@@ -42,11 +42,15 @@ def _deployment_settings(config):
 def pytest_generate_tests(metafunc):
     if "command" not in metafunc.fixturenames:
         return
+    tp = metafunc.config.getoption("--deploy-tp")
+    if tp is not None and tp < 1:
+        raise pytest.UsageError(
+            "Invalid deployment configuration: --deploy-tp must be a positive integer"
+        )
+    overrides = None
+    error_message = None
     try:
         groups, overrides = _deployment_settings(metafunc.config)
-        tp = metafunc.config.getoption("--deploy-tp")
-        if tp is not None and tp < 1:
-            raise ValueError("--deploy-tp must be a positive integer")
         requested_backend = metafunc.config.getoption("--deploy-backend") or overrides["run"].get(
             "backend"
         )
@@ -59,7 +63,10 @@ def pytest_generate_tests(metafunc):
             if backend in available
         ]
     except (OSError, ValueError, yaml.YAMLError) as exc:
-        raise pytest.UsageError(f"Invalid deployment configuration: {exc}") from exc
+        error_message = f"Invalid deployment configuration: {exc}"
+    if error_message is not None:
+        overrides = None
+        raise pytest.UsageError(error_message)
     if requested_backend and not commands:
         commands = [pytest.param(None, marks=pytest.mark.deploy_empty_group, id="no-backend-cases")]
     metafunc.parametrize("command", commands, indirect=True)

@@ -15,6 +15,7 @@
 
 import asyncio
 import base64
+import contextlib
 import copy
 import io
 import json
@@ -72,6 +73,30 @@ def get_available_backends():
     return _AVAILABLE_BACKENDS
 
 
+def _write_worker_config(config_path: str, payload: dict, private_output: bool) -> None:
+    """Write worker JSON config without retaining private override values on failure."""
+    __tracebackhide__ = True
+    exc_type = None
+    safe_message = None
+    try:
+        with open(config_path, "w", encoding="utf-8") as config:
+            json.dump(payload, config)
+        return
+    except (OSError, TypeError, ValueError) as exc:
+        if not private_output:
+            raise
+        exc_type = type(exc)
+        safe_message = (
+            exc.strerror or type(exc).__name__
+            if isinstance(exc, OSError)
+            else "Private deployment configuration could not be serialized"
+        )
+    finally:
+        if private_output:
+            payload.clear()
+    raise exc_type(safe_message)
+
+
 def _run_deploy_via_subprocess(backend: str, **parameters) -> None:
     """Keep engine settings out of the child process arguments and failure tracebacks."""
     tests_dir = Path(__file__).resolve().parents[1]
@@ -95,11 +120,13 @@ def _run_deploy_via_subprocess(backend: str, **parameters) -> None:
     # the worker config: it controls the parent's capture, not the deployment.
     private_output = parameters.pop("private_output", False)
     fd, config_path = tempfile.mkstemp(suffix=".json")
+    os.close(fd)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as config:
-            json.dump({"backend": backend, **parameters}, config)
+        payload = {"backend": backend, **parameters}
         if private_output:
             parameters.clear()
+        _write_worker_config(config_path, payload, private_output)
+        payload = None
         cmd = [*launcher, sys.executable, "-m", "_test_utils.deploy_utils", config_path]
         returncode, output = _run_capturing(
             cmd, cwd=tests_dir, env=env, cleanup_process_group=True, discard_output=private_output
@@ -107,7 +134,10 @@ def _run_deploy_via_subprocess(backend: str, **parameters) -> None:
         if returncode:
             raise subprocess.CalledProcessError(returncode, cmd, output=output)
     finally:
-        os.unlink(config_path)
+        if private_output:
+            parameters.clear()
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(config_path)
 
 
 # Common test prompts for all backends
@@ -331,6 +361,8 @@ class ModelDeployer:
         }
         if self.backend == "sglang" and kwargs.get("enable_layernorm_sp"):
             kwargs.setdefault("ep_size", self.tensor_parallel_size)
+        if Path(kwargs[model_key]).exists():
+            kwargs.pop("revision", None)
         if self.base_model:
             # test_eagle may replace the checkpoint ID with its local path after collection.
             if self.backend == "sglang":

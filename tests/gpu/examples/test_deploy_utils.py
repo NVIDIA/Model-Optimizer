@@ -135,3 +135,80 @@ def test_private_override_constructor_failure_hides_secret_under_showlocals(tmp_
     assert completed.returncode != 0
     assert "this harness cannot perform" in combined
     assert secret not in combined
+
+
+@pytest.mark.parametrize("failure_mode", ["invalid-config-key", "invalid-cli-tp"])
+def test_private_override_collection_failure_hides_secret_under_showlocals(tmp_path, failure_mode):
+    secret = "sentinel-collection-auth-token"
+    override_path = tmp_path / "override.yaml"
+    if failure_mode == "invalid-config-key":
+        override_path.write_text(
+            "run:\n"
+            "  unsupported_option: 1\n"
+            "backends:\n"
+            "  vllm:\n"
+            "    engine_kwargs:\n"
+            "      extra_headers:\n"
+            f"        Authorization: {secret}\n",
+            encoding="utf-8",
+        )
+        extra_args = []
+    else:
+        override_path.write_text(
+            "backends:\n"
+            "  vllm:\n"
+            "    engine_kwargs:\n"
+            "      extra_headers:\n"
+            f"        Authorization: {secret}\n",
+            encoding="utf-8",
+        )
+        extra_args = ["--deploy-tp", "0"]
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (tmp_path / "conftest.py").write_text(
+        "def pytest_addoption(parser):\n"
+        "    parser.addoption('--deploy-config', default=None)\n"
+        "    parser.addoption('--deploy-backend', default=None)\n"
+        "    parser.addoption('--deploy-tp', type=int, default=None)\n",
+        encoding="utf-8",
+    )
+    deploy_file = Path(__file__).resolve().parents[2] / "examples/hf_ptq/test_deploy.py"
+    probe_test = tmp_path / "test_collect_probe.py"
+    probe_test.write_text(
+        "import importlib.util\n"
+        f"spec = importlib.util.spec_from_file_location('hf_ptq_deploy', {str(deploy_file)!r})\n"
+        "deploy = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(deploy)\n"
+        "pytest_generate_tests = deploy.pytest_generate_tests\n"
+        "test_llama = deploy.test_llama\n",
+        encoding="utf-8",
+    )
+    tests_dir = str(Path(__file__).resolve().parents[2])
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join([tests_dir, os.environ.get("PYTHONPATH", "")]),
+    }
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-c",
+            str(tmp_path / "pytest.ini"),
+            "--collect-only",
+            "--showlocals",
+            "--full-trace",
+            "--deploy-config",
+            str(override_path),
+            *extra_args,
+            str(probe_test),
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    combined = completed.stdout + completed.stderr
+    assert completed.returncode != 0
+    assert "Invalid deployment configuration" in combined
+    assert secret not in combined

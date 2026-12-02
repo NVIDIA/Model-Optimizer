@@ -13,15 +13,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import errno
 import importlib.util
+import json
 import os
 import sys
+import traceback
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
+from _test_utils import deploy_utils
 from _test_utils.deploy_config import load_deploy_config
-from _test_utils.deploy_utils import ModelDeployer
+from _test_utils.deploy_utils import ModelDeployer, _run_deploy_via_subprocess
 from huggingface_hub import constants
 
 _SPEC = importlib.util.spec_from_file_location(
@@ -264,13 +268,18 @@ def test_tokenizer_source_honors_engine_overrides(tmp_path):
         "revision": "rev1",
     }
     # A local-path source cannot take a Hub revision.
-    local = ModelDeployer(backend="vllm", model_id="test/model", engine_kwargs={"revision": "x"})
+    local = ModelDeployer(backend="vllm", model_id=str(tmp_path), engine_kwargs={"revision": "x"})
     assert "revision" not in local._resolved_load_kwargs(str(tmp_path), for_tokenizer=True)
-    assert local._resolved_load_kwargs("test/model", for_tokenizer=True) == {
+    assert "revision" not in local._engine_arguments()
+    hub_model = ModelDeployer(
+        backend="vllm", model_id="test/model", engine_kwargs={"revision": "x"}
+    )
+    assert hub_model._resolved_load_kwargs("test/model", for_tokenizer=True) == {
         "trust_remote_code": False,
         "revision": "x",
     }
-    assert local._tokenizer_source() == "test/model"
+    assert hub_model._engine_arguments()["revision"] == "x"
+    assert hub_model._tokenizer_source() == "test/model"
 
 
 def test_sglang_reuses_engine_tokenizer_for_pinned_separate_tokenizer(monkeypatch):
@@ -319,3 +328,28 @@ def test_sglang_reuses_engine_tokenizer_for_pinned_separate_tokenizer(monkeypatc
     assert seen["init"]["revision"] == "rev-pinned"
     assert all(p.startswith("rendered:") for p in seen["prompts"])
     assert seen["shutdown"] is True
+
+
+def test_private_payload_write_failure_hides_secret_from_locals(monkeypatch):
+    secret = "sentinel-private-payload-secret"
+
+    def _fail_dump(*_args, **_kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(json, "dump", _fail_dump)
+    with pytest.raises(OSError, match="No space left on device") as excinfo:
+        _run_deploy_via_subprocess(
+            "vllm",
+            model_id="test/model",
+            engine_kwargs={"extra_headers": {"Authorization": secret}},
+            private_output=True,
+        )
+    formatted = "".join(traceback.format_exception(excinfo.value))
+    assert secret not in formatted
+    assert excinfo.value.__cause__ is None
+    assert excinfo.value.__context__ is None
+    tb = excinfo.value.__traceback__
+    while tb is not None:
+        if tb.tb_frame.f_code.co_filename == deploy_utils.__file__:
+            assert secret not in repr(tb.tb_frame.f_locals)
+        tb = tb.tb_next

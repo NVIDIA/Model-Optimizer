@@ -48,6 +48,29 @@ class _UnavailableGPUError(Exception):
     """The visible allocation cannot run this image recipe."""
 
 
+def _write_worker_payload(payload_file, config, private_output):
+    """Write image worker JSON payload without retaining private values on failure."""
+    __tracebackhide__ = True
+    exc_type = None
+    safe_message = None
+    try:
+        json.dump(config, payload_file)
+        payload_file.flush()
+        return
+    except (OSError, TypeError, ValueError) as exc:
+        if not private_output:
+            raise
+        exc_type = type(exc)
+        safe_message = (
+            exc.strerror or type(exc).__name__
+            if isinstance(exc, OSError)
+            else "Private deployment configuration could not be serialized"
+        )
+    finally:
+        config = None
+    raise exc_type(safe_message)
+
+
 class ImageModelDeployer:
     """Run a pinned image-generation checkpoint in an isolated engine process."""
 
@@ -156,8 +179,7 @@ class ImageModelDeployer:
         try:
             assert os.name == "posix", "Image deployment requires Linux"
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".json") as payload:
-                json.dump(self.config, payload)
-                payload.flush()
+                _write_worker_payload(payload, self.config, self.private_output)
                 command = [
                     sys.executable,
                     "-u",

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Source: https://github.com/vllm-project/vllm/blob/cab3f26ab24e5442387dead34a4aa627ae661664/recipes/models/stepfun-ai/Step-5-Preview.yaml
-# Image: vllm/vllm-openai:step-5-preview; B300 TP4 NVFP4 recipe, awaiting GPU validation here.
+# Upstream image: vllm/vllm-openai:step-5-preview (validated on B300 TP4 with vllm/vllm-openai:v0.34.0).
 test_step5_preview:
   - model_id: stepfun-ai/Step-5-Preview-NVFP4
     tensor_parallel_size: 4
@@ -32,7 +32,6 @@ test_step5_preview:
         # https://docs.sglang.io/cookbook/autoregressive/StepFun/Step-5-Preview
         # lmsysorg/sglang:step-5-preview supplies the required FlashInfer patches.
         engine_kwargs:
-          trust_remote_code: true
           moe_runner_backend: flashinfer_trtllm
           kv_cache_dtype: bfloat16
           mem_fraction_static: 0.85

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Source: https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4#quick-start
-# Image: vllm/vllm-openai:nightly-cf5cea2da37d3dfed27d2e0aa3041c3e553c2d57
+# Upstream image: vllm/vllm-openai:nightly-cf5cea2da37d3dfed27d2e0aa3041c3e553c2d57 (validated on B300 TP1 with vllm/vllm-openai:v0.34.0).
 test_nemotron_lilicorr:
   - model_id: nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr
     base_model: nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4
@@ -17,6 +17,7 @@ test_nemotron_lilicorr:
         sm_versions: [100, 103, 121]
         engine_kwargs:
           trust_remote_code: true
+          revision: ae1368329b1fc76b71534c5d04b87b35d9cc6e15
           disable_log_stats: false
           max_num_seqs: 1
           gpu_memory_utilization: 0.75
@@ -44,6 +45,7 @@ test_nemotron_lilicorr:
         # Model-card LiLiCorr recipe: lmsysorg/sglang:nemotron3-5-super.
         engine_kwargs:
           trust_remote_code: true
+          revision: ae1368329b1fc76b71534c5d04b87b35d9cc6e15
           kv_cache_dtype: fp8_e4m3
           attention_backend: flashinfer
           mamba_backend: flashinfer
@@ -68,6 +70,7 @@ test_nemotron_lilicorr:
         sm_versions: [100, 103]
         engine_kwargs:
           trust_remote_code: true
+          revision: ae1368329b1fc76b71534c5d04b87b35d9cc6e15
           dtype: bfloat16
           moe_expert_parallel_size: 1
           max_batch_size: 1

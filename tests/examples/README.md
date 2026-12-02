@@ -155,25 +155,25 @@ selected case; a skip does not qualify the checkpoint.
 Text deployment cases inherit the examples timeout (`MODELOPT_QA_TEST_TIMEOUT`,
 300 seconds by default). Qwen-Image has its own 7200-second pytest timeout.
 
-The newly added release cases have the following initial deployment recipes:
+The newly added release cases have the following upstream recipe recommendations and B300 QA-validated images:
 
-| Checkpoint | Backend | Image | Default TP |
-| --- | --- | --- | --- |
-| Muse-Spark-Open-816B-A42B-DFlash2 | SGLang | `lmsysorg/sglang:dev-muse-spark-open` | 4 (EP4) |
-| Muse-Spark-Open-816B-A42B-DFlash2 | TRT-LLM | `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc3` | 4 (EP4) |
-| NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16 | vLLM | `vllm/vllm-openai:v0.32.0` | 2 |
-| NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4 | vLLM | `vllm/vllm-openai:v0.32.0` | 1 |
-| NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr | vLLM | `vllm/vllm-openai:nightly-cf5cea2da37d3dfed27d2e0aa3041c3e553c2d57` | 1 |
-| NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16 | SGLang | `lmsysorg/sglang:nemotron3-5-super` | 2 |
-| NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4 | SGLang | `lmsysorg/sglang:nemotron3-5-super` | 1 |
-| NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr | SGLang | `lmsysorg/sglang:nemotron3-5-super` | 1 |
-| NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16 | TRT-LLM | `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc3` | 2 |
-| NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4 | TRT-LLM | `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc3` | 1 |
-| NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr | TRT-LLM | `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc3` | 1 |
-| Step-5-Preview-NVFP4 | vLLM | `vllm/vllm-openai:step-5-preview` | 4 |
-| Step-5-Preview-NVFP4 | SGLang | `lmsysorg/sglang:step-5-preview` | 4 |
-| Qwen-Image-NVFP4 | TRT-LLM VisualGen | `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc3` | 1 |
-| Qwen-Image-NVFP4 | SGLang Diffusion | `lmsysorg/sglang:v0.5.23` | 1 |
+| Checkpoint | Backend | Upstream Recipe Image | QA-Validated Image (B300) | Default TP |
+| --- | --- | --- | --- | --- |
+| Muse-Spark-Open-816B-A42B-DFlash2 | SGLang | `lmsysorg/sglang:dev-muse-spark-open` | `lmsysorg/sglang:v0.5.23` | 4 (EP4) |
+| Muse-Spark-Open-816B-A42B-DFlash2 | TRT-LLM | `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc3` | `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc3` | 4 (EP4) |
+| NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16 | vLLM | `vllm/vllm-openai:v0.32.0` | `vllm/vllm-openai:v0.34.0` | 2 |
+| NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4 | vLLM | `vllm/vllm-openai:v0.32.0` | `vllm/vllm-openai:v0.34.0` | 1 |
+| NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr | vLLM | `vllm/vllm-openai:nightly-cf5cea2da37d3dfed27d2e0aa3041c3e553c2d57` | `vllm/vllm-openai:v0.34.0` | 1 |
+| NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16 | SGLang | `lmsysorg/sglang:nemotron3-5-super` | — | 2 |
+| NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4 | SGLang | `lmsysorg/sglang:nemotron3-5-super` | — | 1 |
+| NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr | SGLang | `lmsysorg/sglang:nemotron3-5-super` | — | 1 |
+| NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16 | TRT-LLM | `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc3` | `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc3` | 2 |
+| NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4 | TRT-LLM | `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc3` | `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc3` | 1 |
+| NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr | TRT-LLM | `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc3` | `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc3` | 1 |
+| Step-5-Preview-NVFP4 | vLLM | `vllm/vllm-openai:step-5-preview` | `vllm/vllm-openai:v0.34.0` | 4 |
+| Step-5-Preview-NVFP4 | SGLang | `lmsysorg/sglang:step-5-preview` | `lmsysorg/sglang:step-5-preview` | 4 |
+| Qwen-Image-NVFP4 | TRT-LLM VisualGen | `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc3` | `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc3` | 1 |
+| Qwen-Image-NVFP4 | SGLang Diffusion | `lmsysorg/sglang:v0.5.23` | `lmsysorg/sglang:v0.5.23` | 1 |
 
 Each YAML links its upstream recipe. Record the tested image, checkpoint revision
 or snapshot, and GPU run when reporting a deployment result. LiLiCorr's vLLM
@@ -198,7 +198,12 @@ Leave `--deploy-tp` unset to retain each case's TP. Allocate enough GPUs and hos
 memory for the largest case, and do not use pytest-xdist to run these cases
 concurrently on that allocation. Step-5 uses its own image and a separate run.
 Each model runs in a fresh child process; engine shutdown and process-group
-cleanup release its GPU resources before the next model starts. Hugging Face
+cleanup release its GPU resources before the next model starts. If the Linux
+subreaper supervisor dies or times out before confirming worker exit, pytest
+aborts (`pytest.exit(1)`) rather than risking PID-reuse kills or GPU reuse;
+CI and shared-host runs must therefore execute inside an enclosing container or
+Slurm job cgroup boundary that tears down remaining processes on non-zero exit.
+Hugging Face
 downloads in a default sequential run use a private directory on the Hub cache
 volume. The suite keeps shared targets and drafters through their last selected
 case and removes the private directory at teardown. Set `HF_HUB_CACHE` to reuse

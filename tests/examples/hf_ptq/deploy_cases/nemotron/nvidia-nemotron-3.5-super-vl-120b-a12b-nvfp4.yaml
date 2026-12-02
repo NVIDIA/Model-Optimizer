@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Source: https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4#vllm
-# Image: vllm/vllm-openai:v0.32.0; GB200 TP1 recipe, awaiting GPU validation here.
+# Upstream image: vllm/vllm-openai:v0.32.0 (validated on B300 TP1 with vllm/vllm-openai:v0.34.0).
 test_nemotron:
   - model_id: nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4
     tensor_parallel_size: 1
@@ -14,6 +14,7 @@ test_nemotron:
       vllm:
         engine_kwargs:
           trust_remote_code: true
+          revision: ae1368329b1fc76b71534c5d04b87b35d9cc6e15
           enable_prefix_caching: true
           enable_mamba_shared_prefix_checkpoint: true
           async_scheduling: true
@@ -49,6 +50,7 @@ test_nemotron:
         # Model-card SGLang recipe: lmsysorg/sglang:nemotron3-5-super.
         engine_kwargs:
           trust_remote_code: true
+          revision: ae1368329b1fc76b71534c5d04b87b35d9cc6e15
           kv_cache_dtype: fp8_e4m3
           attention_backend: trtllm_mha
           mamba_backend: flashinfer
@@ -71,6 +73,7 @@ test_nemotron:
         sm_versions: [100, 103]
         engine_kwargs:
           trust_remote_code: true
+          revision: ae1368329b1fc76b71534c5d04b87b35d9cc6e15
           moe_expert_parallel_size: 1
           enable_chunked_prefill: true
           disable_overlap_scheduler: false

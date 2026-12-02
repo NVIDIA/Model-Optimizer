@@ -14,6 +14,7 @@ test_nemotron:
         # TRT-LLM 1.4.0rc3 on B300, TP2.
         engine_kwargs:
           trust_remote_code: true
+          revision: fb0ee0bc6b3f70342afd8d84cb80dbadbaa8a1fe
           dtype: bfloat16
           max_batch_size: 1
           max_seq_len: 8192
@@ -28,9 +29,10 @@ test_nemotron:
           chat_template_kwargs:
             enable_thinking: false
       vllm:
-        # Image: vllm/vllm-openai:v0.32.0; GB200 TP2 recipe, awaiting GPU validation here.
+        # Upstream image: vllm/vllm-openai:v0.32.0 (validated on B300 TP2 with vllm/vllm-openai:v0.34.0).
         engine_kwargs:
           trust_remote_code: true
+          revision: fb0ee0bc6b3f70342afd8d84cb80dbadbaa8a1fe
           async_scheduling: true
           enable_mamba_shared_prefix_checkpoint: true
           limit_mm_per_prompt:
@@ -49,6 +51,7 @@ test_nemotron:
         # Model-card SGLang recipe: lmsysorg/sglang:nemotron3-5-super.
         engine_kwargs:
           trust_remote_code: true
+          revision: fb0ee0bc6b3f70342afd8d84cb80dbadbaa8a1fe
           kv_cache_dtype: fp8_e4m3
           attention_backend: trtllm_mha
           mamba_backend: flashinfer
