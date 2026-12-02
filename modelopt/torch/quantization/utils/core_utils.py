@@ -262,31 +262,40 @@ def representative_weight_quantizer(module: nn.Module, weight_name: str = "weigh
 
 
 def _weight_quantizer_owners(module, selected):
-    """Map selected quantizers to physical parameters using the layouts below."""
-    from ..nn import GroupedQuantizer  # ..nn imports this utils package at module scope
+    """Map selected quantizers to the physical parameters of the layouts below.
 
+    Grouped per-expert quantizers are not selectable: IQ repair planning refuses them.
+    """
     owners = {}
     for name in weight_attr_names(module):
-        container = _weight_quantizer_container(module, name)
-        pairs = (
-            [(f"weight{i}", q) for i, q in enumerate(container)]
-            if isinstance(container, GroupedQuantizer)
-            else [(name, container)]
-        )
-        for parameter_name, quantizers in pairs:
-            if quantizers is None:
-                continue
-            matches = selected.intersection(id(q) for q in quantizers.modules())
-            if matches:
-                if module._parameters.get(parameter_name) is None:
-                    raise ValueError(
-                        f"Selected quantizer on {type(module).__name__}.{parameter_name} "
-                        "has no registered physical parameter"
-                    )
-                owners.update(dict.fromkeys(matches, parameter_name))
+        quantizers = _weight_quantizer_container(module, name)
+        if quantizers is None:
+            continue
+        matches = selected.intersection(id(q) for q in quantizers.modules())
+        if matches:
+            if module._parameters.get(name) is None:
+                raise ValueError(
+                    f"Selected quantizer on {type(module).__name__}.{name} "
+                    "has no registered physical parameter"
+                )
+            owners.update(dict.fromkeys(matches, name))
     if owners.keys() != selected:
         raise ValueError("Selected quantizers have unsupported physical weight ownership")
     return owners
+
+
+def _storage_byte_span(tensor: torch.Tensor):
+    """``(device, first byte, end byte)`` of the absolute storage ``tensor`` spans, or None.
+
+    Absolute addresses also detect overlap between tensors whose storages are distinct objects over
+    the same memory, such as two ``torch.from_numpy`` slices of one array. Layouts without
+    inspectable storage raise ``NotImplementedError``.
+    """
+    if tensor.is_meta or tensor.numel() == 0:
+        return None
+    start = tensor.untyped_storage().data_ptr() + tensor.storage_offset() * tensor.element_size()
+    last = sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride()))
+    return tensor.device, start, start + (last + 1) * tensor.element_size()
 
 
 def weight_attr_names(module: nn.Module) -> "Generator[str, None, None]":

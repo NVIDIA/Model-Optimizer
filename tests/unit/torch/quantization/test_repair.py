@@ -76,7 +76,6 @@ def test_iq_plan_protects_frozen_owners_and_allows_shared_nonwrite_parameters(al
         ("quantizer", True),
         ("resident_parameter", True),
         ("sparse_buffer", False),
-        ("independent_sparse_buffer", False),
         ("numpy_parameter", False),
         ("numpy_buffer", False),
         ("numpy_disjoint", False),
@@ -98,16 +97,12 @@ def test_iq_plan_refuses_shared_weights_outside_selected_boundaries(alias, offlo
         if alias == "numpy_disjoint":
             plan_iq_repair([model[0]], root_model=model)
             return
-    elif alias in ("sparse_buffer", "independent_sparse_buffer"):
-        values = model[0].weight.detach().view(-1)
-        if alias == "independent_sparse_buffer":
-            values = values.clone()
+    elif alias == "sparse_buffer":
+        # Storage-less layouts are refused instead of decomposed into their components.
+        values = model[0].weight.detach().view(-1).clone()
         model[1].register_buffer(
             "frozen_weight", torch.sparse_coo_tensor(torch.arange(512).unsqueeze(0), values, (512,))
         )
-        if alias == "independent_sparse_buffer":
-            plan_iq_repair([model[0]], root_model=model)
-            return
     elif alias == "resident_parameter":
         resident_weight = model[1].weight.detach()
     elif alias == "quantizer":
@@ -141,7 +136,6 @@ def test_iq_plan_refuses_shared_weights_outside_selected_boundaries(alias, offlo
     } == flags
     with enable_weight_access_and_writeback(model, model, writeback=False):
         torch.testing.assert_close(model.state_dict(), before, rtol=0, atol=0)
-    assert not hasattr(model[0].weight_quantizer, "_local_repair_state")
 
 
 def test_planning_units_keeps_expert_weights_lazy(monkeypatch):
@@ -296,6 +290,14 @@ def test_legacy_first_projection_quantizer_is_detected_by_export():
     assert list(module.iter_weight_quantizers_for_calibration()) == [quantizer]
     plan = plan_iq_repair([module])
     assert len(plan.bindings[0]) == 1 and plan.bindings[0][0].quantizer is quantizer
+    # A forward that bypassed both interception hooks must still be reported for this layout.
+    from modelopt.torch.quantization.plugins.huggingface import _bypassed_both_hooks
+
+    for name, child in module.named_modules():
+        if name.startswith("down_proj") and isinstance(child, TensorQuantizer):
+            child.disable()
+    module._intercept_count, module._forward_count, module._weight_input_capture = 0, 1, True
+    assert _bypassed_both_hooks(module)
     # AutoQuantize's real signature collector and AWQ projection discovery share this layout.
     from modelopt.torch.quantization.algorithms import _fixed_module_format_signature
     from modelopt.torch.quantization.model_calib import (

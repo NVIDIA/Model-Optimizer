@@ -1839,7 +1839,11 @@ def _bypassed_both_hooks(module) -> bool:
     quantizers = [getattr(module, f"{first}_input_quantizer", None)]
     quantizers.append(getattr(module, "down_proj_input_quantizer", None))
     if getattr(module, "_weight_input_capture", False):
-        for attr in (f"{first}_weight_quantizers", "down_proj_weight_quantizers"):
+        # Legacy non-gated wrappers keep their first-projection quantizers under another name.
+        first_weight = getattr(
+            module, "_first_proj_weight_quantizers_attr", f"{first}_weight_quantizers"
+        )
+        for attr in (first_weight, "down_proj_weight_quantizers"):
             quantizers.extend(getattr(module, attr, None) or [])
     return any(getattr(q, "is_enabled", False) for q in quantizers)
 

@@ -18,13 +18,17 @@
 from dataclasses import dataclass
 from itertools import chain
 
-import torch
 from torch import nn
 from torch.distributed.tensor import DTensor
 
 from .ggml.registry import IQ_FORMAT_REGISTRY
 from .nn import GroupedQuantizer, QuantModule, SequentialQuantizer, TensorQuantizer
-from .utils.core_utils import _fsdp2_persistent_parameters, _weight_quantizer_owners
+from .utils.core_utils import (
+    _fsdp2_persistent_parameters,
+    _storage_byte_span,
+    _weight_quantizer_owners,
+    has_accelerate_offload,
+)
 
 __all__: list[str] = []
 
@@ -42,8 +46,6 @@ class IQRepairPlan:
     units: tuple[nn.Module, ...]
     bindings: tuple[tuple[_WeightBinding, ...], ...]
     parameter_flags: tuple[tuple[tuple[nn.Module, str, nn.Parameter, bool], ...], ...]
-    calibration_flags: dict[TensorQuantizer, bool]
-    gemm_flags: dict[nn.Module, tuple[bool, bool]]
 
 
 def _iq_quantizer(container):
@@ -101,36 +103,17 @@ def _storage_span(tensor):
     """Local storage interval; metadata inspection never gathers a DTensor."""
     if isinstance(tensor, DTensor):
         tensor = tensor.to_local()
-    if tensor.is_meta or not tensor.numel():
-        return None
     try:
-        address = tensor.untyped_storage().data_ptr()
+        return _storage_byte_span(tensor)
     except NotImplementedError as exc:
+        # Sparse and other storage-less layouts: refuse rather than guess their ownership.
         raise ValueError("IQ repair cannot inspect physical storage for this layout") from exc
-    offsets = [(n - 1) * stride for n, stride in zip(tensor.shape, tensor.stride(), strict=True)]
-    start = tensor.storage_offset() + sum(min(0, offset) for offset in offsets)
-    stop = tensor.storage_offset() + sum(max(0, offset) for offset in offsets) + 1
-    return (
-        tensor.device,
-        address + start * tensor.element_size(),
-        address + stop * tensor.element_size(),
-    )
 
 
 def _storage_spans(tensor):
-    if isinstance(tensor, DTensor):
-        tensor = tensor.to_local()
-    if tensor.layout == torch.sparse_coo:
-        components = (tensor._indices(), tensor._values())
-    elif tensor.layout in (torch.sparse_csr, torch.sparse_bsr):
-        components = (tensor.crow_indices(), tensor.col_indices(), tensor.values())
-    elif tensor.layout in (torch.sparse_csc, torch.sparse_bsc):
-        components = (tensor.ccol_indices(), tensor.row_indices(), tensor.values())
-    else:
-        components = (tensor,)
-    for component in components:
-        if (span := _storage_span(component)) is not None:
-            yield span
+    """Storage intervals of ``tensor``: at most one, since storage-less layouts are refused."""
+    if (span := _storage_span(tensor)) is not None:
+        yield span
 
 
 def _validate_storage_ranges(storage_ranges):
@@ -161,19 +144,11 @@ def _validate_ownership(units, plans, *, write_units=None):
     seen_modules = set()
     for unit in units:
         backings, slots = {}, {}
-        hooks = [getattr(module, "_hf_hook", None) for module in unit.modules()]
-        while hooks:
-            hook = hooks.pop()
-            hooks.extend(getattr(hook, "hooks", ()))
-            if getattr(hook, "weights_map", None) is None or not (
-                getattr(hook, "offload", False) or hasattr(hook, "original_devices")
-            ):
-                continue
+        if has_accelerate_offload(unit, include_suspended=True):
             # Import the optional adapter only for an initialized offload backing owner.
             from .plugins.accelerate import _offloaded_tensor_backings
 
             backings, slots = _offloaded_tensor_backings(unit)
-            break
         for _, module in unit.named_modules(remove_duplicate=False):
             seen_modules.add(module)
             if id(module) in quantizers:
@@ -246,8 +221,6 @@ def plan_iq_repair(units, *, root_model=None):
                 if id(quantizer) in seen_quantizers:
                     raise ValueError("Selected Bypass boundaries share a weight quantizer")
                 _validate_quantizer(quantizer)
-                if hasattr(quantizer, "_local_repair_state"):
-                    raise ValueError("An IQ repair operation is already active")
                 seen_quantizers.add(id(quantizer))
                 bindings.append(_WeightBinding(module, quantizer))
         if not bindings:
@@ -269,18 +242,4 @@ def plan_iq_repair(units, *, root_model=None):
                 owner = parameter_owners.get((module, name), parameter)
                 unit_flags.append((module, name, owner, owner.requires_grad))
         flags.append(tuple(unit_flags))
-    # A frozen module may occur in several units with separate policies. Capture
-    # its caller flags before any policy can replace them with temporary values.
-    calibration_flags = {
-        module: module._if_calib
-        for unit in units
-        for module in unit.modules()
-        if isinstance(module, TensorQuantizer)
-    }
-    gemm_flags = {
-        module: ("allow_real_quant_gemm" in module.__dict__, module.allow_real_quant_gemm)
-        for unit in units
-        for module in unit.modules()
-        if hasattr(module, "allow_real_quant_gemm")
-    }
-    return IQRepairPlan(units, tuple(plans), tuple(flags), calibration_flags, gemm_flags)
+    return IQRepairPlan(units, tuple(plans), tuple(flags))

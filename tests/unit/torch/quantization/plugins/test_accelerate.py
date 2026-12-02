@@ -56,6 +56,38 @@ def offload_dispatch(*args, **kwargs):
     return enable_weight_access_and_writeback(*args, **kwargs)
 
 
+class LazyWeights(Mapping):
+    """A lazy backing map that fails the test if it is ever read."""
+
+    def __init__(self, message):
+        self.message = message
+
+    def __getitem__(self, key):
+        pytest.fail(self.message)
+
+    def __iter__(self):
+        return iter(("weight",))
+
+    def __len__(self):
+        return 1
+
+
+class RedirectedDict(dict):
+    def __getitem__(self, key):
+        return super().__getitem__("cpu." + key)
+
+    def __contains__(self, key):
+        return super().__contains__("cpu." + key)
+
+
+class RedirectedWeights(UserDict):
+    def __getitem__(self, key):
+        return self.data["cpu." + key]
+
+    def __contains__(self, key):
+        return "cpu." + key in self.data
+
+
 def test_linear_with_accelerate_monkey_patched_forward():
     module_test = nn.Linear(16, 16)
     add_hook_to_module(module_test, ModelHook())
@@ -438,32 +470,8 @@ def test_weight_access_writeback_failure_preserves_backing_maps(
 def test_weight_access_refuses_custom_mapping_before_onload(mapping_mode, monkeypatch):
     model = nn.Linear(4, 4, bias=False)
 
-    class LazyWeights(Mapping):
-        def __getitem__(self, key):
-            pytest.fail("Preflight read an unknown lazy mapping")
-
-        def __iter__(self):
-            return iter(("weight",))
-
-        def __len__(self):
-            return 1
-
-    class RedirectedDict(dict):
-        def __getitem__(self, key):
-            return super().__getitem__("cpu." + key)
-
-        def __contains__(self, key):
-            return super().__contains__("cpu." + key)
-
-    class RedirectedWeights(UserDict):
-        def __getitem__(self, key):
-            return self.data["cpu." + key]
-
-        def __contains__(self, key):
-            return "cpu." + key in self.data
-
     mapping = (
-        LazyWeights()
+        LazyWeights("Preflight read an unknown lazy mapping")
         if mapping_mode == "unknown"
         else (RedirectedDict if mapping_mode == "custom_dict" else RedirectedWeights)(
             {"cpu.weight": model.weight.detach().double()}
@@ -927,30 +935,6 @@ def test_iq_plan_checks_resident_offload_mapping_backings(mapping_mode, monkeypa
         torch.testing.assert_close(mapping[key], torch.ones(2, 256))
         return
 
-    class LazyWeights(Mapping):
-        def __getitem__(self, key):
-            pytest.fail("Ownership inspection read an unknown lazy backing")
-
-        def __iter__(self):
-            return iter(("weight",))
-
-        def __len__(self):
-            return 1
-
-    class RedirectedWeights(UserDict):
-        def __getitem__(self, key):
-            return self.data["cpu." + key]
-
-        def __contains__(self, key):
-            return "cpu." + key in self.data
-
-    class RedirectedDict(dict):
-        def __getitem__(self, key):
-            return super().__getitem__("cpu." + key)
-
-        def __contains__(self, key):
-            return super().__contains__("cpu." + key)
-
     shared = model[0].weight.detach()
     mappings = [UserDict(owner.state_dict()) for owner in model]
     if mapping_mode == "same_backing_hooks":
@@ -993,7 +977,9 @@ def test_iq_plan_checks_resident_offload_mapping_backings(mapping_mode, monkeypa
             AlignDevicesHook(
                 execution_device="cpu",
                 offload=True,
-                weights_map=LazyWeights() if mapping_mode == "unknown" else weights,
+                weights_map=LazyWeights("Ownership inspection read an unknown lazy backing")
+                if mapping_mode == "unknown"
+                else weights,
             ),
         )
         if mapping_mode.startswith("resident_"):
@@ -1007,7 +993,13 @@ def test_iq_plan_checks_resident_offload_mapping_backings(mapping_mode, monkeypa
         del mappings[0]["weight"]
     active = mapping_mode.startswith("active_")
     context = enable_weight_access_and_writeback(model, model) if active else nullcontext()
-    with context:
+    # Two live owners publishing different parameters into one backing slot cannot both persist.
+    publication = (
+        pytest.raises(ValueError, match="conflicting sources")
+        if mapping_mode == "active_shared_slot"
+        else nullcontext()
+    )
+    with publication, context:
         if active:
             assert all(not owner._hf_hook.offload for owner in model)
             for owner, value in zip(model, resident_values, strict=True):

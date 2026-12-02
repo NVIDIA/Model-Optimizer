@@ -80,7 +80,12 @@ from .ggml import GGML_FORMAT_REGISTRY
 from .ggml.common import PIN_OVERRIDES_WEIGHT, drop_search_scales
 from .nn import QuantLinearConvBase, QuantModule, SequentialQuantizer, TensorQuantizer
 from .utils import enable_weight_access_and_writeback, is_quantized_linear, module_name_maps
-from .utils.core_utils import _expert_module_names, _fsdp2_sharded_alone, _group_ranks
+from .utils.core_utils import (
+    _expert_module_names,
+    _fsdp2_sharded_alone,
+    _group_ranks,
+    _storage_byte_span,
+)
 
 
 def _is_hf_quant_fused_experts_module(module: nn.Module) -> bool:
@@ -358,13 +363,8 @@ def _refuse_layerwise_dirs(recipe: "QuantRecipe", search_rewrites_weights: bool)
 
 
 def _storage_span(tensor: torch.Tensor):
-    """``tensor``'s storage and the bytes of it ``tensor`` spans; None if it holds no data here."""
-    if tensor.is_meta or isinstance(tensor, DTensor) or tensor.numel() == 0:
-        return None
-    start = tensor.storage_offset() * tensor.element_size()
-    last = sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride()))
-    storage = (tensor.device, tensor.untyped_storage().data_ptr())
-    return storage, start, start + (last + 1) * tensor.element_size()
+    """The absolute bytes ``tensor`` spans on its device; None if it holds no data here."""
+    return None if isinstance(tensor, DTensor) else _storage_byte_span(tensor)
 
 
 def _iter_tensor_quantizers(module: nn.Module):
