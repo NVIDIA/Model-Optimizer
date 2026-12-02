@@ -1295,6 +1295,10 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
             safe_save(state, path)
         elif rank1_file == "of_rank_0":  # another rank's, which can hold that rank's experts
             path.write_bytes((directory / "rank0.pth").read_bytes())
+        elif rank1_file == "of_rank_0_no_writer":  # and its writer's rank gone, as no run writes it
+            state = safe_load(directory / "rank0.pth")
+            del state["checkpoint_rank"]
+            safe_save(state, path)
         elif rank1_file == "legacy_other_metadata":  # the same tensors, another quantizer state
             state = safe_load(path)
             for saved in state["quantizer_states"].values():
@@ -1323,11 +1327,14 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
         error, match = ValueError, "written by a run of 4 ranks"
     elif rank1_file in ("under_another_plan", "under_no_plan"):
         error, match = ValueError, "written under"
-    elif rank1_file == "of_rank_0":
+    elif rank1_file in ("of_rank_0", "of_rank_0_no_writer"):
         error, match = (
             (RuntimeError, "rank 1 failed to compute AutoQuantize checkpoint")
             if rank == 0
-            else (ValueError, "written by rank 0")
+            else (
+                ValueError,
+                "written by rank 0" if rank1_file == "of_rank_0" else "records no writer",
+            )
         )
     elif rank1_file == "under_other_groups":
         error, match = ValueError, "parallel groups"
@@ -1371,6 +1378,7 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
         "other_scores",
         "other_run",
         "of_rank_0",
+        "of_rank_0_no_writer",
         "of_a_larger_run",
         "under_another_plan",
         "under_no_plan",
@@ -1396,7 +1404,7 @@ def _test_resume_files_that_record_no_writer(rank, size, directory, layout):
     torch.manual_seed(0)
     weights = SimpleLinear().state_dict()
     # Tensor-parallel ranks the same data: their files hold alike calibrations, refused by layout.
-    torch.manual_seed(0 if layout == "tensor_parallel" else rank)
+    torch.manual_seed(rank if layout == "replicated" else 0)
     data_loader = [SimpleLinear().get_input() for _ in range(2)]
 
     def search(forward_step, plan=None):
@@ -1407,10 +1415,16 @@ def _test_resume_files_that_record_no_writer(rank, size, directory, layout):
         for module in model.modules():
             if isinstance(module, torch.nn.Linear) and layout == "tensor_parallel":
                 module._parallel_state = ParallelState(-1, tensor_parallel_group=None)
+        if layout == "dtensor_parallel":  # a DTensor's shards, with no parallel state naming them
+            mesh = init_device_mesh("cpu", (size,))
+            parallelize_module(model.net[0], mesh, ColwiseParallel(output_layouts=Replicate()))
         return mtq.auto_quantize(
             model,
             constraints={"effective_bits": 11.0},
-            quantization_formats=[mtq.INT8_SMOOTHQUANT_CFG],
+            # SmoothQuant cannot scale a DTensor weight.
+            quantization_formats=[
+                mtq.INT8_DEFAULT_CFG if layout == "dtensor_parallel" else mtq.INT8_SMOOTHQUANT_CFG
+            ],
             data_loader=data_loader,
             forward_step=forward_step,
             loss_func=lambda output, data: output.sum(),
@@ -1431,15 +1445,15 @@ def _test_resume_files_that_record_no_writer(rank, size, directory, layout):
         for key in ("parallel_layout", "search_id"):
             state.pop(key)
         safe_save(state, path)
-        if layout == "tensor_parallel":
-            with pytest.raises(ValueError, match="records no parallel layout"):
-                search(no_forward)
-        else:  # also under a plan, which the files predate
+        if layout == "replicated":  # also under a plan, which the files predate
             resumed = search(no_forward, DistributionPlan(size))
             assert resumed["candidate_stats"] == searched["candidate_stats"]
+        else:
+            with pytest.raises(ValueError, match="records no parallel layout"):
+                search(no_forward)
 
 
-@pytest.mark.parametrize("layout", ["replicated", "tensor_parallel"])
+@pytest.mark.parametrize("layout", ["replicated", "tensor_parallel", "dtensor_parallel"])
 def test_resume_files_that_record_no_writer(cpu_dist_workers, tmp_path, layout):
     cpu_dist_workers.run(
         _test_resume_files_that_record_no_writer, directory=tmp_path, layout=layout

@@ -1231,12 +1231,17 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             loaded = self.load_search_checkpoint()
             state = self.state_dict()
             # On several ranks, a file another rank wrote holds other quantizer states, such as other
-            # experts'.
-            if is_distributed_run() and state["checkpoint_rank"] not in (None, rank()):
+            # experts'. Older files, recording no world size, record no writer either and resume.
+            writer = state["checkpoint_rank"]
+            if (
+                is_distributed_run()
+                and writer != rank()
+                and (writer is not None or state["checkpoint_world_size"] is not None)
+            ):
+                written = "records no writer" if writer is None else f"was written by rank {writer}"
                 raise ValueError(
-                    f"Rank {rank()}'s AutoQuantize checkpoint was written by rank "
-                    f"{state['checkpoint_rank']}. Restore each rank's own file from the same search, "
-                    "or use a new checkpoint path."
+                    f"Rank {rank()}'s AutoQuantize checkpoint {written}. Restore each rank's own "
+                    "file from the same search, or use a new checkpoint path."
                 )
             # A run of another size wrote its files for its own ranks, e.g. their own experts, plan
             # or none (Megatron's); one process refuses them too. Older files, unrecorded, resume.
@@ -2052,14 +2057,14 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                 )
             # A file that records no layout, as those written before it was recorded, cannot show it
             # holds this rank's calibration: under tensor or expert parallelism each rank calibrates
-            # its own shards, which another rank's file would restore unnoticed.
+            # its own shards, which another rank's file would restore unnoticed, also those of a
+            # weight the layout records a placement of where no parallel state names its groups.
             if (
                 restored_parallel_layout is None
                 and self.quantizer_states
                 and any(
-                    kind != "dp" and len(ranks) > 1
-                    for _, groups, *_ in parallel_layout
-                    for kind, ranks in groups
+                    weights or any(kind != "dp" and len(ranks) > 1 for kind, ranks in groups)
+                    for _, groups, *weights in parallel_layout
                 )
             ):
                 raise ValueError(
