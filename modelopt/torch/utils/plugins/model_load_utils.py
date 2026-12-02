@@ -1490,6 +1490,20 @@ def get_model(
     A single process spreads the model over its GPUs; each rank of a data-parallel
     ``distribution`` holds its own copy on ``device``, which names its GPU. A plan that shards the
     model is refused: :func:`load_pretrained` loads it.
+
+    Args:
+        gpu_mem_percentage: The share of each GPU's memory the load may use where a map is sized
+            over the node's GPUs: under ``use_seq_device_map``, with ``offload_folder``, or for a
+            model that does not fit. A rank's pinned copy ignores it.
+        use_seq_device_map: Fill the GPUs in order rather than balance the model over them. A
+            model's PTQ spec may turn it on; a rank's pinned copy refuses it.
+        experts_implementation: The MoE experts implementation to load, e.g. ``"eager"``;
+            ``None`` leaves the choice to transformers.
+        offload_folder: Where the weights beyond the GPU and CPU budgets stream from. The
+            speculative, pack-quantized and MXFP4 load paths ignore it, with a warning.
+        max_cpu_memory_gb: The host-memory budget in GiB, read only with ``offload_folder``.
+        max_gpu_memory_gb: Each GPU's budget in GiB, in place of ``gpu_mem_percentage``, read
+            only with ``offload_folder``.
     """
     # Only callers of this need accelerate, an optional dependency, as for build_meta_causal_lm.
     from accelerate import infer_auto_device_map, init_empty_weights
@@ -1548,7 +1562,6 @@ def get_model(
     try:
         hf_config = AutoConfig.from_pretrained(ckpt_path, **config_kwargs)
     except Exception as e:
-        print(f"Error: Could not load config from {ckpt_path}: {e}")
         raise RuntimeError(f"Failed to load model configuration from {ckpt_path}") from e
     ptq = get_ptq_spec(hf_model_type(hf_config))
     if ptq.no_auto_device_map is not None:
