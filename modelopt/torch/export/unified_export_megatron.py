@@ -1617,12 +1617,17 @@ class GPTModelExporter:
         """Return the (format, block size, quantizer) each of ``module``'s weights is packed with.
 
         Grouped experts are resolved as _grouped_mlp_slicing packs them: each expert's weight and
-        quantizer bound in turn.
+        quantizer bound in turn. An unquantized weight (as every one is under the vLLM fake-quant
+        exporter) has block size 0.
         """
+
+        def block_size(fmt):
+            return 0 if fmt == QUANTIZATION_NONE else get_weight_block_size(module)
+
         grouped = getattr(module, "weight_quantizer", None)
         if not isinstance(grouped, GroupedQuantizer):
             fmt = self._get_quantization_format(module)
-            return [(fmt, get_weight_block_size(module), grouped)]
+            return [(fmt, block_size(fmt), grouped)]
         has_weight, weight = hasattr(module, "weight"), getattr(module, "weight", None)
         layouts = []
         try:
@@ -1630,7 +1635,7 @@ class GPTModelExporter:
                 module.weight = getattr(module, f"weight{i}")
                 module.weight_quantizer = quantizer = grouped[min(i, len(grouped) - 1)]
                 fmt = self._get_quantization_format(module)
-                layouts.append((fmt, get_weight_block_size(module), quantizer))
+                layouts.append((fmt, block_size(fmt), quantizer))
         finally:
             module.weight_quantizer = grouped
             if has_weight:
