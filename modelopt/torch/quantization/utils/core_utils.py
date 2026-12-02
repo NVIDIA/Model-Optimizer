@@ -1050,9 +1050,7 @@ def requires_weight_materialization(module, root_model, names: "ModuleNames | No
     hook = getattr(module, "_hf_hook", None)
     if hook is None:
         return False
-    from ..plugins.accelerate import _get_offload_hook
-
-    return _get_offload_hook(hook) is not None
+    return _get_accelerate_offload_hook(hook) is not None
 
 
 @cache

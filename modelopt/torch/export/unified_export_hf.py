@@ -114,6 +114,7 @@ from modelopt.torch.utils.distributed import (
     broadcast_from,
     distribution_plan,
     is_fsdp2_model,
+    recorded_distribution_plan,
 )
 from modelopt.torch.utils.fsdp2_utils import fsdp2_root_unsharded
 from modelopt.torch.utils.perf import maybe_clear_cuda_cache
@@ -1092,7 +1093,10 @@ _FSDP_ACCELERATE_EXPORT_ERROR = (
 
 def _check_export_offload(model, *, whole_state=False):
     """Agree before dispatching an FSDP2 export or detaching a live offload hook."""
-    fsdp = is_fsdp2_model(model) if isinstance(model, nn.Module) else False
+    plan = recorded_distribution_plan(model) if isinstance(model, nn.Module) else None
+    fsdp = bool(plan is not None and plan.is_fsdp_dense) or (
+        isinstance(model, nn.Module) and is_fsdp2_model(model)
+    )
 
     def incompatible():
         return (
