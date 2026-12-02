@@ -2052,7 +2052,9 @@ def test_auto_quantize_resume_recomputes_costs_saved_by_an_older_cost_model(tmp_
 
     fresh = run(checkpoint_path, ["int4_old", "int8_old"])
     with warnings.catch_warnings():
-        warnings.simplefilter("error")  # a current checkpoint re-solves without a warning
+        # A current checkpoint re-solves without a warning of its own; other libraries' deprecation
+        # warnings (e.g. PuLP's solver) are not this test's concern.
+        warnings.simplefilter("error", UserWarning)
         mtq.get_auto_quantize_config(fresh, budget, algorithm="max")
     stale = safe_load(checkpoint_path)
     for stats in stale["candidate_stats"].values():
@@ -2194,7 +2196,7 @@ def _resume_with_a_shorter_saved_ladder_job(rank, world_size, tmp_path):
         )
         stats = saved["candidate_stats"][name]
         length = len(stats["formats"])
-        for key, value in stats.items():
+        for value in stats.values():
             if isinstance(value, list) and len(value) == length:
                 del value[index]
         safe_save(saved, rank_file)
