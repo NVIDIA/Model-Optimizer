@@ -1024,9 +1024,7 @@ def enable_weight_access_and_writeback(
     elif has_accelerate_offload(module, include_suspended=True):
         from ..plugins.accelerate import weight_access_and_writeback_context
 
-        context = weight_access_and_writeback_context(
-            module, writeback, root_model=root_model, names=names
-        )
+        context = weight_access_and_writeback_context(module, writeback)
     else:
         context = nullcontext()
     with context:

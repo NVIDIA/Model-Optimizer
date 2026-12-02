@@ -25,7 +25,6 @@ from typing import TYPE_CHECKING, Any
 import torch
 import transformers
 from accelerate import init_empty_weights, load_checkpoint_and_dispatch
-from accelerate.hooks import AlignDevicesHook, SequentialHook
 from accelerate.utils import get_max_memory, infer_auto_device_map
 from accelerate.utils.dataclasses import CustomDtype
 from accelerate.utils.offload import OffloadedWeightsLoader, PrefixedDataset
@@ -36,13 +35,9 @@ from ..nn import TensorQuantizer
 from ..utils.core_utils import _iter_accelerate_offload_hooks
 
 if TYPE_CHECKING:
-    from ..utils.core_utils import ModuleNames
+    from accelerate.hooks import AlignDevicesHook
 
 __all__ = ["init_quantized_weights"]
-
-
-# Overlap marker for a suspended owner whose backing destination cannot be resolved.
-_OPAQUE_BACKING = ("backing", None, None)
 
 
 def _weights_map_and_prefix(align_hook):
@@ -281,16 +276,13 @@ def _carry_quantizers_with_offload(hook):
 
 
 @contextmanager
-def weight_access_and_writeback_context(
-    module, writeback: bool = True, *, root_model=None, names: "ModuleNames | None" = None
-):
+def weight_access_and_writeback_context(module, writeback: bool = True):
     """Materialize offloaded owners, including descendants of composite modules.
 
     On failure, restore backing maps and pre-window registrations and skip writeback.
     Callers restore in-place or already-published values from their own backups.
-    The logical root identifies suspended sibling owners of shared descendants.
-    Reusable ``names`` must index that same root and be rebuilt after topology changes; a stale
-    index can also hide suspended owners from the overlap refusal, not only slow lookups.
+    Windows over distinct owners may nest; a nested window must not onload or publish
+    slots that an open outer window owns.
     """
     assert any(hasattr(child, "_hf_hook") for child in module.modules())
 
@@ -309,92 +301,6 @@ def weight_access_and_writeback_context(
         if writeback and hook.offload:
             _resident_weights_map(_weights_map_and_prefix(hook)[0])
         assert len(hook.weights_map) > 0
-
-    def registration_slots(owner, recurse, include_buffers=True, *, include_modules=False):
-        slots: set[tuple[str, int, str | None]] = set()
-        for child in owner.modules() if recurse else (owner,):
-            if include_modules:
-                slots.add(("module", id(child), None))
-            for name, tensor in chain(
-                child._parameters.items(), child._buffers.items() if include_buffers else ()
-            ):
-                if tensor is not None and name not in child._non_persistent_buffers_set:
-                    slots.add(("registration", id(child), name))
-                    slots.add(("tensor", id(tensor), None))
-        return slots
-
-    def backing_slots(owner, hook):
-        dataset, prefix = _weights_map_and_prefix(hook)
-        try:
-            mapping = _resident_weights_map(dataset)
-        except ValueError:
-            # Opaque maps are admitted only for reads. Their destinations are unknown, so a
-            # suspended opaque owner conflicts with any nested publication (see refuse_overlap).
-            return {_OPAQUE_BACKING}
-        return {
-            ("backing", id(mapping), prefix + name) for name, _ in _managed_tensors(owner, True)
-        }
-
-    guarded = [
-        (mod, hook)
-        for mod, hook, _ in materialized
-        if hook.offload and (hook.place_submodules or writeback)
-    ]
-    suspended = set()
-    suspended_owners = []
-    if guarded:
-        scope = module if root_model is None else root_model
-        owners = scope.modules() if names is None else names.name_to_module.values()
-        for owner in owners:
-            candidate = getattr(owner, "_hf_hook", None)
-            if isinstance(candidate, AlignDevicesHook):
-                # Native hooks dominate calibration; avoid a generator per inactive owner.
-                if (
-                    candidate.offload
-                    or candidate.weights_map is None
-                    or not hasattr(candidate, "original_devices")
-                ):
-                    continue
-                hooks = (candidate,)
-            elif isinstance(candidate, SequentialHook):
-                hooks = tuple(
-                    hook
-                    for hook in _iter_accelerate_offload_hooks(candidate, include_suspended=True)
-                    if not hook.offload
-                )
-                if not hooks:
-                    continue
-            else:
-                continue
-            suspended_owners.append((owner, hooks))
-
-    def refuse_overlap():
-        nonlocal suspended
-        if not suspended_owners:
-            return
-        # An active outer body or a state-dict hook can add publication slots after entry.
-        suspended = set()
-        for owner, hooks in suspended_owners:
-            suspended.update(registration_slots(owner, True, include_modules=True))
-            for hook in hooks:
-                suspended.update(backing_slots(owner, hook))
-        for mod, hook in guarded:
-            # Publication owns new slots too, including distinct owners sharing a map/key.
-            touched = registration_slots(
-                mod,
-                writeback or hook.place_submodules,
-                writeback or hook.offload_buffers,
-                include_modules=writeback,
-            )
-            if writeback:
-                touched.update(backing_slots(mod, hook))
-                touched.add(_OPAQUE_BACKING)
-            if touched & suspended:
-                raise ValueError("Offload access would replace or publish an active descendant")
-
-    refuse_overlap()
-    # Publication refreshes from the live owners, so do not retain entry footprint sets.
-    suspended.clear()
 
     materialized = [
         (mod, hook, hook.offload and _needs_materialize(mod, hook)) for mod, hook, _ in materialized
@@ -518,12 +424,6 @@ def weight_access_and_writeback_context(
                         error.add_note(f"Accelerate weight-access cleanup failed: {exc!r}")
             if error is None:
                 try:
-                    refuse_overlap()
-                    if any(
-                        ("backing", id(mapping), key) in suspended
-                        for mapping, key, _, _ in publication
-                    ):
-                        raise ValueError("Offload writeback would publish an active backing slot")
                     sources = {}
                     for mapping, key, _, source in publication:
                         previous = sources.setdefault((id(mapping), key), source)

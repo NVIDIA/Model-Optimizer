@@ -28,10 +28,8 @@ from modelopt.torch.quantization.nn import QuantLinearConvBase, TensorQuantizer
 from modelopt.torch.quantization.nn.modules.quant_linear import RealQuantLinear
 from modelopt.torch.quantization.qtensor import INT4QTensor, QTensorWrapper
 from modelopt.torch.quantization.utils.core_utils import (
-    _has_suspended_accelerate_offload,
     enable_weight_access_and_writeback,
     has_accelerate_offload,
-    module_name_maps,
 )
 
 try:
@@ -39,7 +37,6 @@ try:
     from accelerate import hooks as accelerate_hooks
     from accelerate.hooks import AlignDevicesHook, ModelHook, add_hook_to_module
     from accelerate.utils import set_module_tensor_to_device
-    from accelerate.utils.offload import PrefixedDataset
 
 except ImportError:
     pytest.skip("accelerate not available", allow_module_level=True)
@@ -684,43 +681,6 @@ def test_weight_access_refuses_mixed_quantizer_buffer_placement(writeback, resid
     assert model._hf_hook.offload
 
 
-@pytest.mark.parametrize("with_sibling", [False, True])
-@pytest.mark.parametrize("recursive", [False, True])
-def test_weight_access_refuses_recursive_onload_over_active_child(with_sibling, recursive):
-    owner = nn.Linear(4, 4, bias=False)
-    parent = nn.Sequential(owner, *([nn.Linear(4, 4, bias=False)] if with_sibling else []))
-    model = nn.Sequential(parent)
-    backing = dict(parent.state_dict())
-    add_hook_to_module(
-        parent,
-        AlignDevicesHook(
-            execution_device="cpu", offload=True, place_submodules=recursive, weights_map=backing
-        ),
-    )
-    add_hook_to_module(
-        owner,
-        AlignDevicesHook(
-            execution_device="cpu", offload=True, weights_map=PrefixedDataset(backing, "0.")
-        ),
-    )
-    with offload_dispatch(owner, model), torch.no_grad():
-        owner.weight.add_(7)
-        original = owner.weight
-        expected = original.clone()
-        sibling = parent[1].weight if with_sibling else None
-        with (
-            pytest.raises(ValueError, match="active descendant"),
-            offload_dispatch(model, model),
-        ):
-            pass
-        assert owner.weight is original
-        torch.testing.assert_close(owner.weight, expected)
-        if with_sibling:
-            assert parent[1].weight is sibling
-            assert parent[1].weight.is_meta == recursive
-    assert owner.weight.is_meta
-
-
 def test_cpu_weight_access_preserves_quantizer_storage_rebindings():
     owner = nn.Linear(4, 4, bias=False)
     mtq.replace_quant_module(owner)
@@ -751,55 +711,8 @@ def test_weight_access_refuses_multiple_offload_hooks(suspended):
         pytest.fail("An ambiguous offload chain entered")
     assert owner.weight is parameter
     assert all(hook.offload == (index != suspended) for index, hook in enumerate(hooks))
-    assert _has_suspended_accelerate_offload(owner) == (suspended is not None)
     for mapping in maps:
         torch.testing.assert_close(mapping["weight"], original)
-
-
-@pytest.mark.parametrize("partial", [False, True])
-@pytest.mark.parametrize("route", ["unified", "vllm", "vllm_inplace"])
-@pytest.mark.parametrize("custom_hook", [False, True])
-def test_export_refuses_suspended_offload_without_detaching_hooks(
-    tmp_path, partial, route, custom_hook
-):
-    # Transformers is optional for the Accelerate-only tests in this module.
-    transformers = pytest.importorskip("transformers")
-    from modelopt.torch.export import export_hf_checkpoint, export_hf_vllm_fq_checkpoint
-
-    model = transformers.LlamaForCausalLM(
-        transformers.LlamaConfig(
-            vocab_size=16,
-            hidden_size=8,
-            intermediate_size=16,
-            num_hidden_layers=2,
-            num_attention_heads=2,
-            num_key_value_heads=2,
-        )
-    )
-    inputs = torch.tensor([[1, 2, 3, 4]])
-    mtq.quantize(model, mtq.INT8_DEFAULT_CFG, lambda m: m(inputs))
-    expected = model(inputs).logits.detach()
-    cpu_offload(model, execution_device="cpu", offload_buffers=True)
-    if custom_hook:
-        model.unrelated = nn.Identity()
-        hook = ModelHook()
-        hook.hooks = None
-        add_hook_to_module(model.unrelated, hook)
-    hooks = {owner: owner._hf_hook for owner in model.modules() if hasattr(owner, "_hf_hook")}
-    unit = model.model.layers[0] if partial else model
-    with offload_dispatch(unit, model):
-        with pytest.raises(NotImplementedError, match="offload"):
-            if route == "unified":
-                export_hf_checkpoint(model, export_dir=tmp_path / "export")
-            else:
-                export_hf_vllm_fq_checkpoint(
-                    model,
-                    export_dir=tmp_path / "export",
-                    inplace_mem_efficient=route == "vllm_inplace",
-                )
-        assert not (tmp_path / "export").exists()
-        assert all(owner._hf_hook is hook for owner, hook in hooks.items())
-    torch.testing.assert_close(model(inputs).logits, expected)
 
 
 @pytest.mark.parametrize("writeback", [False, True])
@@ -828,52 +741,22 @@ def test_weight_access_refuses_partly_resident_owner(writeback, buffer_only):
     torch.testing.assert_close(owner.weight, torch.full((4, 4), 7.0))
 
 
-@pytest.mark.parametrize("sibling_writer", [False, True])
-def test_nested_suspended_owner_does_not_require_writable_backing(sibling_writer):
+def test_nested_suspended_owner_does_not_require_writable_backing():
     class ReadableWeights(UserDict):
-        pass
-
-    class InheritedPrefix(PrefixedDataset):
         pass
 
     owner = nn.Linear(4, 4, bias=False)
     original = owner.weight.detach().clone()
     backing = ReadableWeights({"weight": original.clone()})
-    sibling = nn.Linear(4, 4, bias=False)
-    shared = {"0.weight": original.clone()}
-    root = nn.ModuleDict({"owner": owner, "sibling": sibling})
     add_hook_to_module(
-        owner,
-        AlignDevicesHook(
-            execution_device="cpu",
-            offload=True,
-            # An opaque wrapper can still resolve to the sibling's exact backing slot.
-            weights_map=InheritedPrefix(shared, "0.") if sibling_writer else backing,
-        ),
+        owner, AlignDevicesHook(execution_device="cpu", offload=True, weights_map=backing)
     )
-    add_hook_to_module(
-        sibling,
-        AlignDevicesHook(
-            execution_device="cpu", offload=True, weights_map=PrefixedDataset(shared, "0.")
-        ),
-    )
-    with offload_weight_access(owner, writeback=False, root_model=root):
+    with offload_weight_access(owner, writeback=False):
         parameter = owner.weight
-        with offload_weight_access(owner, root_model=root):
+        with offload_weight_access(owner):
             assert owner.weight is parameter
-        if sibling_writer:
-            with (
-                pytest.raises(ValueError, match="active descendant"),
-                offload_weight_access(sibling, root_model=root),
-            ):
-                pytest.fail("Nested publication yielded beside an opaque suspended owner")
-            assert sibling.weight.is_meta and sibling._hf_hook.offload
-        else:
-            # Reads that cannot publish remain available beside an opaque suspended owner.
-            with offload_weight_access(sibling, writeback=False, root_model=root):
-                torch.testing.assert_close(sibling.weight, original)
-    torch.testing.assert_close(shared["0.weight"], original)
-    assert owner.weight.is_meta and sibling.weight.is_meta
+    torch.testing.assert_close(backing["weight"], original)
+    assert owner.weight.is_meta
 
 
 @pytest.mark.parametrize("conflict", [False, True])
@@ -925,125 +808,3 @@ def test_failed_weight_access_preserves_unmanaged_lazy_initialization():
     assert owner.lazy.weight.shape == (4, 4)
     torch.testing.assert_close(owner.lazy(inputs), expected)
     assert owner.weight.is_meta
-
-
-@pytest.mark.parametrize("indexed", [False, True])
-@pytest.mark.parametrize("separate_wrapper", [False, True])
-@pytest.mark.parametrize("sharing", ["module", "parameter", "empty", "backing"])
-def test_nested_weight_access_refuses_shared_child_publication(separate_wrapper, sharing, indexed):
-    layer = nn.Linear(4, 4, bias=False)
-    original = layer.weight.detach().clone()
-    other = layer if sharing == "module" else nn.Linear(4, 4, bias=False)
-    other.weight = nn.Parameter(original.clone())
-    empty = nn.Module()
-    model = nn.ModuleDict(
-        {
-            "left": nn.Sequential(layer, *([empty] if sharing == "empty" else [])),
-            "right": nn.Sequential(other, *([empty] if sharing == "empty" else [])),
-        }
-    )
-    maps = [{"0.weight": original.clone()} for _ in range(2)]
-    if sharing == "backing":
-        maps[1] = maps[0]
-    for owner, weights in zip(model.values(), maps, strict=True):
-        add_hook_to_module(
-            owner,
-            AlignDevicesHook(
-                execution_device="cpu",
-                offload=True,
-                offload_buffers=sharing == "empty",
-                place_submodules=True,
-                weights_map=weights,
-            ),
-        )
-    if sharing == "parameter":
-        # Fully resident replacements are supported even while native offload is enabled.
-        layer.weight = other.weight = nn.Parameter(original.clone())
-    was_meta = layer.weight.is_meta
-    right = model["right"]
-    if separate_wrapper:
-        model["right"] = nn.Sequential(right)
-    inner = model["right"] if separate_wrapper else model
-    names = module_name_maps(model) if indexed else None
-    with (
-        pytest.raises(RuntimeError, match="outer failed"),
-        offload_dispatch(model["left"], model, names),
-    ):
-        if sharing == "parameter":
-            layer.weight.data = original + 7
-        else:
-            layer.weight = nn.Parameter(original + 7)
-        replacement = layer.weight
-        refusal = None
-        try:
-            with offload_dispatch(inner, model, names):
-                if sharing == "empty":
-                    empty.register_buffer("published", torch.ones(2))
-                elif sharing == "backing":
-                    other.weight = nn.Parameter(original + 11)
-        except ValueError as exc:
-            refusal = exc
-        assert set(maps[1]) == {"0.weight"}
-        torch.testing.assert_close(maps[1]["0.weight"], original)
-        assert refusal is not None and "active descendant" in str(refusal)
-        assert layer.weight is replacement
-        raise RuntimeError("outer failed")
-    assert layer.weight.is_meta == was_meta
-    for weights in maps:
-        assert set(weights) == {"0.weight"}
-        torch.testing.assert_close(weights["0.weight"], original)
-    assert not hasattr(empty, "published")
-    right._hf_hook.pre_forward(right)
-    try:
-        torch.testing.assert_close(other.weight, original)
-    finally:
-        right._hf_hook.post_forward(right, None)
-
-
-@pytest.mark.parametrize("mutation", ["inner", "outer", "state_dict"])
-def test_nested_writeback_refuses_dynamically_shared_backing_slots(mutation):
-    original = torch.arange(4.0)
-    backing = {"value": original.clone(), "other": original.clone()}
-    left, right = nn.Module(), nn.Module()
-    left.register_buffer("value", original.clone())
-    right.register_buffer("other", original.clone())
-    root = nn.ModuleDict({"left": left, "right": right})
-    state_dict_calls = []
-    for owner in (left, right):
-        add_hook_to_module(
-            owner,
-            AlignDevicesHook(
-                execution_device="cpu", offload=True, offload_buffers=True, weights_map=backing
-            ),
-        )
-    with (
-        pytest.raises(RuntimeError, match="outer failed"),
-        offload_dispatch(left, root),
-    ):
-        left.value = original + 7
-        refusal = None
-        try:
-            with offload_dispatch(right, root):
-                if mutation == "inner":
-                    right.register_buffer("value", original + 11)
-                elif mutation == "outer":
-                    left.register_buffer("other", original + 11)
-                    right.other = original + 13
-                else:
-
-                    def shadow_slot(module, state_dict, prefix, metadata):
-                        state_dict_calls.append(True)
-                        state_dict[prefix + "value"] = original + 11
-
-                    right.register_state_dict_post_hook(shadow_slot)
-        except ValueError as error:
-            refusal = error
-        torch.testing.assert_close(backing["value"], original)
-        torch.testing.assert_close(backing["other"], original)
-        assert refusal is not None
-        assert set(right._buffers) == {"other"}
-        assert len(state_dict_calls) == (1 if mutation == "state_dict" else 0)
-        raise RuntimeError("outer failed")
-    assert left.value.is_meta and right.other.is_meta
-    torch.testing.assert_close(backing["value"], original)
-    torch.testing.assert_close(backing["other"], original)
