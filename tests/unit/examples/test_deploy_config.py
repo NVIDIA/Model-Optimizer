@@ -352,3 +352,27 @@ def test_yaml_errors_report_location_not_values(tmp_path, variant):
     assert str(config) in message
     assert secret not in "".join(traceback.format_exception(error.value))
     assert "line" in message and "column" in message
+
+
+@pytest.mark.parametrize(
+    ("yaml_body", "match"),
+    [
+        (
+            "test_llama:\n  - model_id: org/draft\n    draft_revision: "
+            + "a" * 40
+            + "\n    backends:\n      trtllm: {}\n",
+            "draft_revision requires base_model",
+        ),
+        (
+            "test_llama:\n  - model_id: org/draft\n    base_model: org/base\n"
+            "    draft_revision: main\n    backends:\n      trtllm: {}\n",
+            "40-char HF revision",
+        ),
+    ],
+    ids=["missing-base-model", "non-sha-revision"],
+)
+def test_draft_revision_validation(tmp_path, yaml_body, match):
+    (tmp_path / "templates.yaml").write_text("{}\n", encoding="utf-8")
+    (tmp_path / "case.yaml").write_text(yaml_body, encoding="utf-8")
+    with pytest.raises(ValueError, match=match):
+        load_deploy_cases(tmp_path)

@@ -6,6 +6,7 @@
 test_nemotron_lilicorr:
   - model_id: nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr
     base_model: nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4
+    draft_revision: 292bf1efc06ba39567da7351f2ad7a522afa3959
     require_speculation: true
     tensor_parallel_size: 1
     mini_sm: 100

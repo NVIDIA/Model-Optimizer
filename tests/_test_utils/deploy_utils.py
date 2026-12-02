@@ -200,6 +200,7 @@ class ModelDeployer:
         tensor_parallel_size: int = 1,
         mini_sm: int = 89,
         base_model: str = "",
+        draft_revision: str | None = None,
         engine_kwargs: dict | None = None,
         sm_family: int | None = None,
         sampling_kwargs: dict | None = None,
@@ -234,6 +235,7 @@ class ModelDeployer:
         self.tensor_parallel_size = tensor_parallel_size
         self.mini_sm = mini_sm
         self.base_model = base_model
+        self.draft_revision = draft_revision
         self.engine_kwargs = dict(engine_kwargs or {})
         self.sm_family = sm_family
         self.trust_remote_code = self.engine_kwargs.get("trust_remote_code", False)
@@ -323,6 +325,14 @@ class ModelDeployer:
                 kwargs["revision"] = rev
         return kwargs
 
+    def _resolve_draft_model(self) -> str:
+        """Resolve a pinned drafter revision to a local snapshot when not already staged locally."""
+        if self.draft_revision and not Path(self.model_id).exists():
+            from huggingface_hub import snapshot_download
+
+            return snapshot_download(repo_id=self.model_id, revision=self.draft_revision)
+        return self.model_id
+
     def _bind_sglang_draft(self, kwargs):
         if self.require_speculation and kwargs.get("speculative_algorithm") != "DFLASH":
             raise ValueError("This draft execution check requires speculative_algorithm: DFLASH")
@@ -330,7 +340,7 @@ class ModelDeployer:
             raise ValueError("Set the draft checkpoint through model_id, not engine_kwargs")
         if not kwargs.get("speculative_algorithm"):
             raise ValueError("Draft cases require speculative_algorithm to load the drafter")
-        kwargs["speculative_draft_model_path"] = self.model_id
+        kwargs["speculative_draft_model_path"] = self._resolve_draft_model()
 
     def _bind_spec_config_draft(self, kwargs):
         spec_config = kwargs.get("speculative_config")
@@ -351,7 +361,7 @@ class ModelDeployer:
         model_field, model_fields = target
         if model_fields & spec_config.keys():
             raise ValueError("Set the draft checkpoint through model_id, not engine_kwargs")
-        spec_config[model_field] = self.model_id
+        spec_config[model_field] = self._resolve_draft_model()
 
     def _engine_arguments(self):
         """Bind runtime model paths and TP without supplying test parameter defaults."""
@@ -407,6 +417,7 @@ class ModelDeployer:
                     tensor_parallel_size=self.tensor_parallel_size,
                     mini_sm=self.mini_sm,
                     base_model=self.base_model,
+                    draft_revision=self.draft_revision,
                     engine_kwargs=self.engine_kwargs,
                     sampling_kwargs=self.sampling_kwargs,
                     input_config=self.input_config,

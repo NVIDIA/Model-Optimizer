@@ -5,6 +5,7 @@
 test_muse_spark_dflash2:
   - model_id: nvidia/Muse-Spark-Open-816B-A42B-DFlash2
     base_model: meta-models/Muse-Spark-Open-816B-A42B-NVFP4
+    draft_revision: 22e2669e4c60689f9bff0749a34d9d8e59ce7cd6
     tensor_parallel_size: 4
     mini_sm: 100
     require_speculation: true

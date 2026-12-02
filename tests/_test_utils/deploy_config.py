@@ -42,6 +42,7 @@ _CASE_FIELDS = {
     "tensor_parallel_size",
     "mini_sm",
     "base_model",
+    "draft_revision",
     "input_config",
     "require_speculation",
     "task",
@@ -249,6 +250,13 @@ def _validate_case(case, group, path):
         _positive_int(case["mini_sm"], f"{model}.mini_sm")
     if "base_model" in case and not isinstance(case["base_model"], str):
         raise ValueError(f"{model}.base_model must be a string")
+    if "draft_revision" in case:
+        if not case.get("base_model"):
+            raise ValueError(f"{model}: draft_revision requires base_model")
+        if not isinstance(case["draft_revision"], str) or not re.fullmatch(
+            r"[0-9a-f]{40}", case["draft_revision"]
+        ):
+            raise ValueError(f"{model}: draft_revision must be a complete 40-char HF revision")
     if "task" in case and case["task"] != "image-generation":
         raise ValueError(f"{model}: task must be image-generation when specified")
     _validate_speculation(case, model)
@@ -269,7 +277,7 @@ def _validate_image_case(case, model):
         raise ValueError(
             f"{model}: image deployment requires pipeline_class in {sorted(IMAGE_PIPELINE_CLASSES)}"
         )
-    if {"base_model", "require_speculation"} & case.keys():
+    if {"base_model", "draft_revision", "require_speculation"} & case.keys():
         raise ValueError(f"{model}: image deployment does not accept a draft model")
     if set(case["backends"]) - {"trtllm", "sglang"}:
         raise ValueError(f"{model}: image deployment requires trtllm or sglang")

@@ -171,3 +171,59 @@ def test_run_capturing_missing_executable(tmp_path):
             [executable], tmp_path, os.environ.copy(), cleanup_process_group=True
         )
     assert error.value.filename == executable
+
+
+@pytest.mark.timeout(15)
+def test_run_capturing_supervisor_loss_aborts_and_enclosing_reaper_cleans_up(monkeypatch, tmp_path):
+    """Killing the supervisor mid-run must raise ProcessGroupCleanupError; outer reaper cleans up."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    previous = ctypes.c_int()
+    assert libc.prctl(37, ctypes.byref(previous), 0, 0, 0) == 0  # PR_GET_CHILD_SUBREAPER
+    assert libc.prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
+    pid_file = tmp_path / "detached.pid"
+    leader_file = tmp_path / "leader.pid"
+    script = """
+import os
+import pathlib
+import sys
+import time
+pathlib.Path(sys.argv[2]).write_text(str(os.getpid()))
+pid = os.fork()
+if pid == 0:
+    os.setsid()
+    pathlib.Path(sys.argv[1]).write_text(str(os.getpid()))
+    time.sleep(60)
+    os._exit(0)
+time.sleep(60)
+"""
+    real_wait = run_command._wait_without_reaping
+
+    def _kill_supervisor_after_detach(process, timeout, capture_failed):
+        deadline = time.monotonic() + 5.0
+        while not pid_file.exists() and time.monotonic() < deadline:
+            if process.poll() is not None or capture_failed.is_set():
+                break
+            time.sleep(0.01)
+        os.kill(process.pid, signal.SIGKILL)
+        return real_wait(process, timeout, capture_failed)
+
+    monkeypatch.setattr(run_command, "_wait_without_reaping", _kill_supervisor_after_detach)
+    try:
+        with pytest.raises(run_command.ProcessGroupCleanupError):
+            run_command._run_capturing(
+                [sys.executable, "-c", script, str(pid_file), str(leader_file)],
+                tmp_path,
+                os.environ.copy(),
+                cleanup_process_group=True,
+            )
+        assert pid_file.exists()
+    finally:
+        try:
+            for path in (leader_file, pid_file):
+                _reap_test_child(path)
+                if path.exists():
+                    pid = int(path.read_text())
+                    with pytest.raises(ProcessLookupError):
+                        os.kill(pid, 0)
+        finally:
+            assert libc.prctl(36, previous.value, 0, 0, 0) == 0

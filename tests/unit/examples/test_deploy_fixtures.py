@@ -355,3 +355,61 @@ def test_private_payload_write_failure_hides_secret_from_locals(monkeypatch, fai
         if tb.tb_frame.f_code.co_filename == deploy_utils.__file__:
             assert secret not in repr(tb.tb_frame.f_locals)
         tb = tb.tb_next
+
+
+@pytest.mark.parametrize(
+    ("backend", "engine_kwargs", "extract"),
+    [
+        (
+            "vllm",
+            {"speculative_config": {"method": "dflash"}},
+            lambda k: k["speculative_config"]["model"],
+        ),
+        (
+            "trtllm",
+            {"speculative_config": {"decoding_type": "DFlash"}},
+            lambda k: k["speculative_config"]["speculative_model"],
+        ),
+        (
+            "sglang",
+            {"speculative_algorithm": "DFLASH"},
+            lambda k: k["speculative_draft_model_path"],
+        ),
+    ],
+)
+def test_draft_revision_resolves_pinned_snapshot_across_backends(
+    monkeypatch, tmp_path, backend, engine_kwargs, extract
+):
+    snap = str(tmp_path / "pinned-draft")
+    calls = []
+
+    def _fake_snapshot_download(*, repo_id, revision):
+        calls.append((repo_id, revision))
+        return snap
+
+    fake_hub = ModuleType("huggingface_hub")
+    fake_hub.snapshot_download = _fake_snapshot_download
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hub)
+    sha = "a" * 40
+    deployer = ModelDeployer(
+        backend=backend,
+        model_id="org/draft",
+        base_model="org/target",
+        draft_revision=sha,
+        engine_kwargs=engine_kwargs,
+    )
+    assert extract(deployer._engine_arguments()) == snap
+    assert calls == [("org/draft", sha)]
+
+    # Already-staged local draft paths bypass snapshot_download.
+    staged = tmp_path / "local-draft"
+    staged.mkdir()
+    local_deployer = ModelDeployer(
+        backend=backend,
+        model_id=str(staged),
+        base_model="org/target",
+        draft_revision=sha,
+        engine_kwargs=engine_kwargs,
+    )
+    assert extract(local_deployer._engine_arguments()) == str(staged)
+    assert len(calls) == 1
