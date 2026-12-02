@@ -17,6 +17,8 @@
 
 from modelopt.torch.distill._bypass_capture import ModuleBypassAdapter
 
+__all__ = ["NemotronHBypassAdapter"]
+
 
 class NemotronHBypassAdapter(ModuleBypassAdapter):
     """Map model-owned block types to their feed-forward mixer child."""

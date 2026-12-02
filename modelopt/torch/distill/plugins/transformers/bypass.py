@@ -38,6 +38,8 @@ from ..._bypass_capture import (
 from .output_head import bypass_head_context
 from .packing import batch_documents, document_batches
 
+__all__ = ["TransformersBypassAdapter"]
+
 
 def _require_transformers():
     try:

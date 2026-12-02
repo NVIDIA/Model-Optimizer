@@ -19,6 +19,8 @@ from contextlib import contextmanager
 
 import torch
 
+__all__ = ["bypass_head_context"]
+
 
 @contextmanager
 def bypass_head_context(model, units, head, *, head_paths=None):

@@ -232,7 +232,11 @@ def gpu(session):
 
 @nox.session
 def bypass(session):
-    """Qualify Bypass on stable HF 5.23 without changing the shared HF environment."""
+    """Qualify Bypass against the pinned stable Torch 2.14 / Transformers 5.23 stack.
+
+    Unlike ``gpu``, this lane uses an isolated venv so the pins, not the image's packages, decide
+    the versions under test; it needs none of the ``gpu`` lane's source-built kernels.
+    """
     requirements = [
         "torch~=2.14.0",
         "torchvision~=0.29.0",
