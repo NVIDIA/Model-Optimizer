@@ -41,6 +41,7 @@ from _test_utils.torch.transformers_models import (
     create_tiny_nemotron_dir,
     create_tiny_nemotron_h_dir,
     create_tiny_qwen3_5_moe_vl_dir,
+    create_tiny_qwen3_5_vl_dir,
     create_tiny_qwen3_moe_dir,
     create_tiny_qwen3vl_dir,
 )
@@ -713,6 +714,10 @@ def _test_unified_export_megatron(
         _verify_model_quant_config(tmp_export_dir, quant_config, kv_cache_quant_cfg)
     else:
         assert not (tmp_export_dir / "hf_quant_config.json").exists()
+    if quant_config == "NVFP4_EXPERTS_ONLY_CFG" and rank == 0:
+        scales = [k for k in load_safetensors_dir(tmp_export_dir) if k.endswith("weight_scale")]
+        assert scales
+        assert all(".experts." in k for k in scales)
     if kv_cache_quant_cfg and rank == 0:
         _verify_functional_kv_cache_export(model, tmp_export_dir)
 
@@ -760,6 +765,8 @@ def _test_unified_export_megatron(
         ("nemotron", None, "NVFP4_DEFAULT_CFG", None),
         ("nemotron_h", None, "NVFP4_DEFAULT_CFG", None),
         ("nemotron_h", None, "NVFP4_DEFAULT_CFG", "FP8_KV_CFG"),
+        # Only the grouped experts are quantized, so they alone must produce the configs.
+        ("nemotron_h", None, "NVFP4_EXPERTS_ONLY_CFG", None),
         ("nemotron", "eagle", None, None),
         ("nemotron", "medusa", None, None),
         ("llama", None, None, None),
@@ -1056,6 +1063,16 @@ def _test_export_pp2_quant_config_spans_stages(
     model_dir, export_dir, stage_cfgs, error, rank, size
 ):
     config = transformers.AutoConfig.from_pretrained(model_dir)
+    config = getattr(config, "text_config", config)
+    extra_kwargs = {}
+    if getattr(config, "layer_types", None):
+        # Qwen3.5: GatedDeltaNet layers, whose fused in_proj packing splits by rows.
+        extra_kwargs = {
+            "kv_channels": config.head_dim,
+            "qk_layernorm": True,
+            "experimental_attention_variant": "gated_delta_net",
+            "linear_attention_freq": len(config.layer_types),
+        }
     model = get_mcore_gpt_model(
         tensor_model_parallel_size=1,
         pipeline_model_parallel_size=size,
@@ -1070,12 +1087,16 @@ def _test_export_pp2_quant_config_spans_stages(
         activation_func="swiglu",
         normalization="RMSNorm",
         transformer_impl="modelopt",
+        **extra_kwargs,
     ).cuda()
-    # Weight-only formats: no activation calibration, which would need a pipelined forward. Every
-    # rank quantizes, as that runs collectives; a None stage is then left unquantized.
-    mtq.quantize(model, getattr(mtq, stage_cfgs[rank] or stage_cfgs[0]))
-    if stage_cfgs[rank] is None:
-        mtq.disable_quantizer(model, "*")
+    # A stage is a config, a (config, name) pair to quantize only the matching quantizers, or None
+    # for none. Weight-only formats: activation calibration would need a pipelined forward. Every
+    # rank quantizes, as that runs collectives.
+    stage = stage_cfgs[rank]
+    cfg_name, keep = stage if isinstance(stage, tuple) else (stage or stage_cfgs[0], "")
+    mtq.quantize(model, getattr(mtq, cfg_name))
+    if stage is None or keep:
+        mtq.disable_quantizer(model, lambda name: stage is None or keep not in name)
 
     if error is not None:
         # Each rank must raise, also those whose own stage exports fine, rather than hang.
@@ -1100,40 +1121,62 @@ def _test_export_pp2_quant_config_spans_stages(
 
 
 @pytest.mark.parametrize(
-    ("stage_cfgs", "error"),
+    ("model", "stage_cfgs", "error"),
     [
-        (("W4A16_NVFP4_CFG", None), None),
+        ("llama", ("W4A16_NVFP4_CFG", None), None),
         # Its per-layer config would promise a pre_quant_scale the export doesn't write.
         (
+            "llama",
             ("INT4_BLOCKWISE_WEIGHT_ONLY_CFG", "W4A16_NVFP4_CFG"),
             (NotImplementedError, "int4_awq"),
         ),
         # _qkv_slicing can't split per-channel scales.
         (
+            "llama",
             ("INT8_WEIGHT_ONLY_CFG", "W4A16_NVFP4_CFG"),
             (NotImplementedError, "int8_wo"),
         ),
         # Nor can it split 2-D block scales.
         (
+            "llama",
             ("FP8_2D_BLOCKWISE_WEIGHT_ONLY_CFG", "W4A16_NVFP4_CFG"),
             (NotImplementedError, "fp8_pb_wo"),
         ),
+        # Nor can GatedDeltaNet's in_proj split.
+        (
+            "qwen3_5",
+            (("FP8_2D_BLOCKWISE_WEIGHT_ONLY_CFG", "self_attention.in_proj"), "W4A16_NVFP4_CFG"),
+            (NotImplementedError, "fp8_pb_wo"),
+        ),
+        # MXINT8 resolves to an INT8 label, but has no per-channel scale to write.
+        (
+            "llama",
+            (("MXINT8_DEFAULT_CFG", "linear_fc2"), "W4A16_NVFP4_CFG"),
+            (NotImplementedError, "int8"),
+        ),
         # Format detection itself fails on one stage only.
-        (("W4A16_NVFP4_CFG", "MXFP6_DEFAULT_CFG"), (RuntimeError, "Unsupported quantizer")),
+        (
+            "llama",
+            ("W4A16_NVFP4_CFG", "MXFP6_DEFAULT_CFG"),
+            (RuntimeError, "Unsupported quantizer"),
+        ),
     ],
 )
 def test_unified_export_megatron_pp2_quant_config_spans_stages(
-    dist_workers_size_2, tmp_path, stage_cfgs, error
+    dist_workers_size_2, tmp_path, model, stage_cfgs, error
 ):
     """The quantization config and its checks cover every stage, not just the writer's."""
-    # INT4's 128-wide blocks and FP8's 128x128 tiles need every projection 128-aligned.
-    model_dir = create_tiny_llama_dir(
-        tmp_path,
-        hidden_size=128,
-        intermediate_size=128,
-        num_attention_heads=2,
-        num_key_value_heads=2,
-    )
+    if model == "qwen3_5":
+        model_dir = create_tiny_qwen3_5_vl_dir(tmp_path)
+    else:
+        # INT4's 128-wide blocks and FP8's 128x128 tiles need every projection 128-aligned.
+        model_dir = create_tiny_llama_dir(
+            tmp_path,
+            hidden_size=128,
+            intermediate_size=128,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+        )
     dist_workers_size_2.run(
         partial(
             _test_export_pp2_quant_config_spans_stages,
@@ -1163,8 +1206,8 @@ _FP8_2D = ((4, 3), {-1: 128, -2: 128})
 def test_export_format_scan_follows_packing(experts, mixed):
     """The preflight sees the weights as packing does.
 
-    It resolves each grouped expert through its own weight and quantizer, skips a tied output
-    layer, and checks only the projections whose rows packing splits.
+    It resolves each grouped expert through its own weight and quantizer, and skips a tied output
+    layer, KDA's raw conv1d, and Mamba's in_proj, which packing doesn't split.
     """
 
     def linear(quantizer_args):
@@ -1184,12 +1227,12 @@ def test_export_format_scan_follows_packing(experts, mixed):
         grouped.weight_quantizer[0].disable()
 
     exporter = object.__new__(GPTModelExporter)
+    exporter.rules = {"kda": None}
     exporter.model = torch.nn.Module()
     exporter.model.decoder = torch.nn.ModuleDict(
         {
             "experts": grouped,
-            # GatedDeltaNet's in_proj is split by rows, Mamba's isn't.
-            "self_attention": torch.nn.ModuleDict({"in_proj": linear(_FP8_2D)}),
+            "self_attention": torch.nn.ModuleDict({"conv1d": linear(_INT4)}),
             "mixer": torch.nn.ModuleDict({"in_proj": linear(_FP8_2D)}),
         }
     )
@@ -1199,7 +1242,7 @@ def test_export_format_scan_follows_packing(experts, mixed):
     formats, unpackable = exporter._local_quantization_formats()
     assert formats.count("w4a16_nvfp4") + formats.count("int4_awq") == sum(map(bool, experts))
     assert "mxfp8" not in formats
-    assert len(unpackable) == 1 + mixed
+    assert len(unpackable) == mixed
     assert not hasattr(grouped, "weight")
 
 

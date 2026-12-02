@@ -1453,7 +1453,8 @@ class GPTModelExporter:
 
     def _local_quantization_formats(self) -> tuple[list[str], list[str]]:
         """Return the formats of the weights this rank exports, in order, and what it can't pack."""
-        # The modules _get_state_dict skips: drafts, a tied output layer, the MTP stage's embedding.
+        # The modules _get_state_dict skips: drafts, a tied output layer, the MTP stage's embedding,
+        # and KDA's conv1d, which _kda_slicing copies unquantized.
         skipped = {"eagle_module", "medusa_heads"}
         if getattr(self.model, "share_embeddings_and_output_weights", False):
             skipped.add("output_layer")
@@ -1465,7 +1466,9 @@ class GPTModelExporter:
             if child_name in skipped:
                 continue
             for name, module in child.named_modules():
-                if not any(weight_attr_names(module)):
+                if not any(weight_attr_names(module)) or (
+                    "kda" in self.rules and name.endswith("self_attention.conv1d")
+                ):
                     continue
                 layouts = self._weight_layouts(module)
                 module_formats = [f for f, _, _ in layouts if f != QUANTIZATION_NONE]
@@ -1493,6 +1496,11 @@ class GPTModelExporter:
                         for dim in getattr(quantizer, "block_sizes", None) or {}
                     ):
                         unpackable.append(f"{fmt!r} {proj} weights with 2-D block scales")
+                    # Block-scaled INT8 (e.g. MXINT8) resolves to an INT8 label it isn't packed as.
+                    elif fmt in (QUANTIZATION_INT8_WO, QUANTIZATION_INT8_SQ) and getattr(
+                        quantizer, "block_sizes", None
+                    ):
+                        unpackable.append(f"{fmt!r} {proj} weights with block scales")
                     elif proj == "linear_qkv" and fmt in (
                         QUANTIZATION_INT8_WO,
                         QUANTIZATION_INT8_SQ,
