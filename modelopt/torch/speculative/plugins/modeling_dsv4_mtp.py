@@ -271,13 +271,16 @@ class DeepSeekV4MTPAdapter(NativeMTPAdapter):
         return create_mtp_model(mtp, base, config)
 
     @classmethod
-    def _load_native(cls, model_path, dtype, device, *, with_base):
+    def _load_native(cls, model_path, dtype, device, *, with_base, config_data=None):
         if dtype != torch.bfloat16:
             raise ValueError("DSV4 native MTP training requires BF16 projection weights")
         device = torch.device("cpu" if device is None else device)
-        config_path = resolve_checkpoint_file(Path(model_path), "config.json")
-        base_config = config_path.read_bytes().decode("utf-8")
-        config, base_layers = cls._native_config(json.loads(base_config))
+        base_config = None
+        if with_base or config_data is None:
+            config_path = resolve_checkpoint_file(Path(model_path), "config.json")
+            base_config = config_path.read_bytes().decode("utf-8")
+            config_data = json.loads(base_config)
+        config, base_layers = cls._native_config(config_data)
         with torch.device("meta"):
             mtp = DeepSeekV4MTPModule(config).to(dtype=dtype)
             for module in mtp._fp32_control_modules():
@@ -498,7 +501,16 @@ class DeepSeekV4MTPAdapter(NativeMTPAdapter):
         target.copy_(weight)
 
     @classmethod
-    def validate_export_config(cls, mtp, training_config):
+    def load_mtp_for_export(cls, model_path, base_config, training_config):
+        """Build and validate the draft against the same config snapshot the export will use."""
+        mtp, _ = cls._load_native(
+            model_path, torch.bfloat16, "meta", with_base=False, config_data=base_config
+        )
+        cls._validate_export_config(mtp.config, training_config)
+        return mtp
+
+    @staticmethod
+    def _validate_export_config(native, training_config):
         """Check the normalized settings that affect the native sliding-attention draft."""
         if training_config.get("model_type") != DeepseekV4Config.model_type:
             raise NativeMTPCheckpointError("Expected DeepSeek-V4 model_type in saved mtp_config")
@@ -507,7 +519,6 @@ class DeepSeekV4MTPAdapter(NativeMTPAdapter):
         except (TypeError, ValueError, KeyError) as exc:
             raise NativeMTPCheckpointError(f"Invalid DeepSeek-V4 mtp_config: {exc}") from exc
 
-        native = mtp.config
         fields = (
             "num_hidden_layers",
             "num_nextn_predict_layers",
@@ -565,14 +576,15 @@ class DeepSeekV4MTPAdapter(NativeMTPAdapter):
                 fmt = source_tensor.get_dtype()
                 dtype = {"F32": torch.float32, "F16": torch.float16}.get(fmt, torch.bfloat16)
                 value = value.to(device=device, dtype=dtype).contiguous()
+                if fmt != "F8_E4M3":
+                    low, high = torch.aminmax(value)
+                    if not (torch.isfinite(low) & torch.isfinite(high)):
+                        raise NativeMTPCheckpointError(f"Non-finite {fmt} export tensor: {key}")
                 if source_scale is None:
                     encoded = value
                 elif fmt == "F8_E4M3":
                     encoded, scale = quantize_bf16_to_fp8_ue8m0(value)
                 else:
-                    low, high = torch.aminmax(value)
-                    if not (torch.isfinite(low) & torch.isfinite(high)):
-                        raise NativeMTPCheckpointError(f"Non-finite MXFP4 input for {key}")
                     quantized, scale = MXFP4QTensor.quantize(value, block_size=32)
                     # Through UE8M0 exponent 125 (byte 252), all E2M1 values fit in BF16.
                     if (scale > 252).any() and not torch.isfinite(

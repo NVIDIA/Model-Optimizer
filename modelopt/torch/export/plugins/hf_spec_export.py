@@ -17,7 +17,6 @@
 
 import json
 import re
-import shutil
 import tempfile
 from abc import ABC, abstractmethod
 from contextlib import ExitStack
@@ -38,6 +37,9 @@ from ..quant_aware_conversion import revert_quant_config_names
 from .hf_spec_configs import kimik2_eagle_template_config, llama_eagle_template_config
 
 ALL_SPEC_MODES = ["eagle", "dflash"]
+
+# The writer holds a shard in host memory. Cap the buffer for MTP-only export.
+_NATIVE_MTP_SHARD_SIZE = 1_000_000_000
 
 
 def _get_rope_theta(config, default=None):
@@ -157,19 +159,26 @@ class NativeMTPExporter(SpeculativeDecodingExporter):
         output = Path(export_dir).absolute()
         if output.exists():
             raise FileExistsError(f"Native MTP export destination already exists: {output}")
-        training_config_path = resolve_checkpoint_file(self.training_checkpoint, "config.json")
+        try:
+            training_config_path = resolve_checkpoint_file(self.training_checkpoint, "config.json")
+        except ValueError as exc:
+            raise NativeMTPCheckpointError(
+                f"{exc}. For a trusted checkpoint, place config.json inside the checkpoint directory."
+            ) from exc
         config = json.loads(training_config_path.read_text(encoding="utf-8"))
         if not isinstance(config, dict) or not isinstance(config.get("mtp_boost"), dict):
             raise NativeMTPCheckpointError("Expected an MTP boosting training checkpoint")
         training_config = config.get("mtp_config")
         if not isinstance(training_config, dict):
             raise NativeMTPCheckpointError("Expected a saved mtp_config in the training checkpoint")
-        base_config_path = resolve_checkpoint_file(self.base_model, "config.json")
+        base_config_bytes = resolve_checkpoint_file(self.base_model, "config.json").read_bytes()
+        base_config = json.loads(base_config_bytes)
+        if not isinstance(base_config, dict):
+            raise NativeMTPCheckpointError("Expected a JSON object in the base model config.json")
         adapter = get_native_mtp_adapter(
             self.base_model, config["mtp_boost"].get("mtp_adapter", "auto")
         )
-        mtp = adapter.load_mtp(self.base_model, dtype=torch.bfloat16, device="meta")
-        adapter.validate_export_config(mtp, training_config)
+        mtp = adapter.load_mtp_for_export(self.base_model, base_config, training_config)
         expected = mtp.state_dict()
         trained_map = indexed_weight_map(self.training_checkpoint)
         trained_keys = {
@@ -205,13 +214,13 @@ class NativeMTPExporter(SpeculativeDecodingExporter):
             output.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix=".mtp-export-", dir=output.parent) as temporary:
                 staging = Path(temporary)
-                writer = _StreamingShardWriter(staging, max_shard_size=1_000_000_000)
+                writer = _StreamingShardWriter(staging, max_shard_size=_NATIVE_MTP_SHARD_SIZE)
                 for name, tensor in adapter.export_tensors(
                     self.base_model, mtp, state, device=self.device
                 ):
                     writer.add(name, tensor.detach().cpu().contiguous())
                 writer.finalize()
-                shutil.copy2(base_config_path, staging / "config.json")
+                (staging / "config.json").write_bytes(base_config_bytes)
                 if output.exists():
                     raise FileExistsError(output)
                 staging.rename(output)

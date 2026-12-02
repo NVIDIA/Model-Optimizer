@@ -518,8 +518,8 @@ weights and configuration. Serve this alongside the original target checkpoint,
 which supplies the backbone and tokenizer. Keep the training checkpoint for
 resuming training.
 
-With a vLLM version that supports native DSV4 MTP, use the exported directory as
-the draft model in the speculative configuration:
+Loading the exported MTP checkpoint as a separate draft was tested with vLLM
+0.32.0. Set `speculative_config.model` to the exported directory.
 
 ```json
 {

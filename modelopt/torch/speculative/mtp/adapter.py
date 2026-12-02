@@ -82,8 +82,10 @@ class NativeMTPAdapter(ABC):
         return create_mtp_model(mtp, base_model, config)
 
     @classmethod
-    def validate_export_config(cls, mtp: nn.Module, training_config: dict) -> None:
-        """Reject training settings incompatible with the native deployment configuration."""
+    def load_mtp_for_export(
+        cls, model_path: str | Path, base_config: dict, training_config: dict
+    ) -> nn.Module:
+        """Build a meta MTP layout from the config to publish and validate training settings."""
         raise NotImplementedError(f"Native checkpoint export is not implemented for {cls.name}")
 
     @classmethod
