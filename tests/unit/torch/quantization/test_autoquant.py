@@ -50,7 +50,11 @@ from modelopt.torch.quantization.algorithms import (
     _module_search_space_signature,
     estimate_quant_compression,
 )
-from modelopt.torch.quantization.config import _base_disable_all, _default_disabled_quantizer_cfg
+from modelopt.torch.quantization.config import (
+    _base_disable_all,
+    _default_disabled_quantizer_cfg,
+    _load_quantizer_attribute_dict,
+)
 from modelopt.torch.utils import safe_load, safe_save
 from modelopt.torch.utils.distributed import DistributedProcessGroup, ParallelState
 
@@ -170,8 +174,6 @@ def test_quant_recipe(quant_cfg, other_quant_cfg, is_less_than):
 @pytest.mark.parametrize("numerics", ["nvfp4", "nvfp4_static"])
 def test_nvfp4_numerics_priced_at_stored_bits(numerics):
     # Dynamic and static NVFP4 store the same 4-bit values plus one FP8 scale per 16 elements.
-    from modelopt.torch.quantization.config import _load_quantizer_attribute_dict
-
     weight_cfg = _load_quantizer_attribute_dict(f"configs/numerics/{numerics}")
     quant_cfg = {
         "quant_cfg": [
@@ -2600,3 +2602,65 @@ def test_get_auto_quantize_config_emits_fused_expert_quantizer_names(with_persis
     assert f"{module_name}.gate_up_proj_weight_quantizer" in quantizer_names
     assert f"{module_name}.down_proj_weight_quantizer" in quantizer_names
     assert f"{module_name}.weight_quantizer" not in quantizer_names
+
+
+def _search_with_int8_priced_at(effective_bits, checkpoint):
+    """Search INT4 and INT8; INT8 priced at ``effective_bits`` (None: its num_bits heuristic)."""
+    int8 = copy.deepcopy(mtq.INT8_DEFAULT_CFG)
+    if effective_bits is not None:
+        int8 = ({**int8, "effective_bits": effective_bits}, f"INT8@{effective_bits}")
+    torch.manual_seed(0)
+    return mtq.auto_quantize(
+        TransformerBlock(),
+        constraints={"effective_bits": 6.0},
+        quantization_formats=[mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG, int8],
+        data_loader=[torch.ones(1, 4, 32)],
+        forward_step=lambda model, batch: model(batch),
+        loss_func=lambda output, data: output.sum(),
+        num_calib_steps=1,
+        num_score_steps=1,
+        checkpoint=checkpoint,
+    )[1]
+
+
+def test_auto_quantize_resume_keeps_scores_at_a_corrected_price(tmp_path):
+    # A checkpoint saved before a format's price was corrected still matches it: effective_bits
+    # sets the price, not the numerics. The resume keeps the scores and solves at the new price.
+    checkpoint = str(tmp_path / "autoquant.pth")
+    saved = _search_with_int8_priced_at(None, checkpoint)
+    with mock.patch.object(
+        AutoQuantizeGradientSearcher,
+        "estimate_sensitivity_scores",
+        side_effect=AssertionError("rescored"),
+    ):
+        resumed = _search_with_int8_priced_at(7.0, checkpoint)
+    for name, stats in resumed["candidate_stats"].items():
+        assert stats["raw_scores"] == saved["candidate_stats"][name]["raw_scores"]
+        # INT4 (4 bits), INT8 now at 7 bits instead of 8, then BF16.
+        weight_size = stats["weight_size"]
+        assert stats["costs"] == pytest.approx([weight_size * b / 16 for b in (4, 7, 16)])
+    # The checkpoint's scores also reprice without the model, as hf_ptq's finalize does.
+    state = safe_load(str(tmp_path / "autoquant.pth"))
+    searcher = AutoQuantizeGradientSearcher()
+    searcher.config = {
+        **searcher.default_search_config,
+        "quantization_formats": [
+            mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG,
+            ({**mtq.INT8_DEFAULT_CFG, "effective_bits": 7.0}, "INT8@7.0"),
+        ],
+        "module_search_spaces": [],
+        "fixed_quantization_config": None,
+    }
+    assert searcher.candidate_mismatch(state) is None
+    searcher.reprice_saved_costs(state)
+    for name, stats in state["candidate_stats"].items():
+        assert stats["costs"] == pytest.approx(resumed["candidate_stats"][name]["costs"])
+
+
+def test_auto_quantize_resume_refuses_a_price_that_reorders_formats(tmp_path):
+    # Scores are made monotone in the saved order (and some searchers take their reference by
+    # position), so a price that moves INT8 below INT4 cannot reuse them.
+    checkpoint = str(tmp_path / "autoquant.pth")
+    _search_with_int8_priced_at(None, checkpoint)
+    with pytest.raises(ValueError, match="order the saved formats"):
+        _search_with_int8_priced_at(3.0, checkpoint)

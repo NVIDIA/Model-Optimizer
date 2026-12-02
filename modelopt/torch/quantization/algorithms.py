@@ -19,6 +19,7 @@ import copy
 import fnmatch
 import functools
 import gc
+import json
 import types
 import warnings
 from abc import ABC, abstractmethod
@@ -445,6 +446,48 @@ def estimate_quant_compression(quant_cfg: QuantizeConfig) -> float:
 
 
 @functools.cache
+def _canonical_signature(signature: str) -> str:
+    """A format's config identity with every ``effective_bits`` cleared.
+
+    ``effective_bits`` sets a format's price, not its numerics, so a corrected price (static NVFP4
+    at 4.5 bits, say) keeps matching a checkpoint's scores; a resumed search reprices them, and
+    refuses when the new prices reorder a group's formats (``_check_saved_format_order``).
+    """
+
+    def clear(value):
+        if isinstance(value, dict):
+            return {k: None if k == "effective_bits" else clear(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [clear(v) for v in value]
+        return value
+
+    return json.dumps(clear(json.loads(signature)), separators=(",", ":"))
+
+
+def _canonical_signatures(signatures) -> tuple[str, ...]:
+    return tuple(sorted(_canonical_signature(signature) for signature in signatures))
+
+
+def _check_saved_format_order(name, signatures, recipes_by_signature) -> None:
+    """Refuse saved formats the current prices order differently.
+
+    Scores are made monotone in the saved order, and some searchers take a scoring reference by
+    position (a KL context level, the Aumann-Shapley corner), so they hold only in that order.
+    """
+    keys = []
+    for signature in signatures:
+        live = recipes_by_signature.get(signature)
+        if live is None:
+            raise ValueError(f"A saved format of {name} is not searched; start a new checkpoint.")
+        keys.append((live.compression, live.is_no_quant, signature))
+    if keys != sorted(keys):
+        raise ValueError(
+            f"The current prices order the saved formats of {name} differently, which changes the "
+            "scores' reference; search again into a new checkpoint."
+        )
+
+
+@functools.cache
 def _no_quant_signature() -> str:
     """Return the canonical signature used to identify the no-quant recipe."""
     return QuantRecipe(quant_cfg=None).checkpoint_signature
@@ -488,7 +531,9 @@ class QuantRecipe(CustomHPType):
     @property
     def checkpoint_signature(self) -> str:
         """Return the canonical identity used for ordering and checkpoint validation."""
-        return getattr(self, "_config_signature", self.config.model_dump_json())
+        return _canonical_signature(
+            getattr(self, "_config_signature", None) or self.config.model_dump_json()
+        )
 
     @property
     def is_no_quant(self) -> bool:
@@ -1188,12 +1233,54 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             ),
         }
 
+    def reprice_saved_costs(self, state: dict) -> None:
+        """Reprice a saved search state at this config's format prices, without the model.
+
+        A group's cost is its recorded ``weight_size`` times a format's compression, so a state
+        that records it is repriced in place, as a resumed search reprices from the model. Refuses
+        formats that are not searched or that the current prices order differently.
+        """
+        fixed = self.config["fixed_quantization_config"]
+        recipes = [
+            QuantRecipe(quant_cfg=None),
+            *self._get_search_recipes(self.config["quantization_formats"]),
+            *self._get_search_recipes([fixed] if fixed is not None else []),
+            *(
+                recipe
+                for space in self._normalize_module_search_spaces(
+                    self.config["module_search_spaces"]
+                )
+                for recipe in space["quant_recipes"]
+            ),
+        ]
+        by_signature = {recipe.checkpoint_signature: recipe for recipe in recipes}
+        by_label = {str(recipe): recipe.checkpoint_signature for recipe in recipes}
+        for name, stats in state["candidate_stats"].items():
+            signatures = [
+                _canonical_signature(fmt.checkpoint_signature)
+                if hasattr(fmt, "checkpoint_signature")
+                else by_label.get(str(fmt))
+                for fmt in stats["formats"]
+            ]
+            _check_saved_format_order(name, signatures, by_signature)
+            if "weight_size" in stats:
+                stats["costs"] = [
+                    stats["weight_size"] * by_signature[signature].compression
+                    for signature in signatures
+                ]
+        if state.get("cost_denominator") is not None:
+            state["cost_denominator"] = self._get_total_weight_size_from_candidate_stats(
+                state["candidate_stats"]
+            )
+
     def candidate_mismatch(self, state: dict) -> str | None:
         """How the candidates of a checkpoint's calibration or scores differ from this config's."""
         if not (state.get("quantizer_states") or state.get("candidate_stats")):
             return None
         current = self._candidate_signatures()
         restored = state.get("quantization_formats_signature")
+        if restored is not None:
+            restored = _canonical_signatures(restored)
         if restored is None:
             return (
                 "Checkpoint does not record its quantization_formats signature and cannot be "
@@ -1201,12 +1288,17 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             )
         if restored != current["quantization_formats_signature"]:
             return "Checkpoint quantization_formats do not match the current search config."
-        if (
-            state.get("fixed_quantization_config_signature")
-            != current["fixed_quantization_config_signature"]
-        ):
+        restored_fixed = state.get("fixed_quantization_config_signature")
+        if restored_fixed is not None:
+            restored_fixed = _canonical_signature(restored_fixed)
+        if restored_fixed != current["fixed_quantization_config_signature"]:
             return "Checkpoint fixed_quantization_config does not match the current search config."
         restored = state.get("module_search_space_signature")
+        if restored is not None:
+            restored = tuple(
+                (patterns, _canonical_signatures(signatures), allow_no_quant)
+                for patterns, signatures, allow_no_quant in restored
+            )
         if (restored is None and current["module_search_space_signature"]) or (
             restored is not None and restored != current["module_search_space_signature"]
         ):
@@ -1513,6 +1605,11 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             if not isinstance(hparam, QuantRecipeHparam) or id(hparam) not in self._live_prices:
                 raise ValueError(f"Saved AutoQuantize group {name} is not searched on resume.")
             uncompressed_cost, prices = self._live_prices[id(hparam)]
+            _check_saved_format_order(
+                name,
+                [_saved_signature(fmt, hparam) for fmt in stats["formats"]],
+                {recipe.checkpoint_signature: recipe for recipe in hparam.solver_choices},
+            )
             # Match by config identity, as the resume checks do: a display name may change.
             costs = [prices[_saved_signature(fmt, hparam)] for fmt in stats["formats"]]
             if (
@@ -1768,6 +1865,16 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             restored_resolved_search_setup_signature = getattr(
                 self, "resolved_search_setup_signature", None
             )
+            if restored_resolved_search_setup_signature is not None:
+                restored_resolved_search_setup_signature = tuple(
+                    sorted(
+                        (
+                            (*row[:4], _canonical_signatures(row[4]), *row[5:])
+                            for row in restored_resolved_search_setup_signature
+                        ),
+                        key=repr,
+                    )
+                )
             if (
                 has_restored_calibration_or_scores
                 and restored_resolved_search_setup_signature is None
@@ -2113,7 +2220,7 @@ def _saved_signature(fmt, hparam) -> str:
     """A saved candidate format's config identity; a format saved as its label is looked up by it."""
     signature = getattr(fmt, "checkpoint_signature", None)
     if signature is not None:
-        return signature
+        return _canonical_signature(signature)
     for recipe in hparam.solver_choices:
         if str(recipe) == str(fmt):
             return recipe.checkpoint_signature

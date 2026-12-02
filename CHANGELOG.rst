@@ -68,6 +68,7 @@ Changelog
 - Fix Hugging Face exports of a model downloaded with ``huggingface_hub`` 1.32 or later into the configured Hugging Face cache (``HF_HUB_CACHE``) missing ``tokenizer.json`` and other files the Hub stores with Git LFS (e.g. ``tokenizer.model``), and the Kimi-K3 and DeepSeek-V4 NVFP4 converters failing on such a model. Copy the missing files from the source checkpoint into affected exports (or re-export them) and rerun failed conversions.
 - Calibration of a model spread over several GPUs no longer fails with an illegal memory access under ``PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True``: clearing the CUDA cache now waits for every GPU's queued work first.
 - AutoQuantize now counts the ``up_proj`` of non-gated fused MoE experts in its cost, which counted only half of each such expert and so exceeded ``effective_bits``. A search resumed from an older checkpoint solves with recomputed costs; re-solving such a checkpoint without the model with ``get_auto_quantize_config`` warns that its costs may be stale.
+- AutoQuantize prices static NVFP4 at 4.5 effective bits, the same storage as dynamic NVFP4, instead of 4. Checkpoints match formats regardless of ``effective_bits``, so a search resumed from an older checkpoint, or finalized from it by ``examples/hf_ptq``, keeps its scores and solves at the corrected price. A checkpoint whose formats the new prices reorder in a group (e.g. static NVFP4 searched beside a format between 4 and 4.5 bits) is refused; search again into a new checkpoint.
 
 *ONNX*
 

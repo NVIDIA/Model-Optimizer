@@ -523,6 +523,8 @@ def _auto_quantize_finalize_config(
             f"{checkpoint} does not hold the recipe's scores: {mismatch} Finalize them with the "
             "recipe that scored them, or search again into another --auto_quantize_checkpoint."
         )
+    # Price the saved scores at the recipe's current format prices, as a resumed search does.
+    searcher.reprice_saved_costs(search_state)
     # Freeze the per-layer formats for this budget, with the recipe's KV-cache config.
     quant_cfg = mtq.get_auto_quantize_config(
         search_state,
