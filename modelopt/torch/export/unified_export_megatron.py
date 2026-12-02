@@ -2470,10 +2470,11 @@ def export_mcore_gpt_to_hf(
           (including the commit the README names).
 
         This function covers them only for the architectures in its rule tables
-        (``modelopt/torch/export/plugins/mcore_*.py``), at TP=1 (GGML / IQ formats also at PP=1),
-        and with a weight format it records in the quantization metadata. For example, it has no
-        rules for a language-model-only Gemma3-VL checkpoint, and writes no quantization metadata
-        when only KV-cache quantizers are enabled.
+        (``modelopt/torch/export/plugins/mcore_*.py``) and at TP=1 (GGML / IQ formats also at
+        PP=1). A quantized base model also needs a weight format it records in the quantization
+        metadata; the separate EAGLE draft export doesn't. For example, it has no rules for a
+        language-model-only Gemma3-VL checkpoint, and writes no quantization metadata when only
+        KV-cache quantizers are enabled.
 
         Neither path exports these:
 
