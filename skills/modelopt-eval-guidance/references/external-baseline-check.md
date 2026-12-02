@@ -1,11 +1,12 @@
 # External Baseline Check
 
-For a baseline-vs-candidate comparison, perform this check after run validation
-and before applying the candidate-delta gate or issuing a success verdict. This
-is additional to, not a replacement for, the apples-to-apples and baseline
+Perform this check on a BF16 evaluation and on the baseline of a
+baseline-vs-candidate comparison, after run validation and before issuing a
+success verdict or applying the candidate-delta gate. For a comparison it is
+additional to, not a replacement for, the apples-to-apples and baseline
 precision checks in `modelopt-compare-results`.
 
-For each baseline task:
+For each task of the BF16 run or baseline:
 
 1. Search for a published score for the exact model in its Hugging Face model
    card and on Artificial Analysis (<https://artificialanalysis.ai/>); use
@@ -39,8 +40,8 @@ validated measured baseline, apply the candidate-delta gate, and report that no
 external corroboration was available. Only a `failed` external check blocks the
 comparison.
 
-If any task fails, do not report the quantized evaluation as successful and do
-not apply the candidate-delta gate to that baseline. Investigate with the tool's
+If any task fails, do not report the BF16 or quantized evaluation as successful
+and do not apply the candidate-delta gate to that baseline. Investigate with the tool's
 results-analysis skill (its reference names it); this check only decides whether
 the baseline is credible. Rerun a corrected baseline, validate it, and repeat
 this check before comparing the candidate.
