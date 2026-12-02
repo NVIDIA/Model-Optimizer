@@ -40,3 +40,8 @@ The second plot shows doomed reasoning loops. For this ablation, we define a doo
 
 For this response, QAKTO reduced both cap hits and doomed loops up to the +2,048-token cutoff, but showed little benefit at +4,096.
 At +8,192 and later cutoffs, most continuations from both checkpoints still met the doomed-loop definition.
+
+## Cascade-only KTO from the initial QAD checkpoint
+
+This planned study compares official QAKTO with Cascade-only KTO initialized from the original QAD checkpoint.
+Results and paired uncertainty analysis are pending.

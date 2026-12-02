@@ -17,6 +17,7 @@
 - [Experiments and results](#experiments-and-results)
 - [Ablations](ABLATIONS.md)
   - [Can KTO method escape doomed reasoning loops?](ABLATIONS.md#can-kto-method-escape-doomed-reasoning-loops)
+  - [Cascade-only KTO from the initial QAD checkpoint](ABLATIONS.md#cascade-only-kto-from-the-initial-qad-checkpoint)
 - [Conclusions and Future work](#conclusions-and-future-work)
 
 ## Introduction
