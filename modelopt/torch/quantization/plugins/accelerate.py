@@ -84,15 +84,12 @@ def _offloaded_tensor_backings(module):
                 continue
             weights_map, prefix = _weights_map_and_prefix(hook)
             resident = None
-            children = (
-                owner.named_modules(remove_duplicate=False)
-                if hook.place_submodules
-                else (("", owner),)
-            )
+            # Writeback publishes the complete state_dict, including resident descendants.
+            children = owner.named_modules(remove_duplicate=False)
             for path, child in children:
                 for name, tensor in chain(
                     child._parameters.items(),
-                    child._buffers.items() if hook.offload_buffers else (),
+                    child._buffers.items(),
                 ):
                     if tensor is None or name in child._non_persistent_buffers_set:
                         continue

@@ -296,6 +296,18 @@ def test_legacy_first_projection_quantizer_is_detected_by_export():
     assert list(module.iter_weight_quantizers_for_calibration()) == [quantizer]
     plan = plan_iq_repair([module])
     assert len(plan.bindings[0]) == 1 and plan.bindings[0][0].quantizer is quantizer
+    # AutoQuantize's real signature collector and AWQ projection discovery share this layout.
+    from modelopt.torch.quantization.algorithms import _fixed_module_format_signature
+    from modelopt.torch.quantization.model_calib import (
+        _fused_expert_projections,
+        _is_quant_fused_experts,
+    )
+
+    assert _fixed_module_format_signature(module)
+    assert _is_quant_fused_experts(module)
+    projections = list(_fused_expert_projections(module))
+    assert len(projections) == 1 and projections[0][2][0] is quantizer
+
     # Functional export must reach its explicit GGML-backend refusal, not miss the iterator.
     from modelopt.torch.export.quantized_weight_export import (
         _UnsupportedQuantizedWeightExportFormatError,

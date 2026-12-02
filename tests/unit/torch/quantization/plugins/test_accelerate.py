@@ -859,6 +859,8 @@ def test_failed_weight_access_preserves_unmanaged_lazy_initialization(lazy_kind)
 @pytest.mark.parametrize(
     "mapping_mode",
     [
+        "resident_buffer_publication",
+        "resident_child_publication",
         "shared_userdict",
         "independent_userdict",
         "unknown",
@@ -890,6 +892,40 @@ def test_iq_plan_checks_resident_offload_mapping_backings(mapping_mode, monkeypa
             "algorithm": None,
         },
     )
+
+    if mapping_mode in ("resident_buffer_publication", "resident_child_publication"):
+        frozen = nn.Module()
+        name = "weight" if mapping_mode == "resident_child_publication" else "bias"
+        frozen.register_parameter(name, nn.Parameter(torch.ones(2, 256)))
+        model[1] = frozen
+        resident = model[0]
+        if mapping_mode == "resident_child_publication":
+            resident = nn.Module()
+            model[0].resident = resident
+        if name in resident._parameters:
+            delattr(resident, name)
+        resident.register_buffer(name, torch.full((2, 256), 7.0))
+        key = "resident.weight" if mapping_mode == "resident_child_publication" else name
+        mapping = UserDict({"weight": model[0].weight.detach().double(), key: torch.ones(2, 256)})
+        add_hook_to_module(
+            model[0], AlignDevicesHook(execution_device="cpu", offload=True, weights_map=mapping)
+        )
+        add_hook_to_module(
+            frozen,
+            AlignDevicesHook(
+                execution_device="cpu",
+                offload=True,
+                weights_map=PrefixedDataset(mapping, "resident.")
+                if mapping_mode == "resident_child_publication"
+                else mapping,
+            ),
+        )
+        parameter, buffer = model[0].weight, getattr(resident, name)
+        with pytest.raises(ValueError, match="publication slot"):
+            plan_iq_repair([model[0]], root_model=model)
+        assert model[0].weight is parameter and getattr(resident, name) is buffer
+        torch.testing.assert_close(mapping[key], torch.ones(2, 256))
+        return
 
     class LazyWeights(Mapping):
         def __getitem__(self, key):
@@ -984,5 +1020,14 @@ def test_iq_plan_checks_resident_offload_mapping_backings(mapping_mode, monkeypa
         ):
             plan_iq_repair([model[0]], root_model=model)
         else:
-            with pytest.raises(ValueError):
+            refusal = (
+                "mapping"
+                if mapping_mode in ("unknown", "custom_userdict", "custom_dict")
+                else "conflicting backings"
+                if mapping_mode in ("conflicting_hooks", "sequential_shared_slot")
+                else "physical"
+                if mapping_mode in ("shared_userdict", "resident_shared_backing")
+                else "publication slot"
+            )
+            with pytest.raises(ValueError, match=refusal):
                 plan_iq_repair([model[0]], root_model=model)

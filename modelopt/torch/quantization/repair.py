@@ -144,7 +144,12 @@ def _validate_storage_ranges(storage_ranges):
                 write_end = max(write_end, stop)
 
 
-def _validate_ownership(units, plans):
+def _validate_ownership(units, plans, *, write_units=None):
+    publication_modules = {
+        child
+        for unit in (units if write_units is None else write_units)
+        for child in unit.modules()
+    }
     selected = {}
     for bindings in plans:
         for binding in bindings:
@@ -185,11 +190,12 @@ def _validate_ownership(units, plans):
                     continue
                 owner = (module, name)
                 write = name in module._parameters and name in owners
+                publishes = module in publication_modules
                 for slot in slots.get(owner, ()):
                     previous = seen_slots.get(slot)
-                    if previous is not None and previous[0] != owner and (write or previous[1]):
+                    if previous is not None and previous[0] != owner and (publishes or previous[1]):
                         raise ValueError("Selected Bypass owners share an offload publication slot")
-                    seen_slots[slot] = (owner, write or (previous is not None and previous[1]))
+                    seen_slots[slot] = (owner, publishes or (previous is not None and previous[1]))
                 # A resident execution value and its retained backing are one logical owner.
                 # Inspect both, merging their intervals before comparing with other owners.
                 representations = {
@@ -249,7 +255,7 @@ def plan_iq_repair(units, *, root_model=None):
         plans.append(tuple(bindings))
     if not plans:
         raise ValueError("Bypass requires at least one eligible boundary")
-    _validate_ownership(roots, plans)
+    _validate_ownership(roots, plans, write_units=units)
     parameter_owners = {
         key: parameter
         for root in roots

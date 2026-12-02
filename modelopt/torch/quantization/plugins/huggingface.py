@@ -1295,7 +1295,9 @@ def _get_fused_experts_quantizer_attr_names(module):
     first_proj_attr = getattr(module, "_first_proj_attr", "gate_up_proj")
     return (
         f"{first_proj_attr}_input_quantizer",
-        f"{first_proj_attr}_weight_quantizers",
+        getattr(
+            module, "_first_proj_weight_quantizers_attr", f"{first_proj_attr}_weight_quantizers"
+        ),
         "down_proj_input_quantizer",
         "down_proj_weight_quantizers",
     )
