@@ -178,6 +178,8 @@ search path. Keep source weights and calibration data unchanged between runs.
 The saved student is uncompressed and retains ModelOpt quantization state. Use
 `distill.py --student_megatron_path <export_megatron_path>` with the original HF
 architecture and BF16 teacher, as in [QAD](#quantization-aware-distillation-qad).
+For MoE students, also pass `--no_moe_grouped_gemm` to `distill.py` to match the
+SequentialMLP expert layout used by the search.
 Add `--output_qdq_weight` when preparing decoded initial weights for QAD.
 This searches natively in Megatron; it does not import HF search-state files or
 establish support for a model architecture Bridge cannot construct.

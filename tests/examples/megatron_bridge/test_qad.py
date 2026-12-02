@@ -338,18 +338,23 @@ def test_qad(tmp_path: Path, num_gpus, create_student, lora_rank, full_rank):
 
 
 @pytest.mark.timeout(720)
-@pytest.mark.parametrize("moe", [False, True], ids=["dense-kl", "moe-gradient"])
-def test_autoquant_ggml_checkpoint_for_qad(tmp_path: Path, num_gpus, moe):
+@pytest.mark.parametrize(
+    ("moe", "method", "parallel_size"),
+    [(False, "kl_div", 1), (True, "gradient", 1), (False, "gradient", 2), (True, "kl_div", 2)],
+    ids=["dense-kl", "moe-gradient", "dense-gradient-tp2", "moe-kl-ep2"],
+)
+def test_autoquant_ggml_checkpoint_for_qad(tmp_path: Path, num_gpus, moe, method, parallel_size):
     """Search, finalize fresh source weights, and retain IQ calibration through native QAD."""
-    if num_gpus < 1:
-        pytest.skip("Megatron-Bridge QAD requires a CUDA GPU")
+    if num_gpus < parallel_size:
+        pytest.skip(f"Megatron-Bridge QAD case requires {parallel_size} CUDA GPUs")
+    tp_size, ep_size = (1, parallel_size) if moe else (parallel_size, 1)
     create_model = create_tiny_qwen3_moe_dir if moe else create_tiny_qwen3_dir
     hf_path = create_model(
         tmp_path,
         with_tokenizer=True,
         **({"moe_intermediate_size": 256} if moe else {}),
         hidden_size=256,
-        intermediate_size=256,
+        intermediate_size=256 * tp_size,
         num_attention_heads=4,
         num_key_value_heads=4,
         head_dim=64,
@@ -398,8 +403,8 @@ auto_quantize:
         ],
         "algorithm": "max",
     }
-    if moe:
-        config["auto_quantize"]["auto_quantize_method"] = "gradient"
+    config["auto_quantize"]["auto_quantize_method"] = method
+    if method != "kl_div":
         config["auto_quantize"].pop("method_options")
     recipe.write_text(
         "# modelopt-schema: modelopt.recipe.config.ModelOptAutoQuantizeRecipe\n"
@@ -407,7 +412,15 @@ auto_quantize:
     )
     student = tmp_path / "student"
     quantize = extend_cmd_parts(
-        ["torchrun", "--nproc_per_node=1", "quantize.py", "--skip_generate", "--output_qdq_weight"],
+        [
+            "torchrun",
+            f"--nproc_per_node={parallel_size}",
+            "quantize.py",
+            "--skip_generate",
+            "--output_qdq_weight",
+        ],
+        tp_size=tp_size,
+        ep_size=ep_size,
         hf_model_name_or_path=hf_path,
         recipe=recipe,
         auto_quantize_checkpoint=tmp_path / "scores",
@@ -429,7 +442,7 @@ auto_quantize:
     distill = extend_cmd_parts(
         [
             "torchrun",
-            "--nproc_per_node=1",
+            f"--nproc_per_node={parallel_size}",
             "distill.py",
             "--use_mock_data",
             "--no_moe_grouped_gemm",
@@ -438,7 +451,8 @@ auto_quantize:
         teacher_hf_path=hf_path,
         student_megatron_path=student,
         output_dir=output,
-        tp_size=1,
+        tp_size=tp_size,
+        ep_size=ep_size,
         pp_size=1,
         seq_length=16,
         mbs=1,
