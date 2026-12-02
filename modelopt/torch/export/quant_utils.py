@@ -15,17 +15,22 @@
 
 """Utils for quantization including scaling factors adjustments."""
 
+import contextlib
 import copy
 import fnmatch
 import logging
 from collections import defaultdict
 from collections.abc import Generator
+from functools import partial
 from itertools import chain
 from typing import Any
 from warnings import warn
 
 import torch
 import torch.nn as nn
+from torch.utils._python_dispatch import TorchDispatchMode
+from torch.utils._pytree import tree_flatten
+from torch.utils.weak import WeakIdKeyDictionary
 
 from modelopt import __version__
 from modelopt.torch.models import list_all_possible
@@ -1558,6 +1563,174 @@ def _scale_columns(module: nn.Module, factors: torch.Tensor, exact: bool = False
         part.copy_((part.float() * factors).to(part.dtype))
 
 
+_ZERO = "zero"  # degree of an all-zero tensor, homogeneous of every degree
+
+
+def _aten(*names):
+    return {getattr(torch.ops.aten, n) for n in names if hasattr(torch.ops.aten, n)}
+
+
+# Ops linear in each tensor argument that carries the producer's output; all such arguments must
+# share one degree, which the output keeps. Untainted tensor arguments may only be indices or masks.
+_HOMOGENEOUS_SAME = _aten(
+    "view", "_unsafe_view", "reshape", "_reshape_alias", "expand", "permute", "transpose", "t",
+    "clone", "_to_copy", "detach", "alias", "lift_fresh", "squeeze", "unsqueeze", "flatten",
+    "unflatten", "slice", "select", "narrow", "split", "split_with_sizes", "chunk", "unbind",
+    "index", "index_select", "gather", "repeat", "repeat_interleave", "as_strided", "neg", "cat",
+    "stack", "sum", "mean", "contiguous", "relu", "abs", "leaky_relu", "constant_pad_nd",
+)  # fmt: skip
+_HOMOGENEOUS_PRODUCT = _aten("mul", "mm", "bmm", "mv", "dot")  # degrees add
+_HOMOGENEOUS_SUM = _aten("add", "sub")  # tainted + tainted of one degree, or + zero
+_HOMOGENEOUS_ACCUMULATE = _aten("index_add", "index_add_", "scatter_add", "scatter_add_")
+_IN_PLACE_COPY = _aten("copy_")
+_ZERO_MAKERS = _aten("zeros", "zeros_like", "new_zeros", "zero_")
+
+
+class _HomogeneousPathTracer(TorchDispatchMode):
+    """Follow a producer's output through the aten ops of one forward; refuse what is not homogeneous.
+
+    A fold needs every op between the producer's output and its readers to be positively homogeneous
+    in that output (``f(c * u) = c**k * f(u)`` for ``c > 0``) on every input, which no finite probe
+    shows: ReLU6 is linear below 6 only. So each op touching the output, or anything computed from
+    it, must have a known rule: views and indexing keep the degree, products add degrees, ReLU keeps
+    it, ``pow`` multiplies it, and attention is linear in its values. Anything else -- an activation,
+    a clamp, a comparison or branch on the output, a norm, an enabled quantizer -- fails the fold, as
+    does the output reaching ``scope``'s result past the readers, whose own forwards are not followed.
+    """
+
+    def __init__(self, producer, members, quantizers):
+        super().__init__()
+        self.degree = WeakIdKeyDictionary()  # tensor -> degree in the producer's output
+        self.member_degree: dict = {}
+        self.paused = 0
+        self.failure: str | None = None
+        self.handles = [producer.register_forward_hook(self._producer_output)]
+        for member in members:
+            self.handles.append(member.register_forward_pre_hook(self._enter_member))
+            self.handles.append(member.register_forward_hook(self._leave_member))
+        for quantizer in quantizers:  # enabled in deployment, off in the probe
+            self.handles.append(quantizer.register_forward_pre_hook(self._quantizer_input))
+
+    def remove(self):
+        for handle in self.handles:
+            handle.remove()
+
+    def _fail(self, reason):
+        self.failure = self.failure or reason
+
+    def _producer_output(self, module, args, output):
+        tensor = _first_tensor(output)
+        if tensor is not None and not self.paused:
+            self.degree[tensor] = 1.0
+
+    def _enter_member(self, module, args):
+        if not self.paused and args and isinstance(args[0], torch.Tensor):
+            self.member_degree.setdefault(module, set()).add(self.degree.get(args[0]))
+        self.paused += 1
+
+    def _leave_member(self, module, args, output):
+        self.paused -= 1
+
+    def _quantizer_input(self, module, args):
+        if (
+            not self.paused
+            and args
+            and isinstance(args[0], torch.Tensor)
+            and args[0] in self.degree
+        ):
+            self._fail("an enabled quantizer reads the producer's output before its readers do")
+
+    def _degrees(self, values):
+        # An empty tensor (a KV cache before its first update) holds no value to scale.
+        return [
+            self.degree.get(v, 0.0) for v in values if isinstance(v, torch.Tensor) and v.numel()
+        ]
+
+    def _same(self, degrees):
+        kept = {d for d in degrees if d != _ZERO}
+        if len(kept) > 1:
+            return None
+        return kept.pop() if kept else _ZERO
+
+    def _out_degree(self, func, args, kwargs):
+        packet = func.overloadpacket
+        tensors = [a for a in tree_flatten((args, kwargs))[0] if isinstance(a, torch.Tensor)]
+        tainted = [self.degree[t] for t in tensors if t in self.degree]
+        if packet in _aten("constant_pad_nd") and len(args) > 2 and args[2] != 0:
+            return None  # pads with a constant
+        if packet in _HOMOGENEOUS_SAME or packet in _IN_PLACE_COPY:
+            # Index or mask arguments carry no value of the output; every value argument is tainted.
+            values = [t for t in tensors if t.is_floating_point()]
+            if packet in _IN_PLACE_COPY:
+                values = values[1:]  # the destination is overwritten
+            return self._same(self._degrees(values))
+        if packet in _HOMOGENEOUS_PRODUCT:
+            if any(d == _ZERO for d in tainted):
+                return _ZERO
+            return sum(self._degrees(tensors))
+        if packet in _HOMOGENEOUS_SUM or packet in _HOMOGENEOUS_ACCUMULATE:
+            scalars = [a for a in args if isinstance(a, (int, float)) and not isinstance(a, bool)]
+            if packet in _HOMOGENEOUS_SUM and len(tensors) < 2 and any(scalars):
+                return None  # adds a constant
+            return self._same(self._degrees([t for t in tensors if t.is_floating_point()]))
+        if packet in _aten("div"):
+            numerator, denominator = args[0], args[1] if len(args) > 1 else None
+            if isinstance(denominator, torch.Tensor) and denominator in self.degree:
+                return None
+            return self.degree.get(numerator, 0.0)
+        if packet in _aten("pow") and len(args) > 1 and isinstance(args[1], (int, float)):
+            base = self.degree.get(args[0], 0.0)
+            return None if args[1] <= 0 else (_ZERO if base == _ZERO else base * args[1])
+        if packet in _aten("sqrt"):
+            base = self.degree.get(args[0], 0.0)
+            return _ZERO if base == _ZERO else base / 2
+        if packet in _aten("masked_fill", "masked_fill_"):
+            value = args[2] if len(args) > 2 else None
+            if (isinstance(args[1], torch.Tensor) and args[1] in self.degree) or (
+                isinstance(value, torch.Tensor) or value != 0
+            ):
+                return None
+            return self.degree.get(args[0], 0.0)
+        if packet.__name__.lstrip("_").startswith("scaled_dot_product"):
+            query, key, value = args[:3]
+            if query in self.degree or key in self.degree:
+                return None
+            return self.degree.get(value, 0.0)  # attention is linear in its values
+        return None
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        out = func(*args, **kwargs)
+        if self.paused or self.failure:
+            return out
+        packet = func.overloadpacket
+        if packet in _ZERO_MAKERS:
+            for tensor in tree_flatten(out)[0]:
+                if isinstance(tensor, torch.Tensor):
+                    self.degree[tensor] = _ZERO
+            return out
+        inputs = [a for a in tree_flatten((args, kwargs))[0] if isinstance(a, torch.Tensor)]
+        if not any(t in self.degree for t in inputs):
+            return out
+        degree = self._out_degree(func, args, kwargs)
+        if degree is None:
+            self._fail(f"{packet.__name__} is not homogeneous in the producer's output")
+            return out
+        if degree == 0:  # nothing of the producer's output is left in it
+            if packet.__name__.endswith("_") and args and args[0] in self.degree:
+                del self.degree[args[0]]
+            return out
+        if packet.__name__.lstrip("_").startswith("scaled_dot_product"):
+            outputs = [out[0] if isinstance(out, (tuple, list)) else out]
+        else:
+            outputs = [t for t in tree_flatten(out)[0] if isinstance(t, torch.Tensor)]
+        if packet.__name__.endswith("_") and args and isinstance(args[0], torch.Tensor):
+            outputs.append(args[0])  # an in-place op updates its first argument
+        for tensor in outputs:
+            self.degree[tensor] = degree
+        return out
+
+
 class _FoldProbe:
     """Run ``scope`` on recorded inputs with a producer's rows and some consumers' columns rescaled.
 
@@ -1573,7 +1746,7 @@ class _FoldProbe:
             if isinstance(getattr(producer, name, None), torch.Tensor)
         }
 
-    def run(self, row_factors=None, compensation=()):
+    def run(self, row_factors=None, compensation=(), tracer=None):
         captured: dict = {}
 
         def record(module, args):
@@ -1587,7 +1760,15 @@ class _FoldProbe:
             for module, factors in compensation:
                 _scale_columns(module, factors, exact=True)
             args, kwargs = copy.deepcopy(self.inputs)
-            out = _first_tensor(self.scope(*args, **kwargs))
+            with tracer if tracer is not None else contextlib.nullcontext():
+                result = self.scope(*args, **kwargs)
+            if tracer is not None and any(
+                t in tracer.degree and tracer.degree[t] != _ZERO
+                for t in tree_flatten(result)[0]
+                if isinstance(t, torch.Tensor)
+            ):
+                tracer._fail("the producer's output reaches the result past its readers")
+            out = _first_tensor(result)
         finally:
             for handle in handles:
                 handle.remove()
@@ -1632,7 +1813,7 @@ def _decode_rows(probe, x0, member, rows, degree) -> torch.Tensor | bool:
     return found if int(found.max()) < rows else False
 
 
-def _match_fold(scope, inputs, producer, consumer, consumers, fuse_grouped_heads):
+def _match_fold(scope, inputs, producer, consumer, consumers, fuse_grouped_heads, quantizers=()):
     """Find every module reading ``producer``'s output, which a fold must compensate together.
 
     Doubling the producer's rows doubles, or squares the doubling of, the input of each module that
@@ -1641,9 +1822,16 @@ def _match_fold(scope, inputs, producer, consumer, consumers, fuse_grouped_heads
     until ``scope``'s output and every other module's input are as they were; powers of two keep
     each run exact. A final run with random power-of-two factors per row checks the channel map.
 
+    The probe only shows what holds on the recorded inputs, so a last run under
+    :class:`_HomogeneousPathTracer` checks that every op between the producer and the members is
+    homogeneous on any input, and that none of ``quantizers`` (those enabled outside the probe) reads
+    the producer's output on the way: their calibrated range would not follow the fold.
+
     Returns ``(degree, {member: rows})``, ``rows`` mapping a member's channels to producer rows (None
     for one-to-one), or None when the producer's output reaches anything a fold cannot follow.
     """
+    if getattr(getattr(producer, "output_quantizer", None), "is_enabled", False):
+        return None  # its calibrated range would not follow the rescaled rows
     # Validate everything before any member's weights are touched: a refusal leaves them as they were.
     rows = _producer_rows(producer)
     probe = _FoldProbe(scope, inputs, producer, consumers)
@@ -1703,6 +1891,16 @@ def _match_fold(scope, inputs, producer, consumer, consumers, fuse_grouped_heads
     x3, y3 = probe.run(factors, compensation)
     if not _close(y3, y0) or any(not _close(x3.get(m), x0[m]) for m in x0 if m not in members):
         return None
+
+    tracer = _HomogeneousPathTracer(producer, members, quantizers)
+    try:
+        probe.run(tracer=tracer)
+    finally:
+        tracer.remove()
+    if tracer.failure is not None or any(
+        degrees != {float(degree)} for degrees in tracer.member_degree.values()
+    ):
+        return None
     return degree, members
 
 
@@ -1719,50 +1917,116 @@ def _weights_quantized(module: nn.Module) -> bool:
     )
 
 
-def _recalibrate_weights(module: nn.Module) -> None:
+def _weight_pairs(module: nn.Module) -> list:
+    """``(weight, quantizer)`` for each weight ``module`` reads its input through (one per expert)."""
     fused = _fused_experts_weight(module)
-    weights = fused if fused is not None else [module.weight]
-    for weight, quantizer in zip(weights, _weight_quantizers(module)):
-        if isinstance(quantizer, (TensorQuantizer, SequentialQuantizer)) and quantizer.is_enabled:
-            quantizer.reset_amax()
-            enable_stats_collection(quantizer)
-            quantizer(weight)
-            finish_stats_collection(quantizer)
+    return list(zip(fused if fused is not None else [module.weight], _weight_quantizers(module)))
 
 
-def _apply_fold(producer, degree, members) -> None:
-    """Fold the members' pre_quant_scales into ``producer`` (see :func:`fuse_prequant_to_linear`)."""
+def _can_rescale_weights(module: nn.Module) -> bool:
+    """Whether ``_rescale_weights`` can carry ``module``'s weight calibration through a rescale."""
+    for _, quantizer in _weight_pairs(module):
+        if not getattr(quantizer, "is_enabled", False):
+            continue
+        if isinstance(quantizer, SequentialQuantizer) or getattr(quantizer, "_lsq", False):
+            return False
+        if quantizer.amax is None:
+            continue  # dynamic: the scales follow the weights
+        # A constant, two-level or tied amax would not follow a per-module recalibration.
+        if (
+            quantizer._calibrator is None
+            or quantizer._use_constant_amax
+            or quantizer._constant_amax is not None
+            or getattr(quantizer, "global_amax", None) is not None
+            or getattr(quantizer, "_shared_quant_tied_attrs", None)
+        ):
+            return False
+    return True
+
+
+def _rescale_weights(module: nn.Module, rescale) -> None:
+    """Run ``rescale()`` on ``module``'s weights, keeping each block's calibrated clip ratio.
+
+    Recalibrating with max would undo a clip AWQ-clip or MSE chose below the raw maximum, so the
+    new amax is the new raw amax times the old ``amax / raw amax`` (per block, channel or tensor).
+    """
+
+    def raw_amax(quantizer, weight):
+        quantizer.reset_amax()
+        enable_stats_collection(quantizer)
+        quantizer(weight)
+        finish_stats_collection(quantizer)
+        return quantizer.amax.detach().clone()
+
+    ratios = []
+    for weight, quantizer in _weight_pairs(module):
+        ratio = None
+        if getattr(quantizer, "is_enabled", False) and quantizer.amax is not None:
+            calibrated = quantizer.amax.detach().clone()
+            raw = raw_amax(quantizer, weight)
+            ratio = torch.where(raw > 0, calibrated / raw, torch.ones_like(raw))
+        ratios.append(ratio)
+    rescale()
+    for (weight, quantizer), ratio in zip(_weight_pairs(module), ratios):
+        if ratio is not None:
+            quantizer.amax = raw_amax(quantizer, weight) * ratio
+
+
+def _plan_fold(producer, members):
+    """The scale the members take, and ``(member, channels, old scale, new scale)`` for each."""
     rows = _producer_rows(producer)
     device = next(producer.parameters()).device
-    total = torch.zeros(rows, device=device)
-    count = torch.zeros(rows, device=device)
-    raw_amax = torch.zeros(rows, device=device)  # per-channel |input| before any pre_quant_scale
-    for member, member_rows in members.items():
-        index = torch.arange(rows, device=device) if member_rows is None else member_rows.to(device)
-        if _weights_quantized(member):
-            # Weighted by how many quantized weights per channel the scale rescales; a member
-            # without one has scale 1 (an unquantized one, a router, is rescaled exactly).
-            weight = _reader_weight(member)
-            scale = _pre_quant_scale(member)
-            scale = torch.ones(index.numel()) if scale is None else scale
-            per_channel = weight.numel() / weight.shape[-1]
-            total.index_add_(0, index, scale.float().to(device) * per_channel)
-            count.index_add_(0, index, torch.full_like(index, per_channel, dtype=torch.float))
-        amax = getattr(_input_quantizer(member), "_amax_for_smoothing", None)
-        if amax is not None and amax.numel() == index.numel():
-            raw_amax.index_reduce_(0, index, amax.float().to(device).flatten(), "amax")
-    # The members read one output, so they take one scale.
-    common = torch.where(count > 0, total / count.clamp(min=1), torch.ones_like(total))
-
+    total, count = torch.zeros(rows, device=device), torch.zeros(rows, device=device)
+    low = torch.full((rows,), float("inf"), device=device)
+    high = torch.full((rows,), float("-inf"), device=device)
+    changes = []
     for member, member_rows in members.items():
         index = torch.arange(rows, device=device) if member_rows is None else member_rows.to(device)
         old = _pre_quant_scale(member)
         old = torch.ones(index.numel(), device=device) if old is None else old.float().to(device)
-        new = common[index]
-        _scale_columns(member, old / new)
-        _recalibrate_weights(member)
+        if _weights_quantized(member):
+            # Weighted by how many quantized weights per channel the scale rescales; a member
+            # without one has scale 1 (an unquantized one, a router, is rescaled exactly).
+            weight = _reader_weight(member)
+            per_channel = weight.numel() / weight.shape[-1]
+            total.index_add_(0, index, old * per_channel)
+            count.index_add_(0, index, torch.full_like(old, per_channel))
+            low.index_reduce_(0, index, old, "amin")
+            high.index_reduce_(0, index, old, "amax")
+        changes.append((member, index, old))
+    common = torch.where(count > 0, total / count.clamp(min=1), torch.ones_like(total))
+    common = torch.where(low == high, low, common)  # one scale stays exactly itself
+    return common, [(m, index, old, common[index]) for m, index, old in changes]
+
+
+def _apply_fold(producer, degree, members) -> bool:
+    """Fold the members' pre_quant_scales into ``producer``; False, untouched, if it cannot.
+
+    See :func:`fuse_prequant_to_linear`.
+    """
+    common, changes = _plan_fold(producer, members)
+    factors = common.pow(1.0 / degree)
+    rescaled = [m for m, _, old, new in changes if not torch.equal(old, new)]
+    if _linear_weight(producer) is not None and not torch.all(factors == 1):
+        rescaled.append(producer)
+    if not all(_can_rescale_weights(m) for m in rescaled):
+        return False
+
+    raw_amax = torch.zeros_like(common)  # per-channel |input| before any pre_quant_scale
+    for member, index, _, _ in changes:
+        amax = getattr(_input_quantizer(member), "_amax_for_smoothing", None)
+        if amax is not None and amax.numel() == index.numel():
+            raw_amax.index_reduce_(0, index, amax.float().to(raw_amax.device).flatten(), "amax")
+    for member, index, old, new in changes:
+        if member in rescaled:
+            _rescale_weights(member, partial(_scale_columns, member, old / new))
         quantizer = _input_quantizer(member)
-        if quantizer is not None and quantizer.is_enabled and quantizer.amax is not None:
+        if (
+            not torch.equal(old, new)
+            and quantizer is not None
+            and quantizer.is_enabled
+            and quantizer.amax is not None
+        ):
             # The input becomes x * new instead of x * old.
             if bool((raw_amax[index] > 0).all()):
                 quantizer.amax = (raw_amax[index] * new).amax().to(quantizer.amax)
@@ -1772,14 +2036,19 @@ def _apply_fold(producer, degree, members) -> None:
             delattr(quantizer, "_pre_quant_scale")
             member.fused_with_prequant = True
 
-    saved = {
-        name: getattr(producer, name).data
-        for name in ("weight", "bias")
-        if isinstance(getattr(producer, name, None), torch.Tensor)
-    }
-    _scale_rows(producer, common.pow(1.0 / degree), saved)
-    if _linear_weight(producer) is not None:
-        _recalibrate_weights(producer)
+    def scale_producer():
+        saved = {
+            name: getattr(producer, name).data
+            for name in ("weight", "bias")
+            if isinstance(getattr(producer, name, None), torch.Tensor)
+        }
+        _scale_rows(producer, factors, saved)
+
+    if producer in rescaled:
+        _rescale_weights(producer, scale_producer)
+    else:
+        scale_producer()
+    return True
 
 
 def _record_module_inputs(model: nn.Module, modules, forward_loop) -> dict:
@@ -1800,6 +2069,60 @@ def _record_module_inputs(model: nn.Module, modules, forward_loop) -> dict:
         for handle in handles:
             handle.remove()
     return {m: v for m, v in inputs.items() if v is not None}
+
+
+def _verify_fold(scope, scope_inputs, producer, consumer, fuse_grouped_heads):
+    """:func:`_match_fold` with ``scope``'s quantizers off, failing where an enabled one would read."""
+    readers = [
+        m
+        for m in scope.modules()
+        if m is not producer
+        and (_linear_weight(m) is not None or _fused_experts_weight(m) is not None)
+    ]
+    # A per-element cast (``fp8_cast`` KV cache) has no calibrated range a fold could leave stale,
+    # and its rounding is relative, so it scales with the values; other quantizers block a fold.
+    enabled = [
+        q
+        for q in scope.modules()
+        if isinstance(q, TensorQuantizer)
+        and q.is_enabled
+        and not (q._use_constant_amax and q.block_sizes is None)
+    ]
+    with set_quantizer_by_cfg_context(scope, [{"quantizer_name": "*", "enable": False}]):
+        return _match_fold(
+            scope, scope_inputs, producer, consumer, readers, fuse_grouped_heads, enabled
+        )
+
+
+@torch.no_grad()
+def inexact_norm_folds(model: nn.Module, groups: dict, forward_loop) -> set:
+    """The norms of ``groups`` (``{norm: linears reading its output}``) a scale fold would break.
+
+    Folding the linears' common pre_quant_scale into a norm is exact only when they are all that
+    read its output, through paths :func:`_match_fold` verifies -- not, say, a residual or a router
+    beside them. Norms the probe cannot run (sharded, offloaded, not reached) are not returned.
+    """
+    parent = {child: module for module in model.modules() for child in module.children()}
+    groups = {
+        norm: modules
+        for norm, modules in groups.items()
+        if norm in parent
+        and _rescalable(norm)
+        and _producer_rows(norm)
+        and any(_pre_quant_scale(m) is not None for m in modules)
+    }
+    if not groups:
+        return set()
+    inputs = _record_module_inputs(model, {parent[norm] for norm in groups}, forward_loop)
+    inexact = set()
+    for norm, modules in groups.items():
+        scope = parent[norm]
+        if scope not in inputs:
+            continue
+        match = _verify_fold(scope, inputs[scope], norm, modules[0], fuse_grouped_heads=False)
+        if match is None or match[0] != 1 or set(match[1]) != set(modules):
+            inexact.add(norm)
+    return inexact
 
 
 @torch.no_grad()
@@ -1855,9 +2178,9 @@ def fuse_prequant_to_linear(
     if not scopes:
         return []
     if forward_loop is None:
-        from .unified_export_hf import _llm_dummy_forward
+        from .unified_export_hf import _llm_dummy_forward_without_cache
 
-        forward_loop = _llm_dummy_forward
+        forward_loop = _llm_dummy_forward_without_cache
     inputs = _record_module_inputs(model, scopes, forward_loop)
 
     fused: list[nn.Module] = []
@@ -1867,20 +2190,12 @@ def fuse_prequant_to_linear(
                 break  # folded already, as another consumer's member
             if scope not in inputs:
                 continue
-            readers = [
-                m
-                for m in scope.modules()
-                if m is not producer
-                and (_linear_weight(m) is not None or _fused_experts_weight(m) is not None)
-            ]
-            with set_quantizer_by_cfg_context(scope, [{"quantizer_name": "*", "enable": False}]):
-                match = _match_fold(
-                    scope, inputs[scope], producer, consumer, readers, fuse_grouped_heads
-                )
+            match = _verify_fold(scope, inputs[scope], producer, consumer, fuse_grouped_heads)
             if match is not None:
                 degree, members = match
-                fused.extend(m for m in members if _pre_quant_scale(m) is not None)
-                _apply_fold(producer, degree, members)
+                with_scale = [m for m in members if _pre_quant_scale(m) is not None]
+                if _apply_fold(producer, degree, members):
+                    fused.extend(with_scale)
                 break
     return fused
 

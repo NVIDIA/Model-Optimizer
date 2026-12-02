@@ -30,6 +30,7 @@ from _test_utils.torch.quantization.tied_modules import (
 )
 from packaging.version import Version
 from safetensors.torch import save_file
+from transformers import PretrainedConfig
 
 import modelopt.torch.quantization as mtq
 from modelopt.torch.export import distributed_writer, unified_export_hf
@@ -54,6 +55,7 @@ from modelopt.torch.export.unified_export_hf import (
     collect_shared_input_modules,
     export_hf_checkpoint,
     read_unplaced_weights,
+    requantize_resmooth_fused_llm_layers,
 )
 from modelopt.torch.quantization.conversion import set_quantizer_by_cfg_context
 from modelopt.torch.quantization.nn import TensorQuantizer
@@ -720,43 +722,138 @@ class _SequentialMoE(torch.nn.Module):
         return out
 
 
-@pytest.mark.parametrize(
-    ("model_cls", "keeps"),
-    [
-        (_NormRouterMLP, set()),
-        (_GeluMLP, {"fc1", "fc2"}),  # fc1 reads the model input; fc2 a GELU
-        (_SequentialMoE, {"experts.0", "experts.1", "experts.2", "experts.3"}),
-    ],
-)
-def test_fuse_prequant_to_linear_folds_only_what_is_exact(model_cls, keeps):
-    """AWQ scales fold into the norm or linear producing their input, the router beside them
-    compensated; a scale reached through GELU, or beside an expert no recorded token reached,
-    stays. Either way the full-precision model computes what it did."""
-    torch.manual_seed(0)
-    model = model_cls()
-    calib = torch.randn(4, 8, 32)
+class _Relu6MLP(torch.nn.Module):
+    """down_proj reads ReLU6 of up_proj: linear on a small probe, clipped on larger inputs."""
+
+    def __init__(self):
+        super().__init__()
+        self.up_proj = torch.nn.Linear(32, 64, bias=False)
+        self.down_proj = torch.nn.Linear(64, 32, bias=False)
+
+    def forward(self, x):
+        return self.down_proj(torch.nn.functional.relu6(self.up_proj(x)))
+
+
+class _NormPair(torch.nn.Module):
+    """Two linears read a norm's output, and with ``residual`` the block's output does too."""
+
+    def __init__(self, residual=True):
+        super().__init__()
+        self.residual = residual
+        self.norm = torch.nn.RMSNorm(32)
+        self.a = torch.nn.Linear(32, 32, bias=False)
+        self.b = torch.nn.Linear(32, 32, bias=False)
+
+    def forward(self, x):
+        h = self.norm(x)
+        return self.a(h) + self.b(h) + (h if self.residual else 0)
+
+
+class _TinyLM(torch.nn.Module):
+    """Token embeddings into ``block``: enough of an LLM for the export's dummy forward."""
+
+    def __init__(self, block):
+        super().__init__()
+        self.config = PretrainedConfig()
+        self.embed = torch.nn.Embedding(16, 32)
+        self.block = block
+
+    @property
+    def device(self):
+        return self.embed.weight.device
+
+    def forward(self, ids):
+        return self.block(self.embed(ids))
+
+
+def _int4_awq(model, forward_loop):
     quant_cfg = deepcopy(mtq.INT4_AWQ_CFG)
     for entry in quant_cfg["quant_cfg"]:
         if isinstance(entry.get("cfg"), dict) and "block_sizes" in entry["cfg"]:
             entry["cfg"]["block_sizes"] = {**entry["cfg"]["block_sizes"], -1: 16}
     quant_cfg["quant_cfg"].append({"quantizer_name": "*router*", "enable": False})
-    # Calibration routes to every expert; the forward the fold records reaches only some.
-    mtq.quantize(model, quant_cfg, lambda m: m(calib))
+    mtq.quantize(model, quant_cfg, forward_loop)
 
-    def reference(m):
-        with set_quantizer_by_cfg_context(m, [{"quantizer_name": "*", "enable": False}]):
-            return m(calib)
 
-    before = reference(model)
-    fuse_prequant_to_linear(model, forward_loop=lambda m: m(calib[:1, :1]))
+def _full_precision(model, inputs):
+    with set_quantizer_by_cfg_context(model, [{"quantizer_name": "*", "enable": False}]):
+        return model(inputs)
 
-    left = {
+
+def _left_with_pre_quant_scale(model):
+    return {
         name
         for name, module in model.named_modules()
         if hasattr(getattr(module, "input_quantizer", None), "_pre_quant_scale")
     }
-    assert left == keeps
-    torch.testing.assert_close(reference(model), before, rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    ("model_cls", "keeps"),
+    [
+        (_NormRouterMLP, set()),
+        (_GeluMLP, {"fc1", "fc2"}),  # fc1 reads the model input; fc2 a GELU
+        (_Relu6MLP, {"up_proj", "down_proj"}),
+        (_SequentialMoE, {"experts.0", "experts.1", "experts.2", "experts.3"}),
+    ],
+)
+def test_fuse_prequant_to_linear_folds_only_what_is_exact(model_cls, keeps):
+    """AWQ scales fold into the norm or linear producing their input, the router beside them
+    compensated; a scale reached through GELU or ReLU6, or beside an expert no recorded token
+    reached, stays. Either way the full-precision model computes what it did, on inputs far larger
+    than the probe's too."""
+    torch.manual_seed(0)
+    model = model_cls()
+    calib = torch.randn(4, 8, 32)
+    # Calibration routes to every expert; the forward the fold records reaches only some.
+    _int4_awq(model, lambda m: m(calib))
+    inputs = torch.cat([calib, 50 * calib])
+    before = _full_precision(model, inputs)
+
+    fuse_prequant_to_linear(model, forward_loop=lambda m: m(calib[:1, :1]))
+
+    assert _left_with_pre_quant_scale(model) == keeps
+    torch.testing.assert_close(_full_precision(model, inputs), before, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize(("residual", "keeps"), [(True, {"block.a", "block.b"}), (False, set())])
+def test_export_folds_scales_into_a_norm_only_when_its_linears_alone_read_it(residual, keeps):
+    """A residual reading the norm's output beside the linears would be rescaled with them."""
+    torch.manual_seed(0)
+    model = _TinyLM(_NormPair(residual))
+    ids = torch.randint(0, 16, (4, 8))
+    _int4_awq(model, lambda m: m(ids))
+    before = _full_precision(model, ids)
+
+    requantize_resmooth_fused_llm_layers(model)
+
+    assert _left_with_pre_quant_scale(model) == keeps
+    torch.testing.assert_close(_full_precision(model, ids), before, rtol=1e-4, atol=1e-5)
+
+
+def test_fuse_prequant_to_linear_keeps_the_calibrated_weight_clip():
+    """A clip below the weights' maximum (AWQ-clip, MSE) survives the fold: untouched for weights
+    the fold leaves alone, kept in proportion for the rows it rescales."""
+    torch.manual_seed(0)
+    model = _NormRouterMLP()
+    calib = torch.randn(4, 8, 32)
+    _int4_awq(model, lambda m: m(calib))
+    linears = (model.up_proj, model.down_proj)  # down_proj's scale folds into up_proj's rows
+
+    def clip(linear):
+        raw = linear.weight.detach().abs().reshape(-1, 16).amax(-1)
+        return linear.weight_quantizer.amax.flatten() / raw
+
+    for linear in linears:
+        linear.weight_quantizer.amax = linear.weight_quantizer.amax * 0.75
+    down_amax = model.down_proj.weight_quantizer.amax.clone()
+
+    fuse_prequant_to_linear(model, forward_loop=lambda m: m(calib[:1, :1]))
+
+    assert _left_with_pre_quant_scale(model) == set()
+    assert torch.equal(model.down_proj.weight_quantizer.amax, down_amax)
+    for linear in linears:
+        torch.testing.assert_close(clip(linear), torch.full_like(clip(linear), 0.75))
 
 
 # --- carrying over weights the loader could not place --------------------------------------------

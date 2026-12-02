@@ -157,6 +157,7 @@ from .quant_utils import (
     get_weight_scaling_factor,
     get_weight_scaling_factor_2,
     has_quantized_modules,
+    inexact_norm_folds,
     maybe_transpose_expert_weight_dimensions,
     postprocess_state_dict,
     preprocess_linear_fusion,
@@ -613,6 +614,11 @@ def requantize_resmooth_fused_llm_layers(model: torch.nn.Module):
     input_to_linear, output_to_layernorm = collect_shared_input_modules(
         model, lambda: _llm_dummy_forward(model), collect_layernorms=True
     )
+    # Fold into a norm only where exact: not past a residual or router reading it beside the linears.
+    assert output_to_layernorm is not None
+    norm_readers = {n: input_to_linear.get(t, []) for t, n in output_to_layernorm.items() if n}
+    inexact = inexact_norm_folds(model, norm_readers, _llm_dummy_forward_without_cache)
+    output_to_layernorm = {t: n for t, n in output_to_layernorm.items() if n not in inexact}
 
     fused_linears = _fuse_shared_input_modules(
         model,

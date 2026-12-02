@@ -132,3 +132,37 @@ def test_nvfp4_awq_exports_plain_nvfp4(get_model):
 
     assert get_quant_config(model)["quantization"]["quant_algo"] == "NVFP4"
     torch.testing.assert_close(full_precision_logits(), before, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("cast", [False, True])
+def test_nvfp4_awq_fold_keeps_the_value_cache_range(cast):
+    """Folding o_proj's scale into v_proj's rows rescales the cached values: a calibrated FP8 value
+    cache would clip them with its stale range, so o_proj keeps its scale; an FP8 cast
+    (``fp8_cast``) has no range to go stale, so the fold proceeds."""
+    model = get_tiny_llama(**_LLAMA_KWARGS, num_attention_heads=4, num_key_value_heads=2)
+    model = model.to("cuda")
+    dummy_input = torch.randint(0, model.config.vocab_size, (2, 16), device="cuda")
+    quant_cfg = copy.deepcopy(mtq.NVFP4_AWQ_LITE_CFG)
+    kv_cfg = {"num_bits": (4, 3), "axis": None, **({"use_constant_amax": True} if cast else {})}
+    quant_cfg["quant_cfg"].append({"quantizer_name": "*[kv]_bmm_quantizer", "cfg": kv_cfg})
+    mtq.quantize(model, quant_cfg, lambda m: m(dummy_input))
+    o_projs = [m for name, m in model.named_modules() if name.endswith("o_proj")]
+    for o_proj in o_projs:  # a power of two the FP8 cast scales exactly
+        o_proj.input_quantizer.pre_quant_scale = torch.full_like(
+            o_proj.input_quantizer.pre_quant_scale, 4.0
+        )
+
+    def kv_quantized_logits():
+        only_kv = [
+            {"quantizer_name": "*", "enable": False},
+            {"quantizer_name": "*[kv]_bmm_quantizer", "enable": True},
+        ]
+        with set_quantizer_by_cfg_context(model, only_kv), torch.no_grad():
+            return model(dummy_input).logits
+
+    before = kv_quantized_logits()
+    fuse_prequant_to_linear(model, fuse_grouped_heads=True)
+
+    assert all(hasattr(m.input_quantizer, "_pre_quant_scale") != cast for m in o_projs)
+    # FP8 rounds the other folds' float-level changes differently; a stale range clips by ~0.2.
+    torch.testing.assert_close(kv_quantized_logits(), before, rtol=0, atol=1e-2)
