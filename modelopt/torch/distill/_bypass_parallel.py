@@ -59,7 +59,10 @@ def torch_mesh_context(mesh):
         names = [name for name in axes if name in names]
         if not names:
             return None
-        return mesh[names[0]] if len(names) == 1 else mesh[tuple(names)]._flatten(alias)
+        if len(names) == 1:
+            return mesh[names[0]]
+        # Torch keys flattened names on the root mesh; another axis view needs its own name.
+        return mesh[tuple(names)]._flatten("_".join((alias, *names)))
 
     data = ("dp", "fsdp", "dp_replicate", "dp_shard")
     context = BypassMeshContext(
@@ -141,8 +144,8 @@ def _all_rank_max(context, value):
     if not dist.is_initialized() or context is None or _size(context.device_mesh) == 1:
         return value
     group = _model_group(context)
-    # Bare NCCL requires current-device CUDA; Gloo and combined CPU backends accept CPU.
-    device = torch.device("cuda" if dist.get_backend(group) == "nccl" else "cpu")
+    # Use CPU only when the group has a CPU backend (Gloo or a combined config, not cuda:nccl).
+    device = torch.device("cpu" if "cpu:" in dist.get_backend_config(group) else "cuda")
     maximum = torch.tensor(value, dtype=torch.int64, device=device)
     dist.all_reduce(maximum, op=dist.ReduceOp.MAX, group=group)
     return maximum.tolist() if maximum.ndim else maximum.item()

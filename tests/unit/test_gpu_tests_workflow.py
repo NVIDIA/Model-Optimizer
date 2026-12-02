@@ -182,6 +182,8 @@ def test_measurement_check_names_and_coverage_are_isolated():
     focused = next(step for step in steps if step.get("name") == "Run fixed FSDP2 measurements")
     assert focused["run"].endswith("nox -s ${{ matrix.nox_session }}")
     assert focused["env"]["FSDP2_MEASUREMENT_RUNNER"] == jobs["gpu-tests"]["runs-on"]
+    # Pull-request dispatches of the fixed measurement still select the two-GPU runner.
+    assert "inputs.suite == 'fsdp2-measurement')" in jobs["gpu-tests"]["runs-on"]
     assert focused["env"]["PYTEST_ADDOPTS"] == focused["env"]["COVERAGE_PROCESS_START"] == ""
     assert "--run-manual --run-nightly" in full["env"]["PYTEST_ADDOPTS"]
     coverage = next(step for step in steps if step.get("name") == "Upload GPU coverage to Codecov")

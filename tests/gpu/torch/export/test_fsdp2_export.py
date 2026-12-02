@@ -458,6 +458,7 @@ def _streaming_export_matches_reference_test(rank, size, export_dir, quant_confi
 
         # Shard per layer as well as at the root: that is what makes the layer units and the
         # leftover root unit land in different FSDP param groups, as they do in a real run.
+        # FP8 measures nested linear units; NVFP4 keeps flat layer units, so both layouts run.
         measure = quant_config == mtq.FP8_DEFAULT_CFG
         for layer in model.model.layers:
             if measure:

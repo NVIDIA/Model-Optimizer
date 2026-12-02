@@ -149,14 +149,12 @@ def _tp_output_layouts(model, plan):
         style = ALL_PARALLEL_STYLES[name]
         if isinstance(getattr(style, "output_layouts", None), (Replicate, Shard)):
             layout = style.output_layouts
-        elif name == "packed_colwise":
+        # Registered aliases share the built-in implementation, so compare identities.
+        elif style is ALL_PARALLEL_STYLES.get("packed_colwise"):
             layout = Shard(-1)
-        elif name == "sequence_parallel":
+        elif style is ALL_PARALLEL_STYLES.get("sequence_parallel"):
             layout = Shard(style.sequence_dim)
-        elif name in (
-            "all_reduce",
-            "moe_tp_experts",
-        ):
+        elif any(style is ALL_PARALLEL_STYLES.get(key) for key in ("all_reduce", "moe_tp_experts")):
             layout = Replicate()
         else:
             layout = f"Unsupported native TP boundary output style {name!r}"
@@ -728,7 +726,9 @@ def parallelize_native_transformers(model, context, *, initialize=None):
         apply_fully_sharded_data_parallelism(model, context.mesh_manager, fsdp_plan, ep_plan)
     from .functional_fsdp import install_functional_fsdp_calls
 
-    install_functional_fsdp_calls(model)
+    install_functional_fsdp_calls(
+        model, synchronize=lambda error: _synchronize_validation(context, error)
+    )
     names = {id(module): name for name, module in model.named_modules()}
     metadata.update(
         dense_axes=context.device_mesh.mesh_dim_names,

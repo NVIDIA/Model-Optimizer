@@ -70,28 +70,44 @@ def _wrap_parent(parent, children):
     setattr(parent, _BINDINGS, signature)
 
 
-def install_functional_fsdp_calls(model):
+def install_functional_fsdp_calls(model, synchronize=None):
     """Enter functional children already separated by native/caller FSDP placement.
 
     Install after native FSDP setup. Tensor arguments reach FSDP unchanged, so its
     normal input policy, resharding and backward hooks apply during unit replay too.
     Construct/copy reference models before parallelization: installed closures retain
     module references and do not support deepcopy of the parallelized model.
+    ``synchronize`` agrees on every rank's existing bindings before any wrapper changes.
     """
     family = _model_spec(model)
     if not family.functional_children:
         return
-    layers = TransformersBypassAdapter()._decoder_layers(model)
-    parents = {}
-    for block in layers.values() if isinstance(layers, nn.ModuleDict) else layers:
-        for path in family.functional_children:
-            owner, _, name = path.rpartition(".")
-            try:
-                parent = block.get_submodule(owner)
-            except AttributeError:
-                continue
-            child = parent._modules.get(name)
-            if isinstance(child, FSDPModule):
-                parents.setdefault(parent, []).append((name, child))
+    parents, error = {}, None
+    try:
+        layers = TransformersBypassAdapter()._decoder_layers(model)
+        for block in layers.values() if isinstance(layers, nn.ModuleDict) else layers:
+            for path in family.functional_children:
+                owner, _, name = path.rpartition(".")
+                try:
+                    parent = block.get_submodule(owner)
+                except AttributeError:
+                    continue
+                child = parent._modules.get(name)
+                if isinstance(child, FSDPModule):
+                    parents.setdefault(parent, []).append((name, child))
+        for parent, children in parents.items():
+            existing = getattr(parent, _BINDINGS, None)
+            if existing is not None and existing != tuple(
+                (name, id(child)) for name, child in children
+            ):
+                raise ValueError(
+                    "Functional FSDP children changed after their forward was prepared."
+                )
+    except Exception as exc:
+        if synchronize is None:
+            raise
+        error = f"{type(exc).__name__}: {exc}"
+    if synchronize is not None:
+        synchronize(error)
     for parent, children in parents.items():
         _wrap_parent(parent, children)

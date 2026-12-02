@@ -97,6 +97,18 @@ class DistributedBypassRuntime:
             self.owners[module] = _get_enclosing_fsdp_module(module, student, self.names)
         if not any(isinstance(module, FSDPModule) for module in student.modules()):
             return
+        for module in self.owners:
+            owners = {}
+            for owner in module.modules():
+                for parameter in owner._parameters.values():
+                    if (
+                        parameter is not None
+                        and owners.setdefault(id(parameter), owner) is not owner
+                    ):
+                        # Per-module rollback windows cannot publish one tensor through two owners.
+                        raise ValueError(
+                            "FSDP2 Bypass cannot publish a parameter tied across modules in one unit"
+                        )
         error = None
         try:
             batch = next(iter(adapter.microbatches(batch, self.micro_batch_size)))
@@ -117,7 +129,13 @@ class DistributedBypassRuntime:
             for q in calibration:
                 q._if_calib = False
             for model in (student, teacher):
-                adapter.teacher_microbatch(model, [], batch, lambda unit, record: None)
+                error = None
+                try:
+                    adapter.teacher_microbatch(model, [], batch, lambda unit, record: None)
+                except Exception as exc:
+                    error = f"{type(exc).__name__}: {exc}"
+                # A rank-local failure after FSDP's collectives must not strand peers in the next.
+                self.synchronize_error(error)
         finally:
             for q, flag in calibration.items():
                 q._if_calib = flag
@@ -248,7 +266,10 @@ class DistributedBypassRuntime:
         tensor_target = isinstance(target, DTensor)
         if tensor_target:
             axes = target.device_mesh.mesh_dim_names or ()
-            placement = target.placements[axes.index("tp")] if "tp" in axes else None
+            if "tp" in axes:
+                placement = target.placements[axes.index("tp")]
+            elif not all(isinstance(value, Replicate) for value in target.placements):
+                error = "TP boundary target is distributed over a mesh without a 'tp' axis"
         for index, (module, declared) in enumerate(self.boundaries.get(unit.name, ())):
             if isinstance(declared, str):
                 error = declared
@@ -308,6 +329,9 @@ class DistributedBypassRuntime:
                     )
                 if record.token_shape is not None:
                     mask = mask.reshape(record.token_shape)
+                elif mask.ndim == 1 and record.target.ndim == 3:
+                    # Sample validity covers each token, as on the local path.
+                    mask = mask[:, None].expand(record.target.shape[:2])
                 if mask.ndim < 2:
                     raise ValueError("CP replay needs explicit [batch, sequence] token validity")
                 indices = torch.arange(mask.shape[-1], device=mask.device).tensor_split(cp.size())[
@@ -355,7 +379,13 @@ class DistributedBypassRuntime:
             if isinstance(output, DTensor):
                 tp = self.context.tensor_mesh
                 axes = output.device_mesh.mesh_dim_names or ()
-                placement = output.placements[axes.index("tp")] if "tp" in axes else Replicate()
+                placement = (
+                    output.placements[axes.index("tp")]
+                    if "tp" in axes
+                    else Replicate()
+                    if all(isinstance(value, Replicate) for value in output.placements)
+                    else None
+                )
                 partitioned, shape = record.tp_ownership
                 if (
                     (shape is not None and tuple(output.shape) != shape)
@@ -370,6 +400,12 @@ class DistributedBypassRuntime:
                     or (not partitioned and not isinstance(placement, Replicate))
                 ):
                     error = "TP student boundary ownership differs from its teacher"
+            elif getattr(module, "_distribute_module_applied", False):
+                # A local tensor from a directly distributed owner hides its placement.
+                error = (
+                    "Plain TP boundary output from a directly distributed owner; "
+                    "use_local_output=False is required"
+                )
             self.synchronize_error(error)
         return output.to_local() if isinstance(output, DTensor) else output
 

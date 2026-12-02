@@ -53,6 +53,7 @@ from modelopt.torch.distill._bypass_capture import (
 from modelopt.torch.distill._bypass_optimizer import Lion
 from modelopt.torch.distill._bypass_parallel import (
     BypassMeshContext,
+    _all_rank_max,
     _tp_quantizer_layouts,
     prepare_quantizer_partitions,
     torch_mesh_context,
@@ -504,7 +505,10 @@ def _plain_tp_owner_worker(rank, size, layout):
             mesh,
             ColwiseParallel(
                 output_layouts=Replicate() if layout == "local_full" else Shard(-1),
-                use_local_output=not (layout == "asymmetric" and rank == 0),
+                use_local_output=not (
+                    (layout == "asymmetric" and rank == 0)
+                    or (layout == "student_local" and model is teacher)
+                ),
             ),
         )
     if layout == "equal_slice":
@@ -534,14 +538,17 @@ def _plain_tp_owner_worker(rank, size, layout):
             )
     finally:
         handle.remove()
-    assert not replays, "Ambiguous plain output must refuse before native peer replay"
+    # A placed teacher target admits the student replay; its plain output then refuses.
+    assert not replays or layout == "student_local", "Ambiguous plain output replayed"
     for name, value in student.state_dict().items():
         local = value.to_local() if isinstance(value, DTensor) else value
         assert local.dtype == before[name].dtype
         torch.testing.assert_close(local, before[name], rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("layout", ["local_slice", "equal_slice", "local_full", "asymmetric"])
+@pytest.mark.parametrize(
+    "layout", ["local_slice", "equal_slice", "local_full", "asymmetric", "student_local"]
+)
 @pytest.mark.timeout(180)
 def test_plain_tp_native_owner_refuses_erased_output(bypass_cpu_workers, layout):
     timeout = bypass_cpu_workers.job_timeout
@@ -879,7 +886,13 @@ def _functional_child_worker(rank, size, route):
             )
     if native:
         assert len(reads) == 2
-    if route != "native-default":
+    if route == "generic":
+        # One rank's replaced child must refuse on every rank before placement is reused.
+        if rank == 1:
+            parent.conv1d = fully_shard(copy.deepcopy(reference.conv1d), mesh=mesh)
+        with bounded_collectives(10), pytest.raises(ValueError, match="children changed"):
+            adapter.adopt(model)
+    elif route != "native-default":
         parent.conv1d = fully_shard(copy.deepcopy(reference.conv1d), mesh=mesh)
         with pytest.raises(ValueError):
             install_functional_fsdp_calls(model)
@@ -1097,6 +1110,36 @@ def test_gradient_schedule_asymmetry_is_refused_before_reductions(bypass_cpu_wor
     bypass_cpu_workers.run(_asymmetric_gradient_schedule_worker, mismatch)
 
 
+def _tied_unit_worker(rank, size):
+    mesh = _runtime_mesh("fsdp")
+    model = torch.nn.Sequential(
+        torch.nn.Linear(4, 4, bias=False), torch.nn.Linear(4, 4, bias=False)
+    )
+    model[1].weight = model[0].weight
+    fully_shard(model, mesh=mesh)
+    runtime = DistributedBypassRuntime(torch_mesh_context(mesh), mtd.BypassConfig())
+    # Refuse before training: per-module publication windows cannot share one tensor.
+    with pytest.raises(ValueError, match="tied"):
+        runtime.initialize(model, model, [BypassUnit("all", "", "")], ModuleBypassAdapter(), None)
+
+
+def test_tied_unit_parameters_refuse_before_training(bypass_cpu_workers):
+    bypass_cpu_workers.run(_tied_unit_worker)
+
+
+def _device_qualified_backend_worker(rank, size):
+    group = dist.new_group(backend="cuda:gloo", timeout=timedelta(seconds=10))
+    mesh = DeviceMesh.from_group(group, "cpu", mesh_dim_names=("dp",))
+    # A group without a CPU backend needs device agreement tensors.
+    context = BypassMeshContext(device_mesh=mesh, process_group=group)
+    assert _all_rank_max(context, rank + 1) == size
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA for a cuda-only backend")
+def test_agreement_uses_a_device_the_group_supports(bypass_cpu_workers):
+    bypass_cpu_workers.run(_device_qualified_backend_worker)
+
+
 def _unique_batch_worker(rank, size, axis, unequal):
 
     torch.manual_seed(67)
@@ -1161,10 +1204,17 @@ def _unique_batch_worker(rank, size, axis, unequal):
             fully_shard(model.moe, mesh=mesh)
             fully_shard(model, mesh=mesh)
     local = batches[rank::size] if axis in ("dp", "fsdp") else batches
-    if unequal and rank == 1:
+    if unequal is True and rank == 1:
         local = local[:1]
     if unequal:
         before = copy.deepcopy(student.state_dict())
+        if unequal == "warmup" and rank == 0:
+
+            def fail_after_fsdp(module, args, output):
+                raise RuntimeError("injected warmup failure")
+
+            # Registered after fully_shard, so FSDP's own post-forward collectives complete.
+            student.register_forward_hook(fail_after_fsdp)
         with pytest.raises(ValueError):
             mtd.bypass(student, teacher, local, config, device_mesh=mesh)
         # No partially assembled global update may advance native fields.
@@ -1218,7 +1268,8 @@ def _unique_batch_worker(rank, size, axis, unequal):
 
 @pytest.mark.timeout(180)
 @pytest.mark.parametrize(
-    ("axis", "unequal"), [("dp", False), ("cp", False), ("fsdp", False), ("dp", True)]
+    ("axis", "unequal"),
+    [("dp", False), ("cp", False), ("fsdp", False), ("dp", True), ("fsdp", "warmup")],
 )
 def test_distributed_bypass_matches_unique_batch(bypass_cpu_workers, axis, unequal):
     bypass_cpu_workers.run(_unique_batch_worker, axis, unequal)
@@ -1235,6 +1286,11 @@ def _boundary_agreement_worker(rank, size, case):
         record = runtime.record(unit, CaptureRecord((output,), {}, target))
         with pytest.raises(ValueError, match="TP student boundary ownership"):
             runtime.replay(torch.nn.Identity(), record, ModuleBypassAdapter(), False)
+        # A partial target on a mesh without a 'tp' axis has unknown ownership, not replicas.
+        features = DeviceMesh.from_group(mesh.get_group(), "cpu", mesh_dim_names=("features",))
+        partial = DTensor.from_local(torch.ones(2, 2), features, [Partial()])
+        with pytest.raises(ValueError, match="without a 'tp' axis"):
+            runtime.record(unit, CaptureRecord((partial,), {}, partial))
         return
 
     class Model(torch.nn.Module):
@@ -1339,6 +1395,13 @@ def _flat_expert_mask_worker(rank, size):
     config = mtd.BypassConfig(sequence_length=4)
     runtime = DistributedBypassRuntime(torch_mesh_context(mesh), config)
     unit = BypassUnit("mlp", "mlp", "mlp")
+    # Sample validity covers every token of a kept sample, as on the local path.
+    record = adapter.capture(
+        unit, (), {}, torch.ones(2, 4, 3), {"valid_mask": torch.tensor([True, False])}
+    )
+    sample = torch.zeros(2, 4, dtype=torch.bool)
+    sample[0, rank * 2 : rank * 2 + 2] = True
+    torch.testing.assert_close(runtime.record(unit, record).valid_mask, sample)
     mask = torch.ones(2, 4, dtype=torch.bool)
     mask[0, 1] = False
     record = adapter.capture(unit, (), {}, torch.ones(8, 3), {"valid_mask": mask})
@@ -1457,6 +1520,17 @@ def _validation_refusal_worker(rank, size, problem):
                 validation_dataloader=validation,
                 device_mesh=mesh,
             )
+        diagnostic = {
+            "presence": "validation presence must agree",
+            "iterator": "validation iterator failure",
+            "length": "unequal validation schedules",
+            "advance": "validation reader failure",
+            "microbatches": "unequal validation schedules",
+            "resolve": "OSError",
+            "global_batch": "Global batch must divide",
+        }.get(problem)
+        # Each injected fault, not an unrelated refusal, must stop the run.
+        assert diagnostic is None or diagnostic in str(refusal.value), str(refusal.value)
         if problem == "policy":
             assert "injected rank-local preparation failure" in str(refusal.value)
         if problem == "train_advance":
@@ -2328,6 +2402,13 @@ def test_native_tp_output_registry_aliases():
     with patch.dict(ALL_PARALLEL_STYLES, {"bypass_test_alias": ALL_PARALLEL_STYLES["colwise"]}):
         outputs = _tp_output_layouts(model, {"0": "bypass_test_alias"})
         assert outputs["0"] == Shard(-1)
+    # Aliases of built-ins without output_layouts keep their registered output contract.
+    aliases = {
+        f"bypass_test_{key}": ALL_PARALLEL_STYLES[key] for key in ("all_reduce", "packed_colwise")
+    }
+    with patch.dict(ALL_PARALLEL_STYLES, aliases):
+        assert _tp_output_layouts(model, {"0": "bypass_test_all_reduce"})["0"] == Replicate()
+        assert _tp_output_layouts(model, {"0": "bypass_test_packed_colwise"})["0"] == Shard(-1)
     with pytest.raises(ValueError, match="Unregistered native TP style"):
         _tp_output_layouts(model, {"0": "bypass_unregistered_style"})
     for style in ("replicate", "replicated_with_grad_allreduce"):

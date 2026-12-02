@@ -232,7 +232,9 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
         self._remember_tp_outputs(model, tp_plan)
         from .functional_fsdp import install_functional_fsdp_calls
 
-        install_functional_fsdp_calls(model)
+        install_functional_fsdp_calls(
+            model, synchronize=lambda error: _synchronize_validation(self.context, error)
+        )
         return model
 
     def adopt(self, model):
@@ -255,7 +257,9 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
         else:
             from .functional_fsdp import install_functional_fsdp_calls
 
-            install_functional_fsdp_calls(model)
+            install_functional_fsdp_calls(
+                model, synchronize=lambda error: _synchronize_validation(self.context, error)
+            )
 
     def _provider(self, model):
         spec = _model_spec(model)
