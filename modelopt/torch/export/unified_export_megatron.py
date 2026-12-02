@@ -1548,7 +1548,7 @@ class GPTModelExporter:
     def _local_quantization_formats(self) -> tuple[list[str], list[str]]:
         """Return the formats of the weights this rank exports, in order, and what it can't pack."""
         # The modules _get_state_dict skips: drafts, a tied output layer, the MTP stage's embedding,
-        # and KDA's conv1d, which _kda_slicing copies unquantized.
+        # and KDA's conv1d and mHC's mapping_proj, which are copied unquantized (or dropped).
         roots = {id(module) for module in self._export_roots(draft=False)}
         skipped = set()
         if getattr(self.model, "share_embeddings_and_output_weights", False):
@@ -1561,8 +1561,17 @@ class GPTModelExporter:
             if id(child) not in roots or child_name in skipped:
                 continue
             for name, module in child.named_modules():
+                if self.rules.get("use_packed_local_experts") and name.endswith("local_experts"):
+                    # Packed rules write each projection of all experts as one tensor.
+                    for proj in ("linear_fc1", "linear_fc2"):
+                        stacked = [self._weight_layouts(getattr(e, proj))[0][:2] for e in module]
+                        if len(set(stacked)) > 1:
+                            unpackable.append(
+                                f"local_experts.{proj} in mixed formats {[f for f, _ in stacked]}"
+                            )
                 if not any(weight_attr_names(module)) or (
-                    "kda" in self.rules and name.endswith("self_attention.conv1d")
+                    ("kda" in self.rules and name.endswith("self_attention.conv1d"))
+                    or name.endswith("hyper_connection.mapping_proj")
                 ):
                     continue
                 layouts = self._weight_layouts(module)

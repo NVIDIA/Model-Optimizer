@@ -1474,8 +1474,9 @@ _FP8_2D = ((4, 3), {-1: 128, -2: 128})
 def test_export_format_scan_follows_packing(experts, mixed):
     """The preflight sees the weights as packing does.
 
-    It resolves each grouped expert through its own weight and quantizer, and skips a tied output
-    layer, KDA's raw conv1d, and Mamba's in_proj, which packing doesn't split.
+    It resolves each grouped expert through its own weight and quantizer, compares the experts that
+    packed rules stack, and skips a tied output layer, raw KDA conv1d and mHC mapping_proj weights,
+    and Mamba's in_proj, which packing doesn't split.
     """
 
     def linear(quantizer_args):
@@ -1494,23 +1495,35 @@ def test_export_format_scan_follows_packing(experts, mixed):
     if experts[0] is None:
         grouped.weight_quantizer[0].disable()
 
+    # Packed local experts (Llama 4, GPT-OSS): a BF16 first expert stacked with a quantized one.
+    local_experts = torch.nn.ModuleList()
+    for fmt in (_W4A16_NVFP4, _W4A16_NVFP4):
+        local_experts.append(
+            torch.nn.ModuleDict({"linear_fc1": linear(_FP8_2D), "linear_fc2": linear(fmt)})
+        )
+    local_experts[0].linear_fc2.weight_quantizer.disable()
+
     exporter = object.__new__(GPTModelExporter)
-    exporter.rules = {"kda": None}
+    exporter.rules = {"kda": None, "use_packed_local_experts": True}
     exporter.model = torch.nn.Module()
     exporter.model.decoder = torch.nn.ModuleDict(
         {
             "experts": grouped,
             "self_attention": torch.nn.ModuleDict({"conv1d": linear(_INT4)}),
+            "hyper_connection": torch.nn.ModuleDict({"mapping_proj": linear(_INT4)}),
             "mixer": torch.nn.ModuleDict({"in_proj": linear(_FP8_2D)}),
+            "mlp": torch.nn.ModuleDict({"local_experts": local_experts}),
         }
     )
     exporter.model.output_layer = linear(((4, 3), {-1: 32}, (8, 0)))
     exporter.model.share_embeddings_and_output_weights = True
 
     formats, unpackable = exporter._local_quantization_formats()
-    assert formats.count("w4a16_nvfp4") + formats.count("int4_awq") == sum(map(bool, experts))
+    assert formats.count("w4a16_nvfp4") == sum(e == _W4A16_NVFP4 for e in experts) + 1
+    assert formats.count("int4_awq") == sum(e == _INT4 for e in experts)
     assert "mxfp8" not in formats
-    assert len(unpackable) == mixed
+    # The mixed group, if any, and the mixed local_experts.linear_fc2 stack.
+    assert len(unpackable) == mixed + 1
     assert not hasattr(grouped, "weight")
 
 
