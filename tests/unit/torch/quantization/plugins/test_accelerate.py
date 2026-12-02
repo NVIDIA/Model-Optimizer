@@ -1037,14 +1037,10 @@ def test_iq_plan_checks_resident_offload_mapping_backings(mapping_mode, monkeypa
             "local_writeback",
             "peer",
             "peer_recovery_cleanup",
-            "peer_unpinned",
             "success_unpinned",
         )
     ]
-    + [
-        ("cpu_offload", "peer_parent_unpinned"),
-        ("cpu_offload", "success_parent_unpinned"),
-    ],
+    + [("cpu_offload", "success_parent_unpinned")],
 )
 def test_iq_finalize_writeback_failure_restores_state_for_retry(
     offload_mode, failure_stage, tmp_path, monkeypatch
@@ -1079,7 +1075,7 @@ def test_iq_finalize_writeback_failure_restores_state_for_retry(
     if offload_mode == "cpu_offload":
         # Native CPU onload casts these master weights back to FP32, preventing aliases from
         # disguising a peer rollback that only restores the temporary onloaded tensors.
-        masters = {
+        masters = reference = {
             name: value.double() if value.is_floating_point() else value.clone()
             for name, value in original.items()
         }
@@ -1097,22 +1093,19 @@ def test_iq_finalize_writeback_failure_restores_state_for_retry(
         else:
             cpu_offload(model, execution_device="cpu", offload_buffers=True, state_dict=masters)
     else:
+        reference = original
         disk_offload(model, tmp_path / "offload", execution_device="cpu", offload_buffers=True)
     dataset = model._hf_hook.weights_map if parent_owner else model[0]._hf_hook.weights_map.dataset
     policy = IQRepairPolicy()
     plan = plan_iq_repair(list(model) if parent_owner else [model], root_model=model)
 
     window = 0
-    checked_originals = False
 
     @contextmanager
     def weight_access(**kwargs):
-        nonlocal window, checked_originals
+        nonlocal window
         window += 1
         with enable_weight_access_and_writeback(model, model, **kwargs):
-            if failure_stage == "peer_recovery_cleanup" and window == 4:
-                torch.testing.assert_close(model.state_dict(), original, rtol=0, atol=0)
-                checked_originals = True
             yield
 
     failure = RuntimeError("late IQ writeback failure")
@@ -1216,37 +1209,30 @@ def test_iq_finalize_writeback_failure_restores_state_for_retry(
                 assert {name: tensor.device for name, tensor in saved_buffers.items()} == placement
                 assert saved_nonpersistent == nonpersistent
             monkeypatch.setattr(accelerate_hooks, "set_module_tensor_to_device", set_tensor)
-        if failure_stage == "peer_recovery_cleanup":
-            with pytest.raises(RuntimeError, match="Retry IQ finalization recovery"):
+            with pytest.raises(RuntimeError, match="Recover the failed IQ finalization"):
                 policy.close()
-        else:
-            assert {name: value.device for name, value in model.state_dict().items()} == devices
-            assert (
-                model._hf_hook.offload
-                if parent_owner
-                else all(owner._hf_hook.offload for owner in model)
+            policy.recover(weight_access, synchronize_error)
+            assert agreements[-1] is None
+            assert all(
+                not hasattr(owner.weight_quantizer, "_local_repair_state") for owner in model
             )
-            assert all(hasattr(owner.weight_quantizer, "_local_repair_state") for owner in model)
-            assert all(owner.weight_quantizer._enable_pre_quant_scale for owner in model)
+        assert {name: value.device for name, value in model.state_dict().items()} == devices
+        assert all(owner._hf_hook.offload for owner in model)
+        assert all(owner.weight_quantizer._enable_pre_quant_scale for owner in model)
+        for name, value in reference.items():
+            torch.testing.assert_close(dataset[name], value, rtol=0, atol=0)
+        with offload_weight_access(model, writeback=False):
+            state = model.state_dict()
+            assert state.keys() == original.keys()
             for name, value in original.items():
-                torch.testing.assert_close(dataset[name], value, check_dtype=False, rtol=0, atol=0)
-            with offload_weight_access(model, writeback=False):
-                state = model.state_dict()
-                assert state.keys() == original.keys()
-                for name, value in original.items():
-                    torch.testing.assert_close(state[name], value, rtol=0, atol=0)
-            for owner, output in zip(model, expected, strict=True):
-                torch.testing.assert_close(owner(inputs), output, rtol=0, atol=0)
-        if failure_stage in ("peer_unpinned", "peer_parent_unpinned"):
-            assert (set(dataset) | set(getattr(dataset, "state_dict", dataset))) == set(original)
-            policy.close()
-            assert (set(dataset) | set(getattr(dataset, "state_dict", dataset))) == set(original)
+                torch.testing.assert_close(state[name], value, rtol=0, atol=0)
+        if failure_stage == "peer_recovery_cleanup":
             return
+        assert all(hasattr(owner.weight_quantizer, "_local_repair_state") for owner in model)
+        for owner, output in zip(model, expected, strict=True):
+            torch.testing.assert_close(owner(inputs), output, rtol=0, atol=0)
         policy.finalize_(weight_access=weight_access, synchronize_error=synchronize_error)
         assert agreements[-1] is None
-        if failure_stage == "peer_recovery_cleanup":
-            assert checked_originals
-            assert policy._pending_rollback is None
         with offload_weight_access(model, writeback=False):
             for owner, payload in zip(model, native, strict=True):
                 torch.testing.assert_close(

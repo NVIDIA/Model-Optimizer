@@ -52,7 +52,7 @@ from modelopt.torch.quantization.plugins.huggingface import (
     get_homogeneous_hf_decoder_layers,
     is_homogeneous_hf_model,
 )
-from modelopt.torch.quantization.repair import IQRepairPolicy
+from modelopt.torch.quantization.repair import IQRepairPolicy, plan_iq_repair
 from modelopt.torch.quantization.repair_formats import IQScaleState
 from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCollector
 from modelopt.torch.utils.distributed import DistributionPlan, set_distribution_plan
@@ -498,7 +498,7 @@ def test_transposed_experts_calibration_and_repair_gradients(expert_cls, sequent
     )
     policy = IQRepairPolicy()
     try:
-        fields = policy.prepare(experts)
+        fields = policy.prepare_plan(plan_iq_repair([experts]), 0)
         before = experts(inputs, **routing)
         before.square().sum().backward()
         assert all(field.grad is not None and field.grad.abs().sum() > 0 for field in fields)

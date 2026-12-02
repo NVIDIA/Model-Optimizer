@@ -107,7 +107,7 @@ def test_iq_scales_backpropagate_through_frozen_projection(frozen_format):
     }
     policy = IQRepairPolicy()
     try:
-        fields = policy.prepare(model)
+        fields = policy.prepare_plan(plan_iq_repair([model]), 0)
         expected = model.shared(x)
         scores = model.router(x).detach().softmax(-1)
         for i, expert in enumerate(model.experts):
@@ -147,7 +147,7 @@ def test_iq_padded_native_repair_lifecycle(name):
     baseline = model(x).detach()
     policy = IQRepairPolicy()
     try:
-        fields = policy.prepare(model)
+        fields = policy.prepare_plan(plan_iq_repair([model]), 0)
         torch.testing.assert_close(model(x), baseline, rtol=0, atol=0)
         optimizer = torch.optim.SGD(fields, lr=10)
         model(x).float().square().mean().backward()
@@ -217,7 +217,7 @@ def test_native_finalization_peak_memory_and_outputs(record_property, capsys):
     inputs = torch.randn(2, columns, device=device, dtype=dtype)
     policy = IQRepairPolicy()
     try:
-        fields = policy.prepare(model)
+        fields = policy.prepare_plan(plan_iq_repair([model]), 0)
         for parameter in fields:
             parameter.add_(0.01)
         policy.project_()
@@ -318,7 +318,7 @@ def _repair_expert_sharded_dtensor_job(rank, size):
             refused = False
             with CommDebugMode() as comms:
                 try:
-                    fields = policy.prepare(bank)
+                    fields = policy.prepare_plan(plan_iq_repair([bank]), 0)
                 except ValueError:
                     refused = True
             assert refused == (not local_experts), (

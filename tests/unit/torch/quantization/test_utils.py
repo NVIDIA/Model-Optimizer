@@ -27,7 +27,7 @@ from torch.distributed.tensor.placement_types import _StridedShard
 import modelopt.torch.quantization as mtq
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.nn import SequentialQuantizer, TensorQuantizer
-from modelopt.torch.quantization.repair import IQRepairPolicy
+from modelopt.torch.quantization.repair import IQRepairPolicy, plan_iq_repair
 from modelopt.torch.quantization.utils import (
     convert_quantization_axis_to_reduce_axis,
     core_utils,
@@ -1148,7 +1148,7 @@ def _fsdp2_iq_repair_flags_job(rank, size):
     policy = IQRepairPolicy()
     try:
         with fsdp2_weight_access_and_writeback_context(boundary, boundary, writeback=False):
-            fields = policy.prepare(boundary)
+            fields = policy.prepare_plan(plan_iq_repair([boundary]), 0)
         with fsdp2_weight_access_and_writeback_context(boundary, boundary, writeback=False):
             boundary(inputs).square().mean().backward()
             assert all(parameter.grad is None for parameter in boundary.parameters())

@@ -15,7 +15,6 @@
 
 """Internal native IQ repair adapters for :func:`modelopt.torch.distill.bypass`."""
 
-import traceback
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from itertools import chain, islice
@@ -56,9 +55,7 @@ class IQRepairPlan:
     parameter_flags: tuple[tuple[tuple[nn.Module, str, nn.Parameter, bool], ...], ...]
     calibration_flags: dict[TensorQuantizer, bool]
     gemm_flags: dict[nn.Module, tuple[bool, bool]]
-    roots: tuple[nn.Module, ...]
     _layouts: dict = field(default_factory=dict, repr=False, compare=False)
-    _users: dict = field(default_factory=dict, repr=False, compare=False)
 
 
 def _resolved_weights(bindings, *, materialize=True):
@@ -346,7 +343,7 @@ def plan_iq_repair(units, *, root_model=None):
         for module in unit.modules()
         if hasattr(module, "allow_real_quant_gemm")
     }
-    return IQRepairPlan(units, tuple(plans), tuple(flags), calibration_flags, gemm_flags, roots)
+    return IQRepairPlan(units, tuple(plans), tuple(flags), calibration_flags, gemm_flags)
 
 
 def _repair_fake_quantize(quantizer, inputs):
@@ -354,11 +351,7 @@ def _repair_fake_quantize(quantizer, inputs):
 
 
 def _describe_error(error):
-    try:
-        return f"{type(error).__name__}: {error}"
-    except BaseException:
-        # A user-defined exception cannot prevent its rank from entering the collective.
-        return "IQ repair exception with unavailable diagnostic"
+    return f"{type(error).__name__}: {error}"
 
 
 def _agree_on_error(error, synchronize_error):
@@ -374,14 +367,7 @@ def _agree_on_error(error, synchronize_error):
 
 
 class IQRepairPolicy:
-    """Internal IQ adapter for one serial Bypass run over fixed logical model state.
-
-    The runner owns the units until close; logical weights and quantizer settings
-    must stay fixed. Native weight-access contexts may replace temporary views.
-    Masters stay outside model checkpoints; Bypass checkpoints own training state.
-    Packed payloads and scale masters stay on their preparation device. A commit
-    retains host rollback weights for this policy's selected boundary until success.
-    """
+    """Internal IQ adapter for one Bypass run; the runner owns the units until close."""
 
     def __init__(self):
         """Initialize an inactive, model-independent repair policy."""
@@ -391,12 +377,7 @@ class IQRepairPolicy:
         self._gemm_flags = {}
         self._layouts = {}
         self._units = {}
-        self._resources = {}
         self._pending_rollback: tuple | None = None
-
-    def prepare(self, unit):
-        """Prepare a standalone boundary; multiple boundaries must share one repair plan."""
-        return self.prepare_plan(plan_iq_repair([unit]), 0)
 
     def prepare_plan(self, plan, index):
         """Materialize one unit and return only its masters inside its owner's onload scope."""
@@ -411,12 +392,6 @@ class IQRepairPolicy:
         fields = []
         try:
             self._units[unit] = None
-            for resource in chain(
-                unit.modules(), (parameter for _, _, parameter, _ in plan.parameter_flags[index])
-            ):
-                if resource not in self._resources:
-                    plan._users.setdefault(resource, set()).add(self)
-                    self._resources[resource] = plan
             for module, name, parameter, flag in plan.parameter_flags[index]:
                 self._flags.setdefault((module, name), (parameter, flag))
                 parameter.requires_grad_(False)
@@ -498,23 +473,11 @@ class IQRepairPolicy:
 
     @torch.no_grad()
     def finalize_(self, *, weight_access=None, synchronize_error=None):
-        """Commit through the owner's context factory, restoring a failed writeback for retry.
+        """Publish through ``weight_access``; on any rank's failure, roll back and raise.
 
-        ``weight_access`` accepts ``writeback`` and ``rollback``. Every owner recovers tensor
-        values by replaying this policy's CPU backups through a fresh writeback window.
-        Synchronized recovery after failed entry may retain CPU copies of every managed
-        disk-offloaded tensor in the owner's window, even without local backups. All
-        ranks still enter matching recovery windows to preserve peer collective ordering.
-        ``synchronize_error`` must raise on every rank if any rank reports an error. Owners
-        must coordinate recoverable entry/staging failures before issuing more collectives.
-        Coordination-resource allocation or backend collective failures invalidate this retry
-        protocol: the owner factory must terminate the distributed job.
-        If recovery itself fails, retry ``finalize_`` with the same owner before closing;
-        the policy retains the originals and refuses to close until recovery succeeds.
+        If that rollback also fails, :meth:`recover` must run before the units are reused.
         """
         access = (lambda **kwargs: nullcontext()) if weight_access is None else weight_access
-        if self._pending_rollback is not None:
-            self._restore_publication(access, synchronize_error)
         states = {binding: state for binding, state, _, _ in self.adapters}
         originals = {
             binding.quantizer: (
@@ -528,28 +491,10 @@ class IQRepairPolicy:
             for binding in states
         }
         backups = {}
-        offload_slots = {}
         native = {}
         error = None
         try:
             with access(writeback=True, rollback=True):
-                buffer_maps = {quantizer: [] for quantizer in originals}
-                roots = dict.fromkeys(
-                    root for plan in self._resources.values() for root in plan.roots
-                )
-                for unit in roots:
-                    if has_accelerate_offload(unit, include_suspended=True):
-                        # Optional offload integration; retain key presence, never tensor copies.
-                        from .plugins.accelerate import _offloaded_tensor_backings
-
-                        _offloaded_tensor_backings(unit, buffer_maps=buffer_maps)
-                for entries in buffer_maps.values():
-                    for mapping, prefix in entries:
-                        if id(mapping) not in offload_slots:
-                            offload_slots[id(mapping)] = mapping, set(mapping), set()
-                        offload_slots[id(mapping)][2].add(prefix)
-                buffer_maps.clear()
-
                 for binding, state in states.items():
                     _validate_quantizer(binding.quantizer)
                     if binding.quantizer.num_bits != state.name:
@@ -583,26 +528,27 @@ class IQRepairPolicy:
                         del weight
         except BaseException as exc:
             error = exc
-            traceback.clear_frames(exc.__traceback__)
         error = _agree_on_error(error, synchronize_error)
         if error is None:
             self.close()
             return
-        traceback.clear_frames(error.__traceback__)
         native.clear()
-        self._pending_rollback = backups, originals, offload_slots
+        self._pending_rollback = backups, originals
         try:
             self._restore_publication(access, synchronize_error)
         except BaseException as exc:
             error.add_note(f"IQ publication rollback failed: {_describe_error(exc)}")
-            traceback.clear_frames(exc.__traceback__)
-        states.clear()
-        state = None
         raise error
+
+    def recover(self, weight_access, synchronize_error=None):
+        """Retry a failed finalization rollback, if any, then :meth:`close`; call on every rank."""
+        if self._pending_rollback is not None:
+            self._restore_publication(weight_access, synchronize_error)
+        self.close()
 
     def _restore_publication(self, access, synchronize_error):
         assert self._pending_rollback is not None
-        backups, originals, offload_slots = self._pending_rollback
+        backups, originals = self._pending_rollback
         rollback_error = None
         for quantizer, (buffers, nonpersistent, cache, pre_scale, rotate, _) in originals.items():
             # Owner recovery can mutate live registrations before another transient failure.
@@ -634,38 +580,18 @@ class IQRepairPolicy:
                             weight.copy_(backups[binding])
                         finally:
                             del weight
-                # A successful first publication may have added pin/source keys. Removing
-                # their registrations alone does not remove those resident backing slots.
-                for mapping, original_keys, prefixes in offload_slots.values():
-                    for key in set(mapping) - original_keys:
-                        if any(key.startswith(prefix) for prefix in prefixes):
-                            del mapping[key]
             except BaseException as exc:
                 rollback_error = exc
-                traceback.clear_frames(exc.__traceback__)
         rollback_error = _agree_on_error(rollback_error, synchronize_error)
         if rollback_error is not None:
-            traceback.clear_frames(rollback_error.__traceback__)
             raise rollback_error
         # Retain snapshots across failed recoveries, release only after every rank recovers.
-        backups.clear()
-        originals.clear()
-        offload_slots.clear()
         self._pending_rollback = None
 
     def close(self):
         """Idempotently restore quantizers and caller gradient/calibration/GEMM flags."""
         if self._pending_rollback is not None:
-            raise RuntimeError("Retry IQ finalization recovery before closing the policy")
-        active = set()
-        for resource, plan in self._resources.items():
-            users = plan._users[resource]
-            users.remove(self)
-            if users:
-                active.add(resource)
-            else:
-                del plan._users[resource]
-        self._resources.clear()
+            raise RuntimeError("Recover the failed IQ finalization before closing the policy")
         for binding, _, had_override, previous in self.adapters:
             quantizer = binding.quantizer
             if had_override:
@@ -676,12 +602,9 @@ class IQRepairPolicy:
             delattr(quantizer, "_local_repair_active")
         self.adapters.clear()
         for quantizer, flag in self._calibration_flags.items():
-            if quantizer not in active:
-                quantizer._if_calib = flag
+            quantizer._if_calib = flag
         self._calibration_flags.clear()
         for module, (had_override, value) in self._gemm_flags.items():
-            if module in active:
-                continue
             if had_override or isinstance(
                 getattr(type(module), "allow_real_quant_gemm", None), property
             ):
@@ -690,8 +613,6 @@ class IQRepairPolicy:
                 delattr(module, "allow_real_quant_gemm")
         self._gemm_flags.clear()
         for quantizer, (axis, blocks, consumed, calibrator_axis, metadata) in self._layouts.items():
-            if quantizer in active:
-                continue
             quantizer._axis, quantizer._block_sizes = axis, blocks
             quantizer._consumed_block_sizes = consumed
             if quantizer._calibrator is not None:
@@ -705,9 +626,8 @@ class IQRepairPolicy:
                 delattr(quantizer, "_local_repair_open")
         self._layouts.clear()
         for (module, name), (original, flag) in self._flags.items():
-            if original not in active:
-                original.requires_grad_(flag)
-                if (parameter := module._parameters.get(name)) is not None:
-                    parameter.requires_grad_(flag)
+            original.requires_grad_(flag)
+            if (parameter := module._parameters.get(name)) is not None:
+                parameter.requires_grad_(flag)
         self._flags.clear()
         self._units.clear()

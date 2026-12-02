@@ -84,7 +84,7 @@ def test_iq_fields_finalize_and_reload(name, width, tmp_path):
     policy = IQRepairPolicy()
     enable_weight_cache(model)
     try:
-        fields = policy.prepare(model)
+        fields = policy.prepare_plan(plan_iq_repair([model]), 0)
         assert quantizer._local_repair_open
         assert torch.equal(model.weight_quantizer._local_repair_state.native_payload(), original)
         torch.testing.assert_close(model(x), before, rtol=0, atol=0)
@@ -146,7 +146,7 @@ def test_iq_policy_refuses_aliases_and_restores_on_failure():
     baseline = model(x).detach()
     original_forward = quantizer._fake_quantize
     try:
-        fields = policy.prepare(model)
+        fields = policy.prepare_plan(plan_iq_repair([model]), 0)
         with torch.no_grad():
             for field in fields:
                 field.add_(0.5)
@@ -185,7 +185,7 @@ def test_iq_policy_refuses_aliases_and_restores_on_failure():
         if hasattr(module, "allow_real_quant_gemm")
     }
     with pytest.raises(ValueError):
-        policy.prepare(model)
+        policy.prepare_plan(plan_iq_repair([model]), 0)
     assert {name: parameter.requires_grad for name, parameter in model.named_parameters()} == flags
     assert quantizer._if_calib
     assert (quantizer.axis, quantizer.block_sizes, quantizer._calibrator._axis) == layout
@@ -200,7 +200,7 @@ def test_iq_policy_refuses_aliases_and_restores_on_failure():
     policy.close()
     model[-1].accept_disable = True
     try:
-        policy.prepare(model)
+        policy.prepare_plan(plan_iq_repair([model]), 0)
         assert not model[-1].allow_real_quant_gemm
     finally:
         policy.close()
@@ -279,7 +279,11 @@ def test_iq_plan_protects_frozen_owners_and_allows_shared_nonwrite_parameters(al
                     policy.prepare_plan(plan, 0)
         else:
             if fields is None:
-                fields = policy.prepare(model) if plan is None else policy.prepare_plan(plan, 0)
+                fields = (
+                    policy.prepare_plan(plan_iq_repair([model]), 0)
+                    if plan is None
+                    else policy.prepare_plan(plan, 0)
+                )
             inputs = torch.randn(1, 256)
             sum(module(inputs).square().mean() for module in model).backward()
             assert all(field.grad is not None for field in fields)
@@ -436,11 +440,11 @@ def test_iq_sliced_experts_require_disjoint_write_views(
     try:
         if (overlap or copied_frozen) and timing == "prepare":
             with pytest.raises(ValueError):
-                policy.prepare(model)
+                policy.prepare_plan(plan_iq_repair([model]), 0)
             torch.testing.assert_close(model.state_dict(), before, rtol=0, atol=0)
             torch.testing.assert_close(model(inputs), baseline, rtol=0, atol=0)
         else:
-            fields = policy.prepare(model)
+            fields = policy.prepare_plan(plan_iq_repair([model]), 0)
             model(inputs).square().mean().backward()
             assert all(field.grad is not None and field.grad.count_nonzero() for field in fields)
             with torch.no_grad():
@@ -476,12 +480,12 @@ def test_iq_preparation_requires_preservable_preprocessing_dtype(scale_dtype):
     try:
         if scale_dtype != model.weight.dtype:
             with pytest.raises(ValueError):
-                policy.prepare(model)
+                policy.prepare_plan(plan_iq_repair([model]), 0)
             torch.testing.assert_close(model.state_dict(), before, rtol=0, atol=0)
             assert model.weight_quantizer._enable_pre_quant_scale
             torch.testing.assert_close(model(inputs), baseline, rtol=0, atol=0)
         else:
-            fields = policy.prepare(model)
+            fields = policy.prepare_plan(plan_iq_repair([model]), 0)
             model(inputs).square().mean().backward()
             assert any(field.grad is not None and field.grad.count_nonzero() for field in fields)
             with torch.no_grad():
@@ -515,15 +519,6 @@ def test_iq_policy_restores_first_flags_of_shared_frozen_modules(separate_polici
             fields = policies[index if separate_policies else 0].prepare_plan(plan, index)
             unit(torch.randn(1, 256)).sum().backward()
             assert all(field.grad is not None for field in fields)
-        if separate_policies:
-            policies[0].close()
-            assert not shared.weight.requires_grad
-            assert not shared.bias.requires_grad
-            assert not shared.weight_quantizer._if_calib
-            assert not shared.allow_real_quant_gemm
-            units[1](torch.randn(1, 256)).sum().backward()
-            assert shared.weight.grad is None and shared.bias.grad is None
-            assert shared.weight_quantizer._calibrator.compute_amax() is None
         assert shared.weight_quantizer._local_repair_open
         with pytest.raises(RuntimeError, match=r"Close.*repair"):
             mto.save(units, io.BytesIO())
@@ -561,7 +556,7 @@ def test_iq_policy_resident_nonoffload_hook_needs_no_optional_offload_plugin(mon
     baseline = model(inputs).detach()
     policy = IQRepairPolicy()
     try:
-        fields = policy.prepare(model)
+        fields = policy.prepare_plan(plan_iq_repair([model]), 0)
         model(inputs).square().mean().backward()
         assert all(field.grad is not None and field.grad.count_nonzero() for field in fields)
         with torch.no_grad():
@@ -609,7 +604,7 @@ def test_iq_prepare_close_preserves_unconsumed_layout(width, block_size, preexis
     original_weights = copy.deepcopy(model.state_dict())
     policy = IQRepairPolicy()
     try:
-        policy.prepare(model)
+        policy.prepare_plan(plan_iq_repair([model]), 0)
         assert all(layer.weight_quantizer._local_repair_open for layer in model)
         with pytest.raises(RuntimeError, match=r"Close.*repair"):
             mto.save(model, io.BytesIO())
@@ -673,15 +668,12 @@ def test_iq_finalization_failure_rolls_back_and_can_retry(monkeypatch, failure, 
                 recovery_attempts += 1
                 if recovery_attempts <= 2:
                     raise RuntimeError("recovery entry failed")
-                if recovery_attempts == 4:
-                    # A fresh publication cannot replace the original snapshots before recovery.
-                    torch.testing.assert_close(model.state_dict(), before, rtol=0, atol=0)
             else:
                 publications += 1
         yield
 
     try:
-        fields = policy.prepare(model)
+        fields = policy.prepare_plan(plan_iq_repair([model]), 0)
         quantizers = [binding.quantizer for binding, *_ in policy.adapters]
         with torch.no_grad():
             for field in fields:
@@ -702,16 +694,18 @@ def test_iq_finalization_failure_rolls_back_and_can_retry(monkeypatch, failure, 
             policy.finalize_(weight_access=access)
         if failure == "recovery":
             assert any(not torch.equal(model[i].weight, before[f"{i}.weight"]) for i in range(2))
-            with pytest.raises(RuntimeError):
+            with pytest.raises(RuntimeError, match="Recover"):
                 policy.close()
-            with pytest.raises(RuntimeError):
-                policy.finalize_(weight_access=access)
+            with pytest.raises(RuntimeError, match="recovery entry failed"):
+                policy.recover(access)
             assert recovery_attempts == 2
-            monkeypatch.setattr(repair_formats, "pin_packed_weight", original)
-            policy.finalize_(weight_access=access)
-            assert recovery_attempts == 4
+            policy.recover(access)
+            assert recovery_attempts == 3
             assert not policy.adapters
-            assert all(not quantizer._enable_pre_quant_scale for quantizer in quantizers)
+            after = model.state_dict()
+            assert after.keys() == before.keys()
+            assert all(torch.equal(value, before[name]) for name, value in after.items())
+            assert all(quantizer._enable_pre_quant_scale for quantizer in quantizers)
             return
         after = model.state_dict()
         assert after.keys() == before.keys()
@@ -738,66 +732,13 @@ def test_iq_finalization_failure_rolls_back_and_can_retry(monkeypatch, failure, 
     assert not hasattr(model[2].weight_quantizer, "_local_repair_state")
 
 
-@pytest.mark.parametrize("stage", ["publication", "weights"])
-def test_iq_agreement_preserves_unprintable_local_failure(stage):
-    class UnprintableError(RuntimeError):
-        def __str__(self):
-            raise ValueError("unavailable diagnostic")
-
-        __repr__ = __str__
-
-    model = nn.Linear(256, 2, bias=False)
-    mtq.quantize(model, {**_config([_iq("*weight_quantizer", "iq1_s")]), "algorithm": None})
-    policy = IQRepairPolicy()
-    policy.prepare(model)
-    failure = UnprintableError()
-    peer_error = RuntimeError("peer publication failed")
-    messages = []
-    armed = True
-
-    def agree(message):
-        messages.append(message)
-        if message is not None:
-            assert isinstance(message, str) and message
-            raise RuntimeError("rank agreement failed")
-        if len(messages) == 1 and stage != "publication":
-            raise peer_error
-
-    @contextmanager
-    def access(*, writeback, rollback):
-        if armed and messages and stage == "weights":
-            raise failure
-        yield
-        if armed and not messages and stage == "publication":
-            raise failure
-
-    with pytest.raises(RuntimeError) as observed:
-        policy.finalize_(weight_access=access, synchronize_error=agree)
-    assert observed.value is (failure if stage == "publication" else peer_error)
-    expected = {
-        "publication": [True, False],
-        "weights": [False, True],
-    }
-    assert all(message is None or (isinstance(message, str) and message) for message in messages)
-    assert [message is not None for message in messages] == expected[stage]
-    if stage != "publication":
-        # On retry the outstanding local restoration failure must survive the peer agreement.
-        with pytest.raises(UnprintableError) as retry:
-            policy.finalize_(weight_access=access, synchronize_error=agree)
-        assert retry.value is failure
-    armed = False
-    policy.finalize_(weight_access=access, synchronize_error=agree)
-    assert not policy.adapters
-    assert not hasattr(model.weight_quantizer, "_local_repair_open")
-
-
 def test_iq_finalization_refuses_a_changed_native_format():
     model = nn.Linear(256, 2, bias=False)
     mtq.quantize(model, {**_config([_iq("weight_quantizer", "iq1_m")]), "algorithm": None})
     x = torch.randn(1, 256)
     policy = IQRepairPolicy()
     try:
-        fields = policy.prepare(model)
+        fields = policy.prepare_plan(plan_iq_repair([model]), 0)
         with torch.no_grad():
             for field in fields:
                 field.add_(0.25)

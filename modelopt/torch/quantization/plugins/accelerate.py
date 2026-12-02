@@ -69,7 +69,7 @@ def _managed_tensors(module, recurse=False):
             yield name, tensor
 
 
-def _offloaded_tensor_backings(module, *, buffer_maps=None):
+def _offloaded_tensor_backings(module):
     """Inspect retained backings and publication slots for meta or resident registrations."""
     backings, slots = {}, {}
     for owner in module.modules():
@@ -78,11 +78,6 @@ def _offloaded_tensor_backings(module, *, buffer_maps=None):
         ):
             weights_map, prefix = _weights_map_and_prefix(hook)
             resident = None
-            if buffer_maps is not None:
-                for path, child in owner.named_modules(remove_duplicate=False):
-                    if child in buffer_maps:
-                        resident = _resident_weights_map(weights_map)
-                        buffer_maps[child].append((resident, prefix + (f"{path}." if path else "")))
             # Writeback publishes the complete state_dict, including resident descendants.
             children = owner.named_modules(remove_duplicate=False)
             for path, child in children:
