@@ -149,7 +149,10 @@ def main_worker(args: argparse.Namespace) -> None:
         # The model is captured with torch.export; the batch dimension stays dynamic so that
         # partial last batches still run.
         example = next(iter(val_calib_loader))[0].cuda(args.gpu)
-        model = mtq.quantize_graph(model, quant_cfg, (example,), calibrate, dynamic_batch=True)
+        batch = torch.export.Dim.DYNAMIC
+        model = mtq.quantize_graph(
+            model, quant_cfg, (example,), calibrate, dynamic_shapes=({0: batch},)
+        )
     else:
         model = mtq.quantize(model, quant_cfg, calibrate)
     ptq_acc = validate(model, val_loader, criterion, args)
