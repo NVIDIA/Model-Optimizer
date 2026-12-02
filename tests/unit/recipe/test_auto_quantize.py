@@ -367,6 +367,22 @@ def test_autoquant_counts_score_size_over_the_ranks_only_under_fsdp2(
     assert observed["num_score_steps"] == score_steps
 
 
+def test_finalize_refuses_a_format_shard_that_also_merges_shards(monkeypatch, tmp_path):
+    """A format shard scores one share of the formats, and a merge reads every share's scores: the
+    finalizer refuses both at once before it writes the merged checkpoint."""
+    monkeypatch.setattr(
+        autoquant.mtq, "merge_auto_quantize_checkpoints", lambda *_a, **_k: pytest.fail("merged")
+    )
+    with pytest.raises(ValueError):
+        autoquant.auto_quantize_finalize_config(
+            load_recipe("general/auto_quantize/nvfp4_fp8_at_5p4bits"),
+            checkpoint=str(tmp_path / "search"),
+            kv_cache_qformat="none",
+            format_shard=(0, 2),
+            merge_shards=[str(tmp_path / "shard0"), str(tmp_path / "shard1")],
+        )
+
+
 def test_autoquant_recipe_forwards_aumann_shapley_options():
     aq = _validated_autoquant_config(
         auto_quantize_method="aumann_shapley",

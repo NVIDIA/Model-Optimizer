@@ -142,7 +142,8 @@ def auto_quantize(
     Args:
         batch_size: The samples in each batch of ``calib_dataloader``.
         kv_cache_qformat: The uniform KV-cache format to apply when the recipe names none.
-        format_shard: ``(index, count)`` to score only that share of the candidate formats.
+        format_shard: ``(index, count)`` to score only that share of the candidate formats, in one
+            process, as :func:`auto_quantize_finalize_config` requires of format shards.
     """
     inputs = _mtq_inputs_from_auto_quantize_config(
         aq_config,
@@ -431,9 +432,16 @@ def auto_quantize_finalize_config(
     """The frozen quantize config to calibrate the source weights with, once the scores are saved.
 
     Refuses ``finalize_algorithm`` and format shards where the scores cannot pass between runs,
-    and merges the ``merge_shards`` checkpoints into ``checkpoint`` first. Returns
-    None while the search still has to run, and always for a format shard.
+    a distributed run among them, whose ranks would each search into a file of their own, and
+    refuses a format shard that would also merge shards. Merges the ``merge_shards`` checkpoints
+    into ``checkpoint`` first. Returns None while the search still has to run, and always for a
+    format shard.
     """
+    if format_shard is not None and merge_shards:
+        # A shard scores one share of the formats; the merge reads every share's saved scores.
+        raise ValueError(
+            "A format shard cannot also merge shards: pass format_shard or merge_shards."
+        )
     primary = recipe.auto_quantize
     finalize = primary.finalize_algorithm is not None
     if not (finalize or format_shard is not None or merge_shards):
