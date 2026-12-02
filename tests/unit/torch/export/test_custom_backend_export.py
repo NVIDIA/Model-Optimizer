@@ -182,14 +182,11 @@ def test_a_sharded_model_is_refused_on_every_rank(tmp_path, cpu_dist_workers):
     cpu_dist_workers.run(_refuse_a_sharded_model_on_two_ranks, export_dir=str(tmp_path))
 
 
-@pytest.mark.parametrize("suspended", [False, True])
-def test_an_offloaded_model_is_refused_before_any_converter_runs(
-    converter, monkeypatch, tmp_path, suspended
-):
+def test_an_offloaded_model_is_refused_before_any_converter_runs(converter, monkeypatch, tmp_path):
     # A model with offload hooks; export_hf_checkpoint takes the offloaded export for it.
     monkeypatch.setattr(
         "modelopt.torch.export.unified_export_hf.has_accelerate_offload",
-        lambda model, *, include_suspended=False: not suspended or include_suspended,
+        lambda model, **kwargs: True,
     )
     model = _quantize(get_tiny_llama())
     quantizers = {

@@ -1119,7 +1119,6 @@ def test_accelerate_offload_detection_preserves_native_lifecycle(nested):
         offload.offload = False
         assert not core_utils.has_accelerate_offload(model)
         assert core_utils.has_accelerate_offload(model, include_suspended=True)
-        assert core_utils._has_suspended_accelerate_offload(model)
     finally:
         offload.offload = True
         hooks.remove_hook_from_module(model)

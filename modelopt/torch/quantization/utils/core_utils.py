@@ -1095,21 +1095,6 @@ def has_accelerate_offload(module: nn.Module, *, include_suspended: bool = False
         return False
 
 
-def _has_suspended_accelerate_offload(module):
-    if not isinstance(module, nn.Module):
-        return False
-    try:
-        return any(
-            not hook.offload
-            for child in module.modules()
-            for hook in _iter_accelerate_offload_hooks(
-                getattr(child, "_hf_hook", None), include_suspended=True
-            )
-        )
-    except ImportError:
-        return False
-
-
 @contextmanager
 def persistent_materialization(layer, writeback: bool = True):
     """Keep all layer weights materialized on GPU for the duration.

@@ -103,10 +103,7 @@ from modelopt.torch.quantization.utils import (
     module_name_maps,
     quantizer_attr_names,
 )
-from modelopt.torch.quantization.utils.core_utils import (
-    _has_suspended_accelerate_offload,
-    has_accelerate_offload,
-)
+from modelopt.torch.quantization.utils.core_utils import has_accelerate_offload
 from modelopt.torch.utils import print_rank_0
 from modelopt.torch.utils.dataset_utils import _disable_use_cache
 from modelopt.torch.utils.distributed import (
@@ -1085,40 +1082,26 @@ def _convert_custom_backends(model: nn.Module) -> None:
         )
 
 
-_FSDP_ACCELERATE_EXPORT_ERROR = (
-    "Reload the FSDP2 model without Accelerate CPU/disk offload before export. "
-    "Closing a weight-access window leaves the offload hooks installed."
-)
-
-
 def _check_export_offload(model, *, whole_state=False):
-    """Agree before dispatching an FSDP2 export or detaching a live offload hook."""
+    """Agree before dispatching an FSDP2 export, and keep whole-state export off offloaded models."""
     plan = recorded_distribution_plan(model) if isinstance(model, nn.Module) else None
-    fsdp = bool(plan is not None and plan.is_fsdp_dense) or (
+    if bool(plan is not None and plan.is_fsdp_dense) or (
         isinstance(model, nn.Module) and is_fsdp2_model(model)
-    )
-
-    def incompatible():
-        return (
-            has_accelerate_offload(model, include_suspended=True)
-            if fsdp or whole_state
-            else _has_suspended_accelerate_offload(model)
-        )
-
-    refused = all_reduce("accelerate offload", incompatible, any) if fsdp else incompatible()
-    if not refused:
-        return
-    if fsdp:
-        raise NotImplementedError(_FSDP_ACCELERATE_EXPORT_ERROR)
-    if whole_state:
+    ):
+        if all_reduce(
+            "accelerate offload",
+            lambda: has_accelerate_offload(model, include_suspended=True),
+            any,
+        ):
+            raise NotImplementedError(
+                "Reload the FSDP2 model without Accelerate CPU/disk offload before export. "
+                "Closing a weight-access window leaves the offload hooks installed."
+            )
+    elif whole_state and has_accelerate_offload(model):
         raise NotImplementedError(
             "_export_transformers_checkpoint does not support disk/CPU-offloaded models. "
-            "Use export_hf_checkpoint() which dispatches to _export_transformers_checkpoint_streaming. "
-            "Close any active weight-access window first."
+            "Use export_hf_checkpoint() which dispatches to _export_transformers_checkpoint_streaming."
         )
-    raise NotImplementedError(
-        "Close active offload weight-access windows before exporting the model."
-    )
 
 
 def _prepare_model_for_export(model, dtype, is_modelopt_qlora):
@@ -1480,14 +1463,6 @@ def _export_diffusers_checkpoint(
     }
 
     # Refuse before any component is fused, packed or written.
-    suspended = [
-        name for name, comp in module_components.items() if _has_suspended_accelerate_offload(comp)
-    ]
-    if suspended:
-        raise NotImplementedError(
-            "Close offload weight-access windows before exporting diffusion components: "
-            + ", ".join(suspended)
-        )
     uncalibrated = {
         name: module_names
         for name, comp in module_components.items()
@@ -2323,9 +2298,7 @@ def export_hf_checkpoint(
         # An offloaded model would take the streaming path below, which is not expert-parallel-aware:
         # every rank would write its own experts over the others', with no error. Offload is set up
         # per rank, so the ranks decide together and refuse alike, before anything is folded.
-        if all_reduce(
-            "accelerate offload", lambda: has_accelerate_offload(model, include_suspended=True), any
-        ):
+        if all_reduce("accelerate offload", lambda: has_accelerate_offload(model), any):
             raise NotImplementedError(
                 "An expert-parallel export cannot take the offloaded streaming path: it is not "
                 "expert-parallel-aware, and every rank would write its own experts over the "

@@ -200,6 +200,8 @@ def weight_access_and_writeback_context(module, writeback: bool = True):
         hook = _get_offload_hook(mod._hf_hook)
         if hook is None:
             continue
+        # The shared detector also serves export preflight; writeback still needs a backing map.
+        assert len(hook.weights_map) > 0
         # Only call pre_forward if weights need materializing; already-materialized
         # weights would be overwritten with stale CPU state_dict values.
         needs_materialize = any(p.device.type == "meta" for p in mod.parameters())
