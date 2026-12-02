@@ -209,7 +209,16 @@ def _validate_storage_ranges(storage_ranges):
         raise ValueError("Selected Bypass weights overlap physical storage")
 
 
-def _validate_ownership(units, plans, *, write_units=None, whole_units=False):
+def _offload_ownership_state(root):
+    """Resolve native backing tensors and publication slots once per ownership root."""
+    if has_accelerate_offload(root, include_suspended=True):
+        from .plugins.accelerate import _offloaded_tensor_backings
+
+        return _offloaded_tensor_backings(root)
+    return {}, {}
+
+
+def _validate_ownership(units, plans, *, write_units=None, whole_units=False, offload_state=None):
     """Inspect whole capture boundaries or only the repair plans' physical weights."""
     publication_modules = {
         child
@@ -230,12 +239,7 @@ def _validate_ownership(units, plans, *, write_units=None, whole_units=False):
     storage_ranges = {}
     seen_modules = set()
     for unit in units:
-        backings, slots = {}, {}
-        if has_accelerate_offload(unit, include_suspended=True):
-            # Import the optional adapter only for an initialized offload backing owner.
-            from .plugins.accelerate import _offloaded_tensor_backings
-
-            backings, slots = _offloaded_tensor_backings(unit)
+        backings, slots = _offload_ownership_state(unit) if offload_state is None else offload_state
         for _, module in unit.named_modules(remove_duplicate=False):
             seen_modules.add(module)
             if id(module) in quantizers:

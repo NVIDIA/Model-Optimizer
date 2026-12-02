@@ -150,7 +150,7 @@ class BypassConfig(ModeloptBaseConfig):
     """Streaming native IQ scale repair on frozen teacher boundary inputs.
 
     ``modules`` contains exact paths; ``layer_indices`` selects logical decoder
-    positions in the Transformers integration. The training loader must supply
+    positions in the Transformers integration; choose only one selector. The training loader must supply
     enough unique data to fill every global update without recycling.
     """
 
@@ -168,3 +168,14 @@ class BypassConfig(ModeloptBaseConfig):
     seed: int = ModeloptField(default=42, ge=0, le=2**64 - 1)
     modules: list[str] | None = ModeloptField(default=None)
     layer_indices: list[int] | None = ModeloptField(default=None)
+
+    @pydantic.model_validator(mode="before")
+    @classmethod
+    def _validate_boundary_selection(cls, value: Any):
+        if (
+            isinstance(value, dict)
+            and value.get("modules") is not None
+            and value.get("layer_indices") is not None
+        ):
+            raise ValueError("Choose exact modules or decoder layer_indices, not both")
+        return value

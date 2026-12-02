@@ -28,6 +28,7 @@ from torch.utils._pytree import tree_map
 from modelopt.torch.quantization.nn import QuantModule
 from modelopt.torch.quantization.repair import (
     _iq_quantizer,
+    _offload_ownership_state,
     _router_modules,
     _storage_spans,
     _validate_ownership,
@@ -120,23 +121,15 @@ def validate_unit_ownership(student, teacher, units):
         raise ValueError("Bypass boundaries overlap; select disjoint owning modules")
     backings, slots = {}, {}
     for root in (student, teacher):
-        hooks = [getattr(owner, "_hf_hook", None) for owner in root.modules()]
-        while hooks:
-            hook = hooks.pop()
-            hooks.extend(getattr(hook, "hooks", ()))
-            if getattr(hook, "weights_map", None) is None or not (
-                getattr(hook, "offload", False) or hasattr(hook, "original_devices")
-            ):
-                continue
-            # Optional Accelerate backings remain owned while native hooks are suspended.
-            from modelopt.torch.quantization.plugins.accelerate import _offloaded_tensor_backings
-
-            retained, publications = _offloaded_tensor_backings(root)
-            backings.update(retained)
-            slots.update(publications)
-            break
+        retained, publications = _offload_ownership_state(root)
+        backings.update(retained)
+        slots.update(publications)
     _validate_ownership(
-        (student,), (), write_units=[module for _, module, _ in resolved], whole_units=True
+        (student,),
+        (),
+        write_units=[module for _, module, _ in resolved],
+        whole_units=True,
+        offload_state=(backings, slots),
     )
     teacher_storage = {}
     for tensor in _ownership_tensors(teacher, backings):
@@ -293,7 +286,12 @@ class ModuleBypassAdapter:
                     tensors[id(value)] = value.detach().clone()
                 return tensors[id(value)]
             if isinstance(
-                value, (torch.distributed.ProcessGroup, torch.distributed.device_mesh.DeviceMesh)
+                value,
+                (
+                    torch.nn.Module,
+                    torch.distributed.ProcessGroup,
+                    torch.distributed.device_mesh.DeviceMesh,
+                ),
             ):
                 return value
             if is_dataclass(value) and not isinstance(value, type):
@@ -361,7 +359,7 @@ class ModuleBypassAdapter:
             else batch
         )
         if isinstance(values, tuple):
-            values = next(v for v in values if isinstance(v, torch.Tensor) and v.ndim)
+            values = next((v for v in values if isinstance(v, torch.Tensor) and v.ndim), None)
         length = (
             values.shape[1]
             if isinstance(values, torch.Tensor)

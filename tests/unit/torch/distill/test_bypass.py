@@ -32,7 +32,7 @@ from modelopt.torch.distill.config import BypassConfig
 from modelopt.torch.quantization.nn import TensorQuantizer
 
 
-@pytest.mark.parametrize("invalid_kind", ["missing", "scalar"])
+@pytest.mark.parametrize("invalid_kind", ["missing", "scalar", "scalar_tuple"])
 @pytest.mark.parametrize("input_name", ["inputs_embeds", "hidden_states"])
 def test_optional_unset_inputs_preserve_batch_size_and_sequence_budget(input_name, invalid_kind):
     batch = {"input_ids": None, "inputs_embeds": None, "cache_position": torch.arange(3)}
@@ -45,28 +45,40 @@ def test_optional_unset_inputs_preserve_batch_size_and_sequence_budget(input_nam
     assert all(item[input_name].shape == (1, 3, 4) for item in adapter.microbatches(batch, 1))
     del batch["cache_position"]
     batch[input_name] = None if invalid_kind == "missing" else torch.tensor(0)
+    invalid = (torch.tensor(0),) if invalid_kind == "scalar_tuple" else batch
     with pytest.raises(ValueError):
-        adapter.batch_size(batch)
+        adapter.validate_batch(invalid, BypassConfig(sequence_length=3))
+        adapter.batch_size(invalid)
 
 
 def test_replay_snapshot_keeps_repeated_tensor_arguments_coupled():
     class Coupled(torch.nn.Module):
-        def forward(self, left, *, right):
+        def forward(self, left, *, right, projection):
             left.add_(1)
-            return right * 3
+            return projection(right) * 3
 
     inputs = torch.ones(2, 3)
-    args, kwargs = ModuleBypassAdapter().snapshot_inputs((inputs,), {"right": inputs})
+    projection = torch.nn.Linear(3, 3, bias=False)
+    args, kwargs = ModuleBypassAdapter().snapshot_inputs(
+        (inputs,), {"right": inputs, "projection": projection}
+    )
     model = Coupled()
-    expected = model(inputs, right=inputs)
+    expected = model(inputs, right=inputs, projection=projection)
     actual = model(*args, **kwargs)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    actual.sum().backward()
+    torch.testing.assert_close(projection.weight.grad, torch.full_like(projection.weight, 12))
 
 
-def test_bypass_seed_rejects_values_above_torch_generator_range():
+@pytest.mark.parametrize("invalid", [{"seed": 2**64}, {"modules": ["mlp"], "layer_indices": [0]}])
+def test_bypass_config_rejects_invalid_bounds_and_selectors(invalid):
     assert BypassConfig(seed=2**64 - 1).seed == 2**64 - 1
     with pytest.raises(ValueError):
-        BypassConfig(seed=2**64)
+        BypassConfig(**invalid)
+    config = BypassConfig(modules=["mlp"])
+    with pytest.raises(ValueError):
+        config.layer_indices = [0]
+    assert config.layer_indices is None
 
 
 def test_positional_only_cache_override_preserves_omitted_keyword_defaults():
