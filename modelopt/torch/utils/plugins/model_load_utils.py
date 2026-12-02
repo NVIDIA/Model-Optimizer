@@ -1161,6 +1161,14 @@ def load_pretrained(
     trust_remote_code = kwargs.get("trust_remote_code", False)
     hf_config = kwargs.get("hf_config")
     if decided:
+        # The fetch checked the checkpoint's root, not the subfolder joined to it since: a rank that
+        # cannot see that fails every rank here, before any rank reads its config below.
+        with _refused_together("checkpoint subfolder", alone):
+            if not os.path.isdir(ckpt_path):
+                raise RuntimeError(
+                    f"The checkpoint's subfolder {subfolder!r} is at {ckpt_path}, which this rank "
+                    "cannot see. Put the checkpoint on storage shared by every node."
+                )
         # A config with a blank type loads by the checkpoint's hook, read below in any case: read
         # it before planning, so the plan follows that hook too. As the read may run the
         # checkpoint's code, in a step of its own that every rank takes, once the fetch has failed

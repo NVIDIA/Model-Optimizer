@@ -2136,6 +2136,8 @@ def test_every_rank_takes_the_plan_rank0_decided(
 
 def _one_rank_cannot_see_the_checkpoint_job(rank, size, ckpt, how):
     isdir = os.path.isdir
+    # The subfolder row hides only the subfolder, under a root every rank sees.
+    hidden = os.path.join(ckpt, "sub") if how == "load-hidden-subfolder" else ckpt
     read_config = model_load_utils._read_config
     reads = []
 
@@ -2145,7 +2147,7 @@ def _one_rank_cannot_see_the_checkpoint_job(rank, size, ckpt, how):
 
     with (
         bounded_collectives(),
-        mock.patch("os.path.isdir", lambda path: (rank == 0 or path != ckpt) and isdir(path)),
+        mock.patch("os.path.isdir", lambda path: (rank == 0 or path != hidden) and isdir(path)),
         mock.patch.object(model_load_utils, "_read_config", reading),
     ):
         try:
@@ -2156,7 +2158,8 @@ def _one_rank_cannot_see_the_checkpoint_job(rank, size, ckpt, how):
             else:
                 blank = LlamaConfig(**_TINY)
                 blank.model_type = ""
-                load_pretrained(ckpt, config=blank, device_map="cpu")
+                sub = {"subfolder": "sub"} if hidden != ckpt else {}
+                load_pretrained(ckpt, config=blank, device_map="cpu", **sub)
         except RuntimeError as error:
             raised = str(error)
         else:
@@ -2168,12 +2171,13 @@ def _one_rank_cannot_see_the_checkpoint_job(rank, size, ckpt, how):
     assert how == "plan" or not reads, (rank, reads)
 
 
-@pytest.mark.parametrize("how", ["plan", "load", "load-blank-type"])
+@pytest.mark.parametrize("how", ["plan", "load", "load-blank-type", "load-hidden-subfolder"])
 def test_a_rank_that_cannot_see_the_checkpoint_fails_every_rank(cpu_dist_workers, tmp_path, how):
     """Deciding the plan, or loading by a handed one or a decided one: rank 0 would otherwise wait
     for the rank that raised in the next collective, the plan's broadcast or the load's checks. The
     group is the caller's and the error is caught, so nothing else ends rank 0's wait."""
     LlamaConfig(**_TINY).save_pretrained(tmp_path)
+    LlamaConfig(**_TINY).save_pretrained(tmp_path / "sub")
     cpu_dist_workers.run(_one_rank_cannot_see_the_checkpoint_job, ckpt=str(tmp_path), how=how)
 
 
