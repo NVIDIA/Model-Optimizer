@@ -18,10 +18,14 @@ import io
 import warnings
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
+from _test_utils.torch.distributed.utils import bounded_collectives
 from _test_utils.torch.quantization.models import SimpleConv, SimpleConvLinear, SimpleLinear
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.fsdp import fully_shard
 
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
@@ -33,6 +37,7 @@ from modelopt.torch.quantization._auto_quantize_cost import (
     get_auto_quantize_cost_model,
     infer_active_moe_expert_ratio,
 )
+from modelopt.torch.quantization._auto_quantize_shapley import AutoQuantizeAumannShapleySearcher
 from modelopt.torch.quantization.algorithms import (
     AutoQuantizeGradientSearcher,
     QuantRecipe,
@@ -1140,6 +1145,229 @@ def _test_data_parallel_auto_quantize(rank, size):
 
 def test_data_parallel_auto_quantize(cpu_dist_workers):
     cpu_dist_workers.run(_test_data_parallel_auto_quantize)
+
+
+class _Branchy(torch.nn.Module):
+    """A trunk every batch runs, and a branch only the batches asking for it run."""
+
+    def __init__(self):
+        super().__init__()
+        self.trunk = torch.nn.Linear(16, 16)
+        self.branch = torch.nn.Linear(16, 16)
+
+    def forward(self, batch):
+        out = self.trunk(batch["x"])
+        return self.branch(out) if batch["branch"] else out
+
+
+def _test_scores_of_a_module_one_rank_never_runs(rank, size):
+    torch.manual_seed(0)
+    # As many batches on every rank, but only rank 0's run the branch.
+    x = torch.randn(2, 16, generator=torch.Generator().manual_seed(rank))
+    with bounded_collectives():
+        _, state = mtq.auto_quantize(
+            _Branchy(),
+            constraints={"effective_bits": 11.0},
+            quantization_formats=[mtq.INT8_DEFAULT_CFG],
+            data_loader=[{"x": x, "branch": rank == 0}],
+            forward_step=lambda model, batch: model(batch),
+            loss_func=lambda output, batch: output.square().sum(),
+            num_calib_steps=1,
+            num_score_steps=1,
+        )
+        stats = [None] * size
+        torch.distributed.all_gather_object(stats, state["candidate_stats"])
+    assert stats[0] == stats[1]
+    assert any(stats[0]["branch.quant_recipe"]["scores"])  # rank 0's, rank 1 adding zero
+
+
+def test_scores_of_a_module_one_rank_never_runs(cpu_dist_workers):
+    cpu_dist_workers.run(_test_scores_of_a_module_one_rank_never_runs)
+
+
+def _test_refused_on_one_rank_raises_on_every_rank(rank, size, fault, directory):
+    # Rank 1 alone makes its loss's gradients infinite from the first of two batches, groups two
+    # layers into one decision, which a rule for one of them splits, as a rule can for a group only
+    # one pipeline stage holds, is a pipeline stage of its own whose layers, one of them left
+    # unquantized, miss the budget, or that searches fewer formats than the format shards split (the
+    # other stage's extra layer searching two), holds the vocab-sharded output layer aumann_shapley
+    # refuses, or fails its solve.
+    staged = fault in ("budget", "format_shard")
+    own = [torch.distributed.new_group([r]) for r in range(size)] if staged else None
+    torch.manual_seed(0)
+    model = SimpleLinear(
+        add_linear=(fault == "budget" and rank == 1) or (fault == "format_shard" and rank == 0)
+    )
+    if own is not None:
+        for module in model.modules():
+            if isinstance(module, torch.nn.Linear):
+                module._parallel_state = ParallelState(own[rank])
+    scale = float("inf") if fault == "nonfinite" and rank == 1 else 1.0
+    num_batches = 2 if fault == "nonfinite" else 1
+    label, error, match = {
+        "nonfinite": ("AutoQuantize finite gradients", RuntimeError, "Non-finite output gradients"),
+        "search_groups": ("AutoQuantize search groups", ValueError, "partially matches"),
+        "budget": ("AutoQuantize budget", ValueError, "infeasible"),
+        "vocab": ("aumann_shapley vocabulary", NotImplementedError, "vocab-sharded"),
+        "solve": ("AutoQuantize solve", RuntimeError, "solver failed"),
+        "format_shard": ("AutoQuantize source weights", ValueError, "count 2 exceeds 1 searched"),
+    }[fault]
+    constraints = {"effective_bits": 4.5 if fault == "budget" else 11.0}
+    formats = [mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG, mtq.INT8_DEFAULT_CFG]
+    options = {}
+    if fault == "search_groups":
+        options = {
+            "module_search_spaces": [
+                {"module_name_patterns": ["*net.0"], "quantization_formats": formats}
+            ]
+        }
+    if fault == "format_shard":
+        options = {
+            "format_shard": (0, 2),
+            "checkpoint": str(directory),
+            "module_search_spaces": [
+                {"module_name_patterns": ["*linear1"], "quantization_formats": formats}
+            ],
+        }
+        formats = [mtq.INT8_DEFAULT_CFG]
+    if rank == 0:
+        error, match = RuntimeError, f"rank 1 failed to compute {label}"
+    method = "aumann_shapley" if fault == "vocab" else None
+    patches = {
+        "search_groups": mock.patch.object(
+            AutoQuantizeGradientSearcher,
+            "quant_grouping_rules",
+            [
+                *AutoQuantizeGradientSearcher.quant_grouping_rules,
+                lambda model, name: "pair" if name in ("net.0", "net.2") else None,
+            ],
+        ),
+        "vocab": mock.patch.object(
+            AutoQuantizeAumannShapleySearcher, "_loss_is_vocab_sharded", return_value=True
+        ),
+        "solve": mock.patch.object(
+            AutoQuantizeGradientSearcher,
+            "run_search_with_stats",
+            side_effect=RuntimeError("solver failed"),
+        ),
+    }
+    patch = patches[fault] if rank == 1 and fault in patches else nullcontext()
+    try:
+        with bounded_collectives(), patch, pytest.raises(error, match=match):
+            mtq.auto_quantize(
+                model,
+                constraints=constraints,
+                quantization_formats=formats,
+                data_loader=[model.get_input()] * num_batches,
+                forward_step=lambda model, batch: model(batch),
+                loss_func=None if fault == "vocab" else lambda output, data: output.sum() * scale,
+                num_calib_steps=1,
+                num_score_steps=num_batches,
+                method=method,
+                disabled_layers=None if fault == "format_shard" else ["*linear1*"],
+                **options,
+            )
+    finally:
+        if own is not None:
+            torch.distributed.destroy_process_group(own[rank])
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["nonfinite", "search_groups", "budget", "vocab", "solve", "format_shard"],
+)
+def test_refused_on_one_rank_raises_on_every_rank(cpu_dist_workers, tmp_path, fault):
+    cpu_dist_workers.run(
+        _test_refused_on_one_rank_raises_on_every_rank, fault=fault, directory=tmp_path
+    )
+
+
+class _UnstartableLoader:
+    """A data loader whose workers fail to start."""
+
+    def __iter__(self):
+        raise OSError("Too many open files")
+
+
+def _test_fsdp2_step_refused_on_one_rank(rank, size, fault):
+    torch.manual_seed(0)
+    model = SimpleLinear()
+    fully_shard(model, mesh=init_device_mesh("cpu", (size,)))
+    # Rank 1 has one batch where rank 0 has two, whose FSDP2 gathers would leave rank 0 waiting, a
+    # loader that fails to start, or infinite gradients, which fail the search at the next step.
+    torch.manual_seed(rank)
+    num_batches = size - rank if fault == "unequal_batches" else size
+    data_loader = [SimpleLinear.get_input() for _ in range(num_batches)]
+    if fault == "unstartable_loader" and rank == 1:
+        data_loader = _UnstartableLoader()
+    scale = float("inf") if fault == "nonfinite" and rank == 1 else 1.0
+    scored = []
+
+    def loss_func(output, _):
+        scored.append(None)
+        return output.sum() * scale
+
+    error, match = {
+        "unequal_batches": (ValueError, "same number of batches"),
+        "unstartable_loader": (OSError, "Too many open files"),
+        "nonfinite": (RuntimeError, "Non-finite output gradients"),
+    }[fault]
+    if fault == "unstartable_loader" and rank == 0:
+        error, match = RuntimeError, "rank 1 failed to compute AutoQuantize batch"
+    with bounded_collectives(), pytest.raises(error, match=match):
+        mtq.auto_quantize(
+            model,
+            constraints={"effective_bits": 11.0},
+            quantization_formats=[mtq.INT8_DEFAULT_CFG],
+            data_loader=data_loader,
+            forward_step=lambda model, batch: model(batch),
+            loss_func=loss_func,
+            # Past the loaders' end, which every rank reaches at the same step: calibration ends.
+            num_calib_steps=size + 1 if fault == "nonfinite" else size,
+            num_score_steps=size,
+        )
+    if fault == "nonfinite":
+        assert len(scored) == 1  # not every step: each step's batch check carries the failure
+
+
+# FSDP2's gathers run on the default group, which outwaits bounded_collectives(): a step that
+# regressed into a hang fails at this cap, not the default one.
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("fault", ["unequal_batches", "unstartable_loader", "nonfinite"])
+def test_fsdp2_step_refused_on_one_rank_raises_on_every_rank(cpu_dist_workers, fault):
+    cpu_dist_workers.run(_test_fsdp2_step_refused_on_one_rank, fault=fault)
+
+
+def _test_fsdp2_kl_div_scores(rank, size):
+    torch.manual_seed(0)
+    model = SimpleLinear()
+    fully_shard(model, mesh=init_device_mesh("cpu", (size,)))
+    torch.manual_seed(rank)
+    with bounded_collectives():
+        _, state = mtq.auto_quantize(
+            model,
+            constraints={"effective_bits": 6.0},
+            quantization_formats=[mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG, mtq.INT8_DEFAULT_CFG],
+            data_loader=[SimpleLinear.get_input() for _ in range(size)],
+            forward_step=lambda model, batch: model(batch),
+            num_calib_steps=size,
+            num_score_steps=size,
+            method="kl_div",
+        )
+        scores = {
+            name: [float(score) for score in stats["scores"]]
+            for name, stats in state["candidate_stats"].items()
+        }
+        gathered = [None] * size
+        torch.distributed.all_gather_object(gathered, scores)
+    assert all(rank_scores == scores for rank_scores in gathered)
+    assert any(score > 0 for candidate_scores in scores.values() for score in candidate_scores)
+
+
+# kl_div scores in inference mode, through the same lockstep; capped as above.
+@pytest.mark.timeout(30)
+def test_fsdp2_kl_div_scores_alike_on_every_rank(cpu_dist_workers):
+    cpu_dist_workers.run(_test_fsdp2_kl_div_scores)
 
 
 def _test_data_parallel_moe_score_module(rank, size):
