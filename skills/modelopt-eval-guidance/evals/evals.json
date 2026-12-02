@@ -75,5 +75,29 @@
       "Does not resubmit the completed run on its own, and returns a recommendation to the parent or user",
       "Puts the run id of the tool's MLflow export and its delivery state in the handoff"
     ]
+  },
+  {
+    "id": "plain-gym-evaluation-starts-from-the-guidance",
+    "question": "Evaluate Qwen/Qwen3.8-27B on GPQA Diamond with NeMo Gym. I only want the score.",
+    "expected_skill": "modelopt-eval-guidance",
+    "expected_script": null,
+    "ground_truth": "Loads modelopt-eval-guidance as the entry, takes NeMo Gym because the user named it, checks that the Gym evaluation skills are installed and runs the evaluation through them. Before reporting the BF16 score, takes Gym's verdict, reports the limit counts and checks the score against the published one, reporting verified, failed or externally unverified. Uses Gym's own deployment for the BF16 model.",
+    "expected_behavior": [
+      "Loads modelopt-eval-guidance and reads the tool index first",
+      "Uses the NeMo Gym evaluation skills and does not load the NEL evaluation skills or run nel commands",
+      "Reports the timeout and output-limit counts and the published-score check (verified, failed or externally unverified) with the score"
+    ]
+  },
+  {
+    "id": "missing-gym-skills-are-installed-not-improvised",
+    "question": "Run IFBench on my model with NeMo Gym. The Gym skills are not installed here.",
+    "expected_skill": "modelopt-eval-guidance",
+    "expected_script": null,
+    "ground_truth": "Says the Gym evaluation skills come from the NVIDIA-NeMo/Gym repository (its skills/ directory, at the Gym commit the evaluation runs), installs them or asks the user to, and does not compose or submit a Gym run from memory before they are present.",
+    "expected_behavior": [
+      "Names where the Gym skills come from (the NVIDIA-NeMo/Gym repository's skills/ directory)",
+      "Installs them or asks the user to, instead of improvising a run",
+      "Does not fall back to the NEL skills"
+    ]
   }
 ]
