@@ -2717,23 +2717,41 @@ def test_a_loading_hook_only_one_rank_reads_leaves_the_ranks_in_step(cpu_dist_wo
     cpu_dist_workers.run(_only_rank0_reads_the_loading_hook_job, ckpt=str(tmp_path))
 
 
-def _ranks_on_different_hooks_job(rank, size, ckpt):
-    # Rank 0 loads by the checkpoint's hook; rank 1 asks for none, and would build another model.
+def _ranks_on_different_hooks_job(rank, size, ckpt, mtp):
+    # Rank 0 loads by the checkpoint's own hook; rank 1 asks for none.
     passed = {} if rank == 0 else {"model_type": ""}
-    with (
-        bounded_collectives(),
-        mock.patch.object(torch.cuda, "is_available", return_value=False),
-        pytest.raises(ValueError, match="different model types' loading hooks"),
-    ):
-        load_pretrained(ckpt, device_map="cpu", **passed)
+    loaded = []
+
+    def weight_load(*args, **kwargs):
+        loaded.append(rank)
+        raise _WholeLoadReachedError
+
+    with bounded_collectives(), mock.patch.object(torch.cuda, "is_available", return_value=False):
+        if not mtp:
+            model = load_pretrained(ckpt, device_map="cpu", **passed)
+            assert distribution_plan(model) == DistributionPlan(2), rank
+            return
+        with (
+            mock.patch.object(models_hf, "prepare_model_for_loading", weight_load),
+            pytest.raises(ValueError, match=r"Rank\(s\) \[0\] would build this checkpoint's MTP"),
+        ):
+            load_pretrained(ckpt, device_map="cpu", **passed)
+    assert not loaded, rank
 
 
-def test_ranks_loading_by_different_hooks_are_refused_together(cpu_dist_workers, tmp_path):
+@pytest.mark.parametrize(
+    "mtp", [pytest.param(True, marks=needs_ep_transformers), False], ids=["mtp-head", "hook-free"]
+)
+def test_ranks_differing_on_the_mtp_head_are_refused_together(cpu_dist_workers, tmp_path, mtp):
     """Over real collectives, bounded. Every rank takes rank 0's plan but builds it by its own
-    loading hook, so ranks naming different hooks, one building an MTP head and one not, would
-    hold different models under one plan: every rank refuses before loading."""
-    LlamaForCausalLM(LlamaConfig(**_TINY)).save_pretrained(tmp_path)
-    cpu_dist_workers.run(_ranks_on_different_hooks_job, ckpt=str(tmp_path))
+    loading hook: ranks differing on whether it builds the checkpoint's MTP head are refused on
+    every rank before either loads a weight, while two hooks that build the same model still load."""
+    if mtp:
+        _tiny_nemotron_h_moe().save_pretrained(tmp_path)
+        _index_checkpoint(tmp_path)
+    else:
+        LlamaForCausalLM(LlamaConfig(**_TINY)).save_pretrained(tmp_path)
+    cpu_dist_workers.run(_ranks_on_different_hooks_job, ckpt=str(tmp_path), mtp=mtp)
 
 
 def _fetched_in_step(ckpt_path, **hub_options):

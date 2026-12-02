@@ -740,15 +740,23 @@ def _refused_together(label: str, alone: bool):
         dist.all_reduce(label, refuse, combine=lambda _: None)
 
 
-def _one_loading_hook(hooks: list[str]) -> str:
-    """The model type whose loading hook every rank loads by; ranks that differ are refused."""
-    if len(set(hooks)) > 1:
+def _builds_mtp(hook_type: str, ckpt_path: str) -> bool:
+    """Whether ``hook_type``'s loading hook builds an MTP head for this checkpoint."""
+    from modelopt.torch.models.hf import checkpoint_has_mtp
+
+    return checkpoint_has_mtp(hook_type, ckpt_path)
+
+
+def _one_mtp_build(builds: list[bool]) -> bool:
+    """Whether every rank builds the MTP head; ranks that differ are refused."""
+    if len(set(builds)) > 1:
+        building = [r for r, b in enumerate(builds) if b]
         raise ValueError(
-            f"The ranks load by different model types' loading hooks ({hooks}, in rank order), so "
-            "they would build different models under one plan: pass the same model_type, config "
-            "and checkpoint on every rank."
+            f"Rank(s) {building} would build this checkpoint's MTP head by their loading hook and "
+            "the other ranks would not, so the ranks would hold different models under one plan: "
+            "pass the same model_type, config and checkpoint on every rank."
         )
-    return hooks[0]
+    return builds[0]
 
 
 def _read_config(path, auto_class, trust_remote_code: bool = False, **hub_options):
@@ -1172,11 +1180,11 @@ def load_pretrained(
             model_type=model_type,
             **hub_options,
         )
-        # Each rank builds rank 0's plan by its own loading hook: ranks on different hooks would
-        # build different models under one plan, one with an MTP head and one without, and then
-        # wait in collectives the other never joins. Refused on every rank before any weight loads.
+        # Each rank builds rank 0's plan by its own loading hook, which alone builds an MTP head:
+        # ranks that differ on it would hold different models under one plan, and wait in
+        # collectives the others never join. Refused on every rank before any weight loads.
         hook = model_type if model_type is not None else getattr(hf_config, "model_type", "") or ""
-        dist.all_reduce("loading hook agreed", lambda: hook, _one_loading_hook)
+        dist.all_reduce("MTP head agreed", lambda: _builds_mtp(hook, ckpt_path), _one_mtp_build)
         if _route(plan) is not None:
             kwargs.setdefault("hf_config", hf_config)
     elif plan is None:
