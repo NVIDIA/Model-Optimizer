@@ -15,6 +15,7 @@
 
 """Calibration utilities."""
 
+import copy
 import fnmatch
 import itertools
 import math
@@ -1159,11 +1160,13 @@ def _fused_expert_projections(module: nn.Module):
             yield weight_name, weight, quantizers, input_quantizer
 
 
-def _warn_if_fused_experts_skipped(model: nn.Module, algorithm: str) -> None:
-    """Warn that a linear-layer algorithm (AWQ, SmoothQuant, SVDQuant) skips fused experts.
+def _warn_if_fused_experts_skipped(
+    model: nn.Module, algorithm: str, keep: str = "max calibration"
+) -> None:
+    """Warn that a linear-layer algorithm (AWQ-clip, SmoothQuant, SVDQuant) skips fused experts.
 
-    These algorithms only process 2-D quantized linears, so quantized experts keep max
-    calibration. FP8 experts need no such algorithm and are not reported.
+    These algorithms only process 2-D quantized linears, so quantized experts keep ``keep``.
+    FP8 experts need no such algorithm and are not reported.
     """
     for name, module in model.named_modules():
         if not _is_quant_fused_experts(module):
@@ -1174,7 +1177,7 @@ def _warn_if_fused_experts_skipped(model: nn.Module, algorithm: str) -> None:
                     if stage.is_enabled and stage.num_bits != (4, 3):
                         warn_rank_0(
                             f"{algorithm} does not apply to fused MoE experts "
-                            f"(e.g. {name}); they keep max calibration."
+                            f"(e.g. {name}); they keep {keep}."
                         )
                         return
 
@@ -1732,6 +1735,375 @@ def smoothquant(model: nn.Module, forward_loop: ForwardLoop | None = None, alpha
     print_rank_0(f"Smoothed {smoothed_modules} modules")
 
 
+def _awq_weight_scale(weight: torch.Tensor, block_size: int | None = None) -> torch.Tensor:
+    """AWQ-lite weight salience of a 2-D weight: ``|w|`` over its block's max, averaged over rows."""
+    org_shape = weight.shape
+    slice_after_padding = None
+    if block_size:
+        if org_shape[-1] % block_size != 0:
+            slice_after_padding = slice(org_shape[-1])
+            weight = F.pad(weight, (0, block_size - org_shape[-1] % block_size), "constant", 0)
+            org_shape = weight.shape
+        weight = weight.contiguous().view(-1, block_size)
+    weight_abs = weight.abs()  # Cache to avoid redundant computation
+    weight_abs_amax = weight_abs.amax(dim=1, keepdim=True)
+    scale = weight_abs / (weight_abs_amax + torch.finfo(weight.dtype).tiny)
+    scale = scale.view(org_shape)
+    if slice_after_padding is not None:
+        scale = scale[..., slice_after_padding]
+    return scale.mean(0).to(torch.float32)
+
+
+def _awq_scale(
+    act_scale: torch.Tensor, weight_scale: torch.Tensor | None, alpha: float
+) -> torch.Tensor:
+    """AWQ-lite scales ``act^alpha / weight^(1-alpha)``, normalized along the last dim."""
+    scales = act_scale.pow(alpha)
+    if weight_scale is not None:
+        scales = scales / (
+            weight_scale.to(act_scale.device).pow(1 - alpha) + torch.finfo(torch.float32).tiny
+        )
+    scales = scales.clamp(min=1e-4, max=1e4)
+    return scales / (scales.amax(-1, keepdim=True) * scales.amin(-1, keepdim=True)).sqrt()
+
+
+def _fused_experts_awq_skip_reason(module: nn.Module) -> str | None:
+    """Why AWQ-lite skips ``module``'s fused experts: None if it searches them, "" if none need it."""
+    from .plugins.huggingface import _QuantFusedExperts  # transformers is an optional dependency
+
+    projections = list(_fused_expert_projections(module))
+    if len(projections) != 2 or not any(
+        q.is_enabled and q.num_bits != (4, 3) for _, _, qs, _ in projections for q in qs
+    ):
+        return ""  # unquantized or FP8 weights: nothing for AWQ to do
+    if _has_expert_parallelism(module) or any(
+        type(weight).__name__ == "DTensor" for _, weight, _, _ in projections
+    ):
+        return "expert parallelism is not supported"
+    if type(module).get_expert_weight is not _QuantFusedExperts.get_expert_weight or any(
+        weight.element_size() == 1 for _, weight, _, _ in projections
+    ):
+        return "its expert weights are not stored as they are calibrated"
+    for _, _, quantizers, input_quantizer in projections:
+        if (
+            not all(
+                isinstance(q, TensorQuantizer) and q.is_enabled and q.fake_quant and q.block_sizes
+                for q in quantizers
+            )
+            or len({q.block_sizes.get(-1) for q in quantizers} - {None}) != 1
+        ):
+            return "only block-quantized weights, alike for every expert, are supported"
+        if not isinstance(input_quantizer, TensorQuantizer) or (
+            input_quantizer.is_enabled and input_quantizer.axis is not None
+        ):
+            return "per-channel input quantization is not supported"
+    return None
+
+
+class _FusedExpertsAWQ:
+    """AWQ-lite for the experts of one Hugging Face fused-MoE module (``_QuantFusedExperts``).
+
+    The first projection (``gate_up_proj`` or ``up_proj``) of every expert reads the same hidden
+    states, through one shared input quantizer, so it gets one scale searched over all routed tokens.
+    Each expert's ``down_proj`` reads its own activations and gets its own scale, which is folded
+    into the rows of that expert's first projection that produce them: no per-expert input scale is
+    left for the runtime, which takes one per projection. The fold is exact when those activations
+    are positively homogeneous in the rows (``act(gate) * up``, ReLU, ReLU²), which a probe on the
+    module checks before folding, and only for integer block formats (see ``search_down``). An
+    expert no calibration token reached keeps a ``down_proj`` scale of 1 and shares the layer's
+    first-projection scale.
+
+    The statistics come from hooks on the shared input quantizers, which see one expert's rows per
+    call on the eager forward and an expert-sorted batch on the grouped ones.
+    """
+
+    def __init__(self, name: str, module: nn.Module, alphas: list[float], use_weight_scale: bool):
+        self.name, self.module, self.alphas = name, module, alphas
+        self.mode: str | None = None  # "cache", "search" or None (hooks idle)
+        self.num_experts = module.num_experts
+        (
+            (self.first_attr, first_w, self.first_qs, self.first_iq),
+            (_, down_w, self.down_qs, self.down_iq),
+        ) = list(_fused_expert_projections(module))
+        self.block_sizes = {
+            self.first_attr: self.first_qs[0].block_sizes[-1],
+            "down_proj": self.down_qs[0].block_sizes[-1],
+        }
+        device = first_w.device
+        e, hidden, inter = self.num_experts, first_w.shape[-1], down_w.shape[-1]
+
+        def _weight_scales(weight, block_size):
+            return torch.stack([_awq_weight_scale(weight[i], block_size) for i in range(e)])
+
+        if use_weight_scale:
+            # One scale for the first projection: its salience over every expert's rows.
+            self.first_w_scale = _weight_scales(first_w, self.block_sizes[self.first_attr]).mean(0)
+            self.down_w_scale = _weight_scales(down_w, self.block_sizes["down_proj"])
+        else:
+            self.first_w_scale = self.down_w_scale = None
+        f32 = {"device": device, "dtype": torch.float32}
+        self.first_act_sum = torch.zeros(hidden, **f32)
+        self.first_act_amax = torch.zeros(hidden, **f32)
+        self.first_rows = torch.zeros((), **f32)
+        self.down_act_sum = torch.zeros(e, inter, **f32)
+        self.down_act_amax = torch.zeros(e, inter, **f32)
+        self.down_rows = torch.zeros(e, **f32)
+        self.first_loss = torch.zeros(len(alphas), **f32)
+        self.down_loss = torch.zeros(len(alphas), e, **f32)
+        self.num_search_steps = 0
+        self.pre_quant_scale: torch.Tensor | None = None
+        self.first_scales: torch.Tensor | None = None  # (alphas, hidden)
+        self.down_scales: torch.Tensor | None = None  # (alphas, experts, inter)
+
+        # Integer block formats scale each block alone, so a copy of an expert's quantizer
+        # quantizes a stack of experts at once as each expert's own would. Formats with a
+        # per-tensor scale too (NVFP4) take each expert's own quantizer.
+        self.stacked_quantizers = {}
+        for proj, quantizers in ((self.first_attr, self.first_qs), ("down_proj", self.down_qs)):
+            q = quantizers[0]
+            if isinstance(q.num_bits, int) and set(q.block_sizes) <= {-1, "type"}:
+                q = copy.deepcopy(q)
+                q.reset_amax()
+                q.enable_quant()
+                q.disable_calib()
+            else:
+                q = None
+            self.stacked_quantizers[proj] = q
+        # Folding down_proj's scales scales the first projection's rows, which leaves an integer
+        # block format's quantization as it was (each block has its own scale) but not NVFP4's (its
+        # FP8 block scales share a per-tensor one); on Nemotron-3-Nano NVFP4 measured worse with it.
+        self.search_down = self.stacked_quantizers[self.first_attr] is not None
+
+        # The passes run the experts in full precision: their input quantizers off and their weight
+        # quantizers passing the weights through, still enabled as the config set them.
+        self.input_quantizers = [q for q in (self.first_iq, self.down_iq) if q.is_enabled]
+        for q in self.input_quantizers:
+            q.disable()
+        self._pass_weights_through()
+        self.handles = [
+            self.first_iq.register_forward_pre_hook(
+                _WeightInputHook(partial(self._hook, self.first_attr))
+            ),
+            self.down_iq.register_forward_pre_hook(
+                _WeightInputHook(partial(self._hook, "down_proj"))
+            ),
+        ]
+
+    def _pass_weights_through(self):
+        for q in (*self.first_qs, *self.down_qs):
+            q.reset_amax()  # searched on dynamic amax, as AWQ-lite searches a linear's weight
+            q.disable_quant()
+            q.disable_calib()
+
+    def _expert_rows(self, x: torch.Tensor):
+        offs = self.module._grouped_offs
+        if offs is None:  # eager: one expert's rows per call
+            yield self.module._current_expert_idx, x
+            return
+        for idx, start, end in _expert_slices(offs, self.num_experts, x.shape[0]):
+            yield idx, x[start:end]
+
+    def _hook(self, proj: str, _quantizer, args):
+        if self.mode is None or not args or args[0].numel() == 0:
+            return
+        is_first = proj == self.first_attr
+        experts = list(self._expert_rows(args[0]))
+        if self.mode == "cache":
+            for idx, rows in experts:
+                act = rows.detach().abs().float().reshape(-1, rows.shape[-1])
+                if is_first:
+                    self.first_act_sum += act.sum(0)
+                    self.first_rows += act.shape[0]
+                    torch.maximum(self.first_act_amax, act.amax(0), out=self.first_act_amax)
+                else:
+                    self.down_act_sum[idx] += act.sum(0)
+                    self.down_rows[idx] += act.shape[0]
+                    torch.maximum(self.down_act_amax[idx], act.amax(0), out=self.down_act_amax[idx])
+            return
+        if is_first:
+            self.num_search_steps += 1
+        scales = self.first_scales if is_first else self.down_scales
+        if scales is None:
+            return
+        weight = getattr(self.module, proj)
+        # A chunk of experts at a time bounds the scaled and quantized weight copies.
+        for start in range(0, len(experts), self._SEARCH_CHUNK):
+            chunk = experts[start : start + self._SEARCH_CHUNK]
+            idxs = [idx for idx, _ in chunk]
+            w = weight[idxs]
+            # Matmuls, not F.linear: the eager experts forward reroutes F.linear to its quantizers.
+            out_actual = [rows @ w[k].t() for k, (_, rows) in enumerate(chunk)]
+            for i in range(len(self.alphas)):
+                scale = scales[i].expand(len(idxs), -1) if is_first else scales[i, idxs]
+                scale = scale.to(w.dtype)
+                w_q = self._fake_quant(proj, idxs, w * scale[:, None, :])
+                for k, (idx, rows) in enumerate(chunk):
+                    loss = ((rows / scale[k]) @ w_q[k].t() - out_actual[k]).float().pow(2).sum()
+                    if is_first:
+                        self.first_loss[i] += loss
+                    else:
+                        self.down_loss[i, idx] += loss
+
+    _SEARCH_CHUNK = 16
+
+    def _fake_quant(self, proj: str, idxs: list[int], weights: torch.Tensor) -> torch.Tensor:
+        """Each expert's weight through its quantizer, on the dynamic amax the search runs at."""
+        stacked = self.stacked_quantizers[proj]
+        if stacked is not None:
+            # A block quantizer fixes the shape it first sees; this one sees a new stack each call.
+            for attr in ("_original_shape", "_block_reshape_size", "_padding", "_slices"):
+                if hasattr(stacked, attr):
+                    delattr(stacked, attr)
+            return stacked(weights)
+        quantizers = self.first_qs if proj == self.first_attr else self.down_qs
+        outputs = []
+        for idx, w in zip(idxs, weights):
+            quantizers[idx].enable_quant()
+            try:
+                outputs.append(quantizers[idx](w))
+            finally:
+                quantizers[idx].disable_quant()
+        return torch.stack(outputs)
+
+    def _all_reduce(self, tensors, op=None):
+        parallel_state = getattr(self.module, "parallel_state", None)
+        group = parallel_state.data_parallel_group if parallel_state is not None else None
+        if group is not None and group.is_initialized():
+            for t in tensors:
+                dist.all_reduce(t, op=op or dist.ReduceOp.SUM, group=group.group)
+
+    def finish_cache(self):
+        """Turn the cached activation statistics into each alpha's candidate scales."""
+        # The cache pass's stats collection calibrated the weight quantizers; pass through again.
+        self._pass_weights_through()
+        self._all_reduce([self.first_act_sum, self.first_rows, self.down_act_sum, self.down_rows])
+        self._all_reduce([self.first_act_amax, self.down_act_amax], dist.ReduceOp.MAX)
+        if self.first_rows > 0:
+            act = self.first_act_sum / self.first_rows
+            if not act.isnan().any():
+                self.first_scales = torch.stack(
+                    [_awq_scale(act, self.first_w_scale, a) for a in self.alphas]
+                )
+        act = self.down_act_sum / self.down_rows.clamp(min=1)[:, None]
+        if self.search_down and (self.down_rows > 0).any() and not act.isnan().any():
+            self.down_scales = torch.stack(
+                [_awq_scale(act, self.down_w_scale, a) for a in self.alphas]
+            )
+
+    def _best_scales(self):
+        """The first projection's scale and each expert's ``down_proj`` scale (1 when cold)."""
+        self._all_reduce([self.first_loss, self.down_loss])
+        e, inter = self.down_act_sum.shape
+        down = torch.ones(e, inter, device=self.down_act_sum.device)
+        first = None
+        if self.num_search_steps == 0:
+            return first, down
+        if self.first_scales is not None:
+            first = self.first_scales[self.first_loss.nan_to_num(nan=float("inf")).argmin()]
+        if self.down_scales is not None:
+            best = self.down_loss.nan_to_num(nan=float("inf")).argmin(0)
+            searched = self.down_rows > 0
+            down[searched] = self.down_scales[best, torch.arange(e, device=best.device)][searched]
+        return first, down
+
+    def _probe_fold(self) -> tuple[slice, int] | None:
+        """Rows of the first projection producing ``down_proj``'s input, and its degree in them.
+
+        Scales those rows of a few experts by random factors ``r`` and ``down_proj``'s columns by
+        ``r^-k``: the experts' output is unchanged exactly when ``down_proj``'s input is degree-``k``
+        homogeneous in the rows, so ``down_proj``'s scale ``s`` folds into them as ``s^(1/k)``.
+        """
+        module = self.module
+        first_w, down_w = getattr(module, self.first_attr), module.down_proj
+        inter = down_w.shape[-1]
+        candidates = [slice(0, inter)]
+        if first_w.shape[1] == 2 * inter:  # gated: transformers puts up after gate
+            candidates = [slice(inter, 2 * inter), slice(0, inter)]
+        n = min(self.num_experts, 4)
+        gen = torch.Generator(device="cpu").manual_seed(0)
+        hidden = torch.randn(4 * n, first_w.shape[-1], generator=gen).to(first_w)
+        top_k_index = torch.arange(n).repeat_interleave(4)[:, None].to(first_w.device)
+        top_k_weights = torch.ones(4 * n, 1).to(first_w)
+        ratios = torch.exp(torch.rand(n, inter, generator=gen) - 0.5).to(first_w.device)
+        with torch.no_grad():
+            reference = module(hidden, top_k_index, top_k_weights).float()
+            for rows in candidates:
+                for degree in (1, 2):
+                    first_saved = first_w.data[:n, rows].clone()
+                    down_saved = down_w.data[:n].clone()
+                    try:
+                        first_w.data[:n, rows] *= ratios[..., None].to(first_w.dtype)
+                        down_w.data[:n] *= ratios[:, None, :].pow(-degree).to(down_w.dtype)
+                        out = module(hidden, top_k_index, top_k_weights).float()
+                    finally:
+                        first_w.data[:n, rows] = first_saved
+                        down_w.data[:n] = down_saved
+                    if (out - reference).norm() <= 0.05 * reference.norm():
+                        return rows, degree
+        return None
+
+    def apply(self) -> list[int]:
+        """Apply the best scales, recalibrate the weights; return the experts left unsearched."""
+        module = self.module
+        first, down = self._best_scales()
+        cold = (self.down_rows == 0).nonzero().flatten().tolist()
+        fold = self._probe_fold() if not torch.all(down == 1) else None
+        if fold is None and not torch.all(down == 1):
+            warn_rank_0(
+                f"awq_lite: cannot fold {self.name}.down_proj's scales into its "
+                f"{self.first_attr}; its experts keep a down_proj scale of 1."
+            )
+            down = torch.ones_like(down)
+
+        first_w, down_w = getattr(module, self.first_attr), module.down_proj
+        for idx in range(self.num_experts):
+            w1 = first_w.data[idx].float()
+            if first is not None:
+                w1 *= first[None, :]
+            if fold is not None:
+                rows, degree = fold
+                w1[rows] /= down[idx].pow(1 / degree)[:, None]
+                down_w.data[idx] = (down_w.data[idx].float() * down[idx][None, :]).to(down_w.dtype)
+            first_w.data[idx] = w1.to(first_w.dtype)
+        self.pre_quant_scale = None if first is None else (1.0 / first).to(first_w.dtype)
+
+        for q in self.input_quantizers:
+            q.enable()
+        for weight, quantizers in ((first_w, self.first_qs), (down_w, self.down_qs)):
+            for idx, q in enumerate(quantizers):
+                q.reset_amax()
+                q.enable_quant()
+                enable_stats_collection(q)
+                q(weight[idx])
+                finish_stats_collection(q)
+        # The passes kept the input quantizers off, so their per-tensor amax comes from the channel
+        # amax collected here, after the scales the runtime applies to the input.
+        for iq, chan_amax in (
+            (self.first_iq, self.first_act_amax / (first if first is not None else 1.0)),
+            (self.down_iq, self.down_act_amax / down),
+        ):
+            if (
+                iq.is_enabled
+                and iq._calibrator is not None
+                and not getattr(iq, "_dynamic", False)
+                and not iq._use_constant_amax
+                and iq._constant_amax is None
+            ):
+                iq.amax = chan_amax.amax()
+        return cold
+
+    def set_pre_quant_scale(self):
+        """Hand the first projection's scale to its input quantizer, which every expert shares."""
+        if self.pre_quant_scale is not None:
+            self.first_iq._enable_pre_quant_scale = True
+            self.first_iq.pre_quant_scale = self.pre_quant_scale
+
+    def cleanup(self):
+        for handle in self.handles:
+            handle.remove()
+        self.mode = None
+
+
 def awq(
     model: nn.Module,
     forward_loop: ForwardLoop | None = None,
@@ -1748,7 +2120,11 @@ def awq(
     See :class:`AWQFullCalibConfig <modelopt.torch.quantization.config.AWQFullCalibConfig>` for
     details on the remaining arguments.
     """
-    _warn_if_fused_experts_skipped(model, algorithm)
+    if algorithm in ["awq_full", "awq_clip"]:
+        # awq_lite searches fused experts itself; the clip search does not.
+        _warn_if_fused_experts_skipped(
+            model, "awq_clip", "awq_lite scales" if algorithm == "awq_full" else "max calibration"
+        )
     with SequentialQuantizer.convert_to_single_quantizer(model):
         if algorithm in ["awq_full", "awq_lite"]:
             awq_lite(model, forward_loop, **kwargs)
@@ -1763,6 +2139,16 @@ def awq(
         if is_quantized_linear(module) and isinstance(module.weight_quantizer, SequentialQuantizer):
             with enable_weight_access_and_writeback(module, model, names):
                 max_calibrate(module, lambda linear: linear.weight_quantizer(module.weight))
+        elif _is_quant_fused_experts(module) and any(
+            isinstance(q, SequentialQuantizer)
+            for q in module.iter_weight_quantizers_for_calibration()
+        ):
+            with enable_weight_access_and_writeback(module, model, names):
+                for weight, quantizer in module.iter_weights_for_calibration():
+                    if isinstance(quantizer, SequentialQuantizer) and quantizer.is_enabled:
+                        enable_stats_collection(quantizer)
+                        quantizer(weight)
+                        finish_stats_collection(quantizer)
 
 
 @torch.no_grad()
@@ -1798,7 +2184,7 @@ def awq_lite(
             self.num_search_steps = 0
             self.block_size = _get_awq_quantizer_block_size(module.weight, module.weight_quantizer)
             self.weight_scale = (
-                get_weight_scale(module.weight, self.block_size) if use_weight_scale else None
+                _awq_weight_scale(module.weight, self.block_size) if use_weight_scale else None
             )
             self.loss = {
                 k.item(): torch.zeros((), device=module.weight.device, dtype=torch.float32)
@@ -1827,35 +2213,11 @@ def awq_lite(
                 delattr(module, "_if_calib")
             unpatch_forward_method(module, "_forward_no_awq")
 
-    def get_weight_scale(weight, block_size=None):
-        org_shape = weight.shape
-        slice_after_padding = None
-        if block_size:
-            if org_shape[-1] % block_size != 0:
-                slice_after_padding = slice(org_shape[-1])
-                weight = F.pad(weight, (0, block_size - org_shape[-1] % block_size), "constant", 0)
-                org_shape = weight.shape
-            weight = weight.contiguous().view(-1, block_size)
-        weight_abs = weight.abs()  # Cache to avoid redundant computation
-        weight_abs_amax = weight_abs.amax(dim=1, keepdim=True)
-        scale = weight_abs / (weight_abs_amax + torch.finfo(weight.dtype).tiny)
-        scale = scale.view(org_shape)
-        if slice_after_padding is not None:
-            scale = scale[..., slice_after_padding]
-        scale = scale.mean(0).to(torch.float32)
-        return scale
-
     def get_act_scale(x):
         return x.abs().contiguous().view(-1, x.shape[-1]).mean(0).to(torch.float32)
 
     def get_scale(x_max, w_max, alpha, tensor_parallel_group=None):
-        scales = x_max.pow(alpha)
-        if use_weight_scale:
-            scales = scales / (
-                w_max.to(x_max.device).pow(1 - alpha) + torch.finfo(torch.float32).tiny
-            )
-        scales = scales.clamp(min=1e-4, max=1e4).view(-1)
-        scales = (scales / (scales.max() * scales.min()).sqrt()).view(-1)
+        scales = _awq_scale(x_max.view(-1), w_max.view(-1) if use_weight_scale else None, alpha)
         if tensor_parallel_group and tensor_parallel_group.is_initialized():
             dist.all_reduce(scales, op=dist.ReduceOp.SUM, group=tensor_parallel_group.group)
             scales /= tensor_parallel_group.world_size()
@@ -1936,11 +2298,23 @@ def awq_lite(
 
     # Pre-compute the name maps ONCE to avoid O(n^2) complexity in enable_weight_access_and_writeback
     names = module_name_maps(model)
+    alphas = [k.item() for k in torch.arange(0, 1.0 + alpha_step, alpha_step)]
+    fused_experts: list[_FusedExpertsAWQ] = []
     for name, module in names.name_to_module.items():
         if is_quantized_linear(module) and module.weight_quantizer.is_enabled:
             with enable_weight_access_and_writeback(module, model, names):
                 module.awq_lite = AWQLiteHelper(module, name)
             module.awq_lite.setup()
+        elif _is_quant_fused_experts(module):
+            reason = _fused_experts_awq_skip_reason(module)
+            if reason is None:
+                with enable_weight_access_and_writeback(module, model, names):
+                    fused_experts.append(_FusedExpertsAWQ(name, module, alphas, use_weight_scale))
+            elif reason:
+                warn_rank_0(
+                    f"awq_lite does not apply to the fused MoE experts {name}: {reason}. "
+                    "They keep max calibration."
+                )
 
     # Collect activation scale values
     AWQLiteHelper.cache_mode = True
@@ -1949,7 +2323,11 @@ def awq_lite(
     # Lets enable stats collection
     # This will collect amax for input_quantizers and KV quantizers during the caching mode forward pass
     enable_stats_collection(model)
+    for helper in fused_experts:
+        helper.mode = "cache"
     forward_loop(model)
+    for helper in fused_experts:
+        helper.mode = None
 
     # Load the amax values collected during the caching mode forward pass
     # This will also perform distributed amax sync for input_quantizers
@@ -1959,6 +2337,8 @@ def awq_lite(
     ):
         max_calibrate(model, lambda model: None, distributed_sync=True)
     finish_stats_collection(model)
+    for helper in fused_experts:
+        helper.finish_cache()
 
     def sync_act_scale_across_dp(module, data_parallel_group):
         """Sync activation scale across Data Parallel (DP)."""
@@ -2007,8 +2387,12 @@ def awq_lite(
 
     AWQLiteHelper.cache_mode = False
     print_rank_0("awq_lite: Searching parameters...")
+    for helper in fused_experts:
+        helper.mode = "search"
     with torch.no_grad():
         forward_loop(model)
+    for helper in fused_experts:
+        helper.mode = None
 
     def postprocess(module, name):
         update_best_params(module)
@@ -2035,6 +2419,7 @@ def awq_lite(
             warnings.warn(f"awq_lite: Disabling for {name}, quantizing with max calibration.")
             max_calibrate(module, lambda module: module.weight_quantizer(module.weight))
 
+    unexercised: list[str] = []
     for name, module in model.named_modules():
         if hasattr(module, "awq_lite"):
             # Flag modules whose search pass missed them despite cache hits, so
@@ -2056,11 +2441,7 @@ def awq_lite(
                 # MoE group.
                 # NOTE: ones-scale must be registered OUTSIDE enable_weight_access_and_writeback
                 # because HF accelerate post_forward drops newly-registered submodule buffers.
-                warnings.warn(
-                    f"awq_lite: Forcing pre_quant_scale=1 for {name} because the expert "
-                    "was not properly exercised during calibration. This may degrade accuracy; "
-                    "consider increasing calibration size or using a more diverse dataset."
-                )
+                unexercised.append(name)
                 with enable_weight_access_and_writeback(module, model, names):
                     max_calibrate(module, lambda module: module.weight_quantizer(module.weight))
                     w_shape, w_dtype, w_device = (
@@ -2096,6 +2477,36 @@ def awq_lite(
             module.awq_lite.cleanup()
             if not debug:
                 delattr(module, "awq_lite")
+
+    cold_experts: dict[str, list[int]] = {}
+    for helper in fused_experts:
+        with enable_weight_access_and_writeback(helper.module, model, names):
+            cold = helper.apply()
+        helper.set_pre_quant_scale()  # outside the context, as for the linears above
+        helper.cleanup()
+        if cold:
+            cold_experts[helper.name] = cold
+    _warn_awq_unexercised(unexercised, cold_experts)
+
+
+def _warn_awq_unexercised(linears: list[str], cold_experts: dict[str, list[int]]) -> None:
+    """Warn once about what AWQ-lite left at scale 1 because calibration did not exercise it."""
+    parts = []
+    if linears:
+        parts.append(f"{len(linears)} linear layer(s), e.g. {', '.join(linears[:3])}")
+    if cold_experts:
+        num = sum(len(experts) for experts in cold_experts.values())
+        name, experts = next(iter(cold_experts.items()))
+        parts.append(
+            f"{num} fused MoE expert(s) in {len(cold_experts)} layer(s), e.g. {name} "
+            f"experts {experts[:8]}"
+        )
+    if parts:
+        warn_rank_0(
+            f"awq_lite: calibration data did not reach {' and '.join(parts)}. AWQ leaves their "
+            "scale at 1 (a fused expert's down_proj; its up_proj shares its layer's scale), which "
+            "may cost accuracy; more or more varied calibration data would cover them."
+        )
 
 
 @torch.no_grad()

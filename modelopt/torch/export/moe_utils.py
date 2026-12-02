@@ -369,6 +369,10 @@ def _export_fused_experts_keep_fused(module: nn.Module, dtype: torch.dtype) -> N
             # amax over the data-parallel ranks and, under expert parallelism, over the
             # expert-parallel group (max_calibrate), so every rank registers the same value.
             module.register_buffer(f"{proj}_input_scale", input_scale)
+        pre_quant_scale = getattr(input_quantizer, "_pre_quant_scale", None)
+        if pre_quant_scale is not None:
+            # AWQ's scale on the input every expert shares: replicated, like input_scale.
+            module.register_buffer(f"{proj}_pre_quant_scale", pre_quant_scale.detach().clone())
 
     # A projection left as it is goes out in the weight domain the per-expert export writes it in.
     for proj in (first, "down_proj"):
@@ -583,6 +587,10 @@ def _export_fused_experts(
             for attr in ("weight_scale", "weight_scale_2", "input_scale"):
                 if hasattr(wrapper, attr):
                     proj.register_buffer(attr, getattr(wrapper, attr))
+            # AWQ's scale on the input every expert shares (down_proj's are folded into up_proj).
+            pre_quant_scale = getattr(i_quantizer, "_pre_quant_scale", None)
+            if pre_quant_scale is not None:
+                proj.register_buffer("pre_quant_scale", pre_quant_scale.detach().clone())
 
             expert.add_module(proj_name, proj)
 
@@ -716,6 +724,10 @@ def split_fused_experts_state_dict(state_dict: dict) -> dict:
 
         first_ws, first_in, first_ws2 = _scales(first)
         down_ws, down_in, down_ws2 = _scales("down_proj")
+        pre_quant_scales = {
+            proj: state_dict.get(f"{prefix}.{proj}_pre_quant_scale")
+            for proj in (first, "down_proj")
+        }
 
         def _slice_weight_scale(ws, expert_idx, row_slice, rows):
             # A per-expert scalar as is; else the expert's scale rows covering ``row_slice``, a cut of
@@ -785,10 +797,19 @@ def split_fused_experts_state_dict(state_dict: dict) -> dict:
                     out[f"{base}.weight_scale_2"] = sliced_ws2.detach().clone().contiguous()
                 if ins is not None:
                     out[f"{base}.input_scale"] = ins.detach().clone()
+                pqs = pre_quant_scales["down_proj" if proj_name == "down_proj" else first]
+                if pqs is not None:
+                    out[f"{base}.pre_quant_scale"] = pqs.detach().clone()
 
         # Mark the fused tensors + their scale buffers consumed.
         for proj in (first, "down_proj"):
-            for suffix in ("", "_weight_scale", "_weight_scale_2", "_input_scale"):
+            for suffix in (
+                "",
+                "_weight_scale",
+                "_weight_scale_2",
+                "_input_scale",
+                "_pre_quant_scale",
+            ):
                 consumed.add(f"{prefix}.{proj}{suffix}")
 
     out.update({key: tensor for key, tensor in state_dict.items() if key not in consumed})
@@ -893,6 +914,9 @@ def _split_local_fused_module(
         ins = sharded_sd.get(f"{prefix}.{proj}_input_scale")  # shared scalar (replicated)
         if ins is not None:
             local_fused[f"{prefix}.{proj}_input_scale"] = ins
+        pqs = sharded_sd.get(f"{prefix}.{proj}_pre_quant_scale")  # shared vector (replicated)
+        if pqs is not None:
+            local_fused[f"{prefix}.{proj}_pre_quant_scale"] = pqs
 
     split_local = split_fused_experts_state_dict(
         local_fused
