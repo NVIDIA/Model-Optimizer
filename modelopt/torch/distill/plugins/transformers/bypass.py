@@ -390,11 +390,6 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
         for index, microbatch in enumerate(super().microbatches(rest, size)):
             yield {**microbatch, "position_ids": positions[:, index * size : (index + 1) * size]}
 
-    def snapshot_unit_state(self, unit, module, batch):
-        """Delegate exceptional side inputs to the model-owned adapter."""
-        provider = self._provider(self.student)
-        return None if provider is None else provider.snapshot_unit_state(unit, module, batch)
-
     def replay(self, module, record):
         """Replay the actual selected module with model-owned side state if needed."""
         provider = self._provider(self.student)

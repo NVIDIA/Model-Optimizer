@@ -95,6 +95,13 @@ def test_bypass_config_rejects_unreproducible_seed():
         BypassConfig(seed=2**64)
 
 
+def test_ordinary_adapter_refuses_logical_layer_selection():
+    model = torch.nn.Sequential(torch.nn.Linear(1, 1))
+    config = BypassConfig(modules=["0"], layer_indices=[0])
+    with pytest.raises(ValueError, match="decoder-aware"):
+        ModuleBypassAdapter().resolve_units(model, model, config)
+
+
 @pytest.mark.parametrize("chunk_elements", [1 << 16, 1 << 24])
 def test_masked_mse_keeps_narrow_saved_activations_and_fp32_vjp(monkeypatch, chunk_elements):
     monkeypatch.setitem(_MSE_CHUNK_ELEMENTS, "cpu", chunk_elements)
