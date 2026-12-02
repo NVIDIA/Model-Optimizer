@@ -163,6 +163,19 @@ def test_each_tool_has_a_reference_and_the_index_lists_it():
     assert "gym.md" in index and "modelopt-evaluation" in index
 
 
+def test_guidance_is_the_entry_and_routes_to_the_tool():
+    # anyone asking for an evaluation lands here: the guidance names the tool and where its skills come from
+    skill = _text(_GUIDANCE / "SKILL.md")
+    description = skill.split("---", 2)[1]
+    assert "Start here for any accuracy evaluation" in description
+    start = skill.index("## Start here: the tool and its skills")
+    assert start < skill.index("## What to read, in order")
+    index = _text(_GUIDANCE / "references/tools/index.md")
+    assert "https://github.com/NVIDIA-NeMo/Gym" in index and "`skills/` directory" in index
+    for name in ("nemo-gym-run-and-babysit-eval", "nemo-gym-analyzing-results"):
+        assert name in index
+
+
 def test_run_validity_leaves_the_fault_rule_to_the_tool():
     text = _text(_GUIDANCE / "references/run-validity.md")
     assert "What counts as an evaluation fault is the tool's rule" in text
