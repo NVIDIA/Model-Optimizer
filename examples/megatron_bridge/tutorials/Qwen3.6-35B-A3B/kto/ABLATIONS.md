@@ -4,7 +4,10 @@
 
 This ablation tests whether QAKTO can escape a doomed reasoning loop that the QAD baseline has already entered.
 
-SciCode subtask 2.1 asks for Python code to simulate a Gaussian light beam passing through a lens and return a 2D array of light intensities.
+We selected SciCode subtask 2.1 because QAD produced doomed reasoning loops on it.
+It does not require outputs from other subtasks, so we can study the loop in isolation.
+The question asks for Python code to simulate a Gaussian light beam passing through a lens and return a 2D array of light intensities.
+The question is in the KTO training split, but the QAD baseline response replayed in this ablation and its prefixes were not used for training.
 
 We used a QAD response (seed 40012) that reached the 131,072-token limit without a final answer.
 It kept returning to the grid setup. These sentences each appeared 346 times in that response (excerpts; intervening text omitted):
@@ -21,18 +24,19 @@ The phrase “let me think” appeared 383 times. This sentence appeared 112 tim
 
 We compared the QAD baseline and QAKTO from 11 starting points: the original question alone and 10 prefixes of this response.
 Each starting point used 50 matched generation seeds, giving 550 continuations per checkpoint.
+The “Before first repeat” starting point keeps the first 4,868 tokens of the QAD response.
+For “+2,048”, we keep another 2,048 tokens from that response before asking the model to continue.
+The 131,072-token budget includes the supplied prefix and newly generated tokens.
 
 <img src="figures/kto-qad-loop-continuations.png" alt="QAD baseline and QAKTO cap-hit rates across prefix cutoffs" width="600">
 
-In this case, QAKTO reduced cap hits from 40% to 12% at the +2,048-token cutoff.
-At +16,384 and later cutoffs, both checkpoints almost always hit the cap (92% to 100% of continuations).
-For this response, QAKTO could escape after a short stretch of repeated text, but rarely escaped after 16,384 or more repeated tokens.
+The second plot shows doomed reasoning loops. For this ablation, we define a doomed reasoning loop as a continuation that meets all three conditions:
 
-### How do QAD and QAKTO score the same tokens?
+- Hit the token cap.
+- Produced no final answer.
+- Repeated “Let me try to implement the simulation step by step” at least three times in the newly generated reasoning.
 
-For a separate QAD response to SciCode subtask 2.1 (seed 61001), we compared the probability each checkpoint assigned to each token.
-The figure shows a histogram of QAKTO − QAD token probability in each 1,024-token window.
-The gap narrows after the sustained 843-token loop begins at token 31,744.
-This is consistent with the continuation results: QAKTO can escape early repetitions, but struggles once the loop is established.
+<img src="figures/kto-qad-loop-original-passage.png" alt="QAD baseline and QAKTO doomed reasoning loop rates, defined as hitting the cap without a final answer and with the original phrase repeated at least three times" width="600">
 
-<img src="figures/kto-qad-loop-probability-gap.png" alt="Histogram of the token-probability gap between QAKTO and QAD across the saved response" width="600">
+For this response, QAKTO reduced both cap hits and doomed loops up to the +2,048-token cutoff, but showed little benefit at +4,096.
+At +8,192 and later cutoffs, most continuations from both checkpoints still met the doomed-loop definition.
