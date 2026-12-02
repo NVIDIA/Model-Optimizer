@@ -307,8 +307,7 @@ class GPTModelExporter:
         save_directory: str | os.PathLike,
     ):
         """Save a EAGLE or Medusa checkpoints which can be deployed by vLLM and TensorRT-LLM."""
-        if self._any_rank(self._drops_pre_quant_scale(self.model)):
-            raise NotImplementedError(_PRE_QUANT_SCALE_UNSUPPORTED)
+        self._reject_pre_quant_scale(draft=True)
         # We use the last PP rank to write the config because
         # medusa_heads and eagle_module only exist in the last stage.
         pp_rank = get_pipeline_model_parallel_rank()
@@ -388,9 +387,7 @@ class GPTModelExporter:
                 "Exporting quantized MTP e_proj / h_proj is not supported; "
                 "disable quantization of the MTP layer (e.g. '*mtp*')."
             )
-        # Pipeline stages hold different layers, so agree before any rank raises.
-        if self._any_rank(self._drops_pre_quant_scale(self.model)):
-            raise NotImplementedError(_PRE_QUANT_SCALE_UNSUPPORTED)
+        self._reject_pre_quant_scale(draft=False)
         # One layer-shard writer per pipeline stage: other TP / DP / EP ranks hold the same layers
         # (EP>1 ranks hold no gathered experts at all), and writing them too would race on the same
         # files. Unlike is_writer_rank (one global writer of save_directory metadata), this has no
@@ -1365,14 +1362,29 @@ class GPTModelExporter:
         """Whether ``module`` holds a pre_quant_scale, which the export would drop.
 
         AWQ / SmoothQuant fold its inverse into the weight, and a disabled input quantizer still
-        applies it, so even weight-only AWQ (W4A16) would export wrong weights.
+        applies it, so even weight-only AWQ (W4A16) would export wrong weights. A disabled scale
+        (after resmoothing) counts too: format resolution still reads its FP4 layers as AWQ.
         """
         # Every quantizer in the subtree, not just ``input_quantizer``: grouped and fused modules
         # name theirs differently. Non-Module stand-ins hold no quantizer tree to scan.
         return isinstance(module, torch.nn.Module) and any(
-            isinstance(m, TensorQuantizer) and m.pre_quant_scale is not None
+            isinstance(m, TensorQuantizer) and hasattr(m, "_pre_quant_scale")
             for m in module.modules()
         )
+
+    def _reject_pre_quant_scale(self, draft: bool):
+        """Raise on every rank if a module this export writes holds a pre_quant_scale.
+
+        ``draft`` selects the EAGLE / Medusa modules (written by ``save_pretrained_extra_modules``)
+        rather than the base model. Pipeline stages hold different layers, so agree first.
+        """
+        roots = [
+            module
+            for name, module in self.model.named_children()
+            if (name in ("eagle_module", "medusa_heads")) == draft
+        ]
+        if self._any_rank(any(self._drops_pre_quant_scale(module) for module in roots)):
+            raise NotImplementedError(_PRE_QUANT_SCALE_UNSUPPORTED)
 
     def _any_rank_uses_iq_quantization(self) -> bool:
         """Whether any rank's local stage holds a GGML layer.

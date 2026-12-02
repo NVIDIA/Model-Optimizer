@@ -470,11 +470,16 @@ def test_export_allows_disabled_input_quantizer_that_rotates_back():
     assert get_quantized_weight_export_spec(module).quantization_format == "w4a16_mxfp4"
 
 
+@pytest.mark.parametrize("enabled", [True, False])
 @pytest.mark.parametrize("quantization_format", ["fp8_pc_pt", "fp8_pb_wo"])
-def test_export_rejects_pre_quant_scale(quantization_format):
-    """FP8 formats don't otherwise check pre_quant_scale, with or without input quantization."""
+def test_export_rejects_pre_quant_scale(quantization_format, enabled):
+    """FP8 formats don't otherwise check pre_quant_scale, with or without input quantization.
+
+    A scale disabled by resmoothing is refused too, as FP4 format resolution reads it as AWQ.
+    """
     module = _capture_linear(quantization_format)
     module.input_quantizer.pre_quant_scale = torch.full((256,), 2.0)
+    module.input_quantizer._enable_pre_quant_scale = enabled
 
     with pytest.raises(NotImplementedError, match="pre_quant_scale"):
         get_quantized_weight_export_spec(module)

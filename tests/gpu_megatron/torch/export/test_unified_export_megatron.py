@@ -26,6 +26,7 @@ from unittest.mock import patch
 import pytest
 import torch
 import transformers
+from _test_utils.torch.distributed.utils import bounded_collectives
 from _test_utils.torch.export.unified_checkpoint import (
     assert_exported_checkpoint_matches,
     assert_per_expert_experts_complete,
@@ -62,6 +63,7 @@ from modelopt.torch.export.quantized_weight_export import (
 )
 from modelopt.torch.export.unified_export_megatron import GPTModelExporter
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
+from modelopt.torch.quantization.model_calib import disable_pre_quant_scale_and_resmooth
 from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.speculative.eagle.default_config import default_eagle_config
 from modelopt.torch.speculative.plugins.megatron_eagle import _DynamicEagleGPTModel
@@ -467,10 +469,9 @@ def test_mla_export_keeps_hf_head_dim(dist_workers_size_1, tmp_path):
     dist_workers_size_1.run(partial(_test_mla_export_keeps_hf_head_dim, model_dir))
 
 
-def _test_export_rejects_weight_only_awq(model_dir, tmp_path, rank, size):
+def _get_tiny_llama_gpt(model_dir, **parallel_kwargs):
     config = transformers.AutoConfig.from_pretrained(model_dir)
-    model = get_mcore_gpt_model(
-        tensor_model_parallel_size=size,
+    return get_mcore_gpt_model(
         initialize_megatron=True,
         num_layers=config.num_hidden_layers,
         hidden_size=config.hidden_size,
@@ -481,12 +482,36 @@ def _test_export_rejects_weight_only_awq(model_dir, tmp_path, rank, size):
         vocab_size=config.vocab_size,
         normalization="RMSNorm",
         transformer_impl="modelopt",
+        **parallel_kwargs,
     ).cuda()
+
+
+def _test_export_rejects_weight_only_awq(model_dir, tmp_path, rank, size):
+    model = _get_tiny_llama_gpt(model_dir, tensor_model_parallel_size=size)
     model = mtq.quantize(model, mtq.INT4_AWQ_CFG, get_forward(model))
     with pytest.raises(NotImplementedError, match="pre_quant_scale"):
         export_mcore_gpt_to_hf(
             model, model_dir, dtype=torch.bfloat16, export_dir=str(tmp_path / "export")
         )
+
+    # Resmoothing keeps a disabled scale, which FP4 format resolution would still read as AWQ.
+    for module in model.modules():
+        if getattr(getattr(module, "input_quantizer", None), "pre_quant_scale", None) is not None:
+            disable_pre_quant_scale_and_resmooth(module)
+    with pytest.raises(NotImplementedError, match="pre_quant_scale"):
+        export_mcore_gpt_to_hf(
+            model, model_dir, dtype=torch.bfloat16, export_dir=str(tmp_path / "resmoothed")
+        )
+
+    # A draft-only export writes none of the base's scaled weights, so a BF16 draft passes. Only
+    # the check runs: the EAGLE draft export itself currently fails (EagleModule has no ``fc``).
+    model = mtsp.convert(
+        model, [("eagle", {"eagle_architecture_config": deepcopy(default_eagle_config)})]
+    )
+    exporter = GPTModelExporter(model, model_dir, export_extra_modules=True)
+    exporter._reject_pre_quant_scale(draft=True)
+    with pytest.raises(NotImplementedError, match="pre_quant_scale"):
+        exporter._reject_pre_quant_scale(draft=False)
 
 
 def test_export_rejects_weight_only_awq(dist_workers_size_1, tmp_path):
@@ -494,6 +519,31 @@ def test_export_rejects_weight_only_awq(dist_workers_size_1, tmp_path):
     # INT4 AWQ quantizes in blocks of 128 input features.
     model_dir = create_tiny_llama_dir(tmp_path, hidden_size=128, intermediate_size=256)
     dist_workers_size_1.run(partial(_test_export_rejects_weight_only_awq, model_dir, tmp_path))
+
+
+def _test_export_pp2_rejects_pre_quant_scale_on_one_stage(model_dir, tmp_path, rank, size):
+    model = _get_tiny_llama_gpt(model_dir, pipeline_model_parallel_size=size)
+    # Weight-only calibration needs no PP forward; then an AWQ-style scale on stage 0 only.
+    model = mtq.quantize(model, {**mtq.INT4_AWQ_CFG, "algorithm": "max"})
+    if rank == 0:
+        fc1 = model.decoder.layers[0].mlp.linear_fc1
+        fc1.input_quantizer.pre_quant_scale = torch.ones(fc1.weight.shape[1], device="cuda")
+    export_dir = tmp_path / "export"
+    # A stage-local refusal would leave the other stage waiting in an export collective.
+    with (
+        bounded_collectives(seconds=60),
+        pytest.raises(NotImplementedError, match="pre_quant_scale"),
+    ):
+        export_mcore_gpt_to_hf(model, model_dir, dtype=torch.bfloat16, export_dir=str(export_dir))
+    assert not list(export_dir.glob("*.safetensors"))
+
+
+def test_export_pp2_rejects_pre_quant_scale_on_one_stage(dist_workers_size_2, tmp_path):
+    """Every pipeline stage refuses, including one that holds no pre_quant_scale itself."""
+    model_dir = create_tiny_llama_dir(tmp_path, hidden_size=128, intermediate_size=256)
+    dist_workers_size_2.run(
+        partial(_test_export_pp2_rejects_pre_quant_scale_on_one_stage, model_dir, tmp_path)
+    )
 
 
 @pytest.mark.parametrize("qformat", GGML_FORMAT_NAMES)

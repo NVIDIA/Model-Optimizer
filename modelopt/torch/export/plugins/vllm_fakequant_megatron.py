@@ -379,7 +379,9 @@ class VllmFqGPTModelExporter(GPTModelExporter):
         return QUANTIZATION_NONE
 
     def _drops_pre_quant_scale(self, module: torch.nn.Module) -> bool:
-        return False  # kept in the quantizer state for the vLLM fakequant reload
+        # Weight-side scales are folded into the QDQ weights; check_mcore_vllm_fakequant_quantizers
+        # refuses activation-side ones.
+        return False
 
     @contextmanager
     def _collect_packed_quantizers(self):
