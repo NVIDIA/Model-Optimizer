@@ -1970,7 +1970,9 @@ def _decide_distribution(
         and checkpoint_has_mtp(hook_type(), ckpt_path)
     ):
         # Neither sharded load builds the MTP head the checkpoint carries (_sharded_load_kwargs
-        # refuses it), so with nothing asking to shard, plan the whole load, which builds it.
+        # refuses it), so with nothing asking to shard, plan the whole load, which builds it. A
+        # replication both knobs ask for returns here too: deciding on would build the model on rank
+        # 0's meta device, after which rank 0 loaded Nemotron-3-Super with its experts uninitialized.
         if not asked_to_replicate:
             warn_rank_0(
                 f"{hf_config.model_type}: every rank loads the whole model, since this checkpoint "

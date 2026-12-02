@@ -1264,6 +1264,10 @@ def test_a_checkpoint_carrying_an_mtp_head_is_decided_whole(
     serve(_tiny_nemotron_h_moe())
     _index_checkpoint(tmp_path, has_mtp)
     monkeypatch.setattr(model_load_utils, "_gpu_memory", lambda: gpu)
+    if plan == DistributionPlan(4) and has_mtp:
+        # Planned whole for the head, before any model is built: building one on the meta device
+        # leaves rank 0 to load the experts uninitialized.
+        monkeypatch.setattr(model_load_utils, "build_meta_causal_lm", None)
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
