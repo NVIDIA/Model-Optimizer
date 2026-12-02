@@ -36,7 +36,7 @@ from ..._bypass_capture import (
     has_iq_weights,
     validate_unit_ownership,
 )
-from .packing import batch_documents, document_batches
+from .packing import batch_documents, document_batches, empty_document_batch
 
 __all__ = ["TransformersBypassAdapter"]
 
@@ -130,7 +130,8 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
         self.device_mesh = device_mesh
         self.context = None
         if device_mesh is not None:
-            from .parallel import native_mesh_context, torch_mesh_context
+            from ..._bypass_parallel import torch_mesh_context
+            from .parallel import native_mesh_context
 
             self.context = (
                 native_mesh_context(device_mesh)
@@ -139,6 +140,35 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
             )
         self.student = None
         self._providers = weakref.WeakKeyDictionary()
+
+    def _remember_tp_outputs(self, model, plan=None):
+        if (
+            self.context is None
+            or self.context.tensor_mesh is None
+            or self.context.tensor_mesh.size() == 1
+        ):
+            return
+        from .parallel import _tp_output_layouts
+
+        metadata = self.context.parallel_metadata.get(id(model))
+        if metadata is None:
+            metadata = getattr(model, "_modelopt_bypass_placement", {})
+        if "tp_outputs" in metadata:
+            return
+        outputs = getattr(model, "_modelopt_bypass_tp_outputs", None)
+        if outputs is None:
+            if plan is None:
+                plan = metadata.get("plans", {}).get("tp")
+            if plan is None:
+                if hasattr(model, "_modelopt_bypass_torch_mesh"):
+                    raise ValueError(
+                        "Prepared native HF model lacks retained TP output declarations"
+                    )
+                return  # Unplaced teachers have no applied native output declaration.
+            outputs = _tp_output_layouts(model, plan)
+        # Runtime-only facts describe the applied plan, never subsequently edited rules.
+        self.context.parallel_metadata[id(model)] = {**metadata, "tp_outputs": outputs}
+        model._modelopt_bypass_tp_outputs = outputs
 
     def parallelize(self, model, *, initialize=None):
         """Stage native fields before caller-owned HF TP/EP/FSDP, or validate adoption.
@@ -152,6 +182,7 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
             from .parallel import parallelize_native_transformers
 
             parallelize_native_transformers(model, self.context, initialize=initialize)
+            self._remember_tp_outputs(model)
             return model
         from ..._bypass_parallel import _size, prepare_quantizer_partitions
         from .parallel import (
@@ -163,7 +194,7 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
 
         prepared = hasattr(model, "_modelopt_bypass_torch_mesh")
         _synchronize_placement_state(self.context, prepared)
-        error = None
+        error, tp_plan = None, None
         try:
             if initialize is not None:
                 raise ValueError("Native initialization callbacks require TransformersDeviceMesh")
@@ -171,24 +202,37 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
                 raise ValueError("Prepared Torch models must use their exact caller-owned mesh")
             if _size(self.context.pipeline_mesh) > 1:
                 raise ValueError("Native PP requires a validated family transport")
-            if _size(self.context.tensor_mesh) > 1 and not prepared:
-                plan = validate_hf_tensor_parallelism(model, self.context.tensor_mesh)
+            if _size(self.context.tensor_mesh) > 1:
+                if prepared:
+                    if not hasattr(model, "_modelopt_bypass_tp_outputs"):
+                        raise ValueError(
+                            "Prepared native HF model lacks retained TP output declarations"
+                        )
+                else:
+                    tp_plan = validate_hf_tensor_parallelism(model, self.context.tensor_mesh)
+
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
         _synchronize_validation(self.context, error)
         if _size(self.context.tensor_mesh) > 1 and not prepared:
+            assert tp_plan is not None
             from modelopt.torch.quantization.repair_partition import prepare_packed_weights_for_tp
 
-            _synchronize_placement_state(self.context, tuple(plan.items()))
+            _synchronize_placement_state(self.context, tuple(tp_plan.items()))
             packed = prepare_packed_weights_for_tp(
                 model, synchronize=lambda error: _synchronize_validation(self.context, error)
             )
-            apply_hf_tensor_parallelism(model, self.context.tensor_mesh, plan)
+            apply_hf_tensor_parallelism(model, self.context.tensor_mesh, tp_plan)
+
             prepare_quantizer_partitions(model, self.context)
-            model._modelopt_bypass_torch_metadata = {"packed": packed, "plans": {"tp": plan}}
+            model._modelopt_bypass_torch_metadata = {"packed": packed, "plans": {"tp": tp_plan}}
         if hasattr(model, "_modelopt_bypass_torch_metadata"):
             self.context.parallel_metadata[id(model)] = model._modelopt_bypass_torch_metadata
         model._modelopt_bypass_torch_mesh = self.device_mesh
+        self._remember_tp_outputs(model, tp_plan)
+        from .functional_fsdp import install_functional_fsdp_calls
+
+        install_functional_fsdp_calls(model)
         return model
 
     def adopt(self, model):
@@ -208,6 +252,10 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
         _synchronize_validation(self.context, error)
         if self.context.mesh_manager is not None:
             self.parallelize(model)
+        else:
+            from .functional_fsdp import install_functional_fsdp_calls
+
+            install_functional_fsdp_calls(model)
 
     def _provider(self, model):
         spec = _model_spec(model)
@@ -336,6 +384,8 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
 
     def resolve_units(self, student, teacher, config):
         """Select dense/MoE owners and map their exact logical positions to the teacher."""
+        for model in (student, teacher):
+            self._remember_tp_outputs(model)
         self.student = student
         layers, paths = self._selected_paths(student, config)
         positions = {
@@ -399,6 +449,13 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
             raise ValueError("Transformers Bypass requires dict batches")
         self._validate_text_batch(batch)
         super().validate_batch(self._batch_with_validity(batch), config)
+        positions = batch.get("position_ids")
+        if isinstance(positions, torch.Tensor) and positions.ndim == 3:
+            inputs = batch.get("input_ids")
+            if inputs is None:
+                inputs = batch.get("inputs_embeds")
+            if not isinstance(inputs, torch.Tensor) or positions.shape[1:] != inputs.shape[:2]:
+                raise ValueError("mRoPE positions must have [axes,batch,sequence] shape")
 
     def microbatches(self, batch, size):
         """Preserve [RoPE axes,batch,sequence] wrapper positions when slicing samples."""
@@ -431,7 +488,7 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
         record = super().capture(unit, args, kwargs, output, batch)
         mask = record.valid_mask
         if mask is not None and record.target.ndim == 2 and record.target.shape[0] == mask.numel():
-            record = replace(record, valid_mask=mask.flatten())
+            record = replace(record, valid_mask=mask.flatten(), token_shape=tuple(mask.shape))
         return record
 
     def _validate_text_batch(self, batch):
@@ -640,21 +697,60 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
             return {"logits_to_keep": 0}
         return {"logits_to_keep": 1}
 
+    def _synchronize_error(self, error):
+        from ..._bypass_parallel import _synchronize_error
+
+        _synchronize_error(self.context, error)
+
+    def _document_teacher(self, teacher, units, document, consume, logits=None):
+        prepared, error = None, None
+        try:
+            prepared = {
+                **self.prepare_batch(teacher, document),
+                **(self._logits_to_keep(teacher, units) if logits is None else logits),
+                "valid_mask": _valid_token_mask(document),
+            }
+        except Exception as exc:
+            if self.context is None or self.context.device_mesh.size() == 1:
+                raise
+            error = f"{type(exc).__name__}: {exc}"
+        self._synchronize_error(error)
+        return super().teacher_microbatch(teacher, units, prepared, consume)
+
     def teacher_microbatch(self, teacher, units, batch, consume):
-        """Preserve independent document recurrence and stream each native boundary."""
-        batch = self._batch_with_validity(batch)
-        self._validate_text_batch(batch)
-        documents = document_batches(batch)
-        if isinstance(batch.get("input_ids"), torch.Tensor) and all(
-            self._batch_documents(model) for model in (teacher, self.student)
-        ):
-            documents = batch_documents(documents, batch["input_ids"].numel())
-        rope = [module for module in teacher.modules() if _dynamic_rope_prefixes(module)]
-        logits = self._logits_to_keep(teacher, units)
+        """Keep document recurrence faithful and match every rank's forward schedule."""
+        from ..._bypass_parallel import _all_rank_max
+
+        documents, rope, logits, error = [], [], {}, None
+        try:
+            batch = self._batch_with_validity(batch)
+            self._validate_text_batch(batch)
+            documents = document_batches(batch)
+            if isinstance(batch.get("input_ids"), torch.Tensor) and all(
+                self._batch_documents(model) for model in (teacher, self.student)
+            ):
+                documents = batch_documents(documents, batch["input_ids"].numel())
+            rope = [module for module in teacher.modules() if _dynamic_rope_prefixes(module)]
+            logits = self._logits_to_keep(teacher, units)
+        except Exception as exc:
+            if self.context is None or self.context.device_mesh.size() == 1:
+                raise
+            error = f"{type(exc).__name__}: {exc}"
+        self._synchronize_error(error)
+        slots = _all_rank_max(self.context, len(documents))
         with _independent_rope_deltas(teacher):
-            for document in documents:
-                _reset_dynamic_rope(rope)
-                prepared = self.prepare_batch(teacher, document)
-                # Validity metadata belongs to the capture, not the model's forward kwargs.
-                raw = {**prepared, **logits, "valid_mask": _valid_token_mask(document)}
-                super().teacher_microbatch(teacher, units, raw, consume)
+            for index in range(slots):
+                document, error = None, None
+                try:
+                    document = (
+                        documents[index]
+                        if index < len(documents)
+                        else empty_document_batch(documents[0] if documents else batch)
+                    )
+                    _reset_dynamic_rope(rope)
+                except Exception as exc:
+                    if self.context is None or self.context.device_mesh.size() == 1:
+                        raise
+                    error = f"{type(exc).__name__}: {exc}"
+                self._synchronize_error(error)
+                self._document_teacher(teacher, units, document, consume, logits)

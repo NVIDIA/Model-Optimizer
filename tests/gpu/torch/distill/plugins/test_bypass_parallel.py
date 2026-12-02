@@ -17,23 +17,48 @@
 
 import contextlib
 import copy
+from collections import OrderedDict
+from contextlib import ExitStack
 from datetime import timedelta
+from functools import cache
+from importlib import import_module
+from inspect import unwrap
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
 import torch.distributed as dist
-from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.tensor import DTensor, Shard
+from _test_utils.torch.distributed.utils import (
+    DistributedWorkerPool,
+    bounded_collectives,
+    default_worker_teardown,
+    get_live_pool,
+)
+from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
+from torch.distributed.fsdp import fully_shard
+from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
+from torch.distributed.tensor.parallel import ColwiseParallel, parallelize_module
 from torch.distributed.tensor.placement_types import _StridedShard
 from torch.nn import functional as F
 
 import modelopt.torch.distill as mtd
 import modelopt.torch.quantization as mtq
+from modelopt.torch.distill._bypass_capture import (
+    BypassUnit,
+    CaptureRecord,
+    ModuleBypassAdapter,
+    mse_statistics,
+)
+from modelopt.torch.distill._bypass_optimizer import Lion
 from modelopt.torch.distill._bypass_parallel import (
     BypassMeshContext,
     _tp_quantizer_layouts,
     prepare_quantizer_partitions,
+    torch_mesh_context,
 )
+from modelopt.torch.distill._bypass_runner import _BypassRunner
+from modelopt.torch.distill._bypass_runtime import DistributedBypassRuntime
 from modelopt.torch.distill.plugins.transformers.bypass import _require_transformers
 from modelopt.torch.distill.plugins.transformers.parallel import (
     _validate_parameter_geometry,
@@ -41,19 +66,1449 @@ from modelopt.torch.distill.plugins.transformers.parallel import (
     native_mesh_context,
     validate_hf_tensor_parallelism,
 )
-from modelopt.torch.distill.plugins.transformers.parallel import (
-    torch_mesh_context as raw_torch_mesh_context,
-)
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.quantization.qtensor import FP8QTensor, NVFP4QTensor, QTensorWrapper
+from modelopt.torch.quantization.repair import IQRepairPolicy, plan_iq_repair
 from modelopt.torch.quantization.repair_partition import prepare_packed_weights_for_tp
+from modelopt.torch.quantization.utils.core_utils import (
+    enable_weight_access_and_writeback,
+    module_name_maps,
+)
 from modelopt.torch.quantization.utils.native_weight import get_pinned_native_weight
 
 try:
     _require_transformers()
 except ImportError as exc:
     pytest.skip(str(exc), allow_module_level=True)
+
+
+@cache
+def _runtime_mesh(axis):
+    # Reuse bounded groups until persistent-worker teardown, including native tensor collectives.
+    group = dist.new_group(timeout=timedelta(seconds=10))
+    return DeviceMesh.from_group(group, "cpu", mesh_dim_names=(axis,))
+
+
+@cache
+def _singleton_mesh(rank):
+    group = dist.new_group([rank], timeout=timedelta(seconds=10), use_local_synchronization=True)
+    return DeviceMesh.from_group(group, "cpu", mesh_dim_names=("dp",))
+
+
+@cache
+def _data_tensor_mesh():
+    groups = [
+        dist.new_group(ranks, timeout=timedelta(seconds=10))
+        for ranks in ([0, 2], [1, 3], [0, 1], [2, 3])
+    ]
+    data_rank, tensor_rank = divmod(dist.get_rank(), 2)
+    return DeviceMesh.from_group(
+        [groups[tensor_rank], groups[2 + data_rank]],
+        "cpu",
+        mesh=torch.arange(4).reshape(2, 2),
+        mesh_dim_names=("dp", "tp"),
+    )
+
+
+def _measurement_metadata_worker(rank, size, path):
+    """Check batched ownership agreement and object-free healthy metadata on real Gloo."""
+    mesh = _runtime_mesh("tp")
+    config = mtd.BypassConfig(global_batch_size=2, micro_batch_size=1, sequence_length=4)
+    runtime = DistributedBypassRuntime(torch_mesh_context(mesh), config)
+    model = torch.nn.Identity()
+    runner = _BypassRunner(model, model, [], None, config, ModuleBypassAdapter(), runtime)
+    batch = torch.ones(2, 4, 8)
+    reductions, objects, transfers = [], [], []
+    reduce, gather, tolist = dist.all_reduce, dist.all_gather_object, torch.Tensor.tolist
+
+    def observed_reduce(value, *args, **kwargs):
+        if not value.is_floating_point():
+            reductions.append(value.numel())
+        return reduce(value, *args, **kwargs)
+
+    def observed_gather(*args, **kwargs):
+        objects.append(True)
+        return gather(*args, **kwargs)
+
+    def observed_tolist(value, *args, **kwargs):
+        if value.dtype == torch.int32:
+            transfers.append(value.numel())
+        return tolist(value, *args, **kwargs)
+
+    with (
+        bounded_collectives(10),
+        patch.object(dist, "all_reduce", observed_reduce),
+        patch.object(dist, "all_gather_object", observed_gather),
+        patch.object(torch.Tensor, "tolist", observed_tolist),
+    ):
+        if path == "boundaries":
+            units = [BypassUnit(name, "", "") for name in ("one", "two", "three")]
+            for unit in units:
+                runtime.record(unit, CaptureRecord((), {}, batch))
+            for _ in range(2):
+                statistics = {unit.name: [torch.tensor(12.0), torch.tensor(6)] for unit in units}
+                actual = runtime.reduce_statistics(statistics, list(statistics))
+                assert all(error == 12 and count == 6 for error, count in actual.values())
+            assert reductions.count(6) == 2, reductions
+            assert transfers == [6, 6]
+            assert not objects
+            # Placement changes must still refuse after successful measurements, including
+            # peer disagreement and a locally mixed full/sharded record history.
+            runtime.boundary_modes["one"] = 2 if rank else 1
+            with pytest.raises(ValueError, match="TP boundary loss ownership"):
+                runtime.reduce_statistics(statistics, list(statistics))
+            runtime.boundary_modes["one"] = 3
+            with pytest.raises(ValueError, match="TP boundary loss ownership"):
+                runtime.reduce_statistics(statistics, list(statistics))
+        elif path == "window":
+            saved = runner._window(iter([batch]))[0]
+            torch.testing.assert_close(saved, batch, rtol=0, atol=0)
+            assert saved.untyped_storage().data_ptr() != batch.untyped_storage().data_ptr()
+            assert not objects
+            # Equal sample totals with different microbatch schedules still refuse.
+            batches = [batch] if rank == 0 else [batch[:1], batch[1:]]
+            config.micro_batch_size = 2
+            with pytest.raises(ValueError, match="unequal microbatch schedules"):
+                runner._window(iter(batches))
+            assert not objects
+        else:
+            validated = list(runner._validation_batches([batch]))
+            assert len(validated) == 1 and validated[0] is batch
+            assert not objects
+            with pytest.raises(ValueError, match="unequal validation schedules"):
+                list(runner._validation_batches([batch] if rank == 0 else []))
+            assert not objects
+
+            def broken_reader():
+                if rank:
+                    raise OSError("held-out read failed")
+                yield batch
+
+            with pytest.raises(ValueError, match="held-out read failed"):
+                list(runner._validation_batches(broken_reader()))
+            assert objects  # Message exchange is reserved for actual reader failures.
+
+
+@pytest.mark.parametrize("path", ["boundaries", "window", "validation"])
+@pytest.mark.timeout(180)
+def test_measurement_metadata_uses_batched_integer_collectives(bypass_cpu_workers, path):
+    bypass_cpu_workers.run(_measurement_metadata_worker, path)
+
+
+def _replicated_field_worker(rank, size, expert, full_boundary=False):
+    torch.manual_seed(701)
+    inputs = [torch.randn(1, 3, 256) * scale for scale in (0.5, 2.0)]
+    if full_boundary:
+        inputs = [inputs[0]] * size  # Full-loss TP boundaries consume identical samples.
+    teacher = torch.nn.Linear(256, 16, bias=False)
+    student = mtq.quantize(
+        copy.deepcopy(teacher),
+        {
+            "quant_cfg": [
+                {"quantizer_name": "*", "enable": False},
+                {
+                    "quantizer_name": "*weight_quantizer",
+                    "cfg": {"num_bits": "iq2_s", "backend": "ggml"},
+                },
+            ],
+            "algorithm": "max",
+        },
+        lambda model: model(inputs[0]),
+    )
+    reference = copy.deepcopy(student)
+    if expert:
+        student._is_expert_parallel = True
+    mesh = _runtime_mesh("tp")
+    context = BypassMeshContext(
+        device_mesh=mesh, tensor_mesh=mesh, expert_replica_mesh=mesh if expert else None
+    )
+    runtime = DistributedBypassRuntime(context, mtd.BypassConfig(global_batch_size=1))
+    runtime.student = student
+    policy, expected_policy = IQRepairPolicy(), IQRepairPolicy()
+    try:
+        fields, expected_fields = policy.prepare(student), expected_policy.prepare(reference)
+        if full_boundary:
+            # Explicit False declares native partial VJPs, not unknown full-loss replicas.
+            runtime.layouts = {
+                id(binding.quantizer): dict.fromkeys(dict(state.named_parameters()), False)
+                for binding, state, _, _ in policy.adapters
+            }
+        runtime.register(student, policy)
+        runtime.validate_gradient_schedules({"mlp": fields})
+        # Native partial VJPs must sum even when the boundary target is a full replica.
+        target = teacher(inputs[rank]).detach()
+        if not full_boundary:
+            target = DTensor.from_local(target, mesh, [Shard(-1)])
+        runtime.record(BypassUnit("mlp", "", ""), CaptureRecord((), {}, target))
+
+        def contribution(model, x, owner):
+            prediction, target = model(x), teacher(x).detach()
+            if full_boundary:
+                prediction = prediction.chunk(size, dim=-1)[owner]
+                target = target.chunk(size, dim=-1)[owner]
+            return F.mse_loss(prediction, target, reduction="sum")
+
+        sum(contribution(reference, x, owner) for owner, x in enumerate(inputs)).backward()
+        contribution(student, inputs[rank], rank).backward()
+        # Each rank contributes a different real native-field VJP.
+        assert any(not torch.allclose(p.grad, q.grad) for p, q in zip(fields, expected_fields))
+        runtime.reduce_gradients(fields)
+        for actual, expected in zip(fields, expected_fields, strict=True):
+            torch.testing.assert_close(actual.grad, expected.grad, rtol=2e-5, atol=1e-8)
+        expected_norm = torch.nn.utils.clip_grad_norm_(expected_fields, 1e-4)
+        actual_norm = runtime.clip_gradients(fields, 1e-4)
+        torch.testing.assert_close(actual_norm, expected_norm)
+        for actual, expected in zip(fields, expected_fields, strict=True):
+            torch.testing.assert_close(actual.grad, expected.grad, rtol=2e-5, atol=1e-10)
+        for masters, active in ((fields, policy), (expected_fields, expected_policy)):
+            Lion(masters, lr=1e-3).step()
+            active.project_()
+            active.finalize_()
+        for name, expected in reference.state_dict().items():
+            torch.testing.assert_close(student.state_dict()[name], expected, rtol=0, atol=0)
+    finally:
+        policy.close()
+        expected_policy.close()
+
+
+@pytest.mark.parametrize(
+    ("expert", "full_boundary"),
+    [(False, False), (True, False), (False, True)],
+    ids=["dense-partial", "expert-partial", "explicit-false-full-boundary"],
+)
+@pytest.mark.timeout(180)
+def test_replicated_native_fields_reduce_once_and_match_reference(
+    bypass_cpu_workers, expert, full_boundary
+):
+    bypass_cpu_workers.run(_replicated_field_worker, expert, full_boundary)
+
+
+class _TPBoundary(torch.nn.Module):
+    def __init__(self, mixed):
+        super().__init__()
+        self.dense = torch.nn.Linear(256, 16, bias=False)
+        self.parallel = torch.nn.Linear(256, 16, bias=False) if mixed else None
+        self.mesh, self.layout = None, "full"
+
+    def forward(self, inputs):
+        output = self.dense(inputs)
+        if self.parallel is not None:
+            partial = self.parallel(inputs)
+            output = output + (partial.full_tensor() if isinstance(partial, DTensor) else partial)
+        if self.mesh is not None and self.layout in (
+            "replicate",
+            "shard",
+            "sequence_shard",
+            "partial",
+        ):
+            placement = Replicate()
+            if self.layout in ("shard", "sequence_shard"):
+                dimension = -1 if self.layout == "shard" else 1
+                output = output.chunk(self.mesh.size(), dim=dimension)[self.mesh.get_local_rank()]
+                placement = Shard(dimension)
+            elif self.layout == "partial":
+                output = output / self.mesh.size()
+                placement = Partial()
+            output = DTensor.from_local(output, self.mesh, [placement])
+        return output
+
+
+class _TPModel(torch.nn.Module):
+    def __init__(self, mixed):
+        super().__init__()
+        self.mlp = _TPBoundary(mixed)
+
+    def forward(self, hidden_states):
+        return self.mlp(hidden_states)
+
+
+def _public_tp_loss_worker(rank, size, layout, max_norm):
+    torch.manual_seed(704)
+    cross_data = layout == "dp_tp"
+    unsupported = layout in (
+        "sequence_shard",
+        "partial",
+        "asymmetric_sequence_shard",
+        "asymmetric_partial",
+    )
+    teacher = _TPModel(layout == "mixed" or unsupported)
+    batch = torch.randn(2 if cross_data else 1, 4, 256)
+    student = mtq.quantize(
+        copy.deepcopy(teacher),
+        {
+            "quant_cfg": [
+                {"quantizer_name": "*", "enable": False},
+                {
+                    "quantizer_name": "*weight_quantizer",
+                    "cfg": {"num_bits": "iq2_s", "backend": "ggml"},
+                },
+            ],
+            "algorithm": "max",
+        },
+        lambda model: model(batch),
+    )
+    reference = copy.deepcopy(student)
+    config = {
+        "num_steps": 1,
+        "global_batch_size": batch.shape[0],
+        "micro_batch_size": 1,
+        "sequence_length": 4,
+        "max_grad_norm": max_norm,
+        "warmup_fraction": 0,
+        "scheduler": "constant",
+    }
+    mesh = _data_tensor_mesh() if cross_data else _runtime_mesh("tp")
+    tensor_mesh = mesh["tp"] if cross_data else mesh
+    data = (
+        {"hidden_states": batch, "valid_mask": torch.tensor([[True] * 4, [False] * 4])}
+        if cross_data
+        else batch
+    )
+    observations = []
+    original = DistributedBypassRuntime.clip_gradients
+
+    def observe(runtime, fields, bound):
+        before = [p.grad.detach().clone() for p in fields]
+        norm = original(runtime, fields, bound)
+        observations.append(
+            (
+                before,
+                norm.detach().clone(),
+                [p.grad.detach().clone() for p in fields],
+                [id(p) in runtime.tp_parameters for p in fields],
+            )
+        )
+        return norm
+
+    DistributedBypassRuntime.clip_gradients = observe
+    try:
+        mtd.bypass(
+            reference, copy.deepcopy(teacher), [data], config, device_mesh=_singleton_mesh(rank)
+        )
+        for model in (student, teacher):
+            model.mlp.mesh, model.mlp.layout = tensor_mesh, layout
+            if cross_data:
+                model.mlp.layout = "shard" if mesh["dp"].get_local_rank() else "full"
+            if layout == "disagree":
+                model.mlp.layout = "shard" if rank else "full"
+            if unsupported:
+                model.mlp.layout = layout.removeprefix("asymmetric_")
+                if layout.startswith("asymmetric_") and rank == 0:
+                    model.mlp.layout = "full"
+            if layout == "mixed" or unsupported:
+                parallelize_module(
+                    model.mlp.parallel, mesh, ColwiseParallel(use_local_output=False)
+                )
+        if unsupported:
+            before = {
+                name: (value.to_local() if isinstance(value, DTensor) else value).clone()
+                for name, value in student.state_dict().items()
+            }
+            with (
+                bounded_collectives(10),
+                pytest.raises(ValueError, match="Unsupported TP boundary target placement"),
+            ):
+                mtd.bypass(student, teacher, [data], config, device_mesh=mesh)
+            for name, value in student.state_dict().items():
+                local = value.to_local() if isinstance(value, DTensor) else value
+                assert local.dtype == before[name].dtype
+                torch.testing.assert_close(local, before[name], rtol=0, atol=0)
+            assert not any("_local_repair_state" in name for name in student.state_dict())
+            return
+        if layout == "disagree":
+            before = copy.deepcopy(student.state_dict())
+            with pytest.raises(ValueError, match="TP boundary loss ownership"):
+                mtd.bypass(student, teacher, [data], config, device_mesh=mesh)
+            for name, value in student.state_dict().items():
+                torch.testing.assert_close(value, before[name], rtol=0, atol=0)
+            return
+        if cross_data:
+            lane = mesh["dp"].get_local_rank()
+            data = {name: value[lane : lane + 1] for name, value in data.items()}
+        mtd.bypass(student, teacher, [data], config, device_mesh=mesh)
+    finally:
+        DistributedBypassRuntime.clip_gradients = original
+    expected, actual = observations
+    assert expected[1] > 0
+    for index in (0, 2):
+        for value, target, sharded in zip(actual[index], expected[index], actual[3], strict=True):
+            if sharded:
+                target = target.chunk(size, dim=0)[rank]
+            # Mixed FP32 matmul/VJP ordering uses a field-scale cancellation budget.
+            # Recompute after clipping; final native fields still require exact equality.
+            atol = max(1e-10, 2e-5 * target.abs().amax().item()) if layout == "mixed" else 1e-10
+            torch.testing.assert_close(value, target, rtol=2e-5, atol=atol)
+    torch.testing.assert_close(actual[1], expected[1], rtol=2e-5, atol=1e-10)
+    if max_norm < expected[1]:
+        assert any(not torch.equal(a, b) for a, b in zip(actual[0], actual[2], strict=True))
+    for name, target in reference.state_dict().items():
+        value = student.state_dict()[name]
+        value = value.full_tensor() if isinstance(value, DTensor) else value
+        if value.shape != target.shape:
+            target = target.chunk(size, dim=0)[rank]
+        assert value.dtype == target.dtype, name
+        torch.testing.assert_close(value.to(device=target.device), target, rtol=0, atol=0)
+
+
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize("layout", ["full", "replicate", "shard", "mixed"])
+@pytest.mark.parametrize("max_norm", [1e8, 1e-4])
+def test_public_tp_bypass_counts_each_boundary_loss_once(bypass_cpu_workers, layout, max_norm):
+    bypass_cpu_workers.run(_public_tp_loss_worker, layout, max_norm)
+
+
+@pytest.mark.timeout(180)
+def test_public_tp_boundary_ownership_disagreement_refuses_without_update(bypass_cpu_workers):
+    bypass_cpu_workers.run(_public_tp_loss_worker, "disagree", 1e8)
+
+
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize(
+    "layout", ["sequence_shard", "partial", "asymmetric_sequence_shard", "asymmetric_partial"]
+)
+def test_public_tp_unsupported_target_placement_refuses_without_update(bypass_cpu_workers, layout):
+    timeout = bypass_cpu_workers.job_timeout
+    try:
+        bypass_cpu_workers.job_timeout = 60
+        bypass_cpu_workers.run(_public_tp_loss_worker, layout, 1e8)
+    finally:
+        bypass_cpu_workers.job_timeout = timeout
+
+
+def _plain_tp_owner_worker(rank, size, layout):
+    torch.manual_seed(718)
+    teacher = torch.nn.Sequential(OrderedDict([("mlp", torch.nn.Linear(256, 16, bias=False))]))
+    if layout == "equal_slice":
+        with torch.no_grad():
+            teacher.mlp.weight[8:].copy_(teacher.mlp.weight[:8])
+    batch = torch.randn(1, 4, 256)
+    student = mtq.quantize(
+        copy.deepcopy(teacher),
+        {
+            "quant_cfg": [
+                {"quantizer_name": "*", "enable": False},
+                {
+                    "quantizer_name": "*weight_quantizer",
+                    "cfg": {"num_bits": "iq2_s", "backend": "ggml"},
+                },
+            ],
+            "algorithm": "max",
+        },
+        lambda model: model(batch),
+    )
+    mesh = _runtime_mesh("tp")
+    for model in (student, teacher):
+        parallelize_module(
+            model.mlp,
+            mesh,
+            ColwiseParallel(
+                output_layouts=Replicate() if layout == "local_full" else Shard(-1),
+                use_local_output=not (layout == "asymmetric" and rank == 0),
+            ),
+        )
+    if layout == "equal_slice":
+        actual = teacher(batch)
+        peers = [torch.empty_like(actual) for _ in range(size)]
+        dist.all_gather(peers, actual, group=mesh.get_group())
+        assert all(torch.equal(actual, peer) for peer in peers)
+    before = {
+        name: (value.to_local() if isinstance(value, DTensor) else value).clone()
+        for name, value in student.state_dict().items()
+    }
+    replays = []
+    handle = student.mlp.register_forward_pre_hook(lambda *args: replays.append(True))
+    try:
+        with (
+            bounded_collectives(10),
+            pytest.raises(
+                ValueError, match="Plain TP boundary output from a directly distributed owner"
+            ),
+        ):
+            mtd.bypass(
+                student,
+                teacher,
+                [batch],
+                {"num_steps": 1, "global_batch_size": 1, "sequence_length": 4},
+                device_mesh=mesh,
+            )
+    finally:
+        handle.remove()
+    assert not replays, "Ambiguous plain output must refuse before native peer replay"
+    for name, value in student.state_dict().items():
+        local = value.to_local() if isinstance(value, DTensor) else value
+        assert local.dtype == before[name].dtype
+        torch.testing.assert_close(local, before[name], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("layout", ["local_slice", "equal_slice", "local_full", "asymmetric"])
+@pytest.mark.timeout(180)
+def test_plain_tp_native_owner_refuses_erased_output(bypass_cpu_workers, layout):
+    timeout = bypass_cpu_workers.job_timeout
+    try:
+        bypass_cpu_workers.job_timeout = 60
+        bypass_cpu_workers.run(_plain_tp_owner_worker, layout)
+    finally:
+        bypass_cpu_workers.job_timeout = timeout
+
+
+def _hf_plain_projection_worker(rank, size, style):
+    # The native HF runtime is optional; this worker executes its real resolved plan.
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    from modelopt.torch.distill.plugins.transformers import TransformersBypassAdapter
+
+    torch.manual_seed(719)
+    teacher = LlamaForCausalLM(
+        LlamaConfig(
+            vocab_size=32,
+            hidden_size=256,
+            intermediate_size=512,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            use_cache=False,
+        )
+    ).eval()
+    teacher.config._attn_implementation = "eager"
+    batch = {"input_ids": torch.tensor([[1, 2, 3, 4]])}
+    path = "model.layers.0.mlp.gate_proj"
+    student = mtq.quantize(
+        copy.deepcopy(teacher),
+        {
+            "quant_cfg": [
+                {"quantizer_name": "*", "enable": False},
+                {
+                    "quantizer_name": path + ".weight_quantizer",
+                    "cfg": {"num_bits": "iq2_s", "backend": "ggml"},
+                },
+            ],
+            "algorithm": "max",
+        },
+        lambda model: model(**batch),
+    )
+    reference = copy.deepcopy(student)
+    config = {
+        "num_steps": 1,
+        "global_batch_size": 1,
+        "sequence_length": 4,
+        "modules": [path],
+        "max_grad_norm": 1e-5,
+        "scheduler": "constant",
+        "warmup_fraction": 0,
+    }
+    observations = []
+    original_clip = DistributedBypassRuntime.clip_gradients
+
+    def observe(runtime, fields, bound):
+        before = [p.grad.detach().clone() for p in fields]
+        norm = original_clip(runtime, fields, bound)
+        observations.append(
+            (before, norm.detach().clone(), [p.grad.detach().clone() for p in fields])
+        )
+        return norm
+
+    counts = []
+    original_statistics = DistributedBypassRuntime.reduce_statistics
+
+    def count_statistics(runtime, statistics, names):
+        result = original_statistics(runtime, statistics, names)
+        if runtime.context.tensor_mesh is not None and runtime.context.tensor_mesh.size() > 1:
+            counts.append(result[path][1].item())
+        return result
+
+    mesh = _runtime_mesh("tp")
+    adapter = TransformersBypassAdapter(mesh)
+    with (
+        patch.object(DistributedBypassRuntime, "clip_gradients", observe),
+        patch.object(DistributedBypassRuntime, "reduce_statistics", count_statistics),
+    ):
+        mtd.bypass(
+            reference, copy.deepcopy(teacher), [batch], config, device_mesh=_singleton_mesh(rank)
+        )
+        for model in (student, teacher):
+            plan = dict(model.tp_plan)
+            native_style = "colwise" if style == "conflict" else style
+            if style == "colwise_rep":
+                plan.update(
+                    {
+                        "model.layers.*.mlp.up_proj": "colwise_rep",
+                        "model.layers.*.mlp.down_proj": "rowwise_split_input",
+                    }
+                )
+            if style == "local_params":
+                # Keep a valid full MLP while the exact selected output style is unknown.
+                plan.update(
+                    {
+                        "model.layers.*.mlp." + name: "replicate"
+                        for name in ("gate_proj", "up_proj", "down_proj")
+                    }
+                )
+            plan[path.replace(".0.", ".*.")] = native_style
+            model._tp_plan = plan
+            expanded = model._expand_parallel_plan(plan)
+            assert expanded[path] == expanded[path + ".weight"] == native_style
+            print("HF exact plan", rank, style, path, expanded[path], flush=True)
+            adapter.parallelize(model)
+            # Fresh public adapters must consume applied facts, not these edited rules.
+            model._tp_plan = {"model.layers.*.mlp.gate_proj": "local_params"}
+        if style == "conflict":
+            teacher.get_submodule(path).register_forward_hook(
+                lambda module, args, output: DTensor.from_local(output, mesh, [Replicate()])
+            )
+        if style in ("local_params", "conflict"):
+            before = {
+                name: (value.to_local() if isinstance(value, DTensor) else value).clone()
+                for name, value in student.state_dict().items()
+            }
+            diagnostic = (
+                "Unsupported native TP boundary output style"
+                if style == "local_params"
+                else "TP boundary output declaration conflicts with target ownership"
+            )
+            with bounded_collectives(10), pytest.raises(ValueError, match=diagnostic):
+                mtd.bypass(student, teacher, [batch], config, device_mesh=mesh)
+            for name, value in student.state_dict().items():
+                local = value.to_local() if isinstance(value, DTensor) else value
+                torch.testing.assert_close(local, before[name], rtol=0, atol=0)
+            return
+        boundary = teacher.get_submodule(path)
+        outputs = []
+        handle = boundary.register_forward_hook(
+            lambda module, args, output: outputs.append(tuple(output.shape))
+        )
+        try:
+            mtd.bypass(student, teacher, [batch], config, device_mesh=mesh)
+        finally:
+            handle.remove()
+        width = 512 // size if style == "colwise" else 512
+        assert outputs and all(shape == (1, 4, width) for shape in outputs), outputs
+        assert counts == [4 * 512], counts
+        print("HF boundary output/count", rank, style, outputs, counts, flush=True)
+    expected, actual = observations
+    for index in (0, 2):
+        for value, target in zip(actual[index], expected[index], strict=True):
+            target = target.chunk(size, dim=0)[rank] if target.shape != value.shape else target
+            torch.testing.assert_close(value, target, rtol=2e-4, atol=1e-9)
+    torch.testing.assert_close(actual[1], expected[1], rtol=2e-4, atol=1e-9)
+    for name, target in reference.state_dict().items():
+        value = student.state_dict()[name]
+        value = value.full_tensor() if isinstance(value, DTensor) else value
+        if value.shape != target.shape:
+            target = target.chunk(size, dim=0)[rank]
+        assert value.dtype == target.dtype, name
+        torch.testing.assert_close(value, target, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("style", ["colwise", "colwise_rep", "local_params", "conflict"])
+@pytest.mark.timeout(180)
+def test_plain_tp_native_hf_projection_matches_reference(bypass_cpu_workers, style):
+    pytest.importorskip("transformers", minversion="5.23")
+    timeout = bypass_cpu_workers.job_timeout
+    try:
+        bypass_cpu_workers.job_timeout = 90
+        bypass_cpu_workers.run(_hf_plain_projection_worker, style)
+    finally:
+        bypass_cpu_workers.job_timeout = timeout
+
+
+@pytest.fixture
+def data_tensor_cpu_workers(_dist_pools):
+    pool = get_live_pool(
+        _dist_pools,
+        ("bypass_cpu", 4),
+        lambda: DistributedWorkerPool(
+            world_size=4, backend="gloo", teardown_fn=default_worker_teardown, ready_timeout=180
+        ),
+    )
+    pool.job_timeout = 120
+    return pool
+
+
+@pytest.mark.timeout(180)
+def test_public_dp_tp_bypass_with_empty_partitioned_lane(data_tensor_cpu_workers):
+    data_tensor_cpu_workers.run(_public_tp_loss_worker, "dp_tp", 1e-4)
+
+
+def _functional_child_worker(rank, size, route):
+    native = route != "generic"
+    # Optional Transformers integration must not gate the generic Torch workers.
+    from modelopt.torch.distill.plugins.transformers.functional_fsdp import (
+        install_functional_fsdp_calls,
+    )
+
+    class FunctionalParent(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv1d = torch.nn.Conv1d(4, 8, 3, bias=False)
+
+        def forward(self, inputs):
+            return F.conv1d(inputs, self.conv1d.weight)
+
+    torch.manual_seed(702)
+    mesh = _runtime_mesh("fsdp")
+    if native:
+        from _test_utils.transformers_families import build_model, cases
+        from transformers.distributed.configuration_utils import DistributedConfig
+        from transformers.distributed.utils import TransformersDeviceMesh
+
+        from modelopt.torch.distill.plugins.transformers import TransformersBypassAdapter
+
+        local = _singleton_mesh(rank).get_group()
+        groups = [local, mesh.get_group(), local]
+        ranks = torch.arange(size).reshape(1, size, 1)
+        manager = TransformersDeviceMesh(
+            DeviceMesh.from_group(groups, "cpu", ranks, mesh_dim_names=("pp", "fsdp", "tp")),
+            DeviceMesh.from_group(groups, "cpu", ranks, mesh_dim_names=("pp", "efsdp", "ep")),
+        )
+        model = build_model(cases(["qwen3_next"])[0], "cpu").eval()
+        decoder = next(block for block in model.model.layers if hasattr(block, "linear_attn"))
+        parent = decoder.linear_attn
+        path = next(name for name, module in model.named_modules() if module is parent.conv1d)
+        config = DistributedConfig(
+            fsdp_size=size,
+            **(
+                {"fsdp_plan": {"model.layers.*.linear_attn.conv1d": "free_full_weight"}}
+                if route == "native-adopted"
+                else {}
+            ),
+        )
+        model.config.distributed_config = config
+        plan = model._resolve_parallel_plans(config)[2]
+        reference = copy.deepcopy(parent)
+        original_forward = parent.__dict__.get("forward")
+        inputs = torch.randn(1, 4, 256, dtype=next(reference.parameters()).dtype)
+        adapter = TransformersBypassAdapter(manager)
+        if route == "native-adopted":
+            assert plan[path] == "free_full_weight"
+            # HF places the model; no ModelOpt saved placement exists before fresh adoption.
+            model.maybe_distribute_model(model, config, manager)
+            assert not hasattr(model, "_modelopt_bypass_placement")
+            assert parent.__dict__.get("forward") is original_forward
+            adapter.adopt(model)
+        else:
+            assert path not in plan
+            adapter.parallelize(model)
+        retained = adapter.context.parallel_metadata[id(model)]["plans"]["fsdp"]
+        assert tuple(retained.items()) == tuple(plan.items())
+        outer_group = fully_shard.state(decoder)._fsdp_param_group
+        if route == "native-default":
+            assert not isinstance(parent.conv1d, torch.distributed.fsdp.FSDPModule)
+            assert parent.__dict__.get("forward") is original_forward
+            assert any(p._module_info.module is parent.conv1d for p in outer_group.fsdp_params)
+        else:
+            child_group = fully_shard.state(parent.conv1d)._fsdp_param_group
+            assert child_group is not outer_group
+            assert {id(p.sharded_param) for p in child_group.fsdp_params}.isdisjoint(
+                id(p.sharded_param) for p in outer_group.fsdp_params
+            )
+    else:
+        model = torch.nn.Module()
+        model.config = SimpleNamespace(model_type="qwen3_next")
+        model.model = torch.nn.Module()
+        block = torch.nn.Module()
+        block.linear_attn = FunctionalParent()
+        model.model.layers = torch.nn.ModuleList([block])
+        parent = block.linear_attn
+        reference = copy.deepcopy(parent)
+        inputs = torch.randn(2, 4, 6)
+        fully_shard(parent.conv1d, mesh=mesh, reshard_after_forward=True)
+    if not native:
+        from modelopt.torch.distill.plugins.transformers import TransformersBypassAdapter
+
+        adapter = TransformersBypassAdapter(mesh)
+        adapter.parallelize(model)
+        adapter.adopt(model)
+        with (
+            patch.object(F, "conv1d", side_effect=RuntimeError("parent failed")),
+            pytest.raises(RuntimeError, match="parent failed"),
+        ):
+            parent(inputs)
+        assert isinstance(parent.conv1d.weight, DTensor)
+    expected_shape = tuple(reference.conv1d.weight.shape)
+    if route == "native-adopted":
+        assert parent.__dict__.get("forward") is not original_forward
+    else:
+        install_functional_fsdp_calls(model)
+    forward = parent.forward
+    install_functional_fsdp_calls(model)
+    if route == "native-default":
+        assert parent.__dict__.get("forward") is original_forward
+    else:
+        assert parent.forward is forward
+    reads = []
+    if native:
+        native_module = import_module(type(reference).__module__)
+        conv = unwrap(native_module.causal_conv1d_fn)
+
+        def checked_conv(inputs, weight, *args, **kwargs):
+            assert tuple(weight.shape) == (expected_shape[0], expected_shape[2])
+            torch.testing.assert_close(weight, reference.conv1d.weight.squeeze(1), rtol=0, atol=0)
+            reads.append(tuple(weight.shape))
+            return conv(inputs, weight, *args, **kwargs)
+
+    with ExitStack() as stack, bounded_collectives(10), torch.no_grad():
+        if native:
+            # CPU ownership/lifecycle needs native CPU math, independent of installed CUDA kernels.
+            for name in (
+                "causal_conv1d_fn",
+                "causal_conv1d_update",
+                "torch_chunk_gated_delta_rule",
+                "torch_recurrent_gated_delta_rule",
+            ):
+                stack.enter_context(
+                    patch.object(native_module, name, unwrap(getattr(native_module, name)))
+                )
+        for _ in range(2):
+            expected = reference(inputs)
+            if native:
+                # Native parent weights belong to the decoder; enter its actual FSDP forward.
+                with (
+                    patch.object(decoder, "forward", lambda value: parent(value)),
+                    patch.object(native_module, "causal_conv1d_fn", checked_conv),
+                ):
+                    actual = decoder(inputs)
+            else:
+                actual = parent(inputs)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            weight = parent.conv1d.weight
+            assert isinstance(weight, DTensor) and weight.placements == (Shard(0),)
+            assert tuple(weight.to_local().shape) == (
+                expected_shape[0] // size,
+                *expected_shape[1:],
+            )
+    if native:
+        assert len(reads) == 2
+    if route != "native-default":
+        parent.conv1d = fully_shard(copy.deepcopy(reference.conv1d), mesh=mesh)
+        with pytest.raises(ValueError):
+            install_functional_fsdp_calls(model)
+
+
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize("route", ["generic", "native-default", "native-adopted"])
+def test_functional_fsdp_child_gathers_weight_and_reshards(bypass_cpu_workers, route):
+    pytest.importorskip("transformers", minversion="5.23")
+    timeout = bypass_cpu_workers.job_timeout
+    try:
+        bypass_cpu_workers.job_timeout = 120
+        bypass_cpu_workers.run(_functional_child_worker, route)
+    finally:
+        bypass_cpu_workers.job_timeout = timeout
+
+
+class _DocumentTeacher(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.config = SimpleNamespace(
+            model_type="bypass_document_test", _attn_implementation="sdpa"
+        )
+        self.mlp = torch.nn.Linear(256, 16, bias=False)
+        self.group = None
+        self.seen = []
+
+    def forward(self, input_ids, position_ids=None, attention_mask=None, **kwargs):
+        if self.group is not None:
+            dist.all_reduce(torch.zeros(1), group=self.group)
+        self.seen.append((input_ids.shape[-1], attention_mask is None))
+        hidden = F.one_hot(input_ids, 256).float().cumsum(1)
+        return self.mlp(hidden)
+
+
+def _unequal_documents_worker(rank, size, padding_failure=False):
+    # Optional Transformers integration must not gate the generic Torch workers.
+    from modelopt.torch.distill.plugins.transformers import TransformersBypassAdapter
+
+    torch.manual_seed(703)
+    teacher = _DocumentTeacher()
+    tokens = torch.tensor([[1, 3, 5, 7], [9, 11, 13, 15]])
+    docs = torch.tensor([[1, 1, 2, 2], [1, 1, 1, 1]])
+    batch = {
+        "input_ids": tokens,
+        "_packed_seq_ids": docs,
+        "attention_mask": torch.ones(2, 1, 4, 4, dtype=torch.bool).tril_(),
+    }
+    student = mtq.quantize(
+        copy.deepcopy(teacher),
+        {
+            "quant_cfg": [
+                {"quantizer_name": "*", "enable": False},
+                {
+                    "quantizer_name": "*weight_quantizer",
+                    "cfg": {"num_bits": "iq2_s", "backend": "ggml"},
+                },
+            ],
+            "algorithm": "max",
+        },
+        lambda model: model(tokens),
+    )
+    reference = copy.deepcopy(student)
+    units = [BypassUnit("mlp", "mlp", "mlp")]
+    config = mtd.BypassConfig(
+        num_steps=1,
+        global_batch_size=2,
+        sequence_length=4,
+        max_grad_norm=1e-5,
+        warmup_fraction=0,
+        scheduler="constant",
+    )
+    expected_adapter = TransformersBypassAdapter()
+    expected_adapter.student = reference
+    records = []
+    expected_adapter.teacher_microbatch(
+        teacher, units, batch, lambda unit, record: records.append(record)
+    )
+    expected_statistics = [torch.zeros(()), torch.zeros((), dtype=torch.long)]
+    for record in records:
+        error, count = mse_statistics(
+            expected_adapter.replay(reference.mlp, record), record.target, record.valid_mask
+        )
+        expected_statistics[0] += error.detach()
+        expected_statistics[1] += count
+    assert expected_statistics[1] == 8 * 16
+    expected_gradients = []
+    original_step = Lion.step
+
+    def observed_step(optimizer, closure=None):
+        expected_gradients.append(
+            [p.grad.clone() for group in optimizer.param_groups for p in group["params"]]
+        )
+        return original_step(optimizer, closure)
+
+    def run(model, target, adapter, data, runtime=None):
+        plan = plan_iq_repair([model.mlp], root_model=model)
+        runner = _BypassRunner(model, target, units, plan, config, adapter, runtime)
+        # Observe the actual training statistics without substituting runtime math.
+        original = runner._update
+
+        def update(statistics, step):
+            for actual, expected in zip(statistics["mlp"], expected_statistics, strict=True):
+                torch.testing.assert_close(actual, expected)
+            return original(statistics, step)
+
+        runner._update = update
+        runner.run([data])
+
+    Lion.step = observed_step
+    try:
+        run(reference, copy.deepcopy(teacher), expected_adapter, batch)
+        mesh = _runtime_mesh("dp")
+        adapter = TransformersBypassAdapter()
+        adapter.student = student
+        adapter.context = torch_mesh_context(mesh)
+        teacher.group = mesh.get_group()
+        teacher.seen.clear()
+        runtime = DistributedBypassRuntime(adapter.context, config)
+        local = {key: value[rank : rank + 1] for key, value in batch.items()}
+        if padding_failure == "head_setup":
+
+            def embeddings():
+                if rank == 1:
+                    raise OSError("output-head setup failure")
+
+            with (
+                bounded_collectives(10),
+                # A real output head is needed for shared-embedding inspection.
+                patch.object(teacher, "get_output_embeddings", lambda: teacher.mlp, create=True),
+                patch.object(teacher, "get_input_embeddings", embeddings, create=True),
+                pytest.raises(ValueError, match="output-head setup failure") as refusal,
+            ):
+                adapter.teacher_microbatch(teacher, units, local, lambda *_: None)
+            errors = [None] * size
+            dist.all_gather_object(errors, str(refusal.value), group=mesh.get_group())
+            assert len(set(errors)) == 1 and not teacher.seen
+            return
+        if padding_failure:
+            from modelopt.torch.distill.plugins.transformers import bypass as hf_bypass
+
+            pad_document = hf_bypass.empty_document_batch
+
+            def fail_padding(document):
+                if rank == 1:
+                    raise torch.OutOfMemoryError("Simulated padded document allocation failure")
+                return pad_document(document)
+
+            with (
+                bounded_collectives(10),
+                patch.object(hf_bypass, "empty_document_batch", fail_padding),
+                pytest.raises(ValueError, match="padded document allocation") as refusal,
+            ):
+                adapter.teacher_microbatch(teacher, units, local, lambda *_: None)
+            errors = [None] * size
+            dist.all_gather_object(errors, str(refusal.value), group=mesh.get_group())
+            assert len(set(errors)) == 1 and len(teacher.seen) == 1
+            return
+        objects = []
+        original_gather = dist.all_gather_object
+
+        def observed_gather(*args, **kwargs):
+            objects.append(args[1])
+            return original_gather(*args, **kwargs)
+
+        dist.all_gather_object = observed_gather
+        try:
+            with bounded_collectives(10):
+                adapter.teacher_microbatch(teacher, units, local, lambda *_: None)
+                assert not objects
+                invalid = {**local, "_packed_seq_ids": -local["_packed_seq_ids"]} if rank else local
+                with pytest.raises(ValueError) as refusal:
+                    adapter.teacher_microbatch(teacher, units, invalid, lambda *_: None)
+                assert "nonnegative" in str(refusal.value)
+                assert len(objects) == 1
+        finally:
+            dist.all_gather_object = original_gather
+        teacher.seen.clear()
+        with bounded_collectives(10):
+            run(student, teacher, adapter, local, runtime)
+    finally:
+        Lion.step = original_step
+    for actual, expected in zip(expected_gradients[1], expected_gradients[0], strict=True):
+        torch.testing.assert_close(actual, expected, rtol=2e-5, atol=1e-10)
+    # Rank 1 reuses its real document with no valid loss targets.
+    assert teacher.seen == ([(2, False), (2, False)] if rank == 0 else [(4, False), (4, False)])
+    for name, expected in reference.state_dict().items():
+        torch.testing.assert_close(student.state_dict()[name], expected, rtol=0, atol=0)
+
+
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize("padding_failure", [False, True, "head_setup"])
+def test_unequal_document_slots_have_zero_contribution(bypass_cpu_workers, padding_failure):
+    pytest.importorskip("transformers", minversion="5.23")
+    bypass_cpu_workers.run(_unequal_documents_worker, padding_failure)
+
+
+def _asymmetric_gradient_schedule_worker(rank, size, mismatch):
+
+    mesh = init_device_mesh("cpu", (size,), mesh_dim_names=("dp",))
+    runtime = DistributedBypassRuntime(
+        BypassMeshContext(device_mesh=mesh, data_mesh=mesh, data_context_mesh=mesh),
+        mtd.BypassConfig(global_batch_size=size),
+    )
+    parameter = torch.nn.Parameter(torch.ones(2 if rank == 0 or mismatch != "shape" else 3))
+    runtime.parameter_names = {id(parameter): "mlp.weight_quantizer.global_delta"}
+    runtime.parameter_meshes[id(parameter)] = [mesh]
+    fields = [] if mismatch == "missing-group" and rank else [parameter]
+    with pytest.raises(ValueError, match=r"gradient.*schedule"):
+        runtime.validate_gradient_schedules({"mlp": fields})
+
+
+@pytest.mark.parametrize("mismatch", ["missing-group", "shape"])
+def test_gradient_schedule_asymmetry_is_refused_before_reductions(bypass_cpu_workers, mismatch):
+    bypass_cpu_workers.run(_asymmetric_gradient_schedule_worker, mismatch)
+
+
+def _unique_batch_worker(rank, size, axis, unequal):
+
+    torch.manual_seed(67)
+    teacher = torch.nn.Sequential(
+        OrderedDict(
+            [
+                ("mlp", torch.nn.Linear(256, 256, bias=False)),
+                ("activation", torch.nn.SiLU()),
+                ("moe", torch.nn.Linear(256, 256, bias=False)),
+            ]
+        )
+    )
+    batch_size = 2 if axis == "fsdp" else 1
+    batches = [torch.randn(batch_size, 4, 256) for _ in range(4)]
+    student = mtq.quantize(
+        copy.deepcopy(teacher),
+        {
+            "quant_cfg": [
+                {"quantizer_name": "*", "enable": False},
+                {
+                    "quantizer_name": "*weight_quantizer",
+                    "cfg": {"num_bits": "iq2_s", "backend": "ggml"},
+                },
+            ],
+            "algorithm": "max",
+        },
+        lambda m: m(batches[0]),
+    )
+    config = {
+        "num_steps": 2,
+        "global_batch_size": 2 * batch_size,
+        "micro_batch_size": 1,
+        "sequence_length": 4,
+        "warmup_fraction": 0,
+        "scheduler": "constant",
+        "max_grad_norm": 1e-8,
+    }
+    mesh = init_device_mesh("cpu", (size,), mesh_dim_names=(axis,))
+    single = init_device_mesh("cpu", (size, 1), mesh_dim_names=("owners", "dp"))["dp"]
+    reference = copy.deepcopy(student)
+    gradients, norms = [], []
+    original_step = Lion.step
+
+    def observed_step(optimizer, closure=None):
+        values = [
+            p.grad.detach().clone() for group in optimizer.param_groups for p in group["params"]
+        ]
+        gradients.append(values)
+        norms.append(sum(g.square().sum() for g in values).sqrt())
+        return original_step(optimizer, closure)
+
+    Lion.step = observed_step
+    try:
+        mtd.bypass(reference, copy.deepcopy(teacher), batches, config, device_mesh=single)
+    finally:
+        Lion.step = original_step
+    expected_gradients = gradients[:]
+    gradients.clear()
+    if axis == "fsdp":
+        for model in (student, teacher):
+            fully_shard(model.mlp, mesh=mesh)
+            fully_shard(model.moe, mesh=mesh)
+            fully_shard(model, mesh=mesh)
+    local = batches[rank::size] if axis in ("dp", "fsdp") else batches
+    if unequal and rank == 1:
+        local = local[:1]
+    if unequal:
+        before = copy.deepcopy(student.state_dict())
+        with pytest.raises(ValueError):
+            mtd.bypass(student, teacher, local, config, device_mesh=mesh)
+        # No partially assembled global update may advance native fields.
+        if axis == "dp":
+            assert not any("_local_repair_state" in key for key in student.state_dict())
+        assert all(torch.equal(value, before[name]) for name, value in student.state_dict().items())
+        return
+    forward_sizes, handles = {}, []
+    if axis == "fsdp":
+        for name, module in (
+            ("student", student),
+            ("teacher", teacher),
+            ("mlp", student.mlp),
+            ("moe", student.moe),
+        ):
+            sizes = forward_sizes[name] = []
+            handles.append(
+                module.register_forward_pre_hook(
+                    lambda module, args, sizes=sizes: sizes.append(args[0].shape[0])
+                )
+            )
+    Lion.step = observed_step
+    try:
+        mtd.bypass(student, teacher, local, config, device_mesh=mesh)
+    finally:
+        Lion.step = original_step
+        for handle in handles:
+            handle.remove()
+    if axis == "fsdp":
+        # One bounded warmup precedes four training microbatches on each data lane.
+        assert forward_sizes == {
+            "student": [1],
+            "teacher": [1] * 5,
+            "mlp": [1] * 5,
+            "moe": [1] * 5,
+        }, forward_sizes
+    for actual, expected in zip(gradients, expected_gradients, strict=True):
+        for a, b in zip(actual, expected, strict=True):
+            torch.testing.assert_close(a, b, rtol=2e-5, atol=1e-14)
+    assert all(norm <= config["max_grad_norm"] for norm in norms)
+    for name, value in reference.state_dict().items():
+        actual = student.state_dict()[name]
+        actual = actual.full_tensor() if isinstance(actual, DTensor) else actual
+        assert actual.dtype == value.dtype, name
+        actual = actual.to(device=value.device)
+        if value.is_floating_point():
+            torch.testing.assert_close(actual, value, rtol=0, atol=0)
+        else:
+            assert torch.equal(actual, value), name
+
+
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize(
+    ("axis", "unequal"), [("dp", False), ("cp", False), ("fsdp", False), ("dp", True)]
+)
+def test_distributed_bypass_matches_unique_batch(bypass_cpu_workers, axis, unequal):
+    bypass_cpu_workers.run(_unique_batch_worker, axis, unequal)
+
+
+def _boundary_agreement_worker(rank, size, case):
+    if case == "tp_layout":
+        mesh = _runtime_mesh("tp")
+        reverse = DeviceMesh("cpu", torch.arange(size).flip(0), mesh_dim_names=("tp",))
+        runtime = DistributedBypassRuntime(torch_mesh_context(mesh), mtd.BypassConfig())
+        target = DTensor.from_local(torch.ones(2, 2), mesh, [Shard(-1)])
+        output = DTensor.from_local(torch.ones(2, 2), reverse, [Shard(1)])
+        unit = BypassUnit("boundary", "boundary", "boundary")
+        record = runtime.record(unit, CaptureRecord((output,), {}, target))
+        with pytest.raises(ValueError, match="TP student boundary ownership"):
+            runtime.replay(torch.nn.Identity(), record, ModuleBypassAdapter(), False)
+        return
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.left, self.right = torch.nn.Identity(), torch.nn.Identity()
+
+        def forward(self, x):
+            if case == "skip" and rank:
+                return self.left(x)
+            if case == "order" and rank:
+                return self.left(self.right(x))
+            return self.right(self.left(x))
+
+    model = Model()
+    teacher = copy.deepcopy(model)
+    config = mtd.BypassConfig(global_batch_size=size, sequence_length=4)
+    runtime = DistributedBypassRuntime(torch_mesh_context(_runtime_mesh("dp")), config)
+    units = [BypassUnit(name, name, name) for name in ("left", "right")]
+    runner = _BypassRunner(model, teacher, units, None, config, ModuleBypassAdapter(), runtime)
+    with bounded_collectives(10), pytest.raises(ValueError, match="boundary execution order"):
+        runner._measure([torch.ones(1, 4, 2)], training=False)
+
+
+@pytest.mark.parametrize("case", ["skip", "order", "tp_layout"])
+def test_streaming_boundary_ownership_and_order(bypass_cpu_workers, case):
+    bypass_cpu_workers.run(_boundary_agreement_worker, case)
+
+
+def _rank_preflight_worker(rank, size, failure):
+    class Student(torch.nn.Module):
+        @property
+        def config(self):
+            if rank and failure == "dispatch":
+                raise RuntimeError("injected dispatch failure")
+
+    mesh = _runtime_mesh("dp")
+    student = Student()
+    student.mlp = torch.nn.Linear(1, 1)
+    recipe = {"num_steps": -1 if failure == "config" and rank else 0, "modules": ["mlp"]}
+    with bounded_collectives(10), pytest.raises(ValueError) as refusal:
+        mtd.bypass(student, torch.nn.Module(), [], recipe, device_mesh=mesh)
+    assert ("num_steps" if failure == "config" else "injected dispatch failure") in str(
+        refusal.value
+    )
+
+
+@pytest.mark.parametrize("failure", ["config", "dispatch"])
+def test_distributed_public_dispatch_agrees_before_adoption(bypass_cpu_workers, failure):
+    bypass_cpu_workers.run(_rank_preflight_worker, failure)
+
+
+def test_mask_and_mrope_preflight_validate_token_axes():
+    from modelopt.torch.distill.plugins.transformers import TransformersBypassAdapter
+
+    config = mtd.BypassConfig(sequence_length=4)
+    with pytest.raises(ValueError, match="token"):
+        ModuleBypassAdapter().validate_batch(
+            {
+                "hidden_states": torch.zeros(2, 4, 3),
+                "valid_mask": torch.ones(2, 3, dtype=torch.bool),
+            },
+            config,
+        )
+    with pytest.raises(ValueError, match="mRoPE"):
+        TransformersBypassAdapter().validate_batch(
+            {"input_ids": torch.ones(2, 4, dtype=torch.long), "position_ids": torch.zeros(3, 2, 3)},
+            config,
+        )
+
+
+def _nested_writer_read_worker(rank, size):
+    from modelopt.torch.quantization.utils import enable_weight_access_and_writeback
+
+    mesh = _runtime_mesh("fsdp")
+    model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
+    fully_shard(model[1], mesh=mesh)
+    fully_shard(model, mesh=mesh)
+    with torch.no_grad(), enable_weight_access_and_writeback(model[1], model, rollback=True):
+        staged = model[1].weight
+        staged.fill_(3)
+        with (
+            pytest.raises(ValueError, match="overlaps an active writable"),
+            enable_weight_access_and_writeback(model, model, writeback=False),
+        ):
+            pytest.fail("A composite reader replaced the active writer")
+        assert model[1].weight is staged
+        staged.add_(2)
+    torch.testing.assert_close(model[1].weight.full_tensor(), torch.full((4, 4), 5.0))
+
+
+def test_composite_reader_preserves_active_writer(bypass_cpu_workers):
+    bypass_cpu_workers.run(_nested_writer_read_worker)
+
+
+def _flat_expert_mask_worker(rank, size):
+    from modelopt.torch.distill.plugins.transformers import TransformersBypassAdapter
+
+    mesh = _runtime_mesh("cp")
+    adapter = TransformersBypassAdapter()
+    adapter.student = torch.nn.Module()
+    config = mtd.BypassConfig(sequence_length=4)
+    runtime = DistributedBypassRuntime(torch_mesh_context(mesh), config)
+    unit = BypassUnit("mlp", "mlp", "mlp")
+    mask = torch.ones(2, 4, dtype=torch.bool)
+    mask[0, 1] = False
+    record = adapter.capture(unit, (), {}, torch.ones(8, 3), {"valid_mask": mask})
+    actual = runtime.record(unit, record).valid_mask
+    expected = torch.zeros_like(mask)
+    expected[:, rank * 2 : rank * 2 + 2] = mask[:, rank * 2 : rank * 2 + 2]
+    torch.testing.assert_close(actual, expected.flatten())
+
+
+def test_replicated_cp_flat_expert_validity(bypass_cpu_workers):
+    bypass_cpu_workers.run(_flat_expert_mask_worker)
+
+
+def _validation_refusal_worker(rank, size, problem):
+
+    group = dist.new_group(timeout=timedelta(seconds=10))
+
+    class CollectiveTeacher(torch.nn.Sequential):
+        def forward(self, inputs=None, hidden_states=None):
+            inputs = hidden_states if inputs is None else inputs
+            inputs = inputs.clone()
+            dist.all_reduce(inputs, group=group)
+            return super().forward(inputs / size)
+
+    class ResolveStudent(torch.nn.Sequential):
+        def get_submodule(self, target):
+            if getattr(self, "fail_lookup", False):
+                raise OSError()
+            return super().get_submodule(target)
+
+    torch.manual_seed(97)
+    teacher = CollectiveTeacher(OrderedDict([("mlp", torch.nn.Linear(256, 256, bias=False))]))
+    batch = torch.randn(2, 4, 256)
+    student = mtq.quantize(
+        ResolveStudent(OrderedDict([("mlp", copy.deepcopy(teacher.mlp))])),
+        {
+            "quant_cfg": [
+                {"quantizer_name": "*", "enable": False},
+                {
+                    "quantizer_name": "*weight_quantizer",
+                    "cfg": {"num_bits": "iq2_s", "backend": "ggml"},
+                },
+            ],
+            "algorithm": "max",
+        },
+        lambda model: model(batch),
+    )
+    before = copy.deepcopy(student.state_dict())
+    axis = "dp" if problem == "global_batch" else "cp"
+    mesh = (
+        _runtime_mesh(axis)
+        if problem in ("finalization_format", "train_mask", "validation_mask")
+        else init_device_mesh("cpu", (size,), mesh_dim_names=(axis,))
+    )
+    recipe = {"num_steps": 1, "global_batch_size": 2, "sequence_length": 4}
+    if problem == "global_batch" and rank == 0:
+        recipe["global_batch_size"] = 1
+    if problem in ("iterator", "length", "advance", "microbatches", "validation_mask"):
+        reference = copy.deepcopy(student)
+        mtd.bypass(reference, copy.deepcopy(teacher), [batch], recipe, device_mesh=mesh)
+        before = copy.deepcopy(reference.state_dict())
+    student.fail_lookup = problem == "resolve" and rank == 1
+    mutations = []
+    if problem == "finalization_format" and rank == 1:
+
+        def change_format(module, args, output):
+            mutations.append(True)
+            module.weight_quantizer.num_bits = "iq1_s"
+
+        student.mlp.register_forward_hook(change_format)
+
+    class Validation:
+        def __iter__(self):
+            if problem == "iterator" and rank == 1:
+                raise OSError("validation iterator failure")
+            return self.read()
+
+        def read(self):
+            if problem == "validation_mask" and rank == 1:
+                yield {"hidden_states": batch, "valid_mask": torch.ones(1, 4, dtype=torch.bool)}
+            else:
+                yield batch[:1] if problem == "microbatches" and rank == 1 else batch
+            if problem == "advance" and rank == 1:
+                raise OSError("validation reader failure")
+            if problem != "length" or rank == 0:
+                yield batch
+
+    class Training:
+        def __iter__(self):
+            if problem == "train_advance" and rank == 1:
+                raise RuntimeError("injected training reader failure")
+            if problem == "train_mask" and rank == 1:
+                yield {"hidden_states": batch, "valid_mask": torch.ones(1, 4, dtype=torch.bool)}
+            else:
+                yield batch
+
+    if problem == "policy" and rank:
+
+        def fail_policy(*args, **kwargs):
+            raise ValueError("injected rank-local preparation failure")
+    else:
+        fail_policy = IQRepairPolicy.prepare_plan
+
+    validation = None if problem == "presence" and rank == 1 else Validation()
+    try:
+        with (
+            patch.object(IQRepairPolicy, "prepare_plan", fail_policy),
+            bounded_collectives(seconds=10),
+            pytest.raises(ValueError) as refusal,
+        ):
+            mtd.bypass(
+                student,
+                teacher,
+                Training(),
+                recipe,
+                validation_dataloader=validation,
+                device_mesh=mesh,
+            )
+        if problem == "policy":
+            assert "injected rank-local preparation failure" in str(refusal.value)
+        if problem == "train_advance":
+            assert "injected training reader failure" in str(refusal.value)
+        if problem in ("train_mask", "validation_mask"):
+            assert "Bypass loss mask must match the original batch's sample dimension" in str(
+                refusal.value
+            )
+        if problem == "finalization_format":
+            assert "native IQ format changed during repair" in str(refusal.value)
+            assert bool(mutations) == (rank == 1)
+        if problem in ("global_batch", "finalization_format", "train_mask", "validation_mask"):
+            errors = [None] * size
+            dist.all_gather_object(errors, str(refusal.value), group=group)
+            assert len(set(errors)) == 1
+        assert all(torch.equal(value, before[name]) for name, value in student.state_dict().items())
+        assert not any("_local_repair_state" in name for name in student.state_dict())
+    finally:
+        dist.destroy_process_group(group)
+
+
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "presence",
+        "iterator",
+        "length",
+        "advance",
+        "microbatches",
+        "train_advance",
+        "policy",
+        "resolve",
+        "global_batch",
+        "finalization_format",
+        "train_mask",
+        "validation_mask",
+    ],
+)
+def test_distributed_bypass_refuses_unequal_validation(bypass_cpu_workers, problem):
+    timeout = bypass_cpu_workers.job_timeout
+    try:
+        bypass_cpu_workers.job_timeout = 60
+        bypass_cpu_workers.run(_validation_refusal_worker, problem)
+    finally:
+        bypass_cpu_workers.job_timeout = timeout
+
+
+@pytest.mark.timeout(180)
+def test_native_geometry_preflight_matches_physical_field_ownership(bypass_cpu_workers):
+    pytest.importorskip("transformers", minversion="5.23")
+    bypass_cpu_workers.run(_native_geometry_preflight_worker)
 
 
 def _linear_pair():
@@ -74,7 +1529,6 @@ def _native_packed_tp_worker(rank, size, format_name, style, device_type):
     # The native HF TP interface is optional and requires Transformers 5.23.
     from modelopt.torch.distill.plugins.transformers.parallel import (
         apply_hf_tensor_parallelism,
-        torch_mesh_context,
         validate_hf_tensor_parallelism,
     )
 
@@ -215,7 +1669,7 @@ def test_native_packed_tp_preserves_codes_projection_and_input_vjp(
 @pytest.mark.parametrize("format_name", ["iq", "fp8", "nvfp4"])
 @pytest.mark.timeout(60)
 def test_native_mesh_adoption_preserves_forward_and_hooks(tmp_path, format_name):
-    from torch.distributed.device_mesh import init_device_mesh
+    pytest.importorskip("transformers", minversion="5.23")
     from transformers import LlamaConfig, LlamaForCausalLM
     from transformers.distributed.utils import TransformersDeviceMesh
 
@@ -329,29 +1783,8 @@ def test_native_mesh_adoption_preserves_forward_and_hooks(tmp_path, format_name)
         dist.destroy_process_group()
 
 
-@pytest.fixture
-def native_workers(_dist_pools):
-    if torch.cuda.device_count() < 4:
-        pytest.skip("Native overlapping TP/FSDP/EP projection checks require four GPUs")
-    from _test_utils.torch.distributed.utils import (
-        DistributedWorkerPool,
-        default_worker_teardown,
-        get_live_pool,
-    )
-
-    return get_live_pool(
-        _dist_pools,
-        4,
-        lambda: DistributedWorkerPool(
-            world_size=4, backend="nccl", teardown_fn=default_worker_teardown
-        ),
-    )
-
-
-def _native_projection_worker(rank, size, frozen_format):
+def _native_projection_worker(rank, size, frozen_format, layout=None):
     from _test_utils.torch.transformers_models import get_tiny_qwen3_moe
-    from torch.distributed.device_mesh import init_device_mesh
-    from torch.distributed.tensor import DTensor
     from transformers.distributed.utils import TransformersDeviceMesh
 
     from modelopt.torch.distill.plugins.transformers import TransformersBypassAdapter
@@ -368,10 +1801,14 @@ def _native_projection_worker(rank, size, frozen_format):
             num_attention_heads=4,
             max_position_embeddings=1024,
             mlp_only_layers=[0],
+            num_experts_per_tok=1,
             use_cache=False,
             attn_implementation="eager",
             experts_implementation="eager",
         ).eval()
+    with torch.no_grad():
+        model.model.layers[1].mlp.gate.weight.zero_()
+    teacher = copy.deepcopy(model) if layout is not None else None
     batch = {"input_ids": torch.randint(3, 100, (2, 8), device=torch.device("cuda", rank))}
     frozen_cfg = (
         {"num_bits": (4, 3), "axis": None}
@@ -396,14 +1833,108 @@ def _native_projection_worker(rank, size, frozen_format):
     )
     with torch.no_grad():
         expected = model(**batch).logits.detach().cpu()
+    batches = [
+        {"input_ids": torch.randint(3, 100, (1, 8), device=torch.device("cuda", rank))}
+        for _ in range(16)
+    ]
+    recipe = {
+        "num_steps": 2,
+        "global_batch_size": 8,
+        "sequence_length": 8,
+        "warmup_fraction": 0,
+        "scheduler": "constant",
+        "max_grad_norm": 1e-8,
+    }
+    traces, phase, trace_index = [], "reference", 0
+    original_clip = DistributedBypassRuntime.clip_gradients
+
+    def observed_clip(runtime, fields, max_norm):
+        nonlocal trace_index
+        selected = {id(p) for p in fields}
+        values = {}
+        for quantizer in runtime.student.modules():
+            state = getattr(quantizer, "_local_repair_state", None)
+            if state is None:
+                continue
+            for _, parameter in state.named_parameters():
+                if id(parameter) in selected:
+                    values[runtime.parameter_names[id(parameter)]] = (
+                        None if parameter.grad is None else parameter.grad.detach().float().cpu(),
+                        state.weight_shape,
+                        state.format.block_size,
+                    )
+        norm = original_clip(runtime, fields, max_norm)
+        if phase == "reference":
+            traces.append((values, norm.detach().cpu()))
+        else:
+            expected_values, expected_norm = traces[trace_index]
+            trace_index += 1
+            torch.testing.assert_close(norm.detach().cpu(), expected_norm, rtol=0.03, atol=0)
+            for key, (actual, shape, block) in values.items():
+                expected, full_shape, _ = expected_values[key]
+                if expected is None:
+                    assert actual is None or not bool(actual.count_nonzero())
+                    continue
+                assert actual is not None
+                if shape != full_shape:
+                    # This fixture has ordinary gate/up/down matrices: align
+                    # native TP rows or complete K blocks with the full oracle.
+                    view = expected.reshape(
+                        full_shape[0], full_shape[1] // block, *expected.shape[1:]
+                    )
+                    dimension = 0 if shape[0] != full_shape[0] else 1
+                    expected = view.chunk(runtime.context.tensor_mesh.size(), dim=dimension)[
+                        runtime.context.tensor_mesh.get_local_rank()
+                    ].reshape_as(actual)
+                error = (actual - expected).norm() / expected.norm().clamp_min(1e-20)
+                assert error < 0.03, (key, error.item())
+        return norm
+
+    if layout is not None:
+        single = init_device_mesh("cuda", (4, 1), mesh_dim_names=("owners", "dp"))["dp"]
+        reference = copy.deepcopy(model)
+        DistributedBypassRuntime.clip_gradients = observed_clip
+        try:
+            mtd.bypass(reference, copy.deepcopy(teacher), batches, recipe, device_mesh=single)
+        finally:
+            DistributedBypassRuntime.clip_gradients = original_clip
+        with torch.no_grad():
+            expected = reference(**batch).logits.detach().cpu()
+    fsdp, tp, efsdp, ep = (4, 1, 2, 2) if layout == "ep2-replica2" else (2, 2, 1, 4)
     manager = TransformersDeviceMesh(
-        init_device_mesh("cuda", (1, 1, 2, 2), mesh_dim_names=("pp", "dp_replicate", "fsdp", "tp")),
         init_device_mesh(
-            "cuda", (1, 1, 1, 4), mesh_dim_names=("pp", "dp_replicate", "efsdp", "ep")
+            "cuda", (1, 1, fsdp, tp), mesh_dim_names=("pp", "dp_replicate", "fsdp", "tp")
+        ),
+        init_device_mesh(
+            "cuda", (1, 1, efsdp, ep), mesh_dim_names=("pp", "dp_replicate", "efsdp", "ep")
         ),
     )
     adapter = TransformersBypassAdapter(manager)
     adapter.parallelize(model)
+    metadata = adapter.context.parallel_metadata[id(model)]
+    assert all(len(ids) == 4 // ep for ids in metadata["expert_global_ids"].values())
+    if layout is not None:
+        adapter.parallelize(teacher)
+        frozen = {
+            name: value.detach().clone()
+            for name, value in model.state_dict().items()
+            if "experts.down_proj" in name or ".mlp.gate." in name
+        }
+        lane = adapter.context.data_mesh.get_local_rank()
+        local = [
+            batches[step * 8 + index]
+            for step in range(2)
+            for index in range(lane, 8, adapter.context.dp_size)
+        ]
+        phase = "native"
+        DistributedBypassRuntime.clip_gradients = observed_clip
+        try:
+            mtd.bypass(model, teacher, local, recipe, device_mesh=manager)
+        finally:
+            DistributedBypassRuntime.clip_gradients = original_clip
+        assert trace_index == len(traces)
+        for name, value in frozen.items():
+            torch.testing.assert_close(model.state_dict()[name], value, rtol=0, atol=0)
     with torch.no_grad():
         actual = model(**batch).logits
         actual = actual.full_tensor() if isinstance(actual, DTensor) else actual
@@ -413,7 +1944,16 @@ def _native_projection_worker(rank, size, frozen_format):
 @pytest.mark.parametrize("frozen_format", ["fp8", "nvfp4"])
 @pytest.mark.timeout(300)
 def test_native_iq_placement_preserves_projection(native_workers, frozen_format):
+    pytest.importorskip("transformers", minversion="5.23")
     native_workers.run(_native_projection_worker, frozen_format)
+
+
+@pytest.mark.parametrize("layout", ["tp2-fsdp2-ep4", "ep2-replica2"])
+@pytest.mark.parametrize("frozen_format", ["fp8", "nvfp4"])
+@pytest.mark.timeout(300)
+def test_native_owner_updates_match_reference(native_workers, layout, frozen_format):
+    pytest.importorskip("transformers", minversion="5.23")
+    native_workers.run(_native_projection_worker, frozen_format, layout)
 
 
 def _native_geometry_preflight_worker(rank, size):
@@ -560,14 +2100,7 @@ def _native_geometry_preflight_worker(rank, size):
             torch.testing.assert_close(inputs.grad, expected_inputs.grad, rtol=0, atol=0)
 
 
-@pytest.mark.timeout(180)
-def test_native_geometry_preflight_matches_physical_field_ownership(bypass_cpu_workers):
-    bypass_cpu_workers.run(_native_geometry_preflight_worker)
-
-
 def _native_ep_transport_policy_worker(rank, size):
-    from torch.distributed.device_mesh import init_device_mesh
-    from torch.distributed.tensor import DTensor
     from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
     from transformers.distributed.configuration_utils import DistributedConfig
     from transformers.distributed.expert_parallel import AllReduceEP, AllToAllEP
@@ -709,7 +2242,7 @@ def _native_context_replica_worker(rank, size):
         )
         with pytest.raises(ValueError, match="rank groups"):
             native_mesh_context(mismatched)
-    for context in (native_mesh_context(manager), raw_torch_mesh_context(dense)):
+    for context in (native_mesh_context(manager), torch_mesh_context(dense)):
         assert context.dp_size == 2 * shards
         assert context.context_mesh.size() == 2
         assert context.data_context_mesh.size() == context.expert_replica_mesh.size() == size
@@ -729,3 +2262,153 @@ def _native_context_replica_worker(rank, size):
 @pytest.mark.parametrize("bypass_cpu_workers", [4, 8], indirect=True)
 def test_native_context_combines_cp_and_data_replicas(bypass_cpu_workers):
     bypass_cpu_workers.run(_native_context_replica_worker)
+
+
+@pytest.mark.parametrize("input_name", ["input_ids", "inputs_embeds"])
+@pytest.mark.parametrize("mask_shape", [(1,), (1, 4), None])
+def test_padded_document_retains_forward_context(input_name, mask_shape):
+    # Optional HF-backed helper import follows the test's integration admission.
+    pytest.importorskip("transformers", minversion="5.23")
+    from modelopt.torch.distill.plugins.transformers.packing import empty_document_batch
+
+    batch = {
+        "input_ids": torch.tensor([[255, 3, 5, 7]]),
+        "position_ids": torch.arange(4).reshape(1, 1, 4).expand(3, 1, 4),
+        "pixel_values": torch.randn(1, 3, 2, 2),
+        "attention_mask": torch.ones(1, 4, dtype=torch.bool),
+        "valid_mask": torch.tensor([[False, True, True, True]]),
+        "loss_mask": torch.tensor([[False, True, True, True]]),
+    }
+    padded = empty_document_batch(batch)
+    # Vision placeholders need their image data; mRoPE must retain its three axes.
+    for name in ("input_ids", "position_ids", "pixel_values", "attention_mask"):
+        assert padded[name] is batch[name]
+    assert not padded["valid_mask"].any() and not padded["loss_mask"].any()
+    assert batch["valid_mask"].any() and batch["loss_mask"].any()
+    if input_name == "inputs_embeds":
+        batch["inputs_embeds"] = torch.randn(1, 4, 8)
+        del batch["input_ids"]
+    if mask_shape is None:
+        batch.pop("valid_mask")
+    else:
+        batch["valid_mask"] = torch.ones(mask_shape, dtype=torch.bool)
+    batch["loss_mask"] = None
+    padded = empty_document_batch(batch)
+    expected_shape = (1, 4) if mask_shape is None else mask_shape
+    assert padded["valid_mask"].shape == expected_shape
+    assert padded["loss_mask"] is None
+    prediction = torch.randn(*expected_shape, 8, requires_grad=True)
+    loss, count = mse_statistics(prediction, torch.ones_like(prediction), padded["valid_mask"])
+    loss.backward()
+    assert loss == count == 0 and not prediction.grad.any()
+
+
+def _torch_mesh_axis_order_worker(rank, size, axes):
+    mesh = init_device_mesh("cpu", (2, size // 2, 1), mesh_dim_names=axes)
+    context = torch_mesh_context(mesh)
+    tensor_axis = axes.index("tp")
+    expected = mesh.mesh.select(tensor_axis, mesh.get_coordinate()[tensor_axis]).flatten().tolist()
+    assert dist.get_process_group_ranks(context.data_context_mesh.get_group()) == expected
+    assert dist.get_process_group_ranks(context.expert_replica_mesh.get_group()) == expected
+
+
+@pytest.mark.parametrize("axes", [("dp", "tp", "cp"), ("tp", "cp", "dp"), ("cp", "dp", "tp")])
+def test_torch_mesh_axis_order_is_validated(bypass_cpu_workers, axes):
+    bypass_cpu_workers.run(_torch_mesh_axis_order_worker, axes)
+
+
+def test_native_tp_output_registry_aliases():
+    # Optional native-HF imports follow stable5.23 admission.
+    pytest.importorskip("transformers", minversion="5.23")
+    from transformers.distributed.tensor_parallel import ALL_PARALLEL_STYLES
+
+    from modelopt.torch.distill.plugins.transformers.parallel import _tp_output_layouts
+
+    model = torch.nn.Sequential(torch.nn.Linear(2, 2))
+    with patch.dict(ALL_PARALLEL_STYLES, {"bypass_test_alias": ALL_PARALLEL_STYLES["colwise"]}):
+        outputs = _tp_output_layouts(model, {"0": "bypass_test_alias"})
+        assert outputs["0"] == Shard(-1)
+    with pytest.raises(ValueError, match="Unregistered native TP style"):
+        _tp_output_layouts(model, {"0": "bypass_unregistered_style"})
+    for style in ("replicate", "replicated_with_grad_allreduce"):
+        assert isinstance(_tp_output_layouts(model, {"0": style})["0"], str)
+
+
+@patch("torch.cuda.is_available", return_value=False)
+def _mixed_owner_entry_worker(rank, size, failure, read_only, _cuda_available):
+    assert size == 4
+    world = _runtime_mesh("fsdp")
+    pairs = init_device_mesh("cpu", (2, 2), mesh_dim_names=("replicate", "fsdp"))
+    torch.manual_seed(13)
+    model = torch.nn.Sequential(
+        torch.nn.Linear(4, 4, bias=False), torch.nn.Linear(4, 4, bias=False)
+    )
+    fully_shard(model[0], mesh=pairs["fsdp"])
+    fully_shard(model[1], mesh=world)
+    fully_shard(model, mesh=world)
+    runtime = DistributedBypassRuntime(torch_mesh_context(world), mtd.BypassConfig(num_steps=0))
+    runtime.student, runtime.names = model, module_name_maps(model)
+    if read_only:
+        with ExitStack() as active:
+            if failure and rank < 2:
+                active.enter_context(
+                    enable_weight_access_and_writeback(
+                        model[0], model, runtime.names, rollback=True
+                    )
+                )
+            originals = list(model.parameters())
+            before = [parameter.detach().clone() for parameter in originals]
+            if failure:
+                with (
+                    pytest.raises(ValueError, match="overlaps"),
+                    runtime.weight_access(model, writeback=False),
+                ):
+                    pytest.fail("A composite read entered a later owner after a peer refusal")
+            else:
+                with runtime.weight_access(model, writeback=False):
+                    assert all(
+                        not isinstance(parameter, DTensor) for parameter in model.parameters()
+                    )
+            for parameter, original, value in zip(
+                model.parameters(), originals, before, strict=True
+            ):
+                assert parameter is original
+                torch.testing.assert_close(parameter, value)
+        return
+    if failure and rank < 2:
+        model[0].unshard()
+    originals = list(model.parameters())
+    before = [
+        (parameter.to_local() if isinstance(parameter, DTensor) else parameter).detach().clone()
+        for parameter in originals
+    ]
+    try:
+        if failure:
+            with pytest.raises(ValueError), runtime.weight_access(model, rollback=True):
+                pytest.fail("A native-full owner reached a different mesh's writeback")
+        else:
+            with runtime.weight_access(model, rollback=True), torch.no_grad():
+                for parameter in model.parameters():
+                    assert not isinstance(parameter, DTensor)
+                    parameter.add_(1)
+        for parameter, original, value in zip(model.parameters(), originals, before, strict=True):
+            assert parameter is original
+            local = parameter.to_local() if isinstance(parameter, DTensor) else parameter
+            torch.testing.assert_close(local, value + (not failure))
+    finally:
+        if failure and rank < 2:
+            model[0].reshard()
+
+
+@pytest.mark.parametrize("bypass_cpu_workers", [4], indirect=True)
+@pytest.mark.parametrize("read_only", [False, True], ids=["writeback", "read-only"])
+def test_physical_owner_entry_failure_agrees_before_another_mesh(bypass_cpu_workers, read_only):
+    # Warm imports and real owner scopes before bounding a collective-order regression.
+    bypass_cpu_workers.run(_mixed_owner_entry_worker, False, read_only)
+    timeout, grace = bypass_cpu_workers.job_timeout, bypass_cpu_workers.failure_grace
+    try:
+        bypass_cpu_workers.job_timeout = 45 if read_only else 15
+        bypass_cpu_workers.failure_grace = 2
+        bypass_cpu_workers.run(_mixed_owner_entry_worker, True, read_only)
+    finally:
+        bypass_cpu_workers.job_timeout, bypass_cpu_workers.failure_grace = timeout, grace

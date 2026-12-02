@@ -33,6 +33,8 @@ from modelopt.torch.distill._bypass_capture import (
     validate_unit_ownership,
 )
 from modelopt.torch.distill._bypass_optimizer import Lion, learning_rate
+from modelopt.torch.distill._bypass_parallel import BypassMeshContext
+from modelopt.torch.distill._bypass_runtime import DistributedBypassRuntime
 from modelopt.torch.distill.plugins.transformers.bypass import (
     TransformersBypassAdapter,
     _require_transformers,
@@ -487,3 +489,21 @@ def test_hf_refuses_ambiguous_floating_2d_attention_mask(packed):
     for microbatch in adapter.microbatches(batch, 1):
         with pytest.raises(ValueError, match="2D attention mask"):
             adapter.prepare_batch(model, microbatch)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("strided", [False, True])
+@pytest.mark.parametrize("scale", [333.0, 1e-5])
+def test_gradient_clipping_reduces_low_precision_fields_in_fp32(dtype, strided, scale):
+    gradient = torch.linspace(0.7, 1.3, 512, dtype=dtype).reshape(16, 32) * scale
+    if strided:
+        gradient = gradient.t()
+    parameter = torch.nn.Parameter(torch.empty_like(gradient))
+    parameter.grad = gradient.clone(memory_format=torch.preserve_format)
+    expected_norm = torch.linalg.vector_norm(gradient.float())
+    max_norm = expected_norm.item() / 7
+    expected = (gradient.float() * (max_norm / (expected_norm + 1e-6))).to(dtype)
+    runtime = DistributedBypassRuntime(BypassMeshContext(device_mesh=None), BypassConfig())
+    actual_norm = runtime.clip_gradients([parameter], max_norm)
+    torch.testing.assert_close(actual_norm, expected_norm, rtol=1e-6, atol=0)
+    torch.testing.assert_close(parameter.grad, expected)

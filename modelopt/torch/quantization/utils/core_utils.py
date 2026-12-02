@@ -602,7 +602,7 @@ def _fsdp2_unshard_context(fsdp_module: FSDPModule):
     if was_sharded:
         fsdp_module.unshard()
     try:
-        with _disable_fsdp_unshard_reshard(fsdp_module):
+        with _disable_fsdp_unshard_reshard(fsdp_module, groups=[fsdp_param_group]):
             yield
     finally:
         if was_sharded:
@@ -744,14 +744,17 @@ def fsdp2_weight_access_and_writeback_context(
     names: "ModuleNames | None" = None,
     *,
     rollback: bool = False,
+    synchronize=None,
 ):
     """Gather FSDP2-owned parameters; ignored/expert DTensors stay sharded.
 
-    Writable gathered TP weights are local tensors; ``writeback=False`` uses native unshard/reshard.
+    Writable gathered TP weights are local tensors; ``writeback=False`` materializes each
+    distinct descendant owner together. Open separate owner scopes to bound read-only residency.
     Writable ``rollback=True`` isolates aliases and coordinates recoverable errors between
     collectives. Unrecoverable setup/backend failures require job termination; callers restore
     already-published values. Calls must be serialized in matching rank order.
-    Default writable semantics are unchanged.
+    For composite reads, ``synchronize`` agrees on entry errors across the caller's
+    model group before advancing to another owner. Default writable semantics are unchanged.
     """
     if rollback and writeback:
         with _fsdp2_rollback_weight_access_context(module, root_model, names):
@@ -762,7 +765,48 @@ def fsdp2_weight_access_and_writeback_context(
     fsdp_module = _get_enclosing_fsdp_module(module, root_model, names)
     assert fsdp_module is not None, "Module is not wrapped by FSDP"
     if not writeback:
-        with _fsdp2_unshard_context(fsdp_module):
+        # Deferred: repair imports this module while defining its shared agreement helper.
+        from ..repair import _agree_on_error
+
+        error = None
+        try:
+            if _FSDP2_ACTIVE_PARAMS:
+                groups = list(_fsdp2_param_groups(module))
+                enclosing = fully_shard.state(fsdp_module)._fsdp_param_group
+                if enclosing is not None:
+                    groups.append(enclosing)
+                if any(
+                    _fsdp2_owns(active, param.sharded_param)
+                    for group in groups
+                    for param in group.fsdp_params
+                    for active in _FSDP2_ACTIVE_PARAMS
+                ):
+                    raise ValueError(
+                        "Composite FSDP2 read overlaps an active writable weight window"
+                    )
+        except BaseException as exc:
+            error = exc
+        error = _agree_on_error(error, synchronize)
+        if error is not None:
+            raise error
+        with ExitStack() as stack:
+            seen = set()
+            # A composite MoE may contain expert FSDP units on another mesh.
+            for owner in (
+                fsdp_module,
+                *(child for child in module.modules() if isinstance(child, FSDPModule)),
+            ):
+                group = fully_shard.state(owner)._fsdp_param_group
+                if group is not None and id(group) not in seen:
+                    seen.add(id(group))
+                    error = None
+                    try:
+                        stack.enter_context(_fsdp2_unshard_context(owner))
+                    except BaseException as exc:
+                        error = exc
+                    error = _agree_on_error(error, synchronize)
+                    if error is not None:
+                        raise error
             yield
         return
 
@@ -836,7 +880,7 @@ def fsdp2_weight_access_and_writeback_context(
 
 
 @contextmanager
-def _fsdp2_rollback_weight_access_context(module, root_model, names):
+def _fsdp2_rollback_weight_access_context(module, root_model, names, *, recurse=True):
     assert not hasattr(module, "_hf_hook"), "We dont support FSDP2 with HF accelerate hooks"
     fsdp_module = _get_enclosing_fsdp_module(module, root_model, names)
     assert fsdp_module is not None, "Module is not wrapped by FSDP"
@@ -886,13 +930,13 @@ def _fsdp2_rollback_weight_access_context(module, root_model, names):
     try:
         if _FSDP2_ACTIVE_PARAMS and any(
             _fsdp2_owns(active, parameter)
-            for parameter in module.parameters()
+            for parameter in module.parameters(recurse=recurse)
             for active in _FSDP2_ACTIVE_PARAMS
         ):
             raise ValueError("Writable FSDP2 rollback cannot overlap an active writable window")
         # Recognize new registrations, including native full and post-forward views.
         owned = _fsdp2_owned_params(fsdp_module, refresh=True)
-        selected_modules = set(module.modules())
+        selected_modules = set(module.modules()) if recurse else {module}
         for group in groups:
             for parameter in group.fsdp_params:
                 info = parameter._module_info
@@ -914,7 +958,7 @@ def _fsdp2_rollback_weight_access_context(module, root_model, names):
             for parameter in _fsdp2_state_params(fsdp_parameter)
         }
         parameter_groups = {}
-        for name, parameter in module.named_parameters(remove_duplicate=False):
+        for name, parameter in module.named_parameters(recurse=recurse, remove_duplicate=False):
             if _fsdp2_owns(owned, parameter):
                 if id(parameter) not in parameter_names:
                     group = cached_groups[id(parameter)]
@@ -934,9 +978,12 @@ def _fsdp2_rollback_weight_access_context(module, root_model, names):
             if group.is_unsharded
             for parameter in group.fsdp_params
         }
-        if temporary and any(id(parameter) in temporary for parameter in module.parameters()):
+        if temporary and any(
+            id(parameter) in temporary for parameter in module.parameters(recurse=recurse)
+        ):
             raise ValueError("Writable FSDP2 access requires reshard() before entering the window")
-        # A DTensor's trailing mesh dimensions may belong to HSDP rather than TP.
+        # HSDP and TP axes can be interleaved in a native placement mesh.
+        fsdp_dimensions = {}
         for _, parameter in owned_params:
             mesh = parameter_groups[id(parameter)].mesh_info.mesh
             if mesh.ndim != fsdp_dim or any(
@@ -948,11 +995,20 @@ def _fsdp2_rollback_weight_access_context(module, root_model, names):
                     "Writable FSDP2 access requires the same sharding mesh; "
                     "open separate windows for differently sharded nested units"
                 )
-            if isinstance(parameter, DTensor) and fsdp_dim != parameter.device_mesh.ndim:
-                assert (
-                    fsdp_device_mesh.mesh_dim_names
-                    == parameter.device_mesh.mesh_dim_names[:fsdp_dim]
-                ), "FSDP2 mesh should be a slice of DTensor's device mesh."
+            if isinstance(parameter, DTensor):
+                original_mesh = parameter.device_mesh
+                mesh_names, fsdp_names = original_mesh.mesh_dim_names, mesh.mesh_dim_names
+                if mesh_names is not None and fsdp_names is not None:
+                    dimensions = [i for i, axis in enumerate(mesh_names) if axis in fsdp_names]
+                    if not dimensions and mesh.size() > 1:
+                        raise ValueError(
+                            "The parameter's FSDP axes are absent from its realized mesh"
+                        )
+                elif mesh.ndim == original_mesh.ndim:
+                    dimensions = list(range(original_mesh.ndim))
+                else:
+                    raise ValueError("Combined FSDP/TP parameters require explicit mesh axis names")
+                fsdp_dimensions[id(parameter)] = dimensions
     except BaseException as exc:
         preflight_error = exc
     # Coordinate temporary-view refusals on stable groups, including rank-asymmetric states.
@@ -967,8 +1023,11 @@ def _fsdp2_rollback_weight_access_context(module, root_model, names):
             original_device_mesh = param.device_mesh
             staging_error = None
             try:
+                placements = list(original_placements)
+                for dimension in fsdp_dimensions[id(param)]:
+                    placements[dimension] = Replicate()
                 unsharded_dtensor = param.redistribute(
-                    placements=[Replicate()] * fsdp_dim + list(original_placements[fsdp_dim:]),
+                    placements=placements,
                     device_mesh=original_device_mesh,
                 )
                 unsharded_tensor = unsharded_dtensor.to_local()
@@ -1071,6 +1130,7 @@ def enable_weight_access_and_writeback(
     writeback: bool = True,
     *,
     rollback: bool = False,
+    synchronize=None,
 ):
     """Materialize FSDP2, HF TP or Accelerate weights and publish edits on exit.
 
@@ -1087,10 +1147,11 @@ def enable_weight_access_and_writeback(
             body failure; Accelerate CPU aliases can retain edits even when False.
             Callers needing value restoration must keep their own backups.
         rollback: Enable coordinated FSDP2 staging; other routes retain native behavior.
+        synchronize: Optional caller-owned error agreement for composite FSDP2 reads.
     """
     if _get_enclosing_fsdp_module(module, root_model, names) is not None:
         context = fsdp2_weight_access_and_writeback_context(
-            module, root_model, writeback, names, rollback=rollback
+            module, root_model, writeback, names, rollback=rollback, synchronize=synchronize
         )
     elif is_quantized_parallel_linear(module) and hasattr(
         module, "enable_weight_access_and_writeback"
@@ -1312,7 +1373,7 @@ def patch_fsdp_mp_dtypes():
 
 
 @contextmanager
-def _disable_fsdp_unshard_reshard(layer):
+def _disable_fsdp_unshard_reshard(layer, *, groups=None):
     """Make the FSDP2 param groups inside *layer* skip unshard/reshard (already gathered).
 
     Patched per group instance, not on ``FSDPParamGroup``: the rest of the model still runs forward
@@ -1321,7 +1382,7 @@ def _disable_fsdp_unshard_reshard(layer):
     if not isinstance(layer, FSDPModule):  # nothing was gathered for its FSDP submodules
         yield
         return
-    groups = _fsdp2_param_groups(layer)
+    groups = list(_fsdp2_param_groups(layer) if groups is None else groups)
     # Contexts nest (``persistent_materialization(writeback=False)`` enters this twice), so restore
     # whatever instance attributes were there before instead of deleting them.
     saved = [

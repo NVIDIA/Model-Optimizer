@@ -54,6 +54,8 @@ class CaptureRecord:
     kwargs: dict[str, Any]
     target: torch.Tensor
     valid_mask: torch.Tensor | None = None
+    token_shape: tuple[int, ...] | None = None
+    tp_ownership: tuple | None = None
 
 
 def select_output(output):
@@ -245,6 +247,7 @@ class ModuleBypassAdapter:
     """Resolve ordinary callable Torch boundaries without a Transformers dependency."""
 
     feedforward_names = ("mlp", "moe", "ffn", "block_sparse_moe")
+    context: Any = None
 
     def resolve_units(self, student, teacher, config):
         """Use explicit paths or disjoint named MLP/MoE owners containing IQ weights."""
@@ -325,7 +328,9 @@ class ModuleBypassAdapter:
 
     def validate_batch(self, batch, config):
         """Check declared context budgets for tokens or sequence-shaped hidden states."""
-        _valid_token_mask(batch)
+        mask = _valid_token_mask(batch)
+        if mask is not None and (not mask.ndim or mask.shape[0] != self.batch_size(batch)):
+            raise ValueError("Bypass loss mask must match the original batch's sample dimension")
         # Select the same primary input as batch_size, named model inputs first.
         values = (
             next(
@@ -348,6 +353,8 @@ class ModuleBypassAdapter:
             and (values.ndim >= 3 or not (values.is_floating_point() or values.is_complex()))
             else None
         )
+        if mask is not None and length is not None and mask.ndim >= 2 and mask.shape[1] != length:
+            raise ValueError("Bypass loss mask must match the input token dimensions")
         if length is not None and length > config.sequence_length:
             raise ValueError("Input length exceeds Bypass sequence_length")
         if self.batch_size(batch) < 1:
@@ -446,6 +453,9 @@ class ModuleBypassAdapter:
                 args, kwargs = batch if isinstance(batch, tuple) else (batch,), {}
             with torch.no_grad():
                 self.forward_teacher(teacher, args, kwargs)
+            finish = getattr(consume, "finish_forward", None)
+            if finish is not None:
+                finish()
         finally:
             for handle in handles:
                 handle.remove()

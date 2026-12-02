@@ -41,6 +41,7 @@ register(
         bypass_spec=BypassSpec(
             adapter_path="modelopt.torch.models.nemotron_h.bypass.NemotronHBypassAdapter",
             batch_packed_documents=True,
+            functional_children=("mixer.conv1d", "mixer.norm", "mixer.out_proj"),
         ),
         model_type="nemotron_h",
         min_transformers_version="5.5",
