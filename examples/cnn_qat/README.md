@@ -125,7 +125,7 @@ This requires the ONNX extra (`pip install "nvidia-modelopt[onnx]"`). In code:
 # Returns a torch.fx.GraphModule that shares the parameters of `model`.
 model = mtq.quantize_graph(model, mtq.INT8_DEFAULT_CFG, (example_images,), calibrate_fn, dynamic_batch=True)
 
-# QAT as before: train() and eval() switch batch norm and dropout.
+# QAT as before: train() and eval() switch between the train- and eval-mode graphs.
 train(model, train_loader, ...)
 mto.save(model, "cnn_qat_best.pth")
 
@@ -133,7 +133,7 @@ mto.save(model, "cnn_qat_best.pth")
 model = mto.restore(build_model(), "cnn_qat_best.pth")
 ```
 
-> **_NOTE:_** The model is exported once, in eval mode. Code that branches on `self.training`, such as stochastic depth, keeps its eval behaviour during QAT.
+> **_NOTE:_** The model is exported in both eval and train mode, so code that branches on `self.training`, such as stochastic depth or auxiliary heads, runs as in the eager model. Ops that only run in train mode, such as an auxiliary head, are not quantized. Every dimension but the batch is fixed at export. If the model cannot be exported in train mode, `train()` raises with the reason. For multi-GPU QAT, use `mtq.convert_graph_sync_batchnorm` in place of `nn.SyncBatchNorm.convert_sync_batchnorm`.
 
 Customize flags— `--epochs`, `--lr`, `--batch-size`, etc. to fit your hardware and data. Also you may use other quantization formats from **ModelOpt**. Please see more details on the supported quantization formats and how to use them as shown below:
 
