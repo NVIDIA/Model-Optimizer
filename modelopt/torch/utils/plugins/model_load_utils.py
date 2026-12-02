@@ -2321,6 +2321,27 @@ def resolve_distribution_plan(
             return True
 
         dist.all_reduce("model spec", spec_stated, all)
+
+    def hook_type() -> str:
+        try:
+            return _hook_type(
+                model_type,
+                hf_config,
+                ckpt_path,
+                auto_class,
+                trust_remote_code,
+                token=token,
+                cache_dir=cache_dir,
+                local_files_only=local_files_only,
+            )
+        except (OSError, ValueError):
+            if config is None:
+                raise
+            # A config handed in with a blank type, for a checkpoint whose own config cannot be
+            # read: no hook can be inferred, so plan by the config handed in, as without the lookup.
+            # The load then looks the hook up itself, and fails there as it would have.
+            return ""
+
     plan = dist.broadcast_from(
         "plan",
         lambda: _decide_distribution(
@@ -2331,16 +2352,7 @@ def resolve_distribution_plan(
             dense,
             trust_remote_code,
             auto_class,
-            lambda: _hook_type(
-                model_type,
-                hf_config,
-                ckpt_path,
-                auto_class,
-                trust_remote_code,
-                token=token,
-                cache_dir=cache_dir,
-                local_files_only=local_files_only,
-            ),
+            hook_type,
         ),
     )
     if plan != DistributionPlan():
