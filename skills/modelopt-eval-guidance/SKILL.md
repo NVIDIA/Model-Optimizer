@@ -1,6 +1,6 @@
 ---
 name: modelopt-eval-guidance
-description: Start here for any accuracy evaluation of a model, BF16 or quantized - it says which tool runs it and where that tool's skills come from, then what ModelOpt adds when NeMo Gym evaluates a checkpoint - the required check of a score against its published one, the run-validity and limit counts, the doom-loop decision, and for a quantized checkpoint which quantization-sensitive benchmarks to run, the serving recipe of the export and what the baseline-versus-candidate comparison needs from each run. Use it next to the Gym evaluation skills whenever a model, baseline or candidate is evaluated through Gym; Gym composes the config, runs the evaluation and judges its health.
+description: Start here for any accuracy evaluation of a model, BF16 or quantized - it says which tool runs it and where that tool's skills come from, then what ModelOpt adds when NeMo Gym evaluates a checkpoint - the required check of a score against its published one, the run-validity and limit counts, the doom-loop decision, the serving record of a model new to Gym or of a quantized export, and for a quantized checkpoint which quantization-sensitive benchmarks to run and what the baseline-versus-candidate comparison needs from each run. Use it next to the Gym evaluation skills whenever a model, baseline or candidate is evaluated through Gym; Gym composes the config, runs the evaluation and judges its health.
 license: Apache-2.0
 ---
 
@@ -18,7 +18,8 @@ quantized checkpoint and to a baseline-versus-candidate comparison.
    load the skills it names there and stop reading here: they are self-contained.
 2. **For NeMo Gym, check that Gym's evaluation skills are installed.** The index names them and where they come from.
    If they are missing, install them or ask the user to; do not improvise a run without them.
-3. **For a checkpoint that ModelOpt quantized,** the serving record comes before the first run (see the rules below).
+3. **For a model with no Gym eval config yet (BF16 included) or a checkpoint that ModelOpt quantized,** the serving
+   record comes before the first run (see the rules below).
 
 ## What to read, in order
 
@@ -36,11 +37,18 @@ quantized checkpoint and to a baseline-versus-candidate comparison.
 
 ## Rules for every Gym evaluation
 
-- **The serving record of a quantized checkpoint is ours.** Gym serves a quantized export with its baseline's config
-  plus the quantization fields from the export's serving recipe, which the export's producer owns. ModelOpt produced
-  the export, so before its first run load `modelopt-deployment`, write the serving record (step 5c: an image that
-  supports the format, and the quantization and KV-cache flags from the checkpoint's `hf_quant_config.json`) and hand
-  it to Gym. For a BF16 baseline, Gym's own deployment stands.
+- **The serving record of a new model or a quantized checkpoint is ours.** Gym's `add-model-eval-config` takes the
+  parsers, chat template and sampling from the model card, but the serving image comes from the site and Gym does not
+  check the serve flags against it. So before the first run, load `modelopt-deployment`, write the serving record
+  (step 5c: the vendor serving recipe, an image whose framework supports the model, parallelism, parsers, chat template
+  and the frontend check) and hand it to Gym for:
+  - **a model with no Gym eval config yet** (a new or Day 0 model, BF16 included): the record from the vendor recipe;
+  - **a checkpoint ModelOpt quantized:** its baseline's record plus an image that supports the format and the
+    quantization and KV-cache flags from the checkpoint's `hf_quant_config.json`. ModelOpt produced the export, so its
+    serving recipe is ours.
+
+  For a BF16 model that already has a Gym eval config, Gym's config stands; the record only cross-checks its resolved
+  settings.
 - **Tool-managed deployments.** Evaluate through Gym's managed deployments. Evaluate an external or retained
   model-under-test endpoint only when the user explicitly asks; a retained PTQ smoke server is not authorization to
   evaluate it.
