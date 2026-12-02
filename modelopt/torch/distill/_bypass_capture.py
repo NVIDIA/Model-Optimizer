@@ -25,12 +25,12 @@ from typing import Any
 import torch
 from torch.utils._pytree import tree_map
 
-from modelopt.torch.quantization.nn import QuantModule, TensorQuantizer
+from modelopt.torch.quantization.nn import QuantModule
 from modelopt.torch.quantization.repair import (
     _iq_quantizer,
     _router_modules,
     _storage_spans,
-    _validate_storage_ranges,
+    _validate_ownership,
 )
 
 _MSE_CHUNK_ELEMENTS = {"cpu": 1 << 18, "cuda": 1 << 24}
@@ -135,7 +135,9 @@ def validate_unit_ownership(student, teacher, units):
             backings.update(retained)
             slots.update(publications)
             break
-    _validate_student_owners(student, paths, backings, slots)
+    _validate_ownership(
+        (student,), (), write_units=[module for _, module, _ in resolved], whole_units=True
+    )
     teacher_storage = {}
     for tensor in _ownership_tensors(teacher, backings):
         for key, start, stop in _storage_spans(tensor):
@@ -165,49 +167,6 @@ def validate_unit_ownership(student, teacher, units):
             for key, start, stop in _storage_spans(tensor):
                 if any(start < end and begin < stop for begin, end in teacher_storage.get(key, ())):
                     raise ValueError("Student Bypass state aliases teacher storage")
-
-
-def _validate_student_owners(student, paths, backings, slots):
-    modules, tensors, storage, publications = {}, {}, {}, {}
-    for path, module in student.named_modules(remove_duplicate=False):
-        selected = any(not root or path == root or path.startswith(root + ".") for root in paths)
-        if isinstance(module, TensorQuantizer):
-            previous = modules.get(id(module))
-            if previous is not None and (selected or previous):
-                raise ValueError("Selected Bypass state shares a quantizer owner")
-            modules[id(module)] = selected
-        for name, tensor in chain(module._parameters.items(), module._buffers.items()):
-            if tensor is None:
-                continue
-            for slot in slots.get((module, name), ()):
-                previous = publications.get(slot)
-                if previous is not None and (selected or previous):
-                    raise ValueError("Selected Bypass state shares an offload publication slot")
-                publications[slot] = selected
-            local = {}
-            representations = {
-                id(value): value
-                for value in (tensor, backings.get((module, name)))
-                if value is not None
-            }
-            for identity, value in representations.items():
-                previous = tensors.get(identity)
-                if previous is not None and (selected or previous):
-                    raise ValueError("Selected Bypass state shares a tensor owner")
-                tensors[identity] = selected
-                for key, start, stop in _storage_spans(value):
-                    local.setdefault(key, []).append((start, stop))
-            for key, spans in local.items():
-                merged = []
-                for start, stop in sorted(spans):
-                    if merged and start <= merged[-1][1]:
-                        merged[-1] = (merged[-1][0], max(stop, merged[-1][1]))
-                    else:
-                        merged.append((start, stop))
-                storage.setdefault(key, []).extend(
-                    (start, stop, selected) for start, stop in merged
-                )
-    _validate_storage_ranges(storage)
 
 
 def _valid_token_mask(batch):
@@ -371,13 +330,20 @@ class ModuleBypassAdapter:
     def batch_size(self, batch):
         """Read the sample axis from model inputs rather than arbitrary mask tensors."""
         if isinstance(batch, torch.Tensor):
+            if not batch.ndim:
+                raise ValueError("Bypass batches need a tensor input with a sample axis")
             return batch.shape[0]
         if isinstance(batch, dict):
             for name in ("input_ids", "inputs_embeds", "hidden_states"):
                 if batch.get(name) is not None:
                     return self.batch_size(batch[name])
             batch = batch.values()
-        return next(self.batch_size(v) for v in batch if isinstance(v, torch.Tensor) and v.ndim)
+        size = next(
+            (self.batch_size(v) for v in batch if isinstance(v, torch.Tensor) and v.ndim), None
+        )
+        if size is None:
+            raise ValueError("Bypass batches need a tensor input with a sample axis")
+        return size
 
     def validate_batch(self, batch, config):
         """Check declared context budgets for tokens or sequence-shaped hidden states."""
@@ -484,7 +450,12 @@ class ModuleBypassAdapter:
         return teacher(*args, **kwargs)
 
     def teacher_microbatch(self, teacher, units, batch, consume):
-        """Stream each boundary directly into a consumer with no activation bank."""
+        """Stream detached teacher records; the consumer chooses its replay gradient mode.
+
+        The synchronous consumer runs inside the no-grad teacher forward and enables gradients
+        for training replay or retains no-grad for validation. It must finish before returning.
+        The caller owns the teacher forward until all consumers finish.
+        """
         handles, pending = [], {}
 
         def before(unit, module, args, kwargs):

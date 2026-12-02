@@ -15,19 +15,26 @@
 
 """Independent mathematical checks for Bypass updates."""
 
+import copy
+from contextlib import nullcontext
+
 import pytest
 import torch
 
-from modelopt.torch.distill import BypassConfig
 from modelopt.torch.distill._bypass_capture import (
     _MSE_CHUNK_ELEMENTS,
+    BypassUnit,
     ModuleBypassAdapter,
     mse_statistics,
+    validate_unit_ownership,
 )
+from modelopt.torch.distill.config import BypassConfig
+from modelopt.torch.quantization.nn import TensorQuantizer
 
 
+@pytest.mark.parametrize("invalid_kind", ["missing", "scalar"])
 @pytest.mark.parametrize("input_name", ["inputs_embeds", "hidden_states"])
-def test_optional_unset_inputs_preserve_batch_size_and_sequence_budget(input_name):
+def test_optional_unset_inputs_preserve_batch_size_and_sequence_budget(input_name, invalid_kind):
     batch = {"input_ids": None, "inputs_embeds": None, "cache_position": torch.arange(3)}
     batch[input_name] = torch.randn(2, 3, 4)
     adapter = ModuleBypassAdapter()
@@ -36,6 +43,10 @@ def test_optional_unset_inputs_preserve_batch_size_and_sequence_budget(input_nam
     with pytest.raises(ValueError, match="sequence_length"):
         adapter.validate_batch(batch, BypassConfig(sequence_length=4))
     assert all(item[input_name].shape == (1, 3, 4) for item in adapter.microbatches(batch, 1))
+    del batch["cache_position"]
+    batch[input_name] = None if invalid_kind == "missing" else torch.tensor(0)
+    with pytest.raises(ValueError):
+        adapter.batch_size(batch)
 
 
 def test_replay_snapshot_keeps_repeated_tensor_arguments_coupled():
@@ -95,3 +106,95 @@ def test_masked_mse_keeps_narrow_saved_activations_and_fp32_vjp(monkeypatch, chu
     for actual_gradient, expected_gradient in zip(actual_gradients, expected_gradients):
         torch.testing.assert_close(actual_gradient, expected_gradient, rtol=0, atol=0)
     assert (prediction.numel(), torch.float32) not in saved
+
+
+@pytest.mark.parametrize(("training", "fail"), [(True, False), (False, False), (True, True)])
+def test_teacher_stream_leaves_replay_grad_mode_to_consumer(training, fail):
+    teacher = torch.nn.Sequential(torch.nn.Linear(3, 2, bias=False))
+    student = copy.deepcopy(teacher)
+    with torch.no_grad():
+        teacher[0].weight.fill_(0.25)
+        student[0].weight.fill_(0.5)
+    adapter = ModuleBypassAdapter()
+    inputs = torch.arange(6.0).reshape(2, 3).requires_grad_()
+    seen = []
+
+    def consume(unit, record):
+        assert not torch.is_grad_enabled()
+        assert not record.target.requires_grad and not record.args[0].requires_grad
+        with torch.set_grad_enabled(training):
+            prediction = adapter.replay(student[0], record)
+            loss = (prediction - record.target).square().sum()
+            assert loss.requires_grad == training
+            if training:
+                loss.backward()
+        seen.append(unit.name)
+        if fail:
+            raise RuntimeError("consumer failed")
+
+    with pytest.raises(RuntimeError, match="consumer failed") if fail else nullcontext():
+        adapter.teacher_microbatch(teacher, [BypassUnit("0", "0", "0")], inputs, consume)
+    assert seen == ["0"]
+    assert teacher[0].weight.grad is None and inputs.grad is None
+    assert (student[0].weight.grad is not None) == training
+    assert not teacher[0]._forward_hooks and not teacher[0]._forward_pre_hooks
+
+
+@pytest.mark.parametrize(
+    "sharing",
+    [
+        "valid",
+        "empty",
+        "missing",
+        "overlap",
+        "tensor",
+        "storage",
+        "buffer",
+        "quantizer",
+        "teacher",
+        "teacher_storage",
+        "router",
+    ],
+)
+def test_capture_boundary_ownership_is_checked_before_replay(sharing):
+    student = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
+    teacher = copy.deepcopy(student)
+    units = [BypassUnit("0", "0", "0")]
+    if sharing == "empty":
+        units = []
+    elif sharing == "missing":
+        units = [BypassUnit("missing", "missing", "0")]
+    elif sharing == "overlap":
+        units += [BypassUnit("root", "", "")]
+    elif sharing == "tensor":
+        student[1].weight = student[0].weight
+    elif sharing == "storage":
+        student[1].weight = torch.nn.Parameter(student[0].weight.detach())
+    elif sharing == "buffer":
+        state = torch.ones(4)
+        student[0].register_buffer("state", state)
+        student[1].register_buffer("state", state.view(4))
+    elif sharing == "quantizer":
+        quantizer = TensorQuantizer()
+        student[0].add_module("input_quantizer", quantizer)
+        student[1].add_module("input_quantizer", quantizer)
+    elif sharing == "teacher":
+        teacher[1].weight = teacher[0].weight
+        units += [BypassUnit("1", "1", "1")]
+    elif sharing == "teacher_storage":
+        student[0].weight = torch.nn.Parameter(teacher[0].weight.detach())
+    elif sharing == "router":
+        student = torch.nn.ModuleDict(
+            {"experts": torch.nn.ModuleList([torch.nn.Linear(4, 4)]), "gate": torch.nn.Linear(4, 4)}
+        )
+        teacher = copy.deepcopy(student)
+        units = [BypassUnit("gate", "gate", "gate")]
+    before = tuple(
+        (name, id(value)) for name, value in student.named_parameters(remove_duplicate=False)
+    )
+    with nullcontext() if sharing == "valid" else pytest.raises(ValueError):
+        validate_unit_ownership(student, teacher, units)
+    assert (
+        tuple((name, id(value)) for name, value in student.named_parameters(remove_duplicate=False))
+        == before
+    )

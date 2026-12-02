@@ -209,7 +209,8 @@ def _validate_storage_ranges(storage_ranges):
         raise ValueError("Selected Bypass weights overlap physical storage")
 
 
-def _validate_ownership(units, plans, *, write_units=None):
+def _validate_ownership(units, plans, *, write_units=None, whole_units=False):
+    """Inspect whole capture boundaries or only the repair plans' physical weights."""
     publication_modules = {
         child
         for unit in (units if write_units is None else write_units)
@@ -221,6 +222,10 @@ def _validate_ownership(units, plans, *, write_units=None):
             selected.setdefault(binding.module, set()).add(id(binding.quantizer))
     seen_tensors, seen_slots = {}, {}
     quantizers = {identity for identities in selected.values() for identity in identities}
+    if whole_units:
+        quantizers.update(
+            id(module) for module in publication_modules if isinstance(module, TensorQuantizer)
+        )
     seen_quantizers = set()
     storage_ranges = {}
     seen_modules = set()
@@ -246,8 +251,8 @@ def _validate_ownership(units, plans, *, write_units=None):
                 if tensor is None:
                     continue
                 owner = (module, name)
-                write = name in module._parameters and name in owners
                 publishes = module in publication_modules
+                write = publishes if whole_units else name in module._parameters and name in owners
                 for slot in slots.get(owner, ()):
                     previous = seen_slots.get(slot)
                     if previous is not None and previous[0] != owner and (publishes or previous[1]):
