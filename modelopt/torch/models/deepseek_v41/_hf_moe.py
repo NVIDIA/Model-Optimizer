@@ -115,20 +115,27 @@ class V41FusedExperts(nn.Module):
         self._local_quantized_ids("quantized_gate_up")
         self._local_quantized_ids("quantized_down")
         result = torch.zeros_like(hidden_states, dtype=torch.float32)
-        for expert in range(self.num_experts):
-            tokens, slots = torch.where(top_k_index == expert)
-            if not tokens.numel():
-                continue
-            inputs = hidden_states[tokens]
-            if expert in self.quantized_gate_up:
-                inputs = _fp8_inputs(inputs)
-            projected = F.linear(inputs, self.gate_up_proj[expert])
-            activated = self._apply_gate(projected) * top_k_weights[tokens, slots, None]
-            activated = activated.to(hidden_states.dtype)
-            if expert in self.quantized_down:
-                activated = _fp8_inputs(activated)
-            output = F.linear(activated, self.down_proj[expert])
-            result = result.index_add(0, tokens, output.float())
+        expert_ids, order = top_k_index.flatten().sort(stable=True)
+        # Transfer every boundary once instead of synchronizing once per expert.
+        ends = torch.searchsorted(
+            expert_ids, torch.arange(1, self.num_experts + 1, device=top_k_index.device)
+        ).tolist()
+        start = 0
+        for expert, end in enumerate(ends):
+            if end != start:
+                assignments = order[start:end]
+                tokens = assignments // top_k_index.shape[-1]
+                inputs = hidden_states[tokens]
+                if expert in self.quantized_gate_up:
+                    inputs = _fp8_inputs(inputs)
+                projected = F.linear(inputs, self.gate_up_proj[expert])
+                activated = self._apply_gate(projected) * top_k_weights.flatten()[assignments, None]
+                activated = activated.to(hidden_states.dtype)
+                if expert in self.quantized_down:
+                    activated = _fp8_inputs(activated)
+                output = F.linear(activated, self.down_proj[expert])
+                result.index_add_(0, tokens, output.float())
+            start = end
         return result
 
 

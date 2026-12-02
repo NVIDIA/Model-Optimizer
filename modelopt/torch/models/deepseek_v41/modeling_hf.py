@@ -50,6 +50,7 @@ from ._hf_math import (
 )
 from ._hf_moe import V41FusedExperts, V41MoE
 from .configuration_hf import DeepseekV41Config
+from .moe import _V41Router
 
 __all__ = [
     "DeepseekV41DecoderLayer",
@@ -241,6 +242,16 @@ class DeepseekV41PreTrainedModel(PreTrainedModel):
         elif isinstance(module, V41FusedExperts):
             nn.init.normal_(module.gate_up_proj, std=std)
             nn.init.normal_(module.down_proj, std=std)
+        elif isinstance(module, V41Attention):
+            nn.init.zeros_(module.attn_sink)
+        elif isinstance(module, _V41Router):
+            nn.init.normal_(module.weight, std=std)
+            nn.init.zeros_(module.bias)
+            if module.bias_vl is not None:
+                nn.init.zeros_(module.bias_vl)
+        elif isinstance(module, V41Engram):
+            nn.init.ones_(module.q_weight)
+            nn.init.ones_(module.k_weight)
         elif isinstance(module, V41NgramHash):
             module.reset_hash_buffers()
         elif isinstance(module, DeepseekV41DecoderLayer):

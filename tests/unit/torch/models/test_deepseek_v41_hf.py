@@ -561,6 +561,26 @@ def test_v41_hf_published_checkpoint_fusion_and_native_roundtrip(
         tmp_path, distributed_config=MappingProxyType({"tp_size": 1})
     ).eval()
     torch.testing.assert_close(loaded(ids).logits, restored(ids).logits, rtol=0, atol=0)
+    if not quantized and tied_keys is None:
+        missing = {
+            name: 1.0 if name.endswith(("q_weight", "k_weight")) else 0.0
+            for name in loaded.state_dict()
+            if name.endswith(("attn_sink", "q_weight", "k_weight", ".gate.bias"))
+        }
+        router = "model.layers.0.ffn.gate.weight"
+        partial = {
+            name: value
+            for name, value in loaded.state_dict().items()
+            if name not in missing and name != router
+        }
+        partial_dir = tmp_path / "partial"
+        loaded.save_pretrained(partial_dir, state_dict=partial)
+        initialized = DeepseekV41ForCausalLM.from_pretrained(partial_dir)
+        for name, default in missing.items():
+            value = initialized.get_parameter(name)
+            torch.testing.assert_close(value, torch.full_like(value, default))
+        weight = initialized.get_parameter(router)
+        assert torch.isfinite(weight).all() and 0.005 < weight.std() < 0.05
     unsupported = dict(published)
     prefix = "model.layers.0.ffn.experts."
     for name in list(unsupported):
