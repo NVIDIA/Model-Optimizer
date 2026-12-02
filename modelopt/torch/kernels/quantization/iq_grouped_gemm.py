@@ -43,7 +43,6 @@ def _grouped(
     S,
     GRID,
     OFFS,
-    BIAS,
     Y,
     ROWS,
     N: tl.constexpr,
@@ -52,7 +51,6 @@ def _grouped(
     GROUP: tl.constexpr,
     KIND: tl.constexpr,
     BYTES: tl.constexpr,
-    HAS_BIAS: tl.constexpr,
     BACKWARD: tl.constexpr,
     BE: tl.constexpr,
     BM: tl.constexpr = _TILE_M,
@@ -102,7 +100,7 @@ def _grouped(
                 packed,
                 steps,
                 GRID,
-                BIAS + expert * N,
+                Y,  # Unread without bias.
                 Y + start * N,
                 end - start,
                 N,
@@ -110,7 +108,7 @@ def _grouped(
                 GROUP,
                 KIND,
                 BYTES,
-                HAS_BIAS,
+                False,
                 MI=mi,
                 NI=ni,
                 EXPLICIT=True,
@@ -165,27 +163,9 @@ def _grouped_scales(
     )
 
 
-@triton.jit
-def _grouped_bias(G, OFFS, DB, N: tl.constexpr, ROWS):
-    expert = tl.program_id(0)
-    n = tl.program_id(1) * 64 + tl.arange(0, 64)
-    m = tl.arange(0, 32)
-    start = tl.load(OFFS + expert - 1, expert > 0, 0).to(tl.int64)
-    end = tl.load(OFFS + expert).to(tl.int64)
-    start = tl.minimum(tl.maximum(start, 0), ROWS)
-    end = tl.maximum(start, tl.minimum(tl.maximum(end, 0), ROWS))
-    acc = tl.full((32, 64), 0, tl.float32)
-    for first in range(start, end, 32):
-        rows = first + m
-        acc += tl.load(
-            G + rows[:, None] * N + n[None, :], (rows[:, None] < end) & (n[None, :] < N), 0
-        ).to(tl.float32)
-    tl.store(DB + expert * N + n, tl.sum(acc, 0), n < N)
-
-
 class _IQGrouped(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, inputs, steps, pointers, offsets, name, shape, bias, packeds):
+    def forward(ctx, inputs, steps, pointers, offsets, name, shape, packeds):
         n, k = shape
         inputs, steps = inputs.contiguous(), steps.contiguous()
         grid, block_bytes = iq_metadata(inputs.device, name)
@@ -213,9 +193,7 @@ class _IQGrouped(torch.autograd.Function):
                 steps,
                 grid,
                 offsets,
-                bias if bias is not None else output,
                 output,
-                HAS_BIAS=bias is not None,
                 BACKWARD=False,
                 enable_fp_fusion=False,
                 **meta,
@@ -223,14 +201,15 @@ class _IQGrouped(torch.autograd.Function):
             )
         ctx.save_for_backward(inputs, steps, pointers, offsets, grid, *packeds)
         ctx.meta, ctx.common, ctx.programs = meta, common, programs
-        ctx.has_bias = bias is not None
         return output
 
     @staticmethod
     def backward(ctx, gradient):
+        if torch.is_grad_enabled():
+            raise RuntimeError("Grouped IQ linear supports only first-order gradients.")
         inputs, steps, pointers, offsets, grid, *packeds = ctx.saved_tensors
         gradient = gradient.contiguous()
-        dx, ds, db = None, None, None
+        dx, ds = None, None
         if ctx.needs_input_grad[0]:
             dx = torch.zeros_like(inputs)
             with torch.cuda.device(inputs.device):
@@ -241,9 +220,7 @@ class _IQGrouped(torch.autograd.Function):
                     steps,
                     grid,
                     offsets,
-                    None,
                     dx,
-                    HAS_BIAS=False,
                     BACKWARD=True,
                     enable_fp_fusion=False,
                     **ctx.meta,
@@ -265,14 +242,7 @@ class _IQGrouped(torch.autograd.Function):
                     enable_fp_fusion=False,
                     **ctx.meta,
                 )
-        if ctx.has_bias and ctx.needs_input_grad[6]:
-            n = ctx.meta["N"]
-            db = inputs.new_empty((len(packeds), n))
-            with torch.cuda.device(gradient.device):
-                _grouped_bias[(len(packeds), triton.cdiv(n, 64))](
-                    gradient, offsets, db, n, inputs.shape[0]
-                )
-        return dx, ds, None, None, None, None, db, None
+        return dx, ds, None, None, None, None, None
 
 
 def iq_grouped_linear(
@@ -282,7 +252,6 @@ def iq_grouped_linear(
     offsets,
     format_name,
     weight_shape,
-    bias=None,
     *,
     packed_pointers,
 ):
@@ -324,16 +293,6 @@ def iq_grouped_linear(
         raise ValueError(
             "Grouped IQ requires matching native CUDA matrices, FP32 scales and integer routing endpoints."
         )
-    if bias is not None:
-        if (
-            bias.shape != (len(packeds), weight_shape[0])
-            or bias.device != inputs.device
-            or bias.dtype != inputs.dtype
-        ):
-            raise ValueError(
-                "Grouped IQ bias must match the expert/output layout, device and compute dtype."
-            )
-        bias = bias.contiguous()
     return _IQGrouped.apply(
         inputs,
         steps,
@@ -341,6 +300,5 @@ def iq_grouped_linear(
         offsets,
         format_name,
         tuple(weight_shape),
-        bias,
         tuple(packeds),
     )

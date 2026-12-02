@@ -31,6 +31,8 @@ __all__: list[str] = []
 
 # Changing the automatic allowlist width requires target-hardware qualification.
 _GROUPED_EXPERT_ALLOWLIST_WIDTH = 4
+# Decoded int8 levels plus one projected chunk stay near 768 MiB for BF16 banks.
+_NO_GRAD_BANK_CHUNK_ELEMENTS = 1 << 28
 
 
 def _ste(value, projected):
@@ -190,13 +192,15 @@ def repair_grouped_weight(weight, quantizers):
     if kernels is None or first.name not in kernels.SUPPORTED_FORMATS:
         return None
 
-    def combine(name):
-        return torch.cat([getattr(state, name) for state in states])
+    def project(chunk, out=None):
+        def combine(name):
+            return torch.cat([getattr(state, name) for state in chunk])
 
-    with same_device_as(weight):
         # Keep only per-forward tensors: offloaded owners must not retain a decoded expert bank.
         with torch.no_grad():
-            levels = kernels.decode_iq_levels(combine("packed"), first.name, weight.shape)
+            levels = kernels.decode_iq_levels(
+                combine("packed"), first.name, (len(chunk), *weight.shape[1:])
+            )
         global_scale, local = _project_scale_fields(
             combine("global_base"),
             combine("global_delta"),
@@ -208,10 +212,21 @@ def repair_grouped_weight(weight, quantizers):
         steps = global_scale[:, None]
         if local is not None:
             steps = steps * (spec.local_multiplier * local + spec.local_bias) / spec.divisor
-        first.projection_counts["materialized_grouped"] = (
-            first.projection_counts.get("materialized_grouped", 0) + 1
-        )
-        return kernels.apply_block_scales(levels, steps, weight.dtype).reshape(weight.shape)
+        return kernels.apply_block_scales(levels, steps, weight.dtype, out=out)
+
+    first.projection_counts["materialized_grouped"] = (
+        first.projection_counts.get("materialized_grouped", 0) + 1
+    )
+    with same_device_as(weight):
+        if torch.is_grad_enabled():
+            # Autograd retains the bank's levels anyway; one batched projection is fastest.
+            return project(states)
+        # Without autograd, bound decode scratch by filling the bank in expert chunks.
+        output = torch.empty(weight.shape, device=weight.device, dtype=weight.dtype)
+        experts = max(1, _NO_GRAD_BANK_CHUNK_ELEMENTS // weight[0].numel())
+        for start in range(0, len(states), experts):
+            project(states[start : start + experts], out=output[start : start + experts])
+        return output
 
 
 def repair_grouped_linear(quantizers, inputs, offsets, bias=None, *, is_transposed=False):
@@ -379,8 +394,13 @@ class IQScaleState(nn.Module):
             self.codec_shape != self.weight_shape
             or self.weight_dtype != inputs.dtype
             or isinstance(inputs, DTensor)
-            # Native linear may round a noncontiguous batched matmul before adding bias.
-            or (bias is not None and inputs.ndim > 2 and not inputs.is_contiguous())
+            # Off rank two, native linear rounds the matmul before adding bias unless
+            # both input and bias are contiguous; the packed kernel adds it before rounding.
+            or (
+                bias is not None
+                and inputs.ndim != 2
+                and not (inputs.is_contiguous() and bias.is_contiguous())
+            )
             or not _packed_projection_qualified(inputs, self.name, self.weight_shape)
             or any(isinstance(value, DTensor) for value in (*self.buffers(), *self.parameters()))
         ):

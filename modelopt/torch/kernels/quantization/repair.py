@@ -290,26 +290,29 @@ def decode_iq_levels(packed, format_name, shape):
     return output
 
 
+def _scale_levels(levels, scales, output):
+    group, remainder = divmod(levels.numel(), scales.numel())
+    if remainder or group < 1 or group & (group - 1):
+        raise ValueError("Scale groups must evenly partition immutable levels in powers of two.")
+    with torch.cuda.device(levels.device):
+        _apply[(triton.cdiv(levels.numel(), 1024),)](
+            levels,
+            scales,
+            output,
+            levels.numel(),
+            group,
+            1024,
+            enable_fp_fusion=False,
+        )
+    return group
+
+
 class _BlockScales(torch.autograd.Function):
     @staticmethod
     def forward(ctx, levels, scales, dtype):
         levels, scales = levels.contiguous(), scales.contiguous()
-        group, remainder = divmod(levels.numel(), scales.numel())
-        if remainder or group < 1 or group & (group - 1):
-            raise ValueError(
-                "Scale groups must evenly partition immutable levels in powers of two."
-            )
         output = torch.empty(levels.shape, device=levels.device, dtype=dtype)
-        with torch.cuda.device(levels.device):
-            _apply[(triton.cdiv(levels.numel(), 1024),)](
-                levels,
-                scales,
-                output,
-                levels.numel(),
-                group,
-                1024,
-                enable_fp_fusion=False,
-            )
+        group = _scale_levels(levels, scales, output)
         ctx.save_for_backward(levels)
         ctx.scale_shape, ctx.scale_dtype, ctx.group = scales.shape, scales.dtype, group
         return output
@@ -332,14 +335,26 @@ class _BlockScales(torch.autograd.Function):
         return None, result, None
 
 
-def apply_block_scales(levels, scales, dtype):
+def apply_block_scales(levels, scales, dtype, out=None):
     """Decode projected weights without materializing a full FP32 level tensor.
 
     Autograd retains integer levels and reduces scale gradients directly. Native
     code selection and scale-field projection remain owned by the format adapter.
+    Without autograd, ``out`` receives the weights in place, e.g. one bank chunk.
     """
     if not levels.is_cuda or levels.device != scales.device:
         raise ValueError("Integer levels and block scales must share a CUDA device.")
     if scales.dtype != torch.float32 or not scales.numel():
         raise ValueError("Block scales must be a nonempty FP32 tensor.")
-    return _BlockScales.apply(levels, scales, dtype)
+    if out is None:
+        return _BlockScales.apply(levels, scales, dtype)
+    if (
+        (torch.is_grad_enabled() and scales.requires_grad)
+        or out.shape != levels.shape
+        or out.dtype != dtype
+        or out.device != levels.device
+        or not out.is_contiguous()
+    ):
+        raise ValueError("In-place block scaling needs a matching contiguous output, no autograd.")
+    _scale_levels(levels.contiguous(), scales.contiguous(), out)
+    return out

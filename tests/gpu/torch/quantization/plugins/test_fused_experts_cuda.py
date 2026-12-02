@@ -135,7 +135,7 @@ def test_quantizer_backward_hooks_keep_per_expert_path():
 
 @pytest.mark.parametrize("name", ["iq1_m", "iq2_xxs"])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-def test_grouped_iq_repair_batches_native_scale_graphs(name, dtype):
+def test_grouped_iq_repair_batches_native_scale_graphs(name, dtype, monkeypatch):
     model = (
         get_tiny_qwen3_moe(
             hidden_size=256,
@@ -189,12 +189,28 @@ def test_grouped_iq_repair_batches_native_scale_graphs(name, dtype):
         # Project a bank together: per-expert graphs make this path launch-bound at scale.
         exponential_calls = sum(e.count for e in trace.key_averages() if e.key == "aten::exp")
         assert exponential_calls <= 2, exponential_calls
+        # Without autograd, decode scratch is bounded by expert chunks with identical codewords.
+        kernels = repair_formats._native_scale_kernels(weight)
+        decode, decoded = kernels.decode_iq_levels, []
+
+        def recording_decode(packed, format_name, shape):
+            decoded.append(shape[0])
+            return decode(packed, format_name, shape)
+
+        monkeypatch.setattr(kernels, "decode_iq_levels", recording_decode)
+        monkeypatch.setattr(
+            repair_formats, "_NO_GRAD_BANK_CHUNK_ELEMENTS", 3 * weight[0].numel(), raising=False
+        )
+        with torch.no_grad():
+            bounded = experts._quantize_grouped_weight(weight, quantizers)
+        torch.testing.assert_close(bounded, reference, rtol=0, atol=0)
+        assert decoded == [3, 3, 2]
         handle = quantizers[0].register_forward_hook(lambda _m, _a, output: output * 2)
         hooked = experts._quantize_grouped_weight(weight, quantizers)
         expected = reference.detach().clone()
         expected[0].mul_(2)
         torch.testing.assert_close(hooked, expected, rtol=0, atol=0)
-        assert states[0].projection_counts == {"materialized": 2, "materialized_grouped": 1}
+        assert states[0].projection_counts == {"materialized": 2, "materialized_grouped": 2}
     finally:
         if handle is not None:
             handle.remove()

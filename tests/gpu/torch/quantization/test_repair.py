@@ -651,13 +651,11 @@ def test_grouped_iq_projection_matches_uneven_native_experts(name, dtype):
                 .requires_grad_(True)
             )
             steps = torch.stack([s.projected_steps() for s in states]).detach().requires_grad_(True)
-            bias = torch.randn(3, 13, device="cuda", dtype=x.dtype, requires_grad=True)
             actual = iq_grouped_linear(
-                x, packeds, steps, ends, name, (13, 512), bias, packed_pointers=pointers
+                x, packeds, steps, ends, name, (13, 512), packed_pointers=pointers
             )
             reference_x = x.detach().requires_grad_(True)
             reference_steps = steps.detach().requires_grad_(True)
-            reference_bias = bias.detach().requires_grad_(True)
             pieces, start = [], 0
             for index, count in enumerate(counts):
                 levels, _ = states[index].format.decode_int8(
@@ -673,19 +671,18 @@ def test_grouped_iq_projection_matches_uneven_native_experts(name, dtype):
                     .reshape(13, 512)
                     .to(x.dtype)
                 )
-                pieces.append(
-                    F.linear(reference_x[start : start + count], weight, reference_bias[index])
-                )
+                pieces.append(F.linear(reference_x[start : start + count], weight))
                 start += count
             expected = torch.cat([*pieces, reference_x[start:, :13] * 0])
             torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.015)
             upstream = torch.randn_like(actual)
-            observed = torch.autograd.grad(actual, [x, steps, bias], upstream)
-            oracle = torch.autograd.grad(
-                expected, [reference_x, reference_steps, reference_bias], upstream
-            )
+            observed = torch.autograd.grad(actual, [x, steps], upstream, retain_graph=True)
+            oracle = torch.autograd.grad(expected, [reference_x, reference_steps], upstream)
             for a, b in zip(observed, oracle, strict=True):
                 torch.testing.assert_close(a, b, rtol=0.01, atol=0.015)
+        # Raw Triton VJPs record no graph, so higher-order gradients must refuse.
+        with pytest.raises(RuntimeError, match="first-order"):
+            torch.autograd.grad(actual, [x, steps], upstream, create_graph=True)
         for packed, original in zip(packeds, original_codes, strict=True):
             torch.testing.assert_close(packed, original, rtol=0, atol=0)
     finally:

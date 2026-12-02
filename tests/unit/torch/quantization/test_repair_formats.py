@@ -295,11 +295,28 @@ def test_native_iq_launch_geometry_refuses_invalid_shapes():
 
 
 @pytest.mark.parametrize(
-    "behavior", ["disabled", "hooked", "global_hooked", "subclass", "wrapped", "weight_dtype"]
+    "behavior",
+    [
+        "disabled",
+        "hooked",
+        "global_hooked",
+        "subclass",
+        "wrapped",
+        "weight_dtype",
+        "forward_patched",
+    ],
 )
 def test_packed_replay_gate_preserves_weight_quantizer_behavior(monkeypatch, behavior):
 
     model = nn.Linear(256, 2)
+    patched_calls = []
+    if behavior == "forward_patched":
+        # Conversion keeps this as _forward_pre_dm; active repair must still run it.
+        def patched_forward(value):
+            patched_calls.append(value.shape)
+            return F.linear(value, model.weight, model.bias)
+
+        model.forward = patched_forward
     mtq.quantize(model, _config([_iq("weight_quantizer", "iq1_s")]))
     if behavior == "subclass":
 
@@ -340,6 +357,7 @@ def test_packed_replay_gate_preserves_weight_quantizer_behavior(monkeypatch, beh
         with torch.autocast("cpu", dtype=torch.bfloat16, enabled=behavior == "weight_dtype"):
             expected = F.linear(inputs, quantizer(model._parameters["weight"]), model.bias)
             actual = model(inputs)
+        assert bool(patched_calls) == (behavior == "forward_patched")
         if behavior in ("subclass", "wrapped", "weight_dtype"):
             assert (
                 repair_formats.repair_grouped_linear(
@@ -479,7 +497,9 @@ def test_grouped_replay_refuses_unsupported_layout_before_cuda_dispatch(monkeypa
         policy.close()
 
 
-@pytest.mark.parametrize("unsupported", ["weight-dtype", "noncontiguous-bias"])
+@pytest.mark.parametrize(
+    "unsupported", ["weight-dtype", "noncontiguous-bias", "strided-bias", "strided-vector"]
+)
 def test_dense_state_preserves_native_projection_dtype_and_bias(monkeypatch, unsupported):
     model = nn.Linear(256, 2).to(torch.bfloat16)
     mtq.quantize(model, _config([_iq("weight_quantizer", "iq1_s")]))
@@ -488,8 +508,14 @@ def test_dense_state_preserves_native_projection_dtype_and_bias(monkeypatch, uns
         policy.prepare(model)
         state = model.weight_quantizer._local_repair_state
         inputs = torch.randn(2, 4, 256, dtype=torch.bfloat16).transpose(0, 1)
+        bias = model.bias
         if unsupported == "weight-dtype":
             inputs = inputs.contiguous().float()
+        elif unsupported == "strided-bias":
+            # Native linear rounds before this bias even for contiguous rank-three input.
+            inputs, bias = inputs.contiguous(), torch.randn(4, dtype=torch.bfloat16)[::2]
+        elif unsupported == "strided-vector":
+            inputs = torch.randn(512, dtype=torch.bfloat16)[::2]
         monkeypatch.setattr(repair_formats, "_packed_projection_qualified", lambda *args: True)
         original_import = builtins.__import__
 
@@ -499,10 +525,7 @@ def test_dense_state_preserves_native_projection_dtype_and_bias(monkeypatch, uns
             return original_import(module, *args, **kwargs)
 
         monkeypatch.setattr(builtins, "__import__", forbidden_kernel)
-        assert (
-            state.linear(inputs, model.bias if unsupported == "noncontiguous-bias" else None)
-            is None
-        )
+        assert state.linear(inputs, None if unsupported == "weight-dtype" else bias) is None
     finally:
         policy.close()
 
