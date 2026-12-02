@@ -26,6 +26,7 @@ from unittest.mock import patch
 import pytest
 import torch
 import transformers
+from _test_utils.torch.distributed.utils import bounded_collectives
 from _test_utils.torch.export.unified_checkpoint import (
     assert_exported_checkpoint_matches,
     assert_per_expert_experts_complete,
@@ -683,6 +684,10 @@ def _test_unified_export_megatron(
         }
         model = mtsp.convert(model, [("medusa", config)])
         assert isinstance(model, _DynamicMedusaGPTModel)
+        if not quant_config:
+            # Quantize only the draft heads, which the base export neither writes nor describes.
+            mtq.quantize(model, mtq.MXFP8_DEFAULT_CFG)
+            mtq.disable_quantizer(model, lambda name: "medusa_heads" not in name)
     elif extra_module == "eagle":
         config = {"eagle_architecture_config": deepcopy(default_eagle_config)}
         model = mtsp.convert(model, [("eagle", config)])
@@ -706,6 +711,8 @@ def _test_unified_export_megatron(
 
     if quant_config:
         _verify_model_quant_config(tmp_export_dir, quant_config, kv_cache_quant_cfg)
+    else:
+        assert not (tmp_export_dir / "hf_quant_config.json").exists()
     if kv_cache_quant_cfg and rank == 0:
         _verify_functional_kv_cache_export(model, tmp_export_dir)
 
@@ -1045,7 +1052,9 @@ def test_unified_export_megatron_pp2_mtp_no_duplicate_tensors(dist_workers_size_
     dist_workers_size_2.run(partial(_test_export_pp2_mtp_no_duplicate_tensors, tmp_path, model_dir))
 
 
-def _test_export_pp2_quant_config_spans_stages(model_dir, export_dir, last_stage_cfg, rank, size):
+def _test_export_pp2_quant_config_spans_stages(
+    model_dir, export_dir, stage_cfgs, error, rank, size
+):
     config = transformers.AutoConfig.from_pretrained(model_dir)
     model = get_mcore_gpt_model(
         tensor_model_parallel_size=1,
@@ -1062,38 +1071,60 @@ def _test_export_pp2_quant_config_spans_stages(model_dir, export_dir, last_stage
         normalization="RMSNorm",
         transformer_impl="modelopt",
     ).cuda()
-    is_last_stage = rank == size - 1
-    # Weight-only calibration: activation scales would need a pipelined forward.
-    cfg_name = last_stage_cfg if is_last_stage and last_stage_cfg else "FP8_DEFAULT_CFG"
-    mtq.quantize(model, getattr(mtq, cfg_name))
-    mtq.disable_quantizer(
-        model, "*" if is_last_stage and last_stage_cfg is None else "*input_quantizer"
-    )
+    # Weight-only formats: no activation calibration, which would need a pipelined forward. Every
+    # rank quantizes, as that runs collectives; a None stage is then left unquantized.
+    mtq.quantize(model, getattr(mtq, stage_cfgs[rank] or stage_cfgs[0]))
+    if stage_cfgs[rank] is None:
+        mtq.disable_quantizer(model, "*")
 
-    if last_stage_cfg is None:
-        # Only the first stage is quantized, but the last one writes the config.
-        export_mcore_gpt_to_hf(model, model_dir, dtype=torch.bfloat16, export_dir=str(export_dir))
-        hf_quant_config = json.loads((export_dir / "hf_quant_config.json").read_text())
-        assert hf_quant_config["quantization"]["quant_algo"] == "FP8"
-    else:
-        # The config writer's format has no config: every rank refuses before writing.
-        with pytest.raises(NotImplementedError, match="mxfp8"):
+    if error is not None:
+        # Each rank must raise, also those whose own stage exports fine, rather than hang.
+        with bounded_collectives(), pytest.raises(error[0], match=error[1]):
             export_mcore_gpt_to_hf(model, model_dir, export_dir=str(export_dir))
         assert not export_dir.exists()
+        return
+
+    # Only the first stage is quantized, but the last one writes the config.
+    export_mcore_gpt_to_hf(model, model_dir, dtype=torch.bfloat16, export_dir=str(export_dir))
+    if rank == 0:
+        _verify_model_quant_config(export_dir, stage_cfgs[0])
+        state_dict = load_safetensors_dir(export_dir)
+        assert state_dict["model.layers.0.mlp.down_proj.weight"].dtype == torch.uint8
+        assert "model.layers.0.mlp.down_proj.weight_scale" in state_dict
+        assert state_dict["model.layers.1.mlp.down_proj.weight"].dtype == torch.bfloat16
+        assert "model.layers.1.mlp.down_proj.weight_scale" not in state_dict
+        exclude = json.loads((export_dir / "hf_quant_config.json").read_text())["quantization"][
+            "exclude_modules"
+        ]
+        assert any(fnmatch.fnmatch("model.layers.1.mlp.down_proj", p) for p in exclude)
 
 
-@pytest.mark.parametrize("last_stage_cfg", [None, "MXFP8_DEFAULT_CFG"])
+@pytest.mark.parametrize(
+    ("stage_cfgs", "error"),
+    [
+        (("W4A16_NVFP4_CFG", None), None),
+        # Its per-layer config would promise a pre_quant_scale the export doesn't write.
+        (
+            ("INT4_BLOCKWISE_WEIGHT_ONLY_CFG", "W4A16_NVFP4_CFG"),
+            (NotImplementedError, "int4_awq"),
+        ),
+        # Format detection itself fails on one stage only.
+        (("W4A16_NVFP4_CFG", "MXFP6_DEFAULT_CFG"), (RuntimeError, "Unsupported quantizer")),
+    ],
+)
 def test_unified_export_megatron_pp2_quant_config_spans_stages(
-    dist_workers_size_2, tmp_path, last_stage_cfg
+    dist_workers_size_2, tmp_path, stage_cfgs, error
 ):
-    """The quantization config follows every stage's format, not just the writer stage's."""
-    model_dir = create_tiny_llama_dir(tmp_path)
+    """The quantization config and its checks cover every stage, not just the writer's."""
+    # INT4's 128-wide blocks need hidden_size >= 128.
+    model_dir = create_tiny_llama_dir(tmp_path, hidden_size=128, intermediate_size=128)
     dist_workers_size_2.run(
         partial(
             _test_export_pp2_quant_config_spans_stages,
             model_dir,
             tmp_path / "export",
-            last_stage_cfg,
+            stage_cfgs,
+            error,
         )
     )
 

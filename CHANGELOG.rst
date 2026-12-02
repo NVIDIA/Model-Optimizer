@@ -81,7 +81,7 @@ Changelog
 *Megatron Framework (M-LM / M-Bridge)*
 
 - Preserve model-specific hybrid stacks when selecting MoE expert layouts in Megatron-Bridge, and reject grouped GEMM when a custom factory returns sequential experts. Custom built stack ``ModuleSpec`` values are now rejected; assign a named factory function instead.
-- ``export_mcore_gpt_to_hf`` now refuses quantization formats it writes no quantization config for (e.g. INT4 weight-only, MXFP8, MXFP4) instead of exporting weights the checkpoint does not describe, and now writes the config when the last pipeline stage holds no quantized layer. Export such formats with Megatron-Bridge's ``AutoBridge.save_hf_pretrained_modelopt``, or quantize and export the Hugging Face model.
+- ``export_mcore_gpt_to_hf`` now refuses quantization formats it writes no valid quantization config for (e.g. INT4, MXFP8, MXFP4) instead of exporting weights the checkpoint does not describe, and now writes the config when the last pipeline stage holds no quantized layer. Quantize and export the Hugging Face model instead, or use Megatron-Bridge's ``AutoBridge.save_hf_pretrained_modelopt`` for the formats it supports.
 
 *Misc*
 
