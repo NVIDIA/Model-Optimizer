@@ -977,6 +977,7 @@ def _save_together(searcher: BaseSearcher, verbose: bool, label: str) -> None:
     if path is None:  # on every rank alike: every rank checkpoints or none does
         return
     staged = f"{path}.{uuid.uuid4().hex}.saving"
+    created = False
     try:
         with fail_together(label):
             if verbose:
@@ -985,6 +986,7 @@ def _save_together(searcher: BaseSearcher, verbose: bool, label: str) -> None:
             # A new file of its own: a name another user could have linked elsewhere would write
             # through the link. The rename then replaces any link at the path, never follows it.
             with open(staged, "xb") as f:
+                created = True
                 # A re-save keeps its mode.
                 if os.path.isfile(path) and not os.path.islink(path):
                     os.chmod(staged, stat.S_IMODE(os.stat(path).st_mode))
@@ -992,7 +994,8 @@ def _save_together(searcher: BaseSearcher, verbose: bool, label: str) -> None:
         with fail_together(f"{label} (rename)"):
             os.replace(staged, path)
     except BaseException:
-        if os.path.exists(staged):
+        # Only the file this save created: a name the exclusive open found taken is another's.
+        if created and os.path.exists(staged):
             os.remove(staged)
         raise
 

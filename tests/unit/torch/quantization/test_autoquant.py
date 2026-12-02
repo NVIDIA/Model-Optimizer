@@ -1727,7 +1727,8 @@ def test_checkpoint_save_keeps_the_checkpoint_mode(tmp_path):
 def test_checkpoint_save_writes_through_no_link(tmp_path):
     """Links planted at the staged name a save once used, or at its path, redirect nothing.
 
-    A staged name the save did not create, e.g. a concurrent save's, is left alone.
+    A staged name the save did not create, e.g. a concurrent save's, is left alone, also when it is
+    the name a save draws, which the exclusive open then refuses.
     """
     victim = tmp_path / "victim"
     victim.write_bytes(b"kept")
@@ -1744,6 +1745,15 @@ def test_checkpoint_save_writes_through_no_link(tmp_path):
     assert not path.is_symlink()
     assert safe_load(path) == {"step": 1}
     assert other.read_bytes() == b"other"
+    searcher.state_dict = lambda: {"step": 2}
+    drawn = SimpleNamespace(hex="0123")  # the other save's name
+    with (
+        mock.patch("modelopt.torch.quantization.algorithms.uuid.uuid4", return_value=drawn),
+        pytest.raises(FileExistsError),
+    ):
+        _save_together(searcher, verbose=False, label="AutoQuantize checkpoint save")
+    assert other.read_bytes() == b"other"
+    assert safe_load(path) == {"step": 1}
 
 
 def _test_refused_on_one_rank_raises_on_every_rank(rank, size, fault, directory):
