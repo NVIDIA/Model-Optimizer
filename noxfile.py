@@ -239,21 +239,17 @@ def bypass(session):
         "transformers~=5.23.0",
         "accelerate>=1.6.0",
     ]
-    if os.path.exists("examples/bypass/requirements.txt"):
-        requirements += ["-r", "examples/bypass/requirements.txt"]
     session.install("-e", ".[dev-test,dev-fla]", *requirements)
     paths = [
         "tests/unit/torch/distill/test_bypass.py",
         "tests/unit/torch/models/test_model_specs.py",
-        *(
-            f"tests/unit/torch/models/test_{name}_hf.py"
-            for name in ("deepseek_v41", "kimi_k31", "step5", "mimo_v2")
-        ),
+        "tests/unit/torch/models/test_specs_vs_transformers.py",
+        "tests/gpu/torch/distill/test_bypass.py",
+        "tests/gpu/torch/distill/plugins/test_bypass_transformers.py",
         *glob.glob("tests/gpu/torch/distill/*bypass*.py"),
         *glob.glob("tests/gpu/torch/distill/plugins/*bypass*.py"),
         "tests/gpu/torch/quantization/test_repair.py",
         "tests/gpu/torch/quantization/test_repair_formats.py",
-        "tests/examples/bypass",
     ]
     # One collection lets selectors span groups. Importlib disambiguates same-named test modules.
     session.run(
@@ -261,7 +257,7 @@ def bypass(session):
         "-m",
         "pytest",
         "--import-mode=importlib",
-        *(path for path in paths if os.path.exists(path)),
+        *dict.fromkeys(paths),
         *_cov_args(),
         *session.posargs,
     )

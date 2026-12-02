@@ -32,28 +32,18 @@ from transformers.core_model_loading import build_glob_alternation
 # Canonical HF model type and real task class.
 _FAMILIES = {
     "llama": "LlamaForCausalLM",
-    "bailing_hybrid": "BailingHybridForCausalLM",
     "qwen3": "Qwen3ForCausalLM",
     "qwen3_moe": "Qwen3MoeForCausalLM",
     "qwen3_next": "Qwen3NextForCausalLM",
     "qwen3_vl_moe": "Qwen3VLMoeForConditionalGeneration",
-    "qwen3_omni_moe": "Qwen3OmniMoeThinkerForConditionalGeneration",
-    "qwen3_5": "Qwen3_5ForConditionalGeneration",
     "qwen3_5_moe": "Qwen3_5MoeForConditionalGeneration",
-    "qwen4_exp": "Qwen4ExpForConditionalGeneration",
     "deepseek_v3": "DeepseekV3ForCausalLM",
     "deepseek_v32": "DeepseekV32ForCausalLM",
     "deepseek_v4": "DeepseekV4ForCausalLM",
-    "glm_moe_dsa": "GlmMoeDsaForCausalLM",
-    "glm5_next": "Glm5NextForConditionalGeneration",
     "kimi_k25": "Kimi_K25ForConditionalGeneration",
-    "kimi_linear": "KimiLinearForCausalLM",
     "minimax_m3_vl": "MiniMaxM3SparseForConditionalGeneration",
-    "mimo_v2_flash": "MiMoV2FlashForCausalLM",
     "nemotron_h": "NemotronHForCausalLM",
     "nemotron_h_omni": "NemotronH_Omni_Reasoning_V3",
-    "muse_spark": "MuseSparkForConditionalGeneration",
-    "mistral_large4": "MistralLarge4ForConditionalGeneration",
 }
 
 
@@ -511,79 +501,3 @@ def hf_torch_kernels(model):
     finally:
         for namespace, name, function in reversed(replaced):
             setattr(namespace, name, function)
-
-
-def release_cases():
-    """Two representative text blocks from AA releases and Qwen 3.5+ families."""
-    records = json.loads(
-        (Path(__file__).parent / "data/transformers_bypass_models.json").read_text()
-    )
-    records += json.loads(
-        (Path(__file__).parent / "data/transformers_extra_bypass_models.json").read_text()
-    )
-    requested = {
-        "deepseek-ai/DeepSeek-V4.1-Flash-1017": ("deepseek_v41", "DeepseekV41ForCausalLM", (0, 1)),
-        "stepfun-ai/Step-5-Preview": ("step5", "Step5ForCausalLM", (0, 3)),
-        "moonshotai/Kimi-K3.1-Pro": ("kimi_k31", "KimiK31ForCausalLM", (0, 3)),
-        "zai-org/GLM-5.3": ("glm_moe_dsa", "GlmMoeDsaForCausalLM", (0, 3)),
-        "zai-org/GLM-5.3-Flash": ("glm5_next", "Glm5NextForConditionalGeneration", (0, 3)),
-        "inclusionAI/Ling-3.1-flash-1019": ("bailing_hybrid", "BailingHybridForCausalLM", (0, 7)),
-        "MiniMaxAI/MiniMax-M3.1-Flash": (
-            "minimax_m3_vl",
-            "MiniMaxM3SparseForConditionalGeneration",
-            (0, 3),
-        ),
-        "mistralai/Mistral-Large-4-1T-A52B": (
-            "mistral_large4",
-            "MistralLarge4ForConditionalGeneration",
-            (0, 1),
-        ),
-        "meta-models/Muse-Spark-open-816B-A42B": (
-            "muse_spark",
-            "MuseSparkForConditionalGeneration",
-            (0, 1),
-        ),
-        "XiaomiMiMo/MiMo-V2.6-Pro-RL": ("mimo_v2", "MiMoV2ForCausalLM", (0, 1)),
-        "XiaomiMiMo/MiMo-V2.6-Flash-RL": ("mimo_v2", "MiMoV2ForCausalLM", (0, 1)),
-    }
-    result, seen = [], set()
-    for source in records:
-        name = source["model_id"]
-        if name in seen:
-            continue
-        if name not in requested and not name.startswith(
-            ("Qwen/Qwen3.5-", "Qwen/Qwen3.6-", "Qwen/Qwen3.8-")
-        ):
-            continue
-        record = copy.deepcopy(source)
-        raw = record["config"]
-        text = raw.get("text_config", raw)
-        family, task, selected = (
-            requested[name]
-            if name in requested
-            else (raw["model_type"], source["architectures"][0], (0, 3))
-        )
-        if family == "qwen4_exp":
-            selected = (1, 3)
-        record.update(
-            family=family,
-            architectures=[task],
-            minimum_pattern_prefix=2,
-            representative_layer_ids=list(selected),
-            native_precision=True,
-        )
-        if "first_k_dense_replace" in text:
-            text["first_k_dense_replace"] = 1
-        if family in ("mimo_v2", "deepseek_v41", "step5", "kimi_k31"):
-            record["modelopt_module"] = "modelopt.torch.models." + family
-        if family in ("deepseek_v41", "step5", "kimi_k31"):
-            record["modelopt_config_class"] = {
-                "deepseek_v41": "DeepseekV41Config",
-                "step5": "Step5Config",
-                "kimi_k31": "KimiK31Config",
-            }[family]
-        result.append(record)
-        seen.add(name)
-    if missing := requested.keys() - seen:
-        raise ValueError(f"Missing captured release configurations: {sorted(missing)}")
-    return result
