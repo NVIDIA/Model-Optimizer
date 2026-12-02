@@ -56,7 +56,7 @@ from modelopt.onnx.utils import gen_random_inputs, get_input_names, get_op_types
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-__all__ = ["CalibrationSource", "Granularity", "Metric", "ScanMode", "score"]
+__all__ = ["CalibrationSource", "Granularity", "Metric", "ProbeMode", "ScanMode", "score"]
 
 
 class Metric(str, Enum):
@@ -81,6 +81,16 @@ class ScanMode(str, Enum):
     CALIBRATE_ONCE = "calibrate_once"
     # One quantize() (full recalibration) per target.
     PER_TARGET = "per_target"
+
+
+class ProbeMode(str, Enum):
+    """Which graph each target is scored in."""
+
+    # FP graph with Q/DQ on just the target; score = drift vs the FP reference.
+    ADD_ONE = "add_one"
+    # Fully quantized graph with the target's Q/DQ removed; score = drift reduction vs the fully
+    # quantized graph. Captures targets whose damage only shows when the rest is quantized too.
+    REMOVE_ONE = "remove_one"
 
 
 class CalibrationSource(str, Enum):
@@ -222,6 +232,8 @@ def score(
     scan_mode: str = "calibrate_once",
     num_score_samples: int | None = None,
     score_eps: list[str] | None = None,
+    probe_mode: str = "add_one",
+    nodes_scope: Sequence[str] | None = None,
 ) -> dict:
     """Rank quantization targets by their impact on model output.
 
@@ -281,6 +293,10 @@ def score(
         score_eps: ORT execution providers for the reference and per-target scoring passes.
             ``None`` reuses ``calibration_eps``. With ``"trt"`` every probe pays a TensorRT engine
             build, so ``["cpu"]`` is much faster for node-granularity scans.
+        probe_mode: One of :class:`ProbeMode` values. ``"remove_one"`` requires
+            ``scan_mode="calibrate_once"``; scores are clamped at 0.
+        nodes_scope: Optional node names to restrict node-granularity targets to, e.g. the nodes
+            quantized in a production QDQ model so ``"remove_one"`` probes run in that context.
 
     Returns:
         A dict with keys:
@@ -315,6 +331,11 @@ def score(
         raise ValueError(
             f"Unknown scan_mode '{scan_mode}'. Expected 'calibrate_once' or 'per_target'."
         )
+    if probe_mode not in (ProbeMode.ADD_ONE.value, ProbeMode.REMOVE_ONE.value):
+        raise ValueError(f"Unknown probe_mode '{probe_mode}'. Expected 'add_one' or 'remove_one'.")
+    remove_one = probe_mode == ProbeMode.REMOVE_ONE.value
+    if remove_one and scan_mode != ScanMode.CALIBRATE_ONCE.value:
+        raise ValueError("probe_mode='remove_one' requires scan_mode='calibrate_once'.")
 
     onnx_model = onnx.load(onnx_path)
     calib_dict, calibration_source = _resolve_calibration_data(
@@ -327,10 +348,17 @@ def score(
     )
 
     quantizable_ops = set(op_types_scope) if op_types_scope else _default_op_types_scope(onnx_model)
+    if nodes_scope is not None:
+        if granularity != Granularity.NODE.value:
+            raise ValueError("nodes_scope requires granularity='node'.")
+        scope_names = set(nodes_scope)
+        quantizable_ops |= {n.op_type for n in onnx_model.graph.node if n.name in scope_names}
     if granularity == Granularity.OP_TYPE.value:
         targets = _enumerate_op_type_targets(onnx_model, quantizable_ops)
     else:
         targets = _enumerate_node_targets(onnx_model, quantizable_ops)
+    if nodes_scope is not None:
+        targets = [t for t in targets if t[0] in scope_names]
     if not targets:
         logger.warning("No quantizable targets found under the requested scope.")
 
@@ -349,6 +377,8 @@ def score(
             "scan_mode": scan_mode,
             "num_score_samples": min(num_samples, num_score_samples or num_samples),
             "score_eps": score_eps_list,
+            "probe_mode": probe_mode,
+            "full_graph_score": full_graph_score,
             "complete": complete,
         }
 
@@ -366,6 +396,7 @@ def score(
     metric_fn = _METRIC_FUNCS[metric]
     calibration_eps_list = list(calibration_eps)
     score_eps_list = list(score_eps) if score_eps else calibration_eps_list
+    full_graph_score: float | None = None
     active_level = getattr(logging, log_level.upper(), logging.INFO)
     if len(completed_targets) >= len(targets):
         save_checkpoint(complete=True)
@@ -418,6 +449,15 @@ def score(
                     dq_only=False,
                 ),
             )
+        all_target_nodes = [n for nodes in target_nodes.values() for n in nodes]
+        if remove_one:
+            full_path = os.path.join(target_dir, "probe_full.quant.onnx")
+            save_onnx(builder.model, full_path)
+            with _quiet_sublogs_during_probe(active_level):
+                full_outputs = _run_inference(full_path, score_dict, score_eps_list)
+            _remove_onnx(full_path)
+            full_graph_score = _pair_metric(ref_outputs, full_outputs, metric_fn)
+            logger.info(f"Fully quantized graph score = {full_graph_score:.6g}")
         wall_start = time.monotonic()
         for idx, (target_name, quantize_kwargs) in enumerate(targets, start=1):
             if target_name in scores or target_name in failed_set:
@@ -430,8 +470,12 @@ def score(
             try:
                 with _quiet_sublogs_during_probe(active_level) as (probe_log_level, captured_stdout):
                     if builder is not None:
-                        keep = target_nodes.get(target_name, [])
-                        if not builder.has_qdq(keep):
+                        own = target_nodes.get(target_name, [])
+                        keep = (
+                            [n for n in all_target_nodes if n not in set(own)] if remove_one
+                            else own
+                        )
+                        if not builder.has_qdq(own):
                             logger.warning(
                                 f"[{idx}/{len(targets)}] calibrated graph has no Q/DQ feeding "
                                 f"'{target_name}' -- recording as unprobed instead of a 0.0 "
@@ -479,7 +523,8 @@ def score(
                 save_checkpoint()
                 continue
 
-            scores[target_name] = _pair_metric(ref_outputs, quant_outputs, metric_fn)
+            drift = _pair_metric(ref_outputs, quant_outputs, metric_fn)
+            scores[target_name] = max(0.0, full_graph_score - drift) if remove_one else drift
             save_checkpoint()
             logger.info(
                 f"[{idx}/{len(targets)}] scored '{target_name}' = {scores[target_name]:.6g} "

@@ -161,6 +161,23 @@ class TestCalibrateOnceScore:
         assert len(seen) > 1
         assert all(eps == ["cuda:0", "cpu"] for eps in seen)
 
+    def test_remove_one_scores_drift_reduction(self, onnx_path):
+        add_one = self._score(onnx_path)
+        remove_one = self._score(onnx_path, probe_mode="remove_one")
+        assert remove_one["probe_mode"] == "remove_one"
+        assert remove_one["full_graph_score"] > 0
+        assert set(remove_one["scores"]) == set(add_one["scores"])
+        assert all(0.0 <= v <= remove_one["full_graph_score"] for v in remove_one["scores"].values())
+
+    def test_nodes_scope_restricts_targets(self, onnx_path):
+        names = sorted(self._score(onnx_path)["scores"])[:2]
+        result = self._score(onnx_path, nodes_scope=names, probe_mode="remove_one")
+        assert set(result["scores"]) | set(result["failed"]) == set(names)
+
+    def test_remove_one_requires_calibrate_once(self, onnx_path):
+        with pytest.raises(ValueError, match="requires scan_mode"):
+            self._score(onnx_path, probe_mode="remove_one", scan_mode="per_target")
+
     def test_scoring_sessions_use_affinity_thread_count(self, onnx_path, monkeypatch):
         score_mod = sys.modules[score.__module__]
         threads = []

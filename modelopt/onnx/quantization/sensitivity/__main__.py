@@ -29,7 +29,13 @@ import os
 import sys
 
 from modelopt.onnx.logging_config import configure_logging, logger
-from modelopt.onnx.quantization.sensitivity.score import Granularity, Metric, ScanMode, score
+from modelopt.onnx.quantization.sensitivity.score import (
+    Granularity,
+    Metric,
+    ProbeMode,
+    ScanMode,
+    score,
+)
 from modelopt.onnx.utils import validate_file_size
 
 # 2 GiB matches the ``--onnx_path`` guard in ``modelopt.onnx.quantization.__main__``.
@@ -67,6 +73,14 @@ def _validate_calibration_dir(path: str) -> None:
             f"Aggregate calibration directory size {total} bytes exceeds "
             f"{_CALIB_DIR_MAX_TOTAL_BYTES} bytes ({len(files)} shards under {path})."
         )
+
+
+def _load_nodes_scope(path: str | None) -> list[str] | None:
+    """Read a JSON list of node names, or return None when no file is given."""
+    if path is None:
+        return None
+    with open(path, encoding="utf-8") as f:
+        return [str(name) for name in json.load(f)]
 
 
 def _default_output_json(onnx_path: str) -> str:
@@ -243,6 +257,22 @@ def get_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--probe_mode",
+        type=str,
+        default=ProbeMode.ADD_ONE.value,
+        choices=[m.value for m in ProbeMode],
+        help=(
+            "'add_one' (default) scores each target quantized alone; 'remove_one' scores the drift "
+            "reduction from removing the target's Q/DQ from the fully quantized graph."
+        ),
+    )
+    parser.add_argument(
+        "--nodes_scope_file",
+        type=str,
+        default=None,
+        help="JSON list of node names to restrict node-granularity targets to.",
+    )
+    parser.add_argument(
         "--log_level",
         type=str,
         default="INFO",
@@ -303,6 +333,8 @@ def main(argv: list[str] | None = None) -> int:
         scan_mode=args.scan_mode,
         num_score_samples=args.num_score_samples,
         score_eps=args.score_eps,
+        probe_mode=args.probe_mode,
+        nodes_scope=_load_nodes_scope(args.nodes_scope_file),
     )
     payload = {"onnx_path": os.path.abspath(args.onnx_path), **result}
     os.makedirs(os.path.dirname(os.path.abspath(output_json)) or ".", exist_ok=True)
