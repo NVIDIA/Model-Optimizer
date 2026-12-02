@@ -2334,12 +2334,13 @@ def resolve_distribution_plan(
                 cache_dir=cache_dir,
                 local_files_only=local_files_only,
             )
-        except (OSError, ValueError):
+        except Exception:
             if config is None:
                 raise
             # A config handed in with a blank type, for a checkpoint whose own config cannot be
-            # read: no hook can be inferred, so plan by the config handed in, as without the lookup.
-            # The load then looks the hook up itself, and fails there as it would have.
+            # read, whether missing, malformed or with remote code that does not import: no hook can
+            # be inferred, so plan by the config handed in, as without the lookup. The load then
+            # looks the hook up itself, and fails there as it would have.
             return ""
 
     plan = dist.broadcast_from(

@@ -1351,21 +1351,30 @@ def test_a_config_without_a_type_plans_by_the_checkpoints_loading_hook(
 
 
 @pytest.mark.parametrize(
-    ("world_size", "layout", "plan"),
+    ("world_size", "layout", "plan", "unimportable"),
     [
-        (1, {}, DistributionPlan()),
-        (2, {"ep_size": 1, "dense": "replicate"}, DistributionPlan(2)),
-        (2, {}, DistributionPlan(2, dense="fsdp")),
+        (1, {}, DistributionPlan(), False),
+        (2, {"ep_size": 1, "dense": "replicate"}, DistributionPlan(2), False),
+        (2, {}, DistributionPlan(2, dense="fsdp"), False),
+        (2, {"trust_remote_code": True}, DistributionPlan(2, dense="fsdp"), True),
     ],
-    ids=["one-rank", "replication-asked", "auto"],
+    ids=["one-rank", "replication-asked", "auto", "auto-unimportable-remote-config"],
 )
 def test_a_config_without_a_type_is_planned_without_the_checkpoints_config(
-    run_as, monkeypatch, tmp_path, world_size, layout, plan
+    run_as, monkeypatch, tmp_path, world_size, layout, plan, unimportable
 ):
     """A config handed in with a blank ``model_type`` is planned from itself where the checkpoint has
-    no config of its own: one rank has nothing to shard, a replication both settings ask for loads
-    whole already, and left to decide, with no type to find a loading hook by, it is planned as one
-    without; here GPU memory shards it with FSDP2."""
+    no config of its own, or one that cannot be read, as remote code that does not import: one rank
+    has nothing to shard, a replication both settings ask for loads whole already, and left to
+    decide, with no type to find a loading hook by, it is planned as one without; here GPU memory
+    shards it with FSDP2."""
+    if unimportable:
+        (tmp_path / "config.json").write_text(
+            json.dumps({"model_type": "unimportable", "auto_map": {"AutoConfig": "conf.Conf"}})
+        )
+        (tmp_path / "conf.py").write_text("import modelopt_test_package_that_is_not_installed\n")
+        with pytest.raises(ImportError):
+            AutoConfig.from_pretrained(str(tmp_path), trust_remote_code=True)
     run_as(world_size)
     monkeypatch.setattr(model_load_utils, "_gpu_memory", lambda: 1)
     blank = LlamaConfig(**_TINY)
