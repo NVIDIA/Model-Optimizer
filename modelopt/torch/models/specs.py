@@ -367,7 +367,10 @@ class BypassSpec(SpecSection):
     """
 
     decoder_paths: tuple[str, ...] = ()
-    """Candidate decoder containers in priority order; the first ModuleList/ModuleDict wins."""
+    """Candidate decoder containers in priority order; the first ModuleList/ModuleDict wins.
+
+    ModuleDict keys are integer logical layer positions (pipeline-sliced decoders).
+    """
     feedforward_names: tuple[str, ...] = ("mlp", "moe", "ffn", "block_sparse_moe")
     """Decoder child names that own ordinary dense or routed feed-forward repair boundaries."""
     isolated_documents: bool = True
