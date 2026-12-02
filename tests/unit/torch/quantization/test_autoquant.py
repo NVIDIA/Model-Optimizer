@@ -2725,8 +2725,6 @@ def test_auto_quantize_resume_reprices_a_grouped_layer_saved_under_another_membe
 
 
 def _resume_with_a_shorter_saved_ladder_job(rank, world_size, tmp_path):
-    import torch.distributed as dist
-
     def run(checkpoint):
         torch.manual_seed(0)
         return mtq.auto_quantize(
@@ -2762,24 +2760,15 @@ def _resume_with_a_shorter_saved_ladder_job(rank, world_size, tmp_path):
                 del value[index]
         safe_save(saved, rank_file)
 
-    # Every live choice is priced in the live order on both ranks (get_cost syncs over the data
-    # parallel group), so the resume completes and the retained candidates carry the same prices.
-    resumed = run(checkpoint)
-    prices = {
-        (name, str(fmt)): cost
-        for name, stats in resumed["candidate_stats"].items()
-        for fmt, cost in zip(stats["formats"], stats["costs"])
-    }
-    gathered = [None] * world_size
-    dist.all_gather_object(gathered, prices)
-    assert len(gathered[1]) == len(gathered[0]) - 1
-    assert all(gathered[0][key] == cost for key, cost in gathered[1].items())
-    assert resumed["best"]["recipe"] == fresh["best"]["recipe"]
+    # The files no longer hold one search's state: every rank refuses them, in the collective that
+    # restores them.
+    with pytest.raises(ValueError, match="same progress"):
+        run(checkpoint)
 
 
 def test_auto_quantize_resume_with_a_shorter_saved_ladder_on_one_rank(cpu_dist_workers, tmp_path):
-    """Ranks resuming from checkpoints whose saved ladders differ still price the live choices in
-    the same order, so the resume completes and both ranks see the same prices."""
+    """Ranks resuming from checkpoints whose saved ladders differ refuse them together: the files
+    do not hold one search's state."""
     cpu_dist_workers.run(_resume_with_a_shorter_saved_ladder_job, tmp_path=tmp_path)
 
 

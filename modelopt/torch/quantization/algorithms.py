@@ -931,7 +931,8 @@ def _parallel_layout(
     With the rank that wrote it, a file's layout tells which shard of each module's weights its
     calibration is of. A group or mesh of one rank shards nothing and is left out, so a search in
     one process under a one-rank process group, as a single-GPU FSDP2 load runs, matches one
-    without.
+    without. Sorted by module name, so a model that registers the same modules in another order,
+    such as ``k_proj`` before ``q_proj``, matches too.
     """
     layout = []
     for hparam in hparams:
@@ -961,7 +962,7 @@ def _parallel_layout(
             name = module_names.get(id(module))
             # The weights' entries only where one has a placement to record.
             layout.append((name, groups, weights) if any(weights) else (name, groups))
-    return tuple(layout)
+    return tuple(sorted(layout, key=lambda entry: str(entry[0])))
 
 
 def _save_together(searcher: BaseSearcher, verbose: bool, label: str) -> None:
