@@ -21,7 +21,7 @@ from functools import partial
 import torch
 from transformers.models.gpt_oss.modeling_gpt_oss import GptOssExperts
 
-from modelopt.torch.quantization.nn import QuantModuleRegistry, SequentialQuantizer, TensorQuantizer
+from modelopt.torch.quantization.nn import QuantModuleRegistry, TensorQuantizer
 from modelopt.torch.quantization.plugins.custom import _QuantFunctionalMixin
 from modelopt.torch.quantization.plugins.huggingface import (
     _transposed_quantize,
@@ -108,9 +108,7 @@ class _QuantGptOssExperts(_TransposedExpertsCalibMixin, _QuantFunctionalMixin):
             self._enable_weight_quantization = False
             self._down_proj_mul = False
             for module in self.modules():
-                if isinstance(module, (TensorQuantizer, SequentialQuantizer)) and hasattr(
-                    module, "_cached_quant_val"
-                ):
+                if hasattr(module, "_cached_quant_val"):
                     delattr(module, "_cached_quant_val")
 
     def forward(
