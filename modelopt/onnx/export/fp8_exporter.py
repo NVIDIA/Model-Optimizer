@@ -399,7 +399,11 @@ class FP8QuantExporter(ONNXQuantExporter):
         return count
 
     @staticmethod
-    def _insert_qdq_after_softmax(graph: gs.Graph) -> int:
+    def _quantize_softmax_output(softmax_output: gs.Variable, matmuls: list[gs.Node]) -> bool:
+        return True
+
+    @classmethod
+    def _insert_qdq_after_softmax(cls, graph: gs.Graph) -> int:
         """Insert FP8 Q→DQ on Softmax outputs feeding MatMul (required by TRT MHA fusion).
 
         Softmax output is data-independently bounded to [0, 1], so we use a fixed scale
@@ -417,6 +421,8 @@ class FP8QuantExporter(ONNXQuantExporter):
             if not consumers or not all(c.op == "MatMul" for c in consumers):
                 continue
             if any(c.op == "QuantizeLinear" for c in consumers):
+                continue
+            if not cls._quantize_softmax_output(softmax_output, consumers):
                 continue
 
             # Match scale dtype to the graph's current float dtype so TRT stronglyTyped
@@ -527,9 +533,32 @@ class FP8QuantExporter(ONNXQuantExporter):
         return export_onnx(graph)
 
 
+def _is_dequantized(tensor: gs.Variable) -> bool:
+    """Whether ``tensor`` comes from a DequantizeLinear through layout-only ops."""
+    while len(tensor.inputs) == 1:
+        producer = tensor.inputs[0]
+        if producer.op == "DequantizeLinear":
+            return True
+        if producer.op not in {"Transpose", "Reshape", "Cast"}:
+            return False
+        tensor = producer.inputs[0]
+    return False
+
+
 class _DynamoFP8QuantExporter(FP8QuantExporter):
     """Pack captured FP8 weights without legacy Conv reconstruction."""
 
     @staticmethod
     def _quantize_conv_weights_to_fp8(graph: gs.Graph) -> int:
         return 0
+
+    @staticmethod
+    def _quantize_softmax_output(softmax_output: gs.Variable, matmuls: list[gs.Node]) -> bool:
+        # One FP8 Linear selects this packer for the whole model; keep unquantized attention
+        # floating and add the softmax Q/DQ only where the value operand was captured quantized.
+        return all(
+            _is_dequantized(
+                matmul.inputs[1] if matmul.inputs[0] is softmax_output else matmul.inputs[0]
+            )
+            for matmul in matmuls
+        )

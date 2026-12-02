@@ -305,14 +305,24 @@ def test_onnx_export_and_inputs(model: BaseDeployModel):
         )
 
 
-@pytest.mark.parametrize("weights_dtype", ["fp32", "fp16"])
+@pytest.mark.parametrize(
+    ("source_dtype", "weights_dtype"),
+    [(torch.float32, "fp32"), (torch.float32, "fp16"), (torch.float16, "fp16")],
+    ids=["fp32", "fp32-to-fp16", "fp16-source"],
+)
 @pytest.mark.parametrize("excluded_conv", [False, True])
-def test_dynamo_fp8_conv_preserves_calibration_and_exclusions(weights_dtype, excluded_conv):
-    inputs = torch.ones(1, 3, 2, 2)
-    model = nn.Sequential(
-        nn.Conv2d(3, 4, 1, bias=False),
-        *([nn.Conv2d(4, 4, 1, bias=False)] if excluded_conv else []),
-    ).eval()
+def test_dynamo_fp8_conv_preserves_calibration_and_exclusions(
+    source_dtype, weights_dtype, excluded_conv
+):
+    inputs = torch.ones(1, 3, 2, 2, dtype=source_dtype)
+    model = (
+        nn.Sequential(
+            nn.Conv2d(3, 4, 1, bias=False),
+            *([nn.Conv2d(4, 4, 1, bias=False)] if excluded_conv else []),
+        )
+        .eval()
+        .to(source_dtype)
+    )
     with torch.no_grad():
         for conv in model:
             conv.weight.fill_(1.0)

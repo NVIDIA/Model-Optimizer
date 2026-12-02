@@ -156,6 +156,19 @@ def _classify_quantizer(quantizer, name: str) -> str | None:
     return quant_format
 
 
+def _check_int8_zero_range(quantizer, name: str, tensor: torch.Tensor | None) -> None:
+    # Eager INT8 zeroes values whose amax is within FP16 resolution; ONNX Q/DQ cannot, so a
+    # zero range is accepted only for weights that are already zero there.
+    zero_range = quantizer._amax <= 2.0**-24
+    if not zero_range.any():
+        return
+    if tensor is None or tensor.detach()[torch.broadcast_to(zero_range, tensor.shape)].any():
+        raise ValueError(
+            f"Quantizer '{name}' has a zero INT8 amax, which Dynamo ONNX export cannot match. "
+            "Calibrate it with data that reaches this layer, or disable it."
+        )
+
+
 @contextlib.contextmanager
 def _validate_dynamo_quantization(model: nn.Module):
     """Validate the helper-owned Dynamo contract and observe block-quantized ranks."""
@@ -200,6 +213,12 @@ def _validate_dynamo_quantization(model: nn.Module):
                     "Dynamo ONNX export does not support shared quantized weights: "
                     f"'{previous}' and '{module_name}'."
                 )
+        for suffix, quantizer, quant_format, tensor in (
+            ("input_quantizer", input_quantizer, input_format, None),
+            ("weight_quantizer", weight_quantizer, weight_format, weight),
+        ):
+            if quant_format == "int8":
+                _check_int8_zero_range(quantizer, f"{module_name}.{suffix}", tensor)
         if not is_conv:
             formats.add(module_format)
         for suffix, quantizer, quant_format in (

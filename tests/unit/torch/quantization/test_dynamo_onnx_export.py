@@ -362,6 +362,34 @@ def test_int8_fp16_bias_preserves_source_dtype(tmp_path):
     assert initializers[weight_q.input[2]].data_type == onnx.TensorProto.INT8
 
 
+@pytest.mark.parametrize("case", ["zero-weight-channel", "zero-activation", "stale-weight-channel"])
+def test_helper_int8_zero_range_matches_eager_or_rejects(request, tmp_path, case):
+    inputs = (torch.ones(2, 16),)
+    model = nn.Linear(16, 16, bias=False).eval()
+    with torch.no_grad():
+        model.weight.fill_(1.0)
+        model.weight[0].zero_()
+    calibration = (torch.zeros(2, 16),) if case == "zero-activation" else inputs
+    model = _quantize(model, calibration, mtq.INT8_DEFAULT_CFG)
+    if case == "stale-weight-channel":
+        with torch.no_grad():
+            model.weight[0].fill_(1.0)
+
+    if case != "zero-weight-channel":
+        # Eager zeroes a zero-range channel; exported Q/DQ would pass these values through.
+        request.getfixturevalue("fail_dynamo_capture")
+        with pytest.raises(ValueError, match="zero INT8 amax"):
+            get_onnx_bytes_and_metadata(model, inputs, dynamo_export=True)
+        return
+
+    exported = _helper_export(model, inputs, 23, tmp_path)
+    # The ONNX reference evaluator does not implement opset-23 INT8 QuantizeLinear.
+    ort = pytest.importorskip("onnxruntime")
+    session = ort.InferenceSession(exported.SerializeToString(), providers=["CPUExecutionProvider"])
+    actual = session.run(None, {exported.graph.input[0].name: inputs[0].numpy()})[0]
+    torch.testing.assert_close(torch.from_numpy(actual), model(*inputs))
+
+
 @pytest.mark.parametrize(
     ("fmt", "inputs", "amax", "message"),
     [
@@ -522,6 +550,33 @@ def test_helper_exports_small_calibrated_fp8_weights(
         assert torch.count_nonzero(expected) == expected.numel()
         assert torch.count_nonzero(torch.from_numpy(actual)) == expected.numel()
     torch.testing.assert_close(torch.from_numpy(actual), expected, rtol=1e-3, atol=1e-7)
+
+
+class _LinearThenAttention(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = nn.Linear(16, 16, bias=False)
+
+    def forward(self, inputs):
+        values = self.linear(inputs)
+        return torch.softmax(inputs @ inputs.transpose(-1, -2), dim=-1) @ values
+
+
+def test_helper_keeps_unquantized_attention_floating(tmp_path):
+    torch.manual_seed(0)
+    inputs = (torch.randn(1, 4, 16),)
+    model = _quantize(_LinearThenAttention().eval(), inputs, mtq.FP8_DEFAULT_CFG)
+
+    exported = _helper_export(model, inputs, 23, tmp_path)
+
+    softmax = next(node for node in exported.graph.node if node.op_type == "Softmax")
+    assert {node.op_type for node in exported.graph.node if softmax.output[0] in node.input} == {
+        "MatMul"
+    }
+    actual = ReferenceEvaluator(exported).run(
+        None, {exported.graph.input[0].name: inputs[0].numpy()}
+    )[0]
+    torch.testing.assert_close(torch.from_numpy(actual), model(*inputs), rtol=1e-3, atol=1e-5)
 
 
 @pytest.mark.parametrize("opset", [23, 24])

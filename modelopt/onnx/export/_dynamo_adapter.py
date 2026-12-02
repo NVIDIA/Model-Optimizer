@@ -514,12 +514,17 @@ def normalize_dynamo_weight_paths(model: onnx.ModelProto) -> onnx.ModelProto:
             continue
 
         if kind in {"fp8", "int8"}:
-            direct_consumers = consumers.get(marker_output, [])
+            conv_weight = marker_output
+            direct_consumers = consumers.get(conv_weight, [])
+            # FP8 Q/DQ runs in FP32, so a lower-precision Conv weight arrives through one Cast.
+            if len(direct_consumers) == 1 and direct_consumers[0].op_type == "Cast":
+                conv_weight = direct_consumers[0].output[0]
+                direct_consumers = consumers.get(conv_weight, [])
             if (
                 len(direct_consumers) == 1
                 and direct_consumers[0].op_type == "Conv"
                 and len(direct_consumers[0].input) > 1
-                and direct_consumers[0].input[1] == marker_output
+                and direct_consumers[0].input[1] == conv_weight
             ):
                 continue
 
