@@ -63,6 +63,36 @@ def _model_spec(model):
     return BypassSpec()
 
 
+def _dynamic_rope_prefixes(module):
+    rope_type = getattr(module, "rope_type", None)
+    items = rope_type.items() if isinstance(rope_type, dict) else [(None, rope_type)]
+    return tuple(
+        "" if layer_type is None else f"{layer_type}_"
+        for layer_type, value in items
+        if isinstance(value, str) and "dynamic" in value
+    )
+
+
+def _reset_dynamic_rope(references):
+    """Start each independent teacher forward from HF's initial dynamic-RoPE cache.
+
+    HF grows dynamic frequencies past the cached length but keeps them for shorter
+    sequences above the original limit, which would make targets depend on replay order.
+    """
+    for reference in references:
+        module = reference()
+        if module is None:
+            continue
+        for prefix in _dynamic_rope_prefixes(module):
+            original = getattr(module, f"{prefix}original_inv_freq", None)
+            limit = getattr(module, "original_max_seq_len", None)
+            if original is None or getattr(module, f"{prefix}max_seq_len_cached", None) == limit:
+                continue
+            device = getattr(module, f"{prefix}inv_freq").device
+            module.register_buffer(f"{prefix}inv_freq", original.to(device), persistent=False)
+            setattr(module, f"{prefix}max_seq_len_cached", limit)
+
+
 @dataclass(frozen=True)
 class _ReplayFacts:
     spec: BypassSpec
@@ -70,6 +100,7 @@ class _ReplayFacts:
     child_slots: tuple[tuple[tuple[str, int], ...], ...]
     head_ref: weakref.ReferenceType[nn.Module] | None
     head_paths: tuple[str, ...]
+    dynamic_rope: tuple[weakref.ReferenceType[nn.Module], ...] = ()
 
     def matches_topology(self):
         for ref, slots in zip(self.modules, self.child_slots):
@@ -115,7 +146,16 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
                     for _, owner in modules
                 ),
                 None if head is None else weakref.ref(head),
-                tuple(name for name, child in modules if child is head),
+                # named_modules() reports only the first alias; selection must see every path.
+                tuple(
+                    dict.fromkeys(
+                        ".".join(filter(None, (owner_name, name)))
+                        for owner_name, owner in modules
+                        for name, child in owner._modules.items()
+                        if head is not None and child is head
+                    )
+                ),
+                tuple(weakref.ref(child) for _, child in modules if _dynamic_rope_prefixes(child)),
             )
             self._model_facts[model] = facts
         return facts
@@ -481,6 +521,23 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
                 result["attention_mask"] = additive.masked_fill_(
                     disallowed, torch.finfo(additive.dtype).min
                 )
+                # Eager adds the bias to scores: a valid query left without any key after
+                # the document intersection would attend uniformly, including future tokens.
+                if (
+                    isinstance(attention, torch.Tensor)
+                    and attention.ndim == 4
+                    and getattr(config, "_attn_implementation", None) == "eager"
+                    and bool(
+                        additive.gt(torch.finfo(additive.dtype).min)
+                        .any(dim=-1)
+                        .logical_not_()
+                        .logical_and_(documents[:, None, :].gt(0))
+                        .any()
+                    )
+                ):
+                    raise ValueError(
+                        "Packed attention leaves a valid query without keys; use the SDPA backend."
+                    )
             else:
                 result["attention_mask"] = documents.ne(0) & (
                     attention.bool() if isinstance(attention, torch.Tensor) else True
@@ -535,17 +592,23 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
         target = getattr(teacher, "thinker", teacher)
         if target is teacher:
             return super().forward_teacher(teacher, args, kwargs)
-        had_override, previous = "forward" in teacher.__dict__, teacher.__dict__.get("forward")
+        # Accelerate's instance wrapper calls `_old_forward`; redirect that to keep its hooks.
+        name = (
+            "_old_forward"
+            if hasattr(teacher, "_hf_hook") and "_old_forward" in teacher.__dict__
+            else "forward"
+        )
+        had_override, previous = name in teacher.__dict__, teacher.__dict__.get(name)
         if "use_cache" in inspect.signature(target.forward).parameters:
             kwargs = {**kwargs, "use_cache": False}
-        teacher.forward = lambda *args, **kwargs: target(*args, **kwargs)
+        setattr(teacher, name, lambda *args, **kwargs: target(*args, **kwargs))
         try:
             return super().forward_teacher(teacher, args, kwargs)
         finally:
             if had_override:
-                teacher.forward = previous
+                setattr(teacher, name, previous)
             else:
-                delattr(teacher, "forward")
+                delattr(teacher, name)
 
     def teacher_microbatch(self, teacher, units, batch, consume):
         """Preserve independent document recurrence and stream each native boundary."""
@@ -564,6 +627,7 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
                 documents = batch_documents(documents, batch["input_ids"].numel())
         with bypass_head_context(teacher, units, facts.head, head_paths=facts.head_paths):
             for document in documents:
+                _reset_dynamic_rope(facts.dynamic_rope)
                 prepared = self.prepare_batch(teacher, document)
                 # Validity metadata belongs to the capture, not the model's forward kwargs.
                 raw = {

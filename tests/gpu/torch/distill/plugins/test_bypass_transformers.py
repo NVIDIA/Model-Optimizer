@@ -32,7 +32,7 @@ except ImportError as exc:
     pytest.skip(str(exc), allow_module_level=True)
 
 from _test_utils.transformers_families import build_model, cases, hf_torch_kernels
-from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
+from transformers import LlamaConfig, LlamaForCausalLM, Qwen3MoeConfig, Qwen3MoeForCausalLM
 
 import modelopt.torch.distill as mtd
 import modelopt.torch.opt as mto
@@ -42,7 +42,16 @@ from modelopt.torch.distill._bypass_optimizer import Lion
 from modelopt.torch.distill.plugins.transformers import TransformersBypassAdapter
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.ggml.common import pinned_packed_weight
-from modelopt.torch.quantization.nn import TensorQuantizer
+from modelopt.torch.quantization.nn import QuantModuleRegistry, TensorQuantizer
+
+
+@pytest.fixture(autouse=True)
+def _restore_quant_module_registry():
+    """PTQ registers native fused experts on the fly; keep later tests' registry pristine."""
+    before = set(QuantModuleRegistry._registry)
+    yield
+    for module_type in set(QuantModuleRegistry._registry) - before:
+        QuantModuleRegistry.unregister(module_type)
 
 
 def test_teacher_replay_caches_model_scans_without_changing_targets():
@@ -424,6 +433,43 @@ def test_transformers_packed_replay_matches_independent_documents(family, loss_k
             {"num_steps": 1, "global_batch_size": 2, "sequence_length": 8},
         )
     assert all(torch.isfinite(p).all() for p in student.parameters())
+
+
+def test_packed_dynamic_rope_targets_match_isolated_documents():
+    torch.manual_seed(0)
+    config = LlamaConfig(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        max_position_embeddings=4,
+        rope_parameters={"rope_type": "dynamic", "factor": 2.0, "rope_theta": 10000.0},
+    )
+    config._attn_implementation = "eager"
+    fresh = LlamaForCausalLM(config).eval()
+    teacher = copy.deepcopy(fresh)
+    units = [BypassUnit("mlp", "model.layers.0.mlp", "model.layers.0.mlp")]
+    adapter = TransformersBypassAdapter()
+    adapter.student = teacher
+    # Lengths 8 then 6 exceed the original limit 4; length 3 exercises HF's own reset.
+    lengths = (8, 6, 3)
+    ids = torch.randint(3, 32, (1, sum(lengths)))
+    docs = torch.cat([torch.full((1, n), i + 1) for i, n in enumerate(lengths)], dim=1)
+    packed = []
+    adapter.teacher_microbatch(
+        teacher, units, {"input_ids": ids, "_packed_seq_ids": docs}, lambda _u, r: packed.append(r)
+    )
+    for record, document in zip(packed, docs[0].unique_consecutive(), strict=True):
+        isolated = []
+        adapter.teacher_microbatch(
+            copy.deepcopy(fresh),
+            units,
+            {"input_ids": ids[:, docs[0] == document]},
+            lambda _u, r: isolated.append(r),
+        )
+        torch.testing.assert_close(record.target, isolated[0].target, rtol=0, atol=0)
 
 
 def test_modelspec_drives_nemotron_ptq_and_bypass():

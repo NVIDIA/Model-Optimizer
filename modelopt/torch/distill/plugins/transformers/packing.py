@@ -136,10 +136,13 @@ def document_batches(batch):
                 elif (
                     key == "position_ids"
                     and isinstance(value, torch.Tensor)
-                    and value.ndim == 3
-                    and value.shape[1:] == tokens.shape
+                    and value.ndim in (2, 3)
+                    and value.shape[-2] in (1, batch_size)
+                    and value.shape[-1] == length
                 ):
-                    value = value[:, row : row + 1, start:end]
+                    # [batch|1, sequence] or [RoPE axes, batch|1, sequence]; singleton rows broadcast.
+                    position_row = row if value.shape[-2] == batch_size else 0
+                    value = value[..., position_row : position_row + 1, start:end]
                 elif (
                     isinstance(value, torch.Tensor) and value.ndim and value.shape[0] == batch_size
                 ):

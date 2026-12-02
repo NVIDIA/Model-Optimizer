@@ -37,7 +37,7 @@ def bypass_head_context(model, units, head, *, head_paths=None):
         yield
         return
     paths = (
-        [path for path, child in model.named_modules() if child is head]
+        [path for path, child in model.named_modules(remove_duplicate=False) if child is head]
         if head_paths is None
         else head_paths
     )

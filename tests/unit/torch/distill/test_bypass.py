@@ -17,6 +17,7 @@
 
 import copy
 import math
+import weakref
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -33,6 +34,8 @@ from modelopt.torch.distill._bypass_capture import (
 )
 from modelopt.torch.distill._bypass_optimizer import Lion, learning_rate
 from modelopt.torch.distill.plugins.transformers.bypass import TransformersBypassAdapter
+from modelopt.torch.distill.plugins.transformers.output_head import bypass_head_context
+from modelopt.torch.distill.plugins.transformers.packing import document_batches
 from modelopt.torch.quantization.nn import TensorQuantizer
 
 
@@ -292,17 +295,18 @@ def test_packed_attention_preserves_stronger_masks_and_positive_biases(kind):
     smallest = torch.finfo(torch.float32).min
     expected = [[0, smallest, smallest], [0, 0, smallest], [smallest, smallest, 0]]
     if kind == "boolean":
+        # Query 1 -> key 0 is inside one document: only the caller's mask blocks it.
         batch["attention_mask"] = torch.tensor(
-            [[[[True, True, False], [True, True, True], [False, True, True]]]]
+            [[[[True, True, False], [False, True, True], [False, True, True]]]]
         )
-        expected[0][2] = expected[2][0] = float("-inf")
+        expected[0][2] = expected[1][0] = expected[2][0] = float("-inf")
     elif kind == "additive":
         batch["attention_mask"] = torch.tensor(
-            [[[[0.5, 1, float("-inf")], [0.25, -0.5, 0], [float("-inf"), 0, 2]]]]
+            [[[[0.5, 1, float("-inf")], [float("-inf"), -0.5, 0], [float("-inf"), 0, 2]]]]
         )
         expected = [
             [0.5, smallest, float("-inf")],
-            [0.25, -0.5, smallest],
+            [float("-inf"), -0.5, smallest],
             [float("-inf"), smallest, 2],
         ]
     adapter = object.__new__(TransformersBypassAdapter)
@@ -310,16 +314,72 @@ def test_packed_attention_preserves_stronger_masks_and_positive_biases(kind):
     torch.testing.assert_close(actual, torch.tensor([[expected]]), rtol=0, atol=0)
 
 
-def test_thinker_without_a_use_cache_argument_keeps_outer_hooks():
+def test_packed_eager_attention_refuses_valid_queries_without_keys():
+    model = torch.nn.Linear(1, 1)
+    model.config = SimpleNamespace(_attn_implementation="eager")
+    batch = {"input_ids": torch.tensor([[1, 2]]), "_packed_seq_ids": torch.tensor([[1, 1]])}
+    adapter = object.__new__(TransformersBypassAdapter)
+    causal = torch.ones(1, 1, 2, 2, dtype=torch.bool).tril_()
+    adapter.prepare_batch(model, {**batch, "attention_mask": causal})
+    # Query 0 keeps only future key 1, which the packed causal intersection removes.
+    future = torch.tensor([[[[False, True], [True, True]]]])
+    with pytest.raises(ValueError, match="without keys"):
+        adapter.prepare_batch(model, {**batch, "attention_mask": future})
+
+
+@pytest.mark.parametrize("accelerate_hook", [False, True])
+def test_thinker_without_a_use_cache_argument_keeps_outer_hooks(accelerate_hook):
     model = torch.nn.Module()
     model.thinker = torch.nn.Linear(1, 1)
     calls = []
     model.register_forward_hook(lambda *_: calls.append(1))
+    if accelerate_hook:
+        hooks = pytest.importorskip("accelerate.hooks")
+
+        class Placement(hooks.ModelHook):
+            def pre_forward(self, module, *args, **kwargs):
+                calls.append("pre")
+                return args, kwargs
+
+        hooks.add_hook_to_module(model, Placement())
+        wrapper, wrapped = model.forward, model._old_forward
     inputs = torch.ones(2, 1)
     adapter = object.__new__(TransformersBypassAdapter)
     actual = adapter.forward_teacher(model, (inputs,), {})
     torch.testing.assert_close(actual, model.thinker(inputs), rtol=0, atol=0)
-    assert calls == [1]
+    assert calls == (["pre", 1] if accelerate_hook else [1])
+    if accelerate_hook:
+        assert model.forward is wrapper and model._old_forward is wrapped
+
+
+def test_selected_output_head_alias_keeps_native_logits():
+    model = torch.nn.Module()
+    model.lm_head = torch.nn.Linear(2, 3)
+    model.output_projection = model.lm_head
+    model.get_output_embeddings = lambda: model.lm_head
+    adapter = object.__new__(TransformersBypassAdapter)
+    adapter._model_facts = weakref.WeakKeyDictionary()
+    facts = adapter._facts(model)
+    hidden = torch.ones(1, 2)
+    for paths in (facts.head_paths, None):
+        unit = BypassUnit("head", "output_projection", "output_projection")
+        with bypass_head_context(model, [unit], facts.head, head_paths=paths):
+            assert model.output_projection(hidden).shape[-1] == 3
+
+
+@pytest.mark.parametrize("axes", [(), (3,)])
+def test_packed_documents_slice_shared_position_rows(axes):
+    batch = {
+        "input_ids": torch.arange(8).view(2, 4),
+        "_packed_seq_ids": torch.tensor([[1, 1, 2, 2], [1, 1, 2, 2]]),
+        "position_ids": torch.tensor([[0, 1, 0, 1]]).expand(*axes, 1, 4),
+    }
+    documents = document_batches(batch)
+    assert len(documents) == 4
+    for document in documents:
+        torch.testing.assert_close(
+            document["position_ids"], torch.tensor([[0, 1]]).expand(*axes, 1, 2)
+        )
 
 
 @pytest.mark.parametrize("packed", [False, True])
