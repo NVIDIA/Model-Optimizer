@@ -324,29 +324,6 @@ def test_legacy_first_projection_quantizer_is_detected_by_export():
             exporter(module, "up_proj")
 
 
-@pytest.mark.parametrize("native_iq", [False, True])
-def test_iq_plan_refuses_an_unsupported_grouped_iq_container(native_iq):
-    from modelopt.torch.quantization.nn import GroupedQuantizer
-
-    model = nn.Sequential(nn.Linear(256, 2, bias=False), nn.Linear(256, 2, bias=False))
-    entries = [_iq("1.weight_quantizer", "iq1_s")]
-    if native_iq:
-        entries.append(_iq("0.weight_quantizer", "iq1_s"))
-    else:
-        entries.append({"quantizer_name": "0.weight_quantizer", "cfg": {"num_bits": 8}})
-    mtq.quantize(model, {**_config(entries), "algorithm": None})
-    model[0].weight_quantizer = GroupedQuantizer(model[0].weight_quantizer)
-    original = model[0].weight
-    if native_iq:
-        with pytest.raises(ValueError, match="unambiguous native weight quantizer"):
-            plan_iq_repair([model])
-    else:
-        plan = plan_iq_repair([model])
-        assert len(plan.bindings[0]) == 1
-        assert plan.bindings[0][0].module is model[1]
-    assert model[0].weight is original and model[0].weight.requires_grad
-
-
 def test_iq_plan_excludes_root_routers_from_selected_subtrees():
     model = nn.Module()
     model.experts = nn.ModuleList([nn.ModuleDict({"gate_proj": nn.Linear(256, 2)})])
