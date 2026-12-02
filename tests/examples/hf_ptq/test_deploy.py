@@ -39,6 +39,14 @@ def _deployment_settings(config):
     return groups, load_deploy_config(config.getoption("--deploy-config"))
 
 
+def _collection_inputs(config):
+    """Return catalog groups and any configured backend without leaking override maps to callers."""
+    __tracebackhide__ = True
+    groups, overrides = _deployment_settings(config)
+    requested_backend = config.getoption("--deploy-backend") or overrides["run"].get("backend")
+    return groups, requested_backend
+
+
 def pytest_generate_tests(metafunc):
     if "command" not in metafunc.fixturenames:
         return
@@ -47,26 +55,21 @@ def pytest_generate_tests(metafunc):
         raise pytest.UsageError(
             "Invalid deployment configuration: --deploy-tp must be a positive integer"
         )
-    overrides = None
     error_message = None
     try:
-        groups, overrides = _deployment_settings(metafunc.config)
-        requested_backend = metafunc.config.getoption("--deploy-backend") or overrides["run"].get(
-            "backend"
-        )
-        # Explicit selection must reach execution even if an engine import is broken.
-        available = {requested_backend} if requested_backend else get_available_backends()
-        commands = [
-            pytest.param((case, backend), id=f"{case['model_id']}_{backend}")
-            for case in groups[metafunc.function.__name__]
-            for backend in case["backends"]
-            if backend in available
-        ]
+        groups, requested_backend = _collection_inputs(metafunc.config)
     except (OSError, ValueError, yaml.YAMLError) as exc:
         error_message = f"Invalid deployment configuration: {exc}"
     if error_message is not None:
-        overrides = None
         raise pytest.UsageError(error_message)
+    # Explicit selection must reach execution even if an engine import is broken.
+    available = {requested_backend} if requested_backend else get_available_backends()
+    commands = [
+        pytest.param((case, backend), id=f"{case['model_id']}_{backend}")
+        for case in groups[metafunc.function.__name__]
+        for backend in case["backends"]
+        if backend in available
+    ]
     if requested_backend and not commands:
         commands = [pytest.param(None, marks=pytest.mark.deploy_empty_group, id="no-backend-cases")]
     metafunc.parametrize("command", commands, indirect=True)

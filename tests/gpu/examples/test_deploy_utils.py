@@ -137,7 +137,9 @@ def test_private_override_constructor_failure_hides_secret_under_showlocals(tmp_
     assert secret not in combined
 
 
-@pytest.mark.parametrize("failure_mode", ["invalid-config-key", "invalid-cli-tp"])
+@pytest.mark.parametrize(
+    "failure_mode", ["invalid-config-key", "invalid-cli-tp", "broken-backend-import"]
+)
 def test_private_override_collection_failure_hides_secret_under_showlocals(tmp_path, failure_mode):
     secret = "sentinel-collection-auth-token"
     override_path = tmp_path / "override.yaml"
@@ -153,6 +155,7 @@ def test_private_override_collection_failure_hides_secret_under_showlocals(tmp_p
             encoding="utf-8",
         )
         extra_args = []
+        expected_error = "Invalid deployment configuration"
     else:
         override_path.write_text(
             "backends:\n"
@@ -162,7 +165,12 @@ def test_private_override_collection_failure_hides_secret_under_showlocals(tmp_p
             f"        Authorization: {secret}\n",
             encoding="utf-8",
         )
-        extra_args = ["--deploy-tp", "0"]
+        extra_args = ["--deploy-tp", "0"] if failure_mode == "invalid-cli-tp" else []
+        expected_error = (
+            "Invalid deployment configuration"
+            if failure_mode == "invalid-cli-tp"
+            else "broken backend import"
+        )
     (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
     (tmp_path / "conftest.py").write_text(
         "def pytest_addoption(parser):\n"
@@ -173,11 +181,17 @@ def test_private_override_collection_failure_hides_secret_under_showlocals(tmp_p
     )
     deploy_file = Path(__file__).resolve().parents[2] / "examples/hf_ptq/test_deploy.py"
     probe_test = tmp_path / "test_collect_probe.py"
+    broken_hook = (
+        "deploy.get_available_backends = lambda: (_ for _ in ()).throw(RuntimeError('broken backend import'))\n"
+        if failure_mode == "broken-backend-import"
+        else ""
+    )
     probe_test.write_text(
         "import importlib.util\n"
         f"spec = importlib.util.spec_from_file_location('hf_ptq_deploy', {str(deploy_file)!r})\n"
         "deploy = importlib.util.module_from_spec(spec)\n"
         "spec.loader.exec_module(deploy)\n"
+        f"{broken_hook}"
         "pytest_generate_tests = deploy.pytest_generate_tests\n"
         "test_llama = deploy.test_llama\n",
         encoding="utf-8",
@@ -210,5 +224,81 @@ def test_private_override_collection_failure_hides_secret_under_showlocals(tmp_p
     )
     combined = completed.stdout + completed.stderr
     assert completed.returncode != 0
-    assert "Invalid deployment configuration" in combined
+    assert expected_error in combined
+    assert secret not in combined
+
+
+def test_private_mkstemp_failure_hides_secret_under_showlocals(tmp_path):
+    secret = "sentinel-mkstemp-auth-token"
+    override_path = tmp_path / "override.yaml"
+    override_path.write_text(
+        "backends:\n"
+        "  vllm:\n"
+        "    engine_kwargs:\n"
+        "      extra_headers:\n"
+        f"        Authorization: {secret}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (tmp_path / "conftest.py").write_text(
+        "def pytest_addoption(parser):\n"
+        "    parser.addoption('--deploy-tp', type=int, default=None)\n",
+        encoding="utf-8",
+    )
+    deploy_file = Path(__file__).resolve().parents[2] / "examples/hf_ptq/test_deploy.py"
+    probe_test = tmp_path / "test_mkstemp_probe.py"
+    probe_test.write_text(
+        "import errno\n"
+        "import importlib.util\n"
+        "import pytest\n"
+        "from _test_utils import deploy_utils\n"
+        "from _test_utils.deploy_config import load_deploy_config\n"
+        f"spec = importlib.util.spec_from_file_location('hf_ptq_deploy', {str(deploy_file)!r})\n"
+        "deploy = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(deploy)\n"
+        "command = deploy.command\n"
+        "@pytest.fixture(autouse=True)\n"
+        "def _patch_env(monkeypatch):\n"
+        f"    overrides = load_deploy_config({str(override_path)!r})\n"
+        "    monkeypatch.setattr(deploy, '_deployment_settings', lambda _c: ({}, overrides))\n"
+        "    monkeypatch.setattr(deploy_utils.torch.cuda, 'is_available', lambda: True)\n"
+        "    monkeypatch.setattr(deploy_utils.torch.cuda, 'device_count', lambda: 1)\n"
+        "    monkeypatch.setattr(deploy_utils.torch.cuda, 'get_device_capability', lambda _i: (10, 0))\n"
+        "    def _fail(*_a, **_k):\n"
+        "        raise OSError(errno.ENOSPC, 'No space left on device')\n"
+        "    monkeypatch.setattr(deploy_utils.tempfile, 'mkstemp', _fail)\n"
+        "@pytest.fixture\n"
+        "def _deployment_cache():\n"
+        "    return None\n"
+        "CASE = {'model_id': 'test/model', 'backends': {'vllm': {}}}\n"
+        "@pytest.mark.parametrize('command', [(CASE, 'vllm')], indirect=True)\n"
+        "def test_mkstemp_error(command):\n"
+        "    command.run()\n",
+        encoding="utf-8",
+    )
+    tests_dir = str(Path(__file__).resolve().parents[2])
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join([tests_dir, os.environ.get("PYTHONPATH", "")]),
+    }
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-c",
+            str(tmp_path / "pytest.ini"),
+            "--showlocals",
+            "--full-trace",
+            str(probe_test),
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    combined = completed.stdout + completed.stderr
+    assert completed.returncode != 0
+    assert "No space left on device" in combined
     assert secret not in combined

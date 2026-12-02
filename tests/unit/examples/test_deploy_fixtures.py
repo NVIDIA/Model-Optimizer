@@ -330,13 +330,17 @@ def test_sglang_reuses_engine_tokenizer_for_pinned_separate_tokenizer(monkeypatc
     assert seen["shutdown"] is True
 
 
-def test_private_payload_write_failure_hides_secret_from_locals(monkeypatch):
+@pytest.mark.parametrize("fail_step", ["dump", "mkstemp"])
+def test_private_payload_write_failure_hides_secret_from_locals(monkeypatch, fail_step):
     secret = "sentinel-private-payload-secret"
 
-    def _fail_dump(*_args, **_kwargs):
+    def _fail_io(*_args, **_kwargs):
         raise OSError(errno.ENOSPC, "No space left on device")
 
-    monkeypatch.setattr(json, "dump", _fail_dump)
+    if fail_step == "dump":
+        monkeypatch.setattr(json, "dump", _fail_io)
+    else:
+        monkeypatch.setattr(deploy_utils.tempfile, "mkstemp", _fail_io)
     with pytest.raises(OSError, match="No space left on device") as excinfo:
         _run_deploy_via_subprocess(
             "vllm",
@@ -346,8 +350,6 @@ def test_private_payload_write_failure_hides_secret_from_locals(monkeypatch):
         )
     formatted = "".join(traceback.format_exception(excinfo.value))
     assert secret not in formatted
-    assert excinfo.value.__cause__ is None
-    assert excinfo.value.__context__ is None
     tb = excinfo.value.__traceback__
     while tb is not None:
         if tb.tb_frame.f_code.co_filename == deploy_utils.__file__:

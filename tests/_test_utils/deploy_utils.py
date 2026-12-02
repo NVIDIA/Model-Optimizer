@@ -119,9 +119,10 @@ def _run_deploy_via_subprocess(backend: str, **parameters) -> None:
     # are public, so only caller-supplied overrides mark the output private. Kept out of
     # the worker config: it controls the parent's capture, not the deployment.
     private_output = parameters.pop("private_output", False)
-    fd, config_path = tempfile.mkstemp(suffix=".json")
-    os.close(fd)
+    config_path = None
     try:
+        fd, config_path = tempfile.mkstemp(suffix=".json")
+        os.close(fd)
         payload = {"backend": backend, **parameters}
         if private_output:
             parameters.clear()
@@ -136,8 +137,9 @@ def _run_deploy_via_subprocess(backend: str, **parameters) -> None:
     finally:
         if private_output:
             parameters.clear()
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(config_path)
+        if config_path is not None:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(config_path)
 
 
 # Common test prompts for all backends
