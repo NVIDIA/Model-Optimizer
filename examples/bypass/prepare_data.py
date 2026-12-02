@@ -19,6 +19,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import uuid
 from collections.abc import Sequence
@@ -345,6 +346,13 @@ def _conversations(args, tokenizer, revision):
     )
 
 
+def _commit(info, repo, revision):
+    """Use a full commit SHA as given (offline-safe); resolve symbolic refs on the Hub."""
+    if re.fullmatch(r"[0-9a-f]{40}", revision):
+        return revision
+    return info(repo, revision=revision).sha
+
+
 def main(argv=None):
     """Resolve source revisions and prepare the GPTQ/repair/held-out splits once."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -377,9 +385,9 @@ def main(argv=None):
     parser.add_argument("--trust-remote-code", action="store_true")
     args = parser.parse_args(argv)
     config_weights = _dataset_config_weights(args.dataset, args.dataset_configs)
-    revision = HfApi().dataset_info(args.dataset, revision=args.dataset_revision).sha
+    revision = _commit(HfApi().dataset_info, args.dataset, args.dataset_revision)
     tokenizer_revision = (
-        HfApi().model_info(args.tokenizer, revision=args.tokenizer_revision).sha
+        _commit(HfApi().model_info, args.tokenizer, args.tokenizer_revision)
         if not Path(args.tokenizer).is_dir()
         else None
     )

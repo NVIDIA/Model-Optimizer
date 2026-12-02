@@ -30,6 +30,7 @@ from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import WhitespaceSplit
 from transformers import PreTrainedTokenizerFast
 
+from examples.bypass import prepare_data
 from examples.bypass.prepare_data import (
     PackedBatchSequence,
     blend_conversations,
@@ -211,3 +212,50 @@ def test_native_cascade_rendering_mixing_and_source_exhaustion(tmp_path):
     small = {name: dataset.select(range(1)) for name, dataset in sources.items()}
     with pytest.raises(ValueError):
         list(blend_conversations(small, tokenizer, weights=weights, max_conversations=1000))
+
+
+@pytest.mark.parametrize("pinned", [True, False])
+def test_full_commit_revisions_are_used_without_hub_queries(monkeypatch, tmp_path, pinned):
+    dataset_sha, tokenizer_sha = "a" * 40, "b" * 40
+    queries, metadata, loaded = [], {}, []
+
+    class Hub:
+        def dataset_info(self, repo, revision):
+            queries.append((repo, revision))
+            return type("Info", (), {"sha": dataset_sha})
+
+        def model_info(self, repo, revision):
+            queries.append((repo, revision))
+            return type("Info", (), {"sha": tokenizer_sha})
+
+    def load_tokenizer(name, revision, **kwargs):
+        loaded.append(revision)
+        return object()
+
+    def prepare(conversations, output, *, source_metadata, **kwargs):
+        metadata.update(source_metadata)
+        return {}
+
+    monkeypatch.setattr(prepare_data, "HfApi", Hub)
+    monkeypatch.setattr(prepare_data.AutoTokenizer, "from_pretrained", load_tokenizer)
+    monkeypatch.setattr(prepare_data, "_conversations", lambda *args: iter(()))
+    monkeypatch.setattr(prepare_data, "prepare_packed_corpus", prepare)
+    revisions = (dataset_sha, tokenizer_sha) if pinned else ("main", "main")
+    prepare_data.main(
+        [
+            "--tokenizer",
+            "org/tokenizer",
+            "--tokenizer-revision",
+            revisions[1],
+            "--dataset",
+            "org/data",
+            "--dataset-revision",
+            revisions[0],
+            "--output",
+            str(tmp_path),
+        ]
+    )
+    # A full commit SHA is already pinned; only symbolic refs need the Hub (offline-safe).
+    assert queries == ([] if pinned else [("org/data", "main"), ("org/tokenizer", "main")])
+    assert loaded == [tokenizer_sha]
+    assert (metadata["revision"], metadata["tokenizer_revision"]) == (dataset_sha, tokenizer_sha)
