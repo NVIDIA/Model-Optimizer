@@ -1682,24 +1682,26 @@ def _flat_expert_mask_worker(rank, size):
     config = mtd.BypassConfig(sequence_length=4)
     runtime = DistributedBypassRuntime(torch_mesh_context(mesh), config)
     unit = BypassUnit("mlp", "mlp", "mlp")
-    # Sample validity covers every token of a kept sample, as on the local path.
+    mask = torch.ones(2, 4, dtype=torch.bool)
+    mask[0, 1] = False
+    record = adapter.capture(unit, (), {}, torch.ones(8, 3), {"valid_mask": mask})
+    actual = runtime.record(unit, record).valid_mask
+    local = actual.reshape_as(mask).to(torch.int32)
+    peer_masks = [torch.empty_like(local) for _ in range(size)]
+    # Gather before checking any rank, so one wrong mask cannot strand a peer in the gather.
+    dist.all_gather(peer_masks, local, group=mesh.get_group())
+    for peer, peer_mask in enumerate(peer_masks):
+        expected = torch.zeros_like(mask)
+        expected[:, peer * 2 : peer * 2 + 2] = mask[:, peer * 2 : peer * 2 + 2]
+        torch.testing.assert_close(peer_mask.bool(), expected)
+    _assert_cp_token_owners(peer_masks, mask)
+    # Sample validity covers every token of a kept sample, as on the local path (no collective).
     record = adapter.capture(
         unit, (), {}, torch.ones(2, 4, 3), {"valid_mask": torch.tensor([True, False])}
     )
     sample = torch.zeros(2, 4, dtype=torch.bool)
     sample[0, rank * 2 : rank * 2 + 2] = True
     torch.testing.assert_close(runtime.record(unit, record).valid_mask, sample)
-    mask = torch.ones(2, 4, dtype=torch.bool)
-    mask[0, 1] = False
-    record = adapter.capture(unit, (), {}, torch.ones(8, 3), {"valid_mask": mask})
-    actual = runtime.record(unit, record).valid_mask
-    expected = torch.zeros_like(mask)
-    expected[:, rank * 2 : rank * 2 + 2] = mask[:, rank * 2 : rank * 2 + 2]
-    torch.testing.assert_close(actual, expected.flatten())
-    local = actual.reshape_as(mask).to(torch.int32)
-    peer_masks = [torch.empty_like(local) for _ in range(size)]
-    dist.all_gather(peer_masks, local, group=mesh.get_group())
-    _assert_cp_token_owners(peer_masks, mask)
 
 
 def test_replicated_cp_flat_expert_validity(bypass_cpu_workers):

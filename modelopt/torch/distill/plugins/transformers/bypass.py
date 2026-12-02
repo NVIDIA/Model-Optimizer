@@ -730,11 +730,14 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
 
     def _cp_inputs(self, teacher, batch):
         # Generic adapter imports must remain usable without the optional HF extra.
+        from torch.nn.attention import SDPBackend
+
         from modelopt.torch.quantization.plugins import huggingface as hf_quantization
         from modelopt.torch.quantization.repair_partition import requires_full_context_activations
 
         from .context_parallel import _ring_sdpa_backends
 
+        backends = _ring_sdpa_backends()
         models = [model for model in (teacher, self.student) if model is not None]
         for model in models:
             attentions = self._attentions(model)
@@ -751,7 +754,16 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
                 or any(
                     not getattr(attention, "is_causal", True) for attention in attentions
                 )
-                or not _ring_sdpa_backends()
+                or not backends
+                # Ring scopes disable math; FlashAttention alone cannot run heads above 256.
+                or (
+                    backends == [SDPBackend.FLASH_ATTENTION]
+                    and (
+                        getattr(config, "head_dim", None)
+                        or config.hidden_size // config.num_attention_heads
+                    )
+                    > 256
+                )
                 or any(
                     parameter.dtype not in (torch.float16, torch.bfloat16)
                     for attention in attentions
@@ -791,6 +803,9 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
         }
         if any(key not in supported and value is not None for key, value in batch.items()):
             raise ValueError("Native CP cannot discard model-specific inputs")
+        if batch.get("use_cache"):
+            # The sharded forward never builds a cache; the replicated route honors the request.
+            raise ValueError("Native CP cannot run with a KV cache")
         tokens = batch["input_ids"]
         if tokens.ndim != 2:
             raise ValueError("Native CP needs [batch, sequence] tokens")

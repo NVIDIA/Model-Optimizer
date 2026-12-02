@@ -89,6 +89,10 @@ def native_cp_models():
 def test_native_cp_reads_live_quantizer_state(native_cp_models):
     teacher, adapter = native_cp_models
     batch = {"input_ids": torch.tensor([[1, 2, 3, 4]])}
+    adapter._cp_inputs(teacher, {**batch, "use_cache": False})
+    # A requested KV cache keeps the faithful replicated route.
+    with pytest.raises(ValueError, match="KV cache"):
+        adapter._cp_inputs(teacher, {**batch, "use_cache": True})
     adapter._cp_inputs(teacher, batch)
     student = adapter.student
     register_hf_attentions_on_the_fly(student)
@@ -114,6 +118,21 @@ def test_native_cp_reads_live_quantizer_state(native_cp_models):
                 else:
                     tokens, _ = adapter._cp_inputs(teacher, document)
                     torch.testing.assert_close(tokens, document["input_ids"])
+
+
+def test_native_cp_requires_a_ring_backend_for_the_head_dim(native_cp_models, monkeypatch):
+    teacher, adapter = native_cp_models
+    batch = {"input_ids": torch.tensor([[1, 2, 3, 4]])}
+    for name in ("mem_efficient_sdp_enabled", "cudnn_sdp_enabled"):
+        monkeypatch.setattr(torch.backends.cuda, name, lambda: False)
+    adapter._cp_inputs(teacher, batch)
+    for model in (teacher, adapter.student):
+        model.config.head_dim = 512
+    # Full-context SDPA could still select math; the FlashAttention-only ring scope cannot.
+    with pytest.raises(ValueError, match="full-context"):
+        adapter._cp_inputs(teacher, batch)
+    monkeypatch.setattr(torch.backends.cuda, "mem_efficient_sdp_enabled", lambda: True)
+    adapter._cp_inputs(teacher, batch)
 
 
 @pytest.mark.parametrize("missing", ["one", "all"])
