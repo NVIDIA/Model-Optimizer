@@ -264,9 +264,18 @@ run for the final test.
 Test known weaknesses on a focused subset
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Freeze a subset from earlier baseline failures to screen for targeted improvements. On SciCode,
-we identified 55 subtasks with earlier Baseline failures, used 44 for training, and held out 11
-for validation. The focused evaluation used those 11 subtasks × 8 repetitions (88 responses per
+Freeze a subset from earlier baseline failures to screen for targeted improvements. Use multiple
+Baseline runs to see which questions show the target failure most often. Use a histogram to
+choose a cutoff for the subset, then compare both models on fresh runs.
+
+On SciCode, we selected all 55 subtasks where Baseline hit the completion cap at least once
+across eight earlier runs, used 44 for training, and held out 11 for validation.
+
+.. figure:: images/scicode-cap-hit-histogram.svg
+   :alt: Across eight SciCode baseline runs, 283 subtasks had no cap hits, 30 had one, 15 had two, five had three, four had four, and one had five.
+   :width: 640px
+
+The focused evaluation used those 11 subtasks × 8 repetitions (88 responses per
 model), compared with 294 subtasks × 8 repetitions (2,352 responses per model) in the broader
 evaluation. As intended, Baseline’s cap-hit rate was higher on the focused subset
 (10.23%, compared with 1.53% in the broader evaluation).
