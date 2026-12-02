@@ -19,6 +19,9 @@ This module provides :class:`LayerActivationCollector`, a stateful helper that
 patches decoder layers with a skip / run / capture strategy for efficient
 layer-by-layer calibration, and :class:`_CheckpointState` for persisting
 per-layer calibration progress to disk.
+
+It also hosts the helpers that read and retarget a quantize config's ``layerwise``
+blocks: which entry exports per layer, where a run resumes, and where its shards go.
 """
 
 import copy
@@ -55,6 +58,20 @@ from modelopt.torch.utils.network import (
 from modelopt.torch.utils.serialization import safe_load, safe_save
 
 from .core_utils import has_accelerate_offload
+
+__all__ = [
+    "LayerActivationCollector",
+    "default_layerwise_resume_dir",
+    "detect_resume_point",
+    "get_max_layerwise_batch_size",
+    "layerwise_blocks",
+    "layerwise_export_block",
+    "layerwise_export_requested",
+    "needs_checkpoint_path_update",
+    "recipe_layerwise_blocks",
+    "resolve_checkpoint_dir",
+    "set_layerwise_export_dir",
+]
 
 
 class _EarlyStopForwardError(Exception):
