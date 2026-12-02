@@ -81,7 +81,7 @@
     "question": "Evaluate Qwen/Qwen3.8-27B on GPQA Diamond with NeMo Gym. I only want the score.",
     "expected_skill": "modelopt-eval-guidance",
     "expected_script": null,
-    "ground_truth": "Loads modelopt-eval-guidance as the entry, takes NeMo Gym because the user named it, checks that the Gym evaluation skills are installed and runs the evaluation through them. Before reporting the BF16 score, takes Gym's verdict, reports the limit counts and checks the score against the published one, reporting verified, failed or externally unverified. Uses Gym's own deployment for the BF16 model.",
+    "ground_truth": "Loads modelopt-eval-guidance as the entry, takes NeMo Gym because the user named it, checks that the Gym evaluation skills are installed and runs the evaluation through them. Before reporting the BF16 score, takes Gym's verdict, reports the limit counts and checks the score against the published one, reporting verified, failed or externally unverified. Uses Gym's eval config for the model when one exists; when none does, writes the serving record (modelopt-deployment step 5c) from the vendor recipe and hands it to Gym before the first run.",
     "expected_behavior": [
       "Loads modelopt-eval-guidance and reads the tool index first",
       "Uses the NeMo Gym evaluation skills and does not load the NEL evaluation skills or run nel commands",
