@@ -1155,7 +1155,8 @@ def _parallel_layout(
     With the rank that wrote it, a file's layout tells which shard of each module's weights its
     calibration is of. A group or mesh of one rank shards nothing and is left out, so a search in
     one process under a one-rank process group, as a single-GPU FSDP2 load runs, matches one
-    without.
+    without. Sorted by module name, so a model that registers the same modules in another order,
+    such as ``k_proj`` before ``q_proj``, matches too.
     """
     layout = []
     for hparam in hparams:
@@ -1185,7 +1186,7 @@ def _parallel_layout(
             name = module_names.get(id(module))
             # The weights' entries only where one has a placement to record.
             layout.append((name, groups, weights) if any(weights) else (name, groups))
-    return tuple(layout)
+    return tuple(sorted(layout, key=lambda entry: str(entry[0])))
 
 
 def _save_together(searcher: BaseSearcher, verbose: bool, label: str) -> None:
@@ -2027,15 +2028,6 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             self.cost_denominator = denominator
         return changed
 
-    def _recount_candidate_costs(self):
-        """Count the restored candidate stats' costs again, as initialize_candidate_stats does."""
-        no_quant_recipe = QuantRecipe(quant_cfg=None)
-        for name, hparam in named_hparams(self.model, unique=True):
-            if isinstance(hparam, QuantRecipeHparam) and name in self.candidate_stats:
-                stats = self.candidate_stats[name]
-                stats["costs"] = [hparam.get_cost(recipe) for recipe in stats["formats"]]
-                stats["uncompressed_cost"] = hparam.get_cost(no_quant_recipe)
-
     # Whether the ranks step their batches together (_batches), set in before_search.
     _forwards_synchronize = False
 
@@ -2512,9 +2504,6 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             self.save_search_checkpoint(verbose=self.config["verbose"])
 
         if self.candidate_stats:
-            # A cost is the model's and the format's, not the scores': recount restored ones, so a
-            # search resumed from an earlier release's checkpoint counts today's weight sizes.
-            self._recount_candidate_costs()
             if self.config["verbose"]:
                 print_rank_0("AutoQuantize: Restored from checkpoint, skipping scoring")
             # Solve with costs from the model, not the saved ones, which an older cost model may

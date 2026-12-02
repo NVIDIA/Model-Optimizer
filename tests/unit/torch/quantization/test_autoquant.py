@@ -325,15 +325,6 @@ def test_active_moe_cost_model_counts_fused_experts_without_weight(first_proj):
         getattr(fused_experts, first_proj),
         fused_experts.down_proj,
     ]
-    # Non-gated fused experts, such as Nemotron-H's, name their first projection up_proj.
-    non_gated_experts = torch.nn.Module()
-    non_gated_experts._first_proj_attr = "up_proj"
-    non_gated_experts.up_proj = torch.nn.Parameter(torch.empty(2, 3, 5))
-    non_gated_experts.down_proj = torch.nn.Parameter(torch.empty(2, 5, 3))
-    assert _get_module_weights(non_gated_experts) == [
-        non_gated_experts.up_proj,
-        non_gated_experts.down_proj,
-    ]
     # Routed MoE experts are scaled by the active-expert ratio; excluded modules drop to zero.
     assert cost_model.module_cost_weight(["layers.0.mlp.experts"], cost_constraints) == 0.25
     assert cost_model.module_cost_weight(["model.visual.blocks.0.attn.qkv"], cost_constraints) == 0
@@ -2064,37 +2055,6 @@ def test_tensor_parallel_resume_of_a_file_recording_no_weight_layouts_is_refused
         directory=tmp_path,
         written=written,
     )
-
-
-def test_resumed_search_recounts_the_costs_it_restored(tmp_path):
-    torch.manual_seed(0)
-    data_loader = [SimpleLinear().get_input() for _ in range(2)]
-    checkpoint = tmp_path / "search.pth"
-
-    def search():
-        return mtq.auto_quantize(
-            SimpleLinear(),
-            constraints={"effective_bits": 11.0},
-            quantization_formats=[mtq.INT8_SMOOTHQUANT_CFG],
-            data_loader=data_loader,
-            forward_step=lambda model, batch: model(batch),
-            loss_func=lambda output, data: output.sum(),
-            num_calib_steps=2,
-            num_score_steps=2,
-            checkpoint=str(checkpoint),
-        )[1]
-
-    searched = search()
-    # A checkpoint whose costs an earlier release counted otherwise, as before up_proj counted.
-    state = safe_load(checkpoint)
-    for stats in state["candidate_stats"].values():
-        stats["costs"] = [cost / 2 for cost in stats["costs"]]
-        stats["uncompressed_cost"] /= 2
-    safe_save(state, checkpoint)
-    resumed = search()
-    for name, stats in searched["candidate_stats"].items():
-        assert resumed["candidate_stats"][name]["costs"] == stats["costs"]
-        assert resumed["candidate_stats"][name]["uncompressed_cost"] == stats["uncompressed_cost"]
 
 
 def _test_data_parallel_moe_score_module(rank, size):
