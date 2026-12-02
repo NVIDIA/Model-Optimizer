@@ -87,7 +87,8 @@ class CalibrationDataProvider(CalibrationDataReader):
                 f"calibration data must be numpy array or dict, got {type(calibration_data)}"
             )
         for input_name in input_names:
-            data_rank, model_rank = calibration_data[input_name].ndim, len(input_shapes[input_name])
+            data_rank = calibration_data[input_name].ndim
+            model_rank = len(inferred_input_shapes[input_name])
             if data_rank != model_rank:
                 raise ValueError(
                     f"Calibration data for input '{input_name}' has rank {data_rank}, but the model"

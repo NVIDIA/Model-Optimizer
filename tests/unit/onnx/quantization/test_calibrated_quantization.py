@@ -377,21 +377,31 @@ def test_future_autotune_exports_get_quantized_tensors():
 
 
 @pytest.mark.parametrize(
-    ("calibration_data", "error"),
+    ("calibration_data", "calibration_shapes", "error"),
     [
         pytest.param(
             {"input": _CALIBRATION_DATA.flatten()},
+            None,
             "Calibration data for input 'input' has rank 1, but the model expects rank 2",
             id="rank-mismatch",
         ),
         pytest.param(
+            {"input": _CALIBRATION_DATA.flatten()},
+            "input:4",
+            "Calibration data for input 'input' has rank 1, but the model expects rank 2",
+            id="rank-mismatch-with-shape-override",
+        ),
+        pytest.param(
             {"inputs": _CALIBRATION_DATA},
+            None,
             "Calibration data is missing model input 'input'",
             id="missing-input",
         ),
     ],
 )
-def test_invalid_calibration_data_names_the_input(tmp_path, calibration_data, error):
+def test_invalid_calibration_data_names_the_input(
+    tmp_path, calibration_data, calibration_shapes, error
+):
     input_path = tmp_path / "matmul.onnx"
     onnx.save_model(_make_matmul_model(), input_path)
 
@@ -400,6 +410,7 @@ def test_invalid_calibration_data_names_the_input(tmp_path, calibration_data, er
             str(input_path),
             quantize_mode="int8",
             calibration_data=calibration_data,
+            calibration_shapes=calibration_shapes,
             calibration_eps=["cpu"],
             high_precision_dtype="fp32",
             passes=[],
