@@ -25,8 +25,8 @@ The phrase “let me think” appeared 383 times. This sentence appeared 112 tim
 We compared the QAD baseline and QAKTO from 11 starting points: the original question alone and 10 prefixes of this response.
 Each starting point used 50 matched generation seeds, giving 550 continuations per checkpoint.
 The “Before first repeat” starting point keeps the first 4,868 tokens of the QAD response.
-For “+2,048”, we keep another 2,048 tokens from that response before asking the model to continue.
-The 131,072-token budget includes the supplied prefix and newly generated tokens.
+Every “+” label is measured from this point: “+2,048” supplies 6,916 response tokens before the model continues.
+The 131,072-token cap includes the prefix and newly generated tokens, excluding the question, so longer prefixes leave fewer tokens for new output.
 
 <img src="figures/kto-qad-loop-continuations.png" alt="QAD baseline and QAKTO cap-hit rates across prefix cutoffs" width="600">
 
