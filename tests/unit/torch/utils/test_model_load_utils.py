@@ -2684,6 +2684,24 @@ def test_every_rank_loads_the_plan_rank0_was_handed(cpu_dist_workers, tmp_path, 
     )
 
 
+def _only_rank0_reads_the_loading_hook_job(rank, size, ckpt):
+    blank = LlamaConfig(**_TINY)
+    blank.model_type = ""
+    # The same hook on both ranks: rank 0 reads it from the checkpoint, rank 1 is handed it.
+    passed = {} if rank == 0 else {"model_type": "llama"}
+    with bounded_collectives(), mock.patch.object(torch.cuda, "is_available", return_value=False):
+        model = load_pretrained(ckpt, config=blank, device_map="cpu", **passed)
+    assert distribution_plan(model) == DistributionPlan(2), rank
+
+
+def test_a_loading_hook_only_one_rank_reads_leaves_the_ranks_in_step(cpu_dist_workers, tmp_path):
+    """Over real collectives, bounded. A config with a blank type has the load read the checkpoint's
+    type for its hook before planning; a rank handed the type reads nothing, and must still take
+    the same collective steps as one that reads, or one waits in a step the other never joins."""
+    LlamaForCausalLM(LlamaConfig(**_TINY)).save_pretrained(tmp_path)
+    cpu_dist_workers.run(_only_rank0_reads_the_loading_hook_job, ckpt=str(tmp_path))
+
+
 def _fetched_in_step(ckpt_path, **hub_options):
     """The checkpoint's fetch, as the collective it is: a rank not in it leaves the others waiting."""
     torch.distributed.barrier()

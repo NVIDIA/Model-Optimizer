@@ -1129,24 +1129,23 @@ def load_pretrained(
                 },
                 decided=False,
             )
+    subfolder = kwargs.pop("subfolder", None)
+    trust_remote_code = kwargs.get("trust_remote_code", False)
+    hf_config = kwargs.get("hf_config")
     # Rank 0 fetches the checkpoint; a rank that cannot see it then fails every rank.
     with _refused_together("checkpoint fetch", alone):
         _, ckpt_path = ensure_local_checkpoint(ckpt_path, **revision, **hub_options)
+        if subfolder:
+            ckpt_path = os.path.join(ckpt_path, subfolder)
         if config is not None and not isinstance(config, PretrainedConfig):
             # Read as the load reads it, so the plan and the loading hook follow the model's config.
-            trust = kwargs.get("trust_remote_code", False)
-            config = _read_config(config, auto_class, trust, **hub_options)
-    subfolder = kwargs.pop("subfolder", None)
-    if subfolder:
-        ckpt_path = os.path.join(ckpt_path, subfolder)
-    trust_remote_code = kwargs.get("trust_remote_code", False)
-    hf_config = kwargs.get("hf_config")
-    chosen = hf_config if hf_config is not None else config
-    blank_type = chosen is not None and not getattr(chosen, "model_type", None)
-    if decided and model_type is None and blank_type:
-        # A config with a blank type loads by the checkpoint's hook, read below in any case: read
-        # it before planning, on every rank, so the plan follows that hook too.
-        with _refused_together("loading hook", alone):
+            config = _read_config(config, auto_class, trust_remote_code, **hub_options)
+        chosen = hf_config if hf_config is not None else config
+        blank_type = chosen is not None and not getattr(chosen, "model_type", None)
+        if decided and model_type is None and blank_type:
+            # A config with a blank type loads by the checkpoint's hook, read below in any case:
+            # read it before planning, in a step every rank takes whether or not it reads, so the
+            # plan follows that hook too.
             model_type = _read_config(
                 ckpt_path, auto_class, trust_remote_code, **hub_options
             ).model_type
