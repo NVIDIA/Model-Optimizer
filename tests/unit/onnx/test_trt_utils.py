@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import tempfile
+from pathlib import Path
 from unittest.mock import Mock
 
 import numpy as np
@@ -22,7 +24,7 @@ import pytest
 from onnx import TensorProto, helper, numpy_helper
 
 from modelopt.onnx import trt_utils
-from modelopt.onnx.quantization import quantize
+from modelopt.onnx.quantization import ort_utils, quantize
 
 
 @pytest.fixture
@@ -256,7 +258,20 @@ def test_load_onnx_model_preserves_parser_failure(tmp_path, unavailable_tensorrt
         trt_utils.load_onnx_model(str(path))
 
 
-def test_cpu_quantization_without_cuda(tmp_path, unavailable_tensorrt):
+def test_cpu_quantization_without_cuda(tmp_path, unavailable_tensorrt, monkeypatch):
+    # Simulate an image where CUDA/TensorRT libraries exist on disk so _prepare_ep_list would
+    # otherwise include GPU EPs unless quantize() narrows the mixed list to CPU after builder failure.
+    monkeypatch.setattr(ort_utils, "_check_for_libcudnn", lambda: True)
+    monkeypatch.setattr(ort_utils, "_check_for_tensorrt", lambda min_version=None: True)
+    real_session = ort.InferenceSession
+    seen_providers = []
+
+    def tracking_session(*args, **kwargs):
+        seen_providers.append(list(kwargs.get("providers") or []))
+        return real_session(*args, **kwargs)
+
+    monkeypatch.setattr(ort, "InferenceSession", tracking_session)
+
     rng = np.random.default_rng(6975097)
     weights = rng.normal(size=(16, 16)).astype(np.float32)
     graph = helper.make_graph(
@@ -275,15 +290,24 @@ def test_cpu_quantization_without_cuda(tmp_path, unavailable_tensorrt):
         str(path),
         calibration_data=rng.normal(size=(128, 16)).astype(np.float32),
         calibration_method="max",
-        calibration_eps=["cpu"],
+        calibration_eps=["cpu", "cuda:0", "trt"],
+        input_shapes_profile=[
+            {},
+            {"trt_profile_min_shapes": "x:2x16"},
+            {"trt_profile_min_shapes": "x:2x16"},
+        ],
         nodes_to_quantize=["operation"],
         high_precision_dtype="fp32",
         output_path=str(output),
     )
+    assert seen_providers and all(
+        [ep[0] if isinstance(ep, tuple) else ep for ep in p] == ["CPUExecutionProvider"]
+        for p in seen_providers
+    )
     model = onnx.load(output)
     onnx.checker.check_model(model)
     assert {"QuantizeLinear", "DequantizeLinear"} <= {node.op_type for node in model.graph.node}
-    session = ort.InferenceSession(str(output), providers=["CPUExecutionProvider"])
+    session = real_session(str(output), providers=["CPUExecutionProvider"])
     values = rng.normal(size=(2, 16)).astype(np.float32)
     actual = session.run(None, {"x": values})[0]
     expected = values @ weights
@@ -330,8 +354,18 @@ def test_quantize_without_cpu_ep_propagates_builder_failure(
     ],
 )
 def test_cpu_quantization_rejects_opset_upgraded_registered_schema(
-    tmp_path, unavailable_tensorrt, since_version, high_precision_dtype
+    tmp_path, unavailable_tensorrt, monkeypatch, since_version, high_precision_dtype
 ):
+    real_mkstemp = tempfile.mkstemp
+    created_mkstemp_paths: list[Path] = []
+
+    def tracking_mkstemp(*args, **kwargs):
+        fd, p = real_mkstemp(*args, **kwargs)
+        created_mkstemp_paths.append(Path(p))
+        return fd, p
+
+    monkeypatch.setattr(tempfile, "mkstemp", tracking_mkstemp)
+
     graph = helper.make_graph(
         [helper.make_node("Gemm", ["x", "weight"], ["y"], name="gemm")],
         "gemm_opset13",
@@ -382,9 +416,16 @@ def test_cpu_quantization_rejects_opset_upgraded_registered_schema(
                 calibration_eps=["trt", "cpu"],
                 nodes_to_quantize=["gemm"],
                 high_precision_dtype=high_precision_dtype,
+                use_external_data_format=(since_version == 22),
                 output_path=str(output),
             )
         assert not output.exists()
+        assert sorted(p.name for p in tmp_path.iterdir()) == sorted(
+            ["model.onnx", "model.onnx_data"]
+            if (tmp_path / "model.onnx_data").exists()
+            else ["model.onnx"]
+        )
+        assert all(not p.exists() and not Path(f"{p}.data").exists() for p in created_mkstemp_paths)
     finally:
         onnx.defs.deregister_schema("Gemm", since_version, "")
 

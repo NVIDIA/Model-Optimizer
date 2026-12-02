@@ -75,6 +75,7 @@ from modelopt.onnx.quantization.qdq_utils import (
 from modelopt.onnx.trt_utils import (
     _TRT_FALLBACK_STATE,
     _ensure_standard_onnx_ops,
+    _has_only_standard_onnx_ops,
     _trt_fallback_scope,
     interpret_trt_plugins_precision_flag,
     load_onnx_model,
@@ -130,6 +131,16 @@ def _normalize_quantize_mode_for_opset(quantize_mode: str) -> str:
         return "float4_e2m1fn"
     # For "int8", "fp8", etc., return as-is (fp8 falls back to BASE_MIN_OPSET which is correct)
     return quantize_mode
+
+
+def _cleanup_intermediate_files(
+    intermediate_generated_files: list[str], use_external_data_format: bool
+) -> None:
+    logger.info("Cleaning up intermediate files")
+    for file in intermediate_generated_files:
+        for candidate in (file, f"{file}_data") if use_external_data_format else (file,):
+            if os.path.exists(candidate):
+                os.remove(candidate)
 
 
 def _realign_input_shapes_profile(
@@ -805,7 +816,10 @@ def quantize(
         raise ValueError("Autotune requires an unquantized source model without Q/DQ nodes")
 
     original_calibration_eps = list(calibration_eps)
-    trt_plugins = update_trt_ep_support(calibration_eps, has_dds_op, has_custom_op, trt_plugins)  # type: ignore[arg-type]
+    if trt_unavailable_errors:
+        calibration_eps = [ep for ep in calibration_eps if "cpu" in ep]
+    else:
+        trt_plugins = update_trt_ep_support(calibration_eps, has_dds_op, has_custom_op, trt_plugins)  # type: ignore[arg-type]
 
     if input_shapes_profile is not None:
         input_shapes_profile = _realign_input_shapes_profile(
@@ -968,7 +982,9 @@ def quantize(
         else:
             remove_redundant_cast_nodes(onnx_model.graph)
 
-        if trt_unavailable_errors:
+        if trt_unavailable_errors and not _has_only_standard_onnx_ops(onnx_model):
+            if not keep_intermediate_files:
+                _cleanup_intermediate_files(intermediate_generated_files, use_external_data_format)
             _ensure_standard_onnx_ops(onnx_model, trt_unavailable_errors[0])
         graph = _run_with_autotune_cleanup(autotune_context, gs.import_onnx, onnx_model)
         _run_with_autotune_cleanup(autotune_context, print_stat, graph)
@@ -985,12 +1001,7 @@ def quantize(
 
     # Check if intermediate files should be deleted
     if not keep_intermediate_files:
-        logger.info("Cleaning up intermediate files")
-        for file in intermediate_generated_files:
-            if os.path.exists(file):
-                os.remove(file)
-            if use_external_data_format and os.path.exists(file + "_data"):
-                os.remove(file + "_data")
+        _cleanup_intermediate_files(intermediate_generated_files, use_external_data_format)
 
     # Check if the quantized model is valid
     try:
