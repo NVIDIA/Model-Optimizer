@@ -31,7 +31,7 @@ from .moe import _fp8_inputs
 __all__ = []
 
 _SPARSE_ATTENTION_ELEMENTS = 8 * 1024 * 1024
-_LM_HEAD_ELEMENTS = 64 * 1024 * 1024
+_LM_HEAD_ELEMENTS = 128 * 1024 * 1024
 
 
 def fp4_inputs(value, group_size=32, e4m3_scale=False):
@@ -70,6 +70,12 @@ class V41Linear(nn.Linear):
         return F.linear(value.to(self.weight.dtype), self.weight)
 
 
+def _lm_head_rows(weight):
+    rows = max(1, _LM_HEAD_ELEMENTS // weight.shape[1])
+    # Unaligned tile heights select much slower GEMM kernels (3.7x on GB300).
+    return rows - rows % 128 if rows >= 128 else rows
+
+
 class _FP32Logits(torch.autograd.Function):
     """FP32 logits that cast one vocabulary tile of a low-precision head at a time."""
 
@@ -78,7 +84,7 @@ class _FP32Logits(torch.autograd.Function):
         ctx.save_for_backward(hidden, weight)
         logits = hidden.new_empty(*hidden.shape[:-1], weight.shape[0])
         start = 0
-        for tile in weight.split(max(1, _LM_HEAD_ELEMENTS // weight.shape[1])):
+        for tile in weight.split(_lm_head_rows(weight)):
             logits[..., start : start + tile.shape[0]] = F.linear(hidden, tile.float())
             start += tile.shape[0]
         return logits
@@ -90,7 +96,7 @@ class _FP32Logits(torch.autograd.Function):
         grad_hidden = torch.zeros_like(hidden) if ctx.needs_input_grad[0] else None
         grad_weight = torch.empty_like(weight) if ctx.needs_input_grad[1] else None
         start = 0
-        for tile in weight.split(max(1, _LM_HEAD_ELEMENTS // weight.shape[1])):
+        for tile in weight.split(_lm_head_rows(weight)):
             tile_grad = grad[..., start : start + tile.shape[0]]
             if grad_hidden is not None:
                 grad_hidden += tile_grad @ tile.float()
@@ -204,12 +210,12 @@ def hyper_post(value, residual, post, comb):
 
 def stable_topk(scores, k):
     """Return ascending top-k indices; cutoff ties prefer lower indices regardless of row width."""
-    cutoff = scores.topk(k, -1).values[..., -1:]
-    above = scores > cutoff
-    tied = scores == cutoff
-    keep = above | (tied & (tied.cumsum(-1) <= k - above.sum(-1, keepdim=True)))
-    order = torch.arange(scores.shape[-1], device=scores.device)
-    return torch.where(keep, order, scores.shape[-1]).topk(k, -1, largest=False).values
+    # Order-preserving int32 view of the FP32 score (+0.0 folds -0.0 into 0.0) in the
+    # high half and the reversed index in the low half makes every key unique.
+    bits = (scores.float() + 0.0).view(torch.int32).long()
+    order = torch.arange(scores.shape[-1] - 1, -1, -1, device=scores.device)
+    keys = (torch.where(bits < 0, bits ^ 0x7FFFFFFF, bits) << 32) | order
+    return keys.topk(k, -1).indices.sort(-1).values
 
 
 def select_candidates(scores, lengths, topk, block_size):
@@ -270,7 +276,8 @@ class _TiledSparseAttention(torch.autograd.Function):
         query, kv, sink, indices = ctx.saved_tensors
         needs = ctx.needs_input_grad[:3]
         grad_query = torch.empty_like(query) if needs[0] else None
-        grad_kv = torch.zeros_like(kv) if needs[1] else None
+        # Accumulate KV rows in FP32 across tiles; per-tile low-precision sums lose updates.
+        grad_kv = torch.zeros_like(kv, dtype=torch.float32) if needs[1] else None
         grad_sink = torch.zeros_like(sink) if needs[2] else None
         rows = torch.arange(kv.shape[0], device=kv.device)[:, None, None]
         for start in range(0, query.shape[1], ctx.chunk):
@@ -292,9 +299,11 @@ class _TiledSparseAttention(torch.autograd.Function):
             if grad_query is not None:
                 grad_query[:, tile] = next(grads)
             if grad_kv is not None:
-                grad_kv.index_put_((rows, selected), next(grads), accumulate=True)
+                grad_kv.index_put_((rows, selected), next(grads).float(), accumulate=True)
             if grad_sink is not None:
                 grad_sink += next(grads)
+        if grad_kv is not None:
+            grad_kv = grad_kv.to(kv.dtype)
         return grad_query, grad_kv, grad_sink, None, None
 
 
