@@ -37,6 +37,7 @@ def bypass(
     config=None,
     *,
     validation_dataloader=None,
+    device_mesh=None,
 ) -> nn.Module:
     """Optimize IQ native scales on streamed frozen teacher boundary inputs.
 
@@ -52,6 +53,7 @@ def bypass(
             default validity from ``_packed_seq_ids``, where zero denotes padding.
         config: A :class:`BypassConfig`, a dict, or None for the defaults.
         validation_dataloader: Optional held-out batches for finalized-student valid-token MSE.
+        device_mesh: Caller-owned placement mesh, adopted by supported integrations.
 
     For HF PTQ, use
     :meth:`TransformersBypassAdapter.weight_patterns
