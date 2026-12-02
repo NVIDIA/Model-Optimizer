@@ -18,6 +18,8 @@ import copy
 import pytest
 import torch
 import torch.nn as nn
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor, Shard
 
 import modelopt.torch.export.quantized_weight_export as weight_export
 import modelopt.torch.quantization as mtq
@@ -35,6 +37,10 @@ from modelopt.torch.export.quantized_weight_export import (
     split_quantized_weight_export_state,
 )
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
+from modelopt.torch.quantization.model_calib import (
+    disable_pre_quant_scale_and_resmooth,
+    max_calibrate,
+)
 from modelopt.torch.quantization.nn import (
     GroupedQuantizer,
     NVFP4StaticQuantizer,
@@ -466,6 +472,39 @@ def test_export_allows_disabled_input_quantizer_that_rotates_back():
     )
 
     assert get_quantized_weight_export_spec(module).quantization_format == "w4a16_mxfp4"
+
+
+@pytest.mark.parametrize("quantization_format", ["fp8_pc_pt", "fp8_pb_wo"])
+def test_export_rejects_pre_quant_scale(quantization_format):
+    """FP8 formats don't otherwise check pre_quant_scale, with or without input quantization."""
+    module = _capture_linear(quantization_format)
+    module.input_quantizer.pre_quant_scale = torch.full((256,), 2.0)
+
+    with pytest.raises(NotImplementedError, match="pre_quant_scale"):
+        get_quantized_weight_export_spec(module)
+
+
+def test_resmoothed_fp8_exports_as_if_never_smoothed():
+    """Resmoothing keeps a disabled pre_quant_scale, which an FP8 export may ignore."""
+    cfg = copy.deepcopy(mtq.FP8_2D_BLOCKWISE_WEIGHT_ONLY_CFG)
+    reference = mtq.quantize(nn.Linear(256, 128, bias=False), cfg)
+    module = mtq.quantize(nn.Linear(256, 128, bias=False), cfg)
+    with torch.no_grad():
+        module.weight.copy_(reference.weight / 2)  # what AWQ folds in for a scale of 2
+    module.input_quantizer.pre_quant_scale = torch.full((256,), 2.0)
+    disable_pre_quant_scale_and_resmooth(module)
+    max_calibrate(reference, lambda m: m.weight_quantizer(m.weight))
+
+    assert get_quantized_weight_export_spec(module) == get_quantized_weight_export_spec(reference)
+    exported = export_quantized_weight_tensors(
+        module.weight, capture_quantized_weight_export_state(module), torch.bfloat16
+    )
+    expected = export_quantized_weight_tensors(
+        reference.weight, capture_quantized_weight_export_state(reference), torch.bfloat16
+    )
+    assert exported.keys() == expected.keys()
+    for name, tensor in expected.items():
+        assert torch.equal(exported[name], tensor), name
 
 
 def test_export_rejects_sequential_input_quantizers():
@@ -903,3 +942,40 @@ def test_hf_config_carries_the_kv_cache_format(weight_spec):
     assert config["kv_cache_quant_algo"] == "FP8_K_NVFP4_V"
     with pytest.raises(NotImplementedError, match="mixed KV-cache formats"):
         build_hf_quantization_config(named_specs, kv_cache_formats=["FP8", "NVFP4"])
+
+
+class _ShardedTransposedExperts(nn.Module):
+    def __init__(self, mesh, width):
+        super().__init__()
+        for name, shape, amax in (("w1", (1, 16, width), 2.0), ("w3", (1, width, 16), 8.0)):
+            weight = torch.arange(torch.Size(shape).numel(), dtype=torch.float32).reshape(shape)
+            local = weight if mesh.get_local_rank() == 0 else weight[:0].clone()
+            sharded = DTensor.from_local(
+                local, mesh, (Shard(0),), shape=weight.shape, stride=weight.stride()
+            )
+            setattr(self, name, nn.Parameter(sharded))
+            for kind, maximum in (("weight", amax), ("input", 1.0)):
+                quantizer = TensorQuantizer(QuantizerAttributeConfig(num_bits=(4, 3)))
+                quantizer.amax = maximum
+                setattr(self, f"{name}_{kind}_quantizer", quantizer)
+
+    def iter_weights_for_calibration(self):
+        for name in ("w1", "w3"):
+            yield getattr(self, name).mT, getattr(self, f"{name}_weight_quantizer")
+
+
+def _empty_local_experts_keep_their_own_quantizers(rank, size):
+    mesh = init_device_mesh("cpu", (size,), mesh_dim_names=("shard",))
+    for width in (16, 32):
+        module = _ShardedTransposedExperts(mesh, width)
+        if rank > 0:
+            assert module.w1.to_local().numel() == module.w3.to_local().numel() == 0
+        weights = {name: getattr(module, name).full_tensor() for name in ("w1", "w3")}
+        for name, amax in (("w1", 2.0), ("w3", 8.0)):
+            state = capture_quantized_weight_export_state(module, name)
+            tensors = export_quantized_weight_tensors(weights[name], state, torch.float32)
+            torch.testing.assert_close(tensors["weight_scale"], torch.tensor(amax / 448.0))
+
+
+def test_empty_local_experts_keep_their_own_quantizers(cpu_dist_workers):
+    cpu_dist_workers.run(_empty_local_experts_keep_their_own_quantizers)
