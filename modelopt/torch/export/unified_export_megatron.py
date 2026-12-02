@@ -2441,21 +2441,32 @@ def export_mcore_gpt_to_hf(
 
     .. deprecated:: 0.50.0
         Planned for removal in 0.51.0. Where it supports the checkpoint, export with
-        Megatron-Bridge's ``AutoBridge.save_hf_pretrained_modelopt`` instead, from the quantized
-        model chunks and the local HF source checkpoint, as
-        ``examples/megatron_bridge/export_quantized_megatron_to_hf.py`` does. It needs a
-        Megatron-Bridge newer than the one in ``nemo:26.10``: ModelOpt tests it at the commit
-        ``examples/megatron_bridge/README.md`` names.
+        Megatron-Bridge's ``AutoBridge.save_hf_pretrained_modelopt`` instead. For a complete
+        checkpoint, use ``examples/megatron_bridge/export_quantized_megatron_to_hf.py``: it checks
+        what Megatron-Bridge can export, falls back to this function where it can't, and copies
+        the source's non-model files. ``save_hf_pretrained_modelopt`` needs a Megatron-Bridge newer
+        than the one in ``nemo:26.10``; ModelOpt tests it at the commit
+        ``examples/megatron_bridge/README.md`` names. To call it directly, from the quantized model
+        chunks and the local HF source checkpoint:
 
         .. code-block:: python
 
             bridge = AutoBridge.from_hf_pretrained(hf_path)
             bridge.save_hf_pretrained_modelopt(model_chunks, export_dir, source_path=hf_path)
+            # Megatron-Bridge saves only the config, tokenizer and remote code; carry over the
+            # source's other non-model files (chat templates, assets) as this function does.
+            if torch.distributed.get_rank() == 0:
+                copy_non_model_files(hf_path, export_dir)
 
-        It doesn't export these yet, so keep using this function for them: GGML / IQ formats,
-        EAGLE modules (``export_extra_modules=True``), a VLM whose Megatron checkpoint holds only
-        the language model, and models whose Megatron-Bridge bridge post-processes the exported
-        weights (e.g. Nemotron 3.5 Super VL).
+        It doesn't export these yet, so keep using this function for them:
+
+        * GGML / IQ formats;
+        * EAGLE modules (``export_extra_modules=True``);
+        * a VLM whose Megatron checkpoint holds only the language model;
+        * models whose Megatron-Bridge bridge post-processes the exported weights (e.g.
+          Nemotron 3.5 Super VL);
+        * KV-cache quantizers, with a Megatron-Bridge older than NVIDIA-NeMo/Megatron-Bridge#7057
+          (including the commit the README names).
 
         Neither path exports these:
 
