@@ -117,6 +117,7 @@ from modelopt.torch.utils.moe import _EP_MIN_TRANSFORMERS, _ep_floor
 from modelopt.torch.utils.plugins import hf_checkpoint_utils, model_load_utils
 from modelopt.torch.utils.plugins.model_load_utils import (
     _auto_class,
+    _ckpt_quant_format,
     _ckpt_quant_method,
     _conversion_plan,
     _convert_keys,
@@ -4568,6 +4569,25 @@ def test_quant_method_comes_from_the_config_or_a_vlms_text_config(config, expect
 
 
 @pytest.mark.parametrize(
+    "config",
+    [
+        SimpleNamespace(quantization_config={"format": "pack-quantized"}),
+        SimpleNamespace(
+            text_config=SimpleNamespace(quantization_config={"format": "pack-quantized"})
+        ),
+        SimpleNamespace(
+            llm_config=SimpleNamespace(quantization_config=SimpleNamespace(format="pack-quantized"))
+        ),
+    ],
+    ids=["dict", "vlm-text-config", "vlm-llm-config"],
+)
+def test_quant_format_is_read_where_the_quant_method_is(config):
+    """get_model loads a pack-quantized checkpoint by its own path whichever config level names the
+    format, a VLM's LLM config included, as for the quant method."""
+    assert _ckpt_quant_format(config) == "pack-quantized"
+
+
+@pytest.mark.parametrize(
     ("on_disk", "expected"),
     [
         (
@@ -6300,13 +6320,9 @@ def test_get_model_uses_expected_dtype_kwarg(
         monkeypatch.delattr(model_load_utils.transformers, architecture, raising=False)
     else:
         monkeypatch.setattr(model_load_utils.transformers, model_class_name, FakeLlamaForCausalLM)
-    monkeypatch.setattr(
-        model_load_utils, "init_empty_weights", lambda include_buffers: nullcontext()
-    )
-    monkeypatch.setattr(model_load_utils, "get_max_memory", lambda: {0: 1024})
-    monkeypatch.setattr(
-        model_load_utils, "infer_auto_device_map", lambda model, max_memory: {"": 0}
-    )
+    monkeypatch.setattr("accelerate.init_empty_weights", lambda include_buffers: nullcontext())
+    monkeypatch.setattr("accelerate.utils.get_max_memory", lambda: {0: 1024})
+    monkeypatch.setattr("accelerate.infer_auto_device_map", lambda model, max_memory: {"": 0})
 
     model = model_load_utils.get_model(str(tmp_path), device="cpu", trust_remote_code=True)
 
@@ -6382,13 +6398,9 @@ def test_get_model_device_map(
     monkeypatch.setattr(
         model_load_utils.transformers, architecture, FakeArchitecture, raising=False
     )
-    monkeypatch.setattr(
-        model_load_utils, "init_empty_weights", lambda include_buffers: nullcontext()
-    )
-    monkeypatch.setattr(model_load_utils, "get_max_memory", lambda: {0: 1024})
-    monkeypatch.setattr(
-        model_load_utils, "infer_auto_device_map", lambda model, max_memory: {"": 0}
-    )
+    monkeypatch.setattr("accelerate.init_empty_weights", lambda include_buffers: nullcontext())
+    monkeypatch.setattr("accelerate.utils.get_max_memory", lambda: {0: 1024})
+    monkeypatch.setattr("accelerate.infer_auto_device_map", lambda model, max_memory: {"": 0})
     monkeypatch.setattr(torch.cuda, "device_count", lambda: device_count)
 
     model_load_utils.get_model(
@@ -6483,13 +6495,9 @@ def test_get_model_selects_bundled_or_builtin_class(
         model_load_utils.transformers, architecture, _record("builtin"), raising=False
     )
     monkeypatch.setattr(models_hf, "prepare_model_for_loading", lambda *a, **k: nullcontext())
-    monkeypatch.setattr(
-        model_load_utils, "init_empty_weights", lambda include_buffers: nullcontext()
-    )
-    monkeypatch.setattr(model_load_utils, "get_max_memory", lambda: {0: 1024})
-    monkeypatch.setattr(
-        model_load_utils, "infer_auto_device_map", lambda model, max_memory: {"": 0}
-    )
+    monkeypatch.setattr("accelerate.init_empty_weights", lambda include_buffers: nullcontext())
+    monkeypatch.setattr("accelerate.utils.get_max_memory", lambda: {0: 1024})
+    monkeypatch.setattr("accelerate.infer_auto_device_map", lambda model, max_memory: {"": 0})
 
     if expect_bundled is None:
         with pytest.raises(OSError):
@@ -6551,7 +6559,7 @@ def test_a_rank_device_pins_the_whole_model_to_it(
     ignore one."""
     LlamaConfig(architectures=["LlamaForCausalLM"], **_TINY).save_pretrained(tmp_path)
     # No GPU on the node holds the model, so sizing it over the node limits its memory.
-    monkeypatch.setattr(model_load_utils, "get_max_memory", lambda: {0: 0, "cpu": 1 << 40})
+    monkeypatch.setattr("accelerate.utils.get_max_memory", lambda: {0: 0, "cpu": 1 << 40})
     placed = []
 
     plan = DistributionPlan(world_size)
