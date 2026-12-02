@@ -142,7 +142,7 @@ def test_quantize_graph_trains_train_only_code():
         mtq.INT8_DEFAULT_CFG,
         (example,),
         lambda m: m(example),
-        dynamic_batch=True,
+        dynamic_shapes=({0: torch.export.Dim.DYNAMIC},),
         log_level="WARNING",
     )
     eval_quantizers = {n.target for n in graph_module.graph.nodes if "quantizer" in str(n.target)}
@@ -176,12 +176,13 @@ def test_quantize_graph_refuses_train_mode_it_cannot_export():
 def test_quantize_graph_qat_save_restore():
     model, example = build_se_residual_model()
     example = example.repeat(2, 1, 1, 1)
+    size = torch.export.Dim("size", min=16, max=64)
     graph_module = mtq.quantize_graph(
         model,
         mtq.INT8_DEFAULT_CFG,
         (example,),
         lambda m: m(example),
-        dynamic_batch=True,
+        dynamic_shapes=({0: torch.export.Dim.DYNAMIC, 2: size, 3: size},),
         log_level="WARNING",
     )
 
@@ -194,7 +195,7 @@ def test_quantize_graph_qat_save_restore():
     assert all(param.grad is not None for param in model.parameters())
     copied = copy.deepcopy(graph_module)  # in train mode
     graph_module.eval()
-    example = example[:1]  # the batch is dynamic
+    example = torch.randn(1, 3, 48, 48)  # the batch and image size are dynamic
     expected = graph_module(example)
     torch.testing.assert_close(copied.eval()(example), expected)
 

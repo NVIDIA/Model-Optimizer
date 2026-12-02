@@ -35,8 +35,11 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from torch import fx
+from torch._export.serde.dynamic_shapes import _dump_dynamic_shapes, _load_dynamic_shapes
+from torch.export.dynamic_shapes import _DimHint
 from torch.fx.graph_module import _USER_PRESERVED_ATTRIBUTES_KEY
 from torch.nn.modules._functions import SyncBatchNorm as _SyncBatchNormFunction
+from torch.utils import _pytree as pytree
 
 from modelopt.torch.opt.config import ModeloptBaseConfig, ModeloptField
 from modelopt.torch.opt.conversion import ModeloptStateManager, apply_mode
@@ -75,10 +78,10 @@ class GraphPlacementConfig(ModeloptBaseConfig):
         title="Placement options",
         description="Extra options for modelopt.onnx.quantization.quantize, e.g. nodes_to_exclude.",
     )
-    dynamic_batch: bool = ModeloptField(
-        default=False,
-        title="Dynamic batch",
-        description="Export with a dynamic first dimension of every input.",
+    dynamic_shapes: dict[str, Any] | None = ModeloptField(
+        default=None,
+        title="Dynamic shapes",
+        description="The dynamic_shapes of torch.export.export, serialized; None for static shapes.",
     )
 
 
@@ -88,7 +91,7 @@ def quantize_graph(
     args: tuple[torch.Tensor, ...],
     forward_loop: ForwardLoop | None = None,
     quantize_mode: str = "int8",
-    dynamic_batch: bool = False,
+    dynamic_shapes: dict[str, Any] | tuple[Any, ...] | list[Any] | None = None,
     **placement_kwargs,
 ) -> fx.GraphModule:
     """Quantize ``model`` with quantizers placed on its graph as ModelOpt's ONNX path places Q/DQ.
@@ -112,15 +115,25 @@ def quantize_graph(
 
     .. code-block:: python
 
-        gm = mtq.quantize_graph(model, mtq.INT8_DEFAULT_CFG, (images,), forward_loop)
+        batch = torch.export.Dim("batch", min=1, max=256)
+        size = torch.export.Dim("size", min=64, max=512)
+        gm = mtq.quantize_graph(
+            model,
+            mtq.INT8_DEFAULT_CFG,
+            (images,),
+            forward_loop,
+            dynamic_shapes=({0: batch, 2: size, 3: size},),
+        )
 
     Args:
         config: A quantization config as for :func:`quantize`. Only ``"max"`` calibration is supported.
         args: Example positional tensor inputs for ``torch.export``.
         quantize_mode: Placement rules to use: ``"int8"`` or ``"fp8"``.
-        dynamic_batch: Export with a dynamic first dimension of every input, so the graph runs any
-            batch size; the example batch size must be at least 2. The ONNX path then places Q/DQ
-            as for a dynamic-batch ONNX model.
+        dynamic_shapes: The dynamic dimensions of ``args``, as for :func:`torch.export.export`.
+            Other dimensions keep the size of ``args``. As in ``torch.export``, an example size of
+            0 or 1 cannot be dynamic. The ONNX path places Q/DQ as for an ONNX model with these
+            dynamic dimensions. A range must be given with a named ``torch.export.Dim``, since a
+            ``Dim.DYNAMIC(min=..., max=...)`` range cannot be saved for restore.
         placement_kwargs: Extra placement options for :func:`modelopt.onnx.quantization.quantize`,
             e.g. ``nodes_to_exclude`` (ONNX node names).
 
@@ -135,11 +148,21 @@ def quantize_graph(
         )
     if not all(isinstance(arg, torch.Tensor) for arg in args):
         raise ValueError("Graph placement supports only positional tensor inputs.")
+    if any(
+        isinstance(dim, _DimHint) and (dim.min is not None or dim.max is not None)
+        for dim in pytree.tree_leaves(dynamic_shapes)
+    ):
+        raise ValueError(
+            "Give a range of a dynamic dimension with a named torch.export.Dim, e.g. "
+            "Dim('batch', min=1, max=64): the range of a Dim.DYNAMIC cannot be saved for restore."
+        )
 
     placement_config = {
         "quantize_mode": quantize_mode,
         "placement_kwargs": placement_kwargs,
-        "dynamic_batch": dynamic_batch,
+        "dynamic_shapes": None
+        if dynamic_shapes is None
+        else _dump_dynamic_shapes(dynamic_shapes, args, to_dict=True),
     }
     graph_module = apply_mode(
         model,
@@ -239,7 +262,7 @@ def _convert(
     # The ONNX path is an optional dependency of the torch path.
     from modelopt.onnx.quantization.placement import find_qdq_placement
 
-    exported = _export(model, args, config.dynamic_batch)
+    exported = _export(model, args, config.dynamic_shapes)
     # The exporter decomposes the graph further before translating it; the ONNX model refers to
     # the nodes of its decomposed program.
     program = torch.onnx.export(exported, dynamo=True, verbose=False)
@@ -258,7 +281,7 @@ def _convert(
         "inputs": [(tuple(arg.shape), str(arg.dtype).removeprefix("torch.")) for arg in args],
         "insertions": insertions,
     }
-    return _build(model, graph_module, args, config.dynamic_batch, insertions), metadata
+    return _build(model, graph_module, args, config.dynamic_shapes, insertions), metadata
 
 
 def _restore(
@@ -269,21 +292,21 @@ def _restore(
         torch.zeros(shape, dtype=getattr(torch, dtype), device=device)
         for shape, dtype in metadata["inputs"]
     )
-    graph_module = _export(model, args, config.dynamic_batch).module()
-    return _build(model, graph_module, args, config.dynamic_batch, metadata["insertions"])
+    graph_module = _export(model, args, config.dynamic_shapes).module()
+    return _build(model, graph_module, args, config.dynamic_shapes, metadata["insertions"])
 
 
 def _build(
     model: torch.nn.Module,
     graph_module: fx.GraphModule,
     args: tuple,
-    dynamic_batch: bool,
+    dynamic_shapes: dict[str, Any] | None,
     insertions: list[dict[str, Any]],
 ) -> fx.GraphModule:
     """Insert the quantizers into the eval export ``graph_module`` and add the train graph."""
     # A model whose train mode cannot be captured still quantizes for deployment; train() refuses.
     try:
-        train_module = _export(model, args, dynamic_batch, training=True).module()
+        train_module = _export(model, args, dynamic_shapes, training=True).module()
         train_insertions = _follow_insertions(graph_module.graph, train_module.graph, insertions)
     except Exception as error:  # e.g. a model that needs targets in train mode
         train_graph, train_error = None, f"{type(error).__name__}: {error}"
@@ -296,7 +319,10 @@ def _build(
 
 
 def _export(
-    model: torch.nn.Module, args: tuple, dynamic_batch: bool, training: bool = False
+    model: torch.nn.Module,
+    args: tuple,
+    dynamic_shapes: dict[str, Any] | None,
+    training: bool = False,
 ) -> torch.export.ExportedProgram:
     # The ONNX path quantizes the matmuls inside attention, so attention is traced from its math
     # form.
@@ -308,9 +334,8 @@ def _export(
     model.train(training)
     try:
         with replace_function(F, "scaled_dot_product_attention", _sdpa_math):
-            batch = torch.export.Dim.DYNAMIC
-            dynamic_shapes = tuple({0: batch} for _ in args) if dynamic_batch else None
-            return torch.export.export(model, args, dynamic_shapes=dynamic_shapes, strict=False)
+            shapes = None if dynamic_shapes is None else _load_dynamic_shapes(dynamic_shapes, True)
+            return torch.export.export(model, args, dynamic_shapes=shapes, strict=False)
     finally:
         for module, mode in modes.items():
             module.training = mode

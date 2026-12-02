@@ -92,7 +92,7 @@ def _test_data_parallel(rank, size):
         mtq.INT8_DEFAULT_CFG,
         (calib[rank],),
         lambda m: m(calib[rank]),
-        dynamic_batch=True,
+        dynamic_shapes=({0: torch.export.Dim.DYNAMIC},),
         log_level="WARNING",
     )
     # Every rank calibrates on its own data and takes the amax over all of them.
