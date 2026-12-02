@@ -18,6 +18,20 @@
 import math
 
 
+def _matches_exclude(run_dir, exclude):
+    """True if ``run_dir`` contains ``exclude`` as a run of whole ``_``-delimited tokens.
+
+    Substring matching would drop unrelated dirs by default (``eval_highctx`` contains
+    ``_high``), but a single-token check would make any multi-token value such as
+    ``high_effort`` match nothing at all -- and "matches nothing" fails *open* here.
+    """
+    want = [t for t in exclude.strip("_").split("_") if t]
+    if not want:
+        return False
+    toks = run_dir.split("_")
+    return any(toks[i : i + len(want)] == want for i in range(len(toks) - len(want) + 1))
+
+
 def positive(x):
     """True for a finite number above zero (NaN, infinity, None, strings and booleans are not)."""
     return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and x > 0

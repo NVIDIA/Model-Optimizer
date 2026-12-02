@@ -41,6 +41,7 @@ from gate_verbosity import (
     _task_from_metadata,
     evaluate_verbosity,
     harvest,
+    harvest_dirs,
     harvest_mlflow,
     tokens_from_mlflow_run,
 )
@@ -1184,6 +1185,71 @@ def test_mlflow_http_builds_encoded_urls_and_sends_the_token(monkeypatch):
         in art_url
     )
     assert run_headers["Authorization"] == "Bearer secret-token"
+
+
+# ── Gym result directories ────────────────────────────────────────────
+
+
+def _write_gym_aggregate(
+    d, tokens, per_repeat=300, repeats=5, agents=("ifbench_benchmark_simple_agent",)
+):
+    """A Gym ``rollouts_aggregate_metrics.json`` reduced to the fields the gate reads."""
+    d.mkdir(parents=True)
+    entries = [
+        {
+            "agent_ref": {"name": name},
+            "agent_metrics": {"mean/output_tokens": tokens, "num_repeats": repeats},
+            "repeat_level_metrics": [{"sample_count": per_repeat, "missing_count": 0}] * repeats,
+        }
+        for name in agents
+    ]
+    d.joinpath("rollouts_aggregate_metrics.json").write_text(json.dumps(entries))
+
+
+# Per-run means of the r20 release run on IFBench (4 runs per side, 300 tasks x 5 repeats each), which an agent
+# had to harvest by hand because the gate read Gym results from MLflow only.
+_R20_BASELINE = (8278.513333333334, 8811.909333333333, 8679.352666666668, 8677.431333333334)
+_R20_CANDIDATE = (7721.631333333334, 7913.992666666667, 7886.508666666667, 8077.488666666667)
+
+
+def _gym_side(root, means):
+    for i, m in enumerate(means, 1):
+        _write_gym_aggregate(root / f"r{i}" / f"gym-job-{i}" / "ifbench" / "artifacts", m)
+    return str(root)
+
+
+def test_gym_dirs_harvest_mean_tokens_and_summed_repeat_counts(tmp_path):
+    diag = {}
+    out = harvest_dirs(_gym_side(tmp_path, _R20_BASELINE), diagnostics=diag)
+    assert out == {"ifbench": [(m, 1500) for m in _R20_BASELINE]}
+    assert diag["adapter"] == "gym_adapter" and diag["metrics_without_tokens"] == []
+
+
+def test_gym_dirs_reproduce_the_r20_release_verdict(tmp_path, capsys):
+    b = _gym_side(tmp_path / "b", _R20_BASELINE)
+    c = _gym_side(tmp_path / "c", _R20_CANDIDATE)
+    assert verbosity_main(["--baseline", b, "--candidate", c]) == 1
+    r = json.loads(capsys.readouterr().out)
+    assert r["failure_class"] == "VERBOSITY_EXCEEDED"
+    assert r["per_task"]["ifbench"]["delta"] == -0.0827
+    assert r["harvest_diagnostics"]["baseline"]["adapter"] == "gym_adapter"
+
+
+def test_gym_dirs_refuse_a_file_with_several_token_agents(tmp_path):
+    _write_gym_aggregate(tmp_path / "r1" / "j" / "ifbench" / "artifacts", 10.0, agents=("a", "b"))
+    diag = {}
+    assert harvest_dirs(str(tmp_path), diagnostics=diag) == {}
+    assert "2 agents report output tokens" in diag["metrics_without_tokens"][0]
+
+
+def test_dirs_mode_still_reads_the_other_tool_and_names_every_pattern_on_a_miss(tmp_path):
+    _write_metrics(tmp_path / "nel" / "eval_x" / "inv" / "h.t" / "artifacts")
+    diag = {}
+    assert set(harvest_dirs(str(tmp_path / "nel"), diagnostics=diag)) == {"h.t"}
+    assert diag["adapter"] == "nel_adapter"
+    diag = {}
+    assert harvest_dirs(str(tmp_path / "empty"), diagnostics=diag) == {}
+    assert len(diag["no_files_matched"]) == 2 and diag["found_metrics_files"] is False
 
 
 if __name__ == "__main__":
