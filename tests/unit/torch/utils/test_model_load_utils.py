@@ -2717,6 +2717,25 @@ def test_a_loading_hook_only_one_rank_reads_leaves_the_ranks_in_step(cpu_dist_wo
     cpu_dist_workers.run(_only_rank0_reads_the_loading_hook_job, ckpt=str(tmp_path))
 
 
+def _ranks_on_different_hooks_job(rank, size, ckpt):
+    # Rank 0 loads by the checkpoint's hook; rank 1 asks for none, and would build another model.
+    passed = {} if rank == 0 else {"model_type": ""}
+    with (
+        bounded_collectives(),
+        mock.patch.object(torch.cuda, "is_available", return_value=False),
+        pytest.raises(ValueError, match="different model types' loading hooks"),
+    ):
+        load_pretrained(ckpt, device_map="cpu", **passed)
+
+
+def test_ranks_loading_by_different_hooks_are_refused_together(cpu_dist_workers, tmp_path):
+    """Over real collectives, bounded. Every rank takes rank 0's plan but builds it by its own
+    loading hook, so ranks naming different hooks, one building an MTP head and one not, would
+    hold different models under one plan: every rank refuses before loading."""
+    LlamaForCausalLM(LlamaConfig(**_TINY)).save_pretrained(tmp_path)
+    cpu_dist_workers.run(_ranks_on_different_hooks_job, ckpt=str(tmp_path))
+
+
 def _fetched_in_step(ckpt_path, **hub_options):
     """The checkpoint's fetch, as the collective it is: a rank not in it leaves the others waiting."""
     torch.distributed.barrier()

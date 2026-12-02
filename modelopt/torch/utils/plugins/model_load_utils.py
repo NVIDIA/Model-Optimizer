@@ -740,6 +740,17 @@ def _refused_together(label: str, alone: bool):
         dist.all_reduce(label, refuse, combine=lambda _: None)
 
 
+def _one_loading_hook(hooks: list[str]) -> str:
+    """The model type whose loading hook every rank loads by; ranks that differ are refused."""
+    if len(set(hooks)) > 1:
+        raise ValueError(
+            f"The ranks load by different model types' loading hooks ({hooks}, in rank order), so "
+            "they would build different models under one plan: pass the same model_type, config "
+            "and checkpoint on every rank."
+        )
+    return hooks[0]
+
+
 def _read_config(path, auto_class, trust_remote_code: bool = False, **hub_options):
     """``path``'s config as ``auto_class.from_pretrained`` reads it: config_class, or AutoConfig."""
     if (reader := getattr(auto_class, "config_class", None)) is not None:
@@ -1161,6 +1172,11 @@ def load_pretrained(
             model_type=model_type,
             **hub_options,
         )
+        # Each rank builds rank 0's plan by its own loading hook: ranks on different hooks would
+        # build different models under one plan, one with an MTP head and one without, and then
+        # wait in collectives the other never joins. Refused on every rank before any weight loads.
+        hook = model_type if model_type is not None else getattr(hf_config, "model_type", "") or ""
+        dist.all_reduce("loading hook agreed", lambda: hook, _one_loading_hook)
         if _route(plan) is not None:
             kwargs.setdefault("hf_config", hf_config)
     elif plan is None:
