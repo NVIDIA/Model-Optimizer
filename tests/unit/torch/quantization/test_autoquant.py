@@ -2148,16 +2148,25 @@ def _sharded_like_the_expert_parallel_load(model, size):
     # transformers is optional here, and model_load_utils imports it.
     from transformers.distributed.tensor_parallel import apply_tensor_parallelism
 
-    from modelopt.torch.utils.plugins.model_load_utils import _seed_parallel_states
+    from modelopt.torch.utils.plugins.model_load_utils import (
+        _seed_parallel_states,
+        _swapped_ep_plan,
+    )
 
     mesh = init_device_mesh("cpu", (size,))
-    model.tp_plan = {
-        "model.layers.*.mlp.gate": "torch_a2a_router",
-        "model.layers.*.mlp.experts.gate_up_proj": "grouped_gemm",
-        "model.layers.*.mlp.experts.down_proj": "grouped_gemm",
-        "model.layers.*.mlp.experts": "torch_a2a_experts",
+    # The load's plan: the model's own expert plan, with the torch_a2a styles swapped in.
+    plan = {
+        f"model.{name}": style
+        for name, style in _swapped_ep_plan(model.config.base_model_ep_plan).items()
     }
-    apply_tensor_parallelism(model, mesh)
+    model.tp_plan = plan
+    if hasattr(model, "_expand_parallel_plan"):
+        # Newer releases keep the expert plan apart, which the forwards' re-plant reads, and apply
+        # the plan the load resolves, each `*` replaced by the layer numbers.
+        model.ep_plan = plan
+        apply_tensor_parallelism(model, mesh, model._expand_parallel_plan(plan))
+    else:
+        apply_tensor_parallelism(model, mesh)
     model._device_mesh = mesh
     _seed_parallel_states(
         model,
