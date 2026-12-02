@@ -44,6 +44,7 @@ from torch.utils.data import (
 import modelopt.torch.quantization as mtq
 import modelopt.torch.quantization.mode as quant_mode
 import modelopt.torch.utils.distributed as mto_dist
+import modelopt.torch.utils.perf as mto_perf
 from modelopt.torch.opt.config import ModeloptField
 from modelopt.torch.quantization.config import QuantizeAlgorithmConfig
 from modelopt.torch.quantization.mode import BaseCalibrateModeDescriptor, CalibrateModeRegistry
@@ -523,7 +524,7 @@ def test_forward_loop_frees_the_allocator_cache_around_the_forwards(monkeypatch,
     )
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: cuda_started)
     monkeypatch.setattr(mto_dist.gc, "collect", lambda: events.append("collect"))
-    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty_cache"))
+    monkeypatch.setattr(mto_perf, "clear_cuda_cache", lambda: events.append("clear_cuda_cache"))
     model, mesh = _Recorder(on_forward=lambda: events.append("forward")), _FakeMesh()
     set_distribution_plan(model, _EXPERT_PARALLEL)
     forward_loop = distributed_forward_loop(
@@ -533,7 +534,7 @@ def test_forward_loop_frees_the_allocator_cache_around_the_forwards(monkeypatch,
 
     forward_loop(model)
 
-    release = ["collect", "empty_cache"] if cuda_started else []
+    release = ["collect", "clear_cuda_cache"] if cuda_started else []
     assert events == [("reinstall", model, mesh), *release, "forward", "forward", *release]
 
 
