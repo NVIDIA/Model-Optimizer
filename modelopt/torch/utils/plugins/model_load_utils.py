@@ -1635,13 +1635,16 @@ def get_model(
         # cannot load leaves this module's other loaders working; only this load path needs it.
         from modelopt.torch.quantization.plugins.huggingface import patch_compressed_linear_loading
 
+        # A spec's request for no device map holds here too, as on the general path: the model
+        # then moves whole to ``device`` below.
+        packed_map = None if device_map is None else "cpu" if on_cpu else pinned or "auto"
         with patch_compressed_linear_loading():
             model = load_pretrained(
                 ckpt_path,
                 AutoModelForCausalLM,
                 model_type=hf_config.model_type,
                 **routing,
-                device_map="cpu" if on_cpu else pinned or "auto",
+                device_map=packed_map,
                 trust_remote_code=trust_remote_code,
                 dtype="auto",
                 **experts_kwargs,
