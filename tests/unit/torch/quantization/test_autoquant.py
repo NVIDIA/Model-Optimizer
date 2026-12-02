@@ -1045,7 +1045,7 @@ def test_format_shards_merge_into_the_unsharded_search(tmp_path, monkeypatch, me
     # A shard that records no run, as none this release writes, is refused, not merged as "None".
     unrun = {k: v for k, v in safe_load(tmp_path / "rerun1.pth").items() if k != "search_id"}
     safe_save(unrun, tmp_path / "unrun1.pth")
-    with pytest.raises(ValueError, match="records no run ID"):
+    with pytest.raises(ValueError, match="only part of its provenance"):
         model_quant.merge_auto_quantize_checkpoints(
             [shards[0], tmp_path / "unrun1.pth"], str(tmp_path / "unrun.pth")
         )
@@ -1315,9 +1315,10 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
             safe_save(state, path)
         elif rank1_file == "of_rank_0":  # another rank's, which can hold that rank's experts
             path.write_bytes((directory / "rank0.pth").read_bytes())
-        elif rank1_file == "of_rank_0_no_writer":  # and its writer's rank gone, as no run writes it
+        elif rank1_file == "of_rank_0_stripped":  # its writer and run's size gone, as no run writes
             state = safe_load(directory / "rank0.pth")
-            del state["checkpoint_rank"]
+            for key in ("checkpoint_rank", "checkpoint_world_size"):
+                del state[key]
             safe_save(state, path)
         elif rank1_file == "legacy_other_metadata":  # the same tensors, another quantizer state
             state = safe_load(path)
@@ -1350,13 +1351,13 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
         error, match = ValueError, "written by a run of 4 ranks"
     elif rank1_file in ("under_another_plan", "under_no_plan"):
         error, match = ValueError, "written under"
-    elif rank1_file in ("of_rank_0", "of_rank_0_no_writer"):
+    elif rank1_file in ("of_rank_0", "of_rank_0_stripped"):
         error, match = (
             (RuntimeError, "rank 1 failed to compute AutoQuantize checkpoint")
             if rank == 0
             else (
                 ValueError,
-                "written by rank 0" if rank1_file == "of_rank_0" else "records no writer",
+                "written by rank 0" if rank1_file == "of_rank_0" else "only part of its provenance",
             )
         )
     elif rank1_file == "under_other_groups":
@@ -1372,7 +1373,7 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
             else (RuntimeError, "rank 1 failed to compute AutoQuantize restored calibration")
         )
     elif rank1_file == "other_run_no_ids":
-        error, match = ValueError, "records no run ID"
+        error, match = ValueError, "only part of its provenance"
     else:
         error, match = ValueError, "checkpoint at the same progress"
     model = SimpleLinear()
@@ -1404,7 +1405,7 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
         "other_run",
         "other_run_no_ids",
         "of_rank_0",
-        "of_rank_0_no_writer",
+        "of_rank_0_stripped",
         "of_a_larger_run",
         "under_another_plan",
         "under_no_plan",

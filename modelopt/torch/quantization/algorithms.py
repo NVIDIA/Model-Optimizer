@@ -1072,6 +1072,17 @@ def _plan_signature(model: nn.Module) -> tuple | None:
     return None if plan is None else (plan.world_size, plan.ep_size, plan.dense)
 
 
+# Whose and which run's calibration a file holds, and of which shards: a file this release writes
+# records all of it, and a file written before records none.
+_PROVENANCE = ("checkpoint_rank", "checkpoint_world_size", "parallel_layout", "search_id")
+
+
+def _missing_provenance(state: dict) -> list[str]:
+    """The provenance ``state`` lacks, if it records only part of it."""
+    missing = [key for key in _PROVENANCE if state.get(key) is None]
+    return [] if len(missing) == len(_PROVENANCE) else missing
+
+
 def _resume_together(progresses: list) -> None:
     if any(restored != progresses[0] for restored in progresses):
         raise ValueError(
@@ -1233,18 +1244,26 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             nonlocal loaded
             loaded = self.load_search_checkpoint()
             state = self.state_dict()
-            # On several ranks, a file another rank wrote holds other quantizer states, such as other
-            # experts'. Older files, recording no world size, record no writer either and resume.
-            writer = state["checkpoint_rank"]
+            # A file this release wrote records all of its provenance and an older one none: one
+            # recording part of it, as no search writes, cannot show whose and which run's
+            # calibration it holds.
             if (
                 is_distributed_run()
-                and writer != rank()
-                and (writer is not None or state["checkpoint_world_size"] is not None)
+                and (state["quantizer_states"] or state["candidate_stats"])
+                and (missing := _missing_provenance(state))
             ):
-                written = "records no writer" if writer is None else f"was written by rank {writer}"
                 raise ValueError(
-                    f"Rank {rank()}'s AutoQuantize checkpoint {written}. Restore each rank's own "
-                    "file from the same search, or use a new checkpoint path."
+                    f"Rank {rank()}'s AutoQuantize checkpoint records only part of its provenance, "
+                    f"not {', '.join(missing)}. Restore each rank's own file from the same search, "
+                    "or use a new checkpoint path."
+                )
+            # On several ranks, a file another rank wrote holds other quantizer states, such as
+            # other experts'.
+            if is_distributed_run() and state["checkpoint_rank"] not in (None, rank()):
+                raise ValueError(
+                    f"Rank {rank()}'s AutoQuantize checkpoint was written by rank "
+                    f"{state['checkpoint_rank']}. Restore each rank's own file from the same "
+                    "search, or use a new checkpoint path."
                 )
             # A run of another size wrote its files for its own ranks, e.g. their own experts, plan
             # or none (Megatron's); one process refuses them too. Older files, unrecorded, resume.
@@ -1274,19 +1293,6 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                     "The AutoQuantize checkpoint was written under (world size, expert-parallel "
                     f"degree, dense layout) {recorded}, not {plan}. Resume "
                     "with the same ones, or use a new checkpoint path."
-                )
-            # Its run's ID tells a file from another run's at the same point, which ranks restoring
-            # their own calibrations would mix. Older files, recording no world size, record no ID
-            # either and resume.
-            if (
-                is_distributed_run()
-                and (state["quantizer_states"] or state["candidate_stats"])
-                and state["checkpoint_world_size"] is not None
-                and state["search_id"] is None
-            ):
-                raise ValueError(
-                    f"Rank {rank()}'s AutoQuantize checkpoint records no run ID. Restore each "
-                    "rank's own file from the same search, or use a new checkpoint path."
                 )
             # Everything restored but the solved result and what is each rank's own (its rank,
             # groups and calibrations, by format), as a digest: compared only for equality.
@@ -2544,11 +2550,15 @@ def merge_auto_quantize_shards(shard_states: Sequence[dict]) -> dict:
             raise ValueError(f"No format shard scored every format of {name}.")
         stats["scores"] = _monotone_scores(stats["raw_scores"])
     # Every shard's run, in shard order: ranks resuming merged files compare it (resume_point), as
-    # equal scores need not mean one run's calibrations. Shards that record no world size, written
-    # before runs were recorded, record no run either, and neither does their merge.
+    # equal scores need not mean one run's calibrations. Shards written before runs were recorded
+    # record none of their provenance, and neither does their merge.
+    for index, state in enumerate(shards):
+        if missing := _missing_provenance(state):
+            raise ValueError(
+                f"Format shard {index} records only part of its provenance, not "
+                f"{', '.join(missing)}; rerun it."
+            )
     runs = [state.get("search_id") for state in shards]
-    if merged.get("checkpoint_world_size") is not None and None in runs:
-        raise ValueError(f"Format shard {runs.index(None)} records no run ID; rerun it.")
     merged["search_id"] = None if None in runs else ",".join(map(str, runs))
     merged["format_shard"] = None
     merged["best"] = {"recipe": {}, "constraints": {}, "score": float("inf"), "is_satisfied": False}
