@@ -39,7 +39,15 @@ from modelopt.torch.opt.hparam import CustomHPType, Hparam, HPType
 from modelopt.torch.opt.searcher import LPS, BaseSearcher, SearchConfig, SearchStateDict
 from modelopt.torch.opt.utils import get_hparam, named_hparams
 from modelopt.torch.utils import create_param_grad_clear_hook, print_rank_0, report_memory
-from modelopt.torch.utils.distributed import DistributedProcessGroup, ParallelState, is_master
+from modelopt.torch.utils.distributed import (
+    DistributedProcessGroup,
+    ParallelState,
+    all_reduce,
+    fail_together,
+    is_distributed_run,
+    is_fsdp2_model,
+    is_master,
+)
 
 from . import config as mtq_config
 from . import model_calib
@@ -728,12 +736,12 @@ class QuantRecipeHparam(Hparam):
 
     def get_score(self, recipe: QuantRecipe) -> float:
         """Get the score for a given recipe."""
-        total_score = 0
+        # Each rank's scores, added up per set of process groups, then summed over them once. Every
+        # rank joins every set's sum, with zero where its batches never ran a module: skipping a sum
+        # would pair its next one with its peers' sum of this one.
+        sums: dict[tuple | None, list] = {}
         for score_module in self.score_modules:
             importance = self._importance_dict[recipe][score_module]
-            if importance is None:
-                continue
-
             parallel_state = getattr(score_module, "parallel_state", None)
             if parallel_state is None:
                 # TODO: Prefer parallel_state owned by the score module; this temporary fallback
@@ -760,22 +768,35 @@ class QuantRecipeHparam(Hparam):
                             "share the same parallel groups."
                         )
                         self._warned_parallel_state_fallbacks.add(score_module)
-
-            if parallel_state is None:
-                total_score += importance.cpu().item()
-                continue
-
-            importance = importance.cpu()
-            importance = DistributedProcessGroup.get_dist_syncd_obj(
-                importance,
-                [
-                    parallel_state.tensor_parallel_group,
-                    parallel_state.data_parallel_group,
-                    parallel_state.expert_model_parallel_group,
-                ],
-                sum,
+            groups = (
+                None
+                if parallel_state is None
+                else tuple(
+                    group.group
+                    for group in (
+                        parallel_state.tensor_parallel_group,
+                        parallel_state.data_parallel_group,
+                        parallel_state.expert_model_parallel_group,
+                    )
+                )
             )
-            total_score += importance.item()
+            entry = sums.setdefault(groups, [parallel_state, 0.0])
+            if importance is not None:
+                entry[1] += importance.cpu().item()
+
+        total_score = 0.0
+        for parallel_state, score in sums.values():
+            if parallel_state is not None:
+                score = DistributedProcessGroup.get_dist_syncd_obj(
+                    score,
+                    [
+                        parallel_state.tensor_parallel_group,
+                        parallel_state.data_parallel_group,
+                        parallel_state.expert_model_parallel_group,
+                    ],
+                    sum,
+                )
+            total_score += score
         return total_score
 
     def get_cost(self, recipe: QuantRecipe, cost_weight: float | None = None) -> float:
@@ -850,6 +871,46 @@ def _module_search_space_signature(module_search_spaces) -> tuple:
 def _quantization_formats_signature(quant_recipes) -> tuple[str, ...]:
     """Return a checkpoint-stable description of the global candidate formats."""
     return tuple(sorted(recipe.checkpoint_signature for recipe in quant_recipes))
+
+
+_NO_BATCH = object()
+
+
+def _every_rank_or_none(available: list) -> bool:
+    """Whether every rank has a batch; refused when only some have (``_lockstep_batches``)."""
+    if any(available) and not all(available):
+        raise ValueError(
+            "Distributed AutoQuantize requires the same number of batches on every rank; use a "
+            "distributed sampler with equal-length shards."
+        )
+    return all(available)
+
+
+def _lockstep_batches(
+    data_loader, num_steps: int, label: str, check_step: Callable[[], None] | None = None
+):
+    """Up to ``num_steps`` of ``data_loader``'s batches, as many on every rank.
+
+    Every step, each rank runs ``check_step`` and fetches its batch, the loader's start included,
+    in one collective: the ranks refuse together when only some have a batch, or when either raises
+    on one, rather than leave the others in the next forward's collectives.
+    """
+    iterator = None
+    batch = None
+
+    def fetch() -> bool:
+        nonlocal iterator, batch
+        if check_step is not None:
+            check_step()
+        if iterator is None:
+            iterator = iter(data_loader)
+        batch = next(iterator, _NO_BATCH)
+        return batch is not _NO_BATCH
+
+    for _ in range(num_steps):
+        if not all_reduce(label, fetch, _every_rank_or_none):
+            return
+        yield batch
 
 
 class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
@@ -1366,25 +1427,28 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         """Fail before calibration when resolved per-group choices cannot meet the budget."""
         no_quant_recipe = QuantRecipe(quant_cfg=None)
         uncompressed_cost = sum(hparam.get_cost(no_quant_recipe) for hparam in quant_recipe_hparams)
-        if uncompressed_cost <= 0:
-            raise ValueError(
-                "AutoQuantize cost denominator is zero after applying the resolved cost "
-                "constraints. Include at least one quantizable module in the cost model."
-            )
-
         minimum_cost = sum(
             min(hparam.get_cost(recipe) for recipe in hparam.solver_choices)
             for hparam in quant_recipe_hparams
         )
-        target_cost = uncompressed_cost * self._get_formatted_weight_compression_constraint()
-        tolerance = uncompressed_cost * 1e-12
-        if minimum_cost > target_cost + tolerance:
-            minimum_effective_bits = minimum_cost / uncompressed_cost * 16
-            raise ValueError(
-                f"The effective_bits target {self.constraints['effective_bits']} is infeasible "
-                "for the resolved module search spaces. The minimum achievable effective bits "
-                f"is {minimum_effective_bits:.4f}."
-            )
+
+        # The costs are summed over every group the ranks share but not over pipeline stages, whose
+        # budgets are their own: a stage refusing its budget alone would leave the others waiting.
+        with fail_together("AutoQuantize budget"):
+            if uncompressed_cost <= 0:
+                raise ValueError(
+                    "AutoQuantize cost denominator is zero after applying the resolved cost "
+                    "constraints. Include at least one quantizable module in the cost model."
+                )
+            target_cost = uncompressed_cost * self._get_formatted_weight_compression_constraint()
+            tolerance = uncompressed_cost * 1e-12
+            if minimum_cost > target_cost + tolerance:
+                minimum_effective_bits = minimum_cost / uncompressed_cost * 16
+                raise ValueError(
+                    f"The effective_bits target {self.constraints['effective_bits']} is infeasible "
+                    "for the resolved module search spaces. The minimum achievable effective bits "
+                    f"is {minimum_effective_bits:.4f}."
+                )
 
     @abstractmethod
     def estimate_sensitivity_scores(self) -> None:
@@ -1419,12 +1483,25 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             # solver-selectable for this hparam. Fixed formats must remain in the cost model.
             self.candidate_stats[name]["uncompressed_cost"] = hparam.get_cost(no_quant_recipe)
 
-    def _run_func(self, func, num_iters=1, desc=""):
-        for i, data in tqdm(
-            zip(range(num_iters), self.config["data_loader"]),
-            desc=desc,
-            total=num_iters,
-        ):
+    # Whether the ranks step their batches together (_batches), set in before_search.
+    _forwards_synchronize = False
+
+    def _batches(self, num_steps: int, check_step: Callable[[], None] | None = None):
+        """Up to ``num_steps`` of the data loader's batches.
+
+        Where the forwards run collectives of their own, FSDP2's gathers, a rank whose loader runs out
+        first would leave the others in them: there, the ranks step together (``_lockstep_batches``),
+        each step after ``check_step``. Elsewhere they step on their own, without it: raised on one
+        rank alone, it would leave the others in the caller's next collective.
+        """
+        data_loader = self.config["data_loader"]
+        if self._forwards_synchronize:
+            yield from _lockstep_batches(data_loader, num_steps, "AutoQuantize batch", check_step)
+        else:
+            yield from (batch for _, batch in zip(range(num_steps), data_loader))
+
+    def _run_func(self, func, num_iters=1, desc="", check_step=None):
+        for data in tqdm(self._batches(num_iters, check_step), desc=desc, total=num_iters):
             func(self.model, data)
 
     def _other_shards_recipes(self, quant_recipe_hparams, search_recipes) -> set:
@@ -1586,6 +1663,7 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         self.active_moe_expert_ratio = self.config["active_moe_expert_ratio"]
         self.disabled_layers = self.config["disabled_layers"]
         self.cost_denominator = getattr(self, "cost_denominator", None)
+        self._forwards_synchronize = is_distributed_run() and is_fsdp2_model(self.model)
 
         module_search_spaces = self._normalize_module_search_spaces(
             self.config["module_search_spaces"]
@@ -1621,39 +1699,45 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         )
         self._verify_constraint(search_recipes)
         self._cost_model = cost_model
-        self.insert_hparams_after_merge_rules(
-            self.model,
-            default_search_recipes,
-            self.config["disabled_layers"],
-            module_search_spaces,
-            fixed_recipe,
-        )
+        # A rank refusing its search groups alone, e.g. by a rule for a group only its pipeline
+        # stage holds, or refusing its own checkpoint, would leave the others in the next cost sum.
+        with fail_together("AutoQuantize search groups"):
+            self.insert_hparams_after_merge_rules(
+                self.model,
+                default_search_recipes,
+                self.config["disabled_layers"],
+                module_search_spaces,
+                fixed_recipe,
+            )
 
-        quant_recipe_hparams = [
-            hparam
-            for _, hparam in named_hparams(self.model, unique=True)
-            if isinstance(hparam, QuantRecipeHparam)
-        ]
-        resolved_search_setup_signature = self._resolved_search_setup_signature(
-            quant_recipe_hparams
-        )
-        restored_resolved_search_setup_signature = getattr(
-            self, "resolved_search_setup_signature", None
-        )
-        if has_restored_calibration_or_scores and restored_resolved_search_setup_signature is None:
-            raise ValueError(
-                "Checkpoint does not record its resolved search setup and cannot be safely "
-                "reused. Use a different checkpoint path."
+            quant_recipe_hparams = [
+                hparam
+                for _, hparam in named_hparams(self.model, unique=True)
+                if isinstance(hparam, QuantRecipeHparam)
+            ]
+            resolved_search_setup_signature = self._resolved_search_setup_signature(
+                quant_recipe_hparams
             )
-        if (
-            has_restored_calibration_or_scores
-            and restored_resolved_search_setup_signature != resolved_search_setup_signature
-        ):
-            raise ValueError(
-                "Checkpoint resolved search setup does not match the current runtime groups, "
-                "allowed choices, scoring boundaries, or cost weights. Use a different "
-                "checkpoint path."
+            restored_resolved_search_setup_signature = getattr(
+                self, "resolved_search_setup_signature", None
             )
+            if (
+                has_restored_calibration_or_scores
+                and restored_resolved_search_setup_signature is None
+            ):
+                raise ValueError(
+                    "Checkpoint does not record its resolved search setup and cannot be safely "
+                    "reused. Use a different checkpoint path."
+                )
+            if (
+                has_restored_calibration_or_scores
+                and restored_resolved_search_setup_signature != resolved_search_setup_signature
+            ):
+                raise ValueError(
+                    "Checkpoint resolved search setup does not match the current runtime groups, "
+                    "allowed choices, scoring boundaries, or cost weights. Use a different "
+                    "checkpoint path."
+                )
         self.resolved_search_setup_signature = resolved_search_setup_signature
         self._verify_resolved_constraint(quant_recipe_hparams)
 
@@ -1682,10 +1766,17 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                     f"This shard's checkpoint was computed with {key}={getattr(self, key)}, not "
                     f"{self.config[key]}; resume it with the same counts or a new checkpoint."
                 )
-        other_shards_recipes = self._other_shards_recipes(quant_recipe_hparams, search_recipes)
-        calibration_recipes = [r for r in search_recipes if r not in other_shards_recipes]
+        # A weight or shard count one rank refuses alone would leave the others in the first
+        # calibration.
+        with fail_together("AutoQuantize source weights"):
+            # A pipeline stage searches its own layers, and can search fewer formats than a shard
+            # count its peers can split.
+            other_shards_recipes = self._other_shards_recipes(quant_recipe_hparams, search_recipes)
+            calibration_recipes = [r for r in search_recipes if r not in other_shards_recipes]
 
-        source_weights = self._snapshot_source_weights(quant_recipe_hparams, calibration_recipes)
+            source_weights = self._snapshot_source_weights(
+                quant_recipe_hparams, calibration_recipes
+            )
         # Free the weights conversion replaced before calibration and scoring.
         self.restore_unconverted = None
         QuantRecipe.disable_folding_pqs_to_weights()
@@ -1896,8 +1987,11 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                 )
             )
 
-        # Run the search with stats to get the best recipe and whether the constraints are satisfied
-        best_recipe_info, is_satisfied = self.run_search_with_stats(max_weight_size, verbose)
+        # Run the search with stats to get the best recipe and whether the constraints are
+        # satisfied. Every rank solves on its own, e.g. in the LP solver's subprocess: one failing
+        # alone would leave the others in the picks' sync below.
+        with fail_together("AutoQuantize solve"):
+            best_recipe_info, is_satisfied = self.run_search_with_stats(max_weight_size, verbose)
         self.best["is_satisfied"] = is_satisfied
 
         best_recipe = {}
@@ -2152,20 +2246,43 @@ class _AutoQuantizeCandidateReplayScoringSession(_AutoQuantizeBackwardScoringSes
                     output_diffs[hparam] = recipe_diffs
         return output_diffs
 
+    # A rank's non-finite output gradients, raised on every rank by the next step's batch check
+    # where the ranks step together (_batches), else once all have scored (__exit__).
+    _nonfinite_gradients: str | None = None
+
+    def raise_nonfinite(self) -> None:
+        """Raise this rank's non-finite output gradients, if it met any."""
+        if self._nonfinite_gradients:
+            raise RuntimeError(self._nonfinite_gradients)
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        """Restore the model, then raise a rank's non-finite gradients on every rank."""
+        super().__exit__(exc_type, exc_value, traceback)
+        # Only once every rank scored: after a failure, peers may still be in the scoring.
+        if exc_type is None:
+            with fail_together("AutoQuantize finite gradients"):
+                self.raise_nonfinite()
+
     def _accumulate_candidate_scores(self, module, output_diffs, grad_output) -> None:
         """Apply the method's score functional to replayed output differences."""
-        if grad_output is None:
+        if grad_output is None or self._nonfinite_gradients is not None:
             return
         if not torch.isfinite(grad_output).all():
             module_name = next(
                 name for name, child in self.model.named_modules() if child is module
             )
-            raise RuntimeError(
+            message = (
                 f"AutoQuantize: Non-finite output gradients in module '{module_name or '<root>'}'. "
                 "Cannot compute reliable sensitivity scores. Check the model, data, and loss. "
                 "cuDNN SDPA backward on fully masked attention rows is one possible cause; "
                 "try torch.backends.cuda.enable_cudnn_sdp(False) before rerunning auto_quantize."
             )
+            # On several ranks, raised on every rank together (raise_nonfinite): raised here, in
+            # this rank's backward, it would leave the others in their collectives.
+            if is_distributed_run():
+                self._nonfinite_gradients = message
+                return
+            raise RuntimeError(message)
         with torch.no_grad():
             for hparam, recipe_diffs in output_diffs.items():
                 for recipe, output_diff in recipe_diffs.items():
@@ -2376,6 +2493,7 @@ class AutoQuantizeGradientSearcher(_AutoQuantizeBackwardScoringSearcher):
                 score_step,
                 num_iters=self.config["num_score_steps"],
                 desc="Estimating auto_quantize scores",
+                check_step=scoring_session.raise_nonfinite,
             )
 
             if torch.cuda.is_available():
@@ -2531,10 +2649,8 @@ class AutoQuantizeKLDivSearcher(_AutoQuantizeBaseSearcher):
 
         self.model.eval()
         num_iters = self.config["num_score_steps"]
-        for _, data in tqdm(
-            zip(range(num_iters), self.config["data_loader"]),
-            desc="Estimating KLDivergence loss",
-            total=num_iters,
+        for data in tqdm(
+            self._batches(num_iters), desc="Estimating KLDivergence loss", total=num_iters
         ):
             set_to_unquantized()
             logits_unquant = self.config["forward_step"](self.model, data)

@@ -17,6 +17,7 @@
 
 import functools
 import gc
+import importlib
 import io
 import itertools
 import os
@@ -24,7 +25,7 @@ import sys
 import time
 import traceback
 import types
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import timedelta
@@ -58,6 +59,7 @@ __all__ = [
     "distributed_run",
     "distribution_plan",
     "expert_parallel_state",
+    "fail_together",
     "fsdp2_wrap",
     "gather_bytes",
     "gather_state_dicts",
@@ -624,6 +626,42 @@ def all_reduce(label: str, fn: Callable[[], _V], combine: Callable[[list[_V]], _
     return combine([_decoded(rank_payload) for _, rank_payload, _ in gathered])
 
 
+@contextmanager
+def fail_together(label: str) -> Generator[None, None, None]:
+    """Run the block on every rank, and raise on every rank as it ends if it raised on any.
+
+    For a step each rank runs on its own between collectives, such as a check that can refuse on one
+    rank alone: that rank leaving would leave the others waiting in the next collective. As the block
+    ends, every rank joins one :func:`all_reduce` of whether its block raised, which then raises on
+    every rank as :func:`all_reduce` does. If a block raised an error other than ``SystemExit``,
+    the rank with that error raises it and the others a RuntimeError naming the first such rank, a
+    rank whose block exited included. If every failing block raised ``SystemExit``, every rank
+    exits, with its own code or the first one's. A process that dies in the block, rather than
+    raising, never joins, and its peers wait in the gather.
+
+    Collective over the default process group: every rank must enter it, with the same ``label``,
+    in the same order among its collectives. Entered on some ranks only, e.g. by one expert-parallel
+    group, its gather waits for the others. The block must start no collective that a rank raising
+    before it would skip. Off a multi-rank run (:func:`is_distributed_run`), the block runs as it
+    is: in a launch whose process group is not set up, each rank runs alone with no collective to
+    wait in, where :func:`all_reduce`, whose value would be this rank's alone, refuses.
+    """
+    if not is_distributed_run():
+        yield
+        return
+    error: BaseException | None = None
+    try:
+        yield
+    except BaseException as e:  # a SystemExit or KeyboardInterrupt too, which all_reduce sends on
+        error = e
+
+    def outcome() -> None:
+        if error is not None:
+            raise error
+
+    all_reduce(label, outcome, lambda _: None)
+
+
 @dataclass(frozen=True)
 class DistributedState:
     """This process's place in a run: its rank, the run's size, and the device it computes on.
@@ -880,18 +918,16 @@ def reinstall_a2a_forwards(model, ep_mesh) -> int:
         from transformers.distributed.tensor_parallel import ALL_PARALLEL_STYLES
     except ImportError:  # older transformers
         from transformers.integrations.tensor_parallel import ALL_PARALLEL_STYLES
-    try:
-        from transformers.distributed.tensor_parallel import _get_parameter_tp_plan
-    except ImportError:
-        from transformers.integrations.tensor_parallel import _get_parameter_tp_plan
+    get_parameter_plan = _hf_parameter_plan_lookup()
 
-    plan = getattr(model, "tp_plan", None) or {}
+    # transformers 5.19+ keeps the expert plan apart from the tensor-parallel one.
+    plan = getattr(model, "ep_plan", None) or getattr(model, "tp_plan", None) or {}
     if not plan:
         return 0
 
     n = 0
     for name, mod in model.named_modules():
-        style_name = _get_parameter_tp_plan(parameter_name=name, tp_plan=plan, is_weight=False)
+        style_name = get_parameter_plan(name, plan, False)
         if style_name not in ("torch_a2a_experts", "torch_a2a_router"):
             continue
         # Before transformers 5.16 a style installs its transforms as forward pre-hooks, which
@@ -913,6 +949,24 @@ def reinstall_a2a_forwards(model, ep_mesh) -> int:
     return n
 
 
+def _hf_parameter_plan_lookup():
+    """Transformers' ``(name, plan, is_weight) -> style`` lookup in a tensor- or expert-parallel plan."""
+    for module, name in (
+        ("transformers.distributed.parallel_utils", "_get_parameter_plan"),  # 5.23+
+        ("transformers.distributed.tensor_parallel", "_get_parameter_plan"),  # 5.19-5.22
+        ("transformers.distributed.tensor_parallel", "_get_parameter_tp_plan"),
+        ("transformers.integrations.tensor_parallel", "_get_parameter_tp_plan"),
+    ):
+        try:
+            lookup = getattr(importlib.import_module(module), name)
+            break
+        except (ImportError, AttributeError):
+            continue
+    else:
+        raise ImportError("transformers has no tensor-parallel plan lookup")
+    return lambda name, plan, is_weight=True: lookup(name, plan, is_weight=is_weight)
+
+
 def _release_cached_cuda_memory():
     """Hand the caching allocator's reserved-but-unused pool back to the driver.
 
@@ -920,8 +974,11 @@ def _release_cached_cuda_memory():
     about a second.
     """
     if torch.cuda.is_initialized():
+        # perf imports this module, so its cache helper is imported here.
+        from .perf import clear_cuda_cache
+
         gc.collect()
-        torch.cuda.empty_cache()
+        clear_cuda_cache()
 
 
 def distributed_forward_loop(

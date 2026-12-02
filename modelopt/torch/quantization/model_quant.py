@@ -69,7 +69,7 @@ from .mode import QuantizeModeRegistry, _rank_local_calibrations, get_modelike_f
 from .nn import AnyQuantizer, QuantModule, SequentialQuantizer, TensorQuantizer
 from .qtensor import QTensorWrapper
 from .utils import is_quantized, weight_attr_names
-from .utils.core_utils import _get_fsdp2_mesh
+from .utils.core_utils import _get_fsdp2_mesh, _group_ranks
 from .utils.weight_cache import _suspend_weight_cache
 
 __all__ = [
@@ -87,13 +87,6 @@ __all__ = [
     "quantize",
     "temporarily_fold_weights",
 ]
-
-
-def _group_ranks(group: dist.DistributedProcessGroup) -> list[int]:
-    """The ranks ``group`` spans, in its rank order; just this rank for a group not set."""
-    if not group.is_initialized():
-        return [dist.rank()]
-    return torch.distributed.get_process_group_ranks(group.group or torch.distributed.group.WORLD)
 
 
 def _names_the_experts_groups(
@@ -1191,6 +1184,25 @@ def auto_quantize(
 
             # Perform `auto_quantize`
             model, state_dict = auto_quantize(model, ...)
+
+    .. note::
+
+        On a model distributed over several ranks -- data-parallel or FSDP2-sharded -- every rank
+        calls ``auto_quantize`` on its own share of the data, and must run the same number of
+        calibration and scoring batches. The scores are summed over the ranks, so every rank
+        picks the same formats. Where each candidate's calibration syncs its statistics over the
+        ranks, those are the formats one process would pick scoring every rank's batches as they
+        are, with the same loss, except where the order of the floating-point sums tips a near tie.
+        A process that batches the data otherwise can pick other formats, e.g. under a loss
+        averaged over each batch's tokens. Every rank must pass the same arguments, rules and
+        checkpoint files of one run. On an FSDP2 model the ranks fetch each batch together, so a
+        data loader that fails to start or to give a batch (except under the ``"kv_cache"`` cost
+        model), or runs out first, on one rank fails every rank. One rank's non-finite gradients
+        fail every rank, on an FSDP2 model at the next step and otherwise once all have scored.
+        Several of the search's checks, e.g. of a pipeline stage's budget, also refuse it on every
+        rank when one rank fails them. Other failures on one rank, e.g. out of memory in a forward
+        or backward, leave the others waiting, in that step's collectives or the search's next one,
+        for the launcher (torchrun) to tear the job down.
 
     .. note::
 
