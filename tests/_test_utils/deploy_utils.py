@@ -128,6 +128,8 @@ _TOPOLOGY_BY_BACKEND = {
         "pipeline_parallel_size": {1},
         "data_parallel_size": {1},
         "prefill_context_parallel_size": {1},
+        "nnodes": {1},
+        "node_rank": {0},
         "distributed_executor_backend": {"mp", "uni"},
     },
     "sglang": {
@@ -281,9 +283,11 @@ class ModelDeployer:
         if not Path(source).exists():
             if for_tokenizer and (tok_rev := self.engine_kwargs.get("tokenizer_revision")):
                 kwargs["revision"] = tok_rev
-            elif (not for_tokenizer or source == (self.base_model or self.model_id)) and (
-                rev := self.engine_kwargs.get("revision")
-            ):
+            elif (
+                not for_tokenizer
+                or self.backend == "sglang"
+                or source == (self.base_model or self.model_id)
+            ) and (rev := self.engine_kwargs.get("revision")):
                 kwargs["revision"] = rev
         return kwargs
 
@@ -549,6 +553,29 @@ class ModelDeployer:
                 counts[metric.name] += metric.value
         return counts
 
+    def _sglang_prompt_renderer(self, llm):
+        """Reuse the tokenizer or processor SGLang loaded; fall back to HF if unavailable."""
+        manager = getattr(llm, "tokenizer_manager", None)
+        if manager is not None:
+            if "image" in self.input_config:
+                processor = getattr(manager, "processor", None)
+                if (
+                    processor is not None
+                    and hasattr(processor, "apply_chat_template")
+                    and getattr(processor, "chat_template", None) is not None
+                ):
+                    return processor
+            tokenizer = getattr(manager, "tokenizer", None)
+            if tokenizer is not None and hasattr(tokenizer, "apply_chat_template"):
+                return tokenizer
+        # Deferred import: transformers is a heavy optional dependency not always present.
+        from transformers import AutoTokenizer
+
+        source = self._tokenizer_source()
+        return AutoTokenizer.from_pretrained(
+            source, **self._resolved_load_kwargs(source, for_tokenizer=True)
+        )
+
     def _deploy_sglang_impl(self):
         """Run SGLang deploy (used by subprocess in run())."""
         import sglang as sgl
@@ -560,13 +587,7 @@ class ModelDeployer:
             os.environ["SGLANG_ENABLE_SPEC_V2"] = "1"
         llm = sgl.Engine(**self._engine_arguments())
         try:
-            # Deferred import: transformers is a heavy optional dependency not always present.
-            from transformers import AutoTokenizer
-
-            source = self._tokenizer_source()
-            tokenizer = AutoTokenizer.from_pretrained(
-                source, **self._resolved_load_kwargs(source, for_tokenizer=True)
-            )
+            tokenizer = self._sglang_prompt_renderer(llm)
             raw_prompts = [self.input_config["prompt"]] if self.input_config else COMMON_PROMPTS
             conversations = [[{"role": "user", "content": prompt}] for prompt in raw_prompts]
             generation_kwargs = (
@@ -578,11 +599,11 @@ class ModelDeployer:
                     {"type": "text", "text": raw_prompts[0]},
                 ]
                 generation_kwargs["image_data"] = [self.input_config["image"]]
-                if tokenizer.chat_template is None:
+                if getattr(tokenizer, "chat_template", None) is None:
                     raise ValueError(
                         "Image deployment requires the model's multimodal chat template"
                     )
-            if tokenizer.chat_template is not None:
+            if getattr(tokenizer, "chat_template", None) is not None:
                 prompts = [
                     tokenizer.apply_chat_template(
                         conversation,

@@ -15,8 +15,9 @@
 
 import importlib.util
 import os
+import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 from _test_utils.deploy_config import load_deploy_config
@@ -182,6 +183,10 @@ def test_image_command_sets_private_output(monkeypatch, tmp_path, override_yaml,
         ("vllm", "pipeline_parallel_size", 2, True),
         ("vllm", "prefill_context_parallel_size", 2, True),
         ("vllm", "pipeline_parallel_size", 1, False),
+        ("vllm", "nnodes", 2, True),
+        ("vllm", "nnodes", 1, False),
+        ("vllm", "node_rank", 1, True),
+        ("vllm", "node_rank", 0, False),
         ("sglang", "dp_size", 2, True),
         ("sglang", "base_gpu_id", 1, True),  # shifts which devices the ranks use
         ("sglang", "gpu_id_step", 2, True),  # skips devices between ranks
@@ -248,6 +253,16 @@ def test_tokenizer_source_honors_engine_overrides(tmp_path):
     assert separate._resolved_load_kwargs("other/tok", for_tokenizer=True) == {
         "trust_remote_code": False,
     }
+    # SGLang applies revision to tokenizer_path as well.
+    sglang_separate = ModelDeployer(
+        backend="sglang",
+        model_id="test/model",
+        engine_kwargs={"tokenizer_path": "other/tok", "revision": "rev1"},
+    )
+    assert sglang_separate._resolved_load_kwargs("other/tok", for_tokenizer=True) == {
+        "trust_remote_code": False,
+        "revision": "rev1",
+    }
     # A local-path source cannot take a Hub revision.
     local = ModelDeployer(backend="vllm", model_id="test/model", engine_kwargs={"revision": "x"})
     assert "revision" not in local._resolved_load_kwargs(str(tmp_path), for_tokenizer=True)
@@ -256,3 +271,51 @@ def test_tokenizer_source_honors_engine_overrides(tmp_path):
         "revision": "x",
     }
     assert local._tokenizer_source() == "test/model"
+
+
+def test_sglang_reuses_engine_tokenizer_for_pinned_separate_tokenizer(monkeypatch):
+    seen = {}
+
+    class _EngineTokenizer:
+        chat_template = "custom-template"
+
+        def apply_chat_template(self, conversation, tokenize=False, add_generation_prompt=True):
+            assert not tokenize and add_generation_prompt
+            return f"rendered:{conversation[0]['content']}"
+
+    class _FakeEngine:
+        def __init__(self, **kwargs):
+            seen["init"] = kwargs
+            self.tokenizer_manager = SimpleNamespace(tokenizer=_EngineTokenizer())
+
+        def generate(self, prompts, **_kwargs):
+            seen["prompts"] = prompts
+            return [{"text": "ok"} for _ in prompts]
+
+        def shutdown(self):
+            seen["shutdown"] = True
+
+    fake_sglang = ModuleType("sglang")
+    fake_sglang.Engine = _FakeEngine
+    monkeypatch.setitem(sys.modules, "sglang", fake_sglang)
+    fake_transformers = ModuleType("transformers")
+
+    class _ForbiddenAutoTokenizer:
+        @staticmethod
+        def from_pretrained(*_args, **_kwargs):
+            raise AssertionError("Should reuse SGLang's loaded tokenizer")
+
+    fake_transformers.AutoTokenizer = _ForbiddenAutoTokenizer
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+
+    deployer = ModelDeployer(
+        backend="sglang",
+        model_id="org/model",
+        engine_kwargs={"tokenizer_path": "other/tok", "revision": "rev-pinned"},
+    )
+    deployer._deploy_sglang_impl()
+    assert seen["init"]["model_path"] == "org/model"
+    assert seen["init"]["tokenizer_path"] == "other/tok"
+    assert seen["init"]["revision"] == "rev-pinned"
+    assert all(p.startswith("rendered:") for p in seen["prompts"])
+    assert seen["shutdown"] is True

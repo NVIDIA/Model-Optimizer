@@ -116,17 +116,38 @@ def _native_overrides(overrides, backend):
     )
 
 
+def _create_deployer(request):
+    """Build the deployer without keeping private caller overrides on failure tracebacks."""
+    __tracebackhide__ = True
+    case, backend = request.param
+    _, overrides = _deployment_settings(request.config)
+    private = _native_overrides(overrides, backend)
+    deployer = ImageModelDeployer if case.get("task") == "image-generation" else ModelDeployer
+    params = None
+    exc_type = None
+    redacted_error = None
+    try:
+        params = resolve_deploy_config(
+            case, backend, overrides, tensor_parallel_size=request.config.getoption("--deploy-tp")
+        )
+        # Override values are caller-supplied and may carry credentials; recipe values are public.
+        params["private_output"] = private
+        return deployer(**params)
+    except (ValueError, TypeError) as exc:
+        if not private:
+            raise
+        exc_type, redacted_error = type(exc), str(exc)
+    overrides = None
+    if isinstance(params, dict):
+        params.clear()
+    params = None
+    raise exc_type(redacted_error)
+
+
 @pytest.fixture
 def command(request, _deployment_cache, monkeypatch):
     """Apply run overrides only after pytest has selected this case."""
-    case, backend = request.param
-    _, overrides = _deployment_settings(request.config)
-    params = resolve_deploy_config(
-        case, backend, overrides, tensor_parallel_size=request.config.getoption("--deploy-tp")
-    )
-    deployer = ImageModelDeployer if case.get("task") == "image-generation" else ModelDeployer
-    # Override values are caller-supplied and may carry credentials; recipe values are public.
-    params["private_output"] = _native_overrides(overrides, backend)
+    instance = _create_deployer(request)
     # Workers start from tests/: resolve every inherited path variable to absolute so
     # cache and credential locations (including the HF_TOKEN_PATH token override)
     # survive the cwd change.
@@ -156,13 +177,13 @@ def command(request, _deployment_cache, monkeypatch):
         )
         if hub_root:
             monkeypatch.setenv("HF_HUB_CACHE", str(Path(hub_root).expanduser().resolve()))
-        yield deployer(**params)
+        yield instance
         return
     hub, last_consumer = _deployment_cache
     # Every engine starts in a fresh process and reads this before importing the Hub.
     monkeypatch.setenv("HF_HUB_CACHE", str(hub))
     try:
-        yield deployer(**params)
+        yield instance
     finally:
         for entry in hub.glob("models--*"):
             if entry.name not in last_consumer or last_consumer[entry.name] is request.node:

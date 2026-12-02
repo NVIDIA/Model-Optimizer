@@ -16,10 +16,12 @@
 
 import io
 import os
+import signal
 import subprocess
+import time
 
 import pytest
-from _test_utils.examples import run_command
+from _test_utils.examples import deployment_supervisor, run_command
 from _test_utils.transient_errors import TransientError
 
 
@@ -84,3 +86,38 @@ def test_capture_output_preserves_timeout_context_on_cleanup_error(monkeypatch, 
     outer = cause.__context__ if supervisor_hang else cause
     assert isinstance(outer, subprocess.TimeoutExpired)
     assert outer.timeout == 0.05
+
+
+def test_reap_workers_kills_adopted_child_that_rejoined_pgid(monkeypatch):
+    """An adopted child back in the original process group must still receive SIGKILL."""
+    state = {"alive": True, "reaped": False, "killed": []}
+    sigkill = getattr(signal, "SIGKILL", 9)
+
+    def _fake_waitpid(pid, _flags):
+        if state["reaped"]:
+            raise ChildProcessError
+        if pid == -1 and not state["alive"]:
+            state["reaped"] = True
+            return (200, 9)
+        return (0, 0)
+
+    def _fake_kill(pid, sig):
+        state["killed"].append((pid, sig))
+        if pid == 200 and sig == sigkill:
+            state["alive"] = False
+
+    monkeypatch.setattr(os, "WNOHANG", 1, raising=False)
+    monkeypatch.setattr(signal, "SIGKILL", sigkill, raising=False)
+    monkeypatch.setattr(os, "waitpid", _fake_waitpid)
+    monkeypatch.setattr(os, "getpgid", lambda _pid: 100, raising=False)
+    monkeypatch.setattr(os, "kill", _fake_kill)
+    monkeypatch.setattr(
+        deployment_supervisor.Path,
+        "read_text",
+        lambda _self: "200" if state["alive"] else "",
+    )
+
+    escaped = deployment_supervisor._reap_workers(100, time.monotonic() + 0.1)
+    assert escaped is False
+    assert state["killed"] == [(200, sigkill)]
+    assert state["reaped"] is True
