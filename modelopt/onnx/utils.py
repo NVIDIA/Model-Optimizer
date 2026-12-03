@@ -154,6 +154,8 @@ def _simplified_layer_norm_schema() -> onnx.defs.OpSchema:
             ("U", ["tensor(float)", "tensor(double)"], ""),
             ("V", float_types, ""),
         ],
+        # Known gap: ONNX Runtime allows unknown attributes on this op, but OpSchema can't express
+        # that, so onnx.checker rejects them.
         attributes=[
             op_schema.Attribute("axis", onnx.helper.make_attribute("axis", -1)),
             op_schema.Attribute("epsilon", onnx.helper.make_attribute("epsilon", 1e-5)),
