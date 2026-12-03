@@ -183,19 +183,35 @@ def test_functional_weight_only_mxfp4_export_packs_mxfp4_blocks():
     torch.testing.assert_close(exported["weight_scale"], scales.reshape(128, 8), rtol=0, atol=0)
 
 
-def test_functional_fp8_export_matches_the_fake_quantized_bf16_weight():
+def _int8_weight_only_cfg(axis):
+    return {
+        "quant_cfg": [
+            {"quantizer_name": "*", "enable": False},
+            {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8, "axis": axis}},
+        ],
+        "algorithm": "max",
+    }
+
+
+@pytest.mark.parametrize(
+    "quant_cfg",
+    [mtq.FP8_DEFAULT_CFG, _int8_weight_only_cfg(0), _int8_weight_only_cfg((-2,))],
+    ids=["fp8", "int8_wo", "int8_wo-axis-neg2"],
+)
+def test_functional_export_matches_the_fake_quantized_bf16_weight(quant_cfg):
     torch.manual_seed(0)
     module = nn.Linear(64, 64, bias=False).to(torch.bfloat16)
     mtq.quantize(
-        module,
-        copy.deepcopy(mtq.FP8_DEFAULT_CFG),
-        lambda m: m(torch.randn(2, 64, dtype=torch.bfloat16)),
+        module, copy.deepcopy(quant_cfg), lambda m: m(torch.randn(2, 64, dtype=torch.bfloat16))
     )
+    with torch.no_grad():
+        # Past the calibrated range, as training can push it: both clip it alike.
+        module.weight[0, 0] = -2 * module.weight[0].abs().max()
     state = capture_quantized_weight_export_state(module)
 
     exported = export_quantized_weight_tensors(module.weight, state, torch.bfloat16)
 
-    dequantized = exported["weight"].float() * exported["weight_scale"]
+    dequantized = exported["weight"].float() * exported["weight_scale"].reshape(-1, 1)
     expected = module.weight_quantizer(module.weight)
     torch.testing.assert_close(dequantized.to(torch.bfloat16), expected, rtol=0, atol=0)
 
@@ -410,6 +426,9 @@ def test_unquantized_weight_has_no_export_state_or_spec():
         pytest.param(4, {"num_bits": 8}, "per-output-channel", id="int8-per-tensor"),
         pytest.param(
             4, {"num_bits": 8, "axis": 0, "bias": {1: None}}, "non-affine", id="int8-affine"
+        ),
+        pytest.param(
+            4, {"num_bits": 8, "axis": 0, "narrow_range": True}, "full-range", id="int8-narrow"
         ),
         pytest.param(4, {"num_bits": 4, "block_sizes": {-1: 4}}, "int4_awq", id="int4"),
         pytest.param(

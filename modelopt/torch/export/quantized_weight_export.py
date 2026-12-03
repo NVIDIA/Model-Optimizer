@@ -405,18 +405,20 @@ def _resolve_quantized_weight_export_inputs(
             "Functional export supports FP8 2D blockwise weight quantization only with "
             "128x128 blocks"
         )
+    axis = weight_quantizer.axis
     if quantization_format == QUANTIZATION_INT8_WO and (
         weight.dim() != 2
-        or weight_quantizer.axis != 0
+        or (tuple(axis) if isinstance(axis, (list, tuple)) else (axis,)) not in {(0,), (-2,)}
         or weight_quantizer.block_sizes
         or weight_quantizer.unsigned
-        # The packed weight and scale carry no affine bias.
+        # The packed codes span [-128, 127] and carry no affine bias.
+        or weight_quantizer.narrow_range
         or weight_quantizer.bias is not None
         or weight_quantizer.bias_value is not None
     ):
         raise _UnsupportedQuantizedWeightExportFormatError(
             "Functional export supports INT8 weight-only quantization of 2-D weights only with "
-            "signed, non-affine per-output-channel scales (axis=0)"
+            "signed, full-range, non-affine per-output-channel scales"
         )
     if quantization_format not in _FUNCTIONAL_WEIGHT_EXPORT_FORMATS:
         raise _UnsupportedQuantizedWeightExportFormatError(
