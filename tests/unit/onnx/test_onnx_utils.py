@@ -31,6 +31,7 @@ from onnx.helper import (
     make_tensor_value_info,
 )
 from onnx_graphsurgeon.exporters.onnx_exporter import OnnxExporter
+from onnxruntime.capi._pybind_state import get_all_operator_schema
 
 import modelopt.onnx.trt_utils as trt_utils
 import modelopt.onnx.utils as onnx_utils
@@ -910,9 +911,6 @@ def test_load_onnx_model_with_simplified_layer_norm(tmp_path, monkeypatch):
 
 
 def test_simplified_layer_norm_schema_matches_onnxruntime():
-    # Private ONNX Runtime API; import it here so a move only fails this test.
-    from onnxruntime.capi._pybind_state import get_all_operator_schema
-
     (ort_schema,) = (
         schema
         for schema in get_all_operator_schema()
