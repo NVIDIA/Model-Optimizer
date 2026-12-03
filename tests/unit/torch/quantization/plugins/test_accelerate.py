@@ -500,7 +500,9 @@ def test_weight_access_dispatches_hookless_composite(buffer_only):
     with offload_dispatch(model, model), torch.no_grad():
         assert all(not owner.weight.is_meta for owner in model)
         for owner in model:
-            owner.weight.add_(1)
+            # Fresh tensors: an in-place update could reach the CPU backing through shared storage.
+            weight = owner.weight + 1
+            owner.weight = weight if buffer_only else nn.Parameter(weight)
     assert all(owner.weight.is_meta for owner in model)
     with offload_dispatch(model, model, writeback=False):
         for owner, weight in zip(model, expected, strict=True):

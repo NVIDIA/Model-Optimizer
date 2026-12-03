@@ -213,13 +213,8 @@ def _carry_quantizers_with_offload(hook):
                     master = tensor.data
                     tensor.data = master.to(hook.execution_device)
                     if tensor.device != master.device:
-                        onloaded[key] = (
-                            tensor,
-                            master,
-                            tensor._version,
-                            tensor.data_ptr(),
-                            registry,
-                        )
+                        # Holding the onloaded view keeps its storage from being reused.
+                        onloaded[key] = (tensor, master, tensor._version, tensor.data, registry)
         return result
 
     def carrying_post_forward(module, output):
@@ -238,12 +233,17 @@ def _carry_quantizers_with_offload(hook):
                         tensor.data = tensor.data.cpu()
                         onloaded.pop(key, None)
                         continue
-                    master = entry[1]
-                    # ``.data`` rebinding keeps ``_version``, so compare the storage binding too.
+                    master, onloaded_view = entry[1], entry[3]
+                    # ``.data`` rebinding keeps ``_version``, so compare the whole view too.
                     if (
                         key[1] not in _CALIBRATORS
                         or entry[2] != tensor._version
-                        or entry[3] != tensor.data_ptr()
+                        or tensor.untyped_storage().data_ptr()
+                        != onloaded_view.untyped_storage().data_ptr()
+                        or tensor.storage_offset() != onloaded_view.storage_offset()
+                        or tensor.stride() != onloaded_view.stride()
+                        or tensor.shape != onloaded_view.shape
+                        or tensor.dtype != onloaded_view.dtype
                     ):
                         if master.shape != tensor.shape or master.dtype != tensor.dtype:
                             tensor.data = tensor.data.cpu()
