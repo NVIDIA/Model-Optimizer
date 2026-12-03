@@ -40,6 +40,8 @@ Changelog
 
 *Speculative Decoding*
 
+- Add `DSpine <https://github.com/Tencent/DSpine>`_ draft training (``dflash_architecture_config.projector_type: dspine``, recipe ``general/speculative_decoding/dspine``): a causal DFlash draft with an adjacent causal injection after every layer, exported in the layout SGLang's ``--speculative-algorithm DSPINE`` loads.
+
 *Megatron Framework (M-LM / M-Bridge)*
 
 - ``examples/megatron_bridge/export_quantized_megatron_to_hf.py`` now exports through Megatron-Bridge (``AutoBridge.save_hf_pretrained_modelopt``) at any tensor, expert or pipeline parallelism when the installed Megatron-Bridge provides it and can export every enabled quantizer, writing the quantization config inline in ``config.json`` only (no ``hf_quant_config.json``). Otherwise, e.g. for KV-cache quantizers before Megatron-Bridge #7057, GGML / IQ formats, ``--export_extra_modules`` or a model whose bridge post-processes exported weights (e.g. Nemotron 3.5 Super VL), ModelOpt's Megatron exporter writes it at ``--tp_size 1`` (GGML / IQ also at ``--pp_size 1``); ``--modelopt_megatron_exporter`` selects it explicitly. A VLM's language-model-only QAD checkpoint is loaded over the source's Hugging Face weights, so Megatron-Bridge's export carries the source's vision tower.
