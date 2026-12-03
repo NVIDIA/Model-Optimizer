@@ -53,12 +53,12 @@ def test_sharded_state_dict(dist_workers, tmp_path):
     dist_workers.run(partial(_test_sharded_state_dict, tmp_path))
 
 
-def _check_masks_on_weights(model):
-    # The source's weights were set to its masks, so each mask must equal its weight here.
-    sparse = [m for m in model.modules() if getattr(m, "_weight_mask", None) is not None]
-    assert sparse
-    for module in sparse:
-        assert torch.equal(module._weight_mask, module._parameters["weight"].bool())
+def _sparse_modules(model):
+    return {
+        name: module
+        for name, module in model.named_modules()
+        if getattr(module, "_weight_mask", None) is not None
+    }
 
 
 def _test_swiglu_weight_mask_tp_reshard(tmp_path, quantize, legacy, rank, size):
@@ -68,9 +68,10 @@ def _test_swiglu_weight_mask_tp_reshard(tmp_path, quantize, legacy, rank, size):
     source = get_mcore_gpt_model(tensor_model_parallel_size=save_tp).cuda()
     mts.sparsify(source, "sparse_magnitude")
     # Megatron reshards the weights correctly: each mask must load on the same rows as its weight.
-    for module in source.modules():
-        if getattr(module, "_weight_mask", None) is not None:
-            module._parameters["weight"].data.copy_(module._weight_mask)
+    sparse_names = set(_sparse_modules(source))
+    assert any(name.endswith("mlp.linear_fc1") for name in sparse_names)
+    for module in _sparse_modules(source).values():
+        module._parameters["weight"].data.copy_(module._weight_mask)
     if quantize:
         # A later mode's conversion must keep each mask's TP sharding and the restored mask layout.
         mtq.quantize(source, copy.deepcopy(mtq.FP8_DEFAULT_CFG), get_forward(source))
@@ -92,7 +93,10 @@ def _test_swiglu_weight_mask_tp_reshard(tmp_path, quantize, legacy, rank, size):
         target = get_mcore_gpt_model(tensor_model_parallel_size=load_tp).cuda()
         restore_sharded_modelopt_state([target], tmp_path)
         target = load_distributed_checkpoint(tmp_path, target)
-        _check_masks_on_weights(target)
+        sparse = _sparse_modules(target)
+        assert sparse.keys() == sparse_names
+        for module in sparse.values():
+            assert torch.equal(module._weight_mask, module._parameters["weight"].bool())
         del target
         destroy_model_parallel()
 
