@@ -27,7 +27,8 @@ def _agree_on_an_unquantized_writer(rank, size):
     if rank == 0:
         linear.weight_quantizer = TensorQuantizer(QuantizerAttributeConfig(num_bits=(4, 3)))
     exporter = object.__new__(GPTModelExporter)
-    exporter.model = torch.nn.Sequential(linear)
+    exporter.model = torch.nn.Module()
+    exporter.model.decoder = torch.nn.Sequential(linear)
     exporter.rules = {}
 
     # The last rank writes the config but holds no quantized layer; every rank must know.

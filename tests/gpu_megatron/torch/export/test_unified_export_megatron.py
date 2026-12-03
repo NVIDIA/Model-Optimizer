@@ -611,7 +611,8 @@ def test_retained_pre_quant_scale_refused_behind_a_supported_layer(tmp_path):
     ggml_linear.input_quantizer.pre_quant_scale = torch.ones(256)
     ggml_linear.input_quantizer._enable_pre_quant_scale = False
     exporter = object.__new__(GPTModelExporter)
-    exporter.model = torch.nn.Sequential(fp8, ggml_linear)
+    exporter.model = torch.nn.Module()
+    exporter.model.decoder = torch.nn.Sequential(fp8, ggml_linear)
     exporter.rules = {}
 
     with (
@@ -1436,7 +1437,7 @@ def _test_export_pp2_quant_config_spans_stages(
     ("model", "stage_cfgs", "error"),
     [
         # The config writer's (last) stage is unquantized, so it can't describe stage 0's weights.
-        ("llama", ("W4A16_NVFP4_CFG", None), (NotImplementedError, "last pipeline stage")),
+        ("llama", ("W4A16_NVFP4_CFG", None), (NotImplementedError, "holds no quantized layer")),
         # A mapped writer, so stage 0's MXFP8 gets its per-layer config: exported, not refused.
         ("llama", ("MXFP8_DEFAULT_CFG", "W4A16_NVFP4_CFG"), None),
         # Its per-layer config would promise a pre_quant_scale the export doesn't write.
@@ -1533,8 +1534,8 @@ def test_export_format_scan_follows_packing(experts, mixed):
     """The preflight sees the weights as packing does.
 
     It resolves each grouped expert through its own weight and quantizer, compares the experts that
-    packed rules stack, and skips a tied output layer, raw KDA conv1d and mHC mapping_proj weights,
-    and Mamba's in_proj, which packing doesn't split.
+    packed rules stack, and skips a distillation teacher, a tied output layer, raw KDA conv1d and
+    mHC mapping_proj weights, and Mamba's in_proj, which packing doesn't split.
     """
 
     def linear(quantizer_args):
@@ -1575,6 +1576,8 @@ def test_export_format_scan_follows_packing(experts, mixed):
     )
     exporter.model.output_layer = linear(((4, 3), {-1: 32}, (8, 0)))
     exporter.model.share_embeddings_and_output_weights = True
+    # A distillation teacher is never written.
+    exporter.model._teacher_model = linear(_INT4)
 
     formats, unpackable = exporter._local_quantization_formats()
     assert formats.count("w4a16_nvfp4") == sum(e == _W4A16_NVFP4 for e in experts) + 1

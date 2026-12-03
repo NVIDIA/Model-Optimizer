@@ -413,8 +413,9 @@ class GPTModelExporter:
         # Agreed across ranks, so every rank raises here, before anything is written.
         if writer_unquantized:
             raise NotImplementedError(
-                "The last pipeline stage holds no quantized layer, so Megatron export can't write "
-                f"the quantization config for the other stages' quantized weights. {alternatives}"
+                "The rank that writes the quantization config (the last pipeline stage's first "
+                "rank) holds no quantized layer while other ranks do, so Megatron export can't "
+                f"describe their quantized weights. {alternatives}"
             )
         quantization = None
         if quantization_format == QUANTIZATION_FP8_PB_WO:
@@ -1555,19 +1556,19 @@ class GPTModelExporter:
 
     def _local_quantization_formats(self) -> tuple[list[str], list[str]]:
         """Return the formats of the weights this rank exports, in order, and what it can't pack."""
-        # The modules _get_state_dict skips: drafts, a tied output layer, the MTP stage's embedding,
-        # KDA's conv1d and mHC's mapping_proj, copied unquantized (or dropped), and an MTP eh_proj
-        # the rules don't export.
-        roots = {id(module) for module in self._export_roots(draft=False)}
-        skipped = set()
+        # Only the children _get_state_dict and _get_mtp_state_dict write (not drafts or a
+        # distillation teacher), less a tied output layer and the MTP stage's embedding. Inside them,
+        # KDA's conv1d and mHC's mapping_proj are copied unquantized (or dropped), and an MTP eh_proj
+        # is skipped unless the rules export it.
+        exported = {"embedding", "decoder", "output_layer", "mtp"}
         if getattr(self.model, "share_embeddings_and_output_weights", False):
-            skipped.add("output_layer")
+            exported.discard("output_layer")
         if not getattr(self.model, "pre_process", True):
-            skipped.add("embedding")
+            exported.discard("embedding")
         gated = getattr(getattr(self.model, "config", None), "gated_linear_unit", False)
         formats, unpackable = [], []
         for child_name, child in self.model.named_children():
-            if id(child) not in roots or child_name in skipped:
+            if child_name not in exported:
                 continue
             for name, module in child.named_modules():
                 if self.rules.get("use_packed_local_experts") and name.endswith("local_experts"):
