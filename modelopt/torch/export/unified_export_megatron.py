@@ -42,7 +42,7 @@ from modelopt.torch.quantization.nn.modules.tensor_quantizer import (
 )
 from modelopt.torch.quantization.utils import representative_weight_quantizer, weight_attr_names
 from modelopt.torch.utils import import_plugin, warn_rank_0
-from modelopt.torch.utils.distributed import allgather, gather_state_dicts
+from modelopt.torch.utils.distributed import all_reduce, gather_state_dicts
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
     copy_non_model_files,
     load_multimodal_components,
@@ -1523,15 +1523,16 @@ class GPTModelExporter:
         The config's format is the writer's own first one. Also returns whether the writer's stage
         holds no quantized layer while another stage does. Refuses a pre_quant_scale on any rank.
         """
-        # Never raises, unlike format resolution (e.g. on a GGML layer that kept its scale).
-        has_pre_quant_scale = self._has_pre_quant_scale(self._export_roots(draft=False))
-        try:
-            formats, unpackable = self._local_quantization_formats()
-            error = ""
-        except Exception as e:  # an unsupported quantizer; raising here alone would strand peers
-            formats, unpackable, error = [], [], f"{type(e).__name__}: {e}"
-        per_rank = allgather(
-            (
+
+        def local():
+            # Never raises, unlike format resolution (e.g. on a GGML layer that kept its scale).
+            has_pre_quant_scale = self._has_pre_quant_scale(self._export_roots(draft=False))
+            try:
+                formats, unpackable = self._local_quantization_formats()
+                error = ""
+            except Exception as e:  # an unsupported quantizer; raised everywhere, after the above
+                formats, unpackable, error = [], [], f"{type(e).__name__}: {e}"
+            return (
                 formats[0] if formats else QUANTIZATION_NONE,
                 is_writer_rank,
                 sorted(set(formats)),
@@ -1539,7 +1540,9 @@ class GPTModelExporter:
                 error,
                 has_pre_quant_scale,
             )
-        )
+
+        # An object gather, so CPU / Gloo groups work too; peers' payloads load with weights_only.
+        per_rank = all_reduce("Megatron export preflight", local, combine=list)
         if any(r[5] for r in per_rank):
             raise NotImplementedError(_PRE_QUANT_SCALE_UNSUPPORTED)
         if errors := [r[4] for r in per_rank if r[4]]:

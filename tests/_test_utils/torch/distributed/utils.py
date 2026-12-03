@@ -166,24 +166,16 @@ def _on_group(collective, bound, /, *args, **kwargs):
 
 # The real barrier: a job may have replaced dist.barrier by the time it enters bounded_collectives.
 _barrier = dist.barrier
-_all_gather = dist.all_gather
-
-
-def _all_gather_on_group(bound, tensor_list, tensor, group=None, async_op=False):
-    """``dist.all_gather`` on ``bound`` unless the caller named a group, also by position as
-    modelopt's ``allgather`` does."""
-    return _all_gather(tensor_list, tensor, bound if group is None else group, async_op)
 
 
 @contextmanager
 def bounded_collectives(seconds: float = 10):
     """Run the object collectives on a new group that gives up after ``seconds``, within the block.
 
-    For a pooled job driving code that runs ``broadcast_object_list``, ``all_gather_object``,
-    ``all_gather`` or ``barrier`` on the default group: a rank left waiting in one its peer never
-    joins then raises in seconds instead of hanging for the default group's timeout, and the default
-    group, which the workers keep for the next job, stays in step. Every rank of the job must enter
-    it.
+    For a pooled job driving code that runs ``broadcast_object_list``, ``all_gather_object`` or
+    ``barrier`` on the default group: a rank left waiting in one its peer never joins then raises in
+    seconds instead of hanging for the default group's timeout, and the default group, which the
+    workers keep for the next job, stays in step. Every rank of the job must enter it.
     """
     group = dist.new_group(timeout=timedelta(seconds=seconds))
     try:
@@ -195,9 +187,6 @@ def bounded_collectives(seconds: float = 10):
             for name in ("broadcast_object_list", "all_gather_object", "barrier"):
                 collective = partial(_on_group, getattr(dist, name), group)
                 stack.enter_context(mock.patch.object(dist, name, collective))
-            stack.enter_context(
-                mock.patch.object(dist, "all_gather", partial(_all_gather_on_group, group))
-            )
             yield
     finally:
         # The workers outlive the job, and would keep the group and its connections. Destroying it
