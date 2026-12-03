@@ -57,3 +57,5 @@ quantized checkpoint and to a baseline-versus-candidate comparison.
 - **MLflow.** Put the run id of Gym's export of the results to MLflow, and its delivery state, in the handoff.
 - **Report timeout and output-limit counts** for every run, and for both sides of a comparison as
   `modelopt-compare-results` asks.
+- **Ask before the first run whether to publish the eval config** as a recipe for the model; if yes, follow
+  "Publishing a run's eval config" in [tools/gym.md](references/tools/gym.md).
