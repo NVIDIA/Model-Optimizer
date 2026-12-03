@@ -407,7 +407,8 @@ def test_unquantized_weight_has_no_export_state_or_spec():
 @pytest.mark.parametrize(
     ("features", "quantizer_cfg", "error"),
     [
-        pytest.param(4, {"num_bits": 8}, "int8_wo", id="int8-weight-only"),
+        pytest.param(4, {"num_bits": 8}, "per-output-channel", id="int8-per-tensor"),
+        pytest.param(4, {"num_bits": 4, "block_sizes": {-1: 4}}, "int4_awq", id="int4"),
         pytest.param(
             128,
             {"num_bits": (4, 3), "block_sizes": {-2: 64, -1: 128}},
@@ -625,6 +626,7 @@ _FUNCTIONAL_FORMAT_CASES = (
     ("w4a16_nvfp4", "W4A16_NVFP4", 16, 4, False),
     ("w4a8_nvfp4_fp8", "W4A8_NVFP4_FP8", 16, 4, True),
     ("w4a8_mxfp4_fp8", "W4A8_MXFP4_FP8", 32, 4, True),
+    ("int8_wo", "W8A16", 0, 8, False),
 )
 
 
@@ -639,8 +641,12 @@ def test_functional_format_builds_canonical_hf_config(
 
     config = build_hf_quantization_config({"model.layers.0.proj.weight": spec})
 
-    group = config["config_groups"]["group_0"]
     assert config["quant_algo"] == quant_algo
+    if quant_algo == "W8A16":
+        # HF PTQ export writes no compressed-tensors group for it either.
+        assert "config_groups" not in config
+        return
+    group = config["config_groups"]["group_0"]
     assert group["weights"]["num_bits"] == weight_bits
     assert ("input_activations" in group) is has_input
     if quant_algo == "FP8_PB_WO":

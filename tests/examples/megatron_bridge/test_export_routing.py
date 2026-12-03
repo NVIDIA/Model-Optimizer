@@ -41,9 +41,9 @@ class _Bridge:
         raise AssertionError("not reached")
 
 
-def _int8_weight_only_linear():
+def _int8_w8a8_linear():
     linear = torch.nn.Linear(16, 16)
-    mtq.quantize(linear, mtq.INT8_WEIGHT_ONLY_CFG, lambda m: m(torch.randn(2, 16)))
+    mtq.quantize(linear, mtq.INT8_DEFAULT_CFG, lambda m: m(torch.randn(2, 16)))
     return linear
 
 
@@ -57,8 +57,8 @@ def _rank_1_only(case, rank, size):
         bridge = SimpleNamespace()
     if case == "unexportable_weight":
         # On every rank: calibration syncs ranges across ranks. Only rank 1 then holds it.
-        int8_weight_only = _int8_weight_only_linear()  # a format Bridge's writer can't pack
-        model = int8_weight_only if rank == 1 else model
+        int8_w8a8 = _int8_w8a8_linear()  # a format Bridge's writer can't pack
+        model = int8_w8a8 if rank == 1 else model
     with patch.object(
         modelopt_utils,
         "check_exportable_quantizers",
@@ -72,7 +72,7 @@ def _rank_1_only(case, rank, size):
 def test_one_rank_without_bridge_support_sends_every_rank_to_modelopt(case):
     """Rank 1 alone lacks Bridge support: every rank falls back before Bridge's preflight.
 
-    Rank 1 lacks Megatron-Bridge's writer, or holds a weight it can't pack (INT8 weight-only).
+    Rank 1 lacks Megatron-Bridge's writer, or holds a weight it can't pack (INT8 W8A8).
     """
     spawn_multiprocess_job(2, partial(_rank_1_only, case))
 

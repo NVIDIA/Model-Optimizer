@@ -234,7 +234,7 @@ def unexportable_weight(model: list) -> str | None:
     """A quantized weight on this rank whose format Megatron-Bridge's writer can't pack, if any.
 
     Megatron-Bridge packs each weight with ModelOpt's functional export, which supports fewer
-    formats (e.g. not INT4 AWQ or INT8 weight-only) than ModelOpt's Megatron exporter; this runs
+    formats (e.g. not INT4 AWQ or INT8 W8A8) than ModelOpt's Megatron exporter; this runs
     its metadata-only check over every weight parameter, named as Megatron-Bridge names them (e.g.
     grouped experts' ``weight0``, ``weight1``, ...), before anything is written. Any error counts
     as unexportable, so no rank raises before the ranks agree.

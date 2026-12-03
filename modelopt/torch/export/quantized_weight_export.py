@@ -44,6 +44,7 @@ from .quant_format import (
     QUANTIZATION_FP8,
     QUANTIZATION_FP8_PB_WO,
     QUANTIZATION_FP8_PC_PT,
+    QUANTIZATION_INT8_WO,
     QUANTIZATION_MXFP4,
     QUANTIZATION_MXFP8,
     QUANTIZATION_NONE,
@@ -89,6 +90,7 @@ _FUNCTIONAL_WEIGHT_EXPORT_FORMATS = (
         QUANTIZATION_FP8,
         QUANTIZATION_FP8_PC_PT,
         QUANTIZATION_FP8_PB_WO,
+        QUANTIZATION_INT8_WO,
         QUANTIZATION_MXFP8,
     }
 )
@@ -403,6 +405,16 @@ def _resolve_quantized_weight_export_inputs(
             "Functional export supports FP8 2D blockwise weight quantization only with "
             "128x128 blocks"
         )
+    if quantization_format == QUANTIZATION_INT8_WO and (
+        weight.dim() != 2
+        or weight_quantizer.axis != 0
+        or weight_quantizer.block_sizes
+        or weight_quantizer.unsigned
+    ):
+        raise _UnsupportedQuantizedWeightExportFormatError(
+            "Functional export supports INT8 weight-only quantization of 2-D weights only with "
+            "signed per-output-channel scales (axis=0)"
+        )
     if quantization_format not in _FUNCTIONAL_WEIGHT_EXPORT_FORMATS:
         raise _UnsupportedQuantizedWeightExportFormatError(
             f"Functional export does not support {quantization_format!r}"
@@ -472,7 +484,7 @@ def capture_quantized_weight_export_state(
         if weight_scale is None:
             raise RuntimeError(f"Missing calibrated weight scale for {weight_name!r}")
         tensors.append(_state_tensor("weight_scale", weight_scale, cpu=cpu))
-    elif quantization_format == QUANTIZATION_FP8_PC_PT:
+    elif quantization_format in (QUANTIZATION_FP8_PC_PT, QUANTIZATION_INT8_WO):
         weight_scale = get_scaling_factor(weight_quantizer)
         if weight_scale is None or weight_quantizer.axis is None:
             raise RuntimeError(f"Missing calibrated per-channel scale for {weight_name!r}")
@@ -965,6 +977,7 @@ def build_hf_quantization_config(
         if state is not None:
             requires_input = state.quantization_format not in {
                 QUANTIZATION_FP8_PB_WO,
+                QUANTIZATION_INT8_WO,
                 QUANTIZATION_W4A16_MXFP4,
                 QUANTIZATION_W4A16_NVFP4,
             }
