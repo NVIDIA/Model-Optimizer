@@ -47,10 +47,11 @@ class TEGroupedLinear(nn.Module):
     """Exercises `_QuantTEGroupedLinear`, used by MoE expert grouped GEMMs."""
 
     num_gemms = 3
+    bias = True
 
     def __init__(self):
         super().__init__()
-        self.net = te.pytorch.GroupedLinear(self.num_gemms, 16, 32)
+        self.net = te.pytorch.GroupedLinear(self.num_gemms, 16, 32, bias=self.bias)
 
     def forward(self, x):
         m_splits = [x.shape[0] // self.num_gemms] * self.num_gemms
@@ -58,6 +59,12 @@ class TEGroupedLinear(nn.Module):
 
     def get_input(self):
         return torch.randn(self.num_gemms * 2, 16)
+
+
+class TEGroupedLinearNoBias(TEGroupedLinear):
+    """Megatron-Core's MoE experts: TE 2.21+ passes the grouped GEMM no bias tensors."""
+
+    bias = False
 
 
 # AWQ-lite and SmoothQuant calibration (model_calib.py's `AWQLiteHelper` and its
@@ -74,7 +81,7 @@ _AWQ_SMOOTHQUANT_CFGS = [
 ]
 
 
-@pytest.mark.parametrize("model_cls", [TELinear, TEGroupedLinear])
+@pytest.mark.parametrize("model_cls", [TELinear, TEGroupedLinear, TEGroupedLinearNoBias])
 @pytest.mark.parametrize(
     "config",
     [
@@ -92,7 +99,7 @@ _AWQ_SMOOTHQUANT_CFGS = [
 )
 def test_quantize(model_cls, config):
     """Test quantize function can run without problems."""
-    if model_cls is TEGroupedLinear and config in _AWQ_SMOOTHQUANT_CFGS:
+    if issubclass(model_cls, TEGroupedLinear) and config in _AWQ_SMOOTHQUANT_CFGS:
         pytest.skip("AWQ-lite/SmoothQuant calibration doesn't support GroupedLinear yet")
 
     if (
