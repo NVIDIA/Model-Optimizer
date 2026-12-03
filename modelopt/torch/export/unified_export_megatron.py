@@ -2573,12 +2573,8 @@ def export_mcore_gpt_to_hf(
         metadata; the separate EAGLE draft export doesn't. For example, it has no rules for
         Gemma3-VL, and writes no quantization metadata when only KV-cache quantizers are enabled.
 
-        Neither path exports these:
-
-        * Medusa heads: Megatron-Bridge won't add them, and this function fails for a Medusa model
-          with ``export_extra_modules=True``.
-        * Uniform INT8 weight-only checkpoints: Megatron-Bridge can't pack INT8 weight-only
-          layers, and this function writes no quantization metadata for such a checkpoint.
+        Neither path exports Medusa heads: Megatron-Bridge won't add them, and this function fails
+        for a Medusa model with ``export_extra_modules=True``.
     """
     warnings.warn(
         "export_mcore_gpt_to_hf is deprecated as of 0.50.0 and planned for removal in 0.51.0. "
