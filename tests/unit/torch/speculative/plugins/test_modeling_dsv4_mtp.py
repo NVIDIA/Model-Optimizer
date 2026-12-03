@@ -19,145 +19,26 @@ import json
 
 import pytest
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
+from torch.nn import functional as F
 
 pytest.importorskip("transformers.models.deepseek_v4.modeling_deepseek_v4")
+
+from _test_utils.torch.speculative.mtp import write_dsv4_mtp_checkpoint
 
 from modelopt.torch.speculative.mtp import NativeMTPCheckpointError, create_native_mtp_boost_model
 from modelopt.torch.speculative.plugins.modeling_dsv4_mtp import DeepSeekV4MTPAdapter
 
 
-def _write_native(path, *, tied=False, sharded=True, scale_dtype=torch.float8_e8m0fnu):
-    config = {
-        "model_type": "deepseek_v4",
-        "num_hidden_layers": 1,
-        "num_nextn_predict_layers": 1,
-        "compress_ratios": [128, 0],
-        "num_hash_layers": 0,
-        "hidden_size": 128,
-        "vocab_size": 16,
-        "moe_intermediate_size": 64,
-        "n_routed_experts": 2,
-        "n_shared_experts": 1,
-        "num_attention_heads": 4,
-        "num_key_value_heads": 1,
-        "head_dim": 32,
-        "qk_rope_head_dim": 16,
-        "q_lora_rank": 32,
-        "o_groups": 2,
-        "o_lora_rank": 16,
-        "num_experts_per_tok": 1,
-        "hc_mult": 2,
-        "hc_sinkhorn_iters": 3,
-        "max_position_embeddings": 1024,
-        "sliding_window": 4,
-        "tie_word_embeddings": tied,
-        "quantization_config": {
-            "quant_method": "fp8",
-            "scale_fmt": "ue8m0",
-            "weight_block_size": [128, 128],
-        },
-    }
-    (path / "config.json").write_text(json.dumps(config))
-    shapes = {
-        "e_proj.weight": (128, 128),
-        "h_proj.weight": (128, 128),
-        "enorm.weight": (128,),
-        "hnorm.weight": (128,),
-        "norm.weight": (128,),
-        "attn.attn_sink": (4,),
-        "attn.q_norm.weight": (32,),
-        "attn.kv_norm.weight": (32,),
-        "attn.wq_a.weight": (32, 128),
-        "attn.wq_b.weight": (128, 32),
-        "attn.wkv.weight": (32, 128),
-        "attn.wo_a.weight": (32, 64),
-        "attn.wo_b.weight": (128, 32),
-        "attn_norm.weight": (128,),
-        "ffn_norm.weight": (128,),
-        "ffn.gate.weight": (2, 128),
-        "ffn.gate.bias": (2,),
-        "hc_attn_fn": (8, 256),
-        "hc_attn_base": (8,),
-        "hc_attn_scale": (3,),
-        "hc_ffn_fn": (8, 256),
-        "hc_ffn_base": (8,),
-        "hc_ffn_scale": (3,),
-        "hc_head_fn": (2, 256),
-        "hc_head_base": (2,),
-        "hc_head_scale": (1,),
-    }
-    for expert in ["shared_experts", "experts.0", "experts.1"]:
-        for proj, shape in [("w1", (64, 128)), ("w2", (128, 64)), ("w3", (64, 128))]:
-            shapes[f"ffn.{expert}.{proj}.weight"] = shape
-    gen = torch.Generator().manual_seed(2026)
-    native, expected = {}, {}
-    for suffix, shape in shapes.items():
-        key = "mtp.0." + suffix
-        if suffix.startswith("ffn.experts."):
-            packed = torch.randint(
-                0, 256, (shape[0], shape[1] // 2), generator=gen, dtype=torch.uint8
-            )
-            codes = torch.stack((packed & 15, packed >> 4), -1).flatten(-2)
-            magnitudes = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
-            value = (
-                magnitudes[(codes & 7).long()] * (1 - 2 * (codes >> 3).float()) / 128
-            ).bfloat16()
-            native[key] = packed.view(torch.int8)
-            native[key.removesuffix(".weight") + ".scale"] = torch.full(
-                (shape[0], shape[1] // 32), 120, dtype=torch.uint8
-            ).view(scale_dtype)
-        elif len(shape) == 2 and not suffix.startswith("hc_") and suffix != "ffn.gate.weight":
-            codes = torch.randint(-16, 17, shape, generator=gen).float().to(torch.float8_e4m3fn)
-            value = (codes.float() / 128).bfloat16()
-            native[key] = codes
-            native[key.removesuffix(".weight") + ".scale"] = torch.full(
-                ((shape[0] + 127) // 128, (shape[1] + 127) // 128), 120, dtype=torch.uint8
-            ).view(scale_dtype)
-        else:
-            value = torch.randn(shape, generator=gen) * 0.01
-            if "norm.weight" in suffix or suffix.endswith("_scale"):
-                value = torch.ones(shape)
-            if suffix == "ffn.gate.bias":
-                value = torch.tensor([0.1000, 0.1001])
-            native[key] = (
-                value
-                if suffix.startswith("hc_") or suffix in ("attn.attn_sink", "ffn.gate.bias")
-                else value.bfloat16()
-            )
-            value = native[key]
-        expected[key] = value
-    endpoints = {
-        key: torch.randn(shape, generator=gen).bfloat16()
-        for key, shape in [("embed.weight", (16, 128)), ("norm.weight", (128,))]
-    }
-    if not tied:
-        endpoints["head.weight"] = torch.randn(16, 128, generator=gen).bfloat16()
-    expected.update(endpoints)
-    if sharded:
-        save_file(native, path / "mtp.safetensors")
-        save_file(endpoints, path / "target.safetensors")
-        weight_map = {
-            **dict.fromkeys(native, "mtp.safetensors"),
-            **dict.fromkeys(endpoints, "target.safetensors"),
-        }
-        # Selective loading must never try to open a backbone shard.
-        weight_map["layers.0.attn.wq_a.weight"] = "unavailable-backbone.safetensors"
-        (path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
-    else:
-        save_file({**native, **endpoints}, path / "model.safetensors")
-    return expected
-
-
 @pytest.mark.parametrize("layout", ["sharded", "single", "hub_snapshot"])
-@pytest.mark.parametrize("scale_dtype", [torch.uint8, torch.float8_e8m0fnu])
+@pytest.mark.parametrize("scale_dtype", [torch.uint8, torch.int8, torch.float8_e8m0fnu])
 def test_native_load_maps_weights_and_freezes_target(tmp_path, layout, scale_dtype):
     tied = layout == "single"
     path = tmp_path
     if layout == "hub_snapshot":
         path = tmp_path / "snapshots" / "abc123"
         path.mkdir(parents=True)
-    expected = _write_native(path, tied=tied, sharded=not tied, scale_dtype=scale_dtype)
+    expected = write_dsv4_mtp_checkpoint(path, tied=tied, sharded=not tied, scale_dtype=scale_dtype)
     if layout == "hub_snapshot":
         blobs = tmp_path / "blobs"
         blobs.mkdir()
@@ -185,19 +66,16 @@ def test_native_load_maps_weights_and_freezes_target(tmp_path, layout, scale_dty
         ("ffn.gate.bias", mtp.decoder.mlp.gate.e_score_correction_bias),
     ]:
         torch.testing.assert_close(target, expected["mtp.0." + source], rtol=0, atol=0)
-    for i in range(2):
-        assert torch.equal(
-            mtp.decoder.mlp.experts.gate_up_proj[i],
-            torch.cat(
-                [
-                    expected[f"mtp.0.ffn.experts.{i}.w1.weight"],
-                    expected[f"mtp.0.ffn.experts.{i}.w3.weight"],
-                ]
-            ),
-        )
-        assert torch.equal(
-            mtp.decoder.mlp.experts.down_proj[i], expected[f"mtp.0.ffn.experts.{i}.w2.weight"]
-        )
+    inputs = torch.randn(2, 128, dtype=torch.bfloat16)
+    indices = torch.arange(2).unsqueeze(1)
+    actual = mtp.decoder.mlp.experts(inputs, indices, torch.ones_like(indices, dtype=inputs.dtype))
+    limit = mtp.config.swiglu_limit
+    for i, x in enumerate(inputs):
+        prefix = f"mtp.0.ffn.experts.{i}"
+        gate = F.linear(x, expected[f"{prefix}.w1.weight"]).clamp(max=limit)
+        up = F.linear(x, expected[f"{prefix}.w3.weight"]).clamp(-limit, limit)
+        reference = F.linear(F.silu(gate) * up, expected[f"{prefix}.w2.weight"])
+        torch.testing.assert_close(actual[i], reference)
     for name, param in model.named_parameters():
         assert param.requires_grad == (
             name.startswith("eagle_module.") and not name.endswith("e_score_correction_bias")
@@ -206,7 +84,7 @@ def test_native_load_maps_weights_and_freezes_target(tmp_path, layout, scale_dty
 
 @pytest.mark.parametrize("mix", [True, False])
 def test_native_decoder_trains_through_shared_eagle(tmp_path, mix):
-    _write_native(tmp_path)
+    write_dsv4_mtp_checkpoint(tmp_path)
     model = create_native_mtp_boost_model(tmp_path, mtp_ttt_steps=3, mtp_mix_hidden_states=mix)
     inputs = {
         "input_ids": torch.arange(7).unsqueeze(0),
@@ -236,12 +114,33 @@ def test_native_decoder_trains_through_shared_eagle(tmp_path, mix):
 
 
 def test_native_meta_loading_keeps_rotary_buffers_real(tmp_path):
-    expected = _write_native(tmp_path)
+    expected = write_dsv4_mtp_checkpoint(tmp_path)
     meta = DeepSeekV4MTPAdapter.load_mtp(tmp_path, dtype=torch.bfloat16, device="meta")
     assert all(p.is_meta for p in meta.parameters())
     assert all(not b.is_meta for b in meta.rotary_emb.buffers())
     for name, value in DeepSeekV4MTPAdapter._native_tensors(meta.state_dict(), meta.config):
         assert value.dtype == expected[name].dtype
+
+
+def test_tied_endpoints_and_mixed_headers_on_cpu_and_meta(tmp_path):
+    expected = write_dsv4_mtp_checkpoint(tmp_path, tied=True, sharded=False)
+    path = tmp_path / "model.safetensors"
+    weights = load_file(path)
+    weights["head.weight"] = expected["embed.weight"].clone()
+    weights["mtp.0.e_proj.weight"] = expected["mtp.0.e_proj.weight"].float()
+    del weights["mtp.0.e_proj.scale"]
+    weights["mtp.0.hc_head_scale"] = weights["mtp.0.hc_head_scale"].bfloat16()
+    save_file(weights, path)
+
+    for device in ("cpu", "meta"):
+        model = create_native_mtp_boost_model(tmp_path, device=device)
+        assert model.embed_tokens.weight is model.lm_head.weight
+        assert model.eagle_module.hc_head.hc_scale.dtype == torch.float32
+        assert model.eagle_module.e_proj.weight.dtype == torch.bfloat16
+    weights["head.weight"].zero_()
+    save_file(weights, path)
+    with pytest.raises(NativeMTPCheckpointError, match="Tied embedding and head"):
+        create_native_mtp_boost_model(tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -251,7 +150,7 @@ def test_native_meta_loading_keeps_rotary_buffers_real(tmp_path):
 def test_native_checkpoint_rejects_external_files(tmp_path, filename):
     checkpoint = tmp_path / "checkpoint"
     checkpoint.mkdir()
-    _write_native(checkpoint, sharded=filename != "model.safetensors")
+    write_dsv4_mtp_checkpoint(checkpoint, sharded=filename != "model.safetensors")
     unrelated = tmp_path / "unrelated.txt"
     unrelated.write_text("not a checkpoint file")
     entry = checkpoint / filename
@@ -271,12 +170,14 @@ def test_native_checkpoint_rejects_external_files(tmp_path, filename):
         "missing_scale",
         "extra_mtp",
         "scale_shape",
+        "scalar_packed",
+        "reserved_mxfp4_scale",
         "multiple_mtp",
         "compressed_mtp",
     ],
 )
 def test_invalid_native_checkpoint_fails_before_loading(tmp_path, corruption):
-    _write_native(tmp_path)
+    write_dsv4_mtp_checkpoint(tmp_path)
     index_path = tmp_path / "model.safetensors.index.json"
     index = json.loads(index_path.read_text())
     if corruption == "missing_weight":
@@ -291,6 +192,16 @@ def test_invalid_native_checkpoint_fails_before_loading(tmp_path, corruption):
             tmp_path / "bad-scale.safetensors",
         )
         index["weight_map"]["mtp.0.e_proj.scale"] = "bad-scale.safetensors"
+    elif corruption in ("scalar_packed", "reserved_mxfp4_scale"):
+        key = "mtp.0.ffn.experts.0.w1"
+        if corruption == "scalar_packed":
+            key += ".weight"
+            value = torch.tensor(0, dtype=torch.uint8)
+        else:
+            key += ".scale"
+            value = torch.full((96, 4), 255, dtype=torch.uint8)
+        save_file({key: value}, tmp_path / "bad-expert.safetensors")
+        index["weight_map"][key] = "bad-expert.safetensors"
     else:
         config_path = tmp_path / "config.json"
         config = json.loads(config_path.read_text())
