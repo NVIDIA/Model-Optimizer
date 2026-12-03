@@ -915,6 +915,40 @@ class TestGetDatasetDataloaderBlending:
         assert len(batches) == 1
         assert batches[0]["input_ids"].shape[0] == 2
 
+    def test_chat_template_bos_not_doubled(self, tmp_path, tiny_tokenizer):
+        """A template that renders ``bos_token`` (Llama 3, Gemma) yields one BOS, not two."""
+        pytest.importorskip("datasets")
+        tiny_tokenizer.chat_template = (
+            "{{ bos_token }}{% for m in messages %}{{ m['role'] }}: {{ m['content'] }}\n"
+            "{% endfor %}"
+        )
+        chat = _write_jsonl(
+            tmp_path / "chat.jsonl",
+            [
+                {
+                    "messages": [
+                        {"role": "user", "content": "hi"},
+                        {"role": "assistant", "content": "yo"},
+                    ]
+                }
+            ],
+        )
+        plain = _write_jsonl(tmp_path / "plain.jsonl", [{"text": "hello"}])
+
+        loader = get_dataset_dataloader(
+            dataset_name=[chat, plain],
+            tokenizer=tiny_tokenizer,
+            batch_size=2,
+            num_samples=[1, 1],
+            max_sample_length=32,
+        )
+        batch = next(iter(loader))
+        bos = tiny_tokenizer.bos_token_id
+        for ids, mask in zip(batch["input_ids"], batch["attention_mask"]):
+            real = ids[mask.bool()].tolist()
+            assert real[0] == bos
+            assert real.count(bos) == 1
+
     def test_length_mismatch_raises(self, tmp_path, tiny_tokenizer):
         """``dataset_name`` and ``num_samples`` lists must align."""
         pytest.importorskip("datasets")

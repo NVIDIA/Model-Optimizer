@@ -79,6 +79,7 @@ Changelog
 - Calibration of a model spread over several GPUs no longer fails with an illegal memory access under ``PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True``: clearing the CUDA cache now waits for every GPU's queued work first.
 - AutoQuantize now counts the ``up_proj`` of non-gated fused MoE experts in its cost, which counted only half of each such expert and so exceeded ``effective_bits``. A search resumed from an older checkpoint solves with recomputed costs; re-solving such a checkpoint without the model with ``get_auto_quantize_config`` warns that its costs may be stale.
 - On a tensor-parallel model from transformers 5.16, AutoQuantize now counts a sharded linear's DTensor weight once in its cost rather than once per tensor-parallel rank; such a model's earlier checkpoint is refused rather than resumed (see Backward Breaking Changes). An FSDP2 search that selects a SmoothQuant format now folds its scales into the sharded weights instead of failing at its end.
+- Calibration data rendered with a chat template that writes the BOS token (e.g. Llama 3, Gemma), including any local ``.jsonl`` with a ``messages`` column, no longer starts every sample with two BOS tokens in ``get_dataset_dataloader`` (``pack=False``, the ``hf_ptq.py`` default). Re-calibrate affected checkpoints to get scales from the inputs the served model sees.
 
 *ONNX*
 
