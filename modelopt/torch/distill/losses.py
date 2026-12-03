@@ -57,9 +57,13 @@ class LogitsDistillationLoss(Loss):
         soft_log_probs = F.log_softmax(logits_s / self._temperature, dim=-1)
         soft_targets = F.softmax(logits_t / self._temperature, dim=-1)
 
-        kd_loss = F.kl_div(soft_log_probs, soft_targets.detach(), reduction=self._reduction)
+        # Keep the elementwise mean independent of PyTorch's planned change to KL reduction.
+        reduction = "none" if self._reduction == "mean" else self._reduction
+        kd_loss = F.kl_div(soft_log_probs, soft_targets.detach(), reduction=reduction)
 
-        if self._reduction == "none":
+        if self._reduction == "mean":
+            kd_loss = kd_loss.mean()
+        elif self._reduction == "none":
             # Remove vocab dimension
             kd_loss = kd_loss.sum(dim=-1)
 
