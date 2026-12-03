@@ -155,6 +155,12 @@ class _QuantTEGroupedLinear(_ParallelLinear):
         self._functionals_to_replace = value
 
     def _setup(self):
+        if getattr(self, "single_grouped_weight", False):
+            # TE 2.21+ (Megatron-Core ``moe_single_grouped_weight``): one ``weight`` for all GEMMs.
+            raise NotImplementedError(
+                "ModelOpt quantization does not support Transformer Engine GroupedLinear with "
+                "single_grouped_weight=True; build the model with single_grouped_weight=False."
+            )
         if getattr(self, "fuse_wgrad_accumulation", False):
             warnings.warn(
                 "fuse_wgrad_accumulation is not supported with ModelOpt quantization. "
@@ -322,8 +328,7 @@ class _QuantTEGroupedLinear(_ParallelLinear):
         # `num_gemms` comes from `self.num_gemms` (set by the public
         # `GroupedLinear.__init__`) rather than from introspecting `*args`, so it's
         # unaffected by that churn.
-        # `*weights_and_biases` is always the trailing variadic — 2 * num_gemms tensors
-        # (weights, then biases).
+        # `*weights_and_biases` is the trailing variadic: weights, then biases.
         # See `te_quantized_linear_fn` for why we look up `_forward` here.
         # `_forward` path receives a leading None (placeholder ctx); `_apply` does not.
         orig_forward = getattr(
@@ -335,7 +340,12 @@ class _QuantTEGroupedLinear(_ParallelLinear):
         ctx_offset = 0 if func_name == "_forward" else 1
         inp_pos = sig_params.index("inp") - ctx_offset
         num_gemms = self.num_gemms
-        weights_start = len(args) - 2 * num_gemms
+        if "fwd_args" in sig_params:
+            # TE 2.21+: `(inp, fwd_args, *weights_and_biases)`, with no biases when `bias=False`.
+            weights_start = sig_params.index("fwd_args") + 1 - ctx_offset
+        else:
+            # TE <= 2.20 always passes num_gemms biases after the weights.
+            weights_start = len(args) - 2 * num_gemms
 
         new_args = list(args)
         new_args[inp_pos] = self.input_quantizer(args[inp_pos])
