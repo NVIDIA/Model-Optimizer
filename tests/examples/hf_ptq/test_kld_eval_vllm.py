@@ -56,19 +56,36 @@ def _args(base, quantized, dataset):
     )
 
 
-def test_prompts_refuse_a_quantized_checkpoint_with_another_tokenizer(tmp_path):
+def test_prompts_refuse_another_tokenizer_and_a_context_without_room_to_score(tmp_path):
     base = create_tiny_qwen3_dir(tmp_path, with_tokenizer=True, max_position_embeddings=64)
     dataset = _dataset(tmp_path)
 
     prompts, max_model_len = kld_eval_vllm.load_prompts(_args(base, base, dataset))
     assert len(prompts) == 4
-    assert max_model_len == max(map(len, prompts)) + 8 + 1
+    # The scoring pass generates one token after the longest prompt and a full continuation.
+    needed = max(map(len, prompts)) + 8 + 1
+    assert max_model_len == needed
 
     quantized = tmp_path / "quantized"
     shutil.copytree(base, quantized)
-    tokenizer = AutoTokenizer.from_pretrained(quantized)
-    tokenizer.add_tokens(["<extra>"])
-    tokenizer.save_pretrained(quantized)
+    config = json.loads((quantized / "config.json").read_text())
+    config["max_position_embeddings"] = needed
+    (quantized / "config.json").write_text(json.dumps(config))
+    assert kld_eval_vllm.load_prompts(_args(base, quantized, dataset))[1] == needed
+    config["max_position_embeddings"] = needed - 1
+    (quantized / "config.json").write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="exceeds the model's context"):
+        kld_eval_vllm.load_prompts(_args(base, quantized, dataset))
+
+    shutil.rmtree(quantized)
+    shutil.copytree(base, quantized)
+    # Same size and same prompt ids, but two tokens no prompt uses trade ids.
+    spec = json.loads((quantized / "tokenizer.json").read_text())
+    vocab = spec["model"]["vocab"]
+    a, b = sorted(vocab, key=vocab.get)[-2:]
+    assert {vocab[a], vocab[b]}.isdisjoint(token for prompt in prompts for token in prompt)
+    vocab[a], vocab[b] = vocab[b], vocab[a]
+    (quantized / "tokenizer.json").write_text(json.dumps(spec))
     with pytest.raises(ValueError, match="tokenizer differs"):
         kld_eval_vllm.load_prompts(_args(base, quantized, dataset))
 
