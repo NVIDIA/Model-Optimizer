@@ -44,6 +44,8 @@ from modelopt.onnx.export import (
     ONNXQuantExporter,
 )
 from modelopt.onnx.export._dynamo_adapter import (
+    _DYNAMO_INT4_NODE_PREFIX,
+    _DYNAMO_MXFP8_NODE_PREFIX,
     _sync_initializer_metadata,
     finalize_dynamo_export,
     normalize_dynamo_weight_paths,
@@ -460,7 +462,8 @@ def quantize_weights(
         model (nn.Module): The original PyTorch model used to detect quantization schemes.
             This model should have been quantized using modelopt's quantization APIs.
         onnx_model (onnx.ModelProto): The ONNX model whose weights will be quantized.
-        dynamo_export: Whether captured Conv quantizers supply their own scales and exclusions.
+        dynamo_export: Whether the graph comes from Dynamo, which packs only the layers it
+            captured and whose Conv quantizers supply their own scales and exclusions.
 
     Returns:
         onnx.ModelProto: The ONNX model with quantized weights applied. The returned model
@@ -473,12 +476,19 @@ def quantize_weights(
         - Each quantization exporter modifies the ONNX graph in-place before returning
     """
 
+    def captured(prefix: str) -> bool:
+        # Dynamo can specialize away every layer of a format, and its packer would then treat the
+        # graph as legacy.
+        return not dynamo_export or any(
+            node.name.startswith(prefix) for node in onnx_model.graph.node
+        )
+
     onnx_exporters: list[type[ONNXQuantExporter]] = []
-    if is_int4_quantized(model):
+    if is_int4_quantized(model) and captured(_DYNAMO_INT4_NODE_PREFIX):
         onnx_exporters.append(INT4QuantExporter)
     if is_fp4_quantized(model):
         onnx_exporters.append(NVFP4QuantExporter)
-    if is_mxfp8_quantized(model):
+    if is_mxfp8_quantized(model) and captured(_DYNAMO_MXFP8_NODE_PREFIX):
         onnx_exporters.append(MXFP8QuantExporter)
     if is_fp8_quantized(model, dynamo_export=dynamo_export):
         onnx_exporters.append(_DynamoFP8QuantExporter if dynamo_export else FP8QuantExporter)

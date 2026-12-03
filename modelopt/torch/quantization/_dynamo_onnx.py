@@ -250,24 +250,22 @@ def _validate_dynamo_quantization(model: nn.Module):
                 assert quantizer is not None
                 block_quantizers[id(quantizer)] = (quantizer, f"{module_name}.{suffix}")
 
-    # Output and standalone INT8 quantizers emit Q/DQ too. Preflight cannot check a runtime range,
-    # so reject one under Half Q/DQ, whose scale can underflow where eager keeps FP32.
+    # Output and standalone INT8 quantizers emit Q/DQ too. Preflight cannot check a runtime range
+    # for the FP16 underflow that eager zeroes, so these need a calibrated or constant range.
     for name, module in model.named_modules():
         if not (
             isinstance(module, TensorQuantizer)
             and id(module) not in slot_quantizers
             and module.is_enabled
             and module._num_bits == 8
-            and not module.block_sizes
         ):
             continue
         if getattr(module, "_amax", None) is not None:
             _check_int8_scale_underflow(module, name, None)
-        elif module.trt_high_precision_dtype == "Half" and not module._use_constant_amax:
+        elif not module._use_constant_amax:
             raise ValueError(
-                f"Quantizer '{name}' computes its INT8 range at runtime, which can underflow its "
-                "FP16 scale where eager keeps FP32. Give it a calibrated static range, use Float "
-                "Q/DQ precision, or disable it."
+                f"Quantizer '{name}' computes its INT8 range at runtime, which Dynamo ONNX export "
+                "cannot check for FP16 underflow. Calibrate a static range for it or disable it."
             )
 
     if len(formats) > 1 and formats != {"fp8", "nvfp4"}:

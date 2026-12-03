@@ -384,13 +384,18 @@ def test_int8_fp16_bias_preserves_source_dtype(tmp_path):
             True,
             id="half-qdq-subnormal-output",
         ),
-        # A runtime range cannot be checked before capture and may underflow the Half scale.
+        # Eager zeroes a runtime range at or below 2**-24, which preflight cannot check.
         pytest.param(
-            torch.float16, "Half", "fp32", 1.0, "runtime-output", True, id="half-qdq-runtime-output"
+            torch.float32, "Float", "fp32", 1.0, "runtime-output", True, id="runtime-output"
         ),
-        # Float Q/DQ keeps a runtime scale in FP32 like eager.
         pytest.param(
-            torch.float32, "Float", "fp32", 1.0, "runtime-output", False, id="runtime-output"
+            torch.float32,
+            "Float",
+            "fp32",
+            1.0,
+            "block-runtime-output",
+            True,
+            id="block-runtime-output",
         ),
         # FP16 weights must keep FP32 scales, so inputs above the range still clip at 1e-6.
         pytest.param(torch.float32, "Float", "fp16", 1e-6, None, False, id="fp16-weights"),
@@ -414,6 +419,8 @@ def test_helper_int8_scale_underflow_matches_eager_or_rejects(
         model.output_quantizer.amax = 4e-6
     elif after_calibration == "runtime-output":
         model.output_quantizer.set_from_attribute_config({"enable": True, "type": "dynamic"})
+    elif after_calibration == "block-runtime-output":
+        model.output_quantizer.set_from_attribute_config({"enable": True, "block_sizes": {-1: 16}})
     for quantizer in (model.input_quantizer, model.weight_quantizer, model.output_quantizer):
         quantizer.trt_high_precision_dtype = qdq_precision
 
@@ -712,18 +719,21 @@ def test_helper_exports_fp8_autoquant(tmp_path, opset):
     assert len(fp8_weights) == 2
 
 
-class _SqrtToFloat(nn.Module):
+class _OptionalLinearSqrtToFloat(nn.Module):
+    def __init__(self, dtype=torch.float16):
+        super().__init__()
+        self.linear = nn.Linear(256, 64, bias=False, dtype=dtype)
+        self.use_linear = True
+
     def forward(self, inputs):
+        if self.use_linear:
+            inputs = self.linear(inputs)
         return inputs.abs().sqrt().float()
 
 
 def test_helper_exports_fp16_int4_awq_at_opset23(tmp_path):
     inputs = (torch.randn(2, 256, dtype=torch.float16),)
-    model = _quantize(
-        nn.Sequential(nn.Linear(256, 64, bias=False, dtype=torch.float16), _SqrtToFloat()).eval(),
-        inputs,
-        mtq.INT4_AWQ_CFG,
-    )
+    model = _quantize(_OptionalLinearSqrtToFloat().eval(), inputs, mtq.INT4_AWQ_CFG)
 
     exported = _helper_export(model, inputs, 23, tmp_path)
     # The cast from the FP16 Sqrt to the FP32 output must survive INT4 packing.
@@ -744,6 +754,24 @@ def test_helper_exports_fp16_int4_awq_at_opset23(tmp_path):
         [64, 2],
     )
     assert (_attribute(dq, "axis"), _attribute(dq, "block_size")) == (1, 128)
+
+
+@pytest.mark.parametrize(
+    ("config", "dtype"),
+    [(mtq.INT4_AWQ_CFG, torch.float16), (mtq.MXFP8_DEFAULT_CFG, torch.float32)],
+    ids=["int4", "mxfp8"],
+)
+def test_helper_skips_packer_when_capture_bypasses_quantized_linear(
+    tmp_path, block_quant_export_only, config, dtype
+):
+    inputs = (torch.randn(2, 256, dtype=dtype),)
+    model = _quantize(_OptionalLinearSqrtToFloat(dtype).eval(), inputs, config)
+    model.use_linear = False
+
+    # Dynamo specializes the Linear away, so a packer would treat the graph as legacy and rewrite
+    # the Sqrt output's casts; the full checker in the helper catches that.
+    exported = _helper_export(model, inputs, 23, tmp_path)
+    assert [node.op_type for node in exported.graph.node if node.op_type == "Sqrt"] == ["Sqrt"]
 
 
 @pytest.mark.parametrize("weights_dtype", ["fp32", "bf16"])
