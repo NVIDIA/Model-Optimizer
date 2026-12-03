@@ -1547,6 +1547,25 @@ def test_export_format_scan_follows_packing(experts, mixed):
     assert not hasattr(grouped, "weight")
 
 
+@pytest.mark.parametrize(("axis", "per_channel"), [((0,), True), ((), False)])
+def test_qkv_per_channel_scales_are_found_by_layout(axis, per_channel):
+    """Both FP8 axes resolve to plain "fp8"; only (0,) has the per-channel scales QKV can't split."""
+    linear_qkv = torch.nn.Linear(128, 128, bias=False)
+    linear_qkv.weight_quantizer = TensorQuantizer(
+        QuantizerAttributeConfig(num_bits=(4, 3), axis=axis)
+    )
+    exporter = object.__new__(GPTModelExporter)
+    exporter.rules = {}
+    exporter.model = torch.nn.Module()
+    exporter.model.decoder = torch.nn.ModuleDict(
+        {"self_attention": torch.nn.ModuleDict({"linear_qkv": linear_qkv})}
+    )
+
+    formats, unpackable = exporter._local_quantization_formats()
+    assert formats == ["fp8"]
+    assert bool(unpackable) == per_channel
+
+
 def test_qkv_slicing_records_hf_excludes_for_unquantized_fused_qkv():
     """Unquantized fused MCore linear_qkv should become HF q/k/v excludes."""
     exporter = object.__new__(GPTModelExporter)

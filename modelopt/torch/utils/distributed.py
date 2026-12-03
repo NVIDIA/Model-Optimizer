@@ -258,10 +258,10 @@ def allgather(obj: Any, group=None) -> list[Any]:
     if size(group) == 1:
         return [obj]
 
-    # CPU tensors where the group's backend takes them (e.g. "gloo", "cpu:gloo,cuda:nccl"), else
-    # CUDA ones (e.g. "nccl", "cuda:nccl").
-    group_backend = str(torch.distributed.get_backend(group))
-    device = "cpu" if "gloo" in group_backend or "mpi" in group_backend else "cuda"
+    # CPU tensors where the group has a CPU backend (e.g. "cpu:gloo", "cpu:gloo,cuda:nccl"), else
+    # CUDA ones ("cuda:nccl"). The configuration, not get_backend(): that is "undefined" for a
+    # group initialized without a backend.
+    device = "cpu" if "cpu:" in torch.distributed.get_backend_config(group) else "cuda"
 
     # serialize
     tensor = _serialize(obj).to(device)

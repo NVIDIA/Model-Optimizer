@@ -1620,11 +1620,12 @@ class GPTModelExporter:
                         quantizer, "block_sizes", None
                     ):
                         unpackable.append(f"{fmt!r} {proj} weights with block scales")
-                    # Per-channel by layout too: an FP8 axis=(0,) weight resolves to plain "fp8".
+                    # Per-channel by layout too: FP8 axis=(0,) resolves to plain "fp8" (axis=() is
+                    # per-tensor).
                     elif proj == "linear_qkv" and (
                         fmt in (QUANTIZATION_INT8_WO, QUANTIZATION_INT8_SQ, QUANTIZATION_FP8_PC_PT)
                         or (
-                            getattr(quantizer, "axis", None) is not None
+                            getattr(quantizer, "axis", None) not in (None, ())
                             and not getattr(quantizer, "block_sizes", None)
                         )
                     ):
