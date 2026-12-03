@@ -1547,12 +1547,23 @@ def test_export_format_scan_follows_packing(experts, mixed):
     assert not hasattr(grouped, "weight")
 
 
-@pytest.mark.parametrize(("axis", "per_channel"), [((0,), True), ((), False)])
-def test_qkv_per_channel_scales_are_found_by_layout(axis, per_channel):
-    """Both FP8 axes resolve to plain "fp8"; only (0,) has the per-channel scales QKV can't split."""
-    linear_qkv = torch.nn.Linear(128, 128, bias=False)
-    linear_qkv.weight_quantizer = TensorQuantizer(
-        QuantizerAttributeConfig(num_bits=(4, 3), axis=axis)
+@pytest.mark.parametrize(
+    ("cfg", "amax", "per_channel"),
+    [
+        ({"axis": (0,)}, torch.ones(24, 1), True),  # calibrated per-channel
+        ({"axis": ()}, torch.tensor(1.0), False),  # per-tensor
+        ({"axis": (0,), "constant_amax": 2.0}, None, False),  # one fixed scalar scale
+    ],
+)
+def test_qkv_per_channel_scales_are_found_by_the_scale_layout(cfg, amax, per_channel):
+    """All three FP8 layouts resolve to plain "fp8"; only per-channel scales can't be split."""
+    linear_qkv = torch.nn.Linear(8, 24, bias=False)
+    linear_qkv.weight_quantizer = TensorQuantizer(QuantizerAttributeConfig(num_bits=(4, 3), **cfg))
+    if amax is not None:
+        linear_qkv.weight_quantizer.amax = amax
+    # Two query groups of (2 query + key + value) heads of size 2 each: 24 output rows.
+    linear_qkv.config = SimpleNamespace(
+        hidden_size=8, num_query_groups=2, num_attention_heads=4, kv_channels=2
     )
     exporter = object.__new__(GPTModelExporter)
     exporter.rules = {}
@@ -1564,6 +1575,15 @@ def test_qkv_per_channel_scales_are_found_by_layout(axis, per_channel):
     formats, unpackable = exporter._local_quantization_formats()
     assert formats == ["fp8"]
     assert bool(unpackable) == per_channel
+    if not per_channel:  # and packing splits the accepted layouts
+        exporter.dtype = torch.bfloat16
+        exporter._state_dict = {}
+        exporter.exclude_modules = []
+        exporter.layer_config_dict = {}
+        exporter._qkv_slicing(linear_qkv, "model.layers.0.self_attn.")
+        for proj in ("q_proj", "k_proj", "v_proj"):
+            weight = exporter._state_dict[f"model.layers.0.self_attn.{proj}.weight"]
+            assert weight.dtype == torch.float8_e4m3fn
 
 
 def test_qkv_slicing_records_hf_excludes_for_unquantized_fused_qkv():
