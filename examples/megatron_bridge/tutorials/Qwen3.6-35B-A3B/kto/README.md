@@ -16,7 +16,7 @@
 - [KTO method](#kto-method)
 - [Experiments and results](#experiments-and-results)
 - [Ablations](ABLATIONS.md)
-  - [Cascade-KTO significantly reduces IFBench and MMLU-Pro cap hits](ablations/kto_cascade_ablation.md)
+  - [Cascade-KTO significantly reduces IFBench and MMMU-Pro cap hits](ablations/kto_cascade_ablation.md)
 - [Conclusions and Future work](#conclusions-and-future-work)
 
 ## Introduction
