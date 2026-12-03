@@ -2552,6 +2552,12 @@ def export_mcore_gpt_to_hf(
             if torch.distributed.get_rank() == 0:
                 copy_non_model_files(hf_path, export_dir)
 
+        Megatron-Bridge writes the model as it is in memory, so ``model_chunks`` must hold the
+        whole loaded model. For a VLM checkpoint that holds only the language model, load the HF
+        weights first (``bridge.load_hf_weights(model_chunks, hf_path)``) and the checkpoint over
+        them, as the example does; unlike this function, Megatron-Bridge doesn't copy the vision
+        tower from ``source_path``.
+
         Megatron-Bridge doesn't export these yet:
 
         * GGML / IQ formats;
