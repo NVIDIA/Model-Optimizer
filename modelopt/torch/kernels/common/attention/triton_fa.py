@@ -307,7 +307,7 @@ def _attn_fwd(
     DENSE_SINK_TOKENS: tl.constexpr = 0,  # Leading KV tokens kept dense (attention sinks)
     DENSE_RECENT_TOKENS: tl.constexpr = 64,  # Recent KV tokens kept dense (BLOCK_N-independent)
     APPLY_SKIP_SOFTMAX: tl.constexpr = False,  # Skip KV tiles with negligible scores
-    SKIP_THRESHOLD_LOG2: tl.constexpr = 0.0,  # log2(lambda) in the kernel's scaled log2 score space
+    skip_threshold_log2=0.0,  # log2(lambda), runtime scalar so per-call thresholds reuse one binary
     P_QDQ: tl.constexpr = 0,  # Fake quant-dequant of softmax P: 0=off, 1=FP8 E4M3, 2=NVFP4
     p_qdq_scale=1.0,  # Per-tensor scale for softmax qdq (runtime scalar; amax/448 or amax/(6*448))
     V_QDQ: tl.constexpr = 0,  # Fake quant-dequant of V: 0=off, 2=NVFP4
@@ -441,7 +441,7 @@ def _attn_fwd(
                 row_max,
                 q_pos,
                 seq_len_q,
-                SKIP_THRESHOLD_LOG2,
+                skip_threshold_log2,
                 Sparsity_total,
                 Sparsity_skipped,
                 MEASURE_SPARSITY,
@@ -630,7 +630,7 @@ def _attn_bwd_dq(
     DENSE_SINK_TOKENS: tl.constexpr = 0,
     DENSE_RECENT_TOKENS: tl.constexpr = 64,
     APPLY_SKIP_SOFTMAX: tl.constexpr = False,
-    SKIP_THRESHOLD_LOG2: tl.constexpr = 0.0,
+    skip_threshold_log2=0.0,
 ):
     """Phase 3 of backward: compute dQ for one Q tile, looping over KV tiles.
 
@@ -728,7 +728,7 @@ def _attn_bwd_dq(
         # max, so this conservatively zeros out at least what forward skipped.
         if APPLY_SKIP_SOFTMAX:
             tile_row_max = tl.max(scores, 1)
-            can_skip = tile_row_max < (lse + SKIP_THRESHOLD_LOG2)
+            can_skip = tile_row_max < (lse + skip_threshold_log2)
             p = tl.where(can_skip[:, None], 0.0, p)
 
         # dP = dO @ V^T, dS = P * (dP - delta), dQ += dS @ K
@@ -783,7 +783,7 @@ def _attn_bwd_dkdv(
     DENSE_SINK_TOKENS: tl.constexpr = 0,
     DENSE_RECENT_TOKENS: tl.constexpr = 64,
     APPLY_SKIP_SOFTMAX: tl.constexpr = False,
-    SKIP_THRESHOLD_LOG2: tl.constexpr = 0.0,
+    skip_threshold_log2=0.0,
 ):
     """Phase 2 of backward: compute dK, dV for one KV tile.
 
@@ -884,7 +884,7 @@ def _attn_bwd_dkdv(
             # max, so this conservatively zeros out at least what forward skipped.
             if APPLY_SKIP_SOFTMAX:
                 tile_row_max = tl.max(scores, 1)
-                can_skip = tile_row_max < (lse + SKIP_THRESHOLD_LOG2)
+                can_skip = tile_row_max < (lse + skip_threshold_log2)
                 p = tl.where(can_skip[:, None], 0.0, p)
 
             # dV += P^T @ dO
@@ -1041,7 +1041,7 @@ class _Attention(torch.autograd.Function):
             "DENSE_SINK_TOKENS": dense_sink_tokens,
             "DENSE_RECENT_TOKENS": dense_recent_tokens,
             "APPLY_SKIP_SOFTMAX": apply_skip,
-            "SKIP_THRESHOLD_LOG2": skip_threshold_log2,
+            "skip_threshold_log2": skip_threshold_log2,
             "P_QDQ": p_qdq_mode,
             "p_qdq_scale": p_qdq_scale,
             "V_QDQ": v_qdq_mode,
@@ -1229,7 +1229,7 @@ class _Attention(torch.autograd.Function):
                 DENSE_SINK_TOKENS=ctx.dense_sink_tokens,
                 DENSE_RECENT_TOKENS=ctx.dense_recent_tokens,
                 APPLY_SKIP_SOFTMAX=ctx.apply_skip,
-                SKIP_THRESHOLD_LOG2=ctx.skip_threshold_log2,
+                skip_threshold_log2=ctx.skip_threshold_log2,
                 num_warps=num_warps,
                 num_stages=1,
             )
@@ -1255,7 +1255,7 @@ class _Attention(torch.autograd.Function):
                 DENSE_SINK_TOKENS=ctx.dense_sink_tokens,
                 DENSE_RECENT_TOKENS=ctx.dense_recent_tokens,
                 APPLY_SKIP_SOFTMAX=ctx.apply_skip,
-                SKIP_THRESHOLD_LOG2=ctx.skip_threshold_log2,
+                skip_threshold_log2=ctx.skip_threshold_log2,
                 num_warps=num_warps,
                 num_stages=1,
             )
