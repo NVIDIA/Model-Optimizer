@@ -37,6 +37,10 @@ from modelopt.torch.export.quantized_weight_export import (
     split_quantized_weight_export_state,
 )
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
+from modelopt.torch.quantization.model_calib import (
+    disable_pre_quant_scale_and_resmooth,
+    max_calibrate,
+)
 from modelopt.torch.quantization.nn import (
     GroupedQuantizer,
     NVFP4StaticQuantizer,
@@ -468,6 +472,39 @@ def test_export_allows_disabled_input_quantizer_that_rotates_back():
     )
 
     assert get_quantized_weight_export_spec(module).quantization_format == "w4a16_mxfp4"
+
+
+@pytest.mark.parametrize("quantization_format", ["fp8_pc_pt", "fp8_pb_wo"])
+def test_export_rejects_pre_quant_scale(quantization_format):
+    """FP8 formats don't otherwise check pre_quant_scale, with or without input quantization."""
+    module = _capture_linear(quantization_format)
+    module.input_quantizer.pre_quant_scale = torch.full((256,), 2.0)
+
+    with pytest.raises(NotImplementedError, match="pre_quant_scale"):
+        get_quantized_weight_export_spec(module)
+
+
+def test_resmoothed_fp8_exports_as_if_never_smoothed():
+    """Resmoothing keeps a disabled pre_quant_scale, which an FP8 export may ignore."""
+    cfg = copy.deepcopy(mtq.FP8_2D_BLOCKWISE_WEIGHT_ONLY_CFG)
+    reference = mtq.quantize(nn.Linear(256, 128, bias=False), cfg)
+    module = mtq.quantize(nn.Linear(256, 128, bias=False), cfg)
+    with torch.no_grad():
+        module.weight.copy_(reference.weight / 2)  # what AWQ folds in for a scale of 2
+    module.input_quantizer.pre_quant_scale = torch.full((256,), 2.0)
+    disable_pre_quant_scale_and_resmooth(module)
+    max_calibrate(reference, lambda m: m.weight_quantizer(m.weight))
+
+    assert get_quantized_weight_export_spec(module) == get_quantized_weight_export_spec(reference)
+    exported = export_quantized_weight_tensors(
+        module.weight, capture_quantized_weight_export_state(module), torch.bfloat16
+    )
+    expected = export_quantized_weight_tensors(
+        reference.weight, capture_quantized_weight_export_state(reference), torch.bfloat16
+    )
+    assert exported.keys() == expected.keys()
+    for name, tensor in expected.items():
+        assert torch.equal(exported[name], tensor), name
 
 
 def test_export_rejects_sequential_input_quantizers():

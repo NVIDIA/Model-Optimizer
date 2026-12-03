@@ -22,6 +22,7 @@ import weakref
 from collections import namedtuple
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
+from functools import cache
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
@@ -1049,21 +1050,49 @@ def requires_weight_materialization(module, root_model, names: "ModuleNames | No
     hook = getattr(module, "_hf_hook", None)
     if hook is None:
         return False
-    from ..plugins.accelerate import _get_offload_hook
-
-    return _get_offload_hook(hook) is not None
+    return _get_accelerate_offload_hook(hook) is not None
 
 
-def has_accelerate_offload(module: nn.Module) -> bool:
-    """Return True if any module in ``module`` has a CPU- or disk-offload accelerate hook."""
+@cache
+def _accelerate_hook_types():
+    # Keep Accelerate optional without repeating imports for every offloaded owner.
+    from accelerate.hooks import AlignDevicesHook, SequentialHook
+
+    return AlignDevicesHook, SequentialHook
+
+
+def _iter_accelerate_offload_hooks(hook, *, include_suspended=False):
+    if hook is None:
+        return
+    align_cls, sequential_cls = _accelerate_hook_types()
+
+    if (
+        isinstance(hook, align_cls)
+        and (hook.offload or (include_suspended and hasattr(hook, "original_devices")))
+        and hook.weights_map is not None
+    ):
+        yield hook
+    elif isinstance(hook, sequential_cls):
+        for h in hook.hooks:
+            yield from _iter_accelerate_offload_hooks(h, include_suspended=include_suspended)
+
+
+def _get_accelerate_offload_hook(hook, *, include_suspended=False):
+    return next(_iter_accelerate_offload_hooks(hook, include_suspended=include_suspended), None)
+
+
+def has_accelerate_offload(module: nn.Module, *, include_suspended: bool = False) -> bool:
+    """Detect offload owners, optionally including hooks suspended by an outer window."""
     try:
-        from ..plugins.accelerate import _get_offload_hook
+        return any(
+            _get_accelerate_offload_hook(
+                getattr(child, "_hf_hook", None), include_suspended=include_suspended
+            )
+            is not None
+            for child in module.modules()
+        )
     except ImportError:
         return False
-
-    return any(
-        _get_offload_hook(getattr(m, "_hf_hook", None)) is not None for m in module.modules()
-    )
 
 
 @contextmanager

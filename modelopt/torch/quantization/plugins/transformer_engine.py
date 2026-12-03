@@ -110,6 +110,35 @@ class _QuantTELinear(_ParallelLinear):
     _quantized_linear_fn = te_quantized_linear_fn
 
 
+def _per_channel_amax_shape(quantizer: TensorQuantizer, weight: torch.Tensor) -> torch.Size | None:
+    """The shape ``quantizer``'s per-channel amax takes for ``weight``, None if its own already fits.
+
+    Judged by the buffer's own layout (its channel dims, of size > 1), as the kernels broadcast it,
+    not by the configured axis. A one-entry amax (e.g. a constant_amax pin) fits every weight.
+    """
+    amax = getattr(quantizer, "_amax", None)
+    if amax is None or quantizer.block_sizes or amax.numel() == 1 or amax.dim() != weight.dim():
+        return None
+    if all(a in (1, w) for a, w in zip(amax.shape, weight.shape)):
+        return None
+    return torch.Size(1 if a == 1 else w for a, w in zip(amax.shape, weight.shape))
+
+
+def _per_channel_amax_misfits(quantizer: torch.nn.Module, weight: torch.Tensor) -> list:
+    """``quantizer``'s leaves whose per-channel amax doesn't fit the channels of ``weight``."""
+    # A quantizer that doesn't quantize with its amax (disabled, quantization off, or
+    # use_constant_amax) keeps the shape it was saved with.
+    return [
+        leaf
+        for leaf in quantizer.modules()
+        if isinstance(leaf, TensorQuantizer)
+        and leaf.is_enabled
+        and leaf._if_quant
+        and not leaf._use_constant_amax
+        and _per_channel_amax_shape(leaf, weight) is not None
+    ]
+
+
 # Register the public te.pytorch.GroupedLinear class
 @QuantModuleRegistry.register({te_grouped_linear.GroupedLinear: "te_GroupedLinear"})
 class _QuantTEGroupedLinear(_ParallelLinear):
@@ -192,14 +221,23 @@ class _QuantTEGroupedLinear(_ParallelLinear):
             weight_i = getattr(self, f"weight{i}", None)
             if weight_i is None:
                 continue
-            if weight_i.device.type != "cuda":
-                continue  # export loads weights on CPU; the fp4 dry-run needs CUDA — keep loaded amax
             wq_i = self.weight_quantizer[i]
-            q = wq_i[0] if isinstance(wq_i, SequentialQuantizer) else wq_i
-            if not hasattr(q, "_amax") or q._amax is None:
-                continue
             if any(pin_names(leaf) for leaf in wq_i.modules() if isinstance(leaf, TensorQuantizer)):
                 # GGML pins hold no codes to dry-run until the weights load.
+                continue
+            # A per-channel amax restored at another TP size, which the per-channel kernels would
+            # index past its end (a device-side assert). In a sharded restore its values load with
+            # the weights, so it takes this weight's shape only, without reading the (maybe not yet
+            # loaded) weight. Another restore loads the buffers as saved.
+            misfits = []
+            if getattr(self, "_modelopt_resharding_restore", False):
+                misfits = _per_channel_amax_misfits(wq_i, weight_i)
+            for leaf in misfits:
+                leaf._amax = leaf._amax.new_empty(_per_channel_amax_shape(leaf, weight_i))
+            if misfits or weight_i.device.type != "cuda":
+                continue  # export loads weights on CPU; the fp4 dry-run needs CUDA — keep loaded amax
+            q = wq_i[0] if isinstance(wq_i, SequentialQuantizer) else wq_i
+            if not hasattr(q, "_amax") or q._amax is None:
                 continue
             prev_fake = getattr(q, "_fake_quant", True)
             q._fake_quant = True

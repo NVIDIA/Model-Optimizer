@@ -14,12 +14,14 @@
 # limitations under the License.
 import copy
 import json
+from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 import torch
+from _test_utils.torch.distributed.utils import bounded_collectives
 from _test_utils.torch.export.utils import SmallQKVModel, ToyModel
 from _test_utils.torch.misc import minimum_sm
 from _test_utils.torch.quantization.tied_modules import (
@@ -37,6 +39,7 @@ from modelopt.torch.export.model_utils import TiedWeightMap
 from modelopt.torch.export.unified_export_hf import (
     _export_quantized_weight,
     _export_transformers_checkpoint,
+    export_hf_checkpoint,
     requantize_resmooth_fused_llm_layers,
 )
 from modelopt.torch.export.unified_export_hf_streaming import _export_fsdp2_checkpoint_streaming
@@ -47,6 +50,7 @@ from modelopt.torch.quantization.utils import (
     module_name_maps,
     patch_fsdp_mp_dtypes,
 )
+from modelopt.torch.utils.distributed import DistributionPlan, set_distribution_plan
 
 
 def _update_weight_test(rank, size):
@@ -503,4 +507,81 @@ def test_fsdp2_streaming_export_matches_reference(dist_workers, tmp_path, quant_
             export_dir=str(tmp_path),
             quant_config=quant_config,
         )
+    )
+
+
+def _one_rank_has_suspended_fsdp_offload_job(rank, size, tmp_dir, direct, writer, wrapped):
+    # Accelerate is optional; this worker is only launched after the guarded parent test.
+    from accelerate import cpu_offload
+
+    from modelopt.torch.export import export_hf_vllm_fq_checkpoint
+
+    model = get_tiny_llama(dtype=torch.float32).cuda().eval()
+    if wrapped:
+        fully_shard(model.model.layers[0])
+    set_distribution_plan(model, DistributionPlan(size, dense="fsdp"))
+    if not direct or rank == 0:
+        cpu_offload(
+            model.model.layers[1],
+            execution_device=torch.device("cuda", torch.cuda.current_device()),
+        )
+    with ExitStack() as stack:
+        if rank == 0:
+            stack.enter_context(
+                enable_weight_access_and_writeback(
+                    model.model.layers[1].mlp.down_proj, model, writeback=False
+                )
+            )
+        parameters = tuple(model.parameters())
+        refused = False
+        with bounded_collectives(5):
+            try:
+                if writer == "vllm":
+                    export_hf_vllm_fq_checkpoint(model, export_dir=tmp_dir)
+                elif direct:
+                    _export_transformers_checkpoint(model, dtype=torch.float32)
+                else:
+                    export_hf_checkpoint(model, export_dir=tmp_dir)
+            except NotImplementedError as error:
+                refused = "weight-access window" in str(error)
+        assert refused
+        assert all(
+            actual is original
+            for actual, original in zip(model.parameters(), parameters, strict=True)
+        )
+        assert not tmp_dir.exists()
+    # Closing a window restores the offload flag; public dispatch must still agree across ranks.
+    parameters = tuple(model.parameters())
+    refused = False
+    with bounded_collectives(5):
+        try:
+            if writer == "vllm":
+                export_hf_vllm_fq_checkpoint(model, export_dir=tmp_dir)
+            else:
+                export_hf_checkpoint(model, export_dir=tmp_dir)
+        except NotImplementedError:
+            refused = True
+    assert refused
+    assert all(
+        actual is original for actual, original in zip(model.parameters(), parameters, strict=True)
+    )
+    assert not tmp_dir.exists()
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("writer", ["hf", "vllm"])
+@pytest.mark.parametrize("direct", [False, True])
+def test_fsdp_export_refuses_one_ranks_suspended_offload_before_mutation(
+    need_2_gpus, dist_workers, tmp_path, direct, writer, wrapped, monkeypatch
+):
+    pytest.importorskip("accelerate")
+    pytest.importorskip("transformers")
+    monkeypatch.setattr(dist_workers, "job_timeout", 45)
+    monkeypatch.setattr(dist_workers, "failure_grace", 2)
+    dist_workers.run(
+        _one_rank_has_suspended_fsdp_offload_job,
+        tmp_dir=tmp_path / "export",
+        direct=direct,
+        writer=writer,
+        wrapped=wrapped,
     )

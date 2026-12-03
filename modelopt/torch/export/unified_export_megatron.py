@@ -40,6 +40,7 @@ from modelopt.torch.quantization.nn.modules.tensor_quantizer import (
     GroupedQuantizer,
     TensorQuantizer,
 )
+from modelopt.torch.quantization.utils import representative_weight_quantizer
 from modelopt.torch.utils import import_plugin, warn_rank_0
 from modelopt.torch.utils.distributed import gather_state_dicts
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
@@ -124,6 +125,13 @@ __all__ = [
     "import_mcore_gpt_from_hf",
 ]
 
+# TODO: OMNIML-5980 - decide whether to export pre_quant_scale from Megatron; until then refuse it.
+_PRE_QUANT_SCALE_UNSUPPORTED = (
+    "AWQ / SmoothQuant (pre_quant_scale) export from Megatron is not supported. Quantize and "
+    "export the Hugging Face model instead (examples/hf_ptq/hf_ptq.py or "
+    "modelopt.torch.export.export_hf_checkpoint)."
+)
+
 
 class GPTModelExporter:
     """Megatron Core GPTModel Exporter.
@@ -142,8 +150,8 @@ class GPTModelExporter:
             are copied into the export from a local directory only; for a model ID they are
             skipped with a warning. Get a local copy first with
             `modelopt.torch.export.ensure_local_checkpoint` to include them.
-        export_extra_modules: If True, export extra modules like medusa_heads or
-            eagle_module. Otherwise, only export the base model.
+        export_extra_modules: If True, export extra modules like eagle_module. Otherwise,
+            only export the base model.
         dtype: The weights data type to export the unquantized layers.
         trust_remote_code: Whether to trust remote code in the HuggingFace pretrained model.
         moe_router_dtype: Storage dtype override for the exported MoE router weight, "fp32",
@@ -300,6 +308,8 @@ class GPTModelExporter:
         save_directory: str | os.PathLike,
     ):
         """Save a EAGLE or Medusa checkpoints which can be deployed by vLLM and TensorRT-LLM."""
+        if self._any_rank(self._has_pre_quant_scale(self._export_roots(draft=True))):
+            raise NotImplementedError(_PRE_QUANT_SCALE_UNSUPPORTED)
         # We use the last PP rank to write the config because
         # medusa_heads and eagle_module only exist in the last stage.
         pp_rank = get_pipeline_model_parallel_rank()
@@ -379,6 +389,9 @@ class GPTModelExporter:
                 "Exporting quantized MTP e_proj / h_proj is not supported; "
                 "disable quantization of the MTP layer (e.g. '*mtp*')."
             )
+        # Pipeline stages hold different layers, so agree before any rank raises.
+        if self._any_rank(self._has_pre_quant_scale(self._export_roots(draft=False))):
+            raise NotImplementedError(_PRE_QUANT_SCALE_UNSUPPORTED)
         # One layer-shard writer per pipeline stage: other TP / DP / EP ranks hold the same layers
         # (EP>1 ranks hold no gathered experts at all), and writing them too would race on the same
         # files. Unlike is_writer_rank (one global writer of save_directory metadata), this has no
@@ -621,25 +634,62 @@ class GPTModelExporter:
     @property
     def state_dict(self):
         """Return the real quantized state_dict of the base model."""
+        self._check_export_mode(draft=False)
         if len(self._state_dict) == 0:
             self._get_state_dict()
         return self._state_dict
 
     @property
     def layer_state_dicts(self):
+        self._check_export_mode(draft=False)
         if len(self._layer_state_dicts) == 0:
             self._get_state_dict()
         return self._layer_state_dicts
 
     @property
     def extra_state_dict(self):
+        self._check_export_mode(draft=True)
         if len(self._state_dict) == 0:
+            # Before caching anything. Drafts sit on the last stage and gather nothing.
+            if self._has_pre_quant_scale(self._export_roots(draft=True)):
+                raise NotImplementedError(_PRE_QUANT_SCALE_UNSUPPORTED)
             self._get_medusa_heads_state_dict()
             self._get_eagle_module_state_dict()
         return self._state_dict
 
+    def _check_export_mode(self, draft: bool):
+        """Refuse reading the other export than the one this exporter was built for.
+
+        ``export_extra_modules`` picks the rule book in ``__init__``, and both builds share the
+        caches, so the other build would use the wrong names and return the cached one.
+        """
+        if self.export_extra_modules != draft:
+            raise ValueError(
+                f"This exporter was built with export_extra_modules={self.export_extra_modules}; "
+                f"create one with export_extra_modules={draft} to read that export."
+            )
+
     def _get_state_dict(self):
         model = self.model
+
+        # Before caching anything, over what this build writes (the live MTP is exported by
+        # save_pretrained separately). Only grouped experts are gathered (over the EP group) here,
+        # so agree there; every other layout builds rank-locally. EP peers hold the same layers,
+        # so they take the same branch.
+        roots = self._export_roots(draft=False, mtp=False)
+        found = self._has_pre_quant_scale(roots)
+        if (
+            torch.distributed.is_initialized()
+            and get_expert_model_parallel_world_size() > 1
+            and any(hasattr(m, "num_gemms") for root in roots for m in root.modules())
+        ):
+            flag = torch.tensor([int(found)], device=torch.cuda.current_device())
+            torch.distributed.all_reduce(
+                flag, op=torch.distributed.ReduceOp.MAX, group=get_expert_model_parallel_group()
+            )
+            found = bool(flag.item())
+        if found:
+            raise NotImplementedError(_PRE_QUANT_SCALE_UNSUPPORTED)
 
         # Embedding. MCore also builds `embedding` on the MTP stage, so gating on hasattr
         # alone would emit a second, orphaned copy of the vocab embedding when PP > 1.
@@ -1343,11 +1393,54 @@ class GPTModelExporter:
         input_scale = get_activation_scaling_factor(module)
         if input_scale is not None:
             name_to_value["input_scale"] = input_scale
-            # TODO (chenhany): support AWQ with pre_quant_scale
-            if hasattr(module.input_quantizer, "_pre_quant_scale"):
-                raise ValueError("Detect pre_quant_scale! SmoothQuant/AWQ are not yet supported!")
 
         return name_to_value, qformat, block_size
+
+    def _drops_pre_quant_scale(self, module: torch.nn.Module) -> bool:
+        """Whether ``module`` holds a pre_quant_scale, which the export would drop.
+
+        AWQ / SmoothQuant fold its inverse into the weight, and a disabled input quantizer still
+        applies it, so even weight-only AWQ (W4A16) would export wrong weights. A scale disabled
+        by resmoothing only counts on FP4 layers, which format resolution reads as AWQ (a format
+        this exporter writes no quantization config for), and GGML ones, which it refuses. Read
+        from the weight quantizer directly: the format resolver raises on the GGML case, which
+        would skip the cross-rank agreement.
+        """
+
+        def retained_fp4_or_ggml(m):
+            weight_quantizer = representative_weight_quantizer(m)
+            return (
+                hasattr(getattr(m, "input_quantizer", None), "_pre_quant_scale")
+                and isinstance(weight_quantizer, TensorQuantizer)
+                and weight_quantizer.is_enabled
+                and (
+                    weight_quantizer.num_bits == (2, 1) or weight_quantizer.num_bits in GGML_FORMATS
+                )
+            )
+
+        # Every quantizer in the subtree, not just ``input_quantizer``: grouped and fused modules
+        # name theirs differently.
+        return any(
+            (isinstance(m, TensorQuantizer) and m.pre_quant_scale is not None)
+            or retained_fp4_or_ggml(m)
+            for m in module.modules()
+        )
+
+    def _export_roots(self, draft: bool, mtp: bool = True) -> list[torch.nn.Module]:
+        """This rank's top-level modules that an export writes.
+
+        ``draft`` selects the EAGLE / Medusa modules (``save_pretrained_extra_modules``) rather
+        than the base model (``save_pretrained``); neither export writes the other. ``mtp=False``
+        leaves out the live MTP, which only ``save_pretrained`` writes, not the lazy base build.
+        """
+        return [
+            module
+            for name, module in self.model.named_children()
+            if (name in ("eagle_module", "medusa_heads")) == draft and (mtp or name != "mtp")
+        ]
+
+    def _has_pre_quant_scale(self, roots: list[torch.nn.Module]) -> bool:
+        return any(self._drops_pre_quant_scale(module) for module in roots)
 
     def _any_rank_uses_iq_quantization(self) -> bool:
         """Whether any rank's local stage holds a GGML layer.
@@ -2433,12 +2526,68 @@ def export_mcore_gpt_to_hf(
             are copied into the export from a local directory only; for a model ID they are
             skipped with a warning. Get a local copy first with
             `modelopt.torch.export.ensure_local_checkpoint` to include them.
-        export_extra_modules: If True, export extra modules like medusa_heads or
-            eagle_module. Otherwise, only export the base model.
+        export_extra_modules: If True, export extra modules like eagle_module. Otherwise,
+            only export the base model.
         dtype: The weights data type to export the unquantized layers.
         export_dir: The target export path.
         clamp_kv_cache_scales: Whether to clamp FP8 KV cache scaling factors to at least 1.0.
+
+    .. deprecated:: 0.50.0
+        Planned for removal in 0.51.0. Where it supports the checkpoint, export with
+        Megatron-Bridge's ``AutoBridge.save_hf_pretrained_modelopt`` instead.
+        ``examples/megatron_bridge/export_quantized_megatron_to_hf.py`` does this and copies the
+        source's non-model files. It checks only what Megatron-Bridge can export: otherwise it
+        falls back to this function, which exports the checkpoint only within its own limits (see
+        below). ``save_hf_pretrained_modelopt`` needs a Megatron-Bridge newer than the one in
+        ``nemo:26.10``; ModelOpt tests it at the commit ``examples/megatron_bridge/README.md``
+        names. To call it directly, from the quantized model chunks and the local HF source
+        checkpoint:
+
+        .. code-block:: python
+
+            bridge = AutoBridge.from_hf_pretrained(hf_path)
+            bridge.save_hf_pretrained_modelopt(model_chunks, export_dir, source_path=hf_path)
+            # Megatron-Bridge saves only the config, tokenizer and remote code; carry over the
+            # source's other non-model files (chat templates, assets) as this function does.
+            if torch.distributed.get_rank() == 0:
+                copy_non_model_files(hf_path, export_dir)
+
+        Megatron-Bridge writes the model as it is in memory, so ``model_chunks`` must hold the
+        whole loaded model. For a VLM checkpoint that holds only the language model, load the HF
+        weights first (``bridge.load_hf_weights(model_chunks, hf_path)``) and the checkpoint over
+        them, as the example does; unlike this function, Megatron-Bridge doesn't copy the vision
+        tower from ``source_path``.
+
+        Megatron-Bridge doesn't export these yet:
+
+        * GGML / IQ formats;
+        * EAGLE modules (``export_extra_modules=True``);
+        * models whose Megatron-Bridge bridge post-processes the exported weights (e.g.
+          Nemotron 3.5 Super VL);
+        * KV-cache quantizers, with a Megatron-Bridge older than NVIDIA-NeMo/Megatron-Bridge#7057
+          (including the commit the README names).
+
+        This function covers them only for the architectures in its rule tables
+        (``modelopt/torch/export/plugins/mcore_*.py``) and at TP=1 (GGML / IQ formats also at
+        PP=1). A quantized base model also needs a weight format it records in the quantization
+        metadata; the separate EAGLE draft export doesn't. For example, it has no rules for
+        Gemma3-VL, and writes no quantization metadata when only KV-cache quantizers are enabled.
+
+        Neither path exports these:
+
+        * Medusa heads: Megatron-Bridge won't add them, and this function fails for a Medusa model
+          with ``export_extra_modules=True``.
+        * Uniform INT8 weight-only checkpoints: Megatron-Bridge can't pack INT8 weight-only
+          layers, and this function writes no quantization metadata for such a checkpoint.
     """
+    warnings.warn(
+        "export_mcore_gpt_to_hf is deprecated as of 0.50.0 and planned for removal in 0.51.0. "
+        "Where it supports the checkpoint, export with Megatron-Bridge's "
+        "AutoBridge.save_hf_pretrained_modelopt instead; see this function's docstring for what "
+        "it doesn't export (e.g. GGML / IQ formats, EAGLE and Medusa modules).",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     exporter = GPTModelExporter(
         model,
         pretrained_model_name_or_path,
