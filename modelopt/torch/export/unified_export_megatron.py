@@ -1612,7 +1612,7 @@ class GPTModelExporter:
                     if fmt == QUANTIZATION_NONE:
                         continue
                     if row_sliced and any(
-                        isinstance(dim, int) and dim not in (-1, 1) and size > 1
+                        isinstance(dim, int) and dim not in (-1, 1) and (size or 0) > 1
                         for dim, size in (getattr(quantizer, "block_sizes", None) or {}).items()
                     ):
                         unpackable.append(f"{fmt!r} {proj} weights with 2-D block scales")

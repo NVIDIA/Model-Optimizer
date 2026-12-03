@@ -1605,14 +1605,17 @@ class _Attention(torch.nn.Module):
         # Per-tensor, or one fixed scalar scale: accepted.
         ({"num_bits": (4, 3), "axis": ()}, "fp8", torch.float8_e4m3fn),
         ({"num_bits": (4, 3), "axis": (0,), "constant_amax": 2.0}, "fp8", torch.float8_e4m3fn),
-        # Static NVFP4 with one-row blocks splits by rows: accepted.
-        (
-            {
-                "num_bits": (2, 1),
-                "block_sizes": {-1: 16, -2: 1, "type": "static", "scale_bits": (4, 3)},
-            },
-            "w4a16_nvfp4",
-            torch.uint8,
+        # Static NVFP4 with one-row blocks (1 or no size along rows) splits by rows: accepted.
+        *(
+            (
+                {
+                    "num_bits": (2, 1),
+                    "block_sizes": {-1: 16, -2: rows, "type": "static", "scale_bits": (4, 3)},
+                },
+                "w4a16_nvfp4",
+                torch.uint8,
+            )
+            for rows in (1, None)
         ),
     ],
 )
