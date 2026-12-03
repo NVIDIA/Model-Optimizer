@@ -53,6 +53,7 @@ from transformers.core_model_loading import WeightConverter, WeightRenaming, ren
 
 import modelopt.torch.utils.distributed as dist
 from modelopt.torch.export.plugins.mcore_common import all_mcore_hf_export_mapping
+from modelopt.torch.models.hf import prefers_bundled_code
 from modelopt.torch.opt.plugins.mcore_dist_checkpointing import (
     _converted_alike,
     _forget_checkpoint_layout,
@@ -293,7 +294,10 @@ def weight_counterparts_from_bridge(
     """
     # AutoBridge has no public accessor for the architecture's mapping registry.
     registry = bridge._model_bridge.mapping_registry()
-    rename = _transformers_names(bridge)
+    hf_pretrained = bridge.hf_pretrained
+    rename = _transformers_names(
+        hf_pretrained if isinstance(hf_pretrained, PretrainedConfig) else hf_pretrained.config
+    )
     pipelined = (
         parallel_state.model_parallel_is_initialized()
         and parallel_state.get_pipeline_model_parallel_world_size() > 1
@@ -323,18 +327,24 @@ def weight_counterparts_from_bridge(
     return counterparts
 
 
-def _transformers_names(bridge: AutoBridge) -> Callable[[str], str]:
+def _transformers_names(config: PretrainedConfig) -> Callable[[str], str]:
     """Rename a checkpoint key to the parameter transformers loads it into, the name recipes see.
 
     Transformers can load a checkpoint into differently named parameters: it fuses the experts of
     most MoE models into one (``experts.gate_up_proj``) and renames NemotronH's ``backbone`` to
-    ``model``. This applies the renaming ``from_pretrained`` does, read off the architecture's
-    transformers class built on the meta device. An architecture transformers has no class for
-    (remote code) keeps the checkpoint's names.
+    ``model``. This applies the renaming ``from_pretrained`` does, read off the transformers class
+    built on the meta device. As in the transformers PTQ example, a checkpoint loads through its
+    own code (remote code), keeping its names, when transformers has no class for its architecture
+    or, with trust_remote_code, when the model's plugin prefers that code.
     """
-    hf_pretrained = bridge.hf_pretrained
-    config = hf_pretrained if isinstance(hf_pretrained, PretrainedConfig) else hf_pretrained.config
     model_class = getattr(transformers, (config.architectures or [""])[0], None)
+    if model_class is not None and type(config).__module__.startswith("transformers_modules"):
+        # trust_remote_code gave the checkpoint's own config, which can name what transformers'
+        # class reads differently (Nemotron-3-Super's block types); build it from transformers' own.
+        if prefers_bundled_code(config.model_type, config, config.name_or_path, {}):
+            model_class = None
+        else:
+            config = AutoConfig.from_pretrained(config.name_or_path)
     if model_class is None:
         return lambda key: key
     with torch.device("meta"):

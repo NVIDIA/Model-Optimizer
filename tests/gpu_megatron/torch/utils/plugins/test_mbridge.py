@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import copy
+import json
 import os
 import re
 from functools import partial
@@ -37,11 +38,13 @@ from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.spec_utils import ModuleSpec, get_submodules
+from transformers import AutoConfig
 
 import modelopt.torch.quantization as mtq
 from modelopt.torch.quantization.hf_to_megatron import quantizer_counterparts, unpaired_quantizers
 from modelopt.torch.quantization.nn import SequentialQuantizer, TensorQuantizer
 from modelopt.torch.utils.plugins.mbridge import (
+    _transformers_names,
     load_mbridge_model_from_hf,
     set_moe_expert_layout,
     weight_counterparts_from_bridge,
@@ -377,3 +380,37 @@ def test_every_quantizer_pairs_with_a_transformers_one(
     """
     source = create_model(tmp_path)
     dist_workers_size_1.run(partial(_test_quantizers_pair_with_transformers_ones, source, expected))
+
+
+_REMOTE_NEMOTRON_H_CONFIG = '''
+from transformers import PretrainedConfig
+
+
+class NemotronHConfig(PretrainedConfig):
+    """A checkpoint's own config, naming block types as Nemotron-3-Super's does."""
+
+    model_type = "nemotron_h"
+
+    def __init__(self, layers_block_type=(), **kwargs):
+        super().__init__(**kwargs)
+        legacy = {"linear_attention": "mamba", "full_attention": "attention"}
+        self.layers_block_type = [legacy.get(kind, kind) for kind in layers_block_type]
+        self.num_hidden_layers = len(self.layers_block_type)
+'''
+
+
+def test_remote_code_config_pairs_with_the_transformers_class_names(tmp_path):
+    """With trust_remote_code, a checkpoint pairs with the names of the transformers class it loads into.
+
+    The checkpoint's own config can name what that class reads differently, so the class is built
+    from transformers' parsing of the config.
+    """
+    source = create_tiny_nemotron_h_dir(tmp_path)
+    (source / "configuration_remote.py").write_text(_REMOTE_NEMOTRON_H_CONFIG)
+    config = json.loads((source / "config.json").read_text())
+    config["auto_map"] = {"AutoConfig": "configuration_remote.NemotronHConfig"}
+    (source / "config.json").write_text(json.dumps(config))
+    rename = _transformers_names(AutoConfig.from_pretrained(source, trust_remote_code=True))
+    assert rename("backbone.layers.1.mixer.experts.0.up_proj.weight") == (
+        "model.layers.1.mixer.experts.up_proj"
+    )
