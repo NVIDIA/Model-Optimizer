@@ -363,31 +363,33 @@ def test_int8_fp16_bias_preserves_source_dtype(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("case", "rejected"),
+    ("dtype", "qdq_precision", "weights_dtype", "calibration", "stale_weight", "rejected"),
     [
-        ("zero-weight-channel", False),
-        ("zero-activation", True),
-        ("stale-weight-channel", True),
-        ("fp16-half", False),
-        ("fp16-half-underflow", True),
+        pytest.param(torch.float32, "Float", "fp32", 1.0, False, False, id="zero-weight-channel"),
+        pytest.param(torch.float32, "Float", "fp32", 0.0, False, True, id="zero-activation"),
+        pytest.param(torch.float32, "Float", "fp32", 1.0, True, True, id="stale-weight-channel"),
+        pytest.param(torch.float16, "Half", "fp32", 1.0, False, False, id="half-qdq"),
+        # 1e-6 / 127 underflows an FP16 scale, while eager keeps the FP32 scale nonzero.
+        pytest.param(torch.float16, "Half", "fp32", 1e-6, False, True, id="half-qdq-underflow"),
+        # FP16 weights must keep FP32 scales, so inputs above the range still clip at 1e-6.
+        pytest.param(torch.float32, "Float", "fp16", 1e-6, False, False, id="fp16-weights"),
+        pytest.param(torch.float16, "Float", "fp16", 1e-6, False, False, id="fp16-source-weights"),
     ],
 )
-def test_helper_int8_zero_scale_matches_eager_or_rejects(request, tmp_path, case, rejected):
-    dtype = torch.float16 if case.startswith("fp16") else torch.float32
-    # 1e-6 / 127 underflows an FP16 scale, while eager keeps the FP32 scale nonzero.
-    inputs = (torch.full((2, 16), 1e-6 if case == "fp16-half-underflow" else 1.0, dtype=dtype),)
+def test_helper_int8_zero_scale_matches_eager_or_rejects(
+    request, tmp_path, dtype, qdq_precision, weights_dtype, calibration, stale_weight, rejected
+):
+    inputs = (torch.ones(2, 16, dtype=dtype),)
     model = nn.Linear(16, 16, bias=False, dtype=dtype).eval()
     with torch.no_grad():
         model.weight.fill_(1.0)
         model.weight[0].zero_()
-    calibration = (torch.zeros_like(inputs[0]),) if case == "zero-activation" else inputs
-    model = _quantize(model, calibration, mtq.INT8_DEFAULT_CFG)
-    if case == "stale-weight-channel":
+    model = _quantize(model, (torch.full_like(inputs[0], calibration),), mtq.INT8_DEFAULT_CFG)
+    if stale_weight:
         with torch.no_grad():
             model.weight[0].fill_(1.0)
-    if case.startswith("fp16"):
-        for quantizer in (model.input_quantizer, model.weight_quantizer):
-            quantizer.trt_high_precision_dtype = "Half"
+    for quantizer in (model.input_quantizer, model.weight_quantizer):
+        quantizer.trt_high_precision_dtype = qdq_precision
 
     if rejected:
         # A zero ONNX scale cannot reproduce eager on channels that carry nonzero values.
@@ -396,12 +398,17 @@ def test_helper_int8_zero_scale_matches_eager_or_rejects(request, tmp_path, case
             get_onnx_bytes_and_metadata(model, inputs, dynamo_export=True)
         return
 
-    exported = _helper_export(model, inputs, 23, tmp_path)
-    # The ONNX reference evaluator does not implement opset-23 INT8 QuantizeLinear.
-    ort = pytest.importorskip("onnxruntime")
+    exported = _helper_export(model, inputs, 23, tmp_path, weights_dtype=weights_dtype)
+    # The reference evaluator lacks opset-23 INT8 Q/DQ, and the Windows x64 extra pins
+    # ONNX Runtime 1.22, which cannot load opset 23; the export checks above still run there.
+    ort = pytest.importorskip("onnxruntime", minversion="1.24")
     session = ort.InferenceSession(exported.SerializeToString(), providers=["CPUExecutionProvider"])
-    actual = session.run(None, {exported.graph.input[0].name: inputs[0].numpy()})[0]
-    torch.testing.assert_close(torch.from_numpy(actual), model(*inputs))
+    graph_input = exported.graph.input[0]
+    input_dtype = onnx.helper.tensor_dtype_to_np_dtype(graph_input.type.tensor_type.elem_type)
+    actual = torch.from_numpy(
+        session.run(None, {graph_input.name: inputs[0].numpy().astype(input_dtype)})[0]
+    )
+    torch.testing.assert_close(actual, model(*inputs).to(actual.dtype))
 
 
 @pytest.mark.parametrize(
@@ -591,6 +598,63 @@ def test_helper_keeps_unquantized_attention_floating(tmp_path):
         None, {exported.graph.input[0].name: inputs[0].numpy()}
     )[0]
     torch.testing.assert_close(torch.from_numpy(actual), model(*inputs), rtol=1e-3, atol=1e-5)
+
+
+def test_helper_packs_distinct_fp8_weights_that_share_a_scale(tmp_path):
+    torch.manual_seed(0)
+    inputs = (torch.randn(2, 16),)
+    model = _linears(16).eval()
+    with torch.no_grad():
+        for linear in model:
+            linear.weight.uniform_(-1.0, 1.0)
+            linear.weight[0, 0] = 2.0  # Equal ranges give the weights one deduplicated scale.
+    model = _quantize(model, inputs, mtq.FP8_DEFAULT_CFG)
+
+    exported = _helper_export(model, inputs, 23, tmp_path)
+
+    packed = {
+        tensor.name
+        for tensor in exported.graph.initializer
+        if tensor.data_type == onnx.TensorProto.FLOAT8E4M3FN and list(tensor.dims) == [16, 16]
+    }
+    weight_scales = {
+        node.input[1]
+        for node in exported.graph.node
+        if node.op_type == "DequantizeLinear" and node.input[0] in packed
+    }
+    assert len(packed) == 2 and len(weight_scales) == 1
+    actual = ReferenceEvaluator(exported).run(
+        None, {exported.graph.input[0].name: inputs[0].numpy()}
+    )[0]
+    torch.testing.assert_close(torch.from_numpy(actual), model(*inputs), rtol=1e-3, atol=1e-3)
+
+
+class _ScaledQuantizedMatMul(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = nn.Linear(16, 16, bias=False)
+        self.output_quantizer = nn.Identity()
+        self.register_buffer("values", torch.ones(16, 16))
+
+    def forward(self, inputs):
+        return (self.output_quantizer(self.linear(inputs)) * 2.0) @ self.values
+
+
+def test_helper_keeps_scalar_mul_after_fp8_qdq(tmp_path):
+    inputs = (torch.ones(2, 16),)
+    model = _ScaledQuantizedMatMul().eval()
+    with torch.no_grad():
+        model.linear.weight.copy_(torch.eye(16))
+    model = _quantize(model, inputs, mtq.FP8_DEFAULT_CFG)
+    # Calibrated at 1.0, so quantizing ``2 * outputs`` instead would clip it to 1.0.
+    model.output_quantizer = copy.deepcopy(model.linear.input_quantizer)
+
+    exported = _helper_export(model, inputs, 23, tmp_path)
+
+    actual = ReferenceEvaluator(exported).run(
+        None, {exported.graph.input[0].name: inputs[0].numpy()}
+    )[0]
+    torch.testing.assert_close(torch.from_numpy(actual), model(*inputs))
 
 
 @pytest.mark.parametrize("opset", [23, 24])

@@ -78,6 +78,7 @@ class FP8QuantExporter(ONNXQuantExporter):
         graph.cleanup().toposort().fold_constants().cleanup()
 
         n_t_folded = 0
+        packed_names: set[str] = set()
 
         for node in graph.nodes:
             if node.op == "TRT_FP8QuantizeLinear":
@@ -145,7 +146,12 @@ class FP8QuantExporter(ONNXQuantExporter):
                 tensor.dims.extend(numpy_weights.shape)
                 tensor.raw_data = numpy_weights.tobytes()
                 values = LazyValues(tensor)
-                onnx_weights_fp8 = gs.Constant(quantizer_name + "/fp8_weights", values)
+                # Distinct weights can share one deduplicated scale, so keep their names apart.
+                packed_name = quantizer_name + "/fp8_weights"
+                if packed_name in packed_names:
+                    packed_name = weights.name + "/fp8_weights"
+                packed_names.add(packed_name)
+                onnx_weights_fp8 = gs.Constant(packed_name, values)
 
                 node.outputs.clear()
                 # Convert TRT DQ to native ONNX DequantizeLinear with FP8 weights
@@ -546,10 +552,16 @@ def _is_dequantized(tensor: gs.Variable) -> bool:
 
 
 class _DynamoFP8QuantExporter(FP8QuantExporter):
-    """Pack captured FP8 weights without legacy Conv reconstruction."""
+    """Pack captured FP8 weights without legacy Conv reconstruction or Mul reordering."""
 
     @staticmethod
     def _quantize_conv_weights_to_fp8(graph: gs.Graph) -> int:
+        return 0
+
+    @staticmethod
+    def _move_mul_before_qdq(graph: gs.Graph) -> int:
+        # Moving a Mul into the Q input changes the captured clipping range for every DQ consumer.
+        # Dynamo exports SDPA as one Attention op, so this legacy fusion rewrite has no target.
         return 0
 
     @staticmethod

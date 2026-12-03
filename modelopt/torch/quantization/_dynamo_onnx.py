@@ -157,9 +157,8 @@ def _classify_quantizer(quantizer, name: str) -> str | None:
 
 
 def _check_int8_zero_scale(quantizer, name: str, tensor: torch.Tensor | None) -> None:
-    # Eager INT8 zeroes values whose amax is within FP16 resolution and keeps an FP32 scale. ONNX
-    # Q/DQ passes zero-scale values through, and an FP16 scale can underflow to zero, so a zero
-    # scale is accepted only for weights that are already zero there.
+    # Eager INT8 zeroes values below FP16 resolution and keeps FP32 scales; ONNX Q/DQ cannot, so a
+    # scale that is zero, or rounds to zero in FP16, is accepted only where weights are zero.
     amax = quantizer._amax.float()
     zero_scale = amax <= 2.0**-24
     if quantizer.trt_high_precision_dtype == "Half":

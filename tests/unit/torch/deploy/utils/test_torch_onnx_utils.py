@@ -395,7 +395,8 @@ class _UnusedConvBranch(nn.Module):
 
 
 def test_legacy_export_keeps_excluded_conv_beside_weight_only_fp8_conv():
-    # Legacy packing quantizes every Conv weight, so weight-only FP8 must not select it.
+    # Legacy packing quantizes every Conv weight, so weight-only FP8 must not select it. Disabling
+    # FP8 inputs keeps their (4, 3) width, unlike ``_FP8_WEIGHT_ONLY_CFG``.
     inputs = torch.randn(1, 3, 2, 2)
     model = mtq.quantize(
         _UnusedConvBranch().eval(),
