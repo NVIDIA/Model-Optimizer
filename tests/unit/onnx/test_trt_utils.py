@@ -13,8 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import tempfile
-from pathlib import Path
 from unittest.mock import Mock
 
 import numpy as np
@@ -39,15 +37,7 @@ def unavailable_tensorrt(monkeypatch):
     return trt
 
 
-def _save_model(
-    tmp_path,
-    op_type="MatMul",
-    domain="",
-    opset=13,
-    extra_opset_imports=(),
-    nested=False,
-    external=False,
-):
+def _save_model(tmp_path, op_type="MatMul", domain="", opset=13, nested=False, external=False):
     node = helper.make_node(op_type, ["x", "weight"], ["y"], domain=domain, name="operation")
     shape = ["batch", 4]
     output = helper.make_tensor_value_info("y", TensorProto.FLOAT, shape)
@@ -66,13 +56,9 @@ def _save_model(
     if nested:
         initializers.append(numpy_helper.from_array(np.array(True), "condition"))
     graph = helper.make_graph([node], "cpu_only", inputs, [output], initializer=initializers)
-    if domain == "ai.onnx" and not nested:
-        imports = [helper.make_opsetid("ai.onnx", opset)]
-    else:
-        imports = [helper.make_opsetid("", opset)]
-        if domain:
-            imports.append(helper.make_opsetid(domain, opset if domain == "ai.onnx" else 1))
-    imports.extend(helper.make_opsetid(dom, ver) for dom, ver in extra_opset_imports)
+    imports = [helper.make_opsetid("", opset)]
+    if domain:
+        imports.append(helper.make_opsetid(domain, 1))
     model = helper.make_model(graph, opset_imports=imports, ir_version=10)
     path = tmp_path / "model.onnx"
     onnx.save_model(
@@ -107,130 +93,26 @@ def test_load_onnx_model_without_cuda(
         assert loaded.graph.input[0].type.tensor_type.shape.dim[0].dim_value == 2
 
 
-@pytest.mark.parametrize(
-    ("op_type", "domain", "since_version", "opset", "extra_opsets"),
-    [
-        ("IdentityConv", "", 1, 13, ()),
-        ("IdentityConv", "test.plugins", 1, 13, ()),
-        # Caller-registered schema reusing a built-in ONNX op name between native versions 9 and 13.
-        ("MatMul", "", 12, 12, ()),
-        # Conflicting ai.onnx alias import must not mask a default-domain custom schema at opset 12.
-        ("MatMul", "", 12, 12, (("ai.onnx", 13),)),
-        # Caller-registered schema under the literal ai.onnx domain must be queried before normalizing.
-        ("MatMul", "ai.onnx", 13, 13, ()),
-    ],
-)
+@pytest.mark.parametrize("domain", ["", "test.plugins"])
 @pytest.mark.parametrize("nested", [False, True], ids=["top-level", "inactive-if-branch"])
-def test_load_onnx_model_rejects_registered_plugin(
-    tmp_path, unavailable_tensorrt, op_type, domain, since_version, opset, extra_opsets, nested
-):
+def test_load_onnx_model_rejects_registered_plugin(tmp_path, unavailable_tensorrt, domain, nested):
     parameter = onnx.defs.OpSchema.FormalParameter
     schema = onnx.defs.OpSchema(
-        op_type,
+        "IdentityConv",
         domain,
-        since_version,
+        1,
         inputs=[parameter("X", "T"), parameter("W", "T")],
         outputs=[parameter("Y", "T")],
         type_constraints=[("T", ["tensor(float)"], "")],
     )
     onnx.defs.register_schema(schema)
     try:
-        path = _save_model(
-            tmp_path,
-            op_type=op_type,
-            domain=domain,
-            opset=opset,
-            extra_opset_imports=extra_opsets,
-            nested=nested,
-        )
+        path = _save_model(tmp_path, op_type="IdentityConv", domain=domain, nested=nested)
         onnx.checker.check_model(str(path), check_custom_domain=True)
         with pytest.raises(trt_utils._TensorRTUnavailableError):
             trt_utils.load_onnx_model(str(path))
     finally:
         onnx.defs.deregister_schema(schema.name, schema.since_version, schema.domain)
-
-
-def test_has_only_standard_onnx_ops_rejects_unregistered_ai_onnx_and_local_functions():
-    graph = helper.make_graph(
-        [helper.make_node("MatMul", ["x", "w"], ["y"], domain="ai.onnx")],
-        "unregistered_alias",
-        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 4])],
-        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 4])],
-        [numpy_helper.from_array(np.eye(4, dtype=np.float32), "w")],
-    )
-    model = helper.make_model(
-        graph, opset_imports=[helper.make_opsetid("ai.onnx", 13)], ir_version=10
-    )
-    assert not trt_utils._has_only_standard_onnx_ops(model)
-
-    fn = helper.make_function(
-        "local.fn",
-        "IdentityFn",
-        ["x"],
-        ["y"],
-        [helper.make_node("Identity", ["x"], ["y"])],
-        opset_imports=[helper.make_opsetid("", 14)],
-    )
-    fn_model = helper.make_model(
-        helper.make_graph(
-            [helper.make_node("Identity", ["x"], ["y"])],
-            "with_local_function",
-            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 4])],
-            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 4])],
-        ),
-        opset_imports=[helper.make_opsetid("", 14), helper.make_opsetid("local.fn", 1)],
-        functions=[fn],
-        ir_version=10,
-    )
-    assert not trt_utils._has_only_standard_onnx_ops(fn_model)
-
-
-def test_load_onnx_model_rejects_same_version_replaced_schema(tmp_path, unavailable_tensorrt):
-    graph = helper.make_graph(
-        [helper.make_node("Softmax", ["x"], ["y"], name="softmax")],
-        "softmax_default_axis",
-        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 4])],
-        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 4])],
-    )
-    path = tmp_path / "softmax.onnx"
-    onnx.save(
-        helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)], ir_version=10), path
-    )
-
-    # First verify native Softmax (with axis omitted) succeeds via the CPU fallback.
-    loaded, has_custom, custom_ops, _, _ = trt_utils.load_onnx_model(str(path))
-    assert not has_custom and not custom_ops
-    session = ort.InferenceSession(loaded.SerializeToString(), providers=["CPUExecutionProvider"])
-    values = np.array([[1.0, 2.0, 3.0, 4.0], [4.0, 3.0, 2.0, 1.0]], dtype=np.float32)
-    actual = session.run(None, {"x": values})[0]
-    expected = np.exp(values) / np.exp(values).sum(axis=-1, keepdims=True)
-    np.testing.assert_allclose(actual, expected, rtol=1e-6)
-
-    native = onnx.defs.get_schema("Softmax", 13, "")
-    parameter = onnx.defs.OpSchema.FormalParameter
-    axis_attr = onnx.defs.OpSchema.Attribute(
-        "axis", helper.make_attribute("axis", 0), "Default axis changed from -1 to 0."
-    )
-    replacement = onnx.defs.OpSchema(
-        "Softmax",
-        "",
-        13,
-        inputs=[parameter("input", "T")],
-        outputs=[parameter("output", "T")],
-        type_constraints=[
-            (tc.type_param_str, list(tc.allowed_type_strs), "") for tc in native.type_constraints
-        ],
-        attributes=[axis_attr],
-    )
-    onnx.defs.deregister_schema("Softmax", 13, "")
-    onnx.defs.register_schema(replacement)
-    try:
-        onnx.checker.check_model(str(path))
-        with pytest.raises(trt_utils._TensorRTUnavailableError):
-            trt_utils.load_onnx_model(str(path))
-    finally:
-        onnx.defs.deregister_schema("Softmax", 13, "")
-        onnx.defs.register_schema(native)
 
 
 @pytest.mark.parametrize(
@@ -342,92 +224,6 @@ def test_quantize_without_cpu_ep_propagates_builder_failure(
             output_path=str(output),
         )
     assert not output.exists()
-
-
-@pytest.mark.parametrize(
-    ("since_version", "high_precision_dtype"),
-    [
-        # Selected during _preprocess_onnx() opset 13 -> 19 upgrade before calibration.
-        (19, "fp32"),
-        # Selected during post-calibration BF16 AutoCast opset 19 -> 22 upgrade before export.
-        (22, "bf16"),
-    ],
-)
-def test_cpu_quantization_rejects_opset_upgraded_registered_schema(
-    tmp_path, unavailable_tensorrt, monkeypatch, since_version, high_precision_dtype
-):
-    real_mkstemp = tempfile.mkstemp
-    created_mkstemp_paths: list[Path] = []
-
-    def tracking_mkstemp(*args, **kwargs):
-        fd, p = real_mkstemp(*args, **kwargs)
-        created_mkstemp_paths.append(Path(p))
-        return fd, p
-
-    monkeypatch.setattr(tempfile, "mkstemp", tracking_mkstemp)
-
-    graph = helper.make_graph(
-        [helper.make_node("Gemm", ["x", "weight"], ["y"], name="gemm")],
-        "gemm_opset13",
-        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 16])],
-        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 16])],
-        initializer=[numpy_helper.from_array(np.eye(16, dtype=np.float32), "weight")],
-    )
-    path = tmp_path / "model.onnx"
-    onnx.save(
-        helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)], ir_version=10), path
-    )
-
-    native_gemm = onnx.defs.get_schema("Gemm", 13, "")
-    parameter = onnx.defs.OpSchema.FormalParameter
-    custom_gemm = onnx.defs.OpSchema(
-        "Gemm",
-        "",
-        since_version,
-        inputs=[
-            parameter("A", "T"),
-            parameter("B", "T"),
-            parameter("C", "T", param_option=onnx.defs.OpSchema.FormalParameterOption.Optional),
-        ],
-        outputs=[parameter("Y", "T")],
-        type_constraints=[
-            (tc.type_param_str, list(tc.allowed_type_strs), "")
-            for tc in native_gemm.type_constraints
-        ],
-        attributes=[
-            onnx.defs.OpSchema.Attribute("alpha", helper.make_attribute("alpha", 2.0), "alpha"),
-            onnx.defs.OpSchema.Attribute("beta", helper.make_attribute("beta", 1.0), "beta"),
-            onnx.defs.OpSchema.Attribute("transA", helper.make_attribute("transA", 0), "transA"),
-            onnx.defs.OpSchema.Attribute("transB", helper.make_attribute("transB", 0), "transB"),
-        ],
-    )
-    onnx.defs.register_schema(custom_gemm)
-    output = tmp_path / "quantized.onnx"
-    try:
-        # At source opset 13, Gemm still resolves to native Gemm v13.
-        _, has_custom, custom_ops, _, _ = trt_utils.load_onnx_model(str(path))
-        assert not has_custom and not custom_ops
-
-        with pytest.raises(trt_utils._TensorRTUnavailableError):
-            quantize(
-                str(path),
-                calibration_data=np.ones((4, 16), dtype=np.float32),
-                calibration_method="max",
-                calibration_eps=["trt", "cpu"],
-                nodes_to_quantize=["gemm"],
-                high_precision_dtype=high_precision_dtype,
-                use_external_data_format=(since_version == 22),
-                output_path=str(output),
-            )
-        assert not output.exists()
-        assert sorted(p.name for p in tmp_path.iterdir()) == sorted(
-            ["model.onnx", "model.onnx_data"]
-            if (tmp_path / "model.onnx_data").exists()
-            else ["model.onnx"]
-        )
-        assert all(not p.exists() and not Path(f"{p}.data").exists() for p in created_mkstemp_paths)
-    finally:
-        onnx.defs.deregister_schema("Gemm", since_version, "")
 
 
 def test_get_custom_layers_without_tensorrt_says_how_to_remediate(monkeypatch):

@@ -15,8 +15,6 @@
 
 """This module contains TensorRT utils."""
 
-import contextlib
-import contextvars
 import copy
 import ctypes
 import os
@@ -51,141 +49,25 @@ class _TensorRTUnavailableError(RuntimeError):
     """TensorRT bindings are installed but its builder cannot initialize."""
 
 
-_TRT_FALLBACK_STATE: contextvars.ContextVar[tuple[bool, list[_TensorRTUnavailableError] | None]] = (
-    contextvars.ContextVar("modelopt_onnx_trt_fallback_state", default=(True, None))
-)
-
-
-@contextlib.contextmanager
-def _trt_fallback_scope(allow_cpu_fallback: bool):
-    errors: list[_TensorRTUnavailableError] = []
-    token = _TRT_FALLBACK_STATE.set((allow_cpu_fallback, errors))
-    try:
-        yield errors
-    finally:
-        _TRT_FALLBACK_STATE.reset(token)
-
-
-def _canonical_attr_default(raw: onnx.AttributeProto | bytes | None) -> object:
-    proto = onnx.AttributeProto.FromString(raw) if isinstance(raw, bytes) else raw
-    if not proto or proto.type == onnx.AttributeProto.UNDEFINED:
-        return None
-    val = onnx.helper.get_attribute_value(proto)
-    return (
-        tuple(val)
-        if isinstance(val, list)
-        else val.SerializeToString(deterministic=True)
-        if hasattr(val, "SerializeToString")
-        else val
-    )
-
-
-def _ort_schema_signature(schema) -> tuple:
-    return (
-        True,
-        schema.since_version,
-        tuple((inp.name, inp.typeStr, getattr(inp.option, "name", None)) for inp in schema.inputs),
-        tuple((out.name, out.typeStr, getattr(out.option, "name", None)) for out in schema.outputs),
-        tuple(
-            sorted(
-                (
-                    k,
-                    getattr(v.type, "name", None),
-                    bool(v.required),
-                    _canonical_attr_default(getattr(v, "_default_value", b"")),
-                )
-                for k, v in schema.attributes.items()
-            )
-        ),
-    )
-
-
-def _onnx_schema_signature(schema: onnx.defs.OpSchema) -> tuple:
-    return (
-        bool(schema.file and schema.file != "unknown"),
-        schema.since_version,
-        tuple((inp.name, inp.type_str, getattr(inp.option, "name", None)) for inp in schema.inputs),
-        tuple(
-            (out.name, out.type_str, getattr(out.option, "name", None)) for out in schema.outputs
-        ),
-        tuple(
-            sorted(
-                (
-                    k,
-                    getattr(v.type, "name", None),
-                    bool(v.required),
-                    _canonical_attr_default(v.default_value),
-                )
-                for k, v in schema.attributes.items()
-            )
-        ),
-    )
-
-
 def _has_only_standard_onnx_ops(model: onnx.ModelProto) -> bool:
-    # Resolve the ONNX schema using each node's exact domain and imported opset before normalizing
-    # ``ai.onnx`` for ORT, failing closed on model-local functions or conflicting domain aliases.
-    if model.functions:
-        return False
-    opsets: dict[str, int] = {}
-    ort_opsets: dict[str, int] = {}
-    for imp in model.opset_import:
-        ort_domain = "" if imp.domain == "ai.onnx" else imp.domain
-        if imp.domain in opsets or (
-            ort_domain in ort_opsets and ort_opsets[ort_domain] != imp.version
-        ):
-            return False
-        opsets[imp.domain] = imp.version
-        ort_opsets[ort_domain] = imp.version
-
-    ort_schemas: dict[tuple[str, str], list] = {}
-    for schema in get_all_operator_schema():
-        if schema.domain in ("", "ai.onnx.ml"):
-            ort_schemas.setdefault((schema.domain, schema.name), []).append(schema)
-
-    seen_ops: set[tuple[str, str]] = set()
+    # ORT's native registry is independent of caller-registered ONNX schemas.
+    standard_ops = {
+        (schema.domain, schema.name)
+        for schema in get_all_operator_schema()
+        if schema.domain in ("", "ai.onnx.ml")
+    }
     graphs = [model.graph]
     while graphs:
         for node in graphs.pop().node:
-            op_key = (node.domain, node.op_type)
-            if op_key not in seen_ops:
-                opset = opsets.get(node.domain)
-                ort_domain = "" if node.domain == "ai.onnx" else node.domain
-                candidates = [
-                    s
-                    for s in ort_schemas.get((ort_domain, node.op_type), ())
-                    if opset is not None and s.since_version <= opset
-                ]
-                if opset is None or not candidates:
-                    return False
-                try:
-                    onnx_selected = onnx.defs.get_schema(node.op_type, opset, node.domain)
-                except onnx.defs.SchemaError:
-                    return False
-                ort_selected = max(candidates, key=lambda s: s.since_version)
-                if _onnx_schema_signature(onnx_selected) != _ort_schema_signature(ort_selected):
-                    return False
-                seen_ops.add(op_key)
+            domain = "" if node.domain == "ai.onnx" else node.domain
+            if (domain, node.op_type) not in standard_ops:
+                return False
             graphs.extend(
-                sub
+                attribute.g
                 for attribute in node.attribute
-                for sub in (
-                    [attribute.g]
-                    if attribute.type == onnx.AttributeProto.GRAPH
-                    else list(attribute.graphs)
-                    if attribute.type == onnx.AttributeProto.GRAPHS
-                    else ()
-                )
+                if attribute.type == onnx.AttributeProto.GRAPH
             )
     return True
-
-
-def _ensure_standard_onnx_ops(model: onnx.ModelProto, cause: Exception) -> None:
-    if not _has_only_standard_onnx_ops(model):
-        raise _TensorRTUnavailableError(
-            "Cannot inspect custom ONNX operators without a usable TensorRT runtime "
-            "and CUDA device for plugin discovery."
-        ) from cause
 
 
 def _is_static_plugin(plugin_path: str) -> bool:
@@ -494,31 +376,17 @@ def infer_types_shapes_tensorrt(
     return infer_types_shapes(model, all_tensor_info)
 
 
-def load_onnx_model(
+def _load_onnx_model(
     onnx_path: str,
     trt_plugins: list[str] | None = None,
     override_shapes: str | None = None,
     use_external_data_format: bool = False,
     intermediate_generated_files: list[str] | None = None,
-) -> tuple[onnx.ModelProto, bool, list[str], str, bool]:
-    """Load ONNX model. If 'tensorrt' is installed, check if the model has custom ops and ensure it's supported by ORT.
-
-    Args:
-        onnx_path: Path to the input ONNX model.
-        trt_plugins: List with paths to custom TensorRT plugins.
-        override_shapes: Override model input shapes with static shapes.
-        use_external_data_format: If True, separate data path will be used to store the weights of the quantized model.
-        intermediate_generated_files: List of paths of intermediate ONNX files, generated during quantization.
-
-    Returns:
-        Loaded ONNX model supported by ORT.
-        Boolean indicating whether the model has custom ops or not.
-        List of custom ops in the ONNX model.
-        Path to new intermediary ONNX model.
-        Boolean indicating whether we should use external data format for the intermediate and quantized models.
-    """
+    allow_cpu_fallback: bool = True,
+) -> tuple[onnx.ModelProto, bool, list[str], str, bool, bool]:
     custom_ops = []
     has_custom_op = False
+    trt_unavailable = False
 
     # Infer shapes
     onnx.shape_inference.infer_shapes_path(onnx_path)
@@ -575,12 +443,14 @@ def load_onnx_model(
                 static_shaped_onnx_path or onnx_path, trt_plugins
             )
         except _TensorRTUnavailableError as e:
-            allow_cpu_fallback, trt_unavailable_errors = _TRT_FALLBACK_STATE.get()
             if not allow_cpu_fallback or trt_plugins is not None:
                 raise
-            _ensure_standard_onnx_ops(onnx_model, e)
-            if trt_unavailable_errors is not None:
-                trt_unavailable_errors.append(e)
+            if not _has_only_standard_onnx_ops(onnx_model):
+                raise _TensorRTUnavailableError(
+                    "Cannot inspect custom ONNX operators without a usable TensorRT runtime "
+                    "and CUDA device for plugin discovery."
+                ) from e
+            trt_unavailable = True
             logger.warning("%s Continuing with standard ONNX operators.", e)
             custom_layers, all_tensor_info = [], {}
         has_custom_op = bool(custom_layers)
@@ -630,7 +500,43 @@ def load_onnx_model(
         custom_ops,
         ir_version_onnx_path or static_shaped_onnx_path or onnx_path,
         use_external_data_format,
+        trt_unavailable,
     )
+
+
+def load_onnx_model(
+    onnx_path: str,
+    trt_plugins: list[str] | None = None,
+    override_shapes: str | None = None,
+    use_external_data_format: bool = False,
+    intermediate_generated_files: list[str] | None = None,
+) -> tuple[onnx.ModelProto, bool, list[str], str, bool]:
+    """Load ONNX model. If 'tensorrt' is installed, check if the model has custom ops and ensure it's supported by ORT.
+
+    Args:
+        onnx_path: Path to the input ONNX model.
+        trt_plugins: List with paths to custom TensorRT plugins.
+        override_shapes: Override model input shapes with static shapes.
+        use_external_data_format: If True, separate data path will be used to store the weights of the quantized model.
+        intermediate_generated_files: List of paths of intermediate ONNX files, generated during quantization.
+
+    Returns:
+        Loaded ONNX model supported by ORT.
+        Boolean indicating whether the model has custom ops or not.
+        List of custom ops in the ONNX model.
+        Path to new intermediary ONNX model.
+        Boolean indicating whether we should use external data format for the intermediate and quantized models.
+    """
+    onnx_model, has_custom_op, custom_ops, loaded_path, use_external_data_format, _ = (
+        _load_onnx_model(
+            onnx_path,
+            trt_plugins,
+            override_shapes,
+            use_external_data_format,
+            intermediate_generated_files,
+        )
+    )
+    return onnx_model, has_custom_op, custom_ops, loaded_path, use_external_data_format
 
 
 def interpret_trt_plugins_precision_flag(

@@ -195,7 +195,7 @@ def test_autotune_rejects_prequantized_source(monkeypatch, tmp_path):
     onnx_path = tmp_path / "model.onnx"
     onnx_path.write_bytes(b"")
     _, qdq_model = _make_guard_models()
-    preprocessed = (str(onnx_path), qdq_model, [], False, False, False, {}, {})
+    preprocessed = (str(onnx_path), qdq_model, [], False, False, False, {}, {}, False)
     monkeypatch.setattr(quantize_module, "_preprocess_onnx", lambda *args, **kwargs: preprocessed)
 
     with pytest.raises(ValueError, match="unquantized source model"):
@@ -293,8 +293,9 @@ def test_quantize_infers_input_profiles_after_ep_support_update(monkeypatch, tmp
         simplify,
         quantize_mode,
         opset,
+        allow_cpu_fallback=False,
     ):
-        return onnx_path, object(), [], True, False, False, {}, {}
+        return onnx_path, object(), [], True, False, False, {}, {}, False
 
     def fake_update_trt_ep_support(calibration_eps, has_dds_op, has_custom_op, trt_plugins):
         assert has_custom_op is True
@@ -415,7 +416,7 @@ def test_autotune_verbose_sets_quantizer_log_level(
     monkeypatch.setattr(
         quantize_module,
         "_preprocess_onnx",
-        lambda *args, **kwargs: (str(onnx_path), object(), [], False, False, False, {}, {}),
+        lambda *args, **kwargs: (str(onnx_path), object(), [], False, False, False, {}, {}, False),
     )
     monkeypatch.setattr(quantize_module, "_has_qdq_site", lambda *args: False)
     monkeypatch.setattr(quantize_module, "validate_op_types_spelling", lambda *args: None)
