@@ -332,6 +332,15 @@ def _test_mcore_vllm_export_packed(tmp_path, rank, size):
         recipe[name.replace("input_quantizer", "weight_quantizer")]["_disabled"] for name in names
     )
 
+    # One weight-only NVFP4 expert among BF16 ones: its weight is folded to BF16 like theirs.
+    expert_fc2 = model.decoder.layers[0].mlp.experts.local_experts[0].linear_fc2
+    expert_fc2.weight_quantizer.set_from_attribute_config(
+        {"num_bits": (2, 1), "block_sizes": {-1: 16, "type": "dynamic", "scale_bits": (4, 3)}}
+    )
+    expert_fc2.weight_quantizer.enable()
+    export_mcore_gpt_to_hf_vllm_fq(model, str(source), export_dir=str(tmp_path / "nvfp4_expert"))
+    expert_fc2.weight_quantizer.disable()
+
     model.decoder.layers[0].mlp.experts.local_experts[0].linear_fc1.input_quantizer.num_bits = 8
     unsupported_dir = tmp_path / "conflicting_packed_export"
     with pytest.raises(ValueError, match="Conflicting packed quantizer recipes"):
