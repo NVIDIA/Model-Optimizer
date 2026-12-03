@@ -727,6 +727,24 @@ def _pack_documents_into_rows(
     )
 
 
+def _strip_leading_bos_added_by_tokenizer(
+    samples: list[str], tokenizer: "PreTrainedTokenizerBase"
+) -> list[str]:
+    """Drop a leading BOS string from samples that the tokenizer will prepend BOS to anyway.
+
+    Chat templates such as Llama 3's and Gemma's render ``bos_token`` into the text, and these
+    tokenizers prepend BOS again when encoding with special tokens, so calibration would see two
+    BOS tokens that a served model never does.
+    """
+    bos = tokenizer.bos_token
+    if not isinstance(bos, str) or not bos or tokenizer.bos_token_id is None:
+        return samples
+    probe = tokenizer("a", add_special_tokens=True)["input_ids"]
+    if not probe or probe[0] != tokenizer.bos_token_id:
+        return samples
+    return [s.removeprefix(bos) for s in samples]
+
+
 def get_dataloader_from_dataset(
     dataset,
     batch_size: int = 1,
@@ -886,7 +904,7 @@ def get_dataset_dataloader(
         )
 
     batch_encoded = tokenizer(
-        all_samples,
+        _strip_leading_bos_added_by_tokenizer(all_samples, tokenizer),
         return_tensors="pt",
         padding=True,
         # Left padding creates fully masked causal rows, which can yield NaNs in cuDNN backward.
