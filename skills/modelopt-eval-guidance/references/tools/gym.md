@@ -23,7 +23,7 @@ A run's headline in the tool's summary is `<agent>/mean/reward`, but for some be
 
 | Benchmark | `mean/reward` is | The vendor and NEL headline | Gym metric to use for it |
 |---|---|---|---|
-| IFBench | strict prompt-level grade | prompt-level loose | `<agent>/mean/follow_all_instructions_loose` (a full run: strict 75.4 vs loose 79.6, NEL 78.7 to 79.9, vendor 79.5) |
+| IFBench | the strict share of each prompt's instructions followed (Gym's default `grading_mode: fraction`), neither prompt-level number | prompt-level loose | `<agent>/mean/follow_all_instructions_loose` (a full run: `mean/reward` 74.7, prompt-level strict 71.1, loose 78.9; NEL 78.7 to 80.1, vendor 79.5) |
 | SciCode | whole-problem accuracy | subtask accuracy | `<agent>/mean/subtask_accuracy` (a full run: problem 12.7 to 14.0, subtask 44.1 to 46.6, NEL subtask 44 to 49) |
 | AA-LCR | the judged accuracy of the config that ran | depends on the config: `bench.yaml` uses the same Qwen 235B judge and dataset as NEL; the v1.1 files use a corrected dataset and a different judge and give a different number | the config you ran; do not compare v1.1 with NEL's score |
 
