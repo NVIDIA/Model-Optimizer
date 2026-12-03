@@ -32,12 +32,12 @@ from tqdm import tqdm
 
 __all__ = ["megatron_generate", "megatron_prefill"]
 
-# ``is_hybrid_cp`` exists only in newer Megatron-Core; pass it only if the signature accepts it.
-_CP_BATCH_KWARGS = (
-    {"is_hybrid_cp": False}
-    if "is_hybrid_cp" in inspect.signature(get_batch_on_this_cp_rank).parameters
-    else {}
-)
+# Newer Megatron-Core takes ``is_hybrid_cp``, renamed later to a required ``dynamic_cp``.
+_CP_BATCH_KWARGS = {
+    name: False
+    for name in ("is_hybrid_cp", "dynamic_cp")
+    if name in inspect.signature(get_batch_on_this_cp_rank).parameters
+}
 
 
 def cp_split_sequence(input_ids: torch.Tensor, cp_group) -> tuple[torch.Tensor, torch.Tensor]:
