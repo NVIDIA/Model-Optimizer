@@ -16,7 +16,6 @@
 """Support quantization for Transformer Engine layers."""
 
 import inspect
-import os
 import warnings
 
 import torch
@@ -25,13 +24,13 @@ import transformer_engine.pytorch.module.grouped_linear as te_grouped_linear
 import transformer_engine.pytorch.module.layernorm_linear as te_layernorm_linear
 import transformer_engine.pytorch.module.linear as te_linear
 
+from modelopt import env
 from modelopt.torch.quantization.utils import replace_function
 from modelopt.torch.quantization.utils.core_utils import apply_without_qdq
 
+from ..ggml.common import pin_names
 from ..nn import GroupedQuantizer, QuantModuleRegistry, SequentialQuantizer, TensorQuantizer
 from .custom import _ParallelLinear
-
-_COMPILE_TEGROUPED_WEIGHT_LOOP_ENV = "MODELOPT_TEGROUPED_COMPILE_WEIGHT_LOOP"
 
 
 def _assert_te_fp8_enabled():
@@ -155,7 +154,7 @@ class _QuantTEGroupedLinear(_ParallelLinear):
 
         # Compile only the per-expert quantizer loop. The surrounding TE grouped GEMM remains
         # eager, and the opt-in flag leaves the default execution path unchanged.
-        if os.getenv(_COMPILE_TEGROUPED_WEIGHT_LOOP_ENV, "0") == "1":
+        if env.tegrouped_compile_weight_loop():
             quantizers = tuple(self.weight_quantizer)
 
             def quantize_weights(*weights):
@@ -199,9 +198,25 @@ class _QuantTEGroupedLinear(_ParallelLinear):
             q = wq_i[0] if isinstance(wq_i, SequentialQuantizer) else wq_i
             if not hasattr(q, "_amax") or q._amax is None:
                 continue
+            if any(pin_names(leaf) for leaf in wq_i.modules() if isinstance(leaf, TensorQuantizer)):
+                # GGML pins hold no codes to dry-run until the weights load.
+                continue
             prev_fake = getattr(q, "_fake_quant", True)
             q._fake_quant = True
+            # The dry run checks shapes only. The buffers may not hold values yet (``mto.restore()``
+            # loads the state dict after this, into empty buffers), so it runs on ones of their
+            # shapes and leaves the buffers as they were.
+            held = [
+                (buffer, buffer.clone())
+                for leaf in wq_i.modules()
+                if isinstance(leaf, TensorQuantizer)
+                for buffer in leaf.buffers(recurse=False)
+                if buffer.is_floating_point()
+            ]
             try:
+                with torch.no_grad():
+                    for buffer, _ in held:
+                        buffer.fill_(1)
                 wq_i(weight_i)  # dry-run: succeeds iff the loaded amax fits this weight
                 shape_ok = True
             except Exception as e:
@@ -223,6 +238,9 @@ class _QuantTEGroupedLinear(_ParallelLinear):
                 shape_ok = False
             finally:
                 q._fake_quant = prev_fake
+                with torch.no_grad():
+                    for buffer, value in held:
+                        buffer.copy_(value)
             if shape_ok:
                 continue  # loaded amax is valid -> keep it, do NOT recompute
             # Recompute is lossy for static recipes; never do it silently.
@@ -438,6 +456,16 @@ class _QuantTELayerNormLinear(_ParallelLinear):
         super().fold_weight(keep_attrs)
         if unquantized is not None:
             self.weight.data[rows] = unquantized.to(self.weight.dtype)
+
+    @torch.no_grad()
+    def _initialize_qdq_weights(self, initialized):
+        if not self._is_selected_for_initialization(self.weight, self.weight_quantizer):
+            return
+        rows = getattr(self, "_modelopt_unquantized_output_rows", None)
+        original = self.weight[rows].detach().clone() if rows is not None else None
+        super()._initialize_qdq_weights(initialized)
+        if original is not None:
+            self.weight[rows] = original
 
     def forward(self, *args, **kwargs):
         """Call ModelOpt patch for _LayerNormLinear functional."""
