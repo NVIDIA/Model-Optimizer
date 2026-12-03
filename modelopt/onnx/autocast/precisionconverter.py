@@ -1518,13 +1518,11 @@ class PrecisionConverter:
 
     def _cleanup_no_consumer_nodes(self):
         network_outputs = {o.name for o in self.model.graph.output}
+        consumed = {name for node in self.model.graph.node for name in node.input}
         nodes_to_remove = [
             node
             for node in self.model.graph.node
-            if not any(
-                out in network_outputs or onnx_utils.get_consumer_nodes(self.model, out)
-                for out in node.output
-            )
+            if not any(out in network_outputs or out in consumed for out in node.output)
         ]
         for node in nodes_to_remove:
             # We only add Cast nodes, other nodes with no consumers originate from the original model
