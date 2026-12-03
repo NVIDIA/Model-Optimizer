@@ -758,20 +758,46 @@ def test_helper_exports_fp16_int4_awq_at_opset23(tmp_path):
 
 @pytest.mark.parametrize(
     ("config", "dtype"),
-    [(mtq.INT4_AWQ_CFG, torch.float16), (mtq.MXFP8_DEFAULT_CFG, torch.float32)],
-    ids=["int4", "mxfp8"],
+    [
+        (mtq.INT4_AWQ_CFG, torch.float16),
+        (mtq.MXFP8_DEFAULT_CFG, torch.float32),
+        (mtq.NVFP4_DEFAULT_CFG, torch.float32),
+    ],
+    ids=["int4", "mxfp8", "nvfp4"],
 )
-def test_helper_skips_packer_when_capture_bypasses_quantized_linear(
+def test_helper_keeps_eager_types_when_capture_bypasses_quantized_linear(
     tmp_path, block_quant_export_only, config, dtype
 ):
     inputs = (torch.randn(2, 256, dtype=dtype),)
     model = _quantize(_OptionalLinearSqrtToFloat(dtype).eval(), inputs, config)
     model.use_linear = False
 
-    # Dynamo specializes the Linear away, so a packer would treat the graph as legacy and rewrite
-    # the Sqrt output's casts; the full checker in the helper catches that.
+    # Dynamo specializes the Linear away, so neither the packers nor the block formats' FP16
+    # conversion may change the Sqrt's types. The helper's full checker catches a packer rewrite.
     exported = _helper_export(model, inputs, 23, tmp_path)
-    assert [node.op_type for node in exported.graph.node if node.op_type == "Sqrt"] == ["Sqrt"]
+    # FP16 would flush this input to zero. The reference evaluator runs each Cast as written, where
+    # ONNX Runtime CPU folds an FP16 round trip.
+    tiny = torch.full((2, 256), 1e-8, dtype=dtype)
+    (actual,) = ReferenceEvaluator(exported).run(None, {exported.graph.input[0].name: tiny.numpy()})
+    torch.testing.assert_close(torch.from_numpy(actual), model(tiny))
+
+
+class _GeluLinearAndFloat64Sqrt(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = nn.Linear(64, 64)
+
+    def forward(self, inputs, float64_inputs):
+        return nn.functional.gelu(self.linear(inputs)), float64_inputs.sqrt() + float64_inputs
+
+
+def test_helper_keeps_mxfp8_graph_math(tmp_path, block_quant_export_only):
+    inputs = (torch.randn(2, 64), torch.rand(2, 8, dtype=torch.float64))
+    model = _quantize(_GeluLinearAndFloat64Sqrt().eval(), inputs, mtq.MXFP8_DEFAULT_CFG)
+    # A legacy cast to FP16 after the Sqrt would meet the DOUBLE Add operand in the full checker.
+    exported = _helper_export(model, inputs, 23, tmp_path)
+    (gelu,) = [node for node in exported.graph.node if node.op_type == "Gelu"]
+    assert _attribute(gelu, "approximate") in {None, b"none"}
 
 
 @pytest.mark.parametrize("weights_dtype", ["fp32", "bf16"])

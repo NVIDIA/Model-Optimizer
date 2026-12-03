@@ -36,6 +36,7 @@ _ALLOWED_TRT_OPS = {
     "TRT_MXFP8DynamicQuantize",
     "TRT_MXFP8DequantizeLinear",
 }
+_DYNAMO_BLOCK_QUANT_OPS = _ALLOWED_TRT_OPS | {"TRT_FP4QDQ"}
 _DYNAMO_INT4_NODE_PREFIX = "__modelopt_dynamo_int4__"
 _DYNAMO_MXFP8_NODE_PREFIX = "__modelopt_dynamo_mxfp8__"
 

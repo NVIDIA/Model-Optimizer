@@ -44,6 +44,7 @@ from modelopt.onnx.export import (
     ONNXQuantExporter,
 )
 from modelopt.onnx.export._dynamo_adapter import (
+    _DYNAMO_BLOCK_QUANT_OPS,
     _DYNAMO_INT4_NODE_PREFIX,
     _DYNAMO_MXFP8_NODE_PREFIX,
     _sync_initializer_metadata,
@@ -722,6 +723,11 @@ def get_onnx_bytes_and_metadata(
 
     if dynamo_export:
         onnx_opt_graph = normalize_dynamo_weight_paths(onnx_opt_graph)
+    # Dynamo can specialize away every NVFP4 and MXFP8 layer, and the graph then needs no FP16 for
+    # them. Check before the NVFP4 packer replaces TRT_FP4QDQ.
+    has_block_quant_nodes = dynamo_export and any(
+        node.op_type in _DYNAMO_BLOCK_QUANT_OPS for node in onnx_opt_graph.graph.node
+    )
 
     onnx_opt_graph = quantize_weights(model, onnx_opt_graph, dynamo_export=dynamo_export)
     if preserve_dynamo_qdq_precision:
@@ -738,7 +744,7 @@ def get_onnx_bytes_and_metadata(
         and source_parameter_dtypes == {torch.float16}
         and not (uses_fp4 or uses_mxfp8 or uses_int4)
     )
-    preserve_block_io_types = dynamo_export and (uses_fp4 or uses_mxfp8) and weights_dtype == "fp32"
+    preserve_block_io_types = has_block_quant_nodes and weights_dtype == "fp32"
     if (weights_dtype in ["fp16", "bf16"] or preserve_block_io_types) and not (
         is_bf16_fp8_noop or is_fp16_qdq_noop
     ):

@@ -144,7 +144,8 @@ class MXFP8QuantExporter(ONNXQuantExporter):
     def post_process(onnx_model: onnx.ModelProto) -> onnx.ModelProto:
         """Post-processes the ONNX model for MXFP8 quantization.
 
-        Sets DQ output type to FP16 and updates GELU nodes to use tanh approximation.
+        Sets DQ output type to FP16. For TorchScript graphs, also updates GELU nodes to use tanh
+        approximation and casts Sqrt outputs to FP16.
         """
         logger.info("Post-processing MXFP8 quantized model")
         graph = onnx_model.graph
@@ -156,6 +157,14 @@ class MXFP8QuantExporter(ONNXQuantExporter):
                     if attr.name == "output_dtype":
                         attr.i = onnx_dtype_map["Half"]
 
+        dynamo_nodes = [n for n in graph.node if n.name.startswith(_DYNAMO_MXFP8_NODE_PREFIX)]
+        if dynamo_nodes:
+            # Dynamo emits only the casts and Gelu approximation the model computes, so the
+            # TorchScript rewrites below would change its types and math.
+            for node in dynamo_nodes:
+                node.name = node.name.removeprefix(_DYNAMO_MXFP8_NODE_PREFIX)
+            return onnx_model
+
         # Currently only tanh approximation is supported for Gelu
         for node in graph.node:
             if node.op_type == "Gelu":
@@ -163,10 +172,6 @@ class MXFP8QuantExporter(ONNXQuantExporter):
                     if attr.name == "approximate":
                         attr.s = b"tanh"
                         logger.debug(f"Updated GELU node {node.name} to use tanh approximation")
-
-        for node in graph.node:
-            if node.name.startswith(_DYNAMO_MXFP8_NODE_PREFIX):
-                node.name = node.name.removeprefix(_DYNAMO_MXFP8_NODE_PREFIX)
 
         # Insert cast to fp16 after Sqrt nodes
         cast_nodes_to_insert = []
