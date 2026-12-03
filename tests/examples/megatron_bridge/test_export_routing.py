@@ -103,7 +103,8 @@ def test_a_bridge_that_post_processes_exported_weights_falls_back_to_modelopt():
 
 
 def _hybrid_qwen3_5(source, export_dir, rank, size):
-    # Imported in the worker, so the pytest process never loads Megatron-Core.
+    # Imported in the worker, so the pytest process never loads Megatron-Core or Megatron-Bridge.
+    import megatron.bridge.models.conversion.modelopt_utils as modelopt_utils
     from _test_utils.torch.megatron.models import get_mcore_hybrid_model
 
     from modelopt.torch.export import export_mcore_gpt_to_hf
@@ -117,12 +118,17 @@ def _hybrid_qwen3_5(source, export_dir, rank, size):
     bridge.hf_pretrained = SimpleNamespace(
         config=SimpleNamespace(architectures=["Qwen3_5MoeForConditionalGeneration"])
     )
+    forced = {"modelopt_megatron_exporter": True}
     for overrides, refusal in [
-        ({"modelopt_megatron_exporter": True}, "drop --modelopt_megatron_exporter"),
-        ({"export_extra_modules": True}, "Neither exporter"),
+        (forced, "drop --modelopt_megatron_exporter"),
+        ({**forced, "export_extra_modules": True}, r"Neither .*\(--export_extra_modules\)"),
     ]:
         # Raised before the --tp_size 1 error, which a rerun at TP=1 would only get past to this.
-        with pytest.raises(NotImplementedError, match=refusal):
+        # Megatron-Bridge's own preflight passes.
+        with (
+            patch.object(modelopt_utils, "check_exportable_quantizers"),
+            pytest.raises(NotImplementedError, match=refusal),
+        ):
             _export_script().use_bridge_export(bridge, [model], _args(tp_size=2, **overrides))
 
 

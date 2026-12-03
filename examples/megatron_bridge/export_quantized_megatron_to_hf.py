@@ -353,11 +353,14 @@ def use_bridge_export(bridge, model: list, args: argparse.Namespace) -> bool:
     if isinstance(language_model, HybridModel) and not has_hybrid_export_rules(
         arch := bridge.hf_pretrained.config.architectures[0]
     ):
-        reason = f"ModelOpt's Megatron exporter has no rules for {arch} as a hybrid model"
         if args.modelopt_megatron_exporter:
+            # Forcing skips Megatron-Bridge's checks: run them to tell whether it would export this.
+            unforced = argparse.Namespace(**{**vars(args), "modelopt_megatron_exporter": False})
+            unsupported, _ = bridge_export_unsupported(bridge, model, unforced)
+        reason = f"ModelOpt's Megatron exporter has no rules for {arch} as a hybrid model"
+        if unsupported is None:
             raise NotImplementedError(
-                f"{reason}: drop --modelopt_megatron_exporter to export with Megatron-Bridge where "
-                "it supports the checkpoint."
+                f"{reason}: drop --modelopt_megatron_exporter to export with Megatron-Bridge."
             )
         raise NotImplementedError(
             f"Neither exporter can export this checkpoint: Megatron-Bridge's quantized export "
