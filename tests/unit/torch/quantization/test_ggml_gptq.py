@@ -24,6 +24,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+from _test_utils.torch.distributed.utils import bounded_collectives
 from _test_utils.torch.quantization.models import TOY_MOE_EXPERTS, TOY_MOE_HIDDEN, ToyMoE
 
 import modelopt.torch.opt as mto
@@ -49,6 +50,7 @@ from modelopt.torch.quantization.utils.calib_utils import (
     gptq_blockwise_update,
 )
 from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCollector
+from modelopt.torch.utils import safe_load, safe_save
 
 
 def _problem(rows=6, cols=16, seed=0):
@@ -775,7 +777,7 @@ def _recipe(algorithm, num_bits):
     return config, num_bits
 
 
-def _search(model, inputs, formats, effective_bits):
+def _search(model, inputs, formats, effective_bits, checkpoint=None):
     _, state = mtq.auto_quantize(
         model,
         constraints={"effective_bits": effective_bits},
@@ -785,6 +787,7 @@ def _search(model, inputs, formats, effective_bits):
         loss_func=lambda output, x: output.square().sum(),
         num_calib_steps=1,
         num_score_steps=1,
+        checkpoint=checkpoint,
     )
     return state
 
@@ -794,6 +797,24 @@ def _two_layers():
     return torch.nn.Sequential(
         torch.nn.Linear(512, 512, bias=False), torch.nn.Linear(512, 256, bias=False)
     )
+
+
+def _source_weight_refused_on_one_rank_job(rank, size):
+    model = _two_layers()
+    if rank == 1:  # a view of the other weight, which rewriting it would change too
+        model[1].weight = torch.nn.Parameter(model[0].weight.data[:256])
+    inputs = torch.randn(4, 512, generator=torch.Generator().manual_seed(rank))
+    error, match = (
+        (NotImplementedError, "shares its storage")
+        if rank == 1
+        else (RuntimeError, "rank 1 failed to compute AutoQuantize source weights")
+    )
+    with bounded_collectives(), pytest.raises(error, match=match):
+        _search(model, inputs, [_recipe(GPTQ, "iq2_xxs"), _recipe("max", "iq2_s")], 16.0)
+
+
+def test_source_weight_refused_on_one_rank_raises_on_every_rank(cpu_dist_workers):
+    cpu_dist_workers.run(_source_weight_refused_on_one_rank_job)
 
 
 def _raw_scores(state, recipe_name):
@@ -915,6 +936,7 @@ def test_auto_quantize_snapshots_only_the_weights_calibration_rewrites(moe, monk
         "rotated_imatrix",
         "awq_gptq",
         "layerwise_checkpoint",
+        "after_restored_codes",
     ],
 )
 def test_auto_quantize_refusal_hands_back_the_unconverted_model(case, request):
@@ -922,7 +944,18 @@ def test_auto_quantize_refusal_hands_back_the_unconverted_model(case, request):
     source = _two_layers()
     # An INT4 weight quantizer cannot hold the codes GPTQ would choose.
     formats = [(_int4_config(GPTQ), "INT4_GPTQ")]
-    if case == "tied":
+    checkpoint = None
+    if case == "after_restored_codes":
+        # GPTQ's codes, at fewer bits, restore and replay before INT8's calibration, refused for
+        # a quantizer's missing tensors: replaying the codes rewrote no weights.
+        formats = [_recipe(GPTQ, "iq2_xxs"), mtq.INT8_DEFAULT_CFG]
+        checkpoint = str(request.getfixturevalue("tmp_path") / "search.pth")
+        _search(copy.deepcopy(source), inputs, formats, 16.0, checkpoint)
+        state = safe_load(checkpoint)
+        saved = list(state["quantizer_states"].values())[-1]  # INT8's, calibrated after GPTQ's
+        del saved["state_dict"][next(name for name, t in saved["state_dict"].items() if t)]
+        safe_save(state, checkpoint)
+    elif case == "tied":
         # GPTQ would rewrite the weight under both layers.
         source[1] = torch.nn.Linear(512, 512, bias=False)
         source[1].weight = source[0].weight
@@ -964,7 +997,7 @@ def test_auto_quantize_refusal_hands_back_the_unconverted_model(case, request):
     held = [dict(vars(config)) for config in configs]
 
     with pytest.raises((ValueError, NotImplementedError)):
-        _search(model, inputs, formats, 16.0)
+        _search(model, inputs, formats, 16.0, checkpoint)
 
     assert not mto.ModeloptStateManager.is_converted(model)
     assert [type(m) for m in model.modules()] == [type(m) for m in source.modules()]

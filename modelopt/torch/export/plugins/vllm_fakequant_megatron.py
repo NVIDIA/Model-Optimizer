@@ -378,6 +378,11 @@ class VllmFqGPTModelExporter(GPTModelExporter):
     def _get_quantization_format(self, module: torch.nn.Module):
         return QUANTIZATION_NONE
 
+    def _drops_pre_quant_scale(self, module: torch.nn.Module) -> bool:
+        # Weight-side scales are folded into the QDQ weights; check_mcore_vllm_fakequant_quantizers
+        # refuses activation-side ones.
+        return False
+
     @contextmanager
     def _collect_packed_quantizers(self):
         """Capture quantizer entries that packed weight mappings do not forward."""

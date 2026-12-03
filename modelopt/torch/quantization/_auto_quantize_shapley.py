@@ -76,7 +76,7 @@ import torch
 from modelopt.torch.opt.searcher import LPS, SearchConfig, SearchStateDict
 from modelopt.torch.opt.utils import named_hparams
 from modelopt.torch.utils import print_rank_0, report_memory, warn_rank_0
-from modelopt.torch.utils.distributed import DistributedProcessGroup
+from modelopt.torch.utils.distributed import DistributedProcessGroup, fail_together
 
 from .algorithms import (
     AUTO_QUANTIZE_SEARCHERS,
@@ -444,10 +444,12 @@ class AutoQuantizeAumannShapleySearcher(_AutoQuantizeBackwardScoringSearcher):
             )
         return config
 
-    def validate_search_input(self, constraints, config) -> None:
+    def validate_search_input(
+        self, constraints, config, model: torch.nn.Module | None = None
+    ) -> None:
         """Reject ambiguous target combinations (runs before any model mutation)."""
         self._check_targets(constraints, config)
-        super().validate_search_input(constraints, config)
+        super().validate_search_input(constraints, config, model)
 
     @staticmethod
     def _check_targets(constraints, config) -> None:
@@ -463,8 +465,10 @@ class AutoQuantizeAumannShapleySearcher(_AutoQuantizeBackwardScoringSearcher):
 
     def before_search(self) -> None:
         """Prepare the model for search; damage-bound mode supplies the bit budget itself."""
-        # Reject before ``super().before_search()`` calibrates every search recipe.
-        self._raise_if_vocab_sharded()
+        # Reject before ``super().before_search()`` calibrates every search recipe, on every rank:
+        # only the pipeline stage holding the output layer can tell, and it would refuse alone.
+        with fail_together("aumann_shapley vocabulary"):
+            self._raise_if_vocab_sharded()
         if self.config["max_predicted_damage"] is not None:
             self._check_targets(self.constraints, self.config)
             self.constraints = {"effective_bits": 16.0, **(self.constraints or {})}
@@ -512,6 +516,7 @@ class AutoQuantizeAumannShapleySearcher(_AutoQuantizeBackwardScoringSearcher):
                 scoring_session.score_step,
                 num_iters=self.config["num_score_steps"],
                 desc="Estimating aumann_shapley scores",
+                check_step=scoring_session.raise_nonfinite,
             )
 
         self._corner_kl_sum = scoring_session.corner_kl_sum
