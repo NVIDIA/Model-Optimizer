@@ -20,12 +20,15 @@ from copy import deepcopy
 import pytest
 import torch
 import torch.distributed.fsdp as fsdp
+from torch.nn.attention.flex_attention import BlockMask
 
 pytest.importorskip("transformers.models.deepseek_v4.modeling_deepseek_v4")
+from _test_utils.torch.speculative.mtp import write_dsv4_mtp_checkpoint
 from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
 from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4PreTrainedModel
 
 from modelopt.torch.speculative.config import MTPConfig
+from modelopt.torch.speculative.mtp import create_native_mtp_boost_model
 from modelopt.torch.speculative.plugins.modeling_dsv4_mtp import DeepSeekV4MTPModule
 from modelopt.torch.speculative.plugins.modeling_fakebase import FakeBaseConfig, FakeBaseModel
 from modelopt.torch.speculative.plugins.modeling_mtp import create_mtp_model
@@ -67,6 +70,8 @@ def _make_model(mix, dtype):
     return model.to(device="cuda", dtype=dtype).train()
 
 
+# A cold cache compiles a different FlexAttention kernel for each KV length.
+@pytest.mark.timeout(300)
 @pytest.mark.parametrize("mix", [True, False])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_flex_matches_eager_training(mix, dtype):
@@ -91,11 +96,15 @@ def test_flex_matches_eager_training(mix, dtype):
     changed_suffix["input_ids"][:, -2:] = (inputs["input_ids"][:, -2:] + 1) % 16
     changed_suffix["base_model_outputs"]["draft_hidden_states"][:, -2:] += 1
     losses = []
+
+    def record_round(module, args, kwargs, output):
+        if module is flex.eagle_module:
+            assert isinstance(kwargs["attention_mask"], BlockMask)
+        rounds.append(output[0].detach().clone())
+
     for model in (flex, eager):
         rounds = []
-        handle = model.eagle_module.register_forward_hook(
-            lambda _module, _inputs, outputs: rounds.append(outputs[0].detach().clone())
-        )
+        handle = model.eagle_module.register_forward_hook(record_round, with_kwargs=True)
         torch.manual_seed(17)
         output = model(**inputs)
         expected_rounds = rounds[:]
@@ -121,8 +130,8 @@ def test_flex_matches_eager_training(mix, dtype):
     assert flex.eagle_module.decoder.self_attn.sinks.grad.abs().sum() > 0
 
 
-def _fsdp_preserves_controls(rank, size):
-    model = _make_model(True, torch.float32)
+def _fsdp_preserves_controls(rank, size, path):
+    model = create_native_mtp_boost_model(path, mtp_use_torch_compile=False).cuda().train()
     mtp = model.eagle_module
     mtp.config._attn_implementation = "eager"
     bias = torch.tensor([0.1000, 0.1001], device="cuda")
@@ -130,11 +139,10 @@ def _fsdp_preserves_controls(rank, size):
         mtp.decoder.mlp.gate.weight.zero_()
         mtp.decoder.mlp.gate.e_score_correction_bias.copy_(bias)
     policy = fsdp.MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
-    implementation = fsdp._fully_shard
+    implementation = fsdp.fully_shard
     with mtp.fsdp2_context():
-        fsdp.fully_shard(mtp, mp_policy=policy)
         fsdp.fully_shard(model, mp_policy=policy)
-    assert fsdp._fully_shard is implementation
+    assert fsdp.fully_shard is implementation
 
     controls = [mtp.decoder.attn_hc, mtp.decoder.ffn_hc, mtp.hc_head, mtp.decoder.self_attn]
 
@@ -171,5 +179,6 @@ def _fsdp_preserves_controls(rank, size):
     )
 
 
-def test_fsdp_preserves_fp32_controls_and_expert_selection(dist_workers):
-    dist_workers.run(_fsdp_preserves_controls)
+def test_fsdp_preserves_fp32_controls_and_expert_selection(dist_workers, tmp_path):
+    write_dsv4_mtp_checkpoint(tmp_path)
+    dist_workers.run(_fsdp_preserves_controls, tmp_path)
