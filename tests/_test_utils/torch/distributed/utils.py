@@ -77,16 +77,13 @@ def init_process(rank, size, job=None, backend="gloo", port=None):
 def distributed_size_1():
     """A one-rank NCCL process group; Megatron groups made inside go with it, even on failure."""
     init_process(rank=0, size=1, backend="nccl")
-    try:
-        yield
-    finally:
-        try:
+    with ExitStack() as cleanup:  # LIFO: the group goes even if Megatron cleanup raises
+        cleanup.callback(dist.destroy_process_group)
+        with contextlib.suppress(ImportError):  # Megatron is optional for these tests
             from megatron.core.parallel_state import destroy_model_parallel
-        except ImportError:
-            pass
-        else:
-            destroy_model_parallel()
-        dist.destroy_process_group()
+
+            cleanup.callback(destroy_model_parallel)
+        yield
 
 
 def spawn_multiprocess_job(size, job, backend="gloo"):
