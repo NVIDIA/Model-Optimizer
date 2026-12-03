@@ -38,6 +38,7 @@ try:
     from accelerate import hooks as accelerate_hooks
     from accelerate.hooks import AlignDevicesHook, ModelHook, SequentialHook, add_hook_to_module
     from accelerate.utils import set_module_tensor_to_device
+    from accelerate.utils.offload import PrefixedDataset
 
 except ImportError:
     pytest.skip("accelerate not available", allow_module_level=True)
