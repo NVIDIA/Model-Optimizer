@@ -478,15 +478,10 @@ def _checkpoint_state_is_compatible(state: dict[str, Any], signature: dict[str, 
     return checkpoint_signature == legacy_signature
 
 
-def _fingerprint_value(value: Any, gather: bool = True) -> Any:
-    """Convert quantizer configuration and tensor state into a stable JSON value.
-
-    ``gather=False`` refuses a DTensor rather than gathering it, a collective of its own.
-    """
+def _fingerprint_value(value: Any) -> Any:
+    """Convert quantizer configuration and tensor state into a stable JSON value."""
     if isinstance(value, torch.Tensor):
         if isinstance(value, DTensor):
-            if not gather:
-                raise TypeError("Cannot fingerprint a DTensor without gathering it.")
             value = value.full_tensor()
         if value.device.type == "meta":
             raise ValueError("Cannot fingerprint a meta-device preceding quantizer state.")
@@ -498,16 +493,16 @@ def _fingerprint_value(value: Any, gather: bool = True) -> Any:
             "sha256": hashlib.sha256(raw).hexdigest(),
         }
     if hasattr(value, "model_dump"):
-        return _fingerprint_value(value.model_dump(mode="json"), gather)
+        return _fingerprint_value(value.model_dump(mode="json"))
     if isinstance(value, dict):
         return [
-            [_fingerprint_value(key, gather), _fingerprint_value(item, gather)]
+            [_fingerprint_value(key), _fingerprint_value(item)]
             for key, item in sorted(
                 value.items(), key=lambda entry: (type(entry[0]).__qualname__, repr(entry[0]))
             )
         ]
     if isinstance(value, (list, tuple)):
-        return [_fingerprint_value(item, gather) for item in value]
+        return [_fingerprint_value(item) for item in value]
     if isinstance(value, (torch.dtype, torch.device)):
         return str(value)
     if value is None or isinstance(value, (bool, int, float, str)):
@@ -515,9 +510,9 @@ def _fingerprint_value(value: Any, gather: bool = True) -> Any:
     if isinstance(value, slice):  # the blocks a block quantizer pads, from _setup_for_blockquant
         return {
             "slice": [
-                _fingerprint_value(value.start, gather),
-                _fingerprint_value(value.stop, gather),
-                _fingerprint_value(value.step, gather),
+                _fingerprint_value(value.start),
+                _fingerprint_value(value.stop),
+                _fingerprint_value(value.step),
             ]
         }
     raise TypeError(f"Unsupported preceding quantizer state value: {type(value).__qualname__}.")
@@ -844,9 +839,7 @@ class AutoQuantizeKVSearcher(BaseSearcher):
                 or _checkpoint_state_is_compatible(self.state_dict(), signature),
                 "calibration_complete": self.calibration_complete,
                 "layers": self.layers,
-                # The restored K/V scales, plain tensors: a DTensor among them is refused here
-                # rather than gathered, a collective of its own.
-                "quantizer_state": _fingerprint_value(self.quantizer_state, gather=False),
+                "quantizer_state": _fingerprint_value(self.quantizer_state),
                 "target_bits": self._target_bits,
                 "checkpoint_enabled": self.config["checkpoint"] is not None,
             }

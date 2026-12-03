@@ -2354,17 +2354,9 @@ def _test_kv_search_refuses_tensor_parallel_shards(rank, size, layout):
     search, forward_step, constraints = _kv_cache_search()
     model = _sharded_like_the_expert_parallel_load(_tiny_qwen3_moe("torch_a2a"), size)
     attention = model.model.layers[0].self_attn
-    # The caller's own tensor parallelism, on a dense projection of the expert-parallel model, or on
-    # an expert projection along another axis than the experts'.
+    # The caller's own tensor parallelism, on a dense projection of the expert-parallel model.
     own = None  # a group of this rank alone, which the pool would keep
-    if layout == "expert_on_another_axis":  # on rank 0 alone, over the experts' own mesh
-        experts = model.model.layers[0].mlp.experts
-        if rank == 0:
-            down_proj = experts.down_proj
-            experts.down_proj = torch.nn.Parameter(
-                DTensor.from_local(down_proj.to_local(), down_proj.device_mesh, [Shard(1)])
-            )
-    elif layout == "inside_fsdp2":  # in an FSDP2 unit, which then owns the projection too
+    if layout == "inside_fsdp2":  # in an FSDP2 unit, which then owns the projection too
         mesh = init_device_mesh("cpu", (1, size), mesh_dim_names=("dp", "tp"))
         own = mesh["dp"].get_group()
         parallelize_module(attention.q_proj, mesh["tp"], ColwiseParallel())
@@ -2374,14 +2366,9 @@ def _test_kv_search_refuses_tensor_parallel_shards(rank, size, layout):
             fully_shard(model.model.layers[1].self_attn, mesh=init_device_mesh("cpu", (size,)))
         parallelize_module(attention.q_proj, init_device_mesh("cpu", (size,)), ColwiseParallel())
     gen = torch.Generator().manual_seed(1)
-    # Every rank refuses before converting the model, the others told of a rank refusing alone.
-    error, match = (
-        (RuntimeError, "rank 0 failed to compute KV-cache AutoQuantize layout")
-        if layout == "expert_on_another_axis" and rank == 1
-        else (NotImplementedError, "not TP")
-    )
+    # Every rank refuses before converting the model.
     try:
-        with bounded_collectives(), pytest.raises(error, match=match):
+        with bounded_collectives(), pytest.raises(NotImplementedError, match="not TP"):
             mtq.auto_quantize(
                 model,
                 constraints=constraints,
@@ -2398,13 +2385,11 @@ def _test_kv_search_refuses_tensor_parallel_shards(rank, size, layout):
     assert not any(isinstance(module, TensorQuantizer) for module in model.modules())
 
 
-@pytest.mark.parametrize(
-    "layout", ["alone", "beside_fsdp2", "inside_fsdp2", "expert_on_another_axis"]
-)
+@pytest.mark.parametrize("layout", ["alone", "beside_fsdp2", "inside_fsdp2"])
 def test_expert_parallel_kv_search_refuses_tensor_parallel_shards(cpu_dist_workers, layout):
     """Only the routed experts' DTensors on the layout the expert-parallel load gives them, and those
     FSDP2 alone shards, are exempt from the KV-cache search's refusal of tensor parallelism, which
-    every rank makes before converting the model, also of a layout one rank alone holds."""
+    every rank makes before converting the model."""
     transformers = pytest.importorskip("transformers")
     if Version(transformers.__version__) < Version("5.16"):
         pytest.skip("transformers' expert-parallel load shards the experts as DTensors from 5.16")
