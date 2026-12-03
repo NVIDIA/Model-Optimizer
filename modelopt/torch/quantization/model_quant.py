@@ -184,11 +184,11 @@ def _refuse_unlike_meshes(setups: list) -> None:
     in one order: calibration syncs their scales in that order, dense and routed experts alike,
     within each expert-parallel row and across the rows. The ranks a mesh spans run its all-to-alls
     and calibration's checks on their experts together, so they must all hold the mesh, and each
-    expert weight they all shard, over the same communicator. A weight one of them holds otherwise,
-    such as a plain tensor, is the weight layouts' check to refuse. Calibration also syncs each
-    module's scales over its own process groups, so every member of a group must sync the same
-    modules over it, in the same order. And every rank must hold as many of each routed experts
-    module's experts, by which the all-to-all forwards route its tokens.
+    expert weight they all shard, over the same communicator. Which weights are DTensors is the
+    load's, the same on every rank, so it is not compared. Calibration also syncs each module's
+    scales over its own process groups, so every member of a group must sync the same modules over
+    it, in the same order. And every rank must hold as many of each routed experts module's experts,
+    by which the all-to-all forwards route its tokens.
     """
     if len({plan for plan, _ in setups}) > 1:
         raise ValueError(
