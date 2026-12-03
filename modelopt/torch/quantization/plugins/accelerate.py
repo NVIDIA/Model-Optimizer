@@ -266,6 +266,8 @@ def _carry_quantizers_with_offload(hook):
                     quantizer._quantizer_cache = None
             return output
         except BaseException as exc:
+            # A retained error keeps this frame; don't let it pin an onloaded CUDA view.
+            entry = onloaded_view = tensor = None
             if hook.offload:
                 try:
                     abort_carried(module)

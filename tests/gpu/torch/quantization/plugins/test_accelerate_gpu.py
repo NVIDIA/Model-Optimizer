@@ -814,15 +814,18 @@ def test_offloaded_quantizer_releases_carried_state_on_failure(failure_stage, mo
             raise RuntimeError("native cleanup failed")
         return native_set(module, name, device, *args, **kwargs)
 
+    failure = (
+        nullcontext()
+        if rebind
+        else pytest.raises(
+            RuntimeError,
+            match="single memory location" if failure_stage == "carry_cleanup" else "failed",
+        )
+    )
+    gc.collect()
+    allocated = torch.cuda.memory_allocated()
     with (
-        (
-            nullcontext()
-            if rebind
-            else pytest.raises(
-                RuntimeError,
-                match="single memory location" if failure_stage == "carry_cleanup" else "failed",
-            )
-        ),
+        failure as error,
         enable_weight_access_and_writeback(owner, owner),
         torch.no_grad(),
     ):
@@ -859,5 +862,11 @@ def test_offloaded_quantizer_releases_carried_state_on_failure(failure_stage, mo
     assert original_stat.device.type == "cpu"
     torch.testing.assert_close(original_stat, expected_stat, rtol=0, atol=0)
     assert quantizer._quantizer_cache is None
+    # A retained error must not pin onloaded CUDA storage, including carried views. A native
+    # offload failure is excluded: Accelerate's own raising frame still holds the weight.
+    gc.collect()
+    assert error is None or error.value is not None
+    if failure_stage != "cleanup":
+        assert torch.cuda.memory_allocated() == allocated
     with enable_weight_access_and_writeback(owner, owner):
         assert owner.weight.is_cuda

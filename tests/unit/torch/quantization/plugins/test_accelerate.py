@@ -676,16 +676,14 @@ def test_weight_access_refuses_mixed_quantizer_buffer_placement(writeback, resid
     buffers = dict(model.named_buffers())
     resident = model.input_quantizer.pre_quant_scale if resident_field == "buffer" else model.weight
     expected = resident.detach().clone()
-    refusal = None
-    try:
-        with offload_dispatch(model, model, writeback=writeback):
-            pass
-    except ValueError as error:
-        refusal = error
+    with (
+        pytest.raises(ValueError, match="partly resident tensors"),
+        offload_dispatch(model, model, writeback=writeback),
+    ):
+        pytest.fail("Mixed-placement weight access yielded")
     assert all(model.get_parameter(name) is value for name, value in parameters.items())
     assert all(model.get_buffer(name) is value for name, value in buffers.items())
     torch.testing.assert_close(resident, expected, rtol=0, atol=0)
-    assert refusal is not None
     assert model._hf_hook.offload
 
 
