@@ -221,6 +221,20 @@ def test_distillation_export(distillation_model, tmp_path):
     assert isinstance(new_student_restored, new_student.__class__)
 
 
+@pytest.mark.filterwarnings("error:reduction.*mean.*:UserWarning")
+def test_logits_distillation_default_preserves_elementwise_mean():
+    temperature = 2.0
+    student = torch.tensor([[1.0, -1.0, 0.0], [0.0, 1.0, -1.0]], requires_grad=True)
+    teacher = torch.tensor([[0.0, 1.0, -1.0], [-1.0, 0.0, 1.0]])
+    loss = mtd.LogitsDistillationLoss(temperature=temperature)(student, teacher)
+
+    p = (teacher / temperature).softmax(dim=-1)
+    log_q = (student.detach() / temperature).log_softmax(dim=-1)
+    torch.testing.assert_close(loss, (p * (p.log() - log_q)).mean() * temperature**2)
+    loss.backward()
+    torch.testing.assert_close(student.grad, temperature * (log_q.exp() - p) / student.numel())
+
+
 def test_logits_distillation(distillation_model):
     optimizer = torch.optim.AdamW(distillation_model.parameters())
 
