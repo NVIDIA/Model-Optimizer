@@ -57,9 +57,12 @@ from transformers import (
     AutoModelForImageTextToText,
     AutoModelForSeq2SeqLM,
     AutoModelForSpeechSeq2Seq,
+    AutoTokenizer,
     FineGrainedFP8Config,
     GenerationConfig,
+    Mxfp4Config,
     PretrainedConfig,
+    PreTrainedTokenizerBase,
 )
 from transformers.conversion_mapping import get_model_conversion_mapping
 from transformers.core_model_loading import (
@@ -75,6 +78,7 @@ from transformers.models.auto.modeling_auto import MODEL_FOR_IMAGE_TEXT_TO_TEXT_
 from modelopt import env
 from modelopt.torch.export.model_utils import get_language_model_from_vl
 from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCollector
+from modelopt.torch.speculative.utils import is_speculative_config
 from modelopt.torch.utils import distributed as dist
 from modelopt.torch.utils import moe
 from modelopt.torch.utils.distributed import (
@@ -124,6 +128,8 @@ except ImportError:
 __all__ = [
     "build_meta_causal_lm",
     "fsdp2_wrap",
+    "get_model",
+    "get_tokenizer",
     "load_and_prepare_ep",
     "load_pretrained",
     "parallel_load_and_prepare_fsdp2",
@@ -740,6 +746,25 @@ def _refused_together(label: str, alone: bool):
         dist.all_reduce(label, refuse, combine=lambda _: None)
 
 
+def _builds_mtp(hook_type: str, ckpt_path: str) -> bool:
+    """Whether ``hook_type``'s loading hook builds an MTP head for this checkpoint."""
+    from modelopt.torch.models.hf import checkpoint_has_mtp
+
+    return checkpoint_has_mtp(hook_type, ckpt_path)
+
+
+def _one_mtp_build(builds: list[bool]) -> bool:
+    """Whether every rank builds the MTP head; ranks that differ are refused."""
+    if len(set(builds)) > 1:
+        building = [r for r, b in enumerate(builds) if b]
+        raise ValueError(
+            f"Rank(s) {building} would build this checkpoint's MTP head by their loading hook and "
+            "the other ranks would not, so the ranks would hold different models under one plan: "
+            "pass the same model_type, config and checkpoint on every rank."
+        )
+    return builds[0]
+
+
 def _read_config(path, auto_class, trust_remote_code: bool = False, **hub_options):
     """``path``'s config as ``auto_class.from_pretrained`` reads it: config_class, or AutoConfig."""
     if (reader := getattr(auto_class, "config_class", None)) is not None:
@@ -1030,7 +1055,8 @@ def load_pretrained(
       (:func:`~modelopt.torch.models.hf.prepare_model_for_loading`), e.g. to keep the MTP head a
       Nemotron-H checkpoint carries. ``model_type`` selects it; when omitted, the type of the
       ``config`` passed for the load, else of the checkpoint's config. A sharded load cannot run
-      it, so it refuses a checkpoint the hook would build modules for.
+      it, so it refuses a checkpoint the hook would build modules for; a plan left to decide
+      loads such a checkpoint whole.
     * The checkpoint tensors the model has no parameter for are recorded
       (:func:`record_unplaced_source_keys`), so the export carries them over unchanged. The model
       is returned alone: ``output_loading_info=True`` is refused. So is a ``variant``: the record
@@ -1141,13 +1167,38 @@ def load_pretrained(
     trust_remote_code = kwargs.get("trust_remote_code", False)
     hf_config = kwargs.get("hf_config")
     if decided:
+        # The fetch checked the checkpoint's root, not the subfolder joined to it since: a rank that
+        # cannot see that fails every rank here, before any rank reads its config below.
+        with _refused_together("checkpoint subfolder", alone):
+            if not os.path.isdir(ckpt_path):
+                raise RuntimeError(
+                    f"The checkpoint's subfolder {subfolder!r} is at {ckpt_path}, which this rank "
+                    "cannot see. Put the checkpoint on storage shared by every node."
+                )
+        # A config with a blank type loads by the checkpoint's hook, read below in any case: read
+        # it before planning, so the plan follows that hook too. As the read may run the
+        # checkpoint's code, in a step of its own that every rank takes, once the fetch has failed
+        # every rank or none.
+        with _refused_together("loading hook", alone):
+            chosen = hf_config if hf_config is not None else config
+            blank_type = chosen is not None and not getattr(chosen, "model_type", None)
+            if model_type is None and blank_type:
+                model_type = _read_config(
+                    ckpt_path, auto_class, trust_remote_code, **hub_options
+                ).model_type
         plan, hf_config = resolve_distribution_plan(
             ckpt_path,
             config=config,
             auto_class=auto_class,
             trust_remote_code=trust_remote_code,
+            model_type=model_type,
             **hub_options,
         )
+        # Each rank builds rank 0's plan by its own loading hook, which alone builds an MTP head:
+        # ranks that differ on it would hold different models under one plan, and wait in
+        # collectives the others never join. Refused on every rank before any weight loads.
+        hook = model_type if model_type is not None else getattr(hf_config, "model_type", "") or ""
+        dist.all_reduce("MTP head agreed", lambda: _builds_mtp(hook, ckpt_path), _one_mtp_build)
         if _route(plan) is not None:
             kwargs.setdefault("hf_config", hf_config)
     elif plan is None:
@@ -1265,6 +1316,491 @@ def load_pretrained(
             f"(e.g. {unplaced[0]}); the export will carry them over unchanged."
         )
     return model
+
+
+def get_tokenizer(ckpt_path, trust_remote_code=False, **kwargs) -> PreTrainedTokenizerBase:
+    """Load the checkpoint's tokenizer; one without a pad token pads with its EOS token."""
+    print_rank_0(f"Initializing tokenizer from {ckpt_path}")
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        ckpt_path, trust_remote_code=trust_remote_code, **kwargs
+    )
+
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    assert tokenizer.pad_token is not None, f"Pad token for {ckpt_path} cannot be set!"
+
+    return tokenizer
+
+
+def _unpack_compressed_linear_weights(model, ckpt_path=None):
+    """Hybrid restoration: restores BF16 layers and fixes expert metadata.
+
+    1. BF16 layers (vision, lm_head) are restored from checkpoint and marked non-compressed.
+    2. INT4 experts stay compressed in HBM to save memory (decompressed on-the-fly).
+    3. Metadata (weight_shape) is fixed to avoid decompression errors.
+    """
+    try:
+        from compressed_tensors.linear.compressed_linear import CompressedLinear
+        from compressed_tensors.quantization import QuantizationStatus
+    except ImportError:
+        return
+
+    if ckpt_path is None:
+        ckpt_path = getattr(model.config, "_name_or_path", None)
+    if not ckpt_path:
+        return
+
+    def _resolve_file(filename):
+        local = os.path.join(ckpt_path, filename)
+        return local if os.path.exists(local) else None
+
+    # Load non-expert weights and metadata from safetensors
+    checkpoint_weights = {}
+    index_file = _resolve_file("model.safetensors.index.json")
+    if index_file:
+        with open(index_file) as f:
+            index = json.load(f)
+        st_filenames = list(set(index.get("weight_map", {}).values()))
+    else:
+        st_filenames = ["model.safetensors"]
+
+    for fname in st_filenames:
+        sf_path = _resolve_file(fname)
+        if sf_path is None:
+            continue
+        with safe_open(sf_path, framework="pt") as f:
+            for key in f.keys():  # noqa: SIM118 - safe_open is not iterable
+                if ".mlp.experts." not in key or "weight_shape" in key:
+                    checkpoint_weights[key] = f.get_tensor(key)
+
+    # Hybrid restoration
+    for name, module in model.named_modules():
+        if not isinstance(module, CompressedLinear):
+            continue
+
+        with torch.no_grad():
+            target_device = next(module.parameters()).device
+
+            # CASE A: Real BF16 weight exists (vision, lm_head)
+            if f"{name}.weight" in checkpoint_weights:
+                w = checkpoint_weights[f"{name}.weight"].to(target_device)
+                module._parameters.pop("weight", None)
+                module._buffers.pop("weight", None)
+                module.__dict__.pop("weight", None)
+                param = torch.nn.Parameter(w, requires_grad=False)
+                module._parameters["weight"] = param
+                module.__dict__["weight"] = param
+                module.quantization_status = QuantizationStatus.FROZEN
+                logger.debug("Restored BF16 layer: %s", name)
+
+            # CASE B: Expert (stay compressed, fix metadata)
+            elif f"{name}.weight_shape" in checkpoint_weights:
+                ws = checkpoint_weights[f"{name}.weight_shape"]
+                if f"{name}.weight_packed" in checkpoint_weights:
+                    module.weight_packed = checkpoint_weights[f"{name}.weight_packed"].to(
+                        torch.int32
+                    )
+                module._parameters.pop("weight", None)
+                module._buffers.pop("weight", None)
+                module.__dict__.pop("weight", None)
+                shape_param = torch.nn.Parameter(ws.to(torch.int32), requires_grad=False)
+                module._parameters.pop("weight_shape", None)
+                module.__dict__.pop("weight_shape", None)
+                module._parameters["weight_shape"] = shape_param
+                module.__dict__["weight_shape"] = shape_param
+
+    # Ensure compressed experts do not carry a stale weight attribute
+    for name, module in model.named_modules():
+        if not isinstance(module, CompressedLinear):
+            continue
+        if getattr(module, "quantization_status", None) != QuantizationStatus.COMPRESSED:
+            continue
+        module._parameters.pop("weight", None)
+        module._buffers.pop("weight", None)
+        module.__dict__.pop("weight", None)
+
+
+def _resolve_init_config(hf_config, auto_model_module, ckpt_path, config_kwargs):
+    """Re-derive a built-in config for a remote-code config used with a built-in model class.
+
+    The re-derived config matches the model definition's version; otherwise ``hf_config`` is kept.
+    """
+    if auto_model_module in [AutoModelForCausalLM, AutoModel]:
+        return hf_config
+    if not type(hf_config).__module__.startswith("transformers_modules"):
+        return hf_config
+    builtin_config_kwargs = {k: v for k, v in config_kwargs.items() if k != "trust_remote_code"}
+    try:
+        return AutoConfig.from_pretrained(ckpt_path, **builtin_config_kwargs)
+    except Exception as e:
+        warnings.warn(
+            f"Could not re-derive a built-in config for {ckpt_path} ({e}); using the "
+            "remote-code config for device-map inference."
+        )
+        return hf_config
+
+
+def _get_config_dtype(config):
+    config_dtype = (
+        getattr(config, "dtype", None) or getattr(config, "torch_dtype", None) or torch.bfloat16
+    )
+    if isinstance(config_dtype, str):
+        config_dtype = getattr(torch, config_dtype)
+    return config_dtype
+
+
+def _apply_dtype_to_config(model_kwargs, config_dtype, dtype_kwarg, apply_config_dtype=False):
+    model_kwargs = model_kwargs.copy()
+    if dtype_kwarg == "torch_dtype":
+        model_kwargs["torch_dtype"] = config_dtype
+        model_kwargs.pop("dtype", None)
+    elif apply_config_dtype:
+        model_kwargs["dtype"] = config_dtype
+    return model_kwargs
+
+
+def _fmt_max_memory(max_memory: dict) -> str:
+    """Format a ``{device: bytes}`` budget dict into a human-readable string."""
+    parts = []
+    for key in sorted(max_memory.keys(), key=lambda k: (isinstance(k, str), k)):
+        val = max_memory[key]
+        label = f"{val / 1024**3:.1f} GiB" if isinstance(val, int) else str(val)
+        key_str = f"GPU {key}" if isinstance(key, int) else str(key)
+        parts.append(f"  {key_str}: {label}")
+    return "\n".join(parts)
+
+
+def get_model(
+    ckpt_path,
+    device="cuda",
+    gpu_mem_percentage=0.8,
+    trust_remote_code=False,
+    use_seq_device_map=False,
+    attn_implementation=None,
+    experts_implementation=None,
+    offload_folder=None,
+    max_cpu_memory_gb=None,
+    max_gpu_memory_gb=None,
+    distribution: DistributionPlan | None = None,
+):
+    """Load the whole model at ``ckpt_path`` on ``device``, for calibration.
+
+    A single process spreads the model over its GPUs; each rank of a data-parallel
+    ``distribution`` holds its own copy on ``device``, which names its GPU. A plan that shards the
+    model is refused: :func:`load_pretrained` loads it.
+
+    Args:
+        gpu_mem_percentage: The share of each GPU's memory the load may use where a map is sized
+            over the node's GPUs: under ``use_seq_device_map``, with ``offload_folder``, or for a
+            model that does not fit. A rank's pinned copy ignores it.
+        use_seq_device_map: Fill the GPUs in order rather than balance the model over them. A
+            model's PTQ spec may turn it on; a rank's pinned copy refuses it.
+        experts_implementation: The MoE experts implementation to load, e.g. ``"eager"``;
+            ``None`` leaves the choice to transformers.
+        offload_folder: Where the weights beyond the GPU and CPU budgets stream from. The
+            speculative, pack-quantized and MXFP4 load paths ignore it, with a warning.
+        max_cpu_memory_gb: The host-memory budget in GiB, read only with ``offload_folder``.
+        max_gpu_memory_gb: Each GPU's budget in GiB, in place of ``gpu_mem_percentage``, read
+            only with ``offload_folder``.
+    """
+    # Only callers of this need accelerate, an optional dependency, as for build_meta_causal_lm.
+    from accelerate import infer_auto_device_map, init_empty_weights
+    from accelerate.utils import get_max_memory
+
+    # Importing modelopt.torch.models registers every model spec; only callers of this need them.
+    from modelopt.torch.models import get_ptq_spec, hf_model_type
+    from modelopt.torch.models.hf import prefers_bundled_code, prepare_model_for_loading
+
+    print_rank_0(f"Initializing model from {ckpt_path}")
+    # The plan to load the whole model by on every rank; a single process's by default. Only a plan
+    # the caller gave reaches load_pretrained: without one it decides itself as before, and refuses
+    # MODELOPT_* knobs asking to shard over a launch whose process group is not set up.
+    plan = distribution or DistributionPlan()
+    if plan.is_expert_parallel or plan.is_fsdp_dense:
+        raise ValueError(
+            f"{plan!r} shards the model over the ranks, but get_model loads the whole model on "
+            "every rank: load it with load_pretrained."
+        )
+    routing = {} if distribution is None else {"distribution": distribution}
+
+    _disk_offload = offload_folder is not None
+    if _disk_offload and max_cpu_memory_gb is None:
+        warnings.warn(
+            "offload_folder is set but max_cpu_memory_gb is not specified. "
+            "CPU memory usage during model load will be unbounded. "
+            "Pass max_cpu_memory_gb to cap CPU usage.",
+            UserWarning,
+        )
+
+    # Under torchrun each rank asks for its own "cuda:<local_rank>". Do not fall through to "auto":
+    # accelerate runs its placement heuristic INDEPENDENTLY in every rank, and on a node whose GPUs
+    # are all idle every rank scores them identically and picks the SAME card. All ranks' weights,
+    # and with them every quantizer's _amax buffer, then live on one GPU; the first NCCL collective
+    # binds the whole data-parallel group to that single device and aborts with "Duplicate GPU
+    # detected : rank 1 and rank 0 both on CUDA device ...". Every load path below honours the pin
+    # except those that load with no device map (a spec's ``no_auto_device_map`` or
+    # ``no_device_map``): each rank builds a whole copy in host memory and only then moves it to
+    # its own GPU, so the node needs one host copy per rank.
+    # A dense model too large to replicate per rank wants --use_fsdp2, not "auto" sharding: under
+    # data-parallel calibration each rank must own its own GPU. A single process keeps "auto".
+    # hf_ptq hands in its run's torch.device, which never equals a string such as "cpu".
+    on_cpu = torch.device(device).type == "cpu"
+    if plan.world_size > 1 and not on_cpu and ":" not in str(device):
+        raise ValueError(
+            f"{plan!r} has each rank hold its own copy of the model on its own GPU, but "
+            f"device={device!r} names no GPU index; pass the rank's own GPU, cuda:<local_rank>."
+        )
+    pinned = {"": str(device)} if not on_cpu and plan.world_size > 1 else None
+    device_map = "cpu" if on_cpu else pinned or "auto"
+
+    # Prepare config kwargs for loading
+    config_kwargs = {"trust_remote_code": trust_remote_code} if trust_remote_code else {}
+
+    # Load config once and handle VL model detection
+    try:
+        hf_config = AutoConfig.from_pretrained(ckpt_path, **config_kwargs)
+    except Exception as e:
+        raise RuntimeError(f"Failed to load model configuration from {ckpt_path}") from e
+    ptq = get_ptq_spec(hf_model_type(hf_config))
+    if ptq.no_auto_device_map is not None:
+        print_rank_0(f"Loading without an automatic device map: {ptq.no_auto_device_map}.")
+        device_map = None
+    if attn_implementation is not None:
+        config_kwargs["attn_implementation"] = attn_implementation
+
+    # Note: Forcibly converting the model precision between bf16 and fp16 may introduce accuracy drop
+    model_kwargs = config_kwargs.copy()
+    model_kwargs.setdefault("dtype", "auto")
+    # Only when asked, on every load below: an explicit None is a value transformers stores.
+    experts_kwargs = (
+        {} if experts_implementation is None else {"experts_implementation": experts_implementation}
+    )
+    model_kwargs.update(experts_kwargs)
+
+    # Multi-GPU only: a single GPU cannot split what is tied, and sequential would needlessly cap
+    # max_memory there.
+    if (
+        not pinned
+        and not on_cpu
+        and torch.cuda.device_count() > 1
+        and ptq.sequential_device_map is not None
+    ):
+        print_rank_0(f"Using device_map='sequential': {ptq.sequential_device_map}.")
+        use_seq_device_map = True
+
+    if use_seq_device_map and pinned:
+        raise ValueError(
+            f"--use_seq_device_map spreads one model over every GPU, but each rank of this run "
+            f"holds its own copy on its own GPU ({device}). Drop it, or shard the model with "
+            "--use_fsdp2."
+        )
+    if use_seq_device_map:
+        device_map = "sequential"
+        # If we use sequential, set max_memory limit to ensure that the model does not occupy the full GPU
+        max_memory = get_max_memory()
+        max_memory = {key: value * gpu_mem_percentage for key, value in max_memory.items()}
+        model_kwargs["max_memory"] = max_memory
+
+    if ptq.no_device_map is not None:
+        print_rank_0(f"Loading without a device map: {ptq.no_device_map}.")
+        device_map = None
+
+    # Only the general load path below threads max_memory/offload_folder into
+    # from_pretrained; the specialized loaders build their own calls.
+    if _disk_offload and (
+        is_speculative_config(hf_config)
+        or _ckpt_is_pack_quantized(hf_config)
+        or _ckpt_quant_method(hf_config) == "mxfp4"
+    ):
+        warnings.warn(
+            "offload_folder is ignored for speculative, pack-quantized, and MXFP4 "
+            "checkpoints: these use dedicated load paths that cannot offload. The model "
+            "will be loaded fully resident.",
+            UserWarning,
+        )
+
+    if is_speculative_config(hf_config):
+        model = load_pretrained(
+            ckpt_path,
+            AutoModelForCausalLM,
+            model_type=hf_config.model_type,
+            **routing,
+            device_map=device_map,
+            **model_kwargs,
+        )
+    elif _ckpt_is_pack_quantized(hf_config):
+        # Imported here: the HF quantization plugin loads under import_plugin, so a release it
+        # cannot load leaves this module's other loaders working; only this load path needs it.
+        from modelopt.torch.quantization.plugins.huggingface import patch_compressed_linear_loading
+
+        # A spec's request for no device map holds here too, as on the general path: the model
+        # then moves whole to ``device`` below.
+        packed_map = None if device_map is None else "cpu" if on_cpu else pinned or "auto"
+        with patch_compressed_linear_loading():
+            model = load_pretrained(
+                ckpt_path,
+                AutoModelForCausalLM,
+                model_type=hf_config.model_type,
+                **routing,
+                device_map=packed_map,
+                trust_remote_code=trust_remote_code,
+                dtype="auto",
+                **experts_kwargs,
+            )
+    elif _ckpt_quant_method(hf_config) == "mxfp4":
+        # Native MXFP4 checkpoints (e.g. openai/gpt-oss-*) must be dequantized to
+        # plain BF16 experts (``GptOssExperts``) so ModelOpt can insert and export
+        # quantizers: the packed-kernel experts wrapper (``Mxfp4GptOssExperts``,
+        # used when the optional ``kernels`` package is present) is not supported by
+        # the unified HF export. Force dequantization regardless of whether
+        # ``kernels`` is installed.
+        # Load with a *sequential* device map (not "auto"): the MXFP4->BF16 dequant
+        # runs inside Transformers' threaded weight loader, and an "auto"/balanced
+        # split across multiple GPUs trips a CUDA illegal-memory access during dequant
+        # materialization. Sequential keeps each shard's dequant on a single device
+        # (the whole model lands on one GPU when it fits there).
+        model_kwargs["quantization_config"] = Mxfp4Config(dequantize=True)
+        model = load_pretrained(
+            ckpt_path,
+            AutoModelForCausalLM,
+            model_type=hf_config.model_type,
+            **routing,
+            device_map="cpu" if on_cpu else pinned or "sequential",
+            **model_kwargs,
+        )
+    else:
+        if not hf_config.architectures:
+            raise ValueError(f"Model config at {ckpt_path} has no architectures defined")
+        architecture = hf_config.architectures[0]
+
+        # Use the checkpoint's bundled code when the model plugin says the built-in class can't
+        # represent it (dense Nemotron-H on Transformers 5.5, whose built-in class is MoE-only) or
+        # is the wrong one for it (a DeepSeek architecture).
+        use_bundled_code = (
+            trust_remote_code
+            and hasattr(transformers, architecture)
+            and prefers_bundled_code(hf_config.model_type, hf_config, ckpt_path, config_kwargs)
+        )
+
+        if not hasattr(transformers, architecture) or use_bundled_code:
+            if not hasattr(transformers, architecture):
+                warnings.warn(
+                    f"Architecture {architecture} not found in transformers: {transformers.__version__}. "
+                    "Falling back to AutoModelForCausalLM (or AutoModel for non-causal architectures)."
+                )
+            assert trust_remote_code, (
+                "Please set trust_remote_code to True if you want to use this architecture"
+            )
+
+            # Use AutoModelForCausalLM for causal LMs, AutoModel for encoder-decoder models
+            if getattr(hf_config, "is_encoder_decoder", False):
+                auto_model_module = AutoModel
+            else:
+                auto_model_module = AutoModelForCausalLM
+            from_config = auto_model_module.from_config
+        else:
+            auto_model_module = getattr(transformers, architecture)
+            from_config = auto_model_module._from_config
+
+        config_for_init = _resolve_init_config(
+            hf_config, auto_model_module, ckpt_path, config_kwargs
+        )
+
+        with (
+            prepare_model_for_loading(
+                hf_config.model_type,
+                ckpt_path,
+                trust_remote_code,
+                model_class=(
+                    None
+                    if auto_model_module in (AutoModel, AutoModelForCausalLM)
+                    else auto_model_module
+                ),
+            ),
+            init_empty_weights(include_buffers=True),
+        ):
+            # When computing the device_map, assuming bfloat16 precision by default,
+            # unless specified by the hf_config.
+            config_dtype = _get_config_dtype(config_for_init)
+            model_kwargs2 = _apply_dtype_to_config(
+                model_kwargs, config_dtype, ptq.dtype_kwarg, apply_config_dtype=True
+            )
+            if auto_model_module not in [AutoModelForCausalLM, AutoModel]:
+                model_kwargs2.pop("trust_remote_code", None)
+            model_kwargs2.pop("max_memory", None)
+            model = from_config(config_for_init, **model_kwargs2)
+
+        max_memory = get_max_memory()
+
+        if _disk_offload:
+            for _k in max_memory:
+                if isinstance(_k, int):
+                    if max_gpu_memory_gb is not None:
+                        max_memory[_k] = int(max_gpu_memory_gb * 1024**3)
+                    else:
+                        max_memory[_k] = int(max_memory[_k] * gpu_mem_percentage)
+            if max_cpu_memory_gb is not None:
+                max_memory["cpu"] = int(max_cpu_memory_gb * 1024**3)
+            model_kwargs["max_memory"] = max_memory
+            print_rank_0(
+                "Disk-offload mode enabled. "
+                f"Memory budgets: {_fmt_max_memory(max_memory)}\n"
+                f"Offload folder: {offload_folder}\n"
+                "Weights exceeding GPU+CPU budgets will be streamed from disk."
+            )
+        elif not pinned:
+            # A pinned copy goes onto its rank's GPU whole, by a map that ignores max_memory: sizing
+            # it over the node's GPUs would print a limit the load does not apply.
+            inferred_device_map = infer_auto_device_map(model, max_memory=max_memory)
+            if "cpu" in inferred_device_map.values():
+                for _device in max_memory:
+                    if isinstance(_device, int):
+                        max_memory[_device] *= gpu_mem_percentage
+
+                print_rank_0(
+                    "Model does not fit to the GPU mem. "
+                    f"We apply the following memory limit for calibration: \n{max_memory}\n"
+                    "If you hit GPU OOM issue, please adjust `gpu_mem_percentage` or "
+                    "reduce the calibration `batch_size` manually."
+                )
+                model_kwargs["max_memory"] = max_memory
+
+        model_kwargs2 = _apply_dtype_to_config(model_kwargs, config_dtype, ptq.dtype_kwarg)
+        if _disk_offload:
+            model_kwargs2["offload_folder"] = offload_folder
+        model = load_pretrained(
+            ckpt_path,
+            auto_model_module,
+            model_type=hf_config.model_type,
+            **routing,
+            device_map=device_map,
+            **model_kwargs2,
+        )
+    model.eval()
+
+    # If device_map was disabled (None), manually move model to target device. Before unpacking:
+    # the unpacking puts each weight on its module's device, so it lands where the model runs.
+    if device_map is None and not on_cpu:
+        print_rank_0(f"Moving model to {device} device...")
+        model = model.to(device)
+
+    if _ckpt_is_pack_quantized(hf_config):
+        _unpack_compressed_linear_weights(model, ckpt_path)
+
+    if torch.device(device).type == "cuda" and not _is_model_on_gpu(model):
+        # A print, as in the example: a warning filter set to raise would raise on rank 0 alone.
+        print_rank_0(
+            "Warning: Some parameters are not on a GPU. Calibration can be slow or hit OOM"
+        )
+
+    return model
+
+
+def _is_model_on_gpu(model) -> bool:
+    """Returns if the model is fully loaded on GPUs."""
+    return all("cuda" in str(param.device) for param in model.parameters())
 
 
 def _fsdp2_wrap_modules(model: "torch.nn.Module") -> list["torch.nn.Module"]:
@@ -1893,9 +2429,24 @@ def _ep_degree(ep_size, model_type: str | None = None) -> int | str:
 
 
 def _decide_distribution(
-    ckpt_path: str, hf_config, world_size: int, ep_size, dense, trust_remote_code: bool, auto_class
+    ckpt_path: str,
+    hf_config,
+    world_size: int,
+    ep_size,
+    dense,
+    trust_remote_code: bool,
+    auto_class,
+    hook_type: str,
 ) -> DistributionPlan:
-    """The plan :func:`resolve_distribution_plan` returns, decided by this rank alone."""
+    """The plan :func:`resolve_distribution_plan` returns, decided by this rank alone.
+
+    ``hook_type`` is the model type whose loading hook the load runs, which a ``model_type``
+    passed to :func:`load_pretrained` can set apart from ``hf_config``'s: the hook, not the config,
+    says whether the load builds an MTP head.
+    """
+    # Importing modelopt.torch.models registers every model spec, as in load_pretrained.
+    from modelopt.torch.models.hf import checkpoint_has_mtp
+
     # What the caller set the EP degree and the dense layout with, for a refusal to name them.
     knob = "MODELOPT_EP_DEGREE" if ep_size is None else "ep_size"
     replicate = "MODELOPT_FSDP_SIZE=1" if dense is None else "dense='replicate'"
@@ -1917,6 +2468,14 @@ def _decide_distribution(
     # A replication both knobs ask for is the caller's choice, and loads; one reached from "auto"
     # would leave an expert-parallel MoE whole on every rank unasked, and is refused below.
     asked_to_replicate = ep_asked and ep_size == 1 and dense == "replicate"
+    if asked_to_replicate:
+        # Nothing about the model changes it, so return before the meta build, after which rank 0
+        # loaded Nemotron-3-Super with its routed experts uninitialized.
+        print_rank_0(
+            f"{hf_config.model_type}: ep_size=1 and dense='replicate' as asked, so every rank "
+            "holds the whole model."
+        )
+        return DistributionPlan(world_size)
     if (
         (auto_class not in (None, AutoModelForCausalLM) or _init_quantized_weights())
         and ep_size in ("auto", 1)
@@ -1933,6 +2492,20 @@ def _decide_distribution(
             f"dense={dense!r} ask to shard. To give every rank the whole model, plan ep_size=1 and "
             "dense='replicate' (MODELOPT_EP_DEGREE=1, MODELOPT_FSDP_SIZE=1)."
         )
+    if (
+        ep_size in ("auto", 1)
+        and dense in ("auto", "replicate")
+        and checkpoint_has_mtp(hook_type, ckpt_path)
+    ):
+        # Neither sharded load builds the MTP head the checkpoint carries (_sharded_load_kwargs
+        # refuses it), so with nothing asking to shard, plan the whole load, which builds it.
+        warn_rank_0(
+            f"{hf_config.model_type}: every rank loads the whole model, since this checkpoint "
+            "carries an MTP head, which neither the expert-parallel nor the FSDP2 load builds. "
+            "Each rank needs a whole copy to fit its GPU, and host memory on each node for the "
+            "copies its ranks stage while they load; fewer ranks per node eases the latter."
+        )
+        return DistributionPlan(world_size)
     # Building writes to the config it builds from, and only rank 0 decides: build from a copy, so
     # the config returned with the plan, which a sharded load builds from, is alike on every rank.
     hf_config = copy.deepcopy(hf_config)
@@ -2004,7 +2577,7 @@ def _decide_distribution(
             f"{knob}={ep_size} must divide the routed experts {hf_config.model_type} shards "
             f"({num_experts})."
         )
-    if refusal is not None and ep_size == 1 and not asked_to_replicate:
+    if refusal is not None and ep_size == 1:
         # It loads as a dense model does, whole on every rank or FSDP2-sharded, whether the decision
         # or the caller set the EP degree to 1: say why its experts are not sharded, and the fix
         # where the load names one. A replication both knobs ask for is the caller's choice.
@@ -2070,12 +2643,7 @@ def _decide_distribution(
         raise NotImplementedError(
             f"The dense part of {hf_config.model_type} cannot be sharded {unshardable}.{remedy}"
         )
-    if experts and asked_to_replicate:
-        print_rank_0(
-            f"{hf_config.model_type}: ep_size=1 and dense='replicate' as asked, so every rank "
-            "holds the whole MoE."
-        )
-    elif experts and refusal is None and ep_size == 1 and dense == "replicate":
+    if experts and refusal is None and ep_size == 1 and dense == "replicate":
         # The ways out besides sharding the experts, then what the FSDP2 load takes: inside the
         # list, that caveat would read as part of the ways after it.
         others = (
@@ -2124,6 +2692,7 @@ def resolve_distribution_plan(
     cache_dir: str | os.PathLike | None = None,
     local_files_only: bool = False,
     subfolder: str | None = None,
+    model_type: str | None = None,
 ) -> tuple[DistributionPlan, PretrainedConfig]:
     """Decide how this run distributes ``ckpt_path``'s model over its ranks.
 
@@ -2181,9 +2750,13 @@ def resolve_distribution_plan(
     (:attr:`~modelopt.torch.models.EPSpec.prepare`). A plan that
     leaves an expert-parallel MoE whole on every rank raises, unless both knobs ask for exactly
     that: ``ep_size=1`` with ``dense="replicate"`` (``MODELOPT_EP_DEGREE=1`` and
-    ``MODELOPT_FSDP_SIZE=1``) replicates it, noting that every rank holds the whole MoE. An MoE the
+    ``MODELOPT_FSDP_SIZE=1``) replicates it, as it does any model, before anything is built. An MoE the
     expert-parallel load cannot take is planned as a dense model is, at an EP degree left to the
-    decision or set to 1, with a warning saying why.
+    decision or set to 1, with a warning saying why. A checkpoint carrying an MTP head that the
+    selected loading hook builds, and neither sharded load does, is planned whole on every rank
+    unless the knobs ask to shard it; MTP tensors no hook builds are carried through and still shard.
+    ``model_type`` selects that hook, as :func:`load_pretrained` takes it: when ``None``, the
+    config's type; no hook for a type without one, a blank type included.
     """
     # Each rank reads the checkpoint for itself. One that cannot must fail every rank here, rather
     # than leave the others waiting in a broadcast below for a rank that already raised.
@@ -2266,10 +2839,24 @@ def resolve_distribution_plan(
             return True
 
         dist.all_reduce("model spec", spec_stated, all)
+
+    # Planning runs none of the checkpoint's code to find the hook: a config handed in with a blank
+    # type finds none, as one of a type without a hook.
+    hook_type = model_type
+    if hook_type is None:
+        hook_type = getattr(hf_config, "model_type", None) or ""
+
     plan = dist.broadcast_from(
         "plan",
         lambda: _decide_distribution(
-            ckpt_path, stated[0], world_size, ep_size, dense, trust_remote_code, auto_class
+            ckpt_path,
+            stated[0],
+            world_size,
+            ep_size,
+            dense,
+            trust_remote_code,
+            auto_class,
+            hook_type,
         ),
     )
     if plan != DistributionPlan():
@@ -3050,6 +3637,22 @@ def _ckpt_quant_method(cfg, ckpt_path: str | None = None):
             # transformers reads per-tensor FP8 as 128x128 blocks and loads its weights unscaled.
             return "fp8-per-tensor" if m == "fp8" and not block else m
     return None
+
+
+def _ckpt_is_pack_quantized(cfg) -> bool:
+    """Whether any config level names the ``pack-quantized`` format, whose weights need unpacking.
+
+    Reads the levels :func:`_ckpt_quant_method` reads: the top config, a VLM's ``text_config``
+    (Kimi K2.5's) and ``llm_config``, each a dict or a config object. Any level counts, whatever
+    format another level names: packed weights load wrong without the unpacking.
+    """
+    for c in config_levels(cfg):
+        qc = getattr(c, "quantization_config", None)
+        fmt = qc.get("format") if isinstance(qc, dict) else getattr(qc, "format", None)
+        # A config object may carry an enum, whose str() is not its value.
+        if str(getattr(fmt, "value", fmt)) == "pack-quantized":
+            return True
+    return False
 
 
 def _config_json_quantization(ckpt_path: str | None) -> dict | None:

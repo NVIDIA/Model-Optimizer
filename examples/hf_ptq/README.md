@@ -173,7 +173,7 @@ scripts/huggingface_example.sh --model $HF_PATH --quant <QFORMAT> --tp [1|2|4|8]
 
 > *If the Huggingface model calibration fails on a multi-GPU system due to mismatched tensor placement, please try setting CUDA_VISIBLE_DEVICES to a smaller number.*
 
-> *FP8 calibration over a large model with limited GPU memory is not recommended but possible with the [accelerate](https://huggingface.co/docs/accelerate/en/usage_guides/big_modeling) package. Please tune the device_map setting in [`example_utils.py`](./example_utils.py) if needed for model loading and the calibration process can be slow.*
+> *FP8 calibration over a large model with limited GPU memory is not recommended but possible with the [accelerate](https://huggingface.co/docs/accelerate/en/usage_guides/big_modeling) package. Please tune the device_map setting in [`get_model`](../../modelopt/torch/utils/plugins/model_load_utils.py) if needed for model loading and the calibration process can be slow.*
 
 > *Models with linear-attention layers (Qwen3-Next, Qwen3.5, Qwen3.8, GLM-5.x Flash, Kimi Linear, OLMo Hybrid) run those layers through Transformers' slow PyTorch reference kernels unless the [flash-linear-attention](https://github.com/fla-org/flash-linear-attention) kernels are installed: `pip install "fla-core>=0.5.2"` (earlier versions compute packed Gated DeltaNet sequences wrongly). Install it only where these models run on GPU, since Transformers then uses the kernels for CPU tensors too, and they fail there. On GLM-5.3-Flash over 4x GB300 they more than halved layerwise GPTQ calibration, mostly because the fused kernels need far less memory per sample, so a larger calibration batch fits.*
 
@@ -620,6 +620,16 @@ When `finalize_algorithm` is layerwise, the rerun's default batch is sized for o
 Changing only `effective_bits` finalizes the same scores at another budget; the disabled layers and
 cost model come from the checkpoint, so change those with a new one. From Python,
 `mtq.get_auto_quantize_config(search_state, constraints, algorithm=...)` returns the finalized config.
+
+A search that resumes on the model solves with its candidates' costs recomputed from the model
+(keeping the scores); the cost refresh itself does not write the checkpoint, though a search may still
+save it (to finish calibration or scoring, or after solving with `aumann_shapley` or the `kv_cache` cost
+model). A checkpoint saved before ModelOpt 0.50 may
+count non-gated fused experts at half size, and the finalize rerun, which re-solves it without the
+model, warns about it; to finalize with corrected costs, rerun the search with a new
+`--auto_quantize_checkpoint` (format shards included: rescore each shard, then merge). Counting the experts in full shifts the smallest `constraints.effective_bits` the search can meet
+(up or down, depending on how cheap the experts' cheapest format is); if a value that fit before is now
+refused as infeasible, raise it to a feasible value.
 
 Gradient and `kl_div` searches can also score their formats in parallel processes, at most one
 *format shard* per searched format. Give every shard the same explicit `--batch_size` and its own

@@ -1421,7 +1421,9 @@ def test_an_expert_parallel_export_it_cannot_write_is_refused_before_folding(
     mtq.quantize(model, mtq.FP8_DEFAULT_CFG, lambda m: m(torch.randn(2, 16)))
     set_distribution_plan(model, plan)
     if offloaded:
-        monkeypatch.setattr(unified_export_hf, "has_accelerate_offload", lambda model: True)
+        monkeypatch.setattr(
+            unified_export_hf, "has_accelerate_offload", lambda model, **kwargs: True
+        )
     before = {k: v.clone() for k, v in model.state_dict().items()}
 
     with pytest.raises(NotImplementedError, match=refusal):
