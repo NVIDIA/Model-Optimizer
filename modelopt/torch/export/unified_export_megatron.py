@@ -140,6 +140,22 @@ _PRE_QUANT_SCALE_UNSUPPORTED = (
 )
 
 
+def _hf_quant_algo(quantization_format: str | None) -> str | None:
+    """Top-level ``quant_algo`` this exporter writes for a format, or None if it maps none."""
+    if quantization_format is None:
+        return None
+    if quantization_format == QUANTIZATION_FP8_PB_WO:
+        return quantization_format
+    if quantization_format in GGML_FORMATS:
+        return quantization_format.upper()
+    return {
+        QUANTIZATION_FP8: "FP8",
+        QUANTIZATION_NVFP4: "NVFP4",
+        QUANTIZATION_W4A16_NVFP4: "W4A16_NVFP4",
+        QUANTIZATION_W4A16_MXFP4: "W4A16_MXFP4",
+    }.get(quantization_format)
+
+
 class GPTModelExporter:
     """Megatron Core GPTModel Exporter.
 
@@ -417,19 +433,7 @@ class GPTModelExporter:
                 "rank) holds no quantized layer while other ranks do, so Megatron export can't "
                 f"describe their quantized weights. {alternatives}"
             )
-        quantization = None
-        if quantization_format == QUANTIZATION_FP8_PB_WO:
-            quantization = quantization_format
-        elif quantization_format == QUANTIZATION_FP8:
-            quantization = "FP8"
-        elif quantization_format == QUANTIZATION_NVFP4:
-            quantization = "NVFP4"
-        elif quantization_format == QUANTIZATION_W4A16_NVFP4:
-            quantization = "W4A16_NVFP4"
-        elif quantization_format == QUANTIZATION_W4A16_MXFP4:
-            quantization = "W4A16_MXFP4"
-        elif quantization_format in GGML_FORMATS:
-            quantization = quantization_format.upper()
+        quantization = _hf_quant_algo(quantization_format)
         # Their per-layer configs promise a pre_quant_scale this exporter never writes or, for real
         # blockwise FP8, carry no weights schema at all.
         invalid_layer_config_formats = (
@@ -443,7 +447,11 @@ class GPTModelExporter:
             f"{f!r} weights" for f in exported_formats if f in invalid_layer_config_formats
         ]
         if quantization is None and quantization_format != QUANTIZATION_NONE:
-            unsupported.insert(0, f"{quantization_format!r} weights")
+            # Another stage's mapped format makes it a mix, which the per-layer config describes.
+            if any(_hf_quant_algo(f) for f in exported_formats):
+                quantization = "MIXED_PRECISION"
+            else:
+                unsupported.insert(0, f"{quantization_format!r} weights")
         if unsupported:
             raise NotImplementedError(
                 f"Megatron export can't write {unsupported[0]} with a valid quantization config. "

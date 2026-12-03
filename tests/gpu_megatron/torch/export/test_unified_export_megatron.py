@@ -1417,7 +1417,7 @@ def _test_export_pp2_quant_config_spans_stages(
         assert not export_dir.exists()
         return
 
-    # MXFP8 on stage 0 behind the writer's mapped W4A16 NVFP4: a per-layer config describes both.
+    # MXFP8 and W4A16 NVFP4 on either stage: a per-layer config describes both.
     with bounded_collectives(seconds=120):
         export_mcore_gpt_to_hf(model, model_dir, dtype=torch.bfloat16, export_dir=str(export_dir))
     if rank == 0:
@@ -1425,14 +1425,19 @@ def _test_export_pp2_quant_config_spans_stages(
         quantization = hf_quant_config["quantization"]
         config = json.loads((export_dir / "config.json").read_text())["quantization_config"]
         assert quantization["quant_algo"] == config["quant_algo"] == "MIXED_PRECISION"
-        for layers in (quantization["quantized_layers"], config["quantized_layers"]):
-            assert layers["model.layers.0.mlp.down_proj"]["quant_algo"] == "MXFP8"
-            assert layers["model.layers.1.mlp.down_proj"]["quant_algo"] == "W4A16_NVFP4"
         state_dict = load_safetensors_dir(export_dir)
-        assert state_dict["model.layers.0.mlp.down_proj.weight"].dtype == torch.float8_e4m3fn
-        assert state_dict["model.layers.0.mlp.down_proj.weight_scale"].dtype == torch.uint8
-        assert state_dict["model.layers.1.mlp.down_proj.weight"].dtype == torch.uint8
-        assert state_dict["model.layers.1.mlp.down_proj.weight_scale"].dtype == torch.float8_e4m3fn
+        # Expected quant_algo, weight dtype and weight_scale dtype per stage config.
+        expected = {
+            "MXFP8_DEFAULT_CFG": ("MXFP8", torch.float8_e4m3fn, torch.uint8),
+            "W4A16_NVFP4_CFG": ("W4A16_NVFP4", torch.uint8, torch.float8_e4m3fn),
+        }
+        for layer, cfg in enumerate(stage_cfgs):
+            algo, weight_dtype, scale_dtype = expected[cfg]
+            prefix = f"model.layers.{layer}.mlp.down_proj"
+            for layers in (quantization["quantized_layers"], config["quantized_layers"]):
+                assert layers[prefix]["quant_algo"] == algo
+            assert state_dict[f"{prefix}.weight"].dtype == weight_dtype
+            assert state_dict[f"{prefix}.weight_scale"].dtype == scale_dtype
 
 
 @pytest.mark.parametrize(
@@ -1442,6 +1447,8 @@ def _test_export_pp2_quant_config_spans_stages(
         ("llama", ("W4A16_NVFP4_CFG", None), (NotImplementedError, "holds no quantized layer")),
         # A mapped writer, so stage 0's MXFP8 gets its per-layer config: exported, not refused.
         ("llama", ("MXFP8_DEFAULT_CFG", "W4A16_NVFP4_CFG"), None),
+        # Same mix with MXFP8 on the writer's stage: also exported, as mixed precision.
+        ("llama", ("W4A16_NVFP4_CFG", "MXFP8_DEFAULT_CFG"), None),
         # Its per-layer config would promise a pre_quant_scale the export doesn't write.
         (
             "llama",
