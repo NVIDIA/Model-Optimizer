@@ -260,9 +260,15 @@ def test_quantize_and_export(
 @pytest.mark.timeout(420)
 def test_bridge_export_matches_modelopt_exporter(tmp_path: Path, num_gpus):
     """The CLI's Megatron-Bridge export at TP=num_gpus matches ModelOpt's exporter bit for bit."""
-    hf_model_path = create_tiny_qwen3_dir(
-        tmp_path, with_tokenizer=True, **dict(_DENSE_KWARGS, head_dim=64)
+    hf_model_path, model = create_tiny_qwen3_dir(
+        tmp_path, with_tokenizer=True, return_model=True, **dict(_DENSE_KWARGS, head_dim=64)
     )
+    # K and V ranges apart and above the FP8 KV-cache scales' clamp to 1, so the scales differ.
+    with torch.no_grad():
+        for layer in model.model.layers:
+            layer.self_attn.k_norm.weight.mul_(1000)
+            layer.self_attn.v_proj.weight.mul_(10000)
+    model.save_pretrained(hf_model_path)
     megatron_path = tmp_path / "quantized_megatron"
     quantize_cmd = _command(
         "quantize.py",
@@ -311,8 +317,12 @@ def test_bridge_export_matches_modelopt_exporter(tmp_path: Path, num_gpus):
         weight = name.removesuffix("_scale")
         assert bridge[weight].dtype == torch.uint8
         assert {f"{weight}_scale_2", name.replace("weight_scale", "input_scale")} <= bridge.keys()
-    # The KV-cache scales, checked bit for bit below.
-    assert any(name.endswith(".k_scale") for name in bridge), "no KV-cache scales exported"
+    # The KV-cache scales, unclamped and K apart from V, checked bit for bit below.
+    k_scales = [name for name in bridge if name.endswith(".k_scale")]
+    assert len(k_scales) == _DENSE_KWARGS["num_hidden_layers"]
+    for name in k_scales:
+        k_scale, v_scale = bridge[name], bridge[name.replace(".k_scale", ".v_scale")]
+        assert 1 < k_scale < v_scale, name
     for name, tensor in bridge.items():
         expected = modelopt[name]
         if name.endswith(("k_scale", "v_scale")):  # Megatron-Bridge writes scalars, ModelOpt [1]

@@ -279,9 +279,17 @@ def test_qad(tmp_path: Path, num_gpus, create_student, lora_rank, full_rank):
     # Megatron-Bridge writes the export (ModelOpt's exporter would add hf_quant_config.json), also
     # for a VLM's language-model-only QAD checkpoint, which holds no vision tower: with the HF tower.
     assert not (hf_export_path / "hf_quant_config.json").exists()
+    exported = load_safetensors_dir(hf_export_path)
+    if not is_vlm:  # the LLMs quantize the KV cache: FP8 with a K and V scale per layer
+        assert quant_config["kv_cache_scheme"] == {"dynamic": False, "num_bits": 8, "type": "float"}
+        num_layers = json.loads((hf_model_path / "config.json").read_text())["num_hidden_layers"]
+        kv_scales = {
+            f"model.layers.{i}.self_attn.{kv}_scale" for i in range(num_layers) for kv in "kv"
+        }
+        assert kv_scales <= exported.keys()
     if lora_rank:
         assert not (hf_export_path / "adapter_config.json").exists()
-        assert not any("lora_" in key for key in load_safetensors_dir(hf_export_path))
+        assert not any("lora_" in key for key in exported)
         assert quant_config["quant_algo"] == "NVFP4"
     # A quantized export writes routed experts one per expert while the BF16 reference packs
     # them, so both sides of that expansion differ from the reference.

@@ -59,7 +59,9 @@ def assert_safetensors_index_consistent(export_dir: Path | str) -> None:
     """Assert ``model.safetensors.index.json`` matches the shards actually written."""
     export_dir = Path(export_dir)
     index_file = export_dir / "model.safetensors.index.json"
-    if not index_file.exists():  # single unsharded file: nothing to cross-check
+    if not index_file.exists():  # HF loads shards only through the index, else model.safetensors
+        shards = sorted(shard.name for shard in export_dir.glob("*.safetensors"))
+        assert shards == ["model.safetensors"], f"no index.json for shards {shards}"
         return
     weight_map = json.loads(index_file.read_text())["weight_map"]
     missing_files = {f for f in set(weight_map.values()) if not (export_dir / f).exists()}
