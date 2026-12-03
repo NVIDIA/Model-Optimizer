@@ -16,6 +16,7 @@
 import contextlib
 import io
 import re
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -235,17 +236,18 @@ def test_mcore_hybrid_pruning(dist_workers, tmp_path):
     dist_workers.run(_test_mcore_hybrid_pruning, tmp_path / "minitron_scores")
 
 
-def _test_mcore_gdn_hybrid_depth_pruning(rank, size):
-    # Qwen3.5 hybrid (Megatron-Bridge): each HF layer is a (G|*, E) pair of pattern positions, so
-    # depth pruning must drop whole pairs, ranked by their summed scores.
-    set_seed(SEED)
-    hidden_size, pattern = 32, "GEGE*EGE"
+def _test_mcore_grouped_hybrid_depth_pruning(rank, size):
+    # Megatron-Bridge's Qwen3.5: each HF layer is a (G|*, E) pair of pattern positions, so with
+    # layer_group_size=2 depth pruning drops whole pairs ranked by their summed scores. These scores
+    # would keep positions {1, 3, 4, 8} if ranked alone, and drop both GatedDeltaNet pairs as pairs.
+    pattern = "GE*EGE*E"
+    scores = {1: 0.7, 2: 0.01, 3: 0.5, 4: 0.6, 5: 0.15, 6: 0.05, 7: 0.4, 8: 0.45}
     model = get_mcore_hybrid_model(
         pipeline_model_parallel_size=size,
         initialize_megatron=True,
         num_layers=len(pattern),
         hybrid_layer_pattern=pattern,
-        hidden_size=hidden_size,
+        hidden_size=32,
         num_attention_heads=4,
         num_moe_experts=4,
         moe_ffn_hidden_size=16,
@@ -254,27 +256,28 @@ def _test_mcore_gdn_hybrid_depth_pruning(rank, size):
         linear_key_head_dim=16,
         linear_num_value_heads=4,
         linear_value_head_dim=16,
-        activation_func=torch.nn.functional.silu,  # GatedDeltaNet's conv1d kernel needs SiLU
         transformer_impl="transformer_engine",
         bf16=False,
     ).cuda()
     layers = {layer.layer_number: layer for layer in model.decoder.layers}
 
-    _, searcher_state = prune_minitron(
-        model,
-        {"export_config": {"num_layers": 4}},
-        {"forward_loop": lambda m: run_mcore_inference_with_dummy_input(m, 2, hidden_size)},
-    )
+    with patch.object(
+        ImportanceEstimatorRegistry,
+        "get_local_activations_and_layer_scores",
+        return_value=({}, scores),
+    ):
+        prune_minitron(
+            model,
+            {"export_config": {"num_layers": 4}},
+            {"forward_loop": lambda m: None, "layer_group_size": 2},
+        )
 
-    scores = searcher_state["layer_scores"]
-    kept_pairs = sorted(range(1, 9, 2), key=lambda n: scores[n] + scores[n + 1], reverse=True)[:2]
-    kept = sorted(n for p in kept_pairs for n in (p, p + 1))
-    assert list(model.decoder.layers) == [layers[n] for n in kept if n in layers]
-    assert _get_hybrid_layer_pattern(model) == "".join(pattern[n - 1] for n in kept)
+    assert list(model.decoder.layers) == [layers[n] for n in (3, 4, 7, 8) if n in layers]
+    assert _get_hybrid_layer_pattern(model) == "*E*E"
 
 
-def test_mcore_gdn_hybrid_depth_pruning(dist_workers):
-    dist_workers.run(_test_mcore_gdn_hybrid_depth_pruning)
+def test_mcore_grouped_hybrid_depth_pruning(dist_workers):
+    dist_workers.run(_test_mcore_grouped_hybrid_depth_pruning)
 
 
 def test_slice_hybrid_pattern_keeps_pp_and_mtp_separators():

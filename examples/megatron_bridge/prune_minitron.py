@@ -544,9 +544,22 @@ def main(args: argparse.Namespace):
             pack=True,  # Megatron pretraining-style global-stream document packing
         )
 
+    # Megatron-Bridge 0.8+ builds Qwen3.5 as a hybrid model whose HF layers each span a mixer and an
+    # MLP pattern position: prune depth in such groups, sized from the source checkpoint.
+    lm_pattern = getattr(language_model, "hybrid_layer_pattern", None) or ""
+    num_positions = len(lm_pattern.split("/")[0].replace("|", ""))
+    src_text_cfg = getattr(bridge.hf_pretrained.config, "text_config", bridge.hf_pretrained.config)
+    num_hf_layers = src_text_cfg.num_hidden_layers
+    layer_group_size = (
+        num_positions // num_hf_layers
+        if num_positions and num_positions % num_hf_layers == 0
+        else 1
+    )
+
     pruning_config = {
         "forward_loop": forward_loop,
         "checkpoint": args.prune_intermediate_ckpt,
+        "layer_group_size": layer_group_size,
     }
     if args.prune_export_config is not None:
         # Less restrictive search space for manual pruning
@@ -623,11 +636,6 @@ def main(args: argparse.Namespace):
         pruning_config["batch_size"] = args.inference_batch_size
         pruning_config["seq_length"] = args.seq_length
     print_rank_0(f"Pruning constraints: {pruning_constraints}")
-
-    # Qwen3.5 hybrid LM (Megatron-Bridge 0.8+): each HF layer spans a GatedDeltaNet/attention and an
-    # MLP pattern position. Decided before pruning, which may drop every GatedDeltaNet pair.
-    lm_pattern = getattr(language_model, "hybrid_layer_pattern", None) or ""
-    is_qwen35_hybrid = "G" in lm_pattern.split("/")[0]
 
     # Prune the language model in place (for VLMs this mutates unwrapped_model.language_model, so the
     # full wrapper is still saved below); for plain LMs language_model is unwrapped_model itself.
@@ -760,8 +768,8 @@ def main(args: argparse.Namespace):
                 parse_main_layer_chars(getattr(unwrapped_model, hybrid_key), mcore_cfg.num_layers)
             )
         text_cfg.num_hidden_layers = mcore_cfg.num_layers
-        # Depth pruning keeps Qwen3.5's (mixer, MLP) pairs: read the HF layers off the pruned pattern
-        if is_qwen35_hybrid:
+        # Grouped (Qwen3.5) hybrid: read the HF layers off the pruned pattern
+        if layer_group_size > 1:
             hf_layer_config = qwen35_hf_layer_config(language_model.hybrid_layer_pattern)
             for field, value in hf_layer_config.items():
                 setattr(text_cfg, field, value)
