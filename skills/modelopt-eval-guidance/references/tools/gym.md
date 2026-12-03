@@ -57,3 +57,15 @@ set `NEMO_GYM_VLLM_TRANSPORT_LOG` to a mounted path before submitting.
   and `.../trials` instead); evaluation health is under `health/*` and `coverage/*`.
 - One run is one benchmark of one submission, so a combined score averages equal-repeat runs, and the task status
   comes from the tool's verdict (a benchmark's run can be `FINISHED` while its submission failed overall).
+
+## Publishing a run's eval config
+
+Before the first run, ask the user whether they want the eval config published as a recipe for the model. If they do:
+
+- In the run, mount working directories at neutral container paths (such as `/trial`); otherwise the container side of
+  each mount keeps the host path and the leak check fails.
+- After the accepted full runs, turn each benchmark's `resolved-config.yaml` (at the Gym job root), BF16 and quantized
+  alike, into a public recipe with an installed redaction skill: one that turns a resolved Gym config into a public
+  recipe and checks it for leaks. Do not redact by hand. If no such skill is installed, say so and do not publish.
+- Put the output under `modelopt_recipes/models/<org>/<model_id>/eval/` as `<benchmark>-<precision>.yaml`, with one
+  `FILL_IN.md`, only after the skill's leak check passes.
