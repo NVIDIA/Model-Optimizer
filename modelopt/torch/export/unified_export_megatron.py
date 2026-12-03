@@ -157,8 +157,8 @@ class GPTModelExporter:
             are copied into the export from a local directory only; for a model ID they are
             skipped with a warning. Get a local copy first with
             `modelopt.torch.export.ensure_local_checkpoint` to include them.
-        export_extra_modules: If True, export extra modules like medusa_heads or
-            eagle_module. Otherwise, only export the base model.
+        export_extra_modules: If True, export extra modules like eagle_module. Otherwise,
+            only export the base model.
         dtype: The weights data type to export the unquantized layers.
         trust_remote_code: Whether to trust remote code in the HuggingFace pretrained model.
         moe_router_dtype: Storage dtype override for the exported MoE router weight, "fp32",
@@ -2711,12 +2711,68 @@ def export_mcore_gpt_to_hf(
             are copied into the export from a local directory only; for a model ID they are
             skipped with a warning. Get a local copy first with
             `modelopt.torch.export.ensure_local_checkpoint` to include them.
-        export_extra_modules: If True, export extra modules like medusa_heads or
-            eagle_module. Otherwise, only export the base model.
+        export_extra_modules: If True, export extra modules like eagle_module. Otherwise,
+            only export the base model.
         dtype: The weights data type to export the unquantized layers.
         export_dir: The target export path.
         clamp_kv_cache_scales: Whether to clamp FP8 KV cache scaling factors to at least 1.0.
+
+    .. deprecated:: 0.50.0
+        Planned for removal in 0.51.0. Where it supports the checkpoint, export with
+        Megatron-Bridge's ``AutoBridge.save_hf_pretrained_modelopt`` instead.
+        ``examples/megatron_bridge/export_quantized_megatron_to_hf.py`` does this and copies the
+        source's non-model files. It checks only what Megatron-Bridge can export: otherwise it
+        falls back to this function, which exports the checkpoint only within its own limits (see
+        below). ``save_hf_pretrained_modelopt`` needs a Megatron-Bridge newer than the one in
+        ``nemo:26.10``; ModelOpt tests it at the commit ``examples/megatron_bridge/README.md``
+        names. To call it directly, from the quantized model chunks and the local HF source
+        checkpoint:
+
+        .. code-block:: python
+
+            bridge = AutoBridge.from_hf_pretrained(hf_path)
+            bridge.save_hf_pretrained_modelopt(model_chunks, export_dir, source_path=hf_path)
+            # Megatron-Bridge saves only the config, tokenizer and remote code; carry over the
+            # source's other non-model files (chat templates, assets) as this function does.
+            if torch.distributed.get_rank() == 0:
+                copy_non_model_files(hf_path, export_dir)
+
+        Megatron-Bridge writes the model as it is in memory, so ``model_chunks`` must hold the
+        whole loaded model. For a VLM checkpoint that holds only the language model, load the HF
+        weights first (``bridge.load_hf_weights(model_chunks, hf_path)``) and the checkpoint over
+        them, as the example does; unlike this function, Megatron-Bridge doesn't copy the vision
+        tower from ``source_path``.
+
+        Megatron-Bridge doesn't export these yet:
+
+        * GGML / IQ formats;
+        * EAGLE modules (``export_extra_modules=True``);
+        * models whose Megatron-Bridge bridge post-processes the exported weights (e.g.
+          Nemotron 3.5 Super VL);
+        * KV-cache quantizers, with a Megatron-Bridge older than NVIDIA-NeMo/Megatron-Bridge#7057
+          (including the commit the README names).
+
+        This function covers them only for the architectures in its rule tables
+        (``modelopt/torch/export/plugins/mcore_*.py``) and at TP=1 (GGML / IQ formats also at
+        PP=1). A quantized base model also needs a weight format it records in the quantization
+        metadata; the separate EAGLE draft export doesn't. For example, it has no rules for
+        Gemma3-VL, and writes no quantization metadata when only KV-cache quantizers are enabled.
+
+        Neither path exports these:
+
+        * Medusa heads: Megatron-Bridge won't add them, and this function fails for a Medusa model
+          with ``export_extra_modules=True``.
+        * Uniform INT8 weight-only checkpoints: Megatron-Bridge can't pack INT8 weight-only
+          layers, and this function writes no quantization metadata for such a checkpoint.
     """
+    warnings.warn(
+        "export_mcore_gpt_to_hf is deprecated as of 0.50.0 and planned for removal in 0.51.0. "
+        "Where it supports the checkpoint, export with Megatron-Bridge's "
+        "AutoBridge.save_hf_pretrained_modelopt instead; see this function's docstring for what "
+        "it doesn't export (e.g. GGML / IQ formats, EAGLE and Medusa modules).",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     exporter = GPTModelExporter(
         model,
         pretrained_model_name_or_path,

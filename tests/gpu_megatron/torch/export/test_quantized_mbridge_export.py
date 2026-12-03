@@ -85,7 +85,7 @@ def _export_with_megatron_exporter(source, quant_cfg_name, export_dir, rank, siz
 
 def _export_with_bridge(source, quant_cfg_name, export_dir, rank, size):
     bridge, model, _ = _quantize(source, quant_cfg_name, size)
-    bridge.save_hf_pretrained_modelopt(model, str(export_dir))
+    bridge.save_hf_pretrained_modelopt(model, str(export_dir), source_path=str(source))
 
 
 @pytest.fixture

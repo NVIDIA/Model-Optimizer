@@ -1095,3 +1095,30 @@ def test_fsdp2_registration_windows_preserve_persistent_shards(cpu_dist_workers,
         cpu_dist_workers.run(_fsdp2_registration_windows_job, case)
     finally:
         cpu_dist_workers.job_timeout, cpu_dist_workers.failure_grace = timeout, grace
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_accelerate_offload_detection_preserves_native_lifecycle(nested):
+    hooks = pytest.importorskip("accelerate.hooks")
+    model = torch.nn.Linear(4, 4, bias=False)
+    weights = dict(model.state_dict())
+    plain = hooks.AlignDevicesHook(execution_device="cpu", weights_map=weights)
+    offload = hooks.AlignDevicesHook(execution_device="cpu", offload=True, weights_map=weights)
+    # Pin the upstream lifecycle field used to distinguish suspended offload from plain hooks.
+    assert not hasattr(plain, "original_devices")
+    assert not hasattr(offload, "original_devices")
+    hooks.add_hook_to_module(model, plain)
+    assert not core_utils.has_accelerate_offload(model, include_suspended=True)
+    hooks.remove_hook_from_module(model)
+    hook = hooks.SequentialHook(hooks.ModelHook(), offload) if nested else offload
+    hooks.add_hook_to_module(model, hook)
+    try:
+        assert hasattr(offload, "original_devices")
+        assert core_utils.has_accelerate_offload(model)
+        offload.pre_forward(model)
+        offload.offload = False
+        assert not core_utils.has_accelerate_offload(model)
+        assert core_utils.has_accelerate_offload(model, include_suspended=True)
+    finally:
+        offload.offload = True
+        hooks.remove_hook_from_module(model)
