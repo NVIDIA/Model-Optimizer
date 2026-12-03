@@ -417,10 +417,7 @@ class GPTModelExporter:
                 f"the quantization config for the other stages' quantized weights. {alternatives}"
             )
         quantization = None
-        if quantization_format in (
-            QUANTIZATION_FP8_PB_REAL,
-            QUANTIZATION_FP8_PB_WO,
-        ):
+        if quantization_format == QUANTIZATION_FP8_PB_WO:
             quantization = quantization_format
         elif quantization_format == QUANTIZATION_FP8:
             quantization = "FP8"
@@ -432,15 +429,17 @@ class GPTModelExporter:
             quantization = "W4A16_MXFP4"
         elif quantization_format in GGML_FORMATS:
             quantization = quantization_format.upper()
-        # Their per-layer config promises a pre_quant_scale, which this exporter never writes.
-        pre_quant_scale_formats = (
+        # Their per-layer configs promise a pre_quant_scale this exporter never writes or, for real
+        # blockwise FP8, carry no weights schema at all.
+        invalid_layer_config_formats = (
             QUANTIZATION_INT4_AWQ,
             QUANTIZATION_W4A8_AWQ,
             QUANTIZATION_NVFP4_AWQ,
             QUANTIZATION_NVFP4_SVDQUANT,
+            QUANTIZATION_FP8_PB_REAL,
         )
         unsupported = unpackable + [
-            f"{f!r} weights" for f in exported_formats if f in pre_quant_scale_formats
+            f"{f!r} weights" for f in exported_formats if f in invalid_layer_config_formats
         ]
         if quantization is None and quantization_format != QUANTIZATION_NONE:
             unsupported.insert(0, f"{quantization_format!r} weights")

@@ -1353,6 +1353,15 @@ _FP8_TUPLE_AXIS_QKV_CFG = {
 }
 
 
+def _fp8_pb_real_fc2(model):
+    """Real (not fake-quant) 2-D blockwise FP8 on linear_fc2 only."""
+    mtq.quantize(model, mtq.FP8_2D_BLOCKWISE_WEIGHT_ONLY_CFG)
+    mtq.disable_quantizer(model, lambda name: "linear_fc2.weight_quantizer" not in name)
+    for name, module in model.named_modules():
+        if name.endswith("linear_fc2.weight_quantizer"):
+            module._fake_quant = False
+
+
 def _test_export_pp2_quant_config_spans_stages(
     model_dir, export_dir, stage_cfgs, error, rank, size
 ):
@@ -1383,13 +1392,16 @@ def _test_export_pp2_quant_config_spans_stages(
         transformer_impl="modelopt",
         **extra_kwargs,
     ).cuda()
-    # A stage is a config (by name or as a dict), a (config, name) pair to quantize only the
-    # matching quantizers, or None for none. Weight-only formats: activation calibration would
+    # A stage is a config (by name, as a dict, or a function that quantizes), a (config, name) pair
+    # to quantize only the matching quantizers, or None for none. Weight-only formats: activation calibration would
     # need a pipelined forward. Every rank quantizes, as that runs collectives.
     stage = stage_cfgs[rank]
     spec = stage_cfgs[0] if stage is None else stage
     cfg, keep = spec if isinstance(spec, tuple) else (spec, "")
-    mtq.quantize(model, getattr(mtq, cfg) if isinstance(cfg, str) else cfg)
+    if callable(cfg):
+        cfg(model)
+    else:
+        mtq.quantize(model, getattr(mtq, cfg) if isinstance(cfg, str) else cfg)
     if keep:
         mtq.disable_quantizer(model, lambda name: keep not in name)
     if stage is None:
@@ -1410,9 +1422,9 @@ def _test_export_pp2_quant_config_spans_stages(
         quantization = hf_quant_config["quantization"]
         config = json.loads((export_dir / "config.json").read_text())["quantization_config"]
         assert quantization["quant_algo"] == config["quant_algo"] == "MIXED_PRECISION"
-        layers = quantization["quantized_layers"]
-        assert layers["model.layers.0.mlp.down_proj"]["quant_algo"] == "MXFP8"
-        assert layers["model.layers.1.mlp.down_proj"]["quant_algo"] == "W4A16_NVFP4"
+        for layers in (quantization["quantized_layers"], config["quantized_layers"]):
+            assert layers["model.layers.0.mlp.down_proj"]["quant_algo"] == "MXFP8"
+            assert layers["model.layers.1.mlp.down_proj"]["quant_algo"] == "W4A16_NVFP4"
         state_dict = load_safetensors_dir(export_dir)
         assert state_dict["model.layers.0.mlp.down_proj.weight"].dtype == torch.float8_e4m3fn
         assert state_dict["model.layers.0.mlp.down_proj.weight_scale"].dtype == torch.uint8
@@ -1457,6 +1469,8 @@ def _test_export_pp2_quant_config_spans_stages(
             (("FP8_2D_BLOCKWISE_WEIGHT_ONLY_CFG", "self_attention.in_proj"), "W4A16_NVFP4_CFG"),
             (NotImplementedError, "fp8_pb_wo"),
         ),
+        # Real blockwise FP8 has no usable per-layer config, even behind a mapped writer.
+        ("llama", (_fp8_pb_real_fc2, "W4A16_NVFP4_CFG"), (NotImplementedError, "fp8_pb_real")),
         # MXINT8 resolves to an INT8 label, but has no per-channel scale to write.
         (
             "llama",
