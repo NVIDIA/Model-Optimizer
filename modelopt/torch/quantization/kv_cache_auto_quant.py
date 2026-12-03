@@ -951,24 +951,23 @@ class AutoQuantizeKVSearcher(BaseSearcher):
     def before_search(self) -> None:
         """Resolve attention decisions and calibrate or restore candidate scales."""
         super().before_search()
-        # A rank refusing its inputs, layers or the quantizers before the K/V ones raises in the
+        # Also guard direct searcher use, which bypasses the public API's pre-conversion check.
+        _validate_parallel_state(self.model)
+        self.constraints = normalize_auto_quantize_constraints(self.model, self.constraints)
+        target_bits, self._candidates = _validate_search_inputs(
+            self.constraints,
+            self.config["quantization_formats"],
+            self.config["num_calib_steps"],
+            self.config["num_score_steps"],
+        )
+        self._target_bits = target_bits
+        layers = _eligible_layers(self.model, self.config["disabled_layers"])
+        _validate_candidate_cost_geometry(self._candidates, layers)
+        # A rank failing to fingerprint its own quantizers before the K/V ones raises in the
         # cross-rank check below, with the others, rather than leave them waiting in it.
-        layers: list[tuple[str, nn.Module, int]] = []
         signature: dict[str, Any] = {}
         error = None
         try:
-            # Also guard direct searcher use, which bypasses the public API's pre-conversion check.
-            _validate_parallel_state(self.model)
-            self.constraints = normalize_auto_quantize_constraints(self.model, self.constraints)
-            target_bits, self._candidates = _validate_search_inputs(
-                self.constraints,
-                self.config["quantization_formats"],
-                self.config["num_calib_steps"],
-                self.config["num_score_steps"],
-            )
-            self._target_bits = target_bits
-            layers = _eligible_layers(self.model, self.config["disabled_layers"])
-            _validate_candidate_cost_geometry(self._candidates, layers)
             signature = _search_signature(
                 self._candidates,
                 layers,

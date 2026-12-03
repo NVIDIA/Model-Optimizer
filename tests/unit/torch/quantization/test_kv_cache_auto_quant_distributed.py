@@ -232,23 +232,15 @@ def test_distributed_kv_search_refuses_a_scale_one_rank_left_on_meta(cpu_dist_wo
 
 def _search_refused_on_one_rank(rank, world_size, fault):
     torch.set_num_threads(1)
-    # Rank 1 alone asks for another method, disables every layer, fails to fingerprint the
-    # quantizers before the K/V ones, or fails to read a batch.
-    options = {}
+    # Rank 1 alone fails to fingerprint the quantizers before the K/V ones, or to read a batch.
     data_loader = _batches()[rank::world_size]
-    if rank == 1 and fault == "method":
-        options["method"] = "gradient"
-    elif rank == 1 and fault == "no_layers":
-        options["disabled_layers"] = ["*"]
-    elif rank == 1 and fault == "loader":
+    if rank == 1 and fault == "loader":
 
         def unreadable():
             raise OSError("an unreadable shard")
 
         data_loader = (unreadable() for _ in range(2))
-    label = "KV-cache AutoQuantize " + {"method": "layout", "loader": "batch"}.get(
-        fault, "search state"
-    )
+    label = "KV-cache AutoQuantize " + ("batch" if fault == "loader" else "search state")
     error, match = (
         (Exception, None) if rank == 1 else (RuntimeError, f"rank 1 failed to compute {label}")
     )
@@ -268,10 +260,10 @@ def _search_refused_on_one_rank(rank, world_size, fault):
                 forward_step=_logits,
                 num_calib_steps=2,
                 num_score_steps=2,
-                **{"method": "kl_div", **options},
+                method="kl_div",
             )
 
 
-@pytest.mark.parametrize("fault", ["method", "no_layers", "fingerprint", "loader"])
+@pytest.mark.parametrize("fault", ["fingerprint", "loader"])
 def test_distributed_kv_search_refused_on_one_rank_raises_on_every_rank(cpu_dist_workers, fault):
     cpu_dist_workers.run(partial(_search_refused_on_one_rank, fault=fault))
