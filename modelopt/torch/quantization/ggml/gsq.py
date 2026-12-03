@@ -25,9 +25,11 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
+from torch.distributed.tensor import DTensor
 
 from modelopt.torch.utils import print_rank_0
 
+from ..config import LayerwiseConfig
 from ..model_quant import quantize
 from .common import pin_packed_weight
 from .gptq import _GSQ_CAPTURE, raise_row_scales, row_gains
@@ -86,6 +88,11 @@ class IQGSQResult:
             expected = (*weight.shape[:-1], weight.shape[-1] // fmt.block_size, fmt.block_bytes)
             if payload.dtype != torch.uint8 or tuple(payload.shape) != expected:
                 raise ValueError(f"IQ GSQ payload shape does not match module {name!r}.")
+            # Writes to an offloaded or sharded weight would not reach its backing storage.
+            if weight.is_meta or isinstance(weight, DTensor):
+                raise ValueError(
+                    f"IQ GSQ activation requires resident, unsharded weights: {name!r}."
+                )
             storage = (weight.device, weight.untyped_storage().data_ptr())
             if storage in shared:
                 prior, prior_format, prior_payload = shared[storage]
@@ -101,6 +108,16 @@ class IQGSQResult:
                     )
             shared[storage] = (weight, format_name, payload)
             targets.append((module, quantizer, fmt, payload))
+        captured = {(name, "weight") for name in self.payloads}
+        for owner, module in model.named_modules():
+            for param_name, param in module.named_parameters(recurse=False):
+                if param.is_meta or isinstance(param, DTensor):
+                    continue
+                storage = (param.device, param.untyped_storage().data_ptr())
+                if storage in shared and (owner, param_name) not in captured:
+                    raise ValueError(
+                        f"IQ GSQ cannot write weights shared with uncaptured {owner}.{param_name}."
+                    )
         pins = []
         for module, quantizer, fmt, payload in targets:
             payload = payload.to(module.weight.device)
@@ -142,6 +159,20 @@ def quantize_iq_gsq(
     Like GPTQ's, each refined row then gets a gain of one under GPTQ's damped Hessian, undoing the
     shrink of the least-squares fit. Calibration propagates the GPTQ prefix; activate a GSQ budget
     only after calibration ends.
+
+    Args:
+        model: The model to quantize in place; it ends at the paired GPTQ baseline.
+        quant_cfg: An IQ GGML config whose algorithm is GPTQ, optionally followed by imatrix.
+        forward_loop: The calibration loop, as for :func:`mtq.quantize`.
+        num_steps: The update budgets to refine for. Each is an independent run from the GPTQ
+            payload, and :meth:`IQGSQResult.activate` selects one by its count.
+        seed: The random seed of the refinement.
+        checkpoint_dir: A directory of per-layer results. A layer whose saved inputs match is
+            reused instead of refined again, and changed inputs are refused. Only use a
+            directory that untrusted users cannot write.
+
+    A refusal or error during calibration leaves the model partially quantized, as with
+    :func:`mtq.quantize`.
     """
     budgets = tuple(sorted(set(num_steps)))
     if not budgets or any(not isinstance(n, int) or isinstance(n, bool) or n < 2 for n in budgets):
@@ -154,10 +185,19 @@ def quantize_iq_gsq(
             "IQ GSQ supports only GPTQ initialization, optionally followed by imatrix."
         )
     for algorithm in algorithms:
-        layerwise = algorithm.get("layerwise") if isinstance(algorithm, dict) else None
-        if isinstance(layerwise, dict) and layerwise.get("checkpoint_dir") is not None:
+        # A dict, or a LayerwiseConfig a dict algorithm keeps as given.
+        layerwise = LayerwiseConfig.model_validate(
+            (algorithm.get("layerwise") if isinstance(algorithm, dict) else None) or {}
+        )
+        # A resume skips capturing the restored layers.
+        if layerwise.checkpoint_dir is not None:
             raise ValueError(
                 "IQ GSQ does not support layerwise.checkpoint_dir; use its checkpoint_dir argument."
+            )
+        # The export packs each calibrated layer's weights, which activation then cannot rewrite.
+        if layerwise.enable and layerwise.export_dir is not None:
+            raise ValueError(
+                "IQ GSQ does not support layerwise.export_dir; export after activation."
             )
     for rule in quant_cfg.get("quant_cfg", []):
         cfg = rule.get("cfg", rule)
@@ -289,10 +329,8 @@ def _refine_linear(teacher, hessian, h_inv, payload, format_name, budgets, seed)
                 if teacher.is_cuda:
                     torch.cuda.default_generators[teacher.device.index].manual_seed(seed + start)
                 packed, before, after, changed_bundles = _optimize(
-                    reference, covariance, candidates, native, format_name, n
+                    reference, covariance, h_inv, candidates, native, format_name, n
                 )
-                if not torch.equal(packed, native):
-                    packed, after = _unit_gain(packed, reference, covariance, h_inv, format_name)
                 states[n].append(packed.detach().cpu())
                 errors[n] += after * reference.shape[0] / teacher.shape[0]
                 changed[n] += changed_bundles
@@ -307,6 +345,7 @@ def _refine_linear(teacher, hessian, h_inv, payload, format_name, budgets, seed)
     }
 
 
+@torch.no_grad()
 def _unit_gain(packed, teacher, covariance, h_inv, format_name):
     """Raise each row's scales to GPTQ's gain of one, and return the payload and its error."""
     fmt = IQ_FORMAT_REGISTRY[format_name]
@@ -317,7 +356,7 @@ def _unit_gain(packed, teacher, covariance, h_inv, format_name):
     return packed, float(_error(decoded, teacher, covariance))
 
 
-def _optimize(teacher, covariance, candidates, native, format_name, num_steps):
+def _optimize(teacher, covariance, h_inv, candidates, native, format_name, num_steps):
     fmt = IQ_FORMAT_REGISTRY[format_name]
     coefficients = candidates.coefficients.detach()
     valid = candidates.valid_mask
@@ -372,7 +411,9 @@ def _optimize(teacher, covariance, candidates, native, format_name, num_steps):
                 hard_scale = (base_scale * relative_scale.clamp(-3, 3).exp()).half().float()
                 choice = logits.masked_fill(~valid, -torch.inf).argmax(dim=-1)
                 packed = candidates.pack(choice, hard_scale)
-                error = hard_error(packed)
+                # The gain can raise the fit's error, so checkpoints compete with the native
+                # payload, which GPTQ already gained, as they will be stored.
+                packed, error = _unit_gain(packed, teacher, covariance, h_inv, format_name)
                 if math.isfinite(error) and error < best_error:
                     best_payload, best_error = packed.clone(), error
                     best_changed = int(choice.count_nonzero())
