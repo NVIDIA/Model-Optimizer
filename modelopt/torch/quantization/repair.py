@@ -26,6 +26,7 @@ from .nn import QuantModule, SequentialQuantizer, TensorQuantizer
 from .utils.core_utils import (
     _fsdp2_persistent_parameters,
     _storage_byte_span,
+    _storage_overlap,
     _weight_quantizer_owners,
     has_accelerate_offload,
 )
@@ -113,14 +114,8 @@ def _storage_spans(tensor):
 
 
 def _validate_storage_ranges(storage_ranges):
-    for ranges in storage_ranges.values():
-        end = write_end = -1
-        for start, stop, write in sorted(ranges):
-            if start < (end if write else write_end):
-                raise ValueError("Selected Bypass weights overlap physical storage")
-            end = max(end, stop)
-            if write:
-                write_end = max(write_end, stop)
+    if _storage_overlap(storage_ranges) is not None:
+        raise ValueError("Selected Bypass weights overlap physical storage")
 
 
 def _validate_ownership(units, plans, *, write_units=None):

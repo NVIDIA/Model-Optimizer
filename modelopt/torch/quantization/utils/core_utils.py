@@ -298,6 +298,27 @@ def _storage_byte_span(tensor: torch.Tensor):
     return tensor.device, start, start + (last + 1) * tensor.element_size()
 
 
+def _storage_overlap(storage_ranges):
+    """A written interval in ``storage_ranges`` that overlaps another interval, or None.
+
+    ``storage_ranges`` maps each device to ``(first byte, end byte, write, ...)`` intervals, as
+    ``_storage_byte_span`` reports them. Unwritten intervals may overlap each other. Sorting each
+    device's intervals once and sweeping them keeps the check O(n log n) in the interval count.
+    """
+    for intervals in storage_ranges.values():
+        end, written = -1, None
+        for interval in sorted(intervals, key=lambda interval: interval[:2]):
+            start, stop, write = interval[:3]
+            if written is not None and start < written[1]:
+                return written
+            if write and start < end:
+                return interval
+            end = max(end, stop)
+            if write and (written is None or stop > written[1]):
+                written = interval
+    return None
+
+
 def weight_attr_names(module: nn.Module) -> "Generator[str, None, None]":
     """Get the weight param attribute names in a converted module, non-recursive.
 
