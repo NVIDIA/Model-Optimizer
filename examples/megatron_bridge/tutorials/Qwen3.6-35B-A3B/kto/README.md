@@ -16,7 +16,6 @@
 - [KTO method](#kto-method)
 - [Experiments and results](#experiments-and-results)
 - [Ablations](ABLATIONS.md)
-  - [Can KTO method escape doomed reasoning loops?](ablations/kto_loop_escape.md)
   - [Cascade-KTO significantly reduces IFBench and MMLU-Pro cap hits](ablations/kto_cascade_ablation.md)
 - [Conclusions and Future work](#conclusions-and-future-work)
 
