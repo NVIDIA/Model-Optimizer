@@ -124,6 +124,30 @@ def test_quantize(model_cls, config):
     model = model_cls().cuda()
     calib_data = [model.get_input().cuda() for _ in range(1)]
     quantize_model_and_forward(model, config, calib_data)
+    if issubclass(model_cls, TEGroupedLinear):
+        _assert_experts_quantize_their_weights(model, calib_data[0])
+
+
+def _assert_experts_quantize_their_weights(model, x):
+    """Each expert's quantizer must get that expert's weight, in inference and autograd forwards."""
+    grouped_linear = model.net
+    seen = {}
+    hooks = [
+        quantizer.register_forward_hook(lambda m, args, out, i=i: seen.update({i: args[0]}))
+        for i, quantizer in enumerate(grouped_linear.weight_quantizer)
+    ]
+    expected = {
+        i: getattr(grouped_linear, f"weight{i}").data_ptr() for i in range(grouped_linear.num_gemms)
+    }
+    try:
+        for grad_enabled in (False, True):
+            seen.clear()
+            with torch.set_grad_enabled(grad_enabled):
+                model(x)
+            assert {i: w.data_ptr() for i, w in seen.items()} == expected, grad_enabled
+    finally:
+        for hook in hooks:
+            hook.remove()
 
 
 @pytest.mark.parametrize("pinned_per_channel", [False, True])
