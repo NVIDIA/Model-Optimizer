@@ -24,8 +24,9 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from _test_utils.torch.distributed.utils import bounded_collectives, synchronize_state_dict
+from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import CPUOffloadPolicy, fully_shard
-from torch.distributed.tensor import DTensor
+from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
 from torch.utils.data import DataLoader
 
 import modelopt.torch.quantization as mtq
@@ -34,6 +35,7 @@ from modelopt.torch.opt.dynamic import _pytorch_managed
 from modelopt.torch.quantization.nn import StaticBlockScaleQuantizer, TensorQuantizer
 from modelopt.torch.quantization.utils import (
     enable_weight_access_and_writeback,
+    fsdp2_weight_access_and_writeback_context,
     persistent_materialization,
 )
 from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCollector
@@ -370,6 +372,20 @@ def _test_writeback_root_unwrapped(rank, size):
     # Warmup forward to trigger FSDP2's lazy_init (mirrors layerwise calibration).
     model(inputs)
 
+    layer.unshard()
+    native_weight = layer[0].weight
+    try:
+        with (
+            pytest.raises(ValueError),
+            fsdp2_weight_access_and_writeback_context(layer[0], model, rollback=True),
+        ):
+            pytest.fail("A writable window exposed a temporary native FSDP parameter")
+        assert layer[0].weight is native_weight
+        with fsdp2_weight_access_and_writeback_context(layer[0], model, writeback=False):
+            assert layer[0].weight is native_weight
+    finally:
+        layer.reshard()
+
     # This is the exact call save()/full_restore() make. Before the fix it tripped the
     # ``assert isinstance(root_model, FSDPModule)`` because the root is unwrapped — that's
     # the regression we guard. The DTensor-shape checks are not portable across torch
@@ -382,6 +398,61 @@ def _test_writeback_root_unwrapped(rank, size):
     # Modification was written back into the shards.
     with enable_weight_access_and_writeback(layer[0], model):
         assert torch.allclose(layer[0].weight, ref_weight + 1.0)
+
+    if size % 2 == 0:
+        world_mesh = init_device_mesh("cuda", (size // 2, 2), mesh_dim_names=("dp", "tp"))
+        tp_layer = nn.Linear(dim, dim).cuda(rank)
+        synchronize_state_dict(tp_layer)
+        for name, parameter in list(tp_layer.named_parameters()):
+            tp_layer.register_parameter(
+                name,
+                nn.Parameter(distribute_tensor(parameter.detach(), world_mesh["tp"], [Shard(0)])),
+            )
+        fully_shard(tp_layer, mesh=world_mesh["dp"])
+        persistent = tp_layer.weight
+        before = persistent.to_local().detach().clone()
+        tp_layer.unshard()
+        native = tp_layer.weight
+        full_before = native.to_local().detach().clone()
+        bias_before = tp_layer.bias.to_local().detach().clone()
+        try:
+            with (
+                pytest.raises(ValueError, match="reshard"),
+                fsdp2_weight_access_and_writeback_context(tp_layer, tp_layer, rollback=True),
+            ):
+                pytest.fail("Rollback exposed a native-full TP registration")
+        finally:
+            # The caller restores its full view before native reshard discards gathered storage.
+            with torch.no_grad():
+                native.to_local().copy_(full_before)
+            tp_layer.reshard()
+        assert tp_layer.weight is persistent
+        torch.testing.assert_close(persistent.to_local(), before, rtol=0, atol=0)
+        expected = nn.functional.linear(inputs, full_before, bias_before)
+        actual = tp_layer(distribute_tensor(inputs, world_mesh["tp"], [Replicate()]))
+        torch.testing.assert_close(actual.to_local(), expected)
+
+    if size >= 4 and size % 2 == 0:
+        hsdp = init_device_mesh("cuda", (2, size // 2), mesh_dim_names=("replicate", "shard"))
+        nested = nn.Sequential(nn.Linear(dim, dim), nn.Linear(dim, dim)).cuda(rank)
+        synchronize_state_dict(nested)
+        fully_shard(nested[0], mesh=hsdp)
+        fully_shard(nested, mesh=hsdp["replicate"])
+        originals = dict(nested.named_parameters())
+        before = {
+            name: parameter.to_local().detach().clone() for name, parameter in originals.items()
+        }
+        with (
+            pytest.raises(ValueError, match="same sharding mesh"),
+            fsdp2_weight_access_and_writeback_context(nested, nested, rollback=True),
+        ):
+            pytest.fail("A parent window exposed a nested HSDP partial shard")
+        for owner in (nested[0], nested[1]):
+            with fsdp2_weight_access_and_writeback_context(owner, nested, rollback=True):
+                assert owner.weight.shape == (dim, dim)
+        for name, parameter in originals.items():
+            assert nested.get_parameter(name) is parameter
+            torch.testing.assert_close(parameter.to_local(), before[name], rtol=0, atol=0)
 
 
 def test_writeback_root_unwrapped(dist_workers):

@@ -140,6 +140,67 @@ class QuantModule(DynamicModule):
             yield weight_quantizer
 
     @staticmethod
+    def _initialization_members(quantizer):
+        if quantizer is None:
+            return ()
+        return tuple(quantizer) if isinstance(quantizer, SequentialQuantizer) else (quantizer,)
+
+    @classmethod
+    def _is_selected_for_initialization(cls, weight, quantizer):
+        return (
+            isinstance(weight, torch.Tensor)
+            and weight.numel() > 0
+            and any(q.is_enabled and q._if_quant for q in cls._initialization_members(quantizer))
+        )
+
+    def _iter_weights_for_initialization(self):
+        for weight, quantizer in self.iter_weights_for_calibration():
+            if self._is_selected_for_initialization(weight, quantizer):
+                yield weight, quantizer
+
+    @staticmethod
+    def _weight_initialization_key(weight):
+        local = weight.to_local() if hasattr(weight, "to_local") else weight
+        return (
+            local.device,
+            local.untyped_storage().data_ptr(),
+            local.storage_offset(),
+            tuple(local.shape),
+            tuple(local.stride()),
+            local.dtype,
+        )
+
+    @torch.no_grad()
+    def _initialize_qdq_weights(self, initialized):
+        # Imported here: ggml/__init__ imports its backend, which imports these modules.
+        from ...ggml.common import drop_search_scales
+
+        for weight, quantizer in self._iter_weights_for_initialization():
+            key = self._weight_initialization_key(weight)
+            if key in initialized:
+                continue
+            local = weight.to_local() if hasattr(weight, "to_local") else weight
+            members = self._initialization_members(quantizer)
+            for member in members:
+                member._qdq_initialization_shape = tuple(local.shape)
+            try:
+                decoded = quantizer(local).detach().clone()
+            finally:
+                for member in members:
+                    del member._qdq_initialization_shape
+            # Return from the quantizer's transformed coordinates to the latent weight domain.
+            for member in reversed(members):
+                if member.rotate_is_enabled and not member.rotate_back_is_enabled:
+                    decoded = member._rotate_inputs(decoded)
+                if member.pre_quant_scale is not None:
+                    decoded.div_(member.pre_quant_scale)
+            local.copy_(decoded)
+            # The weight is its decoding now, which a GGML pin encodes again at its stored scales.
+            for member in members:
+                drop_search_scales(member)
+            initialized.add(key)
+
+    @staticmethod
     @torch.no_grad()
     def _fold_weight_quantizer(
         quantizer: TensorQuantizer | SequentialQuantizer,
@@ -176,6 +237,18 @@ class QuantModule(DynamicModule):
                 for attr_name in buffers | {"_pre_quant_scale", "_amax"}:
                     if hasattr(member, attr_name):
                         delattr(member, attr_name)
+
+    def _patched_forward(self):
+        """The forward patched onto the instance before conversion (e.g. HF's TP wrapper), or None."""
+        # Check MR: https://github.com/NVIDIA/Model-Optimizer/pull/824
+        pre_fwd = getattr(self, "_forward_pre_dm", None)
+        if pre_fwd is None or pre_fwd is getattr(self, "forward"):
+            return None
+        # A bound method whose function is a ``forward`` in the MRO is no external monkey-patch.
+        fn = getattr(pre_fwd, "__func__", None)
+        if fn is not None and any(cls.__dict__.get("forward") is fn for cls in type(self).mro()):
+            return None
+        return pre_fwd
 
     def _validate_fold_weight(self):
         """Validate that weight folding is supported before any module is modified."""
@@ -223,24 +296,9 @@ class QuantInputBase(QuantModule):
     def forward(self, input, *args, **kwargs):
         """Quantize the input before calling the original forward method."""
         input = self.input_quantizer(input)
-        # Check MR: https://github.com/NVIDIA/Model-Optimizer/pull/824
-        if hasattr(self, "_forward_pre_dm"):
-            pre_fwd = getattr(self, "_forward_pre_dm")
-
-            def _is_forward_in_mro(bound_or_func) -> bool:
-                # If this is a bound method, compare its underlying function to any `forward`
-                # implementation in the current MRO. If it matches, it's not an external monkey-patch.
-                if hasattr(bound_or_func, "__func__"):
-                    fn = bound_or_func.__func__
-                    for cls in type(self).mro():
-                        if cls.__dict__.get("forward") is fn:
-                            return True
-                return False
-
-            if pre_fwd is getattr(self, "forward") or _is_forward_in_mro(pre_fwd):
-                output = super().forward(input, *args, **kwargs)
-            else:
-                output = pre_fwd(input, *args, **kwargs)
+        pre_fwd = self._patched_forward()
+        if pre_fwd is not None:
+            output = pre_fwd(input, *args, **kwargs)
         else:
             output = super().forward(input, *args, **kwargs)
         if isinstance(output, tuple):

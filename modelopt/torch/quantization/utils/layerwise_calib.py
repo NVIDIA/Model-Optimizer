@@ -35,13 +35,14 @@ import torch
 import torch.nn as nn
 
 from modelopt.torch.opt.searcher import ForwardLoop
-from modelopt.torch.utils import distributed as dist
 from modelopt.torch.utils import (
+    clear_cuda_cache,
     get_available_gpu_memory,
     get_process_gpus,
     print_rank_0,
     warn_rank_0,
 )
+from modelopt.torch.utils import distributed as dist
 from modelopt.torch.utils.dataset_utils import _disable_use_cache
 from modelopt.torch.utils.network import (
     bind_forward_method,
@@ -517,7 +518,9 @@ class LayerActivationCollector:
 
         info = layer._layerwise_calib
         try:
-            forward_loop(self.model)
+            # Replaying a captured KV cache would append the same tokens to it again.
+            with _disable_use_cache(self.model, for_layerwise_capture=True):
+                forward_loop(self.model)
         except Exception:
             # Reset the current layer so subsequent calls don't see stale state.
             info.mode = "original"
@@ -676,7 +679,7 @@ def _layer_batch_fit(
         args = kwargs = None
     if two is None:
         # One sample fits but two do not: release what the failed forward left cached.
-        torch.cuda.empty_cache()
+        clear_cuda_cache()
         return 1
 
     costs = {}
@@ -768,9 +771,12 @@ def _hf_cache_types() -> tuple[type, ...]:
     bases = tuple(b for n in names if (b := getattr(cache_utils, n, None)) is not None)
     if not bases:
         return ()
-    return tuple(
+    types = tuple(
         c for c in vars(cache_utils).values() if isinstance(c, type) and issubclass(c, bases)
     )
+    # transformers 5.23+ holds a layer without a cache as a DummyLayer, which has no cache base.
+    dummy = getattr(cache_utils, "DummyLayer", None)
+    return types if dummy is None else (*types, dummy)
 
 
 def _load_checkpoint_file(path: str, map_location: Any, *, allow_caches: bool = False) -> Any:
