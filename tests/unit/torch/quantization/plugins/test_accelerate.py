@@ -795,24 +795,42 @@ def test_composite_writeback_publishes_one_source_per_backing_slot(conflict):
     assert all(owner.weight.is_meta and owner._hf_hook.offload for owner in model)
 
 
-def test_failed_weight_access_preserves_unmanaged_lazy_initialization():
+@pytest.mark.parametrize("lazy_kind", ["parameter", "buffer"])
+def test_failed_weight_access_preserves_unmanaged_lazy_initialization(lazy_kind):
     owner = nn.Linear(4, 4)
-    owner.lazy = nn.LazyLinear(4)
+    # A recursive owner walks child buffers after onload; native onload skips them here.
+    owner.lazy = (
+        nn.LazyLinear(4) if lazy_kind == "parameter" else nn.LazyBatchNorm1d(4, affine=False)
+    )
     backing = {
         name: tensor.detach().clone() for name, tensor in owner.named_parameters(recurse=False)
     }
     add_hook_to_module(
-        owner, AlignDevicesHook(execution_device="cpu", offload=True, weights_map=backing)
+        owner,
+        AlignDevicesHook(
+            execution_device="cpu",
+            offload=True,
+            weights_map=backing,
+            place_submodules=lazy_kind == "buffer",
+        ),
     )
     model = nn.Sequential(owner)
-    inputs = torch.ones(1, 4)
+    inputs = torch.arange(8.0).reshape(2, 4)
     failure = RuntimeError("caller failed")
     with pytest.raises(RuntimeError) as error, offload_dispatch(model, model):
         expected = owner.lazy(inputs).detach().clone()
-        weight = owner.lazy.weight
+        state = {name: tensor.detach().clone() for name, tensor in owner.lazy.state_dict().items()}
         raise failure
     assert error.value is failure
-    assert owner.lazy.weight is weight
-    assert owner.lazy.weight.shape == (4, 4)
-    torch.testing.assert_close(owner.lazy(inputs), expected)
+    for name, tensor in owner.lazy.state_dict().items():
+        torch.testing.assert_close(tensor, state[name], rtol=0, atol=0)
+    owner.lazy.eval()
+    if lazy_kind == "parameter":
+        torch.testing.assert_close(owner.lazy(inputs), expected)
+    else:
+        assert owner.lazy.running_mean.shape == (4,)
+        torch.testing.assert_close(
+            owner.lazy(inputs),
+            (inputs - state["running_mean"]) / (state["running_var"] + owner.lazy.eps).sqrt(),
+        )
     assert owner.weight.is_meta
