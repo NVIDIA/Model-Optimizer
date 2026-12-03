@@ -85,6 +85,7 @@ from .quant_utils import (
     get_kv_cache_dtype,
     get_kv_cache_scaling_factor,
     get_quantization_format,
+    get_scaling_factor,
     get_weight_block_size,
     get_weight_scaling_factor,
     get_weight_scaling_factor_2,
@@ -432,10 +433,7 @@ class GPTModelExporter:
         unsupported = unpackable + [
             f"{f!r} weights" for f in exported_formats if f in pre_quant_scale_formats
         ]
-        unsupported += [
-            f"{f!r} weights whose input quantizers are disabled or uncalibrated (no input scale)"
-            for f in unscaled
-        ]
+        unsupported += unscaled
         if quantization is None and quantization_format != QUANTIZATION_NONE:
             unsupported.insert(0, f"{quantization_format!r} weights")
         # Agreed across ranks, so every rank raises here, before anything is written.
@@ -1519,8 +1517,8 @@ class GPTModelExporter:
         """Agree across ranks on the config's format, all exported formats and unpackable ones.
 
         The config's format is the writer's own first one or, if its stage holds no quantized
-        layer, the first quantized stage's. In that fallback, also returns the static-activation
-        formats whose weights lack an input scale. Refuses a pre_quant_scale on any rank.
+        layer, the first quantized stage's. In that fallback, also returns the weights that lack a
+        scale their config declares. Refuses a pre_quant_scale on any rank.
         """
         # Never raises, unlike format resolution (e.g. on a GGML layer that kept its scale).
         has_pre_quant_scale = self._has_pre_quant_scale(self._export_roots(draft=False))
@@ -1559,8 +1557,8 @@ class GPTModelExporter:
     def _local_quantization_formats(self) -> tuple[list[str], list[str], list[str]]:
         """Return this rank's exported weight formats in order and the ones it can't write.
 
-        The second list is what it can't pack; the third, static-activation formats whose
-        weights have no input scale.
+        The second list is what it can't pack; the third, weights lacking a scale their config
+        declares.
         """
         # The modules _get_state_dict skips: drafts, a tied output layer, the MTP stage's embedding,
         # and KDA's conv1d and mHC's mapping_proj, which are copied unquantized (or dropped).
@@ -1597,7 +1595,18 @@ class GPTModelExporter:
                 # Their configs declare static input scales, which packing reads from here.
                 static_input = [f for f in module_formats if f in STATIC_INPUT_SCALE_FORMATS]
                 if static_input and get_activation_scaling_factor(module) is None:
-                    unscaled += static_input
+                    unscaled += [
+                        f"{f!r} weights with no input scale (disabled or uncalibrated input)"
+                        for f in static_input
+                    ]
+                # Packing writes an FP8 weight without a stored amax as is, under an FP8 label.
+                unscaled += [
+                    f"{f!r} weights with no weight scale (uncalibrated weight quantizer)"
+                    for f, _, quantizer in layouts
+                    if f == QUANTIZATION_FP8
+                    and quantizer is not None
+                    and get_scaling_factor(quantizer) is None
+                ]
                 proj = name.rsplit(".", 1)[-1]
                 # Packing splits these weights' rows: QKV, gate / up, GatedDeltaNet / KDA in_proj.
                 row_sliced = (

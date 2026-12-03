@@ -1342,6 +1342,16 @@ def _w4a16_qkv_then_w4a8_fc2(model):
             module.input_quantizer.disable()
 
 
+def _fp8_fc2_without_weight_amax(model):
+    """Per-tensor FP8 on linear_fc2 only, with a calibrated input but no weight amax."""
+    mtq.quantize(model, mtq.FP8_DEFAULT_CFG)
+    mtq.disable_quantizer(model, lambda name: "linear_fc2" not in name)
+    for name, module in model.named_modules():
+        if name.endswith("linear_fc2"):
+            module.input_quantizer.amax = torch.tensor(1.0, device="cuda")
+            module.weight_quantizer.reset_amax()
+
+
 def _test_export_pp2_quant_config_spans_stages(
     model_dir, export_dir, stage_cfgs, error, rank, size
 ):
@@ -1421,6 +1431,8 @@ def _test_export_pp2_quant_config_spans_stages(
         ),
         # Likewise for a static-activation layer behind a mapped one (a MIXED_PRECISION config).
         ("llama", (_w4a16_qkv_then_w4a8_fc2, None), (NotImplementedError, "no input scale")),
+        # Or FP8 weights that packing would write unquantized for want of a weight scale.
+        ("llama", (_fp8_fc2_without_weight_amax, None), (NotImplementedError, "no weight scale")),
         # Its per-layer config would promise a pre_quant_scale the export doesn't write.
         (
             "llama",
