@@ -76,11 +76,16 @@ def _change_the_settings_then_reset_them(rank, size):
     torch.use_deterministic_algorithms(not spawn_time[4])
     torch.manual_seed(5)
     assert _torch_settings() != spawn_time
+    attn_flags = ("NVTE_FLASH_ATTN", "NVTE_FUSED_ATTN", "NVTE_UNFUSED_ATTN")
+    spawn_env = {name: os.environ.get(name) for name in attn_flags}
+    # What building a Megatron-Core model with the flash attention backend leaves behind.
+    os.environ.update(NVTE_FLASH_ATTN="1", NVTE_FUSED_ATTN="0", NVTE_UNFUSED_ATTN="0")
 
     reset_worker_state(rank, size)
 
     assert _torch_settings() == spawn_time
     assert torch.initial_seed() == 1234
+    assert {name: os.environ.get(name) for name in attn_flags} == spawn_env
 
 
 def test_a_hung_job_kills_the_pool_instead_of_stalling_later_runs(capfd):

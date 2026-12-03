@@ -18,6 +18,7 @@ from datetime import timedelta
 import pytest
 import torch
 import torch.distributed as dist
+from _test_utils.torch.distributed.utils import bounded_collectives
 from _test_utils.torch.quantization.models import SimpleLinear
 from torch import nn
 from torch.nn.parallel import DistributedDataParallel
@@ -28,7 +29,12 @@ from modelopt.torch.quantization.model_calib import _quantizer_state_device, max
 from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.quantization.nn.modules.tensor_quantizer import _collective_device
 from modelopt.torch.utils import unwrap_model
-from modelopt.torch.utils.distributed import DistributedProcessGroup, ParallelState
+from modelopt.torch.utils.distributed import (
+    DistributedProcessGroup,
+    DistributionPlan,
+    ParallelState,
+    set_distribution_plan,
+)
 
 
 def _test_data_parallel_helper(rank, size):
@@ -251,6 +257,25 @@ def _expert_input_amax_helper(rank, size, share):
 def test_only_modules_that_opt_in_share_expert_input_amax_before_the_check(cpu_dist_workers, share):
     """Megatron's experts keep main's check-then-sync; HF fused experts share the input amax first."""
     cpu_dist_workers.run(_expert_input_amax_helper, share=share)
+
+
+def _calibrating_alone_under_a_plan_helper(rank, size):
+    model = torch.nn.Sequential(torch.nn.Linear(16, 16))
+    mtq.quantize(model, mtq.INT8_DEFAULT_CFG, forward_loop=None)
+    model[0]._parallel_state = ParallelState(data_parallel_group=-1)
+    set_distribution_plan(model, DistributionPlan(size, ep_size=size))
+    # A rank left waiting in a collective of every rank fails once its peer leaves the block.
+    with bounded_collectives():
+        if rank == 0:  # calibrates its modules, which sync over no group, alone
+            max_calibrate(model, lambda model: model(torch.ones(2, 16)))
+            assert model[0].input_quantizer.amax.item() == 1.0
+
+
+def test_a_rank_calibrating_alone_under_a_recorded_plan_joins_no_collective(cpu_dist_workers):
+    """A recorded expert-parallel plan lays the model out; it does not say which ranks calibrate
+    it, so calibration joins no collective of every rank unless its caller has every rank calibrate
+    in step, as the AutoQuantize search does."""
+    cpu_dist_workers.run(_calibrating_alone_under_a_plan_helper)
 
 
 # Block sizes the tensor-parallel sync skips. The forward turns all but static blocks into an axis, a
