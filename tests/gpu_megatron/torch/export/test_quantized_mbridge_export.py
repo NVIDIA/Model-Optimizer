@@ -94,7 +94,7 @@ def _export_with_hf_ptq(source, quant_cfg_name, export_dir, rank, size):
 
 def _export_with_bridge(source, quant_cfg_name, export_dir, rank, size):
     bridge, model, _ = _quantize(source, quant_cfg_name, size)
-    bridge.save_hf_pretrained_modelopt(model, str(export_dir))
+    bridge.save_hf_pretrained_modelopt(model, str(export_dir), source_path=str(source))
 
 
 @pytest.fixture
