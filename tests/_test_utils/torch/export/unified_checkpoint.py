@@ -29,6 +29,7 @@ from modelopt.torch.quantization.qtensor.nvfp4_tensor import NVFP4QTensor
 
 __all__ = [
     "assert_exported_checkpoint_matches",
+    "assert_fp8_kv_cache_exported",
     "assert_per_expert_experts_complete",
     "assert_safetensors_index_consistent",
     "load_safetensors_dir",
@@ -71,6 +72,18 @@ def assert_safetensors_index_consistent(export_dir: Path | str) -> None:
         f"index.json disagrees with the shards: {sorted(set(weight_map) - exported)[:10]} only in "
         f"index, {sorted(exported - set(weight_map))[:10]} only in shards"
     )
+
+
+def assert_fp8_kv_cache_exported(export_dir: Path | str) -> None:
+    """Assert an exported LLM checkpoint declares an FP8 KV cache and has K/V scales per layer."""
+    export_dir = Path(export_dir)
+    config = json.loads((export_dir / "config.json").read_text())
+    kv_cache_scheme = config["quantization_config"]["kv_cache_scheme"]
+    assert kv_cache_scheme == {"dynamic": False, "num_bits": 8, "type": "float"}
+    layers = range(config["num_hidden_layers"])
+    scales = {f"model.layers.{i}.self_attn.{kv}_scale" for i in layers for kv in "kv"}
+    missing = scales - load_safetensors_dir(export_dir).keys()
+    assert not missing, f"missing KV-cache scales: {sorted(missing)}"
 
 
 def _is_packed(tensor: torch.Tensor) -> bool:

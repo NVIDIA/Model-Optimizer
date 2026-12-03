@@ -24,6 +24,7 @@ from _test_utils.doc_tests.cli import readme_command
 from _test_utils.examples.run_command import extend_cmd_parts, run_example_command
 from _test_utils.torch.export.unified_checkpoint import (
     assert_exported_checkpoint_matches,
+    assert_fp8_kv_cache_exported,
     load_safetensors_dir,
 )
 from _test_utils.torch.megatron.modelopt_state import assert_has_modelopt_state
@@ -187,19 +188,14 @@ def test_quantize_and_export(
         snippet="bridge-export" if use_readme else None,
     )
     run_example_command(export_cmd, example_path="megatron_bridge", setup_free_port=True)
-    # Megatron-Bridge must have written it (with the quantization config inline), not ModelOpt's
-    # exporter as fallback.
-    quant_config = json.loads((hf_export_path / "config.json").read_text())["quantization_config"]
+    # Either exporter writes the quantization config inline (Megatron-Bridge's writes no
+    # hf_quant_config.json).
+    assert "quantization_config" in json.loads((hf_export_path / "config.json").read_text())
     is_vlm = "vision_config" in (hf_model_path / "config.json").read_text()
+    # Megatron-Bridge must have written it, not ModelOpt's exporter as fallback.
     assert not (hf_export_path / "hf_quant_config.json").exists()
-    if "kv" in quantization_args.get("recipe", ""):  # FP8 KV cache: a K and V scale per layer
-        assert quant_config["kv_cache_scheme"] == {"dynamic": False, "num_bits": 8, "type": "float"}
-        exported = load_safetensors_dir(hf_export_path)
-        num_layers = model_kwargs["num_hidden_layers"]
-        kv_scales = {
-            f"model.layers.{i}.self_attn.{kv}_scale" for i in range(num_layers) for kv in "kv"
-        }
-        assert kv_scales <= exported.keys()
+    if "kv" in quantization_args.get("recipe", ""):
+        assert_fp8_kv_cache_exported(hf_export_path)
     if quantization_args.get("quant_cfg") == "nvfp4":
         # Routed experts (grouped in Megatron) come out NVFP4-packed, not unquantized.
         exported = load_safetensors_dir(hf_export_path)
