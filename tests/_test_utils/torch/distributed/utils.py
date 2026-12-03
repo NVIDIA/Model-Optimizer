@@ -73,6 +73,22 @@ def init_process(rank, size, job=None, backend="gloo", port=None):
         job(rank, size)
 
 
+@contextmanager
+def distributed_size_1():
+    """A one-rank NCCL process group; Megatron groups made inside go with it, even on failure."""
+    init_process(rank=0, size=1, backend="nccl")
+    try:
+        yield
+    finally:
+        try:
+            from megatron.core.parallel_state import destroy_model_parallel
+        except ImportError:
+            pass
+        else:
+            destroy_model_parallel()
+        dist.destroy_process_group()
+
+
 def spawn_multiprocess_job(size, job, backend="gloo"):
     port = get_free_port()
     ctx = mp.get_context("spawn")
