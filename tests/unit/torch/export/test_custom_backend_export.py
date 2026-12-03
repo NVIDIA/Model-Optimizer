@@ -17,19 +17,28 @@
 
 import faulthandler
 import json
+from pathlib import Path
 from unittest import mock
 
 import pytest
 import torch
+import torch.nn as nn
 from _test_utils.torch.distributed.utils import bounded_collectives
 from _test_utils.torch.transformers_models import get_tiny_llama
+from safetensors.torch import load_file
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
+from torch.distributed.tensor import DTensor, Shard, distribute_tensor
+from transformers import Qwen3MoeConfig
+from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeExperts
 
 import modelopt.torch.quantization as mtq
 from modelopt.torch.export import export_hf_checkpoint
 from modelopt.torch.export.layerwise_export import assert_layerwise_export_supported
-from modelopt.torch.export.unified_export_hf import _export_transformers_checkpoint
+from modelopt.torch.export.unified_export_hf import (
+    _convert_custom_backends,
+    _export_transformers_checkpoint,
+)
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.nn import (
     TensorQuantizer,
@@ -43,8 +52,6 @@ from modelopt.torch.utils.distributed import DistributionPlan, set_distribution_
 BACKEND = "toy_backend"
 OTHER_BACKEND = "toy_backend_2"
 TOY_CFG = {"num_bits": 8, "axis": None, "backend": BACKEND}
-# Patched to make the export see a model as sharded; it returns (FSDP2, expert parallel).
-SHARD_FLAGS = "modelopt.torch.export.unified_export_hf._hf_shard_flags"
 FP8_CFG = next(
     entry["cfg"]
     for entry in mtq.FP8_DEFAULT_CFG["quant_cfg"]
@@ -120,9 +127,7 @@ def test_export_hf_checkpoint_converts_the_quantizers(converter, tmp_path):
     assert config["quant_algo"] == "FP8"
 
 
-def test_no_converter_runs_for_a_model_whose_quantizers_do_not_use_its_backend(
-    converter, monkeypatch
-):
+def test_no_converter_runs_for_a_model_whose_quantizers_do_not_use_its_backend(converter):
     other = mock.Mock()
     register_quant_backend(OTHER_BACKEND, _toy_fake_quant, export_converter=other)
     model = _quantize(get_tiny_llama(), FP8_CFG, algorithm="max")
@@ -130,8 +135,6 @@ def test_no_converter_runs_for_a_model_whose_quantizers_do_not_use_its_backend(
     disabled = model.model.layers[0].mlp.up_proj.weight_quantizer
     disabled.backend = BACKEND
     disabled.disable()
-    # Nor is such a model refused when it is sharded.
-    monkeypatch.setattr(SHARD_FLAGS, lambda model: (True, True))
 
     _export_transformers_checkpoint(model)
 
@@ -139,47 +142,319 @@ def test_no_converter_runs_for_a_model_whose_quantizers_do_not_use_its_backend(
     other.assert_not_called()
 
 
-@pytest.mark.parametrize("shard_flags", [(True, False), (False, True)], ids=["fsdp2", "ep"])
-def test_a_sharded_model_is_refused_before_any_converter_runs(converter, monkeypatch, shard_flags):
-    monkeypatch.setattr(SHARD_FLAGS, lambda model: shard_flags)
-    model = _quantize(get_tiny_llama())
+@torch.no_grad()
+def _round_and_convert_to_fp8(module):
+    """Round each weight of the toy backend in place, as its fake quantization does, and replace its
+    quantizer with a built-in FP8 one of scale 1/64, which holds the rounded weight exactly."""
+    for submodule in module.modules():
+        quantizer = getattr(submodule, "weight_quantizer", None)
+        if isinstance(quantizer, TensorQuantizer) and quantizer.backend == BACKEND:
+            submodule.weight.copy_(_toy_fake_quant(submodule.weight, quantizer))
+            fp8 = TensorQuantizer(QuantizerAttributeConfig(**FP8_CFG))
+            fp8.amax = torch.tensor(448.0 / 64)
+            submodule.weight_quantizer = fp8
 
-    with pytest.raises(NotImplementedError, match="sharded"):
-        _export_transformers_checkpoint(model)
 
-    converter.assert_not_called()
-
-
-def _refuse_a_sharded_model_on_two_ranks(rank, size, export_dir):
+def _convert_an_fsdp2_model_on_two_ranks(rank, size, export_dir):
     # A rank left waiting in a collective exits with its stack instead of hanging the run. The
     # workers are reused, so the timer and the backend are undone in ``finally``.
+    faulthandler.dump_traceback_later(45, exit=True)
+    seen = []  # per call of the converter: the module, and its weight's type and shape
+
+    def convert(module):
+        weight = getattr(module, "weight", None)
+        seen.append((module, type(weight), None if weight is None else tuple(weight.shape)))
+        _round_and_convert_to_fp8(module)
+
+    register_quant_backend(BACKEND, _toy_fake_quant, export_converter=convert)
+    try:
+        # A single process's export of the same model, on every rank.
+        expected, _ = _export_transformers_checkpoint(
+            _quantize(get_tiny_llama(dtype=torch.float32))
+        )
+        seen.clear()
+        model = get_tiny_llama(dtype=torch.float32)
+        mesh = init_device_mesh("cpu", (size,))
+        for layer in model.model.layers:
+            fully_shard(layer, mesh=mesh, reshard_after_forward=False)
+        fully_shard(model, mesh=mesh)
+        model = _quantize(model)
+        set_distribution_plan(model, DistributionPlan(size, dense="fsdp"))
+        with torch.no_grad():  # as a calibration does, which leaves every unit unsharded here
+            model(torch.randint(model.config.vocab_size, (2, 8)))
+
+        with bounded_collectives():
+            export_hf_checkpoint(model, export_dir=export_dir)
+
+        # Called with each quantized linear, its weight gathered whole, and not with the model.
+        assert seen == [
+            (linear, nn.Parameter, (linear.out_features, linear.in_features))
+            for layer in model.model.layers
+            for linear in (layer.mlp.gate_proj, layer.mlp.up_proj, layer.mlp.down_proj)
+        ], seen
+    finally:
+        unregister_quant_backend(BACKEND)
+        faulthandler.cancel_dump_traceback_later()
+    if rank != 0:
+        return
+    # The rounding each converter made in its window reached the shards, which the export writes.
+    exported = {
+        key: tensor
+        for path in sorted(Path(export_dir).glob("*.safetensors"))
+        for key, tensor in load_file(path).items()
+    }
+    assert exported.keys() == expected.keys()
+    for key, tensor in expected.items():
+        assert torch.equal(exported[key], tensor), key
+    config = json.loads((Path(export_dir) / "hf_quant_config.json").read_text())
+    assert config["quantization"]["quant_algo"] == "FP8"
+
+
+def test_each_fsdp2_rank_converts_the_weights_gathered_whole_and_writes_back_the_shards(
+    tmp_path, cpu_dist_workers
+):
+    """Under FSDP2, every rank calls the converter with each module whose weight FSDP2 shards, in
+    the window that gathers it, and the weight it rounds in place is written back to the shards,
+    though a forward left the units unsharded: the export is the single process's."""
+    cpu_dist_workers.run(_convert_an_fsdp2_model_on_two_ranks, export_dir=str(tmp_path))
+
+
+def _export_a_model_without_a_plan_on_two_ranks(rank, size):
     faulthandler.dump_traceback_later(45, exit=True)
     converter = mock.Mock(side_effect=_convert_to_fp8)
     register_quant_backend(BACKEND, _toy_fake_quant, export_converter=converter)
     try:
-        model = get_tiny_llama(dtype=torch.float32)
-        mesh = init_device_mesh("cpu", (size,))
-        for layer in model.model.layers:
-            fully_shard(layer, mesh=mesh)
-        fully_shard(model, mesh=mesh)
-        model = _quantize(model)
-        set_distribution_plan(model, DistributionPlan(size, dense="fsdp"))
-
-        # Each rank raises its own refusal, or the other rank's, which the export passes on.
-        with (
-            bounded_collectives(),
-            pytest.raises((NotImplementedError, RuntimeError), match="sharded"),
-        ):
-            export_hf_checkpoint(model, export_dir=export_dir)
+        model = _quantize(get_tiny_llama(dtype=torch.float32), cfg=FP8_CFG, algorithm="max")
+        with bounded_collectives():
+            _, quant_config = _export_transformers_checkpoint(model)
         converter.assert_not_called()
+        assert quant_config["quantization"]["quant_algo"] == "FP8"
     finally:
         unregister_quant_backend(BACKEND)
         faulthandler.cancel_dump_traceback_later()
 
 
-def test_a_sharded_model_is_refused_on_every_rank(tmp_path, cpu_dist_workers):
-    """Both ranks of an FSDP2 export refuse the model, and neither waits on the other."""
-    cpu_dist_workers.run(_refuse_a_sharded_model_on_two_ranks, export_dir=str(tmp_path))
+def test_a_registered_converter_does_not_need_a_plan_for_a_model_that_does_not_use_it(
+    cpu_dist_workers,
+):
+    """A run of two ranks that records no distribution plan still exports a model none of whose
+    quantizers uses a backend with a converter, though such a backend is registered."""
+    cpu_dist_workers.run(_export_a_model_without_a_plan_on_two_ranks)
+
+
+# Fused experts, sharded over the ranks by expert parallelism.
+_EXPERTS, _HIDDEN = 4, 8
+_PROJECTIONS = ("gate_up_proj", "down_proj")
+
+
+def _ep_model(size, fsdp2_dense=False):
+    """A model whose fused experts are sharded over the ranks, and the same experts whole.
+
+    The experts are sharded as transformers' expert parallelism shards them (``MoEParamShard``): a
+    DTensor ``Shard(0)`` over the experts, ``num_experts`` set to the local count. With
+    ``fsdp2_dense``, they sit in a layer with a dense ``nn.Linear`` that FSDP2 shards, the experts
+    left out (``ignored_params``), as a dense-sharded expert-parallel load places them.
+    """
+    config = Qwen3MoeConfig(
+        hidden_size=_HIDDEN,
+        moe_intermediate_size=2 * _HIDDEN,
+        intermediate_size=4 * _HIDDEN,
+        num_experts=_EXPERTS,
+        num_experts_per_tok=2,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        vocab_size=32,
+    )
+    whole = Qwen3MoeExperts(config)
+    torch.manual_seed(0)  # the same experts on every rank
+    with torch.no_grad():
+        for name in _PROJECTIONS:
+            getattr(whole, name).normal_()
+    experts = Qwen3MoeExperts(config)
+    experts.num_experts = _EXPERTS // size
+    ep_mesh = init_device_mesh("cpu", (size,), mesh_dim_names=("ep",))
+    for name in _PROJECTIONS:
+        full = getattr(whole, name).detach().clone()
+        experts._parameters[name] = nn.Parameter(distribute_tensor(full, ep_mesh, [Shard(0)]))
+    layer = nn.Module()
+    layer.experts = experts
+    if fsdp2_dense:
+        layer.dense = nn.Linear(_HIDDEN, _HIDDEN)
+        dp_mesh = init_device_mesh("cpu", (size,), mesh_dim_names=("dp",))
+        fully_shard(layer, mesh=dp_mesh, ignored_params=set(experts.parameters()))
+    model = nn.Module()
+    model.layer = layer
+    return model, whole
+
+
+def _quantize_ep_model(model, quantizer_name, plan):
+    """Quantize the weights ``quantizer_name`` matches by the toy backend; record ``plan``."""
+    quant_cfg = [
+        {"quantizer_name": "*", "enable": False},
+        {"quantizer_name": quantizer_name, "cfg": TOY_CFG},
+    ]
+    mtq.quantize(model, {"quant_cfg": quant_cfg, "algorithm": None})
+    set_distribution_plan(model, plan)
+
+
+def _local_experts_converter(seen):
+    """A converter that disables the toy backend's weight quantizers, recording in ``seen`` the
+    weight each quantizes: a fused expert's by projection and local index, a linear's as
+    ``"dense"``. It doubles the linear's weight in place."""
+
+    @torch.no_grad()
+    def convert(model):
+        for module in model.modules():
+            quantizer = getattr(module, "weight_quantizer", None)
+            if (
+                isinstance(quantizer, TensorQuantizer)
+                and quantizer.is_enabled
+                and quantizer.backend == BACKEND
+            ):
+                seen["dense"] = module.weight.detach().clone()
+                module.weight.mul_(2)
+                quantizer.disable()
+            for name in _PROJECTIONS:
+                for i, quantizer in enumerate(getattr(module, f"{name}_weight_quantizers", ())):
+                    if quantizer.is_enabled and quantizer.backend == BACKEND:
+                        seen[name, i] = module.get_expert_weight(name, i)
+                        quantizer.disable()
+
+    return mock.Mock(side_effect=convert)
+
+
+def _convert_local_experts_on_two_ranks(rank, size, fsdp2_dense):
+    faulthandler.dump_traceback_later(45, exit=True)
+    seen = {}
+    converter = _local_experts_converter(seen)
+    register_quant_backend(BACKEND, _toy_fake_quant, export_converter=converter)
+    try:
+        model, whole = _ep_model(size, fsdp2_dense)
+        dense = "fsdp" if fsdp2_dense else "replicate"
+        plan = DistributionPlan(size, ep_size=size, dense=dense)
+        # With the dense part FSDP2-sharded, its weight through the backend too.
+        quantizer_name = "*weight_quantizer" if fsdp2_dense else "*experts*weight_quantizer"
+        _quantize_ep_model(model, quantizer_name, plan)
+        if fsdp2_dense:
+            dense_weight = model.layer.dense.weight.full_tensor()
+
+        with bounded_collectives():
+            _convert_custom_backends(model)
+            if fsdp2_dense:
+                doubled = model.layer.dense.weight.full_tensor()
+
+        n_local = _EXPERTS // size
+        experts = {(name, i) for name in _PROJECTIONS for i in range(n_local)}
+        if fsdp2_dense:
+            # First in the window of the weight FSDP2 shards, which it got whole and doubled there,
+            # on every rank; then with the model, for the rank's experts.
+            assert converter.call_args_list == [mock.call(model.layer.dense), mock.call(model)]
+            assert set(seen) == {*experts, "dense"}, seen
+            torch.testing.assert_close(seen.pop("dense").cpu(), dense_weight, atol=0, rtol=0)
+            torch.testing.assert_close(doubled, 2 * dense_weight, atol=0, rtol=0)
+        else:
+            converter.assert_called_once_with(model)
+        assert set(seen) == experts, seen
+        for (name, i), weight in seen.items():
+            assert not isinstance(weight, DTensor), (name, i)
+            expected = getattr(whole, name)[rank * n_local + i].detach()
+            torch.testing.assert_close(weight, expected, atol=0, rtol=0, msg=f"{name}[{i}]")
+    finally:
+        unregister_quant_backend(BACKEND)
+        faulthandler.cancel_dump_traceback_later()
+
+
+@pytest.mark.parametrize("fsdp2_dense", [False, True], ids=["ep", "ep-fsdp2-dense"])
+def test_each_expert_parallel_rank_converts_its_own_experts(cpu_dist_workers, fsdp2_dense):
+    """Every rank runs the converter, whose fused experts hold the rank's own experts, indexed by
+    local expert. With the dense part FSDP2-sharded around them, the converter gets a dense weight
+    whole first, in its window, and what it writes in place there reaches the shards."""
+    cpu_dist_workers.run(_convert_local_experts_on_two_ranks, fsdp2_dense=fsdp2_dense)
+
+
+def _one_rank_fails_to_convert_job(rank, size):
+    faulthandler.dump_traceback_later(45, exit=True)
+    failure = ValueError("these experts cannot be converted")
+    converter = _local_experts_converter({})
+    if rank == 1:
+        converter.side_effect = failure
+    register_quant_backend(BACKEND, _toy_fake_quant, export_converter=converter)
+    try:
+        model, _ = _ep_model(size)
+        plan = DistributionPlan(size, ep_size=size)
+        _quantize_ep_model(model, "*experts*weight_quantizer", plan)
+
+        raised = None
+        with bounded_collectives():
+            # Not pytest.raises: when nothing is raised it fails with a BaseException, which would
+            # take the shared worker down instead of failing this test alone.
+            try:
+                _convert_custom_backends(model)
+            except (ValueError, RuntimeError) as e:
+                raised = e
+
+        converter.assert_called_once_with(model)
+        # Rank 1 raises its own error, and rank 0 one that names rank 1.
+        if rank == 1:
+            assert raised is failure, raised
+        else:
+            assert isinstance(raised, RuntimeError), raised
+            assert "rank 1 failed" in str(raised) and str(failure) in str(raised), raised
+    finally:
+        unregister_quant_backend(BACKEND)
+        faulthandler.cancel_dump_traceback_later()
+
+
+def test_a_converter_failing_on_one_expert_parallel_rank_fails_every_rank(cpu_dist_workers):
+    """The ranks hold different experts, so a converter can fail on one rank alone; the others
+    must not go on to the export's next collective without it."""
+    cpu_dist_workers.run(_one_rank_fails_to_convert_job)
+
+
+def _disagree_after_converting_job(rank, size):
+    faulthandler.dump_traceback_later(45, exit=True)
+
+    def convert(model):
+        # Each quantizer of the backend becomes a built-in INT8 one, but rank 1 disables its first
+        # expert's gate_up_proj quantizer instead.
+        for module in model.modules():
+            for name in _PROJECTIONS:
+                for i, quantizer in enumerate(getattr(module, f"{name}_weight_quantizers", ())):
+                    if quantizer.is_enabled and quantizer.backend == BACKEND:
+                        if rank == 1 and name == "gate_up_proj" and i == 0:
+                            quantizer.disable()
+                        else:
+                            quantizer.backend = None
+
+    register_quant_backend(BACKEND, _toy_fake_quant, export_converter=convert)
+    try:
+        model, _ = _ep_model(size)
+        plan = DistributionPlan(size, ep_size=size)
+        _quantize_ep_model(model, "*experts*weight_quantizer", plan)
+
+        raised = None
+        with bounded_collectives():
+            # Not pytest.raises, as above.
+            try:
+                _convert_custom_backends(model)
+            except (NotImplementedError, RuntimeError) as e:
+                raised = e
+
+        assert isinstance(raised, NotImplementedError), raised
+        assert "gate_up_proj (rank 0: quantized, rank 1: mixed)" in str(raised), raised
+    finally:
+        unregister_quant_backend(BACKEND)
+        faulthandler.cancel_dump_traceback_later()
+
+
+def test_experts_a_converter_leaves_mixed_on_one_rank_are_refused_on_every_rank(
+    cpu_dist_workers,
+):
+    """A converter may disable quantizers, and does so on its own rank: if it leaves a fused-experts
+    projection quantized for some experts and not others, every rank refuses the export, which
+    writes the projection as one tensor."""
+    cpu_dist_workers.run(_disagree_after_converting_job)
 
 
 def test_an_offloaded_model_is_refused_before_any_converter_runs(converter, monkeypatch, tmp_path):
