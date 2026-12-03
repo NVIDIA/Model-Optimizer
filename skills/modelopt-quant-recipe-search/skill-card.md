@@ -27,7 +27,6 @@ Mitigation: Review and scan skill before deployment. <br>
 ## Reference(s): <br>
 - [Recipe Iteration Reference](references/recipe_iteration.md) <br>
 - [Qwen3.6 Case Study](references/qwen36_case_study.md) <br>
-- [Layout Sensitivity](references/layout_sensitivity.md) <br>
 - [NVIDIA Model Optimizer Documentation](https://nvidia.github.io/Model-Optimizer) <br>
 
 

@@ -3,7 +3,8 @@ name: modelopt-qad
 description: >-
   Run explicitly requested ModelOpt Quantization-Aware Distillation (QAD) through
   Megatron Bridge (recommended) or Hugging Face Transformers to
-  recover a measured BF16-to-PTQ accuracy gap.
+  recover a measured BF16-to-PTQ accuracy or reasoning-length gap of a given
+  quantized checkpoint, or give up and report a miss.
   Use only when the user explicitly asks for QAD, including its topology, data
   preparation, launch, resume, checkpoint export, or recovery decisions.
 ---
@@ -17,13 +18,18 @@ alone is not authorization to start QAD.
 The authorization covers new recipes from a recipe search only when the user
 says so.
 
+Scope: one PTQ recipe and its quantized checkpoint, fixed by the caller (the
+user or the quant-recipe-search skill). Recover it with the default run and a
+few knobs, then return a pass or a clear miss; changing the recipe is the
+caller's job.
+
 ## Confirm the gap
 
 For both frameworks, reuse only validated, comparable BF16/PTQ results and
 the exact benchmark configuration from preceding evaluation or recipe
 search; run missing, invalid, or non-comparable baselines. Confirm the target
-benchmarks and their context-length needs. Stop if the PTQ gap to BF16 is
-already below 1%.
+benchmarks and their context-length needs. Stop if the PTQ already passes
+(the [Pass](#run-policy) rule below).
 
 ## Follow the supported workflow
 
@@ -72,8 +78,7 @@ For Megatron Bridge, before constructing commands, read:
 
    Static-block NVFP4 recipes require TP=1; use PP for memory. Where the bridge
    has no PP (Gemma-4 dense), use TP with dynamic NVFP4 block scales. Keep a
-   multi-node job inside one NVL72 rack (`--segment`): cross-rack expert
-   all-to-all can hang. With PP, balance
+   multi-node job inside one NVL72 rack (`--segment`). With PP, balance
    stages with `--num_layers_in_{first,last}_pipeline_stage` (the first and last
    stages also hold the embedding and output layer) and recompute only where
    memory needs it (`--recompute_num_layers_per_stage`). In the first job's
@@ -93,11 +98,10 @@ For Megatron Bridge, before constructing commands, read:
    distills every token; for the generated-token mask knob, feed the same
    conversations as chat `.jsonl` through `--sft --sft_hf_dataset` with
    `--sft_loss_mode assistant`.
-4. **Check the training path before the first update.** Each item below has
-   silently broken a QAD run:
+4. **Check the training path before the first update:**
    - dropout is 0 in student and teacher;
    - teacher-vs-teacher KD is about 0 in the real launch (student set to the
-     teacher), since a bridge can copy student config onto the teacher;
+     teacher);
    - a rendered training sample matches the served chat template, including the
      thinking block and end-of-turn token;
    - with packing, packed and per-sequence forwards match for both models (linear
@@ -129,16 +133,15 @@ For Megatron Bridge, before constructing commands, read:
 ### Run policy
 
 - `train_iters` sets the cosine LR horizon, and `distill.py` stops training
-  there. Leave `exit_interval` unset. A longer horizon or more tokens did not
-  improve results on any model in `references/qad-evidence.md`.
+  there. Leave `exit_interval` unset.
 - On Slurm, use initial step timing to chain only the jobs needed to reach
   `train_iters`.
 - On Slurm, give all training jobs the same run-specific job name and
   `--dependency=singleton`; record job IDs and, on any stop, cancel pending jobs
   before the active job.
 - Cancel on non-finite loss, repeated skipped iterations, or a sustained spike.
-  A small PTQ gap can make validation rise up to ~50% right after warmup; flag a
-  run still at or above its start at iteration 75, and stop one that rises at two
+  Validation can rise right after warmup when the PTQ gap is small; flag a run
+  still at or above its start at iteration 75, and stop one that rises at two
   consecutive evaluations after iteration 50.
 - At each recovery checkpoint, first evaluate the one to three benchmarks with
   the largest PTQ drops or that failed in earlier loops. Run the remaining
@@ -146,10 +149,8 @@ For Megatron Bridge, before constructing commands, read:
   run noise of 1%, or after recovery beyond run noise.
 - Evaluate the last checkpoint, plus the knee of the validation curve (the
   first point improving by under 2%, from iteration 50 on) when it is earlier.
-  KD loss does not rank checkpoints: for W4A4, implementation noise is
-  0.6-0.8x of the quantization KL, and knees can land in a transient where
-  long-context length runs away. Judge by benchmarks alone; between near ties,
-  the benchmark most sensitive to quantization decides.
+  KD loss does not rank checkpoints; judge by benchmarks alone. Between near
+  ties, the benchmark most sensitive to quantization decides.
 - Run noise is 2x the standard error of a benchmark's gap to BF16: paired per
   question when both sides score the same questions, otherwise from both
   sides' per-sample standard errors, and pooled across runs once repeats
@@ -164,12 +165,11 @@ For Megatron Bridge, before constructing commands, read:
   - **Pass:** every benchmark of the full original PTQ suite is within 1% of
     BF16, each at its compare-results run floor (such as SciCode's 8 runs per
     side), and its mean reasoning length, paired per question, is within +10%
-    of BF16 (+20% on long-context benchmarks such as AA-LCR). Keep the
-    checkpoint and stop the run. QAD can add 20-100% length at flat accuracy,
-    so keep a long-context benchmark in the suite.
+    of BF16 (+20% on long-context benchmarks such as AA-LCR); keep a
+    long-context benchmark in the suite. Keep the checkpoint and stop.
   - **Miss:** the last checkpoint does not beat its own PTQ beyond run noise on
-    a failing benchmark, or adds length past the gate. Go to the
-    [recipe loop](#recipe-loop).
+    a failing benchmark, or adds length past the gate. Go to
+    [Knobs and when to give up](#knobs-and-when-to-give-up).
   - **Otherwise** evaluate the remaining planned checkpoint, then decide.
 - After a duration exit, resume the latest QAD checkpoint in the same output
   directory with unchanged prepared data paths/cache, seed, topology, optimizer,
@@ -178,32 +178,27 @@ For Megatron Bridge, before constructing commands, read:
   training topology, loss/state, checkpoints, and comparable BF16/PTQ/QAD
   results.
 
-### Recipe loop
+### Knobs and when to give up
 
-Each run trains one PTQ recipe and differs from that recipe's control in one
-QAD knob. Start from the best PTQ recipe of the preceding PTQ evaluation or
-recipe search; its control uses the default policy. When GPUs allow, start
-one-knob variants as separate runs alongside the control instead of waiting
-for its miss. This loop chooses the QAD settings; the quant-recipe-search
-skill chooses the next recipe from its outcome. Stop when the QAD budget is
-spent and report the best result so far.
+Start with the default policy as the control. On a miss, run one-knob
+variants from the same PTQ checkpoint, in parallel when GPUs allow, in this
+order:
 
-1. **On a miss, prefer a layout change.** Moving the failing module group to
-   block FP8 through the quant-recipe-search skill usually costs less than more
-   QAD, which shortened a verbose layout on only one of three models tried. Otherwise
-   change one knob, in order: loss mask (all tokens vs generated tokens; which
-   one wins is model-dependent), freezing the group that moved most or every
-   unquantized module (`--trainable_parameter_patterns`), then a data blend
-   matched to the failing benchmark. Do not raise the peak LR (3e-5 and 1e-4
-   broke accuracy and length everywhere tried); longer `train_iters`, larger
-   batches, and teacher-generated data brought no gain. Evidence:
-   `references/qad-evidence.md`.
-2. **Compare a knob with its control at the same checkpoints**, on benchmark
-   scores and lengths pooled over fresh runs. A rejection holds only for that
-   PTQ recipe: rerun the control when the recipe changes.
-3. **End the loop on a recipe** with a pass, or with a clear miss once every
-   knob has missed or as soon as QAD stays flat against PTQ or far from
-   passing. Return the outcome, the best checkpoint, and its scores.
+1. **Loss mask:** all tokens (pre-tokenized blend) vs generated tokens only
+   (chat `.jsonl`, `--sft_loss_mode assistant`).
+2. **Freezing** (`--trainable_parameter_patterns`): the module group with the
+   largest relative weight update, or every unquantized module.
+3. **Data:** a blend matched to the failing benchmark, or teacher-generated
+   answers when instruction following fails.
+
+Keep the peak LR at `1e-5`; do not raise it. Compare each variant with the
+control at the same checkpoints, on benchmark scores and lengths pooled over
+fresh runs.
+
+Give up when the control and every knob miss, or when the QAD budget is spent.
+Return the clear miss with the best checkpoint, its scores and lengths against
+BF16 and PTQ, and which benchmarks and module groups failed, so the caller can
+change the recipe.
 
 ## Hugging Face execution and training policy
 
