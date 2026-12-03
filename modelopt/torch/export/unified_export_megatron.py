@@ -1606,13 +1606,14 @@ class GPTModelExporter:
                     unpackable.append(
                         f"{proj} experts in mixed formats {[f for f, _, _ in layouts]}"
                     )
-                # Row slicing can't split 2-D block scales, nor _qkv_slicing per-channel ones.
+                # Row slicing can't split blocks spanning several rows, nor _qkv_slicing per-channel
+                # scales.
                 for fmt, _, quantizer in layouts:
                     if fmt == QUANTIZATION_NONE:
                         continue
                     if row_sliced and any(
-                        isinstance(dim, int) and dim not in (-1, 1)
-                        for dim in getattr(quantizer, "block_sizes", None) or {}
+                        isinstance(dim, int) and dim not in (-1, 1) and size > 1
+                        for dim, size in (getattr(quantizer, "block_sizes", None) or {}).items()
                     ):
                         unpackable.append(f"{fmt!r} {proj} weights with 2-D block scales")
                     # Block-scaled INT8 (e.g. MXINT8) resolves to an INT8 label it isn't packed as.

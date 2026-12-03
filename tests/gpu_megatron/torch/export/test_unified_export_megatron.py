@@ -1588,35 +1588,59 @@ def test_export_format_scan_follows_packing(experts, mixed):
     assert not hasattr(grouped, "weight")
 
 
+class _Attention(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear_qkv = torch.nn.Linear(32, 24, bias=False)
+
+    def forward(self, x):
+        return self.linear_qkv(x)
+
+
 @pytest.mark.parametrize(
-    ("cfg", "amax", "per_channel"),
+    ("weight_cfg", "fmt", "packed_dtype"),
     [
-        ({"axis": (0,)}, torch.ones(24, 1), True),  # calibrated per-channel
-        ({"axis": ()}, torch.tensor(1.0), False),  # per-tensor
-        ({"axis": (0,), "constant_amax": 2.0}, None, False),  # one fixed scalar scale
+        # Calibrated per-channel FP8: its scales can't be split by rows, so refused.
+        ({"num_bits": (4, 3), "axis": (0,)}, "fp8", None),
+        # Per-tensor, or one fixed scalar scale: accepted.
+        ({"num_bits": (4, 3), "axis": ()}, "fp8", torch.float8_e4m3fn),
+        ({"num_bits": (4, 3), "axis": (0,), "constant_amax": 2.0}, "fp8", torch.float8_e4m3fn),
+        # Static NVFP4 with one-row blocks splits by rows: accepted.
+        (
+            {
+                "num_bits": (2, 1),
+                "block_sizes": {-1: 16, -2: 1, "type": "static", "scale_bits": (4, 3)},
+            },
+            "w4a16_nvfp4",
+            torch.uint8,
+        ),
     ],
 )
-def test_qkv_per_channel_scales_are_found_by_the_scale_layout(cfg, amax, per_channel):
-    """All three FP8 layouts resolve to plain "fp8"; only per-channel scales can't be split."""
-    linear_qkv = torch.nn.Linear(8, 24, bias=False)
-    linear_qkv.weight_quantizer = TensorQuantizer(QuantizerAttributeConfig(num_bits=(4, 3), **cfg))
-    if amax is not None:
-        linear_qkv.weight_quantizer.amax = amax
-    # Two query groups of (2 query + key + value) heads of size 2 each: 24 output rows.
+def test_qkv_per_channel_scales_are_found_by_the_scale_layout(weight_cfg, fmt, packed_dtype):
+    """Only QKV scale layouts _qkv_slicing can't split are refused, whatever the label says."""
+    attention = _Attention()
+    cfg = {
+        "quant_cfg": [
+            {"quantizer_name": "*", "enable": False},
+            {"quantizer_name": "*weight_quantizer", "cfg": weight_cfg},
+        ],
+        "algorithm": "max",
+    }
+    mtq.quantize(attention, cfg, lambda m: m(torch.randn(4, 32)))
+    linear_qkv = attention.linear_qkv
+    # Two query groups of (2 query + key + value) heads: 24 output rows.
     linear_qkv.config = SimpleNamespace(
-        hidden_size=8, num_query_groups=2, num_attention_heads=4, kv_channels=2
+        hidden_size=32, num_query_groups=2, num_attention_heads=4, kv_channels=3
     )
     exporter = object.__new__(GPTModelExporter)
     exporter.rules = {}
     exporter.model = torch.nn.Module()
-    exporter.model.decoder = torch.nn.ModuleDict(
-        {"self_attention": torch.nn.ModuleDict({"linear_qkv": linear_qkv})}
-    )
+    exporter.model.decoder = torch.nn.ModuleDict({"self_attention": attention})
 
     formats, unpackable = exporter._local_quantization_formats()
-    assert formats == ["fp8"]
-    assert bool(unpackable) == per_channel
-    if not per_channel:  # and packing splits the accepted layouts
+    assert formats == [fmt]
+    assert bool(unpackable) == (packed_dtype is None)
+    if packed_dtype is not None:  # and packing splits the accepted layouts
         exporter.dtype = torch.bfloat16
         exporter._state_dict = {}
         exporter.exclude_modules = []
@@ -1624,7 +1648,7 @@ def test_qkv_per_channel_scales_are_found_by_the_scale_layout(cfg, amax, per_cha
         exporter._qkv_slicing(linear_qkv, "model.layers.0.self_attn.")
         for proj in ("q_proj", "k_proj", "v_proj"):
             weight = exporter._state_dict[f"model.layers.0.self_attn.{proj}.weight"]
-            assert weight.dtype == torch.float8_e4m3fn
+            assert weight.dtype == packed_dtype
 
 
 def test_qkv_slicing_records_hf_excludes_for_unquantized_fused_qkv():
