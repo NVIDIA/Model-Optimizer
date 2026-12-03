@@ -780,6 +780,21 @@ A run that cannot shard the model the way the plan asks fails before loading, ra
 
 ## Evaluate Accuracy
 
+### Conditional top-k KL in vLLM
+
+`kld_eval_vllm.py` measures how far a checkpoint that `hf_ptq.py` exported drifts from the checkpoint it was quantized from, with both run in vLLM 0.32 or later, and prints one number:
+
+```bash
+python kld_eval_vllm.py --base_ckpt_path <model> --quantized_ckpt_path <export>
+# ... Conditional top-k KL: <score> nats
+```
+
+The base checkpoint writes greedy continuations of the first `--kld_num_examples` (300) chat prompts from `--kld_dataset` ([nvidia/balanced-benchmark-prompts-short-1000](https://huggingface.co/datasets/nvidia/balanced-benchmark-prompts-short-1000)), up to `--kld_max_new_tokens` (1024) tokens each, stopping at the EOS tokens of its generation config. Both checkpoints then read each prompt and its continuation back without generating. At `--kld_score_tokens` (512) evenly spaced positions per continuation, the score is the conditional top-k KL(base ‖ quantized): both distributions are renormalized over the base checkpoint's `--kld_top_k` (2048) most likely tokens, and the KL is averaged within each prompt and then across prompts. A lower score means the quantized checkpoint stays closer to the base checkpoint. Because of the renormalization, probability the quantized checkpoint moves to tokens outside the top-k set does not raise the score. The score covers the kernels and KV cache vLLM serves the quantized checkpoint with.
+
+Each checkpoint runs in its own process, one after the other, on `--tensor_parallel_size` GPUs. `--kld_generation_batch_size` (64) caps how many sequences vLLM runs at once, and `--trust_remote_code` runs checkpoints that ship their own model code. The script prints the KV-cache quantization the quantized checkpoint declares and the KV-cache dtype vLLM uses, and warns when vLLM leaves that quantization out or keeps none of the checkpoint's KV-cache scales. It refuses a quantized checkpoint whose tokenizer reads the prompts differently from the base checkpoint's, and writes no file of its own, though Hugging Face may cache the dataset. It needs `datasets` but not ModelOpt.
+
+The default dataset is private to the NVIDIA organization on Hugging Face. Without access, pass `--kld_dataset` with any dataset whose `test` split has a chat `messages` column.
+
 ### TensorRT-LLM Validation
 
 A list of accuracy validation benchmarks are provided in the [llm_eval](../llm_eval/README.md) directory. Right now MMLU is supported in this example by specifying the `--tasks` flag running the scripts mentioned above.
