@@ -69,7 +69,8 @@ def _test_swiglu_weight_mask_tp_reshard(tmp_path, quantize, legacy, rank, size):
     mts.sparsify(source, "sparse_magnitude")
     # Megatron reshards the weights correctly: each mask must load on the same rows as its weight.
     sparse_names = set(_sparse_modules(source))
-    assert any(name.endswith("mlp.linear_fc1") for name in sparse_names)
+    fc1_names = {name for name, _ in source.named_modules() if name.endswith("mlp.linear_fc1")}
+    assert fc1_names and fc1_names <= sparse_names
     for module in _sparse_modules(source).values():
         module._parameters["weight"].data.copy_(module._weight_mask)
     if quantize:
