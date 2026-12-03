@@ -402,8 +402,8 @@ class GPTModelExporter:
         ep_rank = get_expert_model_parallel_rank()
         is_stage_layer_writer = tp_rank == 0 and get_data_parallel_rank() == 0 and ep_rank == 0
 
-        quantization_format, exported_formats, unpackable = self._gather_quantization_formats(
-            is_writer_rank
+        quantization_format, exported_formats, unpackable, unscaled = (
+            self._gather_quantization_formats(is_writer_rank)
         )
         quantization = None
         if quantization_format in (
@@ -430,6 +430,10 @@ class GPTModelExporter:
         )
         unsupported = unpackable + [
             f"{f!r} weights" for f in exported_formats if f in pre_quant_scale_formats
+        ]
+        unsupported += [
+            f"{f!r} weights whose input quantizers are disabled or uncalibrated (no input scale)"
+            for f in unscaled
         ]
         if quantization is None and quantization_format != QUANTIZATION_NONE:
             unsupported.insert(0, f"{quantization_format!r} weights")
@@ -1510,19 +1514,20 @@ class GPTModelExporter:
 
     def _gather_quantization_formats(
         self, is_writer_rank: bool
-    ) -> tuple[str | None, list[str], list[str]]:
+    ) -> tuple[str | None, list[str], list[str], list[str]]:
         """Agree across ranks on the config's format, all exported formats and unpackable ones.
 
         The config's format is the writer's own first one or, if its stage holds no quantized
-        layer, the first quantized stage's. Also refuses a pre_quant_scale on any rank.
+        layer, the first quantized stage's. In that fallback, also returns the static-activation
+        formats whose weights lack an input scale. Refuses a pre_quant_scale on any rank.
         """
         # Never raises, unlike format resolution (e.g. on a GGML layer that kept its scale).
         has_pre_quant_scale = self._has_pre_quant_scale(self._export_roots(draft=False))
         try:
-            formats, unpackable = self._local_quantization_formats()
+            formats, unpackable, unscaled = self._local_quantization_formats()
             error = ""
         except Exception as e:  # an unsupported quantizer; raising here alone would strand peers
-            formats, unpackable, error = [], [], f"{type(e).__name__}: {e}"
+            formats, unpackable, unscaled, error = [], [], [], f"{type(e).__name__}: {e}"
         per_rank = allgather(
             (
                 formats[0] if formats else QUANTIZATION_NONE,
@@ -1532,6 +1537,7 @@ class GPTModelExporter:
                 sorted(set(unpackable)),
                 error,
                 has_pre_quant_scale,
+                sorted(set(unscaled)),
             )
         )
         if any(r[6] for r in per_rank):
@@ -1539,14 +1545,22 @@ class GPTModelExporter:
         if errors := [r[5] for r in per_rank if r[5]]:
             raise RuntimeError(errors[0])
         fmt = min(per_rank, key=lambda r: (r[0] == QUANTIZATION_NONE, not r[1], r[2]))[0]
+        # Only the fallback: a writer whose own stage is quantized keeps its previous behavior.
+        writer = [r for r in per_rank if r[1]]
+        fallback = bool(writer) and writer[0][0] == QUANTIZATION_NONE and fmt != QUANTIZATION_NONE
         return (
             fmt,
             sorted({f for r in per_rank for f in r[3]}),
             sorted({f for r in per_rank for f in r[4]}),
+            sorted({f for r in per_rank for f in r[7]}) if fallback else [],
         )
 
-    def _local_quantization_formats(self) -> tuple[list[str], list[str]]:
-        """Return the formats of the weights this rank exports, in order, and what it can't pack."""
+    def _local_quantization_formats(self) -> tuple[list[str], list[str], list[str]]:
+        """Return this rank's exported weight formats in order and the ones it can't write.
+
+        The second list is what it can't pack; the third, static-activation formats whose
+        weights have no input scale.
+        """
         # The modules _get_state_dict skips: drafts, a tied output layer, the MTP stage's embedding,
         # and KDA's conv1d and mHC's mapping_proj, which are copied unquantized (or dropped).
         roots = {id(module) for module in self._export_roots(draft=False)}
@@ -1556,7 +1570,7 @@ class GPTModelExporter:
         if not getattr(self.model, "pre_process", True):
             skipped.add("embedding")
         gated = getattr(getattr(self.model, "config", None), "gated_linear_unit", False)
-        formats, unpackable = [], []
+        formats, unpackable, unscaled = [], [], []
         for child_name, child in self.model.named_children():
             if id(child) not in roots or child_name in skipped:
                 continue
@@ -1579,6 +1593,12 @@ class GPTModelExporter:
                 if not module_formats:
                     continue
                 formats += module_formats
+                # Their configs declare static input scales, which packing reads from here.
+                static_input = [
+                    f for f in module_formats if f in (QUANTIZATION_FP8, QUANTIZATION_NVFP4)
+                ]
+                if static_input and get_activation_scaling_factor(module) is None:
+                    unscaled += static_input
                 proj = name.rsplit(".", 1)[-1]
                 # Packing splits these weights' rows: QKV, gate / up, GatedDeltaNet / KDA in_proj.
                 row_sliced = (
@@ -1611,7 +1631,7 @@ class GPTModelExporter:
                         QUANTIZATION_FP8_PC_PT,
                     ):
                         unpackable.append(f"{fmt!r} {proj} weights")
-        return formats, unpackable
+        return formats, unpackable, unscaled
 
     def _weight_layouts(self, module: torch.nn.Module) -> list[tuple[str | None, int, Any]]:
         """Return the (format, block size, quantizer) each of ``module``'s weights is packed with.

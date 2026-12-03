@@ -1361,7 +1361,8 @@ def _test_export_pp2_quant_config_spans_stages(
     # for none. Weight-only formats: activation calibration would need a pipelined forward. Every
     # rank quantizes, as that runs collectives.
     stage = stage_cfgs[rank]
-    cfg_name, keep = stage if isinstance(stage, tuple) else (stage or stage_cfgs[0], "")
+    spec = stage_cfgs[0] if stage is None else stage
+    cfg_name, keep = spec if isinstance(spec, tuple) else (spec, "")
     mtq.quantize(model, getattr(mtq, cfg_name))
     if stage is None or keep:
         mtq.disable_quantizer(model, lambda name: stage is None or keep not in name)
@@ -1392,6 +1393,12 @@ def _test_export_pp2_quant_config_spans_stages(
     ("model", "stage_cfgs", "error"),
     [
         ("llama", ("W4A16_NVFP4_CFG", None), None),
+        # The BF16 writer would publish static FP8 activations that stage 0 has no scales for.
+        (
+            "llama",
+            (("FP8_DEFAULT_CFG", "weight_quantizer"), None),
+            (NotImplementedError, "no input scale"),
+        ),
         # Its per-layer config would promise a pre_quant_scale the export doesn't write.
         (
             "llama",
@@ -1518,7 +1525,7 @@ def test_export_format_scan_follows_packing(experts, mixed):
     exporter.model.output_layer = linear(((4, 3), {-1: 32}, (8, 0)))
     exporter.model.share_embeddings_and_output_weights = True
 
-    formats, unpackable = exporter._local_quantization_formats()
+    formats, unpackable, _ = exporter._local_quantization_formats()
     assert formats.count("w4a16_nvfp4") == sum(e == _W4A16_NVFP4 for e in experts) + 1
     assert formats.count("int4_awq") == sum(e == _INT4 for e in experts)
     assert "mxfp8" not in formats
