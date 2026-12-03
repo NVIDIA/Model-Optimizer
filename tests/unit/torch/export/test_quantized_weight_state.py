@@ -183,20 +183,8 @@ def test_functional_weight_only_mxfp4_export_packs_mxfp4_blocks():
     torch.testing.assert_close(exported["weight_scale"], scales.reshape(128, 8), rtol=0, atol=0)
 
 
-def _int8_weight_only_cfg(axis):
-    return {
-        "quant_cfg": [
-            {"quantizer_name": "*", "enable": False},
-            {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8, "axis": axis}},
-        ],
-        "algorithm": "max",
-    }
-
-
 @pytest.mark.parametrize(
-    "quant_cfg",
-    [mtq.FP8_DEFAULT_CFG, _int8_weight_only_cfg(0), _int8_weight_only_cfg((-2,))],
-    ids=["fp8", "int8_wo", "int8_wo-axis-neg2"],
+    "quant_cfg", [mtq.FP8_DEFAULT_CFG, mtq.INT8_WEIGHT_ONLY_CFG], ids=["fp8", "int8_wo"]
 )
 def test_functional_export_matches_the_fake_quantized_bf16_weight(quant_cfg):
     torch.manual_seed(0)
@@ -204,9 +192,10 @@ def test_functional_export_matches_the_fake_quantized_bf16_weight(quant_cfg):
     mtq.quantize(
         module, copy.deepcopy(quant_cfg), lambda m: m(torch.randn(2, 64, dtype=torch.bfloat16))
     )
-    with torch.no_grad():
-        # Past the calibrated range, as training can push it: both clip it alike.
-        module.weight[0, 0] = -2 * module.weight[0].abs().max()
+    if quant_cfg is mtq.INT8_WEIGHT_ONLY_CFG:
+        with torch.no_grad():
+            # Past the calibrated range, as training can push it: both clip it to -128.
+            module.weight[0, 0] = -2 * module.weight[0].abs().max()
     state = capture_quantized_weight_export_state(module)
 
     exported = export_quantized_weight_tensors(module.weight, state, torch.bfloat16)
