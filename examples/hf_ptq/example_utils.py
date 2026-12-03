@@ -32,8 +32,11 @@ from modelopt.torch.export import has_spec_opt
 from modelopt.torch.export.trtllm.enc_dec import is_trtllm_enc_dec_export
 from modelopt.torch.models import get_ptq_spec, hf_model_type
 from modelopt.torch.models.hf import checkpoint_has_mtp
+from modelopt.torch.quantization.config import normalize_quant_cfg_list
 from modelopt.torch.quantization.mode import get_modelike_from_algo_cfg
+from modelopt.torch.quantization.nn import has_quant_backend_export_converter
 from modelopt.torch.quantization.utils.cast_mxfp4_to_nvfp4 import force_weight_quantizers_static
+from modelopt.torch.quantization.utils.core_utils import has_accelerate_offload
 from modelopt.torch.quantization.utils.layerwise_calib import (
     default_layerwise_resume_dir,
     layerwise_export_block,
@@ -70,6 +73,21 @@ def _calibration_methods(args) -> set[str]:
         mode.removesuffix("_calibrate")
         for algorithm in algorithms
         for mode, _ in get_modelike_from_algo_cfg(algorithm)
+    }
+
+
+def _export_converter_backends(quant_cfg: dict[str, Any]) -> set[str]:
+    """The backends with an export converter that an enabled entry of ``quant_cfg`` uses.
+
+    Each entry is read on its own, so a backend that a later entry replaces still counts.
+    """
+    return {
+        cfg["backend"]
+        for entry in normalize_quant_cfg_list(quant_cfg.get("quant_cfg") or [])
+        # The entry's enable, not its cfg's, enables the quantizers (see set_quantizer_by_cfg).
+        if entry.get("enable") is not False
+        for cfg in (entry["cfg"] if isinstance(entry.get("cfg"), list) else [entry.get("cfg")])
+        if cfg and has_quant_backend_export_converter(cfg.get("backend"))
     }
 
 
@@ -316,6 +334,14 @@ def _prepare_quant_cfg(
     args: argparse.Namespace, quant_cfg: dict[str, Any], full_model: torch.nn.Module
 ) -> dict[str, Any]:
     """Apply shared checkpoint-local adjustments to a PTQ configuration."""
+    if has_accelerate_offload(full_model) and (backends := _export_converter_backends(quant_cfg)):
+        # The export would refuse it only after the calibration.
+        raise NotImplementedError(
+            f"The configuration quantizes with the backends {sorted(backends)}, whose export "
+            "converters the export does not run on an offloaded model, and accelerate offloads "
+            "this model to the CPU or disk. Load it onto GPUs that hold it whole, or launch "
+            "hf_ptq with torchrun to shard it over several."
+        )
     # Resolve the real export directory before resolve_checkpoint_dir hashes the config; otherwise
     # distinct --export_path values containing the placeholder would share one checkpoint path.
     if args.layerwise_export:

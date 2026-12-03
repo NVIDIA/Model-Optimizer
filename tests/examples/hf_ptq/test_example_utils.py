@@ -21,6 +21,8 @@ import pytest
 import torch
 from _test_utils.examples.hf_ptq_example_utils import example_utils
 
+from modelopt.torch.quantization.nn import register_quant_backend, unregister_quant_backend
+
 
 @pytest.mark.parametrize(
     ("model_type", "architectures"),
@@ -151,3 +153,37 @@ def test_fsdp2_refuses_awq_on_several_ranks_before_loading(
 def test_build_quant_cfg_sets_moe_calib_experts_ratio_on_every_algorithm(algorithm, expected):
     quant_cfg = example_utils.build_quant_cfg({"quant_cfg": [], "algorithm": algorithm}, None, 0.5)
     assert quant_cfg["algorithm"] == expected
+
+
+@pytest.mark.parametrize(
+    ("offloaded", "export_converter", "enable", "sequential", "refused"),
+    [
+        (True, True, True, False, True),
+        (True, True, True, True, True),
+        (True, False, True, False, False),
+        (True, True, False, False, False),
+        (False, True, True, False, False),
+    ],
+    ids=["offloaded", "sequential", "backend-without-converter", "entry-disabled", "not-offloaded"],
+)
+def test_an_offloaded_model_is_refused_before_calibration_if_its_backend_has_a_converter(
+    monkeypatch, offloaded, export_converter, enable, sequential, refused
+):
+    """The export runs no export converter on an offloaded model, so hf_ptq refuses one once it is
+    loaded rather than at the export, after the calibration."""
+    monkeypatch.setattr(example_utils, "has_accelerate_offload", lambda model: offloaded)
+    converter = (lambda model: None) if export_converter else None
+    register_quant_backend("toy_backend", lambda inputs, q: inputs, export_converter=converter)
+    cfg = {"num_bits": 8, "axis": None, "backend": "toy_backend"}
+    if sequential:  # a list of quantizer attributes, as W4A8's, the backend's the second
+        cfg = [{"num_bits": 4, "block_sizes": {-1: 128}}, cfg]
+    entry = {"quantizer_name": "*weight_quantizer", "cfg": cfg, "enable": enable}
+    quant_cfg = {"quant_cfg": [entry], "algorithm": "max"}
+    args = SimpleNamespace(layerwise_export=False, cast_mxfp4_to_nvfp4=False)
+    try:
+        with pytest.raises(NotImplementedError, match="offloaded") if refused else nullcontext():
+            prepared = example_utils._prepare_quant_cfg(args, quant_cfg, torch.nn.Linear(1, 1))
+        if not refused:
+            assert prepared is quant_cfg
+    finally:
+        unregister_quant_backend("toy_backend")

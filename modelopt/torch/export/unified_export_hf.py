@@ -34,6 +34,7 @@ import torch
 import torch.nn as nn
 from safetensors import safe_open
 from safetensors.torch import save_file
+from torch.distributed.fsdp import FSDPModule
 
 from modelopt import env
 from modelopt.torch.models import hf_model_type, is_moe
@@ -103,13 +104,18 @@ from modelopt.torch.quantization.utils import (
     module_name_maps,
     quantizer_attr_names,
 )
-from modelopt.torch.quantization.utils.core_utils import has_accelerate_offload
+from modelopt.torch.quantization.utils.core_utils import (
+    _fsdp2_sharded_alone,
+    fsdp2_weight_access_and_writeback_context,
+    has_accelerate_offload,
+)
 from modelopt.torch.utils import print_rank_0
 from modelopt.torch.utils.dataset_utils import _disable_use_cache
 from modelopt.torch.utils.distributed import (
     all_reduce,
     broadcast_from,
     distribution_plan,
+    fail_together,
     is_fsdp2_model,
     recorded_distribution_plan,
 )
@@ -1060,32 +1066,102 @@ def _convert_custom_backends(model: nn.Module) -> None:
     """Run the export converter of each custom backend that the quantizers of ``model`` use.
 
     See ``export_converter`` of :func:`~modelopt.torch.quantization.nn.register_quant_backend`.
-    Each converter runs once, and only while an enabled quantizer still uses its backend, so a
-    converter that also converts another backend's quantizers leaves nothing for that backend's
-    converter.
+    Under FSDP2 the converters run first on each module with a weight that FSDP2 shards, inside
+    the window that gathers its weights (:func:`_convert_fsdp2_shards`), then on the model.
 
-    A sharded or offloaded model is refused before any converter runs. Under FSDP2 every rank
-    holds the same quantizers, so every rank refuses; the expert-parallel export runs this inside
-    :func:`_process_together`, which raises on every rank if any rank fails.
+    On an expert-parallel model the converters run on every rank, each on its own experts, and
+    every rank raises if any rank's converters fail: the export's next step, a forward, is a
+    collective that a failed rank would not join. The ranks then check again that each
+    fused-experts projection is quantized for all its experts or none, since a converter may
+    disable quantizers. An offloaded model is refused before any converter runs.
     """
-    if not _QUANT_BACKEND_EXPORT_CONVERTERS or not (backends := _backends_to_convert(model)):
+    if not _QUANT_BACKEND_EXPORT_CONVERTERS:
         return
-    if any(_hf_shard_flags(model)) or has_accelerate_offload(model):
+    # The recorded plan, not distribution_plan, which raises on a model held in several ranks
+    # without one: a direct caller's export of such a model converts it as one process's would.
+    # An expert-parallel load always records its plan.
+    plan = recorded_distribution_plan(model)
+    if plan is None or not plan.is_expert_parallel:
+        _run_export_converters(model)
+        return
+    # The ranks hold different experts and their quantizers, so they can decide differently.
+    with fail_together("export converters"):
+        _run_export_converters(model)
+    # A converter may disable quantizers, so the ranks agree again before any of them folds.
+    _agree_on_fused_expert_quantization(model)
+
+
+def _run_export_converters(model: nn.Module) -> None:
+    """:func:`_convert_custom_backends` on this rank."""
+    if not (backends := _backends_to_convert(model)):
+        return
+    if has_accelerate_offload(model):
         raise NotImplementedError(
             f"The quantizers of the backends {sorted(backends)} need their export converters, "
-            "which the export does not run on a sharded (FSDP2 or expert-parallel) or offloaded "
-            "model. Export the model from a single process, without offload."
+            "which the export does not run on an offloaded model. Export the model without "
+            "offload."
         )
-    converted: set[str] = set()
-    while pending := sorted(_backends_to_convert(model) - converted):
-        converted.add(pending[0])
-        _QUANT_BACKEND_EXPORT_CONVERTERS[pending[0]](model)
+    # The FSDP2 windows (none without FSDP2) first: each is a collective, which a rank whose
+    # converters failed on its own experts would not join. A window can convert the rank's experts
+    # too, below a module that owns a sharded weight; a converter failing in one fails every rank.
+    _convert_fsdp2_shards(model)
+    _run_converters(model)
     if left := _backends_to_convert(model):
         raise RuntimeError(
             f"Enabled quantizers of the backends {sorted(left)} are left after their export "
             "converters ran. A converter must convert or disable every enabled quantizer of its "
             "backend."
         )
+
+
+def _convert_fsdp2_shards(model: nn.Module) -> None:
+    """Run the converters on each module of ``model`` that owns a weight FSDP2 shards.
+
+    Each in the module's window (:func:`fsdp2_weight_access_and_writeback_context`), which gathers
+    its weights whole and writes their in-place changes back to the shards. Every rank holds the
+    same such modules, so all open the same windows, each a collective, in the same order; a
+    converter that fails in one, or rebinds a weight it gathered instead of changing it in place,
+    fails every rank. The windows leave the expert-parallel experts as they are, since FSDP2 does
+    not shard them: each rank holds its own, which the converters meet in a window when a module
+    above them owns a sharded weight, and otherwise when the export calls them with the model.
+    """
+    shards = _fsdp2_sharded_alone(model)
+    names = None
+    for module in list(model.modules()):
+        if shards.isdisjoint(map(id, module.parameters(recurse=False))):
+            continue
+        if not _backends_to_convert(module):
+            continue
+        if names is None:
+            # The window refuses a unit left unsharded, as a forward leaves the root. Local.
+            for unit in model.modules():
+                if isinstance(unit, FSDPModule):
+                    unit.reshard()
+            names = module_name_maps(model)
+        gathered = {name for name, param in module.named_parameters() if id(param) in shards}
+        with fsdp2_weight_access_and_writeback_context(module, model, names=names, rollback=True):
+            ptrs = {n: p.data_ptr() for n, p in module.named_parameters() if n in gathered}
+            _run_converters(module)
+            if rebound := [
+                n for n, p in module.named_parameters() if n in ptrs and p.data_ptr() != ptrs[n]
+            ]:
+                raise RuntimeError(
+                    f"The export converters rebound {rebound} of "
+                    f"{names.module_to_name[id(module)]} instead of changing them in place, so "
+                    "FSDP2 would not write the change back to the shards."
+                )
+
+
+def _run_converters(module: nn.Module) -> None:
+    """Run the converter of each backend that an enabled quantizer of ``module`` uses.
+
+    Each once, and only while an enabled quantizer still uses its backend, so a converter that also
+    converts another backend's quantizers leaves nothing for that backend's converter.
+    """
+    converted: set[str] = set()
+    while pending := sorted(_backends_to_convert(module) - converted):
+        converted.add(pending[0])
+        _QUANT_BACKEND_EXPORT_CONVERTERS[pending[0]](module)
 
 
 def _check_export_offload(model, *, whole_state=False):
@@ -1248,10 +1324,9 @@ def _export_transformers_checkpoint(
         quant_config: config information to export hf_quant_cfg.json
 
     Raises:
-        NotImplementedError: if the model has accelerate offload hooks, or is sharded or offloaded
-            and an enabled quantizer uses a custom backend with an export converter.
+        NotImplementedError: if the model has accelerate offload hooks.
         RuntimeError: if an enabled quantizer of a backend with an export converter is left after
-            the converters run.
+            the converters run, or a converter rebinds a weight that FSDP2 gathered for it.
     """
     dtype, tied_map, quant_config = _prepare_model_for_export(model, dtype, is_modelopt_qlora)
 
