@@ -405,11 +405,7 @@ class FP8QuantExporter(ONNXQuantExporter):
         return count
 
     @staticmethod
-    def _quantize_softmax_output(softmax_output: gs.Variable, matmuls: list[gs.Node]) -> bool:
-        return True
-
-    @classmethod
-    def _insert_qdq_after_softmax(cls, graph: gs.Graph) -> int:
+    def _insert_qdq_after_softmax(graph: gs.Graph) -> int:
         """Insert FP8 Q→DQ on Softmax outputs feeding MatMul (required by TRT MHA fusion).
 
         Softmax output is data-independently bounded to [0, 1], so we use a fixed scale
@@ -427,8 +423,6 @@ class FP8QuantExporter(ONNXQuantExporter):
             if not consumers or not all(c.op == "MatMul" for c in consumers):
                 continue
             if any(c.op == "QuantizeLinear" for c in consumers):
-                continue
-            if not cls._quantize_softmax_output(softmax_output, consumers):
                 continue
 
             # Match scale dtype to the graph's current float dtype so TRT stronglyTyped
@@ -476,24 +470,9 @@ class FP8QuantExporter(ONNXQuantExporter):
         graph.cleanup().toposort()
         return count
 
-    @classmethod
-    def post_process(cls, onnx_model: onnx.ModelProto) -> onnx.ModelProto:
-        """Post-processes the ONNX model for FP8 quantization.
-
-        Converts TRT_FP8 QDQ ops to native ONNX QuantizeLinear/DequantizeLinear,
-        adds FP8 weight DQ for Conv layers whose weight quantizers were disabled during
-        TorchScript export, and rewrites attention scaling / K-transpose / softmax-output
-        patterns so TRT can fuse DQ into the attention MatMul kernels.
-
-        Args:
-            onnx_model: The ONNX model containing TRT_FP8 quantization nodes.
-
-        Returns:
-            The post-processed ONNX model with native ONNX quantization ops.
-        """
-        logger.info("Post-processing FP8 quantized model")
-        graph = gs.import_onnx(onnx_model)
-
+    @staticmethod
+    def _convert_trt_qdq_ops(graph: gs.Graph) -> None:
+        """Convert TRT_FP8 Q/DQ ops to native ONNX QuantizeLinear/DequantizeLinear."""
         # Convert TRT_FP8QuantizeLinear to native QuantizeLinear
         for node in graph.nodes:
             if node.op == "TRT_FP8QuantizeLinear":
@@ -520,15 +499,34 @@ class FP8QuantExporter(ONNXQuantExporter):
                     f"Converted {node.name} from TRT_FP8DequantizeLinear to DequantizeLinear"
                 )
 
+    @staticmethod
+    def post_process(onnx_model: onnx.ModelProto) -> onnx.ModelProto:
+        """Post-processes the ONNX model for FP8 quantization.
+
+        Converts TRT_FP8 QDQ ops to native ONNX QuantizeLinear/DequantizeLinear,
+        adds FP8 weight DQ for Conv layers whose weight quantizers were disabled during
+        TorchScript export, and rewrites attention scaling / K-transpose / softmax-output
+        patterns so TRT can fuse DQ into the attention MatMul kernels.
+
+        Args:
+            onnx_model: The ONNX model containing TRT_FP8 quantization nodes.
+
+        Returns:
+            The post-processed ONNX model with native ONNX quantization ops.
+        """
+        logger.info("Post-processing FP8 quantized model")
+        graph = gs.import_onnx(onnx_model)
+        FP8QuantExporter._convert_trt_qdq_ops(graph)
+
         # Add FP8 weight DQ for Conv layers that had weight quantizers disabled during export
-        count = cls._quantize_conv_weights_to_fp8(graph)
+        count = FP8QuantExporter._quantize_conv_weights_to_fp8(graph)
         if count > 0:
             logger.info(f"Inserted FP8 weight DequantizeLinear for {count} Conv nodes")
 
         # Attention-aware rewrites so TRT can fuse DQ into the attention MatMuls.
-        n_mul = cls._move_mul_before_qdq(graph)
-        n_t = cls._move_transpose_before_qdq(graph)
-        n_sm = cls._insert_qdq_after_softmax(graph)
+        n_mul = FP8QuantExporter._move_mul_before_qdq(graph)
+        n_t = FP8QuantExporter._move_transpose_before_qdq(graph)
+        n_sm = FP8QuantExporter._insert_qdq_after_softmax(graph)
         if n_mul or n_t or n_sm:
             logger.info(
                 f"Attention QDQ rewrites: moved {n_mul} Mul, {n_t} Transpose; "
@@ -539,38 +537,14 @@ class FP8QuantExporter(ONNXQuantExporter):
         return export_onnx(graph)
 
 
-def _is_dequantized(tensor: gs.Variable) -> bool:
-    """Whether ``tensor`` comes from a DequantizeLinear through layout-only ops."""
-    while len(tensor.inputs) == 1:
-        producer = tensor.inputs[0]
-        if producer.op == "DequantizeLinear":
-            return True
-        if producer.op not in {"Transpose", "Reshape", "Cast"}:
-            return False
-        tensor = producer.inputs[0]
-    return False
-
-
 class _DynamoFP8QuantExporter(FP8QuantExporter):
-    """Pack captured FP8 weights without legacy Conv reconstruction or Mul reordering."""
+    """Pack captured FP8 weights and keep every other Q/DQ where Dynamo captured it."""
 
     @staticmethod
-    def _quantize_conv_weights_to_fp8(graph: gs.Graph) -> int:
-        return 0
-
-    @staticmethod
-    def _move_mul_before_qdq(graph: gs.Graph) -> int:
-        # Moving a Mul into the Q input changes the captured clipping range for every DQ consumer.
-        # Dynamo exports SDPA as one Attention op, so this legacy fusion rewrite has no target.
-        return 0
-
-    @staticmethod
-    def _quantize_softmax_output(softmax_output: gs.Variable, matmuls: list[gs.Node]) -> bool:
-        # One FP8 Linear selects this packer for the whole model; keep unquantized attention
-        # floating and add the softmax Q/DQ only where the value operand was captured quantized.
-        return all(
-            _is_dequantized(
-                matmul.inputs[1] if matmul.inputs[0] is softmax_output else matmul.inputs[0]
-            )
-            for matmul in matmuls
-        )
+    def post_process(onnx_model: onnx.ModelProto) -> onnx.ModelProto:
+        # Dynamo captures Conv weight and attention quantizers as eager runs them, so the legacy
+        # Conv reconstruction and attention fusion rewrites would only add or move quantization.
+        graph = gs.import_onnx(onnx_model)
+        FP8QuantExporter._convert_trt_qdq_ops(graph)
+        graph.cleanup().toposort()
+        return export_onnx(graph)

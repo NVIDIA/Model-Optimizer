@@ -156,18 +156,19 @@ def _classify_quantizer(quantizer, name: str) -> str | None:
     return quant_format
 
 
-def _check_int8_zero_scale(quantizer, name: str, tensor: torch.Tensor | None) -> None:
-    # Eager INT8 zeroes values below FP16 resolution and keeps FP32 scales; ONNX Q/DQ cannot, so a
-    # scale that is zero, or rounds to zero in FP16, is accepted only where weights are zero.
+def _check_int8_scale_underflow(quantizer, name: str, tensor: torch.Tensor | None) -> None:
+    # Eager zeroes values whose INT8 scale underflows FP16 and keeps other scales in FP32. ONNX
+    # cannot, and subnormal Half scales shift clipping, so accept them only where weights are zero.
     amax = quantizer._amax.float()
-    zero_scale = amax <= 2.0**-24
+    underflow = amax <= 2.0**-24
     if quantizer.trt_high_precision_dtype == "Half":
-        zero_scale |= (amax / quantizer.maxbound).half() == 0
-    if not zero_scale.any():
+        half_scale = (amax / quantizer.maxbound).half()
+        underflow |= half_scale < torch.finfo(torch.float16).smallest_normal
+    if not underflow.any():
         return
-    if tensor is None or tensor.detach()[torch.broadcast_to(zero_scale, tensor.shape)].any():
+    if tensor is None or tensor.detach()[torch.broadcast_to(underflow, tensor.shape)].any():
         raise ValueError(
-            f"Quantizer '{name}' has an INT8 scale that rounds to zero, which Dynamo ONNX export "
+            f"Quantizer '{name}' has an INT8 scale that underflows FP16, which Dynamo ONNX export "
             "cannot match. Calibrate it with data that reaches this layer, use Float Q/DQ "
             "precision, or disable it."
         )
@@ -233,7 +234,7 @@ def _validate_dynamo_quantization(model: nn.Module):
             ("weight_quantizer", weight_quantizer, weight_format, weight),
         ):
             if quant_format == "int8":
-                _check_int8_zero_scale(quantizer, f"{module_name}.{suffix}", tensor)
+                _check_int8_scale_underflow(quantizer, f"{module_name}.{suffix}", tensor)
             elif quant_format == "nvfp4" and tensor is not None:
                 _check_nvfp4_weight_amax(quantizer, f"{module_name}.{suffix}", tensor)
         if not is_conv:

@@ -19,7 +19,7 @@ import numpy as np
 import onnx_graphsurgeon as gs
 import pytest
 
-from modelopt.onnx.export.fp8_exporter import FP8QuantExporter, _DynamoFP8QuantExporter
+from modelopt.onnx.export.fp8_exporter import FP8QuantExporter
 
 
 def _var(name):
@@ -70,30 +70,16 @@ def test_move_transpose_before_qdq_rewrites_dq_transpose_matmul_pattern():
     assert q.inputs[0].inputs[0].op == "Transpose"
 
 
-@pytest.mark.parametrize(
-    ("exporter", "quantized_values", "expected"),
-    [
-        (FP8QuantExporter, False, 1),
-        (_DynamoFP8QuantExporter, True, 1),
-        (_DynamoFP8QuantExporter, False, 0),
-    ],
-    ids=["legacy", "dynamo-quantized-values", "dynamo-floating-values"],
-)
-def test_insert_qdq_after_softmax_adds_fixed_scale_q_dq(exporter, quantized_values, expected):
-    """Softmax → MatMul picks up ``Q → DQ`` with the fixed ``1/448`` scale.
-
-    Dynamo export leaves attention floating unless its value operand was captured quantized.
-    """
+def test_insert_qdq_after_softmax_adds_fixed_scale_q_dq():
+    """Softmax → MatMul picks up ``Q → DQ`` with the fixed ``1/448`` scale."""
     scores, v, y, sm_out = _var("scores"), _var("v"), _var("y"), _var("sm_out")
-    value_nodes, values = _qdq(v) if quantized_values else ([], v)
     sm = gs.Node(op="Softmax", inputs=[scores], outputs=[sm_out], attrs={"axis": -1})
-    mm = gs.Node(op="MatMul", inputs=[sm_out, values], outputs=[y])
-    graph = _graph([*value_nodes, sm, mm], [scores, v], [y])
+    mm = gs.Node(op="MatMul", inputs=[sm_out, v], outputs=[y])
+    graph = _graph([sm, mm], [scores, v], [y])
 
-    assert exporter._insert_qdq_after_softmax(graph) == expected
-    if expected:
-        q = next(n for n in graph.nodes if n.op == "QuantizeLinear" and n.inputs[0] is sm_out)
-        assert np.isclose(float(q.inputs[1].values), 1.0 / 448.0)
+    assert FP8QuantExporter._insert_qdq_after_softmax(graph) == 1
+    q = next(n for n in graph.nodes if n.op == "QuantizeLinear")
+    assert np.isclose(float(q.inputs[1].values), 1.0 / 448.0)
 
 
 @pytest.mark.parametrize(

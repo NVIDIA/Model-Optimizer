@@ -368,15 +368,16 @@ def test_int8_fp16_bias_preserves_source_dtype(tmp_path):
         pytest.param(torch.float32, "Float", "fp32", 1.0, False, False, id="zero-weight-channel"),
         pytest.param(torch.float32, "Float", "fp32", 0.0, False, True, id="zero-activation"),
         pytest.param(torch.float32, "Float", "fp32", 1.0, True, True, id="stale-weight-channel"),
-        pytest.param(torch.float16, "Half", "fp32", 1.0, False, False, id="half-qdq"),
-        # 1e-6 / 127 underflows an FP16 scale, while eager keeps the FP32 scale nonzero.
-        pytest.param(torch.float16, "Half", "fp32", 1e-6, False, True, id="half-qdq-underflow"),
+        # 8e-3 / 127 is just above the smallest normal FP16 scale; inference clips above it.
+        pytest.param(torch.float16, "Half", "fp32", 8e-3, False, False, id="half-qdq"),
+        # 4e-6 / 127 rounds up to the FP16 subnormal 2**-24, nearly doubling the clipping range.
+        pytest.param(torch.float16, "Half", "fp32", 4e-6, False, True, id="half-qdq-subnormal"),
         # FP16 weights must keep FP32 scales, so inputs above the range still clip at 1e-6.
         pytest.param(torch.float32, "Float", "fp16", 1e-6, False, False, id="fp16-weights"),
         pytest.param(torch.float16, "Float", "fp16", 1e-6, False, False, id="fp16-source-weights"),
     ],
 )
-def test_helper_int8_zero_scale_matches_eager_or_rejects(
+def test_helper_int8_scale_underflow_matches_eager_or_rejects(
     request, tmp_path, dtype, qdq_precision, weights_dtype, calibration, stale_weight, rejected
 ):
     inputs = (torch.ones(2, 16, dtype=dtype),)
@@ -392,9 +393,9 @@ def test_helper_int8_zero_scale_matches_eager_or_rejects(
         quantizer.trt_high_precision_dtype = qdq_precision
 
     if rejected:
-        # A zero ONNX scale cannot reproduce eager on channels that carry nonzero values.
+        # A zero or subnormal scale cannot reproduce eager on channels that carry nonzero values.
         request.getfixturevalue("fail_dynamo_capture")
-        with pytest.raises(ValueError, match="INT8 scale that rounds to zero"):
+        with pytest.raises(ValueError, match="INT8 scale that underflows FP16"):
             get_onnx_bytes_and_metadata(model, inputs, dynamo_export=True)
         return
 
@@ -577,27 +578,34 @@ class _LinearThenAttention(nn.Module):
     def __init__(self):
         super().__init__()
         self.linear = nn.Linear(16, 16, bias=False)
+        self.k_quantizer = nn.Identity()
+        self.v_quantizer = nn.Identity()
 
-    def forward(self, inputs):
-        values = self.linear(inputs)
-        return torch.softmax(inputs @ inputs.transpose(-1, -2), dim=-1) @ values
+    def forward(self, queries, keys):
+        keys = self.k_quantizer(keys)
+        values = self.v_quantizer(self.linear(keys))
+        # The quantized K is also returned, as a KV cache would be.
+        return torch.softmax(queries @ keys.transpose(-1, -2), dim=-1) @ values, keys
 
 
-def test_helper_keeps_unquantized_attention_floating(tmp_path):
+def test_helper_keeps_quantized_attention_as_captured(tmp_path):
+    # One FP8 Linear selects the FP8 packer, but attention keeps the Q/DQ eager runs: no softmax
+    # quantization, and no K transpose moved ahead of a quantizer that the returned K shares.
     torch.manual_seed(0)
-    inputs = (torch.randn(1, 4, 16),)
+    inputs = (torch.randn(1, 3, 16), torch.randn(1, 5, 16))
     model = _quantize(_LinearThenAttention().eval(), inputs, mtq.FP8_DEFAULT_CFG)
+    model.k_quantizer = copy.deepcopy(model.linear.input_quantizer)
+    model.v_quantizer = copy.deepcopy(model.linear.input_quantizer)
 
     exported = _helper_export(model, inputs, 23, tmp_path)
 
-    softmax = next(node for node in exported.graph.node if node.op_type == "Softmax")
-    assert {node.op_type for node in exported.graph.node if softmax.output[0] in node.input} == {
-        "MatMul"
+    feeds = {
+        item.name: value.numpy() for item, value in zip(exported.graph.input, inputs, strict=True)
     }
-    actual = ReferenceEvaluator(exported).run(
-        None, {exported.graph.input[0].name: inputs[0].numpy()}
-    )[0]
-    torch.testing.assert_close(torch.from_numpy(actual), model(*inputs), rtol=1e-3, atol=1e-5)
+    for actual, expected in zip(
+        ReferenceEvaluator(exported).run(None, feeds), model(*inputs), strict=True
+    ):
+        torch.testing.assert_close(torch.from_numpy(actual), expected, rtol=1e-3, atol=1e-5)
 
 
 def test_helper_packs_distinct_fp8_weights_that_share_a_scale(tmp_path):
