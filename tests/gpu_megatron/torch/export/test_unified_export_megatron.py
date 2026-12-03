@@ -1340,6 +1340,19 @@ def test_unified_export_megatron_pp2_mtp_no_duplicate_tensors(dist_workers_size_
     dist_workers_size_2.run(partial(_test_export_pp2_mtp_no_duplicate_tensors, tmp_path, model_dir))
 
 
+# Per-channel FP8 on QKV whose tuple axis resolves to the plain "fp8" label.
+_FP8_TUPLE_AXIS_QKV_CFG = {
+    "quant_cfg": [
+        {"quantizer_name": "*", "enable": False},
+        {
+            "quantizer_name": "*linear_qkv.weight_quantizer",
+            "cfg": {"num_bits": (4, 3), "axis": (0,)},
+        },
+    ],
+    "algorithm": "max",
+}
+
+
 def _test_export_pp2_quant_config_spans_stages(
     model_dir, export_dir, stage_cfgs, error, rank, size
 ):
@@ -1370,13 +1383,13 @@ def _test_export_pp2_quant_config_spans_stages(
         transformer_impl="modelopt",
         **extra_kwargs,
     ).cuda()
-    # A stage is a config, a (config, name) pair to quantize only the matching quantizers, or None
-    # for none. Weight-only formats: activation calibration would need a pipelined forward. Every
-    # rank quantizes, as that runs collectives.
+    # A stage is a config (by name or as a dict), a (config, name) pair to quantize only the
+    # matching quantizers, or None for none. Weight-only formats: activation calibration would
+    # need a pipelined forward. Every rank quantizes, as that runs collectives.
     stage = stage_cfgs[rank]
     spec = stage_cfgs[0] if stage is None else stage
-    cfg_name, keep = spec if isinstance(spec, tuple) else (spec, "")
-    mtq.quantize(model, getattr(mtq, cfg_name))
+    cfg, keep = spec if isinstance(spec, tuple) else (spec, "")
+    mtq.quantize(model, getattr(mtq, cfg) if isinstance(cfg, str) else cfg)
     if keep:
         mtq.disable_quantizer(model, lambda name: keep not in name)
     if stage is None:
@@ -1404,6 +1417,12 @@ def _test_export_pp2_quant_config_spans_stages(
             "llama",
             ("INT8_WEIGHT_ONLY_CFG", "W4A16_NVFP4_CFG"),
             (NotImplementedError, "int8_wo"),
+        ),
+        # Detected by layout, not only by label.
+        (
+            "llama",
+            (_FP8_TUPLE_AXIS_QKV_CFG, "W4A16_NVFP4_CFG"),
+            (NotImplementedError, "per-channel"),
         ),
         # Nor can it split 2-D block scales.
         (

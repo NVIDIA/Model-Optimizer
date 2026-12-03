@@ -258,8 +258,10 @@ def allgather(obj: Any, group=None) -> list[Any]:
     if size(group) == 1:
         return [obj]
 
-    # NCCL gathers CUDA tensors; other backends (e.g. Gloo) CPU ones.
-    device = "cuda" if torch.distributed.get_backend(group) == "nccl" else "cpu"
+    # CPU tensors where the group's backend takes them (e.g. "gloo", "cpu:gloo,cuda:nccl"), else
+    # CUDA ones (e.g. "nccl", "cuda:nccl").
+    group_backend = str(torch.distributed.get_backend(group))
+    device = "cpu" if "gloo" in group_backend or "mpi" in group_backend else "cuda"
 
     # serialize
     tensor = _serialize(obj).to(device)

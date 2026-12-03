@@ -1620,12 +1620,15 @@ class GPTModelExporter:
                         quantizer, "block_sizes", None
                     ):
                         unpackable.append(f"{fmt!r} {proj} weights with block scales")
-                    elif proj == "linear_qkv" and fmt in (
-                        QUANTIZATION_INT8_WO,
-                        QUANTIZATION_INT8_SQ,
-                        QUANTIZATION_FP8_PC_PT,
+                    # Per-channel by layout too: an FP8 axis=(0,) weight resolves to plain "fp8".
+                    elif proj == "linear_qkv" and (
+                        fmt in (QUANTIZATION_INT8_WO, QUANTIZATION_INT8_SQ, QUANTIZATION_FP8_PC_PT)
+                        or (
+                            getattr(quantizer, "axis", None) is not None
+                            and not getattr(quantizer, "block_sizes", None)
+                        )
                     ):
-                        unpackable.append(f"{fmt!r} {proj} weights")
+                        unpackable.append(f"{fmt!r} {proj} weights with per-channel scales")
         return formats, unpackable
 
     def _weight_layouts(self, module: torch.nn.Module) -> list[tuple[str | None, int, Any]]:

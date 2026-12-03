@@ -147,6 +147,10 @@ def _test_broadcast_allgather_objects(rank, size):
     assert out[1] == {"latency": 1.5}
     assert out[2].choices == [1, 2, 4]
     assert allgather({"rank": rank}) == [{"rank": r} for r in range(size)]
+    # A CUDA-only group names its backend per device; it must still get CUDA tensors.
+    cuda_only = torch.distributed.new_group(backend="cuda:nccl")
+    assert allgather({"rank": rank}, group=cuda_only) == [{"rank": r} for r in range(size)]
+    torch.distributed.destroy_process_group(cuda_only)
 
 
 def test_broadcast_allgather_objects(dist_workers):
