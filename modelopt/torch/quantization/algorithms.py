@@ -36,6 +36,7 @@ import regex as re
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 from tqdm import tqdm
 
@@ -724,6 +725,12 @@ class QuantRecipe(CustomHPType):
         """Fold the pre_quant_scale in weight_quantizers to weights."""
         model_calib._ENABLE_FOLDING_PQS_TO_WEIGHTS = True
         names = module_name_maps(model)
+        for unit in model.modules():
+            if isinstance(unit, FSDPModule):
+                # kl_div's forwards, with no backward after them, leave the root unit's weights whole,
+                # and those of any unit set not to reshard after forward: temporaries the next
+                # reshard drops. Resharded, the window below writes the fold to the shards.
+                unit.reshard()
         for name, module in model.named_modules():
             if is_quantized_linear(module):
                 with SequentialQuantizer.convert_to_single_quantizer(module):

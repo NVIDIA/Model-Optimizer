@@ -1946,7 +1946,7 @@ def test_fsdp2_kl_div_scores_alike_on_every_rank(cpu_dist_workers):
     cpu_dist_workers.run(_test_fsdp2_kl_div_scores)
 
 
-def _test_fsdp2_folds_a_selected_smoothquant_format(rank, size):
+def _test_fsdp2_folds_a_selected_smoothquant_format(rank, size, method):
     torch.manual_seed(0)
     model = SimpleLinear()
     fully_shard(model, mesh=init_device_mesh("cpu", (size,)))
@@ -1964,21 +1964,30 @@ def _test_fsdp2_folds_a_selected_smoothquant_format(rank, size):
             loss_func=lambda output, _: output.sum(),
             num_calib_steps=size,
             num_score_steps=size,
+            method=method,
         )
     assert state["best"]["is_satisfied"]
     for name, module in model.named_modules():
         if name.endswith("weight_quantizer"):  # its scale folded into the weight
             assert getattr(module, "_pre_quant_scale", None) is None, name
-    # Written back to the shards, not only to the window's whole weight.
+    # Written back to the shards, not only to a whole weight the next reshard drops, which kl_div's
+    # forwards leave the root holding.
+    inputs = SimpleLinear.get_input()
+    with torch.no_grad():
+        output = model(inputs)
+        model.reshard()
+        assert torch.equal(model(inputs), output)
+    model.reshard()
     for name, weight in model.named_parameters():
         if name in unfolded:
             assert not torch.equal(weight.full_tensor(), unfolded[name]), name
 
 
-def test_fsdp2_folds_a_selected_smoothquant_format(cpu_dist_workers):
+@pytest.mark.parametrize("method", ["gradient", "kl_div"])
+def test_fsdp2_folds_a_selected_smoothquant_format(cpu_dist_workers, method):
     """A SmoothQuant format the search selects is folded into each FSDP2-sharded weight, whole only
-    in its weight-access window."""
-    cpu_dist_workers.run(_test_fsdp2_folds_a_selected_smoothquant_format)
+    in its weight-access window, by either method."""
+    cpu_dist_workers.run(_test_fsdp2_folds_a_selected_smoothquant_format, method=method)
 
 
 def _test_tensor_parallel_resume_of_a_file_recording_no_weight_layouts(
