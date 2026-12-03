@@ -69,7 +69,7 @@ from .mode import QuantizeModeRegistry, _rank_local_calibrations, get_modelike_f
 from .nn import AnyQuantizer, QuantModule, SequentialQuantizer, TensorQuantizer
 from .qtensor import QTensorWrapper
 from .utils import is_quantized, weight_attr_names
-from .utils.core_utils import _get_fsdp2_mesh
+from .utils.core_utils import _get_fsdp2_mesh, _group_ranks
 from .utils.weight_cache import _suspend_weight_cache
 
 __all__ = [
@@ -87,13 +87,6 @@ __all__ = [
     "quantize",
     "temporarily_fold_weights",
 ]
-
-
-def _group_ranks(group: dist.DistributedProcessGroup) -> list[int]:
-    """The ranks ``group`` spans, in its rank order; just this rank for a group not set."""
-    if not group.is_initialized():
-        return [dist.rank()]
-    return torch.distributed.get_process_group_ranks(group.group or torch.distributed.group.WORLD)
 
 
 def _names_the_experts_groups(
@@ -1128,7 +1121,25 @@ def auto_quantize(
             :mod:`modelopt.torch.quantization._auto_quantize_shapley`.
         checkpoint: (Optional) Path to checkpoint file for saving/restoring auto_quantize search state.
             If the checkpoint file exists, the search state will be restored from it, skipping the
-            expensive score estimation step.
+            expensive score estimation step. On several ranks each rank saves and restores a file
+            of its own, which a resume needs at the same world size (for the weight search also
+            from the same rank, distribution plan, parallel groups and DTensor weight placements),
+            or every rank refuses it.
+            The ranks must search the same layers, with the same arguments, as data, FSDP2 and
+            expert parallelism shard them; pipeline-parallel stages, which do not, start over from
+            a new path, as the search records no pipeline groups to compare a stage's ranks by. One
+            process refuses a weight search's file that a run of several ranks wrote: pass its
+            search state and the constraints to :func:`get_auto_quantize_config` to re-solve its
+            scores, which a pipeline stage's file holds for its own layers only.
+            Weight costs are recomputed from the model on restore (scores are kept), so a
+            checkpoint saved before a cost fix solves against the current budget. The cost refresh
+            itself does not write the checkpoint; a search may still save it, e.g. to finish
+            calibration or scoring, or after solving (``aumann_shapley``, ``cost_model="kv_cache"``).
+            The returned search state carries the recomputed costs, so Python callers can finalize
+            from it directly. Re-solving a checkpoint saved before the fix without the model
+            (:func:`get_auto_quantize_config` with ``constraints``, as HF PTQ's finalize rerun does)
+            warns that its costs may be stale; such file-only workflows should rescore into a new
+            checkpoint to finalize with corrected costs.
         module_search_spaces: Optional module-specific candidate overrides. Each entry contains
             ``module_name_patterns`` (one or more glob patterns), ``quantization_formats``, and
             optional ``allow_no_quant`` (default True). A matching entry replaces the global
@@ -1191,6 +1202,25 @@ def auto_quantize(
 
             # Perform `auto_quantize`
             model, state_dict = auto_quantize(model, ...)
+
+    .. note::
+
+        On a model distributed over several ranks -- data-parallel or FSDP2-sharded -- every rank
+        calls ``auto_quantize`` on its own share of the data, and must run the same number of
+        calibration and scoring batches. The scores are summed over the ranks, so every rank
+        picks the same formats. Where each candidate's calibration syncs its statistics over the
+        ranks, those are the formats one process would pick scoring every rank's batches as they
+        are, with the same loss, except where the order of the floating-point sums tips a near tie.
+        A process that batches the data otherwise can pick other formats, e.g. under a loss
+        averaged over each batch's tokens. Every rank must pass the same arguments, rules and
+        checkpoint files of one run. On an FSDP2 model the ranks fetch each batch together, so a
+        data loader that fails to start or to give a batch (except under the ``"kv_cache"`` cost
+        model), or runs out first, on one rank fails every rank. One rank's non-finite gradients
+        fail every rank, on an FSDP2 model at the next step and otherwise once all have scored.
+        Several of the search's checks, e.g. of a pipeline stage's budget, also refuse it on every
+        rank when one rank fails them. Other failures on one rank, e.g. out of memory in a forward
+        or backward, leave the others waiting, in that step's collectives or the search's next one,
+        for the launcher (torchrun) to tear the job down.
 
     .. note::
 
@@ -1312,15 +1342,15 @@ def auto_quantize(
     # already-sanitized config inside search(), which is a no-op.
     search_config = searcher.sanitize_search_config(search_config)
     search_constraints = cast("ConstraintsDict", constraints or {})
-    searcher.validate_search_input(search_constraints, search_config)
+    searcher.validate_search_input(search_constraints, search_config, model)
 
     # A weight-rewriting candidate's refusals need the converted quantizers to tell which weights it
-    # rewrites, as does a format shard's check of its count against the searched formats. A failure
-    # before any candidate calibrates then hands back the unconverted modules, so the caller can
-    # retry on the same model, which a converted model would refuse. The saved modules hold every
-    # weight conversion replaces (HF Conv1D's), so other searches save none and the searcher drops
-    # them once those checks pass.
-    if rewrites_weights or format_shard is not None:
+    # rewrites, as do a format shard's check of its count against the searched formats and a
+    # resumed file's checks against the search groups. A failure before any candidate calibrates
+    # then hands back the unconverted modules, so the caller can retry on the same model, which a
+    # converted model would refuse. The saved modules hold every weight conversion replaces (HF
+    # Conv1D's), so other searches save none and the searcher drops them once those checks pass.
+    if rewrites_weights or format_shard is not None or searcher._preloaded_state:
         searcher.restore_unconverted = _save_module_attributes(model)
     # Calibration turns pre-quant-scale folding off for the whole process. Hand back the policy
     # found here on every exit, also after a failure while scoring, so later calibrations fold.
@@ -1345,7 +1375,12 @@ def auto_quantize(
     finally:
         model_calib._ENABLE_FOLDING_PQS_TO_WEIGHTS = folding_pqs_to_weights
 
-    return model, searcher.state_dict()
+    # The rank that wrote a checkpoint, its parallel layout and the search's ID mark its files, not
+    # the search's result, which every rank returns alike but for its own calibrations.
+    search_state = searcher.state_dict()
+    for key in ("checkpoint_rank", "parallel_layout", "search_id"):
+        search_state.pop(key, None)
+    return model, search_state
 
 
 def merge_auto_quantize_checkpoints(shard_checkpoints: Sequence[str], checkpoint: str) -> None:
@@ -1386,7 +1421,10 @@ def get_auto_quantize_config(search_state, constraints=None, verbose=False, algo
     Re-solves for ``constraints`` if provided, otherwise uses the stored best recipe.
 
     Args:
-        search_state: The state dict returned by :func:`auto_quantize`.
+        search_state: The state dict returned by :func:`auto_quantize`. Its scores pick formats
+            for the layers it scored alone, a pipeline-parallel rank's its own stage's; the config
+            also carries the fixed configuration's patterns and the picked formats' own, such as
+            K/V-cache ones, which can match modules outside them.
         constraints: Optional dict, e.g. ``{"effective_bits": 5.5}``, to re-solve for a
             different target without re-running calibration or scoring.
         verbose: If True, prints the per-layer recipe assignments.

@@ -28,6 +28,7 @@ from _test_utils.torch.quantization.tied_modules import (
     make_tied_linear_pair,
     wrap_in_parent_with_tied_keys,
 )
+from packaging.version import Version
 from safetensors.torch import save_file
 
 import modelopt.torch.quantization as mtq
@@ -48,6 +49,7 @@ from modelopt.torch.export.unified_export_hf import (
     _resolve_export_dtype,
     _source_checkpoint,
     _write_base_config,
+    _write_hf_export_config,
     collect_shared_input_modules,
     export_hf_checkpoint,
     read_unplaced_weights,
@@ -1151,6 +1153,39 @@ def test_distributed_export_writes_the_config_a_single_gpu_export_writes(tmp_pat
     assert config.text_config.base_model_ep_plan is swapped_plan
 
 
+def test_export_config_restores_what_transformers_renamed_on_load(tmp_path):
+    """transformers 5.18 renames deepseek_sparse_attention to indexed_attention when it loads a
+    config; the export keeps the names the source checkpoint ships, which runtimes validate."""
+    transformers = pytest.importorskip("transformers")
+    if Version(transformers.__version__) < Version("5.18"):
+        pytest.skip("this transformers does not rename deepseek_sparse_attention")
+    names = ["linear_attention", "deepseek_sparse_attention"]
+    text = {
+        "model_type": "glm5_next_text",
+        "num_hidden_layers": 2,
+        "layer_types": names,
+        "mlp_layer_types": ["dense", "sparse"],
+    }
+    source, export = tmp_path / "source", tmp_path / "export"
+    source.mkdir()
+    (source / "config.json").write_text(
+        json.dumps({"model_type": "glm5_next", "text_config": text})
+    )
+    config = transformers.AutoConfig.from_pretrained(source)
+    config.save_pretrained(export)
+    assert json.loads((export / "config.json").read_text())["text_config"]["layer_types"] == [
+        "linear_attention",
+        "indexed_attention",
+    ]
+    model = torch.nn.Module()
+    model.config = config
+    model._modelopt_source_checkpoint = str(source)
+
+    _write_hf_export_config(model, None, export)
+
+    assert json.loads((export / "config.json").read_text())["text_config"]["layer_types"] == names
+
+
 def _one_rank_fails_after_the_write_job(rank, size, tmp_dir, failure):
     model = torch.nn.Linear(2, 2)
     set_distribution_plan(model, DistributionPlan(size, ep_size=size))
@@ -1386,7 +1421,9 @@ def test_an_expert_parallel_export_it_cannot_write_is_refused_before_folding(
     mtq.quantize(model, mtq.FP8_DEFAULT_CFG, lambda m: m(torch.randn(2, 16)))
     set_distribution_plan(model, plan)
     if offloaded:
-        monkeypatch.setattr(unified_export_hf, "has_accelerate_offload", lambda model: True)
+        monkeypatch.setattr(
+            unified_export_hf, "has_accelerate_offload", lambda model, **kwargs: True
+        )
     before = {k: v.clone() for k, v in model.state_dict().items()}
 
     with pytest.raises(NotImplementedError, match=refusal):

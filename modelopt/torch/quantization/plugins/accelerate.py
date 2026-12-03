@@ -18,12 +18,11 @@ import inspect
 import os
 import warnings
 from contextlib import contextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import transformers
 from accelerate import init_empty_weights, load_checkpoint_and_dispatch
-from accelerate.hooks import AlignDevicesHook, SequentialHook
 from accelerate.utils import get_max_memory, infer_auto_device_map
 from accelerate.utils.dataclasses import CustomDtype
 from accelerate.utils.offload import PrefixedDataset
@@ -31,20 +30,12 @@ from accelerate.utils.offload import PrefixedDataset
 import modelopt.torch.quantization as mtq
 
 from ..nn import TensorQuantizer
+from ..utils.core_utils import _get_accelerate_offload_hook as _get_offload_hook
+
+if TYPE_CHECKING:
+    from accelerate.hooks import AlignDevicesHook
 
 __all__ = ["init_quantized_weights"]
-
-
-def _get_offload_hook(hook):
-    if isinstance(hook, AlignDevicesHook) and hook.offload and hook.weights_map is not None:
-        assert len(hook.weights_map) > 0
-        return hook
-    elif isinstance(hook, SequentialHook):
-        for h in hook.hooks:
-            align_hook = _get_offload_hook(h)
-            if align_hook is not None:
-                return align_hook
-    return None
 
 
 def _writeback_params_to_weights_map(module, align_hook):
@@ -109,6 +100,32 @@ def _quantizer_tensors(module):
                     yield (id(quantizer), source, name), tensor
 
 
+@contextmanager
+def _offload_buffer_persistence(module, hook):
+    """Give recursive native hooks qualified exclusions without changing caller metadata."""
+    if not (hook.offload and hook.offload_buffers and hook.place_submodules):
+        yield
+        return
+    modules = list(module.named_modules())
+    original = [(owner, owner._non_persistent_buffers_set) for _, owner in modules]
+    names = {
+        f"{path}.{name}" if path else name
+        for path, owner in modules
+        for name in owner._non_persistent_buffers_set
+    }
+    if not names:
+        yield
+        return
+    try:
+        for owner, _ in original:
+            owner._non_persistent_buffers_set = set()
+        module._non_persistent_buffers_set = names
+        yield
+    finally:
+        for owner, saved in original:
+            owner._non_persistent_buffers_set = saved
+
+
 def _carry_quantizers_with_offload(hook):
     """Make an offload ``hook`` move its module's quantizer state on and off the GPU with the weights.
 
@@ -126,7 +143,8 @@ def _carry_quantizers_with_offload(hook):
     onloaded: dict[tuple, tuple[torch.Tensor, torch.Tensor, int]] = {}
 
     def carrying_pre_forward(module, *args, **kwargs):
-        result = pre_forward(module, *args, **kwargs)
+        with _offload_buffer_persistence(module, hook):
+            result = pre_forward(module, *args, **kwargs)
         if hook.offload:
             for key, tensor in _quantizer_tensors(module):
                 if tensor.device.type == "cpu":
@@ -136,7 +154,8 @@ def _carry_quantizers_with_offload(hook):
         return result
 
     def carrying_post_forward(module, output):
-        output = post_forward(module, output)
+        with _offload_buffer_persistence(module, hook):
+            output = post_forward(module, output)
         if hook.offload:
             for key, tensor in _quantizer_tensors(module):
                 # meta: a hook that places submodules offloaded it already.
@@ -181,11 +200,14 @@ def weight_access_and_writeback_context(module, writeback: bool = True):
         hook = _get_offload_hook(mod._hf_hook)
         if hook is None:
             continue
+        # The shared detector also serves export preflight; writeback still needs a backing map.
+        assert len(hook.weights_map) > 0
         # Only call pre_forward if weights need materializing; already-materialized
         # weights would be overwritten with stale CPU state_dict values.
         needs_materialize = any(p.device.type == "meta" for p in mod.parameters())
-        if needs_materialize:
+        if needs_materialize or (hook.offload_buffers and hook.place_submodules):
             _carry_quantizers_with_offload(hook)
+        if needs_materialize:
             hook.pre_forward(mod)
         hook.offload = False
         materialized.append((mod, hook, needs_materialize))
