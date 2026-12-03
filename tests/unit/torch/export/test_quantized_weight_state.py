@@ -408,6 +408,9 @@ def test_unquantized_weight_has_no_export_state_or_spec():
     ("features", "quantizer_cfg", "error"),
     [
         pytest.param(4, {"num_bits": 8}, "per-output-channel", id="int8-per-tensor"),
+        pytest.param(
+            4, {"num_bits": 8, "axis": 0, "bias": {1: None}}, "non-affine", id="int8-affine"
+        ),
         pytest.param(4, {"num_bits": 4, "block_sizes": {-1: 4}}, "int4_awq", id="int4"),
         pytest.param(
             128,
@@ -428,9 +431,11 @@ def test_export_spec_rejects_unsupported_quantization(features, quantizer_cfg, e
     module.weight_quantizer = TensorQuantizer(QuantizerAttributeConfig(**quantizer_cfg))
     module.input_quantizer = TensorQuantizer()
     module.input_quantizer.disable()
+    max_calibrate(module, lambda m: m.weight_quantizer(m.weight))
 
-    with pytest.raises(NotImplementedError, match=error):
-        get_quantized_weight_export_spec(module)
+    for export in (get_quantized_weight_export_spec, capture_quantized_weight_export_state):
+        with pytest.raises(NotImplementedError, match=error):
+            export(module)
 
 
 @pytest.mark.parametrize(

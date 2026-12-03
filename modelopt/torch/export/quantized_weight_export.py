@@ -410,10 +410,13 @@ def _resolve_quantized_weight_export_inputs(
         or weight_quantizer.axis != 0
         or weight_quantizer.block_sizes
         or weight_quantizer.unsigned
+        # The packed weight and scale carry no affine bias.
+        or weight_quantizer.bias is not None
+        or weight_quantizer.bias_value is not None
     ):
         raise _UnsupportedQuantizedWeightExportFormatError(
             "Functional export supports INT8 weight-only quantization of 2-D weights only with "
-            "signed per-output-channel scales (axis=0)"
+            "signed, non-affine per-output-channel scales (axis=0)"
         )
     if quantization_format not in _FUNCTIONAL_WEIGHT_EXPORT_FORMATS:
         raise _UnsupportedQuantizedWeightExportFormatError(
