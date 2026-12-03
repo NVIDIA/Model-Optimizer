@@ -1262,13 +1262,16 @@ def _expert_slices(offs: torch.Tensor, num_experts: int, rows: int):
 
 
 class _WeightInputHook:
-    """Identify active input collectors so auxiliary modules can request a calibration forward."""
+    """Identify active input collectors so auxiliary modules can request a calibration forward.
+
+    Wraps a forward pre-hook or forward hook and discards its result, so it never replaces inputs or outputs.
+    """
 
     def __init__(self, hook: Callable):
         self.hook = hook
 
-    def __call__(self, module, args):
-        self.hook(module, args)
+    def __call__(self, module, *args):
+        self.hook(module, *args)
 
 
 def _register_weight_input_hooks(model, names, capture, on_weight=None):
@@ -2848,7 +2851,7 @@ def gptq(
                         expert_handles.update((id(quantizers[i]), h) for i, h in per_expert.items())
                         hooks.append(
                             input_quantizer.register_forward_hook(
-                                _make_expert_hook(module, per_expert)
+                                _WeightInputHook(_make_expert_hook(module, per_expert))
                             )
                         )
 

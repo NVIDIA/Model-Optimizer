@@ -55,16 +55,15 @@ def _mtp_is_calibrating(mtp: nn.Module) -> bool:
     Both happen only during calibration, so evaluation and AutoQuantize scoring forwards skip the head.
     """
     for module in mtp.modules():
-        if isinstance(module, TensorQuantizer):
-            if module.is_enabled and module._if_calib:
-                return True
-        # AWQ, GPTQ, local Hessian and imatrix collect inputs with the activation quantizers disabled
-        elif (
+        if isinstance(module, TensorQuantizer) and module.is_enabled and module._if_calib:
+            return True
+        # AWQ, GPTQ, local Hessian and imatrix collect inputs with the activation quantizers disabled; for
+        # fused experts their collectors hook the (possibly disabled) input quantizers
+        hooks = [*module._forward_pre_hooks.values(), *module._forward_hooks.values()]
+        if (
             hasattr(module, "_forward_no_awq")
             or hasattr(module, GPTQHelper.CACHE_NAME)
-            or any(
-                isinstance(hook, _WeightInputHook) for hook in module._forward_pre_hooks.values()
-            )
+            or any(isinstance(hook, _WeightInputHook) for hook in hooks)
         ):
             return True
     return False
@@ -104,5 +103,7 @@ def install_mtp_calibration_forward(model: nn.Module) -> bool:
 
     model.register_forward_pre_hook(record_inputs, with_kwargs=True)
     decoder.register_forward_hook(run_mtp, with_kwargs=True)
+    # forget the call's inputs when it returns or raises, so a later direct decoder call cannot reuse them
+    model.register_forward_hook(lambda *_: call.clear(), always_call=True)
     setattr(decoder, _INSTALLED, True)
     return True

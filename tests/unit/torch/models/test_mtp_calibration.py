@@ -16,6 +16,7 @@
 """An MTP head that the model's forward skips is calibrated, and only while calibrating."""
 
 import copy
+from collections import Counter
 from types import SimpleNamespace
 
 import pytest
@@ -26,26 +27,33 @@ from torch import nn
 import modelopt.torch.quantization as mtq
 from modelopt.torch.models import hf
 from modelopt.torch.models.mtp_calibration import install_mtp_calibration_forward
+from modelopt.torch.quantization.utils.calib_utils import GPTQHelper
 
-VOCAB, HIDDEN = 32, 16
+VOCAB, HIDDEN, NUM_EXPERTS = 32, 16, 2
 
 
 class _MTPHead(nn.Module):
-    def __init__(self):
+    def __init__(self, experts=None):
         super().__init__()
         self.eh_proj = nn.Linear(2 * HIDDEN, HIDDEN)
+        self.experts = experts  # fused MoE experts; every token goes to all of them
 
     def forward(self, input_ids, hidden_states, embed_tokens):
         next_ids = F.pad(input_ids[:, 1:], (0, 1))
-        return self.eh_proj(torch.cat([embed_tokens(next_ids), hidden_states], dim=-1))
+        out = self.eh_proj(torch.cat([embed_tokens(next_ids), hidden_states], dim=-1))
+        if self.experts is None:
+            return out
+        tokens = out.flatten(0, 1)
+        index = torch.arange(NUM_EXPERTS).expand(len(tokens), NUM_EXPERTS)
+        return self.experts(tokens, index, torch.full(index.shape, 1 / NUM_EXPERTS))
 
 
 class _Decoder(nn.Module):
-    def __init__(self):
+    def __init__(self, experts=None):
         super().__init__()
         self.embed_tokens = nn.Embedding(VOCAB, HIDDEN)
         self.layer = nn.Linear(HIDDEN, HIDDEN)
-        self.mtp = _MTPHead()
+        self.mtp = _MTPHead(experts)
         self.mtp_calls = 0
 
     def get_mtp_hidden_states(self, input_ids, hidden_states, attention_mask=None):
@@ -59,9 +67,9 @@ class _Decoder(nn.Module):
 class _Model(nn.Module):
     """A multimodal-style wrapper: the decoder gets embeddings only, and the MTP head runs on request."""
 
-    def __init__(self):
+    def __init__(self, experts=None):
         super().__init__()
-        self.model = _Decoder()
+        self.model = _Decoder(experts)
         self.lm_head = nn.Linear(HIDDEN, VOCAB)
 
     def forward(self, input_ids, attention_mask=None, run_mtp=False):
@@ -112,3 +120,73 @@ def test_models_without_mtp_head_are_left_alone():
     model = nn.Sequential(nn.Linear(HIDDEN, HIDDEN))
     assert not install_mtp_calibration_forward(model)
     assert not model._forward_pre_hooks
+
+
+def _weight_search(method, quantizer_name, monkeypatch, experts=None):
+    """Run ``method`` with only ``quantizer_name`` on; return the model and how much MTP input it collected."""
+    torch.manual_seed(0)
+    model = _Model(experts)
+    hf.prepare_model_for_calibration(model)
+    gptq_batches = Counter()
+    accumulate = GPTQHelper.accumulate
+
+    def counting_accumulate(helper, inputs):
+        gptq_batches[helper.name] += 1
+        accumulate(helper, inputs)
+
+    monkeypatch.setattr(GPTQHelper, "accumulate", counting_accumulate)
+    cfg = {
+        "quant_cfg": [
+            {"quantizer_name": "*", "enable": False},
+            {"quantizer_name": quantizer_name, "cfg": {"num_bits": 8, "axis": 0}},
+        ],
+        # debug keeps the AWQ and local-Hessian statistics on the model
+        "algorithm": {"method": method} if method == "gptq" else {"method": method, "debug": True},
+    }
+    data = [torch.randint(0, VOCAB, (2, 8)) for _ in range(2)]
+    mtq.quantize(model, cfg, lambda m: [m(ids) for ids in data])
+    if method == "gptq":
+        collected = [n for name, n in gptq_batches.items() if ".mtp." in name]
+    elif method == "local_hessian":
+        collected = [acc.num_samples for acc in model._local_hessian_accumulators.values()]
+    else:
+        collected = [model.model.mtp.eh_proj.awq_lite.num_cache_steps]
+    return model, collected
+
+
+def _assert_collected_only_while_calibrating(model, collected):
+    assert collected
+    assert all(n > 0 for n in collected)
+    calls = model.model.mtp_calls
+    model(torch.randint(0, VOCAB, (2, 8)))
+    assert model.model.mtp_calls == calls
+
+
+@pytest.mark.parametrize("method", ["awq_lite", "gptq", "local_hessian"])
+def test_weight_searches_get_mtp_inputs_with_input_quantizers_off(method, monkeypatch):
+    """With every activation quantizer off, only the weight search's input collector asks for the head."""
+    model, collected = _weight_search(method, "*mtp.eh_proj.weight_quantizer", monkeypatch)
+    _assert_collected_only_while_calibrating(model, collected)
+
+
+@pytest.mark.parametrize("method", ["gptq", "local_hessian"])
+def test_fused_expert_searches_get_mtp_inputs(method, monkeypatch):
+    """Fused experts' collectors hook their (disabled) input quantizers instead of the experts module."""
+    pytest.importorskip("modelopt.torch.quantization.plugins.huggingface")
+    from transformers import Qwen3MoeConfig
+    from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeExperts
+
+    config = Qwen3MoeConfig(
+        hidden_size=HIDDEN,
+        moe_intermediate_size=2 * HIDDEN,
+        num_experts=NUM_EXPERTS,
+        num_experts_per_tok=NUM_EXPERTS,
+    )
+    torch.manual_seed(0)
+    experts = Qwen3MoeExperts(config)
+    nn.init.normal_(experts.gate_up_proj, std=0.2)
+    nn.init.normal_(experts.down_proj, std=0.2)
+    model, collected = _weight_search(
+        method, "*mtp.experts*weight_quantizer*", monkeypatch, experts
+    )
+    _assert_collected_only_while_calibrating(model, collected)
