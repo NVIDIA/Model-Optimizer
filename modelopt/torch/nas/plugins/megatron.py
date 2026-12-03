@@ -1327,8 +1327,7 @@ class _DynamicMambaSplitConv1dScan(DynamicModule):
 
     def _setup(self, *, mamba_head_dim: TracedHp):
         """Follow the mixer's ``mamba_head_dim``, without a hparam (subnet-config key) of its own."""
-        self._register_temp_attribute("_mamba_head_dim", mamba_head_dim)
-        self._register_dynamic_attribute("headdim", lambda mod, val: mod._mamba_head_dim.active)
+        self._register_dynamic_attribute("headdim", lambda mod, val: mamba_head_dim.active)
 
 
 class _DynamicMambaLayer(DynamicModule):
