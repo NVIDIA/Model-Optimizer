@@ -22,8 +22,8 @@ import sys
 import time
 import warnings
 from collections import Counter, defaultdict
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from typing import Any, TypeAlias
 
@@ -42,8 +42,14 @@ from modelopt.torch.quantization.utils.layerwise_calib import (
     _OutsideQuantizerCalibrator,
     _reconcile_export_with_resume,
 )
-from modelopt.torch.utils import print_rank_0, warn_rank_0
-from modelopt.torch.utils.distributed import DistributedProcessGroup, ParallelState, is_master
+from modelopt.torch.utils import clear_cuda_cache, print_rank_0, warn_rank_0
+from modelopt.torch.utils.distributed import (
+    DistributedProcessGroup,
+    ParallelState,
+    fail_together,
+    is_master,
+    recorded_distribution_plan,
+)
 from modelopt.torch.utils.distributed import is_initialized as dist_is_initialized
 from modelopt.torch.utils.distributed import size as dist_size
 from modelopt.torch.utils.network import bind_forward_method, unpatch_forward_method
@@ -436,6 +442,26 @@ def _needs_activation_forward_for_max_calib(model: nn.Module) -> bool:
     return False
 
 
+# Whether every rank of the run calibrates in step, which _every_rank_calibrating sets.
+_EVERY_RANK_CALIBRATES = False
+
+
+@contextmanager
+def _every_rank_calibrating() -> Generator[None, None, None]:
+    """Promise that, within the block, every rank of the run calibrates the model alike and in step.
+
+    As the AutoQuantize search does, whose setup collective every rank joins. On an expert-parallel
+    plan, an expert-parallel group's refusal in sharing its experts' input amax then raises on every
+    rank. Elsewhere, as for a calibration only some ranks run, each group refuses on its own ranks.
+    """
+    global _EVERY_RANK_CALIBRATES
+    every_rank_calibrates, _EVERY_RANK_CALIBRATES = _EVERY_RANK_CALIBRATES, True
+    try:
+        yield
+    finally:
+        _EVERY_RANK_CALIBRATES = every_rank_calibrates
+
+
 @torch.no_grad()
 def max_calibrate(
     model: nn.Module,
@@ -516,20 +542,30 @@ def max_calibrate(
     # quantizers only, as expert weight shards differ per rank. Runs before the completeness check
     # below, and only for modules that opt in (``_share_input_amax_across_ep``): Megatron's experts
     # keep main's check-then-sync.
-    for name, module in model.named_modules():
-        if (
-            isinstance(module, QuantModule)
-            and getattr(module, "_share_input_amax_across_ep", False)
-            and _has_expert_parallelism(module)
-        ):
+    sharing = [
+        module
+        for module in model.modules()
+        if isinstance(module, QuantModule)
+        and getattr(module, "_share_input_amax_across_ep", False)
+        and _has_expert_parallelism(module)
+    ]
+
+    # A group's refusal, of a per-channel scale some of its ranks lack after routing gave their experts
+    # no tokens, would leave the ranks of the other expert-parallel groups waiting in the syncs below:
+    # where every rank calibrates in step on an expert-parallel plan, every rank refuses it together.
+    # Elsewhere which ranks calibrate together is the caller's to know, as a recorded plan does not.
+    plan = recorded_distribution_plan(model)
+    every_rank_calibrates = _EVERY_RANK_CALIBRATES and plan is not None and plan.is_expert_parallel
+    with fail_together("expert input amax share") if every_rank_calibrates else nullcontext():
+        for module in sharing:
             assert module.parallel_state is not None  # _has_expert_parallelism checked it
             ep_group = module.parallel_state.expert_model_parallel_group
             device = _quantizer_state_device(module)
             for child_name, child in module.named_children():
                 if isinstance(child, AnyQuantizer) and "input_quantizer" in child_name:
                     for leaf in _iter_leaf_quantizers(child):
-                        # Only enabled quantizers, and every rank must agree on which: a quantizer one
-                        # rank skips and another syncs pairs mismatched tensors in every later
+                        # Only enabled quantizers, and every rank must agree on which: a quantizer
+                        # one rank skips and another syncs pairs mismatched tensors in every later
                         # all_reduce, which NCCL hangs on rather than reporting.
                         if leaf.is_enabled:
                             leaf.sync_amax_across_distributed_group(ep_group, device)
@@ -1491,8 +1527,7 @@ def local_hessian_calibrate(
         model._local_hessian_accumulators = accumulators
     else:
         accumulators.clear()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    clear_cuda_cache()
 
     print_rank_0("local_hessian: Calibration complete.")
 
@@ -2611,7 +2646,7 @@ def layerwise_calibrate(
 
             layer_pbar.update(1)
             del layer_inputs
-            torch.cuda.empty_cache()
+            clear_cuda_cache()
             layer_inputs = next_inputs  # noqa: F841 (used in next iteration's closure)
     finally:
         input_getter._unpatch_all_layers()
@@ -2641,7 +2676,7 @@ def gptq(
     forward_loop: ForwardLoop,
     perc_damp: float = 0.01,
     block_size: int = 128,
-    fused: bool = False,
+    fused: bool = True,
     importance_weighted: bool = False,
     hessian_input_dtype: str = "float32",
     local_hessian_scales: bool = False,
@@ -2880,8 +2915,7 @@ def gptq(
         raise
     del gptq_handles, expert_handles, helpers
 
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    clear_cuda_cache()
     print_rank_0(f"GPTQ time: {time.time() - total_start:.2f}s")
 
 

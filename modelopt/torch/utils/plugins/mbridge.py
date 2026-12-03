@@ -32,6 +32,10 @@ from megatron.bridge.training.post_training.checkpointing import (
     has_modelopt_state,
     load_modelopt_state,
 )
+from megatron.bridge.training.utils.checkpoint_utils import (
+    get_checkpoint_name,
+    is_checkpoint_iteration_directory,
+)
 from megatron.bridge.utils.instantiate_utils import register_allowed_target_prefix
 from megatron.core.models.gpt import GPTModel
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
@@ -42,7 +46,15 @@ from megatron.core.utils import unwrap_model
 from torch.distributed.checkpoint import FileSystemReader
 from transformers import AutoConfig, AutoTokenizer
 
+import modelopt.torch.utils.distributed as dist
 from modelopt.torch.export.plugins.mcore_common import all_mcore_hf_export_mapping
+from modelopt.torch.opt.plugins.mcore_dist_checkpointing import (
+    _converted_alike,
+    _forget_checkpoint_layout,
+    _read_checkpoint_layout,
+    _refuse_partly_restored,
+    forget_megatron_checkpoint_layout,
+)
 from modelopt.torch.utils import print_rank_0, warn_rank_0
 from modelopt.torch.utils.plugins.megatron_layer_specs import (
     hybrid_stack_spec_grouped_mlp,
@@ -59,10 +71,13 @@ from modelopt.torch.utils.plugins.megatron_layer_specs import (
 register_allowed_target_prefix("modelopt.")
 
 __all__ = [
+    "forget_megatron_checkpoint_layout",
     "get_language_model",
     "is_vlm_config",
     "load_mbridge_model_from_hf",
     "load_modelopt_megatron_checkpoint",
+    "read_megatron_checkpoint_layout",
+    "resolve_modelopt_megatron_checkpoint",
     "set_moe_expert_layout",
     "use_moe_grouped_gemm",
 ]
@@ -256,6 +271,101 @@ def _checkpoint_keys(checkpoint_path: str) -> list[str]:
     return list(FileSystemReader(checkpoint_path).read_metadata().state_dict_metadata)
 
 
+_GROUPED_EXPERTS = re.compile(r"experts\.linear_fc[12]\.weight\d")
+
+
+def _checkpoint_holds(model, megatron_path: str) -> tuple[str, tuple[bool, bool, bool, bool]]:
+    """The checkpoint at ``megatron_path`` (its latest ``iter_*``, unless one), and what it holds.
+
+    That is, whether it holds ``model``'s language model only, grouped experts, sequential experts
+    and quantizer tensors. Agreed on: a rank that resolves another checkpoint, reads other keys there
+    (e.g. another node's local copy), or fails, makes every rank raise, so none takes another branch
+    or waits in a later collective.
+    """
+
+    def alike(found: list) -> Any:
+        if len(set(found)) > 1:
+            raise ValueError(f"Ranks see {megatron_path} as different checkpoints {set(found)}.")
+        return found[0]
+
+    # E.g. one rank resolving a newer iteration as it's published.
+    checkpoint_path = dist.all_reduce(
+        f"Which checkpoint {megatron_path} is",
+        lambda: _get_modelopt_checkpoint_path(megatron_path),
+        combine=alike,
+    )
+
+    def holds() -> tuple[bool, bool, bool, bool]:
+        keys = _checkpoint_keys(checkpoint_path)
+        return (
+            _language_model_only(model, keys),
+            any(_GROUPED_EXPERTS.search(key) for key in keys),
+            any(".local_experts." in key for key in keys),
+            any("_quantizer." in key for key in keys),
+        )
+
+    return checkpoint_path, dist.all_reduce(f"What {checkpoint_path} holds", holds, combine=alike)
+
+
+def resolve_modelopt_megatron_checkpoint(
+    model: list[MegatronModule], megatron_path: str
+) -> tuple[str, bool]:
+    """The iteration a load of ``megatron_path`` takes, and whether it holds a language model only.
+
+    That is, only the VLM ``model``'s language model, e.g. a QAD checkpoint from ``distill.py``.
+    Agreed on every rank; reads checkpoint metadata only. Pass the returned iteration directory to
+    :func:`load_modelopt_megatron_checkpoint`, so a newer iteration published in between can't be
+    loaded instead of the one inspected here.
+    """
+    checkpoint_path, (language_model_only, *_) = _checkpoint_holds(model, megatron_path)
+    return checkpoint_path, language_model_only
+
+
+def _language_model_only(model: list[MegatronModule], checkpoint_keys: list[str]) -> bool:
+    """Whether a VLM ``model``'s checkpoint (of ``checkpoint_keys``) holds its language model only."""
+    # ``distill.py`` distills a VLM's language model only, so its checkpoint holds the language
+    # model at the root and must be loaded into ``.language_model``, not the full VLM wrapper.
+    # Keyed off the same ``language_model.`` prefix ``get_language_model`` navigates, so a renamed
+    # vision tower cannot make a full-VLM checkpoint look language-model-only.
+    return any(get_language_model(m)[1] for m in unwrap_model(model)) and not any(
+        key.startswith("language_model.") for key in checkpoint_keys
+    )
+
+
+def read_megatron_checkpoint_layout(
+    model: list[MegatronModule], megatron_path: str, ckpt_step: int | None = None
+) -> None:
+    """Have quantized ``model`` plan its next load in the layout of the checkpoint at ``megatron_path``.
+
+    Megatron-Bridge's and Megatron-LM's own loaders skip ModelOpt's restore for a quantized model, so
+    they plan its keys in the model's own layout. Call this immediately before such a load, with the
+    exact checkpoint the load takes: its ``iter_*`` directory, or its root with the ``ckpt_step`` the
+    load also gets. Each module reads the checkpoint's layout from its extra state, restoring
+    nothing. The layout stays until the next read or ``forget_megatron_checkpoint_layout``: no plan
+    or load clears it, as either can stop on one rank only. Call ``forget_megatron_checkpoint_layout``
+    on every rank after the load; otherwise later saves keep the checkpoint's layout.
+    """
+    _refuse_partly_restored(unwrap_model(model), equal_chunk_count=True)
+    path = megatron_path if ckpt_step is None else get_checkpoint_name(megatron_path, ckpt_step)
+
+    def is_checkpoint() -> list[bool]:
+        return [is_checkpoint_iteration_directory(path)]
+
+    def alike(found: list[list[bool]]) -> list[bool]:
+        if len({f[0] for f in found}) > 1:
+            raise ValueError(f"Some ranks see a checkpoint at {path}, others don't.")
+        return found[0]
+
+    if not dist.all_reduce(f"Whether {path} is a checkpoint", is_checkpoint, combine=alike)[0]:
+        raise ValueError(
+            f"{path} is no checkpoint directory: pass the exact checkpoint the load takes (e.g. its "
+            "iter_* directory), or its root with ckpt_step."
+        )
+    if _checkpoint_holds(model, path)[1][0]:
+        model = [get_language_model(m)[0] for m in unwrap_model(model)]
+    _read_checkpoint_layout(unwrap_model(model), path, prefix="")
+
+
 def load_modelopt_megatron_checkpoint(
     model: list[MegatronModule], megatron_path: str, restore_modelopt_state: bool = True
 ) -> list[MegatronModule]:
@@ -273,30 +383,21 @@ def load_modelopt_megatron_checkpoint(
         otherwise the modules passed in. Callers that then move the ModelOpt state need this to
         know where it landed.
     """
+    _refuse_partly_restored(unwrap_model(model), equal_chunk_count=True)
     # _load_model_weights_from_checkpoint does not resolve the latest iter_* directory, so resolve it explicitly
-    checkpoint_path = _get_modelopt_checkpoint_path(megatron_path)
-
-    # ``distill.py`` distills a VLM's language model only, so its checkpoint holds the language
-    # model at the root and must be loaded into ``.language_model``, not the full VLM wrapper.
-    # Keyed off the same ``language_model.`` prefix ``get_language_model`` navigates, so a renamed
-    # vision tower cannot make a full-VLM checkpoint look language-model-only.
-    checkpoint_keys = _checkpoint_keys(checkpoint_path)
-    unwrapped_model = unwrap_model(model)
-    if any(get_language_model(m)[1] for m in unwrapped_model) and not any(
-        key.startswith("language_model.") for key in checkpoint_keys
-    ):
+    checkpoint_path, (language_model_only, ckpt_grouped, ckpt_sequential, ckpt_quantized) = (
+        _checkpoint_holds(model, megatron_path)
+    )
+    if language_model_only:
         print_rank_0("Language-model-only checkpoint: loading into the VLM's `.language_model`.")
-        model = [get_language_model(m)[0] for m in unwrapped_model]
+        model = [get_language_model(m)[0] for m in unwrap_model(model)]
 
     # The expert layout is baked into the checkpoint and the two layouts use different key names,
     # so a model built with the other one would load its experts as random init: the load is
     # non-strict. Fires only when the layout is positively identified, so unknown naming is silent.
-    grouped_re = re.compile(r"experts\.linear_fc[12]\.weight\d")
-    ckpt_grouped = any(grouped_re.search(key) for key in checkpoint_keys)
-    ckpt_sequential = any(".local_experts." in key for key in checkpoint_keys)
     param_names = [name for m in unwrap_model(model) for name, _ in m.named_parameters()]
     model_has_experts = any(".experts." in name for name in param_names)
-    model_grouped = any(grouped_re.search(name) for name in param_names)
+    model_grouped = any(_GROUPED_EXPERTS.search(name) for name in param_names)
     if torch.distributed.is_initialized():
         # checkpoint_keys is global but named_parameters() is this PP stage only, so a stage
         # holding no MoE layer would otherwise raise on its own and hang the ranks that do not.
@@ -319,11 +420,26 @@ def load_modelopt_megatron_checkpoint(
         )
 
     # Restore the ModelOpt state before loading weights.
-    # has_modelopt_state / load_modelopt_state resolves the latest iter_* directory
+    # From the iter_* directory resolved above, whose weights load.
+    chunks = unwrap_model(model)
+    converted = _converted_alike(chunks[0])
     if restore_modelopt_state:
-        if has_modelopt_state(megatron_path):
-            load_modelopt_state(model, megatron_path)
-        elif any("_quantizer." in key for key in checkpoint_keys):
+
+        def alike(found: list[bool]) -> bool:
+            if len(set(found)) > 1:
+                raise ValueError(
+                    f"Some ranks see ModelOpt state in {checkpoint_path}, others don't."
+                )
+            return found[0]
+
+        # Agreed on, in the iteration whose weights load, so no rank restores while another raises.
+        if dist.all_reduce(
+            f"Whether {checkpoint_path} has ModelOpt state",
+            lambda: has_modelopt_state(checkpoint_path),
+            combine=alike,
+        ):
+            load_modelopt_state(model, checkpoint_path)
+        elif ckpt_quantized:
             # The quantizers cannot be rebuilt without the state, and the loader ignores the
             # leftover amax tensors, so the model would silently load unquantized.
             raise RuntimeError(
@@ -331,5 +447,15 @@ def load_modelopt_megatron_checkpoint(
                 "The state was dropped when the checkpoint was written -- re-run the step that "
                 "produced it."
             )
-    _load_model_weights_from_checkpoint(checkpoint_path, model)
+    if converted:
+        # Megatron-Bridge's restore skips an already converted model: its modules only read how this
+        # checkpoint laid out their state (e.g. a gated linear_fc1's per-row state at another TP),
+        # once the checks above passed, so a rejected load leaves the layout read before.
+        _read_checkpoint_layout(chunks, checkpoint_path, prefix="")
+    # Every rank then forgets the layout it read, whatever failed: a save writes the model's own.
+    try:
+        _load_model_weights_from_checkpoint(checkpoint_path, model)
+    finally:
+        for chunk in chunks:
+            _forget_checkpoint_layout(chunk)
     return model

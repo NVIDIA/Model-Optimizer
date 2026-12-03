@@ -173,7 +173,7 @@ scripts/huggingface_example.sh --model $HF_PATH --quant <QFORMAT> --tp [1|2|4|8]
 
 > *If the Huggingface model calibration fails on a multi-GPU system due to mismatched tensor placement, please try setting CUDA_VISIBLE_DEVICES to a smaller number.*
 
-> *FP8 calibration over a large model with limited GPU memory is not recommended but possible with the [accelerate](https://huggingface.co/docs/accelerate/en/usage_guides/big_modeling) package. Please tune the device_map setting in [`example_utils.py`](./example_utils.py) if needed for model loading and the calibration process can be slow.*
+> *FP8 calibration over a large model with limited GPU memory is not recommended but possible with the [accelerate](https://huggingface.co/docs/accelerate/en/usage_guides/big_modeling) package. Please tune the device_map setting in [`get_model`](../../modelopt/torch/utils/plugins/model_load_utils.py) if needed for model loading and the calibration process can be slow.*
 
 > *Models with linear-attention layers (Qwen3-Next, Qwen3.5, Qwen3.8, GLM-5.x Flash, Kimi Linear, OLMo Hybrid) run those layers through Transformers' slow PyTorch reference kernels unless the [flash-linear-attention](https://github.com/fla-org/flash-linear-attention) kernels are installed: `pip install "fla-core>=0.5.2"` (earlier versions compute packed Gated DeltaNet sequences wrongly). Install it only where these models run on GPU, since Transformers then uses the kernels for CPU tensors too, and they fail there. On GLM-5.3-Flash over 4x GB300 they more than halved layerwise GPTQ calibration, mostly because the fused kernels need far less memory per sample, so a larger calibration batch fits.*
 
@@ -414,6 +414,13 @@ search-disabled layers, and cost-excluded layers — see
 recipes (carrying architecture-specific disabled layers — e.g. VL vision towers) live under
 `modelopt_recipes/model_type/<model>/auto_quantize/`.
 
+For dense Qwen3.5 on TensorRT-LLM 1.3.0, use
+`--recipe model_type/qwen3_5/auto_quantize/w4a8_awq_beta_fp8_at_6p0bits-decoder_only`
+to avoid loading a W4A8 AWQ output head. The 6-bit target applies to the decoder;
+the head stays in its original dtype and does not count toward that target.
+When switching from the general recipe, start from the original weights and omit
+`--auto_quantize_checkpoint` or give it a fresh path: the two searches have different layer choices.
+
 For non-FSDP2 runs with `--batch_size 0`, automatic sizing probes the recipe's scoring workload.
 Gradient recipes retain gradient activations; KL recipes instead retain reference logits and
 FP32 log-probabilities across candidate forwards and KL computation. Composed recipes probe both
@@ -614,6 +621,16 @@ Changing only `effective_bits` finalizes the same scores at another budget; the 
 cost model come from the checkpoint, so change those with a new one. From Python,
 `mtq.get_auto_quantize_config(search_state, constraints, algorithm=...)` returns the finalized config.
 
+A search that resumes on the model solves with its candidates' costs recomputed from the model
+(keeping the scores); the cost refresh itself does not write the checkpoint, though a search may still
+save it (to finish calibration or scoring, or after solving with `aumann_shapley` or the `kv_cache` cost
+model). A checkpoint saved before ModelOpt 0.50 may
+count non-gated fused experts at half size, and the finalize rerun, which re-solves it without the
+model, warns about it; to finalize with corrected costs, rerun the search with a new
+`--auto_quantize_checkpoint` (format shards included: rescore each shard, then merge). Counting the experts in full shifts the smallest `constraints.effective_bits` the search can meet
+(up or down, depending on how cheap the experts' cheapest format is); if a value that fit before is now
+refused as infeasible, raise it to a feasible value.
+
 Gradient and `kl_div` searches can also score their formats in parallel processes, at most one
 *format shard* per searched format. Give every shard the same explicit `--batch_size` and its own
 checkpoint, then merge them into a new checkpoint. The merge run solves and exports like the
@@ -637,18 +654,23 @@ a KV-cache search, in a single `hf_ptq.py` process: not under `torchrun` or with
 
 Below 4 bits (IQ2 and similar GGML formats), the default search does no better than uniform
 quantization. The
-[Qwen3.6-35B-A3B](../../modelopt_recipes/models/Qwen/Qwen3.6-35B-A3B/auto_quantize/README.md)
-recipe uses this setup:
+[Qwen3.6-35B-A3B](../../modelopt_recipes/models/Qwen/Qwen3.6-35B-A3B/auto_quantize/README.md) and
+[Nemotron 3.5 Bolt](../../modelopt_recipes/models/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16/auto_quantize/README.md)
+recipes use this setup:
 
 - **Score KL in a low-bit context:** `auto_quantize_method: kl_div` with
   `method_options: {context_quant_level: lowest}`. Default scoring prices each layer with every
   other layer in BF16. At 2 bits, that rates early layers ~30× more sensitive than late ones and
   starves the late layers. A context scores every candidate with the other searched layers at their
-  lowest-bit format, or at the `k`-th from the lowest with `context_quant_level: k`. At NVFP4/FP8
-  budgets, context scoring did not beat the default gradient scoring in our tests.
+  lowest-bit format, or at the `k`-th from the lowest with `context_quant_level: k`. The Bolt
+  recipe uses `1` (IQ2_XXS), since its lowest candidate is IQ1_M. At NVFP4/FP8 budgets, context
+  scoring did not beat the default gradient scoring in our tests.
 - **Finalize with sequential GPTQ:** calibrate the IQ candidates with local GPTQ + imatrix and set
   `finalize_algorithm` to sequential GPTQ + imatrix. That gives ~20% lower KL than imatrix alone.
-- **Search the MoE experts only**, and keep the other layers at fixed formats.
+- **Search the MoE experts, and keep the other layers fixed**, as single-candidate search spaces
+  with `allow_no_quant: false` (the Bolt recipe holds them at its release's formats). On Nemotron
+  3.5 Bolt, also searching the non-expert layers in the same context measured 6–17% worse. Their
+  single-layer scores vary more than the gaps between their formats.
 - **Score the formats in parallel** with format shards, as above.
 
 ## Real Quant
