@@ -149,23 +149,29 @@ _SHARED_EXPERT_SIZE_FIELDS = (
 )
 
 
+def _hybrid_pattern(language_model) -> str | None:
+    """The hybrid layer pattern under either Megatron-Core attribute name, or None if not hybrid."""
+    return getattr(language_model, "hybrid_layer_pattern", None) or getattr(
+        language_model, "hybrid_override_pattern", None
+    )
+
+
 def _layer_group_size(hybrid_layer_pattern: str | None, num_hidden_layers: int) -> int:
     """Hybrid pattern positions per HF decoder layer, which depth pruning keeps together.
 
     Megatron-Bridge 0.8+ builds Qwen3.5 as a hybrid model whose HF layers each span a mixer and an
-    MLP position (2); other models map each position to its own HF layer (1).
+    MLP position (2); other models map each position to its own HF layer (1). Only pairs are
+    supported, since the HF layer fields are written for that layout.
     """
     num_positions = len((hybrid_layer_pattern or "").split("/")[0].replace("|", ""))
-    if num_positions and num_positions % num_hidden_layers == 0:
-        return num_positions // num_hidden_layers
-    return 1
+    return 2 if num_positions == 2 * num_hidden_layers else 1
 
 
 def _set_hf_num_layers(text_cfg, language_model, layer_group_size: int) -> None:
     """Set the pruned HF config's ``num_hidden_layers`` (and grouped Qwen3.5's ``layer_types``)."""
     text_cfg.num_hidden_layers = language_model.config.num_layers
     if layer_group_size > 1:  # read the HF layers off the pruned pattern
-        for field, value in qwen35_hf_layer_config(language_model.hybrid_layer_pattern).items():
+        for field, value in qwen35_hf_layer_config(_hybrid_pattern(language_model)).items():
             setattr(text_cfg, field, value)
 
 
@@ -566,7 +572,7 @@ def main(args: argparse.Namespace):
 
     src_text_cfg = getattr(bridge.hf_pretrained.config, "text_config", bridge.hf_pretrained.config)
     layer_group_size = _layer_group_size(
-        getattr(language_model, "hybrid_layer_pattern", None), src_text_cfg.num_hidden_layers
+        _hybrid_pattern(language_model), src_text_cfg.num_hidden_layers
     )
 
     pruning_config = {
