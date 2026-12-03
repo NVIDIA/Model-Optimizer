@@ -258,20 +258,23 @@ def allgather(obj: Any, group=None) -> list[Any]:
     if size(group) == 1:
         return [obj]
 
+    # NCCL gathers CUDA tensors; other backends (e.g. Gloo) CPU ones.
+    device = "cuda" if torch.distributed.get_backend(group) == "nccl" else "cpu"
+
     # serialize
-    tensor = _serialize(obj).cuda()
+    tensor = _serialize(obj).to(device)
 
     # gather the tensor size
-    tensor_size = torch.LongTensor([tensor.numel()]).cuda()
-    tensor_sizes = [torch.LongTensor([0]).cuda() for _ in range(size(group))]
+    tensor_size = torch.LongTensor([tensor.numel()]).to(device)
+    tensor_sizes = [torch.LongTensor([0]).to(device) for _ in range(size(group))]
     _allgather(tensor_sizes, tensor_size, group)
     tensor_sizes = [int(tensor_size.item()) for tensor_size in tensor_sizes]
     max_size = max(tensor_sizes)
 
     # gather the tensor
-    tensors = [torch.ByteTensor(size=(max_size,)).cuda() for _ in tensor_sizes]
+    tensors = [torch.ByteTensor(size=(max_size,)).to(device) for _ in tensor_sizes]
     if tensor_size != max_size:
-        padding = torch.ByteTensor(size=(max_size - tensor_size,)).cuda()
+        padding = torch.ByteTensor(size=(max_size - tensor_size,)).to(device)
         tensor = torch.cat((tensor, padding), dim=0)
     _allgather(tensors, tensor, group)
 

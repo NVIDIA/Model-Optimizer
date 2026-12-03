@@ -1286,7 +1286,10 @@ def test_unified_export_megatron_pp2_mtp_metadata_matches_shards(dist_workers_si
 
 
 def _test_export_pp2_mtp_no_duplicate_tensors(tmp_path, model_dir, rank, size):
-    """MCore builds an embedding on the MTP stage too; export must still write it exactly once."""
+    """MCore builds an embedding on the MTP stage too; export must still write it exactly once.
+
+    A quantizer on an MTP projection the rules don't export must not refuse the export either.
+    """
     config = transformers.AutoConfig.from_pretrained(model_dir)
 
     model = get_mcore_gpt_model(
@@ -1305,11 +1308,21 @@ def _test_export_pp2_mtp_no_duplicate_tensors(tmp_path, model_dir, rank, size):
         transformer_impl="modelopt",
         mtp_num_layers=1,
     ).cuda()
+    # Only the MTP eh_proj is quantized, in a format with no config, but Llama's rules don't export
+    # it, so it must not refuse the BF16 export. Every rank quantizes, as that runs collectives.
+    mtq.quantize(model, mtq.MXFP8_DEFAULT_CFG)
+    mtq.disable_quantizer(model, lambda name: "eh_proj.weight_quantizer" not in name)
+    mtq.enable_quantizer(model, "*eh_proj.weight_quantizer")
+    enabled = [
+        n for n, m in model.named_modules() if isinstance(m, TensorQuantizer) and m.is_enabled
+    ]
+    assert bool(enabled) == (rank == size - 1)  # the MTP lives on the last stage
 
     export_dir = tmp_path / "export_pp2_mtp_dedup"
     export_mcore_gpt_to_hf(model, model_dir, dtype=torch.bfloat16, export_dir=str(export_dir))
 
     if rank == 0:
+        assert not (export_dir / "hf_quant_config.json").exists()
         shard_of = {}
         duplicated = {}
         for shard in sorted(export_dir.glob("model-*.safetensors")):

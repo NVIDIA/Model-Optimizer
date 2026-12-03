@@ -42,7 +42,7 @@ from modelopt.torch.quantization.nn.modules.tensor_quantizer import (
 )
 from modelopt.torch.quantization.utils import representative_weight_quantizer, weight_attr_names
 from modelopt.torch.utils import import_plugin, warn_rank_0
-from modelopt.torch.utils.distributed import all_reduce, gather_state_dicts
+from modelopt.torch.utils.distributed import allgather, gather_state_dicts
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
     copy_non_model_files,
     load_multimodal_components,
@@ -1523,16 +1523,16 @@ class GPTModelExporter:
         The config's format is the writer's own first one. Also returns whether the writer's stage
         holds no quantized layer while another stage does. Refuses a pre_quant_scale on any rank.
         """
-
-        def local():
-            # Never raises, unlike format resolution (e.g. on a GGML layer that kept its scale).
-            has_pre_quant_scale = self._has_pre_quant_scale(self._export_roots(draft=False))
-            try:
-                formats, unpackable = self._local_quantization_formats()
-                error = ""
-            except Exception as e:  # an unsupported quantizer; raised everywhere, after the above
-                formats, unpackable, error = [], [], f"{type(e).__name__}: {e}"
-            return (
+        # Never raises, unlike format resolution (e.g. on a GGML layer that kept its scale).
+        has_pre_quant_scale = self._has_pre_quant_scale(self._export_roots(draft=False))
+        try:
+            formats, unpackable = self._local_quantization_formats()
+            error = ""
+        except Exception as e:  # an unsupported quantizer; raised everywhere, after the above
+            formats, unpackable, error = [], [], f"{type(e).__name__}: {e}"
+        # A tensor gather loaded with weights_only, on the CPU for a Gloo group.
+        per_rank = allgather(
+            (
                 formats[0] if formats else QUANTIZATION_NONE,
                 is_writer_rank,
                 sorted(set(formats)),
@@ -1540,9 +1540,7 @@ class GPTModelExporter:
                 error,
                 has_pre_quant_scale,
             )
-
-        # An object gather, so CPU / Gloo groups work too; peers' payloads load with weights_only.
-        per_rank = all_reduce("Megatron export preflight", local, combine=list)
+        )
         if any(r[5] for r in per_rank):
             raise NotImplementedError(_PRE_QUANT_SCALE_UNSUPPORTED)
         if errors := [r[4] for r in per_rank if r[4]]:
@@ -1559,7 +1557,8 @@ class GPTModelExporter:
     def _local_quantization_formats(self) -> tuple[list[str], list[str]]:
         """Return the formats of the weights this rank exports, in order, and what it can't pack."""
         # The modules _get_state_dict skips: drafts, a tied output layer, the MTP stage's embedding,
-        # and KDA's conv1d and mHC's mapping_proj, which are copied unquantized (or dropped).
+        # KDA's conv1d and mHC's mapping_proj, copied unquantized (or dropped), and an MTP eh_proj
+        # the rules don't export.
         roots = {id(module) for module in self._export_roots(draft=False)}
         skipped = set()
         if getattr(self.model, "share_embeddings_and_output_weights", False):
@@ -1583,6 +1582,11 @@ class GPTModelExporter:
                 if not any(weight_attr_names(module)) or (
                     ("kda" in self.rules and name.endswith("self_attention.conv1d"))
                     or name.endswith("hyper_connection.mapping_proj")
+                    or (
+                        child_name == "mtp"
+                        and name.endswith("eh_proj")
+                        and "mtp.eh_proj" not in self.rules
+                    )
                 ):
                     continue
                 layouts = self._weight_layouts(module)
