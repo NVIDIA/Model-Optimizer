@@ -2848,12 +2848,18 @@ def gptq(
             track_calib_forward_memory(),
         ):
             forward_loop(model)
+    except BaseException:
+        # Unreferenced after the forwards are restored, the Hessians would still live as long as
+        # the traceback; a successful pass keeps them for the update.
+        for handle in [*gptq_handles.values(), *expert_handles.values()]:
+            handle.free()
+        raise
     finally:
         for hook in hooks:
             hook.remove()
+        for handle in gptq_handles.values():
+            handle.cleanup()
 
-    for handle in gptq_handles.values():
-        handle.cleanup()
     for handle in [*gptq_handles.values(), *expert_handles.values()]:
         handle.sync_hessian_across_dp()
 
@@ -2908,11 +2914,10 @@ def gptq(
                     f"[{name}] GPTQ updated {updated} expert weights, {unreached} of them never "
                     "reached by calibration"
                 )
-    except BaseException:
-        # Free the Hessians of helpers a failed or skipped update left; free() is idempotent.
+    finally:
+        # Also frees the helpers a failed update leaves; free() is idempotent.
         for handle in helpers:
             handle.free()
-        raise
     del gptq_handles, expert_handles, helpers
 
     clear_cuda_cache()

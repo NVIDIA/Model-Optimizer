@@ -166,10 +166,8 @@ def update_expert_weights(work, block_size, perc_damp):
 
     def update(item, device):
         helper, weight = item
-        try:
-            helper.update_weights(block_size, perc_damp, weight, device=device)
-        finally:
-            helper.free()
+        helper.update_weights(block_size, perc_damp, weight, device=device)
+        helper.free()
 
     moved = {id(helper) for helper, _ in movable}
     for item in work:
