@@ -26,8 +26,8 @@ from ..module import SparseModule, SpDMRegistry
 
 
 class _MegatronParallelLinear(SparseModule):
-    def _get_shard_axis_dict(self, state_dict):
-        raise NotImplementedError
+    # The mask's TP shard axis: an attribute, not _get_shard_axis_dict, which quantization overrides.
+    _weight_mask_shard_axis: int
 
     def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
         # Ensure metadata has dp_cp_group to avoid None subscript errors
@@ -41,12 +41,13 @@ class _MegatronParallelLinear(SparseModule):
             if k == "_weight_mask"
         }
 
-        sharded_axis_dict = self._get_shard_axis_dict(sparse_state_dict)
-
         if sparse_state_dict:
             sharded_state_dict.update(
                 **make_sharded_tensors_for_checkpoint(
-                    sparse_state_dict, prefix, sharded_axis_dict, sharded_offsets
+                    sparse_state_dict,
+                    prefix,
+                    {"_weight_mask": self._weight_mask_shard_axis},
+                    sharded_offsets,
                 )
             )
 
@@ -57,16 +58,14 @@ class _MegatronParallelLinear(SparseModule):
     {ColumnParallelLinear: "megatron.core.tensor_parallel.layers.ColumnParallelLinear"}
 )
 class _MegatronColumnParallelLinear(_MegatronParallelLinear):
-    def _get_shard_axis_dict(self, state_dict):
-        return {"_weight_mask": 0}
+    _weight_mask_shard_axis = 0
 
 
 @SpDMRegistry.register(
     {RowParallelLinear: "megatron.core.tensor_parallel.layers.RowParallelLinear"}
 )
 class _MegatronRowParallelLinear(_MegatronParallelLinear):
-    def _get_shard_axis_dict(self, state_dict):
-        return {"_weight_mask": 1}
+    _weight_mask_shard_axis = 1
 
 
 @SpDMRegistry.register({megatron_mlp.MLP: "megatron.core.transformer.mlp.MLP"})
