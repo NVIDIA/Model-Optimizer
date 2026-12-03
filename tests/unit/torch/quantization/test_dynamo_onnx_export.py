@@ -384,6 +384,14 @@ def test_int8_fp16_bias_preserves_source_dtype(tmp_path):
             True,
             id="half-qdq-subnormal-output",
         ),
+        # A runtime range cannot be checked before capture and may underflow the Half scale.
+        pytest.param(
+            torch.float16, "Half", "fp32", 1.0, "runtime-output", True, id="half-qdq-runtime-output"
+        ),
+        # Float Q/DQ keeps a runtime scale in FP32 like eager.
+        pytest.param(
+            torch.float32, "Float", "fp32", 1.0, "runtime-output", False, id="runtime-output"
+        ),
         # FP16 weights must keep FP32 scales, so inputs above the range still clip at 1e-6.
         pytest.param(torch.float32, "Float", "fp16", 1e-6, None, False, id="fp16-weights"),
         pytest.param(torch.float16, "Float", "fp16", 1e-6, None, False, id="fp16-source-weights"),
@@ -404,13 +412,15 @@ def test_helper_int8_scale_underflow_matches_eager_or_rejects(
     elif after_calibration == "subnormal-output":
         model.output_quantizer.enable()
         model.output_quantizer.amax = 4e-6
+    elif after_calibration == "runtime-output":
+        model.output_quantizer.set_from_attribute_config({"enable": True, "type": "dynamic"})
     for quantizer in (model.input_quantizer, model.weight_quantizer, model.output_quantizer):
         quantizer.trt_high_precision_dtype = qdq_precision
 
     if rejected:
         # A zero or subnormal scale cannot reproduce eager on channels that carry nonzero values.
         request.getfixturevalue("fail_dynamo_capture")
-        with pytest.raises(ValueError, match="INT8 scale that underflows FP16"):
+        with pytest.raises(ValueError, match="underflow"):
             get_onnx_bytes_and_metadata(model, inputs, dynamo_export=True)
         return
 
@@ -702,15 +712,24 @@ def test_helper_exports_fp8_autoquant(tmp_path, opset):
     assert len(fp8_weights) == 2
 
 
+class _SqrtToFloat(nn.Module):
+    def forward(self, inputs):
+        return inputs.abs().sqrt().float()
+
+
 def test_helper_exports_fp16_int4_awq_at_opset23(tmp_path):
     inputs = (torch.randn(2, 256, dtype=torch.float16),)
     model = _quantize(
-        nn.Linear(256, 64, bias=False, dtype=torch.float16).eval(),
+        nn.Sequential(nn.Linear(256, 64, bias=False, dtype=torch.float16), _SqrtToFloat()).eval(),
         inputs,
         mtq.INT4_AWQ_CFG,
     )
 
     exported = _helper_export(model, inputs, 23, tmp_path)
+    # The cast from the FP16 Sqrt to the FP32 output must survive INT4 packing.
+    output = exported.graph.output[0].name
+    (cast,) = [node for node in exported.graph.node if output in node.output]
+    assert (cast.op_type, _attribute(cast, "to")) == ("Cast", onnx.TensorProto.FLOAT)
 
     dq = next(
         node

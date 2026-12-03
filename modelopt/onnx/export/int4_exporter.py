@@ -235,15 +235,19 @@ class INT4QuantExporter(ONNXQuantExporter):
     @staticmethod
     def post_process(onnx_model: onnx.ModelProto) -> onnx.ModelProto:
         """Post-processes the ONNX model for INT4 quantization."""
+        graph = onnx_model.graph
+        dynamo_nodes = [n for n in graph.node if n.name.startswith(_DYNAMO_INT4_NODE_PREFIX)]
+        if dynamo_nodes:
+            # Dynamo emits only the casts the model computes, so the TorchScript cleanups below
+            # would change its types.
+            for node in dynamo_nodes:
+                node.name = node.name.removeprefix(_DYNAMO_INT4_NODE_PREFIX)
+            return onnx_model
 
         def is_pre_quant_scale_node(node: onnx.NodeProto) -> bool:
             has_pqs_input = any(input for input in node.input if "_pre_quant_scale" in input)
             return node.op_type == "Mul" and has_pqs_input
 
-        graph = onnx_model.graph
-        is_dynamo_export = any(
-            node.name.startswith(_DYNAMO_INT4_NODE_PREFIX) for node in graph.node
-        )
         initializer_map = {initializer.name: initializer for initializer in graph.initializer}
         nodes_to_remove = []
 
@@ -266,10 +270,6 @@ class INT4QuantExporter(ONNXQuantExporter):
         for node in graph.node:
             if is_pre_quant_scale_node(node):
                 pqs_child_nodes = [n for n in graph.node if node.output[0] in n.input]
-                if is_dynamo_export and not (
-                    len(pqs_child_nodes) == 1 and pqs_child_nodes[0].op_type == "Cast"
-                ):
-                    continue
                 assert len(pqs_child_nodes) == 1, f"Expected exactly one child node for {node.name}"
                 cast_node = pqs_child_nodes[0]
                 assert cast_node.op_type == "Cast", f"Expected Cast node for {node.name}"
@@ -296,9 +296,5 @@ class INT4QuantExporter(ONNXQuantExporter):
                 )
             ):
                 cast_initializer_to_dtype(node, "Half", initializer_map)
-
-        for node in graph.node:
-            if node.name.startswith(_DYNAMO_INT4_NODE_PREFIX):
-                node.name = node.name.removeprefix(_DYNAMO_INT4_NODE_PREFIX)
 
         return onnx_model
