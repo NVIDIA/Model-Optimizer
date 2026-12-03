@@ -20,7 +20,6 @@ Changelog
 - The fused NVFP4 GPTQ update runs its kernel 2-3x faster, with the same results.
 - GPTQ retries a Hessian that does not factor at 10x and then 100x the damping before falling back to plain rounding, so weights whose Hessian a few outlier input channels dominate are still calibrated by GPTQ.
 - ``mtq.auto_quantize``'s weight search now runs on a model whose routed experts are sharded expert-parallel: each rank scores its own share of the calibration data, and every rank picks the same formats. In our tests those matched one process scoring the same batches, except where floating-point order tipped a near tie. On a model ``load_pretrained`` distributes over several ranks, replicated, FSDP2-sharded or expert-parallel, a search now refuses a format whose activation quantizers use a static bias, which calibration would load on each rank from its own data, or not at all, and, on an expert-parallel model, GPTQ candidates on the routed experts and a static scale of their inputs kept per token or in static blocks, whose shape routing changes; use a dynamic bias, and per-tensor or fixed-size dynamic-block scales for the experts' inputs.
-- Add experimental GPTQ-initialized Gumbel-Softmax refinement for the five native IQ formats, preserving native packed checkpoints and the paired GPTQ baseline.
 
 - FSDP2 weight access accepts opt-in ``rollback=True`` to isolate staged aliases and coordinate recoverable local failures; callers retain backups to restore any values already published.
 
@@ -152,6 +151,7 @@ Changelog
 - Add ``hessian_input_dtype`` to the GPTQ and ``local_hessian`` algorithm configs. ``bfloat16`` accumulates the float32 Hessian with a tensor-core GEMM on bfloat16 activations, several times faster and without a float32 copy of each batch; the default ``float32`` keeps the existing float32 GEMM.
 - GPTQ and imatrix calibration of ``iq1_s``, ``iq1_m``, ``iq2_xxs``, ``iq2_xs`` and ``iq2_s`` now keep each weight's chosen super-block scales and search importance, and leave the weight unrounded instead of overwriting it with its decoding. QAD from such a checkpoint starts from the calibrated codes and trains codes under those fixed scales.
 - ``hf_ptq.py`` calibrates Qwen3.8 (``qwen4_exp``) without running its QSA indexer's per-query Python loop when every visible key fits the indexer's token budget, with bit-identical results. On Qwen3.8-Flash-Next this saves about two hours of layerwise calibration.
+- Add experimental GPTQ-initialized Gumbel-Softmax refinement for the five native IQ formats. Call ``modelopt.torch.quantization.ggml.gsq.quantize_iq_gsq`` with an IQ GPTQ config, then activate a refinement budget, or the paired GPTQ baseline, on the returned result.
 
 *Quantization - QAT / QAD*
 
