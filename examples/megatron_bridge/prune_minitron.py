@@ -161,6 +161,14 @@ def _layer_group_size(hybrid_layer_pattern: str | None, num_hidden_layers: int) 
     return 1
 
 
+def _set_hf_num_layers(text_cfg, language_model, layer_group_size: int) -> None:
+    """Set the pruned HF config's ``num_hidden_layers`` (and grouped Qwen3.5's ``layer_types``)."""
+    text_cfg.num_hidden_layers = language_model.config.num_layers
+    if layer_group_size > 1:  # read the HF layers off the pruned pattern
+        for field, value in qwen35_hf_layer_config(language_model.hybrid_layer_pattern).items():
+            setattr(text_cfg, field, value)
+
+
 def _is_deepseek_style_moe(text_cfg) -> bool:
     """Whether the shared expert is sized as ``n_shared_experts * moe_intermediate_size``.
 
@@ -772,12 +780,7 @@ def main(args: argparse.Namespace):
             text_cfg.hybrid_override_pattern = "".join(
                 parse_main_layer_chars(getattr(unwrapped_model, hybrid_key), mcore_cfg.num_layers)
             )
-        text_cfg.num_hidden_layers = mcore_cfg.num_layers
-        # Grouped (Qwen3.5) hybrid: read the HF layers off the pruned pattern
-        if layer_group_size > 1:
-            hf_layer_config = qwen35_hf_layer_config(language_model.hybrid_layer_pattern)
-            for field, value in hf_layer_config.items():
-                setattr(text_cfg, field, value)
+        _set_hf_num_layers(text_cfg, language_model, layer_group_size)
         # Mark MTP as disabled on the HF text config written after pruning
         for field in _MTP_HF_CONFIG_FIELDS:
             if hasattr(text_cfg, field):

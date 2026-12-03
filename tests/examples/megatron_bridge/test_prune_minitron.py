@@ -16,6 +16,7 @@
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -228,8 +229,11 @@ def test_grouped_hybrid_hf_layers():
     assert script._layer_group_size("*E*E", num_hidden_layers=2) == 2  # Qwen3.5 without GDN left
     assert script._layer_group_size("M-M*E", num_hidden_layers=5) == 1  # Nemotron-H
     assert script._layer_group_size(None, num_hidden_layers=4) == 1  # GPT
-    # Depth pruning that drops every GatedDeltaNet pair leaves one full-attention HF layer
-    assert script.qwen35_hf_layer_config("*E|/") == {
-        "num_hidden_layers": 1,
-        "layer_types": ["full_attention"],
-    }
+    # Depth pruning that drops every GatedDeltaNet pair of GE*E leaves one full-attention HF layer
+    text_cfg = SimpleNamespace(
+        num_hidden_layers=2, layer_types=["linear_attention", "full_attention"]
+    )
+    pruned = SimpleNamespace(config=SimpleNamespace(num_layers=2), hybrid_layer_pattern="*E|/")
+    script._set_hf_num_layers(text_cfg, pruned, layer_group_size=2)
+    assert text_cfg.num_hidden_layers == 1
+    assert text_cfg.layer_types == ["full_attention"]
