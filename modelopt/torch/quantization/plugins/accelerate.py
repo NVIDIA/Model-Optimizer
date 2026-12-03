@@ -18,12 +18,11 @@ import inspect
 import os
 import warnings
 from contextlib import contextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import transformers
 from accelerate import init_empty_weights, load_checkpoint_and_dispatch
-from accelerate.hooks import AlignDevicesHook, SequentialHook
 from accelerate.utils import get_max_memory, infer_auto_device_map
 from accelerate.utils.dataclasses import CustomDtype
 from accelerate.utils.offload import PrefixedDataset
@@ -31,20 +30,12 @@ from accelerate.utils.offload import PrefixedDataset
 import modelopt.torch.quantization as mtq
 
 from ..nn import TensorQuantizer
+from ..utils.core_utils import _get_accelerate_offload_hook as _get_offload_hook
+
+if TYPE_CHECKING:
+    from accelerate.hooks import AlignDevicesHook
 
 __all__ = ["init_quantized_weights"]
-
-
-def _get_offload_hook(hook):
-    if isinstance(hook, AlignDevicesHook) and hook.offload and hook.weights_map is not None:
-        assert len(hook.weights_map) > 0
-        return hook
-    elif isinstance(hook, SequentialHook):
-        for h in hook.hooks:
-            align_hook = _get_offload_hook(h)
-            if align_hook is not None:
-                return align_hook
-    return None
 
 
 def _writeback_params_to_weights_map(module, align_hook):
@@ -209,6 +200,8 @@ def weight_access_and_writeback_context(module, writeback: bool = True):
         hook = _get_offload_hook(mod._hf_hook)
         if hook is None:
             continue
+        # The shared detector also serves export preflight; writeback still needs a backing map.
+        assert len(hook.weights_map) > 0
         # Only call pre_forward if weights need materializing; already-materialized
         # weights would be overwritten with stale CPU state_dict values.
         needs_materialize = any(p.device.type == "meta" for p in mod.parameters())

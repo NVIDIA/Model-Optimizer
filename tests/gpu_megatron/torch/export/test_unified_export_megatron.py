@@ -26,13 +26,14 @@ from unittest.mock import patch
 import pytest
 import torch
 import transformers
+from _test_utils.torch.distributed.utils import bounded_collectives
 from _test_utils.torch.export.unified_checkpoint import (
     assert_exported_checkpoint_matches,
     assert_per_expert_experts_complete,
     load_safetensors_dir,
 )
 from _test_utils.torch.megatron.models import get_mcore_gpt_model, get_mcore_hybrid_model
-from _test_utils.torch.megatron.utils import get_forward
+from _test_utils.torch.megatron.utils import get_forward, initialize_for_megatron
 from _test_utils.torch.transformers_models import (
     create_tiny_deepseek_v3_dir,
     create_tiny_glm5_next_dir,
@@ -420,6 +421,14 @@ def _test_sequential_experts_export_at_ep(model_dir, tmp_path, rank, size):
     export_mcore_gpt_to_hf(model, model_dir, dtype=torch.bfloat16, export_dir=str(export_dir))
     assert not stale.exists()
 
+    # Direct access to SequentialMLP experts stays rank-local: it needs no peer.
+    exporter = GPTModelExporter(model, model_dir)
+    if rank == 0:
+        with patch.object(
+            torch.distributed, "all_reduce", side_effect=AssertionError("waits for a peer")
+        ):
+            assert exporter.layer_state_dicts
+
     # Each rank's experts must land under their global ids, from whichever shard holds them.
     weight_map = json.loads((export_dir / "model.safetensors.index.json").read_text())["weight_map"]
     for layer_id, layer in enumerate(model.decoder.layers):
@@ -465,6 +474,232 @@ def _test_mla_export_keeps_hf_head_dim(model_dir, rank, size):
 def test_mla_export_keeps_hf_head_dim(dist_workers_size_1, tmp_path):
     model_dir = create_tiny_deepseek_v3_dir(tmp_path)
     dist_workers_size_1.run(partial(_test_mla_export_keeps_hf_head_dim, model_dir))
+
+
+def _get_tiny_llama_gpt(model_dir, **parallel_kwargs):
+    config = transformers.AutoConfig.from_pretrained(model_dir)
+    return get_mcore_gpt_model(
+        initialize_megatron=True,
+        num_layers=config.num_hidden_layers,
+        hidden_size=config.hidden_size,
+        num_attention_heads=config.num_attention_heads,
+        num_query_groups=config.num_key_value_heads,
+        ffn_hidden_size=config.intermediate_size,
+        max_sequence_length=config.max_position_embeddings,
+        vocab_size=config.vocab_size,
+        normalization="RMSNorm",
+        transformer_impl="modelopt",
+        **parallel_kwargs,
+    ).cuda()
+
+
+def _test_export_rejects_weight_only_awq(model_dir, tmp_path, rank, size):
+    model = _get_tiny_llama_gpt(model_dir, tensor_model_parallel_size=size)
+    model = mtq.quantize(model, mtq.INT4_AWQ_CFG, get_forward(model))
+    with pytest.raises(NotImplementedError, match="pre_quant_scale"):
+        export_mcore_gpt_to_hf(
+            model, model_dir, dtype=torch.bfloat16, export_dir=str(tmp_path / "export")
+        )
+
+    # Direct state access refuses before caching anything, so a retry refuses again.
+    exporter = GPTModelExporter(model, model_dir)
+    for _ in range(2):
+        with pytest.raises(NotImplementedError, match="pre_quant_scale"):
+            exporter.state_dict
+        with pytest.raises(NotImplementedError, match="pre_quant_scale"):
+            exporter.layer_state_dicts
+
+    # A draft-only export writes none of the base's scaled weights, so a BF16 draft passes. Only
+    # the check runs: the EAGLE draft export itself currently fails (EagleModule has no ``fc``).
+    model = mtsp.convert(
+        model, [("eagle", {"eagle_architecture_config": deepcopy(default_eagle_config)})]
+    )
+    exporter = GPTModelExporter(model, model_dir, export_extra_modules=True)
+    assert not exporter._has_pre_quant_scale(exporter._export_roots(draft=True))
+    assert exporter._has_pre_quant_scale(exporter._export_roots(draft=False))
+    # Its EAGLE rule book can't write the base, so base reads are refused.
+    with pytest.raises(ValueError, match="export_extra_modules"):
+        exporter.state_dict
+
+
+def test_export_rejects_weight_only_awq(dist_workers_size_1, tmp_path):
+    """W4A16 AWQ folds 1 / pre_quant_scale into weights that export would write without it."""
+    # INT4 AWQ quantizes in blocks of 128 input features.
+    model_dir = create_tiny_llama_dir(tmp_path, hidden_size=128, intermediate_size=256)
+    dist_workers_size_1.run(partial(_test_export_rejects_weight_only_awq, model_dir, tmp_path))
+
+
+def _test_export_pp2_rejects_pre_quant_scale_on_one_stage(model_dir, tmp_path, rank, size):
+    model = _get_tiny_llama_gpt(model_dir, pipeline_model_parallel_size=size)
+    # Weight-only calibration needs no PP forward; then an AWQ-style scale on stage 0 only.
+    model = mtq.quantize(model, {**mtq.INT4_AWQ_CFG, "algorithm": "max"})
+    if rank == 0:
+        fc1 = model.decoder.layers[0].mlp.linear_fc1
+        fc1.input_quantizer.pre_quant_scale = torch.ones(fc1.weight.shape[1], device="cuda")
+    export_dir = tmp_path / "export"
+    # A stage-local refusal would leave the other stage waiting in an export collective.
+    with (
+        bounded_collectives(seconds=60),
+        pytest.raises(NotImplementedError, match="pre_quant_scale"),
+    ):
+        export_mcore_gpt_to_hf(model, model_dir, dtype=torch.bfloat16, export_dir=str(export_dir))
+    assert not list(export_dir.glob("*.safetensors"))
+
+
+def test_export_pp2_rejects_pre_quant_scale_on_one_stage(dist_workers_size_2, tmp_path):
+    """Every pipeline stage refuses, including one that holds no pre_quant_scale itself."""
+    model_dir = create_tiny_llama_dir(tmp_path, hidden_size=128, intermediate_size=256)
+    dist_workers_size_2.run(
+        partial(_test_export_pp2_rejects_pre_quant_scale_on_one_stage, model_dir, tmp_path)
+    )
+
+
+_GGML_QFORMAT = GGML_FORMAT_NAMES[0]
+
+
+@pytest.mark.parametrize(
+    ("weight_cfg", "refused"),
+    [
+        pytest.param(
+            {"num_bits": (2, 1), "block_sizes": {-1: 16, "type": "dynamic", "scale_bits": (4, 3)}},
+            True,
+            id="fp4",
+        ),
+        pytest.param({"num_bits": (4, 3)}, False, id="fp8"),
+        pytest.param(
+            {
+                "num_bits": _GGML_QFORMAT,
+                "block_sizes": {-1: getattr(ggml, f"{_GGML_QFORMAT.upper()}_BLOCK_SIZE")},
+                "backend": "ggml",
+            },
+            True,
+            id="ggml",
+        ),
+    ],
+)
+def test_retained_pre_quant_scale_refused_where_format_reads_it(weight_cfg, refused):
+    """Resmoothing keeps a disabled scale, which FP4 resolution reads as AWQ and GGML refuses.
+
+    The check must answer rather than raise as the GGML format resolver does, so that the ranks
+    still agree before anyone raises.
+    """
+    linear = torch.nn.Linear(256, 2, bias=False)
+    linear.weight_quantizer = TensorQuantizer(QuantizerAttributeConfig(**weight_cfg))
+    linear.input_quantizer = TensorQuantizer()
+    linear.input_quantizer.disable()
+    linear.input_quantizer.pre_quant_scale = torch.ones(256)
+    linear.input_quantizer._enable_pre_quant_scale = False
+    exporter = object.__new__(GPTModelExporter)
+    assert exporter._drops_pre_quant_scale(linear) is refused
+
+
+def _test_direct_state_ignores_mtp_only_pre_quant_scale(model_dir, tmp_path, rank, size):
+    model = _get_tiny_llama_gpt(model_dir, tensor_model_parallel_size=size, mtp_num_layers=1)
+    model = mtq.quantize(model, {**mtq.INT4_AWQ_CFG, "algorithm": "max"}, get_forward(model))
+    mtp_linear = next(
+        m
+        for m in model.mtp.modules()
+        if isinstance(getattr(m, "input_quantizer", None), TensorQuantizer)
+        and getattr(m, "weight", None) is not None
+    )
+    mtp_linear.input_quantizer.pre_quant_scale = torch.ones(
+        mtp_linear.weight.shape[1], device="cuda"
+    )
+    # The lazy base build doesn't write the live MTP, so the scale doesn't block it ...
+    exporter = GPTModelExporter(model, model_dir)
+    layers = exporter.layer_state_dicts
+    assert layers
+    # A base exporter refuses the draft export (other rule book) and keeps its cache.
+    with pytest.raises(ValueError, match="export_extra_modules"):
+        exporter.extra_state_dict
+    assert exporter.layer_state_dicts is layers
+    # ... but save_pretrained exports the MTP too, so it refuses.
+    with pytest.raises(NotImplementedError, match="pre_quant_scale"):
+        export_mcore_gpt_to_hf(
+            model, model_dir, dtype=torch.bfloat16, export_dir=str(tmp_path / "export")
+        )
+
+
+def test_direct_state_ignores_mtp_only_pre_quant_scale(dist_workers_size_1, tmp_path):
+    model_dir = create_tiny_llama_dir(tmp_path, hidden_size=128, intermediate_size=256)
+    dist_workers_size_1.run(
+        partial(_test_direct_state_ignores_mtp_only_pre_quant_scale, model_dir, tmp_path)
+    )
+
+
+def _get_tiny_nemotron_h_grouped_ep(model_dir, size):
+    config = transformers.AutoConfig.from_pretrained(model_dir)
+    initialize_for_megatron(expert_model_parallel_size=size)
+    return get_mcore_hybrid_model(
+        expert_model_parallel_size=size,
+        num_layers=config.num_hidden_layers,
+        hybrid_layer_pattern=config.hybrid_override_pattern,
+        hidden_size=config.hidden_size,
+        num_attention_heads=config.num_attention_heads,
+        num_query_groups=config.num_key_value_heads,
+        ffn_hidden_size=config.intermediate_size,
+        max_sequence_length=config.max_position_embeddings,
+        vocab_size=config.vocab_size,
+        mamba_state_dim=config.ssm_state_size,
+        mamba_num_heads=config.mamba_num_heads,
+        mamba_head_dim=config.mamba_head_dim,
+        mamba_num_groups=config.n_groups,
+        num_moe_experts=config.n_routed_experts,
+        moe_ffn_hidden_size=config.moe_intermediate_size,
+        moe_shared_expert_intermediate_size=config.moe_shared_expert_intermediate_size,
+        moe_grouped_gemm=True,
+        normalization="RMSNorm",
+        transformer_impl="transformer_engine",
+    ).cuda()
+
+
+def _test_direct_state_ep2_rejects_pre_quant_scale_on_one_rank(model_dir, rank, size):
+    model = _get_tiny_nemotron_h_grouped_ep(model_dir, size)
+    model = mtq.quantize(model, {**mtq.FP8_DEFAULT_CFG, "algorithm": "max"})
+    if rank == 0:
+        experts = next(m for m in model.modules() if hasattr(m, "num_gemms"))
+        experts.input_quantizer.pre_quant_scale = torch.ones(1, device="cuda")
+    exporter = GPTModelExporter(model, model_dir)
+    # A rank-local refusal in the expert loop would leave the peer in the expert gather; make
+    # reaching that gather fail instead of hang.
+    with (
+        patch.object(
+            uem, "gather_state_dicts", side_effect=AssertionError("entered expert gather")
+        ),
+        pytest.raises(NotImplementedError, match="pre_quant_scale"),
+    ):
+        exporter.state_dict
+
+
+def test_direct_state_ep2_rejects_pre_quant_scale_on_one_rank(dist_workers_size_2, tmp_path):
+    """Direct state access agrees with its expert-parallel peers before the grouped-expert gather."""
+    model_dir = create_tiny_nemotron_h_dir(tmp_path)
+    dist_workers_size_2.run(
+        partial(_test_direct_state_ep2_rejects_pre_quant_scale_on_one_rank, model_dir)
+    )
+
+
+def _test_direct_state_ep2_one_rank_draft_read_keeps_base_cache(model_dir, rank, size):
+    model = _get_tiny_nemotron_h_grouped_ep(model_dir, size)
+    exporter = GPTModelExporter(model, model_dir)
+    layers = exporter.layer_state_dicts  # grouped experts: collective over the EP group
+    if rank == 0:
+        with pytest.raises(ValueError, match="export_extra_modules"):
+            exporter.extra_state_dict
+    # Both ranks still hold the base build, so neither re-enters the EP collectives.
+    with (
+        patch.object(torch.distributed, "all_reduce", side_effect=AssertionError("rebuilt")),
+        patch.object(uem, "gather_state_dicts", side_effect=AssertionError("rebuilt")),
+    ):
+        assert exporter.layer_state_dicts is layers
+
+
+def test_direct_state_ep2_one_rank_draft_read_keeps_base_cache(dist_workers_size_2, tmp_path):
+    """A rank-local read of the other export can't make one EP peer rebuild the base alone."""
+    model_dir = create_tiny_nemotron_h_dir(tmp_path)
+    dist_workers_size_2.run(
+        partial(_test_direct_state_ep2_one_rank_draft_read_keeps_base_cache, model_dir)
+    )
 
 
 @pytest.mark.parametrize("qformat", GGML_FORMAT_NAMES)
@@ -894,8 +1129,10 @@ def _test_qkv_slicing_gqa_tp2(tmp_path, rank, size):
         "num_key_value_heads": num_query_groups,
         "torch_dtype": "bfloat16",
     }
-    with open(tmp_path / "config.json", "w") as f:
-        json.dump(pretrained_config, f)
+    if rank == 0:
+        with open(tmp_path / "config.json", "w") as f:
+            json.dump(pretrained_config, f)
+    torch.distributed.barrier()
 
     export_dir = tmp_path / "export"
     export_mcore_gpt_to_hf(

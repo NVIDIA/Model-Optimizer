@@ -185,9 +185,13 @@ def test_a_sharded_model_is_refused_on_every_rank(tmp_path, cpu_dist_workers):
 def test_an_offloaded_model_is_refused_before_any_converter_runs(converter, monkeypatch, tmp_path):
     # A model with offload hooks; export_hf_checkpoint takes the offloaded export for it.
     monkeypatch.setattr(
-        "modelopt.torch.export.unified_export_hf.has_accelerate_offload", lambda model: True
+        "modelopt.torch.export.unified_export_hf.has_accelerate_offload",
+        lambda model, **kwargs: True,
     )
     model = _quantize(get_tiny_llama())
+    quantizers = {
+        name: owner for name, owner in model.named_modules() if isinstance(owner, TensorQuantizer)
+    }
 
     with pytest.raises(NotImplementedError, match="offloaded"):
         _export_transformers_checkpoint(model)
@@ -197,6 +201,7 @@ def test_an_offloaded_model_is_refused_before_any_converter_runs(converter, monk
     ):
         export_hf_checkpoint(model, export_dir=tmp_path)
 
+    assert all(model.get_submodule(name) is owner for name, owner in quantizers.items())
     converter.assert_not_called()
     assert not any(tmp_path.iterdir())
 
