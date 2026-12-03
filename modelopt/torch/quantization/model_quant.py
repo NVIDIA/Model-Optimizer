@@ -58,6 +58,7 @@ from .algorithms import (
     _group_name,
     _parallel_groups,
     _plan_signature,
+    _quantizes_weight,
     _refuse_layerwise_dirs,
     _rewrites_weights,
     _shaped_by_routed_tokens,
@@ -953,10 +954,7 @@ def _auto_quantize_kv_cache(
         # ranks routing sends tokens alone.
         for name in _expert_module_names(model) if ep_mesh is not None else ():
             for child, quantizer in model.get_submodule(name).named_modules():
-                if not isinstance(quantizer, TensorQuantizer) or any(
-                    part.endswith(("weight_quantizer", "weight_quantizers"))
-                    for part in child.split(".")
-                ):
+                if not isinstance(quantizer, TensorQuantizer) or _quantizes_weight(child):
                     continue
                 if (
                     quantizer.is_enabled
