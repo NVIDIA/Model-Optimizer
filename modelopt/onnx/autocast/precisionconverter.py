@@ -1332,6 +1332,7 @@ class PrecisionConverter:
         nodes_to_remove = []
         initializer_names = {init.name for init in self.model.graph.initializer}
         graph_outputs = {out.name: out for out in self.model.graph.output}
+        index = onnx_utils._TensorNodeIndex(self.model.graph)
 
         def _is_removable_fp_cast(cast_node):
             if cast_node.op_type != "Cast":
@@ -1356,7 +1357,7 @@ class PrecisionConverter:
             if cast_from_type != cast_to_type:
                 return True
 
-            input_producers = onnx_utils.get_producer_nodes(self.model, node.input[0])
+            input_producers = index.producers(node.input[0])
             # A same-type output Cast fed by a graph input, or by a Cast chain that will also be
             # removed, is the only remaining producer of the declared graph output name.
             return not input_producers or all(
@@ -1381,7 +1382,7 @@ class PrecisionConverter:
                     if _must_preserve_graph_output_cast(node, cast_from_type, cast_to_type):
                         continue
                     nodes_to_remove.append(node)
-                    onnx_utils._bypass_cast_node(self.model, node)
+                    onnx_utils._bypass_cast_node(self.model, node, index)
         logger.debug(f"Removing {len(nodes_to_remove)} pre-existing casts")
 
         for node in nodes_to_remove:
@@ -1518,13 +1519,11 @@ class PrecisionConverter:
 
     def _cleanup_no_consumer_nodes(self):
         network_outputs = {o.name for o in self.model.graph.output}
+        consumed = {name for node in self.model.graph.node for name in node.input}
         nodes_to_remove = [
             node
             for node in self.model.graph.node
-            if not any(
-                out in network_outputs or onnx_utils.get_consumer_nodes(self.model, out)
-                for out in node.output
-            )
+            if not any(out in network_outputs or out in consumed for out in node.output)
         ]
         for node in nodes_to_remove:
             # We only add Cast nodes, other nodes with no consumers originate from the original model
@@ -1554,7 +1553,8 @@ class PrecisionConverter:
                             == self.high_precision_type.onnx_type
                         ):
                             logger.debug(f"Removing pre-output double cast: {first_cast_node.name}")
-                            onnx_utils._bypass_cast_node(self.model, first_cast_node)
+                            index = onnx_utils._TensorNodeIndex(self.model.graph)
+                            onnx_utils._bypass_cast_node(self.model, first_cast_node, index)
                             self.model.graph.node.remove(first_cast_node)
 
     def _remove_redundant_casts(self):
