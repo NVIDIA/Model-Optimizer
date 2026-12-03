@@ -279,7 +279,7 @@ def _test_quantizers_pair_with_transformers_ones(source, expected, rank, size):
         found = [(name, match) for name in counterparts if (match := re.fullmatch(pattern, name))]
         assert found, pattern
         for name, match in found:
-            assert set(counterparts[name]) == {match.expand(piece) for piece in hf}, name
+            assert set(counterparts[name].hf) == {match.expand(piece) for piece in hf}, name
 
 
 def _projs(prefix, names, suffix="weight_quantizer"):

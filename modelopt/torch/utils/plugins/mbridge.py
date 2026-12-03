@@ -323,7 +323,7 @@ def weight_counterparts_from_bridge(
             # hyper-connection) names a synthetic key; its module stands for no transformers one.
             if not any(key.endswith(".__init_only__") for key in hf):
                 hf = tuple(dict.fromkeys(map(rename, hf)))
-                counterparts.append(WeightCounterpart(name, hf, expert))
+                counterparts.append(WeightCounterpart(name, hf, expert, global_name))
     return counterparts
 
 

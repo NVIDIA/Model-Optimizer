@@ -37,6 +37,7 @@ from .config import QuantizerCfgEntry, RawQuantizeQuantCfgType, normalize_quant_
 from .conversion import _normalize_fused_experts_quantizer_name
 
 __all__ = [
+    "QuantizerCounterpart",
     "WeightCounterpart",
     "quantizer_counterparts",
     "translate_quant_cfg_to_megatron",
@@ -62,14 +63,25 @@ class WeightCounterpart:
     ``megatron`` names the weight in the model being quantized (this rank's layers and experts),
     ``hf`` the transformers parameters with their global numbering (``...q_proj.weight``, or a fused
     one such as ``...experts.gate_up_proj``) and ``expert`` the global index of its expert, if any.
+    ``global_name`` names the weight with the global numbering too, as in the whole model; it is
+    ``megatron`` when not given.
     """
 
     megatron: str
     hf: tuple[str, ...]
     expert: int | None = None
+    global_name: str | None = None
 
 
-def quantizer_counterparts(weights: Iterable[WeightCounterpart]) -> dict[str, tuple[str, ...]]:
+@dataclass(frozen=True)
+class QuantizerCounterpart:
+    """A Megatron quantizer's name in the whole model and the transformers quantizers it stands for."""
+
+    global_name: str
+    hf: tuple[str, ...]
+
+
+def quantizer_counterparts(weights: Iterable[WeightCounterpart]) -> dict[str, QuantizerCounterpart]:
     """Pair the quantizers of the modules owning ``weights`` with the transformers ones they stand for.
 
     A module's ``weight`` pairs its weight, input and output quantizers. The weight of a grouped
@@ -77,33 +89,59 @@ def quantizer_counterparts(weights: Iterable[WeightCounterpart]) -> dict[str, tu
     module's input and output quantizers stand for those of all its experts. Megatron keeps an
     attention's KV-cache quantizers on its ``core_attention``, transformers on the module owning
     ``o_proj``; a GatedDeltaNet's state quantizers sit on the module owning its fused ``in_proj``.
+    The result is keyed by the quantizers' names in the model being quantized.
     """
     pairs: dict[str, dict[str, None]] = defaultdict(dict)
+    global_names: dict[str, str] = {}
+
+    def pair(quantizer: str, global_quantizer: str, hf: Iterable[str]) -> None:
+        pairs[quantizer].update(dict.fromkeys(hf))
+        global_names[quantizer] = global_quantizer
+
     for weight in weights:
-        grouped = _GROUPED_WEIGHT.search(weight.megatron)
-        if grouped:
-            module = weight.megatron[: grouped.start()]
-            weight_quantizer = f"{module}.weight_quantizer.{grouped[1]}"
-        elif weight.megatron.endswith(".weight"):
-            module = weight.megatron.removesuffix(".weight")
-            weight_quantizer = f"{module}.weight_quantizer"
-        else:
+        local = _module_and_weight_quantizer(weight.megatron)
+        if local is None:
             continue
-        pairs[weight_quantizer].update(dict.fromkeys(_hf_quantizers(weight, "weight_quantizer")))
+        module, weight_quantizer = local
+        global_module, global_weight_quantizer = (
+            _module_and_weight_quantizer(weight.global_name or weight.megatron) or local
+        )
+        pair(weight_quantizer, global_weight_quantizer, _hf_quantizers(weight, "weight_quantizer"))
         for suffix in ("input_quantizer", "output_quantizer"):
-            pairs[f"{module}.{suffix}"].update(dict.fromkeys(_hf_quantizers(weight, suffix)))
+            pair(f"{module}.{suffix}", f"{global_module}.{suffix}", _hf_quantizers(weight, suffix))
         owners = {hf.removesuffix(".weight").rpartition(".")[0] for hf in weight.hf}
         parent, _, child = module.rpartition(".")
+        global_parent = global_module.rpartition(".")[0]
         if len(owners) != 1:
             continue
         (owner,) = owners
         if child == "linear_proj" and parent.endswith("self_attention"):
             for suffix in _KV_SUFFIXES:
-                pairs[f"{parent}.core_attention.{suffix}"][f"{owner}.{suffix}"] = None
+                pair(
+                    f"{parent}.core_attention.{suffix}",
+                    f"{global_parent}.core_attention.{suffix}",
+                    [f"{owner}.{suffix}"],
+                )
         elif child == "in_proj" and len(weight.hf) > 1:
             for suffix in _GATED_DELTA_NET_SUFFIXES:
-                pairs[f"{parent}.{suffix}"][f"{owner}.{suffix}"] = None
-    return {name: tuple(hf) for name, hf in pairs.items() if hf}
+                pair(f"{parent}.{suffix}", f"{global_parent}.{suffix}", [f"{owner}.{suffix}"])
+    return {
+        name: QuantizerCounterpart(global_names[name], tuple(hf))
+        for name, hf in pairs.items()
+        if hf
+    }
+
+
+def _module_and_weight_quantizer(weight: str) -> tuple[str, str] | None:
+    """The module owning the Megatron weight named ``weight`` and that weight's quantizer."""
+    grouped = _GROUPED_WEIGHT.search(weight)
+    if grouped:
+        module = weight[: grouped.start()]
+        return module, f"{module}.weight_quantizer.{grouped[1]}"
+    if weight.endswith(".weight"):
+        module = weight.removesuffix(".weight")
+        return module, f"{module}.weight_quantizer"
+    return None
 
 
 def _hf_quantizers(weight: WeightCounterpart, suffix: str) -> list[str]:
@@ -126,7 +164,7 @@ def _hf_quantizers(weight: WeightCounterpart, suffix: str) -> list[str]:
 
 
 def unpaired_quantizers(
-    quantizer_names: Iterable[str], counterparts: Mapping[str, Sequence[str]]
+    quantizer_names: Iterable[str], counterparts: Mapping[str, QuantizerCounterpart]
 ) -> list[str]:
     """The quantizers ``counterparts`` misses, e.g. those of a module no transformers weight maps to.
 
@@ -193,17 +231,21 @@ def _describe(state: tuple[bool, Any] | None) -> str:
 def _check_pieces_alike(
     entries: Sequence[QuantizerCfgEntry],
     matchers: Sequence[Callable | None],
-    counterparts: Mapping[str, Sequence[str]],
+    counterparts: Mapping[str, QuantizerCounterpart],
 ) -> None:
     """Raise if the entries leave the transformers pieces of one Megatron quantizer in different states.
 
-    An entry that matches the Megatron name applies to every piece, so it can realign them.
+    An entry that matches the Megatron name in the whole model applies to every piece, so it can
+    realign them.
     """
     actions = [(entry["enable"], entry["cfg"]) for entry in entries]
     conflicts: dict[str, list[tuple[str, Sequence[str], list]]] = defaultdict(list)
-    for name, pieces in counterparts.items():
+    for name, counterpart in counterparts.items():
+        pieces = counterpart.hf
         if len(pieces) > 1:
-            states = [_resolve(actions, matchers, (piece, name)) for piece in pieces]
+            states = [
+                _resolve(actions, matchers, (piece, counterpart.global_name)) for piece in pieces
+            ]
             if not all(_alike(state, states[0]) for state in states[1:]):
                 conflicts[_INDEX.sub("*", name)].append((name, pieces, states))
     if not conflicts:
@@ -303,15 +345,19 @@ def _globs(selected: Sequence[str], universe: _Universe) -> list[str]:
 
 
 def translate_quant_cfg_to_megatron(
-    quant_cfg: RawQuantizeQuantCfgType, counterparts: Mapping[str, Sequence[str]]
+    quant_cfg: RawQuantizeQuantCfgType, counterparts: Mapping[str, QuantizerCounterpart]
 ) -> list[QuantizerCfgEntry]:
     """Translate a ``quant_cfg`` that names transformers modules to Megatron-Core quantizer names.
 
-    ``counterparts`` pairs each quantizer of the Megatron model with the transformers quantizers it
-    stands for (:func:`quantizer_counterparts`). Every original entry is kept in place. After it
-    come globs for the Megatron quantizers the entry selects through their transformers names but
-    not by its own glob, so entries that already match, such as Megatron-spelled ones and
-    ``parent_class`` ones, pass through unchanged. The globs select exactly those quantizers.
+    ``counterparts`` pairs each quantizer of the Megatron model with its name in the whole model and
+    the transformers quantizers it stands for (:func:`quantizer_counterparts`). An entry selects a
+    quantizer through either of those names, so layer and expert indices number the whole model's
+    layers and experts at any pipeline or expert parallelism. Every original entry is kept in place.
+    After it come globs for the Megatron quantizers the entry selects but not by its own glob, so
+    entries that already match, such as Megatron-spelled ones and ``parent_class`` ones, pass
+    through unchanged. The globs select exactly those quantizers. An entry whose own glob would
+    also reach quantizers through this rank's layer or expert indices (``*layers.0.*`` on a later
+    pipeline stage) is replaced by the globs for the quantizers it selects.
 
     A Megatron quantizer that stands for several transformers ones, e.g. ``linear_qkv``'s for
     ``q/k/v_proj`` or a grouped experts module's input quantizer for its experts', has a single
@@ -322,7 +368,8 @@ def translate_quant_cfg_to_megatron(
 
     Args:
         quant_cfg: The ``quant_cfg`` in any form :func:`normalize_quant_cfg_list` accepts.
-        counterparts: Each Megatron quantizer and the transformers quantizers it stands for.
+        counterparts: Each Megatron quantizer, its name in the whole model and the transformers
+            quantizers it stands for.
 
     Raises:
         ValueError: If the entries leave the pieces of one Megatron quantizer in different states.
@@ -334,14 +381,18 @@ def translate_quant_cfg_to_megatron(
 
     translated = []
     for entry, match in zip(entries, matchers):
-        translated.append(entry)
         if match is None:
+            translated.append(entry)
             continue
-        selected = [
-            name
-            for name, pieces in counterparts.items()
-            if not match(name) and any(match(piece) for piece in pieces)
-        ]
+        selected, astray = [], False
+        for name, counterpart in counterparts.items():
+            if match(counterpart.global_name) or any(map(match, counterpart.hf)):
+                selected.append(name)
+            elif match(name):
+                astray = True
+        if not astray:
+            translated.append(entry)
+            selected = [name for name in selected if not match(name)]
         translated.extend(
             entry.model_copy(update={"quantizer_name": glob}) for glob in _globs(selected, universe)
         )

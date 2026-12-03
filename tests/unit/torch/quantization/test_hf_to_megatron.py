@@ -37,22 +37,30 @@ LAYERS = (0, 1)
 EXPERTS = 3
 
 
-def _weights(rows, layers=LAYERS, offset=0):
+def _weights(rows, layers=LAYERS, offset=0, expert_offset=0):
     """The weights a model of ``rows`` has, as Megatron-Bridge pairs them with transformers ones.
 
     A row is a Megatron weight and its transformers parameters, with ``{l}`` for the layer and
-    ``{e}`` for the expert; this rank's layer ``l`` is transformers layer ``l + offset``.
+    ``{e}`` for the expert; this rank's layer ``l`` is the model's layer ``l + offset`` and its
+    expert ``e`` the model's expert ``e + expert_offset``.
     """
-    return [
-        WeightCounterpart(
-            megatron.format(l=layer, e=expert),
-            tuple(name.format(l=layer + offset, e=expert) for name in hf),
-            expert,
-        )
-        for megatron, hf in rows
-        for layer in (layers if "{l}" in megatron else [0])
-        for expert in (range(EXPERTS) if "{e}" in megatron else [None])
-    ]
+    weights = []
+    for megatron, hf in rows:
+        for layer in layers if "{l}" in megatron else [0]:
+            for expert in range(EXPERTS) if "{e}" in megatron else [None]:
+                model = {
+                    "l": layer + offset,
+                    "e": None if expert is None else expert + expert_offset,
+                }
+                weights.append(
+                    WeightCounterpart(
+                        megatron.format(l=layer, e=expert),
+                        tuple(name.format(**model) for name in hf),
+                        model["e"],
+                        megatron.format(**model),
+                    )
+                )
+    return weights
 
 
 def _pieces(template, pieces):
@@ -292,9 +300,10 @@ def test_globs_do_not_reach_quantizers_of_another_shape():
     assert _apply([_entry("*.mlp.up_proj.weight_quantizer")], counterparts, counterparts) == dense
 
 
-def test_translation_follows_the_pipeline_stage_layer_offset():
-    # This rank holds transformers layers 2 and 3 as its local layers 0 and 1.
-    counterparts = quantizer_counterparts(_weights(QWEN3_MOE, offset=2))
+def test_indices_number_the_layers_and_experts_of_the_whole_model():
+    # This rank holds the model's layers 2 and 3 as its local layers 0 and 1, and its experts 3 to 5
+    # as its local experts 0 to 2.
+    counterparts = quantizer_counterparts(_weights(QWEN3_MOE, offset=2, expert_offset=3))
     entries = [_entry("*layers.3.self_attn*weight_quantizer"), _entry("*layers.3.*input_quantizer")]
     inputs = LINEAR[1:2]
     assert _apply(entries, counterparts) == (
@@ -302,6 +311,20 @@ def test_translation_follows_the_pipeline_stage_layer_offset():
         | _names(PROJ, LINEAR[:1] + inputs, (1,))
         | _names(FC1, inputs, (1,))
         | _names(FC2, inputs, (1,))
+    )
+    # Layer 1 and expert 0 live on other ranks, so their local namesakes must stay untouched.
+    assert (
+        _apply([_entry("*layers.1.*weight_quantizer"), _entry("*experts.0.*")], counterparts)
+        == set()
+    )
+    # Megatron-Core names number them as the whole model does, too.
+    megatron_spelled = [
+        _entry("decoder.layers.2.*linear_proj.output_quantizer"),
+        _entry("*local_experts.4.linear_fc2*"),
+    ]
+    assert _apply(megatron_spelled, counterparts) == (
+        {"decoder.layers.0.self_attention.linear_proj.output_quantizer"}
+        | _names(FC2.replace("{e}", "1"), LINEAR)
     )
 
 
