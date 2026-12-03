@@ -1247,15 +1247,19 @@ class _DynamicMambaMixer(DynamicModule):
 
         self.cp = _MambaContextParallelProxy(self, self.cp)
 
+        # Newer MCore runs the training conv + scan in a submodule that keeps its own ``headdim``.
+        if hasattr(self, "split_conv1d_scan"):
+            DMRegistry.convert(self.split_conv1d_scan, mamba_head_dim=mamba_head_dim)
+
     @staticmethod
     def _get_dt_bias_A_log_D(mod: "_DynamicMambaMixer", data: torch.Tensor) -> torch.Tensor:  # noqa: N802
         """Return the sliced data based on mamba_num_heads's active_slice."""
         return get_sliced_tensor(mod, data, "mamba_num_heads")
 
-    def train(self, mode: bool = True):
-        """Resize MCore's decode cache to the active heads before MCore refreshes it on ``eval()``."""
+    def refresh_cache(self) -> None:
+        """Resize MCore's decode caches to the active heads before MCore refills them."""
         _resize_mamba_decode_cache(self)
-        return super().train(mode)
+        super().refresh_cache()
 
     def _get_decode_A_neg_exp(self) -> torch.Tensor:  # noqa: N802
         """Newer MCore's decode ``-exp(A_log)``, from the active heads on every call.
@@ -1266,32 +1270,65 @@ class _DynamicMambaMixer(DynamicModule):
         a_neg_exp = -torch.exp(self.A_log.float())
         return a_neg_exp.view(-1, 1, 1).expand(-1, self.headdim, self.d_state)
 
+    def _use_inference_param_caches(self) -> bool:
+        """Never read MCore 0.21's other inference caches (e.g. FP32 conv weights) either."""
+        return False
+
     def export(self) -> torch.nn.Module:
         """Export the dynamic module to a torch.nn.Module."""
         self.in_proj.export()
         self.out_proj.export()
         if self.rmsnorm:
             self.norm.export()
+        if hasattr(self, "split_conv1d_scan"):
+            self.split_conv1d_scan.export()
         mod = super().export()
         _resize_mamba_decode_cache(mod)
         return mod
 
 
 def _resize_mamba_decode_cache(mixer: torch.nn.Module) -> None:
-    """Resize newer MCore's decode cache when ModelOpt changes the active head count.
+    """Resize newer MCore's decode caches when ModelOpt changes the active head count.
 
-    ModelOpt slices ``A_log``, but MCore's ``_A_neg_exp_cache`` keeps its original shape. Allocate
-    matching storage, and mark it stale, also at the same shape (the heads may be reordered), so
-    MCore's ``refresh_cache()`` recomputes ``-exp(A_log)`` from the active heads before using it. A
-    dynamic mixer's decode doesn't read the cache (see ``_DynamicMambaMixer._get_decode_A_neg_exp``);
-    an exported one does.
+    ModelOpt slices ``A_log`` and the conv parameters, but MCore's caches keep their original shape.
+    Allocate matching storage, and mark it stale, also at the same shape (the heads may be
+    reordered), so MCore's ``refresh_cache()`` recomputes them from the active heads before using
+    them. A dynamic mixer's decode doesn't read the caches (see ``_DynamicMambaMixer``); an exported
+    one does.
     """
     cache = getattr(mixer, "_A_neg_exp_cache", None)
+    if cache is not None:
+        if cache.shape != mixer.A_log.shape:
+            mixer._A_neg_exp_cache = torch.empty_like(mixer.A_log, dtype=torch.float32)
+        mixer._A_neg_exp_cache_stale = True
+
+    # MCore 0.21+ keeps all FP32 inference caches in one ``MambaInferenceParamCache``.
+    cache = getattr(mixer, "_inference_cache", None)
     if cache is None:
         return
-    if cache.shape != mixer.A_log.shape:
-        mixer._A_neg_exp_cache = torch.empty_like(mixer.A_log, dtype=torch.float32)
-    mixer._A_neg_exp_cache_stale = True
+    sources = {
+        "A_neg_exp": mixer.A_log,
+        "conv_weight": mixer.conv1d_weight[:, 0],  # [conv_dim, 1, d_conv] -> [conv_dim, d_conv]
+        "conv_bias": mixer.conv1d_bias,
+        "dt_bias": mixer.dt_bias,
+    }
+    for name, src in sources.items():
+        buf = getattr(cache, name, None)
+        if buf is not None and buf.shape != src.shape:
+            setattr(cache, name, torch.empty(src.shape, dtype=torch.float32, device=src.device))
+    cache.stale = True
+
+
+class _DynamicMambaSplitConv1dScan(DynamicModule):
+    """MCore's fused conv1d + SSD scan of a Mamba mixer, with the mixer's dynamic head dim.
+
+    Will be registered to DMRegistry if Mamba is available.
+    """
+
+    def _setup(self, *, mamba_head_dim: TracedHp):
+        """Share the mixer's ``mamba_head_dim`` hparam."""
+        self._register_hparam("mamba_head_dim", mamba_head_dim)
+        self._register_dynamic_attribute("headdim", lambda mod, val: mod.mamba_head_dim)
 
 
 class _DynamicMambaLayer(DynamicModule):
@@ -1335,6 +1372,23 @@ if HAS_MAMBA:
     DMRegistry.register({MambaLayer: "megatron.core.ssm.mamba_layer.MambaLayer"})(
         _DynamicMambaLayer
     )
+
+    try:  # MCore 0.21+
+        from megatron.core.ssm.mamba_mixer import (
+            CudnnMambaSplitConv1dScan,
+            TritonMambaSplitConv1dScan,
+        )
+
+        DMRegistry.register(
+            {
+                CudnnMambaSplitConv1dScan: "megatron.core.ssm.mamba_mixer.CudnnMambaSplitConv1dScan",
+                TritonMambaSplitConv1dScan: (
+                    "megatron.core.ssm.mamba_mixer.TritonMambaSplitConv1dScan"
+                ),
+            }
+        )(_DynamicMambaSplitConv1dScan)
+    except ImportError:
+        pass
 
 
 # GPTModel / HybridModel DynamicModule ##############################################################

@@ -94,6 +94,7 @@ Changelog
 - ``export_mcore_gpt_to_hf`` and Megatron-Bridge's quantized export now refuse AWQ (including weight-only ``INT4_AWQ_CFG``) and SmoothQuant models instead of writing weights still scaled by the AWQ / SmoothQuant ``pre_quant_scale``. Quantize and export such models from Hugging Face with ``examples/hf_ptq/hf_ptq.py``, and re-export affected checkpoints.
 - Fix calibration with context parallelism failing on newer Megatron-Core with ``get_batch_on_this_cp_rank() missing 1 required positional argument: 'dynamic_cp'``.
 - Fix a sparse Megatron model quantized on top saving only the first tensor-parallel rank's weight masks in its checkpoint at tensor-parallel size > 1. Such checkpoints saved by earlier versions no longer load, even at their saved tensor-parallel size: re-save them from the original sparse model (restoring and re-saving one cannot recover the missing masks).
+- Fix Minitron pruning and NAS of Mamba and hybrid models such as Nemotron-H failing with Megatron-Core 0.21, and GatedDeltaNet state quantization refusing fla-core 0.6.
 
 *Misc*
 

@@ -76,7 +76,6 @@ def _test_mamba_search_space(rank, size):
         max_sequence_length=max_sequence_length,
         vocab_size=vocab_size,
         transformer_impl="transformer_engine",
-        bf16=False,
     ).cuda()
     mamba_num_heads = model.decoder.layers[0].mixer.nheads
 
@@ -164,7 +163,8 @@ def _assert_decode_uses_active_heads(model):
         mixer = layer.mixer
         conv_shape, ssm_shape = mixer.mamba_state_shapes_per_request()
         width = 2 * mixer.d_inner_local_tp + 2 * mixer.ngroups_local_tp * mixer.d_state
-        zxbcdt = torch.randn(1, 1, width + mixer.nheads_local_tp, device="cuda")
+        zxbcdt = torch.randn(1, 1, width + mixer.nheads_local_tp, device="cuda").bfloat16()
+        # FP32 conv states of bf16 params: MCore 0.21+ also reads its FP32 conv-weight cache.
         conv_state = torch.randn(1, *conv_shape, device="cuda")
         ssm_state = torch.randn(1, *ssm_shape, device="cuda")
         # The mixer's own decode (no_grad, eval: a cache or ModelOpt's override) against MCore's
