@@ -298,7 +298,9 @@ def test_weight_access_restores_owners_after_later_onload_failure(offload_mode):
 
 
 @pytest.mark.parametrize("offload_mode", ["cpu_offload", "disk_offload"])
-@pytest.mark.parametrize("failure_stage", ["body", "writeback", "cleanup", "partial_cleanup"])
+@pytest.mark.parametrize(
+    "failure_stage", ["body", "rebind", "writeback", "cleanup", "partial_cleanup"]
+)
 def test_weight_access_writeback_failure_preserves_backing_maps(
     offload_mode, failure_stage, tmp_path, monkeypatch
 ):
@@ -370,6 +372,10 @@ def test_weight_access_writeback_failure_preserves_backing_maps(
                 monkeypatch.setattr(
                     accelerate_hooks, "set_module_tensor_to_device", fail_before_last_tensor
                 )
+            if failure_stage == "rebind":
+                # CPU onload installs the backing buffer itself as the live buffer.
+                model[1].scale.data = torch.ones(8)
+                raise failure
             with torch.no_grad():
                 for index, owner in enumerate(model):
                     owner.weight = nn.Parameter(originals[f"{index}.weight"] + 1)

@@ -403,6 +403,9 @@ def weight_access_and_writeback_context(module, writeback: bool = True):
             entered.append((mod, hook, loads))
             if loads:
                 hook.pre_forward(mod)
+                # CPU onload can install a backing buffer itself; keep its view for rollback.
+                for tensor in mod.buffers(recurse=hook.place_submodules):
+                    originals.setdefault(id(tensor), (tensor, tensor.data))
             hook.offload = False
         ready = True
         yield
