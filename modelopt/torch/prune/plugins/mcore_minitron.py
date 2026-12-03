@@ -70,6 +70,10 @@ from modelopt.torch.nas.plugins.megatron import (
     _DynamicTransformerLayer,
 )
 from modelopt.torch.nas.plugins.megatron_model_stats import (
+    _HYBRID_ATTN,
+    _HYBRID_GDN,
+    _HYBRID_MLP,
+    _HYBRID_MOE,
     mcore_memory_footprint_mb,
     mcore_param_count,
     parse_main_layer_chars,
@@ -151,10 +155,36 @@ def _slice_per_layer_pattern(pattern: list | tuple | str, dropped_layers: set[in
 
     ``pattern`` is indexed by the original 1-indexed layer number (a list/tuple such as
     ``linear_attention_freq`` or a hybrid block-type string such as ``"M*M-"``). Entries whose
-    layer number is in ``dropped_layers`` are removed.
+    layer number is in ``dropped_layers`` are removed. Hybrid strings keep their ``|`` PP
+    boundaries and ``/...`` MTP suffix, which are not layers.
     """
-    kept = [p for i, p in enumerate(pattern) if (i + 1) not in dropped_layers]
-    return "".join(kept) if isinstance(pattern, str) else type(pattern)(kept)
+    if not isinstance(pattern, str):
+        return type(pattern)(p for i, p in enumerate(pattern) if (i + 1) not in dropped_layers)
+    main, sep, mtp = pattern.partition("/")
+    kept, layer_number = [], 0
+    for c in main:
+        if c != "|":
+            layer_number += 1
+            if layer_number in dropped_layers:
+                continue
+        kept.append(c)
+    return "".join(kept) + sep + mtp
+
+
+def _hybrid_layers_per_block(model: nn.Module) -> int:
+    """Number of hybrid pattern positions that make up one HF decoder layer (1 if not hybrid).
+
+    Megatron-Bridge builds GatedDeltaNet hybrids (Qwen3.5) as ``(G|*)(E|-)`` pairs: each HF layer is
+    a mixer position followed by its MLP position, so depth pruning must keep the pair together.
+    Other hybrids (e.g. Nemotron-H) map each pattern position to its own HF layer.
+    """
+    hybrid_key = _get_hybrid_pattern_key(model)
+    chars = parse_main_layer_chars(getattr(model, hybrid_key)) if hybrid_key else []
+    is_paired = len(chars) % 2 == 0 and all(
+        mixer in (_HYBRID_GDN, _HYBRID_ATTN) and mlp in (_HYBRID_MOE, _HYBRID_MLP)
+        for mixer, mlp in zip(chars[::2], chars[1::2])
+    )
+    return 2 if _HYBRID_GDN in chars and is_paired else 1
 
 
 def drop_mcore_language_model_layers(model: nn.Module, *, layers_to_drop: list[int]) -> None:
@@ -357,6 +387,14 @@ class MCoreMinitronSearcher(BaseSearcher):
                 f"Only {SUPPORTED_HPARAMS} are supported for pruning! Received: {export_config=}"
             )
 
+            if "num_layers" in export_config:
+                layers_per_block = _hybrid_layers_per_block(self.model)
+                if export_config["num_layers"] % layers_per_block:
+                    raise ValueError(
+                        f"num_layers must be a multiple of {layers_per_block} for this hybrid "
+                        "model (each HF layer spans a mixer and an MLP pattern position)."
+                    )
+
             # Only sort the parameters that are to be pruned
             # If a user only prunes depth, we should not sort width parameters
             self.hps_to_sort = set(export_config.keys())
@@ -426,6 +464,16 @@ class MCoreMinitronSearcher(BaseSearcher):
                 for layer, _ in sorted(self.layer_scores.items(), key=lambda x: x[1], reverse=True)
             ]
             assert sorted(self.sorted_layers) == list(range(1, self.model.config.num_layers + 1))
+            layers_per_block = _hybrid_layers_per_block(self.model)
+            if layers_per_block > 1:
+                # Rank whole HF layers by the summed score of their positions, so dropping the
+                # lowest-ranked positions never splits one.
+                blocks = [
+                    list(range(start, start + layers_per_block))
+                    for start in range(1, self.model.config.num_layers + 1, layers_per_block)
+                ]
+                blocks.sort(key=lambda b: sum(self.layer_scores[n] for n in b), reverse=True)
+                self.sorted_layers = [n for b in blocks for n in b]
         else:
             assert (
                 self.constraints.keys() == {"export_config"}
@@ -565,6 +613,13 @@ class MCoreMinitronSearcher(BaseSearcher):
                 k: v for d in all_pp_search_spaces for k, v in d.items()
             },
         )
+
+        # Depth choices must keep whole HF layers (see _hybrid_layers_per_block)
+        layers_per_block = _hybrid_layers_per_block(self.model)
+        if "num_layers" in hp_choices:
+            hp_choices["num_layers"] = [
+                n for n in hp_choices["num_layers"] if n % layers_per_block == 0
+            ]
 
         # 2. Perform grid-search over the search space to find subnets fitting all constraints
         constraints_cache_key = tuple((k, max_metrics[k]) for k in active_metric_keys)

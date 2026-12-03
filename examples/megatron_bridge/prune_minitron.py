@@ -81,6 +81,19 @@ from modelopt.torch.utils.vlm_dataset_utils import get_supported_vlm_datasets
 import modelopt.torch.nas.plugins.mbridge  # noqa: F401
 # isort: on
 
+try:  # Megatron-Bridge 0.8+ builds Qwen3.5 as a hybrid model
+    from megatron.bridge.models.qwen.modeling_qwen35.hybrid import qwen35_hf_layer_config
+except ImportError:
+
+    def qwen35_hf_layer_config(pattern: str) -> dict:
+        """HF layer fields of a Qwen3.5 hybrid pattern: one HF layer per (mixer, MLP) pair."""
+        mixers = pattern.split("/")[0].replace("|", "")[::2]
+        return {
+            "num_hidden_layers": len(mixers),
+            "layer_types": ["linear_attention" if c == "G" else "full_attention" for c in mixers],
+        }
+
+
 # Default calibration datasets when --calib_dataset_name is not set
 DEFAULT_TEXT_CALIB_DATASET = "nemotron-post-training-dataset-v2"
 DEFAULT_VLM_CALIB_DATASET = "nemotron_vlm_dataset_v2"
@@ -742,6 +755,12 @@ def main(args: argparse.Namespace):
                 parse_main_layer_chars(getattr(unwrapped_model, hybrid_key), mcore_cfg.num_layers)
             )
         text_cfg.num_hidden_layers = mcore_cfg.num_layers
+        # Qwen3.5 hybrid LM: each HF layer spans a GatedDeltaNet/attention and an MLP pattern
+        # position (depth pruning keeps the pairs), so read the HF layers off the pruned pattern.
+        lm_pattern = getattr(language_model, "hybrid_layer_pattern", None)
+        if lm_pattern and "G" in lm_pattern.split("/")[0]:
+            for field, value in qwen35_hf_layer_config(lm_pattern).items():
+                setattr(text_cfg, field, value)
         # Mark MTP as disabled on the HF text config written after pruning
         for field in _MTP_HF_CONFIG_FIELDS:
             if hasattr(text_cfg, field):

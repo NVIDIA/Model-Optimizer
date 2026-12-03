@@ -27,12 +27,13 @@ Layer conventions (validated against ``TELayerNormColumnParallelLinear`` and ``T
   bias (``assert add_bias_linear == False`` in ``SharedExpertMLP``).
 - Mamba layers: ``in_proj`` uses ``TELayerNormColumnParallelLinear`` (fused LN). The internal
   ``norm`` on ``d_inner`` is always RMSNorm regardless of the global ``normalization`` setting.
-- GDN (``G``) layers are not currently supported and raise an error.
+- GDN layers: ``in_proj`` fuses the input LN (or has a separate one, same count). Unlike Mamba's,
+  the internal ``out_norm`` on the value head dim follows ``normalization``.
 
 Hybrid pattern characters (from ``megatron.core.ssm.mamba_hybrid_layer_allocation.Symbols``):
   ``M`` = Mamba, ``*`` = Attention-only TransformerLayer, ``-`` = MLP-only TransformerLayer,
-  ``E`` = MoE-only TransformerLayer, ``G`` = GDN (unsupported), ``|`` = PP boundary (ignored),
-  ``/`` = MTP separator (everything from ``/`` onward is MTP and ignored).
+  ``E`` = MoE-only TransformerLayer, ``G`` = GatedDeltaNet-only TransformerLayer, ``|`` = PP
+  boundary (ignored), ``/`` = MTP separator (everything from ``/`` onward is MTP and ignored).
 """
 
 import io
@@ -247,8 +248,8 @@ def _gated_delta_net_layer_params(
 
     ``in_proj`` (TELayerNormColumnParallelLinear with fused input LN) projects to q, k, v, the output
     gate ``z``, and the per-value-head ``beta`` + ``alpha`` scalars; a depthwise ``conv1d`` (no bias)
-    runs over q/k/v; ``A_log`` + ``dt_bias`` are per value head; a gated RMSNorm over the value head
-    dim precedes ``out_proj``.
+    runs over q/k/v; ``A_log`` + ``dt_bias`` are per value head; a gated ``out_norm`` (built with the
+    configured ``normalization``) over the value head dim precedes ``out_proj``.
     """
     key_dim = linear_num_key_heads * linear_key_head_dim
     value_dim = linear_num_value_heads * linear_value_head_dim
@@ -264,8 +265,8 @@ def _gated_delta_net_layer_params(
     # Per-value-head scalars: A_log + dt_bias
     params += 2 * linear_num_value_heads
 
-    # Gated RMSNorm over the value head dim (always RMSNorm, 1 weight), then out_proj: value_dim -> hidden
-    params += linear_value_head_dim
+    # Gated out_norm over the value head dim, then out_proj: value_dim -> hidden
+    params += _norm_params(linear_value_head_dim, normalization)
     params += value_dim * hidden_size
 
     return params
@@ -315,7 +316,9 @@ def _mla_layer_params(
 # ---------------------------------------------------------------------------
 
 
-_ALLOWED_HYBRID_CHARS = {_HYBRID_MAMBA, _HYBRID_ATTN, _HYBRID_MLP, _HYBRID_MOE}
+_ALLOWED_HYBRID_CHARS = {_HYBRID_MAMBA, _HYBRID_ATTN, _HYBRID_MLP, _HYBRID_MOE, _HYBRID_GDN}
+# ``experimental_attention_variant`` values for GatedDeltaNet; Megatron-Core 0.21 renames the first.
+_GDN_VARIANTS = ("gated_delta_net", "gdn")
 
 
 def parse_main_layer_chars(hybrid_layer_pattern: str, num_layers: int | None = None) -> list[str]:
@@ -323,7 +326,7 @@ def parse_main_layer_chars(hybrid_layer_pattern: str, num_layers: int | None = N
 
     Strips the MTP suffix (``/...``) and PP boundaries (``|``), returning one char per layer.
     When ``num_layers`` is provided the result length must equal it exactly.
-    Raises ``ValueError`` for any character not in the supported set ``{M, *, -, E}``.
+    Raises ``ValueError`` for any character not in the supported set ``{M, *, -, E, G}``.
     """
     main = hybrid_layer_pattern.split("/")[0]
     chars = [c for c in main if c != "|"]
@@ -399,7 +402,7 @@ def mcore_param_count(
     # ``linear_attention_freq`` is either an int interval (every N-th layer is full attention) or an
     # explicit per-layer pattern (list; 1 = linear_attention / GatedDeltaNet, 0 = full_attention).
     linear_attention_freq: int | list[int] | None = _get("linear_attention_freq", None)
-    is_gdn = experimental_attention_variant == "gated_delta_net" and bool(linear_attention_freq)
+    is_gdn = experimental_attention_variant in _GDN_VARIANTS and bool(linear_attention_freq)
 
     def _is_linear_attention_layer(i: int) -> bool:
         """Whether layer ``i`` uses GatedDeltaNet linear attention (vs full attention)."""
@@ -410,9 +413,9 @@ def mcore_param_count(
     # Multi-Latent Attention (MLA), e.g. DeepSeek / Kimi: low-rank compressed q/kv projections.
     multi_latent_attention: bool = _get("multi_latent_attention", False)
 
-    def _attn_params(i: int) -> int:
-        """Params for the attention sublayer of layer ``i`` (GatedDeltaNet / MLA / standard)."""
-        if is_gdn and _is_linear_attention_layer(i):
+    def _attn_params(linear_attention: bool) -> int:
+        """GatedDeltaNet params if ``linear_attention``, else MLA / standard attention params."""
+        if linear_attention:
             return _gated_delta_net_layer_params(
                 hidden_size,
                 _get("linear_num_key_heads"),
@@ -471,7 +474,7 @@ def mcore_param_count(
             moe_pattern = [1 if (i % moe_layer_freq == 0) else 0 for i in range(num_layers)]
 
         for i in range(num_layers):
-            layer_t = layer_a = _attn_params(i)
+            layer_t = layer_a = _attn_params(is_gdn and _is_linear_attention_layer(i))
             if moe_pattern[i] and num_moe_experts:
                 assert moe_ffn_hidden_size is not None, (
                     "moe_ffn_hidden_size must be set for MoE layers"
@@ -509,7 +512,7 @@ def mcore_param_count(
         # ---- HybridModel: layer type is encoded in the pattern ----
         layer_chars = parse_main_layer_chars(hybrid_layer_pattern, num_layers)
 
-        for i, char in enumerate(layer_chars):
+        for char in layer_chars:
             if char == _HYBRID_MAMBA:
                 assert mamba_num_heads is not None, "mamba_num_heads must be set for Mamba layers"
                 assert mamba_head_dim is not None, "mamba_head_dim must be set for Mamba layers"
@@ -525,7 +528,9 @@ def mcore_param_count(
                 )
             elif char == _HYBRID_ATTN:
                 assert kv_channels is not None, "kv_channels must be set for attention layers"
-                t = a = _attn_params(i)
+                t = a = _attn_params(linear_attention=False)
+            elif char == _HYBRID_GDN:
+                t = a = _attn_params(linear_attention=True)
             elif char == _HYBRID_MLP:
                 assert ffn_hidden_size is not None, "ffn_hidden_size must be set for MLP layers"
                 t = a = _dense_mlp_params(
@@ -627,8 +632,8 @@ def mcore_memory_footprint_mb(
     * **kv_cache**: KV cache for all attention layers (2 tensors per layer at ``kv_cache_dtype_bytes``
       precision). This assumes full global attention; configs with sliding-window or local attention
       (e.g. some Nemotron variants) will have a smaller real KV cache — treat this as an upper bound.
-    * **mamba_state**: recurrent SSM sliding-window state stored for all Mamba layers during
-      generation (one buffer of size ``(d_inner + 2*ngroups*d_state) * d_conv`` per layer).
+    * **mamba_state**: recurrent state stored for all Mamba and GatedDeltaNet (``G``) layers during
+      generation (conv1d sliding window + SSM / delta-rule state per layer).
 
     Args:
         config: MCore ``TransformerConfig`` (or any object exposing the same attributes).
@@ -677,11 +682,12 @@ def mcore_memory_footprint_mb(
     # Count attention and Mamba layers from pattern
     if hybrid_layer_pattern is None:
         n_attn = num_layers
-        n_mamba = 0
+        n_mamba = n_gdn = 0
     else:
         chars = parse_main_layer_chars(hybrid_layer_pattern, num_layers)
         n_attn = chars.count(_HYBRID_ATTN)
         n_mamba = chars.count(_HYBRID_MAMBA)
+        n_gdn = chars.count(_HYBRID_GDN)
 
     # KV cache: 2 tensors (K, V) per attention layer
     # each tensor: [batch_size, sequence_length, num_query_groups, kv_channels]
@@ -710,6 +716,16 @@ def mcore_memory_footprint_mb(
         conv_state = batch_size * conv_dim * (d_conv - 1)
         ssm_state = batch_size * mamba_num_heads * mamba_head_dim * mamba_state_dim
         mamba_bytes = n_mamba * (conv_state + ssm_state) * dtype_bytes
+
+    # GatedDeltaNet state per layer (``GatedDeltaNet.mamba_state_shapes_per_request``):
+    #   conv1d window over q/k/v: [batch, 2*key_dim + value_dim, conv_kernel]
+    #   delta-rule state:         [batch, num_value_heads, key_head_dim, value_head_dim]
+    if n_gdn > 0:
+        nk, dk = _get("linear_num_key_heads"), _get("linear_key_head_dim")
+        nv, dv = _get("linear_num_value_heads"), _get("linear_value_head_dim")
+        conv_state = batch_size * (2 * nk * dk + nv * dv) * _get("linear_conv_kernel_dim", 4)
+        delta_state = batch_size * nv * dk * dv
+        mamba_bytes += n_gdn * (conv_state + delta_state) * dtype_bytes
 
     _mb = 1024**2
     params_mb = params_bytes / _mb
