@@ -638,7 +638,11 @@ def create_vlm_calibration_forward(full_model):
 def create_vlm_calibration_loop(full_model, calib_dataloader):
     """Create a calibration loop for VLM models that handles multimodal inputs.
 
-    It runs every batch through :func:`create_vlm_calibration_forward`.
+    It runs every batch through :func:`create_vlm_calibration_forward`. An expert-parallel model
+    calibrates through ``distributed_forward_loop`` instead, handed that forward and the experts'
+    ``ep_mesh``, as ``hf_ptq.py`` does: on transformers 5.16 and later, quantizer insertion drops
+    the experts' all-to-all forwards, which that loop re-installs before the first batch and this
+    one does not.
 
     Args:
         full_model: The full VLM model

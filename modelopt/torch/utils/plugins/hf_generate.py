@@ -89,6 +89,10 @@ def run_vlm_preview(
 ):
     """Run text-only and VL preview generation for VLM wrappers.
 
+    A VLM wrapper is a model whose ``PTQSpec`` sets ``vlm_wrapper``, which ``hf_ptq.py`` checks
+    before calling this. Its image preview passes the model only some of the processor's outputs:
+    see :func:`run_vl_preview_generation`.
+
     Args:
         full_model: The full VL model
         tokenizer: The tokenizer
@@ -192,6 +196,11 @@ def run_vl_preview_generation(
     images_dir=None,
 ):
     """Run preview generation for VL models using sample images.
+
+    It serves the VLM wrappers of :func:`run_vlm_preview`. A model with a ``chat()`` method gets the
+    image processor's features. Any other model gets ``generate()`` with only the processor's
+    ``pixel_values``, ``input_ids`` and ``attention_mask``, so a model whose vision forward needs
+    more, such as Qwen-VL's ``image_grid_thw``, is not supported.
 
     Args:
         model: The VL model
