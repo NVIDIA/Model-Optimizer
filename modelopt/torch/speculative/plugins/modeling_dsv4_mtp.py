@@ -43,7 +43,7 @@ from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
 )
 
 from ..mtp.adapter import NativeMTPAdapter, NativeMTPCheckpointError, register_native_mtp_adapter
-from .dflash_flex_attention import _tiles, build_draft_block_mask
+from .dflash_flex_attention import _tiles, build_draft_block_mask, is_block_mask
 from .modeling_fakebase import FakeBaseConfig, FakeBaseModel
 from .modeling_mtp import MTPModule, MTPModuleOutput, create_mtp_model
 
@@ -103,6 +103,10 @@ class DeepSeekV4MTPModule(MTPModule):
         del gate.e_score_correction_bias
         gate.register_parameter("e_score_correction_bias", nn.Parameter(bias, requires_grad=False))
 
+    def _fp32_control_modules(self):
+        # The sink is owned directly by attention. Its child projections and norms stay BF16.
+        return [self.decoder.self_attn, self.decoder.attn_hc, self.decoder.ffn_hc, self.hc_head]
+
     @contextmanager
     def fsdp2_context(self):
         """Keep native controls in FP32 while FSDP2 gathers large projections in BF16."""
@@ -111,10 +115,9 @@ class DeepSeekV4MTPModule(MTPModule):
         def wrap(module, **kwargs):
             if module is self:
                 policy = kwargs.get("mp_policy", fsdp.MixedPrecisionPolicy())
-                attention = self.decoder.self_attn
-                fully_shard(list(attention.children()), **kwargs)
+                fully_shard(list(self.decoder.self_attn.children()), **kwargs)
                 fully_shard(
-                    [attention, self.decoder.attn_hc, self.decoder.ffn_hc, self.hc_head],
+                    self._fp32_control_modules(),
                     **{
                         **kwargs,
                         "mp_policy": replace(
@@ -129,6 +132,13 @@ class DeepSeekV4MTPModule(MTPModule):
                         "mp_policy": replace(policy, param_dtype=torch.float32),
                     },
                 )
+            elif (
+                isinstance(module, nn.Module)
+                and not isinstance(self, fsdp.FSDPModule)
+                and self in module.modules()
+            ):
+                # A root-only caller still needs the native precision groups before wrapping the root.
+                wrap(self, **kwargs)
             return fully_shard(module, **kwargs)
 
         with replace_function(fsdp, "fully_shard", wrap, "_modelopt_mtp_fully_shard"):
@@ -188,9 +198,40 @@ class DeepSeekV4MTPModule(MTPModule):
             self.norm(self.hc_head(raw)), raw, past_key_values if use_cache else None
         )
 
+    def build_block_mask(self, mask_mod, batch, length, kv_length, device):
+        """Intersect EAGLE's padding or TTT predicate with the native sliding window."""
+        window = self.config.sliding_window
+
+        def allowed(b, h, q, kv):
+            distance = q - kv % length
+            return (
+                (q < length)
+                & (kv < kv_length)
+                & (distance >= 0)
+                & (distance < window)
+                & mask_mod(b, h, q, kv)
+            )
+
+        return build_draft_block_mask(
+            allowed, batch, length, kv_length, device, {self.config.head_dim}
+        )
+
     def _prepare_attention_mask(self, tokens, attention_mask, cached, backend):
+        if is_block_mask(attention_mask):
+            return attention_mask
         length = tokens.shape[1]
         kv_length = cached + length
+        if backend == "flex_attention":
+            # Direct module callers may supply an additive mask instead of EAGLE's BlockMask.
+            def allowed(b, h, q, kv):
+                if attention_mask is None:
+                    return q >= 0
+                return (
+                    attention_mask[b, 0, q.clamp(max=length - 1), kv.clamp(max=kv_length - 1)] == 0
+                )
+
+            batch = attention_mask.shape[0] if attention_mask is not None else 1
+            return self.build_block_mask(allowed, batch, length, kv_length, tokens.device)
         query_pos = torch.arange(length, device=tokens.device)[:, None]
         key_pos = torch.arange(kv_length, device=tokens.device)[None, :] % length
         local = (query_pos >= key_pos) & (query_pos - key_pos < self.config.sliding_window)
@@ -199,21 +240,7 @@ class DeepSeekV4MTPModule(MTPModule):
             if attention_mask is None
             else attention_mask
         )
-        mask = mask.masked_fill(~local, torch.finfo(tokens.dtype).min)
-        if backend != "flex_attention":
-            return mask
-
-        def allowed(batch, head, q, kv):
-            # Flex evaluates whole tiles, including indices beyond an unaligned sequence end.
-            return (
-                (q < length)
-                & (kv < kv_length)
-                & (mask[batch, 0, q.clamp(max=length - 1), kv.clamp(max=kv_length - 1)] == 0)
-            )
-
-        return build_draft_block_mask(
-            allowed, mask.shape[0], length, kv_length, tokens.device, {self.config.head_dim}
-        )
+        return mask.masked_fill(~local, torch.finfo(tokens.dtype).min)
 
 
 @register_native_mtp_adapter
@@ -255,28 +282,30 @@ class DeepSeekV4MTPAdapter(NativeMTPAdapter):
         config, base_layers = cls._native_config(model_path)
         with torch.device("meta"):
             mtp = DeepSeekV4MTPModule(config).to(dtype=dtype)
+            for module in mtp._fp32_control_modules():
+                for parameter in module.parameters(recurse=False):
+                    parameter.data = parameter.data.float()
+            gate = mtp.decoder.mlp.gate
+            gate.e_score_correction_bias.data = gate.e_score_correction_bias.data.float()
             base = cls._create_base(config, base_layers, dtype) if with_base else None
 
         weight_map = indexed_weight_map(model_path)
         with ExitStack() as stack, torch.no_grad():
             targets = cls._load_targets(mtp, base, weight_map)
             sources = cls._checkpoint_tensors(model_path, weight_map, targets, stack)
-            # Native FP32 controls must not lose precision before loading or meta sharding.
-            for native_name, parameter_name in _DIRECT_STATE_KEYS.items():
-                if sources["mtp.0." + native_name][0].get_dtype() == "F32":
-                    parameter = mtp.get_parameter(parameter_name)
-                    parameter.data = parameter.data.float()
             if device.type != "meta":
                 mtp.to_empty(device=device)
                 if base is not None:
                     base.to_empty(device=device)
                 # Rebuild destination views after replacing the meta parameters.
                 for key, target in cls._load_targets(mtp, base, weight_map).items():
-                    cls._load_weight(target, *sources[key])
-                if base is not None and config.tie_word_embeddings:
-                    if not torch.equal(base.embed_tokens.weight, base.lm_head.weight):
-                        raise NativeMTPCheckpointError("Tied embedding and head weights disagree")
-                    base.lm_head.weight = base.embed_tokens.weight
+                    cls._load_weight(key, target, *sources[key])
+            if base is not None and config.tie_word_embeddings:
+                if device.type != "meta" and not torch.equal(
+                    base.embed_tokens.weight, base.lm_head.weight
+                ):
+                    raise NativeMTPCheckpointError("Tied embedding and head weights disagree")
+                base.lm_head.weight = base.embed_tokens.weight
 
         # Non-persistent RoPE must be real even on meta-only FSDP ranks.
         mtp._maybe_init_rope("cpu" if device.type == "meta" else device)
@@ -398,6 +427,9 @@ class DeepSeekV4MTPAdapter(NativeMTPAdapter):
         for key, target in targets.items():
             source = tensor_slice(key)
             shape, fmt = source.get_shape(), source.get_dtype()
+            quantized = fmt in ("I8", "U8", "F8_E4M3")
+            if quantized and (not key.endswith(".weight") or len(shape) != 2):
+                raise NativeMTPCheckpointError(f"Expected a quantized matrix at {key}")
             if fmt in ("I8", "U8"):
                 shape[-1] *= 2
             if tuple(shape) != tuple(target.shape) or fmt not in (
@@ -412,9 +444,7 @@ class DeepSeekV4MTPAdapter(NativeMTPAdapter):
                     f"Unsupported tensor {key}: {fmt} {shape}, expected {tuple(target.shape)}"
                 )
             scale = None
-            if fmt in ("I8", "U8", "F8_E4M3"):
-                if not key.endswith(".weight") or len(shape) != 2:
-                    raise NativeMTPCheckpointError(f"Expected a quantized matrix at {key}")
+            if quantized:
                 scale_key = key.removesuffix(".weight") + ".scale"
                 scale = tensor_slice(scale_key)
                 expected.add(scale_key)
@@ -426,7 +456,7 @@ class DeepSeekV4MTPAdapter(NativeMTPAdapter):
                 if (
                     (fmt != "F8_E4M3" and shape[1] % 32)
                     or scale.get_shape() != scale_shape
-                    or scale.get_dtype() not in ("U8", "F8_E8M0")
+                    or scale.get_dtype() not in ("I8", "U8", "F8_E8M0")
                 ):
                     raise NativeMTPCheckpointError(f"Invalid native block scales for {key}")
             sources[key] = source, scale
@@ -436,16 +466,18 @@ class DeepSeekV4MTPAdapter(NativeMTPAdapter):
         return sources
 
     @staticmethod
-    def _load_weight(target, source, scale):
+    def _load_weight(key, target, source, scale):
         """Load one tensor or expert, using ModelOpt to dequantize native weights."""
         weight = source[:]
         if scale is not None:
             weight = weight.to(target.device)
-            scale = scale[:].to(target.device).contiguous()
+            scale = scale[:].contiguous().view(torch.uint8)
             if weight.dtype == torch.float8_e4m3fn:
                 weight = dequantize_fp8_ue8m0_to_bf16(weight, scale)
             else:
+                if (scale == 255).any():
+                    raise NativeMTPCheckpointError(f"Reserved MXFP4 scale code for {key}")
                 weight = MXFP4QTensor(
                     target.shape, target.dtype, weight.contiguous().view(torch.uint8)
-                ).dequantize(scale=scale.view(torch.uint8), block_sizes={-1: 32})
+                ).dequantize(scale=scale.to(target.device), block_sizes={-1: 32})
         target.copy_(weight)
