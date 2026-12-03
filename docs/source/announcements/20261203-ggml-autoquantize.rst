@@ -4,10 +4,10 @@ Sub-4-Bit AutoQuantize with GGML Formats: Matching a QAD Release Without Trainin
 #################################################################################
 
 :Author: Model Optimizer Team
-:Date: November 19, 2026
+:Date: December 3, 2026
 :Tags: autoquantize, quantization, ggml, mixed-precision, gptq
 
-GGML's IQ formats store an MoE expert weight in 1.75 to 2.56 bits, and the experts hold most of an
+GGML's IQ1_M to IQ2_S formats store a weight in 1.75 to 2.56 bits, and the experts hold most of an
 MoE's bytes. That makes them the place to spend a tight budget. A uniform assignment gives every
 expert the same format, but some layers need more bits than others. AutoQuantize picks a format per
 layer under a size budget, but below 4 bits its default search did no better than uniform IQ2. We
@@ -28,14 +28,14 @@ Highlights
   within one standard error. It scores AA-LCR 60.1, GPQA 79.0 and SciCode 41.9, against the
   release's 59.3, 76.0 and 40.2.
 * **26% lower KL than uniform IQ2_XXS** at the same size, and 7.8 ± 1.4 points more on AA-LCR.
-* **Scoring in a low-bit context matters most.** The default search scores each layer with the
-  others in BF16. At the same budget its model has 94% higher KL and is 14 points lower on AA-LCR,
-  5 on GPQA and 6 on SciCode.
+* **Scoring in a low-bit context matters most.** The default KL search scores each layer with the
+  other experts in BF16. At the same budget its model has 94% higher KL and is 14 points lower on
+  AA-LCR, 5 on GPQA and 6 on SciCode.
 * **GPTQ matters next.** Rounding the same format assignment with imatrix alone, without GPTQ,
   raises KL 17% and costs 3.8 ± 1.5 points on AA-LCR.
 * **Lowest KL on Qwen3.6-35B-A3B too, by a smaller margin.** At 2.75 effective bits, the recipe's
-  held-out KL is 0.100, against 0.105 for the default search and about 0.106 for uniform IQ2. These
-  margins are within one standard error.
+  held-out KL is 0.100, against 0.105 for the default gradient search and about 0.106 for uniform
+  IQ2. These margins are within one standard error.
 * **One command, two runs.** The same ``hf_ptq.py --recipe`` command searches, then finalizes and
   exports. Recipes are available for Nemotron 3.5 Bolt and Qwen3.6-35B-A3B.
 
@@ -70,12 +70,12 @@ counts weight bits.
 
 AutoQuantize scores how much each candidate format hurts each layer, then solves for the
 lowest-scoring assignment under the budget (see :doc:`20260824-autoquantize`).
-By default a layer is scored with every other layer in BF16. At NVFP4 and FP8 budgets that works,
-because one layer's error stays small next to the others'. At 2 bits it does not. On Bolt, each
-routed-expert group's IQ1_M error looks small on its own, so the default search put every routed
-expert at IQ1_M and spent the bytes on the shared experts, at 14-16 bits. The routed experts'
-errors compounded, and the model came out worse than uniform IQ2_XXS at the same size: held-out
-KL 0.146 against 0.103.
+By default a layer is scored with every other searched layer in BF16. At NVFP4 and FP8 budgets that
+works, because one layer's error stays small next to the others'. At 2 bits it does not. On Bolt,
+each routed-expert group's IQ1_M error looks small on its own, so the default KL search put every
+routed expert at IQ1_M and spent the bytes on the shared experts, at 14-16 bits. The routed
+experts' errors compounded, and the model came out worse than uniform IQ2_XXS at the same size:
+held-out KL 0.146 against 0.103.
 
 What the Recipes Change
 ***********************
@@ -235,7 +235,7 @@ recipe at 22.4 GB; a negative eval delta means lower accuracy than the recipe.
      - AA-LCR
      - GPQA
      - SciCode
-   * - Default search: other layers in BF16 while scoring, threshold search :sup:`a`
+   * - Default KL search: other experts in BF16 while scoring, threshold search :sup:`a`
      - +94%
      - −13.8 ± 2.0
      - −4.8 ± 0.9
@@ -274,8 +274,9 @@ recipe at 22.4 GB; a negative eval delta means lower accuracy than the recipe.
 :sup:`a` The threshold search left budget unused, so this model is 22.2 GB.
 
 * **Context.** The best scoring context is the model that ships: 2-bit experts with the other
-  layers at their final formats. Erring toward BF16 for the non-expert layers costs little; scoring
-  them at 2 bits, below their final formats, costs 23% in KL and 5.6 AA-LCR points. Scoring with
+  layers at their final formats. Erring toward BF16 for the non-expert layers costs little KL
+  (1.8%), though 2.9 AA-LCR points; scoring them at 2 bits, below their final formats, costs 23% in
+  KL and 5.6 AA-LCR points. Scoring with
   the other experts in BF16 is the costliest choice, even with the linear program.
 * **Calibration.** Without GPTQ, the same assignment loses about as much KL as going from 2.0625 to
   2.25 bits (22.4 to 24.0 GB) gains.
@@ -314,7 +315,8 @@ Try It
 ******
 
 Run the command once to search, then run it again to finalize and export. Both runs share the
-``--auto_quantize_checkpoint`` file:
+``--auto_quantize_checkpoint`` file. Give each new search a new path: a run that finds the file
+reuses its scores and goes straight to finalizing.
 
 .. code-block:: bash
 
@@ -322,23 +324,39 @@ Run the command once to search, then run it again to finalize and export. Both r
        --pyt_ckpt_path nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 \
        --trust_remote_code \
        --recipe models/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16/auto_quantize/iq1_iq2_gptq_nvfp4_fp8_experts_at_2p0625bits \
+       --calib_size 512 \
+       --kv_cache_qformat none \
        --auto_quantize_checkpoint <search.pth> \
        --export_path <output-path>
 
-For Qwen3.6-35B-A3B, use ``--pyt_ckpt_path Qwen/Qwen3.6-35B-A3B`` and
+``--calib_size 512`` matches the results' sample count; the default is 1024. The results
+calibrated on Nemotron post-training data, while ``hf_ptq.py`` without ``--dataset`` uses a mix of
+cnn_dailymail and Nemotron post-training data. The recipe sets no KV-cache format, so without
+``--kv_cache_qformat none`` the finalizing run also quantizes the KV cache to FP8, which the
+results above do not. For Qwen3.6-35B-A3B, use ``--pyt_ckpt_path Qwen/Qwen3.6-35B-A3B`` and
 ``--recipe models/Qwen/Qwen3.6-35B-A3B/auto_quantize/iq2_gptq_nvfp4_fp8_experts_at_2p75bits``.
 
 * **Other budgets.** Change ``constraints.effective_bits`` in a copy of the recipe. The Bolt
   table's 2.25- to 2.75-bit rows are the same search solved at those budgets.
-* **One GPU or several.** ``hf_ptq.py`` holds Bolt on one GPU: on a GB200, a search with two expert
-  candidates peaked at 184 GB and the finalize at 193 GB. To score the candidate formats in
-  parallel, run one format shard per GPU and merge them, as described in `Scoring and finalizing
-  AutoQuantize in separate runs
-  <https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/hf_ptq#scoring-and-finalizing-autoquantize-in-separate-runs>`__.
-* **Bolt loads through its own code**, hence ``--trust_remote_code``; it was tested with
-  transformers 5.18.
-* **Serving.** The export is a Hugging Face checkpoint with packed GGML blocks. For serving GGML
-  checkpoints on vLLM, see `vLLM with GGML recipes
+* **One GPU or several.** ``hf_ptq.py`` holds Bolt on one GPU. In the recipe README's end-to-end
+  test on GB200s, with 16 calibration samples and ``--batch_size 8``, one format shard of the search
+  peaked at about 180 GB and the finalize at 195 GB, and one process, which scores the six
+  quantized formats one after another, took about five hours. To score them in parallel, run one
+  format shard per GPU and merge them, as described in `Scoring and finalizing AutoQuantize in
+  separate runs
+  <https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/hf_ptq#scoring-and-finalizing-autoquantize-in-separate-runs>`__:
+  six shards took under two hours. The finalizing run, the merge run when sharded, applies the
+  selection as about 84,000 per-quantizer config entries and can itself take hours. The 512-sample
+  command above calibrates and scores more samples, so it takes longer. The `Bolt recipe's README
+  <https://github.com/NVIDIA/Model-Optimizer/tree/main/modelopt_recipes/models/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16/auto_quantize>`__
+  has the sharded commands.
+* **Bolt loads through its own code**, hence ``--trust_remote_code``, and needs transformers 5.9
+  or later; it was tested with 5.18.
+* **Serving.** The export is a Hugging Face checkpoint with packed GGML blocks, which vLLM cannot
+  load directly; ``convert_ggml_to_int8.py`` expands it for vLLM's integer kernels. An export that
+  also holds other formats, such as Bolt's W4A16 NVFP4 Mamba projections or NVFP4 and FP8 experts
+  the search picks, becomes a ModelOpt checkpoint with ``INT8_PB_WO`` GGML layers, which needs vLLM
+  newer than 0.34.0. See `vLLM with GGML recipes
   <https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/hf_ptq#vllm-with-ggml-recipes-iq-q8_0>`__.
 
 Each recipe's README lists its candidates and results: `Nemotron 3.5 Bolt
