@@ -19,6 +19,7 @@ Changelog
 - GPTQ now defaults to ``fused=True``, running the fused Triton update for static NVFP4 weights on SM89+ (4/6 scaling and other formats keep the unfused loop). Set ``fused: false`` to restore the previous behavior.
 - The fused NVFP4 GPTQ update runs its kernel 2-3x faster, with the same results.
 - GPTQ retries a Hessian that does not factor at 10x and then 100x the damping before falling back to plain rounding, so weights whose Hessian a few outlier input channels dominate are still calibrated by GPTQ.
+- In a multi-rank ``examples/hf_ptq/hf_ptq.py`` run, rank 0 now reads the calibration text and sends it to the other ranks instead of every rank reading the dataset: no new sample for ``MODELOPT_CALIB_DATA_PREPARE_TIMEOUT`` seconds (default 300) fails every rank, and ``MODELOPT_CALIB_CACHE_DIR`` keeps the text for later runs. Other scripts get the same with ``get_dataset_dataloader(sample_reader=shared_sample_reader(...))``.
 
 - FSDP2 weight access accepts opt-in ``rollback=True`` to isolate staged aliases and coordinate recoverable local failures; callers retain backups to restore any values already published.
 
