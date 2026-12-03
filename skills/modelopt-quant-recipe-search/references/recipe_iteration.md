@@ -189,6 +189,8 @@ Use this loop after each candidate:
    - Try a more aggressive format.
    - Revisit the active-cost objective or AutoQuant constraints.
 5. If verbosity changes:
+   - Suspect the attention path first (QKV, o_proj, linear attention, shared
+     experts): move it to dynamic block FP8 or GPTQ before trying QAD.
    - Inspect output samples and generation stats.
    - Verify parser, token cap, sampling, backend, and KV-cache settings did not
      change.

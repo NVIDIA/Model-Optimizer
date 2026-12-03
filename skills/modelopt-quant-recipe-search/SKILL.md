@@ -54,8 +54,11 @@ If any of these are missing, ask for them. Do not silently default to FP8/W8A8
 or call a checkpoint "best" before evaluation.
 
 Default success rule: maximize the chosen performance objective while keeping
-each benchmark within 1 percentage point of the matching BF16/FP16 baseline.
-Near-threshold or noisy regressions require reruns before making a decision.
+each benchmark within 1 percentage point of the matching BF16/FP16 baseline and
+its mean reasoning length, paired per question, within +10% (+20% on
+long-context benchmarks such as AA-LCR). Quantization often breaks length
+before accuracy, so keep a long-context benchmark in the set. Near-threshold or noisy regressions require reruns before
+making a decision.
 
 ## Search Space
 
@@ -100,6 +103,11 @@ Do not collapse the search to one dimension such as numeric format only. Read
      itself is the target.
    - For ModelOpt work, start from `modelopt_recipes`: model-specific recipes
      first, then general PTQ presets or recipe fragments.
+   - For NVFP4, a strong manual start is NVFP4 W4A4 on routed experts and dense
+     MLP; dynamic block FP8 (128x128 weights, per-token-group activations) on
+     attention, linear attention (GDN), and shared experts; BF16 routers,
+     norms, and embeddings; `lm_head` NVFP4 only with GPTQ. Measured maps are
+     in `references/layout_sensitivity.md`.
    - Add an AutoQuant candidate in the requested primary family when AutoQuant
      is available. Expect AutoQuant to find a better trade-off than a first
      manual recipe, but validate that assumption with the same evals.
@@ -136,12 +144,17 @@ Do not collapse the search to one dimension such as numeric format only. Read
 ## Iteration Loop
 
 1. Run cheap screen evals for every candidate that passes the gates.
-2. Compare accuracy, verbosity/token usage, and active cost against baselines.
+2. Compare accuracy, reasoning length, and active cost against baselines.
+   Teacher-forced KL, canaries, and logged KD do not predict length; use
+   free-generation length on the screen benchmarks.
 3. Rerun noisy or near-threshold results before labeling a regression.
 4. Decide the next candidate:
-   - Accuracy drop: protect or ablate sensitive module families, try MSE/GPTQ,
-     use AutoQuant sensitivity to choose overrides, or test first/last-layer
-     BF16 exclusions when evidence points to boundary sensitivity.
+   - Accuracy drop or length growth: protect or ablate sensitive module
+     families (block FP8 before BF16), try MSE/GPTQ, use AutoQuant sensitivity
+     to choose overrides, or test first/last-layer BF16 exclusions when
+     evidence points to boundary sensitivity. On attention, RTN NVFP4 and static
+     per-tensor FP8 added 10-16% length, while GPTQ and dynamic block FP8 did
+     not.
    - Poor performance/cost: quantize the next high-cost active family, adjust
      active-cost objective, or try a more aggressive format.
    - AutoQuant underperforms manual recipes: inspect sensitivity reports,
@@ -161,13 +174,18 @@ clear miss. A PTQ recipe that already meets the threshold counts as a pass.
 Step the layout from that outcome:
 
 - After a pass, add one module group to the passing recipe, in order of
-  savings on the success metric; the MTP head is its own group. A group can be
+  savings on the success metric, preferring less sensitive groups first:
+  routed experts or MLP, shared experts, linear attention, sliding-window
+  attention, global q/k/v, global o_proj (drives long-context length), then
+  `lm_head`. The MTP head is its own group. A group can be
   a slice: its middle layers with the first and last few kept, or some of its
   projections (such as GDN `in_proj` only, or attention `linear_qkv` only).
   Find and evaluate the new layout's best PTQ recipe, starting from the
   passing recipe's calibration, before its QAD. Step one layout at a time;
   the `modelopt-qad` recipe loop runs its knob variants in parallel.
-- After a clear miss, shrink the added group to a slice; if that misses too,
+- After a clear miss, first retry the added group in block FP8, which was
+  nearly free where NVFP4 cost 10-50% length and QAD did not recover it; then
+  shrink it to a slice; if that misses too,
   drop the group and try the next one on the last passing recipe. If no recipe
   has passed yet, report no QAD pass and return to the accuracy-drop steps
   above.
@@ -185,3 +203,6 @@ verbosity, positional exclusions, and decision.
   accounting, read `references/recipe_iteration.md`.
 - For a concrete prior case study, read `references/qwen36_case_study.md` only
   when Qwen3.5/Qwen3.6 details are relevant.
+- For measured per-group NVFP4/FP8 sensitivity (accuracy and length) on
+  MiMo-V2.6-Flash, Gemma-4-31B, Qwen3.5-122B, and Qwen3.8-27B, read
+  `references/layout_sensitivity.md`.
