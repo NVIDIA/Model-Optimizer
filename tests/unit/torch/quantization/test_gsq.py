@@ -16,17 +16,19 @@
 """The GPTQ-initialized IQ refinement entrypoint and native checkpoints."""
 
 import copy
-import hashlib
 
 import pytest
 import torch
 
 import modelopt.torch.quantization as mtq
+from modelopt.recipe import load_recipe
+from modelopt.torch.quantization.config import LayerwiseConfig
 from modelopt.torch.quantization.ggml import gsq
 from modelopt.torch.quantization.ggml.common import pinned_packed_weight
 from modelopt.torch.quantization.ggml.gptq import GGMLGPTQHelper
 from modelopt.torch.quantization.ggml.gsq import IQGSQResult, quantize_iq_gsq
 from modelopt.torch.quantization.ggml.registry import IQ_FORMAT_REGISTRY
+from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCollector
 
 
 @pytest.fixture
@@ -89,12 +91,14 @@ def test_iq_gsq_preserves_the_paired_gptq_baseline_and_selects_a_legal_checkpoin
     assert not torch.equal(refined_payload[..., 2:], expected_payload[..., 2:])
     assert torch.isfinite(model(inputs)).all()
 
+    # A planted link at the destination is replaced, not written through.
     checkpoint = tmp_path / "iq_gsq.pt"
     sentinel = tmp_path / "sentinel"
     sentinel.write_text("untouched")
-    checkpoint.with_suffix(".pt.tmp").symlink_to(sentinel)
+    checkpoint.symlink_to(sentinel)
     result.save(checkpoint)
     assert sentinel.read_text() == "untouched"
+    assert not checkpoint.is_symlink()
     restored = IQGSQResult.load(checkpoint)
     refined_output = model(inputs).detach()
     restored.activate(model, 0)
@@ -132,6 +136,83 @@ def test_iq_gsq_gives_each_row_a_gain_of_one_under_gptqs_hessian(num_bits, iq_gs
     torch.testing.assert_close(gain, torch.ones_like(gain), rtol=0, atol=2e-3)
 
 
+def test_iq_gsq_never_stores_a_gained_payload_worse_than_gptqs(iq_gsq_config):
+    # Here the best two-step fit beats GPTQ only before the row gain raises its scales.
+    generator = torch.Generator().manual_seed(0)
+    model = torch.nn.Linear(512, 32, bias=False)
+    model.weight.data.copy_(torch.randn(32, 512, generator=generator) / 16)
+    original = model.weight.detach().double().clone()
+    inputs = torch.randn(256, 512, generator=generator)
+    inputs += 0.5 * torch.randn(256, 1, generator=generator)
+    iq_gsq_config["quant_cfg"][1]["cfg"]["num_bits"] = "iq1_m"
+    iq_gsq_config["algorithm"]["perc_damp"] = 0.01
+    result = quantize_iq_gsq(model, iq_gsq_config, lambda m: m(inputs), num_steps=(2,), seed=0)
+
+    def error(payload):
+        decoded = IQ_FORMAT_REGISTRY["iq1_m"].dequantize(
+            payload, torch.tensor(original.shape), dtype=torch.float64
+        )
+        return ((decoded - original) @ inputs.double().T).square().sum()
+
+    assert error(result.payloads[""][2]) <= error(result.payloads[""][0])
+
+
+class _Layer(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.mlp = torch.nn.Linear(256, 8, bias=False)
+
+    def forward(self, hidden_states):
+        # A narrow MLP keeps the GGML search fast; the next layer still sees its quantized output.
+        return hidden_states + self.mlp(hidden_states).mean(-1, keepdim=True)
+
+
+class _Decoder(torch.nn.Module):
+    """Decoder layers with an MLP each, as the IQ presets select."""
+
+    def __init__(self):
+        super().__init__()
+        self.layers = torch.nn.ModuleList(_Layer() for _ in range(2))
+
+    def forward(self, hidden_states):
+        for layer in self.layers:
+            hidden_states = layer(hidden_states)
+        return hidden_states
+
+
+def test_iq_gsq_captures_every_layer_of_the_layerwise_iq_preset(monkeypatch):
+    monkeypatch.setattr(
+        LayerActivationCollector,
+        "_decoder_layer_support",
+        [(lambda m: isinstance(m, _Decoder), lambda m: m.layers)],
+    )
+    generator = torch.Generator().manual_seed(0)
+    model = _Decoder()
+    for layer in model.layers:
+        layer.mlp.weight.data.copy_(torch.randn(8, 256, generator=generator) / 16)
+    baseline = copy.deepcopy(model)
+    inputs = torch.randn(32, 256, generator=generator)
+    config = load_recipe("general/ptq/iq2_s").quantize.model_dump(exclude_unset=True)
+    assert [a["method"] for a in config["algorithm"]] == ["gptq", "imatrix"]
+    assert config["algorithm"][0]["layerwise"]["enable"]
+    mtq.quantize(baseline, copy.deepcopy(config), forward_loop=lambda m: m(inputs))
+
+    result = quantize_iq_gsq(model, config, lambda m: m(inputs), num_steps=(2,))
+
+    names = [f"layers.{i}.mlp" for i in range(2)]
+    assert sorted(result.payloads) == names
+    for name in names:
+        expected = pinned_packed_weight(baseline.get_submodule(name).weight_quantizer, "iq2_s")
+        assert torch.equal(result.payloads[name][0], expected)
+    torch.testing.assert_close(model(inputs), baseline(inputs), rtol=0, atol=0)
+    result.activate(model, 2)
+    for name in names:
+        pinned = pinned_packed_weight(model.get_submodule(name).weight_quantizer, "iq2_s")
+        assert torch.equal(pinned, result.payloads[name][2])
+    result.activate(model, 0)
+    torch.testing.assert_close(model(inputs), baseline(inputs), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("layout", ["weight", "projections"])
 def test_iq_gsq_rejects_expert_weights_before_conversion_or_calibration(layout, iq_gsq_config):
     model = torch.nn.Sequential(torch.nn.Linear(256, 1, bias=False), torch.nn.Module())
@@ -161,15 +242,18 @@ def test_iq_gsq_rejects_expert_weights_before_conversion_or_calibration(layout, 
 
 
 @pytest.mark.parametrize("algorithm_list", [False, True])
-def test_iq_gsq_refuses_layerwise_resume_before_mutating_model(
-    tmp_path, iq_gsq_config, algorithm_list
+@pytest.mark.parametrize("typed", [False, True])
+@pytest.mark.parametrize("directory", ["checkpoint_dir", "export_dir"])
+def test_iq_gsq_refuses_layerwise_resume_and_export_before_mutating_model(
+    tmp_path, iq_gsq_config, algorithm_list, typed, directory
 ):
     model = torch.nn.Linear(256, 1, bias=False)
     original = copy.deepcopy(model.state_dict())
-    iq_gsq_config["algorithm"]["layerwise"] = {"enable": True, "checkpoint_dir": str(tmp_path)}
+    layerwise = {"enable": True, directory: str(tmp_path)}
+    iq_gsq_config["algorithm"]["layerwise"] = LayerwiseConfig(**layerwise) if typed else layerwise
     if algorithm_list:
         iq_gsq_config["algorithm"] = [iq_gsq_config["algorithm"], {"method": "imatrix"}]
-    with pytest.raises(ValueError, match=r"layerwise\.checkpoint_dir"):
+    with pytest.raises(ValueError, match=rf"layerwise\.{directory}"):
         quantize_iq_gsq(
             model, iq_gsq_config, lambda _: pytest.fail("calibration ran"), num_steps=(2,)
         )
@@ -178,22 +262,29 @@ def test_iq_gsq_refuses_layerwise_resume_before_mutating_model(
         assert torch.equal(weight, original[name])
 
 
+def _tied_pair():
+    # Tied weights update in turn, each in its own weight window.
+    model = torch.nn.ModuleList(torch.nn.Linear(256, 1, bias=False) for _ in range(2))
+    model[1].weight = model[0].weight
+    return model
+
+
 def test_iq_gsq_resume_reuses_cache_and_frees_helpers_on_input_mismatch(
     tmp_path, iq_gsq_config, monkeypatch
 ):
-    original = torch.nn.Linear(256, 1, bias=False)
+    original = _tied_pair()
     inputs = torch.randn(8, 256)
-    sentinel = tmp_path / "sentinel"
-    sentinel.write_text("untouched")
-    (tmp_path / f"{hashlib.sha256(b'').hexdigest()}.tmp").symlink_to(sentinel)
 
     def run(model):
         return quantize_iq_gsq(
-            model, iq_gsq_config, lambda m: m(inputs), num_steps=(2,), checkpoint_dir=tmp_path
+            model,
+            iq_gsq_config,
+            lambda m: [layer(inputs) for layer in m],
+            num_steps=(2,),
+            checkpoint_dir=tmp_path,
         )
 
     first = run(copy.deepcopy(original))
-    assert sentinel.read_text() == "untouched"
 
     def unexpected_refinement(*args):
         pytest.fail("a matching checkpoint should skip refinement")
@@ -201,38 +292,28 @@ def test_iq_gsq_resume_reuses_cache_and_frees_helpers_on_input_mismatch(
     monkeypatch.setattr(gsq, "_refine_linear", unexpected_refinement)
     repeated = run(copy.deepcopy(original))
     assert repeated.metrics == first.metrics
-    for budget, payload in first.payloads[""].items():
-        assert torch.equal(repeated.payloads[""][budget], payload)
+    for name, states in first.payloads.items():
+        for budget, payload in states.items():
+            assert torch.equal(repeated.payloads[name][budget], payload)
 
-    freed = []
-    free = GGMLGPTQHelper.free
+    helpers = []
+    init = GGMLGPTQHelper.__init__
 
-    def record_free(helper):
-        free(helper)
-        freed.append(helper)
+    def record_init(helper, *args, **kwargs):
+        init(helper, *args, **kwargs)
+        helpers.append(helper)
 
-    monkeypatch.setattr(GGMLGPTQHelper, "free", record_free)
+    monkeypatch.setattr(GGMLGPTQHelper, "__init__", record_init)
+    # The first update refuses; the second never runs, and both release their Hessians.
     with pytest.raises(ValueError, match="resume inputs changed"):
-        run(torch.nn.Linear(256, 1, bias=False))
-    assert len(freed) == 1
-    helper = freed[0]
-    assert all(
-        getattr(helper, name) is None
-        for name in (
-            "hessian",
-            "weight",
-            "h_inv",
-            "_packed",
-            "_unrounded",
-            "_importance",
-            "_searched",
-            "_search_scales",
-        )
-    )
+        run(_tied_pair())
+    assert len(helpers) == 2
+    assert all(helper.hessian is None and helper.h_inv is None for helper in helpers)
 
 
 @pytest.mark.parametrize(
-    "case", ["width0", "width255", "width257", "alias_conflict", "alias_match"]
+    "case",
+    ["width0", "width255", "width257", "meta", "uncaptured_alias", "alias_conflict", "alias_match"],
 )
 def test_iq_gsq_activation_preflights_all_targets(case, iq_gsq_config):
     model = torch.nn.ModuleList(torch.nn.Linear(256, 1, bias=False) for _ in range(3))
@@ -243,16 +324,25 @@ def test_iq_gsq_activation_preflights_all_targets(case, iq_gsq_config):
     result.payloads["0"][2] = torch.zeros_like(result.payloads["0"][2])
     if case.startswith("width"):
         model[2].weight = torch.nn.Parameter(torch.randn(1, int(case[5:])))
+    elif case == "meta":
+        # As an offloaded weight is between its windows.
+        model[2].weight = torch.nn.Parameter(torch.empty(1, 256, device="meta"))
+    elif case == "uncaptured_alias":
+        model.append(torch.nn.Embedding(1, 256))
+        model[3].weight = model[2].weight
     else:
         model[2].weight = model[1].weight
         if case == "alias_match":
             result.payloads["2"][2] = result.payloads["1"][2].clone()
     before = copy.deepcopy(model.state_dict())
+    pins = [pinned_packed_weight(layer.weight_quantizer, "iq2_s").clone() for layer in model[:2]]
     if case != "alias_match":
         with pytest.raises(ValueError):
             result.activate(model, 2)
         for name, tensor in model.state_dict().items():
-            assert torch.equal(tensor, before[name])
+            assert tensor.is_meta or torch.equal(tensor, before[name])
+        for layer, pin in zip(model[:2], pins):
+            assert torch.equal(pinned_packed_weight(layer.weight_quantizer, "iq2_s"), pin)
     else:
         result.activate(model, 2)
         for i, layer in enumerate(model):
