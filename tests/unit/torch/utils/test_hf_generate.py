@@ -216,26 +216,42 @@ def test_the_vl_image_preview_generates_with_the_kwargs_it_is_handed(
     assert received[0].get("synced_gpus", False) == (generation_kwargs is not None)
 
 
-@pytest.mark.parametrize("has_image", [True, False], ids=["a_peer_has_none", "no_rank_has_one"])
+@pytest.mark.parametrize(
+    "images",
+    ["found", "missing", "no_dir"],
+    ids=["a_peer_has_none", "no_rank_has_one", "this_rank_has_no_images_dir"],
+)
 def test_the_ranks_of_a_sharded_model_skip_the_image_preview_together(
-    monkeypatch, tmp_path, has_image
+    monkeypatch, tmp_path, images
 ):
     """Each node reads the sample images from its own checkout, which may have none: the repository
     ships none. A rank that previewed alone would wait for its peers in lockstep, so a rank with an
-    image skips when a peer has none, and when no rank has one, they all skip without stopping."""
-    # Pillow is optional: only the image preview needs it, its sample-image lookup included.
-    pil_image = pytest.importorskip("PIL.Image")
+    image skips when a peer has none, and when no rank has one, they all skip without stopping. A
+    rank given no images directory looks up no image, so needs no Pillow, and still answers its
+    peers, which skip with it even when they found one."""
+    if images == "no_dir":
+        monkeypatch.setattr(
+            hf_generate, "_load_sample_image", lambda images_dir: pytest.fail("looked up an image")
+        )
+    else:
+        # Pillow is optional: only the image preview needs it, its sample-image lookup included.
+        pil_image = pytest.importorskip("PIL.Image")
+        monkeypatch.setattr(
+            hf_generate.AutoImageProcessor,
+            "from_pretrained",
+            lambda *args, **kwargs: lambda images: {},
+        )
+        if images == "found":
+            (tmp_path / "images").mkdir()
+            pil_image.new("RGB", (4, 4)).save(tmp_path / "images" / "example1a.jpeg")
+    answers = []
 
-    if has_image:
-        (tmp_path / "images").mkdir()
-        pil_image.new("RGB", (4, 4)).save(tmp_path / "images" / "example1a.jpeg")
-    monkeypatch.setattr(
-        hf_generate.AutoImageProcessor, "from_pretrained", lambda *args, **kwargs: lambda images: {}
-    )
-    # This rank's answer, and a peer's that found no image.
-    monkeypatch.setattr(
-        hf_generate, "all_reduce", lambda label, fn, combine: combine([fn(), False])
-    )
+    def all_reduce(label, fn, combine):
+        # This rank's answer, and a peer's: one that found an image when this rank has no directory.
+        answers.append(fn())
+        return combine([answers[-1], images == "no_dir"])
+
+    monkeypatch.setattr(hf_generate, "all_reduce", all_reduce)
 
     class _ChatModel:
         device = torch.device("cpu")
@@ -250,10 +266,11 @@ def test_the_ranks_of_a_sharded_model_skip_the_image_preview_together(
         "stage",
         False,
         {"synced_gpus": True},
-        images_dir=tmp_path / "images",
+        **({} if images == "no_dir" else {"images_dir": tmp_path / "images"}),
     )
 
     assert preview is None
+    assert answers == [images == "found"]
 
 
 def _config(model_type: str, is_encoder_decoder: bool) -> SimpleNamespace:
