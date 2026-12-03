@@ -14,14 +14,13 @@
 # limitations under the License.
 """Tests for the example-command runner shared by the example tests."""
 
-import io
+import contextlib
 import os
 import signal
-import subprocess
 import time
 
 import pytest
-from _test_utils.examples import deployment_supervisor, run_command
+from _test_utils.examples import run_command
 from _test_utils.transient_errors import TransientError
 
 
@@ -46,78 +45,35 @@ def test_run_example_command_flags_only_transient_errors(monkeypatch, error, tra
     assert str(original) == error
 
 
-@pytest.mark.parametrize("supervisor_hang", [False, True], ids=["empty-status", "supervisor-hang"])
-def test_capture_output_preserves_timeout_context_on_cleanup_error(monkeypatch, supervisor_hang):
-    monkeypatch.setattr(os, "waitid", lambda *_args: None, raising=False)
+def test_run_capturing_does_not_block_on_a_survivor_holding_the_pipe(
+    skip_on_windows, monkeypatch, tmp_path
+):
+    """A killed command whose descendant inherited the output pipe must not hang the caller."""
+    monkeypatch.setattr(run_command, "_ORPHAN_PIPE_TIMEOUT_S", 1)
+    pid_file = tmp_path / "survivor.pid"
 
-    class _StubProcess:
-        args = ["deploy"]
-        pid = 1
-        returncode = 0
-
-        def __init__(self):
-            self.stdout = io.StringIO("")
-
-        def poll(self):
-            return None
-
-        def wait(self, timeout=None):
-            if supervisor_hang:
-                raise subprocess.TimeoutExpired(self.args, timeout)
-            return 0
-
-        def kill(self):
-            pass
-
-    class _StubControl:
-        def shutdown(self, _how):
-            pass
-
-        def makefile(self, _mode):
-            return io.BytesIO(b"")
-
-    with pytest.raises(run_command.ProcessGroupCleanupError) as excinfo:
-        run_command._capture_output(
-            _StubProcess(), "deploy", _StubControl(), True, 0.05, None, True
+    started = time.monotonic()
+    with pytest.warns(UserWarning, match="descendants holding its output pipe"):
+        returncode, output = run_command._run_capturing(
+            ["bash", "-c", f"sleep 60 & echo $! > {pid_file}; echo out; sleep 0.3; kill -9 $$"],
+            tmp_path,
+            os.environ.copy(),
         )
 
-    cause = excinfo.value.__cause__
-    assert isinstance(cause, subprocess.TimeoutExpired)
-    outer = cause.__context__ if supervisor_hang else cause
-    assert isinstance(outer, subprocess.TimeoutExpired)
-    assert outer.timeout == 0.05
+    survivor = int(pid_file.read_text())
+    try:
+        assert returncode == -9
+        assert "out" in output  # captured despite the survivor
+        assert time.monotonic() - started < 10  # the patched grace period is 1s
 
-
-def test_reap_workers_kills_adopted_child_that_rejoined_pgid(monkeypatch):
-    """An adopted child back in the original process group must still receive SIGKILL."""
-    state = {"alive": True, "reaped": False, "killed": []}
-    sigkill = getattr(signal, "SIGKILL", 9)
-
-    def _fake_waitpid(pid, _flags):
-        if state["reaped"]:
-            raise ChildProcessError
-        if pid == -1 and not state["alive"]:
-            state["reaped"] = True
-            return (200, 9)
-        return (0, 0)
-
-    def _fake_kill(pid, sig):
-        state["killed"].append((pid, sig))
-        if pid == 200 and sig == sigkill:
-            state["alive"] = False
-
-    monkeypatch.setattr(os, "WNOHANG", 1, raising=False)
-    monkeypatch.setattr(signal, "SIGKILL", sigkill, raising=False)
-    monkeypatch.setattr(os, "waitpid", _fake_waitpid)
-    monkeypatch.setattr(os, "getpgid", lambda _pid: 100, raising=False)
-    monkeypatch.setattr(os, "kill", _fake_kill)
-    monkeypatch.setattr(
-        deployment_supervisor.Path,
-        "read_text",
-        lambda _self: "200" if state["alive"] else "",
-    )
-
-    escaped = deployment_supervisor._reap_workers(100, time.monotonic() + 0.1)
-    assert escaped is False
-    assert state["killed"] == [(200, sigkill)]
-    assert state["reaped"] is True
+        for _ in range(50):  # the group kill is asynchronous
+            try:
+                os.kill(survivor, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            pytest.fail(f"survivor {survivor} outlived _run_capturing")
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(survivor, signal.SIGKILL)

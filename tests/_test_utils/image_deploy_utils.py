@@ -48,29 +48,6 @@ class _UnavailableGPUError(Exception):
     """The visible allocation cannot run this image recipe."""
 
 
-def _write_worker_payload(payload_file, config, private_output):
-    """Write image worker JSON payload without retaining private values on failure."""
-    __tracebackhide__ = True
-    exc_type = None
-    safe_message = None
-    try:
-        json.dump(config, payload_file)
-        payload_file.flush()
-        return
-    except (OSError, TypeError, ValueError) as exc:
-        if not private_output:
-            raise
-        exc_type = type(exc)
-        safe_message = (
-            exc.strerror or type(exc).__name__
-            if isinstance(exc, OSError)
-            else "Private deployment configuration could not be serialized"
-        )
-    finally:
-        config = None
-    raise exc_type(safe_message)
-
-
 class ImageModelDeployer:
     """Run a pinned image-generation checkpoint in an isolated engine process."""
 
@@ -89,7 +66,6 @@ class ImageModelDeployer:
         chat_kwargs=None,
         input_config=None,
         task="image-generation",
-        private_output=False,
     ):
         if backend not in {"trtllm", "sglang"} or task != "image-generation":
             raise ValueError(
@@ -130,7 +106,6 @@ class ImageModelDeployer:
         for dimension in ("width", "height"):
             if not isinstance(sampling.get(dimension), int) or sampling[dimension] < 1:
                 raise ValueError(f"Image deployment requires a positive integer {dimension}")
-        self.private_output = private_output
         self.config = {
             "model_id": model_id,
             "backend": backend,
@@ -151,7 +126,7 @@ class ImageModelDeployer:
         # Pytest and the shared runner are needed only in the parent process.
         import pytest
 
-        from .examples.run_command import ProcessGroupCleanupError, _run_capturing
+        from .examples.run_command import _run_capturing
 
         directory = Path(output_dir).resolve()
         directory.mkdir(parents=True, exist_ok=True)
@@ -179,7 +154,8 @@ class ImageModelDeployer:
         try:
             assert os.name == "posix", "Image deployment requires Linux"
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".json") as payload:
-                _write_worker_payload(payload, self.config, self.private_output)
+                json.dump(self.config, payload)
+                payload.flush()
                 command = [
                     sys.executable,
                     "-u",
@@ -187,28 +163,13 @@ class ImageModelDeployer:
                     payload.name,
                     str(directory),
                 ]
-                # Native backend errors can echo caller overrides; recipe values are public.
-                returncode, output = _run_capturing(
-                    command,
-                    Path.cwd(),
-                    cleanup_process_group=True,
-                    timeout=6900,
-                    discard_output=self.private_output,
-                )
+                returncode, output = _run_capturing(command, Path.cwd(), os.environ.copy())
             if returncode == _GPU_SKIP_EXIT_CODE:
                 evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
                 if evidence.get("stage") == "skipped":
                     pytest.skip(evidence["reason"])
             if returncode:
                 raise subprocess.CalledProcessError(returncode, command, output=output)
-        except ProcessGroupCleanupError as error:
-            try:
-                _record_result(
-                    evidence_path,
-                    {"stage": "cleanup", "passed": False, "subprocess_error": str(error)},
-                )
-            finally:
-                pytest.exit(f"Cannot confirm deployment workers stopped: {error}", returncode=1)
         except (subprocess.SubprocessError, OSError) as error:
             evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
             evidence.update(passed=False, subprocess_error=str(error))

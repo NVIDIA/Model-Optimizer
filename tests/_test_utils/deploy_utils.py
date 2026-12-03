@@ -28,7 +28,7 @@ import pytest
 import torch
 
 from .deploy_config import engine_tp_kwargs, reserved_engine_fields
-from .examples.run_command import ProcessGroupCleanupError, _run_capturing
+from .examples.run_command import _run_capturing
 
 # Cache for available backends detection (computed once at import time)
 _AVAILABLE_BACKENDS = None
@@ -72,36 +72,15 @@ def get_available_backends():
     return _AVAILABLE_BACKENDS
 
 
-def _write_worker_config(config_path: str, payload: dict, private_output: bool) -> None:
-    """Write worker JSON config without retaining private override values on failure."""
-    __tracebackhide__ = True
-    exc_type = None
-    safe_message = None
-    try:
-        with open(config_path, "w", encoding="utf-8") as config:
-            json.dump(payload, config)
-        return
-    except (OSError, TypeError, ValueError) as exc:
-        if not private_output:
-            raise
-        exc_type = type(exc)
-        safe_message = (
-            exc.strerror or type(exc).__name__
-            if isinstance(exc, OSError)
-            else "Private deployment configuration could not be serialized"
-        )
-    finally:
-        if private_output:
-            payload.clear()
-    raise exc_type(safe_message)
-
-
 def _run_deploy_via_subprocess(backend: str, **parameters) -> None:
-    """Keep engine settings out of the child process arguments and failure tracebacks."""
+    """Run a deployment in a fresh subprocess, passing config via a temporary JSON file."""
     tests_dir = Path(__file__).resolve().parents[1]
-    pythonpath = os.pathsep.join(
-        [str(tests_dir), str(tests_dir.parent), os.environ.get("PYTHONPATH", "")]
-    )
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(
+            [str(tests_dir), str(tests_dir.parent), os.environ.get("PYTHONPATH", "")]
+        ),
+    }
     launcher = []
     if backend == "trtllm":
         launcher = [
@@ -111,48 +90,17 @@ def _run_deploy_via_subprocess(backend: str, **parameters) -> None:
             "-n",
             "1",
         ]
-    # Native backend errors can echo arbitrary override values; checked-in recipe values
-    # are public, so only caller-supplied overrides mark the output private. Kept out of
-    # the worker config: it controls the parent's capture, not the deployment.
-    private_output = parameters.pop("private_output", False)
-    config_path = None
-    active_error = False
+    fd, config_path = tempfile.mkstemp(suffix=".json")
     try:
-        fd, config_path = tempfile.mkstemp(suffix=".json")
-        os.close(fd)
-        payload = {"backend": backend, **parameters}
-        if private_output:
-            parameters.clear()
-        _write_worker_config(config_path, payload, private_output)
-        payload = None
+        with os.fdopen(fd, "w", encoding="utf-8") as config:
+            json.dump({"backend": backend, **parameters}, config)
         cmd = [*launcher, sys.executable, "-m", "_test_utils.deploy_utils", config_path]
-        returncode, output = _run_capturing(
-            cmd,
-            cwd=tests_dir,
-            extra_env={"PYTHONPATH": pythonpath},
-            cleanup_process_group=True,
-            discard_output=private_output,
-        )
+        returncode, output = _run_capturing(cmd, tests_dir, env)
         if returncode:
             raise subprocess.CalledProcessError(returncode, cmd, output=output)
-    except BaseException:
-        active_error = True
-        raise
     finally:
-        if private_output:
-            parameters.clear()
-        if config_path is not None:
-            try:
-                os.unlink(config_path)
-            except FileNotFoundError:
-                pass
-            except OSError as unlink_err:
-                if not active_error:
-                    raise
-                print(
-                    f"Warning: failed to remove temporary config {config_path}: {unlink_err}",
-                    file=sys.stderr,
-                )
+        if os.path.exists(config_path):
+            os.unlink(config_path)
 
 
 # Common test prompts for all backends
@@ -162,38 +110,6 @@ COMMON_PROMPTS = [
     "The capital of France is",
     "The future of AI is",
 ]
-
-# Resource checks cover tensor_parallel_size ranks on devices 0..TP-1 spawned as
-# local children; fields that multiply ranks (pipeline/context/data parallelism),
-# move the placement (base_gpu_id/gpu_id_step), or hand workers to an external
-# executor (ray, external_launcher) would bypass them. Each field keeps only the
-# values that leave count, placement and ownership unchanged.
-_TOPOLOGY_BY_BACKEND = {
-    "vllm": {
-        "pipeline_parallel_size": (1,),
-        "data_parallel_size": (1,),
-        "prefill_context_parallel_size": (1,),
-        "nnodes": (1,),
-        "node_rank": (0,),
-        "device_ids": (None,),
-        "distributed_executor_backend": ("mp", "uni", None),
-    },
-    "sglang": {
-        "pp_size": (1,),
-        "dp_size": (1,),
-        "nnodes": (1,),
-        "node_rank": (0,),
-        "base_gpu_id": (0,),
-        "gpu_id_step": (1,),
-        "device_ids": (None,),
-    },
-    "trtllm": {
-        "pipeline_parallel_size": (1,),
-        "context_parallel_size": (1,),
-        "moe_cluster_parallel_size": (1,),
-        "device_ids": (None,),
-    },
-}
 
 _DRAFT_TARGET_BY_BACKEND = {
     ("vllm", None): ("model", frozenset({"model"})),
@@ -224,7 +140,6 @@ class ModelDeployer:
         chat_kwargs: dict | None = None,
         require_speculation: bool = False,
         sm_versions: list[int] | None = None,
-        private_output: bool = False,
     ):
         """
         Initialize the ModelDeployer.
@@ -243,8 +158,6 @@ class ModelDeployer:
             chat_kwargs: chat-template settings, or native chat-call options for vLLM.
             require_speculation: require evidence of actual draft execution during generation.
             sm_versions: exact CUDA capabilities allowed by the selected backend recipe.
-            private_output: drain backend output without retaining or printing it, for runs
-                whose overrides may carry credentials.
         """
         self.backend = backend
         self.model_id = model_id
@@ -262,11 +175,9 @@ class ModelDeployer:
         self.chat_kwargs = dict(chat_kwargs or {})
         self.require_speculation = require_speculation
         self.sm_versions = sm_versions
-        self.private_output = private_output
         self._validate_chat_options()
         self._validate_speculation()
         self._validate_reserved_engine_fields()
-        self._validate_topology()
 
     def _validate_chat_options(self):
         if self.backend != "vllm" and self.chat_kwargs.keys() - {"chat_template_kwargs"}:
@@ -298,36 +209,6 @@ class ModelDeployer:
             raise ValueError(
                 f"Set model_id and tensor_parallel_size instead of {reserved_keys} in "
                 "engine_kwargs so resource checks and engine arguments stay consistent."
-            )
-
-    def _validate_topology(self):
-        if self.backend == "sglang" and self.engine_kwargs.get("enable_layernorm_sp"):
-            if (
-                self.engine_kwargs.get("ep_size", self.tensor_parallel_size)
-                != self.tensor_parallel_size
-            ):
-                raise ValueError("Layernorm sequence parallelism requires EP=TP; override both")
-        if (
-            self.backend == "vllm"
-            and self.engine_kwargs.get("distributed_executor_backend") == "uni"
-            and self.tensor_parallel_size != 1
-        ):
-            raise ValueError(
-                "The uni executor starts one worker; use tensor_parallel_size 1 or the mp executor"
-            )
-        topology_allowed = _TOPOLOGY_BY_BACKEND.get(self.backend, {})
-        if unsupported := {
-            key: self.engine_kwargs[key]
-            for key in topology_allowed.keys() & self.engine_kwargs.keys()
-            if not any(
-                self.engine_kwargs[key] == allowed
-                and type(self.engine_kwargs[key]) is type(allowed)
-                for allowed in topology_allowed[key]
-            )
-        }:
-            raise ValueError(
-                f"Rank-count, device-placement or executor engine option(s) "
-                f"{sorted(unsupported)} need resource checks this harness cannot perform"
             )
 
     def _tokenizer_source(self):
@@ -399,8 +280,6 @@ class ModelDeployer:
             **engine_tp_kwargs(self.backend, self.tensor_parallel_size),
             **copy.deepcopy(self.engine_kwargs),
         }
-        if self.backend == "sglang" and kwargs.get("enable_layernorm_sp"):
-            kwargs.setdefault("ep_size", self.tensor_parallel_size)
         if Path(kwargs[model_key]).exists():
             kwargs.pop("revision", None)
         if self.base_model:
@@ -409,7 +288,6 @@ class ModelDeployer:
                 self._bind_sglang_draft(kwargs)
             else:
                 self._bind_spec_config_draft(kwargs)
-        # Native engine options can contain credentials, including inside nested mappings.
         print(f"Engine option names ({self.backend}): {sorted(kwargs)}", flush=True)
         return kwargs
 
@@ -438,25 +316,19 @@ class ModelDeployer:
             print(f"Chat option names: {sorted(self.chat_kwargs)}", flush=True)
         # Use subprocess + capture so pytest capture=tee-sys (and DB plugins) see deploy output.
         if self.backend in ("vllm", "trtllm", "sglang"):
-            try:
-                _run_deploy_via_subprocess(
-                    backend=self.backend,
-                    model_id=self.model_id,
-                    tensor_parallel_size=self.tensor_parallel_size,
-                    mini_sm=self.mini_sm,
-                    base_model=self.base_model,
-                    draft_revision=self.draft_revision,
-                    engine_kwargs=self.engine_kwargs,
-                    sampling_kwargs=self.sampling_kwargs,
-                    input_config=self.input_config,
-                    chat_kwargs=self.chat_kwargs,
-                    require_speculation=self.require_speculation,
-                    private_output=self.private_output,
-                )
-            except ProcessGroupCleanupError as exc:
-                pytest.exit(
-                    f"Deployment workers did not exit; stopping GPU reuse: {exc}", returncode=1
-                )
+            _run_deploy_via_subprocess(
+                backend=self.backend,
+                model_id=self.model_id,
+                tensor_parallel_size=self.tensor_parallel_size,
+                mini_sm=self.mini_sm,
+                base_model=self.base_model,
+                draft_revision=self.draft_revision,
+                engine_kwargs=self.engine_kwargs,
+                sampling_kwargs=self.sampling_kwargs,
+                input_config=self.input_config,
+                chat_kwargs=self.chat_kwargs,
+                require_speculation=self.require_speculation,
+            )
         else:
             raise ValueError(f"Unknown backend: {self.backend}")
 

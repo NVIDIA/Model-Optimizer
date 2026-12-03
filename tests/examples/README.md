@@ -109,8 +109,7 @@ Setting `MODELOPT_LOCAL_EAGLE_MODEL` selects the staged drafter and skips the ca
 if the directory is missing.
 The subprocess logs engine option names before initialization. The YAML
 records their values. Transformers loaders follow the selected backend's
-`trust_remote_code` setting, which defaults to `false`. With SGLang layernorm
-sequence parallelism, override EP together with TP; their values must match.
+`trust_remote_code` setting, which defaults to `false`.
 
 `require_speculation: true` checks actual DFlash execution, in addition to
 nonempty generation. The vLLM adapter requires `disable_log_stats: false` and
@@ -144,9 +143,8 @@ pytest tests/examples/hf_ptq/test_deploy.py --run-release \
 ```
 
 The image, stage log, and numeric request and parallelism settings are saved in
-the case's pytest temporary directory. The image worker reads its full configuration,
-including private overrides, from a separate temporary file. Its raw output is
-discarded when native engine or sampling overrides are present.
+the case's pytest temporary directory. The image worker reads its full
+configuration from a separate temporary file.
 The command above keeps the artifacts in a directory suitable for archiving.
 An insufficient GPU allocation or unsupported SM is reported as a skip. A job
 qualifying a specific image checkpoint must require a passing result for its
@@ -198,21 +196,16 @@ Leave `--deploy-tp` unset to retain each case's TP. Allocate enough GPUs and hos
 memory for the largest case, and do not use pytest-xdist to run these cases
 concurrently on that allocation. Step-5 uses its own image and a separate run.
 Each model runs in a fresh child process; engine shutdown and process-group
-cleanup release its GPU resources before the next model starts. If the Linux
-subreaper supervisor dies or times out before confirming worker exit, pytest
-aborts (`pytest.exit(1)`) rather than risking PID-reuse kills or GPU reuse;
-CI and shared-host runs must therefore execute inside an enclosing container or
-Slurm job cgroup boundary that tears down remaining processes on non-zero exit.
-Hugging Face
+cleanup release its GPU resources before the next model starts. Hugging Face
 downloads in a default sequential run use a private directory on the Hub cache
 volume. The suite keeps shared targets and drafters through their last selected
-case and removes the private directory at teardown. Set `HF_HUB_CACHE` to reuse
-caller-managed snapshots without eviction (relative paths are resolved before
-launching workers). Offline runs, xdist workers, and explicit legacy Transformers
-cache overrides also use caller-managed snapshots. Backend output is
-discarded when native engine, sampling, or chat overrides are present because
-backend logs and validation errors can echo their values. Use the normal Hugging
-Face authentication environment or login cache for Hub access.
+case and removes the private directory at teardown. When `HF_HUB_CACHE`,
+`HUGGINGFACE_HUB_CACHE`, or `HF_HOME` is set, pre-existing snapshots are
+preserved while snapshots downloaded during the run are removed after their last
+selected consumer (keeping disk usage bounded across full release runs; relative
+paths are resolved before launching workers). Offline runs, xdist workers, and
+explicit legacy Transformers cache overrides skip eviction. Use the normal
+Hugging Face authentication environment or login cache for Hub access.
 
 The run YAML customizes the checked-in cases; it is not another model catalog.
 Existing GPU/SM skips, checkpoint preparation and shared ModelOpt pytest

@@ -13,19 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import errno
 import importlib.util
-import json
 import os
 import sys
-import traceback
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
-from _test_utils import deploy_utils
 from _test_utils.deploy_config import load_deploy_config
-from _test_utils.deploy_utils import ModelDeployer, _run_deploy_via_subprocess
+from _test_utils.deploy_utils import ModelDeployer
 from huggingface_hub import constants
 
 _SPEC = importlib.util.spec_from_file_location(
@@ -80,9 +76,16 @@ def test_deployment_cache(monkeypatch, tmp_path, env_var, env_value, hub_subpath
     )
     monkeypatch.setattr(deploy, "_deployment_settings", lambda config: ({}, load_deploy_config()))
     expected = (tmp_path / hub_subpath).resolve() if hub_subpath else None
-    snapshot = (expected or tmp_path / "hub") / "models--test--model/snapshots/staged/config.json"
+    repo_dir = (expected or tmp_path / "hub") / "models--test--model"
+    snapshot = repo_dir / "snapshots/staged/config.json"
     snapshot.parent.mkdir(parents=True)
     snapshot.write_text("{}", encoding="utf-8")
+    staged_blob = repo_dir / "blobs/staged-blob"
+    staged_blob.parent.mkdir(parents=True)
+    staged_blob.write_text("old-weights", encoding="utf-8")
+    main_ref = repo_dir / "refs/main"
+    main_ref.parent.mkdir(parents=True)
+    main_ref.write_text("staged", encoding="utf-8")
     cache_fixture = deploy._deployment_cache.__wrapped__(request)
     cache = next(cache_fixture)
     command_fixture = deploy.command.__wrapped__(request, cache, monkeypatch)
@@ -99,9 +102,35 @@ def test_deployment_cache(monkeypatch, tmp_path, env_var, env_value, hub_subpath
     else:
         assert worker_cache != snapshot.parents[3]
         assert worker_cache.is_dir()
+    # Both a brand-new repo and a new revision inside an existing repo should be cleaned up
+    # once the test finishes (unless a legacy Transformers cache override disables eviction).
+    downloaded_repo = worker_cache / "models--test--downloaded/snapshots/new/config.json"
+    downloaded_repo.parent.mkdir(parents=True)
+    downloaded_repo.write_text("{}", encoding="utf-8")
+    new_rev = worker_cache / "models--test--model/snapshots/new/config.json"
+    new_rev.parent.mkdir(parents=True)
+    new_rev.write_text("{}", encoding="utf-8")
+    new_blob = worker_cache / "models--test--model/blobs/new-blob"
+    new_blob.parent.mkdir(parents=True, exist_ok=True)
+    new_blob.write_text("new-weights", encoding="utf-8")
+    worker_ref = worker_cache / "models--test--model/refs/main"
+    worker_ref.parent.mkdir(parents=True, exist_ok=True)
+    worker_ref.write_text("new", encoding="utf-8")
     command_fixture.close()
     cache_fixture.close()
+    # Pre-existing snapshots, blobs, and refs in the cache are restored/preserved.
     assert snapshot.read_text() == "{}"
+    assert staged_blob.read_text() == "old-weights"
+    if env_var == "TRANSFORMERS_CACHE":
+        assert downloaded_repo.exists()
+        assert new_rev.exists()
+        assert new_blob.exists()
+        assert main_ref.read_text() == "new"
+    else:
+        assert not downloaded_repo.exists()
+        assert not new_rev.exists()
+        assert not new_blob.exists()
+        assert main_ref.read_text() == "staged"
     if expected is None:
         assert not worker_cache.exists()
 
@@ -134,124 +163,6 @@ def test_local_eagle_draft(monkeypatch, tmp_path, backend):
     command.model_id = model_id
     with pytest.raises(pytest.skip.Exception):
         deploy.test_kimi(command)
-
-
-@pytest.mark.parametrize(
-    ("override_yaml", "expected_private"),
-    [
-        (None, False),
-        ("backends:\n  trtllm:\n    engine_kwargs:\n      log_level: debug\n", True),
-    ],
-    ids=["public-recipe", "native-override"],
-)
-def test_image_command_sets_private_output(monkeypatch, tmp_path, override_yaml, expected_private):
-    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
-    override_path = None
-    if override_yaml is not None:
-        override_path = tmp_path / "overrides.yaml"
-        override_path.write_text(override_yaml, encoding="utf-8")
-    case = {
-        "model_id": "test/image",
-        "task": "image-generation",
-        "revision": "0" * 40,
-        "pipeline_class": "QwenImagePipeline",
-        "input_config": {"prompt": "a red teapot"},
-        "backends": {
-            "trtllm": {
-                "engine_version": "1.4.0rc3",
-                "sampling_kwargs": {"width": 64, "height": 64, "num_images_per_prompt": 1},
-            }
-        },
-    }
-    request = SimpleNamespace(
-        config=SimpleNamespace(getoption=lambda name: None),
-        node=SimpleNamespace(path=Path(__file__)),
-        session=SimpleNamespace(items=[]),
-        param=(case, "trtllm"),
-    )
-    monkeypatch.setattr(
-        deploy, "_deployment_settings", lambda config: ({}, load_deploy_config(override_path))
-    )
-    fixture = deploy.command.__wrapped__(request, None, monkeypatch)
-    command = next(fixture)
-    try:
-        assert command.private_output is expected_private
-        assert "private_output" not in command.config
-    finally:
-        fixture.close()
-
-
-@pytest.mark.parametrize(
-    ("backend", "field", "value", "rejected"),
-    [
-        ("vllm", "pipeline_parallel_size", 2, True),
-        ("vllm", "prefill_context_parallel_size", 2, True),
-        ("vllm", "pipeline_parallel_size", 1, False),
-        ("vllm", "nnodes", 2, True),
-        ("vllm", "nnodes", 1, False),
-        ("vllm", "node_rank", 1, True),
-        ("vllm", "node_rank", 0, False),
-        ("sglang", "dp_size", 2, True),
-        ("sglang", "base_gpu_id", 1, True),  # shifts which devices the ranks use
-        ("sglang", "gpu_id_step", 2, True),  # skips devices between ranks
-        ("sglang", "base_gpu_id", 0, False),
-        ("vllm", "distributed_executor_backend", "ray", True),  # cluster-owned actors
-        ("vllm", "distributed_executor_backend", "external_launcher", True),
-        ("vllm", "distributed_executor_backend", "mp", False),  # local children
-        ("vllm", "distributed_executor_backend", None, False),  # explicit YAML null
-        ("trtllm", "context_parallel_size", 4, True),
-        ("trtllm", "device_ids", [1], True),
-        ("trtllm", "device_ids", None, False),
-        ("trtllm", "gpus_per_node", 8, False),
-        ("sglang", "ep_size", 2, False),  # expert parallel shares the TP ranks
-    ],
-)
-def test_text_deploy_topology_overrides(backend, field, value, rejected):
-    kwargs = {"tensor_parallel_size": 2, "engine_kwargs": {field: value}}
-    if rejected:
-        with pytest.raises(ValueError, match="this harness cannot perform"):
-            ModelDeployer(backend=backend, model_id="test/model", **kwargs)
-    else:
-        ModelDeployer(backend=backend, model_id="test/model", **kwargs)
-
-
-def test_sglang_layernorm_sp_defaults_ep_size_to_tp():
-    deployer = ModelDeployer(
-        backend="sglang",
-        model_id="test/model",
-        tensor_parallel_size=4,
-        engine_kwargs={"enable_layernorm_sp": True},
-    )
-    assert deployer._engine_arguments()["ep_size"] == 4
-
-
-def test_vllm_uni_executor_requires_tp1():
-    ModelDeployer(
-        backend="vllm",
-        model_id="test/model",
-        tensor_parallel_size=1,
-        engine_kwargs={"distributed_executor_backend": "uni"},
-    )
-    with pytest.raises(ValueError, match="uni executor"):
-        ModelDeployer(
-            backend="vllm",
-            model_id="test/model",
-            tensor_parallel_size=2,
-            engine_kwargs={"distributed_executor_backend": "uni"},
-        )
-
-
-def test_config_unlink_error_does_not_mask_cleanup_error(monkeypatch):
-    def _fail_capture(*_args, **_kwargs):
-        raise deploy_utils.ProcessGroupCleanupError("workers survived")
-
-    def _fail_unlink(_path):
-        raise PermissionError(errno.EACCES, "Permission denied")
-
-    monkeypatch.setattr(deploy_utils, "_run_capturing", _fail_capture)
-    monkeypatch.setattr(deploy_utils.os, "unlink", _fail_unlink)
-    with pytest.raises(deploy_utils.ProcessGroupCleanupError, match="workers survived"):
-        _run_deploy_via_subprocess("vllm", model_id="test/model")
 
 
 def test_tokenizer_source_honors_engine_overrides(tmp_path):
@@ -360,33 +271,6 @@ def test_sglang_reuses_engine_tokenizer_for_pinned_separate_tokenizer(monkeypatc
     assert seen["init"]["revision"] == "rev-pinned"
     assert all(p.startswith("rendered:") for p in seen["prompts"])
     assert seen["shutdown"] is True
-
-
-@pytest.mark.parametrize("fail_step", ["dump", "mkstemp"])
-def test_private_payload_write_failure_hides_secret_from_locals(monkeypatch, fail_step):
-    secret = "sentinel-private-payload-secret"
-
-    def _fail_io(*_args, **_kwargs):
-        raise OSError(errno.ENOSPC, "No space left on device")
-
-    if fail_step == "dump":
-        monkeypatch.setattr(json, "dump", _fail_io)
-    else:
-        monkeypatch.setattr(deploy_utils.tempfile, "mkstemp", _fail_io)
-    with pytest.raises(OSError, match="No space left on device") as excinfo:
-        _run_deploy_via_subprocess(
-            "vllm",
-            model_id="test/model",
-            engine_kwargs={"extra_headers": {"Authorization": secret}},
-            private_output=True,
-        )
-    formatted = "".join(traceback.format_exception(excinfo.value))
-    assert secret not in formatted
-    tb = excinfo.value.__traceback__
-    while tb is not None:
-        if tb.tb_frame.f_code.co_filename == deploy_utils.__file__:
-            assert secret not in repr(tb.tb_frame.f_locals)
-        tb = tb.tb_next
 
 
 @pytest.mark.parametrize(

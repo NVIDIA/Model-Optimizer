@@ -39,40 +39,98 @@ def _deployment_settings(config):
     return groups, load_deploy_config(config.getoption("--deploy-config"))
 
 
-def _collection_inputs(config):
-    """Return catalog groups and any configured backend without leaking override maps to callers."""
-    __tracebackhide__ = True
-    groups, overrides = _deployment_settings(config)
-    requested_backend = config.getoption("--deploy-backend") or overrides["run"].get("backend")
-    return groups, requested_backend
-
-
 def pytest_generate_tests(metafunc):
     if "command" not in metafunc.fixturenames:
         return
-    tp = metafunc.config.getoption("--deploy-tp")
-    if tp is not None and tp < 1:
-        raise pytest.UsageError(
-            "Invalid deployment configuration: --deploy-tp must be a positive integer"
-        )
-    error_message = None
     try:
-        groups, requested_backend = _collection_inputs(metafunc.config)
+        groups, overrides = _deployment_settings(metafunc.config)
+        tp = metafunc.config.getoption("--deploy-tp")
+        if tp is not None and tp < 1:
+            raise ValueError("--deploy-tp must be a positive integer")
+        requested_backend = metafunc.config.getoption("--deploy-backend") or overrides["run"].get(
+            "backend"
+        )
+        # Explicit selection must reach execution even if an engine import is broken.
+        available = {requested_backend} if requested_backend else get_available_backends()
+        commands = [
+            pytest.param((case, backend), id=f"{case['model_id']}_{backend}")
+            for case in groups[metafunc.function.__name__]
+            for backend in case["backends"]
+            if backend in available
+        ]
     except (OSError, ValueError, yaml.YAMLError) as exc:
-        error_message = f"Invalid deployment configuration: {exc}"
-    if error_message is not None:
-        raise pytest.UsageError(error_message)
-    # Explicit selection must reach execution even if an engine import is broken.
-    available = {requested_backend} if requested_backend else get_available_backends()
-    commands = [
-        pytest.param((case, backend), id=f"{case['model_id']}_{backend}")
-        for case in groups[metafunc.function.__name__]
-        for backend in case["backends"]
-        if backend in available
-    ]
+        raise pytest.UsageError(f"Invalid deployment configuration: {exc}") from exc
     if requested_backend and not commands:
         commands = [pytest.param(None, marks=pytest.mark.deploy_empty_group, id="no-backend-cases")]
     metafunc.parametrize("command", commands, indirect=True)
+
+
+def _resolve_caller_hub_cache() -> Path | None:
+    """Return the Hub cache directory selected by explicit caller env vars, if any."""
+    if hub_cache := os.getenv("HF_HUB_CACHE") or os.getenv("HUGGINGFACE_HUB_CACHE"):
+        return Path(hub_cache).expanduser().resolve()
+    if hf_home := os.getenv("HF_HOME"):
+        return Path(hf_home).expanduser().resolve() / "hub"
+    return None
+
+
+def _snapshot_cache_entries(hub: Path) -> dict[str, tuple[frozenset[str], dict[str, bytes]]]:
+    """Record existing repo snapshots/blobs and ref contents so cleanup restores pre-staged state."""
+    existing: dict[str, tuple[frozenset[str], dict[str, bytes]]] = {}
+    for repo in hub.glob("models--*"):
+        if not repo.is_dir():
+            continue
+        names = set()
+        for sub in ("snapshots", "blobs"):
+            sub_dir = repo / sub
+            if sub_dir.is_dir():
+                names.update(f"{sub}/{child.name}" for child in sub_dir.iterdir())
+        refs: dict[str, bytes] = {}
+        refs_dir = repo / "refs"
+        if refs_dir.is_dir():
+            for child in refs_dir.rglob("*"):
+                if child.is_file():
+                    refs[child.relative_to(refs_dir).as_posix()] = child.read_bytes()
+        existing[repo.name] = (frozenset(names), refs)
+    return existing
+
+
+def _cleanup_repo_cache(
+    entry: Path, preexisting: dict[str, tuple[frozenset[str], dict[str, bytes]]]
+) -> None:
+    """Remove a newly downloaded repo cache or restore an existing repo to its pre-run state."""
+    if entry.name not in preexisting:
+        if entry.is_symlink():
+            entry.unlink()
+        elif entry.is_dir():
+            shutil.rmtree(entry, ignore_errors=True)
+        return
+    if not entry.is_dir():
+        return
+    kept, refs = preexisting[entry.name]
+    for sub in ("snapshots", "blobs"):
+        sub_dir = entry / sub
+        if not sub_dir.is_dir():
+            continue
+        for child in sub_dir.iterdir():
+            if f"{sub}/{child.name}" in kept:
+                continue
+            if child.is_symlink() or child.is_file():
+                child.unlink(missing_ok=True)
+            elif child.is_dir():
+                shutil.rmtree(child, ignore_errors=True)
+    refs_dir = entry / "refs"
+    if refs_dir.is_dir():
+        for child in list(refs_dir.rglob("*")):
+            if child.is_file() or child.is_symlink():
+                rel = child.relative_to(refs_dir).as_posix()
+                if rel not in refs:
+                    child.unlink(missing_ok=True)
+        for rel, content in refs.items():
+            ref_path = refs_dir / rel
+            ref_path.parent.mkdir(parents=True, exist_ok=True)
+            if not ref_path.is_file() or ref_path.read_bytes() != content:
+                ref_path.write_bytes(content)
 
 
 @pytest.fixture(scope="module")
@@ -87,22 +145,14 @@ def _deployment_cache(request):
         os.getenv(key, "").upper() in {"1", "ON", "YES", "TRUE"}
         for key in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")
     )
-    # Any env steering the Hub cache location counts as caller-managed staging:
-    # modern HF_HUB_CACHE, legacy HUGGINGFACE_HUB_CACHE, and HF_HOME.
     if (
         offline
-        or any(os.getenv(key) for key in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME"))
         or hasattr(request.config, "workerinput")
         or any(os.getenv(key) for key in transformers_caches)
     ):
         yield None
         return
 
-    # Hub is optional during collection. Use its configured volume for large downloads.
-    from huggingface_hub.constants import HF_HUB_CACHE
-
-    hub = Path(HF_HUB_CACHE).expanduser().resolve()
-    hub.mkdir(parents=True, exist_ok=True)
     last_consumer = {}
     for item in request.session.items:
         if item.path != request.node.path:
@@ -114,50 +164,34 @@ def _deployment_cache(request):
         for repo_id in (case["model_id"], case.get("base_model")):
             if repo_id:
                 last_consumer["models--" + repo_id.replace("/", "--")] = item
+
+    caller_hub = _resolve_caller_hub_cache()
+    if caller_hub is not None:
+        caller_hub.mkdir(parents=True, exist_ok=True)
+        # Preserve snapshots/blobs already staged in a caller-managed cache; remove only
+        # revisions downloaded during this run once their last selected consumer finishes.
+        yield caller_hub, last_consumer, _snapshot_cache_entries(caller_hub)
+        return
+
+    # Hub is optional during collection. Use its configured volume for large downloads.
+    from huggingface_hub.constants import HF_HUB_CACHE
+
+    hub = Path(HF_HUB_CACHE).expanduser().resolve()
+    hub.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".modelopt-deploy-", dir=hub) as owned:
-        yield Path(owned), last_consumer
-
-
-def _native_overrides(overrides, backend):
-    """Whether ``--deploy-config`` supplies native engine, sampling or chat options."""
-    return any(
-        overrides.get("backends", {}).get(backend, {}).get(name)
-        for name in ("engine_kwargs", "sampling_kwargs", "chat_kwargs")
-    )
-
-
-def _create_deployer(request):
-    """Build the deployer without keeping private caller overrides on failure tracebacks."""
-    __tracebackhide__ = True
-    case, backend = request.param
-    _, overrides = _deployment_settings(request.config)
-    private = _native_overrides(overrides, backend)
-    deployer = ImageModelDeployer if case.get("task") == "image-generation" else ModelDeployer
-    params = None
-    exc_type = None
-    redacted_error = None
-    try:
-        params = resolve_deploy_config(
-            case, backend, overrides, tensor_parallel_size=request.config.getoption("--deploy-tp")
-        )
-        # Override values are caller-supplied and may carry credentials; recipe values are public.
-        params["private_output"] = private
-        return deployer(**params)
-    except (ValueError, TypeError) as exc:
-        if not private:
-            raise
-        exc_type, redacted_error = type(exc), str(exc)
-    overrides = None
-    if isinstance(params, dict):
-        params.clear()
-    params = None
-    raise exc_type(redacted_error)
+        yield Path(owned), last_consumer, {}
 
 
 @pytest.fixture
 def command(request, _deployment_cache, monkeypatch):
     """Apply run overrides only after pytest has selected this case."""
-    instance = _create_deployer(request)
+    case, backend = request.param
+    _, overrides = _deployment_settings(request.config)
+    params = resolve_deploy_config(
+        case, backend, overrides, tensor_parallel_size=request.config.getoption("--deploy-tp")
+    )
+    deployer = ImageModelDeployer if case.get("task") == "image-generation" else ModelDeployer
+    instance = deployer(**params)
     # Workers start from tests/: resolve every inherited path variable to absolute so
     # cache and credential locations (including the HF_TOKEN_PATH token override)
     # survive the cwd change.
@@ -189,7 +223,7 @@ def command(request, _deployment_cache, monkeypatch):
             monkeypatch.setenv("HF_HUB_CACHE", str(Path(hub_root).expanduser().resolve()))
         yield instance
         return
-    hub, last_consumer = _deployment_cache
+    hub, last_consumer, preexisting = _deployment_cache
     # Every engine starts in a fresh process and reads this before importing the Hub.
     monkeypatch.setenv("HF_HUB_CACHE", str(hub))
     try:
@@ -198,10 +232,7 @@ def command(request, _deployment_cache, monkeypatch):
         for entry in hub.glob("models--*"):
             if entry.name not in last_consumer or last_consumer[entry.name] is request.node:
                 last_consumer.pop(entry.name, None)
-                if entry.is_symlink():
-                    entry.unlink()
-                elif entry.is_dir():
-                    shutil.rmtree(entry)
+                _cleanup_repo_cache(entry, preexisting)
 
 
 def test_deepseek(command):
