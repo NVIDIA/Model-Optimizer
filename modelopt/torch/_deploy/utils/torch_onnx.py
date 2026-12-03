@@ -393,19 +393,22 @@ def is_int8_quantized(model: nn.Module) -> bool:
     return False
 
 
-def is_fp8_quantized(model: nn.Module) -> bool:
-    """Check if the model is quantized in FP8 mode."""
+def is_fp8_quantized(model: nn.Module, *, dynamo_export: bool = False) -> bool:
+    """Check if the model is quantized in FP8 mode.
+
+    With ``dynamo_export``, weight-only FP8 Conv layers also count: Dynamo captures their weights
+    for the FP8 packer.
+    """
     for _, module in model.named_modules():
         if (
             hasattr(module, "weight_quantizer")
             and hasattr(module, "input_quantizer")
             and module.weight_quantizer.is_enabled
-            and (
-                module.input_quantizer.is_enabled
-                or isinstance(module, (nn.Conv1d, nn.Conv2d, nn.Conv3d))
-            )
             and module.weight_quantizer._num_bits == (4, 3)
-            and module.input_quantizer._num_bits == (4, 3)
+            and (
+                (module.input_quantizer.is_enabled and module.input_quantizer._num_bits == (4, 3))
+                or (dynamo_export and isinstance(module, (nn.Conv1d, nn.Conv2d, nn.Conv3d)))
+            )
             # Exclude MXFP8 which also uses (4,3) but has block_sizes with scale_bits
             and not (
                 module.input_quantizer.block_sizes
@@ -477,7 +480,7 @@ def quantize_weights(
         onnx_exporters.append(NVFP4QuantExporter)
     if is_mxfp8_quantized(model):
         onnx_exporters.append(MXFP8QuantExporter)
-    if is_fp8_quantized(model):
+    if is_fp8_quantized(model, dynamo_export=dynamo_export):
         onnx_exporters.append(_DynamoFP8QuantExporter if dynamo_export else FP8QuantExporter)
     if is_int8_quantized(model):
         onnx_exporters.append(INT8QuantExporter)
@@ -553,7 +556,7 @@ def get_onnx_bytes_and_metadata(
     source_parameter_dtype_names = ", ".join(sorted(map(str, source_parameter_dtypes))) or "none"
     uses_fp4 = is_fp4_quantized(model)
     uses_mxfp8 = is_mxfp8_quantized(model)
-    uses_fp8 = is_fp8_quantized(model)
+    uses_fp8 = is_fp8_quantized(model, dynamo_export=dynamo_export)
     preserve_dynamo_fp8_precision = dynamo_export and uses_fp8
     uses_int8 = is_int8_quantized(model)
     uses_other_unsupported_quantizer = is_int4_quantized(model) or uses_mxfp8 or uses_int8

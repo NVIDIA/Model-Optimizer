@@ -156,16 +156,32 @@ def _classify_quantizer(quantizer, name: str) -> str | None:
     return quant_format
 
 
-def _check_int8_zero_range(quantizer, name: str, tensor: torch.Tensor | None) -> None:
-    # Eager INT8 zeroes values whose amax is within FP16 resolution; ONNX Q/DQ cannot, so a
-    # zero range is accepted only for weights that are already zero there.
-    zero_range = quantizer._amax <= 2.0**-24
-    if not zero_range.any():
+def _check_int8_zero_scale(quantizer, name: str, tensor: torch.Tensor | None) -> None:
+    # Eager INT8 zeroes values whose amax is within FP16 resolution and keeps an FP32 scale. ONNX
+    # Q/DQ passes zero-scale values through, and an FP16 scale can underflow to zero, so a zero
+    # scale is accepted only for weights that are already zero there.
+    amax = quantizer._amax.float()
+    zero_scale = amax <= 2.0**-24
+    if quantizer.trt_high_precision_dtype == "Half":
+        zero_scale |= (amax / quantizer.maxbound).half() == 0
+    if not zero_scale.any():
         return
-    if tensor is None or tensor.detach()[torch.broadcast_to(zero_range, tensor.shape)].any():
+    if tensor is None or tensor.detach()[torch.broadcast_to(zero_scale, tensor.shape)].any():
         raise ValueError(
-            f"Quantizer '{name}' has a zero INT8 amax, which Dynamo ONNX export cannot match. "
-            "Calibrate it with data that reaches this layer, or disable it."
+            f"Quantizer '{name}' has an INT8 scale that rounds to zero, which Dynamo ONNX export "
+            "cannot match. Calibrate it with data that reaches this layer, use Float Q/DQ "
+            "precision, or disable it."
+        )
+
+
+def _check_nvfp4_weight_amax(quantizer, name: str, weight: torch.Tensor) -> None:
+    # NVFP4 packing recomputes the per-tensor scale from the weight, so the calibrated amax must
+    # match the weight's range. ``aminmax`` avoids a full-size ``abs`` temporary.
+    weight_amax = torch.stack(weight.detach().aminmax()).abs().amax().float()
+    if not torch.equal(quantizer._amax.float().reshape(-1), weight_amax.reshape(1)):
+        raise ValueError(
+            f"Quantizer '{name}' has an NVFP4 amax that differs from its weight's range, which "
+            "Dynamo ONNX export cannot preserve. Recalibrate it with max calibration."
         )
 
 
@@ -218,7 +234,9 @@ def _validate_dynamo_quantization(model: nn.Module):
             ("weight_quantizer", weight_quantizer, weight_format, weight),
         ):
             if quant_format == "int8":
-                _check_int8_zero_range(quantizer, f"{module_name}.{suffix}", tensor)
+                _check_int8_zero_scale(quantizer, f"{module_name}.{suffix}", tensor)
+            elif quant_format == "nvfp4" and tensor is not None:
+                _check_nvfp4_weight_amax(quantizer, f"{module_name}.{suffix}", tensor)
         if not is_conv:
             formats.add(module_format)
         for suffix, quantizer, quant_format in (
@@ -338,10 +356,15 @@ def _translate_quantize_op(
         elif len(amax_shape) == input_rank and quantized_axes[0] != axis:
             inferred_axis = quantized_axes[0]
             raise ValueError(f"INT8 axis {axis} does not match amax axis {inferred_axis}.")
-        amax = _OPSET.Cast(amax, to=output_dtype)
+        amax = _OPSET.Cast(amax, to=onnx.TensorProto.FLOAT)
         amax = _OPSET.Squeeze(amax) if axis is None else _OPSET.Reshape(amax, [-1])
+        # Divide in FP32 like eager, then round the scale once to the Q/DQ dtype.
         scale = _OPSET.Div(amax, float((1 << (7 + int(unsigned))) - 1))
-        scale = _OPSET.Where(_OPSET.Equal(scale, 0.0), _OPSET.CastLike(1.0, scale), scale)
+        if output_dtype != onnx.TensorProto.FLOAT:
+            scale = _OPSET.Cast(scale, to=output_dtype)
+        scale = _OPSET.Where(
+            _OPSET.Equal(scale, _OPSET.CastLike(0.0, scale)), _OPSET.CastLike(1.0, scale), scale
+        )
         zero_point_dtype = onnx.TensorProto.UINT8 if unsigned else onnx.TensorProto.INT8
         zero_point = _OPSET.Cast(_OPSET.Mul(amax, 0.0), to=zero_point_dtype)
         if axis is None:

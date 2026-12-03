@@ -61,6 +61,16 @@ deploy_benchmark_dynamo = {
 }
 
 
+# Weight-only FP8 leaves input quantizers disabled at their default INT8 width.
+_FP8_WEIGHT_ONLY_CFG = {
+    "quant_cfg": [
+        {"quantizer_name": "*", "enable": False},
+        {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": (4, 3), "axis": None}},
+    ],
+    "algorithm": "max",
+}
+
+
 class _FP8ModelWithBuffer(nn.Sequential):
     fp32_buffer: torch.Tensor
 
@@ -327,10 +337,8 @@ def test_dynamo_fp8_conv_preserves_calibration_and_exclusions(
         for conv in model:
             conv.weight.fill_(1.0)
     model = mtq.quantize(
-        model, mtq.FP8_DEFAULT_CFG, forward_loop=lambda candidate: candidate(inputs)
+        model, _FP8_WEIGHT_ONLY_CFG, forward_loop=lambda candidate: candidate(inputs)
     )
-    for conv in model:
-        conv.input_quantizer.disable()
     model[0].weight_quantizer._amax.fill_(0.5)
     if excluded_conv:
         model[1].weight_quantizer.disable()
@@ -374,6 +382,41 @@ def test_dynamo_fp8_conv_preserves_calibration_and_exclusions(
     torch.testing.assert_close(
         torch.from_numpy(actual).to(expected), expected, rtol=1e-3, atol=1e-3
     )
+
+
+class _UnusedConvBranch(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.unused = nn.Conv2d(3, 4, 1, bias=False)
+        self.live = nn.Conv2d(3, 4, 1, bias=False)
+
+    def forward(self, inputs):
+        return self.live(inputs)
+
+
+def test_legacy_export_keeps_excluded_conv_beside_weight_only_fp8_conv():
+    # Legacy packing quantizes every Conv weight, so weight-only FP8 must not select it.
+    inputs = torch.randn(1, 3, 2, 2)
+    model = mtq.quantize(
+        _UnusedConvBranch().eval(),
+        mtq.FP8_DEFAULT_CFG,
+        forward_loop=lambda candidate: candidate(inputs),
+    )
+    for quantizer in (
+        model.unused.input_quantizer,
+        model.live.input_quantizer,
+        model.live.weight_quantizer,
+    ):
+        quantizer.disable()
+
+    payload, _ = get_onnx_bytes_and_metadata(model, (inputs,))
+    exported = onnx.load_model_from_string(
+        OnnxBytes.from_bytes(payload).get_onnx_model_file_bytes()
+    )
+    initializers = {tensor.name: tensor for tensor in exported.graph.initializer}
+    (conv,) = [node for node in exported.graph.node if node.op_type == "Conv"]
+    weight = initializers.get(conv.input[1])
+    assert weight is not None and weight.data_type == onnx.TensorProto.FLOAT
 
 
 @pytest.mark.parametrize(

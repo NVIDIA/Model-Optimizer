@@ -362,23 +362,37 @@ def test_int8_fp16_bias_preserves_source_dtype(tmp_path):
     assert initializers[weight_q.input[2]].data_type == onnx.TensorProto.INT8
 
 
-@pytest.mark.parametrize("case", ["zero-weight-channel", "zero-activation", "stale-weight-channel"])
-def test_helper_int8_zero_range_matches_eager_or_rejects(request, tmp_path, case):
-    inputs = (torch.ones(2, 16),)
-    model = nn.Linear(16, 16, bias=False).eval()
+@pytest.mark.parametrize(
+    ("case", "rejected"),
+    [
+        ("zero-weight-channel", False),
+        ("zero-activation", True),
+        ("stale-weight-channel", True),
+        ("fp16-half", False),
+        ("fp16-half-underflow", True),
+    ],
+)
+def test_helper_int8_zero_scale_matches_eager_or_rejects(request, tmp_path, case, rejected):
+    dtype = torch.float16 if case.startswith("fp16") else torch.float32
+    # 1e-6 / 127 underflows an FP16 scale, while eager keeps the FP32 scale nonzero.
+    inputs = (torch.full((2, 16), 1e-6 if case == "fp16-half-underflow" else 1.0, dtype=dtype),)
+    model = nn.Linear(16, 16, bias=False, dtype=dtype).eval()
     with torch.no_grad():
         model.weight.fill_(1.0)
         model.weight[0].zero_()
-    calibration = (torch.zeros(2, 16),) if case == "zero-activation" else inputs
+    calibration = (torch.zeros_like(inputs[0]),) if case == "zero-activation" else inputs
     model = _quantize(model, calibration, mtq.INT8_DEFAULT_CFG)
     if case == "stale-weight-channel":
         with torch.no_grad():
             model.weight[0].fill_(1.0)
+    if case.startswith("fp16"):
+        for quantizer in (model.input_quantizer, model.weight_quantizer):
+            quantizer.trt_high_precision_dtype = "Half"
 
-    if case != "zero-weight-channel":
-        # Eager zeroes a zero-range channel; exported Q/DQ would pass these values through.
+    if rejected:
+        # A zero ONNX scale cannot reproduce eager on channels that carry nonzero values.
         request.getfixturevalue("fail_dynamo_capture")
-        with pytest.raises(ValueError, match="zero INT8 amax"):
+        with pytest.raises(ValueError, match="INT8 scale that rounds to zero"):
             get_onnx_bytes_and_metadata(model, inputs, dynamo_export=True)
         return
 
@@ -746,6 +760,17 @@ def test_helper_rejects_block_size_mismatch_before_capture(
 
     with pytest.raises(NotImplementedError, match="must divide the last dimension 30"):
         get_onnx_bytes_and_metadata(model, (torch.randn(2, 30),), dynamo_export=True)
+
+
+def test_helper_rejects_clipped_nvfp4_weight_amax_before_capture(
+    fail_dynamo_capture, block_quant_export_only
+):
+    inputs = (torch.randn(2, 32),)
+    model = _quantize(nn.Linear(32, 32).eval(), inputs, mtq.NVFP4_DEFAULT_CFG)
+    # Packing recomputes the weight scale from the weight, which would drop this clipping.
+    model.weight_quantizer._amax.mul_(0.5)
+    with pytest.raises(ValueError, match="NVFP4 amax that differs"):
+        get_onnx_bytes_and_metadata(model, inputs, dynamo_export=True)
 
 
 def test_helper_rejects_block_quantized_conv_before_capture(fail_dynamo_capture):
