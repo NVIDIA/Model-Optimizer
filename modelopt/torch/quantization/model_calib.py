@@ -2848,12 +2848,18 @@ def gptq(
             track_calib_forward_memory(),
         ):
             forward_loop(model)
+    except BaseException:
+        # Unreferenced after the forwards are restored, the Hessians would still live as long as
+        # the traceback; a successful pass keeps them for the update.
+        for handle in [*gptq_handles.values(), *expert_handles.values()]:
+            handle.free()
+        raise
     finally:
         for hook in hooks:
             hook.remove()
+        for handle in gptq_handles.values():
+            handle.cleanup()
 
-    for handle in gptq_handles.values():
-        handle.cleanup()
     for handle in [*gptq_handles.values(), *expert_handles.values()]:
         handle.sync_hessian_across_dp()
 
@@ -2879,33 +2885,40 @@ def gptq(
     }
     shared = Counter(storage.values())
     readable = {n: h for n, h in readable.items() if shared[storage[n]] == 1}
-    update_expert_weights(
-        [(handle, handle.module.weight) for handle in readable.values()], block_size, perc_damp
-    )
-    for name, handle in gptq_handles.items():
-        if name in readable:
-            continue
-        with enable_weight_access_and_writeback(handle.module, model, names):
-            handle.update_weights(block_size, perc_damp)
-        handle.free()
-    for name, module in fused_experts:
-        with enable_weight_access_and_writeback(module, model, names):
-            work = [
-                (expert_handles.pop(id(quantizer)), weight)
-                for weight, quantizer in module.iter_weights_for_calibration()
-                if id(quantizer) in expert_handles
-            ]
-            updated = len(work)
-            unreached = sum(handle.n_samples == 0 for handle, _ in work)
-            update_expert_weights(work, block_size, perc_damp)
-            # Its weight slices would keep this module's onloaded weights alive past the window.
-            del work
-        if updated:
-            print_rank_0(
-                f"[{name}] GPTQ updated {updated} expert weights, {unreached} of them never "
-                "reached by calibration"
-            )
-    del gptq_handles, expert_handles
+    # Expert helpers leave expert_handles as their module's update takes them.
+    helpers = [*gptq_handles.values(), *expert_handles.values()]
+    try:
+        update_expert_weights(
+            [(handle, handle.module.weight) for handle in readable.values()], block_size, perc_damp
+        )
+        for name, handle in gptq_handles.items():
+            if name in readable:
+                continue
+            with enable_weight_access_and_writeback(handle.module, model, names):
+                handle.update_weights(block_size, perc_damp)
+            handle.free()
+        for name, module in fused_experts:
+            with enable_weight_access_and_writeback(module, model, names):
+                work = [
+                    (expert_handles.pop(id(quantizer)), weight)
+                    for weight, quantizer in module.iter_weights_for_calibration()
+                    if id(quantizer) in expert_handles
+                ]
+                updated = len(work)
+                unreached = sum(handle.n_samples == 0 for handle, _ in work)
+                update_expert_weights(work, block_size, perc_damp)
+                # Its weight slices would keep this module's onloaded weights alive past the window.
+                del work
+            if updated:
+                print_rank_0(
+                    f"[{name}] GPTQ updated {updated} expert weights, {unreached} of them never "
+                    "reached by calibration"
+                )
+    finally:
+        # Also frees the helpers a failed update leaves; free() is idempotent.
+        for handle in helpers:
+            handle.free()
+    del gptq_handles, expert_handles, helpers
 
     clear_cuda_cache()
     print_rank_0(f"GPTQ time: {time.time() - total_start:.2f}s")
