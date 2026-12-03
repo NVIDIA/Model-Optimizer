@@ -405,13 +405,20 @@ class MCoreMinitronSearcher(BaseSearcher):
         )
 
         group_size = self.config["layer_group_size"]
-        num_layers = (export_config or {}).get("num_layers", group_size)
-        # Each PP stage must also hold whole groups, else dropping one would span two stages.
-        if num_layers % group_size or len(self.model.decoder.layers) % group_size:
-            raise ValueError(
-                f"num_layers ({num_layers}) and every PP stage's layer count "
-                f"({len(self.model.decoder.layers)} here) must be multiples of {group_size=}."
+        if group_size > 1:
+            # Each PP stage must hold whole groups, else dropping one would span two stages. Checked
+            # on all ranks so that every rank raises, rather than one while the rest calibrate.
+            stage_sizes = dist.DistributedProcessGroup.get_dist_syncd_obj(
+                [len(self.model.decoder.layers)],
+                dist.DistributedProcessGroup(get_pipeline_model_parallel_group()),
+                op=lambda all_sizes: [n for sizes in all_sizes for n in sizes],
             )
+            num_layers = (export_config or {}).get("num_layers", group_size)
+            if num_layers % group_size or any(n % group_size for n in stage_sizes):
+                raise ValueError(
+                    f"num_layers ({num_layers}) and the layers per PP stage ({stage_sizes}) must "
+                    f"be multiples of {group_size=}."
+                )
 
     def run_search(self) -> None:
         """Run forward loop to collect activations, sort parameters, and prune the model."""
@@ -601,12 +608,14 @@ class MCoreMinitronSearcher(BaseSearcher):
         )
 
         # Depth choices must keep whole layer groups
+        group_size = self.config["layer_group_size"]
         if "num_layers" in hp_choices:
-            group_size = self.config["layer_group_size"]
             hp_choices["num_layers"] = [n for n in hp_choices["num_layers"] if n % group_size == 0]
 
         # 2. Perform grid-search over the search space to find subnets fitting all constraints
         constraints_cache_key = tuple((k, max_metrics[k]) for k in active_metric_keys)
+        if group_size > 1:  # cached candidates of another grouping may split groups
+            constraints_cache_key += (("layer_group_size", group_size),)
         if constraints_cache_key not in self.all_candidates_per_constraint:
             max_num_layers = self.model.get_hparam("num_layers").max
             search_space_configs = MCoreMinitronSearcher._generate_search_space_combos(

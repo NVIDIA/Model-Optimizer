@@ -149,6 +149,18 @@ _SHARED_EXPERT_SIZE_FIELDS = (
 )
 
 
+def _layer_group_size(hybrid_layer_pattern: str | None, num_hidden_layers: int) -> int:
+    """Hybrid pattern positions per HF decoder layer, which depth pruning keeps together.
+
+    Megatron-Bridge 0.8+ builds Qwen3.5 as a hybrid model whose HF layers each span a mixer and an
+    MLP position (2); other models map each position to its own HF layer (1).
+    """
+    num_positions = len((hybrid_layer_pattern or "").split("/")[0].replace("|", ""))
+    if num_positions and num_positions % num_hidden_layers == 0:
+        return num_positions // num_hidden_layers
+    return 1
+
+
 def _is_deepseek_style_moe(text_cfg) -> bool:
     """Whether the shared expert is sized as ``n_shared_experts * moe_intermediate_size``.
 
@@ -544,16 +556,9 @@ def main(args: argparse.Namespace):
             pack=True,  # Megatron pretraining-style global-stream document packing
         )
 
-    # Megatron-Bridge 0.8+ builds Qwen3.5 as a hybrid model whose HF layers each span a mixer and an
-    # MLP pattern position: prune depth in such groups, sized from the source checkpoint.
-    lm_pattern = getattr(language_model, "hybrid_layer_pattern", None) or ""
-    num_positions = len(lm_pattern.split("/")[0].replace("|", ""))
     src_text_cfg = getattr(bridge.hf_pretrained.config, "text_config", bridge.hf_pretrained.config)
-    num_hf_layers = src_text_cfg.num_hidden_layers
-    layer_group_size = (
-        num_positions // num_hf_layers
-        if num_positions and num_positions % num_hf_layers == 0
-        else 1
+    layer_group_size = _layer_group_size(
+        getattr(language_model, "hybrid_layer_pattern", None), src_text_cfg.num_hidden_layers
     )
 
     pruning_config = {

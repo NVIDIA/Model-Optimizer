@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 import torch
 from _test_utils.doc_tests.cli import readme_command
+from _test_utils.examples.megatron_example_runner import _load_example_module
 from _test_utils.examples.run_command import extend_cmd_parts, run_example_command
 from _test_utils.torch.transformers_models import (
     create_tiny_deepseek_v3_dir,
@@ -218,3 +219,17 @@ def test_prune_minitron_vlm(tmp_path, num_gpus, create_teacher):
         torch.testing.assert_close(
             pruned_non_lm[name].detach().cpu(), expected.detach().cpu(), rtol=0, atol=0
         )
+
+
+def test_grouped_hybrid_hf_layers():
+    """Qwen3.5's hybrid positions are pruned and written to HF in (mixer, MLP) groups."""
+    script = _load_example_module("prune_minitron.py", "megatron_bridge")
+    assert script._layer_group_size("GE*E|GE*E/*E", num_hidden_layers=4) == 2  # Qwen3.5
+    assert script._layer_group_size("*E*E", num_hidden_layers=2) == 2  # Qwen3.5 without GDN left
+    assert script._layer_group_size("M-M*E", num_hidden_layers=5) == 1  # Nemotron-H
+    assert script._layer_group_size(None, num_hidden_layers=4) == 1  # GPT
+    # Depth pruning that drops every GatedDeltaNet pair leaves one full-attention HF layer
+    assert script.qwen35_hf_layer_config("*E|/") == {
+        "num_hidden_layers": 1,
+        "layer_types": ["full_attention"],
+    }
