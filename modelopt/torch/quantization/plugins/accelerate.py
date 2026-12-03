@@ -434,17 +434,20 @@ def weight_access_and_writeback_context(module, writeback: bool = True):
             if error is None:
                 try:
                     sources = {}
-                    for mapping, key, _, source in publication:
+                    for mapping, key, value, source in publication:
                         previous = sources.setdefault((id(mapping), key), source)
                         if previous is not source:
                             raise ValueError(
                                 "Offload writeback has conflicting sources for one backing slot"
                             )
-                    for mapping, key, value, _ in publication:
+                    for mapping, key, value, source in publication:
                         journal.append((mapping, key, mapping.get(key)))
                         mapping[key] = value
                 except BaseException as exc:
                     error = exc
+            # A raised error's traceback keeps this frame: drop the live onloaded sources now.
+            publication = sources = source = previous = value = None
+        tensor = None
         for mod, hook, was_materialized in reversed(entered):
             hook.offload = True
             try:
@@ -462,6 +465,9 @@ def weight_access_and_writeback_context(module, writeback: bool = True):
                 restore()
             except BaseException as exc:
                 error.add_note(f"Accelerate weight-access rollback failed: {exc!r}")
+            # Recovery needs none of the saved views; don't let the error pin onloaded storage.
+            originals.clear()
+            journal.clear()
         if error is not None and not propagating:
             raise error
 

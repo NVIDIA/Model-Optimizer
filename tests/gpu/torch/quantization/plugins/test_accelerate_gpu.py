@@ -14,9 +14,11 @@
 # limitations under the License.
 
 import copy
+import gc
 import json
 import os
 import shutil
+import weakref
 from contextlib import nullcontext
 
 import pytest
@@ -740,6 +742,39 @@ def test_layerwise_calibrate_disk_offloaded(tmp_path, use_checkpoint):
                 )
 
     assert torch.allclose(output_ref.logits, output_test.logits)
+
+
+def test_failed_composite_cleanup_releases_onloaded_weights(monkeypatch):
+    model = nn.Sequential(nn.Linear(4, 4, bias=False), nn.Linear(4, 4, bias=False))
+    for owner in model:
+        add_hook_to_module(
+            owner,
+            AlignDevicesHook(
+                execution_device="cuda:0", offload=True, weights_map=dict(owner.state_dict())
+            ),
+        )
+    native_set = accelerate_hooks.set_module_tensor_to_device
+
+    def fail_offload(module, name, device, *args, **kwargs):
+        # model[0] still offloads successfully; only its sibling fails native cleanup.
+        if module is model[1] and name == "weight" and device == "meta":
+            raise RuntimeError("native cleanup failed")
+        return native_set(module, name, device, *args, **kwargs)
+
+    monkeypatch.setattr(accelerate_hooks, "set_module_tensor_to_device", fail_offload)
+    with (
+        pytest.raises(RuntimeError, match="native cleanup failed") as error,
+        enable_weight_access_and_writeback(model, model),
+        torch.no_grad(),
+    ):
+        onloaded = weakref.ref(model[0].weight)
+        assert model[0].weight.is_cuda
+        model[0].weight.add_(1)
+    monkeypatch.undo()
+    # The retained exception must not pin the sibling's onloaded CUDA parameter.
+    assert error.value is not None and model[0].weight.is_meta
+    gc.collect()
+    assert onloaded() is None
 
 
 @pytest.mark.parametrize(
