@@ -276,7 +276,8 @@ def allgather(obj: Any, group=None) -> list[Any]:
     # gather the tensor
     tensors = [torch.ByteTensor(size=(max_size,)).to(device) for _ in tensor_sizes]
     if tensor_size != max_size:
-        padding = torch.ByteTensor(size=(max_size - tensor_size,)).to(device)
+        # Zeros, as gather_bytes pads: an uninitialized buffer would send stray memory to peers.
+        padding = torch.zeros(max_size - tensor_size, dtype=torch.uint8, device=device)
         tensor = torch.cat((tensor, padding), dim=0)
     _allgather(tensors, tensor, group)
 

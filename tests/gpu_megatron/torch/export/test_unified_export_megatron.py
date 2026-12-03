@@ -1395,10 +1395,29 @@ def _test_export_pp2_quant_config_spans_stages(
     if stage is None:
         mtq.disable_quantizer(model, "*")
 
-    # Each rank must raise, also those whose own stage exports fine, rather than hang.
-    with bounded_collectives(), pytest.raises(error[0], match=error[1]):
-        export_mcore_gpt_to_hf(model, model_dir, export_dir=str(export_dir))
-    assert not export_dir.exists()
+    if error is not None:
+        # Each rank must raise, also those whose own stage exports fine, rather than hang.
+        with bounded_collectives(), pytest.raises(error[0], match=error[1]):
+            export_mcore_gpt_to_hf(model, model_dir, export_dir=str(export_dir))
+        assert not export_dir.exists()
+        return
+
+    # MXFP8 on stage 0 behind the writer's mapped W4A16 NVFP4: a per-layer config describes both.
+    with bounded_collectives(seconds=120):
+        export_mcore_gpt_to_hf(model, model_dir, dtype=torch.bfloat16, export_dir=str(export_dir))
+    if rank == 0:
+        hf_quant_config = json.loads((export_dir / "hf_quant_config.json").read_text())
+        quantization = hf_quant_config["quantization"]
+        config = json.loads((export_dir / "config.json").read_text())["quantization_config"]
+        assert quantization["quant_algo"] == config["quant_algo"] == "MIXED_PRECISION"
+        layers = quantization["quantized_layers"]
+        assert layers["model.layers.0.mlp.down_proj"]["quant_algo"] == "MXFP8"
+        assert layers["model.layers.1.mlp.down_proj"]["quant_algo"] == "W4A16_NVFP4"
+        state_dict = load_safetensors_dir(export_dir)
+        assert state_dict["model.layers.0.mlp.down_proj.weight"].dtype == torch.float8_e4m3fn
+        assert state_dict["model.layers.0.mlp.down_proj.weight_scale"].dtype == torch.uint8
+        assert state_dict["model.layers.1.mlp.down_proj.weight"].dtype == torch.uint8
+        assert state_dict["model.layers.1.mlp.down_proj.weight_scale"].dtype == torch.float8_e4m3fn
 
 
 @pytest.mark.parametrize(
@@ -1406,6 +1425,8 @@ def _test_export_pp2_quant_config_spans_stages(
     [
         # The config writer's (last) stage is unquantized, so it can't describe stage 0's weights.
         ("llama", ("W4A16_NVFP4_CFG", None), (NotImplementedError, "last pipeline stage")),
+        # A mapped writer, so stage 0's MXFP8 gets its per-layer config: exported, not refused.
+        ("llama", ("MXFP8_DEFAULT_CFG", "W4A16_NVFP4_CFG"), None),
         # Its per-layer config would promise a pre_quant_scale the export doesn't write.
         (
             "llama",
@@ -1453,7 +1474,10 @@ def _test_export_pp2_quant_config_spans_stages(
 def test_unified_export_megatron_pp2_quant_config_spans_stages(
     dist_workers_size_2, tmp_path, model, stage_cfgs, error
 ):
-    """Every rank refuses what another stage can't export, rather than writing or hanging."""
+    """Every rank refuses what another stage can't export, rather than writing or hanging.
+
+    And a representable mix across stages still exports.
+    """
     if model == "qwen3_5":
         model_dir = create_tiny_qwen3_5_vl_dir(tmp_path)
     else:
