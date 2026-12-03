@@ -25,12 +25,13 @@ import modelopt.torch.quantization as mtq
 from modelopt.torch.export.quant_utils import get_kv_cache_dtype, get_quant_config
 from modelopt.torch.quantization import model_quant, tensor_quant
 from modelopt.torch.quantization.calib import MaxCalibrator
-from modelopt.torch.quantization.config import QuantizeConfig
+from modelopt.torch.quantization.config import QuantizeConfig, QuantizerAttributeConfig
 from modelopt.torch.quantization.kv_cache_auto_quant import (
     QuantKVRecipeHparam,
     _candidate_quantizers,
     _eligible_layers,
     _kv_scalar_weight,
+    _quantizer_fingerprint,
     _solve_additive_recipe,
     _validate_kv_only_config,
 )
@@ -999,3 +1000,18 @@ def test_kv_autoquant_checkpoint_rejects_changed_preceding_state(
             num_score_steps=1,
             checkpoint=checkpoint,
         )
+
+
+def test_kv_autoquant_fingerprints_a_preceding_quantizer_as_configured():
+    """A forward with tokens rewrites per-token block sizes into an axis, which a quantizer that saw
+    none, e.g. of experts routing sent no tokens on one rank, never does: the ranks compare the
+    configured layout."""
+    quantizer = TensorQuantizer(
+        QuantizerAttributeConfig(num_bits=8, type="dynamic", block_sizes={-1: None})
+    )
+    configured = _quantizer_fingerprint(quantizer)
+    quantizer(torch.empty(0, 8))
+    assert quantizer.block_sizes == {-1: None}
+    quantizer(torch.randn(4, 8))
+    assert quantizer.block_sizes is None and quantizer.axis == (0,)
+    assert _quantizer_fingerprint(quantizer) == configured
