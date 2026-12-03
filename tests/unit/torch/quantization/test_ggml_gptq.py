@@ -24,6 +24,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+from _test_utils.torch.distributed.utils import bounded_collectives
 from _test_utils.torch.quantization.models import TOY_MOE_EXPERTS, TOY_MOE_HIDDEN, ToyMoE
 
 import modelopt.torch.opt as mto
@@ -33,6 +34,7 @@ from modelopt.torch.opt.utils import named_hparams
 from modelopt.torch.quantization import model_calib
 from modelopt.torch.quantization.algorithms import QuantRecipeHparam, _AutoQuantizeBaseSearcher
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
+from modelopt.torch.quantization.ggml import gptq as ggml_gptq
 from modelopt.torch.quantization.ggml.common import (
     PIN_OVERRIDES_WEIGHT,
     _pinned_search_scales,
@@ -48,6 +50,7 @@ from modelopt.torch.quantization.utils.calib_utils import (
     gptq_blockwise_update,
 )
 from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCollector
+from modelopt.torch.utils import safe_load, safe_save
 
 
 def _problem(rows=6, cols=16, seed=0):
@@ -244,7 +247,7 @@ def test_local_hessian_scales_lower_the_output_error_of_correlated_inputs():
 
 def test_a_module_calibration_never_reached_gets_the_plain_search():
     # An MoE expert that no calibration token reaches keeps a zero Hessian. Weighting by its
-    # diagonal would make every code score zero error, so GPTQ must fall back to the plain search.
+    # diagonal would make every code score zero error, so it gets the encode its forwards give.
     torch.manual_seed(0)
     model = torch.nn.ModuleDict(
         {"used": torch.nn.Linear(512, 8, bias=False), "unused": torch.nn.Linear(512, 8, bias=False)}
@@ -254,7 +257,7 @@ def test_a_module_calibration_never_reached_gets_the_plain_search():
     algorithm = {**GPTQ, "importance_weighted": True}
     mtq.quantize(model, _iq_config(algorithm, "iq2_xxs"), forward_loop=lambda m: m["used"](inputs))
 
-    packed, shape = IQ2_XXS.quantize(original)
+    packed, shape = IQ2_XXS.plain_quantize(original)
     plain = IQ2_XXS.dequantize(packed, shape, dtype=original.dtype)
     pinned = pinned_packed_weight(model["unused"].weight_quantizer, "iq2_xxs")
     decoded = IQ2_XXS.dequantize(pinned, shape, dtype=original.dtype)
@@ -370,6 +373,26 @@ def test_gptq_drops_each_fused_experts_weights_before_the_next_window(monkeypatc
     assert updated
 
 
+@pytest.mark.parametrize("num_bits", ["iq1_s", "iq2_xs"])
+def test_gptq_gives_each_row_a_gain_of_one_under_its_hessian(monkeypatch, num_bits):
+    # As a least-squares fit GPTQ shrinks each row's output; one factor per row on its stored
+    # scales undoes that under the damped Hessian GPTQ minimized.
+    monkeypatch.setattr(ggml_gptq, "_GAIN_ROWS", 4)  # the gains come from several row chunks
+    torch.manual_seed(0)
+    model = torch.nn.Linear(512, 16, bias=False)
+    original = model.weight.detach().double()
+    inputs = _inputs()
+    mtq.quantize(model, _iq_config(GPTQ, num_bits), forward_loop=lambda m: m(inputs))
+    ggml_format = GGML_FORMAT_REGISTRY[num_bits]
+    pinned = pinned_packed_weight(model.weight_quantizer, num_bits)
+    decoded = ggml_format.dequantize(pinned, torch.tensor(original.shape), dtype=torch.float64)
+
+    hessian = inputs.double().T @ inputs.double()
+    hessian.diagonal().add_(0.3 * hessian.diagonal().mean())
+    gain = ((decoded @ hessian) * original).sum(-1) / ((original @ hessian) * original).sum(-1)
+    torch.testing.assert_close(gain, torch.ones_like(gain), rtol=0, atol=2e-3)
+
+
 @pytest.mark.parametrize("num_bits", ["iq1_s", "iq1_m", "iq2_xxs", "iq2_xs", "iq2_s"])
 def test_a_format_that_keeps_its_scales_encodes_gptqs_weight_to_the_pin(num_bits):
     ggml_format = GGML_FORMAT_REGISTRY[num_bits]
@@ -384,15 +407,19 @@ def test_a_format_that_keeps_its_scales_encodes_gptqs_weight_to_the_pin(num_bits
     assert torch.equal(ggml_format.pack(decoded, quantizer), pinned)
     torch.testing.assert_close(model(inputs), inputs @ decoded.T)
 
-    # A QAD update re-encodes under the pinned scales and importance.
+    # A QAD update searches again at the scales GPTQ searched at, under the pinned importance, and
+    # keeps the pinned, raised scales.
     with torch.no_grad():
         model.weight.add_(torch.randn_like(model.weight) * 0.01)
     scales = ggml_format.payload_scales(pinned.reshape(-1, ggml_format.block_bytes))
     expected, _ = ggml_format.quantize(
         model.weight.detach(),
-        scales=scales,
+        scales=_pinned_search_scales(quantizer, num_bits),
         importance=pinned_importance(quantizer, num_bits),
     )
+    expected = ggml_format.replace_payload_scales(
+        expected.reshape(-1, ggml_format.block_bytes), scales
+    ).reshape(expected.shape)
     packed = ggml_format.pack(model.weight, quantizer)
     assert torch.equal(packed, expected)
     assert torch.equal(
@@ -750,7 +777,7 @@ def _recipe(algorithm, num_bits):
     return config, num_bits
 
 
-def _search(model, inputs, formats, effective_bits):
+def _search(model, inputs, formats, effective_bits, checkpoint=None):
     _, state = mtq.auto_quantize(
         model,
         constraints={"effective_bits": effective_bits},
@@ -760,6 +787,7 @@ def _search(model, inputs, formats, effective_bits):
         loss_func=lambda output, x: output.square().sum(),
         num_calib_steps=1,
         num_score_steps=1,
+        checkpoint=checkpoint,
     )
     return state
 
@@ -769,6 +797,24 @@ def _two_layers():
     return torch.nn.Sequential(
         torch.nn.Linear(512, 512, bias=False), torch.nn.Linear(512, 256, bias=False)
     )
+
+
+def _source_weight_refused_on_one_rank_job(rank, size):
+    model = _two_layers()
+    if rank == 1:  # a view of the other weight, which rewriting it would change too
+        model[1].weight = torch.nn.Parameter(model[0].weight.data[:256])
+    inputs = torch.randn(4, 512, generator=torch.Generator().manual_seed(rank))
+    error, match = (
+        (NotImplementedError, "shares its storage")
+        if rank == 1
+        else (RuntimeError, "rank 1 failed to compute AutoQuantize source weights")
+    )
+    with bounded_collectives(), pytest.raises(error, match=match):
+        _search(model, inputs, [_recipe(GPTQ, "iq2_xxs"), _recipe("max", "iq2_s")], 16.0)
+
+
+def test_source_weight_refused_on_one_rank_raises_on_every_rank(cpu_dist_workers):
+    cpu_dist_workers.run(_source_weight_refused_on_one_rank_job)
 
 
 def _raw_scores(state, recipe_name):
@@ -890,6 +936,7 @@ def test_auto_quantize_snapshots_only_the_weights_calibration_rewrites(moe, monk
         "rotated_imatrix",
         "awq_gptq",
         "layerwise_checkpoint",
+        "after_restored_codes",
     ],
 )
 def test_auto_quantize_refusal_hands_back_the_unconverted_model(case, request):
@@ -897,7 +944,18 @@ def test_auto_quantize_refusal_hands_back_the_unconverted_model(case, request):
     source = _two_layers()
     # An INT4 weight quantizer cannot hold the codes GPTQ would choose.
     formats = [(_int4_config(GPTQ), "INT4_GPTQ")]
-    if case == "tied":
+    checkpoint = None
+    if case == "after_restored_codes":
+        # GPTQ's codes, at fewer bits, restore and replay before INT8's calibration, refused for
+        # a quantizer's missing tensors: replaying the codes rewrote no weights.
+        formats = [_recipe(GPTQ, "iq2_xxs"), mtq.INT8_DEFAULT_CFG]
+        checkpoint = str(request.getfixturevalue("tmp_path") / "search.pth")
+        _search(copy.deepcopy(source), inputs, formats, 16.0, checkpoint)
+        state = safe_load(checkpoint)
+        saved = list(state["quantizer_states"].values())[-1]  # INT8's, calibrated after GPTQ's
+        del saved["state_dict"][next(name for name, t in saved["state_dict"].items() if t)]
+        safe_save(state, checkpoint)
+    elif case == "tied":
         # GPTQ would rewrite the weight under both layers.
         source[1] = torch.nn.Linear(512, 512, bias=False)
         source[1].weight = source[0].weight
@@ -939,7 +997,7 @@ def test_auto_quantize_refusal_hands_back_the_unconverted_model(case, request):
     held = [dict(vars(config)) for config in configs]
 
     with pytest.raises((ValueError, NotImplementedError)):
-        _search(model, inputs, formats, 16.0)
+        _search(model, inputs, formats, 16.0, checkpoint)
 
     assert not mto.ModeloptStateManager.is_converted(model)
     assert [type(m) for m in model.modules()] == [type(m) for m in source.modules()]

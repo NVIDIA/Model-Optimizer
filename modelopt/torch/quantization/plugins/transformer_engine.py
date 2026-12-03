@@ -28,6 +28,7 @@ from modelopt import env
 from modelopt.torch.quantization.utils import replace_function
 from modelopt.torch.quantization.utils.core_utils import apply_without_qdq
 
+from ..ggml.common import pin_names
 from ..nn import GroupedQuantizer, QuantModuleRegistry, SequentialQuantizer, TensorQuantizer
 from .custom import _ParallelLinear
 
@@ -107,6 +108,35 @@ class _QuantTELinear(_ParallelLinear):
 
     # Override the quantized linear function
     _quantized_linear_fn = te_quantized_linear_fn
+
+
+def _per_channel_amax_shape(quantizer: TensorQuantizer, weight: torch.Tensor) -> torch.Size | None:
+    """The shape ``quantizer``'s per-channel amax takes for ``weight``, None if its own already fits.
+
+    Judged by the buffer's own layout (its channel dims, of size > 1), as the kernels broadcast it,
+    not by the configured axis. A one-entry amax (e.g. a constant_amax pin) fits every weight.
+    """
+    amax = getattr(quantizer, "_amax", None)
+    if amax is None or quantizer.block_sizes or amax.numel() == 1 or amax.dim() != weight.dim():
+        return None
+    if all(a in (1, w) for a, w in zip(amax.shape, weight.shape)):
+        return None
+    return torch.Size(1 if a == 1 else w for a, w in zip(amax.shape, weight.shape))
+
+
+def _per_channel_amax_misfits(quantizer: torch.nn.Module, weight: torch.Tensor) -> list:
+    """``quantizer``'s leaves whose per-channel amax doesn't fit the channels of ``weight``."""
+    # A quantizer that doesn't quantize with its amax (disabled, quantization off, or
+    # use_constant_amax) keeps the shape it was saved with.
+    return [
+        leaf
+        for leaf in quantizer.modules()
+        if isinstance(leaf, TensorQuantizer)
+        and leaf.is_enabled
+        and leaf._if_quant
+        and not leaf._use_constant_amax
+        and _per_channel_amax_shape(leaf, weight) is not None
+    ]
 
 
 # Register the public te.pytorch.GroupedLinear class
@@ -191,15 +221,40 @@ class _QuantTEGroupedLinear(_ParallelLinear):
             weight_i = getattr(self, f"weight{i}", None)
             if weight_i is None:
                 continue
-            if weight_i.device.type != "cuda":
-                continue  # export loads weights on CPU; the fp4 dry-run needs CUDA — keep loaded amax
             wq_i = self.weight_quantizer[i]
+            if any(pin_names(leaf) for leaf in wq_i.modules() if isinstance(leaf, TensorQuantizer)):
+                # GGML pins hold no codes to dry-run until the weights load.
+                continue
+            # A per-channel amax restored at another TP size, which the per-channel kernels would
+            # index past its end (a device-side assert). In a sharded restore its values load with
+            # the weights, so it takes this weight's shape only, without reading the (maybe not yet
+            # loaded) weight. Another restore loads the buffers as saved.
+            misfits = []
+            if getattr(self, "_modelopt_resharding_restore", False):
+                misfits = _per_channel_amax_misfits(wq_i, weight_i)
+            for leaf in misfits:
+                leaf._amax = leaf._amax.new_empty(_per_channel_amax_shape(leaf, weight_i))
+            if misfits or weight_i.device.type != "cuda":
+                continue  # export loads weights on CPU; the fp4 dry-run needs CUDA — keep loaded amax
             q = wq_i[0] if isinstance(wq_i, SequentialQuantizer) else wq_i
             if not hasattr(q, "_amax") or q._amax is None:
                 continue
             prev_fake = getattr(q, "_fake_quant", True)
             q._fake_quant = True
+            # The dry run checks shapes only. The buffers may not hold values yet (``mto.restore()``
+            # loads the state dict after this, into empty buffers), so it runs on ones of their
+            # shapes and leaves the buffers as they were.
+            held = [
+                (buffer, buffer.clone())
+                for leaf in wq_i.modules()
+                if isinstance(leaf, TensorQuantizer)
+                for buffer in leaf.buffers(recurse=False)
+                if buffer.is_floating_point()
+            ]
             try:
+                with torch.no_grad():
+                    for buffer, _ in held:
+                        buffer.fill_(1)
                 wq_i(weight_i)  # dry-run: succeeds iff the loaded amax fits this weight
                 shape_ok = True
             except Exception as e:
@@ -221,6 +276,9 @@ class _QuantTEGroupedLinear(_ParallelLinear):
                 shape_ok = False
             finally:
                 q._fake_quant = prev_fake
+                with torch.no_grad():
+                    for buffer, value in held:
+                        buffer.copy_(value)
             if shape_ok:
                 continue  # loaded amax is valid -> keep it, do NOT recompute
             # Recompute is lossy for static recipes; never do it silently.
