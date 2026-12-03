@@ -2686,12 +2686,27 @@ _STATIC_BIAS_CONSTANT_AMAX_INT8 = {
         },
     ],
 }
+# And on a weight pinned so, whose bias calibration would otherwise load from the weight.
+_STATIC_WEIGHT_BIAS_CONSTANT_AMAX_INT8 = {
+    "quant_cfg": [
+        {"quantizer_name": "*", "enable": False},
+        {
+            "quantizer_name": "*weight_quantizer",
+            "cfg": {**_STATIC_BIAS_INT8["quant_cfg"][-1]["cfg"], "axis": 0, "constant_amax": 1.0},
+        },
+    ],
+    "algorithm": "max",
+}
+_PINNED_STATIC_BIAS = {
+    "constant_amax_on_an_empty_shard": _STATIC_BIAS_CONSTANT_AMAX_INT8,
+    "constant_amax_weight_on_an_empty_shard": _STATIC_WEIGHT_BIAS_CONSTANT_AMAX_INT8,
+}
 
 
 def _test_static_bias_refused(rank, size, where):
     register_torch_a2a()
     model = _sharded_like_the_expert_parallel_load(_tiny_qwen3_moe("torch_a2a"), size)
-    if where == "constant_amax_on_an_empty_shard":
+    if where in _PINNED_STATIC_BIAS:
         # Every token to the first rank's experts, the other rank's getting none.
         experts_per_rank = model.config.num_experts // size
         for layer in model.model.layers:
@@ -2706,11 +2721,11 @@ def _test_static_bias_refused(rank, size, where):
             "module_search_spaces": [
                 {
                     "module_name_patterns": ["*mlp.experts"],
-                    "quantization_formats": [_STATIC_BIAS_CONSTANT_AMAX_INT8, mtq.INT8_DEFAULT_CFG],
+                    "quantization_formats": [_PINNED_STATIC_BIAS[where], mtq.INT8_DEFAULT_CFG],
                 }
             ],
         }
-        if where == "constant_amax_on_an_empty_shard"
+        if where in _PINNED_STATIC_BIAS
         else {
             "fixed_quantization_config": _STATIC_BIAS_INT8,
             "module_search_spaces": [
@@ -2741,15 +2756,14 @@ def _test_static_bias_refused(rank, size, where):
     assert not any(isinstance(module, TensorQuantizer) for module in model.modules())
 
 
-@pytest.mark.parametrize(
-    "where", ["candidate", "fixed_baseline", "constant_amax_on_an_empty_shard"]
-)
+@pytest.mark.parametrize("where", ["candidate", "fixed_baseline", *_PINNED_STATIC_BIAS])
 def test_expert_parallel_search_refuses_a_static_bias_on_every_rank(cpu_dist_workers, where):
     """A static bias each rank keeps from its own data, and loads alone, failing when routing gave
     its experts no tokens, is refused on every rank before any calibrates, in a candidate or a fixed
-    baseline, handing back the unconverted model. So is one on an input pinned to a constant amax,
-    whose quantization reads a bias calibration never loads: with every token routed to one rank's
-    experts, that rank would raise in the experts' forward while the other, with none, waited."""
+    baseline, handing back the unconverted model. So is one on an input or a weight pinned to a
+    constant amax, whose quantization reads a bias calibration never loads: with every token routed
+    to one rank's experts, that rank would raise in the experts' forward while the other, with none,
+    waited."""
     transformers = pytest.importorskip("transformers")
     if Version(transformers.__version__) < Version("5.16"):
         pytest.skip("transformers' expert-parallel load shards the experts as DTensors from 5.16")

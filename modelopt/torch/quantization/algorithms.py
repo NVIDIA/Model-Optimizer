@@ -189,16 +189,15 @@ def _configures_static_bias(recipe: "QuantRecipe") -> bool:
     )
 
 
-def _resolved_activation_quantizers(
+def _resolved_quantizers(
     model: nn.Module,
     hparams: list["QuantRecipeHparam"],
     module_names: dict[int, str],
     fixed_recipe: "QuantRecipe | None",
 ) -> list[tuple[Any, str, TensorQuantizer]]:
-    """``(format, name, quantizer)`` of each activation quantizer the formats resolved to.
+    """``(format, name, quantizer)`` of each quantizer the formats resolved to.
 
-    Each format's in the search groups, then the fixed baseline's outside them. Weight quantizers,
-    which calibrate on the weight, as max calibration names them, are left out.
+    Each format's in the search groups, then the fixed baseline's outside them.
     """
     found: list[tuple[Any, str, TensorQuantizer]] = [
         (recipe, f"{module_names[id(module)]}.{attr}", leaf)
@@ -213,13 +212,12 @@ def _resolved_activation_quantizers(
         for name, quantizer in model.named_modules()
         if isinstance(quantizer, TensorQuantizer)
     ]
-    return [
-        (recipe, name, quantizer)
-        for recipe, name, quantizer in found
-        if not any(
-            part.endswith(("weight_quantizer", "weight_quantizers")) for part in name.split(".")
-        )
-    ]
+    return found
+
+
+def _quantizes_weight(name: str) -> bool:
+    """Whether the quantizer named ``name`` quantizes a weight, as max calibration names them."""
+    return any(part.endswith(("weight_quantizer", "weight_quantizers")) for part in name.split("."))
 
 
 def _calibrates_amax(quantizer: TensorQuantizer) -> bool:
@@ -237,28 +235,34 @@ def _refuse_static_bias_on_several_ranks(
     module_names: dict[int, str],
     fixed_recipe: "QuantRecipe | None",
 ) -> None:
-    """Refuse a static activation bias on a model distributed over several ranks.
+    """Refuse a static bias, but a calibrated weight's, on a model distributed over several ranks.
 
     Each rank calibrates an activation quantizer's static bias on its own data and keeps it: nothing
-    syncs it, and a rank whose experts routing gave no tokens fails loading it alone. One pinned to a
-    constant amax gets no bias from calibration, which its quantization still reads, on the ranks
-    that got tokens alone. A weight quantizer's comes from its weight, which every rank holding the
-    weight holds alike. Read off the quantizers each format resolved to, as only an enabled
-    quantizer uses a static bias: an entry disabled itself, or whose match a later entry disables,
-    uses none.
+    syncs it, and a rank whose experts routing gave no tokens fails loading it alone. A weight
+    quantizer's comes from its weight, which every rank holding the weight holds alike. One pinned
+    to a constant amax, an activation's or a weight's, gets no bias from calibration, which its
+    quantization still reads, on the ranks that run it alone. Read off the quantizers each format
+    resolved to, as only an enabled quantizer uses a static bias: an entry disabled itself, or whose
+    match a later entry disables, uses none.
     """
     plan = recorded_distribution_plan(model)
     if plan is None or plan.world_size == 1:
         return
-    for recipe, name, quantizer in _resolved_activation_quantizers(
-        model, hparams, module_names, fixed_recipe
-    ):
-        if quantizer.is_enabled and quantizer.bias is not None and quantizer.bias_type == "static":
+    for recipe, name, quantizer in _resolved_quantizers(model, hparams, module_names, fixed_recipe):
+        if not (
+            quantizer.is_enabled and quantizer.bias is not None and quantizer.bias_type == "static"
+        ):
+            continue
+        if not _calibrates_amax(quantizer):
+            raise NotImplementedError(
+                f"'{recipe}' uses a static bias for {name}, a quantizer pinned to a constant amax, "
+                "for which calibration loads no bias. Use a dynamic bias, or drop the constant amax."
+            )
+        if not _quantizes_weight(name):
             raise NotImplementedError(
                 f"'{recipe}' uses a static bias for {name}, which calibration loads on each rank "
-                "from its own data, or, pinned to a constant amax, not at all, on a model "
-                "distributed over several ranks. Use a dynamic bias for activations, or search in a "
-                "single process."
+                "from its own data on a model distributed over several ranks. Use a dynamic bias "
+                "for activations, or search in a single process."
             )
 
 
@@ -304,10 +308,12 @@ def _refuse_token_shaped_expert_scales(
     if plan is None or not plan.is_expert_parallel:
         return
     experts = _expert_module_names(model)
-    for recipe, name, quantizer in _resolved_activation_quantizers(
-        model, hparams, module_names, fixed_recipe
-    ):
-        if any(name.startswith(f"{e}.") for e in experts) and _shaped_by_routed_tokens(quantizer):
+    for recipe, name, quantizer in _resolved_quantizers(model, hparams, module_names, fixed_recipe):
+        if (
+            not _quantizes_weight(name)
+            and any(name.startswith(f"{e}.") for e in experts)
+            and _shaped_by_routed_tokens(quantizer)
+        ):
             raise NotImplementedError(
                 f"'{recipe}' quantizes {name} with a static scale or block layout shaped by the "
                 "tokens routing sends the experts, which changes with each batch and rank on an "
