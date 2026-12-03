@@ -74,10 +74,13 @@ def _resolve_caller_hub_cache() -> Path | None:
     return None
 
 
-def _snapshot_cache_entries(hub: Path) -> dict[str, tuple[frozenset[str], dict[str, bytes]]]:
-    """Record existing repo snapshots/blobs and ref contents so cleanup restores pre-staged state."""
+def _snapshot_cache_entries(
+    hub: Path, repo_names
+) -> dict[str, tuple[frozenset[str], dict[str, bytes]]]:
+    """Record existing snapshots/blobs and ref contents for selected repos before the run."""
     existing: dict[str, tuple[frozenset[str], dict[str, bytes]]] = {}
-    for repo in hub.glob("models--*"):
+    for name in repo_names:
+        repo = hub / name
         if not repo.is_dir():
             continue
         names = set()
@@ -170,7 +173,7 @@ def _deployment_cache(request):
         caller_hub.mkdir(parents=True, exist_ok=True)
         # Preserve snapshots/blobs already staged in a caller-managed cache; remove only
         # revisions downloaded during this run once their last selected consumer finishes.
-        yield caller_hub, last_consumer, _snapshot_cache_entries(caller_hub)
+        yield caller_hub, last_consumer, _snapshot_cache_entries(caller_hub, last_consumer)
         return
 
     # Hub is optional during collection. Use its configured volume for large downloads.
@@ -229,10 +232,10 @@ def command(request, _deployment_cache, monkeypatch):
     try:
         yield instance
     finally:
-        for entry in hub.glob("models--*"):
-            if entry.name not in last_consumer or last_consumer[entry.name] is request.node:
-                last_consumer.pop(entry.name, None)
-                _cleanup_repo_cache(entry, preexisting)
+        for name, consumer in list(last_consumer.items()):
+            if consumer is request.node:
+                del last_consumer[name]
+                _cleanup_repo_cache(hub / name, preexisting)
 
 
 def test_deepseek(command):

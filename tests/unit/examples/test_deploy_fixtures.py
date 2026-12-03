@@ -67,11 +67,14 @@ def test_deployment_cache(monkeypatch, tmp_path, env_var, env_value, hub_subpath
     monkeypatch.setattr(constants, "HF_HUB_CACHE", "hub")
     if env_var:
         monkeypatch.setenv(env_var, env_value)
-    case = {"model_id": "test/model", "backends": {"vllm": {}}}
+    case = {"model_id": "test/model", "base_model": "test/selected-base", "backends": {"vllm": {}}}
+    node = SimpleNamespace(
+        path=Path(__file__), callspec=SimpleNamespace(params={"command": (case, "vllm")})
+    )
     request = SimpleNamespace(
         config=SimpleNamespace(getoption=lambda name: None),
-        node=SimpleNamespace(path=Path(__file__)),
-        session=SimpleNamespace(items=[]),
+        node=node,
+        session=SimpleNamespace(items=[node]),
         param=(case, "vllm"),
     )
     monkeypatch.setattr(deploy, "_deployment_settings", lambda config: ({}, load_deploy_config()))
@@ -102,11 +105,14 @@ def test_deployment_cache(monkeypatch, tmp_path, env_var, env_value, hub_subpath
     else:
         assert worker_cache != snapshot.parents[3]
         assert worker_cache.is_dir()
-    # Both a brand-new repo and a new revision inside an existing repo should be cleaned up
-    # once the test finishes (unless a legacy Transformers cache override disables eviction).
-    downloaded_repo = worker_cache / "models--test--downloaded/snapshots/new/config.json"
-    downloaded_repo.parent.mkdir(parents=True)
-    downloaded_repo.write_text("{}", encoding="utf-8")
+    # Selected repos (new repo or new revision inside an existing repo) are cleaned up;
+    # unrelated repos written into a shared caller cache by another job are left untouched.
+    selected_new = worker_cache / "models--test--selected-base/snapshots/new/config.json"
+    selected_new.parent.mkdir(parents=True)
+    selected_new.write_text("{}", encoding="utf-8")
+    unselected_repo = worker_cache / "models--test--downloaded/snapshots/new/config.json"
+    unselected_repo.parent.mkdir(parents=True)
+    unselected_repo.write_text("{}", encoding="utf-8")
     new_rev = worker_cache / "models--test--model/snapshots/new/config.json"
     new_rev.parent.mkdir(parents=True)
     new_rev.write_text("{}", encoding="utf-8")
@@ -122,15 +128,18 @@ def test_deployment_cache(monkeypatch, tmp_path, env_var, env_value, hub_subpath
     assert snapshot.read_text() == "{}"
     assert staged_blob.read_text() == "old-weights"
     if env_var == "TRANSFORMERS_CACHE":
-        assert downloaded_repo.exists()
+        assert selected_new.exists()
+        assert unselected_repo.exists()
         assert new_rev.exists()
         assert new_blob.exists()
         assert main_ref.read_text() == "new"
     else:
-        assert not downloaded_repo.exists()
+        assert not selected_new.exists()
         assert not new_rev.exists()
         assert not new_blob.exists()
         assert main_ref.read_text() == "staged"
+        if expected is not None:
+            assert unselected_repo.exists()
     if expected is None:
         assert not worker_cache.exists()
 
