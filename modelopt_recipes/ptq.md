@@ -422,6 +422,9 @@ recipes, for Step-3.7 checkpoints; Step-3.5 has its own recipe above.
   vLLM on the Marlin dequant fallback, which measured *slower* than BF16. The `_mcore` suffix is
   load-bearing: selectors are Megatron-Core leaf names (`mlp.experts.linear_fc1`,
   `self_attention.linear_qkv`), so under `hf_ptq.py` nothing matches and `mtq.quantize` raises.
+  `examples/megatron_bridge/quantize.py` now translates Hugging Face module names, so the same
+  recipe written with them quantizes the same modules there; this one is kept for backward
+  compatibility.
 
 ### Algorithm overrides — `gemma`, `gemma4`, `mpt`
 
@@ -550,7 +553,8 @@ checkpoint's** quant config verbatim:
   Rules list both Hugging Face and Megatron-Core spellings where they differ (attention
   `linear_qkv`/`linear_proj`, `output_layer`, the MTP `mtp_model_layer.layers`), so the same
   recipe applies under `examples/megatron_bridge/quantize.py`; there, static NVFP4 weights need
-  `--tp_size 1`.
+  `--tp_size 1`. `quantize.py` translates the Hugging Face rules itself, so the Megatron-Core
+  spellings are kept for backward compatibility only.
 - **`models/nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16/ptq/nvfp4_w4a16`** mirrors the GGUF **Q4_K_M** bit
   allocation of the Nemotron-H hybrid, mapped onto NVFP4/FP8 **per layer**:
   Q4_K/Q5_0 linears → NVFP4 W4A4 (attention q/k/v/o kept uniform so export can

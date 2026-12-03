@@ -15,11 +15,14 @@
 """Megatron-Bridge plugins for using with Model-Optimizer."""
 
 import re
+from collections.abc import Callable
 from functools import cache, partial
 from typing import Any
 
 import torch
+import transformers
 from megatron.bridge import AutoBridge
+from megatron.bridge.models.conversion.model_bridge import _megatron_local_name_to_global
 from megatron.bridge.models.gpt_provider import GPTModelProvider
 from megatron.bridge.models.hf_pretrained.utils import is_safe_repo
 from megatron.bridge.models.hybrid.hybrid_provider import (
@@ -44,10 +47,13 @@ from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.utils import unwrap_model
 from torch.distributed.checkpoint import FileSystemReader
-from transformers import AutoConfig, AutoTokenizer
+from transformers import AutoConfig, AutoTokenizer, PretrainedConfig
+from transformers.conversion_mapping import get_model_conversion_mapping
+from transformers.core_model_loading import WeightConverter, WeightRenaming, rename_source_key
 
 import modelopt.torch.utils.distributed as dist
 from modelopt.torch.export.plugins.mcore_common import all_mcore_hf_export_mapping
+from modelopt.torch.models.hf import prefers_bundled_code
 from modelopt.torch.opt.plugins.mcore_dist_checkpointing import (
     _converted_alike,
     _forget_checkpoint_layout,
@@ -55,6 +61,7 @@ from modelopt.torch.opt.plugins.mcore_dist_checkpointing import (
     _refuse_partly_restored,
     forget_megatron_checkpoint_layout,
 )
+from modelopt.torch.quantization.hf_to_megatron import WeightCounterpart
 from modelopt.torch.utils import print_rank_0, warn_rank_0
 from modelopt.torch.utils.plugins.megatron_layer_specs import (
     hybrid_stack_spec_grouped_mlp,
@@ -80,6 +87,7 @@ __all__ = [
     "resolve_modelopt_megatron_checkpoint",
     "set_moe_expert_layout",
     "use_moe_grouped_gemm",
+    "weight_counterparts_from_bridge",
 ]
 
 
@@ -264,6 +272,86 @@ def load_mbridge_model_from_hf(
     tokenizer.padding_side = "left"  # better for calibration
 
     return bridge, provider, model, unwrapped_model, tokenizer
+
+
+_WEIGHT_PARAM = re.compile(r"weight\d*")
+# The index of an expert's weight: grouped experts name it ``weight<k>``, sequential ones
+# ``local_experts.<k>``.
+_EXPERT_INDEX = re.compile(r"\.experts\.(?:local_experts\.(\d+)\.|.*\.weight(\d+)$)")
+
+
+def weight_counterparts_from_bridge(
+    bridge: AutoBridge, model: torch.nn.Module
+) -> list[WeightCounterpart]:
+    """Each weight of ``model`` that ``bridge`` converts from transformers parameters, with those.
+
+    ``model`` is this rank's model as it is quantized. Each weight is looked up in the
+    architecture's mapping registry under the name the bridge's export gives it, with
+    pipeline-parallel layers and expert-parallel experts numbered globally, so every module the
+    bridge converts is paired, in whatever layer container it sits (decoder, MTP, vision tower).
+    The registry names checkpoint keys, each renamed to the parameter transformers loads it into.
+    The result feeds :func:`~modelopt.torch.quantization.hf_to_megatron.quantizer_counterparts`.
+    """
+    # AutoBridge has no public accessor for the architecture's mapping registry, nor for the global
+    # names (_megatron_local_name_to_global) its export looks weights up by.
+    registry = bridge._model_bridge.mapping_registry()
+    hf_pretrained = bridge.hf_pretrained
+    rename = _transformers_names(
+        hf_pretrained if isinstance(hf_pretrained, PretrainedConfig) else hf_pretrained.config
+    )
+    counterparts = []
+    for module_name, module in model.named_modules():
+        params = [
+            name
+            for name, _ in module.named_parameters(recurse=False)
+            if _WEIGHT_PARAM.fullmatch(name)
+        ]
+        if not params and getattr(module, "weight", False) is None:
+            params = ["weight"]  # an output layer tied to the embedding still stands for lm_head
+        for param in params:
+            name = f"{module_name}.{param}"
+            global_name = _megatron_local_name_to_global(model, model.config, name)
+            mapping = registry.megatron_to_hf_lookup(global_name)
+            if mapping is None:
+                continue
+            hf = mapping.hf_param
+            hf = tuple(hf.values()) if isinstance(hf, dict) else (hf,)
+            # A weight with no transformers source (Megatron-Bridge's InitOnlyMapping, e.g. an MTP
+            # hyper-connection) names a synthetic key; its module stands for no transformers one.
+            if not any(key.endswith(".__init_only__") for key in hf):
+                hf = tuple(dict.fromkeys(map(rename, hf)))
+                expert = _EXPERT_INDEX.search(global_name)
+                index = int(expert[1] or expert[2]) if expert else None
+                counterparts.append(WeightCounterpart(name, hf, index, global_name))
+    return counterparts
+
+
+def _transformers_names(config: PretrainedConfig) -> Callable[[str], str]:
+    """Rename a checkpoint key to the parameter transformers loads it into, the name recipes see.
+
+    Transformers can load a checkpoint into differently named parameters: it fuses the experts of
+    most MoE models into one (``experts.gate_up_proj``) and renames NemotronH's ``backbone`` to
+    ``model``. This applies the renaming ``from_pretrained`` does, read off the transformers class
+    built on the meta device. As in the transformers PTQ example, a checkpoint loads through its
+    own code (remote code), keeping its names, when transformers has no class for its architecture
+    or, with trust_remote_code, when the model's plugin prefers that code.
+    """
+    model_class = getattr(transformers, (config.architectures or [""])[0], None)
+    if model_class is not None and type(config).__module__.startswith("transformers_modules"):
+        # trust_remote_code gave the checkpoint's own config, which can name what transformers'
+        # class reads differently (Nemotron-3-Super's block types); build it from transformers' own.
+        if prefers_bundled_code(config.model_type, config, config.name_or_path, {}):
+            model_class = None
+        else:
+            config = AutoConfig.from_pretrained(config.name_or_path)
+    if model_class is None:
+        return lambda key: key
+    with torch.device("meta"):
+        model = model_class._from_config(config)
+    conversions = get_model_conversion_mapping(model)
+    renamings = [c for c in conversions if isinstance(c, WeightRenaming)]
+    converters = [c for c in conversions if isinstance(c, WeightConverter)]
+    return cache(lambda key: rename_source_key(key, renamings, converters)[0])
 
 
 def _checkpoint_keys(checkpoint_path: str) -> list[str]:

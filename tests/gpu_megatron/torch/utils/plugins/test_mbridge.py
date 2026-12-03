@@ -14,10 +14,21 @@
 # limitations under the License.
 
 import copy
+import json
+import os
+import re
 from functools import partial
 
 import pytest
+import torch
 import yaml
+from _test_utils.torch.transformers_models import (
+    create_tiny_gpt_oss_dir,
+    create_tiny_nemotron_h_dir,
+    create_tiny_qwen3_5_moe_vl_dir,
+    create_tiny_qwen3_moe_dir,
+    create_tiny_qwen3vl_dir,
+)
 from megatron.bridge.models.hybrid.hybrid_provider import HybridModelProvider
 from megatron.bridge.utils.instantiate_utils import instantiate, register_allowed_target_prefix
 from megatron.bridge.utils.yaml_utils import dump_dataclass_to_yaml
@@ -27,8 +38,17 @@ from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.spec_utils import ModuleSpec, get_submodules
+from transformers import AutoConfig
 
-from modelopt.torch.utils.plugins.mbridge import set_moe_expert_layout
+import modelopt.torch.quantization as mtq
+from modelopt.torch.quantization.hf_to_megatron import quantizer_counterparts, unpaired_quantizers
+from modelopt.torch.quantization.nn import SequentialQuantizer, TensorQuantizer
+from modelopt.torch.utils.plugins.mbridge import (
+    _transformers_names,
+    load_mbridge_model_from_hf,
+    set_moe_expert_layout,
+    weight_counterparts_from_bridge,
+)
 from modelopt.torch.utils.plugins.megatron_layer_specs import hybrid_stack_spec_sequential_mlp
 
 register_allowed_target_prefix(f"{__name__}.")
@@ -233,3 +253,164 @@ def test_custom_hybrid_stack_object_requires_a_factory():
         set_moe_expert_layout(provider, moe_grouped_gemm=False)
     assert provider.hybrid_stack_spec is original
     assert provider.moe_grouped_gemm == original_grouped
+
+
+def _test_quantizers_pair_with_transformers_ones(source, expected, rank, size):
+    # Models in a reused worker pick their attention backend through process-wide variables.
+    for name in ("NVTE_FLASH_ATTN", "NVTE_FUSED_ATTN", "NVTE_UNFUSED_ATTN"):
+        os.environ.pop(name, None)
+    bridge, _, _, model, _ = load_mbridge_model_from_hf(
+        hf_model_name_or_path=str(source), provider_overrides={"pipeline_dtype": torch.bfloat16}
+    )
+    counterparts = quantizer_counterparts(weight_counterparts_from_bridge(bridge, model))
+    mtq.quantize(
+        model, {"quant_cfg": [{"quantizer_name": "*", "enable": False}], "algorithm": None}
+    )
+    quantizers = [
+        name
+        for name, module in model.named_modules()
+        if isinstance(module, (TensorQuantizer, SequentialQuantizer))
+    ]
+    assert quantizers
+    # A failure in a spawned worker shows no assertion introspection, so name the unpaired ones.
+    unpaired = unpaired_quantizers(quantizers, counterparts)
+    assert not unpaired, unpaired
+    for pattern, hf in expected.items():
+        found = [(name, match) for name in counterparts if (match := re.fullmatch(pattern, name))]
+        assert found, pattern
+        for name, match in found:
+            assert set(counterparts[name].hf) == {match.expand(piece) for piece in hf}, name
+
+
+def _projs(prefix, names, suffix="weight_quantizer"):
+    return tuple(f"{prefix}.{name}_proj.{suffix}" for name in names)
+
+
+@pytest.mark.parametrize(
+    ("create_model", "expected"),
+    [
+        pytest.param(
+            partial(create_tiny_qwen3_moe_dir, with_tokenizer=True),
+            {
+                r"output_layer\.weight_quantizer": ("lm_head.weight_quantizer",),
+                r"decoder\.layers\.(\d+)\.self_attention\.linear_qkv\.weight_quantizer": _projs(
+                    r"model.layers.\1.self_attn", "qkv"
+                ),
+                r"decoder\.layers\.(\d+)\.self_attention\.core_attention\.k_bmm_quantizer": (
+                    r"model.layers.\1.self_attn.k_bmm_quantizer",
+                ),
+                # Transformers loads the experts' gate_proj and up_proj into one fused parameter.
+                r"decoder\.layers\.(\d+)\.mlp\.experts\.linear_fc1\.weight_quantizer\.(\d+)": (
+                    r"model.layers.\1.mlp.experts.gate_up_proj_weight_quantizers.\2",
+                ),
+            },
+            id="qwen3_moe",
+        ),
+        pytest.param(
+            partial(create_tiny_qwen3vl_dir, with_tokenizer=True),
+            {
+                r"language_model\.output_layer\.weight_quantizer": ("lm_head.weight_quantizer",),
+                r"language_model\.decoder\.layers\.(\d+)\.mlp\.linear_fc1\.weight_quantizer": _projs(
+                    r"model.language_model.layers.\1.mlp", ("gate", "up")
+                ),
+            },
+            id="qwen3vl",
+        ),
+        pytest.param(
+            partial(create_tiny_nemotron_h_dir, with_tokenizer=True),
+            {
+                # Transformers loads the checkpoint's backbone as model, and fuses the experts.
+                r"decoder\.layers\.(\d+)\.mixer\.in_proj\.weight_quantizer": (
+                    r"model.layers.\1.mixer.in_proj.weight_quantizer",
+                ),
+                r"decoder\.layers\.(\d+)\.self_attention\.linear_qkv\.weight_quantizer": _projs(
+                    r"model.layers.\1.mixer", "qkv"
+                ),
+                r"decoder\.layers\.(\d+)\.self_attention\.core_attention\.k_bmm_quantizer": (
+                    r"model.layers.\1.mixer.k_bmm_quantizer",
+                ),
+                r"decoder\.layers\.(\d+)\.mlp\.experts\.linear_fc1\.weight_quantizer\.(\d+)": (
+                    r"model.layers.\1.mixer.experts.up_proj_weight_quantizers.\2",
+                ),
+            },
+            id="nemotron_h",
+        ),
+        pytest.param(
+            partial(create_tiny_qwen3_5_moe_vl_dir, with_processor=True),
+            {
+                # The export writes in_proj_a and in_proj_b unquantized, so they are not pieces.
+                r"language_model\.decoder\.layers\.(\d+)\.self_attention\.in_proj\.weight_quantizer": (
+                    r"model.language_model.layers.\1.linear_attn.in_proj_qkv.weight_quantizer",
+                    r"model.language_model.layers.\1.linear_attn.in_proj_z.weight_quantizer",
+                ),
+                r"language_model\.decoder\.layers\.(\d+)\.self_attention\.gdn_state_quantizer": (
+                    r"model.language_model.layers.\1.linear_attn.gdn_state_quantizer",
+                ),
+                r"language_model\.decoder\.layers\.(\d+)\.mlp\.shared_experts\.linear_fc1\.weight_quantizer": _projs(
+                    r"model.language_model.layers.\1.mlp.shared_expert", ("gate", "up")
+                ),
+            },
+            id="qwen3_5_moe",
+        ),
+        # Packed experts: one fused transformers parameter holds every expert.
+        pytest.param(
+            partial(create_tiny_gpt_oss_dir, with_tokenizer=True),
+            {
+                r"decoder\.layers\.(\d+)\.mlp\.experts\.linear_fc1\.weight_quantizer\.(\d+)": (
+                    r"model.layers.\1.mlp.experts.gate_up_proj_weight_quantizers.\2",
+                ),
+                # Transformers gives the fused parameter no output quantizer.
+                r"decoder\.layers\.(\d+)\.mlp\.experts\.linear_fc2\.output_quantizer": (
+                    r"model.layers.\1.mlp.experts.down_proj_output_quantizer",
+                ),
+            },
+            id="gpt_oss",
+        ),
+    ],
+)
+def test_every_quantizer_pairs_with_a_transformers_one(
+    dist_workers_size_1, tmp_path, create_model, expected
+):
+    """Megatron-Bridge pairs each quantizer of a Megatron model with the transformers ones it stands for.
+
+    Recipe translation rests on these pairs, so a quantizer left without one would be reachable by
+    Megatron-Core names only; the pairs checked pin each architecture's own naming as transformers
+    loads it (NemotronH's MLP is ``mixer.up_proj``, experts are fused, a VLM nests its language
+    model).
+    """
+    source = create_model(tmp_path)
+    dist_workers_size_1.run(partial(_test_quantizers_pair_with_transformers_ones, source, expected))
+
+
+_REMOTE_NEMOTRON_H_CONFIG = '''
+from transformers import PretrainedConfig
+
+
+class NemotronHConfig(PretrainedConfig):
+    """A checkpoint's own config, naming block types as Nemotron-3-Super's does."""
+
+    model_type = "nemotron_h"
+
+    def __init__(self, layers_block_type=(), **kwargs):
+        super().__init__(**kwargs)
+        legacy = {"linear_attention": "mamba", "full_attention": "attention"}
+        self.layers_block_type = [legacy.get(kind, kind) for kind in layers_block_type]
+        self.num_hidden_layers = len(self.layers_block_type)
+'''
+
+
+def test_remote_code_config_pairs_with_the_transformers_class_names(tmp_path):
+    """With trust_remote_code, a checkpoint pairs with the names of the transformers class it loads into.
+
+    The checkpoint's own config can name what that class reads differently, so the class is built
+    from transformers' parsing of the config.
+    """
+    source = create_tiny_nemotron_h_dir(tmp_path)
+    (source / "configuration_remote.py").write_text(_REMOTE_NEMOTRON_H_CONFIG)
+    config = json.loads((source / "config.json").read_text())
+    config["auto_map"] = {"AutoConfig": "configuration_remote.NemotronHConfig"}
+    (source / "config.json").write_text(json.dumps(config))
+    rename = _transformers_names(AutoConfig.from_pretrained(source, trust_remote_code=True))
+    assert rename("backbone.layers.1.mixer.experts.0.up_proj.weight") == (
+        "model.layers.1.mixer.experts.up_proj"
+    )

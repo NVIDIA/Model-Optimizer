@@ -64,6 +64,8 @@ quantize:
           scale_bits: e4m3
         num_bits: e2m1
     # Megatron-Core/PTQ names: decoder.layers.*.mlp.experts.local_experts.*.linear_fc{1,2}.
+    # Not needed by examples/megatron_bridge/quantize.py, which translates the HF entries above;
+    # kept for backward compatibility with flows that apply recipes as written.
     - quantizer_name: '*mlp.experts*weight_quantizer'
       enable: true
       cfg:
@@ -94,6 +96,8 @@ quantize:
         num_bits: e4m3
         axis:
     # Megatron-Core/PTQ names: decoder.layers.*.mlp.shared_experts.linear_fc{1,2}.
+    # Not needed by examples/megatron_bridge/quantize.py, which translates the HF entries above;
+    # kept for backward compatibility with flows that apply recipes as written.
     - quantizer_name: '*mlp.shared_experts*weight_quantizer'
       enable: true
       cfg:

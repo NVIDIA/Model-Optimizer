@@ -60,6 +60,8 @@ See `README.md` in this directory for more details.
 import argparse
 import copy
 import gc
+import re
+import warnings
 from pathlib import Path
 
 import torch
@@ -77,6 +79,12 @@ from modelopt.recipe.presets import (
     RecipeSupersededAction,
 )
 from modelopt.torch.export import ensure_local_checkpoint
+from modelopt.torch.quantization.hf_to_megatron import (
+    quantizer_counterparts,
+    translate_quant_cfg_to_megatron,
+    unpaired_quantizers,
+)
+from modelopt.torch.quantization.nn import SequentialQuantizer, TensorQuantizer
 from modelopt.torch.utils import print_args, print_rank_0, warn_rank_0
 from modelopt.torch.utils.dataset_utils import get_supported_datasets
 from modelopt.torch.utils.mlflow import Tool, masked_args, resolved_recipe_texts
@@ -84,6 +92,7 @@ from modelopt.torch.utils.plugins.mbridge import (
     get_language_model,
     load_mbridge_model_from_hf,
     use_moe_grouped_gemm,
+    weight_counterparts_from_bridge,
 )
 from modelopt.torch.utils.plugins.megatron_calibration import (
     get_megatron_calibration_forward_loop,
@@ -171,7 +180,8 @@ def get_args() -> argparse.Namespace:
         help=(
             "PTQ recipe YAML file or builtin name (e.g. 'general/ptq/fp8_default-kv_fp8'). "
             "When set, --quant_cfg, --kv_cache_quant and --weight_only are ignored; the recipe "
-            "is authoritative for quant_cfg, algorithm, and KV-cache config."
+            "is authoritative for quant_cfg, algorithm, and KV-cache config. Its Hugging Face "
+            "module names are translated to this model's Megatron-Core names."
         ),
     )
     parser.add_argument(
@@ -337,6 +347,33 @@ def get_quant_config(args: argparse.Namespace) -> dict:
     return mtq_config
 
 
+def translate_to_megatron(quant_cfg: list, bridge, model) -> tuple[list, dict]:
+    """Translate the Hugging Face module names of ``quant_cfg`` to ``model``'s Megatron-Core ones.
+
+    Also returns the quantizer pairs it used, to check after quantization that none was missed.
+    """
+    counterparts = quantizer_counterparts(weight_counterparts_from_bridge(bridge, model))
+    return translate_quant_cfg_to_megatron(quant_cfg, counterparts), counterparts
+
+
+def warn_unpaired_quantizers(model, counterparts: dict) -> None:
+    """Warn about quantizers that no Hugging Face module name in a recipe can reach."""
+    unpaired = unpaired_quantizers(
+        (
+            name
+            for name, module in model.named_modules()
+            if isinstance(module, (TensorQuantizer, SequentialQuantizer))
+        ),
+        counterparts,
+    )
+    if unpaired:
+        shapes = sorted({re.sub(r"(?<=\.)\d+(?=\.|$)", "*", name) for name in unpaired})
+        warnings.warn(
+            f"{len(unpaired)} quantizers stand for no Hugging Face module, so only quant_cfg "
+            f"entries that match their Megatron-Core names reach them: {', '.join(shapes[:10])}"
+        )
+
+
 def main(args: argparse.Namespace):
     # --hf_model_name_or_path stays as given. Later steps read the local copy of the whole
     # checkpoint in local_checkpoint_path; hub_model_id is the Hub ID, or None for a local path.
@@ -404,6 +441,14 @@ def main(args: argparse.Namespace):
     print_rank_0(f"Using calibration dataset: {args.calib_dataset_name}")
 
     mtq_config = get_quant_config(args)
+    num_entries = len(mtq_config["quant_cfg"])
+    mtq_config["quant_cfg"], counterparts = translate_to_megatron(
+        mtq_config["quant_cfg"], bridge, unwrapped_model
+    )
+    print_rank_0(
+        f"Translated quant_cfg to Megatron-Core names: {len(mtq_config['quant_cfg']) - num_entries} "
+        f"entries added to the {num_entries} given."
+    )
 
     # Quantize only the language model: disable quantizers on every top-level submodule that is not
     # the language model (vision tower + projector). Skip aliases of language-model submodules (e.g.
@@ -476,6 +521,7 @@ def main(args: argparse.Namespace):
         unwrapped_model.calibration_mode = False
     else:
         mtq.quantize(unwrapped_model, mtq_config, forward_loop)
+    warn_unpaired_quantizers(unwrapped_model, counterparts)
 
     if args.output_qdq_weight:
         mtq.initialize_qdq_weights(unwrapped_model)

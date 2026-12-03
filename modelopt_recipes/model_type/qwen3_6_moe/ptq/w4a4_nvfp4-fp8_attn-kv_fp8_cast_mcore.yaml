@@ -25,6 +25,10 @@
 # so nothing matches under hf_ptq.py, where `mtq.quantize` then raises because no weight-quantizer
 # pattern matched. Use the qwen3_5_moe w4a16 recipe for that flow.
 #
+# examples/megatron_bridge/quantize.py now translates Hugging Face module names to Megatron-Core
+# ones, so the same recipe written with Hugging Face names quantizes the same modules there and a
+# Megatron-Core-only recipe is not needed. This one is kept for backward compatibility.
+#
 # Qwen3.6-35B-A3B is a VLM whose language model is a 40-layer hybrid: 30 GatedDeltaNet
 # (linear-attention) layers interleaved with 10 full-attention layers (indices 3, 7, ... 39),
 # 256 routed experts plus a shared expert, and an MTP head.

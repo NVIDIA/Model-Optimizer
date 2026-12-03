@@ -26,6 +26,8 @@
   - quantizer_name: '*linear_attn.conv1d*'
     enable: false
   # Megatron-Core names the GatedDeltaNet block ``self_attention``; HF calls it ``linear_attn``.
+  # Not needed by examples/megatron_bridge/quantize.py, which translates ``*linear_attn.conv1d*``;
+  # kept for backward compatibility with flows that apply recipes as written.
   - quantizer_name: '*self_attention.conv1d*'
     enable: false
   - quantizer_name: '*linear_attn.in_proj_a*'
@@ -40,6 +42,8 @@
     enable: false
   - quantizer_name: '*mlp.shared_expert_gate.*'
     enable: false
+  # Megatron-Core ``lm_head``: not needed by examples/megatron_bridge/quantize.py, which translates
+  # ``*lm_head*``; kept for backward compatibility with flows that apply recipes as written.
   - quantizer_name: '*output_layer*'
     enable: false
   - quantizer_name: '*proj_out.*'
