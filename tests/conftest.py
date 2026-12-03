@@ -133,6 +133,13 @@ def cuda_capability():
 def distributed_setup_size_1():
     init_process(rank=0, size=1, backend="nccl")
     yield
+    # A failed test skips its own cleanup; leftover Megatron groups would fail every later test.
+    try:
+        from megatron.core.parallel_state import destroy_model_parallel
+    except ImportError:
+        pass
+    else:
+        destroy_model_parallel()
     dist.destroy_process_group()
 
 

@@ -102,10 +102,18 @@ def get_live_pool(pools, key, make_pool):
 
 
 _BASELINE_TORCH_FLAGS = {}
+_BASELINE_NVTE_ATTN_ENV = {}
+
+
+def _nvte_attn_env():
+    # Megatron-Core records a model's attention backend in these and asserts later models agree.
+    return {k: v for k, v in os.environ.items() if k.startswith("NVTE_") and "ATTN" in k}
 
 
 def _capture_baseline_torch_flags():
     """Remember the torch settings a freshly spawned worker starts with."""
+    _BASELINE_NVTE_ATTN_ENV.clear()
+    _BASELINE_NVTE_ATTN_ENV.update(_nvte_attn_env())
     _BASELINE_TORCH_FLAGS.update(
         cudnn_deterministic=torch.backends.cudnn.deterministic,
         cudnn_benchmark=torch.backends.cudnn.benchmark,
@@ -126,6 +134,9 @@ def reset_worker_state(rank, world_size):
     torch.backends.cudnn.allow_tf32 = _BASELINE_TORCH_FLAGS["cudnn_tf32"]
     torch.backends.cuda.matmul.allow_tf32 = _BASELINE_TORCH_FLAGS["matmul_tf32"]
     torch.use_deterministic_algorithms(_BASELINE_TORCH_FLAGS["deterministic_algorithms"])
+    for name in _nvte_attn_env():
+        os.environ.pop(name)
+    os.environ.update(_BASELINE_NVTE_ATTN_ENV)
     torch.manual_seed(1234)
     gc.collect()
     torch.cuda.empty_cache()

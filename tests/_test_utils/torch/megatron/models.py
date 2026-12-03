@@ -154,6 +154,9 @@ def get_mcore_gpt_model(
     moe_shared_expert_intermediate_size: int | None = None,
     moe_latent_size: int | None = None,
     num_moe_experts: int | None = None,
+    # Megatron-Core 0.21 defaults to alltoall, which sizes its buffers from the build-time router
+    # top-k: tests that raise ``router.topk`` after building need allgather.
+    moe_token_dispatcher_type: str = "allgather",
     # Experimental attention variant (e.g. "gated_delta_net" for Qwen3.5-style hybrid GatedDeltaNet
     # + gated full-attention layers). When set, the experimental block spec is used.
     experimental_attention_variant: str | None = None,
@@ -240,6 +243,7 @@ def get_mcore_gpt_model(
         moe_router_enable_expert_bias=True,
         moe_router_score_function="sigmoid",
         num_moe_experts=num_moe_experts,
+        moe_token_dispatcher_type=moe_token_dispatcher_type,
         **config_kwargs,
     )
 
