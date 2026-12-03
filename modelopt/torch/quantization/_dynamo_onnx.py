@@ -25,6 +25,7 @@ from onnxscript.onnx_types import FLOAT4E2M1, FLOAT8E4M3FN
 from torch import nn
 
 from .export_onnx import onnx_dtype_map
+from .nn import TensorQuantizer
 
 __all__ = []
 
@@ -191,6 +192,7 @@ def _validate_dynamo_quantization(model: nn.Module):
     formats = set()
     block_quantizers = {}
     quantized_weights = {}
+    slot_quantizers = set()
     block_formats = {"int4", "nvfp4", "mxfp8"}
     for module_name, module in model.named_modules():
         input_quantizer = getattr(module, "input_quantizer", None)
@@ -233,6 +235,7 @@ def _validate_dynamo_quantization(model: nn.Module):
             ("input_quantizer", input_quantizer, input_format, None),
             ("weight_quantizer", weight_quantizer, weight_format, weight),
         ):
+            slot_quantizers.add(id(quantizer))
             if quant_format == "int8":
                 _check_int8_scale_underflow(quantizer, f"{module_name}.{suffix}", tensor)
             elif quant_format == "nvfp4" and tensor is not None:
@@ -246,6 +249,19 @@ def _validate_dynamo_quantization(model: nn.Module):
             if quant_format in block_formats:
                 assert quantizer is not None
                 block_quantizers[id(quantizer)] = (quantizer, f"{module_name}.{suffix}")
+
+    # Output and standalone INT8 quantizers emit Q/DQ too. Without amax they compute it at runtime,
+    # which preflight cannot check.
+    for name, module in model.named_modules():
+        if (
+            isinstance(module, TensorQuantizer)
+            and id(module) not in slot_quantizers
+            and module.is_enabled
+            and module._num_bits == 8
+            and not module.block_sizes
+            and getattr(module, "_amax", None) is not None
+        ):
+            _check_int8_scale_underflow(module, name, None)
 
     if len(formats) > 1 and formats != {"fp8", "nvfp4"}:
         raise NotImplementedError(

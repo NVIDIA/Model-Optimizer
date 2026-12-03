@@ -363,22 +363,34 @@ def test_int8_fp16_bias_preserves_source_dtype(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("dtype", "qdq_precision", "weights_dtype", "calibration", "stale_weight", "rejected"),
+    ("dtype", "qdq_precision", "weights_dtype", "calibration", "after_calibration", "rejected"),
     [
-        pytest.param(torch.float32, "Float", "fp32", 1.0, False, False, id="zero-weight-channel"),
-        pytest.param(torch.float32, "Float", "fp32", 0.0, False, True, id="zero-activation"),
-        pytest.param(torch.float32, "Float", "fp32", 1.0, True, True, id="stale-weight-channel"),
+        pytest.param(torch.float32, "Float", "fp32", 1.0, None, False, id="zero-weight-channel"),
+        pytest.param(torch.float32, "Float", "fp32", 0.0, None, True, id="zero-activation"),
+        pytest.param(
+            torch.float32, "Float", "fp32", 1.0, "stale-weight", True, id="stale-weight-channel"
+        ),
         # 8e-3 / 127 is just above the smallest normal FP16 scale; inference clips above it.
-        pytest.param(torch.float16, "Half", "fp32", 8e-3, False, False, id="half-qdq"),
+        pytest.param(torch.float16, "Half", "fp32", 8e-3, None, False, id="half-qdq"),
         # 4e-6 / 127 rounds up to the FP16 subnormal 2**-24, nearly doubling the clipping range.
-        pytest.param(torch.float16, "Half", "fp32", 4e-6, False, True, id="half-qdq-subnormal"),
+        pytest.param(torch.float16, "Half", "fp32", 4e-6, None, True, id="half-qdq-subnormal"),
+        # The same subnormal scale on the output quantizer, after input and weight pass.
+        pytest.param(
+            torch.float16,
+            "Half",
+            "fp32",
+            1.0,
+            "subnormal-output",
+            True,
+            id="half-qdq-subnormal-output",
+        ),
         # FP16 weights must keep FP32 scales, so inputs above the range still clip at 1e-6.
-        pytest.param(torch.float32, "Float", "fp16", 1e-6, False, False, id="fp16-weights"),
-        pytest.param(torch.float16, "Float", "fp16", 1e-6, False, False, id="fp16-source-weights"),
+        pytest.param(torch.float32, "Float", "fp16", 1e-6, None, False, id="fp16-weights"),
+        pytest.param(torch.float16, "Float", "fp16", 1e-6, None, False, id="fp16-source-weights"),
     ],
 )
 def test_helper_int8_scale_underflow_matches_eager_or_rejects(
-    request, tmp_path, dtype, qdq_precision, weights_dtype, calibration, stale_weight, rejected
+    request, tmp_path, dtype, qdq_precision, weights_dtype, calibration, after_calibration, rejected
 ):
     inputs = (torch.ones(2, 16, dtype=dtype),)
     model = nn.Linear(16, 16, bias=False, dtype=dtype).eval()
@@ -386,10 +398,13 @@ def test_helper_int8_scale_underflow_matches_eager_or_rejects(
         model.weight.fill_(1.0)
         model.weight[0].zero_()
     model = _quantize(model, (torch.full_like(inputs[0], calibration),), mtq.INT8_DEFAULT_CFG)
-    if stale_weight:
+    if after_calibration == "stale-weight":
         with torch.no_grad():
             model.weight[0].fill_(1.0)
-    for quantizer in (model.input_quantizer, model.weight_quantizer):
+    elif after_calibration == "subnormal-output":
+        model.output_quantizer.enable()
+        model.output_quantizer.amax = 4e-6
+    for quantizer in (model.input_quantizer, model.weight_quantizer, model.output_quantizer):
         quantizer.trt_high_precision_dtype = qdq_precision
 
     if rejected:
