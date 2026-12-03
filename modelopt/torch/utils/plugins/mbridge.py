@@ -22,6 +22,7 @@ from typing import Any
 import torch
 import transformers
 from megatron.bridge import AutoBridge
+from megatron.bridge.models.conversion.model_bridge import _megatron_local_name_to_global
 from megatron.bridge.models.gpt_provider import GPTModelProvider
 from megatron.bridge.models.hf_pretrained.utils import is_safe_repo
 from megatron.bridge.models.hybrid.hybrid_provider import (
@@ -39,7 +40,6 @@ from megatron.bridge.training.utils.checkpoint_utils import (
     is_checkpoint_iteration_directory,
 )
 from megatron.bridge.utils.instantiate_utils import register_allowed_target_prefix
-from megatron.core import parallel_state
 from megatron.core.models.gpt import GPTModel
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
@@ -275,9 +275,9 @@ def load_mbridge_model_from_hf(
 
 
 _WEIGHT_PARAM = re.compile(r"weight\d*")
-_EXPERT_WEIGHT = re.compile(
-    r"^(?P<moe>.+?)\.experts\.(?:local_experts\.(?P<local>\d+)\.|.*\.weight(?P<grouped>\d+)$)"
-)
+# The index of an expert's weight: grouped experts name it ``weight<k>``, sequential ones
+# ``local_experts.<k>``.
+_EXPERT_INDEX = re.compile(r"\.experts\.(?:local_experts\.(\d+)\.|.*\.weight(\d+)$)")
 
 
 def weight_counterparts_from_bridge(
@@ -292,15 +292,12 @@ def weight_counterparts_from_bridge(
     The registry names checkpoint keys, each renamed to the parameter transformers loads it into.
     The result feeds :func:`~modelopt.torch.quantization.hf_to_megatron.quantizer_counterparts`.
     """
-    # AutoBridge has no public accessor for the architecture's mapping registry.
+    # AutoBridge has no public accessor for the architecture's mapping registry, nor for the global
+    # names (_megatron_local_name_to_global) its export looks weights up by.
     registry = bridge._model_bridge.mapping_registry()
     hf_pretrained = bridge.hf_pretrained
     rename = _transformers_names(
         hf_pretrained if isinstance(hf_pretrained, PretrainedConfig) else hf_pretrained.config
-    )
-    pipelined = (
-        parallel_state.model_parallel_is_initialized()
-        and parallel_state.get_pipeline_model_parallel_world_size() > 1
     )
     counterparts = []
     for module_name, module in model.named_modules():
@@ -313,7 +310,7 @@ def weight_counterparts_from_bridge(
             params = ["weight"]  # an output layer tied to the embedding still stands for lm_head
         for param in params:
             name = f"{module_name}.{param}"
-            global_name, expert = _global_weight_name(model, name, pipelined)
+            global_name = _megatron_local_name_to_global(model, model.config, name)
             mapping = registry.megatron_to_hf_lookup(global_name)
             if mapping is None:
                 continue
@@ -323,7 +320,9 @@ def weight_counterparts_from_bridge(
             # hyper-connection) names a synthetic key; its module stands for no transformers one.
             if not any(key.endswith(".__init_only__") for key in hf):
                 hf = tuple(dict.fromkeys(map(rename, hf)))
-                counterparts.append(WeightCounterpart(name, hf, expert, global_name))
+                expert = _EXPERT_INDEX.search(global_name)
+                index = int(expert[1] or expert[2]) if expert else None
+                counterparts.append(WeightCounterpart(name, hf, index, global_name))
     return counterparts
 
 
@@ -353,29 +352,6 @@ def _transformers_names(config: PretrainedConfig) -> Callable[[str], str]:
     renamings = [c for c in conversions if isinstance(c, WeightRenaming)]
     converters = [c for c in conversions if isinstance(c, WeightConverter)]
     return cache(lambda key: rename_source_key(key, renamings, converters)[0])
-
-
-def _global_weight_name(
-    model: torch.nn.Module, name: str, pipelined: bool
-) -> tuple[str, int | None]:
-    """``name`` numbered like the bridge's export numbers it, and the global index of its expert."""
-    global_name, index = name, None
-    expert = _EXPERT_WEIGHT.match(name)
-    if expert:
-        local = int(expert["local"] if expert["local"] is not None else expert["grouped"])
-        indices = getattr(model.get_submodule(expert["moe"]), "local_expert_indices", None)
-        index = indices[local] if indices is not None else local
-        if expert["local"] is not None:
-            global_name = name.replace(f".local_experts.{local}.", f".local_experts.{index}.", 1)
-        else:
-            global_name = f"{name.removesuffix(expert['grouped'])}{index}"
-    # The export renumbers the first layer container from its layers' ``layer_number``.
-    layer = re.match(r"^(.+?\.layers\.)(\d+)\.", name) if pipelined else None
-    if layer is not None:
-        number = getattr(model.get_submodule(layer[0][:-1]), "layer_number", None)
-        if number is not None:
-            global_name = f"{layer[1]}{number - 1}{global_name[layer.end(2) :]}"
-    return global_name, index
 
 
 def _checkpoint_keys(checkpoint_path: str) -> list[str]:
