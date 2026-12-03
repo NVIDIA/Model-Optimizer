@@ -128,6 +128,8 @@ def _test_mamba_search_space(rank, size):
     model.eval()
     for sample_func in [min, max, centroid]:
         mtn.sample(model, sample_func)
+        # A cast refills MCore 0.21's caches at once, still at the previous subnet's shape.
+        model.bfloat16()
         # A decode step uses the active heads, also when the subnet changes in eval mode.
         _assert_decode_uses_active_heads(model)
         output = run_mcore_inference(model, prompt_tokens, model.hidden_size)
@@ -147,6 +149,10 @@ def _test_mamba_search_space(rank, size):
         num_heads.enforce_order(
             torch.arange(num_heads.max).view(mamba_num_groups, -1).flip(1).flatten()
         )
+
+    # A subnet config from before MCore 0.21 (no scan submodule) still selects strictly.
+    config = mtn.get_subnet_config(model)
+    mtn.select(model, {k: v for k, v in config.items() if "split_conv1d_scan" not in k})
 
     # Make sure export and forward pass works on the pruned, reordered model
     mtn.export(model)
