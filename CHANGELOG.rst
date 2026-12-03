@@ -50,12 +50,15 @@ Changelog
 - Prefix agent skill names with ``modelopt-``; existing names remain available as forwarding stubs.
 - The ``hf`` extra now supports transformers up to 5.23 (previously below 5.19), which current Megatron-Bridge requires.
 - Expert-parallel loading and export now support Muse Spark (transformers 5.20+), whose experts normalize their outputs with a post-expert norm; models from remote code with such norms load, but their export refuses the norms.
+- The FSDP2 load (``parallel_load_and_prepare_fsdp2``, used by ``load_pretrained`` and ``hf_ptq.py --use_fsdp2``) now has each rank read only its own shards from the checkpoint, its rows of each weight and its experts of a fused-expert weight, instead of reading whole layers and broadcasting them to every rank. No rank holds a whole layer while loading, and no weights are sent between ranks.
 
 **Backward Breaking Changes**
 
 - A distributed ``mtq.auto_quantize`` weight search now resumes only when every rank holds its own file from the same run, world size, distribution plan, parallel groups and DTensor weight placements. Pipeline-parallel searches, tensor- or expert-parallel runs given a file written before this release, and one process given a file that several ranks wrote with this release no longer resume: start over with a new checkpoint path, or re-solve the saved scores with ``mtq.get_auto_quantize_config(search_state, constraints)``.
 
 **Deprecations**
+
+- The ``broadcast_chunk_size`` argument of ``parallel_load_and_prepare_fsdp2`` and ``load_pretrained`` is deprecated and has no effect, since the FSDP2 load no longer broadcasts; passing it emits a ``FutureWarning``.
 
 **Bug Fixes**
 
