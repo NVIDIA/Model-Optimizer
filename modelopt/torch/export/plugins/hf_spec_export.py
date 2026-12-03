@@ -25,6 +25,8 @@ import torch
 import torch.nn as nn
 from safetensors.torch import save_file
 
+from modelopt.torch.opt.session import ModelOptSession
+
 from ..quant_aware_conversion import revert_quant_config_names
 from .hf_spec_configs import kimik2_eagle_template_config, llama_eagle_template_config
 
@@ -122,8 +124,13 @@ class SpeculativeDecodingExporter(ABC):
         self,
         export_dir: Path | str,
         dtype: torch.dtype | None = None,
+        *,
+        modelopt_session: ModelOptSession | None = None,
     ):
-        """Export the model to the deployment format."""
+        """Export the model to the deployment format.
+
+        ``modelopt_session`` is the workflow's :class:`~modelopt.torch.opt.ModelOptSession`.
+        """
         raise NotImplementedError("Subclasses must implement this method.")
 
 
@@ -273,8 +280,11 @@ class EagleExporter(SpeculativeDecodingExporter):
         self,
         export_dir: Path | str,
         dtype: torch.dtype | None = None,
+        *,
+        modelopt_session: ModelOptSession | None = None,
     ):
         """Export the model to the deployment format."""
+        modelopt_session = ModelOptSession.resolve(modelopt_session, self.model)
         # Make export dir
         export_dir = Path(export_dir)
         export_dir.mkdir(parents=True, exist_ok=True)
@@ -461,8 +471,15 @@ class DFlashExporter(SpeculativeDecodingExporter):
 
         return config
 
-    def export(self, export_dir: Path | str, dtype: torch.dtype | None = None):
+    def export(
+        self,
+        export_dir: Path | str,
+        dtype: torch.dtype | None = None,
+        *,
+        modelopt_session: ModelOptSession | None = None,
+    ):
         """Export the DFlash draft model to deployment format."""
+        modelopt_session = ModelOptSession.resolve(modelopt_session, self.model)
         export_dir = Path(export_dir)
         export_dir.mkdir(parents=True, exist_ok=True)
 

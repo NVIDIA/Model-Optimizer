@@ -17,8 +17,12 @@
 
 import importlib
 from contextlib import nullcontext
+from typing import TYPE_CHECKING
 
 from .specs import hf_model_type
+
+if TYPE_CHECKING:
+    from modelopt.torch.opt.session import ModelOptSession
 
 __all__ = [
     "calibration_sample_input",
@@ -106,8 +110,14 @@ def prefers_bundled_code(model_type, hf_config, checkpoint_path: str, config_kwa
     return hook is not None and hook(hf_config, checkpoint_path, config_kwargs)
 
 
-def prepare_model_for_calibration(model) -> None:
-    """Run the optional model-specific hook that augments the default calibration forward."""
+def prepare_model_for_calibration(
+    model, *, modelopt_session: "ModelOptSession | None" = None
+) -> None:
+    """Run the optional model-specific hook that augments the default calibration forward.
+
+    ``modelopt_session`` is the workflow's :class:`~modelopt.torch.opt.ModelOptSession`.
+    """
+    _resolve(modelopt_session, model)
     hook = _get_hook(
         getattr(getattr(model, "config", None), "model_type", None), "prepare_for_calibration"
     )
@@ -115,14 +125,26 @@ def prepare_model_for_calibration(model) -> None:
         hook(model)
 
 
-def forward_calibration_batch(model, batch: dict) -> bool:
+def forward_calibration_batch(
+    model, batch: dict, *, modelopt_session: "ModelOptSession | None" = None
+) -> bool:
     """Run one calibration batch through the model plugin's own forward.
 
     Returns False when the model has no such forward, or its plugin declines this model: the
-    caller then runs the model's plain forward.
+    caller then runs the model's plain forward. ``modelopt_session`` is the workflow's
+    :class:`~modelopt.torch.opt.ModelOptSession`.
     """
+    _resolve(modelopt_session, model)
     hook = _get_hook(hf_model_type(model), "forward_calibration_batch")
     return hook is not None and hook(model, batch)
+
+
+def _resolve(modelopt_session: "ModelOptSession | None", model) -> "ModelOptSession":
+    """The workflow's session, as a public hook's first step resolves it."""
+    # Deferred: modelopt.torch.opt imports far more than these hooks need.
+    from modelopt.torch.opt.session import ModelOptSession
+
+    return ModelOptSession.resolve(modelopt_session, model)
 
 
 def load_calibration_processor(model_type, checkpoint_path: str, trust_remote_code: bool):

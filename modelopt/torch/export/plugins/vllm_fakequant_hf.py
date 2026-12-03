@@ -32,6 +32,7 @@ from safetensors.torch import save_file
 
 import modelopt.torch.opt as mto
 from modelopt.torch.models import hf_model_type, is_moe
+from modelopt.torch.opt.session import ModelOptSession
 from modelopt.torch.quantization.conversion import quantizer_state
 from modelopt.torch.quantization.model_calib import enable_stats_collection, finish_stats_collection
 from modelopt.torch.quantization.nn import (
@@ -632,6 +633,8 @@ def export_hf_vllm_fq_checkpoint(
     model: nn.Module,
     export_dir: Path | str,
     inplace_mem_efficient: bool = False,
+    *,
+    modelopt_session: ModelOptSession | None = None,
 ):
     """Export quantized HF weights + ``vllm_fq_modelopt_state.pth`` for vLLM fake-quant reload.
 
@@ -655,7 +658,9 @@ def export_hf_vllm_fq_checkpoint(
             a time using ``enable_weight_access_and_writeback``, avoiding full state
             dict materialization. This is destructive — model weights are permanently
             modified and weight quantizers are not re-enabled after export.
+        modelopt_session: The workflow's :class:`~modelopt.torch.opt.ModelOptSession`.
     """
+    modelopt_session = ModelOptSession.resolve(modelopt_session, model)
     export_dir = Path(export_dir)
     export_dir.mkdir(parents=True, exist_ok=True)
 

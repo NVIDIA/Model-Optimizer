@@ -35,6 +35,7 @@ import modelopt.torch.utils.distributed as dist
 from modelopt import env
 from modelopt.torch.opt import apply_mode
 from modelopt.torch.opt.searcher import ConstraintsDict, ForwardLoop
+from modelopt.torch.opt.session import ModelOptSession
 from modelopt.torch.opt.utils import forward_with_reshard
 from modelopt.torch.quantization.config import QuantizeConfig
 from modelopt.torch.quantization.conversion import (
@@ -214,6 +215,8 @@ def calibrate(
     model: nn.Module,
     algorithm: QuantizeAlgoCfgType = "max",
     forward_loop: ForwardLoop | None = None,
+    *,
+    modelopt_session: ModelOptSession | None = None,
 ) -> nn.Module:
     """Adjusts weights and scaling factors based on selected algorithms.
 
@@ -235,9 +238,11 @@ def calibrate(
         forward_loop: A callable which takes the model as argument and forwards calibration data
             through the model. This is not required for weight-only quantization with the ``"max"``
             algorithm.
+        modelopt_session: The workflow's :class:`~modelopt.torch.opt.ModelOptSession`.
 
     Returns: The calibrated pytorch model.
     """
+    modelopt_session = ModelOptSession.resolve(modelopt_session, model)
     _refuse_awq_on_a_sharded_fsdp2_model(model, algorithm)
     _refuse_unsupported_distributed_calibration(model, algorithm)
     _refuse_a_malformed_variable()
@@ -501,6 +506,8 @@ def quantize(
     model: nn.Module,
     config: dict[str, Any | QuantizeConfig],
     forward_loop: ForwardLoop | None = None,
+    *,
+    modelopt_session: ModelOptSession | None = None,
 ) -> nn.Module:
     """Quantizes and calibrates the model in-place.
 
@@ -592,8 +599,11 @@ def quantize(
                 Calibration does not require forwarding the entire dataset through the model.
                 Please subsample the dataset or reduce the number of batches if needed.
 
+        modelopt_session: The workflow's :class:`~modelopt.torch.opt.ModelOptSession`.
+
     Returns: A pytorch model which has been quantized and calibrated.
     """
+    modelopt_session = ModelOptSession.resolve(modelopt_session, model)
     quantize_config = QuantizeConfig(**dict(config))
     _refuse_awq_on_a_sharded_fsdp2_model(model, config.get("algorithm"))
     _refuse_unsupported_distributed_calibration(model, config.get("algorithm"))
@@ -607,7 +617,9 @@ def quantize(
     # Fail before calibration rather than after exporting an unquantized checkpoint.
     _check_weight_quantization_took_effect(model, quantize_config)
     _check_plugin_quantization_took_effect(model, quantize_config)
-    return calibrate(model, config.get("algorithm"), forward_loop=forward_loop)
+    return calibrate(
+        model, config.get("algorithm"), forward_loop=forward_loop, modelopt_session=modelopt_session
+    )
 
 
 # TODO: create a config interface for auto_quantize and expose setting
