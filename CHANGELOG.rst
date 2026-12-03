@@ -40,6 +40,8 @@ Changelog
 
 *Speculative Decoding*
 
+- Offline training of the plain DFlash draft now supports context parallelism (``training.cp_size > 1``); other DFlash-family setups with ``cp_size > 1`` now raise an error.
+
 *Megatron Framework (M-LM / M-Bridge)*
 
 - ``examples/megatron_bridge/export_quantized_megatron_to_hf.py`` now exports through Megatron-Bridge (``AutoBridge.save_hf_pretrained_modelopt``) at any tensor, expert or pipeline parallelism when the installed Megatron-Bridge provides it and can export every enabled quantizer, writing the quantization config inline in ``config.json`` only (no ``hf_quant_config.json``). Otherwise, e.g. for KV-cache quantizers before Megatron-Bridge #7057, GGML / IQ formats, ``--export_extra_modules`` or a model whose bridge post-processes exported weights (e.g. Nemotron 3.5 Super VL), ModelOpt's Megatron exporter writes it at ``--tp_size 1`` (GGML / IQ also at ``--pp_size 1``); ``--modelopt_megatron_exporter`` selects it explicitly. A VLM's language-model-only QAD checkpoint is loaded over the source's Hugging Face weights, so Megatron-Bridge's export carries the source's vision tower.
@@ -56,6 +58,8 @@ Changelog
 - A distributed ``mtq.auto_quantize`` weight search now resumes only when every rank holds its own file from the same run, world size, distribution plan, parallel groups and DTensor weight placements. Pipeline-parallel searches, tensor- or expert-parallel runs given a file written before this release, and one process given a file that several ranks wrote with this release no longer resume: start over with a new checkpoint path, or re-solve the saved scores with ``mtq.get_auto_quantize_config(search_state, constraints)``.
 
 **Deprecations**
+
+- ``modelopt.torch.export.export_mcore_gpt_to_hf`` is deprecated and planned for removal in 0.51.0; it now emits a ``DeprecationWarning``. Where it supports the checkpoint, export with Megatron-Bridge's ``AutoBridge.save_hf_pretrained_modelopt`` instead, as ``examples/megatron_bridge/export_quantized_megatron_to_hf.py`` does (set up as in `examples/megatron_bridge/README.md <https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/megatron_bridge#pre-requisites>`_); the function's docstring lists what Megatron-Bridge doesn't export yet.
 
 **Bug Fixes**
 
@@ -87,6 +91,7 @@ Changelog
 - Fix restoring a Megatron checkpoint of non-gated grouped MoE experts (e.g. squared ReLU) with per-channel weight quantizers (e.g. ``INT8_DEFAULT_CFG``, ``FP8_PER_CHANNEL_PER_TOKEN_CFG``) at another tensor-parallel size, which failed with a CUDA device-side assert or a checkpoint shape mismatch. Gated (SwiGLU) experts' per-channel state must still load at the expert tensor-parallel size it was saved at: ``restore_sharded_modelopt_state`` into an unquantized model now raises at another size, but a load into an already quantized model does not check it.
 - Fix a sparse gated (SwiGLU) MLP's ``linear_fc1`` weight mask loading on the wrong rows when a Megatron checkpoint is restored at another tensor-parallel size. Checkpoints saved by earlier versions (and re-saves of them) keep the old layout and load only through ``restore_sharded_modelopt_state`` into a model that isn't sparsified yet, at their saved tensor-parallel size (at another size their masks load on the wrong rows, with no error); any other load fails with a missing key, so load such a checkpoint without ModelOpt state (weights only) with an earlier version.
 - ``export_mcore_gpt_to_hf`` and Megatron-Bridge's quantized export now refuse AWQ (including weight-only ``INT4_AWQ_CFG``) and SmoothQuant models instead of writing weights still scaled by the AWQ / SmoothQuant ``pre_quant_scale``. Quantize and export such models from Hugging Face with ``examples/hf_ptq/hf_ptq.py``, and re-export affected checkpoints.
+- Fix calibration with context parallelism failing on newer Megatron-Core with ``get_batch_on_this_cp_rank() missing 1 required positional argument: 'dynamic_cp'``.
 - Fix a sparse Megatron model quantized on top saving only the first tensor-parallel rank's weight masks in its checkpoint at tensor-parallel size > 1. Such checkpoints saved by earlier versions no longer load, even at their saved tensor-parallel size: re-save them from the original sparse model (restoring and re-saving one cannot recover the missing masks).
 
 *Misc*

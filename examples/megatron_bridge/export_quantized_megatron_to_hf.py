@@ -53,6 +53,7 @@ See `README.md` in this directory for more details.
 import argparse
 import json
 import re
+import warnings
 from pathlib import Path
 
 import torch
@@ -149,8 +150,8 @@ def get_args() -> argparse.Namespace:
         "--export_extra_modules",
         action="store_true",
         help=(
-            "Export extra modules such as Medusa heads, EAGLE, or MTP (ModelOpt's Megatron "
-            "exporter only, at --tp_size 1)."
+            "Write the EAGLE draft module as a separate draft checkpoint instead of the model "
+            "(ModelOpt's Megatron exporter only, at --tp_size 1)."
         ),
     )
     parser.add_argument(
@@ -280,10 +281,9 @@ def bridge_export_unsupported(
     Returns the reason (None if it can) and whether the checkpoint has GGML / IQ formats, which
     ModelOpt's Megatron exporter writes at TP=1 and PP=1 only. Megatron-Bridge's export needs
     ``AutoBridge.save_hf_pretrained_modelopt`` and doesn't cover GGML / IQ formats, extra modules
-    (EAGLE / Medusa / MTP), or models whose bridge it rejects (see
-    :func:`bridge_rejected_by_quantized_export`), and packs fewer weight formats (see
-    :func:`unexportable_weight`). Older Megatron-Bridge versions also reject some quantizers (e.g.
-    KV-cache ones).
+    (EAGLE), or models whose bridge it rejects (see :func:`bridge_rejected_by_quantized_export`),
+    and packs fewer weight formats (see :func:`unexportable_weight`). Older Megatron-Bridge
+    versions also reject some quantizers (e.g. KV-cache ones).
     """
     try:
         from megatron.bridge.models.conversion.modelopt_utils import check_exportable_quantizers
@@ -415,14 +415,20 @@ def export_unified_hf(unwrapped_model, args: argparse.Namespace, trust_remote_co
         f"Exporting to HuggingFace (unified) checkpoint at {args.export_unified_hf_path}..."
     )
     # TODO: Gemma3-VL is not in export_mcore_gpt_to_hf's per-arch mappings yet.
-    export_mcore_gpt_to_hf(
-        unwrapped_model,
-        args.local_checkpoint_path,
-        export_extra_modules=export_extra_modules,
-        dtype=torch.bfloat16,
-        export_dir=args.export_unified_hf_path,
-        trust_remote_code=trust_remote_code,
-    )
+    # This script falls back to this exporter only where Megatron-Bridge's can't export (or when
+    # --modelopt_megatron_exporter asks for it), so it doesn't pass the deprecation warning on.
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore", "export_mcore_gpt_to_hf is deprecated", DeprecationWarning
+        )
+        export_mcore_gpt_to_hf(
+            unwrapped_model,
+            args.local_checkpoint_path,
+            export_extra_modules=export_extra_modules,
+            dtype=torch.bfloat16,
+            export_dir=args.export_unified_hf_path,
+            trust_remote_code=trust_remote_code,
+        )
 
 
 def main(args: argparse.Namespace):
