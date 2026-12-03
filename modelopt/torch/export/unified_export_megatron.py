@@ -78,14 +78,12 @@ from .quant_format import (
     QUANTIZATION_W4A8_AWQ,
     QUANTIZATION_W4A16_MXFP4,
     QUANTIZATION_W4A16_NVFP4,
-    STATIC_INPUT_SCALE_FORMATS,
 )
 from .quant_utils import (
     get_activation_scaling_factor,
     get_kv_cache_dtype,
     get_kv_cache_scaling_factor,
     get_quantization_format,
-    get_scaling_factor,
     get_weight_block_size,
     get_weight_scaling_factor,
     get_weight_scaling_factor_2,
@@ -404,9 +402,20 @@ class GPTModelExporter:
         ep_rank = get_expert_model_parallel_rank()
         is_stage_layer_writer = tp_rank == 0 and get_data_parallel_rank() == 0 and ep_rank == 0
 
-        quantization_format, exported_formats, unpackable, unscaled = (
+        quantization_format, exported_formats, unpackable, writer_unquantized = (
             self._gather_quantization_formats(is_writer_rank)
         )
+        alternatives = (
+            "Quantize and export the Hugging Face model instead (examples/hf_ptq/hf_ptq.py or "
+            "modelopt.torch.export.export_hf_checkpoint), or export with Megatron-Bridge's "
+            "AutoBridge.save_hf_pretrained_modelopt if it supports the format."
+        )
+        # Agreed across ranks, so every rank raises here, before anything is written.
+        if writer_unquantized:
+            raise NotImplementedError(
+                "The last pipeline stage holds no quantized layer, so Megatron export can't write "
+                f"the quantization config for the other stages' quantized weights. {alternatives}"
+            )
         quantization = None
         if quantization_format in (
             QUANTIZATION_FP8_PB_REAL,
@@ -433,17 +442,12 @@ class GPTModelExporter:
         unsupported = unpackable + [
             f"{f!r} weights" for f in exported_formats if f in pre_quant_scale_formats
         ]
-        unsupported += unscaled
         if quantization is None and quantization_format != QUANTIZATION_NONE:
             unsupported.insert(0, f"{quantization_format!r} weights")
-        # Agreed across ranks, so every rank raises here, before anything is written.
         if unsupported:
             raise NotImplementedError(
                 f"Megatron export can't write {unsupported[0]} with a valid quantization config. "
-                "Quantize and export the Hugging Face model instead "
-                "(examples/hf_ptq/hf_ptq.py or modelopt.torch.export.export_hf_checkpoint), or "
-                "export with Megatron-Bridge's AutoBridge.save_hf_pretrained_modelopt if it "
-                "supports the format."
+                f"{alternatives}"
             )
 
         # Main export process
@@ -1513,53 +1517,44 @@ class GPTModelExporter:
 
     def _gather_quantization_formats(
         self, is_writer_rank: bool
-    ) -> tuple[str | None, list[str], list[str], list[str]]:
+    ) -> tuple[str | None, list[str], list[str], bool]:
         """Agree across ranks on the config's format, all exported formats and unpackable ones.
 
-        The config's format is the writer's own first one or, if its stage holds no quantized
-        layer, the first quantized stage's. In that fallback, also returns the weights that lack a
-        scale their config declares. Refuses a pre_quant_scale on any rank.
+        The config's format is the writer's own first one. Also returns whether the writer's stage
+        holds no quantized layer while another stage does. Refuses a pre_quant_scale on any rank.
         """
         # Never raises, unlike format resolution (e.g. on a GGML layer that kept its scale).
         has_pre_quant_scale = self._has_pre_quant_scale(self._export_roots(draft=False))
         try:
-            formats, unpackable, unscaled = self._local_quantization_formats()
+            formats, unpackable = self._local_quantization_formats()
             error = ""
         except Exception as e:  # an unsupported quantizer; raising here alone would strand peers
-            formats, unpackable, unscaled, error = [], [], [], f"{type(e).__name__}: {e}"
+            formats, unpackable, error = [], [], f"{type(e).__name__}: {e}"
         per_rank = allgather(
             (
                 formats[0] if formats else QUANTIZATION_NONE,
                 is_writer_rank,
-                get_pipeline_model_parallel_rank(),
                 sorted(set(formats)),
                 sorted(set(unpackable)),
                 error,
                 has_pre_quant_scale,
-                sorted(set(unscaled)),
             )
         )
-        if any(r[6] for r in per_rank):
+        if any(r[5] for r in per_rank):
             raise NotImplementedError(_PRE_QUANT_SCALE_UNSUPPORTED)
-        if errors := [r[5] for r in per_rank if r[5]]:
+        if errors := [r[4] for r in per_rank if r[4]]:
             raise RuntimeError(errors[0])
-        fmt = min(per_rank, key=lambda r: (r[0] == QUANTIZATION_NONE, not r[1], r[2]))[0]
-        # Only the fallback: a writer whose own stage is quantized keeps its previous behavior.
-        writer = [r for r in per_rank if r[1]]
-        fallback = bool(writer) and writer[0][0] == QUANTIZATION_NONE and fmt != QUANTIZATION_NONE
+        fmt = next((r[0] for r in per_rank if r[1]), QUANTIZATION_NONE)
+        exported = sorted({f for r in per_rank for f in r[2]})
         return (
             fmt,
+            exported,
             sorted({f for r in per_rank for f in r[3]}),
-            sorted({f for r in per_rank for f in r[4]}),
-            sorted({f for r in per_rank for f in r[7]}) if fallback else [],
+            fmt == QUANTIZATION_NONE and bool(exported),
         )
 
-    def _local_quantization_formats(self) -> tuple[list[str], list[str], list[str]]:
-        """Return this rank's exported weight formats in order and the ones it can't write.
-
-        The second list is what it can't pack; the third, weights lacking a scale their config
-        declares.
-        """
+    def _local_quantization_formats(self) -> tuple[list[str], list[str]]:
+        """Return the formats of the weights this rank exports, in order, and what it can't pack."""
         # The modules _get_state_dict skips: drafts, a tied output layer, the MTP stage's embedding,
         # and KDA's conv1d and mHC's mapping_proj, which are copied unquantized (or dropped).
         roots = {id(module) for module in self._export_roots(draft=False)}
@@ -1569,7 +1564,7 @@ class GPTModelExporter:
         if not getattr(self.model, "pre_process", True):
             skipped.add("embedding")
         gated = getattr(getattr(self.model, "config", None), "gated_linear_unit", False)
-        formats, unpackable, unscaled = [], [], []
+        formats, unpackable = [], []
         for child_name, child in self.model.named_children():
             if id(child) not in roots or child_name in skipped:
                 continue
@@ -1592,21 +1587,6 @@ class GPTModelExporter:
                 if not module_formats:
                     continue
                 formats += module_formats
-                # Their configs declare static input scales, which packing reads from here.
-                static_input = [f for f in module_formats if f in STATIC_INPUT_SCALE_FORMATS]
-                if static_input and get_activation_scaling_factor(module) is None:
-                    unscaled += [
-                        f"{f!r} weights with no input scale (disabled or uncalibrated input)"
-                        for f in static_input
-                    ]
-                # Packing writes an FP8 weight without a stored amax as is, under an FP8 label.
-                unscaled += [
-                    f"{f!r} weights with no weight scale (uncalibrated weight quantizer)"
-                    for f, _, quantizer in layouts
-                    if f == QUANTIZATION_FP8
-                    and quantizer is not None
-                    and get_scaling_factor(quantizer) is None
-                ]
                 proj = name.rsplit(".", 1)[-1]
                 # Packing splits these weights' rows: QKV, gate / up, GatedDeltaNet / KDA in_proj.
                 row_sliced = (
@@ -1639,7 +1619,7 @@ class GPTModelExporter:
                         QUANTIZATION_FP8_PC_PT,
                     ):
                         unpackable.append(f"{fmt!r} {proj} weights")
-        return formats, unpackable, unscaled
+        return formats, unpackable
 
     def _weight_layouts(self, module: torch.nn.Module) -> list[tuple[str | None, int, Any]]:
         """Return the (format, block size, quantizer) each of ``module``'s weights is packed with.

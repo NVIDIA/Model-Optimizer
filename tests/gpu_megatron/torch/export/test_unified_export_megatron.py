@@ -1327,31 +1327,6 @@ def test_unified_export_megatron_pp2_mtp_no_duplicate_tensors(dist_workers_size_
     dist_workers_size_2.run(partial(_test_export_pp2_mtp_no_duplicate_tensors, tmp_path, model_dir))
 
 
-def _w4a16_qkv_then_w4a8_fc2(model):
-    """W4A16 NVFP4 on QKV ahead of W4A8 MXFP4-FP8 on linear_fc2, whose FP8 input is uncalibrated."""
-    mtq.quantize(model, mtq.W4A8_MXFP4_FP8_CFG)
-    mtq.disable_quantizer(model, lambda name: "linear_qkv" not in name and "linear_fc2" not in name)
-    for name, module in model.named_modules():
-        if name.endswith("linear_qkv"):
-            module.weight_quantizer.set_from_attribute_config(
-                {
-                    "num_bits": (2, 1),
-                    "block_sizes": {-1: 16, "type": "dynamic", "scale_bits": (4, 3)},
-                }
-            )
-            module.input_quantizer.disable()
-
-
-def _fp8_fc2_without_weight_amax(model):
-    """Per-tensor FP8 on linear_fc2 only, with a calibrated input but no weight amax."""
-    mtq.quantize(model, mtq.FP8_DEFAULT_CFG)
-    mtq.disable_quantizer(model, lambda name: "linear_fc2" not in name)
-    for name, module in model.named_modules():
-        if name.endswith("linear_fc2"):
-            module.input_quantizer.amax = torch.tensor(1.0, device="cuda")
-            module.weight_quantizer.reset_amax()
-
-
 def _test_export_pp2_quant_config_spans_stages(
     model_dir, export_dir, stage_cfgs, error, rank, size
 ):
@@ -1382,57 +1357,29 @@ def _test_export_pp2_quant_config_spans_stages(
         transformer_impl="modelopt",
         **extra_kwargs,
     ).cuda()
-    # A stage is a config, a (config, name) pair to quantize only the matching quantizers, a
-    # function that quantizes, or None for none. Weight-only formats: activation calibration would
-    # need a pipelined forward. Every rank quantizes, as that runs collectives.
+    # A stage is a config, a (config, name) pair to quantize only the matching quantizers, or None
+    # for none. Weight-only formats: activation calibration would need a pipelined forward. Every
+    # rank quantizes, as that runs collectives.
     stage = stage_cfgs[rank]
     spec = stage_cfgs[0] if stage is None else stage
-    if callable(spec):
-        spec(model)
-    else:
-        cfg_name, keep = spec if isinstance(spec, tuple) else (spec, "")
-        mtq.quantize(model, getattr(mtq, cfg_name))
-        if keep:
-            mtq.disable_quantizer(model, lambda name: keep not in name)
+    cfg_name, keep = spec if isinstance(spec, tuple) else (spec, "")
+    mtq.quantize(model, getattr(mtq, cfg_name))
+    if keep:
+        mtq.disable_quantizer(model, lambda name: keep not in name)
     if stage is None:
         mtq.disable_quantizer(model, "*")
 
-    if error is not None:
-        # Each rank must raise, also those whose own stage exports fine, rather than hang.
-        with bounded_collectives(), pytest.raises(error[0], match=error[1]):
-            export_mcore_gpt_to_hf(model, model_dir, export_dir=str(export_dir))
-        assert not export_dir.exists()
-        return
-
-    # Only the first stage is quantized, but the last one writes the config.
-    export_mcore_gpt_to_hf(model, model_dir, dtype=torch.bfloat16, export_dir=str(export_dir))
-    if rank == 0:
-        _verify_model_quant_config(export_dir, stage_cfgs[0])
-        state_dict = load_safetensors_dir(export_dir)
-        assert state_dict["model.layers.0.mlp.down_proj.weight"].dtype == torch.uint8
-        assert "model.layers.0.mlp.down_proj.weight_scale" in state_dict
-        assert state_dict["model.layers.1.mlp.down_proj.weight"].dtype == torch.bfloat16
-        assert "model.layers.1.mlp.down_proj.weight_scale" not in state_dict
-        exclude = json.loads((export_dir / "hf_quant_config.json").read_text())["quantization"][
-            "exclude_modules"
-        ]
-        assert any(fnmatch.fnmatch("model.layers.1.mlp.down_proj", p) for p in exclude)
+    # Each rank must raise, also those whose own stage exports fine, rather than hang.
+    with bounded_collectives(), pytest.raises(error[0], match=error[1]):
+        export_mcore_gpt_to_hf(model, model_dir, export_dir=str(export_dir))
+    assert not export_dir.exists()
 
 
 @pytest.mark.parametrize(
     ("model", "stage_cfgs", "error"),
     [
-        ("llama", ("W4A16_NVFP4_CFG", None), None),
-        # The BF16 writer would publish static FP8 activations that stage 0 has no scales for.
-        (
-            "llama",
-            (("FP8_DEFAULT_CFG", "weight_quantizer"), None),
-            (NotImplementedError, "no input scale"),
-        ),
-        # Likewise for a static-activation layer behind a mapped one (a MIXED_PRECISION config).
-        ("llama", (_w4a16_qkv_then_w4a8_fc2, None), (NotImplementedError, "no input scale")),
-        # Or FP8 weights that packing would write unquantized for want of a weight scale.
-        ("llama", (_fp8_fc2_without_weight_amax, None), (NotImplementedError, "no weight scale")),
+        # The config writer's (last) stage is unquantized, so it can't describe stage 0's weights.
+        ("llama", ("W4A16_NVFP4_CFG", None), (NotImplementedError, "last pipeline stage")),
         # Its per-layer config would promise a pre_quant_scale the export doesn't write.
         (
             "llama",
@@ -1474,7 +1421,7 @@ def _test_export_pp2_quant_config_spans_stages(
 def test_unified_export_megatron_pp2_quant_config_spans_stages(
     dist_workers_size_2, tmp_path, model, stage_cfgs, error
 ):
-    """The quantization config and its checks cover every stage, not just the writer's."""
+    """Every rank refuses what another stage can't export, rather than writing or hanging."""
     if model == "qwen3_5":
         model_dir = create_tiny_qwen3_5_vl_dir(tmp_path)
     else:
@@ -1559,7 +1506,7 @@ def test_export_format_scan_follows_packing(experts, mixed):
     exporter.model.output_layer = linear(((4, 3), {-1: 32}, (8, 0)))
     exporter.model.share_embeddings_and_output_weights = True
 
-    formats, unpackable, _ = exporter._local_quantization_formats()
+    formats, unpackable = exporter._local_quantization_formats()
     assert formats.count("w4a16_nvfp4") == sum(e == _W4A16_NVFP4 for e in experts) + 1
     assert formats.count("int4_awq") == sum(e == _INT4 for e in experts)
     assert "mxfp8" not in formats
