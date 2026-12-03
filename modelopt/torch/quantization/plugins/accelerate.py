@@ -81,12 +81,17 @@ def _needs_materialize(module, hook):
 
 def _weight_writeback_entries(module, align_hook):
     """Prepare native writeback entries from one state-dict enumeration."""
-    buffer_names = {name for name, _ in module.named_buffers()}
+    # Only registrations native onload manages can gain a backing slot.
+    buffer_names = {name for name, _ in module.named_buffers(recurse=align_hook.place_submodules)}
     dataset, prefix = _weights_map_and_prefix(align_hook)
     w_map = _resident_weights_map(dataset)
     for name, tensor in module.state_dict(keep_vars=True).items():
         # get_extra_state() can contribute non-tensor entries, which have no backing slot.
-        if not isinstance(tensor, torch.Tensor) or tensor.device.type == "meta":
+        if (
+            not isinstance(tensor, torch.Tensor)
+            or tensor.device.type == "meta"
+            or torch.nn.parameter.is_lazy(tensor)
+        ):
             continue
         key = prefix + name
         if key in w_map:

@@ -795,6 +795,27 @@ def test_composite_writeback_publishes_one_source_per_backing_slot(conflict):
     assert all(owner.weight.is_meta and owner._hf_hook.offload for owner in model)
 
 
+def test_composite_writeback_ignores_unmanaged_lazy_buffers():
+    owner = nn.Linear(4, 4, bias=False)
+    backing = {"weight": owner.weight.detach().clone()}
+    add_hook_to_module(
+        owner,
+        AlignDevicesHook(
+            execution_device="cpu", offload=True, offload_buffers=True, weights_map=backing
+        ),
+    )
+    # Registered after the hook: native onload of a nonrecursive owner never manages it.
+    owner.lazy = nn.LazyBatchNorm1d(4, affine=False)
+    model = nn.Sequential(owner)
+    expected = backing["weight"] + 1
+    with offload_dispatch(model, model):
+        owner.weight = nn.Parameter(expected.clone())
+    assert owner.weight.is_meta and set(backing) == {"weight"}
+    with offload_dispatch(model, model, writeback=False):
+        torch.testing.assert_close(owner.weight, expected, rtol=0, atol=0)
+    assert torch.nn.parameter.is_lazy(owner.lazy.running_mean)
+
+
 @pytest.mark.parametrize("lazy_kind", ["parameter", "buffer"])
 def test_failed_weight_access_preserves_unmanaged_lazy_initialization(lazy_kind):
     owner = nn.Linear(4, 4)
