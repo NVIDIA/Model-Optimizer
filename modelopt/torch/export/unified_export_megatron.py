@@ -78,6 +78,7 @@ from .quant_format import (
     QUANTIZATION_W4A8_AWQ,
     QUANTIZATION_W4A16_MXFP4,
     QUANTIZATION_W4A16_NVFP4,
+    STATIC_INPUT_SCALE_FORMATS,
 )
 from .quant_utils import (
     get_activation_scaling_factor,
@@ -1594,9 +1595,7 @@ class GPTModelExporter:
                     continue
                 formats += module_formats
                 # Their configs declare static input scales, which packing reads from here.
-                static_input = [
-                    f for f in module_formats if f in (QUANTIZATION_FP8, QUANTIZATION_NVFP4)
-                ]
+                static_input = [f for f in module_formats if f in STATIC_INPUT_SCALE_FORMATS]
                 if static_input and get_activation_scaling_factor(module) is None:
                     unscaled += static_input
                 proj = name.rsplit(".", 1)[-1]

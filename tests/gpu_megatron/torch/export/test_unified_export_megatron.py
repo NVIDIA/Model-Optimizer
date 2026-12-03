@@ -1327,6 +1327,21 @@ def test_unified_export_megatron_pp2_mtp_no_duplicate_tensors(dist_workers_size_
     dist_workers_size_2.run(partial(_test_export_pp2_mtp_no_duplicate_tensors, tmp_path, model_dir))
 
 
+def _w4a16_qkv_then_w4a8_fc2(model):
+    """W4A16 NVFP4 on QKV ahead of W4A8 MXFP4-FP8 on linear_fc2, whose FP8 input is uncalibrated."""
+    mtq.quantize(model, mtq.W4A8_MXFP4_FP8_CFG)
+    mtq.disable_quantizer(model, lambda name: "linear_qkv" not in name and "linear_fc2" not in name)
+    for name, module in model.named_modules():
+        if name.endswith("linear_qkv"):
+            module.weight_quantizer.set_from_attribute_config(
+                {
+                    "num_bits": (2, 1),
+                    "block_sizes": {-1: 16, "type": "dynamic", "scale_bits": (4, 3)},
+                }
+            )
+            module.input_quantizer.disable()
+
+
 def _test_export_pp2_quant_config_spans_stages(
     model_dir, export_dir, stage_cfgs, error, rank, size
 ):
@@ -1357,15 +1372,20 @@ def _test_export_pp2_quant_config_spans_stages(
         transformer_impl="modelopt",
         **extra_kwargs,
     ).cuda()
-    # A stage is a config, a (config, name) pair to quantize only the matching quantizers, or None
-    # for none. Weight-only formats: activation calibration would need a pipelined forward. Every
-    # rank quantizes, as that runs collectives.
+    # A stage is a config, a (config, name) pair to quantize only the matching quantizers, a
+    # function that quantizes, or None for none. Weight-only formats: activation calibration would
+    # need a pipelined forward. Every rank quantizes, as that runs collectives.
     stage = stage_cfgs[rank]
     spec = stage_cfgs[0] if stage is None else stage
-    cfg_name, keep = spec if isinstance(spec, tuple) else (spec, "")
-    mtq.quantize(model, getattr(mtq, cfg_name))
-    if stage is None or keep:
-        mtq.disable_quantizer(model, lambda name: stage is None or keep not in name)
+    if callable(spec):
+        spec(model)
+    else:
+        cfg_name, keep = spec if isinstance(spec, tuple) else (spec, "")
+        mtq.quantize(model, getattr(mtq, cfg_name))
+        if keep:
+            mtq.disable_quantizer(model, lambda name: keep not in name)
+    if stage is None:
+        mtq.disable_quantizer(model, "*")
 
     if error is not None:
         # Each rank must raise, also those whose own stage exports fine, rather than hang.
@@ -1399,6 +1419,8 @@ def _test_export_pp2_quant_config_spans_stages(
             (("FP8_DEFAULT_CFG", "weight_quantizer"), None),
             (NotImplementedError, "no input scale"),
         ),
+        # Likewise for a static-activation layer behind a mapped one (a MIXED_PRECISION config).
+        ("llama", (_w4a16_qkv_then_w4a8_fc2, None), (NotImplementedError, "no input scale")),
         # Its per-layer config would promise a pre_quant_scale the export doesn't write.
         (
             "llama",
