@@ -32,11 +32,15 @@ from tqdm import tqdm
 
 __all__ = ["megatron_generate", "megatron_prefill"]
 
-# ``is_hybrid_cp`` exists only in newer Megatron-Core; pass it only if the signature accepts it.
-_CP_BATCH_KWARGS = (
-    {"is_hybrid_cp": False}
-    if "is_hybrid_cp" in inspect.signature(get_batch_on_this_cp_rank).parameters
-    else {}
+# Megatron-Core renamed ``is_hybrid_cp`` to a required ``dynamic_cp`` (keeping the old name as a
+# deprecated alias for a while); pass the newest one this build takes.
+_CP_BATCH_KWARGS = next(
+    (
+        {name: False}
+        for name in ("dynamic_cp", "is_hybrid_cp")
+        if name in inspect.signature(get_batch_on_this_cp_rank).parameters
+    ),
+    {},
 )
 
 
