@@ -133,20 +133,13 @@ _PRE_QUANT_SCALE_UNSUPPORTED = (
 )
 
 
-def check_hybrid_export_supported(language_model: torch.nn.Module, arch: str) -> None:
-    """Refuse a Megatron-Core hybrid model whose architecture has no rules for the hybrid stack.
+def has_hybrid_export_rules(arch: str) -> bool:
+    """Whether this exporter's rules for ``arch`` cover a Megatron-Core hybrid model.
 
     Only rule tables written for the hybrid stack (e.g. Nemotron-H) map its ``decoder.final_norm``.
     Without them, export fails or drops layers, e.g. for Megatron-Bridge 0.8's hybrid Qwen3.5.
     """
-    if isinstance(language_model, HybridModel) and "final_norm" not in (
-        all_mcore_hf_export_mapping.get(arch, {})
-    ):
-        raise NotImplementedError(
-            f"export_mcore_gpt_to_hf has no rules for {arch} as a Megatron-Core hybrid model "
-            "(e.g. Megatron-Bridge 0.8's hybrid Qwen3.5); export with Megatron-Bridge's "
-            "AutoBridge.save_hf_pretrained_modelopt instead."
-        )
+    return "final_norm" in all_mcore_hf_export_mapping.get(arch, {})
 
 
 class GPTModelExporter:
@@ -236,7 +229,13 @@ class GPTModelExporter:
         self.trust_remote_code = trust_remote_code
         self.clamp_kv_cache_scales = clamp_kv_cache_scales
         self.arch = self._hf_config.architectures[0]
-        check_hybrid_export_supported(language_model, self.arch)
+        if isinstance(language_model, HybridModel) and not has_hybrid_export_rules(self.arch):
+            raise NotImplementedError(
+                f"export_mcore_gpt_to_hf has no rules for {self.arch} as a Megatron-Core hybrid "
+                "model (e.g. Megatron-Bridge 0.8's hybrid Qwen3.5). Export it with Megatron-Bridge's "
+                "AutoBridge.save_hf_pretrained_modelopt where that supports the checkpoint (not "
+                "for GGML / IQ formats or EAGLE modules)."
+            )
         # ``None`` when there is no vision tower to copy through.
         self.vision_passthrough_prefixes = all_mcore_hf_vision_passthrough_mapping.get(
             self.arch, LLAVA_VISION_PREFIXES if self.is_multimodal else None
