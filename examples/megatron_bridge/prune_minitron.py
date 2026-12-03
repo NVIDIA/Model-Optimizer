@@ -624,6 +624,11 @@ def main(args: argparse.Namespace):
         pruning_config["seq_length"] = args.seq_length
     print_rank_0(f"Pruning constraints: {pruning_constraints}")
 
+    # Qwen3.5 hybrid LM (Megatron-Bridge 0.8+): each HF layer spans a GatedDeltaNet/attention and an
+    # MLP pattern position. Decided before pruning, which may drop every GatedDeltaNet pair.
+    lm_pattern = getattr(language_model, "hybrid_layer_pattern", None) or ""
+    is_qwen35_hybrid = "G" in lm_pattern.split("/")[0]
+
     # Prune the language model in place (for VLMs this mutates unwrapped_model.language_model, so the
     # full wrapper is still saved below); for plain LMs language_model is unwrapped_model itself.
     language_model, pruning_scores = mtp.prune(  # in-place pruning
@@ -755,11 +760,10 @@ def main(args: argparse.Namespace):
                 parse_main_layer_chars(getattr(unwrapped_model, hybrid_key), mcore_cfg.num_layers)
             )
         text_cfg.num_hidden_layers = mcore_cfg.num_layers
-        # Qwen3.5 hybrid LM: each HF layer spans a GatedDeltaNet/attention and an MLP pattern
-        # position (depth pruning keeps the pairs), so read the HF layers off the pruned pattern.
-        lm_pattern = getattr(language_model, "hybrid_layer_pattern", None)
-        if lm_pattern and "G" in lm_pattern.split("/")[0]:
-            for field, value in qwen35_hf_layer_config(lm_pattern).items():
+        # Depth pruning keeps Qwen3.5's (mixer, MLP) pairs: read the HF layers off the pruned pattern
+        if is_qwen35_hybrid:
+            hf_layer_config = qwen35_hf_layer_config(language_model.hybrid_layer_pattern)
+            for field, value in hf_layer_config.items():
                 setattr(text_cfg, field, value)
         # Mark MTP as disabled on the HF text config written after pruning
         for field in _MTP_HF_CONFIG_FIELDS:

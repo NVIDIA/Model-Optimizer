@@ -41,6 +41,7 @@ from modelopt.torch.nas.plugins.megatron_model_stats import (
 from modelopt.torch.prune.plugins.mcore_minitron import (
     ImportanceEstimatorRegistry,
     _convert_model_to_dynamic_space,
+    _slice_per_layer_pattern,
     get_mcore_minitron_config,
 )
 
@@ -274,6 +275,11 @@ def _test_mcore_gdn_hybrid_depth_pruning(rank, size):
 
 def test_mcore_gdn_hybrid_depth_pruning(dist_workers):
     dist_workers.run(_test_mcore_gdn_hybrid_depth_pruning)
+
+
+def test_slice_hybrid_pattern_keeps_pp_and_mtp_separators():
+    # Megatron-Bridge puts ``|`` PP boundaries in Qwen3.5 patterns; they are not layers
+    assert _slice_per_layer_pattern("GEGE|*EGE/*E", {5, 6}) == "GEGE|GE/*E"
 
 
 # Shared parameters for the "ME*-" hybrid NAS tests
