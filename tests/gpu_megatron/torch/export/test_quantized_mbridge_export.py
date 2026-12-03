@@ -17,6 +17,7 @@
 import fnmatch
 import json
 import os
+from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 
@@ -80,7 +81,17 @@ def _quantize(source, quant_cfg_name, size):
 
 def _export_with_megatron_exporter(source, quant_cfg_name, export_dir, rank, size):
     _, _, unwrapped = _quantize(source, quant_cfg_name, size)
-    export_mcore_gpt_to_hf(unwrapped, str(source), dtype=torch.bfloat16, export_dir=str(export_dir))
+    # Megatron-Bridge 0.8 builds Qwen3.5 as a hybrid model with GatedDeltaNet ("G") layers, which
+    # only Megatron-Bridge exports.
+    pattern = getattr(get_language_model(unwrapped)[0], "hybrid_layer_pattern", None) or ""
+    with (
+        pytest.raises(NotImplementedError, match="save_hf_pretrained_modelopt")
+        if "G" in pattern
+        else nullcontext()
+    ):
+        export_mcore_gpt_to_hf(
+            unwrapped, str(source), dtype=torch.bfloat16, export_dir=str(export_dir)
+        )
 
 
 def _export_with_bridge(source, quant_cfg_name, export_dir, rank, size):
@@ -117,8 +128,11 @@ def test_matches_megatron_exporter(
     )
     bridge_workers.run(partial(_export_with_bridge, source, quant_cfg_name, export_dir))
 
-    ref_weights, ref_config = _load(reference_dir)
     weights, config = _load(export_dir)
+    if not reference_dir.exists():  # the Megatron exporter refused the model
+        assert weights
+        return
+    ref_weights, ref_config = _load(reference_dir)
     assert weights.keys() == ref_weights.keys()
     for name, weight in weights.items():
         reference = ref_weights[name]

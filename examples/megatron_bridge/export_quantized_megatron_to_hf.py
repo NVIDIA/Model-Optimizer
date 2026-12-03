@@ -59,6 +59,7 @@ from pathlib import Path
 import torch
 from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
 from megatron.bridge.models.hf_pretrained.utils import is_safe_repo
+from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.utils import unwrap_model
 from mlflow_utils import (
     NON_PARAMS,
@@ -81,9 +82,11 @@ from modelopt.torch.export.plugins.vllm_fakequant_megatron import (
 )
 from modelopt.torch.export.quant_utils import uses_iq_quantization
 from modelopt.torch.export.quantized_weight_export import get_quantized_weight_export_spec
+from modelopt.torch.export.unified_export_megatron import check_hybrid_export_supported
 from modelopt.torch.utils import print_args, print_rank_0
 from modelopt.torch.utils.mlflow import Tool, masked_args
 from modelopt.torch.utils.plugins.mbridge import (
+    get_language_model,
     is_vlm_config,
     load_mbridge_model_from_hf,
     load_modelopt_megatron_checkpoint,
@@ -344,6 +347,18 @@ def use_bridge_export(bridge, model: list, args: argparse.Namespace) -> bool:
     unsupported, ggml = bridge_export_unsupported(bridge, model, args)
     if unsupported is None:
         return True
+    # Before the parallelism errors below, which a rerun at the parallelism they ask for wouldn't
+    # get past. The same model type on every rank.
+    language_model, _ = get_language_model(unwrap_model(model[0]))
+    if isinstance(language_model, HybridModel):
+        try:
+            check_hybrid_export_supported(
+                language_model, bridge.hf_pretrained.config.architectures[0]
+            )
+        except NotImplementedError as e:
+            raise NotImplementedError(
+                f"ModelOpt's Megatron exporter would export this checkpoint ({unsupported}), but {e}"
+            ) from e
     if ggml and (args.tp_size != 1 or args.pp_size != 1):
         raise ValueError(
             f"Megatron-Bridge's quantized export doesn't apply ({unsupported}), and ModelOpt's "

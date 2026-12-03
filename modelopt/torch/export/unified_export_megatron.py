@@ -133,6 +133,22 @@ _PRE_QUANT_SCALE_UNSUPPORTED = (
 )
 
 
+def check_hybrid_export_supported(language_model: torch.nn.Module, arch: str) -> None:
+    """Refuse a Megatron-Core hybrid model whose architecture has no rules for the hybrid stack.
+
+    Only rule tables written for the hybrid stack (e.g. Nemotron-H) map its ``decoder.final_norm``.
+    Without them, export fails or drops layers, e.g. for Megatron-Bridge 0.8's hybrid Qwen3.5.
+    """
+    if isinstance(language_model, HybridModel) and "final_norm" not in (
+        all_mcore_hf_export_mapping.get(arch, {})
+    ):
+        raise NotImplementedError(
+            f"export_mcore_gpt_to_hf has no rules for {arch} as a Megatron-Core hybrid model "
+            "(e.g. Megatron-Bridge 0.8's hybrid Qwen3.5); export with Megatron-Bridge's "
+            "AutoBridge.save_hf_pretrained_modelopt instead."
+        )
+
+
 class GPTModelExporter:
     """Megatron Core GPTModel Exporter.
 
@@ -220,6 +236,7 @@ class GPTModelExporter:
         self.trust_remote_code = trust_remote_code
         self.clamp_kv_cache_scales = clamp_kv_cache_scales
         self.arch = self._hf_config.architectures[0]
+        check_hybrid_export_supported(language_model, self.arch)
         # ``None`` when there is no vision tower to copy through.
         self.vision_passthrough_prefixes = all_mcore_hf_vision_passthrough_mapping.get(
             self.arch, LLAVA_VISION_PREFIXES if self.is_multimodal else None
@@ -2571,7 +2588,8 @@ def export_mcore_gpt_to_hf(
         (``modelopt/torch/export/plugins/mcore_*.py``) and at TP=1 (GGML / IQ formats also at
         PP=1). A quantized base model also needs a weight format it records in the quantization
         metadata; the separate EAGLE draft export doesn't. For example, it has no rules for
-        Gemma3-VL, and writes no quantization metadata when only KV-cache quantizers are enabled.
+        Gemma3-VL or Megatron-Bridge 0.8's hybrid Qwen3.5 (which it refuses), and writes no
+        quantization metadata when only KV-cache quantizers are enabled.
 
         Neither path exports these:
 

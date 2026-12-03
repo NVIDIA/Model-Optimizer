@@ -101,6 +101,25 @@ def test_a_bridge_that_post_processes_exported_weights_falls_back_to_modelopt():
         assert not export.use_bridge_export(bridge, [torch.nn.Linear(4, 4)], _args())
 
 
+def _hybrid_qwen3_5(rank, size):
+    from _test_utils.torch.megatron.models import get_mcore_hybrid_model
+
+    export = _export_script()
+    model = get_mcore_hybrid_model(initialize_megatron=True, num_layers=2, skip_moe=True)
+    bridge = _Bridge()
+    bridge.hf_pretrained = SimpleNamespace(
+        config=SimpleNamespace(architectures=["Qwen3_5MoeForConditionalGeneration"])
+    )
+    args = _args(modelopt_megatron_exporter=True, tp_size=2)
+    with pytest.raises(NotImplementedError, match="save_hf_pretrained_modelopt"):
+        export.use_bridge_export(bridge, [model], args)
+
+
+def test_a_hybrid_model_without_hybrid_rules_is_refused_before_the_tp_check():
+    """Megatron-Bridge 0.8 builds Qwen3.5 as a hybrid model, which only Megatron-Bridge exports."""
+    spawn_multiprocess_job(1, _hybrid_qwen3_5, backend="nccl")
+
+
 class _Vlm(torch.nn.Module):
     def __init__(self):
         super().__init__()
