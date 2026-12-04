@@ -16,16 +16,21 @@
 
 """Native replay precision, saved tensors and observable quantizer behavior."""
 
+import builtins
 import copy
+import importlib.util
+from types import SimpleNamespace
 
 import pytest
 import torch
 from torch import nn
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 import modelopt.torch.quantization as mtq
+from modelopt.torch.kernels import quantization as kernels
 from modelopt.torch.quantization.ggml import IQ_FORMAT_REGISTRY
 from modelopt.torch.quantization.ggml.common import pin_packed_weight, pinned_packed_weight
-from modelopt.torch.quantization.repair_formats import IQScaleState
+from modelopt.torch.quantization.repair_formats import IQScaleState, _native_scale_kernels
 
 
 def _config(entries):
@@ -38,7 +43,7 @@ def _iq(path, name):
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("name", sorted(IQ_FORMAT_REGISTRY))
-def test_materialized_iq_replay_saves_int8_levels_and_matches_native_vjp(dtype, name):
+def test_materialized_iq_replay_saves_int8_levels_and_matches_native_vjp(dtype, name, monkeypatch):
     torch.manual_seed(104)
     model = nn.Linear(512, 2, bias=False).to(dtype)
     mtq.quantize(model, _config([_iq("weight_quantizer", name)]))
@@ -78,6 +83,44 @@ def test_materialized_iq_replay_saves_int8_levels_and_matches_native_vjp(dtype, 
     assert (model.weight.numel(), torch.int8) in saved
     assert unpacked.count((model.weight.numel(), torch.int8)) == 1
     assert (model.weight.numel(), torch.float32) not in saved
+
+    if name == "iq1_m" and dtype == torch.float32:
+        try:
+            # Triton is optional for materialized replay and its CPU tests.
+            from modelopt.torch.kernels.quantization.repair import apply_block_scales
+        except ImportError as exc:
+            if not (exc.name or "").startswith("triton"):
+                raise
+        else:
+            for level_device, scale_device in (("cpu", "meta"), ("meta", "cpu"), ("cpu", "cpu")):
+                with pytest.raises(ValueError):
+                    apply_block_scales(
+                        torch.empty(16, dtype=torch.int8, device=level_device),
+                        torch.empty(1, device=scale_device),
+                        dtype,
+                    )
+
+        original_import = builtins.__import__
+        for error in (
+            ImportError("Optional Triton import failed", name="triton.language"),
+            ImportError("Unrelated import failed", name="other_dependency"),
+            RuntimeError("Unrelated runtime failure"),
+        ):
+
+            def unavailable_kernel(module, *args, _error=error, **kwargs):
+                if module == "modelopt.torch.kernels.quantization":
+                    raise _error
+                return original_import(module, *args, **kwargs)
+
+            with monkeypatch.context() as context:
+                context.setattr(builtins, "__import__", unavailable_kernel)
+                # Only optional-import selection is exercised, never tensor math.
+                metadata = SimpleNamespace(is_cuda=True)
+                if isinstance(error, ImportError) and error.name == "triton.language":
+                    assert _native_scale_kernels(metadata) is None
+                else:
+                    with pytest.raises(type(error)):
+                        _native_scale_kernels(metadata)
 
     # An initial update favoring a smaller scale must not prevent a later increase.
     with torch.no_grad():
@@ -166,3 +209,81 @@ def test_materialized_iq_replay_saves_int8_levels_and_matches_native_vjp(dtype, 
         source = torch.nn.functional.pad(weight, (0, 512 - width)).reshape(-1, 256)
         assert torch.equal(fmt.pack(source, quantizer).reshape_as(native), native)
         torch.testing.assert_close(quantizer(weight), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("name", sorted(IQ_FORMAT_REGISTRY))
+def test_native_codebook_warmed_in_inference_can_be_saved_for_backward(monkeypatch, name):
+    # Native kernel metadata is optional when Triton is unavailable.
+    pytest.importorskip("triton")
+    from modelopt.torch.kernels.quantization import repair
+
+    family = "iq1_s" if name == "iq1_m" else name
+    module = importlib.import_module(f"modelopt.torch.quantization.ggml.{family}")
+    monkeypatch.setattr(module, "_GRID_CACHE", {})
+    repair._iq_metadata.cache_clear()
+    with torch.inference_mode():
+        raw = getattr(module, f"{family}_grid")("cpu")
+        assert torch.is_inference(raw)
+        grid, _ = repair.iq_metadata("cpu", name)
+    parameter = torch.ones_like(grid, requires_grad=True)
+    actual = torch.autograd.grad((parameter * grid).sum(), parameter)[0]
+    torch.testing.assert_close(actual, raw, rtol=0, atol=0)
+    assert repair.iq_metadata("cpu", name)[0] is grid
+
+
+def test_native_iq_kernel_exports_are_available_without_dispatch(monkeypatch):
+    original_import = builtins.__import__
+
+    def require_optional_dependency(name, *args, **kwargs):
+        if name in {"iq_gemm", "repair"} or name.split(".")[0] == "triton":
+            raise ModuleNotFoundError("Optional Triton dependency unavailable", name="triton")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", require_optional_dependency)
+    # Run the package initializer in a fresh namespace; reload would keep earlier exports.
+    spec = importlib.util.find_spec(kernels.__name__)
+    fresh = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fresh)
+    assert all(
+        callable(getattr(fresh, name, None))
+        for name in ("iq_linear", "apply_block_scales", "decode_iq_levels")
+    )
+
+
+def test_native_iq_launch_geometry_refuses_invalid_shapes():
+    pytest.importorskip("triton")
+    # Metadata-only CUDA tensors exercise admission of otherwise very large matrices.
+    from modelopt.torch.kernels.quantization.iq_gemm import iq_linear
+    from modelopt.torch.kernels.quantization.repair import apply_block_scales, decode_iq_levels
+
+    fmt = IQ_FORMAT_REGISTRY["iq1_s"]
+    with FakeTensorMode():
+
+        def tensor(shape, dtype):
+            return torch.empty(shape, dtype=dtype, device="cuda:0")
+
+        for shape, input_shape in (
+            ((0, 256), (1, 256)),
+            ((13, 0), (2, 0)),
+            ((1, 256), ()),
+            ((2097121, 256), (1, 256)),
+            ((1, 4194304), (1, 4194304)),
+        ):
+            n, k = shape
+            blocks = n * k // fmt.block_size
+            with pytest.raises(ValueError):
+                iq_linear(
+                    tensor(input_shape, torch.float16).requires_grad_(),
+                    tensor((blocks * fmt.block_bytes,), torch.uint8),
+                    tensor((blocks, fmt.block_size // fmt.int8_group_size), torch.float32),
+                    "iq1_s",
+                    shape,
+                )
+        for shape, blocks in (((), 0), ((0, 256), 0), ((2, 128), 1)):
+            with pytest.raises(ValueError):
+                decode_iq_levels(tensor((blocks * fmt.block_bytes,), torch.uint8), "iq1_s", shape)
+        for length, count, dtype in ((0, 0, torch.float32), (16, 1, torch.float64)):
+            with pytest.raises(ValueError):
+                apply_block_scales(
+                    tensor((length,), torch.int8), tensor((count,), dtype), torch.float32
+                )
