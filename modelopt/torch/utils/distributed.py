@@ -258,20 +258,26 @@ def allgather(obj: Any, group=None) -> list[Any]:
     if size(group) == 1:
         return [obj]
 
+    # CPU tensors where the group has a CPU backend (e.g. "cpu:gloo", "cpu:gloo,cuda:nccl"), else
+    # CUDA ones ("cuda:nccl"). The configuration, not get_backend(): that is "undefined" for a
+    # group initialized without a backend.
+    device = "cpu" if "cpu:" in torch.distributed.get_backend_config(group) else "cuda"
+
     # serialize
-    tensor = _serialize(obj).cuda()
+    tensor = _serialize(obj).to(device)
 
     # gather the tensor size
-    tensor_size = torch.LongTensor([tensor.numel()]).cuda()
-    tensor_sizes = [torch.LongTensor([0]).cuda() for _ in range(size(group))]
+    tensor_size = torch.LongTensor([tensor.numel()]).to(device)
+    tensor_sizes = [torch.LongTensor([0]).to(device) for _ in range(size(group))]
     _allgather(tensor_sizes, tensor_size, group)
     tensor_sizes = [int(tensor_size.item()) for tensor_size in tensor_sizes]
     max_size = max(tensor_sizes)
 
     # gather the tensor
-    tensors = [torch.ByteTensor(size=(max_size,)).cuda() for _ in tensor_sizes]
+    tensors = [torch.ByteTensor(size=(max_size,)).to(device) for _ in tensor_sizes]
     if tensor_size != max_size:
-        padding = torch.ByteTensor(size=(max_size - tensor_size,)).cuda()
+        # Zeros, as gather_bytes pads: an uninitialized buffer would send stray memory to peers.
+        padding = torch.zeros(max_size - tensor_size, dtype=torch.uint8, device=device)
         tensor = torch.cat((tensor, padding), dim=0)
     _allgather(tensors, tensor, group)
 
