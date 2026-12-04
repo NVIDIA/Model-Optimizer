@@ -1281,11 +1281,13 @@ def _test_te_grouped_sharded_state_dict_reshard_helper(
     override_modelopt_tp_group=False,
     gated=False,
     converted=False,
+    resave=None,
 ):
     """Round-trip TEGroupedMLP amax through a topology change.
 
     ``converted`` restores into a target quantized already, whose restore only reads the layout;
-    ``"native"`` loads into it without that restore, as Megatron's own loaders do.
+    ``"native"`` loads into it without that restore, as Megatron's own loaders do. ``resave``, a
+    ``(tp_size, ep_size)``, saves the target again and restores that at those sizes.
     """
     shape = {"activation_func": "swiglu"} if gated else {}
     num_experts = 4
@@ -1354,15 +1356,49 @@ def _test_te_grouped_sharded_state_dict_reshard_helper(
     if override_modelopt_tp_group:
         _override_te_grouped_modelopt_tp_group(target, get_tensor_model_parallel_group())
     load_distributed_checkpoint(checkpoint_path, target)
-    load_num_local_experts = num_experts // load_ep_size
-    expected_amax = tuple(
-        range(
-            1 + get_expert_model_parallel_rank() * load_num_local_experts,
-            1 + (get_expert_model_parallel_rank() + 1) * load_num_local_experts,
-        )
-    )
+
+    def expected_amax(ep_size):
+        num_local_experts = num_experts // ep_size
+        first = 1 + get_expert_model_parallel_rank() * num_local_experts
+        return tuple(range(first, first + num_local_experts))
+
+    saved_etp = save_etp_size or save_tp_size
     _assert_te_grouped_weight_quantizer_state(
-        target, expected_amax, expect_global_amax, saved_etp=save_etp_size or save_tp_size
+        target, expected_amax(load_ep_size), expect_global_amax, saved_etp=saved_etp
+    )
+    if resave is None:
+        return
+    # Saved again in the checkpoint's layout, with its sizes recorded: still the saved ETP's rows.
+    resaved = checkpoint_path / "resaved"
+    if torch.distributed.get_rank() == 0:
+        resaved.mkdir()
+    torch.distributed.barrier()
+    save_distributed_checkpoint(resaved, target)
+    save_sharded_modelopt_state([target], resaved)
+    torch.distributed.barrier()
+    del target
+    destroy_model_parallel()
+    resave_tp_size, resave_ep_size = resave
+    initialize_for_megatron(
+        tensor_model_parallel_size=resave_tp_size,
+        expert_model_parallel_size=resave_ep_size,
+        seed=SEED,
+    )
+    target_models = [
+        _gpt_model_provider(
+            tp_size=resave_tp_size,
+            ep_size=resave_ep_size,
+            hidden_size=32,
+            moe_grouped_gemm=True,
+            transformer_impl="transformer_engine",
+            num_moe_experts=num_experts,
+            **shape,
+        )
+    ]
+    restore_sharded_modelopt_state(target_models, resaved)
+    target = load_distributed_checkpoint(resaved, target_models[0])
+    _assert_te_grouped_weight_quantizer_state(
+        target, expected_amax(resave_ep_size), expect_global_amax, saved_etp=saved_etp
     )
 
 
@@ -1427,6 +1463,24 @@ def test_te_grouped_sharded_state_dict_reshard(
             quant_cfg,
             expect_global_amax,
             tmp_path,
+        )
+    )
+
+
+def test_te_grouped_gated_per_channel_resave_at_another_ep(dist_workers_size_2, tmp_path):
+    """A checkpoint re-saved in an earlier ETP's layout restores at another EP size."""
+    dist_workers_size_2.run(
+        partial(
+            _test_te_grouped_sharded_state_dict_reshard_helper,
+            2,
+            1,
+            1,
+            2,
+            mtq.INT8_DEFAULT_CFG,
+            False,
+            tmp_path,
+            gated=True,
+            resave=(1, 1),
         )
     )
 

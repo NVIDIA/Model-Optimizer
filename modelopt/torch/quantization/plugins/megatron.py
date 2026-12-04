@@ -1506,6 +1506,8 @@ class _QuantMegatronTEGroupedLinear(_QuantTEGroupedLinear, _MegatronParallelLine
             for name, substate in (held[0].get("modelopt_quantizer_state") or {}).items()
             if not _EXPERT_QUANTIZER.match(name)
         }
+        # The sizes a re-save recorded of its legacy layout (see _swiglu_layout), by expert alike.
+        legacy_numels = {}
         for i, state in enumerate(held):
             saved = state.get("modelopt_quantizer_state") or {}
             experts = {m[1] for name in saved if (m := _EXPERT_QUANTIZER.match(name))}
@@ -1514,7 +1516,14 @@ class _QuantMegatronTEGroupedLinear(_QuantTEGroupedLinear, _MegatronParallelLine
             for name, substate in saved.items():
                 if (m := _EXPERT_QUANTIZER.match(name)) and m[1] == expert:
                     quantizer_state[f"weight_quantizer.{i}{name[m.end() :]}"] = substate
-        return {**held[0], "modelopt_quantizer_state": quantizer_state}
+            for name, numel in (state.get("modelopt_swiglu_legacy_numels") or {}).items():
+                if (m := _EXPERT_QUANTIZER.match(name)) and m[1] == expert:
+                    legacy_numels[f"weight_quantizer.{i}{name[m.end() :]}"] = numel
+        state = {**held[0], "modelopt_quantizer_state": quantizer_state}
+        state.pop("modelopt_swiglu_legacy_numels", None)
+        if legacy_numels:
+            state["modelopt_swiglu_legacy_numels"] = legacy_numels
+        return state
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         # _sharded_state_dict_grouped adds _extra_state{gemm_idx} for gemm_idx:[1, num_gemms] in
