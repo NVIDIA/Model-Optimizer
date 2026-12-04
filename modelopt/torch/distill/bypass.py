@@ -71,6 +71,11 @@ def bypass(
             module itself is checked; distributed descendants remain subject to the
             composite producer contract above.
 
+    Serialize checkpoint loads and saves to the same directory: a save can retire
+    the generation a concurrent reader has resolved. Use one writer per directory.
+    An abruptly interrupted process can leave private ``.pending-*`` generations;
+    reclaim them manually after confirming their writer has stopped. Resume only from
+    trusted directories: shard hashes detect corruption, not deliberate tampering.
     For HF PTQ, use
     :meth:`TransformersBypassAdapter.weight_patterns
     <modelopt.torch.distill.plugins.transformers.TransformersBypassAdapter.weight_patterns>`
