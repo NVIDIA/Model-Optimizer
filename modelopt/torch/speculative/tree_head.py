@@ -559,6 +559,8 @@ def train_tree_head(
                 torch.nn.utils.clip_grad_norm_(head.parameters(), 1.0)
                 opt.step()
                 train_kl, train_weight = train_kl + float(kl.detach()) * w, train_weight + w
+            if skipped == per_epoch:
+                raise RuntimeError(f"Every batch of epoch {epoch} had a non-finite loss.")
             swa.end_epoch(epoch)
             with swa.swapped():
                 val_al, val_kl = evaluate(head_scores)
@@ -579,6 +581,7 @@ def train_tree_head(
                 f"epoch {epoch}: train KL {history['curve'][-1]['train_kl']:.4f}, val KL "
                 f"{val_kl:.4f}, val AL {val_al:.4f} (best {best['val_al']:.4f} at epoch "
                 f"{best['epoch']})"
+                + (f"; {skipped} batches of a non-finite loss skipped" if skipped else "")
             )
             if epoch - best["epoch"] >= patience:
                 history["stop"] = f"no better validation AL in {patience} epochs"
