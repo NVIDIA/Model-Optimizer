@@ -4071,3 +4071,123 @@ def test_te_linear_ranges_sync_within_pipeline_stage(
 ):
     """Megatron-Core TELinear syncs ranges over its TP / DP replicas, not across pipeline stages."""
     dist_workers_size_2.run(partial(_test_te_linear_range_sync_helper, tensor_model_parallel_size))
+
+
+@pytest.fixture
+def _moe_fc2_parallel_setup(distributed_setup_size_1):
+    initialize_for_megatron(seed=SEED)
+    yield
+    destroy_model_parallel()
+
+
+@pytest.mark.parametrize("moe_grouped_gemm", [False, True])
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("activation_func", ["squared_relu", "swiglu"])
+@pytest.mark.usefixtures("_moe_fc2_parallel_setup")
+def test_moe_fc2_calibrates_unweighted_activation(
+    tmp_path, moe_grouped_gemm, enabled, activation_func
+):
+    """Native sequential and TE grouped experts collect a and restore that choice for QAD."""
+
+    def create_model():
+        model = _gpt_model_provider(
+            tp_size=1,
+            hidden_size=32,
+            activation_func=activation_func,
+            moe_grouped_gemm=moe_grouped_gemm,
+            transformer_impl="transformer_engine" if moe_grouped_gemm else "modelopt",
+            num_moe_experts=4,
+        )
+        experts = model.decoder.layers[0].mlp.experts
+        return experts
+
+    model = create_model()
+    experts = model
+    hidden = torch.randn(8, 32, device="cuda", dtype=next(model.parameters()).dtype)
+    counts = torch.tensor([2, 2, 2, 2], device="cuda")
+    probs = torch.tensor([0.125, 0.25, 0.5, 0.75, 0.0, 0.25, 0.5, 0.125], device="cuda")
+    # Capture unweighted FC2 inputs using the native activation (including any fusion).
+    unweighted = {}
+    handles = []
+    for name, module in experts.named_modules():
+        if name.endswith("linear_fc2"):
+
+            def capture(module, args, name=name):
+                unweighted[name] = args[0].detach().clone()
+
+            handles.append(module.register_forward_pre_hook(capture))
+    reference, _ = experts(hidden, counts, torch.ones_like(probs))
+    reference = reference.detach()
+    for handle in handles:
+        handle.remove()
+
+    config = {
+        "moe_router_weight_after_fc2": enabled,
+        "quant_cfg": [
+            {"quantizer_name": "*", "enable": False},
+            {
+                "quantizer_name": "*linear_fc2.input_quantizer",
+                "cfg": {"num_bits": 8, "axis": None},
+            },
+        ],
+        "algorithm": "max",
+    }
+    baseline, _ = experts(hidden, counts, probs)
+    baseline = baseline.detach()
+    mtq.quantize(model, config, lambda m: m(hidden, counts, probs))
+    expected_amaxes = []
+    for name, activation in unweighted.items():
+        if enabled:
+            expected = activation
+        elif moe_grouped_gemm:
+            expected = (activation * probs[:, None]).to(activation.dtype)
+        else:
+            expert_id = int(name.split(".")[1])
+            segment = probs.split(counts.tolist())[expert_id]
+            expected = (activation * segment[:, None]).to(activation.dtype)
+        expected_amaxes.append(expected.abs().max().float())
+    # SequentialMLP synchronizes activation amax across local experts.
+    expected_amax = torch.stack(expected_amaxes).max()
+    for name in unweighted:
+        quantizer = experts.get_submodule(name).input_quantizer
+        torch.testing.assert_close(quantizer.amax.float(), expected_amax, rtol=0.02, atol=1e-6)
+
+    quantized_reference, _ = model(hidden, counts, probs)
+    quantized_reference = quantized_reference.detach()
+    checkpoint = tmp_path / "ptq"
+    checkpoint.mkdir()
+    save_distributed_checkpoint(checkpoint, model)
+    save_sharded_modelopt_state([model], checkpoint)
+    restored_models = [create_model()]
+    restore_sharded_modelopt_state(restored_models, checkpoint)
+    restored = load_distributed_checkpoint(checkpoint, restored_models[0])
+    assert restored._modelopt_router_weight_after_fc2 == enabled
+    quantized_output, _ = restored(hidden, counts, probs)
+    torch.testing.assert_close(quantized_output, quantized_reference, rtol=0, atol=0)
+    mtq.disable_quantizer(restored, "*")
+    actual, _ = restored(hidden, counts, probs)
+    expected = (reference * probs[:, None]).to(actual.dtype) if enabled else baseline
+    torch.testing.assert_close(actual, expected)
+    mtq.enable_quantizer(restored, "*linear_fc2.input_quantizer")
+    restored.train()
+    optimizer = torch.optim.Adam(restored.parameters(), lr=1e-3, eps=1e-12)
+    before = [p.detach().clone() for p in restored.parameters()]
+    router_probs = probs.clone().requires_grad_()
+    quantized_output, _ = restored(hidden, counts, router_probs)
+    loss = torch.nn.functional.mse_loss(quantized_output.float(), expected.detach().float())
+    loss.backward()
+    assert router_probs.grad is not None and torch.isfinite(router_probs.grad).all()
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in restored.parameters())
+    optimizer.step()
+    assert any(not torch.equal(p, old) for p, old in zip(restored.parameters(), before))
+    qad_output, _ = restored(hidden, counts, probs)
+    qad_checkpoint = tmp_path / "qad"
+    qad_checkpoint.mkdir()
+    save_distributed_checkpoint(qad_checkpoint, restored)
+    save_sharded_modelopt_state([restored], qad_checkpoint)
+    resumed_models = [create_model()]
+    restore_sharded_modelopt_state(resumed_models, qad_checkpoint)
+    resumed = load_distributed_checkpoint(qad_checkpoint, resumed_models[0])
+    assert resumed._modelopt_router_weight_after_fc2 == enabled
+    resumed_output, _ = resumed(hidden, counts, probs)
+    torch.testing.assert_close(resumed_output, qad_output, rtol=0, atol=0)

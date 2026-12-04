@@ -1660,6 +1660,16 @@ class QuantizeConfig(ModeloptBaseConfig):
         validate_default=True,
     )
 
+    moe_router_weight_after_fc2: bool = ModeloptField(
+        default=False,
+        title="Apply Megatron expert router probabilities after FC2",
+        description=(
+            "Calibrate and fake-quantize unweighted FC2 activations to match serving paths "
+            "that apply router probabilities after FC2. Saved for QAD checkpoint restore. "
+            "Supports Megatron SequentialMLP and TEGroupedMLP without the operation fuser."
+        ),
+    )
+
     effective_bits: float | None = ModeloptField(
         default=None,
         title="Effective bits per element (autoquant cost override)",

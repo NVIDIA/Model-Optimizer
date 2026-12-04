@@ -45,6 +45,7 @@ from .nn import (
     TensorQuantizer,
 )
 from .utils import is_quantized, is_quantized_linear
+from .utils.moe_router import _PostFC2RouterWeightingMixin
 from .utils.shared_input import DOWN_PROJ_PATTERNS, SharedWeightGlobalAmaxState
 
 __all__ = [
@@ -65,8 +66,19 @@ def convert_to_quantized_model(model: ModelLikeModule, config: QuantizeConfig) -
     # initialize the true module if necessary
     model = model.init_modellike() if isinstance(model, ModelLikeModule) else model
 
+    if config.get("moe_router_weight_after_fc2", False):
+        # Refuse incompatible native experts before replacing them or their child linears.
+        for module in model.modules():
+            quant_cls = QuantModuleRegistry.get(type(module))
+            if quant_cls is not None and issubclass(quant_cls, _PostFC2RouterWeightingMixin):
+                _PostFC2RouterWeightingMixin._validate_post_fc2_router_weighting(module)
+
     replace_quant_module(model, version=ModeloptStateManager(model).state_version)
     set_quantizer_by_cfg(model, config.get("quant_cfg", []))
+    if config.get("moe_router_weight_after_fc2", False):
+        for module in model.modules():
+            if isinstance(module, _PostFC2RouterWeightingMixin):
+                module._modelopt_router_weight_after_fc2 = True
     _validate_linear_attention_quantizers(model)
 
     metadata = {}
