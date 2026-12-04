@@ -27,6 +27,7 @@ from modelopt.torch.quantization import model_quant, tensor_quant
 from modelopt.torch.quantization.calib import MaxCalibrator
 from modelopt.torch.quantization.config import QuantizeConfig, QuantizerAttributeConfig
 from modelopt.torch.quantization.kv_cache_auto_quant import (
+    AutoQuantizeKVSearcher,
     QuantKVRecipeHparam,
     _candidate_quantizers,
     _eligible_layers,
@@ -520,6 +521,28 @@ def test_kv_autoquant_runtime_failure_leaves_converted_model():
         )
 
     assert hasattr(model, "_modelopt_state")
+
+
+def test_kv_autoquant_failed_final_save_leaves_the_model_to_retry(monkeypatch):
+    model = _ToyKVModel()
+    args = (
+        {"effective_bits": 8.0, "cost_model": "kv_cache"},
+        [(_kv_config((4, 3), 8.0).model_dump(), "fp8")],
+        [torch.randn(1, 2, 8)],
+        lambda search_model, batch: search_model(batch),
+    )
+
+    def save_search_checkpoint(searcher, verbose=False):
+        if searcher.best.get("recipe"):  # the save after the solver picked
+            raise OSError("No space left on device")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AutoQuantizeKVSearcher, "save_search_checkpoint", save_search_checkpoint)
+        with pytest.raises(OSError, match="No space left on device"):
+            mtq.auto_quantize(model, *args, num_calib_steps=1, num_score_steps=1)
+
+    _, state = mtq.auto_quantize(model, *args, num_calib_steps=1, num_score_steps=1)
+    assert state["best"]["recipe"] == {"attn0": "fp8", "attn1": "fp8"}
 
 
 def test_public_kv_autoquant_converts_hf_attention_and_searches(tmp_path, nvfp4_fake_quant_stub):

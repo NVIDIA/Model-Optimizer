@@ -1117,7 +1117,7 @@ class AutoQuantizeKVSearcher(BaseSearcher):
         self.num_scored_tokens = scored_tokens
         self.save_search_checkpoint(verbose=self.config["verbose"])
 
-    def _solve(self) -> None:
+    def _solve(self) -> list[int]:
         candidate_names = [name for name, _ in self._candidates]
         candidate_kv_bits = [_candidate_kv_bits(config) for _, config in self._candidates]
         layers = cast("dict[str, dict[str, Any]]", self.layers)
@@ -1166,7 +1166,6 @@ class AutoQuantizeKVSearcher(BaseSearcher):
         )
         recipe = {}
         for hparam, selected in zip(self._hparams, selections):
-            hparam.active = selected
             selected_name = hparam.candidate_name(selected)
             self.layers[hparam.name]["selected"] = selected_name
             recipe[hparam.name] = selected_name
@@ -1186,14 +1185,19 @@ class AutoQuantizeKVSearcher(BaseSearcher):
             "is_satisfied": achieved_bits <= self._target_bits + 1e-12,
             "solver_status": status,
         }
+        return selections
 
     @torch.inference_mode()
     def run_search(self) -> None:
         """Score candidates when needed, solve the budget, and apply the selection."""
         if not self.layers:
             self._estimate_sensitivity_scores()
-        self._solve()
+        selections = self._solve()
+        # Saved before the K/V quantizers take the selection: a save failing leaves them off, so the
+        # same model can retry the search, whose entry refuses enabled K/V quantizers.
         self.save_search_checkpoint(verbose=self.config["verbose"])
+        for hparam, selected in zip(self._hparams, selections):
+            hparam.active = selected
 
 
 def _config_entry_dict(entry: Any) -> dict[str, Any]:
