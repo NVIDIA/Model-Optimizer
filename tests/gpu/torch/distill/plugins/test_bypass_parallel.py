@@ -17,6 +17,7 @@
 
 import contextlib
 import copy
+import sys
 from collections import OrderedDict
 from contextlib import ExitStack
 from datetime import timedelta
@@ -1323,17 +1324,22 @@ def test_streaming_boundary_ownership_and_order(bypass_cpu_workers, case):
 
 
 def _rank_preflight_worker(rank, size, failure):
-    class Student(torch.nn.Module):
+    class Transformers:
         @property
-        def config(self):
-            if rank and failure == "dispatch":
-                raise RuntimeError("injected dispatch failure")
+        def PreTrainedModel(self):
+            raise RuntimeError("injected dispatch failure")
 
     mesh = _runtime_mesh("dp")
-    student = Student()
+    student = torch.nn.Module()
     student.mlp = torch.nn.Linear(1, 1)
     recipe = {"num_steps": -1 if failure == "config" and rank else 0, "modules": ["mlp"]}
-    with bounded_collectives(10), pytest.raises(ValueError) as refusal:
+    # Adapter dispatch inspects the loaded Transformers model class on every rank.
+    modules = {"transformers": Transformers()} if rank and failure == "dispatch" else {}
+    with (
+        bounded_collectives(10),
+        patch.dict(sys.modules, modules),
+        pytest.raises(ValueError) as refusal,
+    ):
         mtd.bypass(student, torch.nn.Module(), [], recipe, device_mesh=mesh)
     assert ("num_steps" if failure == "config" else "injected dispatch failure") in str(
         refusal.value
