@@ -405,6 +405,13 @@ class GPTModelExporter:
         Args:
             save_directory: Directory to which to save. Will be created if it doesn't exist.
         """
+        if self.rules.get("unsharded_weights_only"):
+            if self._any_rank(
+                get_pipeline_model_parallel_world_size() != 1
+                or get_tensor_model_parallel_world_size() != 1
+                or get_expert_tensor_parallel_world_size() != 1
+            ):
+                raise NotImplementedError(f"{self.arch} export requires TP1, PP1 and expert TP1.")
         if not self.rules.get("require_empty_output"):
             return self._save_pretrained(save_directory, pretrained_model_name_or_path)
 
@@ -486,13 +493,6 @@ class GPTModelExporter:
         is_last_stage_main_rank = pp_rank == pp_size - 1 and tp_rank == 0
         is_writer_rank = self._is_sidecar_writer_rank(is_last_stage_main_rank)
 
-        if self.rules.get("unsharded_weights_only"):
-            if self._any_rank(
-                pp_size != 1
-                or get_tensor_model_parallel_world_size() != 1
-                or get_expert_tensor_parallel_world_size() != 1
-            ):
-                raise NotImplementedError(f"{self.arch} export requires TP1, PP1 and expert TP1.")
         if self.rules.get("weight_only") or self.rules.get("sequential_experts_only"):
             self._validate_export_policy()
 
