@@ -51,6 +51,7 @@ Changelog
 - Megatron-Bridge's quantized export (``AutoBridge.save_hf_pretrained_modelopt``, and so ``examples/megatron_bridge/export_quantized_megatron_to_hf.py``) now writes the GGML / IQ formats (``iq1_s``, ``iq1_m``, ``iq2_xxs``, ``iq2_xs``, ``iq2_s``, ``q8_0``), including GPTQ's codes, at any tensor, expert or pipeline parallelism whose tensor-parallel shards hold whole blocks, bit-identical to ``export_mcore_gpt_to_hf``, which wrote them only at TP=1 and PP=1. ModelOpt's functional quantized-weight export packs them per weight, and ``examples/hf_ptq/convert_ggml_to_int8.py`` now also converts these exports, which keep their quantization config in ``config.json`` only.
 - Minitron pruning supports Qwen3.5-VL's hybrid language model (Megatron-Bridge 0.8+), dropping whole decoder layers when pruning depth.
 - Add shared main-model-only and weight-only fake-quantized Megatron HF export controls. Export restores the selected native checkpoint's ModelOpt state and preserves non-expert dtypes.
+- Megatron-Bridge's quantized export (``AutoBridge.save_hf_pretrained_modelopt``, which ``examples/megatron_bridge/export_quantized_megatron_to_hf.py`` uses) now writes INT8 weight-only (``INT8_WEIGHT_ONLY_CFG``) checkpoints, with the same weights, scales and ``W8A16`` quantization config as the Hugging Face PTQ export.
 
 *Misc*
 
