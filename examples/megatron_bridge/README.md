@@ -129,6 +129,11 @@ torchrun --nproc_per_node 2 quantize.py \
 Set `--megatron_path` to the PTQ checkpoint or saved QAD iteration, including its
 ModelOpt reconstruction state and tensor shards.
 
+| Purpose | Export option | Quantized weight storage |
+| --- | --- | --- |
+| **Deployment** | Omit `--vllm_fakequant_export` | Packed weights and format metadata (**packed IQ2_XXS** for IQ2_XXS checkpoints). |
+| **Evaluation** | Add `--vllm_fakequant_export` | **Fake-quantized** values folded into floating-point tensors. |
+
 <!-- modelopt-snippet: bridge-export -->
 ```bash
 torchrun --nproc_per_node 2 export_quantized_megatron_to_hf.py \
@@ -427,7 +432,7 @@ The distilled checkpoint retains the ModelOpt quantization state, so it can be c
 
 #### Evaluating a QAD checkpoint in vLLM with fake quantization
 
-To evaluate a format vLLM has no kernels for (e.g. NVFP4 on Hopper, GGML IQ2, or a custom research format), export with `--vllm_fakequant_export`. The weight quantizers are folded into BF16 weights and Megatron-Bridge saves the model at any TP / EP / PP, VLMs included. The enabled activation and KV-cache quantizers go to `quantizer_state.pth` (ranges) and `quant_recipe.yaml` (settings), both under HF names:
+For **fake-quantized evaluation** of a format vLLM has no kernels for (e.g. NVFP4 on Hopper, GGML IQ2, or a custom research format), export with `--vllm_fakequant_export`. The weight quantizers are folded into BF16 weights and Megatron-Bridge saves the model at any TP / EP / PP, VLMs included. The enabled activation and KV-cache quantizers go to `quantizer_state.pth` (ranges) and `quant_recipe.yaml` (settings), both under HF names:
 
 ```bash
 torchrun --nproc_per_node 8 export_quantized_megatron_to_hf.py \
