@@ -309,6 +309,8 @@ def preflight_export(args: argparse.Namespace) -> dict:
             args.tp_size,
             args.pp_size,
             args.ep_size,
+            args.num_layers_in_first_pipeline_stage,
+            args.num_layers_in_last_pipeline_stage,
             args.megatron_path,
             getattr(args, "exclude_mtp", False),
             args.vllm_fakequant_export,

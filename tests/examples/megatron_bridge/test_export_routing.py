@@ -377,6 +377,31 @@ def test_native_mapping_accepts_explicit_main_model_topology(tmp_path, native_po
 
 
 @pytest.mark.parametrize(
+    "override", ["num_layers_in_first_pipeline_stage", "num_layers_in_last_pipeline_stage"]
+)
+def test_preflight_rejects_pipeline_layer_placement_disagreement(tmp_path, override):
+    export = _export_script()
+    args = _export_args(
+        tmp_path,
+        source_config={"architectures": ["ToyForCausalLM"]},
+        pp_size=2,
+        exclude_mtp=False,
+    )
+
+    def disagree(_label, inspect, combine):
+        first = inspect()
+        assert combine([first, first]) == first[0]
+        setattr(args, override, 2)
+        return combine([first, inspect()])
+
+    with (
+        patch.object(export.dist, "all_reduce", side_effect=disagree),
+        pytest.raises(ValueError, match="parallelism differs across ranks"),
+    ):
+        export.preflight_export(args)
+
+
+@pytest.mark.parametrize(
     "invalid",
     [
         {"tp_size": 2},
