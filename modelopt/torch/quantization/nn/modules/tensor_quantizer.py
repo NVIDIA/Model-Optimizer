@@ -475,6 +475,9 @@ class TensorQuantizer(nn.Module):
     def axis(self, value):
         self._axis = value
         self._calibrator._axis = value
+        # A new axis replaces the layout of the block sizes a forward turned into one, which
+        # _block_sizes_to_axis keeps aside after setting its axis.
+        self._consumed_block_sizes = None
 
     @property
     def block_sizes(self):
