@@ -60,7 +60,10 @@ class GraphSanitizer:
         self.model = model
         self.min_opset = min_opset
         self.max_ir_version = max_ir_version
-        self.standard_ops = {schema.name for schema in onnx.defs.get_all_schemas()}
+        # Keep treating this ONNX Runtime op as custom after `load_onnx_model` registers its schema.
+        self.standard_ops = {schema.name for schema in onnx.defs.get_all_schemas()} - {
+            "SimplifiedLayerNormalization"
+        }
         self.custom_ops = None
         self.trt_plugin_ops: set[str] = set()
         self.custom_ops_low_precision_nodes = []
