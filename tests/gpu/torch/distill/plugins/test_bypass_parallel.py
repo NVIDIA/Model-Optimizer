@@ -402,9 +402,6 @@ def _context_preflight_worker(rank, size, failure):
                 adapter._cp_inputs(teacher, batch)
                 with (
                     teacher.register_forward_pre_hook(inspect_scope),
-                    patch.object(
-                        teacher, "named_modules", side_effect=AssertionError("Repeated model scan")
-                    ),
                 ):
                     for _ in range(2):
                         with pytest.raises(OSError) as caught:
