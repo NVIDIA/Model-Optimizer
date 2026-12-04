@@ -123,7 +123,10 @@ def test_grouped_quantizer_preserves_nested_sequential_state_dict_layout():
 
 def test_activation_placement_properties_are_runtime_only():
     quantizer = TensorQuantizer(amax=1.0)
-    runtime = {"_native_tp_activation_layout": (32, 0, 2, 1)}
+    runtime = {
+        "_native_tp_activation_layout": (32, 0, 2, 1),
+        "_native_tp_activation_fields": ("_amax",),
+    }
     for name, value in runtime.items():
         setattr(quantizer, name, value)
     state = quantizer.get_modelopt_state()

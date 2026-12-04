@@ -17,6 +17,7 @@
 
 import copy
 import math
+import sys
 from dataclasses import dataclass
 
 import torch
@@ -25,7 +26,7 @@ from torch.distributed.tensor.placement_types import _StridedShard
 
 from .ggml.common import _pin_shapes, _rotation_block, check_pin_blocks
 from .ggml.registry import GGML_FORMAT_REGISTRY
-from .nn import TensorQuantizer
+from .nn import QuantModule, TensorQuantizer
 from .qtensor import FP8QTensor, NVFP4QTensor, QTensorWrapper
 from .qtensor.nvfp4_tensor import cutlass_fp4_scale_to_modelopt_fp4_scale
 from .utils.native_weight import (
@@ -413,6 +414,23 @@ def _stage_packed_weights(model, journal, names):
         if hasattr(module, "_use_real_quant_gemm"):
             module._use_real_quant_gemm = False
     return metadata
+
+
+def quantized_weight_bindings(module):
+    """Name each physical weight and the quantizers that follow its ownership."""
+    if not isinstance(module, QuantModule):
+        return ()
+    # Fused experts exist only after the optional HF plugin loaded; never import it here.
+    hf = sys.modules.get("modelopt.torch.quantization.plugins.huggingface")
+    if hf is not None and hf._is_quant_fused_experts_module(module):
+        first_input, first_weights, down_input, down_weights = (
+            hf._get_fused_experts_quantizer_attr_names(module)
+        )
+        return (
+            (module._first_proj_attr, first_weights, first_input),
+            ("down_proj", down_weights, down_input),
+        )
+    return (("weight", "weight_quantizer", "input_quantizer"),)
 
 
 def native_tp_weight_view(name, shape, placement, mesh, *, allow_expert_axis=False):

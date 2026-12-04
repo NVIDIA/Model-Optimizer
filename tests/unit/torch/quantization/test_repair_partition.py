@@ -26,6 +26,7 @@ from torch.nn import functional as F
 
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
+from modelopt.torch.distill._bypass_parallel import validate_tp_quantizer_aliases
 from modelopt.torch.quantization import repair_partition
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY, IQ_FORMAT_REGISTRY
@@ -585,6 +586,7 @@ def test_native_partition_preflight_uses_only_metadata(format_name, dim, failure
     accepted = failure is None and supported
     if accepted:
         validate_native_weight_partition(quantizer, view)
+        validate_tp_quantizer_aliases(quantizer, view, {})
     else:
         reason = {
             "missing_codes": "missing its code buffer",
@@ -593,6 +595,9 @@ def test_native_partition_preflight_uses_only_metadata(format_name, dim, failure
         }.get(failure, "calibrated thresholds")
         with pytest.raises(ValueError, match=reason):
             validate_native_weight_partition(quantizer, view)
+    if failure is None and not accepted:
+        with pytest.raises(ValueError):
+            validate_tp_quantizer_aliases(quantizer, view, {})
     assert quantizer._native_weight_meta == metadata
     assert not quantizer.fake_quant
     assert quantizer._buffers.keys() == buffers.keys()
