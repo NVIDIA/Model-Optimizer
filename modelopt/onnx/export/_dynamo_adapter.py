@@ -555,14 +555,20 @@ def normalize_dynamo_weight_paths(model: onnx.ModelProto) -> onnx.ModelProto:
     return model
 
 
+def _is_unlowered_marker(node: onnx.NodeProto) -> bool:
+    return (
+        node.op_type in _CARRIER_OPS
+        or node.op_type in _STATIC_MARKERS
+        or node.name.startswith((_DYNAMO_INT4_NODE_PREFIX, _DYNAMO_MXFP8_NODE_PREFIX))
+    )
+
+
 def _reject_quantized_subgraphs(graph, _parent_node, is_subgraph):
     if is_subgraph and any(
         node.domain not in {"", "ai.onnx"}
-        or node.op_type in _CARRIER_OPS
-        or node.op_type in _STATIC_MARKERS
+        or _is_unlowered_marker(node)
         or node.op_type in _ALLOWED_TRT_OPS
         or node.op_type in {"QuantizeLinear", "DequantizeLinear"}
-        or node.name.startswith((_DYNAMO_INT4_NODE_PREFIX, _DYNAMO_MXFP8_NODE_PREFIX))
         for node in graph.node
     ):
         raise NotImplementedError(
@@ -590,9 +596,7 @@ def finalize_dynamo_export(model: onnx.ModelProto, expected_opset: int) -> onnx.
         f"{node.domain}::{node.op_type}"
         for node in model.graph.node
         if node.domain == "tensorrt"
-        or node.op_type in _CARRIER_OPS
-        or node.op_type in _STATIC_MARKERS
-        or node.name.startswith((_DYNAMO_INT4_NODE_PREFIX, _DYNAMO_MXFP8_NODE_PREFIX))
+        or _is_unlowered_marker(node)
         or node.domain not in {"", "ai.onnx", "trt"}
         or (node.op_type in _ALLOWED_TRT_OPS and node.domain != "trt")
         or (node.domain == "trt" and node.op_type not in _ALLOWED_TRT_OPS)

@@ -237,6 +237,9 @@ def _validate_dynamo_quantization(model: nn.Module):
             ("weight_quantizer", weight_quantizer, weight_format, weight),
         ):
             slot_quantizers.add(id(quantizer))
+            if quant_format in block_formats:
+                assert quantizer is not None
+                block_quantizers[id(quantizer)] = (quantizer, f"{module_name}.{suffix}")
             if quant_format == "int8":
                 _check_int8_scale_underflow(quantizer, f"{module_name}.{suffix}", tensor)
             elif quant_format == "nvfp4" and tensor is not None:
@@ -251,13 +254,6 @@ def _validate_dynamo_quantization(model: nn.Module):
                         "or disable it."
                     )
         (conv_formats if is_conv else formats).add(module_format)
-        for suffix, quantizer, quant_format in (
-            ("input_quantizer", input_quantizer, input_format),
-            ("weight_quantizer", weight_quantizer, weight_format),
-        ):
-            if quant_format in block_formats:
-                assert quantizer is not None
-                block_quantizers[id(quantizer)] = (quantizer, f"{module_name}.{suffix}")
 
     # Output and standalone INT8 quantizers emit Q/DQ too. Preflight cannot check a runtime range
     # for the FP16 underflow that eager zeroes, so these need a calibrated or constant range.

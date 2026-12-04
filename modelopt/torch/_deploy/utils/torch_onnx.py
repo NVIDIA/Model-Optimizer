@@ -715,8 +715,6 @@ def get_onnx_bytes_and_metadata(
         additional_kwargs = {}
         if dynamo_export:
             additional_kwargs["custom_translation_table"] = _get_dynamo_onnx_translation_table()
-            if "fallback" in inspect.signature(torch.onnx.export).parameters:
-                additional_kwargs["fallback"] = False
         else:
             additional_kwargs["dynamic_axes"] = dynamic_axes
         torch.onnx.export(

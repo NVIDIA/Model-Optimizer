@@ -16,7 +16,6 @@
 """CPU contract tests for the supported Dynamo ONNX export path."""
 
 import copy
-import inspect
 
 import pytest
 import torch
@@ -121,9 +120,6 @@ def _helper_export(model, inputs, opset, tmp_path, **kwargs):
 
 
 def _raw_export(model, inputs, path, opset=23):
-    compatibility_options = (
-        {"fallback": False} if "fallback" in inspect.signature(torch.onnx.export).parameters else {}
-    )
     torch.onnx.export(
         model,
         inputs,
@@ -131,7 +127,6 @@ def _raw_export(model, inputs, path, opset=23):
         dynamo=True,
         opset_version=opset,
         custom_translation_table=_get_dynamo_onnx_translation_table(),
-        **compatibility_options,
     )
     exported = onnx.load(path)
     return _assert_valid_without_custom_ops(exported)
@@ -1045,19 +1040,4 @@ def test_helper_rejects_dynamic_axes():
             dynamo_export=True,
             onnx_opset=23,
             dynamic_axes={"input": {0: "batch"}},
-        )
-
-
-def test_helper_disables_legacy_fallback(monkeypatch):
-    if "fallback" not in inspect.signature(torch.onnx.export).parameters:
-        pytest.skip("This PyTorch version has no legacy fallback option.")
-
-    def assert_disabled(*args, fallback=True, **kwargs):
-        assert fallback is False
-        raise RuntimeError("checked")
-
-    monkeypatch.setattr(torch.onnx, "export", assert_disabled)
-    with pytest.raises(RuntimeError, match="checked"):
-        get_onnx_bytes_and_metadata(
-            nn.Identity(), (torch.ones(1),), dynamo_export=True, onnx_opset=23
         )
