@@ -82,6 +82,16 @@ on top of the generic ones in the vLLM plugin modules
 `modeling_ptq_vllm` the same way, after those. A package that only holds vLLM modeling
 (`glm5_next`) has no `specs.py`.
 
+## SoloSpec modeling
+
+SoloSpec code that only one model needs (NemotronH's closed-form Mamba state advance and served
+numerics) lives in `<model_type>/modeling_solospec.py` and registers itself on import with
+`register_modeling` from `modelopt/torch/speculative/plugins/solospec_families.py`, which imports
+every `modeling_solospec` with `import_model_modules`, as the PTQ plugins do `modeling_ptq`.
+Register the behaviour for every model type that shares the model's `solospec_spec`, such as its
+text sub-model type; `test_solospec_families.py` checks this. As with `modeling_ptq`, the model's
+`__init__.py` does not import it.
+
 ## Sections
 
 A `ModelSpec` holds one attribute per section, each `None` unless the model fills it:
@@ -92,6 +102,7 @@ A `ModelSpec` holds one attribute per section, each `None` unless the model fill
 | `export_spec` (`ExportSpec`) | Per-model data *and policy* of the unified HF export path, e.g. whether grouped expert export is validated for this model | export needs nothing model-specific |
 | `ep_spec` (`EPSpec`) | Per-model data of the expert-parallel PTQ path: the `base_model_ep_plan` to attach and the config it goes on, the transformers release it needs, or why the model cannot be expert-parallel yet | the model is dense, or stock transformers already ships all of it |
 | `ptq_spec` (`PTQSpec`) | Per-model facts of the Hugging Face PTQ flow (`examples/hf_ptq`): how it loads (device map, precision keyword), whether it is a VLM wrapper, why its generation preview is skipped or decoded as it is, why `--use_fsdp2` refuses it. Each field replaces a check on the model's name in the example; read it through `get_ptq_spec` | the flow's generic behavior fits the model |
+| `solospec_spec` (`SoloSpecSpec`) | What SoloSpec, the self-speculative drafter, needs: where its LoRA goes, which mixer the recurrent layers have, config defaults | SoloSpec does not train the model |
 
 `None` means "the model has nothing to say about this", which stays distinct from a
 filled-in-but-empty section.
