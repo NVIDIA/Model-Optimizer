@@ -32,7 +32,7 @@ from modelopt.torch.export.trtllm.enc_dec import is_trtllm_enc_dec_export
 from modelopt.torch.models import get_ptq_spec, hf_model_type
 from modelopt.torch.models.hf import checkpoint_has_mtp
 from modelopt.torch.quantization.mode import get_modelike_from_algo_cfg
-from modelopt.torch.quantization.recipe_auto_quantize import recipe_is_auto_quantize
+from modelopt.torch.quantization.utils.auto_quantize import recipe_is_auto_quantize
 from modelopt.torch.quantization.utils.cast_mxfp4_to_nvfp4 import force_weight_quantizers_static
 from modelopt.torch.quantization.utils.layerwise_calib import (
     default_layerwise_resume_dir,

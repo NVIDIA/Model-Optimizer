@@ -26,7 +26,8 @@ from torch.utils.data import DataLoader
 
 import modelopt.torch.quantization as mtq
 
-# modelopt.recipe imports this package, so the package __init__ must not import this module.
+# modelopt.recipe imports modelopt.torch.quantization, so neither its __init__ nor this utils
+# package's __init__ may import this module.
 from modelopt.recipe.config import ModelOptAutoQuantizeRecipe
 from modelopt.recipe.loader import load_recipe
 from modelopt.recipe.presets import KV_CACHE_NONE, KV_QUANT_CFG_CHOICES, QUANT_CFG_CHOICES
@@ -36,10 +37,10 @@ from modelopt.torch.utils import safe_load
 from modelopt.torch.utils.dataset_utils import create_forward_loop, model_type_is_enc_dec
 from modelopt.torch.utils.distributed import distribution_plan
 
-from .algorithms import AUTO_QUANTIZE_SEARCHERS
-from .kv_cache_auto_quant import _forward_kl
-from .model_quant import _process_search_space
-from .utils.core_utils import update_quant_cfg_with_kv_cache_quant
+from ..algorithms import AUTO_QUANTIZE_SEARCHERS
+from ..kv_cache_auto_quant import _forward_kl
+from ..model_quant import _process_search_space
+from .core_utils import update_quant_cfg_with_kv_cache_quant
 
 __all__ = [
     "auto_quantize_finalize_config",

@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for ``modelopt.torch.quantization.recipe_auto_quantize``."""
+"""Tests for ``modelopt.torch.quantization.utils.auto_quantize``."""
 
 import json
 import warnings
@@ -32,7 +32,7 @@ from safetensors.torch import load_file
 from transformers import WhisperConfig, WhisperForConditionalGeneration
 
 import modelopt.torch.quantization as mtq
-import modelopt.torch.quantization.recipe_auto_quantize as autoquant
+import modelopt.torch.quantization.utils.auto_quantize as autoquant
 from modelopt.recipe import load_recipe
 from modelopt.recipe.config import AutoQuantizeConfig, AutoQuantizeConstraints
 from modelopt.recipe.presets import QUANT_CFG_CHOICES

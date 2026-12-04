@@ -79,7 +79,8 @@ from modelopt.torch.models.hf import (
 )
 from modelopt.torch.quantization.config import need_calibration
 from modelopt.torch.quantization.plugins.accelerate import init_quantized_weights
-from modelopt.torch.quantization.recipe_auto_quantize import (
+from modelopt.torch.quantization.utils import is_quantized
+from modelopt.torch.quantization.utils.auto_quantize import (
     auto_quantize_finalize_config,
     auto_quantize_finalizes,
     auto_quantize_from_config,
@@ -87,7 +88,6 @@ from modelopt.torch.quantization.recipe_auto_quantize import (
     quantize_config_explicitly_enables_kv,
     recipe_is_auto_quantize,
 )
-from modelopt.torch.quantization.utils import is_quantized
 from modelopt.torch.quantization.utils.cast_mxfp4_to_nvfp4 import (
     apply_to_model as apply_cast_mxfp4_to_nvfp4,
 )
