@@ -72,7 +72,12 @@ from modelopt.onnx.quantization.qdq_utils import (
     remove_graph_input_q,
     remove_input_dq_and_output_q,
 )
-from modelopt.onnx.trt_utils import _load_onnx_model, interpret_trt_plugins_precision_flag
+from modelopt.onnx.trt_utils import (
+    _ensure_standard_onnx_ops,
+    _has_only_standard_onnx_ops,
+    _load_onnx_model,
+    interpret_trt_plugins_precision_flag,
+)
 from modelopt.onnx.utils import (
     BASE_MIN_OPSET,
     QDQ_PRECISION_MIN_OPSET,
@@ -124,6 +129,16 @@ def _normalize_quantize_mode_for_opset(quantize_mode: str) -> str:
         return "float4_e2m1fn"
     # For "int8", "fp8", etc., return as-is (fp8 falls back to BASE_MIN_OPSET which is correct)
     return quantize_mode
+
+
+def _cleanup_intermediate_files(
+    intermediate_generated_files: list[str], use_external_data_format: bool
+) -> None:
+    logger.info("Cleaning up intermediate files")
+    for file in intermediate_generated_files:
+        for candidate in (file, f"{file}_data") if use_external_data_format else (file,):
+            if os.path.exists(candidate):
+                os.remove(candidate)
 
 
 def _realign_input_shapes_profile(
@@ -247,6 +262,8 @@ def _preprocess_onnx(
                     new_opset_imports.append(onnx.helper.make_opsetid(domain, version))
             onnx_model.ClearField("opset_import")
             onnx_model.opset_import.extend(new_opset_imports)
+        if trt_unavailable:
+            _ensure_standard_onnx_ops(onnx_model)
         onnx_path = os.path.join(output_dir, f"{model_name}_opset{target_opset}.onnx")
         save_onnx(onnx_model, onnx_path, use_external_data_format)
         logger.info(f"Model is cloned to {onnx_path} with opset_version {target_opset}")
@@ -308,6 +325,9 @@ def _preprocess_onnx(
             save_onnx(onnx_model, onnx_path, use_external_data_format)
             logger.info(f"Model is cloned to {onnx_path} after casting tensors to FP16")
             intermediate_generated_files.append(onnx_path)
+
+    if trt_unavailable:
+        _ensure_standard_onnx_ops(onnx_model)
 
     return (
         onnx_path,
@@ -965,6 +985,10 @@ def quantize(
         else:
             remove_redundant_cast_nodes(onnx_model.graph)
 
+        if trt_unavailable and not _has_only_standard_onnx_ops(onnx_model):
+            if not keep_intermediate_files:
+                _cleanup_intermediate_files(intermediate_generated_files, use_external_data_format)
+            _ensure_standard_onnx_ops(onnx_model)
         graph = _run_with_autotune_cleanup(autotune_context, gs.import_onnx, onnx_model)
         _run_with_autotune_cleanup(autotune_context, print_stat, graph)
         _run_with_autotune_cleanup(
@@ -980,12 +1004,7 @@ def quantize(
 
     # Check if intermediate files should be deleted
     if not keep_intermediate_files:
-        logger.info("Cleaning up intermediate files")
-        for file in intermediate_generated_files:
-            if os.path.exists(file):
-                os.remove(file)
-            if use_external_data_format and os.path.exists(file + "_data"):
-                os.remove(file + "_data")
+        _cleanup_intermediate_files(intermediate_generated_files, use_external_data_format)
 
     # Check if the quantized model is valid
     try:
