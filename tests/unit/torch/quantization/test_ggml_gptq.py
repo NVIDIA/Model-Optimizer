@@ -33,17 +33,20 @@ from modelopt.torch.export.unified_export_megatron import GPTModelExporter
 from modelopt.torch.opt.utils import named_hparams
 from modelopt.torch.quantization import model_calib
 from modelopt.torch.quantization.algorithms import QuantRecipeHparam, _AutoQuantizeBaseSearcher
+from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
 from modelopt.torch.quantization.ggml import gptq as ggml_gptq
 from modelopt.torch.quantization.ggml.common import (
     PIN_OVERRIDES_WEIGHT,
     _pinned_search_scales,
     _row_keys,
+    _source_name,
     pin_packed_weight,
     pinned_importance,
     pinned_packed_weight,
 )
 from modelopt.torch.quantization.ggml.gptq import compensated_block_hessian, gptq_group_update
+from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.quantization.nn.modules.tensor_quantizer import GroupedQuantizer
 from modelopt.torch.quantization.utils.calib_utils import (
     compute_hessian_inverse,
@@ -753,6 +756,19 @@ def test_megatron_gated_delta_net_export_writes_the_pinned_rows(dtype, num_bits)
     assert torch.equal(exporter._state_dict["mixer.in_proj_z.weight"], pinned[6:8])
 
 
+def test_a_32_value_block_format_pins_its_source_fingerprint():
+    # Source fingerprints follow the format's own block, not GGML's 256-value super-block:
+    # a q8_0 (4, 512) weight has a (4, 16) grid that 256-value hashing cannot fill.
+    weight = torch.randn(4, 512)
+    packed, _ = GGML_FORMAT_REGISTRY["q8_0"].quantize(weight)
+    quantizer = TensorQuantizer(
+        QuantizerAttributeConfig(num_bits="q8_0", backend="ggml", block_sizes={-1: 32})
+    )
+    pin_packed_weight(quantizer, "q8_0", packed, source=weight)
+    assert getattr(quantizer, _source_name("q8_0")).shape[:-1] == packed.shape[:-1]
+    assert torch.equal(pinned_packed_weight(quantizer, "q8_0"), packed)
+
+
 @EXPORT_DTYPES
 def test_row_keys_do_not_depend_on_the_batch_a_row_is_hashed_in(dtype):
     # Wide-range values make any floating-point key sensitive to how its reduction is ordered;
@@ -765,6 +781,8 @@ def test_row_keys_do_not_depend_on_the_batch_a_row_is_hashed_in(dtype):
     index = torch.tensor([56, 3, 52, 17])
 
     keys = _row_keys(table)
+    with torch.device("meta"):
+        assert torch.equal(_row_keys(table), keys)
 
     assert torch.equal(_row_keys(table[index]), keys[index])
     assert all(torch.equal(_row_keys(table[i : i + 1]), keys[i : i + 1]) for i in index.tolist())

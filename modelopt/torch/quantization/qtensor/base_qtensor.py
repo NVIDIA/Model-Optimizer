@@ -143,10 +143,14 @@ class QTensorWrapper(torch.nn.Parameter):
         )
 
     def get_qtensor(self):
-        """Get the quantized tensor class from QTensorWrapper."""
-        return self.metadata["qtensor_class"](
+        """Return the codec's payload with its complete native metadata."""
+        native = self.metadata["qtensor_class"](
             self.metadata["shape"], self.metadata["dtype"], self.data
         )
+        native.metadata.update(
+            {key: value for key, value in self.metadata.items() if key != "qtensor_class"}
+        )
+        return native
 
     def get_state(self):
         """Get the state of the QTensorWrapper."""

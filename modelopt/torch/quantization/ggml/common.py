@@ -430,12 +430,12 @@ def _source_name(format_name: str) -> str:
 def _block_keys(
     weight: torch.Tensor, blocks_shape: tuple[int, ...], dtype: torch.dtype | None = None
 ) -> torch.Tensor:
-    """A :func:`_row_keys` hash of each 256-value block of ``weight`` as float32, ``blocks_shape``.
+    """A :func:`_row_keys` hash of each native block of ``weight`` as float32, ``blocks_shape``.
 
     Hashing float32 values lets a lossless upcast of the weight, as folding hands over, match.
     With ``dtype``, each block is first rounded to it, as a cast of the weight would.
     """
-    blocks = weight.reshape(-1, GGML_BLOCK_SIZE)
+    blocks = weight.reshape(math.prod(blocks_shape), -1)
     keys = torch.empty(blocks.shape[0], dtype=torch.int64, device=weight.device)
     for start in range(0, blocks.shape[0], _KEY_BLOCKS_PER_CHUNK):
         chunk = blocks[start : start + _KEY_BLOCKS_PER_CHUNK]
@@ -460,7 +460,7 @@ def _row_keys(x: torch.Tensor) -> torch.Tensor:
     is also what lets the columns be summed a chunk at a time.
     """
     multipliers = torch.randint(
-        -(2**62), 2**62, (x.shape[-1],), generator=torch.Generator().manual_seed(0)
+        -(2**62), 2**62, (x.shape[-1],), generator=torch.Generator().manual_seed(0), device="cpu"
     ).to(x.device)
     bits = x.contiguous().view(_SIGNED_INT_OF_SIZE[x.element_size()])
     keys = torch.zeros(x.shape[:-1], dtype=torch.int64, device=x.device)
