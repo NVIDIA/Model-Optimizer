@@ -13,7 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Expand a GGML checkpoint exported by hf_ptq.py into an INT8 weight-only checkpoint that vLLM serves.
+"""Expand a GGML checkpoint exported by hf_ptq.py (or Megatron-Bridge) into an INT8 weight-only
+checkpoint that vLLM serves.
 
 python hf_ptq.py --pyt_ckpt_path <model> --recipe general/ptq/iq1_s --export_path <ggml_dir>
 python convert_ggml_to_int8.py <ggml_dir> <int8_dir>
@@ -69,14 +70,20 @@ def convert_ggml_export_to_int8(
 
     Args:
         ggml_dir: A Hugging Face export holding GGML layers, as written by hf_ptq.py with a GGML
-            recipe.
+            recipe, or by Megatron-Bridge's quantized export, which keeps the quantization config
+            in ``config.json`` only.
         output_dir: Where to write the INT8 checkpoint. Must be empty or not exist yet.
         max_shard_size: Target bytes per output safetensors shard; a larger tensor gets a shard
             of its own. Conversion holds one output shard in memory at a time.
     """
     ggml_dir, output_dir = Path(ggml_dir), Path(output_dir)
     config = json.loads((ggml_dir / "config.json").read_text())
-    hf_quant_config = json.loads((ggml_dir / _HF_QUANT_CONFIG).read_text())
+    has_hf_quant_config = (ggml_dir / _HF_QUANT_CONFIG).exists()
+    hf_quant_config = (
+        json.loads((ggml_dir / _HF_QUANT_CONFIG).read_text())
+        if has_hf_quant_config
+        else _hf_quant_config_from_inline(config["quantization_config"])
+    )
     # Multimodal configs such as GLM-5.3-Flash's keep the dtype in text_config only.
     text_config = config.get("text_config", {})
     dtype = (
@@ -113,7 +120,7 @@ def convert_ggml_export_to_int8(
         total_size = sum((output_dir / s).stat().st_size for s in set(new_weight_map.values()))
         index = {"metadata": {"total_size": total_size}, "weight_map": new_weight_map}
         (output_dir / _INDEX).write_text(json.dumps(index, indent=2))
-        if not compressed_tensors:
+        if not compressed_tensors and has_hf_quant_config:
             (output_dir / _HF_QUANT_CONFIG).write_text(json.dumps(hf_quant_config, indent=4))
         config["quantization_config"] = quantization_config
         (output_dir / "config.json").write_text(json.dumps(config, indent=4))
@@ -129,6 +136,19 @@ def convert_ggml_export_to_int8(
             else:
                 path.unlink()
         raise
+
+
+def _hf_quant_config_from_inline(quantization_config: dict) -> dict:
+    """The ``hf_quant_config.json`` contents an inline ``quantization_config`` was converted from."""
+    quantization = {
+        key: value
+        for key, value in quantization_config.items()
+        if key not in ("config_groups", "ignore", "kv_cache_scheme", "producer", "quant_method")
+    }
+    quantization["exclude_modules"] = quantization_config.get("ignore", [])
+    if isinstance(kv_cache_scheme := quantization_config.get("kv_cache_scheme"), str):
+        quantization.setdefault("kv_cache_quant_algo", kv_cache_scheme)
+    return {"producer": quantization_config.get("producer"), "quantization": quantization}
 
 
 def _ggml_layer_formats(
@@ -174,14 +194,17 @@ def _ggml_layer_formats(
 def _config_key(layer: str, quantized_layers: dict) -> str | None:
     """The ``quantized_layers`` entry describing ``layer``: its own, or its experts module's.
 
-    An export writes fused MoE experts one weight per expert, ``<experts>.<index>.<projection>``,
-    but describes them with a single entry for ``<experts>``.
+    An export writes MoE experts one weight per expert, ``<experts>.<index>.<projection>``, but
+    may describe them with a single entry for ``<experts>`` (fused experts) or
+    ``<experts>.<projection>`` (Megatron-Bridge).
     """
     if layer in quantized_layers:
         return layer
     parts = layer.rsplit(".", 2)
-    if len(parts) == 3 and parts[1].isdigit() and parts[0] in quantized_layers:
-        return parts[0]
+    if len(parts) == 3 and parts[1].isdigit():
+        for key in (parts[0], f"{parts[0]}.{parts[2]}"):
+            if key in quantized_layers:
+                return key
     return None
 
 
