@@ -21,7 +21,7 @@ import os
 import sys
 import tempfile
 import uuid
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from typing import Any
 
 import numpy as np
@@ -1749,7 +1749,9 @@ def remove_redundant_casts(onnx_model: onnx.ModelProto) -> onnx.ModelProto:
     return onnx_model
 
 
-def fold_dq_fp32_to_fp16_casts(onnx_model: onnx.ModelProto) -> onnx.ModelProto:
+def fold_dq_fp32_to_fp16_casts(
+    onnx_model: onnx.ModelProto, keep_fp32_dq_nodes: Collection[str] = ()
+) -> onnx.ModelProto:
     """Remove Cast(FP32->FP16) nodes after DequantizeLinear by setting DQ output to FP16.
 
     When convert_float_to_float16 blocks DequantizeLinear, it inserts Cast nodes to bridge
@@ -1764,6 +1766,8 @@ def fold_dq_fp32_to_fp16_casts(onnx_model: onnx.ModelProto) -> onnx.ModelProto:
 
     Args:
         onnx_model: The ONNX model with DQ -> Cast(FP32->FP16) patterns.
+        keep_fp32_dq_nodes: Names of nodes left in FP32 because FP16 cannot hold their scale.
+            Casts of their DQ outputs stay.
 
     Returns:
         The ONNX model with Cast nodes removed and DQ outputs set to FP16.
@@ -1833,7 +1837,11 @@ def fold_dq_fp32_to_fp16_casts(onnx_model: onnx.ModelProto) -> onnx.ModelProto:
             continue
 
         producer = producer_map.get(node.input[0])
-        if producer is None or producer.op_type not in dq_ops:
+        if (
+            producer is None
+            or producer.op_type not in dq_ops
+            or producer.name in keep_fp32_dq_nodes
+        ):
             continue
 
         _retype_dq_chain(producer)
