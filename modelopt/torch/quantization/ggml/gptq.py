@@ -191,6 +191,7 @@ class GGMLGPTQHelper(GPTQHelper):
         search_scales = (
             None if self._search_scales is None else self._search_scales.to(weight.device)
         )
+        assert self._packed is not None, "_blockwise_update() sets the payload"
         pin_packed_weight(
             quantizer,
             quantizer.num_bits,

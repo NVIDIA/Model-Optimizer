@@ -262,22 +262,23 @@ def test_a_failed_gptq_run_restores_forwards_and_frees_every_hessian(monkeypatch
         helpers.append(helper)
 
     monkeypatch.setattr(GPTQHelper, "__init__", record_init)
-    setup = GPTQHelper.setup
+    bind = calib_utils.bind_forward_method
     set_up = []
 
-    def setup_then_fail(helper):
+    def bind_then_fail(module, forward, cache_name):
         if set_up:
             # As when Ctrl-C, or running out of memory for a later helper's Hessian, lands after
-            # the first linear's forward was patched and before calibration starts.
+            # the first linear's forward was patched, here midway through the second's bind.
+            setattr(module, cache_name, module.forward)
             raise RuntimeError
-        setup(helper)
-        set_up.append(helper)
+        bind(module, forward, cache_name)
+        set_up.append(module)
 
     def fail(*args, **kwargs):
         raise RuntimeError
 
     if phase == "setup":
-        monkeypatch.setattr(GPTQHelper, "setup", setup_then_fail)
+        monkeypatch.setattr(calib_utils, "bind_forward_method", bind_then_fail)
     if phase == "update":
         monkeypatch.setattr(GPTQHelper, "_update_weights", fail)
     model = torch.nn.Sequential(*(torch.nn.Linear(128, 128, bias=False) for _ in range(2)))

@@ -444,8 +444,9 @@ class GPTQHelper:
 
             return out
 
-        bind_forward_method(self.module, hessian_forward, self.CACHE_NAME)
+        # Marked first, so an interruption anywhere in the bind still leaves it to cleanup().
         self._patched = True
+        bind_forward_method(self.module, hessian_forward, self.CACHE_NAME)
 
     def accumulate(self, inputs):
         """Add a batch of this weight's inputs, after input quantization, to the Hessian."""
@@ -455,10 +456,13 @@ class GPTQHelper:
         )
 
     def cleanup(self):
-        """Unpatch the module's forward method, if this helper's :meth:`setup` patched it."""
-        if self._patched:
+        """Unpatch the module's forward method, if this helper's :meth:`setup` patched it.
+
+        Safe to repeat after an interrupted bind or unpatch: only a cached forward is restored.
+        """
+        if self._patched and hasattr(self.module, self.CACHE_NAME):
             unpatch_forward_method(self.module, self.CACHE_NAME)
-            self._patched = False
+        self._patched = False
 
     def sync_hessian_across_dp(self):
         """Merge the Hessians of this module's data-parallel replicas, which saw different data."""
