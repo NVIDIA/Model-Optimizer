@@ -16,9 +16,12 @@
 """Native payload partitions and frozen-weight staging with CPU reference codecs."""
 
 import copy
+from types import SimpleNamespace
 
 import pytest
 import torch
+from torch.distributed.tensor import Replicate, Shard
+from torch.distributed.tensor.placement_types import _StridedShard
 from torch.nn import functional as F
 
 import modelopt.torch.opt as mto
@@ -27,12 +30,16 @@ from modelopt.torch.quantization import repair_partition
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY, IQ_FORMAT_REGISTRY
 from modelopt.torch.quantization.ggml.common import pin_packed_weight
-from modelopt.torch.quantization.nn import TensorQuantizer
+from modelopt.torch.quantization.nn import SequentialQuantizer, TensorQuantizer
 from modelopt.torch.quantization.qtensor import FP8QTensor, NVFP4QTensor, QTensorWrapper
 from modelopt.torch.quantization.repair_partition import (
     NativeWeightPartition,
+    activation_partition,
+    native_tp_weight_view,
     native_weight_partition,
     prepare_packed_weights_for_tp,
+    validate_native_weight_partition,
+    validate_tp_output_quantizer,
 )
 from modelopt.torch.quantization.utils.native_weight import (
     get_pinned_native_weight,
@@ -210,8 +217,30 @@ def test_packed_frozen_projection_staging_and_restore(format_name, inference_sta
         restored(x)
 
 
-@pytest.mark.parametrize("failure", [RuntimeError, KeyboardInterrupt, "clipped", "lsq", "learned"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        RuntimeError,
+        KeyboardInterrupt,
+        "clipped",
+        "lsq",
+        "learned",
+        "peer",
+        "coordinated_unprintable",
+        "coordinated_interrupt",
+    ],
+)
 def test_packed_staging_rolls_back_all_modules(monkeypatch, failure):
+    class UnprintableStageError(RuntimeError):
+        def __str__(self):
+            raise RuntimeError("cannot stringify staging failure")
+
+    coordinated = failure in ("coordinated_unprintable", "coordinated_interrupt")
+    factory = {
+        "coordinated_unprintable": UnprintableStageError,
+        "coordinated_interrupt": KeyboardInterrupt,
+    }.get(failure, failure)
+    fault = factory("staging interrupted") if isinstance(factory, type) else None
 
     model = mtq.quantize(
         torch.nn.Sequential(torch.nn.Linear(16, 16), torch.nn.Linear(16, 16)),
@@ -230,7 +259,7 @@ def test_packed_staging_rolls_back_all_modules(monkeypatch, failure):
         snapshots.append(
             (layer.weight, dict(q._buffers), q._fake_quant, q._rotate, q._enable_pre_quant_scale)
         )
-    if isinstance(failure, str):
+    if isinstance(failure, str) and failure != "peer" and not coordinated:
         q = model[1].weight_quantizer
         q.enable()
         if failure == "clipped":
@@ -246,16 +275,34 @@ def test_packed_staging_rolls_back_all_modules(monkeypatch, failure):
         nonlocal calls
         calls += 1
         if calls == 2:
-            raise failure("staging interrupted")
+            raise fault
         return original(*args)
 
-    if not isinstance(failure, str):
+    if fault is not None:
         monkeypatch.setattr(repair_partition, "pin_native_weight", fail_second)
+
+    agreements = []
+
+    def refuse_peer(error):
+        agreements.append(error)
+        assert bool(error) if coordinated else error is None
+        raise ValueError("peer staging interrupted")
+
     with pytest.raises(
-        ValueError if isinstance(failure, str) else failure,
-        match="native backward policy" if isinstance(failure, str) else "staging interrupted",
-    ):
-        prepare_packed_weights_for_tp(model)
+        BaseException if coordinated else ValueError if fault is None else type(fault),
+        match=None
+        if coordinated
+        else "native backward policy"
+        if isinstance(failure, str) and failure != "peer" and not coordinated
+        else "staging interrupted",
+    ) as caught:
+        prepare_packed_weights_for_tp(
+            model, synchronize=refuse_peer if failure == "peer" or coordinated else None
+        )
+    if coordinated:
+        assert isinstance(caught.value, ValueError)
+        assert caught.value.__cause__ is fault
+        assert len(agreements) == 1 and agreements[0]
     assert model[0]._use_real_quant_gemm is None
     assert "_use_real_quant_gemm" not in model[1].__dict__
     for layer, (weight, buffers, fake_quant, rotate, pre_scale) in zip(model, snapshots):
@@ -292,6 +339,21 @@ def test_native_partition_preserves_threshold_policy(policy):
     else:
         fields, _, _ = native_weight_partition(quantizer, view)
         assert "_amax" not in fields
+
+
+@pytest.mark.parametrize("shape", [(8,), (1, 8)])
+@pytest.mark.parametrize("dim", [0, 1])
+def test_native_partition_slices_broadcast_column_thresholds(shape, dim):
+    weight = torch.randn(8, 8)
+    quantizer = TensorQuantizer(QuantizerAttributeConfig(num_bits=(4, 3), axis=-1))
+    quantizer.amax = weight.abs().amax(0).reshape(shape)
+    view = NativeWeightPartition((8, 8), dim, 1, 2)
+    fields, _, _ = native_weight_partition(quantizer, view)
+    local = copy.deepcopy(quantizer)
+    local._set_buffer("_amax", fields["_amax"])
+    torch.testing.assert_close(
+        local(view.select(weight)), view.select(quantizer(weight)), rtol=0, atol=0
+    )
 
 
 @pytest.mark.parametrize("axis", [0, 1, -1, -2, (0,), (-2,), (0, 1), (-1, -2), None])
@@ -461,3 +523,270 @@ def test_dynamic_partition_derives_unconsumed_block_axes(reduced, dim):
         )
     assert quantizer.axis is None
     assert quantizer.block_sizes == blocks
+
+
+@pytest.mark.parametrize(
+    ("format_name", "dim", "dynamic", "failure"),
+    [
+        (format_name, dim, dynamic, failure)
+        for format_name in ("fp8", "nvfp4")
+        for dim in (0, 1)
+        for dynamic in (False, True)
+        for failure in (
+            (None,)
+            if dynamic and (format_name != "fp8" or dim != 0)
+            else (None, "missing_codes", "incomplete_row", "wrong_shape")
+        )
+    ],
+)
+def test_native_partition_preflight_uses_only_metadata(format_name, dim, failure, dynamic):
+    weight = torch.randn(8, 32)
+    if format_name == "fp8":
+        native, scale = FP8QTensor.quantize(weight, axis=0)
+        attributes = {"num_bits": (4, 3), "axis": 0}
+        double_scale = None
+    else:
+        native, scale, double_scale = NVFP4QTensor.quantize(weight, 16, try_tensorrt=False)
+        attributes = {
+            "num_bits": (2, 1),
+            "block_sizes": {-1: 16, "type": "dynamic", "scale_bits": (4, 3)},
+        }
+    quantizer = TensorQuantizer(
+        QuantizerAttributeConfig(
+            **attributes, fake_quant=False, type="dynamic" if dynamic else "static"
+        )
+    )
+    quantizer._set_buffer("_scale", scale)
+    if double_scale is not None:
+        quantizer._set_buffer("_double_scale", double_scale)
+    source = native.dequantize(
+        scale=scale, double_scale=double_scale, block_sizes=quantizer.block_sizes
+    )
+    view = NativeWeightPartition((8, 32), dim, 1, 2)
+    if not dynamic and failure is None:
+        # Before pinning, only a packed weight that staging will pin may omit thresholds.
+        with pytest.raises(ValueError, match="calibrated thresholds"):
+            validate_native_weight_partition(quantizer, view)
+        validate_native_weight_partition(quantizer, view, packed=True)
+    pin_native_weight(quantizer, native, source)
+    quantizer.to("meta")
+    supported = not dynamic or (format_name == "fp8" and dim == 0)
+    if supported:
+        validate_native_weight_partition(quantizer, view)
+    if failure == "missing_codes":
+        del quantizer._native_weight_codes
+    elif failure == "incomplete_row":
+        quantizer._native_weight_codes = quantizer._native_weight_codes.flatten()[:1]
+    elif failure == "wrong_shape":
+        quantizer._native_weight_meta["source_shape"] = (6, 32)
+    buffers = dict(quantizer.named_buffers())
+    parameters = dict(quantizer.named_parameters())
+    metadata = copy.deepcopy(quantizer._native_weight_meta)
+    accepted = failure is None and supported
+    if accepted:
+        validate_native_weight_partition(quantizer, view)
+    else:
+        reason = {
+            "missing_codes": "missing its code buffer",
+            "incomplete_row": "complete logical weight rows",
+            "wrong_shape": "physical weight geometry",
+        }.get(failure, "calibrated thresholds")
+        with pytest.raises(ValueError, match=reason):
+            validate_native_weight_partition(quantizer, view)
+    assert quantizer._native_weight_meta == metadata
+    assert not quantizer.fake_quant
+    assert quantizer._buffers.keys() == buffers.keys()
+    assert all(quantizer._buffers[name] is value for name, value in buffers.items())
+    assert quantizer._parameters.keys() == parameters.keys()
+    assert all(quantizer._parameters[name] is value for name, value in parameters.items())
+
+
+@pytest.mark.parametrize(
+    ("name", "shape", "placement", "allow_expert_axis", "expected"),
+    [
+        ("weight", (8, 32), Shard(0), False, ((4, 32), [(4, 4)])),
+        ("weight", (8, 32), Shard(-1), False, ((8, 16), [(16, 16)])),
+        ("gate_up_proj", (3, 8, 32), Shard(1), False, ((4, 32), [(4, 4)])),
+        ("down_proj", (3, 8, 32), Shard(2), False, ((8, 16), [(16, 16)])),
+        (
+            "gate_up_proj",
+            (3, 8, 32),
+            _StridedShard(1, split_factor=2),
+            False,
+            ((4, 32), [(2, 2), (6, 2)]),
+        ),
+        ("gate_up_proj", (3, 8, 32), Shard(0), True, None),
+        ("weight", (8, 32), Replicate(), False, None),
+        ("weight", (3, 8, 32), Shard(1), False, ValueError),
+        ("gate_up_proj", (3, 8, 32), Shard(0), False, ValueError),
+        ("gate_up_proj", (3, 8, 32), _StridedShard(0, split_factor=2), True, ValueError),
+        ("weight", (6, 32), _StridedShard(0, split_factor=2), False, ValueError),
+    ],
+)
+def test_native_tp_view_respects_physical_weight_ownership(
+    name, shape, placement, allow_expert_axis, expected
+):
+    # Geometry resolution needs only mesh metadata, without initializing collectives.
+    mesh = SimpleNamespace(get_local_rank=lambda: 1, size=lambda: 2)
+    if expected is ValueError:
+        with pytest.raises(ValueError):
+            native_tp_weight_view(name, shape, placement, mesh, allow_expert_axis=allow_expert_axis)
+    else:
+        view = native_tp_weight_view(
+            name, shape, placement, mesh, allow_expert_axis=allow_expert_axis
+        )
+        if expected is None:
+            assert view is None
+        else:
+            local_shape, intervals = expected
+            assert view.local_shape == local_shape
+            assert view.intervals() == intervals
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("quantizing", [False, True])
+@pytest.mark.parametrize("style", ["colwise_output", "rowwise_input", "weight"])
+def test_tp_refuses_rank_local_calibration(rank, quantizing, style):
+    quantizer = TensorQuantizer(QuantizerAttributeConfig(num_bits=8, axis=None))
+    quantizer.amax = torch.tensor(8.0)
+    if not quantizing:
+        quantizer.disable_quant()
+    quantizer.enable_calib()
+    # Existing scalar amax is insufficient: actual calibration replaces it with
+    # different rank-local maxima, instead of the unsharded maximum of eight.
+    quantizer(torch.tensor([1.0 if rank == 0 else 8.0]))
+    quantizer.load_calib_amax()
+    assert quantizer.amax.item() == (1.0 if rank == 0 else 8.0)
+    view = NativeWeightPartition((4, 16), int(style == "rowwise_input"), rank, 2)
+    validate = {
+        "colwise_output": validate_tp_output_quantizer,
+        "rowwise_input": activation_partition,
+        "weight": validate_native_weight_partition,
+    }[style]
+    with pytest.raises(ValueError, match=r"calibration.*disabled"):
+        validate(quantizer, view)
+    quantizer.disable_calib()
+    validate(quantizer, view)
+
+
+@pytest.mark.parametrize("field", ["_amax", "_global_amax", "_pre_quant_scale", "_bias_value"])
+def test_rowwise_activation_partition_refuses_tied_fields(field):
+    quantizer = TensorQuantizer(QuantizerAttributeConfig(num_bits=8, axis=-1))
+    quantizer.amax = torch.ones(1, 1, 16)
+    original = torch.arange(1.0, 17.0).reshape(1, 1, 16)
+    quantizer._set_buffer(field, original)
+    quantizer.__dict__["_shared_quant_tied_attrs"] = {field}
+    before = dict(quantizer._buffers)
+    with pytest.raises(ValueError, match="tied shared quantizer field"):
+        activation_partition(quantizer, NativeWeightPartition((4, 16), 1, 0, 2))
+    assert quantizer._buffers.keys() == before.keys()
+    assert all(quantizer._buffers[name] is value for name, value in before.items())
+    assert not hasattr(quantizer, "_native_tp_activation_layout")
+
+
+@pytest.mark.parametrize("biased", [False, True])
+@pytest.mark.parametrize("rotate_back", [False, True])
+def test_rowwise_output_rotation_preserves_bias_contract(biased, rotate_back):
+    quantizer = TensorQuantizer(
+        QuantizerAttributeConfig(
+            enable=False,
+            rotate={
+                "enable": True,
+                "mode": "rotate_back" if rotate_back else "rotate",
+                "block_size": 8,
+            },
+        )
+    )
+    view = NativeWeightPartition((8, 16), 1, 0, 2)
+    if biased and not rotate_back:
+        with pytest.raises(ValueError, match="after bias addition"):
+            validate_tp_output_quantizer(quantizer, view, has_bias=biased)
+    else:
+        validate_tp_output_quantizer(quantizer, view, has_bias=biased)
+
+
+def test_rowwise_prescale_and_custom_backend():
+    q = TensorQuantizer(QuantizerAttributeConfig(num_bits=8, axis=None))
+    view = NativeWeightPartition((8, 16), 1, 0, 2)
+    q.disable()
+    q.pre_quant_scale = torch.tensor(2.0)
+    validate_tp_output_quantizer(q, view, has_bias=False)
+    with pytest.raises(ValueError, match="after bias addition"):
+        validate_tp_output_quantizer(q, view, has_bias=True)
+    q.enable()
+    q.amax = torch.tensor(8.0)
+    q.backend = "custom"
+    with pytest.raises(ValueError, match="backend"):
+        activation_partition(q, view)
+
+
+def test_rowwise_ambiguous_or_nonlocal_reductions():
+    view = NativeWeightPartition((4, 12), 1, 0, 2)
+    q = TensorQuantizer(QuantizerAttributeConfig(axis=(-2, -1)))
+    with pytest.raises(ValueError):
+        activation_partition(q, view)
+    q = TensorQuantizer(QuantizerAttributeConfig(axis=-1))
+    with pytest.raises(ValueError):
+        activation_partition(q, view)
+    q._original_shape = (2, 12)
+    activation_partition(q, view)
+    q.axis = 3
+    with pytest.raises(ValueError):
+        activation_partition(q, view)
+    q = TensorQuantizer(QuantizerAttributeConfig(block_sizes={1: 4}))
+    with pytest.raises(ValueError):
+        activation_partition(q, view)
+    with pytest.raises(ValueError):
+        activation_partition(SequentialQuantizer(TensorQuantizer(), TensorQuantizer()), view)
+
+
+def test_rowwise_flattened_singleton_blocks_follow_physical_indices():
+    q = TensorQuantizer(QuantizerAttributeConfig(block_sizes={-1: 1}))
+    q.enable_calib()
+    q(torch.arange(1.0, 7.0).reshape(3, 2))
+    q.load_calib_amax()
+    q.disable_calib()
+    view = NativeWeightPartition((3, 2), 1, 0, 2)
+    torch.testing.assert_close(activation_partition(q, view)["_amax"], q.amax[::2])
+
+
+def test_rowwise_positive_block_reentry_uses_recorded_layout():
+    q = TensorQuantizer(QuantizerAttributeConfig(num_bits=8, block_sizes={1: 2}))
+    q.enable_calib()
+    inputs = torch.randn(3, 8)
+    q(inputs)
+    q.load_calib_amax()
+    q.disable_calib()
+    expected = q(inputs)[:, :4]
+    view = NativeWeightPartition((4, 8), 1, 0, 2)
+    for name, value in activation_partition(q, view).items():
+        if isinstance(value, torch.Tensor):
+            q._set_buffer(name, value)
+        else:
+            setattr(q, name, value)
+    # Placement drops the global block reshape cache before the next local forward.
+    for name in ("_block_reshape_size", "_original_shape", "_padding", "_slices"):
+        q.__dict__.pop(name, None)
+    assert activation_partition(q, view) == {}
+    with pytest.raises(ValueError):
+        activation_partition(q, NativeWeightPartition((4, 8), 1, 1, 2))
+    torch.testing.assert_close(q(inputs[:, :4]), expected, rtol=0, atol=0)
+
+
+def test_rowwise_consumed_per_channel_blocks_restore_with_shard():
+    q = TensorQuantizer(QuantizerAttributeConfig(block_sizes={-2: None}))
+    q.pre_quant_scale = torch.ones(8)
+    view = NativeWeightPartition((4, 8), 1, 0, 2)
+    for name, value in activation_partition(q, view).items():
+        if isinstance(value, torch.Tensor):
+            q._set_buffer(name, value)
+        else:
+            setattr(q, name, value)
+    q(torch.randn(2, 4))
+    restored = TensorQuantizer()
+    saved = q.get_modelopt_state()
+    assert saved["_axis"] == q.axis and saved["_block_sizes"] is None
+    restored.set_from_modelopt_state(saved)
+    restored.load_state_dict(q.state_dict())
+    prepared = activation_partition(restored, view)
+    torch.testing.assert_close(prepared["_pre_quant_scale"], q.pre_quant_scale)
