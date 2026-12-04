@@ -306,6 +306,8 @@ def _generate(llm, sequences, params, complete):
                         f"vLLM returned no prompt log-probabilities for {start + i}."
                     )
             yield out
+        # Release this batch before the next one is built, so two never exist at once.
+        del prompts, batch_params, outputs, out
 
 
 def _has_prompt_logprobs(out):
@@ -368,7 +370,13 @@ def _in_process(target, *args):
         process.kill()
         raise
     finally:
-        process.join()
+        try:
+            # After its last item the child only tears down; do not wait on that indefinitely.
+            process.join(timeout=60)
+        finally:
+            if process.is_alive():
+                process.kill()
+                process.join()
 
 
 def _run(send, target, args):

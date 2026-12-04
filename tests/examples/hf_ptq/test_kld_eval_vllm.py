@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -130,6 +131,28 @@ def test_declared_kv_cache_is_read_where_vllm_reads_it(tmp_path, config, hf_quan
     if hf_quant_config is not None:
         (tmp_path / "hf_quant_config.json").write_text(json.dumps(hf_quant_config))
     assert kld_eval_vllm.declared_kv_cache(str(tmp_path)) == declared
+
+
+@pytest.mark.parametrize(("served", "dropped"), [("fp8", False), ("auto", True)])
+def test_kv_cache_report_warns_only_when_vllm_drops_the_declared_quantization(
+    tmp_path, capsys, served, dropped
+):
+    fp8 = {"kv_cache_scheme": {"type": "float", "num_bits": 8, "dynamic": False}}
+    (tmp_path / "config.json").write_text(json.dumps({"quantization_config": fp8}))
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(cache_dtype=served),
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+    )
+    # Unit scales, as the exporter writes for fp8_cast and for any FP8 scale below 1.
+    llm = SimpleNamespace(
+        llm_engine=SimpleNamespace(vllm_config=config),
+        collective_rpc=lambda method: [[(1.0, 1.0), (1.0, 1.0)]],
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        kld_eval_vllm._report_kv_cache(llm, str(tmp_path))
+    assert bool(caught) == dropped
+    assert ("K/V scales from 1 to 1" in capsys.readouterr().out) != dropped
 
 
 def _score(base, quantized, dataset):
