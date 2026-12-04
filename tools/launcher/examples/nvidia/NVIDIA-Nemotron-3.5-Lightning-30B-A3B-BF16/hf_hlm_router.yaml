@@ -1,0 +1,131 @@
+# Hierarchical LM head for the Nemotron-3.5-Lightning MTP draft.
+#
+# Trains a 4096-cluster router for the MTP head's LM head (vocab 131072, hidden
+# 2688; 11M trainable parameters) and checks what it costs in acceptance.
+# vLLM serves the result as of vllm-project/vllm#67300.
+#
+# 4-step pipeline:
+#   task_0: Record MTP hidden states under real speculation (vLLM, one prompt shard per GPU)
+#   task_1: Cluster the LM head, train the router, export the draft (1 GPU)
+#   task_2: Acceptance length with the dense MTP head (baseline)
+#   task_3: Acceptance length with the hierarchical head
+#
+# task_2 and task_3 differ only in --draft_model_dir. NemotronH serves the
+# hierarchical head at TP=1 only, so both use TP=1.
+#
+# Every vLLM step uses the model card's Mamba settings (engine_args.json). Without
+# them the first draft token is mostly rejected, which would both corrupt the
+# recorded hidden states and understate acceptance.
+#
+# Usage:
+#   uv run launch.py --yaml examples/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/hf_hlm_router.yaml --yes
+
+job_name: Nemotron-3.5-Lightning-30B-A3B_HLM_router
+pipeline:
+  allow_to_fail: false
+  skip: false
+  note:
+
+  global_vars:
+    hf_model: /hf-local/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+
+  # Step 1: ~10K prompts, up to 2048 generated tokens each, 7 draft steps. Half of
+  # the rows are kept to spread a ~75 GB budget (5.4 KB per row) over every prompt.
+  task_0:
+    script: common/specdec/hlm_dump.sh
+    args:
+      - --prompts /hf-local/modelopt/Speculative-Decoding-Prompts-v1_prompts/sample-10K.jsonl
+      - --num-speculative-tokens 7
+      - --max-tokens 2048
+      - --keep-fraction 0.5
+      - --engine-args modules/Model-Optimizer/tools/launcher/examples/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/engine_args.json
+    environment:
+      - HF_MODEL_CKPT: <<global_vars.hf_model>>
+      - OUTPUT_DIR: /scratchspace/hlm_data
+      # Fail before training if this image cannot serve the result in task_3.
+      - REQUIRE_HLM_SERVING: "1"
+      - VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
+    slurm_config:
+      _factory_: "slurm_factory"
+      nodes: 1
+      ntasks_per_node: 1
+      gpus_per_node: 4
+      container: vllm/vllm-openai:nightly
+
+  # Step 2: The first shard is held out; held-out argmax recall at K = 16/32/64 is
+  # logged every 1000 steps in router/router.json.
+  task_1:
+    script: common/specdec/hlm_train.sh
+    args:
+      - --epochs 3
+      - --batch-rows 4096
+      - --learning-rate 1e-4
+      - --warmup-steps 500
+    environment:
+      - HF_MODEL_CKPT: <<global_vars.hf_model>>
+      - DATA_DIR: /scratchspace/hlm_data
+      - OUTPUT_DIR: /scratchspace/hlm
+      - NUM_CLUSTERS: "4096"
+      - TOP_K: "32"
+    slurm_config:
+      _factory_: "slurm_factory"
+      nodes: 1
+      ntasks_per_node: 1
+      gpus_per_node: 1
+      container: nvcr.io/nvidia/tensorrt-llm/release:1.3.0rc20
+
+  # Step 3: Dense MTP baseline on SPEED-Bench qualitative.
+  task_2:
+    script: common/specdec_bench/quick_check.sh
+    args:
+      - --engine VLLM
+      - --speculative_algorithm MTP
+      - --draft_length 7
+      - --tp_size 1
+      - --ep_size 1
+      - --temperature 0
+      - --output_length 4096
+      - --concurrency 32
+      - --trust_remote_code
+      - --runtime_params modules/Model-Optimizer/tools/launcher/examples/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/engine_args.json
+      - --dataset speed
+      - --dataset_path /hf-local/nvidia/SPEED-Bench-Internal/qualitative
+      - --save_dir /scratchspace/acceptance_dense
+    environment:
+      - HF_MODEL_CKPT: <<global_vars.hf_model>>
+      - VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
+    slurm_config:
+      _factory_: "slurm_factory"
+      nodes: 1
+      ntasks_per_node: 1
+      gpus_per_node: 1
+      container: vllm/vllm-openai:nightly
+
+  # Step 4: Same benchmark with the hierarchical draft. Needs a vLLM build that
+  # includes vllm-project/vllm#67300.
+  task_3:
+    script: common/specdec_bench/quick_check.sh
+    args:
+      - --engine VLLM
+      - --speculative_algorithm MTP
+      - --draft_model_dir /scratchspace/hlm/draft
+      - --draft_length 7
+      - --tp_size 1
+      - --ep_size 1
+      - --temperature 0
+      - --output_length 4096
+      - --concurrency 32
+      - --trust_remote_code
+      - --runtime_params modules/Model-Optimizer/tools/launcher/examples/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/engine_args.json
+      - --dataset speed
+      - --dataset_path /hf-local/nvidia/SPEED-Bench-Internal/qualitative
+      - --save_dir /scratchspace/acceptance_hlm
+    environment:
+      - HF_MODEL_CKPT: <<global_vars.hf_model>>
+      - VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
+    slurm_config:
+      _factory_: "slurm_factory"
+      nodes: 1
+      ntasks_per_node: 1
+      gpus_per_node: 1
+      container: vllm/vllm-openai:nightly

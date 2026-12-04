@@ -183,8 +183,19 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--max-model-len", type=int, default=8192)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
+    parser.add_argument(
+        "--engine-args",
+        default=None,
+        help="JSON file of extra vLLM engine arguments, flat or under an 'engine_args' key. "
+        "Use the model card's serving settings: speculation measured under a "
+        "misconfigured engine records hidden states the deployed draft never sees.",
+    )
     args = parser.parse_args()
 
+    engine_args = {}
+    if args.engine_args:
+        engine_args = json.loads(Path(args.engine_args).read_text())
+        engine_args = engine_args.get("engine_args", engine_args)
     prompts = load_prompts(args.prompts)
     random.Random(args.seed).shuffle(prompts)
     prompts = prompts[args.shard_index :: args.num_shards]
@@ -200,6 +211,7 @@ def main():
         enforce_eager=True,
         speculative_config={"method": "mtp", "num_speculative_tokens": args.num_speculative_tokens},
         seed=args.seed,
+        **engine_args,
     )
     info = llm.collective_rpc(
         _install, args=(args.keep_fraction, args.verify_calls, args.seed + args.shard_index)
