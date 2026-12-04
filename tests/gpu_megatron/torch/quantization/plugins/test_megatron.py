@@ -1189,6 +1189,8 @@ def _assert_te_grouped_weight_quantizer_state(model, expected_amax, expect_globa
             quantizer = linear.weight_quantizer[local_expert_idx]
             leaves = list(quantizer) if isinstance(quantizer, SequentialQuantizer) else [quantizer]
             for leaf in leaves:
+                if not leaf.is_enabled:
+                    continue
                 amax = getattr(leaf, "_amax", None)
                 assert amax is not None, (
                     "TEGrouped per-expert weight quantizer amax was not restored"
@@ -1245,6 +1247,20 @@ def test_initialize_grouped_weight_quantizer_state_for_restore():
     assert disabled.global_amax is None
     assert mx.amax is None
     assert not hasattr(mx, "_amax")
+
+
+# FP8 in 16x16 blocks (FP8_2D_BLOCKWISE_WEIGHT_ONLY_CFG's 128x128 don't fit the toy), on the column-
+# parallel experts only.
+_FP8_2D_BLOCK_FC1_CFG = {
+    "quant_cfg": [
+        {"quantizer_name": "*", "enable": False},
+        {
+            "quantizer_name": "*experts*linear_fc1.weight_quantizer",
+            "cfg": {"num_bits": (4, 3), "block_sizes": {-1: 16, -2: 16}},
+        },
+    ],
+    "algorithm": "max",
+}
 
 
 def _test_te_grouped_sharded_state_dict_reshard_helper(
@@ -1358,6 +1374,9 @@ def _test_te_grouped_sharded_state_dict_reshard_helper(
         # Per-channel amax at a TP change: fewer rows than the weight's, then more.
         pytest.param(mtq.INT8_DEFAULT_CFG, False, 2, 1, 1, 1, id="int8-tp-downsize"),
         pytest.param(mtq.FP8_PER_CHANNEL_PER_TOKEN_CFG, False, 1, 1, 2, 1, id="fp8-pc-tp-upsize"),
+        # A block amax at a TP change is recalibrated from the expert weights, not loaded yet.
+        pytest.param(_FP8_2D_BLOCK_FC1_CFG, False, 1, 1, 2, 1, id="fp8-2d-block-tp-upsize"),
+        pytest.param(_FP8_2D_BLOCK_FC1_CFG, False, 2, 1, 1, 1, id="fp8-2d-block-tp-downsize"),
         pytest.param(
             mtq.NVFP4_W4A4_WEIGHT_MSE_FP8_SWEEP_CFG,
             True,
