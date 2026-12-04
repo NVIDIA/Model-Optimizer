@@ -78,7 +78,7 @@ class FP8QuantExporter(ONNXQuantExporter):
         graph.cleanup().toposort().fold_constants().cleanup()
 
         n_t_folded = 0
-        packed_names: set[str] = set()
+        taken_names = set(graph.tensors())
 
         for node in graph.nodes:
             if node.op == "TRT_FP8QuantizeLinear":
@@ -147,11 +147,15 @@ class FP8QuantExporter(ONNXQuantExporter):
                 tensor.dims.extend(numpy_weights.shape)
                 tensor.raw_data = numpy_weights.tobytes()
                 values = LazyValues(tensor)
-                # Distinct weights can share one deduplicated scale, so keep their names apart.
+                # Distinct weights can share one deduplicated scale, and a weight's own name can
+                # match another scale's prefix, so check every name the graph already uses.
                 packed_name = quantizer_name + "/fp8_weights"
-                if packed_name in packed_names:
+                if packed_name in taken_names:
                     packed_name = weights.name + "/fp8_weights"
-                packed_names.add(packed_name)
+                base_name, suffix = packed_name, 1
+                while packed_name in taken_names:
+                    packed_name, suffix = f"{base_name}_{suffix}", suffix + 1
+                taken_names.add(packed_name)
                 onnx_weights_fp8 = gs.Constant(packed_name, values)
 
                 node.outputs.clear()
