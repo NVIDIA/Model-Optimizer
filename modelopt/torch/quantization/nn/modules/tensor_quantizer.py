@@ -69,7 +69,6 @@ __all__ = [
     "StaticBlockScaleQuantizer",
     "TensorQuantizer",
     "TensorQuantizerCache",
-    "has_quant_backend_export_converter",
     "is_registered_quant_backend",
     "register_quant_backend",
     "unregister_quant_backend",
@@ -160,17 +159,6 @@ def is_registered_quant_backend(name: str) -> bool:
         name: The name of the backend to check.
     """
     return name in _QUANT_FUNCTIONAL_BACKENDS
-
-
-def has_quant_backend_export_converter(name: str) -> bool:
-    """Check if a custom quantization backend is registered with an export converter.
-
-    See ``export_converter`` of :func:`register_quant_backend`.
-
-    Args:
-        name: The name of the backend to check.
-    """
-    return name in _QUANT_BACKEND_EXPORT_CONVERTERS
 
 
 class TensorQuantizerCache(Protocol):
