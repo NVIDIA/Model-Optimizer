@@ -16,15 +16,17 @@
 """SoloSpec draft mode on transformers' stock decoder forward.
 
 The drafter is the base model with its LoRA enabled. It never re-encodes the prefix: block rows read
-the verifier's (LoRA-off) committed context. Attention rows see the verifier K/V of the prefix plus
-the block's own rows; recurrent rows run a causal chain from the verifier state at the window anchor
-and write nothing back; MoE and MLP layers keep no state.
+the verifier's (LoRA-off) committed context. Attention rows see the verifier K/V of the prefix (on
+sliding-window layers, the part within the sliding window) plus the block's own rows; recurrent rows
+run a causal chain from the verifier state at the window anchor and write nothing back; MoE and MLP
+layers keep no state.
 
 The stock forward does all of this when given a read-only cache over that context and a
 per-layer-type mask dict, as transformers supports from 5.18 on. That relies on transformers
 internals, to re-check before raising the version cap: the fields of DynamicLayer and
 LinearAttentionLayer, the decoder reading its masks from a dict by layer type, recurrent mixers
-scanning a block of rows from a cached state, and config._attn_implementation.
+scanning a block of rows from a cached state and finding their cache layer by ``layer_idx``, and
+config._attn_implementation.
 """
 
 from contextlib import contextmanager
@@ -52,12 +54,14 @@ __all__ = [
     "drafting_rows",
     "nvfp4_fake_quant",
     "recurrent_mixers",
+    "replay_advance",
 ]
 
 MIN_TRANSFORMERS_VERSION = "5.18"
 # The layer types draft mode runs: attention layers read the prefix K/V, recurrent layers start
 # from the anchor state, and MoE and MLP layers keep no state.
-_LAYER_TYPES = frozenset({"full_attention", "linear_attention", "moe", "mlp"})
+_ATTENTION = ("full_attention", "sliding_attention")
+_LAYER_TYPES = frozenset({*_ATTENTION, "linear_attention", "moe", "mlp"})
 
 
 def _check_transformers():
@@ -74,23 +78,48 @@ def _layer_ids(config, layer_type: str) -> list[int]:
     return [i for i, t in enumerate(config.layer_types) if t == layer_type]
 
 
-def check_draftable(config):
-    """Refuse a text ``config`` whose decoder draft mode cannot run."""
+def check_draftable(config, block_len: int):
+    """Refuse a text ``config`` whose decoder draft mode cannot run with ``block_len`` rows."""
     layer_types = set(config.layer_types)
     if layer_types - _LAYER_TYPES:
         raise NotImplementedError(
             f"SoloSpec cannot draft through {sorted(layer_types - _LAYER_TYPES)} layers, only "
             f"through {sorted(_LAYER_TYPES)}."
         )
+    # Fields that only some configs have. "vision" makes only image tokens bidirectional, so text
+    # stays causal. "all" also narrows the sliding window, so it is refused before that is checked.
+    if getattr(config, "use_bidirectional_attention", None) == "all":
+        raise NotImplementedError("SoloSpec needs a causal verifier, not bidirectional attention.")
+    if getattr(config, "hidden_size_per_layer_input", 0):
+        raise NotImplementedError(
+            "SoloSpec cannot draft with per-layer embeddings: they take token ids, which soft-carry "
+            "rows lack."
+        )
+    if getattr(config, "num_kv_shared_layers", 0):
+        raise NotImplementedError(
+            "SoloSpec captures the K/V of each attention layer and cannot draft through layers that "
+            "reuse another layer's."
+        )
+    if "sliding_attention" in layer_types and config.sliding_window < block_len:
+        raise NotImplementedError(
+            f"SoloSpec needs a sliding window of at least the {block_len} block rows, which see "
+            f"each other, not {config.sliding_window}."
+        )
 
 
 def _check_runtime(model):
-    """Refuse a model that no longer computes like the served verifier."""
+    """Refuse a model that no longer computes like the served verifier, as a cast can make it."""
     if model.use_kernels:
         raise ValueError(
             "SoloSpec drives transformers' own modules, which hub kernels replace: load the model "
             "without use_kernels."
         )
+    for name, buffer in model.named_buffers():
+        if name.endswith("inv_freq") and buffer.dtype != torch.float32:
+            raise ValueError(
+                f"{name} is {buffer.dtype}: casting the model rounded its RoPE frequencies, which "
+                "moves every position. Load it with dtype= instead of casting it with .to()."
+            )
 
 
 @dataclass
@@ -151,9 +180,12 @@ def clean_pass(
 
     config = model.config.get_text_config(decoder=True)
     recurrent_ids = _layer_ids(config, "linear_attention")
-    attention_ids = _layer_ids(config, "full_attention")
+    attention_ids = [i for i, t in enumerate(config.layer_types) if t in _ATTENTION]
     decoder = model.get_decoder()
     cache = DynamicCache(config=config)
+    for i in _layer_ids(config, "sliding_attention"):
+        # Keep the whole prefix, as the rows at every anchor read their own part of it.
+        cache.layers[i] = DynamicLayer()
     conv: dict[int, list[torch.Tensor]] = {i: [] for i in recurrent_ids}
     recurrent: dict[int, list[torch.Tensor]] = {i: [] for i in recurrent_ids}
     taken: list[int] = []  # windows in the order their states were taken
@@ -215,6 +247,16 @@ class _PrefixLayer(DynamicLayer):
         )
 
 
+def _seed(layer: LinearAttentionLayer, conv: torch.Tensor, recurrent: torch.Tensor):
+    """Make ``layer`` hold the recurrent state ``conv``, ``recurrent`` of a processed prefix."""
+    layer.conv_states[0], layer.recurrent_states[0] = conv, recurrent
+    layer.conv_kernel_size[0] = conv.shape[-1]
+    layer.is_conv_states_initialized[0] = layer.is_recurrent_states_initialized[0] = True
+    layer.has_previous_state[0] = True
+    layer.dtype, layer.device = conv.dtype, conv.device
+    return layer
+
+
 class _AnchorStateLayer(LinearAttentionLayer):
     """Recurrent cache view: the verifier state at each window's anchor, never written.
 
@@ -224,11 +266,7 @@ class _AnchorStateLayer(LinearAttentionLayer):
 
     def __init__(self, conv: torch.Tensor, recurrent: torch.Tensor):
         super().__init__()
-        self.conv_states[0], self.recurrent_states[0] = conv, recurrent
-        self.conv_kernel_size[0] = conv.shape[-1]
-        self.is_conv_states_initialized[0] = self.is_recurrent_states_initialized[0] = True
-        self.has_previous_state[0] = True
-        self.dtype, self.device = conv.dtype, conv.device
+        _seed(self, conv, recurrent)
 
     def update_conv_state(self, conv_states, state_idx=0, **kwargs):
         return torch.cat([self.conv_states[state_idx], conv_states], dim=-1)
@@ -274,16 +312,26 @@ def draft_attention_mask(
     block_len: int,
     causal: bool = False,
     valid_rows: torch.Tensor | None = None,
+    sliding_window: int | None = None,
 ) -> torch.Tensor:
     """Boolean ``[W, 1, block_len, ctx_len + block_len]`` mask, True where attention is allowed.
 
     Row ``r`` of window ``w`` sees the prefix keys before ``anchors[w]`` and the block's own rows:
     all of them (draft mode) or only rows ``<= r`` (``causal``, which reproduces the verifier).
     Rows at or past ``valid_rows[w]`` lie beyond the end of the sequence: they are padding and are
-    never visible.
+    never visible. With a ``sliding_window``, which must be at least ``block_len``, rows see only the
+    prefix keys fewer than ``sliding_window`` positions back (``causal``, as the verifier) or at most
+    that far back (draft mode, as a bidirectional sliding window).
     """
     device = anchors.device
-    prefix = torch.arange(ctx_len, device=device)[None, :] < anchors[:, None]
+    keys = torch.arange(ctx_len, device=device)
+    prefix = keys[None, :] < anchors[:, None]
+    if sliding_window is not None:
+        positions = anchors[:, None] + torch.arange(block_len, device=device)
+        back = positions[:, :, None] - keys
+        prefix = prefix[:, None, :] & (back < sliding_window if causal else back <= sliding_window)
+    else:
+        prefix = prefix[:, None, :].expand(-1, block_len, -1)
     block = torch.ones(block_len, block_len, dtype=torch.bool, device=device)
     if causal:
         block = block.tril()
@@ -291,7 +339,7 @@ def draft_attention_mask(
     if valid_rows is not None:
         rows = torch.arange(block_len, device=device)
         block = block & (rows[None, None, :] < valid_rows[:, None, None])
-    mask = torch.cat([prefix[:, None, :].expand(-1, block_len, -1), block], dim=-1)
+    mask = torch.cat([prefix, block], dim=-1)
     return mask[:, None]
 
 
@@ -336,17 +384,26 @@ def draft_forward(
     if num_windows != len(anchors):
         raise ValueError(f"{num_windows} block rows for {len(anchors)} windows.")
     ctx_len = next(iter(ctx.keys.values())).shape[-2]
-    mask = draft_attention_mask(anchors, ctx_len, block_len, causal=causal, valid_rows=valid_rows)
-    if attn_impl == "eager":
+
+    def layer_mask(span=None):
+        mask = draft_attention_mask(
+            anchors, ctx_len, block_len, causal=causal, valid_rows=valid_rows, sliding_window=span
+        )
+        if attn_impl != "eager":
+            return mask
         # The eager path adds the mask to the scores.
-        mask = torch.zeros(mask.shape, dtype=inputs_embeds.dtype, device=mask.device).masked_fill(
+        return torch.zeros(mask.shape, dtype=inputs_embeds.dtype, device=mask.device).masked_fill(
             ~mask, torch.finfo(inputs_embeds.dtype).min
         )
+
+    masks = {"full_attention": layer_mask(), "linear_attention": None}
+    if "sliding_attention" in config.layer_types:
+        masks["sliding_attention"] = layer_mask(config.sliding_window)
     rows = valid_rows if valid_rows is not None else anchors.new_full((num_windows,), block_len)
     with drafting_rows(rows):
         out = model.get_decoder()(
             inputs_embeds=inputs_embeds,
-            attention_mask={"full_attention": mask, "linear_attention": None},
+            attention_mask=masks,
             past_key_values=_SoloSpecDraftCache(config, ctx),
             position_ids=anchors[:, None] + torch.arange(block_len, device=anchors.device),
             use_cache=True,
@@ -375,7 +432,9 @@ class MixerInputRecorder:
         """Hook ``mixers``, by layer index."""
         self.inputs: dict[int, torch.Tensor] = {}
         self._layers = sorted(mixers)
-        self._handles = [m.register_forward_pre_hook(self._hook(i)) for i, m in mixers.items()]
+        self._handles = [
+            m.register_forward_pre_hook(self._hook(i), with_kwargs=True) for i, m in mixers.items()
+        ]
 
     def __enter__(self):
         return self
@@ -391,10 +450,36 @@ class MixerInputRecorder:
             )
 
     def _hook(self, layer: int):
-        def hook(_module, args):
-            self.inputs[layer] = args[0].detach()
+        # Decoder layers pass the rows positionally or as hidden_states.
+        def hook(_module, args, kwargs):
+            self.inputs[layer] = (args[0] if args else kwargs["hidden_states"]).detach()
 
         return hook
+
+
+@torch.no_grad()
+def replay_advance(mixers, conv, recurrent, inputs, lengths):
+    """Recurrent states after the first ``lengths[w]`` recorded rows of each window, by replay.
+
+    Runs each mixer's own forward over those rows from a copy of the anchor state, once per distinct
+    length, so the states follow the mixer's arithmetic and kernels. ``mixers``, ``conv``,
+    ``recurrent`` and ``inputs`` are by layer index, as :class:`MixerInputRecorder` records them;
+    none of them changes.
+    """
+    new_conv, new_recurrent = {}, {}
+    for i, rows in inputs.items():
+        mixer = mixers[i]
+        new_conv[i], new_recurrent[i] = torch.empty_like(conv[i]), torch.empty_like(recurrent[i])
+        for n in lengths.unique().tolist():
+            idx = (lengths == n).nonzero().squeeze(-1)
+            # Indexing copies, so the replay writes no anchor state.
+            layer = _seed(LinearAttentionLayer(), conv[i][idx], recurrent[i][idx])
+            # The mixer finds its cache layer by its index.
+            cache = Cache(layers=[LinearAttentionLayer() for _ in range(mixer.layer_idx)] + [layer])
+            mixer(hidden_states=rows[idx, :n], cache_params=cache)
+            new_conv[i][idx] = layer.conv_states[0]
+            new_recurrent[i][idx] = layer.recurrent_states[0]
+    return new_conv, new_recurrent
 
 
 _NVFP4_BLOCK = 16

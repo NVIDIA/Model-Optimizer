@@ -45,7 +45,7 @@ from .solospec_draft import (
     draft_forward,
     recurrent_mixers,
 )
-from .solospec_families import family_of
+from .solospec_families import FAMILY_FIELDS, family_of
 from .solospec_lora import (
     _adapter_rank_alpha,
     inject_lora,
@@ -58,15 +58,18 @@ __all__ = ["HFSoloSpecModel"]
 
 
 def _fp32_logits_fn(model, draft: bool = False):
-    """``hidden -> FP32 logits``, all calls sharing one FP32 copy of the output head.
+    """``hidden -> FP32 logits``, softcapped as the model's own; all calls share one FP32 head.
 
-    With ``draft``, the copy is of the head's draft weight (see :class:`DraftWeights`).
+    With ``draft``, the head is its draft weight (see :class:`DraftWeights`).
     """
     head = model.get_output_embeddings()
     head = (head.solospec_draft_weight if draft else head.weight).float()
+    # Unset in configs without a softcap.
+    softcap = getattr(model.config.get_text_config(decoder=True), "final_logit_softcapping", None)
 
     def logits(hidden):
-        return F.linear(hidden.float(), head)
+        out = F.linear(hidden.float(), head)
+        return out if softcap is None else torch.tanh(out / softcap) * softcap
 
     return logits
 
@@ -233,7 +236,7 @@ class HFSoloSpecModel(SoloSpecModel):
                 "has no output head: load the causal LM, not its decoder."
             )
         text_config = model.config.get_text_config(decoder=True)
-        check_draftable(text_config)
+        check_draftable(text_config, config.solospec_block_len)
         # Transformers applies it whenever the model is in train mode, the verifier passes included.
         if getattr(text_config, "attention_dropout", 0):
             raise ValueError(
@@ -275,6 +278,10 @@ class HFSoloSpecModel(SoloSpecModel):
             raise ValueError(
                 f"solospec_mask_token_id {mask} is no token of {type(model).__name__}."
             )
+        # A field that only other families read would go unused.
+        for name in sorted(FAMILY_FIELDS - family.config_defaults.keys()):
+            if getattr(config, name) is not None:
+                raise ValueError(f"{name} does not apply to {model.config.model_type}: unset it.")
         if config.solospec_init_adapter:
             # Also refuses an adapter without its weights or with options SoloSpec's LoRA lacks.
             _adapter_rank_alpha(config.solospec_init_adapter)
