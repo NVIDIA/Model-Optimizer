@@ -15,6 +15,7 @@
 """Which exporter export_quantized_megatron_to_hf.py picks, alike on every rank."""
 
 import argparse
+import json
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -26,6 +27,8 @@ from _test_utils.torch.distributed.utils import spawn_multiprocess_job
 from _test_utils.torch.transformers_models import create_tiny_qwen3_5_moe_vl_dir
 
 import modelopt.torch.quantization as mtq
+from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
+from modelopt.torch.quantization.ggml.common import pin_packed_weight, pinned_importance
 
 
 def _export_script():
@@ -203,3 +206,220 @@ def test_a_language_model_only_checkpoint_loads_over_the_hf_weights_for_bridge_o
     )
     assert loaded == ["iter_1"]
     assert preloaded == expect_preload
+
+
+@pytest.mark.parametrize("parent", [None, "parent"], ids=["without-parent", "with-parent"])
+def test_checkpoint_load_preserves_quantizer_lineage(parent):
+    export = _export_script()
+    model = [torch.nn.Linear(4, 4)]
+    loads = []
+    args = _args(
+        megatron_path="trained",
+        local_checkpoint_path="hf",
+        vllm_fakequant_export=False,
+    )
+    if parent is not None:
+        args.quantizer_parent_path = parent
+
+    def load(chunks, path, **kwargs):
+        assert chunks is model
+        loads.append((path, kwargs))
+
+    with (
+        patch.object(
+            export,
+            "resolve_modelopt_megatron_checkpoint",
+            side_effect=lambda chunks, path: (f"{path}/resolved", False),
+        ),
+        patch.object(export, "load_modelopt_megatron_checkpoint", side_effect=load),
+    ):
+        export.load_quantized_checkpoint(_Bridge(), model, args)
+
+    if parent is None:
+        assert loads == [("trained/resolved", {})]
+    else:
+        assert loads == [
+            ("parent/resolved", {"restore_modelopt_state": True}),
+            ("trained/resolved", {"restore_modelopt_state": False}),
+        ]
+
+
+def _deepseek_v4_args(tmp_path, **overrides):
+    source = tmp_path / "source"
+    source.mkdir(exist_ok=True)
+    (source / "config.json").write_text(
+        json.dumps({"model_type": "deepseek_v4", "n_routed_experts": 256})
+    )
+    return _args(
+        **{
+            "hf_model_name_or_path": str(source),
+            "local_checkpoint_path": str(source),
+            "export_unified_hf_path": str(tmp_path / "export"),
+            "trust_remote_code": False,
+            "exclude_mtp": True,
+            "no_moe_grouped_gemm": True,
+            "ep_size": 8,
+            "vllm_fakequant_export": False,
+            "num_layers_in_first_pipeline_stage": None,
+            "num_layers_in_last_pipeline_stage": None,
+            **overrides,
+        }
+    )
+
+
+def _iq2_routed_model():
+    torch.manual_seed(1234)
+    linear = torch.nn.Linear(256, 2, bias=False, dtype=torch.bfloat16)
+    inputs = torch.randn(2, 256, dtype=torch.bfloat16)
+    mtq.quantize(
+        linear,
+        {
+            "quant_cfg": [
+                {"quantizer_name": "*", "enable": False},
+                {
+                    "quantizer_name": "*weight_quantizer",
+                    "cfg": {"num_bits": "iq2_xxs", "backend": "ggml"},
+                    "enable": True,
+                },
+            ],
+            "algorithm": "max",
+        },
+        forward_loop=lambda model: model(inputs),
+    )
+    model = torch.nn.Module()
+    model.decoder = torch.nn.Module()
+    model.decoder.layers = torch.nn.ModuleList([torch.nn.Identity(), torch.nn.Module()])
+    model.decoder.layers[1].inner_layer = torch.nn.Module()
+    mlp = torch.nn.Module()
+    model.decoder.layers[1].inner_layer.mlp = mlp
+    mlp.experts = torch.nn.Module()
+    mlp.experts.local_experts = torch.nn.ModuleList([torch.nn.Module()])
+    mlp.experts.local_experts[0].linear_fc1 = linear
+    return model, linear, inputs
+
+
+def test_deepseek_v4_export_accepts_explicit_main_model_topology(tmp_path):
+    export = _export_script()
+    args = _deepseek_v4_args(tmp_path)
+    assert export.validate_export_request(
+        args, {"model_type": "deepseek_v4", "n_routed_experts": 256}
+    )
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"tp_size": 2},
+        {"pp_size": 2},
+        {"ep_size": 0},
+        {"ep_size": 3},
+        {"exclude_mtp": False},
+        {"no_moe_grouped_gemm": False},
+        {"nonempty_output": True},
+    ],
+    ids=["tp", "pp", "ep", "ep-divisor", "mtp", "grouped", "nonempty-output"],
+)
+def test_deepseek_v4_rejects_invalid_request_before_model_load(tmp_path, invalid):
+    export = _export_script()
+    overrides = {key: value for key, value in invalid.items() if key != "nonempty_output"}
+    args = _deepseek_v4_args(tmp_path, **overrides)
+    if invalid.get("nonempty_output"):
+        output = tmp_path / "export"
+        output.mkdir()
+        (output / "existing.safetensors").write_bytes(b"existing checkpoint")
+
+    with (
+        patch.object(
+            export, "ensure_local_checkpoint", return_value=(None, args.local_checkpoint_path)
+        ),
+        patch.object(export, "is_safe_repo", return_value=False),
+        patch.object(export, "load_mbridge_model_from_hf") as load,
+        pytest.raises(ValueError),
+    ):
+        export.main(args)
+    load.assert_not_called()
+
+
+def test_deepseek_v4_fake_export_rejects_activation_quantization_before_folding(tmp_path):
+    export = _export_script()
+    model, linear, _ = _iq2_routed_model()
+    linear.input_quantizer.enable()
+    with (
+        patch.object(export.mtq, "fold_weight") as fold,
+        patch.object(export, "export_unified_hf") as write,
+        pytest.raises(ValueError),
+    ):
+        export.export_deepseek_v4_fakequant([model], _deepseek_v4_args(tmp_path), False)
+    fold.assert_not_called()
+    write.assert_not_called()
+
+
+def test_deepseek_v4_main_uses_mcore_for_fake_export(tmp_path):
+    export = _export_script()
+    model, _, _ = _iq2_routed_model()
+    args = _deepseek_v4_args(tmp_path, vllm_fakequant_export=True)
+    with (
+        patch.object(
+            export, "ensure_local_checkpoint", return_value=(None, args.local_checkpoint_path)
+        ),
+        patch.object(export, "is_safe_repo", return_value=False),
+        patch.object(export, "is_vlm_config", return_value=False),
+        patch.object(export, "use_moe_grouped_gemm", return_value=False),
+        patch.object(
+            export,
+            "load_mbridge_model_from_hf",
+            return_value=(_Bridge(), None, [model], model, None),
+        ),
+        patch.object(export, "unwrap_model", side_effect=lambda model: model),
+        patch.object(export, "load_quantized_checkpoint"),
+        patch.object(
+            export, "export_vllm_fakequant", side_effect=AssertionError("Bridge fake exporter")
+        ),
+        patch.object(export, "export_unified_hf") as mcore_export,
+    ):
+        export.main(args)
+    mcore_export.assert_called_once()
+    assert mcore_export.call_args.args[0] is model
+    assert args.checkpoint_exported
+
+
+def test_deepseek_v4_fake_export_folds_current_trained_iq_codes(tmp_path):
+    export = _export_script()
+    model, linear, inputs = _iq2_routed_model()
+    codec = GGML_FORMAT_REGISTRY["iq2_xxs"]
+    quantizer = linear.weight_quantizer
+    packed_before = codec.pack(linear.weight, quantizer).clone()
+    importance = torch.linspace(0.5, 1.5, 256)
+    pin_packed_weight(
+        quantizer, "iq2_xxs", packed_before, importance=importance, source=linear.weight
+    )
+    # Initialize once before the simulated QAD update, then leave the last forward's cache behind.
+    mtq.initialize_qdq_weights(model)
+    linear(inputs)
+    with torch.no_grad():
+        linear.weight.add_(0.125)
+
+    refreshed = codec.pack(linear.weight, quantizer)
+    assert not torch.equal(refreshed, packed_before)
+    torch.testing.assert_close(
+        codec.payload_scales(refreshed.reshape(-1, codec.block_bytes)),
+        codec.payload_scales(packed_before.reshape(-1, codec.block_bytes)),
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(pinned_importance(quantizer, "iq2_xxs"), importance, rtol=0, atol=0)
+    expected = codec.dequantize(refreshed, torch.tensor(linear.weight.shape), dtype=torch.bfloat16)
+
+    def write(exported_model, args, trust_remote_code):
+        assert exported_model is model
+        torch.testing.assert_close(linear.weight, expected, rtol=0, atol=0)
+        assert not linear.weight_quantizer.is_enabled
+
+    with (
+        patch.object(export, "export_unified_hf", side_effect=write) as mcore_export,
+        patch.object(
+            export.mtq, "initialize_qdq_weights", side_effect=AssertionError("QAD reinitialized")
+        ),
+    ):
+        export.export_deepseek_v4_fakequant([model], _deepseek_v4_args(tmp_path), False)
+    mcore_export.assert_called_once()

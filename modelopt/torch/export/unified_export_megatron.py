@@ -108,6 +108,7 @@ with import_plugin("megatron"):
         get_expert_model_parallel_rank,
         get_expert_model_parallel_world_size,
         get_expert_tensor_parallel_rank,
+        get_expert_tensor_parallel_world_size,
         get_pipeline_model_parallel_rank,
         get_pipeline_model_parallel_world_size,
         get_tensor_model_parallel_rank,
@@ -191,6 +192,8 @@ class GPTModelExporter:
             This is not Megatron's ``moe_router_dtype``, which is a routing *compute* dtype;
             HF checkpoints conventionally store the router at the model dtype.
         clamp_kv_cache_scales: Whether to clamp FP8 KV cache scaling factors to at least 1.0.
+        export_mtp: Include the MTP predictor. False is supported only for DeepSeek-V4,
+            which currently requires it.
     """
 
     def __init__(
@@ -202,6 +205,7 @@ class GPTModelExporter:
         trust_remote_code: bool = False,
         moe_router_dtype: str | None = None,
         clamp_kv_cache_scales: bool = True,
+        export_mtp: bool = True,
     ):
         """Create a GPTModel exporter instance."""
         # VLM wrappers keep the decoder under ``.language_model``; only that is exported, the
@@ -231,22 +235,33 @@ class GPTModelExporter:
 
         # If multimodal, extra the text_config
         self._hf_text_config = getattr(self._hf_config, "text_config", self._hf_config)
+        self.arch = self._hf_config.architectures[0]
+        native_dsv4 = all_mcore_hf_export_mapping.get(self.arch, {}).get(
+            "deepseek_v4_native_layout", False
+        )
+        if not export_mtp and not native_dsv4:
+            raise NotImplementedError(
+                "export_mtp=False is currently supported only for DeepSeek-V4."
+            )
 
         # Update hf_config
         self._src_num_hidden_layers = self._hf_text_config.num_hidden_layers
         self._hf_text_config.num_hidden_layers = language_model.config.num_layers
         self._hf_text_config.hidden_size = language_model.config.hidden_size
         # MLA's kv_channels is the V head dim, not HF's head_dim (e.g. glm5_next derives it from RoPE).
-        if not getattr(language_model.config, "multi_latent_attention", False):
+        if not native_dsv4 and not getattr(language_model.config, "multi_latent_attention", False):
             self._hf_text_config.head_dim = language_model.config.kv_channels
-        self._hf_text_config.num_attention_heads = language_model.config.num_attention_heads
-        self._hf_text_config.num_key_value_heads = language_model.config.num_query_groups
+        if not native_dsv4:
+            self._hf_text_config.num_attention_heads = language_model.config.num_attention_heads
+            self._hf_text_config.num_key_value_heads = language_model.config.num_query_groups
         self.is_multimodal = isinstance(model, LLaVAModel)
-        if not self.is_multimodal:
+        if not self.is_multimodal and not native_dsv4:
             self._hf_text_config.intermediate_size = language_model.config.ffn_hidden_size
         self._hf_quant_config: dict = {}
         self._hf_extra_config = None
         self.export_extra_modules = export_extra_modules
+        self._export_mtp = export_mtp
+        self._source_checkpoint_keys: set[str] = set()
         self.model = language_model
         self.dtype = dtype
         self.trust_remote_code = trust_remote_code
@@ -273,6 +288,16 @@ class GPTModelExporter:
         if self.rules.get("fold_attn_mlp_layer_pairs", False):
             # Each HF decoder layer is an attention and an MLP physical layer in Megatron.
             self._hf_text_config.num_hidden_layers = language_model.config.num_layers // 2
+        if native_dsv4:
+            self._prepare_deepseek_v4_config()
+            if os.path.isdir(str(pretrained_model_name_or_path)):
+                self._source_checkpoint_keys = _read_checkpoint_keys(pretrained_model_name_or_path)
+            else:
+                self._source_checkpoint_keys = set(
+                    get_safetensors_metadata(pretrained_model_name_or_path).weight_map
+                )
+            if not self._source_checkpoint_keys:
+                raise ValueError("DeepSeek-V4 export requires the source checkpoint tensor index.")
         # The vision tower is copied through unquantized, so deployments must not treat it as such.
         self.exclude_modules = [
             prefix.removesuffix(".") + "*" for prefix in self.vision_passthrough_prefixes or ()
@@ -397,6 +422,24 @@ class GPTModelExporter:
         is_last_stage_main_rank = pp_rank == pp_size - 1 and tp_rank == 0
         is_writer_rank = self._is_sidecar_writer_rank(is_last_stage_main_rank)
 
+        if self.rules.get("deepseek_v4_native_layout", False):
+            if self._any_rank(
+                pp_size != 1
+                or get_tensor_model_parallel_world_size() != 1
+                or get_expert_tensor_parallel_world_size() != 1
+            ):
+                raise NotImplementedError("DeepSeek-V4 export requires TP1, PP1 and expert TP1.")
+            # Do not mix a partial export with old EP shards or quantization sidecars.
+            directory = Path(save_directory)
+            occupied = directory.is_symlink() or (
+                directory.exists() and (not directory.is_dir() or any(directory.iterdir()))
+            )
+            if self._any_rank(occupied):
+                raise FileExistsError(
+                    "DeepSeek-V4 export requires a new or empty output directory."
+                )
+            self._validate_deepseek_v4_quantizers()
+
         if self._any_rank_uses_iq_quantization():
             # Both sizes below are identical on every rank, and the GGML flag is agreed across
             # ranks, so these raise everywhere or nowhere. Raising on only a subset would strand
@@ -496,6 +539,9 @@ class GPTModelExporter:
                             "copied into the export. Get a local copy first with "
                             "modelopt.torch.export.ensure_local_checkpoint and pass that directory."
                         )
+                if self.rules.get("deepseek_v4_native_layout", False):
+                    # A floating-point export must not inherit a packed source's sidecar.
+                    (Path(save_directory) / "hf_quant_config.json").unlink(missing_ok=True)
 
             # The live MTP export runs EP collectives, so every last-stage main rank joins it; the
             # collective-free copy from the source checkpoint only runs on the writer.
@@ -511,7 +557,10 @@ class GPTModelExporter:
 
         if is_writer_rank and quantization is not None:
             if combined_layer_config_dict:
-                quantization_config = process_layer_quant_config(combined_layer_config_dict)
+                quantization_config = process_layer_quant_config(
+                    combined_layer_config_dict,
+                    force_mixed_precision=self.rules.get("deepseek_v4_native_layout", False),
+                )
                 quantization_config["exclude_modules"] = combined_exclude_modules
             else:
                 quantization_config = {
@@ -629,6 +678,10 @@ class GPTModelExporter:
             try:
                 source = set(get_safetensors_metadata(source_dir).weight_map)
             except Exception:
+                if self.rules.get("deepseek_v4_native_layout", False):
+                    raise RuntimeError(
+                        "Cannot verify the DeepSeek-V4 source tensor index."
+                    ) from None
                 warn_rank_0(
                     f"Export self-check skipped: cannot read {pretrained_model_name_or_path}."
                 )
@@ -637,6 +690,8 @@ class GPTModelExporter:
         if not index_file.exists():
             single = Path(save_directory) / "model.safetensors"
             if not single.exists():
+                if self.rules.get("deepseek_v4_native_layout", False):
+                    raise RuntimeError("DeepSeek-V4 export has no safetensors checkpoint.")
                 warn_rank_0("Export self-check skipped: no safetensors written.")
                 return
             with safe_open(str(single), framework="pt", device="cpu") as f:
@@ -645,7 +700,30 @@ class GPTModelExporter:
             with open(index_file) as f:
                 exported = set(json.load(f)["weight_map"])
         if not source:
+            if self.rules.get("deepseek_v4_native_layout", False):
+                raise RuntimeError("DeepSeek-V4 export requires a nonempty source tensor index.")
             warn_rank_0(f"Export self-check skipped: no tensor index found in {source_dir}.")
+            return
+
+        if self.rules.get("deepseek_v4_native_layout", False):
+            required = set()
+            for key in source:
+                if key.startswith("mtp.") and not self._export_mtp:
+                    continue
+                layer = re.match(r"layers\.(\d+)\.", key)
+                if layer and int(layer.group(1)) >= self._hf_text_config.num_hidden_layers:
+                    continue
+                # Native FP8/MXFP4 source scales have no floating/IQ2 counterpart. Never
+                # discard mHC's *_scale tensors or a scale whose weight is missing.
+                if key.endswith(".scale") and key.removesuffix("scale") + "weight" in exported:
+                    continue
+                required.add(key)
+            missing, extra = required - exported, exported - required
+            if missing or extra:
+                raise RuntimeError(
+                    "DeepSeek-V4 export tensor inventory mismatch: "
+                    f"missing={sorted(missing)[:8]}, unexpected={sorted(extra)[:8]}."
+                )
             return
 
         # Narrow on purpose: compare module prefixes, not tensor names, since a quantized source
@@ -778,6 +856,9 @@ class GPTModelExporter:
         # Output layer
         if hasattr(model, "output_layer") and not model.share_embeddings_and_output_weights:
             self.rules["output_layer"](model.output_layer)
+        if self.rules.get("deepseek_v4_native_layout", False):
+            for name in ("hc_head_fn", "hc_head_base", "hc_head_scale"):
+                self.rules[name](getattr(model.decoder, name).detach().cpu())
 
     def _get_fused_norm_weight(self, module, primary_key: str = "fused_norm"):
         """Return ``(rule_key, layer_norm_weight)`` when TE fuses the norm into a linear layer.
@@ -800,6 +881,9 @@ class GPTModelExporter:
         self, layer, layer_id, is_mtp=False, export_hyper_connection=True
     ):
         """Export one decoder layer, unwrapping an mHC ``HyperConnectionHybridLayer`` first."""
+        if self.rules.get("deepseek_v4_native_layout", False):
+            self._get_deepseek_v4_layer_state_dict(layer, layer_id)
+            return
         if HyperConnectionHybridLayer is not None and isinstance(layer, HyperConnectionHybridLayer):
             if export_hyper_connection:
                 self._get_hyper_connection_state_dict(layer, layer_id)
@@ -810,6 +894,141 @@ class GPTModelExporter:
             self._get_transformer_layer_state_dict(layer, layer_id, is_mtp=is_mtp)
         else:
             raise ValueError("Only TransformerLayer or MambaLayer are supported.")
+
+    def _prepare_deepseek_v4_config(self):
+        """Describe the native QAD main model without resurrecting source quantization or MTP."""
+        if self._export_mtp:
+            raise NotImplementedError(
+                "DeepSeek-V4 export currently supports the main model only; "
+                "set export_mtp=False (CLI: --exclude_mtp)."
+            )
+        if getattr(self, "export_extra_modules", False):
+            raise NotImplementedError("DeepSeek-V4 export supports the main model only.")
+        physical_layers = self.model.config.num_layers
+        if physical_layers % 2:
+            raise ValueError("DeepSeek-V4 requires paired attention and MoE physical layers.")
+        config = self._hf_text_config
+        config.num_hidden_layers = physical_layers // 2
+        config.num_nextn_predict_layers = 0
+        config.expert_dtype = "bf16"
+        config.dtype = torch.bfloat16
+        config.torch_dtype = torch.bfloat16
+        if hasattr(config, "quantization_config"):
+            del config.quantization_config
+        for name in ("compress_ratios", "layer_types", "mlp_layer_types"):
+            values = getattr(config, name, None)
+            if isinstance(values, (list, tuple)):
+                setattr(config, name, list(values[: config.num_hidden_layers]))
+
+    def _validate_deepseek_v4_quantizers(self):
+        """Limit the native DSV4 path to routed-expert IQ2 weights or their folded export."""
+        failure = ""
+        for name, module in self.model.named_modules():
+            if not self._export_mtp and (name == "mtp" or name.startswith("mtp.")):
+                continue
+            if not isinstance(module, TensorQuantizer):
+                continue
+            if (
+                module.rotate_is_enabled
+                or module.rotate_back_is_enabled
+                or module.pre_quant_scale is not None
+            ):
+                failure = "DeepSeek-V4 export cannot discard quantizer transforms."
+                break
+            if module.is_enabled and module._if_quant:
+                routed_weight = re.search(
+                    r"\.mlp\.experts\.local_experts\.\d+\.linear_fc[12]\.weight_quantizer$",
+                    "." + name,
+                )
+                if not routed_weight or module.num_bits != "iq2_xxs":
+                    failure = "DeepSeek-V4 export supports only routed-expert IQ2_XXS quantizers."
+                    break
+        if self._any_rank(bool(failure)):
+            raise NotImplementedError(
+                failure or "Unsupported DeepSeek-V4 quantizer on another rank."
+            )
+
+    def _get_deepseek_v4_layer_state_dict(self, layer, layer_id):
+        """Write one physical DSV4 layer in the native HF namespace."""
+        inner = layer.inner_layer
+        attention = inner.self_attention
+        kind = "attn" if hasattr(attention, "linear_kv_proj") else "ffn"
+        hc = layer.hyper_connection
+        self.rules["hc_fn"](hc.mapping_proj.weight.detach().cpu(), layer_id, kind)
+        self.rules["hc_base"](hc.bias.detach().cpu(), layer_id, kind)
+        scales = torch.cat([hc.alpha_pre, hc.alpha_post, hc.alpha_res]).detach().cpu()
+        self.rules["hc_scale"](scales, layer_id, kind)
+
+        def compressor_state(compressor, prefix):
+            if compressor is None:
+                return
+            for name in ("linear_wkv", "linear_wgate", "ape", "norm"):
+                value = getattr(compressor, name)
+                if isinstance(value, torch.Tensor):
+                    value = value.detach().cpu()
+                self.rules[f"{prefix}.{name}"](value, layer_id)
+
+        if kind == "attn":
+            self.rules["input_layernorm"](inner.input_layernorm, layer_id)
+            for name, attr in (
+                ("linear_q_down_proj", "linear_q_down_proj"),
+                ("linear_q_layernorm", "q_layernorm"),
+                ("linear_q_up_proj", "linear_q_up_proj"),
+                ("linear_kv_proj", "linear_kv_proj"),
+                ("linear_kv_layernorm", "kv_layernorm"),
+                ("linear_proj", "linear_proj"),
+            ):
+                self.rules[name](getattr(attention, attr), layer_id)
+            grouped = attention.linear_o_group_proj
+            if isinstance(grouped, torch.Tensor):
+                self.rules["linear_o_group_weight"](grouped.detach().cpu(), layer_id)
+            else:
+                self.rules["linear_o_group_proj"](grouped, layer_id)
+            core = attention.core_attention
+            self.rules["attn_sink"](core.attn_sink.detach().cpu(), layer_id)
+            compressor_state(getattr(core, "compressor", None), "compressor")
+            indexer = getattr(core, "indexer", None)
+            if indexer is not None:
+                self.rules["indexer.linear_wq_b"](indexer.linear_wq_b, layer_id)
+                scorer = f"layers.{layer_id}.attn.indexer.scorer.weights_proj."
+                if scorer + "weight" in self._source_checkpoint_keys:
+                    self._name_remapping(indexer.linear_weights_proj, scorer)
+                else:
+                    self.rules["indexer.linear_weights_proj"](indexer.linear_weights_proj, layer_id)
+                compressor_state(getattr(indexer, "compressor", None), "indexer.compressor")
+            return
+
+        mlp = inner.mlp
+        experts = getattr(mlp.experts, "local_experts", None)
+        if experts is None:
+            raise NotImplementedError("DeepSeek-V4 IQ export requires --no_moe_grouped_gemm.")
+        indices = [int(index) for index in mlp.local_expert_indices]
+        expert_count = self.model.config.num_moe_experts
+        if (
+            len(indices) != len(experts)
+            or len(set(indices)) != len(indices)
+            or any(index < 0 or index >= expert_count for index in indices)
+        ):
+            raise ValueError("Invalid DeepSeek-V4 global expert ownership.")
+        self.rules["pre_mlp_layernorm"](inner.pre_mlp_layernorm, layer_id)
+        self.rules["router"](mlp.router, layer_id)
+        bias_key = f"layers.{layer_id}.ffn.gate.bias"
+        if self._source_checkpoint_keys and bias_key not in self._source_checkpoint_keys:
+            bias = self._state_dict.pop(bias_key, None)
+            if bias is not None and torch.count_nonzero(bias).item():
+                raise ValueError("A nonzero synthetic router bias has no native DSV4 counterpart.")
+        lookup = getattr(mlp.router, "tid2eid", None)
+        if lookup is not None and lookup.numel():
+            self.rules["router.tid2eid"](lookup.detach().cpu(), layer_id)
+        shared = getattr(mlp, "shared_experts", None)
+        if shared is not None:
+            self.rules["shared_experts.linear_fc1"](shared.linear_fc1, layer_id)
+            self.rules["shared_experts.linear_fc2"](shared.linear_fc2, layer_id)
+        before = set(self._state_dict)
+        for index, expert in zip(indices, experts):
+            self.rules["local_experts.linear_fc1"](expert.linear_fc1, layer_id, index)
+            self.rules["local_experts.linear_fc2"](expert.linear_fc2, layer_id, index)
+        self._local_expert_keys |= set(self._state_dict) - before
 
     def _get_hyper_connection_state_dict(self, layer, layer_id):
         """Export an mHC wrapper as HF's ``hc_{attn,ffn}_{fn,base,scale}`` of its HF layer."""
@@ -983,6 +1202,8 @@ class GPTModelExporter:
 
     def _get_mtp_state_dict(self, copy_from_pretrained: bool = True) -> dict[str, torch.Tensor]:
         """Export the live MTP module, or copy it from the pretrained model if absent (and allowed)."""
+        if not getattr(self, "_export_mtp", True):
+            return {}
         model = getattr(self, "model", None)
         mtp = getattr(model, "mtp", None)
         if mtp is None or not hasattr(mtp, "layers") or len(mtp.layers) == 0:
@@ -1376,17 +1597,19 @@ class GPTModelExporter:
         """
         if name_to_value is None:
             name_to_value = {}
+        if getattr(self, "rules", {}).get("preserve_parameter_dtype", False):
+            dtype = None
         # numel() > 0 intentionally excludes zero-element weight tensors (e.g. MoE routing
         # layers whose weight is a placeholder) so callers can use "weight" in name_to_value
         # as a reliable guard without re-inspecting module.weight.
         if hasattr(module, "weight") and module.weight is not None and module.weight.numel() > 0:
-            weight = module.weight.to(dtype)
+            weight = module.weight if dtype is None else module.weight.to(dtype)
             if not keep_weight_device:
                 weight = weight.cpu()
             name_to_value["weight"] = weight
 
         if hasattr(module, "bias") and module.bias is not None and module.bias.numel() > 0:
-            name_to_value["bias"] = module.bias.to(dtype).cpu()
+            name_to_value["bias"] = (module.bias if dtype is None else module.bias.to(dtype)).cpu()
 
         if (
             hasattr(module, "expert_bias")
@@ -1513,13 +1736,20 @@ class GPTModelExporter:
         holding no GGML layer would skip the raise and then block in the next collective while its
         peers exit. Agree across ranks first, mirroring ``_gather_exclude_modules``.
         """
-        return self._any_rank(uses_iq_quantization(self.model))
+        roots = (
+            [self.model]
+            if getattr(self, "_export_mtp", True)
+            else self._export_roots(draft=False, mtp=False)
+        )
+        return self._any_rank(any(uses_iq_quantization(root) for root in roots))
 
     def _has_quantized_split_mtp_projection(self) -> bool:
         """Whether this rank's MTP has a quantized split e_proj / h_proj (GLM-5.3-Flash).
 
         Any enabled quantizer counts: an input-only one has no export format but would be dropped.
         """
+        if not getattr(self, "_export_mtp", True):
+            return False
         mtp_layers = getattr(getattr(self.model, "mtp", None), "layers", None) or []
         return any(
             isinstance(m, TensorQuantizer) and m.is_enabled
@@ -1551,7 +1781,9 @@ class GPTModelExporter:
         holds no quantized layer while another stage does. Refuses a pre_quant_scale on any rank.
         """
         # Never raises, unlike format resolution (e.g. on a GGML layer that kept its scale).
-        has_pre_quant_scale = self._has_pre_quant_scale(self._export_roots(draft=False))
+        has_pre_quant_scale = self._has_pre_quant_scale(
+            self._export_roots(draft=False, mtp=getattr(self, "_export_mtp", True))
+        )
         try:
             formats, unpackable = self._local_quantization_formats()
             error = ""
@@ -1588,6 +1820,8 @@ class GPTModelExporter:
         # KDA's conv1d and mHC's mapping_proj are copied unquantized (or dropped), and an MTP eh_proj
         # is skipped unless the rules export it.
         exported = {"embedding", "decoder", "output_layer", "mtp"}
+        if not getattr(self, "_export_mtp", True):
+            exported.discard("mtp")
         if getattr(self.model, "share_embeddings_and_output_weights", False):
             exported.discard("output_layer")
         if not getattr(self.model, "pre_process", True):
@@ -2725,6 +2959,7 @@ def export_mcore_gpt_to_hf(
     trust_remote_code: bool = False,
     moe_router_dtype: torch.dtype | None = None,
     clamp_kv_cache_scales: bool = True,
+    export_mtp: bool = True,
 ):
     """Export Megatron Core GPTModel to unified checkpoint and save to export_dir.
 
@@ -2743,6 +2978,8 @@ def export_mcore_gpt_to_hf(
         dtype: The weights data type to export the unquantized layers.
         export_dir: The target export path.
         clamp_kv_cache_scales: Whether to clamp FP8 KV cache scaling factors to at least 1.0.
+        export_mtp: Include the MTP predictor. False is supported only for DeepSeek-V4,
+            which currently requires it.
 
     .. deprecated:: 0.50.0
         Planned for removal in 0.51.0. Where it supports the checkpoint, export with
@@ -2809,6 +3046,7 @@ def export_mcore_gpt_to_hf(
         trust_remote_code=trust_remote_code,
         moe_router_dtype=moe_router_dtype,
         clamp_kv_cache_scales=clamp_kv_cache_scales,
+        export_mtp=export_mtp,
     )
     if exporter.export_extra_modules:
         exporter.save_pretrained_extra_modules(export_dir)

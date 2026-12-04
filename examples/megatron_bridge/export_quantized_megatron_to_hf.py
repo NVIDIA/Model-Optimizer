@@ -47,6 +47,10 @@ without them (e.g. weight-only GGML IQ2) need no sidecars and serve with stock v
         --vllm_fakequant_export \
         --export_unified_hf_path /tmp/Qwen3-8B-NVFP4-QAD-vllm-fq
 
+DeepSeek-V4 uses ModelOpt's exporter for both packed and weight-only fake-quant checkpoints,
+preserving each non-expert parameter's dtype. It requires --exclude_mtp, --no_moe_grouped_gemm,
+TP=1 and PP=1. Use --quantizer_parent_path when restoring trained weights over a PTQ quantizer state.
+
 See `README.md` in this directory for more details.
 """
 
@@ -54,13 +58,10 @@ import argparse
 import json
 import re
 import warnings
+from functools import partial
 from pathlib import Path
 
 import torch
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
-from megatron.bridge.models.hf_pretrained.utils import is_safe_repo
-from megatron.core.models.hybrid.hybrid_model import HybridModel
-from megatron.core.utils import unwrap_model
 from mlflow_utils import (
     NON_PARAMS,
     add_mlflow_args,
@@ -83,16 +84,41 @@ from modelopt.torch.export.plugins.vllm_fakequant_megatron import (
 from modelopt.torch.export.quant_utils import uses_iq_quantization
 from modelopt.torch.export.quantized_weight_export import get_quantized_weight_export_spec
 from modelopt.torch.export.unified_export_megatron import has_hybrid_export_rules
+from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.utils import print_args, print_rank_0
 from modelopt.torch.utils.mlflow import Tool, masked_args
-from modelopt.torch.utils.plugins.mbridge import (
-    get_language_model,
-    is_vlm_config,
-    load_mbridge_model_from_hf,
-    load_modelopt_megatron_checkpoint,
-    resolve_modelopt_megatron_checkpoint,
-    use_moe_grouped_gemm,
+
+
+def _mbridge_call(name, *args, **kwargs):
+    # Keep --help and metadata preflight usable without importing Megatron or initializing CUDA.
+    from modelopt.torch.utils.plugins import mbridge
+
+    return getattr(mbridge, name)(*args, **kwargs)
+
+
+get_language_model = partial(_mbridge_call, "get_language_model")
+is_vlm_config = partial(_mbridge_call, "is_vlm_config")
+load_mbridge_model_from_hf = partial(_mbridge_call, "load_mbridge_model_from_hf")
+load_modelopt_megatron_checkpoint = partial(_mbridge_call, "load_modelopt_megatron_checkpoint")
+resolve_modelopt_megatron_checkpoint = partial(
+    _mbridge_call, "resolve_modelopt_megatron_checkpoint"
 )
+use_moe_grouped_gemm = partial(_mbridge_call, "use_moe_grouped_gemm")
+
+
+def is_safe_repo(*args, **kwargs):
+    # Optional native dependencies are needed only after metadata preflight.
+    from megatron.bridge.models.hf_pretrained.utils import is_safe_repo as check
+
+    return check(*args, **kwargs)
+
+
+def unwrap_model(model):
+    # Importing Megatron can initialize CUDA; metadata-only checks do not need it.
+    from megatron.core.utils import unwrap_model as unwrap
+
+    return unwrap(model)
+
 
 EXPORT = Tool(
     name="megatron_bridge_export",
@@ -124,6 +150,20 @@ def get_args() -> argparse.Namespace:
         help="Path to the quantized Megatron checkpoint produced by quantize.py.",
     )
     parser.add_argument(
+        "--quantizer_parent_path",
+        type=str,
+        default=None,
+        help=(
+            "Restore quantizers and ModelOpt state from this native PTQ checkpoint, then load "
+            "the trained --megatron_path without restoring its ModelOpt modes."
+        ),
+    )
+    parser.add_argument(
+        "--exclude_mtp",
+        action="store_true",
+        help="Export only the main model. Required for DeepSeek-V4; does not copy source MTP.",
+    )
+    parser.add_argument(
         "--export_unified_hf_path",
         type=str,
         required=True,
@@ -146,7 +186,8 @@ def get_args() -> argparse.Namespace:
             "Fold the weight quantizers into BF16 weights and save through Megatron-Bridge, for "
             "accuracy evaluation in vLLM of formats it has no kernels for (e.g. NVFP4 QAD on "
             "Hopper, GGML IQ2). Enabled activation and KV-cache quantizers go to "
-            "quantizer_state.pth and quant_recipe.yaml sidecars for vllm_serve_fakequant.py."
+            "quantizer_state.pth and quant_recipe.yaml sidecars for vllm_serve_fakequant.py. "
+            "DeepSeek-V4 weight-only export uses ModelOpt's writer and preserves parameter dtypes."
         ),
     )
     parser.add_argument(
@@ -207,6 +248,106 @@ def get_args() -> argparse.Namespace:
     return args
 
 
+def validate_export_request(args: argparse.Namespace, source_config: dict) -> bool:
+    """Validate DSV4's main-model export request before loading any model or creating output."""
+    is_deepseek_v4 = source_config.get("model_type") == "deepseek_v4" or (
+        "DeepseekV4ForCausalLM" in (source_config.get("architectures") or [])
+    )
+    if not is_deepseek_v4:
+        if getattr(args, "exclude_mtp", False):
+            raise ValueError("--exclude_mtp currently applies only to DeepSeek-V4 export.")
+        return False
+    if not getattr(args, "exclude_mtp", False):
+        raise ValueError("DeepSeek-V4 export requires explicit --exclude_mtp.")
+    if args.tp_size != 1 or args.pp_size != 1 or args.ep_size < 1:
+        raise ValueError(
+            "DeepSeek-V4 export requires --tp_size 1 --pp_size 1 and positive --ep_size."
+        )
+    num_experts = source_config.get("n_routed_experts")
+    if num_experts is not None and num_experts % args.ep_size:
+        raise ValueError("DeepSeek-V4's routed expert count must be divisible by --ep_size.")
+    if not args.no_moe_grouped_gemm:
+        raise ValueError("DeepSeek-V4 export requires explicit --no_moe_grouped_gemm.")
+    if args.export_extra_modules:
+        raise ValueError(
+            "DeepSeek-V4 supports main-model export only, without --export_extra_modules."
+        )
+    if any(
+        getattr(args, name, None) is not None
+        for name in ("num_layers_in_first_pipeline_stage", "num_layers_in_last_pipeline_stage")
+    ):
+        raise ValueError("DeepSeek-V4 main-model export does not support pipeline layer overrides.")
+    output = Path(args.export_unified_hf_path)
+    if output.is_symlink() or (output.exists() and (not output.is_dir() or any(output.iterdir()))):
+        raise ValueError("DeepSeek-V4 export needs a fresh, empty output directory.")
+    return True
+
+
+def preflight_export(args: argparse.Namespace) -> bool:
+    """Agree on the source metadata, output and topology on every rank before loading weights."""
+
+    def inspect():
+        config = json.loads((Path(args.local_checkpoint_path) / "config.json").read_text())
+        dsv4 = validate_export_request(args, config)
+        return (
+            dsv4,
+            config,
+            str(Path(args.export_unified_hf_path).resolve()),
+            args.tp_size,
+            args.pp_size,
+            args.ep_size,
+            getattr(args, "quantizer_parent_path", None),
+            getattr(args, "exclude_mtp", False),
+        )
+
+    def agree(found):
+        if any(value != found[0] for value in found[1:]):
+            raise ValueError("Export source, destination or parallelism differs across ranks.")
+        return found[0][0]
+
+    return dist.all_reduce("Export metadata preflight", inspect, combine=agree)
+
+
+def check_deepseek_v4_weight_only(model: list) -> None:
+    """Require foldable weight-only quantization on the unwrapped DSV4 model chunks."""
+
+    def check():
+        for chunk in model:
+            for name, quantizer in chunk.named_modules():
+                if not isinstance(quantizer, TensorQuantizer):
+                    continue
+                if (
+                    quantizer.rotate_is_enabled
+                    or quantizer.rotate_back_is_enabled
+                    or quantizer.pre_quant_scale is not None
+                ):
+                    raise ValueError("DeepSeek-V4 fake export cannot discard quantizer transforms.")
+                if not (quantizer.is_enabled and quantizer._if_quant):
+                    continue
+                routed_weight = re.search(
+                    r"\.mlp\.experts\.local_experts\.\d+\.linear_fc[12]\.weight_quantizer$",
+                    "." + name,
+                )
+                if not routed_weight or quantizer.num_bits != "iq2_xxs":
+                    raise ValueError(
+                        "DeepSeek-V4 fake export supports only routed-expert IQ2_XXS weight "
+                        f"quantizers, not {name}."
+                    )
+                if not quantizer.fake_quant:
+                    raise ValueError(f"DeepSeek-V4 cannot fold a real weight quantizer: {name}.")
+        return True
+
+    dist.all_reduce("DeepSeek-V4 weight-only fake export", check, combine=all)
+
+
+def export_deepseek_v4_fakequant(model: list, args, trust_remote_code: bool) -> None:
+    """Fold unwrapped DSV4 chunks and export without Bridge's source-format requantization."""
+    check_deepseek_v4_weight_only(model)
+    for chunk in model:
+        mtq.fold_weight(chunk)
+    export_unified_hf(model[0], args, trust_remote_code)
+
+
 def export_vllm_fakequant(bridge, model: list, export_dir: str) -> None:
     """Fold the weight quantizers into BF16 weights and save them with Megatron-Bridge.
 
@@ -214,6 +355,9 @@ def export_vllm_fakequant(bridge, model: list, export_dir: str) -> None:
     ``quantizer_state.pth`` and ``quant_recipe.yaml``, the sidecars ``vllm_serve_fakequant.py``
     loads; it writes none when no quantizer is left enabled (e.g. weight-only formats).
     """
+    # Native Bridge is optional until this export path is selected.
+    from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
+
     if not hasattr(MegatronModelBridge, "build_modelopt_quantizer_recipe"):
         raise RuntimeError(
             "--vllm_fakequant_export needs a Megatron-Bridge that writes the quantizer sidecars "
@@ -263,6 +407,9 @@ def bridge_rejected_by_quantized_export(bridge) -> str | None:
     """
     # TODO: drop the post-processing check once Megatron-Bridge supports quantization-safe export
     # post-processing (OMNIML-6311).
+    # Native Bridge is optional until this export path is selected.
+    from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
+
     try:
         model_bridge_type = type(bridge._model_bridge)
     except (AttributeError, ValueError, NotImplementedError):  # no resolvable model bridge
@@ -347,6 +494,9 @@ def use_bridge_export(bridge, model: list, args: argparse.Namespace) -> bool:
     unsupported, ggml = bridge_export_unsupported(bridge, model, args)
     if unsupported is None:
         return True
+    # Native Core is optional until exporter routing inspects a built model.
+    from megatron.core.models.hybrid.hybrid_model import HybridModel
+
     # Before the parallelism errors below, which a rerun at the parallelism they ask for wouldn't
     # get past. The same model type on every rank.
     language_model, _ = get_language_model(unwrap_model(model[0]))
@@ -387,19 +537,33 @@ def load_quantized_checkpoint(bridge, model: list, args: argparse.Namespace) -> 
 
     Megatron-Bridge saves the whole in-memory model, and a VLM's QAD checkpoint holds only the
     language model: for its Megatron-Bridge export, the HF weights (with the vision tower) load
-    first and the checkpoint over them. The checkpoint iteration is resolved once for both steps.
+    first and the checkpoint over them. Each checkpoint iteration is resolved once. When a PTQ
+    parent is supplied, its quantizers are restored before loading the trained checkpoint's weights
+    without its ModelOpt modes.
     """
+    parent_path = getattr(args, "quantizer_parent_path", None)
+    if parent_path is not None:
+        parent_checkpoint, _ = resolve_modelopt_megatron_checkpoint(model, parent_path)
+        print_rank_0(f"Restoring quantizers from Megatron checkpoint {parent_checkpoint}...")
+        load_modelopt_megatron_checkpoint(model, parent_checkpoint, restore_modelopt_state=True)
+
     checkpoint_path, language_model_only = resolve_modelopt_megatron_checkpoint(
         model, args.megatron_path
     )
     # The vLLM fake-quant export loaded the HF weights already, and ModelOpt's exporter, when
     # selected up front, copies the vision tower from the HF source itself.
     if language_model_only and not (
-        args.vllm_fakequant_export or args.modelopt_megatron_exporter or args.export_extra_modules
+        args.vllm_fakequant_export
+        or args.modelopt_megatron_exporter
+        or args.export_extra_modules
+        or getattr(args, "is_deepseek_v4", False)
     ):
         bridge.load_hf_weights(model, args.local_checkpoint_path)
     print_rank_0(f"Loading quantized Megatron checkpoint from {checkpoint_path}...")
-    load_modelopt_megatron_checkpoint(model, checkpoint_path)
+    if parent_path is None:
+        load_modelopt_megatron_checkpoint(model, checkpoint_path)
+    else:
+        load_modelopt_megatron_checkpoint(model, checkpoint_path, restore_modelopt_state=False)
 
 
 def export_bridge_hf(bridge, model: list, args: argparse.Namespace) -> None:
@@ -443,6 +607,7 @@ def export_unified_hf(unwrapped_model, args: argparse.Namespace, trust_remote_co
         warnings.filterwarnings(
             "ignore", "export_mcore_gpt_to_hf is deprecated", DeprecationWarning
         )
+        options = {"export_mtp": False} if getattr(args, "exclude_mtp", False) else {}
         export_mcore_gpt_to_hf(
             unwrapped_model,
             args.local_checkpoint_path,
@@ -450,6 +615,7 @@ def export_unified_hf(unwrapped_model, args: argparse.Namespace, trust_remote_co
             dtype=torch.bfloat16,
             export_dir=args.export_unified_hf_path,
             trust_remote_code=trust_remote_code,
+            **options,
         )
 
 
@@ -460,6 +626,7 @@ def main(args: argparse.Namespace):
     args.hub_model_id, args.local_checkpoint_path = ensure_local_checkpoint(
         args.hf_model_name_or_path
     )
+    args.is_deepseek_v4 = preflight_export(args)
     trust_remote_code = is_safe_repo(
         trust_remote_code=args.trust_remote_code, hf_path=args.local_checkpoint_path
     )
@@ -471,6 +638,18 @@ def main(args: argparse.Namespace):
     if args.vllm_fakequant_export and args.export_extra_modules:
         raise ValueError("--export_extra_modules is not supported with --vllm_fakequant_export.")
 
+    provider_overrides = {
+        "tensor_model_parallel_size": args.tp_size,
+        "pipeline_model_parallel_size": args.pp_size,
+        "expert_model_parallel_size": args.ep_size,
+        "expert_tensor_parallel_size": 1,  # Expert tensor parallelism is not supported
+        "num_layers_in_first_pipeline_stage": args.num_layers_in_first_pipeline_stage,
+        "num_layers_in_last_pipeline_stage": args.num_layers_in_last_pipeline_stage,
+        "pipeline_dtype": torch.bfloat16,
+    }
+    if args.is_deepseek_v4:
+        provider_overrides["mtp_num_layers"] = 0
+
     # Build the model structure from HF
     bridge, _provider, model, _unwrapped_model, _tokenizer = load_mbridge_model_from_hf(
         hf_model_name_or_path=args.local_checkpoint_path,
@@ -480,15 +659,7 @@ def main(args: argparse.Namespace):
             trust_remote_code=trust_remote_code,
             force_sequential=args.no_moe_grouped_gemm,
         ),
-        provider_overrides={
-            "tensor_model_parallel_size": args.tp_size,
-            "pipeline_model_parallel_size": args.pp_size,
-            "expert_model_parallel_size": args.ep_size,
-            "expert_tensor_parallel_size": 1,  # Expert tensor parallelism is not supported
-            "num_layers_in_first_pipeline_stage": args.num_layers_in_first_pipeline_stage,
-            "num_layers_in_last_pipeline_stage": args.num_layers_in_last_pipeline_stage,
-            "pipeline_dtype": torch.bfloat16,
-        },
+        provider_overrides=provider_overrides,
         init_model_parallel=True,
         # The weights come from the Megatron checkpoint. Megatron-Bridge saves the whole in-memory
         # model, and a VLM's QAD checkpoint holds only the language model, so load the HF vision
@@ -504,8 +675,13 @@ def main(args: argparse.Namespace):
 
     if args.vllm_fakequant_export:
         print_rank_0(f"Exporting vLLM fake-quant checkpoint to {args.export_unified_hf_path}...")
-        export_vllm_fakequant(bridge, model, args.export_unified_hf_path)
-    elif use_bridge_export(bridge, model, args):
+        if args.is_deepseek_v4:
+            export_deepseek_v4_fakequant(
+                [unwrap_model(chunk) for chunk in model], args, trust_remote_code
+            )
+        else:
+            export_vllm_fakequant(bridge, model, args.export_unified_hf_path)
+    elif not args.is_deepseek_v4 and use_bridge_export(bridge, model, args):
         export_bridge_hf(bridge, model, args)
     else:
         export_unified_hf(unwrapped_model, args, trust_remote_code)
