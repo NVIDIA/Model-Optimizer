@@ -46,6 +46,7 @@ class INT4QuantExporter(ONNXQuantExporter):
 
         nodes_to_remove = []
         for node in weight_dq_nodes:
+            # The Dynamo adapter already restructured this weight and recorded its shape.
             if node.name.startswith(_DYNAMO_INT4_NODE_PREFIX) and any(
                 attr.name == "_target_shape" for attr in node.attribute
             ):

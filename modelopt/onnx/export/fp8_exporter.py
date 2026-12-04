@@ -105,6 +105,7 @@ class FP8QuantExporter(ONNXQuantExporter):
                 cast_to_remove = None
                 for candidate in list(dq_op.outputs[0].outputs):
                     if candidate.op == "Cast":
+                        # Removing a dtype-changing Cast would retype the weight its consumer sees.
                         if candidate.outputs[0].dtype != dq_op.outputs[0].dtype:
                             continue
                         cast_to_remove = candidate

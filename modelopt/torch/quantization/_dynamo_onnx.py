@@ -175,7 +175,15 @@ def _check_int8_scale_underflow(quantizer, name: str, tensor: torch.Tensor | Non
         )
 
 
-def _check_nvfp4_weight_amax(quantizer, name: str, weight: torch.Tensor) -> None:
+def _check_nvfp4_amax(quantizer, name: str, weight: torch.Tensor | None) -> None:
+    if weight is None:
+        if not quantizer._amax.any():
+            # Eager falls back to unit block scales, which TRT_FP4DynamicQuantize can't use.
+            raise ValueError(
+                f"Quantizer '{name}' has a zero NVFP4 range, which Dynamo ONNX export cannot "
+                "match. Calibrate it with data that reaches this layer or disable it."
+            )
+        return
     # NVFP4 packing recomputes the per-tensor scale from the weight, so the calibrated amax must
     # match the weight's range. ``aminmax`` avoids a full-size ``abs`` temporary.
     weight_amax = torch.stack(weight.detach().aminmax()).abs().amax().float()
@@ -242,17 +250,8 @@ def _validate_dynamo_quantization(model: nn.Module):
                 block_quantizers[id(quantizer)] = (quantizer, f"{module_name}.{suffix}")
             if quant_format == "int8":
                 _check_int8_scale_underflow(quantizer, f"{module_name}.{suffix}", tensor)
-            elif quant_format == "nvfp4" and tensor is not None:
-                _check_nvfp4_weight_amax(quantizer, f"{module_name}.{suffix}", tensor)
             elif quant_format == "nvfp4":
-                assert quantizer is not None
-                if not quantizer._amax.any():
-                    # Eager falls back to unit block scales, which TRT_FP4DynamicQuantize can't use.
-                    raise ValueError(
-                        f"Quantizer '{module_name}.{suffix}' has a zero NVFP4 range, which Dynamo "
-                        "ONNX export cannot match. Calibrate it with data that reaches this layer "
-                        "or disable it."
-                    )
+                _check_nvfp4_amax(quantizer, f"{module_name}.{suffix}", tensor)
         (conv_formats if is_conv else formats).add(module_format)
 
     # Output and standalone INT8 quantizers emit Q/DQ too. Preflight cannot check a runtime range

@@ -564,10 +564,10 @@ def get_onnx_bytes_and_metadata(
         dq_only: If True, the exported onnx model is converted to a dq_only model.
         weights_dtype: Requested high-precision dtype for exported weights. Dynamo FP8 and INT8
             with FP16 parameters preserve FP32 quantizer math when requesting FP16. Dynamo NVFP4
-            rejects BF16 requests. For an FP8 model,
-            ``"bf16"`` is accepted only when every floating parameter is already BF16. This is
-            a weight-focused no-op, not a graph-wide conversion: floating buffers are not
-            considered for eligibility and may preserve higher-precision regions.
+            rejects BF16 requests. For an FP8 model, ``"bf16"`` is accepted only when every
+            floating parameter is already BF16. This is a weight-focused no-op, not a graph-wide
+            conversion: floating buffers are not considered for eligibility and may preserve
+            higher-precision regions.
 
     Returns:
         bytes: Onnx model in bytes.
@@ -778,6 +778,16 @@ def get_onnx_bytes_and_metadata(
     ):
         if (dynamo_export and uses_fp4) or uses_other_unsupported_quantizer or uses_fp8:
             nvfp4_nodes = _keep_nvfp4_in_fp32(onnx_opt_graph.graph) if dynamo_export else []
+            per_tensor_qdq_nodes = (
+                [
+                    node.name
+                    for node in onnx_opt_graph.graph.node
+                    if node.op_type in {"QuantizeLinear", "DequantizeLinear"}
+                    and not any(attr.name == "block_size" for attr in node.attribute)
+                ]
+                if preserve_dynamo_qdq_precision
+                else []
+            )
             blocked_ops = (
                 ["Div"]
                 if preserve_block_io_types
@@ -789,14 +799,7 @@ def get_onnx_bytes_and_metadata(
                 disable_shape_infer=True,
                 check_fp16_ready=False,
                 op_block_list=blocked_ops,
-                node_block_list=[
-                    node.name
-                    for node in onnx_opt_graph.graph.node
-                    if preserve_dynamo_qdq_precision
-                    and node.op_type in {"QuantizeLinear", "DequantizeLinear"}
-                    and not any(attr.name == "block_size" for attr in node.attribute)
-                ]
-                + nvfp4_nodes,
+                node_block_list=per_tensor_qdq_nodes + nvfp4_nodes,
             )
             # Change FP32 cast nodes feeding into Concat/Add to FP16
             op_list = ["Concat", "Add", "Sqrt", "LayerNormalization", "Clip", "Mul", "Exp"]

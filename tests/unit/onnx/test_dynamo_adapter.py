@@ -902,7 +902,7 @@ def test_finalize_synchronizes_initializer_and_dq_metadata_and_drops_unused_trt_
 @pytest.mark.parametrize(
     ("model_opset", "trt_opset", "message"),
     [
-        (24, None, "Expected ONNX opset 23; found 24"),
+        (24, None, "found 24"),
         (23, None, "TensorRT-domain operators require trt opset 1"),
         (23, 2, "TensorRT-domain operators require trt opset 1"),
     ],

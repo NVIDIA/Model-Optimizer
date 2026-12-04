@@ -390,8 +390,8 @@ class FakeTensorQuantFunction(Function):
             # The LegacyFakeTensorQuantFunction support cpu and amax with any shape that can be broadcasted to inputs.
             return _tensor_quant(inputs, amax, num_bits, unsigned, narrow_range)
 
-        if torch.compiler.is_exporting():
-            outputs = quantize_op(
+        def cuda_quant_func():
+            return quantize_op(
                 inputs,
                 amax,
                 num_bits=num_bits,
@@ -402,21 +402,14 @@ class FakeTensorQuantFunction(Function):
                 block_size=block_size,
                 axis=axis,
             )
+
+        if torch.compiler.is_exporting():
+            outputs = cuda_quant_func()
         elif not inputs.is_cuda:
             outputs = legacy_quant_func()
         else:
             try:
-                outputs = quantize_op(
-                    inputs,
-                    amax,
-                    num_bits=num_bits,
-                    exponent_bits=0,
-                    unsigned=unsigned,
-                    narrow_range=narrow_range,
-                    trt_high_precision_dtype=trt_high_precision_dtype,
-                    block_size=block_size,
-                    axis=axis,
-                )
+                outputs = cuda_quant_func()
             except (AttributeError, ValueError):
                 # AttributeError: cuda_ext is not imported, possibly due to CPU only installation
                 # ValueError: cuda_ext is installed, but trying to perform multidimensional quantization (amax dim > 1)

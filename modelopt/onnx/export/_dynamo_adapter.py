@@ -76,6 +76,7 @@ def _replace_initializer(graph: onnx.GraphProto, tensor: onnx.TensorProto) -> No
 
 
 def _sync_initializer_metadata(graph: onnx.GraphProto) -> None:
+    """Match declared types to initializers, and retype weight DQ outputs and their Casts."""
     declarations = {}
     for value in (*graph.input, *graph.value_info, *graph.output):
         declarations.setdefault(value.name, []).append(value)
@@ -595,8 +596,7 @@ def finalize_dynamo_export(model: onnx.ModelProto, expected_opset: int) -> onnx.
     unresolved = [
         f"{node.domain}::{node.op_type}"
         for node in model.graph.node
-        if node.domain == "tensorrt"
-        or _is_unlowered_marker(node)
+        if _is_unlowered_marker(node)
         or node.domain not in {"", "ai.onnx", "trt"}
         or (node.op_type in _ALLOWED_TRT_OPS and node.domain != "trt")
         or (node.domain == "trt" and node.op_type not in _ALLOWED_TRT_OPS)
