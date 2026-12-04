@@ -27,6 +27,7 @@ import random
 # only resolves when run from examples/speculative_decoding/. We stub it out here.
 # ---------------------------------------------------------------------------
 import sys
+import time
 import types
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -35,7 +36,7 @@ import pytest
 import torch
 from _test_utils.torch.transformers_models import get_tiny_llama, get_tiny_tokenizer
 from accelerate import Accelerator
-from transformers import TrainingArguments
+from transformers import TrainerCallback, TrainingArguments
 
 import modelopt.torch.speculative as mtsp
 from modelopt.torch.speculative.eagle.default_config import default_eagle_config
@@ -738,6 +739,57 @@ def test_speculative_trainer_accumulated_gradients(tmp_path, accumulation_steps,
     for name, parameter in model.named_parameters():
         if parameter.requires_grad:
             torch.testing.assert_close(parameter.grad, expected[name])
+
+
+class _SlowDataset(torch.utils.data.Dataset):
+    def __len__(self):
+        return 4
+
+    def __getitem__(self, i):
+        time.sleep(0.05)
+        return {"input_ids": torch.ones(8, dtype=torch.long), "attention_mask": torch.arange(8) < 3}
+
+
+class _LossModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.ones(()))
+
+    def forward(self, input_ids, attention_mask):
+        return {"loss": self.weight * attention_mask.sum()}
+
+
+class _SlowStepEnd(TrainerCallback):
+    def on_step_end(self, args, state, control, **kwargs):
+        time.sleep(0.5)
+
+
+def test_speculative_trainer_logs_step_time_and_throughput(tmp_path):
+    """Data wait is separate from compute, padding is not counted, other callbacks are not timed."""
+    trainer = _eagle_utils.EagleTrainerWithAccLog(
+        model=_LossModel(),
+        args=TrainingArguments(
+            output_dir=str(tmp_path),
+            use_cpu=True,
+            report_to=[],
+            per_device_train_batch_size=2,
+            max_steps=2,
+            logging_steps=2,
+            save_strategy="no",
+            remove_unused_columns=False,
+        ),
+        train_dataset=_SlowDataset(),
+        callbacks=[_SlowStepEnd()],
+    )
+    trainer.train()
+
+    logs = trainer.state.log_history[0]
+    assert logs["perf/data_wait_time"] >= 0.1
+    assert logs["perf/step_time"] == pytest.approx(
+        logs["perf/data_wait_time"] + logs["perf/compute_time"]
+    )
+    assert logs["perf/compute_time"] < 0.5
+    assert logs["perf/tokens_per_second_per_gpu"] * logs["perf/step_time"] == pytest.approx(6)
 
 
 # ---------------------------------------------------------------------------

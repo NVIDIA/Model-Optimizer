@@ -44,6 +44,7 @@ Changelog
 *Speculative Decoding*
 
 - Offline training of the plain DFlash draft now supports context parallelism (``training.cp_size > 1``); other DFlash-family setups with ``cp_size > 1`` now raise an error.
+- The speculative decoding trainer now logs step time, data wait, compute time and tokens/s per GPU (``perf/*``) every ``logging_steps``.
 
 *Megatron Framework (M-LM / M-Bridge)*
 
