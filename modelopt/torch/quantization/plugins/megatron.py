@@ -54,6 +54,7 @@ from megatron.core.transformer.utils import make_sharded_tensors_for_checkpoint
 from megatron.core.utils import get_pg_rank, get_pg_size, get_tensor_model_parallel_group_if_none
 
 from modelopt.torch.opt.dynamic import DynamicModule
+from modelopt.torch.opt.plugins import mcore_dist_checkpointing
 from modelopt.torch.opt.plugins.mcore_dist_checkpointing import _defer_layout
 from modelopt.torch.opt.plugins.megatron import (
     _MegatronMLP,
@@ -351,7 +352,14 @@ def quant_module_set_extra_state(self, state: Any):
     the local shape can be different from the shape in the state due to change
     in tensor parallelism (TP).
     """
-    if state is None or not self.allow_post_restore:
+    if state is None:
+        return
+    if not self.allow_post_restore:
+        # Restored already, so not rebuilt again. A later load (e.g. Megatron's own, of another
+        # checkpoint) still planned gated grouped experts' rows in the layout this module noted;
+        # a restore in progress notes it once its ranks agree.
+        if _gated_grouped_fc1(self) and not _restoring_layouts():
+            _check_grouped_rows_planned(self, _swiglu_layout(self, state))
         return
 
     quantizer_state = state.get("modelopt_quantizer_state", None)
@@ -1017,6 +1025,11 @@ def _gated_grouped_fc1(module) -> bool:
         and module._is_column_parallel
         and module.config.gated_linear_unit
     )
+
+
+def _restoring_layouts() -> bool:
+    """Whether a ModelOpt restore is collecting the layouts modules read (see ``_defer_layout``)."""
+    return mcore_dist_checkpointing._deferred_layouts is not None
 
 
 def _check_grouped_rows_planned(module, layout):

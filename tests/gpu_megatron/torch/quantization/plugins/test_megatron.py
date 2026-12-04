@@ -1282,12 +1282,14 @@ def _test_te_grouped_sharded_state_dict_reshard_helper(
     gated=False,
     converted=False,
     resave=None,
+    then_native=False,
 ):
     """Round-trip TEGroupedMLP amax through a topology change.
 
     ``converted`` restores into a target quantized already, whose restore only reads the layout;
     ``"native"`` loads into it without that restore, as Megatron's own loaders do. ``resave``, a
     ``(tp_size, ep_size)``, saves the target again and restores that at those sizes.
+    ``then_native`` then loads a checkpoint saved at the target's sizes into it, as Megatron does.
     """
     shape = {"activation_func": "swiglu"} if gated else {}
     num_experts = 4
@@ -1366,6 +1368,29 @@ def _test_te_grouped_sharded_state_dict_reshard_helper(
     _assert_te_grouped_weight_quantizer_state(
         target, expected_amax(load_ep_size), expect_global_amax, saved_etp=saved_etp
     )
+    if then_native:
+        # Its plan still follows the layout read for the first checkpoint: refused, not misplaced.
+        other = _gpt_model_provider(
+            tp_size=load_tp_size,
+            ep_size=load_ep_size,
+            hidden_size=32,
+            moe_grouped_gemm=True,
+            transformer_impl="transformer_engine",
+            num_moe_experts=num_experts,
+            **shape,
+        )
+        mtq.quantize(other, copy.deepcopy(quant_cfg), get_forward(other, batch_size=8))
+        _set_te_grouped_weight_quantizer_state(
+            other, get_expert_model_parallel_rank(), num_experts // load_ep_size
+        )
+        plain = checkpoint_path / "plain"
+        if torch.distributed.get_rank() == 0:
+            plain.mkdir()
+        torch.distributed.barrier()
+        save_distributed_checkpoint(plain, other)
+        torch.distributed.barrier()
+        with pytest.raises(ValueError, match="without reading the checkpoint's layout"):
+            load_distributed_checkpoint(plain, target)
     if resave is None:
         return
     # Saved again in the checkpoint's layout, with its sizes recorded: still the saved ETP's rows.
@@ -1481,6 +1506,24 @@ def test_te_grouped_gated_per_channel_resave_at_another_ep(dist_workers_size_2, 
             tmp_path,
             gated=True,
             resave=(1, 1),
+        )
+    )
+
+
+def test_te_grouped_gated_per_channel_reshard_then_native_load(dist_workers_size_2, tmp_path):
+    """A native load after a restore at another ETP size can't use that restore's layout."""
+    dist_workers_size_2.run(
+        partial(
+            _test_te_grouped_sharded_state_dict_reshard_helper,
+            2,
+            1,
+            1,
+            1,
+            mtq.INT8_DEFAULT_CFG,
+            False,
+            tmp_path,
+            gated=True,
+            then_native=True,
         )
     )
 
