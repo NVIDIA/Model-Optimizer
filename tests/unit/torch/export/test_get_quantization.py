@@ -206,6 +206,27 @@ def test_iq_quantization_config(
     assert hf_config["packing"] == "ggml"
     assert hf_config["block_payload_bytes"] == payload_bytes
 
+    per_layer = process_layer_quant_config(
+        {
+            "0.quantization": num_bits,
+            "0.awq_block_size": block_size,
+            "1.quantization": num_bits,
+            "1.awq_block_size": block_size,
+        },
+        force_mixed_precision=True,
+    )
+    assert per_layer["quant_algo"] == "MIXED_PRECISION"
+    assert per_layer["quantized_layers"] == {
+        layer: {
+            "quant_algo": num_bits.upper(),
+            "group_size": block_size,
+            "effective_bits": effective_bits,
+            "block_payload_bytes": payload_bytes,
+            "packing": "ggml",
+        }
+        for layer in ("0", "1")
+    }
+
 
 def _quantize_sequential(layer_cfgs):
     """Quantize a two-Linear model, one quantizer config per layer."""
