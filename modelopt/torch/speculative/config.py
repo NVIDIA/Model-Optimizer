@@ -16,7 +16,7 @@
 """Configurations for speculative decoding modes."""
 
 from copy import deepcopy
-from typing import Literal, Self
+from typing import ClassVar, Literal, Self
 
 from pydantic import model_validator
 
@@ -938,6 +938,19 @@ class SoloSpecConfig(ModeloptBaseConfig):
         "transformers holds as 3-D parameters, are read as loaded, so an NVFP4 drafter needs a "
         "base whose experts already hold their NVFP4 values.",
     )
+
+    solospec_cuda_graphs: bool = ModeloptField(
+        default=True,
+        description="Replay the draft and verify passes from CUDA graphs when training on GPU, "
+        "captured in the first update. They compute what the eager passes do, without the kernel "
+        "launches that otherwise bound a step. They replay only when every attention layer packs "
+        "into flash attention: SDPA, a BF16 or FP16 model, head dims of at most 256 and a multiple "
+        "of 8, a torch build with flash attention and a GPU of compute capability 8.0 or later. "
+        "Gemma-4's global layers have head dim 512, so on Gemma-4 the passes run eagerly and the "
+        "setting costs nothing.",
+    )
+    # How a run trains, not what it computes: a run may resume with other values of these fields.
+    RUN_ONLY_FIELDS: ClassVar[frozenset[str]] = frozenset({"solospec_cuda_graphs"})
 
     @model_validator(mode="after")
     def _check_loss_and_routing(self) -> "SoloSpecConfig":
