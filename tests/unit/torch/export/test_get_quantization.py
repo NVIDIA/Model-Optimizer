@@ -321,12 +321,13 @@ def test_export_mcore_gpt_to_hf_passes_kv_cache_clamping_option(
 
     monkeypatch.setattr(unified_export_megatron, "GPTModelExporter", FakeExporter)
 
-    unified_export_megatron.export_mcore_gpt_to_hf(
-        object(),
-        tmp_path,
-        export_dir=tmp_path,
-        clamp_kv_cache_scales=clamp_kv_cache_scales,
-    )
+    with pytest.warns(DeprecationWarning, match="export_mcore_gpt_to_hf is deprecated"):
+        unified_export_megatron.export_mcore_gpt_to_hf(
+            object(),
+            tmp_path,
+            export_dir=tmp_path,
+            clamp_kv_cache_scales=clamp_kv_cache_scales,
+        )
 
     assert exporter_args["clamp_kv_cache_scales"] is clamp_kv_cache_scales
 

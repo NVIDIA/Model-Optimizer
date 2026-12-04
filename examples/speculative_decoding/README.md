@@ -95,11 +95,18 @@ Megatron EAGLE supports the same mode: set `eagle_mix_hidden_states=True` and
 `eagle_mix_hidden_states_mode="uniform_layer_sample"` in the `EagleConfig` passed to `mtsp.convert`.
 
 To enable context parallelism for long-context training, add `training.cp_size=<N>`.
+DFlash supports it only for the plain DFlash draft trained offline (`data.offline_data_path`),
+without `dflash_use_torch_compile`; `training_seq_len` must be divisible by `cp_size`.
 The saved modelopt checkpoint is similar in architecture to HF models. It can be further optimized through **ModelOpt**, e.g., PTQ and QAT.
 
 ## Training Draft Model with Offline Base Model
 
 For large models, you can export intermediate hidden states to disk and train only the draft model. This significantly reduces GPU memory requirements, but requires several to tens of terabytes of disk storage depending on dataset size.
+
+Offline samples are shuffled reproducibly before applying `data.sample_size`, using
+`training.data_seed` if set, otherwise `training.seed`. Keep the file set, seed, and
+`data.sample_size` unchanged when resuming. Unreadable or incomplete dumps raise an error
+identifying the file; they are not replaced with another sample.
 
 ### Dumping Hidden States to Disk
 
@@ -422,6 +429,17 @@ trainer.save_model("<output_dir>")
 ```
 
 See `main.py` for the full example including tokenizer setup, dataset loading, and checkpoint handling.
+
+### Native MTP Boosting
+
+Native multi-token prediction (MTP) boosting fine-tunes a model's existing MTP
+module using target-model supervision. Only the MTP module is trained. LK lambda
+is the default loss; set `mtp_loss_type="soft_target_ce"` to use cross-entropy.
+
+The [Python API](../../modelopt/torch/speculative/mtp/adapter.py) currently requires
+a custom model adapter. When training from offline hidden-state data with Hugging
+Face Trainer, set `remove_unused_columns=False` in `TrainingArguments` so the
+collator receives the hidden-state features.
 
 ## Support Matrix
 
