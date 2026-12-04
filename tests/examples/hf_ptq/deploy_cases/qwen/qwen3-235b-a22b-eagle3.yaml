@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+test_eagle:
+  - base_model: Qwen/Qwen3-235B-A22B
+    model_id: nvidia/Qwen3-235B-A22B-Eagle3
+    tensor_parallel_size: 8
+    mini_sm: 89
+    backends:
+      trtllm:
+        template: eagle3
+      sglang:
+        template: eagle3
