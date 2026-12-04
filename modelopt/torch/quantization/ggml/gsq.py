@@ -32,7 +32,7 @@ from modelopt.torch.utils import print_rank_0
 from ..config import LayerwiseConfig
 from ..model_quant import quantize
 from .common import pin_packed_weight
-from .gptq import _GSQ_CAPTURE, raise_row_scales, row_gains
+from .gptq import post_update_hook, raise_row_scales, row_gains
 from .gsq_candidates import build_candidates
 from .registry import IQ_FORMAT_REGISTRY
 
@@ -66,7 +66,8 @@ class IQGSQResult:
         """Activate a budget, or the paired GPTQ payload and inference weights with ``num_steps=0``.
 
         This does not restore GPTQ's unrounded training weights, importance or search scales.
-        Shared storage requires identical weight views and payloads.
+        Shared storage requires identical weight views and payloads. Every target is checked before
+        any write, but the writes are not atomic: after a failure, activate a budget again.
         """
         targets = []
         shared = {}
@@ -140,7 +141,10 @@ class IQGSQResult:
 
     @classmethod
     def load(cls, path: str | Path) -> "IQGSQResult":
-        """Load native states on the CPU, without optimizer or executable model objects."""
+        """Load native states on the CPU, without optimizer or executable model objects.
+
+        The states become weights on activation, so load only files from a trusted source.
+        """
         return cls(**torch.load(path, map_location="cpu", weights_only=True))
 
 
@@ -150,6 +154,7 @@ def quantize_iq_gsq(
     forward_loop,
     *,
     num_steps: tuple[int, ...] = (200,),
+    num_alternatives: int = 4,
     seed: int = 42,
     checkpoint_dir: str | Path | None = None,
 ) -> IQGSQResult:
@@ -166,6 +171,10 @@ def quantize_iq_gsq(
         forward_loop: The calibration loop, as for :func:`mtq.quantize`.
         num_steps: The update budgets to refine for. Each is an independent run from the GPTQ
             payload, and :meth:`IQGSQResult.activate` selects one by its count.
+        num_alternatives: The alternative bundles GSQ may pick at each sub-block besides GPTQ's,
+            up to the format's local-scale choices (8 for IQ1_M, 16 for the others). The
+            candidate coefficients and their autograd product each take about
+            ``4 * rows * columns * (num_alternatives + 1)`` bytes per 4,096-row chunk.
         seed: The random seed of the refinement.
         checkpoint_dir: A directory of per-layer results. A layer whose saved inputs match is
             reused instead of refined again, and changed inputs are refused. Only use a
@@ -177,6 +186,8 @@ def quantize_iq_gsq(
     budgets = tuple(sorted(set(num_steps)))
     if not budgets or any(not isinstance(n, int) or isinstance(n, bool) or n < 2 for n in budgets):
         raise ValueError("IQ GSQ requires positive update budgets of at least two steps.")
+    if isinstance(num_alternatives, bool) or not isinstance(num_alternatives, int):
+        raise TypeError("IQ GSQ num_alternatives must be an integer.")
     algorithms = quant_cfg.get("algorithm")
     algorithms = algorithms if isinstance(algorithms, list) else [algorithms]
     methods = [a.get("method") if isinstance(a, dict) else a for a in algorithms]
@@ -204,10 +215,11 @@ def quantize_iq_gsq(
         if rule.get("enable", True) and "num_bits" in cfg:
             if cfg["num_bits"] not in IQ_FORMAT_REGISTRY or cfg.get("backend") != "ggml":
                 raise ValueError("IQ GSQ supports only the native GGML IQ weight formats.")
+            choices = IQ_FORMAT_REGISTRY[cfg["num_bits"]].num_choices
+            if not 1 <= num_alternatives <= choices:
+                raise ValueError(f"{cfg['num_bits']} takes 1 to {choices} IQ GSQ alternatives.")
     if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
         raise ValueError("IQ GSQ currently supports a single process.")
-    if _GSQ_CAPTURE.get() is not None:
-        raise ValueError("IQ GSQ calibration cannot be nested.")
     for name, module in model.named_modules():
         weight = getattr(module, "weight", None)
         if (
@@ -226,8 +238,6 @@ def quantize_iq_gsq(
     names = {id(module): name for name, module in model.named_modules()}
     result = IQGSQResult()
     directory = None if checkpoint_dir is None else Path(checkpoint_dir)
-    if directory is not None:
-        directory.mkdir(parents=True, exist_ok=True)
 
     def capture(helper, teacher, covariance, payload, perc_damp):
         if helper._weight_quantizer is not None or teacher.ndim != 2:
@@ -245,6 +255,7 @@ def quantize_iq_gsq(
         if path is not None:
             signature = (
                 budgets,
+                num_alternatives,
                 seed,
                 _SETTINGS,
                 perc_damp,
@@ -262,7 +273,14 @@ def quantize_iq_gsq(
             print_rank_0(f"[{name}] IQ GSQ budgets {budgets}")
             started = time.monotonic()
             states, metrics = _refine_linear(
-                teacher, covariance, helper.h_inv, payload, format_name, budgets, seed
+                teacher,
+                covariance,
+                helper.h_inv,
+                payload,
+                format_name,
+                budgets,
+                num_alternatives,
+                seed,
             )
             metrics["seconds"] = time.monotonic() - started
             if path is not None:
@@ -273,11 +291,11 @@ def quantize_iq_gsq(
         result.formats[name] = format_name
         result.metrics[name] = metrics
 
-    token = _GSQ_CAPTURE.set(capture)
-    try:
+    # Entered first, so a nested call is refused before anything changes.
+    with post_update_hook(capture):
+        if directory is not None:
+            directory.mkdir(parents=True, exist_ok=True)
         quantize(model, quant_cfg, forward_loop=forward_loop)
-    finally:
-        _GSQ_CAPTURE.reset(token)
     if not result.payloads:
         raise ValueError("IQ GSQ calibration did not reach an eligible IQ linear layer.")
     return result
@@ -307,7 +325,7 @@ def _error(weight: torch.Tensor, teacher: torch.Tensor, covariance: torch.Tensor
     return (delta.mm(covariance) * delta).sum() / delta.shape[0]
 
 
-def _refine_linear(teacher, hessian, h_inv, payload, format_name, budgets, seed):
+def _refine_linear(teacher, hessian, h_inv, payload, format_name, budgets, num_alternatives, seed):
     states: dict[int, list[torch.Tensor]] = {0: [payload.detach().cpu().clone()]}
     states.update({n: [] for n in budgets})
     errors: dict[int, float] = dict.fromkeys((0, *budgets), 0.0)
@@ -323,7 +341,13 @@ def _refine_linear(teacher, hessian, h_inv, payload, format_name, budgets, seed)
         for start in range(0, teacher.shape[0], rows):
             reference = teacher[start : start + rows].detach().clone()
             native = payload[start : start + rows].detach().clone()
-            candidates = build_candidates(format_name, reference, native, importance=importance)
+            candidates = build_candidates(
+                format_name,
+                reference,
+                native,
+                importance=importance,
+                max_candidates=num_alternatives + 1,
+            )
             for n in budgets:
                 torch.random.default_generator.manual_seed(seed + start)
                 if teacher.is_cuda:
@@ -340,6 +364,7 @@ def _refine_linear(teacher, hessian, h_inv, payload, format_name, budgets, seed)
         "reconstruction_error": errors,
         "selected_noninitial_bundles": changed,
         "budgets": list(budgets),
+        "num_alternatives": num_alternatives,
         "seed": seed,
         "optimizer": _SETTINGS.copy(),
     }

@@ -15,9 +15,9 @@
 
 """GPTQ for GGML block formats, which encode each block of consecutive weights jointly."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any
 
 import torch
 
@@ -37,15 +37,34 @@ __all__ = [
     "GGMLGPTQHelper",
     "compensated_block_hessian",
     "gptq_group_update",
+    "post_update_hook",
     "raise_row_scales",
     "row_gains",
 ]
 
-# Set by IQ GSQ to receive each GGML GPTQ update; it lives here so GSQ can import GPTQ's helpers.
-_GSQ_CAPTURE: ContextVar[Any] = ContextVar("iq_gsq_capture", default=None)
+_POST_UPDATE_HOOK: ContextVar[Callable[..., None] | None] = ContextVar(
+    "ggml_gptq_post_update_hook", default=None
+)
 
 # Rows the row gain solves at a time.
 _GAIN_ROWS = 4096
+
+
+@contextmanager
+def post_update_hook(hook: Callable[..., None]) -> Iterator[None]:
+    """Call ``hook`` after each GGML GPTQ update in this context.
+
+    It receives ``(helper, weight, hessian, payload, perc_damp)``: the weight before the update, the
+    Hessian it used, and the payload just pinned. Updates run on the calling thread while a hook is
+    set, since worker threads do not see it. Hooks do not nest.
+    """
+    if _POST_UPDATE_HOOK.get() is not None:
+        raise ValueError("GGML GPTQ post-update hooks cannot be nested.")
+    token = _POST_UPDATE_HOOK.set(hook)
+    try:
+        yield
+    finally:
+        _POST_UPDATE_HOOK.reset(token)
 
 
 def gptq_group_update(
@@ -174,7 +193,7 @@ class GGMLGPTQHelper(GPTQHelper):
         The update reads only the weight, its Hessian and the format's codec, but the PyTorch
         fallback's scratch grows with ``block_chunk_size``, past the room the update is checked for.
         """
-        return _GSQ_CAPTURE.get() is None and get_cuda_ext_ggml() is not None
+        return _POST_UPDATE_HOOK.get() is None and get_cuda_ext_ggml() is not None
 
     def update_scratch(self, weight):
         """The scratch of the row gain, and of the local-Hessian search when it picks the local scales."""
@@ -204,9 +223,9 @@ class GGMLGPTQHelper(GPTQHelper):
         """
         weight = self.module.weight if weight is None else weight
         self._weight_dtype = weight.dtype
-        capture = _GSQ_CAPTURE.get()
-        teacher = weight.detach().clone() if capture is not None else None
-        covariance = self.hessian.detach() if capture is not None else None
+        hook = _POST_UPDATE_HOOK.get()
+        original = weight.detach().clone() if hook is not None else None
+        hessian = self.hessian.detach() if hook is not None else None
         super().update_weights(block_size, perc_damp, weight, device)
         if self._unrounded is not None:
             weight.data.copy_(self._unrounded.reshape(weight.shape))
@@ -225,8 +244,8 @@ class GGMLGPTQHelper(GPTQHelper):
             search_scales=search_scales,
         )
         try:
-            if capture is not None:
-                capture(self, teacher, covariance, self._packed.to(weight.device), perc_damp)
+            if hook is not None:
+                hook(self, original, hessian, self._packed.to(weight.device), perc_damp)
         finally:
             self._packed = self._unrounded = self._importance = self._searched = None
             self._search_scales = None

@@ -64,7 +64,7 @@ def build_candidates(
     importance: torch.Tensor | None = None,
     max_candidates: int = 5,
 ) -> IQCandidates:
-    """Build at most five complete native bundles at the incumbent scale.
+    """Build the incumbent and up to ``max_candidates - 1`` alternative bundles at its scale.
 
     ``coefficients`` has shape ``[rows, blocks, bundles, candidates, bundle_width]``
     and assumes ``d=1``. Candidate zero retains the supplied codes; ``valid_mask`` marks
@@ -75,9 +75,10 @@ def build_candidates(
         raise ValueError(f"Unsupported IQ format: {format_name}")
     if isinstance(max_candidates, bool) or not isinstance(max_candidates, int):
         raise TypeError("max_candidates must be an integer")
-    if not 1 <= max_candidates <= 5:
-        raise ValueError("max_candidates must be between one and five")
     fmt = IQ_FORMAT_REGISTRY[format_name]
+    # The alternatives are the format's other local-scale choices.
+    if not 1 <= max_candidates <= fmt.num_choices + 1:
+        raise ValueError(f"{format_name} takes 1 to {fmt.num_choices + 1} candidates")
     if fmt.pack_fields is None or fmt.unpack_fields is None:
         raise ValueError(f"Unsupported IQ candidate format: {format_name}")
     if weight.ndim != 2 or not weight.numel() or weight.shape[-1] % 256:
