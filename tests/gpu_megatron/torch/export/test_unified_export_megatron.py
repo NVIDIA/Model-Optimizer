@@ -510,11 +510,9 @@ def _test_export_rejects_weight_only_awq(model_dir, tmp_path, rank, size):
         with pytest.raises(NotImplementedError, match="pre_quant_scale"):
             exporter.layer_state_dicts
 
-    # A draft-only export writes none of the base's scaled weights, so a BF16 draft passes. Only
-    # the check runs: the EAGLE draft export itself currently fails (EagleModule has no ``fc``).
-    model = mtsp.convert(
-        model, [("eagle", {"eagle_architecture_config": deepcopy(default_eagle_config)})]
-    )
+    # A draft-only export writes none of the base's scaled weights, so a BF16 draft passes.
+    eagle_config = {**deepcopy(default_eagle_config), "use_aux_hidden_state": True}
+    model = mtsp.convert(model, [("eagle", {"eagle_architecture_config": eagle_config})])
     exporter = GPTModelExporter(model, model_dir, export_extra_modules=True)
     assert not exporter._has_pre_quant_scale(exporter._export_roots(draft=True))
     assert exporter._has_pre_quant_scale(exporter._export_roots(draft=False))
@@ -811,6 +809,29 @@ def _verify_functional_kv_cache_export(model, export_dir: Path):
     assert config["kv_cache_scheme"] == quantization_config["kv_cache_scheme"]
 
 
+def _verify_eagle3_draft(model, draft_dir: Path):
+    config = json.loads((draft_dir / "config.json").read_text())
+    assert config["architectures"] == ["LlamaForCausalLMEagle3"]
+    assert config["hidden_size"] == model.config.hidden_size
+    assert config["eagle_config"]["use_aux_hidden_state"]
+    draft = load_safetensors_dir(draft_dir)
+    hidden = model.config.hidden_size
+    # fc maps the base model's concatenated auxiliary hidden states to one.
+    aux_layers = len(config["eagle_config"]["eagle_aux_hidden_state_layer_ids"])
+    assert draft["fc.weight"].shape == (hidden, aux_layers * hidden)
+    # The draft layer attends over the input embeddings concatenated with the hidden states.
+    assert draft["midlayer.self_attn.q_proj.weight"].shape[1] == 2 * hidden
+    expected = {
+        "fc.weight",
+        "midlayer.input_layernorm.weight",
+        "midlayer.hidden_norm.weight",
+        "midlayer.post_attention_layernorm.weight",
+        *(f"midlayer.self_attn.{p}_proj.weight" for p in "qkvo"),
+        *(f"midlayer.mlp.{p}_proj.weight" for p in ("gate", "up", "down")),
+    }
+    assert set(draft) == expected, set(draft) ^ expected
+
+
 def _test_unified_export_megatron(
     tmp_path,
     model_type,
@@ -958,9 +979,10 @@ def _test_unified_export_megatron(
             # Quantize only the draft heads, which the base export neither writes nor describes.
             mtq.quantize(model, mtq.MXFP8_DEFAULT_CFG)
             mtq.disable_quantizer(model, lambda name: "medusa_heads" not in name)
-    elif extra_module == "eagle":
-        config = {"eagle_architecture_config": deepcopy(default_eagle_config)}
-        model = mtsp.convert(model, [("eagle", config)])
+    elif extra_module in ("eagle", "eagle3"):
+        eagle_config = deepcopy(default_eagle_config)
+        eagle_config["use_aux_hidden_state"] = extra_module == "eagle3"
+        model = mtsp.convert(model, [("eagle", {"eagle_architecture_config": eagle_config})])
         assert isinstance(model, _DynamicEagleGPTModel)
 
     hf_config_dir = model_dir
@@ -978,6 +1000,18 @@ def _test_unified_export_megatron(
         dtype=torch.bfloat16,
         export_dir=str(tmp_export_dir),
     )
+    if extra_module == "eagle":
+        with pytest.raises(NotImplementedError, match="EAGLE-1"):
+            export_mcore_gpt_to_hf(
+                model, hf_config_dir, export_extra_modules=True, export_dir=str(tmp_path / "draft")
+            )
+    elif extra_module == "eagle3":
+        draft_dir = tmp_path / "draft"
+        export_mcore_gpt_to_hf(
+            model, hf_config_dir, export_extra_modules=True, export_dir=str(draft_dir)
+        )
+        if rank == 0:
+            _verify_eagle3_draft(model, draft_dir)
 
     if quant_config:
         _verify_model_quant_config(tmp_export_dir, quant_config, kv_cache_quant_cfg)
@@ -1044,6 +1078,7 @@ def _test_unified_export_megatron(
         ("llama", None, "MXFP4_MLP_WEIGHT_ONLY_CFG", None),
         ("llama", None, "MXFP8_DEFAULT_CFG", None),
         ("llama", "eagle", None, None),
+        ("llama", "eagle3", None, None),
         ("llama", "medusa", None, None),
         ("qwen3vl", None, None, None),
         ("qwen3vl", None, "FP8_DEFAULT_CFG", None),
