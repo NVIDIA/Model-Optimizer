@@ -31,8 +31,12 @@ try:
 except ImportError as exc:
     pytest.skip(str(exc), allow_module_level=True)
 
-from _test_utils.transformers_families import build_model, cases, hf_torch_kernels
-from transformers import LlamaConfig, LlamaForCausalLM, Qwen3MoeConfig, Qwen3MoeForCausalLM
+from _test_utils.torch.transformers_families import build_model, cases, hf_torch_kernels
+from _test_utils.torch.transformers_models import (
+    get_tiny_llama,
+    get_tiny_nemotron_h,
+    get_tiny_qwen3_moe,
+)
 
 import modelopt.torch.distill as mtd
 import modelopt.torch.opt as mto
@@ -99,23 +103,17 @@ def _quantize(model, batch, bits="iq1_m", *, patterns=None):
 
 
 def _moe():
-
-    config = Qwen3MoeConfig(
-        vocab_size=32,
+    return get_tiny_qwen3_moe(
+        dtype=torch.float32,
         hidden_size=256,
         intermediate_size=512,
         moe_intermediate_size=256,
-        num_hidden_layers=2,
         num_attention_heads=4,
-        num_key_value_heads=2,
-        num_experts=4,
-        num_experts_per_tok=2,
         mlp_only_layers=[0],
         use_cache=False,
-    )
-    config._attn_implementation = "eager"
-    config._experts_implementation = "eager"
-    return Qwen3MoeForCausalLM(config).eval()
+        attn_implementation="eager",
+        experts_implementation="eager",
+    ).eval()
 
 
 @pytest.mark.parametrize("mrope", [False, True])
@@ -307,18 +305,16 @@ def test_transformers_packed_replay_matches_independent_documents(family, loss_k
 
 def test_packed_dynamic_rope_targets_match_isolated_documents():
     torch.manual_seed(0)
-    config = LlamaConfig(
-        vocab_size=32,
+    fresh = get_tiny_llama(
+        dtype=torch.float32,
         hidden_size=16,
-        intermediate_size=32,
         num_hidden_layers=1,
         num_attention_heads=2,
         num_key_value_heads=1,
         max_position_embeddings=4,
         rope_parameters={"rope_type": "dynamic", "factor": 2.0, "rope_theta": 10000.0},
-    )
-    config._attn_implementation = "eager"
-    fresh = LlamaForCausalLM(config).eval()
+        attn_implementation="eager",
+    ).eval()
     teacher = copy.deepcopy(fresh)
     units = [BypassUnit("mlp", "model.layers.0.mlp", "model.layers.0.mlp")]
     adapter = TransformersBypassAdapter()
@@ -345,7 +341,21 @@ def test_packed_dynamic_rope_targets_match_isolated_documents():
 def test_modelspec_drives_nemotron_ptq_and_bypass():
 
     torch.manual_seed(47)
-    teacher = build_model(cases(["nemotron_h"])[0], "cpu")
+    # Mamba, MoE, attention and MLP blocks, wide enough for IQ blocks of 256 weights.
+    teacher = get_tiny_nemotron_h(
+        hybrid_override_pattern="ME*-",
+        vocab_size=128,
+        hidden_size=256,
+        intermediate_size=512,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        mamba_head_dim=64,
+        moe_intermediate_size=256,
+        moe_shared_expert_intermediate_size=256,
+        use_cache=False,
+        attn_implementation="eager",
+    ).eval()
     batch = {
         "input_ids": torch.randint(3, 100, (1, 8)),
         "attention_mask": torch.ones(1, 8, dtype=torch.long),

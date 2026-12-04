@@ -13,17 +13,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Offline random HF prefixes without pretrained weights."""
+"""Random HF prefixes of every Bypass family, without pretrained weights.
+
+Prefer the ``get_tiny_*`` builders in ``transformers_models`` for tests of a single family; these
+helpers cover the all-family sweeps and the families without a builder.
+"""
 
 import copy
 import inspect
-import json
 import sys
 from contextlib import contextmanager
-from pathlib import Path
 
+import pytest
 import torch
 import transformers
+from _test_utils.torch.misc import set_seed
+from _test_utils.torch.transformers_models import SEED
 from transformers import AutoConfig, PretrainedConfig
 
 # Canonical HF model type and real task class.
@@ -43,21 +48,48 @@ _FAMILIES = {
     "nemotron_h_omni": "NemotronH_Omni_Reasoning_V3",
 }
 
+# Released layer patterns the official defaults lack.
+# model_type -> (model_id, revision, minimum_pattern_prefix)
+_RELEASES = {
+    "minimax_m3_vl": (
+        "MiniMaxAI/MiniMax-M3.1-Flash",
+        "2f33a8b9ae49ce7b51c994df97166a7fd059bc2e",
+        4,
+    ),
+    "deepseek_v4": (
+        "deepseek-ai/DeepSeek-V4-Pro-0813",
+        "72e1d3230f6c080a530b0a1d46f8eb4602340597",
+        5,
+    ),
+    "llama": ("Nanbeige/Nanbeige4.3-33B", "df919e1e2cf077a22204c78b6c826bf3db18bc08", 1),
+    "qwen3_5_moe": ("Qwen/Qwen3.5-122B-A10B", "dc4d348443bc740c68e2d77492492c11606384d5", 4),
+    "nemotron_h_omni": (
+        "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16",
+        "fb0ee0bc6b3f70342afd8d84cb80dbadbaa8a1fe",
+        8,
+    ),
+}
+
+
+def _release_config(model_id, revision):
+    """Download only ``config.json`` at the pinned revision; skip when the Hub is unreachable."""
+    try:
+        raw, _ = PretrainedConfig.get_config_dict(model_id, revision=revision)
+    except OSError as exc:
+        pytest.skip(f"Cannot download the {model_id}@{revision} config: {exc}")
+    return raw
+
 
 def cases(families=None):
-    """Use pinned release prefixes when available, official defaults otherwise."""
-    records = json.loads(
-        (Path(__file__).parent / "data/transformers_bypass_models.json").read_text()
-    )
+    """Use pinned release configs when listed, official defaults otherwise."""
     result = []
     for family, task in _FAMILIES.items():
         if families is not None and family not in families:
             continue
-        record = next((r for r in records if r["config"].get("model_type") == family), None)
-        if record is not None and not record.get("minimum_pattern_prefix"):
-            record = None
-        if record is not None:
-            record = copy.deepcopy(record)
+        if family in _RELEASES:
+            model_id, revision, depth = _RELEASES[family]
+            # The config is downloaded lazily, by tiny_config() inside the test.
+            record = {"model_id": model_id, "revision": revision, "minimum_pattern_prefix": depth}
         else:
             raw = AutoConfig.for_model(family).to_dict()
             # Retain every official default pattern, including both dense and routed MLPs.
@@ -72,7 +104,10 @@ def cases(families=None):
 
 def tiny_config(record):
     """Shrink dimensions while retaining the exact distinct decoder prefix."""
-    raw = copy.deepcopy(record["config"])
+    if "config" in record:
+        raw = copy.deepcopy(record["config"])
+    else:
+        raw = _release_config(record["model_id"], record["revision"])
     raw.pop("auto_map", None)
     decode = getattr(PretrainedConfig, "_decode_special_floats", None)
     if decode is not None:
@@ -267,8 +302,9 @@ def tiny_config(record):
 
 
 def build_model(record, device):
-    """Instantiate the actual HF class directly, without network or model weights."""
+    """Instantiate the actual HF class directly, without model weights."""
     config = tiny_config(record)
+    set_seed(SEED)
     with torch.device(device):
         model = getattr(transformers, record["architectures"][0])(config)
     return model.to(dtype=torch.bfloat16).eval()
