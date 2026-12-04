@@ -1,0 +1,118 @@
+# Online DFlash training for Qwen3-8B and a tree re-scorer head for its drafter.
+#
+# 4-step pipeline, one node each:
+#   task_0: online DFlash training, as in hf_online_dflash.yaml; exports the drafter at the end
+#   task_1: record tree steps of the exported drafter on prompts of its training data
+#   task_2: train the tree head on them
+#   task_3: measure the acceptance length with the head on held-out prompts
+#
+# The recipe's tree_head section gives the trees (12 nodes over the top 20 candidates) and the
+# head's settings; tasks 1 and 3 decode at temperature 1, top-p 0.95, the sampling the head serves.
+# They pass the training's dflash overrides again: measure_acceptance.py refuses a recipe whose
+# block size, mask token or target layers differ from the exported drafter's.
+#
+# Usage:
+#   uv run launch.py --yaml examples/Qwen/Qwen3-8B/hf_online_dflash_tree_head.yaml --yes
+
+job_name: Qwen3-8B_DFlash_tree_head
+pipeline:
+  global_vars:
+    hf_model: /hf-local/Qwen/Qwen3-8B
+    # What task_0 exports at the end of training.
+    draft_model: /scratchspace/dflash_bs16/exported-checkpoint-final
+    output_dir: /scratchspace/dflash_tree
+
+  # Step 1: online DFlash training and export.
+  task_0:
+    script: common/specdec/dflash_online_training.sh
+    args:
+      - --config modules/Model-Optimizer/modelopt_recipes/general/speculative_decoding/dflash.yaml
+      - model.model_name_or_path=<<global_vars.hf_model>>
+      - data.data_path=/hf-local/modelopt/Speculative-Decoding-Dataset-v1-Qwen3-8B/sample-100K-openai.jsonl
+      - data.chat_template=examples/Qwen/Qwen3-8B/chat_template_train.jinja
+      - training.output_dir=/scratchspace/dflash_bs16
+      - training.per_device_train_batch_size=1
+      - training.num_train_epochs=1
+      - training.training_seq_len=4096
+      - training.save_steps=5000
+      - training.logging_steps=100
+      - training.disable_tqdm=true
+      - training.answer_only_loss=true
+      - dflash.dflash_block_size=16
+      - dflash.dflash_num_anchors=512
+      - dflash.dflash_loss_decay_factor=7
+      - dflash.dflash_mask_token_id=151669
+      - dflash.dflash_architecture_config.num_hidden_layers=5
+    environment:
+      - MAX_FINAL_LOSS: "5.0"
+      - MIN_FINAL_ACC: "0.15"
+    slurm_config:
+      _factory_: "slurm_factory"
+      nodes: 1
+      ntasks_per_node: 1
+      gpus_per_node: 8
+
+  # Step 2: record tree steps, one process per GPU.
+  task_1:
+    script: common/specdec/tree_decoding.sh
+    args:
+      - measure
+      - --recipe modules/Model-Optimizer/modelopt_recipes/general/speculative_decoding/dflash.yaml
+      - --model <<global_vars.hf_model>>
+      - --adapter <<global_vars.draft_model>>
+      # A few thousand prompts of the training data, as chats that end in the user's turn, under
+      # /hf-local (SLURM_HF_LOCAL): each launch starts a new /scratchspace.
+      - --prompts /hf-local/dflash/qwen3-8b-head-prompts.jsonl
+      - --output_dir <<global_vars.output_dir>>/tree_steps
+      - --temperature 1
+      - --top_p 0.95
+      - --record_topk 64
+      - dflash.dflash_block_size=16
+      - dflash.dflash_num_anchors=512
+      - dflash.dflash_loss_decay_factor=7
+      - dflash.dflash_mask_token_id=151669
+      - dflash.dflash_architecture_config.num_hidden_layers=5
+    slurm_config:
+      _factory_: "slurm_factory"
+      nodes: 1
+      ntasks_per_node: 1
+      gpus_per_node: 8
+
+  # Step 3: train the head with the recipe's tree_head settings.
+  task_2:
+    script: common/specdec/tree_decoding.sh
+    args:
+      - train_head
+      - --recipe modules/Model-Optimizer/modelopt_recipes/general/speculative_decoding/dflash.yaml
+      - --data <<global_vars.output_dir>>/tree_steps
+      - --output_dir <<global_vars.output_dir>>/tree_head
+    slurm_config:
+      _factory_: "slurm_factory"
+      nodes: 1
+      ntasks_per_node: 1
+      gpus_per_node: 1
+
+  # Step 4: measure the acceptance length with the head's trees.
+  task_3:
+    script: common/specdec/tree_decoding.sh
+    args:
+      - measure
+      - --recipe modules/Model-Optimizer/modelopt_recipes/general/speculative_decoding/dflash.yaml
+      - --model <<global_vars.hf_model>>
+      - --adapter <<global_vars.draft_model>>
+      # Prompts the head did not train on, as chats that end in the user's turn.
+      - --prompts /hf-local/dflash/qwen3-8b-held-out-prompts.jsonl
+      - --output_dir <<global_vars.output_dir>>/tree_al
+      - --temperature 1
+      - --top_p 0.95
+      - --tree_head <<global_vars.output_dir>>/tree_head/tree_head.pt
+      - dflash.dflash_block_size=16
+      - dflash.dflash_num_anchors=512
+      - dflash.dflash_loss_decay_factor=7
+      - dflash.dflash_mask_token_id=151669
+      - dflash.dflash_architecture_config.num_hidden_layers=5
+    slurm_config:
+      _factory_: "slurm_factory"
+      nodes: 1
+      ntasks_per_node: 1
+      gpus_per_node: 8
