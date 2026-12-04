@@ -62,3 +62,10 @@ dflash:
     num_hidden_layers: 5
     # mask_token_id: auto-detected from model vocab (override for specific models)
     # sliding_window and layer_types are inherited from base model config automatically
+
+# Read by solospec_tools/measure_acceptance.py and train_tree_head.py, not by training: see "Tree
+# decoding (PyTorch reference)" in examples/speculative_decoding/doc/dflash.md.
+tree_head:
+  n_nodes: 12
+  candidates: 20
+  stock_candidates: 6

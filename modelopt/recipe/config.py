@@ -560,6 +560,14 @@ class ModelOptDFlashRecipe(ModelOptSpeculativeRecipeBase):
         description="DFlash speculative decoding configuration.",
         validate_default=True,
     )
+    tree_head: TreeHeadConfig | None = ModeloptField(
+        default=None,
+        title="Tree head config",
+        description="The tree shape that solospec_tools/measure_acceptance.py records and decodes "
+        "with, and the head that solospec_tools/train_tree_head.py trains; without it, "
+        "measure_acceptance.py, which decodes the drafter by trees only, needs --tree_nodes. "
+        "main.py does not read it.",
+    )
 
     @model_validator(mode="after")
     def _derive_dflash_offline(self) -> Self:
