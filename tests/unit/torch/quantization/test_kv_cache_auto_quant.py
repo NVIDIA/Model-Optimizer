@@ -1005,7 +1005,7 @@ def test_kv_autoquant_checkpoint_rejects_changed_preceding_state(
 def test_kv_autoquant_fingerprints_a_preceding_quantizer_as_configured():
     """A forward with tokens rewrites per-token block sizes into an axis, which a quantizer that saw
     none, e.g. of experts routing sent no tokens on one rank, never does: the ranks compare the
-    configured layout."""
+    configured layout, until an axis set afterwards replaces it."""
     quantizer = TensorQuantizer(
         QuantizerAttributeConfig(num_bits=8, type="dynamic", block_sizes={-1: None})
     )
@@ -1015,3 +1015,5 @@ def test_kv_autoquant_fingerprints_a_preceding_quantizer_as_configured():
     quantizer(torch.randn(4, 8))
     assert quantizer.block_sizes is None and quantizer.axis == (0,)
     assert _quantizer_fingerprint(quantizer) == configured
+    quantizer.axis = -1
+    assert _quantizer_fingerprint(quantizer) != configured
