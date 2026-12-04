@@ -74,3 +74,10 @@ solospec:
   # The draft pass routes each token to 4 of its 8 experts and reads NVFP4 weights.
   solospec_draft_moe_topk: 4
   solospec_draft_weight_quant: nvfp4
+
+# Read by solospec_tools/measure_acceptance.py and train_tree_head.py, not by training: see "Tree
+# decoding and the re-scorer head" in examples/speculative_decoding/doc/solospec.md.
+tree_head:
+  n_nodes: 12
+  candidates: 20
+  stock_candidates: 6

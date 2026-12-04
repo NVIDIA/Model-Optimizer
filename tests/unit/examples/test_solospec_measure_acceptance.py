@@ -72,7 +72,8 @@ def _tiny_model_and_adapter(tmp_path):
 
 
 def test_main_writes_each_chats_decoding(tmp_path):
-    """main() decodes its share of the chats as solospec_generate does; the shards summarize."""
+    """Without a tree_head section, or with --tree_nodes 0, main() decodes its share of the chats
+    by chains, as solospec_generate does; the shards summarize."""
     model_dir = _tiny_model_and_adapter(tmp_path)
     messages = [[{"role": "user", "content": f"question {i} about {i * 7}"}] for i in range(5)]
     chats = tmp_path / "chats.jsonl"
@@ -81,8 +82,8 @@ def test_main_writes_each_chats_decoding(tmp_path):
     args = ["--recipe", RECIPE, "--adapter", str(tmp_path / "adapter"), "--model", str(model_dir)]
     args += ["--prompts", str(chats), "--output_dir", str(tmp_path / "out"), *OVERRIDES]
     args += ["--max_new_tokens", "13", "--world_size", "2"]
-    for rank in (0, 1):
-        measure_acceptance.main([*args, "--rank", str(rank)])
+    for rank, chains in enumerate((["tree_head=null"], ["--tree_nodes", "0"])):
+        measure_acceptance.main([*args, "--rank", str(rank), *chains])
 
     model = _solospec_model(model_dir, str(tmp_path / "adapter"))
     stops = (model.generation_config.eos_token_id,)
@@ -112,9 +113,9 @@ def test_main_writes_each_chats_decoding(tmp_path):
 
 
 def test_main_decodes_and_records_trees(tmp_path):
-    """With --tree_nodes, main() decodes each chat by trees, with its own noise seed, as
-    tree_generate does, here from templated prompt_ids; --record_topk records every step,
-    grouped by chat, and the first shard saves the input embeddings."""
+    """With the recipe's tree_head section, main() decodes each chat by trees of its shape, with
+    its own noise seed, as tree_generate does, here from templated prompt_ids; --record_topk
+    records every step, grouped by chat, and the first shard saves the input embeddings."""
     model_dir = _tiny_model_and_adapter(tmp_path)
     prompts = [[1, 5, 9, 13, 2, 7], [3, 4, 5, 6], [8, 8, 2, 9, 10, 11, 12]]
     chats = tmp_path / "chats.jsonl"
@@ -145,15 +146,10 @@ def test_main_decodes_and_records_trees(tmp_path):
             "0.9",
             "--seed",
             "5",
-            "--tree_nodes",
-            str(tree["n_nodes"]),
-            "--tree_candidates",
-            str(tree["candidates"]),
-            "--tree_stock_candidates",
-            str(tree["stock_candidates"]),
             "--record_topk",
             "8",
             *OVERRIDES,
+            *(f"tree_head.{k}={v}" for k, v in tree.items()),
         ]
     )
     model = _solospec_model(model_dir, str(tmp_path / "adapter"))

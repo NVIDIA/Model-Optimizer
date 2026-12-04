@@ -252,12 +252,14 @@ own next token, which the next block starts from, its other rows carrying the ve
 distributions as in training. So the completion is the base model's own: its greedy decode at
 temperature 0, otherwise a sample of its distribution cut by `--top_k` and `--top_p`, the drafter's
 proposals cut alike and accepted by speculative sampling. The script loads the base and the adapter
-through the recipe that trained the adapter, so the draft pass routes and quantizes as in training:
+through the recipe that trained the adapter, so the draft pass routes and quantizes as in training.
+The shipped recipes' `tree_head` section makes it decode by trees (see
+[below](#tree-decoding-and-the-re-scorer-head)); `--tree_nodes 0` decodes chains:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 python solospec_tools/measure_acceptance.py --recipe <recipe> \
     --adapter <run dir or checkpoint> --model <base> --prompts <chats.jsonl> --output_dir <dir> \
-    --rank 0 --world_size 4 --max_new_tokens 1024
+    --rank 0 --world_size 4 --max_new_tokens 1024 --tree_nodes 0
 python solospec_tools/measure_acceptance.py --summarize <dir>
 ```
 
@@ -271,16 +273,18 @@ temperature above 0 the first token is drawn from the cut distribution too; the 
 of the generation config's EOS tokens; and the adapter runs in FP32, as trained, where the evaluator
 casts it to BF16.
 
-## Tree decoding
+## Tree decoding and the re-scorer head
 
-With `--tree_nodes N`, `measure_acceptance.py` decodes by trees with `tree_generate`
+A recipe's `tree_head` section makes `measure_acceptance.py` decode by trees with `tree_generate`
 (`modelopt/torch/speculative/tree_decoding.py`), which drives a block drafter and its verifier
 through a `TreeBackend`; `SoloSpecTreeBackend` is SoloSpec's. One draft pass gives each block row a
 marginal distribution; the tree's root is the pending token, and a node at depth j offers the top
-`--tree_candidates` candidates of row j + 1 as its children. A best-first builder pops the best
-path score until the tree has N nodes, root included. Stock scores renormalize each row's top
-`--tree_stock_candidates` log-probs, the same for every parent. Each root-to-leaf branch verifies
-as one window of a batch, so recurrent families verify as attention ones do.
+`candidates` candidates of row j + 1 as its children. A best-first builder pops the best path
+score until the tree has `n_nodes` nodes, root included. Stock scores renormalize each row's top
+`stock_candidates` log-probs, the same for every parent. Each root-to-leaf branch verifies as one
+window of a batch, so recurrent families verify as attention ones do. `--tree_nodes`,
+`--tree_candidates` and `--tree_stock_candidates` override these three fields; `--tree_nodes 0`,
+or a recipe without the section, decodes chains.
 
 Trees verify by sample-and-match: at every position the verifier commits its own sample, the argmax
 of its logits at the temperature, cut by top-k and top-p, plus Gumbel noise keyed by the chat's
@@ -291,16 +295,55 @@ verifier's numerics depend on the batch of branches, as any batch does, so two t
 at a near-tie sample, which MoE routing makes common; trees therefore compare best by replaying the
 same recorded steps.
 
-`--record_topk 64` records every step (`TreeStepRecorder`): each row's top drafter candidates and
-final hidden state, the tree, the verifier's sampled distribution at every node, and the committed
-tokens after the root; the first shard saves the model's input embeddings. A prompt may be a corpus
-record's templated `prompt_ids` instead of `messages`:
+A parallel drafter gives every parent the same children, ranked by marginals. The re-scorer head,
+`TreeHead` (`modelopt/torch/speculative/tree_head.py`), re-scores the drafter's own top candidates
+of each row conditioned on the parent: `S[j, s, c]`, the log-probability that the child of the
+parent in slot s (its rank in row j, or the root) is candidate c of row j + 1, from the
+candidates' and the parent's input embeddings and the drafter's log-probs and final hidden states.
+It is the SoloSpec authors' tree re-scorer head, without the inputs particular to their serving
+stack, of a few million parameters; at initialization it scores as the drafter does. A trained
+head names the kind of drafter (`TreeBackend.name`) whose steps it trained on, and a drafter of
+another kind refuses it; that it belongs to the drafter which recorded its steps is not checked.
+The section's other fields (`TreeHeadConfig` in `modelopt/torch/speculative/config.py`) set the
+head and its training: `train_tree_head.py --recipe <recipe>` takes them, recipe overrides
+included, for the flags it is not given, and trains for the recorded tree size and stock
+candidates. The shipped recipes set trees of 12 nodes over the top 20 candidates, stock trees of the
+top 6, and the head's defaults, as validated on NemotronH. Train the head on steps of the drafter's
+own training prompts, decoded at the sampling settings it will serve, then measure:
 
 ```bash
+# Record tree steps (one process per GPU); a prompt may be a corpus record's templated prompt_ids.
 CUDA_VISIBLE_DEVICES=0 python solospec_tools/measure_acceptance.py --recipe <recipe> \
     --adapter <adapter> --prompts <corpus prompts> --output_dir <records> --rank 0 --world_size 4 \
-    --temperature 1 --top_p 0.95 --max_new_tokens 2048 --tree_nodes 12 --record_topk 64
+    --temperature 1 --top_p 0.95 --max_new_tokens 2048 --record_topk 64
+# Train; the steps of a tenth of the prompts validate.
+python solospec_tools/train_tree_head.py --recipe <recipe> --data <records> --output_dir <head>
+# Decode other chats with stock trees, then with the head's.
+CUDA_VISIBLE_DEVICES=0 python solospec_tools/measure_acceptance.py ... \
+    [--tree_head <head>/tree_head.pt]
 ```
+
+`tools/launcher/examples/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/hf_solospec_tree_head.yaml`
+runs the whole pipeline with the ModelOpt launcher, in four single-node tasks: it trains the
+drafter with the NemotronH recipe, records tree steps on prompts of its corpus, trains the head and
+measures with it.
+
+A recorded step (`TreeStepRecorder`) holds each row's top drafter candidates and final hidden
+state, the tree, the verifier's sampled distribution at every node, and the committed tokens after
+the root; the first shard saves the input embeddings the head reads. Every node is a target: the
+verifier's probabilities of the node's candidate children and of the rest, weighted by the
+probability that sample-and-match reaches the node. `train_tree_head.py` minimizes that weighted
+cross-entropy with AdamW, warmup and cosine decay, averages the epochs from the second on, and
+keeps the average whose trees accept the most tokens on the validation prompts, by exact replay of
+their steps. It holds the data in device memory, hidden states included: about 65 KB per step at 11
+rows of a 2688-wide model.
+
+The implementation reproduces the reference's tree builder and replay (its trees, ties included),
+head, targets and loss, and training loop, as checked against its code and held-out data. It leaves
+out the additions of the reference's serving stack; its learning rate decays by steps, not wall
+time; it trains on the distribution sample-and-match draws from at the recorded settings, where the
+reference uses the verifier's raw distribution at temperature 1; and it validates on one split,
+where the reference splits validation in three (early stopping, selection, reporting).
 
 ## Model families
 
