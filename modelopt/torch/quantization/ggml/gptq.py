@@ -216,7 +216,7 @@ class GGMLGPTQHelper(GPTQHelper):
         """
         return self.local_hessian_scales and ggml_format.num_choices > 0 and self.n_samples > 0
 
-    def update_weights(self, block_size, perc_damp, weight=None, device=None):
+    def _update_weights(self, block_size, perc_damp, weight, device):
         """Run the GPTQ update, then pin the chosen payload to the weight quantizer.
 
         On a ``device`` other than the weight's, it returns once its results are on the weight's GPU.
@@ -226,7 +226,7 @@ class GGMLGPTQHelper(GPTQHelper):
         hook = _POST_UPDATE_HOOK.get()
         original = weight.detach().clone() if hook is not None else None
         hessian = self.hessian.detach() if hook is not None else None
-        super().update_weights(block_size, perc_damp, weight, device)
+        super()._update_weights(block_size, perc_damp, weight, device)
         if self._unrounded is not None:
             weight.data.copy_(self._unrounded.reshape(weight.shape))
         quantizer = self.weight_quantizer
