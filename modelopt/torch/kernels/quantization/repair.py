@@ -19,6 +19,7 @@
 
 import math
 from functools import cache
+from numbers import Integral
 
 import torch
 import triton
@@ -30,10 +31,117 @@ from modelopt.torch.quantization.ggml.iq2_s import iq2_s_grid
 from modelopt.torch.quantization.ggml.iq2_xs import iq2_xs_grid
 from modelopt.torch.quantization.ggml.iq2_xxs import iq2_xxs_grid
 
-__all__ = ["apply_block_scales", "decode_iq_levels"]
+__all__ = ["apply_block_scales", "decode_iq_levels", "masked_mse_sum"]
 
 # Codec registration alone does not establish a packed CUDA implementation.
 SUPPORTED_FORMATS = frozenset(("iq1_s", "iq1_m", "iq2_xxs", "iq2_xs", "iq2_s"))
+
+
+@triton.jit
+def _mse(P, T, MASK, SUM, N, FEATURES: tl.constexpr, MASKED: tl.constexpr):
+    index = tl.program_id(0).to(tl.int64) * 1024 + tl.arange(0, 1024)
+    active = index < N
+    if MASKED:
+        active &= tl.load(MASK + index // FEATURES, index < N, 0)
+    difference = tl.load(P + index, active, 0).to(tl.float32) - tl.load(T + index, active, 0).to(
+        tl.float32
+    )
+    tl.store(SUM + tl.program_id(0), tl.sum(difference * difference, 0))
+
+
+@triton.jit
+def _mse_backward(
+    P,
+    T,
+    MASK,
+    G,
+    DP,
+    DT,
+    N,
+    FEATURES: tl.constexpr,
+    MASKED: tl.constexpr,
+    NEED_DP: tl.constexpr,
+    NEED_DT: tl.constexpr,
+):
+    index = tl.program_id(0).to(tl.int64) * 1024 + tl.arange(0, 1024)
+    active = index < N
+    if MASKED:
+        active &= tl.load(MASK + index // FEATURES, index < N, 0)
+    difference = tl.load(P + index, active, 0).to(tl.float32) - tl.load(T + index, active, 0).to(
+        tl.float32
+    )
+    value = tl.where(active, difference * (2 * tl.load(G).to(tl.float32)), 0.0)
+    if NEED_DP:
+        tl.store(DP + index, value, index < N)
+    if NEED_DT:
+        tl.store(DT + index, -value, index < N)
+
+
+class _MaskedMSE(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, prediction, target, mask, features):
+        prediction, target = prediction.contiguous(), target.contiguous()
+        mask = None if mask is None else mask.contiguous()
+        partial = torch.empty(
+            triton.cdiv(prediction.numel(), 1024), device=prediction.device, dtype=torch.float32
+        )
+        if partial.numel():
+            with torch.cuda.device(prediction.device):
+                _mse[(partial.numel(),)](
+                    prediction,
+                    target,
+                    mask,
+                    partial,
+                    prediction.numel(),
+                    features,
+                    mask is not None,
+                    enable_fp_fusion=False,
+                )
+        ctx.save_for_backward(prediction, target, mask)
+        ctx.features = features
+        return partial.sum()
+
+    @staticmethod
+    def backward(ctx, gradient):
+        prediction, target, mask = ctx.saved_tensors
+        dp = torch.empty_like(prediction) if ctx.needs_input_grad[0] else None
+        dt = torch.empty_like(target) if ctx.needs_input_grad[1] else None
+        if prediction.numel():
+            with torch.cuda.device(prediction.device):
+                _mse_backward[(triton.cdiv(prediction.numel(), 1024),)](
+                    prediction,
+                    target,
+                    mask,
+                    gradient,
+                    dp,
+                    dt,
+                    prediction.numel(),
+                    ctx.features,
+                    mask is not None,
+                    dp is not None,
+                    dt is not None,
+                    enable_fp_fusion=False,
+                )
+        return dp, dt, None, None
+
+
+def masked_mse_sum(prediction, target, mask=None, features=1):
+    """Sum valid squared errors while saving only the original narrow activations."""
+    if (
+        not prediction.is_cuda
+        or target.device != prediction.device
+        or target.shape != prediction.shape
+        or (mask is not None and mask.device != prediction.device)
+    ):
+        raise ValueError(
+            "Masked MSE requires matching prediction, target and mask on one CUDA device."
+        )
+    if not isinstance(features, Integral) or features <= 0:
+        raise ValueError("Masked MSE features must be a positive integer.")
+    features = int(features)
+    if mask is not None and mask.numel() < triton.cdiv(prediction.numel(), features):
+        raise ValueError("Masked MSE mask must cover every flattened feature group.")
+    return _MaskedMSE.apply(prediction, target, mask, features)
 
 
 @triton.jit
@@ -182,26 +290,29 @@ def decode_iq_levels(packed, format_name, shape):
     return output
 
 
+def _scale_levels(levels, scales, output):
+    group, remainder = divmod(levels.numel(), scales.numel())
+    if remainder or group < 1 or group & (group - 1):
+        raise ValueError("Scale groups must evenly partition immutable levels in powers of two.")
+    with torch.cuda.device(levels.device):
+        _apply[(triton.cdiv(levels.numel(), 1024),)](
+            levels,
+            scales,
+            output,
+            levels.numel(),
+            group,
+            1024,
+            enable_fp_fusion=False,
+        )
+    return group
+
+
 class _BlockScales(torch.autograd.Function):
     @staticmethod
     def forward(ctx, levels, scales, dtype):
         levels, scales = levels.contiguous(), scales.contiguous()
-        group, remainder = divmod(levels.numel(), scales.numel())
-        if remainder or group < 1 or group & (group - 1):
-            raise ValueError(
-                "Scale groups must evenly partition immutable levels in powers of two."
-            )
         output = torch.empty(levels.shape, device=levels.device, dtype=dtype)
-        with torch.cuda.device(levels.device):
-            _apply[(triton.cdiv(levels.numel(), 1024),)](
-                levels,
-                scales,
-                output,
-                levels.numel(),
-                group,
-                1024,
-                enable_fp_fusion=False,
-            )
+        group = _scale_levels(levels, scales, output)
         ctx.save_for_backward(levels)
         ctx.scale_shape, ctx.scale_dtype, ctx.group = scales.shape, scales.dtype, group
         return output
@@ -224,14 +335,26 @@ class _BlockScales(torch.autograd.Function):
         return None, result, None
 
 
-def apply_block_scales(levels, scales, dtype):
+def apply_block_scales(levels, scales, dtype, out=None):
     """Decode projected weights without materializing a full FP32 level tensor.
 
     Autograd retains integer levels and reduces scale gradients directly. Native
     code selection and scale-field projection remain owned by the format adapter.
+    Without autograd, ``out`` receives the weights in place, e.g. one bank chunk.
     """
     if not levels.is_cuda or levels.device != scales.device:
         raise ValueError("Integer levels and block scales must share a CUDA device.")
     if scales.dtype != torch.float32 or not scales.numel():
         raise ValueError("Block scales must be a nonempty FP32 tensor.")
-    return _BlockScales.apply(levels, scales, dtype)
+    if out is None:
+        return _BlockScales.apply(levels, scales, dtype)
+    if (
+        (torch.is_grad_enabled() and scales.requires_grad)
+        or out.shape != levels.shape
+        or out.dtype != dtype
+        or out.device != levels.device
+        or not out.is_contiguous()
+    ):
+        raise ValueError("In-place block scaling needs a matching contiguous output, no autograd.")
+    _scale_levels(levels.contiguous(), scales.contiguous(), out)
+    return out

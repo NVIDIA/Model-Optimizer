@@ -13,6 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
+from functools import cache
+
 import torch
 
 from modelopt.torch.quantization.nn import TensorQuantizer
@@ -54,3 +57,18 @@ def assert_nvfp4_static_amaxes_fp32(amax_dtypes, model_dtype, label):
         f"{label}: expected all NVFP4 static amaxes to be fp32 for model dtype {model_dtype}, "
         f"got {amax_dtypes}"
     )
+
+
+def inference_warmed_iq_grid(monkeypatch, name, device):
+    """Seed an isolated codec grid in inference mode before the first native metadata lookup."""
+    # Native metadata is optional; callers first admit the Triton dependency.
+    from modelopt.torch.kernels.quantization import repair
+
+    family = "iq1_s" if name == "iq1_m" else name
+    codec = importlib.import_module(f"modelopt.torch.quantization.ggml.{family}")
+    monkeypatch.setattr(codec, "_GRID_CACHE", {})
+    monkeypatch.setattr(repair, "_iq_metadata", cache(repair._iq_metadata.__wrapped__))
+    with torch.inference_mode():
+        grid = getattr(codec, f"{family}_grid")(device)
+    assert torch.is_inference(grid)
+    return grid
