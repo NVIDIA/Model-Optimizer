@@ -367,7 +367,11 @@ def _agree_on_error(error, synchronize_error):
 
 
 class IQRepairPolicy:
-    """Internal IQ adapter for one Bypass run; the runner owns the units until close."""
+    """Internal IQ adapter for one Bypass run; the runner owns the units until close.
+
+    Policies over units that share frozen modules must be closed together: the first
+    :meth:`close` restores the shared modules' caller state.
+    """
 
     def __init__(self):
         """Initialize an inactive, model-independent repair policy."""
@@ -477,6 +481,8 @@ class IQRepairPolicy:
 
         If that rollback also fails, :meth:`recover` must run before the units are reused.
         """
+        if self._pending_rollback is not None:
+            raise RuntimeError("Recover the failed IQ finalization before finalizing again")
         access = (lambda **kwargs: nullcontext()) if weight_access is None else weight_access
         states = {binding: state for binding, state, _, _ in self.adapters}
         originals = {
@@ -546,6 +552,7 @@ class IQRepairPolicy:
             self._restore_publication(weight_access, synchronize_error)
         self.close()
 
+    @torch.no_grad()
     def _restore_publication(self, access, synchronize_error):
         assert self._pending_rollback is not None
         backups, originals = self._pending_rollback

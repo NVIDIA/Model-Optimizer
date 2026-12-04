@@ -668,8 +668,17 @@ def test_iq_finalization_failure_rolls_back_and_can_retry(monkeypatch, failure, 
                 recovery_attempts += 1
                 if recovery_attempts <= 2:
                     raise RuntimeError("recovery entry failed")
-            else:
-                publications += 1
+                # Like the HF TP owner, expose a fresh trainable leaf sharing the storage.
+                weights = [layer.weight for layer in model[:2]]
+                for layer, weight in zip(model[:2], weights):
+                    layer.weight = nn.Parameter(weight.data)
+                try:
+                    yield
+                finally:
+                    for layer, weight in zip(model[:2], weights):
+                        layer.weight = weight
+                return
+            publications += 1
         yield
 
     try:
@@ -696,6 +705,8 @@ def test_iq_finalization_failure_rolls_back_and_can_retry(monkeypatch, failure, 
             assert any(not torch.equal(model[i].weight, before[f"{i}.weight"]) for i in range(2))
             with pytest.raises(RuntimeError, match="Recover"):
                 policy.close()
+            with pytest.raises(RuntimeError, match="Recover"):
+                policy.finalize_(weight_access=access)
             with pytest.raises(RuntimeError, match="recovery entry failed"):
                 policy.recover(access)
             assert recovery_attempts == 2
