@@ -100,7 +100,7 @@ def main():
 
     lm_head = load_lm_head_weight(args.model, args.lm_head_key).to(device, torch.float32)
     router = HierarchicalRouter(
-        torch.load(args.token_ordering), args.num_clusters, lm_head.shape[1]
+        torch.load(args.token_ordering, weights_only=True), args.num_clusters, lm_head.shape[1]
     )
     router.to(device)
     router.init_from_lm_head(lm_head)
