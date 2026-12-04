@@ -40,9 +40,8 @@ import modelopt.torch.quantization as mtq
 from modelopt.torch.distill._bypass_capture import BypassUnit
 from modelopt.torch.distill._bypass_optimizer import Lion
 from modelopt.torch.distill.plugins.transformers import TransformersBypassAdapter
-from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.ggml.common import pinned_packed_weight
-from modelopt.torch.quantization.nn import QuantModuleRegistry, TensorQuantizer
+from modelopt.torch.quantization.nn import QuantModuleRegistry
 
 
 @pytest.fixture(autouse=True)
@@ -54,154 +53,25 @@ def _restore_quant_module_registry():
         QuantModuleRegistry.unregister(module_type)
 
 
-def test_teacher_replay_caches_model_scans_without_changing_targets():
-    class Teacher(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.config = SimpleNamespace(model_type="qwen3_next", rope_parameters={})
-            self.mlp = torch.nn.Linear(1, 4)
-            self.lm_head = torch.nn.Linear(4, 7)
-            self.scans = 0
-            self.batches = []
-
-        def named_modules(self, *args, **kwargs):
-            self.scans += 1
-            return super().named_modules(*args, **kwargs)
-
-        def get_output_embeddings(self):
-            return self.lm_head
-
-        def forward(self, input_ids, **kwargs):
-            self.batches.append(tuple(input_ids.shape))
-            return self.lm_head(self.mlp(input_ids.float().unsqueeze(-1)))
-
-    teacher = Teacher()
-    student = copy.deepcopy(teacher)
-    adapter = TransformersBypassAdapter()
-    adapter.student = student
-    batch = {
-        "input_ids": torch.tensor([[1, 2, 3, 4]]),
-        "_packed_seq_ids": torch.tensor([[1, 1, 2, 2]]),
-    }
-    adapter.validate_batch(batch, mtd.BypassConfig(sequence_length=4))
-    units = [BypassUnit("mlp", "mlp", "mlp")]
-    targets = []
-    for _ in range(2):
-        current = []
-        adapter.teacher_microbatch(
-            teacher, units, batch, lambda _unit, record: current.append(record.target)
-        )
-        targets.append(torch.cat(current))
-        if len(targets) == 1:
-            scans = teacher.scans, student.scans
-    torch.testing.assert_close(targets[0], targets[1], rtol=0, atol=0)
-    assert (teacher.scans, student.scans) == scans
-    mtq.quantize(
-        student,
-        {
-            "quant_cfg": [
-                {"quantizer_name": "*", "enable": False},
-                {"quantizer_name": "mlp.input_quantizer", "cfg": {"num_bits": 8}},
-            ],
-            "algorithm": "max",
-        },
-        lambda model: model(input_ids=batch["input_ids"]),
-    )
-    adapter._facts(student)
-    scans = teacher.scans, student.scans
-    for enabled in (True, False, True):
-        if enabled:
-            student.mlp.input_quantizer.enable()
-        else:
-            student.mlp.input_quantizer.disable()
-        teacher.batches.clear()
-        current = []
-        adapter.teacher_microbatch(
-            teacher, units, batch, lambda _unit, record: current.append(record.target)
-        )
-        assert teacher.batches == ([(1, 2), (1, 2)] if enabled else [(2, 2)])
-        torch.testing.assert_close(torch.cat(current), targets[0], rtol=0, atol=0)
-        assert (teacher.scans, student.scans) == scans
-    student.mlp.input_quantizer.disable()
-    for validity in ({}, {"valid_mask": torch.ones_like(batch["input_ids"], dtype=torch.bool)}):
-        ambiguous = {
-            **batch,
-            **validity,
-            "attention_mask": torch.tensor([[0.0, 0.0, 0.0, float("-inf")]]),
-        }
-        teacher.batches.clear()
-        with pytest.raises(ValueError, match="2D attention mask"):
-            adapter.teacher_microbatch(teacher, units, ambiguous, lambda *_: None)
-        assert not teacher.batches
-    for name in (
-        "q_bmm_quantizer",
-        "k_bmm_quantizer",
-        "v_bmm_quantizer",
-        "p_bmm_quantizer",
-        "future_activation",
-    ):
-        student.mlp.add_module(
-            name, TensorQuantizer(QuantizerAttributeConfig(type="dynamic", enable=False))
-        )
-    adapter._facts(student)
-    scans = teacher.scans, student.scans
-    for name in (
-        "q_bmm_quantizer",
-        "k_bmm_quantizer",
-        "v_bmm_quantizer",
-        "p_bmm_quantizer",
-        "future_activation",
-    ):
-        quantizer = getattr(student.mlp, name)
-        quantizer.enable()
-        teacher.batches.clear()
-        current = []
-        adapter.teacher_microbatch(
-            teacher, units, batch, lambda _unit, record: current.append(record.target)
-        )
-        assert teacher.batches == [(1, 2), (1, 2)], name
-        torch.testing.assert_close(torch.cat(current), targets[0], rtol=0, atol=0)
-        assert (teacher.scans, student.scans) == scans
-        quantizer.disable()
-    old_mlp = student.mlp
-    student.mlp = copy.deepcopy(old_mlp)
-    student.mlp.input_quantizer.enable()
-    teacher.batches.clear()
-    adapter.teacher_microbatch(teacher, units, batch, lambda *_: None)
-    assert teacher.batches == [(1, 2), (1, 2)]
-    student.mlp.input_quantizer.disable()
-    teacher.lm_head = torch.nn.Linear(4, 9)
-    widths = []
-    handle = teacher.lm_head.register_forward_hook(
-        lambda _m, _a, output: widths.append(output.shape[-1])
-    )
-    try:
-        adapter.teacher_microbatch(teacher, units, batch, lambda *_: None)
-    finally:
-        handle.remove()
-    assert widths and set(widths) == {1}
-    packed_4d = {
-        **batch,
-        "attention_mask": torch.ones(1, 1, 4, 4, dtype=torch.bool).tril_(),
-    }
-    for item in (
-        packed_4d,
-        {**packed_4d, "position_ids": torch.arange(4).expand(3, 1, -1)},
-    ):
-        adapter.validate_batch(item, mtd.BypassConfig(sequence_length=4))
-        current = []
-        for microbatch in adapter.microbatches(item, 1):
-            adapter.teacher_microbatch(
-                teacher, units, microbatch, lambda _unit, record: current.append(record.target)
-            )
-        torch.testing.assert_close(torch.cat(current), targets[0], rtol=0, atol=0)
-
-
 @pytest.mark.parametrize(
     ("family", "path"),
-    [("deepseek_v4", "model.layers"), ("nemotron_h_omni", "language_model.model.layers")],
+    [
+        ("llama", "model.layers"),
+        ("qwen3", "model.layers"),
+        ("qwen3_moe", "model.layers"),
+        ("qwen3_next", "model.layers"),
+        ("qwen3_vl_moe", "model.language_model.layers"),
+        ("qwen3_5_moe", "model.language_model.layers"),
+        ("deepseek_v3", "model.layers"),
+        ("deepseek_v32", "model.layers"),
+        ("deepseek_v4", "model.layers"),
+        ("kimi_k25", "model.language_model.layers"),
+        ("minimax_m3_vl", "model.language_model.layers"),
+        ("nemotron_h", "model.layers"),
+        ("nemotron_h_omni", "language_model.model.layers"),
+    ],
 )
-def test_declared_decoder_paths_resolve_native_models(family, path):
+def test_get_decoder_resolves_native_decoder_layers(family, path):
 
     model = build_model(cases([family])[0], "meta")
     decoder = TransformersBypassAdapter()._decoder_layers(model)

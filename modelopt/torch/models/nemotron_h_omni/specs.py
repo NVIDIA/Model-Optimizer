@@ -37,7 +37,6 @@ __all__: list[str] = []
 register(
     ModelSpec(
         bypass_spec=BypassSpec(
-            decoder_paths=("language_model.model.layers", "model.layers", "layers"),
             adapter_path="modelopt.torch.models.nemotron_h.bypass.NemotronHBypassAdapter",
             batch_packed_documents=False,
         ),

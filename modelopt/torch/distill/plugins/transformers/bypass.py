@@ -18,7 +18,7 @@
 import importlib
 import inspect
 import weakref
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from importlib.metadata import PackageNotFoundError, version
 
 import torch
@@ -35,7 +35,6 @@ from ..._bypass_capture import (
     has_iq_weights,
     validate_unit_ownership,
 )
-from .output_head import bypass_head_context
 from .packing import batch_documents, document_batches
 
 __all__ = ["TransformersBypassAdapter"]
@@ -73,16 +72,13 @@ def _dynamic_rope_prefixes(module):
     )
 
 
-def _reset_dynamic_rope(references):
+def _reset_dynamic_rope(modules):
     """Start each independent teacher forward from HF's initial dynamic-RoPE cache.
 
     HF grows dynamic frequencies past the cached length but keeps them for shorter
     sequences above the original limit, which would make targets depend on replay order.
     """
-    for reference in references:
-        module = reference()
-        if module is None:
-            continue
+    for module in modules:
         for prefix in _dynamic_rope_prefixes(module):
             original = getattr(module, f"{prefix}original_inv_freq", None)
             limit = getattr(module, "original_max_seq_len", None)
@@ -93,27 +89,17 @@ def _reset_dynamic_rope(references):
             setattr(module, f"{prefix}max_seq_len_cached", limit)
 
 
-@dataclass(frozen=True)
-class _ReplayFacts:
-    spec: BypassSpec
-    modules: tuple[weakref.ReferenceType[nn.Module], ...]
-    child_slots: tuple[tuple[tuple[str, int], ...], ...]
-    head_ref: weakref.ReferenceType[nn.Module] | None
-    head_paths: tuple[str, ...]
-    dynamic_rope: tuple[weakref.ReferenceType[nn.Module], ...] = ()
-
-    def matches_topology(self):
-        for ref, slots in zip(self.modules, self.child_slots):
-            module = ref()
-            if module is None or len(module._modules) != len(slots):
-                return False
-            if slots and any(id(module._modules.get(name)) != identity for name, identity in slots):
-                return False
+def _accepts_logits_to_keep(model):
+    parameters = inspect.signature(model.forward).parameters
+    if "logits_to_keep" in parameters:
         return True
-
-    @property
-    def head(self):
-        return None if self.head_ref is None else self.head_ref()
+    # Multimodal wrappers forward extra keyword arguments to their text task.
+    inner = getattr(model, "language_model", None)
+    return (
+        isinstance(inner, nn.Module)
+        and any(p.kind is p.VAR_KEYWORD for p in parameters.values())
+        and _accepts_logits_to_keep(inner)
+    )
 
 
 class TransformersBypassAdapter(ModuleBypassAdapter):
@@ -124,41 +110,6 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
         _require_transformers()
         self.student = None
         self._providers = weakref.WeakKeyDictionary()
-        self._model_facts = weakref.WeakKeyDictionary()
-
-    def _facts(self, model):
-        if model is None:
-            return _ReplayFacts(BypassSpec(), (), (), None, ())
-        task = getattr(model, "thinker", model)
-        getter = getattr(task, "get_output_embeddings", None)
-        try:
-            head = getter() if callable(getter) else None
-        except NotImplementedError:
-            head = None
-        facts = self._model_facts.get(model)
-        if facts is None or facts.head is not head or not facts.matches_topology():
-            modules = tuple(model.named_modules())
-            facts = _ReplayFacts(
-                _model_spec(model),
-                tuple(weakref.ref(child) for _, child in modules),
-                tuple(
-                    tuple((name, id(child)) for name, child in owner._modules.items())
-                    for _, owner in modules
-                ),
-                None if head is None else weakref.ref(head),
-                # named_modules() reports only the first alias; selection must see every path.
-                tuple(
-                    dict.fromkeys(
-                        ".".join(filter(None, (owner_name, name)))
-                        for owner_name, owner in modules
-                        for name, child in owner._modules.items()
-                        if head is not None and child is head
-                    )
-                ),
-                tuple(weakref.ref(child) for _, child in modules if _dynamic_rope_prefixes(child)),
-            )
-            self._model_facts[model] = facts
-        return facts
 
     def _provider(self, model):
         spec = _model_spec(model)
@@ -169,56 +120,19 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
             self._providers[model] = getattr(importlib.import_module(module), attribute)()
         return self._providers[model]
 
+    def _decoder(self, model):
+        """Follow HF ``get_decoder()`` to the text decoder that owns the layer container."""
+        decoder = model
+        while not isinstance(getattr(decoder, "layers", None), (nn.ModuleList, nn.ModuleDict)):
+            getter = getattr(decoder, "get_decoder", None)
+            inner = getter() if callable(getter) else None
+            if not isinstance(inner, nn.Module) or inner is decoder:
+                raise ValueError("No text decoder found; select exact Bypass modules")
+            decoder = inner
+        return decoder
+
     def _decoder_layers(self, model):
-        provider = self._provider(model)
-        if provider is not None and hasattr(provider, "decoder_layers"):
-            return provider.decoder_layers(model)
-        spec = _model_spec(model)
-        for path in spec.decoder_paths:
-            try:
-                layers = model.get_submodule(path)
-            except AttributeError:
-                continue
-            if isinstance(layers, (nn.ModuleList, nn.ModuleDict)):
-                return layers
-        if spec.decoder_paths:
-            raise ValueError("No text decoder matches this model's BypassSpec.decoder_paths")
-        # Unknown ordinary models use public decoder roots and conservative document isolation.
-        queue, seen = [model], set()
-        getter = getattr(model, "get_decoder", None)
-        if callable(getter):
-            try:
-                decoder = getter()
-                if isinstance(decoder, nn.Module):
-                    queue.insert(0, decoder)
-            except (AttributeError, NotImplementedError):
-                pass
-        while queue:
-            root = queue.pop(0)
-            if id(root) in seen:
-                continue
-            seen.add(id(root))
-            for name in ("layers", "h", "block"):
-                layers = getattr(root, name, None)
-                if isinstance(layers, (nn.ModuleList, nn.ModuleDict)):
-                    return layers
-            queue.extend(
-                child
-                for name in (
-                    "thinker",
-                    "language_model",
-                    "text_model",
-                    "decoder",
-                    "model",
-                    "backbone",
-                    "transformer",
-                )
-                if isinstance(child := getattr(root, name, None), nn.Module)
-                and id(child) not in seen
-            )
-        raise ValueError(
-            "No text decoder found; provide exact modules or a ModelSpec Bypass adapter"
-        )
+        return self._decoder(model).layers
 
     def _layers(self, model):
         layers = self._decoder_layers(model)
@@ -324,8 +238,6 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
 
     def resolve_units(self, student, teacher, config):
         """Select dense/MoE owners and map their exact logical positions to the teacher."""
-        for model in (student, teacher):
-            self._model_facts.pop(model, None)
         self.student = student
         layers, paths = self._selected_paths(student, config)
         targets = {}
@@ -389,13 +301,6 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
         rest = {k: v for k, v in batch.items() if k != "position_ids"}
         for index, microbatch in enumerate(super().microbatches(rest, size)):
             yield {**microbatch, "position_ids": positions[:, index * size : (index + 1) * size]}
-
-    def replay(self, module, record):
-        """Replay the actual selected module with model-owned side state if needed."""
-        provider = self._provider(self.student)
-        return (
-            super().replay(module, record) if provider is None else provider.replay(module, record)
-        )
 
     def capture(self, unit, args, kwargs, output, batch):
         """Align token masks for a native expert container that flattens token axes."""
@@ -539,15 +444,12 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
                 )
         return result
 
-    def _batch_documents(self, model, spec=None, modules=None):
-        spec = _model_spec(model) if spec is None else spec
-        if not spec.batch_packed_documents:
+    def _batch_documents(self, model):
+        if model is None or not _model_spec(model).batch_packed_documents:
             return False
         # Unknown activation transforms or dynamic position scaling may couple rows.
-        # PTQ converts modules in place; inspect live quantizer state on the cached owners.
-        owners = tuple(
-            model.modules() if modules is None else (reference() for reference in modules)
-        )
+        # PTQ converts modules in place; inspect live quantizer state on every owner.
+        owners = tuple(model.modules())
         quantizers = {
             id(module): module for module in owners if isinstance(module, TensorQuantizer)
         }
@@ -559,7 +461,6 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
                     for container in module.iter_weight_quantizers_for_calibration()
                     for quantizer in container.modules()
                 )
-                # In-place PTQ can add quantizers after the owner scan was cached.
                 quantizers.update(
                     (id(child), child)
                     for child in module.modules()
@@ -605,28 +506,32 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
             else:
                 delattr(teacher, name)
 
+    def _logits_to_keep(self, teacher, units):
+        """Skip unused vocabulary logits unless a selected boundary observes the task head."""
+        try:
+            inside = {id(module) for module in self._decoder(teacher).modules()}
+        except ValueError:
+            return {}
+        if not _accepts_logits_to_keep(getattr(teacher, "thinker", teacher)) or any(
+            id(teacher.get_submodule(unit.teacher_path)) not in inside for unit in units
+        ):
+            return {}
+        return {"logits_to_keep": 1}
+
     def teacher_microbatch(self, teacher, units, batch, consume):
         """Preserve independent document recurrence and stream each native boundary."""
         batch = self._batch_with_validity(batch)
         self._validate_text_batch(batch)
-        facts = self._facts(teacher)
-        spec = facts.spec
-        documents = document_batches(batch) if spec.isolated_documents else [batch]
-        if (
-            isinstance(batch.get("input_ids"), torch.Tensor)
-            and spec.isolated_documents
-            and self._batch_documents(teacher, spec, facts.modules)
+        documents = document_batches(batch)
+        if isinstance(batch.get("input_ids"), torch.Tensor) and all(
+            self._batch_documents(model) for model in (teacher, self.student)
         ):
-            student_facts = self._facts(self.student)
-            if self._batch_documents(self.student, student_facts.spec, student_facts.modules):
-                documents = batch_documents(documents, batch["input_ids"].numel())
-        with bypass_head_context(teacher, units, facts.head, head_paths=facts.head_paths):
-            for document in documents:
-                _reset_dynamic_rope(facts.dynamic_rope)
-                prepared = self.prepare_batch(teacher, document)
-                # Validity metadata belongs to the capture, not the model's forward kwargs.
-                raw = {
-                    **prepared,
-                    "valid_mask": _valid_token_mask(document),
-                }
-                super().teacher_microbatch(teacher, units, raw, consume)
+            documents = batch_documents(documents, batch["input_ids"].numel())
+        rope = [module for module in teacher.modules() if _dynamic_rope_prefixes(module)]
+        logits = self._logits_to_keep(teacher, units)
+        for document in documents:
+            _reset_dynamic_rope(rope)
+            prepared = self.prepare_batch(teacher, document)
+            # Validity metadata belongs to the capture, not the model's forward kwargs.
+            raw = {**prepared, **logits, "valid_mask": _valid_token_mask(document)}
+            super().teacher_microbatch(teacher, units, raw, consume)

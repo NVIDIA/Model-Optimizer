@@ -17,7 +17,6 @@
 
 import copy
 import math
-import weakref
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -34,7 +33,6 @@ from modelopt.torch.distill._bypass_capture import (
 )
 from modelopt.torch.distill._bypass_optimizer import Lion, learning_rate
 from modelopt.torch.distill.plugins.transformers.bypass import TransformersBypassAdapter
-from modelopt.torch.distill.plugins.transformers.output_head import bypass_head_context
 from modelopt.torch.distill.plugins.transformers.packing import document_batches
 from modelopt.torch.quantization.nn import TensorQuantizer
 
@@ -359,19 +357,34 @@ def test_thinker_without_a_use_cache_argument_keeps_outer_hooks(accelerate_hook)
         assert model.forward is wrapper and model._old_forward is wrapped
 
 
-def test_selected_output_head_alias_keeps_native_logits():
-    model = torch.nn.Module()
-    model.lm_head = torch.nn.Linear(2, 3)
+def test_teacher_logits_are_kept_only_for_a_selected_head():
+    transformers = pytest.importorskip("transformers")
+    config = transformers.LlamaConfig(
+        vocab_size=32,
+        hidden_size=8,
+        intermediate_size=16,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+    )
+    model = transformers.LlamaForCausalLM(config).eval()
     model.output_projection = model.lm_head
-    model.get_output_embeddings = lambda: model.lm_head
-    adapter = object.__new__(TransformersBypassAdapter)
-    adapter._model_facts = weakref.WeakKeyDictionary()
-    facts = adapter._facts(model)
-    hidden = torch.ones(1, 2)
-    for paths in (facts.head_paths, None):
-        unit = BypassUnit("head", "output_projection", "output_projection")
-        with bypass_head_context(model, [unit], facts.head, head_paths=paths):
-            assert model.output_projection(hidden).shape[-1] == 3
+    widths = []
+    model.lm_head.register_forward_hook(lambda _m, _a, output: widths.append(output.shape[1]))
+    adapter = TransformersBypassAdapter()
+    batch = {"input_ids": torch.tensor([[1, 2, 3, 4]])}
+    targets = {}
+    for path in ("model.layers.0.mlp", "output_projection", "lm_head"):
+        widths.clear()
+        records = []
+        unit = BypassUnit(path, path, path)
+        adapter.teacher_microbatch(model, [unit], batch, lambda _u, r: records.append(r.target))
+        targets[path] = records[0]
+        assert widths == [1 if path.endswith("mlp") else 4]
+    with torch.no_grad():
+        expected = model(**batch, use_cache=False).logits
+    torch.testing.assert_close(targets["lm_head"], expected, rtol=0, atol=0)
+    torch.testing.assert_close(targets["output_projection"], expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("axes", [(), (3,)])

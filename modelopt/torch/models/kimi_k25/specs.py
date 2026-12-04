@@ -35,12 +35,6 @@ __all__: list[str] = []
 register(
     ModelSpec(
         bypass_spec=BypassSpec(
-            decoder_paths=(
-                "model.language_model.layers",
-                "language_model.layers",
-                "model.layers",
-                "layers",
-            ),
             batch_packed_documents=True,
         ),
         model_type="kimi_k25",

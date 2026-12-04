@@ -40,7 +40,6 @@ register(
     ModelSpec(
         bypass_spec=BypassSpec(
             adapter_path="modelopt.torch.models.nemotron_h.bypass.NemotronHBypassAdapter",
-            decoder_paths=("backbone.layers", "model.layers", "layers"),
             batch_packed_documents=True,
         ),
         model_type="nemotron_h",

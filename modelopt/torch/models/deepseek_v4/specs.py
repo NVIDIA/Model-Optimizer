@@ -27,7 +27,6 @@ __all__: list[str] = []
 register(
     ModelSpec(
         bypass_spec=BypassSpec(
-            decoder_paths=("model.layers", "layers"),
             batch_packed_documents=False,
         ),
         model_type="deepseek_v4",
