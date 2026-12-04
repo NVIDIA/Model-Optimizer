@@ -107,3 +107,10 @@ dflash:
     # backbone top-k candidates per position it re-ranks.
     selector_rank: 256
     selector_top_k: 16
+
+# Read by solospec_tools/measure_acceptance.py and train_tree_head.py, not by training: see "Tree
+# decoding (PyTorch reference)" in examples/speculative_decoding/doc/dflash.md.
+tree_head:
+  n_nodes: 12
+  candidates: 20
+  stock_candidates: 6
