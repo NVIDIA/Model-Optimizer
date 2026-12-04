@@ -1,0 +1,101 @@
+# SoloSpec drafter of Nemotron-3.5-Lightning-30B-A3B and its tree re-scorer head.
+#
+# 4-step pipeline, one node each:
+#   task_0: train the drafter, a LoRA adapter, with the model's SoloSpec recipe
+#   task_1: record tree steps on prompts of the training corpus
+#   task_2: train the tree head on them
+#   task_3: measure the acceptance length with the head on held-out prompts
+#
+# The recipe's tree_head section gives the trees (12 nodes over the top 20 candidates) and the
+# head's settings; tasks 1 and 3 decode at temperature 1, top-p 0.95, the sampling the head serves.
+#
+# Build the base and the corpus first with the SoloSpec tools in
+# examples/speculative_decoding/solospec_tools: dequantize_base.py makes the base from the NVFP4 and
+# BF16 releases, and generate_corpus.py the corpus of its greedy completions (see "Preparing the
+# base and the corpus" in examples/speculative_decoding/doc/solospec.md).
+#
+# Usage:
+#   uv run launch.py --yaml examples/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/hf_solospec_tree_head.yaml --yes
+
+job_name: Nemotron-3.5-Lightning_SoloSpec_tree_head
+pipeline:
+  global_vars:
+    # The dequantized base (dequantize_base.py).
+    hf_model: /scratchspace/nemotron-3.5-lightning-base
+    # The corpus directory (generate_corpus.py).
+    hf_data: /scratchspace/nemotron-3.5-lightning-corpus
+    output_dir: /scratchspace/solospec
+
+  # Step 1: train the drafter; a relaunch resumes from its newest checkpoint.
+  task_0:
+    script: common/specdec/solospec_training.sh
+    args:
+      - --config modules/Model-Optimizer/modelopt_recipes/models/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/speculative_decoding/solospec.yaml
+      - model.model_name_or_path=<<global_vars.hf_model>>
+      - data.data_path=<<global_vars.hf_data>>
+      - training.output_dir=<<global_vars.output_dir>>/adapter
+      # The recipe's 64 sequences per update: 8 GPUs x 1 sequence x 8.
+      - training.gradient_accumulation_steps=8
+    slurm_config:
+      _factory_: "slurm_factory"
+      nodes: 1
+      ntasks_per_node: 1
+      gpus_per_node: 8
+
+  # Step 2: record tree steps, one process per GPU.
+  task_1:
+    script: common/specdec/tree_decoding.sh
+    args:
+      - measure
+      - --recipe modules/Model-Optimizer/modelopt_recipes/models/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/speculative_decoding/solospec.yaml
+      - --model <<global_vars.hf_model>>
+      - --adapter <<global_vars.output_dir>>/adapter
+      # A few thousand records of the corpus, such as the first lines of a shard; each record's
+      # templated prompt_ids is a prompt.
+      - --prompts <<global_vars.output_dir>>/head_prompts.jsonl
+      - --output_dir <<global_vars.output_dir>>/tree_steps
+      - --temperature 1
+      - --top_p 0.95
+      - --max_new_tokens 2048
+      - --record_topk 64
+    slurm_config:
+      _factory_: "slurm_factory"
+      nodes: 1
+      ntasks_per_node: 1
+      gpus_per_node: 8
+
+  # Step 3: train the head with the recipe's tree_head settings.
+  task_2:
+    script: common/specdec/tree_decoding.sh
+    args:
+      - train_head
+      - --recipe modules/Model-Optimizer/modelopt_recipes/models/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/speculative_decoding/solospec.yaml
+      - --data <<global_vars.output_dir>>/tree_steps
+      - --output_dir <<global_vars.output_dir>>/tree_head
+    slurm_config:
+      _factory_: "slurm_factory"
+      nodes: 1
+      ntasks_per_node: 1
+      gpus_per_node: 1
+
+  # Step 4: measure the acceptance length with the head's trees.
+  task_3:
+    script: common/specdec/tree_decoding.sh
+    args:
+      - measure
+      - --recipe modules/Model-Optimizer/modelopt_recipes/models/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/speculative_decoding/solospec.yaml
+      - --model <<global_vars.hf_model>>
+      - --adapter <<global_vars.output_dir>>/adapter
+      # Prompts the head did not train on: chats whose last message is the user's, or other
+      # records of the corpus.
+      - --prompts <<global_vars.output_dir>>/held_out_prompts.jsonl
+      - --output_dir <<global_vars.output_dir>>/tree_al
+      - --temperature 1
+      - --top_p 0.95
+      - --max_new_tokens 2048
+      - --tree_head <<global_vars.output_dir>>/tree_head/tree_head.pt
+    slurm_config:
+      _factory_: "slurm_factory"
+      nodes: 1
+      ntasks_per_node: 1
+      gpus_per_node: 8
