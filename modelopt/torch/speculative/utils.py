@@ -21,10 +21,12 @@ import hashlib
 import importlib.abc
 import importlib.util
 import json
+import os
 import sys
 import warnings
 from collections import Counter, defaultdict, deque
 from collections.abc import Mapping
+from pathlib import Path
 
 import torch
 import torch.distributed
@@ -33,6 +35,8 @@ from huggingface_hub import hf_hub_download
 from torch import nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from transformers.cache_utils import DynamicCache
+
+from modelopt.torch.utils import warn_rank_0
 
 KIMI_K2_REPO_ID = "moonshotai/Kimi-K2-Thinking"
 # These third-party files are executed, so pin them; bump the revision and hashes together after
@@ -686,6 +690,34 @@ def parse_config_overrides(raw: str | None) -> dict | None:
     return parsed
 
 
+def get_last_complete_checkpoint(output_dir: str | os.PathLike) -> str | None:
+    """The newest ``checkpoint-<step>`` in ``output_dir`` whose ``trainer_state.json`` is complete.
+
+    The Trainer writes that file last, so a checkpoint without it, or with a truncated one, was
+    cut off while saving and resuming from it would fail on every restart.
+    """
+    checkpoints = [
+        path
+        for path in Path(output_dir).glob("checkpoint-*")
+        if path.is_dir() and path.name.removeprefix("checkpoint-").isdigit()
+    ]
+    newest_first = sorted(
+        checkpoints, key=lambda p: int(p.name.removeprefix("checkpoint-")), reverse=True
+    )
+    for path in newest_first:
+        try:
+            # Written in place, so a kill mid-write leaves a prefix that does not parse.
+            json.loads((path / "trainer_state.json").read_text())
+        except (OSError, ValueError):
+            warn_rank_0(
+                f"Skipping {path}: its trainer_state.json is missing or incomplete, so its save "
+                "did not finish."
+            )
+            continue
+        return str(path)
+    return None
+
+
 def load_vlm_or_llm(
     model_name_or_path: str,
     use_fake_base: bool = False,
@@ -694,6 +726,7 @@ def load_vlm_or_llm(
     device_map: str | None = None,
     trust_remote_code: bool = False,
     config_overrides: dict | None = None,
+    causal_lm: bool = False,
 ):
     """Load a VLM or LLM. Returns the model.
 
@@ -711,6 +744,9 @@ def load_vlm_or_llm(
         config_overrides: Optional config field overrides applied to the model config and
             its ``text_config`` before instantiation (e.g. to correct dims that don't
             propagate from a checkpoint's nested text config).
+        causal_lm: Load a checkpoint that reads as a VLM through ``AutoModelForCausalLM`` too,
+            which gives it the class stock PEFT's ``AutoPeftModelForCausalLM`` loads, if
+            transformers has a causal-LM class for it.
     """
 
     def _warn_overrides_on_fake_base():
@@ -790,7 +826,11 @@ def load_vlm_or_llm(
 
         return FakeBaseModel.from_source(model_name_or_path, trust_remote_code=trust_remote_code)
 
-    if _is_vlm:
+    # causal_lm needs a causal-LM class: a VLM without one keeps its own, for SoloSpec's convert to
+    # accept or refuse by model type; FakeBaseModel (offline) and cosmos3 load no Auto class.
+    if _is_vlm and not (
+        causal_lm and type(model_config) in transformers.MODEL_FOR_CAUSAL_LM_MAPPING
+    ):
         model_cls = transformers.AutoModelForImageTextToText
     else:
         model_cls = transformers.AutoModelForCausalLM

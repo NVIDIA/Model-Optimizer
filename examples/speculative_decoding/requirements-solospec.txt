@@ -1,0 +1,4 @@
+accelerate
+datasets
+peft>=0.18
+transformers>=5.18,<5.19

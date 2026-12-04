@@ -509,3 +509,33 @@ python scripts/export_hf_checkpoint.py \
 ### Results
 
 See [doc/dflash.md](doc/dflash.md) for design details, benchmark results, and open items.
+
+## SoloSpec
+
+SoloSpec drafts with the target model itself. The drafter is the base model plus a LoRA adapter
+that fills a block of masked positions in one bidirectional pass; the verifier is the same model
+with the adapter off, so the adapter is all that is trained. It supports NemotronH only.
+
+### Quick Start
+
+SoloSpec needs transformers 5.18, which `requirements.txt` does not allow, so it has its own
+requirements file:
+
+```bash
+pip install -r requirements-solospec.txt
+MIXED_PRECISION=no ./launch_train.sh \
+    --config ../../modelopt_recipes/models/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/speculative_decoding/solospec.yaml \
+    model.model_name_or_path=<NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4 dequantized to BF16> \
+    data.data_path=<corpus> \
+    training.output_dir=<run dir> training.gradient_accumulation_steps=<64 / GPUs>
+```
+
+### Output
+
+Training writes the drafter, a LoRA adapter in PEFT's file format, to `training.output_dir` and to
+every checkpoint. There is no export step, and `scripts/ar_validate.py`,
+`scripts/export_hf_checkpoint.py` and `scripts/merge_lora.py` do not apply; in particular the
+adapter must stay unmerged, since the base model without it is the verifier.
+
+See [doc/solospec.md](doc/solospec.md) for the corpus format and sampling, the training setup,
+checkpoints and limitations.
