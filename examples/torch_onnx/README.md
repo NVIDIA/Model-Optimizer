@@ -89,7 +89,7 @@ python torch_quant_to_onnx.py \
 
 See the [PyTorch quantization guide](../../docs/source/guides/_pytorch_quantization.rst) for the
 helper-owned Dynamo contract and supported formats. Dynamo export is limited to canonical Linear,
-MatMul, or Gemm weight paths; models containing INT4 AWQ weights, including AutoQuant selections,
+MatMul, or Gemm weight paths and FP8 or INT8 Conv weights; models containing INT4 AWQ weights, including AutoQuant selections,
 must omit `--trt_build`.
 
 Convolutional architectures such as ResNet support only FP8 and INT8 quantization. MXFP8, NVFP4,

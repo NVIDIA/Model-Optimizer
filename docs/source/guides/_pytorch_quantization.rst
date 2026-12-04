@@ -86,7 +86,8 @@ postprocessing required by the ``torch.export``-based ONNX workflow.
     OnnxBytes.from_bytes(onnx_bytes).write_to_disk("onnx_model")
 
 Dynamo export supports FP8, INT8, INT4 AWQ, MXFP8, NVFP4, and mixed
-FP8-plus-NVFP4 AutoQuant on canonical Linear, MatMul, or Gemm weight paths.
+FP8-plus-NVFP4 AutoQuant on canonical Linear, MatMul, or Gemm weight paths, and
+FP8 or INT8 Conv weights.
 Omitting ``onnx_opset`` selects opset 23 for Dynamo export and opset 20 for the
 legacy default; explicit Dynamo opsets below 23 are rejected.
 
@@ -97,10 +98,13 @@ models, and a failed Dynamo export does not fall back to the legacy exporter. Se
 ``dynamo_export=False`` to select the legacy path explicitly.
 
 Static quantized weights may use constant reshapes, casts, or a transpose around
-the quantization marker, but must feed exactly one Linear, MatMul, or Gemm.
+the quantization marker, but must feed exactly one Linear, MatMul, or Gemm. FP8
+and INT8 Conv weights must feed one Conv, through at most one Cast.
 Shared quantized weights, fanout, arbitrary weight views, ``dynamic_axes``, and
 block-quantized activation ranks other than 2 or 3 are unsupported and fail
-closed. The supported mixed AutoQuant configuration is FP8 plus NVFP4.
+closed. The supported mixed AutoQuant configuration is FP8 plus NVFP4. A model
+uses one Conv format: FP8 alongside FP8, NVFP4, or MXFP8 layers, and INT8
+alongside INT8 or INT4 AWQ layers.
 
 FP8, INT8, MXFP8, NVFP4, and mixed FP8-plus-NVFP4 ViT models can be built and
 executed with TensorRT on hardware that supports the selected precision (NVFP4
