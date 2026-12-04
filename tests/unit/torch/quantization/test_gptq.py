@@ -263,16 +263,16 @@ def test_a_failed_gptq_run_restores_forwards_and_frees_every_hessian(monkeypatch
 
     monkeypatch.setattr(GPTQHelper, "__init__", record_init)
     bind = calib_utils.bind_forward_method
-    set_up = []
+    bound = []
 
     def bind_then_fail(module, forward, cache_name):
-        if set_up:
+        if bound:
             # As when Ctrl-C, or running out of memory for a later helper's Hessian, lands after
             # the first linear's forward was patched, here midway through the second's bind.
             setattr(module, cache_name, module.forward)
             raise RuntimeError
         bind(module, forward, cache_name)
-        set_up.append(module)
+        bound.append(module)
 
     def fail(*args, **kwargs):
         raise RuntimeError
@@ -299,7 +299,9 @@ def test_a_failed_gptq_run_restores_forwards_and_frees_every_hessian(monkeypatch
     with pytest.raises(RuntimeError):
         mtq.quantize(model, config, forward_loop)
 
-    assert len(helpers) == 2 and len(set_up) == (phase == "setup")
+    assert len(helpers) == 2
+    if phase == "setup":
+        assert bound == [model[0]]  # the failure came after the first linear was patched
     assert all(helper.hessian is None for helper in helpers)
     assert not any(hasattr(layer, GPTQHelper.CACHE_NAME) for layer in model)
     model(inputs)  # a restored forward reaches no freed helper
