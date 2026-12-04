@@ -33,6 +33,7 @@ from _test_utils.torch.transformers_models import (
 
 import modelopt.torch.quantization as mtq
 from modelopt.torch.export import export_mcore_gpt_to_hf
+from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
 from modelopt.torch.utils.plugins.mbridge import (
     get_language_model,
     load_mbridge_model_from_hf,
@@ -40,14 +41,32 @@ from modelopt.torch.utils.plugins.mbridge import (
 )
 from modelopt.torch.utils.plugins.megatron_generate import megatron_prefill
 
+
+def _ggml(num_bits):
+    block_size = GGML_FORMAT_REGISTRY[num_bits].block_size
+    return {"num_bits": num_bits, "block_sizes": {-1: block_size}, "backend": "ggml"}
+
+
 QUANT_CFGS = {
     "nvfp4": mtq.NVFP4_DEFAULT_CFG,
     "fp8": mtq.FP8_DEFAULT_CFG,
+    "iq2_s_mlp-q8_0_attn": {
+        "quant_cfg": [
+            {"quantizer_name": "*", "enable": False},
+            {"quantizer_name": "*self_attention*weight_quantizer", "cfg": _ggml("q8_0")},
+            {"quantizer_name": "*mlp*weight_quantizer", "cfg": _ggml("iq2_s")},
+        ],
+        "algorithm": "max",
+    },
 }
 
 
 def _load(export_dir: Path):
     return load_safetensors_dir(export_dir), json.loads((export_dir / "config.json").read_text())
+
+
+def _is_ggml_payload(weight: torch.Tensor) -> bool:
+    return weight.dtype == torch.uint8 and weight.dim() == 3
 
 
 def _bits(tensor: torch.Tensor) -> torch.Tensor:
@@ -114,8 +133,25 @@ def bridge_workers(request):
         (partial(create_tiny_qwen3_dir, with_tokenizer=True), "fp8"),
         (partial(create_tiny_nemotron_h_dir, with_tokenizer=True, head_dim=64), "nvfp4"),
         (partial(create_tiny_qwen3_5_moe_vl_dir, with_processor=True), "nvfp4"),
+        # GGML blocks span the input dimension: 256 / 512 input features per TP=2 shard.
+        (
+            partial(
+                create_tiny_llama_dir,
+                with_tokenizer=True,
+                head_dim=64,
+                hidden_size=256,
+                intermediate_size=512,
+            ),
+            "iq2_s_mlp-q8_0_attn",
+        ),
     ],
-    ids=["llama-nvfp4", "qwen3-fp8", "nemotron_h-nvfp4", "qwen3_5_moe_vl-nvfp4"],
+    ids=[
+        "llama-nvfp4",
+        "qwen3-fp8",
+        "nemotron_h-nvfp4",
+        "qwen3_5_moe_vl-nvfp4",
+        "llama-iq2_s_mlp-q8_0_attn",
+    ],
 )
 def test_matches_megatron_exporter(
     dist_workers_size_1, bridge_workers, tmp_path, create_source, quant_cfg_name
@@ -134,9 +170,14 @@ def test_matches_megatron_exporter(
     layers = {
         name.rpartition(".")[0]
         for name, weight in weights.items()
-        if name.endswith(".weight") and weight.dim() == 2
+        if name.endswith(".weight") and (weight.dim() == 2 or _is_ggml_payload(weight))
     }
-    unquantized = {layer for layer in layers if f"{layer}.weight_scale" not in weights}
+    unquantized = {
+        layer
+        for layer in layers
+        if f"{layer}.weight_scale" not in weights
+        and not _is_ggml_payload(weights[f"{layer}.weight"])
+    }
     assert _excluded(quant["ignore"], layers) == unquantized
     if not reference_dir.exists():  # the Megatron exporter refused the model
         return
