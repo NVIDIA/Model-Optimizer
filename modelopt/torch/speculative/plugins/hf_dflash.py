@@ -834,9 +834,16 @@ class HFDFlashModel(DFlashModel):
         # off different GPUs and the cat fails. Everything the draft consumes is gathered
         # onto the draft's own device -- the last base layer's, per modify() -- which is
         # also not input_ids.device once the base model is sharded. All no-ops single-device.
-        device = self._base_device()
-        target_hidden = self._target_hidden(hidden_states, device=device)
+        target_hidden = self._target_hidden(hidden_states, device=self._base_device())
+        return self._draft_from_features(base_token, target_hidden)
 
+    def _draft_from_features(self, base_token, target_hidden):
+        """Draft hidden states [B, block_size, H] for the block that ``base_token`` [B, 1] anchors.
+
+        The block sits right after ``target_hidden`` [B, S, n * H], the target features of the
+        context (see :meth:`_target_hidden`), already on the draft's device.
+        """
+        device = self._base_device()
         block_size = self.dflash_block_size
         bsz = base_token.shape[0]
 
