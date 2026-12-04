@@ -167,7 +167,6 @@ def update_expert_weights(work, block_size, perc_damp):
     def update(item, device):
         helper, weight = item
         helper.update_weights(block_size, perc_damp, weight, device=device)
-        helper.free()
 
     moved = {id(helper) for helper, _ in movable}
     for item in work:
@@ -370,7 +369,7 @@ class GPTQHelper:
     Instance attributes set during ``__init__``:
         module, name, hessian, n_samples
 
-    Instance attributes set during ``update_weights``:
+    Instance attributes set during ``update_weights``, which frees them when it returns:
         weight: float working copy of module weights (mutated in-place by update methods)
         h_inv: upper-triangular Cholesky factor of the damped inverse Hessian
     """
@@ -454,8 +453,9 @@ class GPTQHelper:
         )
 
     def cleanup(self):
-        """Unpatch the module's forward method."""
-        unpatch_forward_method(self.module, self.CACHE_NAME)
+        """Unpatch the module's forward method, if :meth:`setup` patched it and it still is."""
+        if hasattr(self.module, self.CACHE_NAME):
+            unpatch_forward_method(self.module, self.CACHE_NAME)
 
     def sync_hessian_across_dp(self):
         """Merge the Hessians of this module's data-parallel replicas, which saw different data."""
@@ -495,14 +495,20 @@ class GPTQHelper:
         return 0
 
     def update_weights(self, block_size, perc_damp, weight=None, device=None):
-        """Run GPTQ blockwise weight update on this helper's weight.
+        """Run GPTQ blockwise weight update on this helper's weight, then :meth:`free` the helper.
 
-        Populates ``self.weight`` and ``self.h_inv``, runs the blockwise update, logs MSE, and
-        overwrites ``weight`` (default ``module.weight``) in place, so an expert's slice of a
+        Overwrites ``weight`` (default ``module.weight``) in place, so an expert's slice of a
         fused 3-D parameter is written back into that parameter. The update runs on ``device``,
         by default the weight's; only a helper whose :meth:`updates_on_any_device` is true may
-        pass another.
+        pass another. The helper is freed whether or not the update succeeds.
         """
+        try:
+            self._update_weights(block_size, perc_damp, weight, device)
+        finally:
+            self.free()
+
+    def _update_weights(self, block_size, perc_damp, weight, device):
+        """Populate ``self.weight`` and ``self.h_inv``, run the blockwise update and log MSE."""
         weight = self.module.weight if weight is None else weight
         device = weight.device if device is None else device
         hessian = self.hessian.to(device)
