@@ -83,7 +83,8 @@ def bypass(
     before quantizing the student. These patterns exclude frozen routing gates.
 
     Returns:
-        The supplied student, finalized for ordinary ModelOpt save/export.
+        The supplied student, finalized in its original placement. Unsharded students
+        support ordinary ModelOpt save/export.
     """
     if torch.is_inference_mode_enabled():
         raise ValueError("Bypass trains replay gradients; call it outside torch.inference_mode()")

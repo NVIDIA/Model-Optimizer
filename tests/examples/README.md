@@ -18,6 +18,8 @@ pip install -e ".[all,dev-test]"
 pytest tests/examples/$TEST
 ```
 
+The Bypass example tests need stable Transformers 5.23.x, which `examples/bypass/requirements.txt` pins.
+
 ### Legacy Diffusers ONNX/TensorRT tests
 
 Automatic example CI excludes `diffusers/test_diffusers_onnx_trt.py` while retaining
