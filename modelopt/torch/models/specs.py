@@ -369,6 +369,11 @@ class BypassSpec(SpecSection):
 
     feedforward_names: tuple[str, ...] = ("mlp", "moe", "ffn", "block_sparse_moe")
     """Decoder child names that own ordinary dense or routed feed-forward repair boundaries."""
+    causal_context_parallel: bool = False
+    """Opt in to native causal SDPA on each declared decoder block's ``self_attn`` child.
+
+    Other architectures replay full context; hooks are limited to these text decoder children.
+    """
     batch_packed_documents: bool = False
     """Permit independent documents in padded rows when activation and position policies agree."""
     functional_children: tuple[str, ...] = ()
