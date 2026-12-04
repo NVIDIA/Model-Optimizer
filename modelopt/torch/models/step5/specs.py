@@ -23,9 +23,7 @@ register(
         model_type="step5",
         modeling_source="modelopt",
         min_transformers_version="5.23",
-        bypass_spec=BypassSpec(
-            decoder_paths=("model.layers", "layers"), batch_packed_documents=False
-        ),
+        bypass_spec=BypassSpec(batch_packed_documents=False),
         moe_spec=MoESpec(
             block_names=("Step5MoE",),
             expert_linear_names=("gate_proj", "up_proj", "down_proj"),
