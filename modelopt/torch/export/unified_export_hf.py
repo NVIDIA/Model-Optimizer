@@ -113,6 +113,7 @@ from modelopt.torch.utils.distributed import (
     is_fsdp2_model,
     recorded_distribution_plan,
 )
+from modelopt.torch.utils.distributed import is_initialized as is_dist_initialized
 from modelopt.torch.utils.fsdp2_utils import fsdp2_root_unsharded
 from modelopt.torch.utils.perf import maybe_clear_cuda_cache
 
@@ -932,6 +933,11 @@ def _dispatch_export_handler(name: str, sub_module: nn.Module, ctx: ExportContex
 def _resolve_export_dtype(model: nn.Module, dtype: torch.dtype | None) -> torch.dtype:
     """Return the export dtype, defaulting to the model's own and warning on a mismatch."""
     configured_dtype = getattr(model.config, "dtype", None)
+    # transformers' save_pretrained rewrites config.dtype in place as a string, e.g. "bfloat16".
+    if isinstance(configured_dtype, str):
+        configured_dtype = getattr(torch, configured_dtype.removeprefix("torch."), None)
+        if not isinstance(configured_dtype, torch.dtype):
+            configured_dtype = None
     if dtype is None:
         if configured_dtype is not None:
             return configured_dtype
@@ -2544,6 +2550,9 @@ def export_hf_checkpoint(
                 )
             finally:
                 _unpatch_revert_weight_conversion(_patches)
+            # Under torch.distributed, save_pretrained writes on rank 0 only, so only it has a
+            # config.json to edit.
+            rank = torch.distributed.get_rank() if is_dist_initialized() else 0
 
         if rank == 0:
             _write_hf_export_config(model, hf_quant_config, export_dir)
