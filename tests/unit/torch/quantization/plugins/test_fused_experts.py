@@ -571,10 +571,6 @@ class TestQuantFusedExperts:
 
         register_fused_experts_on_the_fly(model)
         converted = QuantModuleRegistry.convert(model.moe.experts)
-        # Conversion leaves default, uncalibrated quantizers enabled; this checks routing only.
-        for quantizer in converted.modules():
-            if isinstance(quantizer, TensorQuantizer):
-                quantizer.disable()
 
         seq_len = 8
         hidden_states = torch.randn(seq_len, HIDDEN_DIM)
