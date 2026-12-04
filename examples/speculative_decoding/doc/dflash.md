@@ -291,6 +291,41 @@ python scripts/export_hf_checkpoint.py \
 
 Exports to z-lab compatible HF format (`config.json` + `model.safetensors`).
 
+## Tree decoding (PyTorch reference)
+
+`solospec_tools/measure_acceptance.py` also measures an exported DFlash, DFlash2 or LiLiCorr drafter
+by tree decoding in PyTorch, and `solospec_tools/train_tree_head.py` trains a re-scorer head on the
+steps it records. The method, the recorded steps and the head are those of SoloSpec's trees (see
+[Tree decoding and the re-scorer head](solospec.md#tree-decoding-and-the-re-scorer-head)), with the
+drafter behind `DFlashTreeBackend`. So is the recipe's `tree_head` section, which sets the trees
+and the head: the general DFlash, DFlash2 and LiLiCorr recipes carry one, and a recipe without one
+needs `--tree_nodes`. `--recipe` is the recipe the drafter was trained with and
+`--adapter` the exported drafter; the recipe, with its overrides, must give the drafter's block
+size, mask token and target layers (`block_size` and `dflash_config` in its `config.json`), which
+its weights do not fix, or the tool refuses it. Trees grow from the drafter's backbone rows:
+DFlash2's selector and LiLiCorr's reranker are left unused, and DSpark and Domino, which serve
+tokens from a head on those rows, are refused. The target verifies with its own transformers cache,
+which it copies once per branch, at batch 1 and eagerly: the tool measures acceptance, not speed. A
+target with linear-attention layers, such as Qwen3.5's Gated DeltaNet, needs transformers 5.7 or
+later, which continues them across a multi-token forward on the cache. Trees of top-1
+candidates (`--tree_nodes <block size> --tree_stock_candidates 1`) are chains: at temperature 0
+they decode as greedy chain decoding does, except that MASK is never proposed.
+
+```bash
+cd examples/speculative_decoding
+CUDA_VISIBLE_DEVICES=0 python solospec_tools/measure_acceptance.py --recipe <dflash recipe> \
+    --adapter <exported drafter> --prompts <chats.jsonl> --output_dir <records> \
+    --temperature 1 --top_p 0.95 --record_topk 64
+python solospec_tools/train_tree_head.py --recipe <dflash recipe> --data <records> \
+    --output_dir <head>
+CUDA_VISIBLE_DEVICES=0 python solospec_tools/measure_acceptance.py ... \
+    [--tree_head <head>/tree_head.pt]
+```
+
+`tools/launcher/examples/Qwen/Qwen3-8B/hf_online_dflash_tree_head.yaml` runs these steps after the
+online training of `hf_online_dflash.yaml`, as four single-node tasks of the ModelOpt launcher:
+training and export, recording, the head's training and measuring.
+
 ## Results (Qwen3-8B)
 
 Trained on nvidia/Nemotron-Post-Training-Dataset-v2 (2M samples), 64 GPUs, 10 epochs.
