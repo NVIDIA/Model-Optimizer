@@ -495,6 +495,7 @@ def test_native_tensor_inventory_uses_exact_names_and_paired_obsolete_scales(tmp
     else:
         _write_checkpoint(output_directory, exported)
     exporter = _exporter()
+    exporter._source_checkpoint_keys = set(source)
     if mutation == "exact":
         exporter._verify_exported_keys(output_directory, source_directory)
     else:
