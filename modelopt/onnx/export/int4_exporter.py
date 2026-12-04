@@ -84,10 +84,11 @@ class INT4QuantExporter(ONNXQuantExporter):
             # Check if there's an optional Cast node between Reshape and Transpose/MatMul/Gemm
             next_node = reshape_child_nodes[0]
             if next_node.op_type == "Cast":
+                # Remove unnecessary Cast node
                 cast_node = next_node
+                nodes_to_remove.append(cast_node.name)
                 cast_child_nodes = [n for n in graph.node if cast_node.output[0] in n.input]
                 next_node = cast_child_nodes[0]
-                nodes_to_remove.append(cast_node.name)
 
             # Store transpose permutation if present
             if next_node.op_type == "Transpose":

@@ -606,6 +606,9 @@ def get_onnx_bytes_and_metadata(
         and not (uses_fp4 or uses_other_unsupported_quantizer)
     )
 
+    # Standardize model args and also tensorize them so they also appear in the onnx graph!
+    # Floats/ints are tensorized when they are provided, but not tensorized when they are not
+    # provided which is somewhat inconsistent (we always tensorize them!)
     named_args, _ = standardize_named_model_args(model, dummy_input)
     if not dynamo_export:
         named_args = {name: _to_expected_onnx_type(value) for name, value in named_args.items()}
@@ -802,7 +805,10 @@ def get_onnx_bytes_and_metadata(
             onnx_opt_graph = change_casts_to_fp16(onnx_opt_graph, op_list)
             # Dynamo FP8 and INT8 need FP32 scales even when the surrounding graph is FP16.
             if not preserve_dynamo_qdq_precision:
+                # Remove Cast(FP32->FP16) nodes after DQ by setting DQ output to FP16 directly
                 onnx_opt_graph = fold_dq_fp32_to_fp16_casts(onnx_opt_graph, nvfp4_nodes)
+                # Remove Cast(FP16->FP32) feeding Q/DQ scales so DQ stays FP16 for downstream
+                # MatMul/Add layers under strongly-typed TRT parsing.
                 onnx_opt_graph = fold_qdq_scale_fp16_to_fp32_casts(onnx_opt_graph)
             if preserve_block_io_types:
                 _sync_initializer_metadata(onnx_opt_graph.graph)
