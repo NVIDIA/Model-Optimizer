@@ -21,11 +21,10 @@ from dataclasses import dataclass
 
 import torch
 
-from .ggml.common import PINNED_PAYLOAD_PREFIX
+from .ggml.common import _pin_shapes, _rotation_block, check_pin_blocks
 from .ggml.registry import GGML_FORMAT_REGISTRY
 from .nn import TensorQuantizer
 from .qtensor import FP8QTensor, NVFP4QTensor, QTensorWrapper
-from .qtensor.base_qtensor import get_native_tensor_class
 from .qtensor.nvfp4_tensor import cutlass_fp4_scale_to_modelopt_fp4_scale
 from .utils.native_weight import (
     _canonical,
@@ -100,16 +99,11 @@ def _pinned_native_fields(quantizer, view, fields, source):
         return
     if tuple(meta["source_shape"]) != view.shape:
         raise ValueError("Pinned native payload does not match its physical weight geometry.")
-    global_source = tuple(source.shape) == view.shape
-    if global_source:
-        if get_pinned_native_weight(quantizer, source) is None:
-            raise ValueError("Pinned native source changed before partitioning.")
-        source = view.select(source)
-    elif tuple(source.shape) != view.local_shape:
+    if tuple(source.shape) != view.local_shape:
         raise ValueError(
             "Partition pinned TP fields before FSDP, or enter the full FSDP weight owner."
         )
-    cls = get_native_tensor_class(meta["class"])
+    cls = meta["class"]
     if cls not in _NATIVE_TP_CODECS:
         raise ValueError("This native codec needs its own physical payload TP partitioner.")
     packed = cls is NVFP4QTensor
@@ -135,11 +129,8 @@ def _pinned_native_fields(quantizer, view, fields, source):
             for name in ("scale", "double_scale", "scale_zeros")
         },
     )
-    if not global_source and not torch.equal(decoded, source):
-        raise ValueError(
-            "Provide the original global source to partition an unrounded native pin; "
-            "a local source must match its decoded staged master."
-        )
+    if not torch.equal(decoded, source):
+        raise ValueError("A local source must match its decoded staged master.")
     staged = copy.copy(quantizer)
     staged._buffers = dict(quantizer._buffers)
     pin_native_weight(staged, native, source)
@@ -154,7 +145,7 @@ def _pinned_native_fields(quantizer, view, fields, source):
 
 
 def native_weight_partition(quantizer, view, source=None):
-    """Plan native fields using the original global source or a decoded local staged master."""
+    """Plan native fields from the local source, which must equal its decoded staged master."""
     if not quantizer.fake_quant:
         raise ValueError("Stage packed weights before applying tensor parallelism.")
     blocks = {
@@ -166,8 +157,7 @@ def native_weight_partition(quantizer, view, source=None):
         blocks = {1: GGML_FORMAT_REGISTRY[quantizer.num_bits].block_size}
     view.intervals(blocks.get(view.dim, 1))
     if quantizer.rotate_is_enabled and view.dim == 1:
-        rotation_block = quantizer.rotate_block_size or view.shape[-1]
-        view.intervals(rotation_block)
+        view.intervals(_rotation_block(quantizer, view.shape[-1]))
     grid = tuple(math.ceil(n / blocks.get(axis, 1)) for axis, n in enumerate(view.shape))
     local_grid = tuple(
         math.ceil(n / blocks.get(axis, 1)) for axis, n in enumerate(view.local_shape)
@@ -217,35 +207,26 @@ def native_weight_partition(quantizer, view, source=None):
         fmt = GGML_FORMAT_REGISTRY[quantizer.num_bits]
         if view.shape[-1] % fmt.block_size:
             raise ValueError("GGML TP partitions require complete logical row blocks.")
-        payload_name = PINNED_PAYLOAD_PREFIX + fmt.name
-        # Main's source fingerprints and search scales share native block ownership.
-        # Dropping them would re-encode calibrated codes after TP.
-        for name, value in quantizer.named_buffers(recurse=False):
-            if not name.startswith(payload_name):
-                continue
-            tail = (
-                (fmt.block_bytes,)
-                if name == payload_name
-                else tuple(value.shape[len(grid) :])
-                if name.endswith("_source")
-                else ()
-            )
-            global_shape, local_shape = (*grid, *tail), (*local_grid, *tail)
-            if value.numel() == math.prod(global_shape):
+        # Payloads, source fingerprints, search scales and importance share native block
+        # ownership. Dropping them would re-encode calibrated codes after TP.
+        full, local = (
+            torch.empty(shape, device="meta") for shape in (view.shape, view.local_shape)
+        )
+        check_pin_blocks(quantizer, local, sharded_blocks=view.dim == 1)
+        shapes = {name: value.shape for name, value in quantizer.named_buffers(recurse=False)}
+        for (name, shape, block), (_, local_shape, _) in zip(
+            _pin_shapes(shapes, full), _pin_shapes(shapes, local)
+        ):
+            value = getattr(quantizer, name)
+            if shape != local_shape and value.numel() == math.prod(shape):
+                # Importance is one row of input columns; block pins lead with weight rows.
                 value = view.select(
-                    value.reshape(global_shape), fmt.block_size if view.dim == 1 else 1
+                    value.reshape(shape if block else (1, -1)),
+                    block if block and view.dim == 1 else 1,
                 )
             elif value.numel() != math.prod(local_shape):
                 raise ValueError("Pinned IQ fields do not match the physical TP block geometry")
             fields[name] = value.reshape(local_shape)
-        importance_name = "_ggml_importance_" + fmt.name
-        importance = getattr(quantizer, importance_name, None)
-        if importance is not None and view.dim == 1:
-            if importance.numel() == view.shape[-1]:
-                importance = view.select(importance.reshape(1, -1)).flatten()
-            elif importance.numel() != view.local_shape[-1]:
-                raise ValueError("IQ importance does not match global or local input columns")
-            fields[importance_name] = importance
     elif getattr(quantizer, "_native_weight_meta", None) is not None:
         if source is None:
             raise ValueError("Partitioning a native pin requires its source weight.")

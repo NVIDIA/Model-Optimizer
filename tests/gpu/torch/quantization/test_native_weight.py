@@ -15,10 +15,6 @@
 
 """CUDA memory and freshness of staged native payload reads in inference mode."""
 
-import json
-import statistics
-import time
-
 import pytest
 import torch
 
@@ -32,7 +28,7 @@ from modelopt.torch.quantization.utils.native_weight import get_pinned_native_we
 @pytest.mark.skipif(
     not torch.cuda.is_available(), reason="Native read memory qualification needs CUDA"
 )
-def test_staged_native_reads_bound_scratch_and_detect_inference_mutation(capsys):
+def test_staged_native_reads_bound_scratch_and_detect_inference_mutation():
     model = mtq.quantize(
         torch.nn.Sequential(
             *(torch.nn.Linear(4096, 4096, bias=False, device="cuda") for _ in range(3))
@@ -57,43 +53,21 @@ def test_staged_native_reads_bound_scratch_and_detect_inference_mutation(capsys)
         prepare_packed_weights_for_tp(model)
         torch.cuda.synchronize()
         staging_peak = torch.cuda.max_memory_allocated() - staging_baseline
-        staging_retained = torch.cuda.memory_allocated() - staging_baseline
         # Atomic rollback retains all original payloads while new masters/pins accumulate.
         # Allow one decoded matrix plus bounded fingerprint scratch beyond those outputs.
         staging_budget = master_bytes + packed_bytes + master_bytes // 3 + 16 * 1024**2
         layer, quantizer = model[0], model[0].weight_quantizer
-        elapsed, scratch = [], []
-        for _ in range(4):
+        scratch = []
+        for _ in range(2):  # The first read fingerprints the source; the warm read reuses it.
             torch.cuda.synchronize()
             allocated = torch.cuda.memory_allocated()
             torch.cuda.reset_peak_memory_stats()
-            start = time.perf_counter()
             assert get_pinned_native_weight(quantizer, layer.weight) is not None
             torch.cuda.synchronize()
-            elapsed.append(time.perf_counter() - start)
             scratch.append(torch.cuda.max_memory_allocated() - allocated)
-    with capsys.disabled():
-        print(
-            "Native pinned read CUDA metrics: "
-            + json.dumps(
-                {
-                    "device": torch.cuda.get_device_name(),
-                    "shape": [4096, 4096],
-                    "staging_layers": len(model),
-                    "staging_packed_bytes": packed_bytes,
-                    "staging_master_bytes": master_bytes,
-                    "staging_extra_peak_bytes": staging_peak,
-                    "staging_retained_extra_bytes": staging_retained,
-                    "staging_extra_budget_bytes": staging_budget,
-                    "first_read_seconds": elapsed[0],
-                    "warm_median_seconds": statistics.median(elapsed[1:]),
-                    "extra_peak_allocated_bytes": scratch,
-                }
-            )
-        )
     assert staging_peak <= staging_budget
     assert scratch[0] <= 16 * 1024**2
-    assert max(scratch[1:]) <= 1024**2
+    assert scratch[1] <= 1024**2
     # Inference mode permits in-place edits; identity alone cannot validate freshness.
     with torch.inference_mode():
         layer.weight.add_(1)

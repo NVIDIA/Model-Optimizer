@@ -320,7 +320,7 @@ def test_dynamic_partition_requires_local_threshold_reductions(axis, dim):
 
 
 @pytest.mark.parametrize("dim", [0, 1])
-@pytest.mark.parametrize("provenance", ["global", "missing", "format_drift", "local_stale"])
+@pytest.mark.parametrize("provenance", ["missing", "format_drift", "local_stale"])
 def test_native_fp8_partition_requires_matching_pin_provenance(dim, provenance):
     weight = torch.randn(4, 32)
     native, scale = FP8QTensor.quantize(weight, axis=0)
@@ -339,27 +339,21 @@ def test_native_fp8_partition_requires_matching_pin_provenance(dim, provenance):
         with pytest.raises(ValueError):
             native_weight_partition(quantizer, view, source=local + 1)
         return
-    if provenance != "global":
-        if provenance == "format_drift":
-            quantizer.num_bits = (5, 2)
-        with pytest.raises(ValueError):
-            native_weight_partition(
-                quantizer, view, source=None if provenance == "missing" else view.select(weight)
-            )
-        return
-    fields, _, _ = native_weight_partition(quantizer, view, source=weight)
-    for name, value in fields.items():
-        quantizer._set_buffer(name, value) if isinstance(value, torch.Tensor) else setattr(
-            quantizer, name, value
+    if provenance == "format_drift":
+        quantizer.num_bits = (5, 2)
+    with pytest.raises(ValueError):
+        native_weight_partition(
+            quantizer, view, source=None if provenance == "missing" else view.select(weight)
         )
-    local = view.select(weight)
-    assert get_pinned_native_weight(quantizer, local) is not None
-    expected = view.select(native.dequantize(scale=scale))
-    torch.testing.assert_close(quantizer(local), expected, rtol=0, atol=0)
-    stale = copy.deepcopy(quantizer)
-    with torch.no_grad():
-        local.add_(1)
-    assert get_pinned_native_weight(stale, local) is None
+
+
+def test_rotated_partition_uses_the_actual_hadamard_block():
+    # 1536 input columns rotate in 512-column Hadamard blocks: three shards keep whole blocks.
+    quantizer = TensorQuantizer(QuantizerAttributeConfig(num_bits=(4, 3), axis=0, rotate=True))
+    quantizer.amax = torch.ones(4, 1)
+    native_weight_partition(quantizer, NativeWeightPartition((4, 1536), 1, 1, 3))
+    with pytest.raises(ValueError, match="complete native quantization blocks"):
+        native_weight_partition(quantizer, NativeWeightPartition((4, 1536), 1, 1, 2))
 
 
 def test_dynamic_nvfp4_partition_refuses_unavailable_global_maximum():

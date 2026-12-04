@@ -21,9 +21,7 @@ import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
-import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
-from modelopt.torch.quantization import qtensor as qtensor_module
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.nn import (
     SequentialQuantizer,
@@ -32,12 +30,11 @@ from modelopt.torch.quantization.nn import (
     register_quant_backend,
     unregister_quant_backend,
 )
-from modelopt.torch.quantization.qtensor import FP8QTensor, base_qtensor
+from modelopt.torch.quantization.qtensor import FP8QTensor
 from modelopt.torch.quantization.utils import (
     disable_weight_cache,
     enable_weight_cache,
     invalidate_weight_cache,
-    native_weight,
     weight_cache_scope,
 )
 from modelopt.torch.quantization.utils.native_weight import (
@@ -150,85 +147,6 @@ def test_pinned_native_weight_reuses_the_step_cache(monkeypatch):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert len(decoded) == 1
     assert (stats.misses, stats.hits) == (2, 10)
-
-
-def test_native_codec_identity_survives_custom_names_and_checkpoint_reload(
-    monkeypatch, tmp_path, request
-):
-    monkeypatch.setattr(
-        base_qtensor, "_NATIVE_TENSOR_CLASSES", dict(base_qtensor._NATIVE_TENSOR_CLASSES)
-    )
-    builtin = qtensor_module.FP8QTensor
-    local_codecs = []
-
-    def restore_safe_globals():
-        keep = [item for item in torch.serialization.get_safe_globals() if item not in local_codecs]
-        torch.serialization.clear_safe_globals()
-        torch.serialization.add_safe_globals(keep)
-
-    request.addfinalizer(restore_safe_globals)
-
-    class FP8QTensor(builtin):
-        pass
-
-    local_codecs.append(FP8QTensor)
-
-    def first_provider():
-        class PluginTensor(builtin):
-            pass
-
-        local_codecs.append(PluginTensor)
-        return PluginTensor
-
-    def second_provider():
-        class PluginTensor(builtin):
-            pass
-
-        local_codecs.append(PluginTensor)
-        return PluginTensor
-
-    first, second = first_provider(), second_provider()
-    assert base_qtensor.get_native_tensor_class("FP8QTensor") is builtin
-    for index, codec in enumerate((builtin, FP8QTensor, first, second)):
-        model = _quantized_mlp(num_bits=(4, 3))
-        linear = model[0]
-        native, scales = codec.quantize(linear.weight.detach(), axis=0)
-        linear.weight_quantizer._set_buffer("_scale", scales)
-        pin_native_weight(linear.weight_quantizer, native, linear.weight)
-        identity = f"{codec.__module__}.{codec.__qualname__}"
-        assert linear.weight_quantizer._native_weight_meta["class"] == identity
-        if codec is builtin:
-            # Existing checkpoints used the reserved built-in short name.
-            linear.weight_quantizer._native_weight_meta["class"] = "FP8QTensor"
-        batches = [torch.randn(2, 16, requires_grad=True)]
-        expected, gradients = _accumulate(model, batches)
-        inputs_gradient = batches[0].grad.clone()
-        path = tmp_path / f"native-{index}.pt"
-        mto.save(model, path)
-        restored = mto.restore(nn.Sequential(nn.Linear(16, 32), nn.ReLU(), nn.Linear(32, 16)), path)
-        payload = get_pinned_native_weight(restored[0].weight_quantizer, restored[0].weight)
-        assert type(payload) is codec
-        assert torch.equal(
-            payload._quantized_data.view(torch.uint8), native._quantized_data.view(torch.uint8)
-        )
-        restored_inputs = [batches[0].detach().clone().requires_grad_(True)]
-        actual, actual_gradients = _accumulate(restored, restored_inputs)
-        for value, wanted in zip(actual + actual_gradients, expected + gradients):
-            torch.testing.assert_close(value, wanted, rtol=0, atol=0)
-        torch.testing.assert_close(restored_inputs[0].grad, inputs_gradient, rtol=0, atol=0)
-    reloaded = first_provider()
-    assert reloaded is not first
-    assert (
-        base_qtensor.get_native_tensor_class(f"{first.__module__}.{first.__qualname__}") is reloaded
-    )
-    quantizer, source = restored[0].weight_quantizer, restored[0].weight
-    for identity, reason in (
-        ("PluginTensor", "ambiguous"),
-        ("unimported.provider.Codec", "not registered"),
-    ):
-        quantizer._native_weight_meta["class"] = identity
-        with pytest.raises(ValueError, match=reason):
-            get_pinned_native_weight(quantizer, source)
 
 
 def test_weight_cache_contract(ste_round_backend):
@@ -387,39 +305,6 @@ def test_native_pin_miss_preserves_threshold_policy(policy, cached):
                 quantizer(source)
         else:
             torch.testing.assert_close(quantizer(source), reference(source), rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("phase", ["fingerprint", "install"])
-def test_native_pin_replacement_failure_preserves_previous_payload(monkeypatch, phase):
-    model = _quantized_mlp(num_bits=(4, 3))
-    quantizer, source = model[0].weight_quantizer, model[0].weight
-    native, scale = FP8QTensor.quantize(source.detach(), axis=0)
-    quantizer._set_buffer("_scale", scale)
-    pin_native_weight(quantizer, native, source)
-    other = source.detach().roll(1, -1)
-    replacement, _ = FP8QTensor.quantize(other, axis=0)
-    assert not torch.equal(replacement._quantized_data, native._quantized_data)
-    original = native_weight._source_keys if phase == "fingerprint" else quantizer._set_buffer
-    calls = 0
-
-    def fail(*args):
-        nonlocal calls
-        calls += 1
-        if calls == (1 if phase == "fingerprint" else 2):
-            raise RuntimeError("interrupted pin replacement")
-        return original(*args)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(
-            native_weight if phase == "fingerprint" else quantizer,
-            "_source_keys" if phase == "fingerprint" else "_set_buffer",
-            fail,
-        )
-        with pytest.raises(RuntimeError, match="interrupted pin"):
-            pin_native_weight(quantizer, replacement, other)
-    retained = get_pinned_native_weight(quantizer, source)
-    assert retained is not None
-    assert torch.equal(retained._quantized_data, native._quantized_data)
 
 
 @pytest.mark.parametrize("assign", [False, True])

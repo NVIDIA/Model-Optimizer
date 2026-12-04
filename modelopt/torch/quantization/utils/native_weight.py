@@ -114,7 +114,7 @@ def pin_native_weight(quantizer, native, source):
     if _has_input_transform(quantizer):
         raise ValueError("Native payload pinning requires disabled input transforms.")
     payload = native._quantized_data
-    buffers = {"_native_weight_codes": payload.contiguous().view(torch.uint8).clone()}
+    buffers = {"_native_weight_codes": payload.contiguous().view(torch.uint8)}
     buffers.update(
         {
             "_native_weight_source_" + label: _source_keys(source, dtype)
@@ -122,7 +122,8 @@ def pin_native_weight(quantizer, native, source):
         }
     )
     meta = {
-        "class": f"{type(native).__module__}.{type(native).__qualname__}",
+        # Codec classes are weights_only-safe globals, like QTensorWrapper's qtensor_class.
+        "class": type(native),
         "shape": tuple(native.metadata["shape"]),
         "dtype": native.metadata["dtype"],
         "code_shape": tuple(payload.shape),
@@ -131,20 +132,10 @@ def pin_native_weight(quantizer, native, source):
         "format": _format_key(quantizer, source.shape),
         "native_metadata": dict(native.metadata),
     }
-    previous_buffers = dict(quantizer._buffers)
-    previous_meta = getattr(quantizer, "_native_weight_meta", None)
     _VALIDATED.pop(quantizer, None)
-    try:
-        for name, value in buffers.items():
-            quantizer._set_buffer(name, value)
-        quantizer._native_weight_meta = meta
-    except BaseException:
-        quantizer._buffers = previous_buffers
-        if previous_meta is None:
-            quantizer.__dict__.pop("_native_weight_meta", None)
-        else:
-            quantizer._native_weight_meta = previous_meta
-        raise
+    for name, value in buffers.items():
+        quantizer._set_buffer(name, value)
+    quantizer._native_weight_meta = meta
 
 
 def get_pinned_native_weight(quantizer, source):
@@ -153,9 +144,6 @@ def get_pinned_native_weight(quantizer, source):
     Unversioned inference tensors are rechecked on every read to detect in-place
     changes. Packed staging creates versioned masters even inside inference mode.
     """
-    # Deferred: base_qtensor imports the quantization utils package at module scope.
-    from ..qtensor.base_qtensor import get_native_tensor_class
-
     meta = getattr(quantizer, "_native_weight_meta", None)
     if (
         not meta
@@ -181,7 +169,7 @@ def get_pinned_native_weight(quantizer, source):
         if all(value is not None for value in key):
             _VALIDATED[quantizer] = (tuple(weakref.ref(base) for base in bases), key)
     payload = quantizer._native_weight_codes.view(meta["code_dtype"]).reshape(meta["code_shape"])
-    native = get_native_tensor_class(meta["class"])(meta["shape"], meta["dtype"], payload)
+    native = meta["class"](meta["shape"], meta["dtype"], payload)
     native.metadata.update(meta.get("native_metadata", {}))
     return native
 
