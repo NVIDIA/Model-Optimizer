@@ -1320,17 +1320,27 @@ class _NativeInterrupted(list):
 
 def _native_checkpoint_problem(rank, size):
     # Native model builders and device meshes require the optional Transformers integration.
-    from _test_utils.transformers_families import build_model, cases
+    from _test_utils.torch.transformers_models import get_tiny_qwen3_moe
     from transformers.distributed.utils import TransformersDeviceMesh
 
     from modelopt.torch.distill.plugins.transformers import TransformersBypassAdapter
 
     torch.cuda.set_device(rank)
     torch.manual_seed(97)
-    record = cases(["qwen3_moe"])[0]
-    record["minimum_pattern_prefix"] = 2
-    record["config"].update(mlp_only_layers=[0], num_experts=4, num_experts_per_tok=1)
-    student = build_model(record, torch.device("cuda", rank))
+    with torch.device("cuda", rank):
+        student = get_tiny_qwen3_moe(
+            vocab_size=128,
+            hidden_size=256,
+            intermediate_size=512,
+            moe_intermediate_size=256,
+            num_attention_heads=4,
+            max_position_embeddings=1024,
+            mlp_only_layers=[0],
+            num_experts_per_tok=1,
+            use_cache=False,
+            attn_implementation="eager",
+            experts_implementation="eager",
+        ).eval()
     with torch.no_grad():
         student.model.layers[1].mlp.gate.weight.zero_()
     teacher = copy.deepcopy(student)
