@@ -189,8 +189,17 @@ class ReferenceRunner:
         """Get data loader from inputs or create random data loader if no inputs provided."""
         from polygraphy.comparator import DataLoader
 
-        # If no inputs are provided, use random inputs
-        data_loader = DataLoader(val_range={"": (-1, 1)})
+        # If no inputs are provided, use random inputs. An LLM attention mask must stay all
+        # ones: GroupQueryAttention derives seqlens_k from its sum, and a -1 or 0 makes it negative.
+        val_range = {"": (-1, 1)}
+        for model_input in self.model.graph.input:
+            elem_type = model_input.type.tensor_type.elem_type
+            if (
+                "attention_mask" in model_input.name
+                and onnx.helper.tensor_dtype_to_np_dtype(elem_type).kind in "iu"
+            ):
+                val_range[model_input.name] = (1, 1)
+        data_loader = DataLoader(val_range=val_range)
 
         if inputs is not None:
             if isinstance(inputs, str):
