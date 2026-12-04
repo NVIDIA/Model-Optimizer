@@ -228,8 +228,9 @@ class TestLiLiCorrValidation:
             ({}, True),
             ({"dflash_lilicorr_w_pen": 0.0}, False),
             ({"dflash_lilicorr_w_pen": 0.0, "dflash_lilicorr_w_cal": 0.5}, True),
+            ({"dflash_lilicorr_w_pen": 0.0, "dflash_lilicorr_w_tv": 0.5}, True),
         ],
-        ids=["penalty", "no_target_terms", "calibration_only"],
+        ids=["penalty", "no_target_terms", "calibration_only", "acceptance_only"],
     )
     def test_offline_reconstructs_target_logits_only_when_needed(self, weights, needs_logits):
         """Offline converts; target logits are rebuilt only for terms that read them."""
@@ -401,6 +402,35 @@ class TestLiLiCorrForward:
         assert loss > 1e-3
         assert grad.abs().max() > 1e-3
 
+    def test_acceptance_term_alone_trains_head_and_body(self):
+        model = _converted(
+            topk=VOCAB_SIZE,
+            dflash_lilicorr_w_ce=0.0,
+            dflash_lilicorr_w_pen=0.0,
+            dflash_lilicorr_w_tv=0.5,
+        )
+        model.train()
+        out = model(**_make_batch(model.dflash_config.vocab_size))
+        metrics = out.draft_metrics
+        assert metrics["lilicorr_tv"] < 0.0
+        assert metrics["lilicorr_loss"].item() == pytest.approx(0.5 * metrics["lilicorr_tv"].item())
+        out.loss.backward()
+        assert model.dflash_module.lilicorr.out_head.weight.grad.abs().sum() > 0
+
+    def test_acceptance_matches_the_closed_form(self):
+        """Uniform target and head accept each slot with probability r = k / V: block 0 keeps
+        the ground truth in the lattice (r + r^2 + r^3), block 1 loses it at slot 0 (r)."""
+        num_slots = BLOCK_SIZE - 1
+        rate = CANDIDATE_TOPK / VOCAB_SIZE
+        loss = HFLiLiCorrModel._tv_loss(
+            node_potentials=[torch.zeros(2, CANDIDATE_TOPK)] * num_slots,
+            target_probs=torch.full((2, num_slots, CANDIDATE_TOPK), 1 / VOCAB_SIZE),
+            forced_prefix=torch.tensor([[True] * num_slots, [False] * num_slots]),
+            valid_block=torch.ones(2, 1, dtype=torch.bool),
+            denominator=torch.tensor(1.0),
+        )
+        assert loss.item() == pytest.approx(-(rate + rate**2 + rate**3 + rate))
+
     @pytest.mark.parametrize("prenorm", [False, True], ids=["post_norm", "pre_norm"])
     def test_offline_forward_matches_online(self, prenorm):
         """Target logits rebuilt from a captured hidden state give the online loss.
@@ -413,7 +443,10 @@ class TestLiLiCorrForward:
             model = get_tiny_llama(num_hidden_layers=4)
             model.config.num_orig_hidden_layers = model.config.num_hidden_layers
             config = _get_lilicorr_config(
-                topk=VOCAB_SIZE, dflash_lilicorr_w_cal=0.5, dflash_offline=offline
+                topk=VOCAB_SIZE,
+                dflash_lilicorr_w_cal=0.5,
+                dflash_lilicorr_w_tv=0.5,
+                dflash_offline=offline,
             )
             mtsp.convert(model, [("dflash", config)])
             models.append(model)
@@ -531,9 +564,22 @@ class TestLiLiCorrForward:
         assert metrics["lilicorr_slot_gt_in_lattice"] < 1.0
         assert metrics["lilicorr_zero_prefix_rate"] > 0.0
 
-    def test_lattice_terms_alone_reach_the_drafter_body(self):
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {},
+            {
+                "topk": VOCAB_SIZE,
+                "dflash_lilicorr_w_ce": 0.0,
+                "dflash_lilicorr_w_pen": 0.0,
+                "dflash_lilicorr_w_tv": 0.5,
+            },
+        ],
+        ids=["default", "acceptance_only"],
+    )
+    def test_lattice_terms_alone_reach_the_drafter_body(self, overrides):
         """Zero out the block cross-entropy: the reranker still trains the backbone."""
-        model = _converted()
+        model = _converted(**overrides)
         model.train()
         batch = _make_batch(model.dflash_config.vocab_size)
 
