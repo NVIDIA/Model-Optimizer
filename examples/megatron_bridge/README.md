@@ -163,8 +163,12 @@ not the exact rounding behavior of every vLLM backend.
 The choice is saved in ModelOpt state. `distill.py` restores it for the quantized
 QAD student automatically; the teacher keeps its original forward. Keep ModelOpt
 state when saving and resuming checkpoints. Existing checkpoints calibrated on
-probability-weighted FC2 inputs need fresh PTQ calibration with this option before
-QAD; export does not repair their activation ranges.
+probability-weighted FC2 inputs need fresh PTQ calibration on an unquantized model
+with this option before QAD; export does not repair their activation ranges.
+Recalibration and sharded restore into an already quantized model reject a
+placement mismatch. Use a fresh layerwise checkpoint directory when changing
+placement. Newly saved ModelOpt state requires a version that supports this option,
+even when it is disabled; retain an older checkpoint for code rollback.
 
 ### Vision-Language Models (VLMs)
 

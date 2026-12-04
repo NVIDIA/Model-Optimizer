@@ -82,6 +82,7 @@ from .utils.core_utils import (
     _group_ranks,
     _routed_expert_dtensors,
 )
+from .utils.moe_router import _validate_router_weighting
 from .utils.weight_cache import _suspend_weight_cache
 
 __all__ = [
@@ -747,6 +748,10 @@ def quantize(
     if not is_quantized(model):
         model = apply_mode(model, mode=[("quantize", dict(config))], registry=QuantizeModeRegistry)
     else:
+        requested_fields = config.model_fields_set if isinstance(config, QuantizeConfig) else config
+        if "moe_router_weight_after_fc2" in requested_fields:
+            with dist.fail_together("ModelOpt router weighting placement"):
+                _validate_router_weighting(model, quantize_config.moe_router_weight_after_fc2)
         # Already quantized, so lets apply the quant_cfg from the config
         set_quantizer_by_cfg(model, quantize_config.quant_cfg)
         _validate_linear_attention_quantizers(model)

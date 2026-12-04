@@ -569,12 +569,7 @@ def restore_sharded_modelopt_state(
 
     modelopt_checkpoint_name = f"{checkpoint_name}/modelopt_state"
 
-    if _converted_alike(model[0]):
-        # Already restored (e.g. loaded before): its modules only read how this checkpoint laid out
-        # their state, which the keys their sharded_state_dict() requests follow. That state is in
-        # the checkpoint itself, so this also replaces an earlier layout for a weights-only one.
-        _read_checkpoint_layout([model[0]], checkpoint_name, prefix)
-        return
+    converted = _converted_alike(model[0])
 
     def alike(found: list[bool]) -> bool:
         if len(set(found)) > 1:
@@ -587,6 +582,8 @@ def restore_sharded_modelopt_state(
         lambda: os.path.exists(modelopt_checkpoint_name),
         combine=alike,
     ):
+        if converted:
+            _read_checkpoint_layout([model[0]], checkpoint_name, prefix)
         return
 
     # Loading the common modelopt_state (replicated on all ranks).
@@ -603,6 +600,21 @@ def restore_sharded_modelopt_state(
             )
         _validate_modelopt_state(common_modelopt_state)
         modelopt_load_version = common_modelopt_state["modelopt_version"]
+
+    if converted:
+        with dist.fail_together("ModelOpt router weighting placement"):
+            for mode, state in common_modelopt_state["modelopt_state_dict"]:
+                if mode == "quantize":
+                    # Quantization is optional for this checkpointing plugin.
+                    from modelopt.torch.quantization.utils.moe_router import (
+                        _validate_router_weighting,
+                    )
+
+                    _validate_router_weighting(
+                        model[0], state["config"].get("moe_router_weight_after_fc2", False)
+                    )
+        _read_checkpoint_layout([model[0]], checkpoint_name, prefix)
+        return
 
     print(f"nvidia-modelopt ckpt/inst version: {modelopt_load_version}/{modelopt.__version__}")
 

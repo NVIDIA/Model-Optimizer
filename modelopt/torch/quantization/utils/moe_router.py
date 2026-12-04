@@ -22,6 +22,18 @@ import torch
 __all__ = []
 
 
+def _validate_router_weighting(model: torch.nn.Module, enabled: bool) -> None:
+    for module in model.modules():
+        if (
+            isinstance(module, _PostFC2RouterWeightingMixin)
+            and module._modelopt_router_weight_after_fc2 != enabled
+        ):
+            raise ValueError(
+                "moe_router_weight_after_fc2 mismatch with the converted model. "
+                "Build an unquantized model and run fresh PTQ to change router weighting."
+            )
+
+
 class _PostFC2RouterWeightingMixin:
     """Move router weighting outside the native Megatron expert forward."""
 

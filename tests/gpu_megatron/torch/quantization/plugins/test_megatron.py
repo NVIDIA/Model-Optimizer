@@ -4162,6 +4162,19 @@ def test_moe_fc2_calibrates_unweighted_activation(
     restore_sharded_modelopt_state(restored_models, checkpoint)
     restored = load_distributed_checkpoint(checkpoint, restored_models[0])
     assert restored._modelopt_router_weight_after_fc2 == enabled
+    mismatched_config = copy.deepcopy(config)
+    mismatched_config["moe_router_weight_after_fc2"] = not enabled
+    with pytest.raises(ValueError, match="moe_router_weight_after_fc2"):
+        mtq.quantize(restored, mismatched_config, lambda m: m(hidden, counts, probs))
+    # Reusing a converted sharded target must also preserve the checkpoint's placement.
+    mismatched_config["algorithm"] = None
+    mismatched = mtq.quantize(create_model(), mismatched_config)
+    with pytest.raises(ValueError, match="moe_router_weight_after_fc2"):
+        restore_sharded_modelopt_state([mismatched], checkpoint)
+    assert mismatched._modelopt_router_weight_after_fc2 != enabled
+    restore_sharded_modelopt_state([restored], checkpoint)
+    restored = load_distributed_checkpoint(checkpoint, restored)
+    mtq.quantize(restored, config, lambda m: m(hidden, counts, probs))
     quantized_output, _ = restored(hidden, counts, probs)
     torch.testing.assert_close(quantized_output, quantized_reference, rtol=0, atol=0)
     mtq.disable_quantizer(restored, "*")

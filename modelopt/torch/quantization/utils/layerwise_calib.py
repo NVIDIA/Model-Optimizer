@@ -821,6 +821,7 @@ def _write_manifest(
     save_every: int,
     calib_mutates_weights: bool,
     save_layer_state: bool,
+    moe_router_weight_after_fc2: bool = False,
 ) -> None:
     """Atomically write manifest.json. Config keys are persisted so resume can detect drift."""
     path = os.path.join(checkpoint_dir, "manifest.json")
@@ -833,6 +834,7 @@ def _write_manifest(
                 "save_every": save_every,
                 "calib_mutates_weights": calib_mutates_weights,
                 "save_layer_state": save_layer_state,
+                "moe_router_weight_after_fc2": moe_router_weight_after_fc2,
             },
             f,
         )
@@ -943,6 +945,7 @@ class _CheckpointState:
         save_every: int = 1,
         calib_mutates_weights: bool = True,
         save_layer_state: bool = True,
+        moe_router_weight_after_fc2: bool = False,
     ):
         if dist.is_initialized() and dist.size() > 1:
             raise RuntimeError(
@@ -959,6 +962,7 @@ class _CheckpointState:
         # False when per-layer export runs alongside: its shards hold each layer's result,
         # so resume skips rather than restores.
         self.save_layer_state = save_layer_state
+        self.moe_router_weight_after_fc2 = moe_router_weight_after_fc2
         # Tracks the most recent saved layer so save() can window-save the layers
         # since the last save event. Initialized to start_layer - 1 so the first
         # save event after resume covers the new work only.
@@ -972,14 +976,15 @@ class _CheckpointState:
         save_every: int = 1,
         calib_mutates_weights: bool = True,
         save_layer_state: bool = True,
+        moe_router_weight_after_fc2: bool = False,
     ) -> Self | None:
         """Create from folder. Detects resume point. Returns None if no checkpoint_dir."""
         if not checkpoint_dir:
             return None
         os.makedirs(checkpoint_dir, exist_ok=True)
         info = detect_resume_point(checkpoint_dir)
-        if info is not None:
-            manifest = info[1]
+        manifest = _read_manifest(checkpoint_dir)
+        if manifest is not None:
             for key, new_value in (
                 ("num_layers", num_layers),
                 ("save_every", save_every),
@@ -987,8 +992,11 @@ class _CheckpointState:
                 # Else a resume without export_dir recalibrates everything, then fails in
                 # full_restore on files that were never written.
                 ("save_layer_state", save_layer_state),
+                ("moe_router_weight_after_fc2", moe_router_weight_after_fc2),
             ):
-                ckpt_value = manifest.get(key)
+                ckpt_value = manifest.get(
+                    key, False if key == "moe_router_weight_after_fc2" else None
+                )
                 if ckpt_value is not None and ckpt_value != new_value:
                     raise ValueError(
                         f"Checkpoint {key} mismatch: manifest has {ckpt_value!r} but "
@@ -1006,6 +1014,7 @@ class _CheckpointState:
             save_every=save_every,
             calib_mutates_weights=calib_mutates_weights,
             save_layer_state=save_layer_state,
+            moe_router_weight_after_fc2=moe_router_weight_after_fc2,
         )
 
     def setup_resume(self, layers: nn.ModuleList) -> list | None:
@@ -1158,6 +1167,7 @@ class _CheckpointState:
             save_every=self.save_every,
             calib_mutates_weights=self.calib_mutates_weights,
             save_layer_state=self.save_layer_state,
+            moe_router_weight_after_fc2=self.moe_router_weight_after_fc2,
         )
         # Per-layer export only: its resume dir is auto-derived, so an activation set per
         # layer would dwarf a checkpoint the user never opted into. After the manifest, so

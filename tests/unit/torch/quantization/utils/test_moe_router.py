@@ -16,6 +16,7 @@
 """Exercise post-FC2 routing through calibration, checkpoint restore, and backward."""
 
 import copy
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -27,6 +28,7 @@ import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
 from modelopt.torch.opt.dynamic import DynamicModule
 from modelopt.torch.quantization.nn import QuantModuleRegistry
+from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCollector
 from modelopt.torch.quantization.utils.moe_router import _PostFC2RouterWeightingMixin
 
 
@@ -50,6 +52,15 @@ class _Expert(nn.Module):
 class _QuantExpert(_PostFC2RouterWeightingMixin, DynamicModule):
     def _setup(self):
         pass
+
+
+class _ExpertModel(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.layers = nn.ModuleList([_Expert()])
+
+    def forward(self, hidden, counts, probs):
+        return self.layers[0](hidden, counts, probs)
 
 
 @pytest.fixture(autouse=True)
@@ -142,3 +153,66 @@ def test_post_fc2_rejects_zero_copy_buffers():
     mtq.quantize(model, _config(True), lambda m: m[0](*_inputs()))
     with pytest.raises(ValueError, match="zero-copy"):
         model[0](*_inputs(), output_buffer=torch.empty(3, 3))
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("requested", [None, False, True])
+@pytest.mark.parametrize("config_class", [dict, mtq.QuantizeConfig])
+def test_restored_model_recalibration(tmp_path, enabled, requested, config_class):
+    model = nn.Sequential(_Expert())
+    mtq.quantize(model, _config(enabled), lambda m: m[0](*_inputs()))
+    checkpoint = tmp_path / "ptq.pth"
+    mto.save(model, checkpoint)
+    restored = mto.restore(nn.Sequential(_Expert()), checkpoint)
+    config = _config(requested)
+    if requested is None:
+        del config["moe_router_weight_after_fc2"]
+    config = config_class(**config)
+    if requested is not None and requested != enabled:
+        config["quant_cfg"] = [{"quantizer_name": "*", "enable": False}]
+        amax = restored[0].linear_fc2.input_quantizer.amax.clone()
+
+        def unexpected_calibration(model):
+            pytest.fail("A placement mismatch must fail before calibration")
+
+        with pytest.raises(ValueError, match="moe_router_weight_after_fc2"):
+            mtq.quantize(restored, config, unexpected_calibration)
+        assert restored[0].linear_fc2.input_quantizer.is_enabled
+        torch.testing.assert_close(restored[0].linear_fc2.input_quantizer.amax, amax)
+    else:
+        mtq.quantize(restored, config, lambda m: m[0](*_inputs()))
+        hidden, _, probs = _inputs()
+        expected = hidden.relu() if enabled else hidden.relu() * probs[:, None]
+        torch.testing.assert_close(
+            restored[0].linear_fc2.input_quantizer.amax, expected.abs().max()
+        )
+    assert restored[0]._modelopt_router_weight_after_fc2 == enabled
+    mto.save(restored, checkpoint)
+    resumed = mto.restore(nn.Sequential(_Expert()), checkpoint)
+    assert resumed[0]._modelopt_router_weight_after_fc2 == enabled
+
+
+@pytest.mark.parametrize("enabled", [None, False, True])
+def test_layerwise_checkpoint_rejects_router_placement_change(tmp_path, monkeypatch, enabled):
+    monkeypatch.setattr(
+        LayerActivationCollector,
+        "_decoder_layer_support",
+        [(lambda m: isinstance(m, _ExpertModel), lambda m: m.layers)],
+    )
+    config = _config(bool(enabled))
+    config["algorithm"] = {
+        "method": "max",
+        "layerwise": {"enable": True, "checkpoint_dir": str(tmp_path)},
+    }
+    model = _ExpertModel()
+    mtq.quantize(model, config, lambda m: m(*_inputs()))
+    manifest_path = tmp_path / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    if enabled is None:
+        manifest.pop("moe_router_weight_after_fc2", None)
+        manifest_path.write_text(json.dumps(manifest))
+    before = manifest_path.read_bytes()
+    config["moe_router_weight_after_fc2"] = not enabled
+    with pytest.raises(ValueError, match="moe_router_weight_after_fc2"):
+        mtq.quantize(_ExpertModel(), config, lambda m: m(*_inputs()))
+    assert manifest_path.read_bytes() == before
