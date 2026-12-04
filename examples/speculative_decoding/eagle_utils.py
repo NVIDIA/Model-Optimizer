@@ -16,6 +16,7 @@
 import contextlib
 import inspect
 import random
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -229,8 +230,57 @@ def make_speculative_data_module(
     }
 
 
+class _StepThroughput(TrainerCallback):
+    """Time and count the training steps between two logs.
+
+    A step is the wait for its batches plus the span from ``on_step_begin`` to ``on_step_end``,
+    so evaluation, checkpointing and AR validation between steps are left out.
+    """
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.data_wait = self.compute = 0.0
+        self.tokens = 0
+        self.steps = 0
+        self._start = None
+
+    def add_batches(self, batches, data_wait: float):
+        self.data_wait += data_wait
+        for batch in batches:
+            mask = batch.get("attention_mask")
+            # A tensor sum stays on the device until the next log, so no step waits on it.
+            self.tokens += batch["input_ids"].numel() if mask is None else mask.sum()
+
+    def on_train_begin(self, args, state, control, **kwargs):
+        self.reset()
+
+    def on_step_begin(self, args, state, control, **kwargs):
+        self._start = time.perf_counter()
+
+    def on_step_end(self, args, state, control, **kwargs):
+        self.compute += time.perf_counter() - self._start
+        self.steps += 1
+
+    def pop(self, cp_size: int) -> dict[str, float]:
+        """Per-step averages since the last call, for this rank."""
+        if not self.steps:
+            return {}
+        total = self.data_wait + self.compute
+        metrics = {
+            "perf/step_time": total / self.steps,
+            "perf/data_wait_time": self.data_wait / self.steps,
+            "perf/compute_time": self.compute / self.steps,
+            # Context-parallel ranks all load the same batch and split its tokens.
+            "perf/tokens_per_second_per_gpu": int(self.tokens) / cp_size / total,
+        }
+        self.reset()
+        return metrics
+
+
 class EagleTrainerWithAccLog(Trainer):
-    """Wrapper around Trainer that logs training accuracy."""
+    """Wrapper around Trainer that logs training accuracy, step time and throughput."""
 
     def __init__(
         self,
@@ -242,6 +292,22 @@ class EagleTrainerWithAccLog(Trainer):
         self.lora_lr_multiplier = lora_lr_multiplier
         # compute_loss drops num_items_in_batch, so Trainer must average the mean loss.
         self.model_accepts_loss_kwargs = False
+        # First, so that on_step_end work of other callbacks is not timed.
+        self._throughput = _StepThroughput()
+        self.callback_handler.callbacks.insert(0, self._throughput)
+
+    def get_batch_samples(self, *args, **kwargs):
+        """Time the wait for the next step's batches, including their move to the device."""
+        start = time.perf_counter()
+        batches, num_items_in_batch = super().get_batch_samples(*args, **kwargs)
+        self._throughput.add_batches(batches, time.perf_counter() - start)
+        return batches, num_items_in_batch
+
+    def log(self, logs, *args, **kwargs):
+        """Add step time and throughput to the training logs."""
+        if "loss" in logs:
+            logs.update(self._throughput.pop(getattr(self.args, "cp_size", None) or 1))
+        super().log(logs, *args, **kwargs)
 
     def get_train_dataloader(self):
         """Apply ``dataloader_in_order``, which ``Trainer`` forwards only from transformers 5.15."""
