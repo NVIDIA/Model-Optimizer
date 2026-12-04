@@ -60,7 +60,8 @@ _PORTED = {"deepseek_v41", "kimi_k31", "step5", "mimo_v2"}
 @pytest.mark.parametrize("record", release_cases(), ids=lambda r: r["model_id"])
 @pytest.mark.timeout(300)
 def test_release_text_bypass_and_native_reload(record, tmp_path):
-    assert record["revision"]
+    # A pinned Hub revision, or the official defaults of a gated release.
+    assert record["revision"] or "config" in record
     torch.manual_seed(149)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     teacher = build_model(record, device)

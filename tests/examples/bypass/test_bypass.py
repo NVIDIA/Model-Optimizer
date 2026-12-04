@@ -27,10 +27,10 @@ from packaging.specifiers import SpecifierSet
 
 transformers = pytest.importorskip("transformers")
 if not SpecifierSet("~=5.23.0").contains(transformers.__version__, prereleases=False):
-    pytest.skip("Run nox -s bypass for stable Transformers 5.23.x", allow_module_level=True)
+    pytest.skip("Bypass example tests need stable Transformers 5.23.x", allow_module_level=True)
 
+from _test_utils.torch.transformers_families import build_model, cases, hf_torch_kernels
 from _test_utils.torch.transformers_models import create_tiny_llama_dir
-from _test_utils.transformers_families import build_model, cases, hf_torch_kernels
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 import modelopt.torch.distill as mtd

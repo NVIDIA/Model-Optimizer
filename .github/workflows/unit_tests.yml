@@ -15,6 +15,7 @@ on:
       - "tests/examples/**/test_*_readme.py"
       - "examples/**/README*.md"
       - "examples/**/readme*.md"
+      - "examples/bypass/**" # tests/unit/torch/distill imports its evaluator
       - "tools/launcher/**"
       - "tools/mcp/**"
       - "tools/resource_monitor.py"
@@ -59,6 +60,7 @@ jobs:
             tests/examples/**/test_*_readme.py
             examples/**/README*.md
             examples/**/readme*.md
+            examples/bypass/**
             tools/launcher/**
             tools/mcp/**
             tools/resource_monitor.py
