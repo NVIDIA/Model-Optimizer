@@ -136,6 +136,9 @@ For NVFP4 checkpoints, use `--quantization modelopt_fp4`.
 > error: no kernel image is available for execution on the device` (affects the
 > `flashinfer` and `cutlass` NVFP4 backends; `marlin` separately fails on
 > non-64-divisible layer dims).
+
+> **ARM64 or a non-standard compute capability (e.g. sm_121)** needs an NGC vLLM image built for that architecture;
+> the default serving image covers common GPUs only. Ask the user for the architecture if the model card does not say.
 > Cross-check via
 > `recipes.vllm.ai/<org>/<model>?hardware=b300` (JS-rendered — fetch the raw
 > markdown at `github.com/vllm-project/recipes/blob/main/<org>/<model>.md`). For
@@ -211,12 +214,15 @@ token shapes, and how to read `profile_export_aiperf.json`.
 
 Before an accuracy evaluation of a checkpoint, derive the serving deployment explicitly and write it down. An evaluation tool that takes a deployment from its caller needs this record and will not guess serving flags.
 
-1. Read the model's vendor serving recipe (the recipe page for the model on recipes.vllm.ai, or the model card) and the reference for the framework that serves the checkpoint (`references/vllm.md`, `references/sglang.md` or `references/trtllm.md`). Use that framework's recipe or cookbook where the vendor publishes one. Take parallelism, serving image or version, reasoning and tool parsers, chat template and family-specific flags from them. Say which source each value came from.
-2. Serve the checkpoint once with those values (step 4) and pass step 5, unless the evaluation tool's own canary serves it with the same values before any scored run. Do not start a scored evaluation on an unverified deployment. Check that the checkpoint's chat template parses under the serving frontend and that every flag is accepted by it; if the vendor recipe lists a frontend option, use it, and when the template or a flag is rejected, take the alternative frontend from the recipe and update the record.
+1. Read the model's vendor serving recipe (the recipe page for the model on recipes.vllm.ai, or the model card) and the reference for the framework that serves the checkpoint (`references/vllm.md`, `references/sglang.md` or `references/trtllm.md`). Use that framework's recipe or cookbook where the vendor publishes one. Take parallelism, the framework version the model needs, reasoning and tool parsers, chat template and family-specific flags from them. Say which source each value came from.
+   - **Image:** prefer an image the site already holds whose framework version meets the recipe's minimum and supports the model's architecture (check the version in the image, not its name). Use the vendor's own image only when no site image does: importing an image the site lacks can fail or take an hour on a cluster, so stage it in a CPU job and confirm it starts before the first GPU run.
+   - **Frontend:** before the first serve, check the chat template and the serve flags against the framework reference's known frontend limits, and choose the frontend then; if the vendor recipe offers a frontend option, take the variant that fits. In vLLM a template with a `{% generation %}` tag needs the Python frontend (`references/vllm.md`). Finding this in a canary costs an evaluation attempt.
+   - **Images per prompt:** for a multimodal benchmark, set the per-prompt image limit (vLLM `--limit-mm-per-prompt`) to at least the most images any item of the benchmark has, counted from the dataset or taken from its notes (MMMU-Pro: 35), and record the source. A lower limit fails those items with HTTP 400 and invalidates the run; a much higher one reserves memory for images no item sends.
+2. Serve the checkpoint once with those values (step 4) and pass step 5, unless the evaluation tool's own canary serves it with the same values before any scored run. Do not start a scored evaluation on an unverified deployment. Check that the checkpoint's chat template parses under the serving frontend and that every flag is accepted by it; when the template or a flag is still rejected, take the alternative frontend from the recipe and update the record.
 3. Write the record: checkpoint path and revision, serving image, framework version, tensor/data parallel sizes, the full serve flags, parser and chat template, and the source of each value. When a quantizer's checkpoint validation (step 5) already served the checkpoint, write the deployment it used in this format and give it to the evaluation of that checkpoint; otherwise write the record next to the evaluation artifacts.
 4. Give the record to the evaluation tool. For a baseline and its quantized candidate, change only what the quantization requires and list each difference.
 
-A tool that composes its own deployment (as NEL does) keeps doing so. The record is then the cross-check of its resolved settings, not a second deployment.
+A tool that composes its own deployment keeps doing so. The record is then the cross-check of its resolved settings, not a second deployment.
 
 ### 6. Remote deployment (SSH/SLURM)
 
