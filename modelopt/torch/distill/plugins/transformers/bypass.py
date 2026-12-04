@@ -549,12 +549,13 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
 
     def _logits_to_keep(self, teacher, units):
         """Skip unused vocabulary logits unless a selected boundary observes the task head."""
+        if not _accepts_logits_to_keep(getattr(teacher, "thinker", teacher)):
+            return {}
         try:
             inside = {id(module) for module in self._decoder(teacher).modules()}
         except ValueError:
-            return {}
-        if not _accepts_logits_to_keep(getattr(teacher, "thinker", teacher)):
-            return {}
+            # Without a decoder no boundary is provably decoder-only: keep every token's logits.
+            return {"logits_to_keep": 0}
         # An observed head needs every token's logits, whatever the batch requested.
         if any(id(teacher.get_submodule(unit.teacher_path)) not in inside for unit in units):
             return {"logits_to_keep": 0}

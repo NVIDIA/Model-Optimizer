@@ -404,6 +404,24 @@ def test_teacher_logits_are_kept_only_for_a_selected_head():
     torch.testing.assert_close(targets["output_projection"], expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("accepts", [False, True])
+def test_teacher_without_a_decoder_keeps_full_logits(accepts):
+    class Task(torch.nn.Module):
+        if accepts:
+
+            def forward(self, input_ids, logits_to_keep=0):
+                return input_ids
+
+        else:
+
+            def forward(self, input_ids):
+                return input_ids
+
+    adapter = object.__new__(TransformersBypassAdapter)
+    # No decoder can be discovered, so no selected boundary can be proven decoder-only.
+    assert adapter._logits_to_keep(Task(), []) == ({"logits_to_keep": 0} if accepts else {})
+
+
 @pytest.mark.parametrize("axes", [(), (3,)])
 def test_packed_documents_slice_shared_position_rows(axes):
     batch = {
