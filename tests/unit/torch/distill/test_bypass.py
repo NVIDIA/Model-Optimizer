@@ -28,6 +28,7 @@ from modelopt.torch.distill._bypass_capture import (
     _MSE_CHUNK_ELEMENTS,
     BypassUnit,
     ModuleBypassAdapter,
+    _valid_token_mask,
     mse_statistics,
     validate_unit_ownership,
 )
@@ -315,7 +316,8 @@ def test_packed_attention_preserves_stronger_masks_and_positive_biases(kind):
         batch["attention_mask"] = torch.tensor(
             [[[[True, True, False], [False, True, True], [False, True, True]]]]
         )
-        expected[0][2] = expected[1][0] = expected[2][0] = float("-inf")
+        # Finite like the packed exclusions: a padded query masked everywhere stays non-NaN.
+        expected[0][2] = expected[1][0] = expected[2][0] = smallest
     elif kind == "additive":
         batch["attention_mask"] = torch.tensor(
             [[[[0.5, 1, float("-inf")], [float("-inf"), -0.5, 0], [float("-inf"), 0, 2]]]]
@@ -330,9 +332,10 @@ def test_packed_attention_preserves_stronger_masks_and_positive_biases(kind):
     torch.testing.assert_close(actual, torch.tensor([[expected]]), rtol=0, atol=0)
 
 
-def test_packed_eager_attention_refuses_valid_queries_without_keys():
+@pytest.mark.parametrize("backend", ["eager", "sdpa"])
+def test_packed_attention_refuses_valid_queries_without_keys(backend):
     model = torch.nn.Linear(1, 1)
-    model.config = SimpleNamespace(_attn_implementation="eager")
+    model.config = SimpleNamespace(_attn_implementation=backend)
     batch = {"input_ids": torch.tensor([[1, 2]]), "_packed_seq_ids": torch.tensor([[1, 1]])}
     adapter = object.__new__(TransformersBypassAdapter)
     causal = torch.ones(1, 1, 2, 2, dtype=torch.bool).tril_()
@@ -384,7 +387,8 @@ def test_teacher_logits_are_kept_only_for_a_selected_head():
     widths = []
     model.lm_head.register_forward_hook(lambda _m, _a, output: widths.append(output.shape[1]))
     adapter = TransformersBypassAdapter()
-    batch = {"input_ids": torch.tensor([[1, 2, 3, 4]])}
+    # A caller's last-token request must not truncate an observed head's targets.
+    batch = {"input_ids": torch.tensor([[1, 2, 3, 4]]), "logits_to_keep": 1}
     targets = {}
     for path in ("model.layers.0.mlp", "output_projection", "lm_head"):
         widths.clear()
@@ -393,6 +397,7 @@ def test_teacher_logits_are_kept_only_for_a_selected_head():
         adapter.teacher_microbatch(model, [unit], batch, lambda _u, r: records.append(r.target))
         targets[path] = records[0]
         assert widths == [1 if path.endswith("mlp") else 4]
+    batch = {"input_ids": batch["input_ids"]}
     with torch.no_grad():
         expected = model(**batch, use_cache=False).logits
     torch.testing.assert_close(targets["lm_head"], expected, rtol=0, atol=0)
@@ -412,6 +417,40 @@ def test_packed_documents_slice_shared_position_rows(axes):
         torch.testing.assert_close(
             document["position_ids"], torch.tensor([[0, 1]]).expand(*axes, 1, 2)
         )
+    # Sample microbatches reuse the same shared [axes, 1, sequence] row before document splits.
+    adapter = object.__new__(TransformersBypassAdapter)
+    microbatches = list(adapter.microbatches(batch, 1))
+    assert len(microbatches) == 2
+    for microbatch in microbatches:
+        torch.testing.assert_close(microbatch["position_ids"], batch["position_ids"])
+
+
+def test_packed_loss_validity_honors_the_2d_attention_mask():
+    batch = {
+        "input_ids": torch.tensor([[1, 2, 3, 4]]),
+        "_packed_seq_ids": torch.tensor([[1, 1, 2, 2]]),
+        "attention_mask": torch.tensor([[1, 0, 1, 1]]),
+    }
+    adapter = object.__new__(TransformersBypassAdapter)
+    (microbatch,) = adapter.microbatches(batch, 1)
+    expected = torch.tensor([[True, False, True, True]])
+    torch.testing.assert_close(_valid_token_mask(microbatch), expected, rtol=0, atol=0)
+    valid = torch.ones(1, 4, dtype=torch.bool)
+    (microbatch,) = adapter.microbatches({**batch, "valid_mask": valid}, 1)
+    torch.testing.assert_close(_valid_token_mask(microbatch), valid, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("payload", ["pixel_values", "mm_encoder_outputs"])
+def test_hf_text_preflight_refuses_multimodal_payloads(payload):
+    batch = {"input_ids": torch.tensor([[1, 2], [3, 4]]), payload: {"image": torch.ones(1)}}
+    if payload == "pixel_values":
+        batch[payload] = torch.ones(2, 3)
+    adapter = object.__new__(TransformersBypassAdapter)
+    with pytest.raises(ValueError, match="text-only"):
+        adapter.validate_batch(batch, BypassConfig(sequence_length=2))
+    # An empty pre-encoded mapping carries no modality and stays text-only.
+    if payload == "mm_encoder_outputs":
+        adapter.validate_batch({**batch, payload: {}}, BypassConfig(sequence_length=2))
 
 
 @pytest.mark.parametrize("packed", [False, True])

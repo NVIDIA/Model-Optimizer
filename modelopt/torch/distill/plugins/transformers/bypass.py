@@ -18,6 +18,7 @@
 import importlib
 import inspect
 import weakref
+from contextlib import contextmanager
 from dataclasses import replace
 from importlib.metadata import PackageNotFoundError, version
 
@@ -87,6 +88,24 @@ def _reset_dynamic_rope(modules):
             device = getattr(module, f"{prefix}inv_freq").device
             module.register_buffer(f"{prefix}inv_freq", original.to(device), persistent=False)
             setattr(module, f"{prefix}max_seq_len_cached", limit)
+
+
+@contextmanager
+def _independent_rope_deltas(model):
+    """Hide mRoPE deltas that HF wrappers cache from an earlier multimodal forward.
+
+    Without positions, an embeddings-only forward otherwise offsets text positions by
+    another batch's deltas, which may not even match this batch size.
+    """
+    cached = [m for m in model.modules() if m.__dict__.get("rope_deltas") is not None]
+    deltas = [m.rope_deltas for m in cached]
+    for module in cached:
+        module.rope_deltas = None
+    try:
+        yield
+    finally:
+        for module, value in zip(cached, deltas):
+            module.rope_deltas = value
 
 
 def _accepts_logits_to_keep(model):
@@ -240,21 +259,32 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
         """Select dense/MoE owners and map their exact logical positions to the teacher."""
         self.student = student
         layers, paths = self._selected_paths(student, config)
+        positions = {
+            path: next(
+                (
+                    (index, block)
+                    for index, block, _ in layers or ()
+                    if path == block or path.startswith(block + ".")
+                ),
+                None,
+            )
+            for path in paths
+        }
         targets = {}
-        if layers is not None:
+        # Paths outside decoder layers, such as an untied head, keep their own name.
+        if any(positions.values()):
             for index, path, _ in self._layers(teacher):
                 if index in targets:
                     raise ValueError("Teacher decoder layers map to duplicate logical positions")
                 targets[index] = path
         units = []
         for path in paths:
-            target = path
-            for index, block, _ in layers or ():
-                if path == block or path.startswith(block + "."):
-                    if index not in targets:
-                        raise ValueError("Teacher is missing a selected logical decoder position")
-                    target = targets[index] + path[len(block) :]
-                    break
+            target, position = path, positions[path]
+            if position is not None:
+                index, block = position
+                if index not in targets:
+                    raise ValueError("Teacher is missing a selected logical decoder position")
+                target = targets[index] + path[len(block) :]
             units.append(BypassUnit(path, path, target))
         validate_unit_ownership(student, teacher, units)
         return units
@@ -276,8 +306,13 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
             raise ValueError("Packed document IDs must be nonnegative integers matching input_ids")
         if batch.get("valid_mask") is not None or batch.get("loss_mask") is not None:
             return batch
-        # This HF-owned convention defines zero as padding, independently of 4D attention.
-        return {**batch, "valid_mask": documents.ne(0)}
+        # This HF-owned convention defines zero as padding, independently of 4D attention;
+        # a 2D attention mask still marks padding inside documents.
+        valid = documents.ne(0)
+        attention = batch.get("attention_mask")
+        if isinstance(attention, torch.Tensor) and attention.ndim == 2:
+            valid = valid & attention.bool()
+        return {**batch, "valid_mask": valid}
 
     def validate_batch(self, batch, config):
         """Establish HF-owned packed validity before generic budget/mask preflight."""
@@ -296,11 +331,21 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
         inputs = batch.get("input_ids")
         if inputs is None:
             inputs = batch.get("inputs_embeds")
-        if not isinstance(inputs, torch.Tensor) or positions.shape[1:] != inputs.shape[:2]:
-            raise ValueError("mRoPE positions must have [axes,batch,sequence] shape")
+        if (
+            not isinstance(inputs, torch.Tensor)
+            or positions.shape[1] not in (1, inputs.shape[0])
+            or positions.shape[2] != inputs.shape[1]
+        ):
+            raise ValueError("mRoPE positions must have [axes,batch|1,sequence] shape")
         rest = {k: v for k, v in batch.items() if k != "position_ids"}
         for index, microbatch in enumerate(super().microbatches(rest, size)):
-            yield {**microbatch, "position_ids": positions[:, index * size : (index + 1) * size]}
+            # A singleton batch row is shared by every sample, as in HF broadcasting.
+            yield {
+                **microbatch,
+                "position_ids": positions
+                if positions.shape[1] == 1
+                else positions[:, index * size : (index + 1) * size],
+            }
 
     def capture(self, unit, args, kwargs, output, batch):
         """Align token masks for a native expert container that flattens token axes."""
@@ -328,7 +373,7 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
         if any(
             batch.get(name) is not None
             for name in ("pixel_values", "pixel_values_videos", "input_features", "audio_values")
-        ):
+        ) or batch.get("mm_encoder_outputs"):
             raise ValueError("Transformers Bypass currently supports text-only inputs")
 
     def prepare_batch(self, model, batch):
@@ -414,19 +459,17 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
                     dtype = next(model.parameters()).dtype
                     dtype = dtype if dtype.is_floating_point else torch.float32
                     additive = torch.zeros(allowed.shape, device=documents.device, dtype=dtype)
+                    # Caller-masked keys use the same finite minimum: an all -inf padded row
+                    # can make SDPA kernels emit NaN that zero weights do not remove.
                     disallowed = allowed.logical_not_()
-                    if isinstance(attention, torch.Tensor) and attention.ndim == 4:
-                        additive.masked_fill_(~attention, float("-inf"))
-                        disallowed.logical_and_(attention)
                 result["attention_mask"] = additive.masked_fill_(
                     disallowed, torch.finfo(additive.dtype).min
                 )
-                # Eager adds the bias to scores: a valid query left without any key after
-                # the document intersection would attend uniformly, including future tokens.
+                # Both backends add the bias to scores: a valid query left without any key
+                # after the document intersection would attend to forbidden future tokens.
                 if (
                     isinstance(attention, torch.Tensor)
                     and attention.ndim == 4
-                    and getattr(config, "_attn_implementation", None) == "eager"
                     and bool(
                         additive.gt(torch.finfo(additive.dtype).min)
                         .any(dim=-1)
@@ -435,9 +478,7 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
                         .any()
                     )
                 ):
-                    raise ValueError(
-                        "Packed attention leaves a valid query without keys; use the SDPA backend."
-                    )
+                    raise ValueError("Packed attention leaves a valid query without keys")
             else:
                 result["attention_mask"] = documents.ne(0) & (
                     attention.bool() if isinstance(attention, torch.Tensor) else True
@@ -512,10 +553,11 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
             inside = {id(module) for module in self._decoder(teacher).modules()}
         except ValueError:
             return {}
-        if not _accepts_logits_to_keep(getattr(teacher, "thinker", teacher)) or any(
-            id(teacher.get_submodule(unit.teacher_path)) not in inside for unit in units
-        ):
+        if not _accepts_logits_to_keep(getattr(teacher, "thinker", teacher)):
             return {}
+        # An observed head needs every token's logits, whatever the batch requested.
+        if any(id(teacher.get_submodule(unit.teacher_path)) not in inside for unit in units):
+            return {"logits_to_keep": 0}
         return {"logits_to_keep": 1}
 
     def teacher_microbatch(self, teacher, units, batch, consume):
@@ -529,9 +571,10 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
             documents = batch_documents(documents, batch["input_ids"].numel())
         rope = [module for module in teacher.modules() if _dynamic_rope_prefixes(module)]
         logits = self._logits_to_keep(teacher, units)
-        for document in documents:
-            _reset_dynamic_rope(rope)
-            prepared = self.prepare_batch(teacher, document)
-            # Validity metadata belongs to the capture, not the model's forward kwargs.
-            raw = {**prepared, **logits, "valid_mask": _valid_token_mask(document)}
-            super().teacher_microbatch(teacher, units, raw, consume)
+        with _independent_rope_deltas(teacher):
+            for document in documents:
+                _reset_dynamic_rope(rope)
+                prepared = self.prepare_batch(teacher, document)
+                # Validity metadata belongs to the capture, not the model's forward kwargs.
+                raw = {**prepared, **logits, "valid_mask": _valid_token_mask(document)}
+                super().teacher_microbatch(teacher, units, raw, consume)

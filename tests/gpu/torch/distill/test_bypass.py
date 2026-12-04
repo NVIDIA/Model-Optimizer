@@ -334,7 +334,18 @@ def test_bypass_validates_held_out_budgets_and_public_arguments():
     with torch.no_grad():
         assert mtd.bypass(plain, teacher, batches, recipe) is plain
     assert any(not torch.equal(v, before[k]) for k, v in plain.state_dict().items())
-    transformers = pytest.importorskip("transformers")
+
+
+def test_bypass_selects_the_transformers_adapter_for_hf_models():
+    from modelopt.torch.distill.plugins.transformers.bypass import _require_transformers
+
+    try:
+        _require_transformers()
+    except ImportError as exc:
+        pytest.skip(str(exc))
+    import transformers
+
+    _, _, batches = _problem()
     hf = transformers.LlamaForCausalLM(
         transformers.LlamaConfig(
             vocab_size=8,

@@ -147,6 +147,35 @@ def test_transformers_teacher_replay_accepts_embeddings_without_token_ids(mrope)
                 )
         targets.append(torch.cat(current))
     torch.testing.assert_close(targets[1], targets[0], rtol=0, atol=0)
+    if mrope:
+        # A larger multimodal forward caches wrapper rope_deltas; embedding-only replay
+        # without positions must still match a fresh teacher.
+        stale = copy.deepcopy(teacher)
+        config, vision = stale.config, stale.config.vision_config
+        config.image_token_id = 31
+        images = torch.randint(3, 30, (2, 8))
+        images[:, 2:6] = config.image_token_id
+        width = vision.in_channels * vision.temporal_patch_size * vision.patch_size**2
+        with torch.no_grad():
+            stale(
+                input_ids=images,
+                pixel_values=torch.randn(32, width),
+                image_grid_thw=torch.tensor([[1, 4, 4]] * 2),
+                mm_token_type_ids=images.eq(config.image_token_id).long(),
+            )
+        deltas = stale.model.rope_deltas
+        assert deltas.shape[0] == 2 and deltas.any()
+        replays = []
+        for model in (teacher, stale):
+            current = []
+            with hf_torch_kernels(model):
+                for microbatch in adapter.microbatches({"inputs_embeds": inputs}, 1):
+                    adapter.teacher_microbatch(
+                        model, units, microbatch, lambda _u, r: current.append(r.target)
+                    )
+            replays.append(torch.cat(current))
+        torch.testing.assert_close(replays[1], replays[0], rtol=0, atol=0)
+        assert stale.model.rope_deltas is deltas
 
 
 @pytest.mark.parametrize("bits", ["iq1_m", "iq2_s"])
@@ -542,4 +571,10 @@ def test_exact_paths_intersect_layers_and_teacher_positions_are_unique():
         {"0": teacher.model.layers[0], "00": teacher.model.layers[1]}
     )
     with pytest.raises(ValueError, match="duplicate logical"):
+        adapter.resolve_units(student, teacher, mtd.BypassConfig(modules=["model.layers.0.mlp"]))
+    # Boundaries outside decoder layers keep their own path; no teacher layer map is needed.
+    teacher.model.layers = nn.Sequential(*teacher.model.layers.values())
+    (unit,) = adapter.resolve_units(student, teacher, mtd.BypassConfig(modules=["lm_head"]))
+    assert unit.teacher_path == "lm_head"
+    with pytest.raises(ValueError, match="No text decoder"):
         adapter.resolve_units(student, teacher, mtd.BypassConfig(modules=["model.layers.0.mlp"]))
