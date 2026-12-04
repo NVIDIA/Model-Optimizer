@@ -252,3 +252,22 @@ def test_lion_conflicting_gradients_and_effective_schedule():
         assert learning_rate(config, step) == pytest.approx(expected, abs=1e-12)
     # Every update, including the only one, trains with a nonzero learning rate.
     assert learning_rate(BypassConfig(num_steps=1, warmup_fraction=0), 1) == 0.001
+
+
+def test_rng_devices_follow_nested_offload_hook_chains():
+    from modelopt.torch.distill._bypass_runner import _rng_devices
+
+    # Accelerate-shaped stand-ins: an AlignDevicesHook-like hook and a SequentialHook-like chain.
+    class Offload:
+        def __init__(self, device):
+            self.execution_device = device
+
+    class Chain:
+        def __init__(self, *hooks):
+            self.hooks = hooks
+
+    student, teacher = torch.nn.Linear(2, 2), torch.nn.Linear(2, 2)
+    # The only reference to cuda:3 sits two SequentialHook levels deep.
+    student._hf_hook = Chain(object(), Chain(Offload("cuda:3")))
+    teacher._hf_hook = Offload(torch.device("cpu"))
+    assert _rng_devices((student, teacher)) == [3]

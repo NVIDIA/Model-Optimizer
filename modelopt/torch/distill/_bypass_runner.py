@@ -33,6 +33,35 @@ from ._bypass_optimizer import Lion, learning_rate
 _LOG = logging.getLogger(__name__)
 
 
+def _hook_chain(hook):
+    """``hook`` and every hook nested in ``SequentialHook`` chains below it."""
+    if hook is None:
+        return
+    yield hook
+    for child in getattr(hook, "hooks", ()):
+        yield from _hook_chain(child)
+
+
+def _rng_devices(models):
+    """CUDA devices a forward of ``models`` can draw from: resident tensors and offload hooks."""
+    devices = set()
+    for module in (m for model in models for m in model.modules()):
+        # Accelerate offload keeps weights off-device and computes on each hook's device.
+        for hook in _hook_chain(getattr(module, "_hf_hook", None)):
+            device = getattr(hook, "execution_device", None)
+            if device is not None:
+                device = torch.device("cuda", device) if isinstance(device, int) else device
+                device = torch.device(device)
+                if device.type == "cuda":
+                    devices.add(
+                        torch.cuda.current_device() if device.index is None else device.index
+                    )
+        for tensor in (*module.parameters(recurse=False), *module.buffers(recurse=False)):
+            if tensor.is_cuda:
+                devices.add(tensor.device.index)
+    return sorted(devices)
+
+
 class _BypassRunner:
     def __init__(self, student, teacher, units, plan, config, adapter):
         self.student, self.teacher, self.units = student, teacher, units
@@ -122,23 +151,7 @@ class _BypassRunner:
 
     def run(self, train_dataloader, validation_dataloader=None):
         """Finalize the supplied student and restore all caller modes/gradient flags."""
-        devices = set()
-        for module in (*self.student.modules(), *self.teacher.modules()):
-            hook = getattr(module, "_hf_hook", None)
-            # Accelerate offload keeps weights off-device and computes on each hook's device.
-            for hook in getattr(hook, "hooks", (hook,)):
-                device = getattr(hook, "execution_device", None)
-                if device is not None:
-                    device = torch.device("cuda", device) if isinstance(device, int) else device
-                    device = torch.device(device)
-                    if device.type == "cuda":
-                        devices.add(
-                            torch.cuda.current_device() if device.index is None else device.index
-                        )
-            for tensor in (*module.parameters(recurse=False), *module.buffers(recurse=False)):
-                if tensor.is_cuda:
-                    devices.add(tensor.device.index)
-        devices = sorted(devices)
+        devices = _rng_devices((self.student, self.teacher))
         with torch.random.fork_rng(devices=devices):
             torch.random.default_generator.manual_seed(self.config.seed)
             for device in devices:
