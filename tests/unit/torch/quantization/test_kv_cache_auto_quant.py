@@ -824,7 +824,8 @@ def test_public_kv_autoquant_rejects_tp_ep_before_forward(monkeypatch, group, me
     assert {name: type(module) for name, module in model.named_modules()} == original_types
 
 
-def test_gradient_then_kv_autoquant_resumes_without_forward(tmp_path, monkeypatch):
+@pytest.mark.parametrize("weight_format", ["FP8_DEFAULT_CFG", "FP8_PER_CHANNEL_PER_TOKEN_CFG"])
+def test_gradient_then_kv_autoquant_resumes_without_forward(tmp_path, monkeypatch, weight_format):
     batches = [torch.arange(16).reshape(1, 16)]
     states = []
     for resume in (False, True):
@@ -836,7 +837,7 @@ def test_gradient_then_kv_autoquant_resumes_without_forward(tmp_path, monkeypatc
         mtq.auto_quantize(
             model,
             constraints={"effective_bits": 8.0},
-            quantization_formats=["FP8_DEFAULT_CFG"],
+            quantization_formats=[weight_format],
             data_loader=batches,
             forward_step=lambda m, x: m(input_ids=x, labels=x, use_cache=False),
             loss_func=lambda output, _: output.loss,

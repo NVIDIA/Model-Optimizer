@@ -520,7 +520,7 @@ def _fingerprint_value(value: Any) -> Any:
 
 def _quantizer_fingerprint(module: TensorQuantizer) -> str:
     properties = module.get_modelopt_state(properties_only=True)
-    consumed = getattr(module, "_consumed_block_sizes", None)
+    consumed = properties.pop("_consumed_block_sizes", None)
     if consumed is not None:
         # The block sizes as configured, which a forward with tokens rewrote into an axis: a rank
         # whose quantizer saw none, e.g. of experts routing sent no tokens, still holds them.
