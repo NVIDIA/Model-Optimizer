@@ -69,6 +69,37 @@ def _managed_tensors(module, recurse=False):
             yield name, tensor
 
 
+def _offloaded_tensor_backings(module):
+    """Inspect retained backings and publication slots for meta or resident registrations."""
+    backings, slots = {}, {}
+    for owner in module.modules():
+        for hook in _iter_accelerate_offload_hooks(
+            getattr(owner, "_hf_hook", None), include_suspended=True
+        ):
+            weights_map, prefix = _weights_map_and_prefix(hook)
+            resident = None
+            # Writeback publishes the complete state_dict, including resident descendants.
+            children = owner.named_modules(remove_duplicate=False)
+            for path, child in children:
+                for name, tensor in chain(
+                    child._parameters.items(),
+                    child._buffers.items(),
+                ):
+                    if tensor is None or name in child._non_persistent_buffers_set:
+                        continue
+                    if resident is None:
+                        resident = _resident_weights_map(weights_map)
+                    key = prefix + (f"{path}." if path else "") + name
+                    slots.setdefault((child, name), set()).add((id(resident), key))
+                    tensor = resident.get(key)
+                    if isinstance(tensor, torch.Tensor) and not tensor.is_meta:
+                        if backings.setdefault((child, name), tensor) is not tensor:
+                            raise ValueError(
+                                "Accelerate hooks have conflicting backings for one tensor"
+                            )
+    return backings, slots
+
+
 def _needs_materialize(module, hook):
     tensors = list(module.parameters(recurse=hook.place_submodules))
     if hook.offload_buffers:

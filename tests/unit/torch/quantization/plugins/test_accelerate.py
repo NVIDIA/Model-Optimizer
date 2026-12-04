@@ -27,6 +27,7 @@ from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
 from modelopt.torch.quantization.nn import QuantLinearConvBase, TensorQuantizer
 from modelopt.torch.quantization.nn.modules.quant_linear import RealQuantLinear
 from modelopt.torch.quantization.qtensor import INT4QTensor, QTensorWrapper
+from modelopt.torch.quantization.repair import plan_iq_repair
 from modelopt.torch.quantization.utils.core_utils import (
     enable_weight_access_and_writeback,
     has_accelerate_offload,
@@ -35,8 +36,9 @@ from modelopt.torch.quantization.utils.core_utils import (
 try:
     from accelerate import cpu_offload, disk_offload
     from accelerate import hooks as accelerate_hooks
-    from accelerate.hooks import AlignDevicesHook, ModelHook, add_hook_to_module
+    from accelerate.hooks import AlignDevicesHook, ModelHook, SequentialHook, add_hook_to_module
     from accelerate.utils import set_module_tensor_to_device
+    from accelerate.utils.offload import PrefixedDataset
 
 except ImportError:
     pytest.skip("accelerate not available", allow_module_level=True)
@@ -53,6 +55,38 @@ def offload_weight_access(*args, **kwargs):
 def offload_dispatch(*args, **kwargs):
     pytest.importorskip("transformers")
     return enable_weight_access_and_writeback(*args, **kwargs)
+
+
+class LazyWeights(Mapping):
+    """A lazy backing map that fails the test if it is ever read."""
+
+    def __init__(self, message):
+        self.message = message
+
+    def __getitem__(self, key):
+        pytest.fail(self.message)
+
+    def __iter__(self):
+        return iter(("weight",))
+
+    def __len__(self):
+        return 1
+
+
+class RedirectedDict(dict):
+    def __getitem__(self, key):
+        return super().__getitem__("cpu." + key)
+
+    def __contains__(self, key):
+        return super().__contains__("cpu." + key)
+
+
+class RedirectedWeights(UserDict):
+    def __getitem__(self, key):
+        return self.data["cpu." + key]
+
+    def __contains__(self, key):
+        return "cpu." + key in self.data
 
 
 def test_linear_with_accelerate_monkey_patched_forward():
@@ -437,32 +471,8 @@ def test_weight_access_writeback_failure_preserves_backing_maps(
 def test_weight_access_refuses_custom_mapping_before_onload(mapping_mode, monkeypatch):
     model = nn.Linear(4, 4, bias=False)
 
-    class LazyWeights(Mapping):
-        def __getitem__(self, key):
-            pytest.fail("Preflight read an unknown lazy mapping")
-
-        def __iter__(self):
-            return iter(("weight",))
-
-        def __len__(self):
-            return 1
-
-    class RedirectedDict(dict):
-        def __getitem__(self, key):
-            return super().__getitem__("cpu." + key)
-
-        def __contains__(self, key):
-            return super().__contains__("cpu." + key)
-
-    class RedirectedWeights(UserDict):
-        def __getitem__(self, key):
-            return self.data["cpu." + key]
-
-        def __contains__(self, key):
-            return "cpu." + key in self.data
-
     mapping = (
-        LazyWeights()
+        LazyWeights("Preflight read an unknown lazy mapping")
         if mapping_mode == "unknown"
         else (RedirectedDict if mapping_mode == "custom_dict" else RedirectedWeights)(
             {"cpu.weight": model.weight.detach().double()}
@@ -853,3 +863,164 @@ def test_failed_weight_access_preserves_unmanaged_lazy_initialization(lazy_kind)
             (inputs - state["running_mean"]) / (state["running_var"] + owner.lazy.eps).sqrt(),
         )
     assert owner.weight.is_meta
+
+
+@pytest.mark.parametrize(
+    "mapping_mode",
+    [
+        "resident_buffer_publication",
+        "resident_child_publication",
+        "shared_userdict",
+        "independent_userdict",
+        "unknown",
+        "custom_userdict",
+        "custom_dict",
+        "conflicting_hooks",
+        "same_backing_hooks",
+        "sequential_shared_slot",
+        "resident_shared_slot",
+        "resident_shared_slot_missing",
+        "resident_shared_backing",
+        "resident_independent",
+        "active_shared_slot",
+        "active_independent",
+    ],
+)
+def test_iq_plan_checks_resident_offload_mapping_backings(mapping_mode, monkeypatch):
+    model = nn.ModuleList([nn.Linear(256, 2, bias=False) for _ in range(2)])
+    mtq.quantize(
+        model,
+        {
+            "quant_cfg": [
+                {"quantizer_name": "*", "enable": False},
+                {
+                    "quantizer_name": "*weight_quantizer",
+                    "cfg": {"num_bits": "iq1_m", "backend": "ggml"},
+                },
+            ],
+            "algorithm": None,
+        },
+    )
+
+    if mapping_mode in ("resident_buffer_publication", "resident_child_publication"):
+        frozen = nn.Module()
+        name = "weight" if mapping_mode == "resident_child_publication" else "bias"
+        frozen.register_parameter(name, nn.Parameter(torch.ones(2, 256)))
+        model[1] = frozen
+        resident = model[0]
+        if mapping_mode == "resident_child_publication":
+            resident = nn.Module()
+            model[0].resident = resident
+        if name in resident._parameters:
+            delattr(resident, name)
+        resident.register_buffer(name, torch.full((2, 256), 7.0))
+        key = "resident.weight" if mapping_mode == "resident_child_publication" else name
+        mapping = UserDict({"weight": model[0].weight.detach().double(), key: torch.ones(2, 256)})
+        add_hook_to_module(
+            model[0], AlignDevicesHook(execution_device="cpu", offload=True, weights_map=mapping)
+        )
+        add_hook_to_module(
+            frozen,
+            AlignDevicesHook(
+                execution_device="cpu",
+                offload=True,
+                weights_map=PrefixedDataset(mapping, "resident.")
+                if mapping_mode == "resident_child_publication"
+                else mapping,
+            ),
+        )
+        parameter, buffer = model[0].weight, getattr(resident, name)
+        with pytest.raises(ValueError, match="publication slot"):
+            plan_iq_repair([model[0]], root_model=model)
+        assert model[0].weight is parameter and getattr(resident, name) is buffer
+        torch.testing.assert_close(mapping[key], torch.ones(2, 256))
+        return
+
+    shared = model[0].weight.detach()
+    mappings = [UserDict(owner.state_dict()) for owner in model]
+    if mapping_mode == "same_backing_hooks":
+        for weights in mappings:
+            weights["weight"] = weights["weight"].double()
+    if mapping_mode in ("conflicting_hooks", "same_backing_hooks"):
+        parent_weights = {
+            f"{index}.{name}": value.clone() if mapping_mode == "conflicting_hooks" else value
+            for index, weights in enumerate(mappings)
+            for name, value in weights.items()
+        }
+        add_hook_to_module(
+            model,
+            AlignDevicesHook(
+                execution_device="cpu",
+                offload=True,
+                place_submodules=True,
+                weights_map=parent_weights,
+            ),
+        )
+    resident_values = [owner.weight.detach().clone() for owner in model]
+    if mapping_mode in (
+        "resident_shared_slot",
+        "resident_shared_slot_missing",
+        "active_shared_slot",
+    ):
+        mappings[1] = mappings[0]
+    for index, (owner, weights) in enumerate(zip(model, mappings, strict=True)):
+        if mapping_mode in ("shared_userdict", "resident_shared_backing"):
+            weights["weight"] = shared
+        if mapping_mode in ("custom_userdict", "custom_dict"):
+            mapping_class = (
+                RedirectedWeights if mapping_mode == "custom_userdict" else RedirectedDict
+            )
+            weights = mapping_class(
+                {"cpu." + name: value.double() for name, value in weights.items()}
+            )
+        add_hook_to_module(
+            owner,
+            AlignDevicesHook(
+                execution_device="cpu",
+                offload=True,
+                weights_map=LazyWeights("Ownership inspection read an unknown lazy backing")
+                if mapping_mode == "unknown"
+                else weights,
+            ),
+        )
+        if mapping_mode.startswith("resident_"):
+            owner.weight = nn.Parameter(resident_values[index])
+    if mapping_mode == "sequential_shared_slot":
+        # The first hook is independent; the second publishes through the frozen owner.
+        hidden = AlignDevicesHook(execution_device="cpu", offload=True, weights_map=mappings[1])
+        hidden.original_devices = {"weight": torch.device("cpu")}
+        model[0]._hf_hook = SequentialHook(model[0]._hf_hook, SequentialHook(hidden))
+    if mapping_mode == "resident_shared_slot_missing":
+        del mappings[0]["weight"]
+    active = mapping_mode.startswith("active_")
+    context = enable_weight_access_and_writeback(model, model) if active else nullcontext()
+    # Two live owners publishing different parameters into one backing slot cannot both persist.
+    publication = (
+        pytest.raises(ValueError, match="conflicting sources")
+        if mapping_mode == "active_shared_slot"
+        else nullcontext()
+    )
+    with publication, context:
+        if active:
+            assert all(not owner._hf_hook.offload for owner in model)
+            for owner, value in zip(model, resident_values, strict=True):
+                owner.weight = nn.Parameter(value)
+        if mapping_mode in (
+            "independent_userdict",
+            "same_backing_hooks",
+            "resident_independent",
+            "active_independent",
+        ):
+            plan_iq_repair([model[0]], root_model=model)
+        else:
+            refusal = (
+                "mapping"
+                if mapping_mode in ("unknown", "custom_userdict", "custom_dict")
+                else "conflicting backings"
+                if mapping_mode in ("conflicting_hooks", "sequential_shared_slot")
+                else "physical"
+                if mapping_mode in ("shared_userdict", "resident_shared_backing")
+                else "publication slot"
+            )
+            with pytest.raises(ValueError, match=refusal):
+                plan_iq_repair([model[0]], root_model=model)

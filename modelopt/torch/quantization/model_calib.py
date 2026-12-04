@@ -1167,7 +1167,10 @@ def _is_quant_fused_experts(module: nn.Module) -> bool:
     """Whether ``module`` is a converted HF fused-MoE-experts wrapper with per-expert quantizers."""
     first_proj_attr = getattr(module, "_first_proj_attr", "gate_up_proj")
     return hasattr(module, "_current_expert_idx") and hasattr(
-        module, f"{first_proj_attr}_weight_quantizers"
+        module,
+        getattr(
+            module, "_first_proj_weight_quantizers_attr", f"{first_proj_attr}_weight_quantizers"
+        ),
     )
 
 
@@ -1183,7 +1186,9 @@ def _fused_expert_projections(module: nn.Module):
     for weight_name, quantizers_name, input_q_name in (
         (
             first_proj_attr,
-            f"{first_proj_attr}_weight_quantizers",
+            getattr(
+                module, "_first_proj_weight_quantizers_attr", f"{first_proj_attr}_weight_quantizers"
+            ),
             f"{first_proj_attr}_input_quantizer",
         ),
         ("down_proj", "down_proj_weight_quantizers", "down_proj_input_quantizer"),

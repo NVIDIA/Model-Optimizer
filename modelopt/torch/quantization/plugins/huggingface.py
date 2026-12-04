@@ -844,7 +844,11 @@ class _QuantFusedExperts(_QuantFunctionalMixin):
 
     @property
     def _first_proj_weight_quantizers_attr(self) -> str:
-        return f"{self._first_proj_attr}_weight_quantizers"
+        name = f"{self._first_proj_attr}_weight_quantizers"
+        # Older non-gated checkpoints retained the gated container name.
+        if not hasattr(self, name) and hasattr(self, "gate_up_proj_weight_quantizers"):
+            return "gate_up_proj_weight_quantizers"
+        return name
 
     def _modelopt_unconverted_submodules(self) -> tuple[str, ...]:
         """The quantizers: ModelOpt's ``save_pretrained`` keeps their state out of weight conversion.
@@ -1291,7 +1295,9 @@ def _get_fused_experts_quantizer_attr_names(module):
     first_proj_attr = getattr(module, "_first_proj_attr", "gate_up_proj")
     return (
         f"{first_proj_attr}_input_quantizer",
-        f"{first_proj_attr}_weight_quantizers",
+        getattr(
+            module, "_first_proj_weight_quantizers_attr", f"{first_proj_attr}_weight_quantizers"
+        ),
         "down_proj_input_quantizer",
         "down_proj_weight_quantizers",
     )
@@ -1833,7 +1839,11 @@ def _bypassed_both_hooks(module) -> bool:
     quantizers = [getattr(module, f"{first}_input_quantizer", None)]
     quantizers.append(getattr(module, "down_proj_input_quantizer", None))
     if getattr(module, "_weight_input_capture", False):
-        for attr in (f"{first}_weight_quantizers", "down_proj_weight_quantizers"):
+        # Legacy non-gated wrappers keep their first-projection quantizers under another name.
+        first_weight = getattr(
+            module, "_first_proj_weight_quantizers_attr", f"{first}_weight_quantizers"
+        )
+        for attr in (first_weight, "down_proj_weight_quantizers"):
             quantizers.extend(getattr(module, attr, None) or [])
     return any(getattr(q, "is_enabled", False) for q in quantizers)
 
