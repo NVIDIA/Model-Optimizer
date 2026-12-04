@@ -15,6 +15,8 @@
 
 """CPU tests for the Megatron exporter's mapping API and cross-rank preflight."""
 
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -129,7 +131,90 @@ def test_custom_mapping_exports_precise_weights_and_checks_its_source_inventory(
         exporter._verify_exported_keys(output, source)
 
 
-def _agree_on_an_unquantized_writer(rank, size):
+def _staged_exporter(monkeypatch, source):
+    model, config = _constructor_fixture(monkeypatch, "LlamaForCausalLM")
+    model.config.num_layers = 1
+    model.decoder = torch.nn.Module()
+    exporter = GPTModelExporter(model, str(source), export_mtp=False)
+    exporter._hf_config = uem.transformers.PretrainedConfig(**vars(config))
+    exporter._hf_text_config = exporter._hf_config
+    exporter.rules = {
+        "require_empty_output": True,
+        "required_source_keys": lambda source, exported, config, export_mtp: source,
+    }
+    exporter._layer_state_dicts = {1: {"layers.0.weight": torch.arange(4)}}
+    for name in (
+        "get_pipeline_model_parallel_rank",
+        "get_tensor_model_parallel_rank",
+        "get_expert_tensor_parallel_rank",
+        "get_expert_data_parallel_rank",
+        "get_data_parallel_rank",
+        "get_expert_model_parallel_rank",
+    ):
+        monkeypatch.setattr(uem, name, lambda: 0, raising=False)
+    monkeypatch.setattr(uem, "get_pipeline_model_parallel_world_size", lambda: 1, raising=False)
+    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    return exporter
+
+
+@pytest.mark.parametrize("missing_key", [False, True])
+@pytest.mark.parametrize("existing_empty_directory", [False, True])
+def test_required_inventory_is_validated_before_publication(
+    monkeypatch, tmp_path, missing_key, existing_empty_directory
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    tensors = {"layers.0.weight": torch.arange(4)}
+    if missing_key:
+        tensors["layers.0.missing.weight"] = torch.ones(1)
+    save_file(tensors, source / "model.safetensors")
+    exporter = _staged_exporter(monkeypatch, source)
+    destination = tmp_path / "export"
+    if existing_empty_directory:
+        destination.mkdir()
+
+    if missing_key:
+        with pytest.raises(RuntimeError, match="inventory mismatch"):
+            exporter.save_pretrained(str(destination), str(source))
+        assert not destination.exists() or list(destination.iterdir()) == []
+    else:
+        exporter.save_pretrained(str(destination), str(source))
+        index = json.loads((destination / "model.safetensors.index.json").read_text())
+        assert set(index["weight_map"]) == set(tensors)
+        assert (destination / "config.json").is_file()
+    assert not list(tmp_path.glob(".export.*"))
+
+
+def test_destination_claim_rejects_a_second_export_before_it_writes(monkeypatch, tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    save_file({"layers.0.weight": torch.arange(4)}, source / "model.safetensors")
+    exporter = _staged_exporter(monkeypatch, source)
+    competitor = _staged_exporter(monkeypatch, source)
+    destination = tmp_path / "export"
+    competed = False
+    original_preflight = exporter._any_rank_uses_iq_quantization
+
+    def competing_preflight():
+        nonlocal competed
+        if not competed:
+            competed = True
+            before = sorted(path.name for path in tmp_path.iterdir())
+            with pytest.raises(FileExistsError):
+                competitor.save_pretrained(str(destination), str(source))
+            assert sorted(path.name for path in tmp_path.iterdir()) == before
+            assert not destination.exists()
+        return original_preflight()
+
+    monkeypatch.setattr(exporter, "_any_rank_uses_iq_quantization", competing_preflight)
+    exporter.save_pretrained(str(destination), str(source))
+    assert competed
+    assert (destination / "model.safetensors.index.json").is_file()
+    assert not list(tmp_path.glob(".export.*"))
+
+
+def _agree_on_an_unquantized_writer(rank, size, save_directory):
     linear = torch.nn.Linear(16, 16, bias=False)
     if rank == 0:
         linear.weight_quantizer = TensorQuantizer(QuantizerAttributeConfig(num_bits=(4, 3)))
@@ -145,8 +230,21 @@ def _agree_on_an_unquantized_writer(rank, size):
         [],
         True,
     )
+    exporter.arch = "MappingDrivenForCausalLM"
+    with exporter._export_directory(save_directory, is_writer_rank=rank == size - 1) as temporary:
+        assert not Path(save_directory).exists()
+        (Path(temporary) / f"rank{rank}").write_text(str(rank))
+        torch.distributed.barrier()
+    assert {path.name for path in Path(save_directory).iterdir()} == {
+        f"rank{worker}" for worker in range(size)
+    }
+    with (
+        pytest.raises(FileExistsError),
+        exporter._export_directory(save_directory, is_writer_rank=rank == size - 1),
+    ):
+        pytest.fail("An occupied destination must be rejected on every rank")
 
 
-def test_preflight_agrees_over_gloo_without_cuda(cpu_dist_workers):
-    """The export preflight's metadata exchange runs on a CPU / Gloo process group."""
-    cpu_dist_workers.run(_agree_on_an_unquantized_writer)
+def test_preflight_agrees_over_gloo_without_cuda(cpu_dist_workers, tmp_path):
+    """Preflight and staged publication agree with the last rank as the writer."""
+    cpu_dist_workers.run(_agree_on_an_unquantized_writer, str(tmp_path / "export"))

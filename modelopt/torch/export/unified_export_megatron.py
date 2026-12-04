@@ -24,6 +24,7 @@ import re
 import tempfile
 import warnings
 from collections import OrderedDict
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -404,6 +405,75 @@ class GPTModelExporter:
         Args:
             save_directory: Directory to which to save. Will be created if it doesn't exist.
         """
+        if not self.rules.get("require_empty_output"):
+            return self._save_pretrained(save_directory, pretrained_model_name_or_path)
+
+        is_last_stage_main_rank = (
+            get_pipeline_model_parallel_rank() == get_pipeline_model_parallel_world_size() - 1
+            and get_tensor_model_parallel_rank() == 0
+        )
+        is_writer_rank = self._is_sidecar_writer_rank(is_last_stage_main_rank)
+        with self._export_directory(save_directory, is_writer_rank) as temporary_directory:
+            self._save_pretrained(temporary_directory, pretrained_model_name_or_path)
+
+    @contextmanager
+    def _export_directory(self, save_directory, is_writer_rank):
+        """Claim a new destination and publish only the collectively validated checkpoint."""
+
+        def writer_result(result):
+            results = [result]
+            if torch.distributed.is_initialized():
+                results = [None] * torch.distributed.get_world_size()
+                torch.distributed.all_gather_object(results, result)
+            return next(value for value in results if value is not None)
+
+        directory = Path(save_directory).absolute()
+        claim = directory.with_name(f".{directory.name}.modelopt-export")
+        claimed = False
+        temporary = None
+        try:
+            result = None
+            if is_writer_rank:
+                try:
+                    directory.parent.mkdir(parents=True, exist_ok=True)
+                    # Keep the claim outside the output: an existing empty directory is valid.
+                    with claim.open("x"):
+                        claimed = True
+                    if directory.is_symlink() or (
+                        directory.exists() and (not directory.is_dir() or any(directory.iterdir()))
+                    ):
+                        raise FileExistsError(
+                            f"{self.arch} export requires a new or empty output directory."
+                        )
+                    temporary = tempfile.TemporaryDirectory(
+                        prefix=f".{directory.name}.", dir=directory.parent
+                    )
+                    result = (temporary.name, "")
+                except Exception as error:
+                    result = (None, f"{type(error).__name__}: {error}")
+            temporary_directory, failure = writer_result(result)
+            if failure:
+                raise FileExistsError(failure)
+            yield temporary_directory
+
+            result = None
+            if is_writer_rank:
+                try:
+                    # Same-filesystem rename publishes config, shards and index together.
+                    os.rename(temporary_directory, directory)
+                    result = ""
+                except Exception as error:
+                    result = f"{type(error).__name__}: {error}"
+            if failure := writer_result(result):
+                raise RuntimeError(failure)
+        finally:
+            if temporary is not None:
+                temporary.cleanup()
+            if claimed:
+                claim.unlink()
+
+    def _save_pretrained(self, save_directory, pretrained_model_name_or_path):
+        """Write and collectively validate one checkpoint before any staged publication."""
         pp_rank = get_pipeline_model_parallel_rank()
         pp_size = get_pipeline_model_parallel_world_size()
         tp_rank = get_tensor_model_parallel_rank()
@@ -423,16 +493,6 @@ class GPTModelExporter:
                 or get_expert_tensor_parallel_world_size() != 1
             ):
                 raise NotImplementedError(f"{self.arch} export requires TP1, PP1 and expert TP1.")
-        if self.rules.get("require_empty_output"):
-            # Do not mix a partial export with old EP shards or quantization sidecars.
-            directory = Path(save_directory)
-            occupied = directory.is_symlink() or (
-                directory.exists() and (not directory.is_dir() or any(directory.iterdir()))
-            )
-            if self._any_rank(occupied):
-                raise FileExistsError(
-                    f"{self.arch} export requires a new or empty output directory."
-                )
         if self.rules.get("weight_only") or self.rules.get("sequential_experts_only"):
             self._validate_export_policy()
 
