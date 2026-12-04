@@ -23,9 +23,7 @@ register(
         model_type="mimo_v2",
         modeling_source="modelopt",
         min_transformers_version="5.23",
-        bypass_spec=BypassSpec(
-            decoder_paths=("model.layers", "layers"), batch_packed_documents=True
-        ),
+        bypass_spec=BypassSpec(batch_packed_documents=True),
         moe_spec=MoESpec(
             block_names=("MiMoV2FlashMoE",),
             expert_linear_names=("gate_proj", "up_proj", "down_proj"),
