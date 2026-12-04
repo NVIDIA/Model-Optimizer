@@ -146,7 +146,6 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
         ``initialize`` loads weights after native placement. If it fails or changes a placed
         parameter, every rank refuses; rebuild the model before retrying.
         """
-        self._model_facts.pop(model, None)
         if self.context is None:
             raise ValueError("parallelize requires the caller's actual device_mesh")
         if self.context.mesh_manager is not None:
