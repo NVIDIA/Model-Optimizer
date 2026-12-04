@@ -242,7 +242,7 @@ def test_a_registered_converter_does_not_need_a_plan_for_a_model_that_does_not_u
     cpu_dist_workers.run(_export_a_model_without_a_plan_on_two_ranks)
 
 
-def _one_fsdp2_rank_fails_to_convert_the_attention_job(rank, size):
+def _one_fsdp2_rank_fails_to_convert_the_attention_job(rank, size, recorded_plan):
     faulthandler.dump_traceback_later(45, exit=True)
     failure = ValueError("this attention cannot be converted")
     calls = []
@@ -267,6 +267,8 @@ def _one_fsdp2_rank_fails_to_convert_the_attention_job(rank, size):
             {"quantizer_name": "*[kv]_bmm_quantizer", "cfg": TOY_CFG},
         ]
         model = mtq.quantize(model, {"quant_cfg": quant_cfg, "algorithm": None})
+        if recorded_plan:  # as hf_ptq --use_fsdp2 records it; a direct caller's model has none
+            set_distribution_plan(model, DistributionPlan(size, dense="fsdp"))
 
         raised = None
         with bounded_collectives():
@@ -289,13 +291,16 @@ def _one_fsdp2_rank_fails_to_convert_the_attention_job(rank, size):
         faulthandler.cancel_dump_traceback_later()
 
 
+@pytest.mark.parametrize("recorded_plan", [False, True], ids=["no-plan", "fsdp-plan"])
 def test_a_converter_failing_on_one_fsdp2_rank_outside_the_windows_fails_every_rank(
-    cpu_dist_workers,
+    cpu_dist_workers, recorded_plan
 ):
     """Under FSDP2, a converter that fails on one rank outside the windows, where it converts the
     quantizers of a module that owns no sharded weight, fails every rank before any of them goes
-    on to the export's next collective."""
-    cpu_dist_workers.run(_one_fsdp2_rank_fails_to_convert_the_attention_job)
+    on to the export's next collective, whether or not the model records its plan."""
+    cpu_dist_workers.run(
+        _one_fsdp2_rank_fails_to_convert_the_attention_job, recorded_plan=recorded_plan
+    )
 
 
 # Fused experts, sharded over the ranks by expert parallelism.
