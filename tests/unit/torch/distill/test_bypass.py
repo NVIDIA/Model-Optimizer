@@ -32,9 +32,20 @@ from modelopt.torch.distill._bypass_capture import (
     validate_unit_ownership,
 )
 from modelopt.torch.distill._bypass_optimizer import Lion, learning_rate
-from modelopt.torch.distill.plugins.transformers.bypass import TransformersBypassAdapter
+from modelopt.torch.distill.plugins.transformers.bypass import (
+    TransformersBypassAdapter,
+    _require_transformers,
+)
 from modelopt.torch.distill.plugins.transformers.packing import document_batches
 from modelopt.torch.quantization.nn import TensorQuantizer
+
+
+def _require_stable_transformers():
+    """Run HF model cases on the unit lane's stable 5.23 leg only; skip them on other versions."""
+    try:
+        _require_transformers()
+    except ImportError as exc:
+        pytest.skip(str(exc))
 
 
 @pytest.mark.parametrize("invalid_kind", ["missing", "scalar", "scalar_tuple"])
@@ -358,16 +369,17 @@ def test_thinker_without_a_use_cache_argument_keeps_outer_hooks(accelerate_hook)
 
 
 def test_teacher_logits_are_kept_only_for_a_selected_head():
-    transformers = pytest.importorskip("transformers")
-    config = transformers.LlamaConfig(
-        vocab_size=32,
+    _require_stable_transformers()
+    from _test_utils.torch.transformers_models import get_tiny_llama
+
+    model = get_tiny_llama(
+        dtype=torch.float32,
         hidden_size=8,
         intermediate_size=16,
         num_hidden_layers=1,
         num_attention_heads=2,
         num_key_value_heads=1,
-    )
-    model = transformers.LlamaForCausalLM(config).eval()
+    ).eval()
     model.output_projection = model.lm_head
     widths = []
     model.lm_head.register_forward_hook(lambda _m, _a, output: widths.append(output.shape[1]))

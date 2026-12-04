@@ -230,43 +230,6 @@ def gpu(session):
     session.run("python", "-m", "pytest", "tests/gpu", *_cov_args())
 
 
-@nox.session
-def bypass(session):
-    """Qualify Bypass against the pinned stable Torch 2.14 / Transformers 5.23 stack.
-
-    Unlike ``gpu``, this lane uses an isolated venv so the pins, not the image's packages, decide
-    the versions under test; it needs none of the ``gpu`` lane's source-built kernels.
-    """
-    requirements = [
-        "torch~=2.14.0",
-        "torchvision~=0.29.0",
-        "transformers~=5.23.0",
-        "accelerate>=1.6.0",
-    ]
-    session.install("-e", ".[dev-test,dev-fla]", *requirements)
-    paths = [
-        "tests/unit/torch/distill/test_bypass.py",
-        "tests/unit/torch/models/test_model_specs.py",
-        "tests/unit/torch/models/test_specs_vs_transformers.py",
-        "tests/gpu/torch/distill/test_bypass.py",
-        "tests/gpu/torch/distill/plugins/test_bypass_transformers.py",
-        *glob.glob("tests/gpu/torch/distill/*bypass*.py"),
-        *glob.glob("tests/gpu/torch/distill/plugins/*bypass*.py"),
-        "tests/gpu/torch/quantization/test_repair.py",
-        "tests/gpu/torch/quantization/test_repair_formats.py",
-    ]
-    # One collection lets selectors span groups. Importlib disambiguates same-named test modules.
-    session.run(
-        "python",
-        "-m",
-        "pytest",
-        "--import-mode=importlib",
-        *dict.fromkeys(paths),
-        *_cov_args(),
-        *session.posargs,
-    )
-
-
 # Container: nvcr.io/nvidia/nemo:26.10 or later
 @nox.session(venv_backend="none")
 def gpu_megatron(session):
