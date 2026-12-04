@@ -39,7 +39,6 @@ register(
         modeling_source="modelopt",
         min_transformers_version="5.23",
         bypass_spec=BypassSpec(
-            decoder_paths=("model.layers", "layers"),
             feedforward_names=("ffn",),
             batch_packed_documents=False,
         ),
