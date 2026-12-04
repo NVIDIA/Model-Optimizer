@@ -160,6 +160,35 @@ _TRTEXEC_VERSION_PATTERNS = (
 _STANDARD_ONNX_DOMAINS = ("", "ai.onnx", "ai.onnx.ml")
 
 
+def _has_nonstandard_op(model: onnx.ModelProto) -> bool:
+    """Return True if any node (including subgraphs and local functions) is non-standard."""
+    local_functions = {(fn.domain, fn.name) for fn in model.functions}
+
+    def _nodes_have_nonstandard(nodes) -> bool:
+        for node in nodes:
+            if (node.domain, node.op_type) not in local_functions:
+                norm_domain = "" if node.domain == "ai.onnx" else node.domain
+                if (
+                    node.domain not in _STANDARD_ONNX_DOMAINS
+                    or node.op_type == "SimplifiedLayerNormalization"
+                    or not onnx.defs.has(node.op_type, norm_domain)
+                ):
+                    return True
+            for attr in node.attribute:
+                subgraphs = (
+                    (attr.g,)
+                    if attr.type == onnx.AttributeProto.GRAPH
+                    else (attr.graphs if attr.type == onnx.AttributeProto.GRAPHS else ())
+                )
+                if any(_nodes_have_nonstandard(g.node) for g in subgraphs):
+                    return True
+        return False
+
+    return _nodes_have_nonstandard(model.graph.node) or any(
+        _nodes_have_nonstandard(fn.node) for fn in model.functions
+    )
+
+
 def _get_trtexec_major_version(trtexec_path: str | None) -> int | None:
     """Return the TensorRT major version reported by ``trtexec_path``, or ``None``."""
     if not trtexec_path:
@@ -192,9 +221,9 @@ def _is_trt11() -> bool:
 def _convert_onnx_precision_for_trt11(onnx_path: Path, low_precision_type: str) -> None:
     """Encode FP16/BF16 precision in a standard ONNX graph for TensorRT 11."""
     model = onnx.load(str(onnx_path), load_external_data=False)
-    if any(node.domain not in _STANDARD_ONNX_DOMAINS for node in model.graph.node):
+    if _has_nonstandard_op(model):
         raise ValueError(
-            "TensorRT 11 FP16/BF16 builds with custom-domain ops require offline AutoCast "
+            "TensorRT 11 FP16/BF16 builds with custom or plugin ops require offline AutoCast "
             "conversion followed by precision='stronglyTyped'."
         )
     target_dtype = (

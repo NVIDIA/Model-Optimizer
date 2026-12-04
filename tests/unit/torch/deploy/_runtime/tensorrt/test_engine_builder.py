@@ -27,6 +27,7 @@ import numpy as np
 import onnx
 import pytest
 from onnx import TensorProto, helper, numpy_helper
+from onnx.reference import ReferenceEvaluator
 
 # Patch mock tensorrt module
 tensorrt = ModuleType("tensorrt")
@@ -170,21 +171,41 @@ def _make_matmul_onnx_bytes(
     dtype: int = TensorProto.FLOAT,
     external: bool = False,
     custom_domain: str = "",
+    op_type: str = "MatMul",
+    in_subgraph: bool = False,
 ) -> tuple[Path, OnnxBytes, list[bytes]]:
     source = tmp_path / "src"
     source.mkdir(exist_ok=True)
     np_dtype = np.float16 if dtype == TensorProto.FLOAT16 else np.float32
     dim = 32  # 32x32 FP16/BF16 = 2048 bytes (> 1024-byte external-data threshold).
     weights = np.eye(dim, dtype=np_dtype)
-    nodes = (
-        [helper.make_node("CustomPlugin", ["x", "w"], ["y"], domain=custom_domain, name="p0")]
-        if custom_domain
-        else [helper.make_node("MatMul", ["x", "w"], ["y"])]  # unnamed node
-    )
+    if in_subgraph:
+        branch_node = helper.make_node(op_type, ["x", "w"], ["branch_y"], domain=custom_domain)
+        branch = helper.make_graph(
+            [branch_node],
+            "branch",
+            [],
+            [helper.make_tensor_value_info("branch_y", dtype, [1, dim])],
+        )
+        nodes = [
+            helper.make_node("If", ["cond"], ["y"], then_branch=branch, else_branch=branch),
+        ]
+        inputs = [
+            helper.make_tensor_value_info("cond", TensorProto.BOOL, []),
+            helper.make_tensor_value_info("x", dtype, [1, dim]),
+        ]
+    else:
+        node = (
+            helper.make_node(op_type, ["x", "w"], ["y"], domain=custom_domain, name="p0")
+            if op_type != "MatMul" or custom_domain
+            else helper.make_node("MatMul", ["x", "w"], ["y"])  # unnamed node
+        )
+        nodes = [node]
+        inputs = [helper.make_tensor_value_info("x", dtype, [1, dim])]
     graph = helper.make_graph(
         nodes,
         "matmul",
-        [helper.make_tensor_value_info("x", dtype, [1, dim])],
+        inputs,
         [helper.make_tensor_value_info("y", dtype, [1, dim])],
         initializer=[numpy_helper.from_array(weights, "w")],
     )
@@ -290,24 +311,35 @@ def test_build_engine_trt11_skips_reconversion_for_already_fp16_graph(tmp_path, 
 
 
 @pytest.mark.parametrize(
-    ("precision", "calib_cache", "plugin_config", "custom_domain"),
+    ("precision", "calib_cache", "plugin_config", "custom_domain", "op_type", "in_subgraph"),
     [
-        ("fp8", None, None, ""),
-        ("int8", None, None, ""),
-        ("int4", None, None, ""),
-        ("best", None, None, ""),
-        ("fp32", "legacy-cache", None, ""),
-        ("fp16", None, {"dynamicPlugins": ["plugin.so"]}, ""),
-        ("bf16", None, {"staticPlugins": ["plugin.so"]}, ""),
-        ("fp16", None, None, "custom.plugins"),
+        ("fp8", None, None, "", "MatMul", False),
+        ("int8", None, None, "", "MatMul", False),
+        ("int4", None, None, "", "MatMul", False),
+        ("best", None, None, "", "MatMul", False),
+        ("fp32", "legacy-cache", None, "", "MatMul", False),
+        ("fp16", None, {"dynamicPlugins": ["plugin.so"]}, "", "MatMul", False),
+        ("bf16", None, {"staticPlugins": ["plugin.so"]}, "", "MatMul", False),
+        ("fp16", None, None, "custom.plugins", "CustomPlugin", False),
+        ("bf16", None, None, "", "CustomSkipLayerNormPluginDynamic", False),
+        ("fp16", None, None, "", "CustomSkipLayerNormPluginDynamic", True),
     ],
 )
 def test_build_engine_trt11_rejects_unsupported_modes_and_custom_plugins(
-    tmp_path, monkeypatch, precision, calib_cache, plugin_config, custom_domain
+    tmp_path,
+    monkeypatch,
+    precision,
+    calib_cache,
+    plugin_config,
+    custom_domain,
+    op_type,
+    in_subgraph,
 ):
     monkeypatch.setattr(tensorrt, "__version__", "11.4")
     monkeypatch.setattr(engine_builder.shutil, "which", lambda _: None)
-    _, onnx_bytes, _ = _make_matmul_onnx_bytes(tmp_path, custom_domain=custom_domain)
+    _, onnx_bytes, _ = _make_matmul_onnx_bytes(
+        tmp_path, custom_domain=custom_domain, op_type=op_type, in_subgraph=in_subgraph
+    )
     out_dir = tmp_path / "artifacts"
 
     with pytest.raises(ValueError, match="stronglyTyped"):
@@ -319,3 +351,96 @@ def test_build_engine_trt11_rejects_unsupported_modes_and_custom_plugins(
             output_dir=out_dir,
         )
     assert not out_dir.exists()
+
+
+@pytest.mark.parametrize("precision", ["fp16", "bf16"])
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "passthrough",
+        "initializer_output",
+        "weight_output",
+        "overridable_mixed",
+        "unused_optional_input",
+    ],
+)
+def test_build_engine_trt11_preserves_standard_source_bindings(
+    tmp_path, monkeypatch, precision, layout
+):
+    monkeypatch.setattr(tensorrt, "__version__", "11.4")
+    monkeypatch.setattr(engine_builder.shutil, "which", lambda _: None)
+    dim = 4
+    weights = np.eye(dim, dtype=np.float32) * 2.0
+    graph = helper.make_graph(
+        [helper.make_node("MatMul", ["x", "weight"], ["y"], name="mm")],
+        f"std_{layout}",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, dim])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, dim])],
+        initializer=[numpy_helper.from_array(weights, "weight")],
+    )
+    if layout == "passthrough":
+        graph.output.append(helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, dim]))
+    elif layout == "initializer_output":
+        graph.initializer.append(numpy_helper.from_array(weights, "constant"))
+        graph.output.append(
+            helper.make_tensor_value_info("constant", TensorProto.FLOAT, [dim, dim])
+        )
+    elif layout == "weight_output":
+        graph.output.append(helper.make_tensor_value_info("weight", TensorProto.FLOAT, [dim, dim]))
+    elif layout == "overridable_mixed":
+        graph.input.append(helper.make_tensor_value_info("weight", TensorProto.FLOAT, [dim, dim]))
+        graph.output.append(helper.make_tensor_value_info("weight", TensorProto.FLOAT, [dim, dim]))
+        graph.node.append(helper.make_node("Celu", ["weight"], ["high"], name="celu"))
+        graph.output.append(helper.make_tensor_value_info("high", TensorProto.FLOAT, [dim, dim]))
+    elif layout == "unused_optional_input":
+        graph.initializer.append(
+            numpy_helper.from_array(np.ones((1, dim), dtype=np.float32), "opt")
+        )
+        graph.input.append(helper.make_tensor_value_info("opt", TensorProto.FLOAT, [1, dim]))
+
+    original_io = [v.SerializeToString() for v in (*graph.input, *graph.output)]
+    model_path = tmp_path / "model.onnx"
+    onnx.save_model(
+        helper.make_model(graph, opset_imports=[helper.make_opsetid("", 22)], ir_version=10),
+        model_path,
+    )
+    verified = []
+
+    def check_converted(arguments):
+        onnx_path = next(a.split("=", 1)[1] for a in arguments if a.startswith("--onnx="))
+        converted = onnx.load(onnx_path)
+        onnx.checker.check_model(converted)
+        assert [
+            v.SerializeToString() for v in (*converted.graph.input, *converted.graph.output)
+        ] == original_io
+
+        evaluator = ReferenceEvaluator(converted)
+        x_val = np.array([[1.0, -2.0, 3.0, 4.0]], dtype=np.float32)
+        if layout == "overridable_mixed":
+            default_out = evaluator.run(None, {"x": x_val})
+            np.testing.assert_allclose(default_out[0], x_val @ weights, atol=2e-2)
+            np.testing.assert_array_equal(default_out[1], weights)
+            override_w = np.eye(dim, dtype=np.float32) * -3.0
+            override_out = evaluator.run(None, {"x": x_val, "weight": override_w})
+            np.testing.assert_allclose(override_out[0], x_val @ override_w, atol=5e-2)
+            np.testing.assert_array_equal(override_out[1], override_w)
+            expected_celu = np.where(override_w >= 0, override_w, np.exp(override_w) - 1.0)
+            np.testing.assert_allclose(override_out[2], expected_celu, atol=1e-5)
+        elif layout == "unused_optional_input":
+            # Omitting the unused optional input must succeed using its retained default initializer.
+            assert "opt" in {init.name for init in converted.graph.initializer}
+            out = evaluator.run(None, {"x": x_val})
+            np.testing.assert_allclose(out[0], x_val @ weights, atol=2e-2)
+        else:
+            out = evaluator.run(None, {"x": x_val})
+            np.testing.assert_allclose(out[0], x_val @ weights, atol=2e-2)
+            expected_second = x_val if layout == "passthrough" else weights
+            np.testing.assert_array_equal(out[1], expected_second)
+        verified.append(layout)
+        return _write_engine_like_trtexec(arguments)
+
+    monkeypatch.setattr(engine_builder, "_run_trtexec_with_logging", check_converted)
+    engine, _ = build_engine(
+        OnnxBytes(str(model_path)), trt_mode=precision, output_dir=tmp_path / "artifacts"
+    )
+    assert engine is not None and verified == [layout]
