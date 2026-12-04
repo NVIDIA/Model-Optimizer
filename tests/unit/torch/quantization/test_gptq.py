@@ -250,6 +250,63 @@ def test_bf16_hessian_input_on_cpu_gives_the_float32_result_and_warns_once():
     assert torch.equal(weights["float32"], weights["bfloat16"])
 
 
+@pytest.mark.parametrize("phase", ["setup", "calibration", "update"])
+def test_a_failed_gptq_run_restores_forwards_and_frees_every_hessian(monkeypatch, phase):
+    """Whichever phase raises, no linear keeps accumulating into a helper the run abandoned, and
+    no helper the traceback reaches holds its Hessian, including those whose update never ran."""
+    helpers = []
+    init = GPTQHelper.__init__
+
+    def record_init(helper, *args, **kwargs):
+        init(helper, *args, **kwargs)
+        helpers.append(helper)
+
+    monkeypatch.setattr(GPTQHelper, "__init__", record_init)
+    bind = calib_utils.bind_forward_method
+    bound = []
+
+    def bind_then_fail(module, forward, cache_name):
+        if bound:
+            # As when Ctrl-C, or running out of memory for a later helper's Hessian, lands after
+            # the first linear's forward was patched, here midway through the second's bind.
+            setattr(module, cache_name, module.forward)
+            raise RuntimeError
+        bind(module, forward, cache_name)
+        bound.append(module)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError
+
+    if phase == "setup":
+        monkeypatch.setattr(calib_utils, "bind_forward_method", bind_then_fail)
+    if phase == "update":
+        monkeypatch.setattr(GPTQHelper, "_update_weights", fail)
+    model = torch.nn.Sequential(*(torch.nn.Linear(128, 128, bias=False) for _ in range(2)))
+    inputs = torch.randn(4, 128)
+
+    def forward_loop(m):
+        m(inputs)
+        if phase == "calibration":
+            raise RuntimeError
+
+    config = {
+        "quant_cfg": [
+            {"quantizer_name": "*", "enable": False},
+            {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 4, "axis": 0}},
+        ],
+        "algorithm": {"method": "gptq", "block_size": 128},
+    }
+    with pytest.raises(RuntimeError):
+        mtq.quantize(model, config, forward_loop)
+
+    assert len(helpers) == 2
+    if phase == "setup":
+        assert bound == [model[0]]  # the failure came after the first linear was patched
+    assert all(helper.hessian is None for helper in helpers)
+    assert not any(hasattr(layer, GPTQHelper.CACHE_NAME) for layer in model)
+    model(inputs)  # a restored forward reaches no freed helper
+
+
 def test_a_windowed_linear_updates_before_a_later_one_sharing_its_weight(monkeypatch):
     """Each update of a shared weight reads the last one's result, so a tensor-parallel linear tied
     to a later plain one updates first, as it does when every linear is tensor-parallel."""
