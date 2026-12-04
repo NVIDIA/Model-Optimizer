@@ -83,6 +83,8 @@ def bigram_stream(backend, prompt, length, seed, **sampling):
 class RandomHead:
     """Scores at random, keyed by the root: trees unlike the stock ones."""
 
+    backend = None
+
     def __init__(self, num_candidates, depth):
         self.num_candidates, self.depth = num_candidates, depth
 
