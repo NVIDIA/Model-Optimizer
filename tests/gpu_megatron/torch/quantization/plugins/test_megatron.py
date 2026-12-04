@@ -1195,18 +1195,36 @@ def _set_te_grouped_weight_quantizer_state(model, ep_rank, num_local_experts):
                     global_amax.fill_(1.0 + ep_rank * num_local_experts + local_expert_idx)
 
 
+def _enabled_weight_leaves(model) -> dict[str, list[bool]]:
+    """Per grouped linear, which weight-quantizer leaves are enabled (the same for every expert)."""
+    enabled = {}
+    for name, linear in model.named_modules():
+        if isinstance(linear, _QuantMegatronTEGroupedLinear):
+            quantizer = linear.weight_quantizer[0]
+            leaves = list(quantizer) if isinstance(quantizer, SequentialQuantizer) else [quantizer]
+            enabled[name] = [leaf.is_enabled for leaf in leaves]
+    return enabled
+
+
 def _assert_te_grouped_weight_quantizer_state(
-    model, expected_amax, expect_global_amax, saved_etp=None
+    model, expected_amax, expect_global_amax, saved_etp, source_enabled
 ):
+    """Check every expert's restored weight quantizer state against the source's.
+
+    Leaves the source enabled must be restored enabled with the saved amax; the rest disabled.
+    """
     checked = 0
-    for linear in model.modules():
+    for name, linear in model.named_modules():
         if not isinstance(linear, _QuantMegatronTEGroupedLinear):
             continue
         for local_expert_idx in range(linear.num_gemms):
             quantizer = linear.weight_quantizer[local_expert_idx]
             leaves = list(quantizer) if isinstance(quantizer, SequentialQuantizer) else [quantizer]
-            for leaf in leaves:
-                if not leaf.is_enabled:
+            for leaf, enabled in zip(leaves, source_enabled[name], strict=True):
+                assert leaf.is_enabled == enabled, (
+                    f"{name} expert {local_expert_idx}: restored enabled={leaf.is_enabled}"
+                )
+                if not enabled:
                     continue
                 amax = getattr(leaf, "_amax", None)
                 assert amax is not None, (
@@ -1330,6 +1348,7 @@ def _test_te_grouped_sharded_state_dict_reshard_helper(
     )
     forward = get_forward(source, batch_size=8)
     mtq.quantize(source, copy.deepcopy(quant_cfg), forward)
+    source_enabled = _enabled_weight_leaves(source)
     if override_modelopt_tp_group:
         _override_te_grouped_modelopt_tp_group(source, get_tensor_model_parallel_group())
     _set_te_grouped_weight_quantizer_state(
@@ -1382,7 +1401,7 @@ def _test_te_grouped_sharded_state_dict_reshard_helper(
 
     saved_etp = save_etp_size or save_tp_size
     _assert_te_grouped_weight_quantizer_state(
-        target, expected_amax(load_ep_size), expect_global_amax, saved_etp=saved_etp
+        target, expected_amax(load_ep_size), expect_global_amax, saved_etp, source_enabled
     )
     if then_native:
         # Its plan still follows the layout read for the first checkpoint: refused, not misplaced.
@@ -1439,7 +1458,7 @@ def _test_te_grouped_sharded_state_dict_reshard_helper(
     restore_sharded_modelopt_state(target_models, resaved)
     target = load_distributed_checkpoint(resaved, target_models[0])
     _assert_te_grouped_weight_quantizer_state(
-        target, expected_amax(resave_ep_size), expect_global_amax, saved_etp=saved_etp
+        target, expected_amax(resave_ep_size), expect_global_amax, saved_etp, source_enabled
     )
 
 
