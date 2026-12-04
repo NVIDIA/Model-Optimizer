@@ -16,14 +16,20 @@
 """Quantization conversion/restore utilities."""
 
 import fnmatch
+import os
 import re
+import sys
 import warnings
+import weakref
 from collections.abc import Callable
 from contextlib import contextmanager
-from typing import Any, cast
+from types import FunctionType, ModuleType
+from typing import Any, TypeGuard, cast
 
+import torch
 import torch.nn as nn
 
+from modelopt.torch.opt.config import ModeloptBaseConfig
 from modelopt.torch.opt.conversion import ApplyModeError, ModelLikeModule, ModeloptStateManager
 from modelopt.torch.opt.dynamic import _DMRegistryCls
 from modelopt.torch.opt.mode import ConvertReturnType, MetadataDict
@@ -32,6 +38,7 @@ from modelopt.torch.utils import get_unwrapped_name
 from .config import (
     QuantizeConfig,
     QuantizerAttributeConfig,
+    QuantizerCfgEntry,
     RawQuantizeQuantCfgType,
     _QuantizeExportConfig,
     normalize_quant_cfg_list,
@@ -276,6 +283,411 @@ def _replace_quant_module(model: nn.Module, version=None, registry=QuantModuleRe
         _replace_quant_module(getattr(model, name), version=version, registry=registry)
 
 
+_WILDCARD_RE = re.compile(r"[*?[]")
+# fnmatch compares names after os.path.normcase, which ignores case on Windows.
+_CASE_SENSITIVE_NAMES = os.path.normcase("A") == "A"
+_SINGULAR_QUANTIZER_ATOM_RE = re.compile(r"(?:weight|input)_quantizer$")
+# The classes, by id so that checking a value never hashes its class, of values whose use runs no
+# other code. Not a weak reference: calling one, as a calibrator's constructor, follows it, and so
+# does formatting one, as a warning formats a quantizer's backend arguments.
+_PLAIN_TYPE_IDS = frozenset(map(id, (type(None), bool, int, float, str, torch.dtype, torch.device)))
+# A torch.Size is a tuple, whose items can be symbolic integers that hold the caller's objects.
+_CONTAINER_TYPES = frozenset({dict, list, tuple, set, frozenset, slice, torch.Size})
+_CONTAINER_TYPE_IDS = frozenset(map(id, _CONTAINER_TYPES))
+# A modelopt config's metaclass, pydantic's, whose classes the scan can hash and read without running
+# other code, as it can those of type.
+_CONFIG_METACLASS = type(ModeloptBaseConfig)
+# A class's own namespace and name, and a module's or other object's instance dict, read without
+# running a metaclass's, a class's or a module's own code.
+_CLASS_DICT: Any = type.__dict__["__dict__"]
+_CLASS_MRO: Any = type.__dict__["__mro__"]
+_CLASS_NAME: Any = type.__dict__["__qualname__"]
+_MODULE_NAMESPACE: Any = vars(ModuleType)["__dict__"]
+_MODULE_DICT: Any = nn.Module.__dict__["__dict__"]
+_STR_ONLY = frozenset({id(str)})
+# What named_modules compares and hashes a module with, the walks look its attributes and children
+# up with, and isinstance reads its class with: a module class other than nn.Module defining one of
+# these runs its own code there.
+_LOOKUP_NAMES = ("__eq__", "__hash__", "__getattribute__", "__class__", "_modules", "named_modules")
+# Quantizer state the check skips: nn.Module's hook registries and the forward wrapper and hook
+# that accelerate's offloading installs, which configuring a quantizer never runs, its children,
+# which the walk checks in turn, and its calibrator, which configuring it replaces or sets the axis
+# of, so that the calibrator's class, dict and what it holds are checked apart. And a custom
+# backend's cache, such as GGML's packed weights and its weak reference to the weight, which
+# configuring never reads, formats or drops.
+_UNSCANNED_QUANTIZER_STATE = frozenset(k for k in vars(nn.Module()) if "hook" in k) | {
+    "_modules",
+    "forward",
+    "_old_forward",
+    "_hf_hook",
+    "_calibrator",
+    "_quantizer_cache",
+}
+# How much deeper than the check the walks of a call can start: the check walks the model whole
+# from that much deeper.
+_RECURSION_MARGIN = 8
+# A call checks the model, before any entry applies, only when it holds this many exact entries:
+# on a model of mostly quantizers the check costs about a dozen walks, more where quantizers hold
+# more state.
+_EXACT_ENTRIES_FOR_CHECK = 64
+# The names of the state the scan reads, for each modelopt class it met.
+_MODELOPT_STATE_NAMES: dict[type, tuple[str, ...]] = {}
+
+
+def _str_keyed(kind: type) -> bool:
+    # Whether a class and its bases keep only str keys in their namespaces: looking a name up there
+    # compares the keys of equal hash, which runs a str subclass's own equality.
+    return all(
+        _STR_ONLY.issuperset(map(id, map(type, _CLASS_DICT.__get__(c))))
+        for c in _CLASS_MRO.__get__(kind)
+    )
+
+
+def _is_plain_calibrator_class(kind: type) -> bool:
+    # Configuring a quantizer sets its calibrator's axis, which runs the calibrator class's own
+    # __setattr__.
+    return (
+        _str_keyed(kind)
+        and _of_modelopt(kind)
+        and not any("__setattr__" in _CLASS_DICT.__get__(c) for c in _CLASS_MRO.__get__(kind)[:-1])
+    )
+
+
+def _of_modelopt(kind: type) -> bool:
+    # A class modelopt defines: the loaded modelopt module that its __module__ names, which any
+    # class can set, binds its name to it.
+    module_name = _CLASS_DICT.__get__(kind).get("__module__")
+    if type(module_name) is not str or module_name.partition(".")[0] != "modelopt":
+        return False
+    module, name = sys.modules.get(module_name), _CLASS_NAME.__get__(kind)
+    return (
+        type(module) is ModuleType
+        and type(name) is str
+        and _MODULE_NAMESPACE.__get__(module).get(name) is kind
+    )
+
+
+def _modelopt_state_names(kind: type) -> tuple[str, ...] | None:
+    # A modelopt object's __dict__ and slots, pydantic's per-instance state among them.
+    names = _MODELOPT_STATE_NAMES.get(kind)
+    if names is None and _str_keyed(kind) and _of_modelopt(kind):
+        slots = (_CLASS_DICT.__get__(c).get("__slots__", ()) for c in _CLASS_MRO.__get__(kind))
+        found = {"__dict__"}.union(*(((s,) if isinstance(s, str) else s) for s in slots))
+        names = _MODELOPT_STATE_NAMES[kind] = tuple(found - {"__weakref__"})
+    return names
+
+
+def _is_exact(quantizer_name: Any) -> bool:
+    return type(quantizer_name) is str and not _WILDCARD_RE.search(quantizer_name)
+
+
+def _names_one_quantizer(entry: Any) -> bool:
+    # Only the names modelopt's own entries store in a plain dict count: reading an entry of the
+    # caller's class, or state of a dict subclass, can run its code, and reading a missing name
+    # raises, which must happen in order, after the entries before it have applied. A function, so
+    # that counting holds no entry's state while the entries apply: replacing it there drops it.
+    if type(entry) is not QuantizerCfgEntry:
+        return False
+    state = vars(entry)
+    return _is_plain_state(state) and _is_exact(state.get("quantizer_name"))
+
+
+def _is_plain_state(state: Any) -> bool:
+    # A dict with only str keys: looking a key up, or setting one, compares the keys whose hash
+    # matches, which runs a str subclass's own equality, and a dict subclass runs its own methods.
+    return type(state) is dict and _STR_ONLY.issuperset(map(id, map(type, state)))
+
+
+def _slot(obj: Any, name: str) -> Any:
+    # Without falling back to the class's __getattr__, such as pydantic's.
+    try:
+        return object.__getattribute__(obj, name)
+    except AttributeError:
+        return None
+
+
+def _dropping_runs_code(values: list[Any]) -> bool:
+    """Whether reading or dropping ``values``, and what only they hold, can run code.
+
+    Dropping an object runs a finalizer that a weak reference to it keeps, or its destructor. So the
+    values must hold only plain values and builtin containers, none of them weakly referenced.
+    Anything else counts as running code: a function or an object of the caller's class, such as an
+    MSE calibrator's ``quant_func``, and a tensor or a NumPy array, which can hold the caller's
+    objects where no scan reaches, as on its storage, in its autograd state or in its dtype's
+    metadata. A quantizer and its calibrator hold tensors once they calibrate, so configuring a
+    calibrated model walks it whole; a checkpoint restore and AutoQuantize's finalize replay
+    configure their quantizers before calibration. Classes are compared by id, since hashing one can
+    run its metaclass's code.
+    """
+    stack, seen = list(values), set()
+    while stack:
+        obj = stack.pop()
+        if id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        if weakref.getweakrefcount(obj):
+            return True
+        kind = type(obj)
+        if id(kind) in _PLAIN_TYPE_IDS:
+            continue
+        if kind is dict:
+            stack.extend(obj.keys())
+            stack.extend(obj.values())
+        elif id(kind) in _CONTAINER_TYPE_IDS:
+            stack.extend((obj.start, obj.stop, obj.step) if kind is slice else obj)
+        else:
+            return True
+    return False
+
+
+def _runs_callers_code(obj: Any) -> bool:
+    """Whether ``set_quantizer_by_cfg`` can run the caller's code as it uses ``obj``.
+
+    Applying an entry, and configuring a quantizer, copies, compares, reads and replaces config
+    values and quantizer state, which runs the code of anything within them but plain values,
+    builtin containers and modelopt's configs: a class or function, an object of the caller's class
+    or of a PyTorch one, such as a tensor, which converting to a number can warn about, running the
+    warning handlers, or of a class with a metaclass of its own, which hashing or reading the class
+    runs, or a builtin wrapper such as a mapping proxy over the caller's mapping. Any other object
+    counts too, modelopt's own among them: a module, which setting it as a quantizer's setting
+    registers as the quantizer's child, changing the paths named_modules lists. What a modelopt
+    config holds, in its attributes and slots (pydantic's state among them), counts too. What the
+    scan has found clean it keeps by id, and alive so that its id stays unique, until it returns:
+    holding it longer would delay a finalizer that dropping it runs, after the call falls back to
+    the full walk.
+    """
+    stack, seen = [obj], {}
+    while stack:
+        obj = stack.pop()
+        kind: type = type(obj)
+        if id(kind) in _PLAIN_TYPE_IDS or id(obj) in seen:
+            continue
+        metaclass = type(kind)
+        if metaclass is not type and metaclass is not _CONFIG_METACLASS:
+            return True
+        seen[id(obj)] = obj
+        if kind in _CONTAINER_TYPES:
+            if kind is dict:
+                stack.extend(obj.keys())
+                stack.extend(obj.values())
+            else:
+                stack.extend((obj.start, obj.stop, obj.step) if kind is slice else obj)
+        else:
+            names = _modelopt_state_names(kind) if metaclass is _CONFIG_METACLASS else None
+            if names is None:
+                return True
+            stack.extend(_slot(obj, name) for name in names)
+    return False
+
+
+def _allows_subtree_walk(model: nn.Module) -> bool:
+    """Whether a subtree walk of ``model`` finds what ``named_modules()`` lists, entry after entry.
+
+    It does where each module is registered once, under a nonempty plain-string name with no dot or
+    final newline, in a dict, and keeps ``nn.Module``'s lookups (``named_modules``, ``_modules``)
+    and ``object``'s attribute lookup, ``__class__``, equality and hash, which then list exactly the
+    paths a subtree walk follows, and where every quantizer is a modelopt quantizer, holding only
+    such quantizers or state that cannot run the caller's code. And where the full walk finishes:
+    ``named_modules()`` recurses once a level, so on a deep tree, or from a deep stack, it raises
+    ``RecursionError`` partway through, which a subtree walk can miss. Once the rest has passed,
+    the check walks the model whole, as the full walk would, from a few frames deeper than any walk
+    of the call, so that what the stack holds, C frames included, counts. The check itself runs no
+    code of the model's, nor of what it holds.
+    """
+    seen = set()
+    # For each class, by id so that no metaclass hashes it: the class, whether it redefines a lookup,
+    # and whether it is modelopt's.
+    classes: dict[int, tuple[type, bool, bool]] = {}
+    calibrator_classes: dict[int, tuple[type, bool]] = {}  # the same, whether a plain calibrator's
+    # The dicts that list modules' children, and those configuring a quantizer writes into: its
+    # state, buffers and parameters, and its calibrator's state. One that is both would change, as
+    # configuring writes it, the paths named_modules lists, or give it a child it raises on.
+    children_dicts: set[int] = set()
+    written_dicts: set[int] = set()
+    stack = [model]
+    while stack:
+        module = stack.pop()
+        kind = type(module)
+        if id(kind) not in classes:
+            str_keyed = _str_keyed(kind)
+            classes[id(kind)] = (
+                kind,
+                not str_keyed
+                or any(
+                    name in _CLASS_DICT.__get__(c)
+                    for c in _CLASS_MRO.__get__(kind)
+                    if c is not nn.Module and c is not object
+                    for name in _LOOKUP_NAMES
+                ),
+                str_keyed and _of_modelopt(kind),
+            )
+        _, redefines_lookups, of_modelopt = classes[id(kind)]
+        # named_modules skips a module equal to one it has listed, as a set does, which a class's
+        # own equality or hash can base on state the entries change; a class's own lookups run as
+        # the walks look modules up, and its or the instance's named_modules can list other paths.
+        # Looking a key up in its dict compares the keys whose hash matches, which runs a str
+        # subclass's own equality.
+        if redefines_lookups:
+            return False
+        state = _MODULE_DICT.__get__(module)
+        if not _is_plain_state(state) or "named_modules" in state or module in seen:
+            return False
+        # TorchScript's module dict has no get(), and a dict subclass's runs its own code, as does a
+        # str subclass's hash. setattr, unlike add_module, registers any name, which named_modules
+        # joins as is, and the name regexes' $ also matches before a final "\n".
+        children = state.get("_modules")
+        if type(children) is not dict or any(
+            type(name) is not str or not name or "." in name or name.endswith("\n")
+            for name in children
+        ):
+            return False
+        children_dicts.add(id(children))
+        if isinstance(module, (TensorQuantizer, SequentialQuantizer)):
+            if not of_modelopt:
+                return False
+            calibrator = state.get("_calibrator")
+            if calibrator is not None:
+                calibrator_kind = type(calibrator)
+                if id(calibrator_kind) not in calibrator_classes:
+                    calibrator_classes[id(calibrator_kind)] = (
+                        calibrator_kind,
+                        _is_plain_calibrator_class(calibrator_kind),
+                    )
+                # Its class first, since reading its state runs a class's own __dict__. Setting
+                # the calibrator's axis stores it in that state, and replacing the calibrator can
+                # drop it and what it holds, which runs a finalizer that a weak reference to any of
+                # them keeps.
+                if not calibrator_classes[id(calibrator_kind)][1]:
+                    return False
+                calibrator_state = _slot(calibrator, "__dict__")
+                if (
+                    not _is_plain_state(calibrator_state)
+                    or weakref.getweakrefcount(calibrator)
+                    or _dropping_runs_code([calibrator_state])
+                ):
+                    return False
+                written_dicts.add(id(calibrator_state))
+            written_dicts.update(map(id, (state, state.get("_buffers"), state.get("_parameters"))))
+            if (
+                # Configuring it reads its state and overwrites settings, which drops their old
+                # values, as well as a buffer or parameter registered under a setting's name, or an
+                # amax a static block-scale quantizer recasts as it pins amax.
+                _dropping_runs_code(
+                    [v for k, v in state.items() if k not in _UNSCANNED_QUANTIZER_STATE]
+                )
+                # A SequentialQuantizer configures its members, which it lists by index: a member
+                # under a setting's name would be dropped as configuring overwrites the setting.
+                or not all(
+                    member is None
+                    or issubclass(type(member), (TensorQuantizer, SequentialQuantizer))
+                    for member in children.values()
+                )
+                or not all(name.isdigit() for name in children)
+            ):
+                return False
+        seen.add(module)
+        stack.extend(child for child in children.values() if child is not None)
+    if not children_dicts.isdisjoint(written_dicts):
+        return False
+    _walk_whole(model, _RECURSION_MARGIN)  # raises where the full walk would
+    return True
+
+
+def _walk_whole(model: nn.Module, frames: int) -> None:
+    # Walks the model as named_modules() lists it, from ``frames`` frames deeper than this call.
+    if frames:
+        _walk_whole(model, frames - 1)
+        return
+    for _ in model.named_modules():
+        pass
+
+
+def _runs_global_hooks() -> bool:
+    # A replaced quantizer, or one given a buffer or parameter, runs PyTorch's global registration
+    # hooks, and a quantizer's tensor operations run the active torch function and dispatch modes,
+    # PyTorch's own among them, which can call back into the caller's code, and the Python
+    # dispatcher's kernels. A device context only sets where new tensors go. And a wrap of
+    # nn.Module.named_modules itself, which an integration can install, lists other paths.
+    # PyTorch's private mode stacks, imported here so that a release without them only loses the
+    # shortcut: the caller walks the model whole when this raises.
+    from torch.overrides import _get_current_function_mode_stack
+    from torch.utils._device import DeviceContext
+    from torch.utils._python_dispatch import _get_current_dispatch_mode_stack
+
+    modes = (*_get_current_function_mode_stack(), *_get_current_dispatch_mode_stack())
+    named_modules = _CLASS_DICT.__get__(nn.Module).get("named_modules")
+    return (
+        type(named_modules) is not FunctionType
+        or named_modules.__code__.co_filename != nn.modules.module.__file__
+        or any(
+            getattr(nn.modules.module, f"_global_{kind}_registration_hooks", None)
+            for kind in ("module", "parameter", "buffer")
+        )
+        or any(type(mode) is not DeviceContext for mode in modes)
+        or torch._C._dispatch_tls_is_dispatch_key_included(torch._C.DispatchKey.PythonDispatcher)
+    )
+
+
+def _replaces_or_warns(
+    quant_model: nn.Module,
+    name: str,
+    attributes: QuantizerAttributeConfig | list[QuantizerAttributeConfig],
+    parent_class: type[nn.Module] | None,
+) -> bool:
+    # A list replaces a TensorQuantizer with a SequentialQuantizer, and a single config the reverse;
+    # a list of another length than a SequentialQuantizer warns.
+    return any(
+        isinstance(module, SequentialQuantizer) != isinstance(attributes, list)
+        or (isinstance(attributes, list) and len(attributes) != len(module))
+        for module_name, module in _subtree_modules(quant_model, name)
+        if _match_quantizer(name, module_name, module, parent_class, quant_model)
+    )
+
+
+def _walks_subtree(wildcard_or_filter_func: str | Callable, subtree: bool) -> TypeGuard[str]:
+    # Whether a setter walks only the subtree of a wildcard-free name. Otherwise it calls the
+    # model's named_modules() itself, as it did: at the same depth, which a named_modules() that
+    # walks the whole model as it is called needs near the recursion limit, and iterating its
+    # iterator directly, which leaves it to its owner when configuring a match raises.
+    name = wildcard_or_filter_func
+    return subtree and isinstance(name, str) and bool(name) and not _WILDCARD_RE.search(name)
+
+
+def _subtree_modules(quant_model: nn.Module, name: str):
+    """The modules below the atom of wildcard-free ``name`` that can hold its matches.
+
+    Each per-module entry of a finalized AutoQuantize search names one quantizer, and on a large MoE
+    there are tens of thousands of them, so walking the whole model for each costs hours.
+    Normalizing a fused-experts name only singularizes a ``*_quantizer[s]`` atom and drops the index
+    after it, so a quantizer matching ``name`` has its atoms up to the first ``*_quantizer`` one and
+    lies below that atom or its plural. The path is looked up live, so replaced quantizers count.
+    That walks the whole container named by that atom: an indexed name under a singular container,
+    such as one expert of Transformer Engine's grouped ``weight_quantizer``, also matches the stage of
+    that index in every other expert, so one such entry per expert costs the experts squared. Where
+    a parent registers both the atom and its plural, they are offered in registration order, which
+    reads all the parent's children: a parent registering many such pairs costs its children for
+    each entry naming one of them.
+    """
+    atoms = name.split(".")
+    head = next(
+        (i for i, atom in enumerate(atoms) if _SINGULAR_QUANTIZER_ATOM_RE.search(atom)),
+        len(atoms) - 1,
+    )
+    parent = quant_model
+    for atom in atoms[:head]:
+        parent = parent._modules.get(atom)
+        if parent is None:
+            return
+    names = (atoms[head], atoms[head] + "s")
+    if all(child_name in parent._modules for child_name in names):
+        # Both registered: offer them in registration order, as the full walk lists them.
+        names = tuple(child_name for child_name in parent._modules if child_name in names)
+    for child_name in names:
+        child = parent._modules.get(child_name)
+        if child is not None:
+            yield from child.named_modules(prefix=".".join([*atoms[:head], child_name]))
+
+
 def set_quantizer_by_cfg(quant_model: nn.Module, quant_cfg: RawQuantizeQuantCfgType):
     """Apply a quantization config list to the quantizers in ``quant_model``.
 
@@ -310,13 +722,51 @@ def set_quantizer_by_cfg(quant_model: nn.Module, quant_cfg: RawQuantizeQuantCfgT
     See :ref:`quant-cfg` for the full format reference and common patterns.
     """
     quant_cfg = normalize_quant_cfg_list(quant_cfg)
-
+    # Whether wildcard-free names walk only their subtree, which follows the model's _modules,
+    # decided once, before any entry applies, for a call with enough of them: not where fnmatch
+    # ignores case, nor where named_modules can list other paths or the model can run the caller's
+    # code, nor while PyTorch's global registration hooks, a mode other than a device context, or
+    # the Python dispatcher are set: configuring a quantizer runs them, and they can rewire the
+    # model mid-call. Code run from elsewhere, such as a warnings or logging handler, a finalizer,
+    # another thread, a trace or profile function, a patched function or a custom op kernel, must
+    # not rewire the model or raise. Checking before any entry applies keeps the caller's code out
+    # of the entries that walk the whole model ahead of the first name too, where it could leave a
+    # value whose release rewires the model after a later check.
+    exact_entries = sum(map(_names_one_quantizer, quant_cfg))
+    subtree = False
+    if exact_entries >= _EXACT_ENTRIES_FOR_CHECK:
+        try:
+            subtree = (
+                _CASE_SENSITIVE_NAMES
+                and not _runs_global_hooks()
+                and _allows_subtree_walk(quant_model)
+            )
+        except Exception:
+            # A model the check cannot read, such as one holding a non-module child, or that the
+            # full walk raises on, as on a tree too deep for named_modules, is walked whole, which
+            # raises as it reaches that point, as it did.
+            subtree = False
     for entry in quant_cfg:
+        # Each entry is scanned before its fields are read: reading them, as in testing its
+        # parent_class for truth, can run the caller's code. An entry holding the caller's code runs
+        # it as it applies, between its matches too, and can leave what the loop releases only as
+        # the next entry rebinds what it read, which can run it again: either can rewire the model,
+        # so the call walks it whole from such an entry on.
+        if subtree:
+            # The checks of an entry, which only the shortcut makes, run deeper than the full walk
+            # and can run out of stack where it would not: the model is then walked whole.
+            try:
+                subtree = not _runs_callers_code(entry)
+            except RecursionError:
+                subtree = False
         quantizer_name: str = entry["quantizer_name"]
         cfg = entry["cfg"]  # None, dict, or list — always explicit after normalization
         enable: bool = entry["enable"]  # always explicit after normalization
         parent_class_name = entry.get("parent_class")
         if parent_class_name:
+            # Matching a parent_class entry runs the __getattr__ of the modules on a match's path,
+            # such as a DynamicModule's, which can rewire the model too.
+            subtree = False
             try:
                 parent_class = QuantModuleRegistry[parent_class_name]
             except KeyError:
@@ -326,11 +776,16 @@ def set_quantizer_by_cfg(quant_model: nn.Module, quant_cfg: RawQuantizeQuantCfgT
                 ) from None
         else:
             parent_class = None
+        exact = _is_exact(quantizer_name)
 
         if cfg is None:
             # No cfg: only toggle the enable state, leave all other attributes unchanged.
             set_quantizer_attributes_partial(
-                quant_model, quantizer_name, {"enable": enable}, parent_class
+                quant_model,
+                quantizer_name,
+                {"enable": enable},
+                parent_class,
+                _subtree=bool(subtree),
             )
         else:
             # Has cfg: apply full replacement with the explicit enable value.
@@ -345,7 +800,29 @@ def set_quantizer_by_cfg(quant_model: nn.Module, quant_cfg: RawQuantizeQuantCfgT
                     else QuantizerAttributeConfig(**c, enable=enable)
                     for c in cfg
                 ]
-            set_quantizer_attributes_full(quant_model, quantizer_name, attributes, parent_class)
+            # Replacing a quantizer runs its parent's __setattr__, such as a DynamicModule's, and a
+            # warning runs the warning or logging handlers, which can rewire the model too: found
+            # before an exact entry applies, which then walks the model whole, and as a wildcard
+            # entry, which walks it whole anyway, applies.
+            if subtree and exact:
+                try:
+                    subtree = not _replaces_or_warns(
+                        quant_model, quantizer_name, attributes, parent_class
+                    )
+                except RecursionError:  # it matches, compiling the pattern, deeper than a setter
+                    subtree = False
+            # Pinning amax builds a tensor and stores it, the only tensor operations configuring runs,
+            # and building one can warn, as under torch.jit.trace: the rest of the call walks the
+            # model whole.
+            if subtree and any(
+                getattr(a, "constant_amax", None) is not None
+                for a in (attributes if isinstance(attributes, list) else [attributes])
+            ):
+                subtree = False
+            if set_quantizer_attributes_full(
+                quant_model, quantizer_name, attributes, parent_class, _subtree=bool(subtree)
+            ):
+                subtree = False
 
 
 _FUSED_EXPERTS_QUANTIZER_LIST_RE = re.compile(
@@ -409,7 +886,9 @@ def set_quantizer_attributes_full(
     wildcard_or_filter_func: str | Callable,
     attributes: QuantizerAttributeConfig | list[QuantizerAttributeConfig],
     parent_class: type[nn.Module] | None = None,
-):
+    *,
+    _subtree: bool = False,
+) -> bool | None:
     """Set quantizer attributes by wildcard or filter function, fully overwriting existing attributes.
 
     Unlike :func:`set_quantizer_attributes_partial`, this function requires a complete
@@ -438,6 +917,9 @@ def set_quantizer_attributes_full(
             an instance of this class. If ``None``, all quantizers matching
             ``wildcard_or_filter_func`` are adjusted.
     """
+    # With _subtree, from set_quantizer_by_cfg, a wildcard-free name walks only its subtree, and
+    # the call returns whether it replaced a quantizer, between a TensorQuantizer and a
+    # SequentialQuantizer, or warned.
     if not isinstance(attributes, (QuantizerAttributeConfig, list)):
         raise ValueError(
             f"Invalid type for attributes: {type(attributes)}, "
@@ -449,7 +931,12 @@ def set_quantizer_attributes_full(
         raise ValueError(
             "All elements in attributes list must be of type QuantizerAttributeConfig."
         )
-    for name, module in quant_model.named_modules():
+    ran_other_code = False
+    for name, module in (
+        _subtree_modules(quant_model, wildcard_or_filter_func)
+        if _walks_subtree(wildcard_or_filter_func, _subtree)
+        else quant_model.named_modules()
+    ):
         if _match_quantizer(wildcard_or_filter_func, name, module, parent_class, quant_model):
             if isinstance(attributes, list):
                 if not isinstance(module, SequentialQuantizer):
@@ -458,11 +945,13 @@ def set_quantizer_attributes_full(
                         *(TensorQuantizer() for _ in range(len(attributes)))
                     )
                     setattr(parent_module, name.split(".")[-1], module)
+                    ran_other_code = True
                 elif len(attributes) != len(module):
                     warnings.warn(
                         f"The number of attributes ({len(attributes)}) does not match the number of "
                         f"quantizers of {module} leading to partial assignment.",
                     )
+                    ran_other_code = True
                 module.set_from_attribute_config(attributes)
             else:
                 if isinstance(module, SequentialQuantizer):
@@ -471,7 +960,9 @@ def set_quantizer_attributes_full(
                     parent_module = quant_model.get_submodule(name.rpartition(".")[0])
                     module = TensorQuantizer()
                     setattr(parent_module, name.split(".")[-1], module)
+                    ran_other_code = True
                 cast("TensorQuantizer", module).set_from_attribute_config(attributes)
+    return ran_other_code if _subtree else None
 
 
 def set_quantizer_attributes_partial(
@@ -479,6 +970,8 @@ def set_quantizer_attributes_partial(
     wildcard_or_filter_func: str | Callable,
     partial_attributes: dict[str, Any] | list[dict[str, Any]],
     parent_class: type[nn.Module] | None = None,
+    *,
+    _subtree: bool = False,
 ):
     """Update a subset of quantizer attributes by wildcard or filter function, merging with existing attributes.
 
@@ -521,7 +1014,11 @@ def set_quantizer_attributes_partial(
     ):
         raise ValueError("All elements in attributes list must be of type dict.")
 
-    for name, module in quant_model.named_modules():
+    for name, module in (
+        _subtree_modules(quant_model, wildcard_or_filter_func)
+        if _walks_subtree(wildcard_or_filter_func, _subtree)
+        else quant_model.named_modules()
+    ):
         if _match_quantizer(wildcard_or_filter_func, name, module, parent_class, quant_model):
             module = cast("TensorQuantizer | SequentialQuantizer", module)  # for type checker
             if isinstance(partial_attributes, list):
