@@ -54,6 +54,9 @@ Changelog
 
 *Misc*
 
+- Add `Evaluating Models Efficiently During Optimization Experiments
+  <https://github.com/NVIDIA/Model-Optimizer/blob/main/docs/source/announcements/evaluating_models_efficiently_during_optimization_experiments/index.rst>`_,
+  with guidance on comparing checkpoints, checking for regressions, and planning evaluation budgets.
 - Move agent skills to the repository-root ``skills/`` directory, with symlinks for agent discovery.
 - Prefix agent skill names with ``modelopt-``; existing names remain available as forwarding stubs.
 - The ``hf`` extra now supports transformers up to 5.23 (previously below 5.19), which current Megatron-Bridge requires.
