@@ -189,19 +189,28 @@ def test_functional_weight_only_mxfp4_export_packs_mxfp4_blocks():
 def test_functional_export_matches_the_fake_quantized_bf16_weight(quant_cfg):
     torch.manual_seed(0)
     module = nn.Linear(64, 64, bias=False).to(torch.bfloat16)
+    is_int8 = quant_cfg is mtq.INT8_WEIGHT_ONLY_CFG
+    if is_int8:
+        with torch.no_grad():
+            # Channels the live quantizer zeroes: ranges of zero up to 2**-24.
+            module.weight[1:4] = torch.tensor([0, 2**-25, 2**-24]).unsqueeze(1)
     mtq.quantize(
         module, copy.deepcopy(quant_cfg), lambda m: m(torch.randn(2, 64, dtype=torch.bfloat16))
     )
-    if quant_cfg is mtq.INT8_WEIGHT_ONLY_CFG:
+    if is_int8:
         with torch.no_grad():
-            # Past the calibrated range, as training can push it: both clip it to -128.
+            # Updated past the calibrated range, as training or refit can: row 0 clips to -128,
+            # and row 1, calibrated to zero, stays zero.
             module.weight[0, 0] = -2 * module.weight[0].abs().max()
+            module.weight[1, 0] = 2
     state = capture_quantized_weight_export_state(module)
 
     exported = export_quantized_weight_tensors(module.weight, state, torch.bfloat16)
 
     dequantized = exported["weight"].float() * exported["weight_scale"].reshape(-1, 1)
     expected = module.weight_quantizer(module.weight)
+    if is_int8:
+        assert not expected[1:4].any()
     torch.testing.assert_close(dequantized.to(torch.bfloat16), expected, rtol=0, atol=0)
 
 

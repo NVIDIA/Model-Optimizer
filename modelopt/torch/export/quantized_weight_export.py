@@ -27,6 +27,7 @@ import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
 from modelopt import __version__
+from modelopt.torch.quantization.extensions import get_cuda_ext
 from modelopt.torch.quantization.qtensor import (
     MXFP4QTensor,
     MXFP8QTensor,
@@ -437,6 +438,20 @@ def _resolve_quantized_weight_export_inputs(
     return weight, quantized_view, weight_quantizer, input_quantizer, quantization_format
 
 
+def _int8_zeroed_channels(amax: torch.Tensor, on_cuda: bool) -> torch.Tensor:
+    """Channels whose range the live INT8 quantizer treats as zero, so it outputs zeros there.
+
+    The CUDA kernel zeroes ``amax < 2**-24`` and the torch fallback ``amax <= 2**-24``.
+    """
+    amax, epsilon = amax.float(), 1.0 / (1 << 24)
+    zeroed = amax < epsilon
+    # Resolve which kernel runs only for a range of exactly 2**-24, as that can build the extension.
+    at_epsilon = amax == epsilon
+    if at_epsilon.any() and not (on_cuda and get_cuda_ext() is not None):
+        zeroed |= at_epsilon
+    return zeroed.to(torch.uint8)
+
+
 def capture_quantized_weight_export_state(
     module: nn.Module,
     weight_name: str = "weight",
@@ -502,6 +517,16 @@ def capture_quantized_weight_export_state(
                 cpu=cpu,
             )
         )
+        if quantization_format == QUANTIZATION_INT8_WO:
+            tensors.append(
+                _axis_scale_state(
+                    "weight_zeroed_channels",
+                    _int8_zeroed_channels(weight_quantizer.amax, weight.is_cuda),
+                    packed_shape,
+                    weight_quantizer.axis,
+                    cpu=cpu,
+                )
+            )
     elif quantization_format == QUANTIZATION_FP8_PB_WO:
         weight_scale = get_scaling_factor(weight_quantizer)
         if weight_scale is None:
@@ -903,6 +928,9 @@ def export_quantized_weight_tensors(
             weight_scale_2,
             state.block_size,
         )
+    if "weight_zeroed_channels" in records:
+        zeroed = records["weight_zeroed_channels"].value.to(quantized_weight.device, torch.bool)
+        quantized_weight = quantized_weight.masked_fill(zeroed[:, None], 0)
     attrs = quantizer_attr_names(weight_name)
     output = OrderedDict(
         ((weight_name, _restore_packing_permutation(quantized_weight, state.packing_permutation)),)
