@@ -188,8 +188,6 @@ class TensorQuantizer(nn.Module):
         "_original_shape",
         "_block_reshape_size",
         "_padding",
-        # Not saved: ranks restore one shared state, so they agree on the layout without it.
-        "_consumed_block_sizes",
         # Extra flags added by huggingface
         "_is_hf_initialized",
         # Extra flags added by accelerate
@@ -1153,7 +1151,8 @@ class TensorQuantizer(nn.Module):
             # remove block_sizes, keeping them for the tensor-parallel amax sync and for a later
             # configuration, so that both treat this quantizer as on a rank that never ran this
             # forward and still holds them: the axis can read per-tensor (block sizes spanning
-            # every dimension)
+            # every dimension). They are saved with the quantizer's state, so a restored
+            # quantizer keeps them too.
             self._block_sizes = None
             self._consumed_block_sizes = block_sizes
 
