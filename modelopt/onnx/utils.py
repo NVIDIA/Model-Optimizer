@@ -1766,7 +1766,8 @@ def fold_dq_fp32_to_fp16_casts(
 
     Args:
         onnx_model: The ONNX model with DQ -> Cast(FP32->FP16) patterns.
-        keep_fp32_dq_nodes: Names of DQ nodes whose scale FP16 cannot hold, so their cast stays.
+        keep_fp32_dq_nodes: Names of nodes left in FP32 because FP16 cannot hold their scale.
+            Casts of their DQ outputs stay.
 
     Returns:
         The ONNX model with Cast nodes removed and DQ outputs set to FP16.

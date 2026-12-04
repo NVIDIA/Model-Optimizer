@@ -496,8 +496,8 @@ def test_helper_exports_biased_nvfp4_precision_contract(
     }
 
 
-def test_helper_keeps_small_nvfp4_weight_scales(tmp_path, block_quant_export_only):
-    inputs = (torch.randn(2, 64),)
+def test_helper_keeps_small_nvfp4_scales(tmp_path, block_quant_export_only):
+    inputs = (torch.full((2, 64), 1e-5),)
     model = nn.Linear(64, 64, bias=False).eval()
     with torch.no_grad():
         model.weight.uniform_(-1e-5, 1e-5)
@@ -512,7 +512,16 @@ def test_helper_keeps_small_nvfp4_weight_scales(tmp_path, block_quant_export_onl
         and node.input[0] in initializers
         and initializers[node.input[0]].data_type == onnx.TensorProto.FLOAT4E2M1
     ]
-    # The per-tensor scale, amax / 2688, is below FP16's smallest subnormal.
+    # Both per-tensor scales, amax / 2688, are below FP16's smallest subnormal.
+    (dynamic_quantize,) = [
+        node for node in exported.graph.node if node.op_type == "TRT_FP4DynamicQuantize"
+    ]
+    activation_scale = initializers[dynamic_quantize.input[1]]
+    assert activation_scale.data_type == onnx.TensorProto.FLOAT
+    torch.testing.assert_close(
+        torch.from_numpy(onnx.numpy_helper.to_array(activation_scale)).reshape(()) * 2688,
+        model.input_quantizer._amax.float().reshape(()),
+    )
     weight_graph = onnx.utils.Extractor(exported).extract_model([], [weight_dq.output[0]])
     (weight,) = ReferenceEvaluator(weight_graph).run(None, {})
     torch.testing.assert_close(
