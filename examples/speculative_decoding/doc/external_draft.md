@@ -262,13 +262,6 @@ python3 scripts/evaluate_external_draft.py score \
     --output llama1b.json
 ```
 
-The published Qwen3.8-27B numbers used these `score` settings: draft temperature 1.0, top-k 20, top-p 0.95, draft
-lengths 7, 11, 16 and unbounded. The trace was all 880 conversations of the SPEED-Bench qualitative split, first turn
-only, sampled from the target at temperature 1.0, top-k 20, top-p 0.95 with outputs capped at 4,096 tokens. That trace
-was recorded during the live MTP-head run used as the baseline, so both sides saw the same target outputs. Any trace
-sampled from the target at the same settings is equivalent, because speculative decoding does not change the target's
-output distribution.
-
 ### How it works
 
 For each generated token $x_i$, the trace has the target's logprob $\log p(x_i)$ and `score` gets the draft's
