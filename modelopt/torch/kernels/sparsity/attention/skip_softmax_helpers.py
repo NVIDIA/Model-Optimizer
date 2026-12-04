@@ -144,7 +144,7 @@ def _skip_softmax_decision(
     row_max,
     q_pos,
     seq_len_q,
-    SKIP_THRESHOLD_LOG2: tl.constexpr,
+    skip_threshold_log2,
     Sparsity_total,
     Sparsity_skipped,
     MEASURE_SPARSITY: tl.constexpr,
@@ -178,7 +178,7 @@ def _skip_softmax_decision(
     tile_row_max = tl.max(scores, 1)  # [BLOCK_M] — ~m_i^(j) (scaled)
     # Per-row: True if the row's tile max is negligible vs running max, OR the
     # row is padding (q_pos >= seq_len_q) so it must not veto the tile decision.
-    can_skip = (tile_row_max < (row_max + SKIP_THRESHOLD_LOG2)) | (q_pos >= seq_len_q)
+    can_skip = (tile_row_max < (row_max + skip_threshold_log2)) | (q_pos >= seq_len_q)
     # Per-tile: skip entire tile only if ALL valid rows are negligible
     skip_tile = tl.min(can_skip.to(tl.int32)) == 1
 

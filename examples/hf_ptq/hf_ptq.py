@@ -14,7 +14,6 @@
 # limitations under the License.
 
 import argparse
-import contextlib
 import os
 import random
 import time
@@ -23,6 +22,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+import kld_eval
 import numpy as np
 import torch
 from accelerate.hooks import remove_hook_from_module
@@ -41,19 +41,11 @@ from example_utils import (
     _layerwise_blocks,
     _prepare_quant_cfg,
     build_quant_cfg,
-    create_vlm_calibration_forward,
-    create_vlm_calibration_loop,
     exports_tensorrt_llm_checkpoint,
-    generate_excludes_prompt,
-    get_model,
-    get_tokenizer,
-    keep_the_experts_implementation,
     layerwise_export_requested,
     mlflow_run,
-    preview_generate_kwargs,
     recipe_layerwise_blocks,
     resolve_distribution,
-    run_vlm_preview,
     save_source_config,
 )
 from torch.utils.data import DataLoader
@@ -84,7 +76,11 @@ from modelopt.torch.export import (
     save_expert_token_count_table,
 )
 from modelopt.torch.export.layerwise_export import LayerwiseExporter
-from modelopt.torch.export.model_utils import get_language_model_from_vl, is_multimodal_model
+from modelopt.torch.export.model_utils import (
+    extract_and_prepare_language_model_from_vl,
+    get_language_model_from_vl,
+    is_multimodal_model,
+)
 from modelopt.torch.export.trtllm import export_tensorrt_llm_checkpoint
 from modelopt.torch.models import get_ptq_spec, hf_model_type
 from modelopt.torch.models.hf import (
@@ -101,12 +97,14 @@ from modelopt.torch.speculative.eagle.utils import (
     EagleOfflineDataCollator,
     OfflineSupervisedDataset,
 )
-from modelopt.torch.utils import print_rank_0
+from modelopt.torch.utils import clear_cuda_cache, print_rank_0
 from modelopt.torch.utils.dataset_utils import (
+    DeviceDataLoader,
     create_forward_loop,
     get_dataset_dataloader,
     get_max_batch_size,
     get_supported_datasets,
+    shard_calib_dataloader,
 )
 from modelopt.torch.utils.distributed import (
     distributed_forward_loop,
@@ -114,9 +112,8 @@ from modelopt.torch.utils.distributed import (
     distribution_plan,
     local_rank,
     reinstall_a2a_forwards,
-    shard_dataloader,
 )
-from modelopt.torch.utils.fsdp2_utils import fsdp2_root_unsharded
+from modelopt.torch.utils.fsdp2_utils import fsdp2_call_context
 from modelopt.torch.utils.memory_monitor import launch_memory_monitor
 from modelopt.torch.utils.mlflow import add_mlflow_args, resolve_mlflow_args
 from modelopt.torch.utils.moe import expert_parallel_mesh
@@ -124,10 +121,22 @@ from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
     copy_non_model_files,
     ensure_local_checkpoint,
 )
-from modelopt.torch.utils.plugins.model_load_utils import load_pretrained
-from modelopt.torch.utils.vlm_dataset_utils import get_vlm_dataset_dataloader
+from modelopt.torch.utils.plugins.hf_generate import (
+    generate_excludes_prompt,
+    keep_the_experts_implementation,
+    preview_generate_kwargs,
+    run_vlm_preview,
+)
+from modelopt.torch.utils.plugins.model_load_utils import get_model, get_tokenizer, load_pretrained
+from modelopt.torch.utils.vlm_dataset_utils import (
+    create_vlm_calibration_forward,
+    create_vlm_calibration_loop,
+    get_vlm_dataset_dataloader,
+)
 
 RAND_SEED = 1234
+# Sample images for the VL previews: the example ships none, a checkout may add them here.
+_VL_PREVIEW_IMAGES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "images")
 # Most tokens per calibration batch when layerwise calibration picks the batch size (64 x 512).
 LAYERWISE_CALIB_TOKENS = 32768
 _PREVIEW_STOPS_THE_RUN = (
@@ -144,91 +153,6 @@ def _layerwise_calib_batch_size(calib_seq: int, num_samples: int) -> int:
 mto.enable_huggingface_checkpointing()
 
 
-def extract_and_prepare_language_model_from_vl(
-    full_model: torch.nn.Module,
-) -> torch.nn.Module | None:
-    """Extract language model from VL model and disable quantization for non-language components.
-
-    Args:
-        full_model: The full VLM model
-
-    Returns:
-        The language model, or None if not a VLM
-    """
-    language_model_lineage = get_language_model_from_vl(full_model, strict=True)
-    if language_model_lineage is not None:
-        language_model = language_model_lineage.pop(-1)
-        ancestors = language_model_lineage
-        # Apply disabled quant to all modules that are not part of language_model
-        # This excludes them during HF export
-        disabled_quant_cfg = {
-            "quant_cfg": [{"quantizer_name": "*", "enable": False}],
-            "algorithm": "max",
-        }
-
-        memo = set(ancestors) | {language_model}
-        for ancestor in ancestors:
-            for _, module in ancestor.named_children():
-                if module not in memo:
-                    mtq.quantize(module, disabled_quant_cfg, forward_loop=None)
-                    memo.add(module)
-
-        return language_model
-
-    return None
-
-
-def fsdp2_call_context(full_model: torch.nn.Module, model: torch.nn.Module):
-    """Context for calling ``model``, the quantization target, of a possibly FSDP2 ``full_model``.
-
-    Plain PTQ calibrates the extracted language model directly, which skips the FSDP2 root's
-    pre-forward; the root's own parameters (e.g. the embeddings) are gathered around the call.
-    """
-    return contextlib.nullcontext() if model is full_model else fsdp2_root_unsharded(full_model)
-
-
-class _DeviceDataLoader:
-    """Wrapper around a DataLoader that moves each batch to a target device."""
-
-    def __init__(self, dataloader: DataLoader, device: torch.device):
-        self.dataloader = dataloader
-        self.device = device
-
-    def __iter__(self):
-        for batch in self.dataloader:
-            yield _move_batch_to_device(batch, self.device)
-
-    def __len__(self):
-        return len(self.dataloader)
-
-
-def _move_batch_to_device(batch: dict, device: torch.device) -> dict:
-    """Recursively move all tensors in a batch dict to the given device."""
-
-    def _to_device(value):
-        if isinstance(value, torch.Tensor):
-            return value.to(device)
-        if isinstance(value, dict):
-            return {k: _to_device(v) for k, v in value.items()}
-        return value
-
-    return {k: _to_device(v) for k, v in batch.items()}
-
-
-def _shard_calib_dataloader(calib_dataloader, rank: int, world_size: int):
-    """This rank's share of the calibration data, in the loader type it came in."""
-    if isinstance(calib_dataloader, _DeviceDataLoader):
-        return _DeviceDataLoader(
-            shard_dataloader(calib_dataloader.dataloader, rank, world_size), calib_dataloader.device
-        )
-    if isinstance(calib_dataloader, DataLoader):
-        return shard_dataloader(calib_dataloader, rank, world_size)
-    raise NotImplementedError(
-        f"A {type(calib_dataloader).__name__} calibration loader cannot be split across this "
-        f"run's {world_size} ranks."
-    )
-
-
 def make_calib_dataloader(
     args: argparse.Namespace,
     language_model: torch.nn.Module,
@@ -237,7 +161,7 @@ def make_calib_dataloader(
     device: torch.device,
     model_type: str | None,
     autoquant_gradient_recipe: bool = False,
-) -> tuple[DataLoader | _DeviceDataLoader, str | None]:
+) -> tuple[DataLoader | DeviceDataLoader, str | None]:
     # Every distributed plan is data-parallel over the world: each rank calibrates on its own shard,
     # and the quantizers' amax is synced across the ranks.
     world_size = distribution_plan(language_model).world_size
@@ -260,7 +184,7 @@ def make_calib_dataloader(
         )
         # Wrap to move batches to the target device; device-transfer logic is kept
         # out of the data collator to avoid interference with dataloader prefetching.
-        calib_dataloader = _DeviceDataLoader(raw_loader, device)
+        calib_dataloader = DeviceDataLoader(raw_loader, device)
     elif args.calib_with_images:
         # VLM image-text calibration path: assume Nemotron VLM dataset by default.
         assert processor is not None, (
@@ -317,7 +241,7 @@ def make_calib_dataloader(
             include_labels=include_labels,
         )
     if world_size > 1 and calib_dataloader is not None and not args.calib_with_images:
-        calib_dataloader = _shard_calib_dataloader(
+        calib_dataloader = shard_calib_dataloader(
             calib_dataloader, args.dist_state.rank, world_size
         )
     return calib_dataloader, preview_input_text
@@ -926,6 +850,7 @@ def pre_quantize(
             "before quantization",
             allow_fallback=False,
             trust_remote_code=args.trust_remote_code,
+            images_dir=_VL_PREVIEW_IMAGES_DIR,
         )
     else:
         with keep_the_experts_implementation(full_model):
@@ -977,7 +902,7 @@ def post_quantize(
             print("Continuing with generation...")
 
     # Run some samples
-    torch.cuda.empty_cache()
+    clear_cuda_cache()
     generated_ids_after_ptq = None
     post_ptq_unsupported = get_ptq_spec(model_type).post_ptq_generation_unsupported
     if generated_ids_before_ptq is None:
@@ -1013,6 +938,7 @@ def post_quantize(
                 "after quantization",
                 allow_fallback=False,
                 trust_remote_code=args.trust_remote_code,
+                images_dir=_VL_PREVIEW_IMAGES_DIR,
             )
         except Exception as e:
             raise RuntimeError(_PREVIEW_STOPS_THE_RUN) from e
@@ -1137,6 +1063,34 @@ def quantize_main(
             print("Layerwise export: forcing --skip_generate, the model is left in export form.")
         args.skip_generate = True
 
+    if args.kld_eval:
+        # Refuse before calibrating, so a run that cannot be scored costs nothing.
+        spec = get_ptq_spec(model_type)
+        # is_layerwise reads only --recipe; a --qformat preset can calibrate layerwise too.
+        preset_layerwise = recipe is None and any(
+            block.get("enable", False)
+            for name in args.qformat.split(",")
+            for block in _layerwise_blocks(QUANT_CFG_CHOICES.get(name, {}).get("algorithm"))
+        )
+        refusals = {
+            "layerwise calibration": is_layerwise or args.layerwise_export or preset_layerwise,
+            "multimodal models": is_multimodal_model(full_model) or spec.vlm_wrapper,
+            "models that cannot generate": spec.generation_unsupported
+            or not full_model.can_generate(),
+            # Scoring feeds prompt and continuation as one decoder-only sequence.
+            "encoder-decoder models": getattr(full_model.config, "is_encoder_decoder", False),
+            "a tokenizer without a pad or EOS token": tokenizer is None
+            or (tokenizer.pad_token_id is None and tokenizer.eos_token_id is None),
+            # These runs save AutoQuantize scores and leave no quantized model to score.
+            "an AutoQuantize format shard": getattr(args, "auto_quantize_format_shard", None),
+            "an AutoQuantize search that defers calibration": aq_config is not None
+            and aq_config.finalize_algorithm is not None
+            and not _auto_quantize_finalizes(recipe, args),
+        }
+        for what, refused in refusals.items():
+            if refused:
+                raise ValueError(f"--kld_eval does not support {what}.")
+
     if args.batch_size == 0:
         # For VL models with image-text calibration, skip automatic batch size detection
         # since get_max_batch_size can't handle multimodal inputs
@@ -1218,6 +1172,29 @@ def quantize_main(
         args, full_model, model_type, tokenizer, calib_dataloader, vlm_wrapper
     )
 
+    kld_reference = None
+    if args.kld_eval:
+        assert tokenizer is not None  # refused above; narrows the type
+        prompts = kld_eval.load_prompts(
+            tokenizer,
+            args.kld_dataset,
+            args.kld_num_examples,
+            args.kld_max_new_tokens,
+            kld_eval.max_context(full_model.config),
+        )
+        kld_reference = kld_eval.collect_reference(
+            full_model,
+            prompts,
+            pad_token_id=tokenizer.eos_token_id
+            if tokenizer.pad_token_id is None
+            else tokenizer.pad_token_id,
+            max_new_tokens=args.kld_max_new_tokens,
+            generation_batch_size=args.kld_generation_batch_size,
+            top_k=args.kld_top_k,
+            score_tokens=args.kld_score_tokens,
+            seed=args.kld_seed,
+        )
+
     if aq_config is not None:
         assert isinstance(recipe, ModelOptAutoQuantizeRecipe)
         if not _run_auto_quantize_recipe(
@@ -1295,6 +1272,18 @@ def quantize_main(
     if quantized_this_run:
         _save_quantized_state_if_requested(args, full_model)
 
+    kld_failure = None
+    if kld_reference is not None:
+        # Like the post-PTQ preview, a failed optional score must not discard the calibration.
+        # --kld_eval runs in one process, so no other rank waits on this one.
+        try:
+            kl = kld_eval.score(full_model, kld_reference)
+            print(f"Conditional top-k KL: {kl:.6f} nats")
+        except Exception as e:
+            # Only the message, so the traceback does not keep the reference alive during export.
+            kld_failure = str(e)
+        del kld_reference
+
     post_quantize(
         args,
         full_model,
@@ -1309,6 +1298,9 @@ def quantize_main(
         preview_input_text,
         calib_dataloader,
     )
+    if kld_failure is not None:
+        # Warned after export, so a warnings-as-errors policy cannot cost the checkpoint.
+        warnings.warn(f"--kld_eval scoring failed, exported without a score: {kld_failure}")
 
 
 def parse_args() -> argparse.Namespace:
@@ -1639,6 +1631,17 @@ def parse_args() -> argparse.Namespace:
         ),
     )
 
+    kld = parser.add_argument_group(
+        "KLD evaluation",
+        "Before export, score the quantized model against the original one: conditional top-k "
+        "KL(original || quantized) in nats, with both distributions renormalized over the "
+        "original's top-k tokens, on its greedy continuations of chat prompts. Probability moved "
+        "outside the top-k set does not count. Prints one number and writes no evaluation "
+        "artifact, though Hugging Face may cache the dataset.",
+    )
+    kld.add_argument("--kld_eval", action="store_true", help="Run the KLD evaluation.")
+    kld_eval.add_options(kld)
+
     add_mlflow_args(parser, HF_PTQ)
 
     args = parser.parse_args()
@@ -1721,7 +1724,30 @@ def parse_args() -> argparse.Namespace:
             "pass --offload_folder to enable it."
         )
 
+    _check_kld_args(args, parser)
     return args
+
+
+def _check_kld_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    options = [name for name in vars(args) if name.startswith("kld_") and name != "kld_eval"]
+    if not args.kld_eval:
+        changed = [f"--{n}" for n in options if getattr(args, n) != parser.get_default(n)]
+        if changed:
+            parser.error(f"{', '.join(changed)} only apply with --kld_eval.")
+        return
+    kld_eval.check_options(args, parser)
+    # The reference stays in this process's memory and is scored by the same process.
+    refusals = {
+        # As distributed_run decides: Slurm sets RANK=0 and WORLD_SIZE=1 for one process too.
+        "a multi-process launch": int(os.environ.get("WORLD_SIZE", "1")) > 1 or args.use_fsdp2,
+        "--sparsity_fmt": args.sparsity_fmt != "dense",
+        "--specdec_offline_dataset": args.specdec_offline_dataset is not None,
+        "--low_memory_mode": args.low_memory_mode,
+        "--offload_folder": args.offload_folder is not None,
+    }
+    for what, refused in refusals.items():
+        if refused:
+            parser.error(f"--kld_eval does not support {what}.")
 
 
 # Derived state and the tracking settings themselves; everything else argparse parsed is a
