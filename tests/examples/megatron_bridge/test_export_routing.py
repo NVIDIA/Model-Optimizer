@@ -78,6 +78,25 @@ def test_one_rank_without_bridge_support_sends_every_rank_to_modelopt(case):
     spawn_multiprocess_job(2, partial(_rank_1_only, case))
 
 
+def _int8_weight_only_to_bridge(rank, size):
+    export = _export_script()
+    # Imported in the worker, so the pytest process never loads Megatron-Bridge.
+    import megatron.bridge.models.conversion.modelopt_utils as modelopt_utils
+
+    linear = torch.nn.Linear(16, 16)
+    mtq.quantize(linear, mtq.INT8_WEIGHT_ONLY_CFG, lambda m: m(torch.randn(2, 16)))
+    assert export.unexportable_weight([linear]) is None
+    # Megatron-Bridge's own preflight passes.
+    with patch.object(modelopt_utils, "check_exportable_quantizers"):
+        assert export.use_bridge_export(_Bridge(), [linear], _args())
+
+
+@pytest.mark.timeout(120)
+def test_int8_weight_only_exports_through_bridge():
+    """Megatron-Bridge's writer packs INT8 weight-only, so the example doesn't fall back for it."""
+    spawn_multiprocess_job(1, _int8_weight_only_to_bridge)
+
+
 def test_a_forced_modelopt_export_of_an_iq_checkpoint_needs_tp_and_pp_1():
     export = _export_script()
     args = _args(modelopt_megatron_exporter=True, tp_size=2, pp_size=2)
