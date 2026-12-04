@@ -16,6 +16,8 @@
 """CPU tests for the Megatron exporter's mapping API and cross-rank preflight."""
 
 import json
+import os
+import stat
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -129,6 +131,8 @@ def test_custom_mapping_exports_precise_weights_and_checks_its_source_inventory(
     output = tmp_path / "output"
     output.mkdir()
     save_file(exporter._state_dict, output / "model.safetensors")
+    # The same captured inventory drives mapping decisions and the final self-check.
+    save_file({"changed_source.weight": original}, source / "model.safetensors")
     exporter._verify_exported_keys(output, source)
     save_file({"unexpected.weight": original}, output / "model.safetensors")
     with pytest.raises(RuntimeError):
@@ -146,6 +150,7 @@ def _staged_exporter(monkeypatch, source):
         "require_empty_output": True,
         "required_source_keys": lambda source, exported, config, export_mtp: source,
     }
+    exporter._source_checkpoint_keys = set(load_file(source / "model.safetensors"))
     exporter._layer_state_dicts = {1: {"layers.0.weight": torch.arange(4)}}
     for name in (
         "get_pipeline_model_parallel_rank",
@@ -187,6 +192,33 @@ def test_required_inventory_is_validated_before_publication(
         index = json.loads((destination / "model.safetensors.index.json").read_text())
         assert set(index["weight_map"]) == set(tensors)
         assert (destination / "config.json").is_file()
+    assert not list(tmp_path.glob(".export.*"))
+
+
+@pytest.mark.parametrize(("existing_mode", "umask"), [(0o755, 0o077), (None, 0o027)])
+def test_published_directory_preserves_existing_mode_or_honors_umask(
+    monkeypatch, tmp_path, existing_mode, umask
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    save_file({"layers.0.weight": torch.arange(4)}, source / "model.safetensors")
+    exporter = _staged_exporter(monkeypatch, source)
+    destination = tmp_path / "export"
+    if existing_mode is not None:
+        destination.mkdir(mode=existing_mode)
+        destination.chmod(existing_mode)
+
+    previous_umask = os.umask(umask)
+    try:
+        exporter.save_pretrained(str(destination), str(source))
+    finally:
+        os.umask(previous_umask)
+
+    expected_mode = existing_mode if existing_mode is not None else 0o777 & ~umask
+    assert stat.S_IMODE(destination.stat().st_mode) == expected_mode
+    index = json.loads((destination / "model.safetensors.index.json").read_text())
+    assert set(index["weight_map"]) == {"layers.0.weight"}
+    assert (destination / "config.json").is_file()
     assert not list(tmp_path.glob(".export.*"))
 
 
@@ -325,6 +357,10 @@ def test_weight_only_fake_export_writes_current_iq_values_without_packed_metadat
     (source / "hf_quant_config.json").write_text(
         json.dumps({"quantization": {"quant_algo": "IQ2_XXS"}})
     )
+    (source / "quant_recipe.yaml").write_text("stale_source_recipe: true\n")
+    destination.mkdir()
+    torch.save({"stale_destination_state": torch.ones(1)}, destination / "quantizer_state.pth")
+    (destination / "quant_recipe.yaml").write_text("stale_destination_recipe: true\n")
     source_tensors = {
         "model.layers.0.mlp.gate_proj.weight": layer.mlp.linear_fc1.weight[:256].detach(),
         "model.layers.0.mlp.up_proj.weight": layer.mlp.linear_fc1.weight[256:].detach(),
@@ -349,7 +385,8 @@ def test_weight_only_fake_export_writes_current_iq_values_without_packed_metadat
     config = json.loads((destination / "config.json").read_text())
     assert config["num_nextn_predict_layers"] == 0
     assert "quantization_config" not in config
-    assert not (destination / "hf_quant_config.json").exists()
+    for filename in ("hf_quant_config.json", "quantizer_state.pth", "quant_recipe.yaml"):
+        assert not (destination / filename).exists()
     index = json.loads((destination / "model.safetensors.index.json").read_text())
     actual = {}
     for shard in set(index["weight_map"].values()):

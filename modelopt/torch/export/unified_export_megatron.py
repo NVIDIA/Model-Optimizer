@@ -21,6 +21,7 @@
 import json
 import os
 import re
+import stat
 import tempfile
 import warnings
 from collections import OrderedDict
@@ -455,7 +456,13 @@ class GPTModelExporter:
                     temporary = tempfile.TemporaryDirectory(
                         prefix=f".{directory.name}.", dir=directory.parent
                     )
-                    result = (temporary.name, "")
+                    # Keep staging private while the published directory follows normal mkdir
+                    # permissions, or preserves an existing empty destination's mode bits.
+                    staged_directory = Path(temporary.name) / "checkpoint"
+                    staged_directory.mkdir()
+                    if directory.exists():
+                        staged_directory.chmod(stat.S_IMODE(directory.stat().st_mode))
+                    result = (str(staged_directory), "")
                 except Exception as error:
                     result = (None, f"{type(error).__name__}: {error}")
             temporary_directory, failure = writer_result(result)
@@ -601,8 +608,13 @@ class GPTModelExporter:
                             "modelopt.torch.export.ensure_local_checkpoint and pass that directory."
                         )
                 if quantization is None:
-                    # A floating-point export must not inherit a packed source's sidecar.
-                    (Path(save_directory) / "hf_quant_config.json").unlink(missing_ok=True)
+                    # Floating weights must not inherit packed or Bridge fake-quant recipes.
+                    for filename in (
+                        "hf_quant_config.json",
+                        "quantizer_state.pth",
+                        "quant_recipe.yaml",
+                    ):
+                        (Path(save_directory) / filename).unlink(missing_ok=True)
 
             # The live MTP export runs EP collectives, so every last-stage main rank joins it; the
             # collective-free copy from the source checkpoint only runs on the writer.
@@ -731,7 +743,9 @@ class GPTModelExporter:
         if pretrained_model_name_or_path is None:
             return
         source_dir = str(pretrained_model_name_or_path)
-        if os.path.isdir(source_dir):
+        if self.rules.get("required_source_keys"):
+            source = self._source_checkpoint_keys
+        elif os.path.isdir(source_dir):
             source = _read_checkpoint_keys(source_dir)
         else:
             # A repo id is the documented invocation. Read the safetensors headers rather than

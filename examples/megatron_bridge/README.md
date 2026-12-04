@@ -148,6 +148,7 @@ torchrun --nproc_per_node 2 export_quantized_megatron_to_hf.py \
 
 Use `--exclude_mtp` to omit auxiliary MTP blocks with ModelOpt's native writer.
 The model mapping's topology and expert-layout constraints are checked before loading.
+For mappings that require an empty output directory, use a new destination after an interrupted export.
 
 > [!TIP]
 > To recover the accuracy lost during quantization, fine-tune the quantized Megatron checkpoint (from step 1) with [Quantization Aware Distillation (QAD)](#quantization-aware-distillation-qad) before running the step 2 export.
