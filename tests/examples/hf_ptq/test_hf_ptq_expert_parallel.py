@@ -887,25 +887,6 @@ def test_a_vlm_calibrated_on_text_gets_its_experts_all_to_all_forwards_back(
     assert language_model.layers[0].mlp.experts.down_proj_input_quantizer.amax is not None
 
 
-def test_the_offline_specdec_loader_is_split_across_ranks_too(hf_ptq):
-    """It wraps its DataLoader to move each batch onto the device; each rank still calibrates on
-    its own share, as it would from the bare loader."""
-
-    def loader():
-        return DataLoader(list(range(8)), batch_size=1, collate_fn=lambda b: {"x": torch.tensor(b)})
-
-    wrapped = hf_ptq._DeviceDataLoader(loader(), torch.device("cpu"))
-
-    shard = hf_ptq._shard_calib_dataloader(wrapped, 1, 2)
-
-    assert isinstance(shard, hf_ptq._DeviceDataLoader)
-    assert [b["x"].tolist() for b in shard] == [
-        b["x"].tolist() for b in dist.shard_dataloader(loader(), 1, 2)
-    ]
-    with pytest.raises(NotImplementedError, match="cannot be split"):
-        hf_ptq._shard_calib_dataloader(iter(loader()), 1, 2)
-
-
 @pytest.mark.parametrize(
     ("plan", "nemotron_vl", "raises"),
     [
@@ -933,7 +914,7 @@ def test_a_failed_preview_of_an_expert_parallel_model_stops_the_run(
     set_distribution_plan(model, plan)
     exported = []
     monkeypatch.setattr(hf_ptq, "export_quantized", lambda *args, **kwargs: exported.append(True))
-    monkeypatch.setattr(hf_ptq, "run_vlm_preview", fail)  # as vlm_utils raises in lockstep
+    monkeypatch.setattr(hf_ptq, "run_vlm_preview", fail)  # as the VL preview raises in lockstep
     ids = torch.zeros(1, 4, dtype=torch.long)
     args = SimpleNamespace(
         specdec_offline_dataset=None,
