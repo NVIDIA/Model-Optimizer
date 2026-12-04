@@ -283,7 +283,7 @@ do not require this exporter revision.
 
 .. code-block:: bash
 
-   git fetch https://github.com/NVIDIA/Model-Optimizer.git a973cc0d8b2a7c50fd223ab70cada10693e5cc51
+   git fetch https://github.com/NVIDIA/Model-Optimizer.git 9cb9a29f1f9d39ac747833c20d8a1300a6a3a44f
    git switch --detach FETCH_HEAD
    python -m pip install --no-deps -e .
 
