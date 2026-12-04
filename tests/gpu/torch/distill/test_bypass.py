@@ -36,8 +36,8 @@ from torch import nn
 import modelopt.torch.distill as mtd
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
-from modelopt.torch.distill._bypass_runner import _BypassRunner
 from modelopt.torch.distill._bypass_checkpoint import _rng_state
+from modelopt.torch.distill._bypass_runner import _BypassRunner
 from modelopt.torch.quantization.ggml import IQ_FORMAT_REGISTRY
 from modelopt.torch.quantization.ggml.common import pinned_packed_weight
 from modelopt.torch.quantization.ggml.scale_fields import decode_scale_fields, replace_scale_fields
