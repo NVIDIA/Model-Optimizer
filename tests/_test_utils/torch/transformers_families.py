@@ -140,6 +140,9 @@ def tiny_config(record):
         raise ValueError("Checkpoint has no registered native architecture")
     original_layers = text.get("num_hidden_layers", len(text.get("layers_block_type", [])))
     selected_layers = record.get("representative_layer_ids", list(range(prefix)))
+    if "representative_layer_ids" in record and "first_k_dense_replace" in text:
+        # The first representative block is the dense one.
+        text["first_k_dense_replace"] = 1
     if text.get("model_type") == "bailing_hybrid" and "layer_types" not in text:
         # HF derives hybrid attention from absolute indices; keep the selected source types.
         fields = {key: value for key, value in text.items() if key != "model_type"}
@@ -519,67 +522,202 @@ def hf_torch_kernels(model):
             setattr(namespace, name, function)
 
 
+# Two representative text blocks of each recent release, by its Hub model id:
+# (revision, family, task class, representative layer ids). Muse Spark's repository is gated,
+# and its released config equals the official transformers defaults, so it uses those.
+_RELEASE_BLOCKS = {
+    "MiniMaxAI/MiniMax-M3.1-Flash": (
+        "2f33a8b9ae49ce7b51c994df97166a7fd059bc2e",
+        "minimax_m3_vl",
+        "MiniMaxM3SparseForConditionalGeneration",
+        (0, 3),
+    ),
+    "Qwen/Qwen3.5-122B-A10B": (
+        "dc4d348443bc740c68e2d77492492c11606384d5",
+        "qwen3_5_moe",
+        "Qwen3_5MoeForConditionalGeneration",
+        (0, 3),
+    ),
+    "deepseek-ai/DeepSeek-V4.1-Flash-1017": (
+        "1bae0e1088993b9b82de08f59de5be5a34e42170",
+        "deepseek_v41",
+        "DeepseekV41ForCausalLM",
+        (0, 1),
+    ),
+    "zai-org/GLM-5.3": (
+        "ba32f8c19c8738e2c57c71798c601d477a7bf844",
+        "glm_moe_dsa",
+        "GlmMoeDsaForCausalLM",
+        (0, 3),
+    ),
+    "XiaomiMiMo/MiMo-V2.6-Pro-RL": (
+        "a066ba0057192126bd5d255f37138265fc1a435e",
+        "mimo_v2",
+        "MiMoV2ForCausalLM",
+        (0, 1),
+    ),
+    "inclusionAI/Ling-3.1-flash-1019": (
+        "3ec24e305c377d99623eb841f38928341c0e1562",
+        "bailing_hybrid",
+        "BailingHybridForCausalLM",
+        (0, 7),
+    ),
+    "stepfun-ai/Step-5-Preview": (
+        "364b3b03fed2477aa0953fe855a2c4c8c48ee3cc",
+        "step5",
+        "Step5ForCausalLM",
+        (0, 3),
+    ),
+    "zai-org/GLM-5.3-Flash": (
+        "46a050bec13002ad29ee795c16e61cf4fa3c4a9c",
+        "glm5_next",
+        "Glm5NextForConditionalGeneration",
+        (0, 3),
+    ),
+    "XiaomiMiMo/MiMo-V2.6-Flash-RL": (
+        "f657ba2f7d24c9adc5730675baaa2d34de878a49",
+        "mimo_v2",
+        "MiMoV2ForCausalLM",
+        (0, 1),
+    ),
+    "Qwen/Qwen3.8-27B": (
+        "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0",
+        "qwen3_5",
+        "Qwen3_5ForConditionalGeneration",
+        (0, 3),
+    ),
+    "Qwen/Qwen3.5-9B": (
+        "c202236235762e1c871ad0ccb60c8ee5ba337b9a",
+        "qwen3_5",
+        "Qwen3_5ForConditionalGeneration",
+        (0, 3),
+    ),
+    "Qwen/Qwen3.5-4B": (
+        "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
+        "qwen3_5",
+        "Qwen3_5ForConditionalGeneration",
+        (0, 3),
+    ),
+    "Qwen/Qwen3.5-0.8B": (
+        "2fc06364715b967f1860aea9cf38778875588b17",
+        "qwen3_5",
+        "Qwen3_5ForConditionalGeneration",
+        (0, 3),
+    ),
+    "Qwen/Qwen3.5-2B": (
+        "15852e8c16360a2fea060d615a32b45270f8a8fc",
+        "qwen3_5",
+        "Qwen3_5ForConditionalGeneration",
+        (0, 3),
+    ),
+    "Qwen/Qwen3.5-27B": (
+        "fc05daec18b0a78c049392ed2e771dde82bdf654",
+        "qwen3_5",
+        "Qwen3_5ForConditionalGeneration",
+        (0, 3),
+    ),
+    "Qwen/Qwen3.5-9B-Base": (
+        "68c46c4b3498877f3ef123c856ecfde50c39f404",
+        "qwen3_5",
+        "Qwen3_5ForConditionalGeneration",
+        (0, 3),
+    ),
+    "Qwen/Qwen3.5-2B-Base": (
+        "b1485b2fa6dfa1287294f269f5fb618e03d52d7c",
+        "qwen3_5",
+        "Qwen3_5ForConditionalGeneration",
+        (0, 3),
+    ),
+    "Qwen/Qwen3.5-397B-A17B": (
+        "8472618112abcbd45acbcdc58436aff4233c23f7",
+        "qwen3_5_moe",
+        "Qwen3_5MoeForConditionalGeneration",
+        (0, 3),
+    ),
+    "Qwen/Qwen3.5-35B-A3B": (
+        "59d61f3ce65a6d9863b86d2e96597125219dc754",
+        "qwen3_5_moe",
+        "Qwen3_5MoeForConditionalGeneration",
+        (0, 3),
+    ),
+    "Qwen/Qwen3.5-4B-Base": (
+        "1001bb4d826a52d1f399e183466143f4da7b741b",
+        "qwen3_5",
+        "Qwen3_5ForConditionalGeneration",
+        (0, 3),
+    ),
+    "Qwen/Qwen3.5-0.8B-Base": (
+        "dc7cdfe2ee4154fa7e30f5b51ca41bfa40174e68",
+        "qwen3_5",
+        "Qwen3_5ForConditionalGeneration",
+        (0, 3),
+    ),
+    "Qwen/Qwen3.5-35B-A3B-Base": (
+        "0f0813072d2358973511097385626f21fcb6d422",
+        "qwen3_5_moe",
+        "Qwen3_5MoeForConditionalGeneration",
+        (0, 3),
+    ),
+    "Qwen/Qwen3.6-35B-A3B": (
+        "995ad96eacd98c81ed38be0c5b274b04031597b0",
+        "qwen3_5_moe",
+        "Qwen3_5MoeForConditionalGeneration",
+        (0, 3),
+    ),
+    "Qwen/Qwen3.6-27B": (
+        "6a9e13bd6fc8f0983b9b99948120bc37f49c13e9",
+        "qwen3_5",
+        "Qwen3_5ForConditionalGeneration",
+        (0, 3),
+    ),
+    "Qwen/Qwen3.8-Flash-Next": (
+        "de4b8e4d43b917e7706784d8bb445c9af86a3540",
+        "qwen4_exp",
+        "Qwen4ExpForConditionalGeneration",
+        (1, 3),
+    ),
+    "Qwen/Qwen3.8-2.4T-A95B": (
+        "207bd685a7e3696cfaff12ded7c6a7ea0f88c996",
+        "qwen3_5_moe_text",
+        "Qwen3_5MoeForCausalLM",
+        (0, 3),
+    ),
+    "mistralai/Mistral-Large-4-1T-A52B": (
+        "af26e7869af601441d5cdf75a1272469ddc3d059",
+        "mistral_large4",
+        "MistralLarge4ForConditionalGeneration",
+        (0, 1),
+    ),
+    "meta-models/Muse-Spark-open-816B-A42B": (
+        None,
+        "muse_spark",
+        "MuseSparkForConditionalGeneration",
+        (0, 1),
+    ),
+    "moonshotai/Kimi-K3.1-Pro": (
+        "d9e99b0792a5e93b78ea9bea62a68167e36ddd9e",
+        "kimi_k31",
+        "KimiK31ForCausalLM",
+        (0, 3),
+    ),
+}
+
+
 def release_cases():
     """Two representative text blocks from AA releases and Qwen 3.5+ families."""
-    records = json.loads(
-        (Path(__file__).parent / "data/transformers_bypass_models.json").read_text()
-    )
-    records += json.loads(
-        (Path(__file__).parent / "data/transformers_extra_bypass_models.json").read_text()
-    )
-    requested = {
-        "deepseek-ai/DeepSeek-V4.1-Flash-1017": ("deepseek_v41", "DeepseekV41ForCausalLM", (0, 1)),
-        "stepfun-ai/Step-5-Preview": ("step5", "Step5ForCausalLM", (0, 3)),
-        "moonshotai/Kimi-K3.1-Pro": ("kimi_k31", "KimiK31ForCausalLM", (0, 3)),
-        "zai-org/GLM-5.3": ("glm_moe_dsa", "GlmMoeDsaForCausalLM", (0, 3)),
-        "zai-org/GLM-5.3-Flash": ("glm5_next", "Glm5NextForConditionalGeneration", (0, 3)),
-        "inclusionAI/Ling-3.1-flash-1019": ("bailing_hybrid", "BailingHybridForCausalLM", (0, 7)),
-        "MiniMaxAI/MiniMax-M3.1-Flash": (
-            "minimax_m3_vl",
-            "MiniMaxM3SparseForConditionalGeneration",
-            (0, 3),
-        ),
-        "mistralai/Mistral-Large-4-1T-A52B": (
-            "mistral_large4",
-            "MistralLarge4ForConditionalGeneration",
-            (0, 1),
-        ),
-        "meta-models/Muse-Spark-open-816B-A42B": (
-            "muse_spark",
-            "MuseSparkForConditionalGeneration",
-            (0, 1),
-        ),
-        "XiaomiMiMo/MiMo-V2.6-Pro-RL": ("mimo_v2", "MiMoV2ForCausalLM", (0, 1)),
-        "XiaomiMiMo/MiMo-V2.6-Flash-RL": ("mimo_v2", "MiMoV2ForCausalLM", (0, 1)),
-    }
-    result, seen = [], set()
-    for source in records:
-        name = source["model_id"]
-        if name in seen:
-            continue
-        if name not in requested and not name.startswith(
-            ("Qwen/Qwen3.5-", "Qwen/Qwen3.6-", "Qwen/Qwen3.8-")
-        ):
-            continue
-        record = copy.deepcopy(source)
-        raw = record["config"]
-        text = raw.get("text_config", raw)
-        family, task, selected = (
-            requested[name]
-            if name in requested
-            else (raw["model_type"], source["architectures"][0], (0, 3))
-        )
-        if family == "qwen4_exp":
-            selected = (1, 3)
-        record.update(
-            family=family,
-            architectures=[task],
-            minimum_pattern_prefix=2,
-            representative_layer_ids=list(selected),
-            native_precision=True,
-        )
-        if "first_k_dense_replace" in text:
-            text["first_k_dense_replace"] = 1
+    result = []
+    for model_id, (revision, family, task, selected) in _RELEASE_BLOCKS.items():
+        record = {
+            "model_id": model_id,
+            "revision": revision,
+            "family": family,
+            "architectures": [task],
+            "minimum_pattern_prefix": 2,
+            "representative_layer_ids": list(selected),
+            "native_precision": True,
+        }
+        if revision is None:
+            record["config"] = AutoConfig.for_model(family).to_dict()
         if family in ("mimo_v2", "deepseek_v41", "step5", "kimi_k31"):
             record["modelopt_module"] = "modelopt.torch.models." + family
         if family in ("deepseek_v41", "step5", "kimi_k31"):
@@ -589,7 +727,4 @@ def release_cases():
                 "kimi_k31": "KimiK31Config",
             }[family]
         result.append(record)
-        seen.add(name)
-    if missing := requested.keys() - seen:
-        raise ValueError(f"Missing captured release configurations: {sorted(missing)}")
     return result

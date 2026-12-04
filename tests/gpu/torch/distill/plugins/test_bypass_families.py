@@ -22,7 +22,7 @@ import torch
 
 pytest.importorskip("transformers", minversion="5.23")
 
-from _test_utils.transformers_families import build_model, hf_torch_kernels, release_cases
+from _test_utils.torch.transformers_families import build_model, hf_torch_kernels, release_cases
 
 import modelopt.torch.distill as mtd
 import modelopt.torch.opt as mto
