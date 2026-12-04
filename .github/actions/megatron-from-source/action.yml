@@ -1,12 +1,13 @@
 name: Megatron-Bridge from source
 description: >-
   Replace the NeMo container's Megatron-Bridge and Megatron-Core sources with a Megatron-Bridge commit and
-  its pinned Megatron-LM, so CI covers features newer than the container. Remove once the container has them.
+  its pinned Megatron-LM, and install its Transformers requirement, so CI covers features newer than the
+  container. Remove once the container has them.
 
 inputs:
   commit:
     description: Megatron-Bridge commit. Keep in sync with examples/megatron_bridge/README.md.
-    default: 24b6adc89f5429e55863abc4cee56173eb5eff1a
+    default: c9451327102e19cffb8f7702425160e37e78c9d5
 
 runs:
   using: composite
@@ -24,4 +25,12 @@ runs:
           rm -rf "/opt/Megatron-Bridge/$dir"
           cp -r "$src/$dir" "/opt/Megatron-Bridge/$dir"
         done
+        # The container's Transformers can be too old for this Megatron-Bridge: install its requirement.
+        transformers=$(python3 - "$src/pyproject.toml" <<'EOF'
+        import sys, tomllib
+        dependencies = tomllib.load(open(sys.argv[1], "rb"))["project"]["dependencies"]
+        print(next(d for d in dependencies if d.startswith("transformers")))
+        EOF
+        )
+        python3 -m pip install "$transformers"
         rm -rf "$src"
