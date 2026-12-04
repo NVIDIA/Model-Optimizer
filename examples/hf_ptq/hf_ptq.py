@@ -41,6 +41,7 @@ from example_utils import (
     build_quant_cfg,
     exports_tensorrt_llm_checkpoint,
     mlflow_run,
+    refuse_offloaded_export_converters,
     resolve_distribution,
     save_source_config,
 )
@@ -91,6 +92,7 @@ from modelopt.torch.quantization.utils import is_quantized
 from modelopt.torch.quantization.utils.cast_mxfp4_to_nvfp4 import (
     apply_to_model as apply_cast_mxfp4_to_nvfp4,
 )
+from modelopt.torch.quantization.utils.core_utils import has_accelerate_offload
 from modelopt.torch.quantization.utils.layerwise_calib import (
     get_max_layerwise_batch_size,
     layerwise_blocks,
@@ -566,8 +568,17 @@ def mono_quantize(
             LayerwiseExporter(full_model, args.export_path)
 
         if calibration_only:
+            refuse_offloaded_export_converters(args, model_type, full_model, language_model)
             language_model = mtq.calibrate(
                 language_model, quant_cfg["algorithm"], forward_loop=calibrate_loop
+            )
+        elif has_accelerate_offload(full_model):
+            # Configure the quantizers first, so that a backend the export would refuse after the
+            # calibration is refused before it.
+            language_model = mtq.quantize(language_model, {**quant_cfg, "algorithm": None})
+            refuse_offloaded_export_converters(args, model_type, full_model, language_model)
+            language_model = mtq.calibrate(
+                language_model, quant_cfg.get("algorithm"), forward_loop=calibrate_loop
             )
         else:
             language_model = mtq.quantize(language_model, quant_cfg, forward_loop=calibrate_loop)

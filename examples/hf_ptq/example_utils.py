@@ -29,10 +29,12 @@ from modelopt.recipe import ModelOptAutoQuantizeRecipe, load_recipe
 from modelopt.recipe.presets import QUANT_CFG_CHOICES
 from modelopt.torch.export import has_spec_opt
 from modelopt.torch.export.trtllm.enc_dec import is_trtllm_enc_dec_export
+from modelopt.torch.export.unified_export_hf import _backends_to_convert
 from modelopt.torch.models import get_ptq_spec, hf_model_type
 from modelopt.torch.models.hf import checkpoint_has_mtp
 from modelopt.torch.quantization.mode import get_modelike_from_algo_cfg
 from modelopt.torch.quantization.utils.cast_mxfp4_to_nvfp4 import force_weight_quantizers_static
+from modelopt.torch.quantization.utils.core_utils import has_accelerate_offload
 from modelopt.torch.quantization.utils.layerwise_calib import (
     default_layerwise_resume_dir,
     layerwise_export_block,
@@ -127,6 +129,28 @@ def exports_tensorrt_llm_checkpoint(args, model_type: str | None) -> bool:
         or args.sparsity_fmt != "dense"
         or "int8_smoothquant" in args.qformat
     )
+
+
+def refuse_offloaded_export_converters(
+    args, model_type: str | None, full_model: torch.nn.Module, quantized_model: torch.nn.Module
+) -> None:
+    """Refuse the backends with an export converter that the run's export would refuse.
+
+    The Hugging Face export runs no export converter on a model that accelerate offloads, and it
+    refuses one only after the calibration; the vLLM fake-quant and TensorRT-LLM exports run none.
+    Called once the quantizers are configured, this reads their final state, as the export does.
+    """
+    if (
+        has_accelerate_offload(full_model)
+        and not (args.vllm_fakequant_export or exports_tensorrt_llm_checkpoint(args, model_type))
+        and (backends := _backends_to_convert(quantized_model))
+    ):
+        raise NotImplementedError(
+            f"Enabled quantizers use the backends {sorted(backends)}, whose export converters the "
+            "export does not run on an offloaded model, and accelerate offloads this model to the "
+            "CPU or disk. Load it onto GPUs that hold it whole, or launch hf_ptq with torchrun to "
+            "shard it over several."
+        )
 
 
 def resolve_distribution(args) -> tuple[DistributionPlan, Any]:

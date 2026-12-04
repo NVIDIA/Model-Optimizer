@@ -14,7 +14,8 @@
 # limitations under the License.
 
 """GPU tests for the ``torch_a2a`` expert-parallel MoE transport (``a2a_moe``), and for a model
-loaded expert-parallel on it, calibrated and exported."""
+loaded expert-parallel on it, calibrated and exported, also through a custom backend's export
+converter."""
 
 import copy
 import json
@@ -28,7 +29,13 @@ from safetensors.torch import load_file
 
 import modelopt.torch.quantization as mtq
 import modelopt.torch.utils.moe as moe
-from modelopt.torch.quantization.nn import TensorQuantizer
+from modelopt.torch.quantization.config import QuantizerAttributeConfig
+from modelopt.torch.quantization.nn import (
+    NVFP4StaticQuantizer,
+    TensorQuantizer,
+    register_quant_backend,
+    unregister_quant_backend,
+)
 from modelopt.torch.utils.distributed import (
     DistributionPlan,
     ParallelState,
@@ -166,7 +173,10 @@ def _export_problems(export_dir, want):
     return sorted(problems)
 
 
-def _expert_parallel_calibration_and_export_job(rank, size, ckpt_dir, export_dir, ep_degree):
+def _expert_parallel_calibration_and_export_job(
+    rank, size, ckpt_dir, export_dir, ep_degree, dense="replicate", cfg=None
+):
+    cfg = cfg or mtq.FP8_DEFAULT_CFG
     device = torch.device("cuda", rank)
     batches = [
         torch.randint(0, 128, (2, 16), generator=torch.Generator().manual_seed(r))
@@ -174,8 +184,11 @@ def _expert_parallel_calibration_and_export_job(rank, size, ckpt_dir, export_dir
     ]
     with bounded_collectives(seconds=120):
         # The production load: each expert on one rank of every expert-parallel group of ep_degree
-        # ranks, and every module's ParallelState seeded for the scales' syncs.
-        model = load_pretrained(ckpt_dir, distribution=DistributionPlan(size, ep_size=ep_degree))
+        # ranks, the dense part replicated or FSDP2-sharded, and every module's ParallelState
+        # seeded for the scales' syncs.
+        model = load_pretrained(
+            ckpt_dir, distribution=DistributionPlan(size, ep_size=ep_degree, dense=dense)
+        )
         # Each rank its own batch, through the quantized model's re-planted torch_a2a forwards.
         forward_loop = distributed_forward_loop(
             model,
@@ -183,13 +196,13 @@ def _expert_parallel_calibration_and_export_job(rank, size, ckpt_dir, export_dir
             device=device,
             ep_mesh=moe.expert_parallel_mesh(model),
         )
-        mtq.quantize(model, mtq.FP8_DEFAULT_CFG, forward_loop)
+        mtq.quantize(model, cfg, forward_loop)
 
         # The whole model, calibrated in one process on every rank's batch.
         whole = AutoModelForCausalLM.from_pretrained(ckpt_dir, dtype=torch.bfloat16).to(device)
         for module in whole.modules():
             module._parallel_state = ParallelState(data_parallel_group=-1)
-        mtq.quantize(whole, mtq.FP8_DEFAULT_CFG, lambda m: [m(b.to(device)) for b in batches])
+        mtq.quantize(whole, cfg, lambda m: [m(b.to(device)) for b in batches])
 
         sharded, reference = _calibrated(model), _calibrated(whole)
         problems, compared = [] if sharded else ["no quantizer was calibrated"], []
@@ -404,3 +417,162 @@ def test_expert_parallel_auto_quantize_and_export_match_the_whole_model(
         # A row of expert-parallel ranks and a column of ranks holding the same experts.
         search_dir=str(tmp_path / "search") if ep_share == 2 else None,
     )
+
+
+# A toy custom backend: it fake-quantizes as static NVFP4 does, with the block and global amax of
+# the tensor it quantizes, and its export converter makes each of its expert weight quantizers a
+# built-in static NVFP4 one, which the export writes.
+TOY_BACKEND = "toy_nvfp4"
+NVFP4_BLOCK = 16
+# The converter's quantizers take this multiple of a weight's amax as their global amax, so that a
+# global scale the export wrote from them differs from one it would compute from the weight.
+CONVERTED_GLOBAL_AMAX = 2
+STATIC_NVFP4_CFG = {
+    "num_bits": (2, 1),
+    "block_sizes": {-1: NVFP4_BLOCK, "type": "static", "scale_bits": (4, 3)},
+}
+# What the recipe gives the backend's quantizers: NVFP4's attributes, quantized by the backend.
+TOY_CFG = {
+    "num_bits": (2, 1),
+    "block_sizes": {-1: NVFP4_BLOCK, "type": "dynamic", "scale_bits": (4, 3)},
+    "backend": TOY_BACKEND,
+}
+
+
+def _static_nvfp4_quantizer(weight, global_amax_factor=1):
+    """A built-in static NVFP4 quantizer holding ``weight``'s per-block amax and, as its global
+    amax, ``global_amax_factor`` times the weight's amax."""
+    per_block = weight.detach().float().reshape(-1, NVFP4_BLOCK).abs().amax(dim=-1)
+    quantizer = NVFP4StaticQuantizer(QuantizerAttributeConfig(**STATIC_NVFP4_CFG))
+    quantizer.amax = per_block
+    quantizer.global_amax = per_block.max() * global_amax_factor
+    return quantizer
+
+
+def _toy_nvfp4_fake_quant(inputs, quantizer):
+    """The toy backend's fake quantization."""
+    return _static_nvfp4_quantizer(inputs)(inputs)
+
+
+def _convert_toy(model):
+    """Replace each enabled weight quantizer of the toy backend with a static NVFP4 one made from
+    its weight.
+
+    The export calls it with a module whose weights FSDP2 shards, gathered whole, or with the
+    model. Under expert parallelism a fused-experts module holds this rank's experts, and its
+    per-expert quantizers and ``get_expert_weight`` both count them from 0. A gated expert's gate
+    and up are one fused weight, so they share its global amax.
+    """
+    for module in model.modules():
+        quantizer = getattr(module, "weight_quantizer", None)
+        if isinstance(quantizer, TensorQuantizer) and quantizer.backend == TOY_BACKEND:
+            module.weight_quantizer = _static_nvfp4_quantizer(module.weight, CONVERTED_GLOBAL_AMAX)
+        for proj in ("gate_up_proj", "down_proj"):
+            quantizers = getattr(module, f"{proj}_weight_quantizers", None)
+            if not isinstance(quantizers, torch.nn.ModuleList):
+                continue
+            for idx, quantizer in enumerate(quantizers):
+                if quantizer.is_enabled and quantizer.backend == TOY_BACKEND:
+                    quantizers[idx] = _static_nvfp4_quantizer(
+                        module.get_expert_weight(proj, idx), CONVERTED_GLOBAL_AMAX
+                    )
+
+
+def _toy_experts_cfg(attention_too=False):
+    """NVFP4 on the experts alone, their weights through the toy backend; with ``attention_too``,
+    the attention weights through it as well."""
+    cfg = copy.deepcopy(mtq.NVFP4_EXPERTS_ONLY_CFG)
+    entries = [e for e in cfg["quant_cfg"] if e["quantizer_name"] == "*.experts.*weight_quantizer"]
+    assert len(entries) == 1, entries
+    entries[0]["cfg"] = TOY_CFG
+    if attention_too:
+        cfg["quant_cfg"].append({"quantizer_name": "*self_attn.*weight_quantizer", "cfg": TOY_CFG})
+    return cfg
+
+
+def _export_converter_job(rank, size, ckpt_dir, export_dir, ep_degree, dense, attention_too):
+    register_quant_backend(TOY_BACKEND, _toy_nvfp4_fake_quant, export_converter=_convert_toy)
+    try:
+        _expert_parallel_calibration_and_export_job(
+            rank, size, ckpt_dir, export_dir, ep_degree, dense, _toy_experts_cfg(attention_too)
+        )
+    finally:
+        unregister_quant_backend(TOY_BACKEND)  # the workers outlive the job
+
+
+def _assert_exports_the_converted_experts(ckpt_dir, export_dir):
+    """Every expert is written in NVFP4 at the global scale of the quantizer the converter made from
+    its weight: from ``CONVERTED_GLOBAL_AMAX`` times the amax of its fused gate and up weight for
+    both, and of its down weight."""
+    source, written = (
+        {key: t for path in sorted(d.glob("*.safetensors")) for key, t in load_file(path).items()}
+        for d in (ckpt_dir, export_dir)
+    )
+    for layer in range(NUM_LAYERS):
+        for expert in range(NUM_EXPERTS):
+            prefix = f"model.layers.{layer}.mlp.experts.{expert}"
+            amax = {
+                proj: source[f"{prefix}.{proj}.weight"].float().abs().amax()
+                for proj in ("gate_proj", "up_proj", "down_proj")
+            }
+            amax["gate_proj"] = amax["up_proj"] = torch.maximum(amax["gate_proj"], amax["up_proj"])
+            for proj, global_amax in amax.items():
+                key = f"{prefix}.{proj}"
+                assert written[f"{key}.weight"].dtype == torch.uint8, key  # two FP4 values a byte
+                # The global scale maps the global amax to FP4's maximum times FP8's, computed on
+                # the GPU, which divides by a scalar as a multiply by its reciprocal: within an ulp.
+                scale = written[f"{key}.weight_scale_2"].reshape(())
+                torch.testing.assert_close(
+                    scale,
+                    CONVERTED_GLOBAL_AMAX * global_amax / (6 * 448),
+                    rtol=1e-6,
+                    atol=0,
+                    msg=key,
+                )
+            assert torch.equal(
+                written[f"{prefix}.gate_proj.weight_scale_2"],
+                written[f"{prefix}.up_proj.weight_scale_2"],
+            ), prefix
+
+
+_LAYOUTS = [
+    # dense, the share of the ranks each expert-parallel group spans (None: no expert parallelism),
+    # and whether the attention weights go through the backend too.
+    pytest.param("replicate", 1, False, id="ep-world"),
+    pytest.param("replicate", 2, False, id="ep-half"),
+    pytest.param("fsdp", 1, True, id="dense-fsdp-ep-world"),
+    pytest.param("fsdp", None, False, id="fsdp2"),
+]
+
+
+@pytest.mark.parametrize(("dense", "ep_share", "attention_too"), _LAYOUTS)
+def test_an_export_converter_on_a_sharded_model_writes_the_whole_models_checkpoint(
+    need_2_gpus, dist_workers, tmp_path, dense, ep_share, attention_too
+):
+    """The experts quantized through a custom backend whose export converter makes static NVFP4
+    quantizers of them, loaded expert-parallel with the dense part replicated or FSDP2-sharded (the
+    hybrid, whose attention weights go through the backend too), or FSDP2-sharded whole, calibrated
+    and exported: each rank converts its own experts, and every rank each module with a weight that
+    FSDP2 shards, gathered whole. The checkpoint is the whole model's single-process export, byte
+    for byte but the activation scales (:func:`_export_problems`), every expert at its converted
+    global scale, which its gate and up share."""
+    if Version(transformers.__version__) < Version("5.16"):
+        pytest.skip("the torch_a2a forward wrappers are pre-hooks below transformers 5.16")
+    ep_degree = dist_workers.world_size // ep_share if ep_share else 1
+    if ep_share and (
+        ep_degree < 2 or dist_workers.world_size % ep_share or NUM_EXPERTS % ep_degree
+    ):
+        pytest.skip(f"{NUM_EXPERTS} experts do not shard over EP {ep_degree} on these GPUs")
+    _save_tiny_qwen3_moe(tmp_path / "ckpt")
+    dist_workers.run(
+        _export_converter_job,
+        ckpt_dir=str(tmp_path / "ckpt"),
+        export_dir=tmp_path / "export",
+        ep_degree=ep_degree,
+        dense=dense,
+        attention_too=attention_too,
+    )
+    _assert_exports_the_converted_experts(tmp_path / "ckpt", tmp_path / "export")
+    if not attention_too:
+        quantization = json.loads((tmp_path / "export" / "hf_quant_config.json").read_text())
+        assert quantization["quantization"]["quant_algo"] == "NVFP4", quantization
