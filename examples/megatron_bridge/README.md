@@ -153,8 +153,8 @@ torchrun --nproc_per_node 2 quantize.py \
     --hf_model_name_or_path "${MODEL:-Qwen/Qwen3-8B}" \
     --recipe general/auto_quantize/nvfp4_fp8_at_5p4bits \
     --tp_size 2 --pp_size 1 --cp_size 1 \
-    --auto_quantize_checkpoint "${OUTPUT_ROOT:-/output}/autoquant/scores" \
-    --export_megatron_path "${OUTPUT_ROOT:-/output}/autoquant/student"
+    --auto_quantize_checkpoint "${OUTPUT_ROOT:-/tmp}/autoquant/scores" \
+    --export_megatron_path "${OUTPUT_ROOT:-/tmp}/autoquant/student"
 ```
 
 The recipe controls candidate formats, module search spaces, scoring method/options,
@@ -171,9 +171,12 @@ run the **same command twice**. The first invocation saves search scores only;
 it does not create a QAD model checkpoint. The second invocation loads fresh source
 weights, re-solves the saved scores, applies the chosen formats and final calibration,
 and saves the Megatron checkpoint. `--auto_quantize_checkpoint` is required for
-this flow. Its per-rank files and Bridge provenance sidecars must remain together;
+this flow and must name a directory. Its per-rank files and Bridge provenance sidecars must remain together;
 changing the source, recipe, calibration arguments, or parallel layout needs a new
-search path. Keep source weights and calibration data unchanged between runs.
+search path. Reuse checks hash the resolved model files (streamed once on rank zero)
+and each rank's tokenized calibration inputs. Keep source weights and calibration data
+unchanged between runs. An interrupted search with scores missing on some ranks is
+refused before finalization; restart it with a new empty checkpoint directory.
 
 The saved student is uncompressed and retains ModelOpt quantization state. Use
 `distill.py --student_megatron_path <export_megatron_path>` with the original HF

@@ -65,7 +65,7 @@ from pathlib import Path
 import torch
 from megatron.bridge.models.hf_pretrained.utils import is_safe_repo
 from megatron.core import parallel_state
-from megatron_autoquant import run_auto_quantize, validate_auto_quantize
+from megatron_autoquant import auto_quantize_provenance, run_auto_quantize, validate_auto_quantize
 from mlflow_utils import NON_PARAMS, add_mlflow_args, mlflow_run, resolve_mlflow_args
 from transformers import AutoProcessor
 
@@ -93,7 +93,11 @@ from modelopt.torch.utils.plugins.megatron_calibration import (
     get_megatron_calibration_forward_loop,
     get_megatron_vlm_calibration_forward_loop,
 )
-from modelopt.torch.utils.plugins.megatron_generate import megatron_generate, megatron_prefill
+from modelopt.torch.utils.plugins.megatron_generate import (
+    megatron_generate,
+    megatron_prefill,
+    prepare_megatron_inputs,
+)
 from modelopt.torch.utils.vlm_dataset_utils import get_supported_vlm_datasets
 
 # Default calibration datasets when --calib_dataset_name is not set
@@ -356,14 +360,18 @@ def get_quant_config(args: argparse.Namespace) -> dict:
 
 
 def _autoquant_forward_backward(model, batch):
-    tokens = batch["input_ids"]
-    labels = tokens.roll(-1, dims=1)
-    positions = torch.arange(tokens.shape[1], device=tokens.device).expand_as(tokens)
+    input_ids = batch["input_ids"]
+    tokens, positions, attention_mask = prepare_megatron_inputs(model, input_ids)
+    labels = torch.zeros_like(tokens)
+    labels[:, : input_ids.shape[1] - 1] = input_ids[:, 1:]
     loss_mask = torch.zeros_like(tokens, dtype=torch.float32)
-    loss_mask[:, :-1] = batch["attention_mask"][:, 1:]
-    # Keep the full sequence (SP alignment), and let Megatron's CE consume TP-sharded logits.
-    losses = model(tokens, positions, None, labels=labels, runtime_gather_output=False)
-    (losses * loss_mask).sum().div(loss_mask.sum().clamp_min(1)).backward()
+    loss_mask[:, : input_ids.shape[1] - 1] = (
+        batch["attention_mask"][:, 1:] * batch["attention_mask"][:, :-1]
+    )
+    losses = model(tokens, positions, attention_mask, labels=labels, runtime_gather_output=False)
+    loss = (losses * loss_mask).sum().div(loss_mask.sum().clamp_min(1))
+    loss.backward()
+    return loss.detach()
 
 
 def main(args: argparse.Namespace):
@@ -452,7 +460,7 @@ def main(args: argparse.Namespace):
         )
 
         def forward_step(module, batch):
-            return megatron_prefill(module, batch["input_ids"])
+            return megatron_prefill(module, batch["input_ids"], runtime_gather_output=False)
 
         ready = run_auto_quantize(
             language_model,
@@ -465,18 +473,21 @@ def main(args: argparse.Namespace):
             checkpoint=args.auto_quantize_checkpoint,
             score_batch_size=args.calib_batch_size * parallel_state.get_data_parallel_world_size(),
             provenance={
-                name: getattr(args, name)
-                for name in (
-                    "hf_model_name_or_path",
-                    "tp_size",
-                    "ep_size",
-                    "pp_size",
-                    "cp_size",
-                    "calib_dataset_name",
-                    "calib_num_samples",
-                    "calib_batch_size",
-                    "seq_length",
-                )
+                **auto_quantize_provenance(args.local_checkpoint_path, loader),
+                "arguments": {
+                    name: getattr(args, name)
+                    for name in (
+                        "hf_model_name_or_path",
+                        "tp_size",
+                        "ep_size",
+                        "pp_size",
+                        "cp_size",
+                        "calib_dataset_name",
+                        "calib_num_samples",
+                        "calib_batch_size",
+                        "seq_length",
+                    )
+                },
             },
         )
         if not ready:

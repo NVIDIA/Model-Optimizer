@@ -18,6 +18,7 @@
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 
 import modelopt.torch.quantization as mtq
@@ -26,8 +27,14 @@ from modelopt.torch.quantization.algorithms import AUTO_QUANTIZE_SEARCHERS
 from modelopt.torch.quantization.hf_to_megatron import translate_quant_cfg_to_megatron
 from modelopt.torch.utils import distributed as dist
 from modelopt.torch.utils import print_rank_0, safe_load
+from modelopt.torch.utils.plugins.hf_checkpoint_utils import indexed_weight_map
 
-__all__ = ["auto_quantize_inputs", "run_auto_quantize", "validate_auto_quantize"]
+__all__ = [
+    "auto_quantize_inputs",
+    "auto_quantize_provenance",
+    "run_auto_quantize",
+    "validate_auto_quantize",
+]
 
 
 def validate_auto_quantize(recipe, *, pp_size=1, cp_size=1, compress=False):
@@ -45,14 +52,16 @@ def validate_auto_quantize(recipe, *, pp_size=1, cp_size=1, compress=False):
         raise ValueError("Bridge AutoQuantize currently supports gradient and kl_div scoring.")
 
 
-def auto_quantize_inputs(recipe, mappings, layer_indices):
+def auto_quantize_inputs(recipe, mappings, layer_indices, *, num_experts=0):
     """Resolve recipe selectors through the same registry that maps Bridge's weights."""
     aq = recipe.auto_quantize
 
     def quant_cfg(entries):
         return [
             e.model_dump()
-            for e in translate_quant_cfg_to_megatron(entries, mappings, layer_indices)
+            for e in translate_quant_cfg_to_megatron(
+                entries, mappings, layer_indices, num_experts=num_experts
+            )
         ]
 
     def module_patterns(patterns):
@@ -93,6 +102,52 @@ def auto_quantize_inputs(recipe, mappings, layer_indices):
     }
 
 
+def auto_quantize_provenance(model_path, data_loader):
+    """Bind reuse to resolved model files and this rank's actual tokenized calibration batches."""
+
+    def model_digest():
+        if dist.rank() != 0:
+            return None
+        root = Path(model_path).resolve()
+        if not root.is_dir():
+            raise ValueError("AutoQuantize provenance needs a resolved local model directory.")
+        weights = {root / name for name in indexed_weight_map(root).values()}
+        if not weights:
+            index = root / "pytorch_model.bin.index.json"
+            weights = (
+                {root / name for name in json.loads(index.read_text())["weight_map"].values()}
+                if index.is_file()
+                else set(root.glob("pytorch_model*.bin"))
+            )
+        if not weights:
+            raise ValueError("Cannot identify the resolved HF model's weight files.")
+        # Hash loader-owned assets, not score/export directories stored underneath the source.
+        files = weights | {
+            path
+            for path in root.iterdir()
+            if path.is_file()
+            and path.suffix in {".json", ".model", ".py", ".tiktoken", ".jinja", ".txt"}
+        }
+        digest = hashlib.sha256()
+        for path in sorted(files):
+            digest.update(json.dumps([str(path.relative_to(root)), path.stat().st_size]).encode())
+            with path.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+        return {"path": str(root), "sha256": digest.hexdigest()}
+
+    source = dist.all_reduce(
+        "Bridge AutoQuantize source identity", model_digest, lambda values: values[0]
+    )
+    digest = hashlib.sha256()
+    for batch in data_loader:
+        for name in ("input_ids", "attention_mask"):
+            value = batch[name].detach().cpu().contiguous()
+            digest.update(json.dumps([name, str(value.dtype), list(value.shape)]).encode())
+            digest.update(value.numpy().tobytes())
+    return {"model": source, "calibration_sha256": digest.hexdigest()}
+
+
 def _checkpoint_state(checkpoint, recipe, provenance):
     if checkpoint is None:
         return None
@@ -115,6 +170,12 @@ def _checkpoint_state(checkpoint, recipe, provenance):
         ).encode()
     ).hexdigest()
     with dist.fail_together("Bridge AutoQuantize checkpoint provenance"):
+        root = Path(checkpoint)
+        if root.is_file():
+            raise ValueError(
+                "Bridge AutoQuantize requires a checkpoint directory, not a single file."
+            )
+        root.mkdir(parents=True, exist_ok=True)
         if metadata.exists():
             if json.loads(metadata.read_text())["signature"] != signature:
                 raise ValueError(
@@ -127,13 +188,19 @@ def _checkpoint_state(checkpoint, recipe, provenance):
         else:
             metadata.parent.mkdir(parents=True, exist_ok=True)
             metadata.write_text(json.dumps({"signature": signature}))
-        state = safe_load(path, map_location="cpu", mmap=True) if path.is_file() else None
+        state = (
+            safe_load(path, map_location="cpu", mmap=True, weights_only=True)
+            if path.is_file()
+            else None
+        )
     return state
 
 
 def _same_stage(values):
     if len(set(values)) != 1:
-        raise ValueError("Every rank needs its own AutoQuantize scores before finalization.")
+        raise ValueError(
+            "Incomplete AutoQuantize scores across ranks; restart search in a new checkpoint directory."
+        )
     return values[0]
 
 
@@ -164,18 +231,21 @@ def run_auto_quantize(
             raise ValueError(
                 "AutoQuantize requires a nonempty calibration loader and positive scoring batch size."
             )
-        inputs = auto_quantize_inputs(recipe, mappings, layer_indices)
+        num_experts = getattr(getattr(model, "config", None), "num_moe_experts", 0) or 0
+        inputs = auto_quantize_inputs(recipe, mappings, layer_indices, num_experts=num_experts)
         kv_entries = (
             [
                 e.model_dump()
                 for e in translate_quant_cfg_to_megatron(
-                    aq.kv_cache.quant_cfg, mappings, layer_indices
+                    aq.kv_cache.quant_cfg, mappings, layer_indices, num_experts=num_experts
                 )
                 if e.quantizer_name != "*"
             ]
             if aq.kv_cache is not None
             else []
         )
+    # A directory with a trailing separator cannot trigger BaseSearcher's legacy single-file fallback.
+    checkpoint = str(Path(checkpoint).absolute()) + os.sep if checkpoint is not None else None
     state = _checkpoint_state(checkpoint, recipe, provenance)
     finalize = dist.all_reduce(
         "Bridge AutoQuantize finalization stage",

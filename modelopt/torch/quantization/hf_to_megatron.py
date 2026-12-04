@@ -36,10 +36,6 @@ __all__ = ["ModuleMapping", "module_mappings_from_registry", "translate_quant_cf
 
 _LINEAR_SUFFIXES = ("weight_quantizer", "input_quantizer", "output_quantizer")
 _KV_SUFFIXES = ("q_bmm_quantizer", "k_bmm_quantizer", "v_bmm_quantizer")
-# Wildcards other than the layer index stand for experts. They are enumerated over a spread of one,
-# two and three digit indices, so a glob that picks experts by position selects some of them but
-# not all; ``_expert_indices`` adds the numbers a glob names experts with.
-_EXPERT_INDICES = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 99, 100, 255, 1000)
 # Only the language-model decoder's layer index is enumerated; modules indexed by another layer
 # container (vision towers, MTP layers) are left to the original entries.
 _DECODER_LAYERS = re.compile(r"^(?:language_model\.)?decoder\.layers\.\*")
@@ -118,17 +114,6 @@ def _fill(template: str, indices: Sequence[int]) -> str:
     for index in indices:
         template = template.replace("*", str(index), 1)
     return template
-
-
-def _expert_indices(entries: Sequence[QuantizerCfgEntry]) -> list[int]:
-    """The expert indices to enumerate: the usual spread plus the numbers globs name experts with."""
-    named = {
-        int(number)
-        for entry in entries
-        if entry.get("parent_class") is None and "expert" in entry["quantizer_name"]
-        for number in re.findall(r"\d+", entry["quantizer_name"])
-    }
-    return sorted({*_EXPERT_INDICES, *named})
 
 
 def _instances(
@@ -282,6 +267,8 @@ def translate_quant_cfg_to_megatron(
     quant_cfg: RawQuantizeQuantCfgType,
     mappings: Sequence[ModuleMapping],
     layer_indices: Sequence[int],
+    *,
+    num_experts: int | None = None,
 ) -> list[QuantizerCfgEntry]:
     """Translate a ``quant_cfg`` that names transformers modules to Megatron-Core module names.
 
@@ -305,6 +292,7 @@ def translate_quant_cfg_to_megatron(
         quant_cfg: The ``quant_cfg`` in any form :func:`normalize_quant_cfg_list` accepts.
         mappings: The architecture's module mappings, e.g. from :func:`module_mappings_from_registry`.
         layer_indices: The global decoder layer index of each of this rank's local layers, in order.
+        num_experts: Global expert count, required for mappings with an expert index; zero for dense models.
 
     Raises:
         ValueError: If the entries leave the pieces of a fused module in different states, or pick
@@ -312,7 +300,15 @@ def translate_quant_cfg_to_megatron(
     """
     entries = normalize_quant_cfg_list(quant_cfg)
     matchers = [_matcher(entry) for entry in entries]
-    experts = _expert_indices(entries)
+    if num_experts is None and any(
+        name.count("*") > 1 for mapping in mappings for name in (mapping.megatron, *mapping.hf)
+    ):
+        raise ValueError(
+            "Pass num_experts to validate selectors against all global expert indices."
+        )
+    if num_experts is not None and num_experts < 0:
+        raise ValueError("num_experts must be non-negative.")
+    experts = range(num_experts) if num_experts is not None else (0,)
     quantizers = _megatron_quantizers(mappings, layer_indices, experts)
     _check_fused_consistency(entries, matchers, quantizers)
 

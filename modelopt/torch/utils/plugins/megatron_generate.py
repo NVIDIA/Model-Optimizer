@@ -30,7 +30,7 @@ from megatron.core.transformer import MegatronModule
 from megatron.core.utils import get_attr_wrapped_model, get_batch_on_this_cp_rank
 from tqdm import tqdm
 
-__all__ = ["megatron_generate", "megatron_prefill"]
+__all__ = ["megatron_generate", "megatron_prefill", "prepare_megatron_inputs"]
 
 # ``is_hybrid_cp`` exists only in newer Megatron-Core; pass it only if the signature accepts it.
 _CP_BATCH_KWARGS = (
@@ -129,43 +129,10 @@ def get_current_memory_info():
     return info
 
 
-@torch.no_grad()
-def megatron_prefill(
-    model: MegatronModule,
-    input_ids: torch.LongTensor,
-    pixel_values: torch.FloatTensor | None = None,
-    image_grid_thw: torch.LongTensor | None = None,
-    image_sizes: torch.LongTensor | None = None,
-    position_ids: torch.LongTensor | None = None,
-    skip_return_logits: bool = False,
-) -> torch.Tensor:
-    """A simple prefill function for Megatron Core V(LM) models.
-
-    Supports TP, PP, SP, CP, EP, and combinations thereof. For PP, activations are communicated
-    explicitly between pipeline stages (rather than through get_forward_backward_func)
-    so that the training pipeline scheduler does not interfere with inference.
-
-    Under CP (>1) pass each rank its local ``input_ids`` slice (via :func:`cp_split_sequence`); the
-    CP-aware attention handles causal masking internally (requires ``AttnMaskType.causal``). RoPE is
-    applied by the model per CP rank, so ``position_ids`` are only needed for absolute/learned
-    position embeddings.
-    """
-    if not isinstance(model, MegatronModule):
-        raise ValueError("megatron_prefill only supports Megatron Core models.")
-
-    model.eval()
-
-    batch_size = input_ids.shape[0]
-    seq_length = input_ids.shape[-1]
+def prepare_megatron_inputs(model, input_ids, position_ids=None):
+    """Share SP padding, causal attention policy, and positions between prefill and scoring."""
+    batch_size, seq_length = input_ids.shape
     device = input_ids.device
-
-    pp_first = mpu.is_pipeline_first_stage()
-    pp_last = mpu.is_pipeline_last_stage()
-    is_pp = not (pp_first and pp_last)
-    pp_dtype = model.config.pipeline_dtype or (
-        torch.bfloat16 if model.config.bf16 else torch.float32
-    )
-
     if model.config.sequence_parallel:
         tp = model.config.tensor_model_parallel_size
         num_pad_tokens = (tp - seq_length % tp) % tp
@@ -222,6 +189,52 @@ def megatron_prefill(
             dim=-1,
         )
 
+    return tokens, position_ids, attention_mask
+
+
+@torch.no_grad()
+def megatron_prefill(
+    model: MegatronModule,
+    input_ids: torch.LongTensor,
+    pixel_values: torch.FloatTensor | None = None,
+    image_grid_thw: torch.LongTensor | None = None,
+    image_sizes: torch.LongTensor | None = None,
+    position_ids: torch.LongTensor | None = None,
+    skip_return_logits: bool = False,
+    runtime_gather_output: bool = True,
+) -> torch.Tensor:
+    """A simple prefill function for Megatron Core V(LM) models.
+
+    Supports TP, PP, SP, CP, EP, and combinations thereof. For PP, activations are communicated
+    explicitly between pipeline stages (rather than through get_forward_backward_func)
+    so that the training pipeline scheduler does not interfere with inference.
+
+    Under CP (>1) pass each rank its local ``input_ids`` slice (via :func:`cp_split_sequence`); the
+    CP-aware attention handles causal masking internally (requires ``AttnMaskType.causal``). RoPE is
+    applied by the model per CP rank, so ``position_ids`` are only needed for absolute/learned
+    position embeddings.
+    """
+    if not isinstance(model, MegatronModule):
+        raise ValueError("megatron_prefill only supports Megatron Core models.")
+
+    model.eval()
+
+    batch_size = input_ids.shape[0]
+    seq_length = input_ids.shape[-1]
+    device = input_ids.device
+
+    pp_first = mpu.is_pipeline_first_stage()
+    pp_last = mpu.is_pipeline_last_stage()
+    is_pp = not (pp_first and pp_last)
+    pp_dtype = model.config.pipeline_dtype or (
+        torch.bfloat16 if model.config.bf16 else torch.float32
+    )
+
+    tokens, position_ids, attention_mask = prepare_megatron_inputs(model, input_ids, position_ids)
+    padded_seq_len = tokens.shape[-1]
+    if not runtime_gather_output and is_pp:
+        raise ValueError("TP-local prefill logits currently require pipeline parallel size one.")
+
     # For PP, receive activations from the previous stage before calling forward.
     if is_pp and not pp_first:
         pp_dtype = model.config.pipeline_dtype or (
@@ -245,7 +258,7 @@ def megatron_prefill(
             "attention_mask": torch.ones(
                 (batch_size, padded_seq_len), dtype=torch.bool, device=device
             ),
-            "runtime_gather_output": True,
+            "runtime_gather_output": runtime_gather_output,
         }
         if pixel_values is not None:
             forward_kwargs["pixel_values"] = pixel_values
@@ -255,7 +268,9 @@ def megatron_prefill(
             forward_kwargs["image_sizes"] = image_sizes
         output = model(**forward_kwargs)
     else:
-        output = model(tokens, position_ids, attention_mask, runtime_gather_output=True)
+        output = model(
+            tokens, position_ids, attention_mask, runtime_gather_output=runtime_gather_output
+        )
 
     # Some VLM wrappers (e.g. Gemma3VLModel) return ``(logits, loss_mask)`` rather than a bare tensor.
     if isinstance(output, (tuple, list)):
@@ -276,6 +291,9 @@ def megatron_prefill(
     # .contiguous() is required because the slice is a view with the padded stride; the broadcast
     # below asserts contiguity when SP pads seq_length up to a multiple of TP.
     logits = output[:, :seq_length, :].detach().contiguous() if pp_last else None
+
+    if not runtime_gather_output:
+        return None if skip_return_logits else logits
 
     if model.config.bf16:
         logits_dtype = torch.bfloat16

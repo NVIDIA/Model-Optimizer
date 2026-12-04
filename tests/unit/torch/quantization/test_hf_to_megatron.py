@@ -219,7 +219,9 @@ def _formats(cfg, names):
 
 def _apply(cfg, mappings, names, layer_indices=LAYERS):
     """Translate ``cfg`` and return the names of the quantizers it enables."""
-    translated = translate_quant_cfg_to_megatron([DISABLE_ALL, *cfg], mappings, layer_indices)
+    translated = translate_quant_cfg_to_megatron(
+        [DISABLE_ALL, *cfg], mappings, layer_indices, num_experts=EXPERTS
+    )
     return set(_formats(translated, names))
 
 
@@ -280,11 +282,15 @@ def test_entries_that_already_match_are_kept_unchanged():
         # Selects by class, not by name, so its transformers-spelled glob must not be translated.
         {"parent_class": "nn.Linear", "quantizer_name": "*lm_head*", "enable": False},
     ]
-    assert translate_quant_cfg_to_megatron(cfg, MAPPINGS, LAYERS) == normalize_quant_cfg_list(cfg)
+    assert translate_quant_cfg_to_megatron(
+        cfg, MAPPINGS, LAYERS, num_experts=EXPERTS
+    ) == normalize_quant_cfg_list(cfg)
 
 
 def test_layer_independent_entries_add_one_glob_per_module_not_per_layer():
-    translated = translate_quant_cfg_to_megatron([_entry("*[qkv]_proj*")], MAPPINGS, range(48))
+    translated = translate_quant_cfg_to_megatron(
+        [_entry("*[qkv]_proj*")], MAPPINGS, range(48), num_experts=EXPERTS
+    )
     assert len(translated) == 1 + len(LINEAR)
 
 
@@ -330,6 +336,8 @@ def test_packed_experts_parameter_maps_onto_either_experts_layout(fc1):
         ([_entry("*experts.2.down_proj*")], "linear_fc2"),
         ([_entry("*experts.[01].down_proj*")], "linear_fc2"),
         ([_entry("*experts.37.down_proj*")], "linear_fc2"),
+        ([_entry("*experts.[2][0-9].down_proj*")], "linear_fc2"),
+        ([_entry("*.[2][0-9].down_proj*")], "linear_fc2"),
     ],
     ids=[
         "gate_without_up",
@@ -338,12 +346,14 @@ def test_packed_experts_parameter_maps_onto_either_experts_layout(fc1):
         "first_expert",
         "third_expert",
         "first_two_experts",
-        "expert_beyond_the_enumerated_ones",
+        "expert37",
+        "two_digit_expert_range",
+        "expert_range_without_literal_experts",
     ],
 )
 def test_entries_a_megatron_module_cannot_express_raise(entries, megatron_module):
     with pytest.raises(ValueError, match=megatron_module):
-        translate_quant_cfg_to_megatron([DISABLE_ALL, *entries], MAPPINGS, LAYERS)
+        translate_quant_cfg_to_megatron([DISABLE_ALL, *entries], MAPPINGS, LAYERS, num_experts=128)
 
 
 def test_gated_delta_net_gates_do_not_decide_the_fused_in_proj():
@@ -422,7 +432,9 @@ def test_transformers_form_of_the_mcore_recipe_quantizes_the_same_modules(tmp_pa
     mappings = module_mappings_from_registry(QWEN3_5_MOE_REGISTRY)
 
     def translate(recipe):
-        return translate_quant_cfg_to_megatron(recipe.quantize.quant_cfg, mappings, range(4))
+        return translate_quant_cfg_to_megatron(
+            recipe.quantize.quant_cfg, mappings, range(4), num_experts=EXPERTS
+        )
 
     expected = _formats(native.quantize.quant_cfg, QWEN3_5_MOE_NAMES)
     assert _formats(translate(load_recipe(recipe_path)), QWEN3_5_MOE_NAMES) == expected

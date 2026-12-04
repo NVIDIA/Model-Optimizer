@@ -14,8 +14,10 @@
 # limitations under the License.
 """End-to-end test for Quantization Aware Distillation (QAD): quantize + distill + export."""
 
+import copy
 import fnmatch
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -38,8 +40,10 @@ from _test_utils.torch.transformers_models import (
 )
 from torch.distributed.checkpoint import FileSystemReader
 
+import modelopt.torch.quantization as mtq
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.nn import TensorQuantizer
+from modelopt.torch.utils import safe_load
 
 
 def _load_checkpoint_tensors(
@@ -340,8 +344,14 @@ def test_qad(tmp_path: Path, num_gpus, create_student, lora_rank, full_rank):
 @pytest.mark.timeout(720)
 @pytest.mark.parametrize(
     ("moe", "method", "parallel_size"),
-    [(False, "kl_div", 1), (True, "gradient", 1), (False, "gradient", 2), (True, "kl_div", 2)],
-    ids=["dense-kl", "moe-gradient", "dense-gradient-tp2", "moe-kl-ep2"],
+    [
+        (False, "kl_div", 1),
+        (True, "gradient", 1),
+        (False, "gradient", 2),
+        (True, "kl_div", 2),
+        (False, "kl_div", 2),
+    ],
+    ids=["dense-kl", "moe-gradient", "dense-gradient-tp2", "moe-kl-ep2", "dense-kl-tp2"],
 )
 def test_autoquant_ggml_checkpoint_for_qad(tmp_path: Path, num_gpus, moe, method, parallel_size):
     """Search, finalize fresh source weights, and retain IQ calibration through native QAD."""
@@ -368,10 +378,11 @@ def test_autoquant_ggml_checkpoint_for_qad(tmp_path: Path, num_gpus, moe, method
     recipe.write_text("""# modelopt-schema: modelopt.recipe.config.ModelOptAutoQuantizeRecipe
 imports:
   iq2: configs/numerics/iq2_xxs
+  iq2_xs: configs/numerics/iq2_xs
 quantize:
   quant_cfg: [{quantizer_name: '*', enable: false}]
 auto_quantize:
-  constraints: {effective_bits: 2.0625}
+  constraints: {effective_bits: 2.1875}
   auto_quantize_method: kl_div
   method_options: {context_quant_level: lowest}
   score_size: 2
@@ -394,6 +405,10 @@ auto_quantize:
     - {method: imatrix}
 """)
     config = yaml.safe_load(recipe.read_text())
+    space = config["auto_quantize"]["module_search_spaces"][0]
+    alternative = copy.deepcopy(space["candidate_formats"][0])
+    alternative["quant_cfg"][1]["cfg"]["$import"] = "iq2_xs"
+    space["candidate_formats"].append(alternative)
     config["auto_quantize"]["kv_cache"] = {
         "quant_cfg": [
             {
@@ -428,13 +443,29 @@ auto_quantize:
         calib_dataset_name=data,
         calib_num_samples=4,
         calib_batch_size=1,
-        seq_length=16,
+        seq_length=17,
     )
     run_example_command(quantize, example_path="megatron_bridge", setup_free_port=True)
     assert not (student / "latest_checkpointed_iteration.txt").exists()
+    assignments = []
+    for path in sorted((tmp_path / "scores").glob("rank*.pth")):
+        state = safe_load(path, map_location="cpu", weights_only=True)
+        stats = [s for s in state["candidate_stats"].values() if len(s["formats"]) > 1]
+        assert stats and all(all(math.isfinite(score) for score in s["scores"]) for s in stats)
+        assert any(max(s["scores"]) > min(s["scores"]) for s in stats)
+        assignments.append(
+            mtq.get_auto_quantize_config(state, {"effective_bits": 2.1875}, algorithm="max")
+        )
+    assert len(assignments) == parallel_size
     run_example_command(quantize, example_path="megatron_bridge", setup_free_port=True)
     assert_has_modelopt_state(student)
     initial = _load_checkpoint_tensors(max(student.glob("iter_*")))
+    if not moe:
+        for assignment in assignments:
+            for entry in assignment["quant_cfg"]:
+                bits = (entry.get("cfg") or {}).get("num_bits")
+                if bits in ("iq2_xxs", "iq2_xs"):
+                    assert f"{entry['quantizer_name']}._ggml_pinned_{bits}" in initial
     pins = {k: v for k, v in initial.items() if "_ggml_pinned_" in k or "_ggml_importance_" in k}
     assert any("k_bmm_quantizer._amax" in key for key in initial)
     assert pins and any("_ggml_importance_" in k for k in pins)

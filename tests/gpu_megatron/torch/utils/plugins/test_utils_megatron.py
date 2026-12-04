@@ -15,11 +15,15 @@
 
 import pytest
 import torch
-from _test_utils.torch.megatron.models import get_mcore_qwen3_600m
+import torch.nn.functional as F
+from _test_utils.examples.megatron_example_runner import _load_example_module
+from _test_utils.torch.megatron.models import get_mcore_gpt_model, get_mcore_qwen3_600m
 from _test_utils.torch.megatron.utils import initialize_for_megatron
+from megatron.core import parallel_state
 from megatron.core.transformer import MegatronModule, TransformerConfig
 from transformers import AutoTokenizer
 
+from modelopt.torch.quantization.algorithms import _get_log_softmax_dist
 from modelopt.torch.utils.plugins import megatron_generate, megatron_mmlu, megatron_prefill
 
 SEED = 1234
@@ -175,3 +179,49 @@ def _test_dsv4_hybrid_gets_no_attention_mask(rank, size):
 
 def test_dsv4_hybrid_gets_no_attention_mask(dist_workers):
     dist_workers.run(_test_dsv4_hybrid_gets_no_attention_mask)
+
+
+def _test_native_autoquant_scoring(rank, size):
+    initialize_for_megatron(tensor_model_parallel_size=size, seed=SEED)
+    model = (
+        get_mcore_gpt_model(
+            tensor_model_parallel_size=size,
+            sequence_parallel=True,
+            bf16=False,
+            gradient_accumulation_fusion=False,
+            hidden_dropout=0.0,
+            attention_dropout=0.0,
+        )
+        .cuda()
+        .eval()
+    )
+    tokens = torch.tensor([[1, 3, 5, 7, 9]], device="cuda")
+    batch = {"input_ids": tokens, "attention_mask": torch.ones_like(tokens)}
+    callback = _load_example_module("quantize.py", "megatron_bridge")._autoquant_forward_backward
+    actual = callback(model, batch)
+    actual_grad = model.output_layer.weight.grad.detach().clone()
+    model.zero_grad(set_to_none=True)
+
+    # An independent causal CE reference with distinct tokens and an odd length (SP needs padding).
+    padded = F.pad(tokens, (0, 1))
+    positions = torch.arange(6, device="cuda").unsqueeze(0)
+    mask = torch.ones((1, 1, 6, 6), device="cuda", dtype=torch.bool).triu(1)
+    logits = model(padded, positions, mask, runtime_gather_output=True)
+    expected = F.cross_entropy(
+        logits[:, :4].float().reshape(-1, model.vocab_size), tokens[:, 1:].reshape(-1)
+    )
+    expected.backward()
+    torch.testing.assert_close(actual, expected.detach(), rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(actual_grad, model.output_layer.weight.grad, rtol=1e-4, atol=1e-5)
+
+    gathered = megatron_prefill(model, tokens)
+    local = megatron_prefill(model, tokens, runtime_gather_output=False)
+    assert local.shape[-1] * size == gathered.shape[-1]
+    offset = parallel_state.get_tensor_model_parallel_rank() * local.shape[-1]
+    reference = gathered.log_softmax(-1)[..., offset : offset + local.shape[-1]]
+    actual_log_prob = _get_log_softmax_dist(local, parallel_state.get_tensor_model_parallel_group())
+    torch.testing.assert_close(actual_log_prob, reference, rtol=1e-5, atol=1e-6)
+
+
+def test_native_autoquant_scoring(dist_workers_size_2):
+    dist_workers_size_2.run(_test_native_autoquant_scoring)

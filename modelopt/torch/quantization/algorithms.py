@@ -2869,11 +2869,17 @@ def get_auto_quantize_config(search_state, constraints=None, verbose=False, algo
 
     for hparam_name, recipe in best_recipe.items():
         candidate_stat = search_state["candidate_stats"][hparam_name]
+        module_names = candidate_stat["module_names"]
+        if recipe == QuantRecipe(quant_cfg=None):
+            # No-quant is an explicit override of the fixed PTQ baseline, including disabled groups.
+            per_module_entries.extend(
+                {"quantizer_name": f"{module_name}.{attr}", "enable": False}
+                for module_name in module_names
+                for attr in _get_replay_quantizer_attrs(candidate_stat, module_name)
+            )
+            continue
         if candidate_stat.get("is_fixed", False):
             continue
-        if recipe == QuantRecipe(quant_cfg=None):
-            continue
-        module_names = candidate_stat["module_names"]
         for module_name in module_names:
             for quantizer_attr in _get_replay_quantizer_attrs(candidate_stat, module_name):
                 matched_cfg, matched_enable = _match_quantizer_cfg(
