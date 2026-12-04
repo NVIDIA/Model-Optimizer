@@ -407,24 +407,33 @@ def test_weight_only_fake_export_validates_before_folding(tmp_path, invalid):
     write.assert_not_called()
 
 
-@pytest.mark.parametrize("case", ["weight-only", "exclude-mtp", "bridge"])
+@pytest.mark.parametrize("case", ["deepseek-v4", "weight-only", "exclude-mtp", "bridge"])
 def test_main_routes_fake_export_by_writer_option(tmp_path, case):
     export = _export_script()
-    linear = _int8_weight_only_linear()
-    model = torch.nn.Sequential(linear)
-    args = _export_args(
-        tmp_path,
-        source_config={"architectures": ["ToyForCausalLM"], "num_experts": 8},
-        vllm_fakequant_export=True,
-        exclude_mtp=case == "exclude-mtp",
-        modelopt_megatron_exporter=case == "weight-only",
-    )
-    architecture = "ToyForCausalLM"
-    capabilities = {"preserve_parameter_dtype": True}
-    if args.exclude_mtp:
-        capabilities["main_model_only"] = True
-    if case == "bridge":
-        linear.input_quantizer.enable()
+    if case == "deepseek-v4":
+        model, linear, _ = _iq2_routed_model()
+        args = _export_args(
+            tmp_path,
+            source_config={"architectures": ["DeepseekV4ForCausalLM"], "n_routed_experts": 256},
+            vllm_fakequant_export=True,
+        )
+        architecture, capabilities = "DeepseekV4ForCausalLM", None
+    else:
+        linear = _int8_weight_only_linear()
+        model = torch.nn.Sequential(linear)
+        args = _export_args(
+            tmp_path,
+            source_config={"architectures": ["ToyForCausalLM"], "num_experts": 8},
+            vllm_fakequant_export=True,
+            exclude_mtp=case == "exclude-mtp",
+            modelopt_megatron_exporter=case == "weight-only",
+        )
+        architecture = "ToyForCausalLM"
+        capabilities = {"preserve_parameter_dtype": True}
+        if args.exclude_mtp:
+            capabilities["main_model_only"] = True
+        if case == "bridge":
+            linear.input_quantizer.enable()
     model.register_parameter("retained", torch.nn.Parameter(torch.tensor([0.125])))
     retained = model.retained.detach().clone()
     expected = linear.weight_quantizer(linear.weight).detach().clone()
@@ -438,11 +447,12 @@ def test_main_routes_fake_export_by_writer_option(tmp_path, case):
         assert model.retained.dtype == torch.float32
         assert not linear.weight_quantizer.is_enabled
 
+    rules = export.all_mcore_hf_export_mapping.get(architecture, {})
     bridge = _Bridge()
     with (
         patch.dict(
             export.all_mcore_hf_export_mapping,
-            {architecture: capabilities},
+            {architecture: rules if capabilities is None else capabilities},
         ),
         patch.object(
             export, "ensure_local_checkpoint", return_value=(None, args.local_checkpoint_path)
