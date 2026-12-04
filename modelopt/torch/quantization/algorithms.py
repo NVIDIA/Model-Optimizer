@@ -19,18 +19,24 @@ import copy
 import fnmatch
 import functools
 import gc
+import hashlib
+import numbers
+import os
+import stat
 import types
+import uuid
 import warnings
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack, nullcontext
-from typing import Any
+from typing import Any, cast
 
 import regex as re
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 from tqdm import tqdm
 
@@ -38,8 +44,24 @@ from modelopt.torch.opt.conversion import ModeloptStateManager
 from modelopt.torch.opt.hparam import CustomHPType, Hparam, HPType
 from modelopt.torch.opt.searcher import LPS, BaseSearcher, SearchConfig, SearchStateDict
 from modelopt.torch.opt.utils import get_hparam, named_hparams
-from modelopt.torch.utils import create_param_grad_clear_hook, print_rank_0, report_memory
-from modelopt.torch.utils.distributed import DistributedProcessGroup, ParallelState, is_master
+from modelopt.torch.utils import (
+    create_param_grad_clear_hook,
+    print_rank_0,
+    report_memory,
+    safe_save,
+)
+from modelopt.torch.utils.distributed import (
+    DistributedProcessGroup,
+    ParallelState,
+    all_reduce,
+    broadcast_from,
+    fail_together,
+    is_distributed_run,
+    is_fsdp2_model,
+    is_master,
+    rank,
+    recorded_distribution_plan,
+)
 
 from . import config as mtq_config
 from . import model_calib
@@ -48,7 +70,7 @@ from ._auto_quantize_cost import (
     AUTO_QUANTIZE_CONSTRAINT_KEYS,
     COST_MODEL_ACTIVE_MOE,
     COST_MODEL_WEIGHT,
-    _get_module_weight_numel,
+    _get_module_weights,
     get_auto_quantize_cost_model,
     normalize_auto_quantize_constraints,
 )
@@ -57,7 +79,8 @@ from .conversion import set_quantizer_by_cfg
 from .ggml import GGML_FORMAT_REGISTRY
 from .ggml.common import PIN_OVERRIDES_WEIGHT, drop_search_scales
 from .nn import QuantLinearConvBase, QuantModule, SequentialQuantizer, TensorQuantizer
-from .utils import is_quantized_linear
+from .utils import enable_weight_access_and_writeback, is_quantized_linear, module_name_maps
+from .utils.core_utils import _expert_module_names, _fsdp2_sharded_alone, _group_ranks
 
 
 def _is_hf_quant_fused_experts_module(module: nn.Module) -> bool:
@@ -156,6 +179,149 @@ def _rewrites_weights(recipe: "QuantRecipe") -> bool:
     return bool(_algorithm_methods(recipe.config.algorithm) & _WEIGHT_REWRITING_METHODS)
 
 
+def _configures_static_bias(recipe: "QuantRecipe") -> bool:
+    """Whether an entry of ``recipe`` configures a static bias, enabled or not."""
+    return any(
+        # A bias holds the axes it reduces over, static unless its type says dynamic.
+        (bias := getattr(config, "bias", None)) and bias.get("type", "static") == "static"
+        for entry in recipe.config.quant_cfg
+        for config in (entry.cfg if isinstance(entry.cfg, list) else [entry.cfg])
+    )
+
+
+def _resolved_quantizers(
+    model: nn.Module,
+    hparams: list["QuantRecipeHparam"],
+    module_names: dict[int, str],
+    fixed_recipe: "QuantRecipe | None",
+) -> list[tuple[Any, str, TensorQuantizer]]:
+    """``(format, name, quantizer)`` of each quantizer the formats resolved to.
+
+    Each format's in the search groups, then the fixed baseline's outside them.
+    """
+    found: list[tuple[Any, str, TensorQuantizer]] = [
+        (recipe, f"{module_names[id(module)]}.{attr}", leaf)
+        for hparam in hparams
+        for recipe, by_module in hparam._all_quantizer_choices.items()
+        for module, by_attr in by_module.items()
+        for attr, quantizer in by_attr.items()
+        for leaf in _iter_tensor_quantizers(quantizer)
+    ]
+    found += [
+        (fixed_recipe, name, quantizer)
+        for name, quantizer in model.named_modules()
+        if isinstance(quantizer, TensorQuantizer)
+    ]
+    return found
+
+
+def _quantizes_weight(name: str) -> bool:
+    """Whether the quantizer named ``name`` quantizes a weight, as max calibration names them."""
+    return any(part.endswith(("weight_quantizer", "weight_quantizers")) for part in name.split("."))
+
+
+def _calibrates_amax(quantizer: TensorQuantizer) -> bool:
+    """Whether ``quantizer`` is enabled and not pinned to a constant amax."""
+    return (
+        quantizer.is_enabled
+        and not quantizer._use_constant_amax
+        and quantizer._constant_amax is None
+    )
+
+
+def _refuse_static_bias_on_several_ranks(
+    model: nn.Module,
+    hparams: list["QuantRecipeHparam"],
+    module_names: dict[int, str],
+    fixed_recipe: "QuantRecipe | None",
+) -> None:
+    """Refuse a static bias, but a calibrated weight's, on a model distributed over several ranks.
+
+    Each rank calibrates an activation quantizer's static bias on its own data and keeps it: nothing
+    syncs it, and a rank whose experts routing gave no tokens fails loading it alone. A weight
+    quantizer's comes from its weight, which every rank holding the weight holds alike. One pinned
+    to a constant amax, an activation's or a weight's, gets no bias from calibration, which its
+    quantization still reads, on the ranks that run it alone. Read off the quantizers each format
+    resolved to, as only an enabled quantizer uses a static bias: an entry disabled itself, or whose
+    match a later entry disables, uses none.
+    """
+    plan = recorded_distribution_plan(model)
+    if plan is None or plan.world_size == 1:
+        return
+    for recipe, name, quantizer in _resolved_quantizers(model, hparams, module_names, fixed_recipe):
+        if not (
+            quantizer.is_enabled and quantizer.bias is not None and quantizer.bias_type == "static"
+        ):
+            continue
+        if not _calibrates_amax(quantizer):
+            raise NotImplementedError(
+                f"'{recipe}' uses a static bias for {name}, a quantizer pinned to a constant amax, "
+                "for which calibration loads no bias. Use a dynamic bias, or drop the constant amax."
+            )
+        if not _quantizes_weight(name):
+            raise NotImplementedError(
+                f"'{recipe}' uses a static bias for {name}, which calibration loads on each rank "
+                "from its own data on a model distributed over several ranks. Use a dynamic bias "
+                "for activations, or search in a single process."
+            )
+
+
+def _shaped_by_routed_tokens(quantizer: TensorQuantizer) -> bool:
+    """Whether ``quantizer``, on a routed expert's input ``[tokens, hidden]``, follows their number.
+
+    Under expert parallelism the all-to-all hands each rank's experts as many tokens as routing sends
+    them, which changes with each batch and rank. A static scale kept along the tokens, by an axis or
+    by block sizes of ``None`` that leave them out, and static blocks, whose reshape fixes the
+    input's shape in every forward, calibrating or not, would change shape on one rank alone, which
+    raises inside the experts' forward while its peers wait in the all-to-all. Per-tensor and
+    per-channel (``axis=-1``) scales and dynamic blocks do not.
+    """
+    if not quantizer.is_enabled:
+        return False
+    blocks = quantizer.block_sizes or {}
+    sized = [key for key in blocks if isinstance(key, int)]
+    if sized and quantizer._fake_quant and all(blocks[key] is None for key in sized):
+        # The forward keeps, as its axis, the dims of [tokens, hidden] these leave out.
+        axes = tuple(dim for dim in (0, 1) if dim not in {key % 2 for key in sized})
+        static_blocks = False
+    else:
+        axes = (quantizer.axis,) if isinstance(quantizer.axis, int) else (quantizer.axis or ())
+        static_blocks = quantizer.is_static_block_quant
+    return static_blocks or (
+        _calibrates_amax(quantizer)
+        and not quantizer._dynamic
+        and any(axis % 2 == 0 for axis in axes)
+    )
+
+
+def _refuse_token_shaped_expert_scales(
+    model: nn.Module,
+    hparams: list["QuantRecipeHparam"],
+    module_names: dict[int, str],
+    fixed_recipe: "QuantRecipe | None",
+) -> None:
+    """Refuse, on an expert-parallel plan, routed experts' input scales the tokens they receive shape.
+
+    See :func:`_shaped_by_routed_tokens`.
+    """
+    plan = recorded_distribution_plan(model)
+    if plan is None or not plan.is_expert_parallel:
+        return
+    experts = _expert_module_names(model)
+    for recipe, name, quantizer in _resolved_quantizers(model, hparams, module_names, fixed_recipe):
+        if (
+            not _quantizes_weight(name)
+            and any(name.startswith(f"{e}.") for e in experts)
+            and _shaped_by_routed_tokens(quantizer)
+        ):
+            raise NotImplementedError(
+                f"'{recipe}' quantizes {name} with a static scale or block layout shaped by the "
+                "tokens routing sends the experts, which changes with each batch and rank on an "
+                "expert-parallel model. Scale the routed experts' inputs per tensor or in dynamic "
+                "blocks of a fixed size."
+            )
+
+
 def _refuse_layerwise_dirs(recipe: "QuantRecipe", search_rewrites_weights: bool) -> None:
     """Refuse layerwise directories whose contents would outlive the candidate's calibration."""
     for entry in _algorithm_entries(recipe.config.algorithm):
@@ -170,6 +336,14 @@ def _refuse_layerwise_dirs(recipe: "QuantRecipe", search_rewrites_weights: bool)
                 f"AutoQuantize candidate {recipe} sets layerwise.export_dir, whose export would "
                 "leave the model in export form before scoring. Drop export_dir and export the "
                 "searched model afterwards."
+            )
+        # Layerwise calibration keeps no checkpoint in a run of several processes, which it would
+        # refuse only once the search has converted the model.
+        if layerwise.checkpoint_dir and is_distributed_run():
+            raise NotImplementedError(
+                f"AutoQuantize candidate {recipe} sets a layerwise checkpoint_dir, which layerwise "
+                "calibration does not support in a run of several processes. Drop checkpoint_dir: "
+                "auto_quantize's own checkpoint resumes the search."
             )
         # A resume that restores the layers' weights loads them into new Parameters, which the
         # source-weight restore after a rewriting candidate's calibration does not reach.
@@ -256,7 +430,8 @@ def _check_restorable(model: nn.Module, params: dict) -> None:
 
     ``params`` maps each weight to its group's name. Such a weight must be materialized and
     unsharded, stored as a float the GGML decoder writes, and hold storage no other parameter
-    shares.
+    shares. Routed experts an expert-parallel load shards over the ranks are refused too: no search
+    rewriting each rank's share of them has been validated.
     """
     uses = defaultdict(int)
     spans = defaultdict(list)  # storage -> (parameter, first byte, end byte) of each parameter
@@ -264,7 +439,26 @@ def _check_restorable(model: nn.Module, params: dict) -> None:
         uses[param] += 1
         if uses[param] == 1 and (span := _storage_span(param)) is not None:
             spans[span[0]].append((param, *span[1:]))
+    # Each rank's share of the routed experts an expert-parallel load shards: DTensors from
+    # transformers 5.16, plain tensors before. Megatron's experts, under no recorded plan, are each
+    # whole on its rank.
+    plan = recorded_distribution_plan(model)
+    shards = (
+        {
+            id(param)
+            for name in _expert_module_names(model)
+            for param in model.get_submodule(name).parameters()
+        }
+        if plan is not None and plan.is_expert_parallel
+        else set()
+    )
     for param, name in params.items():
+        if id(param) in shards:
+            raise NotImplementedError(
+                f"Weight-rewriting AutoQuantize candidates do not rewrite routed experts sharded "
+                f"expert-parallel, as {name}'s are. Search them with a calibration that leaves "
+                "weights unchanged, or in a single process."
+            )
         if param.is_meta or isinstance(param, DTensor):
             raise NotImplementedError(
                 f"Weight-rewriting AutoQuantize candidates need materialized, unsharded "
@@ -536,13 +730,22 @@ class QuantRecipe(CustomHPType):
     def fold_pqs_to_weights(model):
         """Fold the pre_quant_scale in weight_quantizers to weights."""
         model_calib._ENABLE_FOLDING_PQS_TO_WEIGHTS = True
+        names = module_name_maps(model)
+        for unit in model.modules():
+            if isinstance(unit, FSDPModule):
+                # kl_div's forwards, with no backward after them, leave the root unit's weights whole,
+                # and those of any unit set not to reshard after forward: temporaries the next
+                # reshard drops. Resharded, the window below writes the fold to the shards.
+                unit.reshard()
         for name, module in model.named_modules():
             if is_quantized_linear(module):
                 with SequentialQuantizer.convert_to_single_quantizer(module):
                     if module.weight_quantizer.pre_quant_scale is not None:
                         weight_pqs = module.weight_quantizer.pre_quant_scale
                         delattr(module.weight_quantizer, "_pre_quant_scale")
-                        model_calib._apply_weight_pre_quant_scale(module, weight_pqs)
+                        # An FSDP2 shard or an offloaded weight is whole only in this window.
+                        with enable_weight_access_and_writeback(module, model, names):
+                            model_calib._apply_weight_pre_quant_scale(module, weight_pqs)
 
 
 class QuantRecipeHparam(Hparam):
@@ -728,12 +931,12 @@ class QuantRecipeHparam(Hparam):
 
     def get_score(self, recipe: QuantRecipe) -> float:
         """Get the score for a given recipe."""
-        total_score = 0
+        # Each rank's scores, added up per set of process groups, then summed over them once. Every
+        # rank joins every set's sum, with zero where its batches never ran a module: skipping a sum
+        # would pair its next one with its peers' sum of this one.
+        sums: dict[tuple | None, list] = {}
         for score_module in self.score_modules:
             importance = self._importance_dict[recipe][score_module]
-            if importance is None:
-                continue
-
             parallel_state = getattr(score_module, "parallel_state", None)
             if parallel_state is None:
                 # TODO: Prefer parallel_state owned by the score module; this temporary fallback
@@ -760,23 +963,72 @@ class QuantRecipeHparam(Hparam):
                             "share the same parallel groups."
                         )
                         self._warned_parallel_state_fallbacks.add(score_module)
-
-            if parallel_state is None:
-                total_score += importance.cpu().item()
-                continue
-
-            importance = importance.cpu()
-            importance = DistributedProcessGroup.get_dist_syncd_obj(
-                importance,
-                [
-                    parallel_state.tensor_parallel_group,
-                    parallel_state.data_parallel_group,
-                    parallel_state.expert_model_parallel_group,
-                ],
-                sum,
+            groups = (
+                None
+                if parallel_state is None
+                else tuple(
+                    group.group
+                    for group in (
+                        parallel_state.tensor_parallel_group,
+                        parallel_state.data_parallel_group,
+                        parallel_state.expert_model_parallel_group,
+                    )
+                )
             )
-            total_score += importance.item()
+            entry = sums.setdefault(groups, [parallel_state, 0.0])
+            if importance is not None:
+                entry[1] += importance.cpu().item()
+
+        total_score = 0.0
+        for parallel_state, score in sums.values():
+            if parallel_state is not None:
+                score = DistributedProcessGroup.get_dist_syncd_obj(
+                    score,
+                    [
+                        parallel_state.tensor_parallel_group,
+                        parallel_state.data_parallel_group,
+                        parallel_state.expert_model_parallel_group,
+                    ],
+                    sum,
+                )
+            total_score += score
         return total_score
+
+    def weight_layouts(self) -> list[tuple[ParallelState | None, list[tuple[int, tuple]]]]:
+        """Each quant module's parallel state, and each weight's size with the groups to sum it over.
+
+        A plain tensor is this rank's shard over the TP and EP groups, and a DTensor is whole over its
+        mesh, as for the routed experts transformers shards expert-parallel: a weight is summed over
+        the TP and EP groups its mesh leaves out. Makes no collective call.
+        """
+        layouts = []
+        for quant_module in self.quant_modules:
+            parallel_state = getattr(quant_module, "parallel_state", None)
+            groups = (
+                ()
+                if parallel_state is None
+                else (
+                    parallel_state.tensor_parallel_group,
+                    parallel_state.expert_model_parallel_group,
+                )
+            )
+            weights = (
+                _get_module_weights(quant_module)
+                if _AutoQuantizeBaseSearcher._is_auto_quantize_module(quant_module)
+                else []
+            )
+            summed_over = [
+                tuple(
+                    group
+                    for group in groups
+                    if group.is_initialized() and not _mesh_spans(weight, group)
+                )
+                for weight in weights
+            ]
+            layouts.append(
+                (parallel_state, [(w.numel(), over) for w, over in zip(weights, summed_over)])
+            )
+        return layouts
 
     def get_cost(self, recipe: QuantRecipe, cost_weight: float | None = None) -> float:
         """Get the cost for a given recipe.
@@ -786,31 +1038,23 @@ class QuantRecipeHparam(Hparam):
         """
         cost_weight = self.cost_weight if cost_weight is None else cost_weight
         cost = 0
-        for quant_module in self.quant_modules:
-            weight_size = (
-                _AutoQuantizeBaseSearcher._get_total_weight_size([quant_module]) * cost_weight
+        for parallel_state, weights in self.weight_layouts():
+            numels: dict[tuple, int] = {}
+            for numel, groups in weights:
+                numels[groups] = numels.get(groups, 0) + numel
+            weight_size = sum(
+                DistributedProcessGroup.get_dist_syncd_obj(numel * cost_weight, list(groups), sum)
+                if groups
+                else numel * cost_weight
+                for groups, numel in numels.items()
             )
-            parallel_state = getattr(quant_module, "parallel_state", None)
-
-            if parallel_state is None:
-                cost += weight_size * recipe.compression
-                continue
-
-            weight_size = DistributedProcessGroup.get_dist_syncd_obj(
-                weight_size,
-                [
-                    parallel_state.tensor_parallel_group,
-                    parallel_state.expert_model_parallel_group,
-                ],
-                sum,
-            )
-
-            # Across data parallel groups, the weight size is the same for all the ranks.
-            weight_size = DistributedProcessGroup.get_dist_syncd_obj(
-                weight_size,
-                [parallel_state.data_parallel_group],
-                lambda a: a[0],
-            )
+            if parallel_state is not None:
+                # Across data parallel groups, the weight size is the same for all the ranks.
+                weight_size = DistributedProcessGroup.get_dist_syncd_obj(
+                    weight_size,
+                    [parallel_state.data_parallel_group],
+                    lambda a: a[0],
+                )
             cost += weight_size * recipe.compression
 
         return cost
@@ -850,6 +1094,241 @@ def _module_search_space_signature(module_search_spaces) -> tuple:
 def _quantization_formats_signature(quant_recipes) -> tuple[str, ...]:
     """Return a checkpoint-stable description of the global candidate formats."""
     return tuple(sorted(recipe.checkpoint_signature for recipe in quant_recipes))
+
+
+def _comparable(value: Any) -> Any:
+    """``value`` as lists, strings and integers, a dict as its ordered items and a float as its text.
+
+    So the digest of its ``repr`` that ranks compare on resume covers every value they restored,
+    order included, where a tensor's own ``repr`` would elide most of them.
+    """
+    if isinstance(value, torch.Tensor):
+        value = value.tolist()
+    if isinstance(value, QuantRecipe):
+        return value.checkpoint_signature
+    if isinstance(value, dict):
+        return [[_comparable(key), _comparable(item)] for key, item in value.items()]
+    if isinstance(value, (list, tuple)):
+        return [_comparable(item) for item in value]
+    if isinstance(value, (set, frozenset)):
+        return sorted((_comparable(item) for item in value), key=repr)
+    if value is None or isinstance(value, (bool, str)):
+        return value
+    if isinstance(value, numbers.Integral):
+        return int(value)
+    if isinstance(value, numbers.Real):
+        return repr(float(value))
+    return repr(value)
+
+
+def _group_name(group: DistributedProcessGroup) -> str:
+    """The name of an initialized ``group``'s communicator, which torch gives alike on its ranks."""
+    process_group = group.group or torch.distributed.group.WORLD
+    return cast("torch.distributed.ProcessGroup", process_group).group_name
+
+
+def _mesh_spans(weight: torch.Tensor, group: DistributedProcessGroup) -> bool:
+    """Whether ``weight`` is a DTensor whose mesh holds every rank of ``group``: whole over it."""
+    if not isinstance(weight, DTensor):
+        return False
+    return _whole_over(set(weight.device_mesh.mesh.flatten().tolist()), set(_group_ranks(group)))
+
+
+def _whole_over(mesh_ranks: set[int], group_ranks: set[int]) -> bool:
+    """Whether a DTensor on ``mesh_ranks`` is whole over ``group_ranks``, or this rank's part of it.
+
+    A mesh holding some of the group's ranks but not all leaves the tensor a part that other ranks
+    of the group share, which no sum over the group counts once.
+    """
+    shared = mesh_ranks & group_ranks
+    if len(shared) not in (1, len(group_ranks)):
+        raise NotImplementedError(
+            f"AutoQuantize cannot count a DTensor whose mesh holds {len(shared)} of the "
+            f"{len(group_ranks)} ranks of a group its module is sharded over."
+        )
+    return shared == group_ranks
+
+
+def _parallel_groups(parallel_state: ParallelState) -> dict[str, DistributedProcessGroup]:
+    return {
+        "tp": parallel_state.tensor_parallel_group,
+        "ep": parallel_state.expert_model_parallel_group,
+        "dp": parallel_state.data_parallel_group,
+    }
+
+
+def _parallel_layout(
+    hparams: Sequence["QuantRecipeHparam"], module_names: dict[int, str], fsdp2_alone: set[int]
+) -> tuple:
+    """Each searched module's tensor-, expert- and data-parallel groups, by their ranks in order.
+
+    Also the mesh and placements of each counted weight that is a DTensor tensor or expert
+    parallelism shards, as the same groups can shard a weight along another dim. FSDP2 calibrates
+    the weights it alone shards, by id in ``fsdp2_alone``, whole, so their placements are left out.
+    With the rank that wrote it, a file's layout tells which shard of each module's weights its
+    calibration is of. A group or mesh of one rank shards nothing and is left out, so a search in
+    one process under a one-rank process group, as a single-GPU FSDP2 load runs, matches one
+    without. Sorted by module name, so a model that registers the same modules in another order,
+    such as ``k_proj`` before ``q_proj``, matches too.
+    """
+    layout = []
+    for hparam in hparams:
+        for module in hparam.quant_modules:
+            state = getattr(module, "parallel_state", None)
+            groups = tuple(
+                (kind, tuple(_group_ranks(group)))
+                for kind, group in (_parallel_groups(state).items() if state is not None else ())
+                if group.is_initialized() and group.world_size() > 1
+            )
+            weights = tuple(
+                (
+                    tuple(weight.device_mesh.mesh.shape),
+                    tuple(weight.device_mesh.mesh.flatten().tolist()),
+                    tuple(map(repr, weight.placements)),
+                )
+                if isinstance(weight, DTensor)
+                and weight.device_mesh.size() > 1
+                and id(weight) not in fsdp2_alone
+                else None
+                for weight in (
+                    _get_module_weights(module)
+                    if _AutoQuantizeBaseSearcher._is_auto_quantize_module(module)
+                    else []
+                )
+            )
+            name = module_names.get(id(module))
+            # The weights' entries only where one has a placement to record.
+            layout.append((name, groups, weights) if any(weights) else (name, groups))
+    return tuple(sorted(layout, key=lambda entry: str(entry[0])))
+
+
+def _save_together(searcher: BaseSearcher, verbose: bool, label: str) -> None:
+    """Save each rank's checkpoint file; a write failing on any rank leaves every rank's old one.
+
+    Each rank writes beside its file in one collective, and renames it over the file in another
+    once every rank has written: a write failing on one rank, e.g. on a full disk, would otherwise
+    leave the others' files a save ahead of its own. A rename failing on one rank, or a job stopped
+    between the renames, can still leave the files a save apart; every rank then refuses to resume
+    them (``_resume_together``).
+    """
+    path = searcher._get_checkpoint_path()
+    if path is None:  # on every rank alike: every rank checkpoints or none does
+        return
+    staged = f"{path}.{uuid.uuid4().hex}.saving"
+    created = False
+    try:
+        with fail_together(label):
+            if verbose:
+                print(f"Saving searcher state to {path}...")
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            # A new file of its own: a name another user could have linked elsewhere would write
+            # through the link. The rename then replaces any link at the path, never follows it.
+            with open(staged, "xb") as f:
+                created = True
+                # A re-save keeps its mode.
+                if os.path.isfile(path) and not os.path.islink(path):
+                    os.chmod(staged, stat.S_IMODE(os.stat(path).st_mode))
+                safe_save(searcher.state_dict(), f)
+        with fail_together(f"{label} (rename)"):
+            os.replace(staged, path)
+    except BaseException:
+        # Only the file this save created: a name the exclusive open found taken is another's.
+        if created and os.path.exists(staged):
+            os.remove(staged)
+        raise
+
+
+_NO_BATCH = object()
+
+
+def _every_rank_or_none(available: list) -> bool:
+    """Whether every rank has a batch; refused when only some have (``_lockstep_batches``)."""
+    if any(available) and not all(available):
+        raise ValueError(
+            "Distributed AutoQuantize requires the same number of batches on every rank; use a "
+            "distributed sampler with equal-length shards."
+        )
+    return all(available)
+
+
+def _lockstep_batches(
+    data_loader, num_steps: int, label: str, check_step: Callable[[], None] | None = None
+):
+    """Up to ``num_steps`` of ``data_loader``'s batches, as many on every rank.
+
+    Every step, each rank runs ``check_step`` and fetches its batch, the loader's start included,
+    in one collective: the ranks refuse together when only some have a batch, or when either raises
+    on one, rather than leave the others in the next forward's collectives.
+    """
+    iterator = None
+    batch = None
+
+    def fetch() -> bool:
+        nonlocal iterator, batch
+        if check_step is not None:
+            check_step()
+        if iterator is None:
+            iterator = iter(data_loader)
+        batch = next(iterator, _NO_BATCH)
+        return batch is not _NO_BATCH
+
+    for _ in range(num_steps):
+        if not all_reduce(label, fetch, _every_rank_or_none):
+            return
+        yield batch
+
+
+def _calibration_digest(quantizer_states: dict) -> str:
+    """A digest of restored calibration: every format's quantizer states and tensors, by name."""
+    digest = hashlib.sha256()
+
+    def update(path: str, value: Any) -> None:
+        if isinstance(value, dict):
+            for key in sorted(value, key=str):
+                update(f"{path}/{key}", value[key])
+        elif isinstance(value, (list, tuple)):
+            digest.update(f"{path}:{len(value)}".encode())
+            for index, item in enumerate(value):
+                update(f"{path}[{index}]", item)
+        elif isinstance(value, torch.Tensor):
+            # Its dtype and shape too: the same bytes hold other values in another.
+            digest.update(f"{path}:{value.dtype}{tuple(value.shape)}".encode())
+            value = value.detach().contiguous().cpu().reshape(-1).view(torch.uint8)
+            digest.update(value.numpy().tobytes())
+        else:
+            digest.update(f"{path}={value!r}".encode())
+
+    for recipe in sorted(quantizer_states, key=lambda r: r.checkpoint_signature):
+        # The state restore_quantizer_state rebuilds each quantizer from, and its tensors.
+        update(str(recipe.checkpoint_signature), quantizer_states[recipe])
+    return digest.hexdigest()
+
+
+def _plan_signature(model: nn.Module) -> tuple | None:
+    """The world size, expert-parallel degree and dense layout of ``model``'s recorded plan."""
+    plan = recorded_distribution_plan(model)
+    return None if plan is None else (plan.world_size, plan.ep_size, plan.dense)
+
+
+# Whose and which run's calibration a file holds, and of which shards: a file this release writes
+# records all of it, and a file written before records none.
+_PROVENANCE = ("checkpoint_rank", "checkpoint_world_size", "parallel_layout", "search_id")
+
+
+def _missing_provenance(state: dict) -> list[str]:
+    """The provenance ``state`` lacks, if it records only part of it."""
+    missing = [key for key in _PROVENANCE if state.get(key) is None]
+    return [] if len(missing) == len(_PROVENANCE) else missing
+
+
+def _resume_together(progresses: list) -> None:
+    if any(restored != progresses[0] for restored in progresses):
+        raise ValueError(
+            "Distributed AutoQuantize requires every rank's checkpoint at the same progress, every "
+            "rank searching the same layers (pipeline-parallel stages, which do not, resume from a "
+            "new checkpoint path). Restore all rank files from the same search, or use a new "
+            "checkpoint path on every rank."
+        )
 
 
 class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
@@ -932,6 +1411,16 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             "num_calib_steps": None,
             "num_score_steps": None,
             "scoring_config": {},
+            # The rank, world size and distribution plan that wrote the checkpoint: its quantizer
+            # states are that rank's own, an expert-parallel rank's those of its own experts.
+            "checkpoint_rank": None,
+            "checkpoint_world_size": None,
+            "distribution_plan": None,
+            # The parallel groups the writer's searched modules span, by their ranks in order, which
+            # also bind a model with no plan recorded, such as Megatron's.
+            "parallel_layout": None,
+            # Common to the files of every rank of one search, which calibrated and scored together.
+            "search_id": None,
             "best": {"recipe": {}, "constraints": {}, "score": float("inf"), "is_satisfied": False},
         }
 
@@ -979,7 +1468,7 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             config["format_shard"] = (index, count)
         return config
 
-    def validate_search_input(self, constraints, config) -> None:
+    def validate_search_input(self, constraints, config, model: nn.Module | None = None) -> None:
         """Validate method-specific inputs before quantizing the model."""
         # Refuse scores of another method or scoring options before the model is converted, so the
         # caller can retry the same model with another checkpoint. The search restores the state
@@ -987,7 +1476,84 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         self.config = config
         self._preloaded_state = None
         self.reset_search()
-        loaded = self.load_search_checkpoint()
+        loaded = False
+
+        def resume_point():
+            nonlocal loaded
+            loaded = self.load_search_checkpoint()
+            state = self.state_dict()
+            # A file this release wrote records all of its provenance and an older one none: one
+            # recording part of it, as no search writes, cannot show whose and which run's
+            # calibration it holds.
+            if (
+                is_distributed_run()
+                and (state["quantizer_states"] or state["candidate_stats"])
+                and (missing := _missing_provenance(state))
+            ):
+                raise ValueError(
+                    f"Rank {rank()}'s AutoQuantize checkpoint records only part of its provenance, "
+                    f"not {', '.join(missing)}. Restore each rank's own file from the same search, "
+                    "or use a new checkpoint path."
+                )
+            # On several ranks, a file another rank wrote holds other quantizer states, such as
+            # other experts'.
+            if is_distributed_run() and state["checkpoint_rank"] not in (None, rank()):
+                raise ValueError(
+                    f"Rank {rank()}'s AutoQuantize checkpoint was written by rank "
+                    f"{state['checkpoint_rank']}. Restore each rank's own file from the same "
+                    "search, or use a new checkpoint path."
+                )
+            # A run of another size wrote its files for its own ranks, e.g. their own experts, plan
+            # or none (Megatron's); one process refuses them too. Older files, unrecorded, resume.
+            world_size = torch.distributed.get_world_size() if is_distributed_run() else 1
+            if (state["quantizer_states"] or state["candidate_stats"]) and state[
+                "checkpoint_world_size"
+            ] not in (None, world_size):
+                raise ValueError(
+                    "The AutoQuantize checkpoint was written by a run of "
+                    f"{state['checkpoint_world_size']} ranks, not {world_size}. Resume with the "
+                    "same world size, or use a new checkpoint path. To re-solve its scores in one "
+                    "process, pass its search state and constraints to get_auto_quantize_config(), "
+                    "e.g. get_auto_quantize_config(state, {'effective_bits': 4.8})."
+                )
+            # Another plan, or none, gives a rank other experts, or another share of the dense part.
+            # Older files, recording no world size, record no plan either and resume.
+            plan = None if model is None else _plan_signature(model)
+            recorded = state["distribution_plan"]
+            if (
+                is_distributed_run()
+                and model is not None
+                and (state["quantizer_states"] or state["candidate_stats"])
+                and recorded != plan
+                and (recorded is not None or state["checkpoint_world_size"] is not None)
+            ):
+                raise ValueError(
+                    "The AutoQuantize checkpoint was written under (world size, expert-parallel "
+                    f"degree, dense layout) {recorded}, not {plan}. Resume "
+                    "with the same ones, or use a new checkpoint path."
+                )
+            # Everything restored but the solved result and what is each rank's own (its rank,
+            # groups and calibrations, by format), as a digest: compared only for equality.
+            restored = _comparable(
+                {
+                    **{
+                        key: value
+                        for key, value in state.items()
+                        if key not in ("best", "checkpoint_rank", "parallel_layout")
+                    },
+                    "quantizer_states": sorted(
+                        r.checkpoint_signature for r in state["quantizer_states"]
+                    ),
+                }
+            )
+            return hashlib.sha256(repr(restored).encode()).hexdigest()
+
+        if is_distributed_run():
+            # In one collective, so a file failing to load, or a rank at another point (every rank
+            # searches the same layers), makes every rank raise first.
+            all_reduce("AutoQuantize checkpoint", resume_point, _resume_together)
+        else:
+            resume_point()
         state = self.state_dict()
         self._preloaded_state = state if loaded else {}
         if not state["candidate_stats"]:
@@ -1010,6 +1576,12 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         # safe_save stores the defaultdict as a dict, which scoring after a resume fills by name.
         self.candidate_stats = defaultdict(dict, self.candidate_stats)
         return loaded
+
+    def save_search_checkpoint(self, verbose=False) -> None:
+        if is_distributed_run():
+            _save_together(self, verbose, "AutoQuantize checkpoint save")
+        else:
+            super().save_search_checkpoint(verbose)
 
     @staticmethod
     def _is_auto_quantize_module(module):
@@ -1365,26 +1937,38 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
     def _verify_resolved_constraint(self, quant_recipe_hparams) -> None:
         """Fail before calibration when resolved per-group choices cannot meet the budget."""
         no_quant_recipe = QuantRecipe(quant_cfg=None)
-        uncompressed_cost = sum(hparam.get_cost(no_quant_recipe) for hparam in quant_recipe_hparams)
-        if uncompressed_cost <= 0:
-            raise ValueError(
-                "AutoQuantize cost denominator is zero after applying the resolved cost "
-                "constraints. Include at least one quantizable module in the cost model."
+        # Price every live group and choice once, in the live order every rank shares (get_cost
+        # syncs over parallel groups); a resumed search reprices its saved rows from these.
+        self._live_prices = {
+            id(hparam): (
+                hparam.get_cost(no_quant_recipe),
+                {
+                    recipe.checkpoint_signature: hparam.get_cost(recipe)
+                    for recipe in hparam.solver_choices
+                },
             )
-
-        minimum_cost = sum(
-            min(hparam.get_cost(recipe) for recipe in hparam.solver_choices)
             for hparam in quant_recipe_hparams
-        )
-        target_cost = uncompressed_cost * self._get_formatted_weight_compression_constraint()
-        tolerance = uncompressed_cost * 1e-12
-        if minimum_cost > target_cost + tolerance:
-            minimum_effective_bits = minimum_cost / uncompressed_cost * 16
-            raise ValueError(
-                f"The effective_bits target {self.constraints['effective_bits']} is infeasible "
-                "for the resolved module search spaces. The minimum achievable effective bits "
-                f"is {minimum_effective_bits:.4f}."
-            )
+        }
+        uncompressed_cost = sum(prices[0] for prices in self._live_prices.values())
+        minimum_cost = sum(min(prices[1].values()) for prices in self._live_prices.values())
+
+        # The costs are summed over every group the ranks share but not over pipeline stages, whose
+        # budgets are their own: a stage refusing its budget alone would leave the others waiting.
+        with fail_together("AutoQuantize budget"):
+            if uncompressed_cost <= 0:
+                raise ValueError(
+                    "AutoQuantize cost denominator is zero after applying the resolved cost "
+                    "constraints. Include at least one quantizable module in the cost model."
+                )
+            target_cost = uncompressed_cost * self._get_formatted_weight_compression_constraint()
+            tolerance = uncompressed_cost * 1e-12
+            if minimum_cost > target_cost + tolerance:
+                minimum_effective_bits = minimum_cost / uncompressed_cost * 16
+                raise ValueError(
+                    f"The effective_bits target {self.constraints['effective_bits']} is infeasible "
+                    "for the resolved module search spaces. The minimum achievable effective bits "
+                    f"is {minimum_effective_bits:.4f}."
+                )
 
     @abstractmethod
     def estimate_sensitivity_scores(self) -> None:
@@ -1418,13 +2002,65 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             # Keep the no-quant cost as denominator metadata even when no-quant is not
             # solver-selectable for this hparam. Fixed formats must remain in the cost model.
             self.candidate_stats[name]["uncompressed_cost"] = hparam.get_cost(no_quant_recipe)
+            # The group's (cost-weighted) weight size as this cost model counts it. Searches saved
+            # before it was recorded may count fused experts short; see _warn_on_unsized_costs.
+            self.candidate_stats[name]["weight_size"] = self.candidate_stats[name][
+                "uncompressed_cost"
+            ]
 
-    def _run_func(self, func, num_iters=1, desc=""):
-        for i, data in tqdm(
-            zip(range(num_iters), self.config["data_loader"]),
-            desc=desc,
-            total=num_iters,
-        ):
+    def _refresh_candidate_costs(self) -> bool:
+        """Reprice restored candidates with the live prices, keeping their scores.
+
+        Costs depend only on the weights and formats, so a resumed search uses the prices
+        _verify_resolved_constraint() took from the model rather than costs an older cost model
+        may have saved. It issues no collectives of its own: saved rows and formats, which may be
+        ordered differently on each rank, only look prices up. Returns whether any cost changed.
+        """
+        changed = False
+        # Every saved group, looked up by its saved name as run_search() does: a shared group's
+        # first registered member may differ on resume.
+        for name, stats in self.candidate_stats.items():
+            hparam = get_hparam(self.model, name)
+            if not isinstance(hparam, QuantRecipeHparam) or id(hparam) not in self._live_prices:
+                raise ValueError(f"Saved AutoQuantize group {name} is not searched on resume.")
+            uncompressed_cost, prices = self._live_prices[id(hparam)]
+            # Match by config identity, as the resume checks do: a display name may change.
+            costs = [prices[_saved_signature(fmt, hparam)] for fmt in stats["formats"]]
+            if (
+                costs != stats.get("costs")
+                or uncompressed_cost != stats.get("uncompressed_cost")
+                or uncompressed_cost != stats.get("weight_size")
+            ):
+                stats["costs"], stats["uncompressed_cost"] = costs, uncompressed_cost
+                stats["weight_size"] = uncompressed_cost
+                changed = True
+        # A solve recomputes the denominator; refresh the restored one too, as it is kept with them.
+        if self.cost_denominator is not None:
+            denominator = self._get_total_weight_size_from_candidate_stats(self.candidate_stats)
+            changed = changed or denominator != self.cost_denominator
+            self.cost_denominator = denominator
+        return changed
+
+    # Whether the ranks step their batches together (_batches), set in before_search.
+    _forwards_synchronize = False
+
+    def _batches(self, num_steps: int, check_step: Callable[[], None] | None = None):
+        """Up to ``num_steps`` of the data loader's batches.
+
+        Where the forwards run collectives of their own, the experts' all-to-alls under expert
+        parallelism or FSDP2's gathers, a rank whose loader runs out first would leave the others in
+        them: there, the ranks step together (``_lockstep_batches``), each step after
+        ``check_step``. Elsewhere they step on their own, without it: raised on one rank alone, it
+        would leave the others in the caller's next collective.
+        """
+        data_loader = self.config["data_loader"]
+        if self._forwards_synchronize:
+            yield from _lockstep_batches(data_loader, num_steps, "AutoQuantize batch", check_step)
+        else:
+            yield from (batch for _, batch in zip(range(num_steps), data_loader))
+
+    def _run_func(self, func, num_iters=1, desc="", check_step=None):
+        for data in tqdm(self._batches(num_iters, check_step), desc=desc, total=num_iters):
             func(self.model, data)
 
     def _other_shards_recipes(self, quant_recipe_hparams, search_recipes) -> set:
@@ -1579,6 +2215,9 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         mismatch = self.scoring_mismatch(self.state_dict()) if self.candidate_stats else None
         if mismatch:
             raise ValueError(f"{mismatch} Use a different checkpoint path.")
+        # validate_search_input refused a checkpoint of another world size or plan.
+        plan = _plan_signature(self.model)
+        world_size = torch.distributed.get_world_size() if is_distributed_run() else 1
         self.method = self.method_name
         self.scoring_config = self.scoring_config_from(self.config)
         self.cost_model = self.config["cost_model"]
@@ -1586,6 +2225,22 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         self.active_moe_expert_ratio = self.config["active_moe_expert_ratio"]
         self.disabled_layers = self.config["disabled_layers"]
         self.cost_denominator = getattr(self, "cost_denominator", None)
+        self.checkpoint_rank = rank()
+        distribution = recorded_distribution_plan(self.model)
+        self._forwards_synchronize = is_distributed_run() and (
+            (distribution is not None and distribution.is_expert_parallel)
+            or is_fsdp2_model(self.model)
+        )
+        self.checkpoint_world_size = world_size
+        self.distribution_plan = plan
+        # Rank and plan say whose shard a file holds, not which run wrote it: a resume keeps the ID
+        # every rank restored alike, and a new search, or files saved without one, takes rank 0's.
+        if self.search_id is None:
+            self.search_id = (
+                broadcast_from("AutoQuantize search ID", lambda: uuid.uuid4().hex)
+                if is_distributed_run()
+                else uuid.uuid4().hex
+            )
 
         module_search_spaces = self._normalize_module_search_spaces(
             self.config["module_search_spaces"]
@@ -1621,40 +2276,112 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         )
         self._verify_constraint(search_recipes)
         self._cost_model = cost_model
-        self.insert_hparams_after_merge_rules(
-            self.model,
-            default_search_recipes,
-            self.config["disabled_layers"],
-            module_search_spaces,
-            fixed_recipe,
-        )
-
-        quant_recipe_hparams = [
-            hparam
-            for _, hparam in named_hparams(self.model, unique=True)
-            if isinstance(hparam, QuantRecipeHparam)
-        ]
-        resolved_search_setup_signature = self._resolved_search_setup_signature(
-            quant_recipe_hparams
-        )
-        restored_resolved_search_setup_signature = getattr(
-            self, "resolved_search_setup_signature", None
-        )
-        if has_restored_calibration_or_scores and restored_resolved_search_setup_signature is None:
-            raise ValueError(
-                "Checkpoint does not record its resolved search setup and cannot be safely "
-                "reused. Use a different checkpoint path."
+        restored_parallel_layout = getattr(self, "parallel_layout", None)
+        # A rank refusing its search groups alone, e.g. by a rule for a group only its pipeline
+        # stage holds, or refusing its own checkpoint, would leave the others in the next cost sum.
+        with fail_together("AutoQuantize search groups"):
+            self.insert_hparams_after_merge_rules(
+                self.model,
+                default_search_recipes,
+                self.config["disabled_layers"],
+                module_search_spaces,
+                fixed_recipe,
             )
-        if (
-            has_restored_calibration_or_scores
-            and restored_resolved_search_setup_signature != resolved_search_setup_signature
-        ):
-            raise ValueError(
-                "Checkpoint resolved search setup does not match the current runtime groups, "
-                "allowed choices, scoring boundaries, or cost weights. Use a different "
-                "checkpoint path."
+
+            quant_recipe_hparams = [
+                hparam
+                for _, hparam in named_hparams(self.model, unique=True)
+                if isinstance(hparam, QuantRecipeHparam)
+            ]
+            resolved_search_setup_signature = self._resolved_search_setup_signature(
+                quant_recipe_hparams
+            )
+            module_names = {id(module): name for name, module in self.model.named_modules()}
+            for refuse in (
+                _refuse_static_bias_on_several_ranks,
+                _refuse_token_shaped_expert_scales,
+            ):
+                refuse(self.model, quant_recipe_hparams, module_names, fixed_recipe)
+            parallel_layout = _parallel_layout(
+                quant_recipe_hparams, module_names, _fsdp2_sharded_alone(self.model)
+            )
+            restored_resolved_search_setup_signature = getattr(
+                self, "resolved_search_setup_signature", None
+            )
+            if (
+                has_restored_calibration_or_scores
+                and restored_resolved_search_setup_signature is None
+            ):
+                raise ValueError(
+                    "Checkpoint does not record its resolved search setup and cannot be safely "
+                    "reused. Use a different checkpoint path."
+                )
+            if (
+                has_restored_calibration_or_scores
+                and restored_resolved_search_setup_signature != resolved_search_setup_signature
+            ):
+                raise ValueError(
+                    "Checkpoint resolved search setup does not match the current runtime groups, "
+                    "allowed choices, scoring boundaries, or cost weights. Use a different "
+                    "checkpoint path."
+                )
+            # A file that records no layout, as those written before it was recorded, cannot show it
+            # holds this rank's calibration: under tensor or expert parallelism each rank calibrates
+            # its own shards, which another rank's file would restore unnoticed, also those of a
+            # weight the layout records a placement of where no parallel state names its groups.
+            if (
+                restored_parallel_layout is None
+                and self.quantizer_states
+                and any(
+                    weights or any(kind != "dp" and len(ranks) > 1 for kind, ranks in groups)
+                    for _, groups, *weights in parallel_layout
+                )
+            ):
+                raise ValueError(
+                    "The AutoQuantize checkpoint records no parallel layout, as files written "
+                    "before ModelOpt 0.50 do not, so this rank cannot verify it holds the "
+                    "calibration of its own tensor- or expert-parallel shards. Use a new "
+                    "checkpoint path, or re-solve its scores with get_auto_quantize_config()."
+                )
+            # This rank's own file against this rank's own groups and shards.
+            if has_restored_calibration_or_scores and restored_parallel_layout not in (
+                None,
+                parallel_layout,
+            ):
+                if [e[:2] for e in restored_parallel_layout] != [e[:2] for e in parallel_layout]:
+                    raise ValueError(
+                        "The AutoQuantize checkpoint was written for other parallel groups than "
+                        "this rank's. Resume with the same tensor-, expert- and data-parallel "
+                        "groups, or use a new checkpoint path."
+                    )
+                raise ValueError(
+                    "The AutoQuantize checkpoint records other weight shards than this rank's, or "
+                    "no layout of a DTensor weight's shards, as one written under a transformers "
+                    "release that loads the weights as plain shards does. Use a new checkpoint "
+                    "path, or re-solve its scores with get_auto_quantize_config()."
+                )
+        if is_distributed_run():
+            # A file that records no run (written before it was recorded) proves its calibration one
+            # run's only by matching its peers': data-parallel replicas calibrate alike, and the
+            # checks above refused such files under TP or EP.
+            legacy = restored_parallel_layout is None and bool(self.quantizer_states)
+
+            def refuse_unlike(calibrations: list) -> None:
+                if len(set(calibrations)) > 1:
+                    raise ValueError(
+                        "The ranks' AutoQuantize checkpoints record no run, as files written "
+                        "before ModelOpt 0.50 do not, and hold other calibrations: they come from "
+                        "different runs. Resume every rank from the same run's files, or use a new "
+                        "checkpoint path."
+                    )
+
+            all_reduce(
+                "AutoQuantize checkpoint calibrations",
+                lambda: _calibration_digest(self.quantizer_states) if legacy else None,
+                refuse_unlike,
             )
         self.resolved_search_setup_signature = resolved_search_setup_signature
+        self.parallel_layout = parallel_layout
         self._verify_resolved_constraint(quant_recipe_hparams)
 
         format_shard = self.config["format_shard"]
@@ -1682,12 +2409,17 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                     f"This shard's checkpoint was computed with {key}={getattr(self, key)}, not "
                     f"{self.config[key]}; resume it with the same counts or a new checkpoint."
                 )
-        other_shards_recipes = self._other_shards_recipes(quant_recipe_hparams, search_recipes)
-        calibration_recipes = [r for r in search_recipes if r not in other_shards_recipes]
+        # A weight or shard count one rank refuses alone would leave the others in the first
+        # calibration.
+        with fail_together("AutoQuantize source weights"):
+            # A pipeline stage searches its own layers, and can search fewer formats than a shard
+            # count its peers can split.
+            other_shards_recipes = self._other_shards_recipes(quant_recipe_hparams, search_recipes)
+            calibration_recipes = [r for r in search_recipes if r not in other_shards_recipes]
 
-        source_weights = self._snapshot_source_weights(quant_recipe_hparams, calibration_recipes)
-        # Free the weights conversion replaced before calibration and scoring.
-        self.restore_unconverted = None
+            source_weights = self._snapshot_source_weights(
+                quant_recipe_hparams, calibration_recipes
+            )
         QuantRecipe.disable_folding_pqs_to_weights()
 
         # Iterate over the search recipes and calibrate the quantizers for each recipe
@@ -1702,17 +2434,36 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
 
                 if recipe in self.quantizer_states:
                     saved = self.quantizer_states[recipe]
-                    # config is unused by restore_quantizer_state
-                    restore_quantizer_state(
-                        self.model, QuantizeConfig(), {"quantizer_state": saved["metadata"]}
-                    )
-                    set_quantizer_state_dict(self.model, saved["state_dict"])
+                    # Each rank restores its own file, which no other rank compares (e.g. its
+                    # experts'): one not fitting its quantizers fails every rank, not it alone.
+                    with fail_together("AutoQuantize restored calibration"):
+                        # config is unused by restore_quantizer_state
+                        restore_quantizer_state(
+                            self.model, QuantizeConfig(), {"quantizer_state": saved["metadata"]}
+                        )
+                        # A quantizer the file holds no tensors for would keep the empty buffers
+                        # restore_quantizer_state allocated it.
+                        if missing := sorted(
+                            name
+                            for name, tensors in get_quantizer_state_dict(self.model).items()
+                            if tensors and name not in saved["state_dict"]
+                        ):
+                            raise ValueError(
+                                f"The AutoQuantize checkpoint holds no tensors for {len(missing)} "
+                                f"quantizers of {recipe}, such as {missing[0]}. Use a new "
+                                "checkpoint path."
+                            )
+                        set_quantizer_state_dict(self.model, saved["state_dict"])
                     if _rewrites_weights(recipe):
                         self._replay_pinned_codes(quant_recipe_hparams)
                     if self.config["verbose"]:
                         print_rank_0(f"AutoQuantize: Restored calibration for {recipe}")
                     continue
 
+                # Free the weights conversion replaced before calibrating, as before scoring.
+                # Restoring a file's calibration, above, changes no weights, nor does replaying its
+                # codes: a refusal of a later payload still hands the unconverted model back.
+                self.restore_unconverted = None
                 # Lets reduce the number of calibration steps for AWQ since it takes longer
                 num_calib_steps = (
                     self.config["num_calib_steps"]
@@ -1760,6 +2511,7 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                 hparam.restore_active_quantizers()
         # Host memory the size of the rewritten weights; scoring does not read it.
         del source_weights
+        self.restore_unconverted = None
 
         if calibrated_new:
             self.save_search_checkpoint(verbose=self.config["verbose"])
@@ -1767,6 +2519,12 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         if self.candidate_stats:
             if self.config["verbose"]:
                 print_rank_0("AutoQuantize: Restored from checkpoint, skipping scoring")
+            # Solve with costs from the model, not the saved ones, which an older cost model may
+            # have computed. The resume does not save the checkpoint: it may be read-only, and its
+            # saved best recipe matches its saved costs (a method that saves after solving, such as
+            # aumann_shapley, then saves the repriced state with its new best recipe).
+            if self._refresh_candidate_costs() and self.config["verbose"]:
+                print_rank_0("AutoQuantize: Recomputed the checkpoint's candidate costs")
             return
 
         self.estimate_sensitivity_scores()
@@ -1780,15 +2538,6 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         effective_bits = (total_cost / total_weight_size) * 16
         print_rank_0(f"{prefix} effective bits: {effective_bits:.2f}")
         return effective_bits
-
-    @staticmethod
-    def _get_total_weight_size(modules):
-        return sum(
-            _get_module_weight_numel(module)
-            if _AutoQuantizeBaseSearcher._is_auto_quantize_module(module)
-            else 0
-            for module in modules
-        )
 
     @staticmethod
     def _get_total_weight_size_from_candidate_stats(candidate_stats):
@@ -1896,8 +2645,11 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                 )
             )
 
-        # Run the search with stats to get the best recipe and whether the constraints are satisfied
-        best_recipe_info, is_satisfied = self.run_search_with_stats(max_weight_size, verbose)
+        # Run the search with stats to get the best recipe and whether the constraints are
+        # satisfied. Every rank solves on its own, e.g. in the LP solver's subprocess: one failing
+        # alone would leave the others in the picks' sync below.
+        with fail_together("AutoQuantize solve"):
+            best_recipe_info, is_satisfied = self.run_search_with_stats(max_weight_size, verbose)
         self.best["is_satisfied"] = is_satisfied
 
         best_recipe = {}
@@ -1959,7 +2711,42 @@ _SHARD_INVARIANT_STATE = (
     "resolved_search_setup_signature",
     "num_calib_steps",
     "num_score_steps",
+    # Each rank's shards hold that rank's calibration, e.g. its own experts': merged per rank.
+    "checkpoint_rank",
+    "checkpoint_world_size",
+    "distribution_plan",
+    "parallel_layout",
 )
+
+
+def _saved_signature(fmt, hparam) -> str:
+    """A saved candidate format's config identity; a format saved as its label is looked up by it."""
+    signature = getattr(fmt, "checkpoint_signature", None)
+    if signature is not None:
+        return signature
+    for recipe in hparam.solver_choices:
+        if str(recipe) == str(fmt):
+            return recipe.checkpoint_signature
+    raise ValueError(f"Saved candidate format {fmt} is not searched; start a new checkpoint.")
+
+
+def _warn_on_unsized_costs(search_state: dict) -> None:
+    """Warn when a search state predates recorded weight sizes, whose costs may count experts short.
+
+    Only a search on the model can recompute costs: resuming ``auto_quantize`` with the checkpoint
+    solves with recomputed costs, and a new search records the sizes.
+    """
+    if any("weight_size" not in stats for stats in search_state["candidate_stats"].values()):
+        warnings.warn(
+            "This AutoQuantize search state was saved before weight sizes were recorded; its costs "
+            "may count non-gated fused experts at half size. Resume auto_quantize on the model "
+            "with this checkpoint to solve with recomputed costs, or rerun the search with a new "
+            "checkpoint to re-solve it without the model.",
+            stacklevel=3,
+        )
+
+
+_COST_KEYS = ("costs", "uncompressed_cost", "weight_size")
 
 
 def merge_auto_quantize_shards(shard_states: Sequence[dict]) -> dict:
@@ -1993,6 +2780,8 @@ def merge_auto_quantize_shards(shard_states: Sequence[dict]) -> dict:
             target = merged["candidate_stats"][name]
             if [str(f) for f in stats["formats"]] != [str(f) for f in target["formats"]]:
                 raise ValueError(f"Format shards list different formats for {name}.")
+            if any(stats.get(key) != target.get(key) for key in _COST_KEYS):
+                raise ValueError(f"Format shards hold different costs for {name}.")
             for i, score in enumerate(stats["raw_scores"]):
                 current = target["raw_scores"][i]
                 if score is None or current == score:
@@ -2006,6 +2795,17 @@ def merge_auto_quantize_shards(shard_states: Sequence[dict]) -> dict:
         if any(score is None for score in stats["raw_scores"]):
             raise ValueError(f"No format shard scored every format of {name}.")
         stats["scores"] = _monotone_scores(stats["raw_scores"])
+    # Every shard's run, in shard order: ranks resuming merged files compare it (resume_point), as
+    # equal scores need not mean one run's calibrations. Shards written before runs were recorded
+    # record none of their provenance, and neither does their merge.
+    for index, state in enumerate(shards):
+        if missing := _missing_provenance(state):
+            raise ValueError(
+                f"Format shard {index} records only part of its provenance, not "
+                f"{', '.join(missing)}; rerun it."
+            )
+    runs = [state.get("search_id") for state in shards]
+    merged["search_id"] = None if None in runs else ",".join(map(str, runs))
     merged["format_shard"] = None
     merged["best"] = {"recipe": {}, "constraints": {}, "score": float("inf"), "is_satisfied": False}
     return merged
@@ -2152,20 +2952,43 @@ class _AutoQuantizeCandidateReplayScoringSession(_AutoQuantizeBackwardScoringSes
                     output_diffs[hparam] = recipe_diffs
         return output_diffs
 
+    # A rank's non-finite output gradients, raised on every rank by the next step's batch check
+    # where the ranks step together (_batches), else once all have scored (__exit__).
+    _nonfinite_gradients: str | None = None
+
+    def raise_nonfinite(self) -> None:
+        """Raise this rank's non-finite output gradients, if it met any."""
+        if self._nonfinite_gradients:
+            raise RuntimeError(self._nonfinite_gradients)
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        """Restore the model, then raise a rank's non-finite gradients on every rank."""
+        super().__exit__(exc_type, exc_value, traceback)
+        # Only once every rank scored: after a failure, peers may still be in the scoring.
+        if exc_type is None:
+            with fail_together("AutoQuantize finite gradients"):
+                self.raise_nonfinite()
+
     def _accumulate_candidate_scores(self, module, output_diffs, grad_output) -> None:
         """Apply the method's score functional to replayed output differences."""
-        if grad_output is None:
+        if grad_output is None or self._nonfinite_gradients is not None:
             return
         if not torch.isfinite(grad_output).all():
             module_name = next(
                 name for name, child in self.model.named_modules() if child is module
             )
-            raise RuntimeError(
+            message = (
                 f"AutoQuantize: Non-finite output gradients in module '{module_name or '<root>'}'. "
                 "Cannot compute reliable sensitivity scores. Check the model, data, and loss. "
                 "cuDNN SDPA backward on fully masked attention rows is one possible cause; "
                 "try torch.backends.cuda.enable_cudnn_sdp(False) before rerunning auto_quantize."
             )
+            # On several ranks, raised on every rank together (raise_nonfinite): raised here, in
+            # this rank's backward, it would leave the others in their collectives.
+            if is_distributed_run():
+                self._nonfinite_gradients = message
+                return
+            raise RuntimeError(message)
         with torch.no_grad():
             for hparam, recipe_diffs in output_diffs.items():
                 for recipe, output_diff in recipe_diffs.items():
@@ -2376,6 +3199,7 @@ class AutoQuantizeGradientSearcher(_AutoQuantizeBackwardScoringSearcher):
                 score_step,
                 num_iters=self.config["num_score_steps"],
                 desc="Estimating auto_quantize scores",
+                check_step=scoring_session.raise_nonfinite,
             )
 
             if torch.cuda.is_available():
@@ -2531,10 +3355,8 @@ class AutoQuantizeKLDivSearcher(_AutoQuantizeBaseSearcher):
 
         self.model.eval()
         num_iters = self.config["num_score_steps"]
-        for _, data in tqdm(
-            zip(range(num_iters), self.config["data_loader"]),
-            desc="Estimating KLDivergence loss",
-            total=num_iters,
+        for data in tqdm(
+            self._batches(num_iters), desc="Estimating KLDivergence loss", total=num_iters
         ):
             set_to_unquantized()
             logits_unquant = self.config["forward_step"](self.model, data)
@@ -2804,6 +3626,7 @@ def get_auto_quantize_config(search_state, constraints=None, verbose=False, algo
 def _resolve_best_recipe(search_state, constraints, verbose=False):
     effective_bits = constraints["effective_bits"]
     compression = effective_bits / 16.0
+    _warn_on_unsized_costs(search_state)
     candidate_stats = search_state["candidate_stats"]
     total_weight_size = search_state.get("cost_denominator") or sum(
         s.get("uncompressed_cost", max(s["costs"])) for s in candidate_stats.values()

@@ -76,11 +76,17 @@ __all__ = [
 
 
 QuantBackendEntrypoint = Callable[[torch.Tensor, "TensorQuantizer"], torch.Tensor]
+QuantBackendExportConverter = Callable[[nn.Module], None]
 
 _QUANT_FUNCTIONAL_BACKENDS: dict[str, QuantBackendEntrypoint] = {}
+_QUANT_BACKEND_EXPORT_CONVERTERS: dict[str, QuantBackendExportConverter] = {}
 
 
-def register_quant_backend(name: str, entrypoint: QuantBackendEntrypoint) -> None:
+def register_quant_backend(
+    name: str,
+    entrypoint: QuantBackendEntrypoint,
+    export_converter: QuantBackendExportConverter | None = None,
+) -> None:
     """Register a custom quantization backend.
 
     Args:
@@ -90,14 +96,38 @@ def register_quant_backend(name: str, entrypoint: QuantBackendEntrypoint) -> Non
             See :class:`modelopt.torch.quantization.config.QuantizerAttributeConfig`
             for details on choosing from the registered backends via the ``backend`` and
             ``backend_extra_args`` fields.
+        export_converter: Optional. A callable that takes a model and, in place, converts every
+            enabled quantizer of this backend into a built-in one that the export writes (such as
+            a static NVFP4 weight quantizer holding the backend's scales) or disables it, since the
+            export does not know the backend's format. The Hugging Face checkpoint exports of a
+            transformers model call it as they prepare a model with an enabled quantizer of this
+            backend, before they build the quantization config and pack the weights:
+            ``export_hf_checkpoint``, ``examples/llm_qat/export.py`` and
+            ``export_speculative_decoding``, which exports the whole model before it keeps the
+            draft model's weights. A sharded (FSDP2 or expert-parallel), offloaded or layerwise
+            export refuses such a model instead, before any converter runs, and the export raises
+            if an enabled quantizer of a backend with a converter is left after the converters
+            run. Like the rest of the export, the converter changes the model in place, and it
+            returns nothing, since the caller of the export keeps the same model. The
+            converted quantizers are then exported as any built-in ones: for example, NVFP4 layers
+            that take the same input, such as q/k/v or gate/up, get the largest of their global
+            scales so that serving can fuse them, and the block scales of the others are
+            requantized to it, so a converter that needs exact scales should give those layers
+            one global amax.
     """
     if not isinstance(name, str) or not name:
         raise ValueError("Backend name must be a non-empty string.")
     if not callable(entrypoint):
         raise TypeError("Entrypoint must be callable.")
+    if export_converter is not None and not callable(export_converter):
+        raise TypeError("Export converter must be callable.")
     if name in _QUANT_FUNCTIONAL_BACKENDS:
         warnings.warn(f"Overwriting existing backend: {name}")
     _QUANT_FUNCTIONAL_BACKENDS[name] = entrypoint
+    if export_converter is None:
+        _QUANT_BACKEND_EXPORT_CONVERTERS.pop(name, None)
+    else:
+        _QUANT_BACKEND_EXPORT_CONVERTERS[name] = export_converter
 
 
 def unregister_quant_backend(name: str) -> None:
@@ -109,6 +139,7 @@ def unregister_quant_backend(name: str) -> None:
     if not isinstance(name, str) or not name:
         raise ValueError("Backend name must be a non-empty string.")
     _QUANT_FUNCTIONAL_BACKENDS.pop(name, None)
+    _QUANT_BACKEND_EXPORT_CONVERTERS.pop(name, None)
 
 
 def is_registered_quant_backend(name: str) -> bool:

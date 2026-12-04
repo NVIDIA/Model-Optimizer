@@ -91,6 +91,7 @@ from modelopt.torch.quantization.algorithms import (
 )
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
 from modelopt.torch.quantization.nn import SequentialQuantizer, TensorQuantizer
+from modelopt.torch.quantization.nn.modules.tensor_quantizer import _QUANT_BACKEND_EXPORT_CONVERTERS
 from modelopt.torch.quantization.qtensor import MXFP8QTensor, NVFP4QTensor
 from modelopt.torch.quantization.qtensor.base_qtensor import QTensorWrapper
 from modelopt.torch.quantization.qtensor.nvfp4_tensor import (
@@ -110,6 +111,7 @@ from modelopt.torch.utils.distributed import (
     broadcast_from,
     distribution_plan,
     is_fsdp2_model,
+    recorded_distribution_plan,
 )
 from modelopt.torch.utils.fsdp2_utils import fsdp2_root_unsharded
 from modelopt.torch.utils.perf import maybe_clear_cuda_cache
@@ -1037,12 +1039,80 @@ def _process_quantized_modules(
             _dispatch_export_handler(name, sub_module, ctx)
 
 
+def _backends_to_convert(model: nn.Module) -> set[str]:
+    """The backends with an export converter that an enabled quantizer of ``model`` uses."""
+    return {
+        module.backend
+        for module in model.modules()
+        if isinstance(module, TensorQuantizer)
+        and module.is_enabled
+        and getattr(module, "backend", None) in _QUANT_BACKEND_EXPORT_CONVERTERS
+    }
+
+
+def _convert_custom_backends(model: nn.Module) -> None:
+    """Run the export converter of each custom backend that the quantizers of ``model`` use.
+
+    See ``export_converter`` of :func:`~modelopt.torch.quantization.nn.register_quant_backend`.
+    Each converter runs once, and only while an enabled quantizer still uses its backend, so a
+    converter that also converts another backend's quantizers leaves nothing for that backend's
+    converter.
+
+    A sharded or offloaded model is refused before any converter runs. Under FSDP2 every rank
+    holds the same quantizers, so every rank refuses; the expert-parallel export runs this inside
+    :func:`_process_together`, which raises on every rank if any rank fails.
+    """
+    if not _QUANT_BACKEND_EXPORT_CONVERTERS or not (backends := _backends_to_convert(model)):
+        return
+    if any(_hf_shard_flags(model)) or has_accelerate_offload(model):
+        raise NotImplementedError(
+            f"The quantizers of the backends {sorted(backends)} need their export converters, "
+            "which the export does not run on a sharded (FSDP2 or expert-parallel) or offloaded "
+            "model. Export the model from a single process, without offload."
+        )
+    converted: set[str] = set()
+    while pending := sorted(_backends_to_convert(model) - converted):
+        converted.add(pending[0])
+        _QUANT_BACKEND_EXPORT_CONVERTERS[pending[0]](model)
+    if left := _backends_to_convert(model):
+        raise RuntimeError(
+            f"Enabled quantizers of the backends {sorted(left)} are left after their export "
+            "converters ran. A converter must convert or disable every enabled quantizer of its "
+            "backend."
+        )
+
+
+def _check_export_offload(model, *, whole_state=False):
+    """Agree before dispatching an FSDP2 export, and keep whole-state export off offloaded models."""
+    plan = recorded_distribution_plan(model) if isinstance(model, nn.Module) else None
+    if bool(plan is not None and plan.is_fsdp_dense) or (
+        isinstance(model, nn.Module) and is_fsdp2_model(model)
+    ):
+        if all_reduce(
+            "accelerate offload",
+            lambda: has_accelerate_offload(model, include_suspended=True),
+            any,
+        ):
+            raise NotImplementedError(
+                "Reload the FSDP2 model without Accelerate CPU/disk offload before export. "
+                "Closing a weight-access window leaves the offload hooks installed."
+            )
+    elif whole_state and has_accelerate_offload(model):
+        raise NotImplementedError(
+            "_export_transformers_checkpoint does not support disk/CPU-offloaded models. "
+            "Use export_hf_checkpoint() which dispatches to _export_transformers_checkpoint_streaming."
+        )
+
+
 def _prepare_model_for_export(model, dtype, is_modelopt_qlora):
     """Run the shared export setup. Packing the weights is a separate step.
 
     Both export paths call this so they cannot drift. Returns the dtype, the tied-weight map and
     the quant config.
     """
+    _check_export_offload(model, whole_state=True)
+
+    _convert_custom_backends(model)
     dtype = _resolve_export_dtype(model, dtype)
     # One tied-weight map for the whole export (amax sync + final dedup in postprocess_state_dict).
     # Sourced from HF's name-based all_tied_weights_keys, so it is correct even under FSDP/offload.
@@ -1052,14 +1122,6 @@ def _prepare_model_for_export(model, dtype, is_modelopt_qlora):
     # Resmooth and requantize fused layers
     # TODO: Handle mixed precision
     requantize_resmooth_fused_llm_layers(model)
-
-    # Offloaded models need their weights materialized layer-by-layer, which this
-    # whole-state-dict path cannot do; export_hf_checkpoint() streams them instead.
-    if has_accelerate_offload(model):
-        raise NotImplementedError(
-            "_export_transformers_checkpoint does not support disk/CPU-offloaded models. "
-            "Use export_hf_checkpoint() which dispatches to _export_transformers_checkpoint_streaming."
-        )
 
     # Remove all hooks from the model
     try:
@@ -1180,7 +1242,10 @@ def _export_transformers_checkpoint(
         quant_config: config information to export hf_quant_cfg.json
 
     Raises:
-        NotImplementedError: if the model has accelerate offload hooks.
+        NotImplementedError: if the model has accelerate offload hooks, or is sharded or offloaded
+            and an enabled quantizer uses a custom backend with an export converter.
+        RuntimeError: if an enabled quantizer of a backend with an export converter is left after
+            the converters run.
     """
     dtype, tied_map, quant_config = _prepare_model_for_export(model, dtype, is_modelopt_qlora)
 
@@ -1779,13 +1844,17 @@ def _write_hf_export_config(
     original_config = f"{export_dir}/config.json"
     with open(original_config) as file:
         config_data = json.load(file)
+    # Read only when a restore can use it: transformers' layer-type remap, or a remote
+    # ``AutoConfig`` that may read the source's field names.
+    auto_map = config_data.get("auto_map")
+    has_auto_config = isinstance(auto_map, dict) and "AutoConfig" in auto_map
+    needs_source = has_auto_config or remap_legacy_layer_types is not None
+    source_config = _source_config_json(model) if needs_source else None
     if remap_legacy_layer_types is not None:
         # Before the sanitize step: it trims trailing MTP entries from layer_types, and the
         # restore only matches a list that is still exactly the remap of the source's.
-        _restore_source_layer_types(
-            config_data, _source_config_json(model), getattr(model, "config", None)
-        )
-    sanitize_hf_config_for_deployment(config_data, model)
+        _restore_source_layer_types(config_data, source_config, getattr(model, "config", None))
+    sanitize_hf_config_for_deployment(config_data, model, source_config)
     if quantization_config is not None:
         config_data["quantization_config"] = quantization_config
     if export_sparse_attention_config is not None:
@@ -2106,11 +2175,7 @@ def _source_distributed_config_attrs(model: nn.Module):
     that cannot be read counts as having none. The run's values come back on exit, since the
     sharded model still reads them (transformers' ``tp_plan`` checks ``distributed_config``).
     """
-    source: Any = {}
-    ckpt = _source_checkpoint(model)
-    if ckpt and Path(ckpt, "config.json").is_file():
-        with contextlib.suppress(OSError, ValueError):
-            source = json.loads(Path(ckpt, "config.json").read_text())
+    source = _source_config_json(model)
 
     _missing = object()
     saved: list[tuple[Any, str, Any]] = []
@@ -2241,6 +2306,7 @@ def export_hf_checkpoint(
             )
         # Each rank holds only its own experts' quantizers, so they are agreed on before any folds.
         _agree_on_fused_expert_quantization(model)
+    _check_export_offload(model)
     # Either form of sharding, including the hybrid where both hold: a model can be FSDP2-dense AND
     # expert-parallel, so these are tracked separately rather than as an either/or.
     _sharded_export = _ep_sharded or _fsdp2_sharded

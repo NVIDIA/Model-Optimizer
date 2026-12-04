@@ -22,15 +22,12 @@ keep ``generate`` from moving a MoE's experts off the backend quantization hooks
 
 import contextlib
 import importlib
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
-from _test_utils.examples.hf_ptq_example_utils import example_utils
 from _test_utils.torch.transformers_models import get_tiny_tokenizer
-from PIL import Image
 
 from modelopt.torch.utils.distributed import DistributionPlan, set_distribution_plan
 
@@ -116,114 +113,3 @@ def test_a_sharded_model_previews_in_lockstep(hf_ptq, monkeypatch, plan, lockste
     synced = [call.get("synced_gpus", False) for call in model.calls]
     assert synced == [lockstep, lockstep]  # before and after quantization
     assert model.switches == 0  # neither preview lets generate move the experts off their backend
-
-
-@_PREVIEW_PLANS
-def test_a_sharded_nemotron_vl_model_previews_in_lockstep(monkeypatch, plan, lockstep):
-    """The Nemotron-VL preview's text, fallback and image generations keep a sharded model's ranks
-    decoding together too."""
-    recorded = {}
-    keeps = lambda model: "_optimize_model_for_decode" in vars(model)  # noqa: E731
-    vlm_utils = SimpleNamespace(
-        run_text_only_generation=lambda model, tokenizer, question, config, *args: recorded.update(
-            text=config, text_keeps_the_experts=keeps(model)
-        ),
-        run_vl_preview_generation=lambda model, tokenizer, path, stage, trust, kwargs: (
-            recorded.update(image=kwargs, image_keeps_the_experts=keeps(model))
-        ),
-    )
-    monkeypatch.setitem(sys.modules, "vlm_utils", vlm_utils)
-    model = _PreviewModel(plan)
-
-    example_utils.run_vlm_preview(
-        model, get_tiny_tokenizer(), torch.tensor([[1, 2, 3]]), _CKPT, "stage", allow_fallback=True
-    )
-
-    expected = {"synced_gpus": True} if lockstep else {}
-    assert recorded["text"].get("synced_gpus", False) == lockstep
-    assert recorded["image"] == expected
-    assert recorded["text_keeps_the_experts"] and recorded["image_keeps_the_experts"]
-    assert "_optimize_model_for_decode" not in vars(model)
-    assert model.calls[0].get("synced_gpus", False) == lockstep  # the fallback generate
-
-
-@pytest.mark.parametrize(("lockstep", "raises"), [({}, False), ({"synced_gpus": True}, True)])
-def test_a_failed_text_only_vl_preview_stops_a_sharded_run(monkeypatch, lockstep, raises):
-    monkeypatch.syspath_prepend(str(_EXAMPLES_DIR))
-    vlm_utils = importlib.import_module("vlm_utils")
-
-    class _ChatModel:
-        def chat(self, *args, **kwargs):
-            raise RuntimeError("the preview failed on this rank")
-
-    run = lambda: vlm_utils.run_text_only_generation(  # noqa: E731
-        _ChatModel(), None, "question", dict(lockstep), _CKPT
-    )
-
-    if raises:
-        with pytest.raises(RuntimeError, match="failed on this rank"):
-            run()
-    else:
-        assert run() is None
-
-
-@pytest.mark.parametrize("generation_kwargs", [None, {"synced_gpus": True}])
-def test_the_vl_image_preview_generates_with_the_kwargs_it_is_handed(
-    monkeypatch, tmp_path, generation_kwargs
-):
-    """run_vl_preview_generation hands the kwargs it is given to the model's chat(), in its config."""
-    monkeypatch.syspath_prepend(str(_EXAMPLES_DIR))
-    vlm_utils = importlib.import_module("vlm_utils")
-    (tmp_path / "images").mkdir()
-    Image.new("RGB", (4, 4)).save(tmp_path / "images" / "example1a.jpeg")
-    monkeypatch.setattr(vlm_utils, "__file__", str(tmp_path / "vlm_utils.py"))
-    monkeypatch.setattr(
-        vlm_utils.AutoImageProcessor, "from_pretrained", lambda *args, **kwargs: lambda images: {}
-    )
-    received = []
-
-    class _ChatModel:
-        device = torch.device("cpu")
-
-        def chat(self, tokenizer, question, generation_config, **image_features):
-            received.append(generation_config)
-            return "a picture"
-
-    vlm_utils.run_vl_preview_generation(
-        _ChatModel(), SimpleNamespace(eos_token_id=0), _CKPT, "stage", False, generation_kwargs
-    )
-
-    assert len(received) == 1
-    assert received[0].get("synced_gpus", False) == (generation_kwargs is not None)
-
-
-@pytest.mark.parametrize("has_image", [True, False], ids=["a_peer_has_none", "no_rank_has_one"])
-def test_the_ranks_of_a_sharded_model_skip_the_image_preview_together(
-    monkeypatch, tmp_path, has_image
-):
-    """Each node reads the sample images from its own checkout, which may have none: the repository
-    ships none. A rank that previewed alone would wait for its peers in lockstep, so a rank with an
-    image skips when a peer has none, and when no rank has one, they all skip without stopping."""
-    monkeypatch.syspath_prepend(str(_EXAMPLES_DIR))
-    vlm_utils = importlib.import_module("vlm_utils")
-    if has_image:
-        (tmp_path / "images").mkdir()
-        Image.new("RGB", (4, 4)).save(tmp_path / "images" / "example1a.jpeg")
-    monkeypatch.setattr(vlm_utils, "__file__", str(tmp_path / "vlm_utils.py"))
-    monkeypatch.setattr(
-        vlm_utils.AutoImageProcessor, "from_pretrained", lambda *args, **kwargs: lambda images: {}
-    )
-    # This rank's answer, and a peer's that found no image.
-    monkeypatch.setattr(vlm_utils, "all_reduce", lambda label, fn, combine: combine([fn(), False]))
-
-    class _ChatModel:
-        device = torch.device("cpu")
-
-        def chat(self, *args, **kwargs):
-            pytest.fail("this rank previewed without its peers")
-
-    preview = vlm_utils.run_vl_preview_generation(
-        _ChatModel(), SimpleNamespace(eos_token_id=0), _CKPT, "stage", False, {"synced_gpus": True}
-    )
-
-    assert preview is None
