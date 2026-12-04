@@ -19,6 +19,8 @@ from typing import Any
 
 import torch
 
+from modelopt.torch.opt.dynamic import DynamicModule
+
 from ..nn import QuantModuleRegistry
 
 __all__ = []
@@ -26,10 +28,16 @@ __all__ = []
 
 def _validate_router_weighting(model: torch.nn.Module, enabled: bool) -> None:
     for module in model.modules():
+        # Registry lookup must not build another wrapper around an already converted class.
+        module_cls = (
+            module.get_original_cls_by_level(0)
+            if isinstance(module, DynamicModule)
+            else type(module)
+        )
         quant_cls = (
             type(module)
             if isinstance(module, _PostFC2RouterWeightingMixin)
-            else QuantModuleRegistry.get(type(module))
+            else QuantModuleRegistry.get(module_cls)
         )
         if (
             quant_cls is not None

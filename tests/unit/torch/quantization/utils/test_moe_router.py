@@ -54,6 +54,20 @@ class _QuantExpert(_PostFC2RouterWeightingMixin, DynamicModule):
         pass
 
 
+class _MLP(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = nn.Linear(3, 3)
+
+    def forward(self, x):
+        return self.linear(x)
+
+
+class _QuantMLP(DynamicModule):
+    def _setup(self):
+        pass
+
+
 class _ExpertModel(nn.Module):
     def __init__(self):
         super().__init__()
@@ -66,7 +80,9 @@ class _ExpertModel(nn.Module):
 @pytest.fixture(autouse=True)
 def register_expert():
     QuantModuleRegistry.register({_Expert: "test_post_fc2_expert"})(_QuantExpert)
+    QuantModuleRegistry.register({_MLP: "test_post_fc2_mlp"})(_QuantMLP)
     yield
+    QuantModuleRegistry.unregister(_MLP)
     QuantModuleRegistry.unregister(_Expert)
 
 
@@ -159,11 +175,12 @@ def test_post_fc2_rejects_zero_copy_buffers():
 @pytest.mark.parametrize("requested", [None, False, True])
 @pytest.mark.parametrize("config_class", [dict, mtq.QuantizeConfig])
 def test_restored_model_recalibration(tmp_path, enabled, requested, config_class):
-    model = nn.Sequential(_Expert())
+    # The ordinary MLP inherits its native forward after conversion, as Megatron MLPs do.
+    model = nn.Sequential(_Expert(), _MLP())
     mtq.quantize(model, _config(enabled), lambda m: m[0](*_inputs()))
     checkpoint = tmp_path / "ptq.pth"
     mto.save(model, checkpoint)
-    restored = mto.restore(nn.Sequential(_Expert()), checkpoint)
+    restored = mto.restore(nn.Sequential(_Expert(), _MLP()), checkpoint)
     config = _config(requested)
     if requested is None:
         del config["moe_router_weight_after_fc2"]
@@ -188,7 +205,7 @@ def test_restored_model_recalibration(tmp_path, enabled, requested, config_class
         )
     assert restored[0]._modelopt_router_weight_after_fc2 == enabled
     mto.save(restored, checkpoint)
-    resumed = mto.restore(nn.Sequential(_Expert()), checkpoint)
+    resumed = mto.restore(nn.Sequential(_Expert(), _MLP()), checkpoint)
     assert resumed[0]._modelopt_router_weight_after_fc2 == enabled
 
 
