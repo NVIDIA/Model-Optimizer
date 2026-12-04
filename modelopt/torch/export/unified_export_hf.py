@@ -111,6 +111,7 @@ from modelopt.torch.utils.distributed import (
     broadcast_from,
     distribution_plan,
     is_fsdp2_model,
+    recorded_distribution_plan,
 )
 from modelopt.torch.utils.fsdp2_utils import fsdp2_root_unsharded
 from modelopt.torch.utils.perf import maybe_clear_cuda_cache
@@ -1081,12 +1082,36 @@ def _convert_custom_backends(model: nn.Module) -> None:
         )
 
 
+def _check_export_offload(model, *, whole_state=False):
+    """Agree before dispatching an FSDP2 export, and keep whole-state export off offloaded models."""
+    plan = recorded_distribution_plan(model) if isinstance(model, nn.Module) else None
+    if bool(plan is not None and plan.is_fsdp_dense) or (
+        isinstance(model, nn.Module) and is_fsdp2_model(model)
+    ):
+        if all_reduce(
+            "accelerate offload",
+            lambda: has_accelerate_offload(model, include_suspended=True),
+            any,
+        ):
+            raise NotImplementedError(
+                "Reload the FSDP2 model without Accelerate CPU/disk offload before export. "
+                "Closing a weight-access window leaves the offload hooks installed."
+            )
+    elif whole_state and has_accelerate_offload(model):
+        raise NotImplementedError(
+            "_export_transformers_checkpoint does not support disk/CPU-offloaded models. "
+            "Use export_hf_checkpoint() which dispatches to _export_transformers_checkpoint_streaming."
+        )
+
+
 def _prepare_model_for_export(model, dtype, is_modelopt_qlora):
     """Run the shared export setup. Packing the weights is a separate step.
 
     Both export paths call this so they cannot drift. Returns the dtype, the tied-weight map and
     the quant config.
     """
+    _check_export_offload(model, whole_state=True)
+
     _convert_custom_backends(model)
     dtype = _resolve_export_dtype(model, dtype)
     # One tied-weight map for the whole export (amax sync + final dedup in postprocess_state_dict).
@@ -1097,14 +1122,6 @@ def _prepare_model_for_export(model, dtype, is_modelopt_qlora):
     # Resmooth and requantize fused layers
     # TODO: Handle mixed precision
     requantize_resmooth_fused_llm_layers(model)
-
-    # Offloaded models need their weights materialized layer-by-layer, which this
-    # whole-state-dict path cannot do; export_hf_checkpoint() streams them instead.
-    if has_accelerate_offload(model):
-        raise NotImplementedError(
-            "_export_transformers_checkpoint does not support disk/CPU-offloaded models. "
-            "Use export_hf_checkpoint() which dispatches to _export_transformers_checkpoint_streaming."
-        )
 
     # Remove all hooks from the model
     try:
@@ -2289,6 +2306,7 @@ def export_hf_checkpoint(
             )
         # Each rank holds only its own experts' quantizers, so they are agreed on before any folds.
         _agree_on_fused_expert_quantization(model)
+    _check_export_offload(model)
     # Either form of sharding, including the hybrid where both hold: a model can be FSDP2-dense AND
     # expert-parallel, so these are tracked separately rather than as an either/or.
     _sharded_export = _ep_sharded or _fsdp2_sharded

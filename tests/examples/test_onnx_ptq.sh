@@ -75,14 +75,10 @@ batch_size=1
 # Define quantization modes and base modes
 base_modes=("fp16")
 if [ $cuda_capability -ge 89 ]; then
-    quant_modes=("fp8" "int8")
+    quant_modes=("fp8" "int8" "int8_iq")
 else
     echo "CUDA capability is less than 89, skipping fp8 mode!"
-    quant_modes=("int8")
-fi
-trt_major=$(python -c 'import tensorrt; from modelopt.onnx.quantization.ort_utils import _get_trtexec_version; print((_get_trtexec_version() or tensorrt.__version__).split(".")[0])')
-if [ "$trt_major" -lt 11 ]; then
-    quant_modes+=("int8_iq")
+    quant_modes=("int8" "int8_iq")
 fi
 all_modes=("${base_modes[@]}" "${quant_modes[@]}")
 
@@ -167,6 +163,7 @@ done
 
 # Evaluate the quantized models for each mode
 if [ "$eval_mode" = true ]; then
+    is_trt11=$(python -c 'from modelopt.torch._deploy._runtime.tensorrt.engine_builder import _is_trt11; print(int(_is_trt11()))')
     for model_path in "${model_paths[@]}"; do
         model_name=$(basename "$model_path" .onnx)
         model_dir=build/$model_name
@@ -178,6 +175,10 @@ if [ "$eval_mode" = true ]; then
                 engine_path=$model_dir/fp16/model.engine
                 precision="fp16"
             elif [ "$quant_mode" == "int8_iq" ]; then
+                if [ "$is_trt11" -eq 1 ]; then
+                    echo "Skipping legacy int8_iq (best) mode on TensorRT >= 11!"
+                    continue
+                fi
                 eval_model_path=$model_dir/fp16/model.onnx
                 engine_path=$model_dir/int8_iq/model.engine
                 precision="best"

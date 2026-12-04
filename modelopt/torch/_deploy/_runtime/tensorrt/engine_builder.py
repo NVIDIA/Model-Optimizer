@@ -15,7 +15,9 @@
 
 import functools
 import logging
+import re
 import shutil
+import subprocess  # nosec B404
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
@@ -24,8 +26,7 @@ import onnx
 import tensorrt as trt
 
 from modelopt.onnx.autocast.convert import convert_to_f16
-from modelopt.onnx.quantization.ort_utils import _get_trtexec_version
-from modelopt.onnx.utils import check_model_uses_external_data, save_onnx
+from modelopt.onnx.utils import check_model_uses_external_data, name_onnx_nodes, save_onnx
 
 from ..._runtime.common import read_bytes, timeit, write_bytes, write_string
 from ..._runtime.tensorrt.layerwise_profiling import process_layerwise_result
@@ -68,8 +69,6 @@ def _run_trtexec_with_logging(args: list[str], cwd: Path | None = None) -> tuple
         subprocess.TimeoutExpired: If trtexec does not finish within 60 minutes.
             The captured output is logged before re-raising.
     """
-    import subprocess  # nosec
-
     cmd = ["trtexec", *args]
     logging.info(" ".join(cmd))
     try:
@@ -154,25 +153,82 @@ def _default_artifact_dir() -> Path:
     return Path(mkdtemp(prefix="modelopt_trt_"))
 
 
-@functools.cache
-def _trtexec_major_version() -> int | None:
-    version_str = _get_trtexec_version()
-    return int(version_str.split(".", maxsplit=1)[0]) if version_str else None
+_TRTEXEC_VERSION_PATTERNS = (
+    re.compile(r"TensorRT(?:\s+version)?\s*[:=]\s*(\d+)\.", re.IGNORECASE),
+    re.compile(r"\[TensorRT v(\d{2})\d{4,6}\]"),
+)
+_STANDARD_ONNX_DOMAINS = ("", "ai.onnx", "ai.onnx.ml")
 
 
-def _resolve_trt11_mode(plugin_config: dict | None = None) -> bool:
-    py_major = int(trt.__version__.split(".", maxsplit=1)[0])
-    cli_major = _trtexec_major_version()
-    has_plugins = bool(
-        plugin_config
-        and (plugin_config.get("staticPlugins") or plugin_config.get("dynamicPlugins"))
-    )
-    if has_plugins and cli_major is not None and cli_major != py_major:
-        raise ValueError(
-            f"Mismatched TensorRT major versions for plugin build: Python tensorrt is "
-            f"{py_major}.x ({trt.__version__}) while 'trtexec' in PATH is {cli_major}.x."
+def _get_trtexec_major_version(trtexec_path: str | None) -> int | None:
+    """Return the TensorRT major version reported by ``trtexec_path``, or ``None``."""
+    if not trtexec_path:
+        return None
+    try:
+        result = subprocess.run(  # nosec B603 - resolved trtexec path with fixed flag
+            [trtexec_path, "--help"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=5,
         )
-    return (cli_major if cli_major is not None else py_major) >= 11
+    except (OSError, subprocess.SubprocessError):
+        return None
+    banner = result.stdout or ""
+    for pattern in _TRTEXEC_VERSION_PATTERNS:
+        if match := pattern.search(banner):
+            return int(match.group(1))
+    return None
+
+
+def _is_trt11() -> bool:
+    """Return True when the active TensorRT CLI (or Python binding fallback) is >= 11."""
+    cli_major = _get_trtexec_major_version(shutil.which("trtexec"))
+    if cli_major is not None:
+        return cli_major >= 11
+    return int(trt.__version__.split(".", maxsplit=1)[0]) >= 11
+
+
+def _convert_onnx_precision_for_trt11(onnx_path: Path, low_precision_type: str) -> None:
+    """Encode FP16/BF16 precision in a standard ONNX graph for TensorRT 11."""
+    model = onnx.load(str(onnx_path), load_external_data=False)
+    if any(node.domain not in _STANDARD_ONNX_DOMAINS for node in model.graph.node):
+        raise ValueError(
+            "TensorRT 11 FP16/BF16 builds with custom-domain ops require offline AutoCast "
+            "conversion followed by precision='stronglyTyped'."
+        )
+    target_dtype = (
+        onnx.TensorProto.FLOAT16
+        if low_precision_type == TRTMode.FLOAT16
+        else onnx.TensorProto.BFLOAT16
+    )
+    declared_dtypes = (
+        {
+            v.type.tensor_type.elem_type
+            for v in (*model.graph.input, *model.graph.output, *model.graph.value_info)
+            if v.type.HasField("tensor_type")
+        }
+        | {init.data_type for init in model.graph.initializer}
+        | {
+            attr.t.data_type
+            for node in model.graph.node
+            if node.op_type == "Constant"
+            for attr in node.attribute
+            if attr.name == "value"
+        }
+    )
+    if target_dtype in declared_dtypes and onnx.TensorProto.FLOAT not in declared_dtypes:
+        return
+    external_data = check_model_uses_external_data(model)
+    if external_data:
+        onnx.external_data_helper.load_external_data_for_model(model, str(onnx_path.parent))
+    name_onnx_nodes(model.graph)
+    model = convert_to_f16(
+        model,
+        low_precision_type=low_precision_type,
+        keep_io_types=True,
+    )
+    save_onnx(model, str(onnx_path), save_as_external_data=external_data)
 
 
 def _artifact_dir(output_dir: Path | None) -> Path:
@@ -236,29 +292,42 @@ def build_engine(
             use, not removed at exit).
         verbose: Set trtexec command to verbose or not.
 
-    For TensorRT 11, FP16/BF16 precision is encoded in the graph while preserving I/O types.
-    Quantized graphs must be prepared offline and built with ``stronglyTyped``.
+    For TensorRT 11, FP16/BF16 precision is encoded in standard ONNX graphs while preserving I/O
+    types. Implicit quantization modes, calibration caches, and FP16/BF16 builds with custom
+    plugins require offline conversion or quantization followed by ``stronglyTyped``.
 
     Raises:
-        ValueError: TensorRT 11 is given an implicit quantization mode or a calibration cache.
+        ValueError: TensorRT 11 is given an unsupported implicit mode, calibration cache, or
+            custom-plugin FP16/BF16 build.
 
     Returns:
         The generated engine file data.
         The stdout log produced by trtexec tool. \
             [If there is subprocess.CalledProcessError, this byte variable is transferred to str]
     """
-
-    trt11 = _resolve_trt11_mode(plugin_config)
+    trt11 = _is_trt11()
     mode_flags = TRT_MODE_FLAGS[trt_mode]
     if trt11:
         if (
             trt_mode
-            not in [TRTMode.FLOAT32, TRTMode.FLOAT16, TRTMode.BFLOAT16, TRTMode.STRONGLY_TYPED]
+            not in (TRTMode.FLOAT32, TRTMode.FLOAT16, TRTMode.BFLOAT16, TRTMode.STRONGLY_TYPED)
             or calib_cache is not None
         ):
             raise ValueError(
                 "TensorRT 11 requires explicit ONNX precision. Quantize the model offline "
                 "and use precision='stronglyTyped' without a calibration cache."
+            )
+        has_plugins = bool(
+            plugin_config
+            and any(
+                plugin_config.get(key)
+                for key in ("staticPlugins", "dynamicPlugins", "setPluginsToSerialize")
+            )
+        )
+        if has_plugins and trt_mode in (TRTMode.FLOAT16, TRTMode.BFLOAT16):
+            raise ValueError(
+                "TensorRT 11 FP16/BF16 builds with custom plugins require offline AutoCast "
+                "conversion followed by precision='stronglyTyped'."
             )
         mode_flags = []
 
@@ -299,19 +368,8 @@ def build_engine(
         tmp_onnx_dir = tmp_dir_path / "onnx"
         onnx_bytes.write_to_disk(str(tmp_onnx_dir))
         onnx_path = tmp_onnx_dir / f"{onnx_bytes.model_name}.onnx"
-        if trt11 and trt_mode in [TRTMode.FLOAT16, TRTMode.BFLOAT16]:
-            # TRT 11 takes precision from the graph, while callers still expect unchanged I/O types.
-            plugins = plugin_config or {}
-            model = onnx.load(str(onnx_path), load_external_data=False)
-            external_data = check_model_uses_external_data(model)
-            onnx.external_data_helper.load_external_data_for_model(model, str(tmp_onnx_dir))
-            model = convert_to_f16(
-                model,
-                low_precision_type=trt_mode,
-                keep_io_types=True,
-                trt_plugins=plugins.get("staticPlugins", []) + plugins.get("dynamicPlugins", []),
-            )
-            save_onnx(model, str(onnx_path), save_as_external_data=external_data)
+        if trt11 and trt_mode in (TRTMode.FLOAT16, TRTMode.BFLOAT16):
+            _convert_onnx_precision_for_trt11(onnx_path, trt_mode)
 
         final_output_dir = _artifact_dir(output_dir)
         engine_path = (

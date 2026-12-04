@@ -23,6 +23,7 @@ import pytest
 import torch
 from _test_utils.examples.megatron_example_runner import _load_example_module
 from _test_utils.torch.distributed.utils import spawn_multiprocess_job
+from _test_utils.torch.transformers_models import create_tiny_qwen3_5_moe_vl_dir
 
 import modelopt.torch.quantization as mtq
 
@@ -64,7 +65,7 @@ def _rank_1_only(case, rank, size):
         "check_exportable_quantizers",
         side_effect=AssertionError("entered Megatron-Bridge's preflight"),
     ):
-        assert not export.use_bridge_export(bridge, [model], _args(), False)
+        assert not export.use_bridge_export(bridge, [model], _args())
 
 
 @pytest.mark.timeout(120)
@@ -84,7 +85,7 @@ def test_a_forced_modelopt_export_of_an_iq_checkpoint_needs_tp_and_pp_1():
         patch.object(export, "uses_iq_quantization", return_value=True),
         pytest.raises(ValueError, match="--tp_size 1 --pp_size 1"),
     ):
-        export.use_bridge_export(_Bridge(), [torch.nn.Linear(4, 4)], args, False)
+        export.use_bridge_export(_Bridge(), [torch.nn.Linear(4, 4)], args)
 
 
 def test_a_bridge_that_post_processes_exported_weights_falls_back_to_modelopt():
@@ -98,4 +99,107 @@ def test_a_bridge_that_post_processes_exported_weights_falls_back_to_modelopt():
     bridge = _Bridge()
     bridge._model_bridge = _PostProcessing()
     with patch.object(export, "unexportable_weight", return_value=None):
-        assert not export.use_bridge_export(bridge, [torch.nn.Linear(4, 4)], _args(), False)
+        assert not export.use_bridge_export(bridge, [torch.nn.Linear(4, 4)], _args())
+
+
+def _hybrid_qwen3_5(source, export_dir, rank, size):
+    # Imported in the worker, so the pytest process never loads Megatron-Core or Megatron-Bridge.
+    import megatron.bridge.models.conversion.modelopt_utils as modelopt_utils
+    from _test_utils.torch.megatron.models import get_mcore_hybrid_model
+
+    from modelopt.torch.export import export_mcore_gpt_to_hf
+
+    model = get_mcore_hybrid_model(initialize_megatron=True, num_layers=2, skip_moe=True)
+    with pytest.raises(NotImplementedError, match="save_hf_pretrained_modelopt"):
+        export_mcore_gpt_to_hf(model, source, export_dir=str(export_dir))
+    assert not export_dir.exists()
+
+    bridge = _Bridge()
+    bridge.hf_pretrained = SimpleNamespace(
+        config=SimpleNamespace(architectures=["Qwen3_5MoeForConditionalGeneration"])
+    )
+    forced = {"modelopt_megatron_exporter": True}
+    for overrides, refusal in [
+        (forced, "drop --modelopt_megatron_exporter"),
+        ({**forced, "export_extra_modules": True}, r"Neither .*\(--export_extra_modules\)"),
+    ]:
+        # Raised before the --tp_size 1 error, which a rerun at TP=1 would only get past to this.
+        # Megatron-Bridge's own preflight passes.
+        with (
+            patch.object(modelopt_utils, "check_exportable_quantizers"),
+            pytest.raises(NotImplementedError, match=refusal),
+        ):
+            _export_script().use_bridge_export(bridge, [model], _args(tp_size=2, **overrides))
+
+
+def test_a_hybrid_model_without_hybrid_rules_is_refused(tmp_path):
+    """Megatron-Bridge 0.8 builds Qwen3.5 as a hybrid model, which only Megatron-Bridge exports."""
+    source = create_tiny_qwen3_5_moe_vl_dir(tmp_path)
+    spawn_multiprocess_job(
+        1, partial(_hybrid_qwen3_5, str(source), tmp_path / "export"), backend="nccl"
+    )
+
+
+class _Vlm(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.language_model = torch.nn.Linear(4, 4)
+
+
+def _load_checkpoint(iterations, language_model_only, **arg_overrides):
+    """Run load_quantized_checkpoint while the checkpoint root's latest iteration advances.
+
+    Each resolution of the root takes the next of ``iterations``; an iteration in
+    ``language_model_only`` holds the language model alone. Returns the iteration loaded and
+    whether the HF weights were loaded first.
+    """
+    export = _export_script()
+    # Imported here, so the pytest process loads Megatron-Bridge only for these tests.
+    import modelopt.torch.utils.plugins.mbridge as mbridge
+
+    root, latest, loaded, preloaded = "ckpt", iter(iterations), [], []
+
+    def resolve(path, ckpt_step=None):
+        return next(latest) if path == root else path
+
+    def keys(path):
+        return ["decoder.weight"] if path in language_model_only else ["language_model.weight"]
+
+    bridge = _Bridge()
+    bridge.load_hf_weights = lambda model, hf_path: preloaded.append(hf_path)
+    args = _args(
+        megatron_path=root, local_checkpoint_path="hf", vllm_fakequant_export=False, **arg_overrides
+    )
+    with (
+        patch.object(mbridge, "_get_modelopt_checkpoint_path", resolve),
+        patch.object(mbridge, "_checkpoint_keys", keys),
+        # The real load resolves the path it gets, as here.
+        patch.object(
+            export, "load_modelopt_megatron_checkpoint", lambda m, p: loaded.append(resolve(p))
+        ),
+    ):
+        export.load_quantized_checkpoint(bridge, [_Vlm()], args)
+    return loaded, bool(preloaded)
+
+
+def test_the_checkpoint_iteration_is_resolved_once():
+    """A language-model-only iteration published after the full VLM one was inspected isn't loaded."""
+    loaded, preloaded = _load_checkpoint(["iter_1", "iter_2"], language_model_only={"iter_2"})
+    assert loaded == ["iter_1"]
+    assert not preloaded
+
+
+@pytest.mark.parametrize(
+    ("arg_overrides", "expect_preload"),
+    [({}, True), ({"modelopt_megatron_exporter": True}, False)],
+    ids=["bridge", "forced_modelopt"],
+)
+def test_a_language_model_only_checkpoint_loads_over_the_hf_weights_for_bridge_only(
+    arg_overrides, expect_preload
+):
+    """ModelOpt's exporter copies the vision tower itself, so it needs no HF weight load."""
+    loaded, preloaded = _load_checkpoint(
+        ["iter_1"], language_model_only={"iter_1"}, **arg_overrides
+    )
+    assert loaded == ["iter_1"]
+    assert preloaded == expect_preload

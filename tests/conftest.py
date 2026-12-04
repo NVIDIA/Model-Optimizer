@@ -21,10 +21,9 @@ from pathlib import Path
 
 import pytest
 import torch
-import torch.distributed as dist
 from _test_utils.fs_utils import assert_unmodified_tree
 from _test_utils.mlflow import FakeMlflow, pin_tracking_env
-from _test_utils.torch.distributed.utils import init_process
+from _test_utils.torch.distributed.utils import distributed_size_1
 from _test_utils.transient_errors import TRANSIENT_MARKERS, TransientError
 
 import modelopt.torch.opt as mto
@@ -131,9 +130,9 @@ def cuda_capability():
 
 @pytest.fixture
 def distributed_setup_size_1():
-    init_process(rank=0, size=1, backend="nccl")
-    yield
-    dist.destroy_process_group()
+    # A failed test skips its own cleanup; leftover Megatron groups would fail every later test.
+    with distributed_size_1():
+        yield
 
 
 @pytest.fixture
