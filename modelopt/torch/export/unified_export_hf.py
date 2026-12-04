@@ -1126,9 +1126,10 @@ def _convert_fsdp2_shards(model: nn.Module) -> None:
     its weights whole and writes their in-place changes back to the shards. Every rank holds the
     same such modules, so all open the same windows, each a collective, in the same order; a
     converter that fails in one, or rebinds a weight it gathered instead of changing it in place,
-    fails every rank. The windows leave the expert-parallel experts as they are, since FSDP2 does
-    not shard them: each rank holds its own, which the converters meet in a window when a module
-    above them owns a sharded weight, and otherwise when the export calls them with the model.
+    fails every rank, as :func:`~modelopt.torch.utils.distributed.fail_together` does. The windows
+    leave the expert-parallel experts as they are, since FSDP2 does not shard them: each rank holds
+    its own, which the converters meet in a window when a module above them owns a sharded weight,
+    and otherwise when the export calls them with the model.
     """
     shards = _fsdp2_sharded_alone(model)
     names = None
@@ -1144,16 +1145,21 @@ def _convert_fsdp2_shards(model: nn.Module) -> None:
                     unit.reshard()
             names = module_name_maps(model)
         gathered = {name for name, param in module.named_parameters() if id(param) in shards}
-        with fsdp2_weight_access_and_writeback_context(module, model, names=names, rollback=True):
+        name = names.module_to_name[id(module)]
+        # fail_together inside the window, so that the other ranks raise an error naming the rank
+        # that failed and its error, not only the window's failure, and a SystemExit exits them all.
+        with (
+            fsdp2_weight_access_and_writeback_context(module, model, names=names, rollback=True),
+            fail_together(f"export converters in {name}"),
+        ):
             ptrs = {n: p.data_ptr() for n, p in module.named_parameters() if n in gathered}
             _run_converters(module)
             if rebound := [
                 n for n, p in module.named_parameters() if n in ptrs and p.data_ptr() != ptrs[n]
             ]:
                 raise RuntimeError(
-                    f"The export converters rebound {rebound} of "
-                    f"{names.module_to_name[id(module)]} instead of changing them in place, so "
-                    "FSDP2 would not write the change back to the shards."
+                    f"The export converters rebound {rebound} of {name} instead of changing "
+                    "them in place, so FSDP2 would not write the change back to the shards."
                 )
 
 

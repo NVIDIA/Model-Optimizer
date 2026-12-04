@@ -303,6 +303,59 @@ def test_a_converter_failing_on_one_fsdp2_rank_outside_the_windows_fails_every_r
     )
 
 
+def _one_fsdp2_rank_fails_in_a_window_job(rank, size, exits):
+    faulthandler.dump_traceback_later(45, exit=True)
+    failure = SystemExit(3) if exits else ValueError("this projection cannot be converted")
+    calls = []
+
+    def convert(module):
+        calls.append(module)
+        if rank == 1:
+            raise failure
+        _round_and_convert_to_fp8(module)
+
+    register_quant_backend(BACKEND, _toy_fake_quant, export_converter=convert)
+    try:
+        model = get_tiny_llama(dtype=torch.float32)
+        mesh = init_device_mesh("cpu", (size,))
+        for layer in model.model.layers:
+            fully_shard(layer, mesh=mesh)
+        fully_shard(model, mesh=mesh)
+        model = _quantize(model)
+
+        raised = None
+        with bounded_collectives():
+            # Not pytest.raises, as in the expert-parallel case below.
+            try:
+                _convert_custom_backends(model)
+            except (ValueError, RuntimeError, SystemExit) as e:
+                raised = e
+
+        # The first window, that of the first quantized projection, is the last.
+        assert calls == [model.model.layers[0].mlp.gate_proj], calls
+        if rank == 1:
+            assert raised is failure, raised
+        elif exits:
+            assert isinstance(raised, SystemExit) and raised.code == 3, raised
+        else:
+            assert isinstance(raised, RuntimeError), raised
+            assert "rank 1 failed" in str(raised) and str(failure) in str(raised), raised
+            assert "model.layers.0.mlp.gate_proj" in str(raised), raised
+    finally:
+        unregister_quant_backend(BACKEND)
+        faulthandler.cancel_dump_traceback_later()
+
+
+@pytest.mark.parametrize("exits", [False, True], ids=["error", "exit"])
+def test_a_converter_failing_on_one_fsdp2_rank_in_a_window_fails_every_rank(
+    cpu_dist_workers, exits
+):
+    """Under FSDP2, a converter that fails on one rank in a window, where it converts a module that
+    owns a sharded weight, fails every rank: the others raise an error that names that rank, the
+    module and the error, or all exit if the converter exited."""
+    cpu_dist_workers.run(_one_fsdp2_rank_fails_in_a_window_job, exits=exits)
+
+
 # Fused experts, sharded over the ranks by expert parallelism.
 _EXPERTS, _HIDDEN = 4, 8
 _PROJECTIONS = ("gate_up_proj", "down_proj")
