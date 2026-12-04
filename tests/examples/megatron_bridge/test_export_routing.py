@@ -98,6 +98,7 @@ def test_an_iq_checkpoint_exports_with_bridge_unless_its_shards_split_blocks(
 ):
     """Megatron-Bridge packs GGML / IQ weights at any TP / PP whose shards hold whole blocks."""
     export = _export_script()
+    # Imported here, so the pytest process loads Megatron-Bridge only for the tests that need it.
     import megatron.bridge.models.conversion.modelopt_utils as modelopt_utils
 
     linear = torch.nn.Linear(in_features, 4)  # e.g. a row-parallel shard

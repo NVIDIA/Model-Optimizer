@@ -30,6 +30,7 @@ from _test_utils.examples.run_command import run_example_command
 from safetensors.torch import load_file, save_file
 
 from modelopt.torch.export import export_hf_checkpoint
+from modelopt.torch.export.convert_hf_config import convert_hf_quant_config_format
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
 
 # quantize_tiny_llama's layer 0 is IQ1_S (group 32) and layer 1 IQ2_XS (group 16).
@@ -169,29 +170,46 @@ def test_nvfp4_layers_are_carried_over_as_they_are(tmp_path):
             assert torch.equal(after[name], tensor)
 
 
-def test_a_uniform_export_with_kv_cache_quantization_becomes_uniform_int8_pb_wo(tmp_path):
-    model, _ = quantize_tiny_llama(tmp_path, (IQ1_S, IQ1_S))
+@pytest.mark.parametrize("mixed", [False, True], ids=["ggml_only", "mixed"])
+@pytest.mark.parametrize("inline", [False, True], ids=["hf_quant_config", "inline_only"])
+def test_an_export_with_kv_cache_quantization_becomes_int8_pb_wo(tmp_path, inline, mixed):
+    nvfp4 = {"num_bits": (2, 1), "block_sizes": {-1: 16, "type": "dynamic", "scale_bits": (4, 3)}}
+    model, _ = quantize_tiny_llama(tmp_path, (IQ1_S, nvfp4 if mixed else IQ1_S))
     export_hf_checkpoint(model, export_dir=tmp_path / "ggml")
     # KV cache quantization is what compressed-tensors cannot carry here.
     path = tmp_path / "ggml" / "hf_quant_config.json"
     hf_quant_config = json.loads(path.read_text())
     hf_quant_config["quantization"]["kv_cache_quant_algo"] = "FP8"
     path.write_text(json.dumps(hf_quant_config))
+    if inline:  # as Megatron-Bridge writes it
+        config_path = tmp_path / "ggml" / "config.json"
+        config = json.loads(config_path.read_text())
+        config["quantization_config"] = convert_hf_quant_config_format(hf_quant_config)
+        config_path.write_text(json.dumps(config))
+        path.unlink()
 
     convert_ggml_to_int8.convert_ggml_export_to_int8(tmp_path / "ggml", tmp_path / "int8")
 
-    original = hf_quant_config["quantization"]
-    assert (original["quant_algo"], original["packing"]) == ("IQ1_S", "ggml")
-    quantization = json.loads((tmp_path / "int8" / "hf_quant_config.json").read_text())
-    # The keys describing the GGML payloads go with them.
-    kept = {k: v for k, v in original.items() if k not in convert_ggml_to_int8._GGML_PAYLOAD_KEYS}
-    assert quantization["quantization"] == {**kept, "quant_algo": "INT8_PB_WO", "group_size": 32}
     config = json.loads((tmp_path / "int8" / "config.json").read_text())["quantization_config"]
-    assert (config["quant_method"], config["quant_algo"], config["group_size"]) == (
-        "modelopt",
-        "INT8_PB_WO",
-        32,
-    )
+    assert config["quant_method"] == "modelopt"
+    assert config["kv_cache_scheme"] == {"dynamic": False, "num_bits": 8, "type": "float"}
+    assert (tmp_path / "int8" / "hf_quant_config.json").exists() is not inline
+    if mixed:
+        return
+    assert (config["quant_algo"], config["group_size"]) == ("INT8_PB_WO", 32)
+    if not inline:
+        original = hf_quant_config["quantization"]
+        assert (original["quant_algo"], original["packing"]) == ("IQ1_S", "ggml")
+        quantization = json.loads((tmp_path / "int8" / "hf_quant_config.json").read_text())
+        # The keys describing the GGML payloads go with them.
+        kept = {
+            k: v for k, v in original.items() if k not in convert_ggml_to_int8._GGML_PAYLOAD_KEYS
+        }
+        assert quantization["quantization"] == {
+            **kept,
+            "quant_algo": "INT8_PB_WO",
+            "group_size": 32,
+        }
 
 
 def test_an_all_ggml_export_converts_to_compressed_tensors(tmp_path):

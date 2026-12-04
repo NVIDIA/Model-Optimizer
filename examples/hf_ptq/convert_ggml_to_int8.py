@@ -47,6 +47,8 @@ _INDEX = "model.safetensors.index.json"
 _HF_QUANT_CONFIG = "hf_quant_config.json"
 # Uniform-export keys that describe the GGML payloads the INT8 tensors replace.
 _GGML_PAYLOAD_KEYS = ("effective_bits", "block_payload_bytes", "packing")
+# How convert_hf_quant_config_format writes kv_cache_quant_algo "FP8" inline.
+_FP8_KV_CACHE_SCHEME = {"dynamic": False, "num_bits": 8, "type": "float"}
 
 
 def convert_ggml_export_to_int8(
@@ -146,8 +148,13 @@ def _hf_quant_config_from_inline(quantization_config: dict) -> dict:
         if key not in ("config_groups", "ignore", "kv_cache_scheme", "producer", "quant_method")
     }
     quantization["exclude_modules"] = quantization_config.get("ignore", [])
-    if isinstance(kv_cache_scheme := quantization_config.get("kv_cache_scheme"), str):
+    kv_cache_scheme = quantization_config.get("kv_cache_scheme")
+    if kv_cache_scheme == _FP8_KV_CACHE_SCHEME:
+        kv_cache_scheme = "FP8"
+    if isinstance(kv_cache_scheme, str):
         quantization.setdefault("kv_cache_quant_algo", kv_cache_scheme)
+    elif kv_cache_scheme is not None:
+        raise ValueError(f"Unsupported kv_cache_scheme {kv_cache_scheme}")
     return {"producer": quantization_config.get("producer"), "quantization": quantization}
 
 
