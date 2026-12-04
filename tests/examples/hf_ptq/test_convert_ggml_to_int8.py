@@ -212,6 +212,14 @@ def test_an_export_with_kv_cache_quantization_becomes_int8_pb_wo(tmp_path, inlin
         }
 
 
+@pytest.mark.parametrize("scheme", ["UNKNOWN", {"num_bits": 4, "type": "float"}])
+def test_an_inline_config_with_an_unknown_kv_cache_scheme_is_refused(scheme):
+    with pytest.raises(ValueError, match="Unsupported kv_cache_scheme"):
+        convert_ggml_to_int8._hf_quant_config_from_inline(
+            {"quant_algo": "IQ1_S", "kv_cache_scheme": scheme}
+        )
+
+
 def test_an_all_ggml_export_converts_to_compressed_tensors(tmp_path):
     model, _ = quantize_tiny_llama(tmp_path)
     export_hf_checkpoint(model, export_dir=tmp_path / "ggml")

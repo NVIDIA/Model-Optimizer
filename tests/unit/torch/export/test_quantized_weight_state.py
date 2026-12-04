@@ -729,6 +729,13 @@ def test_functional_ggml_state_follows_tensor_parallel_shards(num_bits):
         assert torch.equal(export(weight, merge_quantized_weight_export_states(shards, dim)), full)
     up = select_quantized_weight_export_state(state, 0, range(4, 8))
     assert torch.equal(export(weight[4:], up), full[4:])
+    # Whole blocks may be reordered along the input dimension; values within a block may not.
+    block_size = state.block_size
+    swapped = torch.cat((torch.arange(block_size, 2 * block_size), torch.arange(block_size)))
+    selected = select_quantized_weight_export_state(state, 1, swapped)
+    assert torch.equal(export(weight[:, swapped], selected), full[:, [1, 0]])
+    with pytest.raises(ValueError, match="each block's values in order"):
+        select_quantized_weight_export_state(state, 1, [1, 0, *range(2, 2 * block_size)])
 
 
 def test_functional_ggml_export_refuses_blocks_straddling_shards():

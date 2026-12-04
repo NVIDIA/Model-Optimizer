@@ -36,6 +36,12 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from modelopt.torch.export.convert_hf_config import convert_hf_quant_config_format
+from modelopt.torch.export.quant_format import (
+    KV_CACHE_FP8,
+    KV_CACHE_INT8,
+    KV_CACHE_NVFP4,
+    KV_CACHE_NVFP4_AFFINE,
+)
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY, GGMLFormat
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
     copy_non_model_files,
@@ -47,8 +53,10 @@ _INDEX = "model.safetensors.index.json"
 _HF_QUANT_CONFIG = "hf_quant_config.json"
 # Uniform-export keys that describe the GGML payloads the INT8 tensors replace.
 _GGML_PAYLOAD_KEYS = ("effective_bits", "block_payload_bytes", "packing")
-# How convert_hf_quant_config_format writes kv_cache_quant_algo "FP8" inline.
+# How convert_hf_quant_config_format writes kv_cache_quant_algo "FP8" inline; it writes the other
+# KV-cache formats as their names.
 _FP8_KV_CACHE_SCHEME = {"dynamic": False, "num_bits": 8, "type": "float"}
+_KV_CACHE_SCHEMES = (KV_CACHE_FP8, KV_CACHE_INT8, KV_CACHE_NVFP4, KV_CACHE_NVFP4_AFFINE)
 
 
 def convert_ggml_export_to_int8(
@@ -151,7 +159,7 @@ def _hf_quant_config_from_inline(quantization_config: dict) -> dict:
     kv_cache_scheme = quantization_config.get("kv_cache_scheme")
     if kv_cache_scheme == _FP8_KV_CACHE_SCHEME:
         kv_cache_scheme = "FP8"
-    if isinstance(kv_cache_scheme, str):
+    if kv_cache_scheme in _KV_CACHE_SCHEMES:
         quantization.setdefault("kv_cache_quant_algo", kv_cache_scheme)
     elif kv_cache_scheme is not None:
         raise ValueError(f"Unsupported kv_cache_scheme {kv_cache_scheme}")

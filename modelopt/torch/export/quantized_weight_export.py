@@ -840,7 +840,13 @@ def select_quantized_weight_export_state(
     shape[weight_dim] = indices.numel()
     packed_dim = state.packing_permutation.index(weight_dim)
     if state.block_size > 1 and packed_dim == ndim - 1:
-        _selected_block_indices(indices, state.block_size)
+        selected = _selected_block_indices(indices, state.block_size)
+        # A GGML payload holds each block's codes in order, so only whole blocks can move.
+        in_order = selected[:, None] * state.block_size + torch.arange(state.block_size)
+        if state.quantization_format in GGML_FORMATS and not torch.equal(
+            indices.reshape(-1, state.block_size), in_order
+        ):
+            raise ValueError("GGML weight selection must keep each block's values in order")
     return _QuantizedWeightExportState(
         state.quantization_format,
         state.block_size,
