@@ -140,7 +140,9 @@ def test_hf_ptq_runs_weight_then_kv_autoquantize_stages(monkeypatch):
     )
     recipe = ModelOptAutoQuantizeRecipe(auto_quantize=weight_aq, kv_auto_quantize=kv_aq)
     calls = []
-    monkeypatch.setattr(hf_ptq, "auto_quantize", lambda *_args, **kwargs: calls.append(kwargs))
+    monkeypatch.setattr(
+        hf_ptq, "auto_quantize_from_config", lambda *_args, **kwargs: calls.append(kwargs)
+    )
 
     hf_ptq._run_auto_quantize_recipe(
         SimpleNamespace(
@@ -288,7 +290,9 @@ def test_hf_ptq_refuses_finalize_and_shards_before_searching(monkeypatch, refusa
     )
     if refusal == "distributed":
         monkeypatch.setattr("modelopt.torch.utils.distributed.is_initialized", lambda: True)
-    monkeypatch.setattr(hf_ptq, "auto_quantize", lambda *_args, **_kwargs: pytest.fail("searched"))
+    monkeypatch.setattr(
+        hf_ptq, "auto_quantize_from_config", lambda *_args, **_kwargs: pytest.fail("searched")
+    )
     args = SimpleNamespace(
         kv_cache_qformat="none",
         auto_quantize_checkpoint="search.pth",
@@ -485,7 +489,7 @@ def test_weight_autoquant_then_kv_rejects_fixed_kv_before_weight_search(monkeypa
     )
     monkeypatch.setattr(
         hf_ptq,
-        "auto_quantize",
+        "auto_quantize_from_config",
         lambda *_args, **_kwargs: pytest.fail("weight AutoQuantize must not start"),
     )
 
