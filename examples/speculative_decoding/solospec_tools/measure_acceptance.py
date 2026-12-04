@@ -24,12 +24,14 @@ its ``source_id`` (the line number if it has none), ``prompt_tokens``, the compl
 tokens each step committed). The acceptance length (AL) is tokens per step: pooled is all tokens
 over all steps, the decision metric; mean is the mean over chats of each chat's AL.
 
-With ``--tree_nodes``, each step proposes a stock tree instead of a chain (``tree_generate``).
-Trees verify by sample-and-match, each chat with its own noise seed (``--seed`` plus its line
-number), so a chat's completion does not depend on the trees. ``--record_topk 64`` also records
-every step in ``<output_dir>/steps_<rank>``, the data a tree re-scorer head trains on; the first
-shard saves the model's input embeddings, which the head reads, to
-``<output_dir>/input_embeddings.pt``.
+With trees, each step proposes a tree instead of a chain (``tree_generate``): stock trees, or
+trees scored by a re-scorer head (``--tree_head``, see train_tree_head.py). The recipe's
+``tree_head`` section gives the tree shape, which ``--tree_nodes``, ``--tree_candidates`` and
+``--tree_stock_candidates`` override; ``--tree_nodes 0``, or a recipe without the section, decodes
+chains. Trees verify by sample-and-match, each chat with its own noise seed (``--seed`` plus its
+line number), so a chat's completion does not depend on the trees. ``--record_topk 64`` also
+records every step for head training in ``<output_dir>/steps_<rank>``; the first shard saves the
+model's input embeddings, which the head reads, to ``<output_dir>/input_embeddings.pt``.
 
 The prompt file is JSONL with ``messages`` in OpenAI format (a trailing empty assistant turn is
 dropped), or a corpus record's templated ``prompt_ids``, and an optional ``source_id``. Run one
@@ -40,7 +42,7 @@ override recipe fields, as in main.py::
         --adapter <adapter dir> --prompts <chats.jsonl> --output_dir <dir> \\
         [--model <base>] [--rank 0 --world_size 4] [--max_new_tokens 1024] [--enable_thinking] \\
         [--temperature 1 --top_k 20 --top_p 0.95 --seed 1234] [model.config_overrides=...] \\
-        [--tree_nodes 12 [--record_topk 64]]
+        [--tree_nodes 12] [--tree_head <tree_head.pt>] [--record_topk 64]
     python measure_acceptance.py --summarize <dir>
 """
 
@@ -54,9 +56,11 @@ from transformers import AutoTokenizer
 import modelopt.torch.speculative as mtsp
 from modelopt.recipe import load_recipe
 from modelopt.recipe.config import ModelOptSoloSpecRecipe
+from modelopt.torch.speculative.config import TreeHeadConfig
 from modelopt.torch.speculative.plugins.solospec_decode import solospec_generate
 from modelopt.torch.speculative.plugins.solospec_tree import SoloSpecTreeBackend
 from modelopt.torch.speculative.tree_decoding import TreeStepRecorder, tree_generate
+from modelopt.torch.speculative.tree_head import TreeHead
 from modelopt.torch.speculative.utils import load_vlm_or_llm
 
 
@@ -93,11 +97,21 @@ def summarize(shards) -> dict:
     }
 
 
-def _load(args, overrides):
+def _resolve_tree_flags(args, tree: TreeHeadConfig | None):
+    """Set the tree flags left unset from the recipe's ``tree_head`` section; else chains."""
+    shape = TreeHeadConfig() if tree is None else tree
+    resolved = {
+        "tree_nodes": 0 if tree is None else tree.n_nodes,
+        "tree_candidates": shape.candidates,
+        "tree_stock_candidates": shape.stock_candidates,
+    }
+    for flag, value in resolved.items():
+        if getattr(args, flag) is None:
+            setattr(args, flag, value)
+
+
+def _load(args, recipe):
     """The tokenizer and the SoloSpec model of the recipe, with the adapter, on this process's GPU."""
-    recipe = load_recipe(args.recipe, overrides=overrides)
-    if not isinstance(recipe, ModelOptSoloSpecRecipe):
-        raise ValueError(f"{args.recipe} is a {type(recipe).__name__}, not a SoloSpec recipe.")
     path = args.model or recipe.model.model_name_or_path
     if not path:
         raise ValueError(
@@ -140,11 +154,14 @@ def main(argv=None):
     parser.add_argument("--top_k", type=int, default=0, help="Sampling's top-k cut; 0: none.")
     parser.add_argument("--top_p", type=float, default=1.0, help="Sampling's nucleus; 1: none.")
     parser.add_argument("--seed", type=int, default=1234, help="Seed of each chat's sampling.")
-    parser.add_argument("--tree_nodes", type=int, default=0, help="Tree size; 0 drafts chains.")
-    parser.add_argument("--tree_candidates", type=int, default=20, help="Candidates per tree row.")
     parser.add_argument(
-        "--tree_stock_candidates", type=int, default=6, help="Candidates per row of stock trees."
+        "--tree_nodes", type=int, help="Tree size, 0 for chains; default: the recipe's tree_head."
     )
+    parser.add_argument("--tree_candidates", type=int, help="Candidates per tree row.")
+    parser.add_argument(
+        "--tree_stock_candidates", type=int, help="Candidates per row of stock trees."
+    )
+    parser.add_argument("--tree_head", help="Re-scorer head that scores the trees.")
     parser.add_argument(
         "--record_topk", type=int, default=0, help="Record tree steps with this many top tokens."
     )
@@ -159,15 +176,23 @@ def main(argv=None):
         parser.error(f"{', '.join(missing)} required without --summarize")
     if not 0 <= args.rank < args.world_size:
         parser.error("--rank must be at least 0 and below --world_size")
-    if args.record_topk and not args.tree_nodes:
-        parser.error("--record_topk needs --tree_nodes")
 
-    tokenizer, model = _load(args, overrides)
+    recipe = load_recipe(args.recipe, overrides=overrides)
+    if not isinstance(recipe, ModelOptSoloSpecRecipe):
+        raise ValueError(f"{args.recipe} is a {type(recipe).__name__}, not a SoloSpec recipe.")
+    _resolve_tree_flags(args, recipe.tree_head)
+    if not args.tree_nodes and (args.tree_head or args.record_topk):
+        parser.error(
+            "--tree_head and --record_topk need trees (--tree_nodes or the recipe's tree_head)"
+        )
+
+    tokenizer, model = _load(args, recipe)
     device = model.get_input_embeddings().weight.device
     stops = model.generation_config.eos_token_id
     stops = tuple(stops if isinstance(stops, list) else [] if stops is None else [stops])
     shard = Path(args.output_dir) / f"shard_{args.rank:05d}.jsonl"
     shard.parent.mkdir(parents=True, exist_ok=True)
+    head = TreeHead.load(args.tree_head, device) if args.tree_head else None
     backend = SoloSpecTreeBackend(model)
     recorder = None
     if args.record_topk:
@@ -199,6 +224,7 @@ def main(argv=None):
                     n_nodes=args.tree_nodes,
                     candidates=args.tree_candidates,
                     stock_candidates=args.tree_stock_candidates,
+                    head=head,
                     record_topk=args.record_topk,
                     **sampling,
                 )

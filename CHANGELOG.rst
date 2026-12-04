@@ -58,6 +58,7 @@ Changelog
 - Add SoloSpec training, in which a model drafts for itself with a LoRA adapter, through ``examples/speculative_decoding/main.py`` with a ``speculative_solospec`` recipe; the first recipe trains NVIDIA Nemotron 3.5 Lightning 30B-A3B. See ``examples/speculative_decoding/doc/solospec.md``.
 - SoloSpec also trains Qwen3, Qwen3.5, Qwen3.5-MoE and Gemma-4 models, with recipes for Qwen3.8-27B, Qwen3.6-35B-A3B, Gemma-4-31B, Gemma-4-26B-A4B and DiffusionGemma-26B-A4B.
 - Add ``examples/speculative_decoding/solospec_tools/measure_acceptance.py``, which measures a SoloSpec adapter's acceptance length by decoding in PyTorch.
+- ``measure_acceptance.py`` can decode SoloSpec by trees (``--tree_nodes``) and score them with a re-scorer head that ``solospec_tools/train_tree_head.py`` trains on recorded steps (``--tree_head``), both set by a recipe's ``tree_head`` section.
 
 *Megatron Framework (M-LM / M-Bridge)*
 
