@@ -597,6 +597,14 @@ is the exception: its deviation is a model-specific *scope* — a wildcard schem
 plus a load-bearing vision-tower exclusion and the VLM-required
 `layerwise.enable=false` — rather than a per-component precision map.
 
+### GPTQ students for QAD
+
+- **`models/deepseek-ai/DeepSeek-V4-Flash-0731/ptq/iq2_xxs_experts_only-gptq`**
+  applies IQ2_XXS to routed-expert weights with layerwise GPTQ: 256-column blocks,
+  damping 0.3, and importance weighting. Shared experts, attention and MTP are not
+  selected. With Megatron-Bridge, use `--no_moe_grouped_gemm` for per-expert linears
+  and `--output_qdq_weight` to prepare an uncompressed QAD student.
+
 ### Checkpoint aliases — `models/<org>/<checkpoint>`
 
 Some published checkpoints use a scheme a portable recipe already produces, so their
