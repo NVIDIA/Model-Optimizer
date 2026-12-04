@@ -277,10 +277,15 @@ def test_fp8_autotune_subthreshold_result_uses_precision_matched_fallback(monkey
 
 
 @pytest.mark.parametrize(
-    ("passes", "concat_elimination"), [(["concat_elimination"], True), ([], False)]
+    ("passes", "calibrate_per_node", "concat_elimination"),
+    [
+        (["concat_elimination"], False, True),
+        ([], False, False),
+        (["concat_elimination"], True, False),  # per-node calibration ignores the pass
+    ],
 )
 def test_autotune_follows_concat_elimination_pass(
-    monkeypatch, tmp_path, passes, concat_elimination
+    monkeypatch, tmp_path, passes, calibrate_per_node, concat_elimination
 ):
     monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
     quantize_module = importlib.import_module("modelopt.onnx.quantization.quantize")
@@ -305,6 +310,7 @@ def test_autotune_follows_concat_elimination_pass(
             calibration_eps=["cpu"],
             autotune=True,
             passes=passes,
+            calibrate_per_node=calibrate_per_node,
         )
     assert captured["concat_elimination"] is concat_elimination
 

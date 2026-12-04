@@ -248,7 +248,7 @@ def build_scale_group_map(
         quantized_nodes: Indices of the nodes the final quantization quantizes, from
             :func:`~modelopt.onnx.quantization.autotune.insertion_points.get_quantized_node_indices`.
             Defaults to the nodes for Q/DQ on every reader of ``quantized_tensors``.
-        concat_elimination: Whether the final quantization runs the concat_elimination pass.
+        concat_elimination: Whether the final quantization applies the concat_elimination pass.
 
     Returns:
         Mapping from every name in ``quantized_tensors`` to its group representative, which

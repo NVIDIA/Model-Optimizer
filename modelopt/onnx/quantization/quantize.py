@@ -861,7 +861,11 @@ def quantize(
                 timing_runs=autotune_timing_runs,
                 trtexec_args=autotune_trtexec_args,
                 remote_model_path=autotune_remote_model_path,
-                concat_elimination=bool(passes) and "concat_elimination" in passes,
+                # Per-node calibration ranges every tensor on its own and ignores the
+                # concat_elimination groups, so no Concat shares a scale in the final model then.
+                concat_elimination=bool(passes)
+                and "concat_elimination" in passes
+                and not calibrate_per_node,
             )
             (
                 nodes_to_quantize_autotune,

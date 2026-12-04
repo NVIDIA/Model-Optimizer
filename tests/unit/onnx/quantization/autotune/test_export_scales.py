@@ -18,14 +18,21 @@
 import functools
 import itertools
 import logging
+from types import SimpleNamespace
 
 import numpy as np
 import onnx
 import onnx_graphsurgeon as gs
 import pytest
 from onnx import TensorProto, helper, numpy_helper
+from onnxruntime.quantization.calibrate import (
+    HistogramCalibrater,
+    HistogramCollector,
+    MinMaxCalibrater,
+)
 
 import modelopt.onnx.quantization.autotune.export_utils as export_utils
+import modelopt.onnx.quantization.ort_calibration_per_node as ort_calibration_per_node
 from modelopt.onnx.quantization.autotune import QDQAutotuner
 from modelopt.onnx.quantization.autotune.common import Config
 from modelopt.onnx.quantization.autotune.export_utils import (
@@ -397,20 +404,30 @@ def _concat_add_model(shared_input):
     return model
 
 
-def _candidate_and_calibrated_scales(model, points, calibration_method, tmp_path, monkeypatch):
+def _candidate_and_calibrated_scales(
+    model,
+    points,
+    calibration_method,
+    tmp_path,
+    monkeypatch,
+    calibrate_per_node=False,
+):
     """Activation scales of the candidate and of the model calibrated for the same ``points``.
 
     The quantizer gets what get_ort_quantization_config derives, as ``quantize(autotune=...)``
-    passes it.
+    passes it; the candidate gets the Config ``quantize()`` gives Autotune.
     """
-    candidate = _activation_scales(export_qdq_onnx(model, points, Config()))
+    config = Config(concat_elimination=not calibrate_per_node)
+    candidate = _activation_scales(export_qdq_onnx(model, points, config))
     autotuner = QDQAutotuner(model)
     autotuner.initialize(Config())
     monkeypatch.setattr(autotuner, "get_resolved_insertion_points", lambda best=False: set(points))
     nodes, op_types, no_quantize_inputs, output_quant_ops = autotuner.get_ort_quantization_config()
     path = str(tmp_path / "model.onnx")
     onnx.save(model, path)
-    calibration_data = {"inp": np.random.RandomState(1).randn(16, 4, 4, 4).astype(np.float32)}
+    # Per-node calibration runs every node in its own session for every sample; one is enough.
+    samples = 1 if calibrate_per_node else 16
+    calibration_data = {"inp": np.random.RandomState(1).randn(samples, 4, 4, 4).astype(np.float32)}
     calibrated = quantize_int8(
         onnx_path=path,
         calibration_method=calibration_method,
@@ -420,6 +437,7 @@ def _candidate_and_calibrated_scales(model, points, calibration_method, tmp_path
         nodes_to_quantize=nodes,
         nodes_to_exclude=[],
         high_precision_dtype="fp32",
+        calibrate_per_node=calibrate_per_node,
         autotune=True,
         no_quantize_inputs=no_quantize_inputs,
         op_types_needing_output_quant=output_quant_ops,
@@ -441,6 +459,35 @@ def test_candidate_scale_sharing_matches_the_calibrated_model(
     assert set(calibrated) == {"x", "y"}
     assert (calibrated["x"] == calibrated["y"]) is shared_input
     assert (candidate["x"] == candidate["y"]) is shared_input
+
+
+def _restore_ort_calibration_after_test(monkeypatch):
+    """Per-node calibration patches ORT's calibrators for the whole process; undo it afterwards."""
+    patched = {
+        MinMaxCalibrater: ("augment_graph", "collect_data", "compute_data", "merge_range"),
+        HistogramCalibrater: ("augment_graph", "collect_data"),
+        HistogramCollector: ("collect", "collect_value", "collect_absolute_value"),
+    }
+    for cls, names in patched.items():
+        for name in names:
+            monkeypatch.setattr(cls, name, getattr(cls, name))
+
+
+@pytest.mark.parametrize("calibration_method", ["max", "entropy"])
+def test_per_node_calibration_shares_no_concat_scale(tmp_path, monkeypatch, calibration_method):
+    """Per-node calibration ranges x and y on their own although the Concats share b."""
+    _restore_ort_calibration_after_test(monkeypatch)
+    # Per-node calibration collects garbage after every node and sample, which is most of its
+    # run time here; skipping it changes no range.
+    monkeypatch.setattr(ort_calibration_per_node, "gc", SimpleNamespace(collect=lambda *args: 0))
+    model = _concat_add_model(shared_input=True)
+    points = _points(model, [("add1", 0, "x"), ("add1", 1, "y")])
+    candidate, calibrated = _candidate_and_calibrated_scales(
+        model, points, calibration_method, tmp_path, monkeypatch, calibrate_per_node=True
+    )
+    assert set(calibrated) == {"x", "y"}
+    assert calibrated["x"] != calibrated["y"]
+    assert candidate["x"] != candidate["y"]
 
 
 @pytest.mark.parametrize("calibration_method", ["max", "entropy"])

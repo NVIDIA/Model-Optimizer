@@ -814,8 +814,9 @@ class Config:
       default_q_scale everywhere, which leaves no rescale for TensorRT to perform
       (default: True).
     - concat_elimination: Share one activation scale across a Concat's quantized inputs and
-      output, as the concat_elimination quantization pass does; set it to match the passes
-      the final quantization runs (default: True).
+      output, as the concat_elimination quantization pass does; set it False when the final
+      quantization does not apply that pass (not in its passes, or per-node calibration)
+      (default: True).
     - default_q_zero_point: Zero-point for Q/DQ; 0 for int8, 128 for uint8 (default: 0).
     - default_quant_type: Quantization type; "int8" (default) or "fp8".
     - default_dq_dtype: Dtype for DequantizeLinear output; "float32" (default) or "float16".

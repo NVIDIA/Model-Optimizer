@@ -232,8 +232,9 @@ def region_pattern_autotuning_workflow(
                          without any matching nodes are skipped during autotuning (default: None)
         verbose: Enable verbose logging in Config for detailed autotuner output (default: False)
         model_transform: Optional transform applied to every model before benchmarking.
-        concat_elimination: Whether the final quantization runs the concat_elimination pass,
-            so candidates share Concat scales the same way (default: True).
+        concat_elimination: Whether the final quantization applies the concat_elimination pass
+            (per-node calibration does not), so candidates share Concat scales the same way
+            (default: True).
 
     Returns:
         QDQAutotuner instance after autotuning
