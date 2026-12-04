@@ -17,8 +17,8 @@ For each task of the BF16 run or baseline:
    external score, source URL, and every known protocol difference. Do not
    treat a mismatched result as directly comparable; find a closer source or
    mark the task externally unverified.
-3. Put both scores on a 0-100 scale, then calculate, for higher-is-better
-   metrics:
+3. Put both scores on a 0-100 scale (a signed index, such as -100 to 100,
+   stays on its own scale), then calculate, for higher-is-better metrics:
 
    ```text
    difference (pp) = abs(measured baseline - external)
