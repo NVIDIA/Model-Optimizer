@@ -1203,7 +1203,11 @@ class _DynamicMambaMixer(DynamicModule):
 
         # Register hyperparameters for Mamba heads and head dimensions
         mamba_num_heads = MambaNumHeadsHp(self.nheads, self.ngroups)
-        mamba_head_dim = TracedHp(list(range(1, self.headdim + 1)))
+        # MCore 0.21's cuDNN scan kernel runs only the head dim it was built with.
+        if getattr(self.config, "mamba_kernel_backend", "triton") == "cudnn":
+            mamba_head_dim = TracedHp([self.headdim])
+        else:
+            mamba_head_dim = TracedHp(list(range(1, self.headdim + 1)))
         d_inner = MambaDInnerHp(mamba_num_heads, mamba_head_dim)
         bc = TracedHp([2 * self.ngroups * self.d_state])  # not configurable
 

@@ -26,6 +26,7 @@ from _test_utils.torch.megatron.models import get_mcore_hybrid_model
 from _test_utils.torch.megatron.utils import run_mcore_inference
 from megatron.core.parallel_state import is_pipeline_first_stage, is_pipeline_last_stage
 from megatron.core.ssm.mamba_mixer import MambaMixer
+from megatron.core.transformer.transformer_config import TransformerConfig
 
 import modelopt.torch.nas as mtn
 from modelopt.torch.nas.plugins.megatron import (
@@ -189,6 +190,29 @@ def _assert_decode_uses_active_heads(model):
 @pytest.mark.timeout(150)  # usually ~70s, but up to 123s on slow runners
 def test_mamba_search_space(dist_workers):
     dist_workers.run(_test_mamba_search_space)
+
+
+def _test_mamba_cudnn_keeps_head_dim(rank, size):
+    # Build the cuDNN scan without its device / package check: the test never runs the kernel.
+    with patch("megatron.core.ssm.mamba_mixer.cudnn_mamba2_unsupported_reason", return_value=None):
+        model = get_mcore_hybrid_model(
+            initialize_megatron=True,
+            num_layers=1,
+            hybrid_layer_pattern="M",
+            hidden_size=128,  # 4 heads (configurable) of the head dim 64 the kernel needs
+            mamba_num_groups=1,
+            mamba_state_dim=128,
+            mamba_head_dim=64,
+            mamba_kernel_backend="cudnn",
+        )
+    mtn.convert(model, [("mcore_minitron", get_mcore_minitron_config(mamba_head_dim_divisor=32))])
+    assert model.decoder.layers[0].mixer.get_hparam("mamba_head_dim").choices == [64]
+
+
+def test_mamba_cudnn_keeps_head_dim(dist_workers):
+    if not hasattr(TransformerConfig, "mamba_kernel_backend"):
+        pytest.skip("Megatron-Core without the cuDNN Mamba backend")
+    dist_workers.run(_test_mamba_cudnn_keeps_head_dim)
 
 
 def test_mamba_num_heads_hp():
