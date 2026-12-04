@@ -1248,7 +1248,7 @@ class GPTModelExporter:
 
         if hasattr(self.model.eagle_module, "eagle_output_layer"):
             self.rules["output_layer"](eagle_module.eagle_output_layer)
-        if hasattr(self.model.eagle_module, "dt2"):
+        if hasattr(self.model.eagle_module, "d2t"):
             self.rules["d2t"](eagle_module.d2t)
 
         for layer in eagle_module.decoder.layers:

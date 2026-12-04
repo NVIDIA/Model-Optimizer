@@ -828,8 +828,15 @@ def _verify_eagle3_draft(model, draft_dir: Path):
         "midlayer.post_attention_layernorm.weight",
         *(f"midlayer.self_attn.{p}_proj.weight" for p in "qkvo"),
         *(f"midlayer.mlp.{p}_proj.weight" for p in ("gate", "up", "down")),
+        "lm_head.weight",
+        "d2t",
     }
     assert set(draft) == expected, set(draft) ^ expected
+    draft_vocab_size = config["draft_vocab_size"]
+    assert draft_vocab_size < config["vocab_size"]
+    assert draft["lm_head.weight"].shape == (draft_vocab_size, hidden)
+    # As set in _test_unified_export_megatron: each draft token's offset to its target token.
+    torch.testing.assert_close(draft["d2t"], torch.arange(draft_vocab_size))
 
 
 def _test_unified_export_megatron(
@@ -982,8 +989,15 @@ def _test_unified_export_megatron(
     elif extra_module in ("eagle", "eagle3"):
         eagle_config = deepcopy(default_eagle_config)
         eagle_config["use_aux_hidden_state"] = extra_module == "eagle3"
+        if extra_module == "eagle3":
+            # A draft vocabulary smaller than the target's, mapped back to it by d2t.
+            eagle_config["draft_vocab_size"] = vocab_size // 2
         model = mtsp.convert(model, [("eagle", {"eagle_architecture_config": eagle_config})])
         assert isinstance(model, _DynamicEagleGPTModel)
+        if extra_module == "eagle3":
+            # Draft token i is target token i + d2t[i] = 2i.
+            d2t = model.eagle_module.d2t
+            d2t.copy_(torch.arange(d2t.numel(), device=d2t.device))
 
     hf_config_dir = model_dir
 
