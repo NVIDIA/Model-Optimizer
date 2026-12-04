@@ -738,24 +738,50 @@ def test_ir_version_support(tmp_path, input_ir, expected_ir):
         assert checked_path == model_path
 
 
-def test_load_onnx_model_repairs_external_fp4_ir(tmp_path):
+@pytest.mark.parametrize("external", [False, True])
+def test_load_onnx_model_repairs_fp4_ir(tmp_path, external):
     dtype = onnx.TensorProto.FLOAT4E2M1
     weight = onnx.TensorProto(name="w", data_type=dtype, dims=[4096], raw_data=b"\x21" * 2048)
     graph = make_graph([], "weights", [], [make_tensor_value_info("w", dtype, [4096])], [weight])
     model = make_model(graph, opset_imports=[make_opsetid("", 23)], ir_version=10)
     path = str(tmp_path / "fp4.onnx")
-    onnx.save(model, path, save_as_external_data=True, location="weights.bin", size_threshold=0)
+    onnx.save(model, path, save_as_external_data=external, location="weights.bin", size_threshold=0)
 
+    prior_model = tmp_path / "fp4_ir11.onnx"
+    prior_data = tmp_path / "fp4_ir11.onnx_data"
+    prior_model.write_bytes(b"previous model")
+    prior_data.write_bytes(b"previous weights")
     intermediate = []
-    loaded, _, _, checked_path, _ = load_onnx_model(
-        path, use_external_data_format=True, intermediate_generated_files=intermediate
-    )
-    assert loaded.ir_version == 11
-    assert checked_path == str(tmp_path / "fp4_ir11.onnx")
-    assert checked_path in intermediate
-    saved = onnx.load(checked_path)
-    assert saved.ir_version == 11
-    assert saved.graph.initializer[0].raw_data == weight.raw_data
+    for _ in range(2):
+        loaded, _, _, checked_path, use_external = load_onnx_model(
+            path, use_external_data_format=external, intermediate_generated_files=intermediate
+        )
+        assert loaded.ir_version == 11
+        assert intermediate[-1] == checked_path
+        assert use_external == external
+        assert os.path.exists(checked_path + "_data") == external
+    assert len(set(intermediate)) == 2
+    for checked_path in intermediate:
+        saved = onnx.load(checked_path)
+        assert saved.ir_version == 11
+        assert saved.graph.initializer[0].raw_data == weight.raw_data
+    assert prior_model.read_bytes() == b"previous model"
+    assert prior_data.read_bytes() == b"previous weights"
+
+    invalid = onnx.load(path)
+    invalid.graph.node.append(make_node("InvalidOperator", ["w"], ["invalid"]))
+    invalid.graph.output[0].name = "invalid"
+    invalid_path = str(tmp_path / "invalid.onnx")
+    onnx.save(invalid, invalid_path)
+    before_failure = set(tmp_path.iterdir())
+    with pytest.raises(onnx.checker.ValidationError):
+        load_onnx_model(
+            invalid_path,
+            use_external_data_format=external,
+            intermediate_generated_files=intermediate,
+        )
+    assert set(tmp_path.iterdir()) == before_failure
+    assert len(intermediate) == 2
 
 
 @pytest.mark.parametrize(

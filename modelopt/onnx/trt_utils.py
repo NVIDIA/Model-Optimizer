@@ -20,6 +20,8 @@ import ctypes
 import os
 import platform
 import tempfile
+from contextlib import ExitStack
+from pathlib import Path
 
 import lief
 import onnx
@@ -453,19 +455,37 @@ def load_onnx_model(
     versions = (onnx_model.ir_version, saved_ir_version)
     needs_downgrade = max(versions) > ir_version
     needs_upgrade = ir_version > MAX_IR_VERSION and min(versions) < ir_version
-    if needs_downgrade or needs_upgrade:
-        model_path = f"{os.path.splitext(model_path)[0]}_ir{ir_version}.onnx"
-        save_onnx(onnx_model, model_path, use_external_data_format)
-        if intermediate_generated_files is not None:
-            intermediate_generated_files.append(model_path)
+    with ExitStack() as rollback:
+        if needs_upgrade:
+            # Reserve both outputs before saving so separate loads can use the same source.
+            with tempfile.NamedTemporaryFile(
+                dir=Path(model_path).parent, suffix=f"_ir{ir_version}.onnx", delete=False
+            ) as temporary:
+                model_path = temporary.name
+                rollback.callback(Path(model_path).unlink, missing_ok=True)
+            sidecar = Path(model_path + "_data")
+            sidecar.touch(exist_ok=False)
+            rollback.callback(sidecar.unlink, missing_ok=True)
+            save_onnx(onnx_model, model_path, use_external_data_format)
+            # save_onnx can choose external data even when inline output was requested.
+            if sidecar.exists():
+                if sidecar.stat().st_size:
+                    use_external_data_format = True
+                else:
+                    sidecar.unlink()
+        elif needs_downgrade:
+            model_path = f"{os.path.splitext(model_path)[0]}_ir{ir_version}.onnx"
+            save_onnx(onnx_model, model_path, use_external_data_format)
+            if intermediate_generated_files is not None:
+                intermediate_generated_files.append(model_path)
 
-    # Check that the model is valid
-    if use_external_data_format:
-        # For large models, use the file path to avoid protobuf size limitation
-        onnx.checker.check_model(model_path)
-    else:
-        # For smaller models, checking the model object is fine
-        onnx.checker.check_model(onnx_model)
+        # Validate the new file itself and avoid the protobuf size limit for large models.
+        onnx.checker.check_model(
+            model_path if needs_upgrade or use_external_data_format else onnx_model
+        )
+        if needs_upgrade and intermediate_generated_files is not None:
+            intermediate_generated_files.append(model_path)
+        rollback.pop_all()
 
     return (
         onnx_model,
