@@ -433,9 +433,10 @@ def _validate_ggml_weight(
     weight: torch.Tensor, quantized_view: torch.Tensor, quantization_format: str, weight_name: str
 ) -> None:
     """Refuse GGML weights whose blocks don't run along the weight's own (local) last dimension."""
-    if _packing_permutation(weight, quantized_view) != tuple(range(weight.ndim)):
+    if quantized_view.shape != weight.shape or quantized_view.stride() != weight.stride():
         raise _UnsupportedQuantizedWeightExportFormatError(
-            f"Functional export packs GGML blocks along {weight_name!r}'s last dimension only"
+            f"Functional export packs GGML blocks of {weight_name!r} itself only, not of a "
+            "transposed or per-expert view"
         )
     block_size = GGML_FORMAT_REGISTRY[quantization_format].block_size
     if weight.shape[-1] % block_size:
