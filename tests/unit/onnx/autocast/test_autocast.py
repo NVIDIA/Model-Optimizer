@@ -146,8 +146,10 @@ def test_convert_simplified_layer_norm(tmp_path, monkeypatch, entry_point):
     rng = np.random.default_rng(0)
     graph = onnx.helper.make_graph(
         [
-            onnx.helper.make_node("SimplifiedLayerNormalization", ["X", "scale"], ["normalized"]),
-            onnx.helper.make_node("MatMul", ["normalized", "W"], ["Y"]),
+            onnx.helper.make_node(
+                "SimplifiedLayerNormalization", ["X", "scale"], ["normalized"], name="sln"
+            ),
+            onnx.helper.make_node("MatMul", ["normalized", "W"], ["Y"], name="matmul"),
         ],
         "simplified_layer_norm",
         [onnx.helper.make_tensor_value_info("X", onnx.TensorProto.FLOAT, [1, 4])],
@@ -169,6 +171,9 @@ def test_convert_simplified_layer_norm(tmp_path, monkeypatch, entry_point):
         converted = convert_to_f16(model, keep_io_types=True)
 
     onnx.checker.check_model(converted)
+    initializer_types = {init.name: init.data_type for init in converted.graph.initializer}
+    assert initializer_types["scale"] == onnx.TensorProto.FLOAT16
+    assert initializer_types["W"] == onnx.TensorProto.FLOAT16
     inputs = {"X": rng.standard_normal((1, 4), dtype=np.float32)}
     original_session = ort.InferenceSession(
         model.SerializeToString(), providers=["CPUExecutionProvider"]
