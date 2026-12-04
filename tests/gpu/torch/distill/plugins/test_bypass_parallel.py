@@ -757,7 +757,7 @@ def _functional_child_worker(rank, size, route):
     torch.manual_seed(702)
     mesh = _runtime_mesh("fsdp")
     if native:
-        from _test_utils.transformers_families import build_model, cases
+        from _test_utils.torch.transformers_families import build_model, cases
         from transformers.distributed.configuration_utils import DistributedConfig
         from transformers.distributed.utils import TransformersDeviceMesh
 
