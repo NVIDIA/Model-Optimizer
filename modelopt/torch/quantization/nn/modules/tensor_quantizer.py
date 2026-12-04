@@ -112,10 +112,11 @@ def register_quant_backend(
             model, each rank with an enabled quantizer of this backend calls it with its own part
             of the model: a fused-experts module holds only the rank's experts, and its per-expert
             weight quantizers are indexed by local expert, as the module's ``get_expert_weight``
-            takes them. The converter must then start no collective, since the ranks raise one
-            rank's error together only after it returns, and must convert or disable all the
-            experts of a fused-experts projection alike, since the export writes them as one
-            tensor. An offloaded or layerwise export refuses such a model instead, before any
+            takes them, and the converter must convert or disable all the experts of a
+            fused-experts projection alike, since the export writes them as one tensor. Under
+            FSDP2 or expert parallelism the converter must start no collective, since the ranks
+            raise one rank's error together only after it returns. An offloaded or layerwise
+            export refuses such a model instead, before any
             converter runs, and the export raises if an enabled quantizer of a backend with a
             converter is left after the converters run. Like the rest of the export, the converter
             changes the model in place, and it returns nothing, since the caller of the export

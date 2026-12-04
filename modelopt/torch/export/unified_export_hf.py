@@ -1070,25 +1070,25 @@ def _convert_custom_backends(model: nn.Module) -> None:
     the window that gathers its weights (:func:`_convert_fsdp2_shards`), then on the model.
 
     On a model that FSDP2 or expert parallelism holds over several ranks, the converters run on
-    every rank, each on its own experts, and every rank raises if any rank's converters fail: the
-    export's next step, a forward, is a collective that a failed rank would not join. On an
-    expert-parallel model the ranks then check again that each fused-experts projection is
-    quantized for all its experts or none, since a converter may disable quantizers. An offloaded
-    model is refused before any converter runs.
+    every rank, under expert parallelism each on its own experts, and every rank raises if any
+    rank's converters fail: the export's next step, a forward, is a collective that a failed rank
+    would not join. On an expert-parallel model the ranks then check again that each fused-experts
+    projection is quantized for all its experts or none, since a converter may disable quantizers.
+    An offloaded model is refused before any converter runs.
     """
     if not _QUANT_BACKEND_EXPORT_CONVERTERS:
         return
     # The recorded plan, not distribution_plan, which raises on a model held in several ranks
-    # without one: a direct caller's export of such a model converts it as one process's would.
-    # An expert-parallel load always records its plan.
+    # without one; an expert-parallel load always records its plan. An FSDP2 model is told by its
+    # modules, so a direct caller's FSDP2 model, which has no plan, converts together too.
     plan = recorded_distribution_plan(model)
     expert_parallel = plan is not None and plan.is_expert_parallel
     if not (expert_parallel or is_fsdp2_model(model)):
         _run_export_converters(model)
         return
-    # Each rank converts on its own outside the FSDP2 windows: the rest of the model, such as the
-    # attention's quantizers, which own no sharded weight, and under expert parallelism its own
-    # experts. A converter can fail there on one rank alone.
+    # Outside the FSDP2 windows each rank converts on its own: the quantizers of the modules that
+    # own no sharded weight themselves, such as most attention modules, and under expert
+    # parallelism the experts that no window holds. A converter can fail there on one rank alone.
     with fail_together("export converters"):
         _run_export_converters(model)
     if expert_parallel:
