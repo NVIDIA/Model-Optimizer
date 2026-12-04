@@ -122,19 +122,25 @@ class GGMLGPTQHelper(GPTQHelper):
         """
         return self.local_hessian_scales and ggml_format.num_choices > 0 and self.n_samples > 0
 
-    def update_weights(self, block_size, perc_damp, weight=None, device=None):
+    def free(self):
+        """Also release the payload and working tensors an update, finished or failed, leaves."""
+        self._packed = self._unrounded = self._importance = self._searched = None
+        super().free()
+
+    def _update_weights(self, block_size, perc_damp, weight, device):
         """Run the GPTQ update, then pin the chosen payload to the weight quantizer.
 
         On a ``device`` other than the weight's, it returns once its results are on the weight's GPU.
         """
         weight = self.module.weight if weight is None else weight
         self._weight_dtype = weight.dtype
-        super().update_weights(block_size, perc_damp, weight, device)
+        super()._update_weights(block_size, perc_damp, weight, device)
         if self._unrounded is not None:
             weight.data.copy_(self._unrounded.reshape(weight.shape))
         quantizer = self.weight_quantizer
         importance = None if self._importance is None else self._importance.to(weight.device)
         # Re-encoding would re-pick searched local scales, so the pin keeps them for this weight.
+        assert self._packed is not None, "_blockwise_update() sets the payload"
         pin_packed_weight(
             quantizer,
             quantizer.num_bits,
@@ -142,7 +148,6 @@ class GGMLGPTQHelper(GPTQHelper):
             importance,
             source=weight if self._searched else None,
         )
-        self._packed = self._unrounded = self._importance = self._searched = None
         target = weight.device if device is None else torch.device(device)
         if target.type == "cuda" and target != weight.device:
             # The weight's GPU's allocator does not see the copies into it running on this

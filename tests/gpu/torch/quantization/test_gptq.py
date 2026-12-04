@@ -230,6 +230,8 @@ def test_an_update_that_may_move_fits_its_room(
     )
     helper.accumulate(inputs)
     block_size = 256
+    # Admitted before the update, which frees the Hessian the room is sized from.
+    room = calib_utils._update_room(helper, linear.weight, block_size)
     worker = torch.device("cuda", 1)
     torch.cuda.synchronize(worker)
     torch.cuda.reset_peak_memory_stats(worker)
@@ -239,7 +241,7 @@ def test_an_update_that_may_move_fits_its_room(
     peak = torch.cuda.max_memory_allocated(worker) - allocated
 
     if helper.updates_on_any_device():
-        assert peak <= calib_utils._update_room(helper, linear.weight, block_size)
+        assert peak <= room
 
 
 def _iq2_xxs_linear(in_features, out_features, dtype=torch.float32):
