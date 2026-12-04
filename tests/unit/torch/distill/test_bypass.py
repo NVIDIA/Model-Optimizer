@@ -439,6 +439,7 @@ def test_packed_documents_slice_shared_position_rows(axes):
         )
     # Sample microbatches reuse the same shared [axes, 1, sequence] row before document splits.
     adapter = object.__new__(TransformersBypassAdapter)
+    adapter.validate_batch(batch, BypassConfig(sequence_length=4))
     microbatches = list(adapter.microbatches(batch, 1))
     assert len(microbatches) == 2
     for microbatch in microbatches:

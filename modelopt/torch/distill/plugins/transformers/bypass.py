@@ -458,8 +458,12 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
             inputs = batch.get("input_ids")
             if inputs is None:
                 inputs = batch.get("inputs_embeds")
-            if not isinstance(inputs, torch.Tensor) or positions.shape[1:] != inputs.shape[:2]:
-                raise ValueError("mRoPE positions must have [axes,batch,sequence] shape")
+            if (
+                not isinstance(inputs, torch.Tensor)
+                or positions.shape[1] not in (1, inputs.shape[0])
+                or positions.shape[2] != inputs.shape[1]
+            ):
+                raise ValueError("mRoPE positions must have [axes,batch|1,sequence] shape")
 
     def microbatches(self, batch, size):
         """Preserve [RoPE axes,batch,sequence] wrapper positions when slicing samples."""
