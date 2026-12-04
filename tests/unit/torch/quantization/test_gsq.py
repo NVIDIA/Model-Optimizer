@@ -157,6 +157,21 @@ def test_iq_gsq_never_stores_a_gained_payload_worse_than_gptqs(iq_gsq_config):
     assert error(result.payloads[""][2]) <= error(result.payloads[""][0])
 
 
+def test_iq_gsq_can_pick_among_every_local_scale_choice(iq_gsq_config):
+    model = torch.nn.Linear(256, 4, bias=False)
+    inputs = torch.randn(32, 256)
+    iq_gsq_config["quant_cfg"][1]["cfg"]["num_bits"] = "iq1_m"
+    with pytest.raises(ValueError):  # IQ1_M has eight local-scale choices
+        quantize_iq_gsq(
+            model, iq_gsq_config, lambda _: pytest.fail("calibrated"), num_alternatives=9
+        )
+    assert type(model) is torch.nn.Linear
+    result = quantize_iq_gsq(
+        model, iq_gsq_config, lambda m: m(inputs), num_steps=(2,), num_alternatives=8
+    )
+    assert result.metrics[""]["num_alternatives"] == 8
+
+
 class _Layer(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -275,13 +290,14 @@ def test_iq_gsq_resume_reuses_cache_and_frees_helpers_on_input_mismatch(
     original = _tied_pair()
     inputs = torch.randn(8, 256)
 
-    def run(model):
+    def run(model, **kwargs):
         return quantize_iq_gsq(
             model,
             iq_gsq_config,
             lambda m: [layer(inputs) for layer in m],
             num_steps=(2,),
             checkpoint_dir=tmp_path,
+            **kwargs,
         )
 
     first = run(copy.deepcopy(original))
@@ -295,6 +311,8 @@ def test_iq_gsq_resume_reuses_cache_and_frees_helpers_on_input_mismatch(
     for name, states in first.payloads.items():
         for budget, payload in states.items():
             assert torch.equal(repeated.payloads[name][budget], payload)
+    with pytest.raises(ValueError, match="resume inputs changed"):
+        run(copy.deepcopy(original), num_alternatives=3)
 
     helpers = []
     init = GGMLGPTQHelper.__init__
