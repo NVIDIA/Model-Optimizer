@@ -927,6 +927,9 @@ def test_format_shards_merge_into_the_unsharded_search(tmp_path, monkeypatch, me
     def search(
         checkpoint, format_shard=None, model=None, calib_steps=2, score_steps=2, method=method
     ):
+        if method != "gradient":  # shards score full_vocab_sum, so the unsharded run must too
+            method = {"method": method} if isinstance(method, str) else method
+            method = {"kl_measure": "full_vocab_sum", **method}
         return mtq.auto_quantize(
             copy.deepcopy(source) if model is None else model,
             constraints={"effective_bits": 6.0},
@@ -1016,6 +1019,19 @@ def test_format_shards_merge_into_the_unsharded_search(tmp_path, monkeypatch, me
             search(tmp_path / "unknown.pth", (0, 2))
         with pytest.raises(ValueError, match="not known"):
             mtq.get_auto_quantize_config({**expected, **unknown}, {"effective_bits": 6.0})
+        # Under the default measure, shards warn and score full_vocab_sum, yet record the measure
+        # asked for, so their merge resumes unsharded under the same options with these scores.
+        default = {"method": "kl_div", "kl_measure": "conditional_top_k"}
+        defaults = [tmp_path / f"default{i}.pth" for i in range(2)]
+        for i, path in enumerate(defaults):
+            with pytest.warns(UserWarning, match="does not support a format shard"):
+                search(path, (i, 2), method=default)
+        model_quant.merge_auto_quantize_checkpoints(defaults, str(tmp_path / "default.pth"))
+        _, state = search(tmp_path / "default.pth", method=default)
+        assert state["scored_kl_measure"] == "full_vocab_sum"
+        for name, stats in expected["candidate_stats"].items():
+            got = state["candidate_stats"][name]["raw_scores"]
+            assert got == pytest.approx(stats["raw_scores"])
     if isinstance(method, dict):  # scores taken in another context neither resume nor merge
         level = method["context_quant_level"]
         other = {**method, "context_quant_level": 1 if level == "lowest" else "lowest"}

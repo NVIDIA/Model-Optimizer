@@ -74,6 +74,14 @@ from ._auto_quantize_cost import (
     get_auto_quantize_cost_model,
     normalize_auto_quantize_constraints,
 )
+from ._auto_quantize_kl import (
+    TopKReference,
+    kl_scoring_config,
+    kl_search_config,
+    scoring_setup,
+    split_score_mask,
+    validate_kl_options,
+)
 from .config import LayerwiseConfig, QuantizeConfig, QuantizerAttributeConfig, QuantizerCfgEntry
 from .conversion import set_quantizer_by_cfg
 from .ggml import GGML_FORMAT_REGISTRY
@@ -2042,8 +2050,10 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
     # Whether the ranks step their batches together (_batches), set in before_search.
     _forwards_synchronize = False
 
-    def _batches(self, num_steps: int, check_step: Callable[[], None] | None = None):
-        """Up to ``num_steps`` of the data loader's batches.
+    def _batches(
+        self, num_steps: int, check_step: Callable[[], None] | None = None, data_loader=None
+    ):
+        """Up to ``num_steps`` batches of ``data_loader``, by default the calibration data loader.
 
         Where the forwards run collectives of their own, the experts' all-to-alls under expert
         parallelism or FSDP2's gathers, a rank whose loader runs out first would leave the others in
@@ -2051,14 +2061,15 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         ``check_step``. Elsewhere they step on their own, without it: raised on one rank alone, it
         would leave the others in the caller's next collective.
         """
-        data_loader = self.config["data_loader"]
+        data_loader = self.config["data_loader"] if data_loader is None else data_loader
         if self._forwards_synchronize:
             yield from _lockstep_batches(data_loader, num_steps, "AutoQuantize batch", check_step)
         else:
             yield from (batch for _, batch in zip(range(num_steps), data_loader))
 
-    def _run_func(self, func, num_iters=1, desc="", check_step=None):
-        for data in tqdm(self._batches(num_iters, check_step), desc=desc, total=num_iters):
+    def _run_func(self, func, num_iters=1, desc="", check_step=None, data_loader=None):
+        batches = self._batches(num_iters, check_step, data_loader)
+        for data in tqdm(batches, desc=desc, total=num_iters):
             func(self.model, data)
 
     def _other_shards_recipes(self, quant_recipe_hparams, search_recipes) -> set:
@@ -3242,6 +3253,18 @@ def _get_kl_div_loss(
     return F.kl_div(log_prob_quant, log_prob_unquant, reduction="sum", log_target=True)
 
 
+def _mean_over_sequences(model: nn.Module, num_sequences: int) -> None:
+    """Turn the per-sequence KL sums the groups' scores hold into means over the sequences."""
+    if num_sequences == 0:
+        raise ValueError("The AutoQuantize scoring batches had no scored positions.")
+    for _, hparam in named_hparams(model, configurable=True, unique=True):
+        if isinstance(hparam, QuantRecipeHparam):
+            for scores in hparam._importance_dict.values():
+                for module, score in scores.items():
+                    if score is not None:
+                        scores[module] = score / num_sequences
+
+
 def _get_lm_head(model: nn.Module) -> nn.Module:
     # HF models do allgather of logits to at lm_head
     # Hence lm_head outputs are not TP sharded - so we dont need to return the lm_head for TP KLDiv
@@ -3256,8 +3279,8 @@ class AutoQuantizeKLDivSearcher(_AutoQuantizeBaseSearcher):
     """A searcher for AutoQuantize algorithm that uses KL-Divergence loss based score estimation."""
 
     method_name = "kl_div"
-    method_config_keys = frozenset({"context_quant_level"})
-    scoring_config_keys = frozenset({"context_quant_level"})
+    method_config_keys = frozenset({"context_quant_level", "kl_measure", "top_k"})
+    scoring_config_keys = frozenset({"context_quant_level", "kl_measure", "top_k"})
 
     @property
     def default_search_config(self):
@@ -3271,12 +3294,20 @@ class AutoQuantizeKLDivSearcher(_AutoQuantizeBaseSearcher):
         error compounds with the others'; every candidate, BF16 included, is measured.
         ``"lowest"`` is a good default; in our sub-4-bit tests a context nearer the budget
         measured the same.
+
+        ``kl_measure``: ``"conditional_top_k"`` (default) scores the KL over the search baseline's
+        ``top_k`` (default 2048) tokens at each scored position, averaged within each sequence and
+        then across sequences; ``"full_vocab_sum"`` sums the full-vocabulary KL over every
+        position. ``score_data_loader`` (optional) holds the scoring batches, each marking its
+        scored positions in a boolean ``"score_mask"``; without it, the leading ``data_loader``
+        batches score every non-padding position.
         """
         config = super().default_search_config
         config.update(
             {
                 "forward_step": None,
                 "context_quant_level": None,
+                **kl_search_config(),
             }
         )
         return config
@@ -3301,6 +3332,7 @@ class AutoQuantizeKLDivSearcher(_AutoQuantizeBaseSearcher):
             raise ValueError(
                 f"kl_div context_quant_level must be None, 'lowest' or an int >= 0, got {level!r}."
             )
+        validate_kl_options(config, "kl_div")
         return config
 
     def scoring_config_from(self, options: dict | None) -> dict:
@@ -3308,7 +3340,12 @@ class AutoQuantizeKLDivSearcher(_AutoQuantizeBaseSearcher):
         config = super().scoring_config_from(options)
         if type(config["context_quant_level"]) is int and config["context_quant_level"] == 0:
             config["context_quant_level"] = "lowest"
-        return config
+        return {**config, **kl_scoring_config(options or {})}
+
+    @property
+    def default_state_dict(self) -> SearchStateDict:
+        """Also record the KL measure the scores were taken with, which a fallback can change."""
+        return {**super().default_state_dict, "scored_kl_measure": None}
 
     def _context_recipe(self, hparam):
         """The recipe ``hparam`` holds while other groups are scored; no-quant without a context."""
@@ -3352,17 +3389,39 @@ class AutoQuantizeKLDivSearcher(_AutoQuantizeBaseSearcher):
             set_to(lambda hparam: no_quant)
 
         self.model.eval()
+        forward_step = self.config["forward_step"]
+        top_k, score_data_loader = scoring_setup(
+            self.config,
+            "kl_div",
+            multi_process=is_distributed_run(),
+            format_shard=self.config["format_shard"],
+        )
+        self.scored_kl_measure = "full_vocab_sum" if top_k is None else "conditional_top_k"
+        num_sequences = 0
         num_iters = self.config["num_score_steps"]
         for data in tqdm(
-            self._batches(num_iters), desc="Estimating KLDivergence loss", total=num_iters
+            self._batches(num_iters, data_loader=score_data_loader),
+            desc="Estimating KLDivergence loss",
+            total=num_iters,
         ):
             set_to_unquantized()
-            logits_unquant = self.config["forward_step"](self.model, data)
-            log_prob_unquant = _get_log_prob(logits_unquant, lm_head=_get_lm_head(self.model))
+            if top_k is None:
+                log_prob_unquant = _get_log_prob(
+                    forward_step(self.model, data), lm_head=_get_lm_head(self.model)
+                )
 
-            def kl_to_unquantized():
-                logits_quant = self.config["forward_step"](self.model, data)
-                return _get_kl_div_loss(log_prob_unquant, logits_quant, _get_lm_head(self.model))
+                def kl_to_unquantized():
+                    logits_quant = forward_step(self.model, data)
+                    lm_head = _get_lm_head(self.model)
+                    return _get_kl_div_loss(log_prob_unquant, logits_quant, lm_head)
+
+            else:
+                data, score_mask = split_score_mask(data)
+                reference = TopKReference(forward_step(self.model, data), data, score_mask, top_k)
+                num_sequences += reference.num_sequences
+
+                def kl_to_unquantized():
+                    return reference.kl(forward_step(self.model, data))
 
             set_to(context_recipe)
             hparams = [
@@ -3396,6 +3455,9 @@ class AutoQuantizeKLDivSearcher(_AutoQuantizeBaseSearcher):
                     )
                 hparam.active = context_recipe(hparam)
             set_to_unquantized()
+
+        if top_k is not None:
+            _mean_over_sequences(self.model, num_sequences)
 
     def run_search_with_stats(self, max_weight_size, verbose=False):
         """Run threshold-based binary search for KLDivergence loss based auto_quantize.

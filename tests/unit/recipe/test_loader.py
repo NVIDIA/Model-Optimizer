@@ -2566,12 +2566,15 @@ def test_autoquantize_constraints_use_effective_bits_for_kv_cost_model():
         )
 
 
-def test_kv_autoquantize_rejects_method_options():
+def test_kv_autoquantize_accepts_only_kl_method_options():
     config = load_recipe("general/auto_quantize/kv_fp8_nvfp4_cast_kl_div_at_5p4bits").auto_quantize
     values = {name: getattr(config, name) for name in type(config).model_fields}
 
-    with pytest.raises(ValueError, match="does not accept method_options"):
+    with pytest.raises(ValueError, match="accepts only the 'kl_measure' and 'top_k'"):
         AutoQuantizeConfig.model_validate({**values, "method_options": {"num_path_nodes": 2}})
+    options = {"kl_measure": "full_vocab_sum"}
+    parsed = AutoQuantizeConfig.model_validate({**values, "method_options": options})
+    assert parsed.method_options == options
 
 
 def test_load_recipe_autoquantize_active_moe_cost_roundtrip(tmp_path):

@@ -748,11 +748,12 @@ def test_scoring_signature_guards_resume(tmp_path):
     assert state["best"]["is_satisfied"]
 
 
-def _shapley_data_parallel(rank, size, baseline):
+# Ranks fall back to full_vocab_sum, so the single-process baseline asks for it.
+_DP_METHOD = {"method": "aumann_shapley", "num_path_nodes": 2, "kl_measure": "full_vocab_sum"}
 
-    _model, state = _search(
-        _Block(seed=0), method={"method": "aumann_shapley", "num_path_nodes": 2}
-    )
+
+def _shapley_data_parallel(rank, size, baseline):
+    _model, state = _search(_Block(seed=0), method=_DP_METHOD)
     state_rank0 = DistributedProcessGroup.get_dist_syncd_obj(
         state if rank == 0 else None, DistributedProcessGroup(None), lambda a: a[0]
     )
@@ -775,9 +776,7 @@ def _shapley_data_parallel(rank, size, baseline):
 
 def test_data_parallel_aumann_shapley(cpu_dist_workers):
     """Data parallel aumann shapley."""
-    _model, single = _search(
-        _Block(seed=0), method={"method": "aumann_shapley", "num_path_nodes": 2}
-    )
+    _model, single = _search(_Block(seed=0), method=_DP_METHOD)
     baseline = {
         "n_score_tokens": single["damage_model"]["n_score_tokens"],
         "f_corner": single["damage_model"]["f_corner"],

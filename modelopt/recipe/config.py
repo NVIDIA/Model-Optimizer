@@ -388,8 +388,10 @@ class AutoQuantizeConfig(ModeloptBaseConfig):
                 raise ValueError(
                     "KV-cache AutoQuant currently requires auto_quantize_method=kl_div."
                 )
-            if self.method_options:
-                raise ValueError("KV-cache AutoQuant does not accept method_options.")
+            if set(self.method_options or {}) - {"kl_measure", "top_k"}:
+                raise ValueError(
+                    "KV-cache AutoQuant accepts only the 'kl_measure' and 'top_k' method_options."
+                )
             if self.module_search_spaces:
                 raise ValueError(
                     "KV-cache AutoQuant uses one candidate space for all eligible attention "
@@ -409,10 +411,13 @@ class AutoQuantizeConfig(ModeloptBaseConfig):
                 f"auto_quantize_method={self.auto_quantize_method!r} accepts no method_options."
             )
         if self.auto_quantize_method == "kl_div" and set(self.method_options or {}) - {
-            "context_quant_level"
+            "context_quant_level",
+            "kl_measure",
+            "top_k",
         }:
             raise ValueError(
-                "auto_quantize_method='kl_div' accepts only the 'context_quant_level' method_option."
+                "auto_quantize_method='kl_div' accepts only the 'context_quant_level', "
+                "'kl_measure' and 'top_k' method_options."
             )
         return self
 
