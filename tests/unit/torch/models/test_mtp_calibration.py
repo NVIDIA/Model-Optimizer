@@ -38,7 +38,9 @@ class _MTPHead(nn.Module):
         self.eh_proj = nn.Linear(2 * HIDDEN, HIDDEN)
         self.experts = experts  # fused MoE experts; every token goes to all of them
 
-    def forward(self, input_ids, hidden_states, embed_tokens):
+    def forward(self, input_ids, hidden_states, embed_tokens, attention_mask=None):
+        if attention_mask is not None:  # padded positions contribute nothing
+            hidden_states = hidden_states * attention_mask[..., None]
         next_ids = F.pad(input_ids[:, 1:], (0, 1))
         out = self.eh_proj(torch.cat([embed_tokens(next_ids), hidden_states], dim=-1))
         if self.experts is None:
@@ -58,7 +60,7 @@ class _Decoder(nn.Module):
 
     def get_mtp_hidden_states(self, input_ids, hidden_states, attention_mask=None):
         self.mtp_calls += 1
-        return self.mtp(input_ids, hidden_states, self.embed_tokens)
+        return self.mtp(input_ids, hidden_states, self.embed_tokens, attention_mask)
 
     def forward(self, inputs_embeds, attention_mask=None):
         return SimpleNamespace(last_hidden_state=self.layer(inputs_embeds))
@@ -102,18 +104,25 @@ def test_skipped_mtp_head_is_calibrated(prepare):
     assert model.model.mtp_calls == (2 if prepare else 0)
 
 
-@pytest.mark.parametrize("ids_as_kwarg", [False, True])
-def test_mtp_head_gets_the_token_ids_of_the_model_call(ids_as_kwarg):
+@pytest.mark.parametrize("as_kwargs", [False, True])
+def test_mtp_head_gets_the_token_ids_and_mask_of_the_model_call(as_kwargs):
     model = _calibrate()
     seen = []
-    model.model.mtp.register_forward_pre_hook(lambda _m, args: seen.append(args[0].clone()))
+    model.model.mtp.register_forward_pre_hook(
+        lambda _m, args: seen.append((args[0].clone(), args[3]))
+    )
     quantizer = model.model.mtp.eh_proj.input_quantizer
     quantizer.enable_calib()  # another calibration pass, e.g. a re-calibration by AutoQuantize
     ids = torch.randint(0, VOCAB, (2, 8))
-    model(input_ids=ids) if ids_as_kwarg else model(ids)
+    mask = torch.ones_like(ids)
+    mask[0, -3:] = 0  # a padded row
+    model(input_ids=ids, attention_mask=mask) if as_kwargs else model(ids, mask)
     quantizer.disable_calib()
     assert len(seen) == 1
-    assert torch.equal(seen[0], ids)
+    seen_ids, seen_mask = seen[0]
+    assert torch.equal(seen_ids, ids)
+    assert seen_mask is not None
+    assert torch.equal(seen_mask, mask)
 
 
 def test_models_without_mtp_head_are_left_alone():

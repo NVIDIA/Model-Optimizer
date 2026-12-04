@@ -27,6 +27,8 @@ ModelOpt's default exclusions disable every ``*mtp.*`` quantizer, so a recipe th
 quantizers after them.
 """
 
+import inspect
+
 import torch
 from torch import nn
 
@@ -72,9 +74,9 @@ def _mtp_is_calibrating(mtp: nn.Module) -> bool:
 def install_mtp_calibration_forward(model: nn.Module) -> bool:
     """Run the MTP head of ``model`` after each decoder forward that calibrates it; return whether it has one.
 
-    Idempotent. The token ids come from the call to ``model`` itself, because a multimodal wrapper may pass its
-    language model ``inputs_embeds`` only; the hidden states are the decoder output (``last_hidden_state`` or the
-    first element of a tuple).
+    Idempotent. The token ids and attention mask come from the call to ``model`` itself, passed positionally or
+    by keyword, because a multimodal wrapper may pass its language model ``inputs_embeds`` only; the hidden states
+    are the decoder output (``last_hidden_state`` or the first element of a tuple).
     """
     decoder = _find_mtp_decoder(model)
     if decoder is None:
@@ -83,11 +85,16 @@ def install_mtp_calibration_forward(model: nn.Module) -> bool:
         return True
     call: dict = {}
 
-    def record_inputs(_module, args, kwargs):
-        input_ids = kwargs.get("input_ids", args[0] if args else None)
+    def record_inputs(module, args, kwargs):
+        try:  # name the positional arguments, e.g. ``model(input_ids, attention_mask)``
+            named = inspect.signature(module.forward).bind_partial(*args, **kwargs).arguments
+        except (TypeError, ValueError):
+            named = {}
+        # a forward taking ``(*args, **kwargs)`` names neither input: fall back to the keywords and first argument
+        input_ids = named.get("input_ids", kwargs.get("input_ids", args[0] if args else None))
         is_ids = torch.is_tensor(input_ids) and not input_ids.is_floating_point()
         call["input_ids"] = input_ids if is_ids else None
-        call["attention_mask"] = kwargs.get("attention_mask")
+        call["attention_mask"] = named.get("attention_mask", kwargs.get("attention_mask"))
 
     def run_mtp(_module, _args, _kwargs, output):
         input_ids = call.get("input_ids")
