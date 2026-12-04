@@ -227,6 +227,9 @@ def _semantic_config(value):
         return [_semantic_config(item) for item in value]
     if isinstance(value, (torch.dtype, Path)):
         return str(value)
+    if isinstance(value, type):
+        # Native pins record their codec class; identify it by its import path.
+        return f"{value.__module__}.{value.__qualname__}"
     return value
 
 
