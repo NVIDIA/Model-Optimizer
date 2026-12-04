@@ -491,9 +491,10 @@ def test_helper_exports_biased_nvfp4_precision_contract(
     }
 
 
-def test_helper_keeps_small_nvfp4_scales(tmp_path, block_quant_export_only):
+@pytest.mark.parametrize("out_features", [64, 65])
+def test_helper_keeps_small_nvfp4_scales(tmp_path, block_quant_export_only, out_features):
     inputs = (torch.full((2, 64), 1e-5),)
-    model = nn.Linear(64, 64, bias=False).eval()
+    model = nn.Linear(64, out_features, bias=False).eval()
     with torch.no_grad():
         model.weight.uniform_(-1e-5, 1e-5)
     model = _quantize(model, inputs, mtq.NVFP4_DEFAULT_CFG)
@@ -991,7 +992,7 @@ def test_helper_rejects_block_size_mismatch_before_capture(
         get_onnx_bytes_and_metadata(model, (torch.randn(2, 30),), dynamo_export=True)
 
 
-@pytest.mark.parametrize("case", ["clipped_weight", "zero_activation"])
+@pytest.mark.parametrize("case", ["clipped_weight", "zero_activation", "zero_output"])
 def test_helper_rejects_unmatched_nvfp4_amax_before_capture(
     case, fail_dynamo_capture, block_quant_export_only
 ):
@@ -1001,6 +1002,18 @@ def test_helper_rejects_unmatched_nvfp4_amax_before_capture(
         # Packing recomputes the weight scale from the weight, which would drop this clipping.
         model.weight_quantizer._amax.mul_(0.5)
         message = "NVFP4 amax that differs"
+    elif case == "zero_output":
+        config = copy.deepcopy(mtq.NVFP4_DEFAULT_CFG)
+        nvfp4 = next(
+            entry["cfg"]
+            for entry in config["quant_cfg"]
+            if entry["quantizer_name"] == "*input_quantizer"
+        )
+        config["quant_cfg"].append({"quantizer_name": "*output_quantizer", "cfg": nvfp4})
+        model = _quantize(nn.Linear(32, 32).eval(), inputs, config)
+        # Input and weight ranges stay valid; only the output range is zero.
+        model.output_quantizer._amax.zero_()
+        message = "zero NVFP4 range"
     else:
         # Eager uses unit block scales for a zero range; the export would scale each block.
         calibration_inputs = (torch.zeros(2, 32),)

@@ -255,17 +255,21 @@ def _validate_dynamo_quantization(model: nn.Module):
                 _check_nvfp4_amax(quantizer, f"{module_name}.{suffix}", tensor)
         (conv_formats if is_conv else formats).add(module_format)
 
-    # Output and standalone INT8 quantizers emit Q/DQ too. Preflight cannot check a runtime range
-    # for the FP16 underflow that eager zeroes, so these need a calibrated or constant range.
+    # Output and standalone quantizers emit Q/DQ too, so they need the same range checks.
     for name, module in model.named_modules():
         if not (
             isinstance(module, TensorQuantizer)
             and id(module) not in slot_quantizers
             and module.is_enabled
-            and module._num_bits == 8
         ):
             continue
-        if getattr(module, "_amax", None) is not None:
+        amax = getattr(module, "_amax", None)
+        if module._num_bits == (2, 1) and module.block_sizes and amax is not None:
+            _check_nvfp4_amax(module, name, None)
+        if module._num_bits != 8:
+            continue
+        # Preflight cannot check a runtime INT8 range for the FP16 underflow that eager zeroes.
+        if amax is not None:
             _check_int8_scale_underflow(module, name, None)
         elif not module._use_constant_amax:
             raise ValueError(
