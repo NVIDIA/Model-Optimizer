@@ -191,7 +191,7 @@ def region_pattern_autotuning_workflow(
     node_filter_list: list[str] | None = None,
     verbose: bool = False,
     model_transform: Callable[[onnx.ModelProto], onnx.ModelProto] | None = None,
-    concat_elimination: bool = True,
+    concat_elimination: bool | None = None,
     final_nodes_to_quantize: list[str] | None = None,
     final_nodes_to_exclude: list[str] | None = None,
 ) -> QDQAutotuner:
@@ -240,13 +240,16 @@ def region_pattern_autotuning_workflow(
         verbose: Enable verbose logging in Config for detailed autotuner output (default: False)
         model_transform: Optional transform applied to every model before benchmarking.
         concat_elimination: Whether the final quantization applies the concat_elimination pass
-            (per-node calibration does not), so candidates share Concat scales the same way
-            (default: True).
+            (per-node calibration does not), so candidates share Concat scales the same way.
+            None (default) means True. Resuming without model_transform keeps the state file's
+            value instead, and raises ValueError if another value is passed; resuming with
+            model_transform re-profiles with the value passed.
         final_nodes_to_quantize: Node names the final quantization is given as
             nodes_to_quantize, if any; candidates share Concat scales over them instead of the
-            nodes their placement implies.
+            nodes their placement implies. Resumes as concat_elimination.
         final_nodes_to_exclude: Node names the final quantization excludes (patterns already
             expanded); candidates treat them as unquantized, as the final quantization does.
+            Resumes as concat_elimination.
 
     Returns:
         QDQAutotuner instance after autotuning
@@ -290,7 +293,7 @@ def region_pattern_autotuning_workflow(
         default_quant_type=quant_type,
         default_dq_dtype=default_dq_dtype,
         verbose=verbose,
-        concat_elimination=concat_elimination,
+        concat_elimination=True if concat_elimination is None else concat_elimination,
         final_nodes_to_quantize=_sorted_names(final_nodes_to_quantize),
         final_nodes_to_exclude=_sorted_names(final_nodes_to_exclude),
     )
@@ -318,6 +321,31 @@ def region_pattern_autotuning_workflow(
                 f"{state_path} was measured with the uniform activation scale, which this run "
                 "keeps; delete it to tune with varied activation scales"
             )
+        else:
+            # The settings that decide which scales candidates share; a state keeps its own
+            # unless the caller asks for another, which its measurements do not reflect.
+            requested = {
+                "concat_elimination": concat_elimination,
+                "final_nodes_to_quantize": final_nodes_to_quantize,
+                "final_nodes_to_exclude": final_nodes_to_exclude,
+            }
+            # Compare in the same canonical form; a state saved through the API may hold an
+            # unsorted or empty list.
+            saved = {
+                "concat_elimination": autotuner.config.concat_elimination,
+                "final_nodes_to_quantize": _sorted_names(autotuner.config.final_nodes_to_quantize),
+                "final_nodes_to_exclude": _sorted_names(autotuner.config.final_nodes_to_exclude),
+            }
+            changed = [
+                f"{key}={saved[key]!r} (requested {value!r})"
+                for key, value in requested.items()
+                if value is not None and getattr(config, key) != saved[key]
+            ]
+            if changed:
+                raise ValueError(
+                    f"{state_path} was measured with {', '.join(changed)}; "
+                    "pass the same values or delete the state file"
+                )
     else:
         logger.info("Starting new autotuning session")
 

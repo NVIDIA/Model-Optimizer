@@ -13,16 +13,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import logging
+import re
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import onnx
 import pytest
+from _test_utils.onnx.quantization.autotune.models import _create_simple_conv_onnx_model
 
 import modelopt.onnx.quantization.autotune.export_utils as export_utils
 import modelopt.onnx.quantization.precision_utils as precision_utils
-from modelopt.onnx.quantization.autotune import workflows
+from modelopt.onnx.quantization.autotune import QDQAutotuner, workflows
 from modelopt.onnx.quantization.autotune.common import Config
 
 
@@ -210,8 +213,12 @@ def test_workflow_transforms_every_benchmark_export(monkeypatch, tmp_path):
     assert autotuner.config.default_quant_type == "fp8"
 
 
-@pytest.mark.parametrize("concat_elimination", [True, False])
-def test_workflow_passes_concat_elimination_to_config(monkeypatch, tmp_path, concat_elimination):
+@pytest.mark.parametrize(
+    ("concat_elimination", "expected"), [(True, True), (False, False), (None, True)]
+)
+def test_workflow_passes_concat_elimination_to_config(
+    monkeypatch, tmp_path, concat_elimination, expected
+):
     autotuner = Mock(regions=[], baseline_latency_ms=None)
     autotuner.export_onnx.return_value = onnx.ModelProto().SerializeToString()
     monkeypatch.setattr(workflows, "QDQAutotuner", lambda model: autotuner)
@@ -222,7 +229,7 @@ def test_workflow_passes_concat_elimination_to_config(monkeypatch, tmp_path, con
     )
 
     config = autotuner.initialize.call_args.args[0]
-    assert config.concat_elimination is concat_elimination
+    assert config.concat_elimination is expected
 
 
 def test_workflow_passes_the_final_node_selection_to_config(monkeypatch, tmp_path):
@@ -241,6 +248,105 @@ def test_workflow_passes_the_final_node_selection_to_config(monkeypatch, tmp_pat
     config = autotuner.initialize.call_args.args[0]
     assert config.final_nodes_to_quantize is None
     assert config.final_nodes_to_exclude == ["a", "b"]
+
+
+_MEASURED = {"concat_elimination": False, "final_nodes_to_exclude": ["a", "b"]}
+
+
+@pytest.mark.parametrize(
+    ("saved_uniform", "requested", "transformed", "error"),
+    [
+        (False, {}, False, False),
+        (False, {"concat_elimination": False, "final_nodes_to_exclude": ["b", "a"]}, False, False),
+        (False, {"concat_elimination": True}, False, True),
+        (False, {"final_nodes_to_exclude": ["a"]}, False, True),
+        (False, {"final_nodes_to_exclude": []}, False, True),
+        (False, {"final_nodes_to_quantize": ["a"]}, False, True),
+        (False, {"concat_elimination": True, "final_nodes_to_exclude": ["a"]}, True, False),
+        (True, {"concat_elimination": True, "final_nodes_to_exclude": ["a"]}, False, False),
+    ],
+    ids=[
+        "not_requested",
+        "same",
+        "other_concat_elimination",
+        "other_exclusions",
+        "no_exclusions",
+        "other_inclusions",
+        "reprofiled",
+        "uniform_scale",
+    ],
+)
+def test_resume_rejects_scale_sharing_the_state_was_not_measured_with(
+    monkeypatch, tmp_path, saved_uniform, requested, transformed, error
+):
+    """A resumed state keeps its scale sharing; asking for another one without re-profiling fails.
+
+    Under the uniform scale the sharing does not change the measurements, so nothing fails.
+    """
+    autotuner = Mock(regions=[], baseline_latency_ms=None, profiled_patterns=[])
+    autotuner.export_onnx.return_value = onnx.ModelProto().SerializeToString()
+    measured = Config(use_varied_activation_scales=not saved_uniform, **_MEASURED)
+
+    def load_state(_):
+        autotuner.config = copy.deepcopy(measured)
+
+    autotuner.load_state.side_effect = load_state
+    monkeypatch.setattr(workflows, "QDQAutotuner", lambda model: autotuner)
+    monkeypatch.setattr(workflows, "benchmark_onnx_model", lambda *args, **kwargs: 1.0)
+    state_path = tmp_path / "state.yaml"
+    state_path.touch()
+
+    def run():
+        workflows.region_pattern_autotuning_workflow(
+            onnx.ModelProto(),
+            output_dir=tmp_path,
+            state_file=str(state_path),
+            model_transform=(lambda model: model) if transformed else None,
+            **requested,
+        )
+
+    if error:
+        with pytest.raises(ValueError, match=f"measured with {next(iter(requested))}="):
+            run()
+        autotuner.export_onnx.assert_not_called()
+    elif transformed:
+        run()
+        assert autotuner.config.concat_elimination is True
+        assert autotuner.config.final_nodes_to_exclude == ["a"]
+    else:
+        run()
+        assert autotuner.config == measured
+
+
+@pytest.mark.parametrize(("exclusions", "error"), [(["a", "b"], False), (["a"], True)])
+def test_resume_compares_node_names_as_saved_through_the_api(
+    monkeypatch, tmp_path, exclusions, error
+):
+    """A state file saved from a Config with unsorted or empty node lists resumes with them."""
+    model = _create_simple_conv_onnx_model(batch_size=1, spatial_size=8)
+    measured = QDQAutotuner(model)
+    measured.initialize(Config(final_nodes_to_quantize=[], final_nodes_to_exclude=["b", "a", "b"]))
+    measured.submit(1.0)
+    state_path = tmp_path / "state.yaml"
+    measured.save_state(str(state_path))
+    monkeypatch.setattr(workflows, "benchmark_onnx_model", lambda *args, **kwargs: 1.0)
+
+    def run():
+        return workflows.region_pattern_autotuning_workflow(
+            model,
+            output_dir=tmp_path,
+            num_schemes_per_region=1,
+            state_file=str(state_path),
+            final_nodes_to_quantize=[],
+            final_nodes_to_exclude=exclusions,
+        )
+
+    if error:
+        message = "final_nodes_to_exclude=['a', 'b'] (requested ['a'])"
+        with pytest.raises(ValueError, match=re.escape(message)):
+            run()
+    else:
+        assert run().config.final_nodes_to_exclude == ["b", "a", "b"]
 
 
 @pytest.mark.parametrize("transformed", [False, True])
