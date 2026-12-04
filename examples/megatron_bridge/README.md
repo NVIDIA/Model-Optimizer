@@ -158,6 +158,7 @@ student's setting. Exact vLLM rounding may differ.
 
 Supports SequentialMLP and TEGroupedMLP without the TE operation fuser.
 Incompatible with `moe_apply_probs_on_input` and zero-copy expert buffers.
+Unavailable in AutoQuantize.
 
 Changing placement requires fresh PTQ on an unquantized model and a fresh layerwise
 directory; export cannot fix old scales. For code rollback, use an older checkpoint
