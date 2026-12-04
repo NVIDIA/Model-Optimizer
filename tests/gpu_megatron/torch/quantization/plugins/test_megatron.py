@@ -1195,17 +1195,37 @@ def _set_te_grouped_weight_quantizer_state(model, ep_rank, num_local_experts):
                     global_amax.fill_(1.0 + ep_rank * num_local_experts + local_expert_idx)
 
 
+def _enabled_weight_leaves(model) -> dict[str, list[bool]]:
+    """Per grouped linear, which weight-quantizer leaves are enabled (the same for every expert)."""
+    enabled = {}
+    for name, linear in model.named_modules():
+        if isinstance(linear, _QuantMegatronTEGroupedLinear):
+            quantizer = linear.weight_quantizer[0]
+            leaves = list(quantizer) if isinstance(quantizer, SequentialQuantizer) else [quantizer]
+            enabled[name] = [leaf.is_enabled for leaf in leaves]
+    return enabled
+
+
 def _assert_te_grouped_weight_quantizer_state(
-    model, expected_amax, expect_global_amax, saved_etp=None
+    model, expected_amax, expect_global_amax, saved_etp, source_enabled
 ):
+    """Check every expert's restored weight quantizer state against the source's.
+
+    Leaves the source enabled must be restored enabled with the saved amax; the rest disabled.
+    """
     checked = 0
-    for linear in model.modules():
+    for name, linear in model.named_modules():
         if not isinstance(linear, _QuantMegatronTEGroupedLinear):
             continue
         for local_expert_idx in range(linear.num_gemms):
             quantizer = linear.weight_quantizer[local_expert_idx]
             leaves = list(quantizer) if isinstance(quantizer, SequentialQuantizer) else [quantizer]
-            for leaf in leaves:
+            for leaf, enabled in zip(leaves, source_enabled[name], strict=True):
+                assert leaf.is_enabled == enabled, (
+                    f"{name} expert {local_expert_idx}: restored enabled={leaf.is_enabled}"
+                )
+                if not enabled:
+                    continue
                 amax = getattr(leaf, "_amax", None)
                 assert amax is not None, (
                     "TEGrouped per-expert weight quantizer amax was not restored"
@@ -1266,6 +1286,20 @@ def test_initialize_grouped_weight_quantizer_state_for_restore():
     assert not hasattr(mx, "_amax")
 
 
+# FP8 in 16x16 blocks (FP8_2D_BLOCKWISE_WEIGHT_ONLY_CFG's 128x128 don't fit the toy), on the column-
+# parallel experts only.
+_FP8_2D_BLOCK_FC1_CFG = {
+    "quant_cfg": [
+        {"quantizer_name": "*", "enable": False},
+        {
+            "quantizer_name": "*experts*linear_fc1.weight_quantizer",
+            "cfg": {"num_bits": (4, 3), "block_sizes": {-1: 16, -2: 16}},
+        },
+    ],
+    "algorithm": "max",
+}
+
+
 def _test_te_grouped_sharded_state_dict_reshard_helper(
     save_tp_size,
     save_ep_size,
@@ -1314,6 +1348,7 @@ def _test_te_grouped_sharded_state_dict_reshard_helper(
     )
     forward = get_forward(source, batch_size=8)
     mtq.quantize(source, copy.deepcopy(quant_cfg), forward)
+    source_enabled = _enabled_weight_leaves(source)
     if override_modelopt_tp_group:
         _override_te_grouped_modelopt_tp_group(source, get_tensor_model_parallel_group())
     _set_te_grouped_weight_quantizer_state(
@@ -1366,7 +1401,7 @@ def _test_te_grouped_sharded_state_dict_reshard_helper(
 
     saved_etp = save_etp_size or save_tp_size
     _assert_te_grouped_weight_quantizer_state(
-        target, expected_amax(load_ep_size), expect_global_amax, saved_etp=saved_etp
+        target, expected_amax(load_ep_size), expect_global_amax, saved_etp, source_enabled
     )
     if then_native:
         # Its plan still follows the layout read for the first checkpoint: refused, not misplaced.
@@ -1423,7 +1458,7 @@ def _test_te_grouped_sharded_state_dict_reshard_helper(
     restore_sharded_modelopt_state(target_models, resaved)
     target = load_distributed_checkpoint(resaved, target_models[0])
     _assert_te_grouped_weight_quantizer_state(
-        target, expected_amax(resave_ep_size), expect_global_amax, saved_etp=saved_etp
+        target, expected_amax(resave_ep_size), expect_global_amax, saved_etp, source_enabled
     )
 
 
@@ -1448,6 +1483,9 @@ def _test_te_grouped_sharded_state_dict_reshard_helper(
         # Per-channel amax at a TP change: fewer rows than the weight's, then more.
         pytest.param(mtq.INT8_DEFAULT_CFG, False, 2, 1, 1, 1, id="int8-tp-downsize"),
         pytest.param(mtq.FP8_PER_CHANNEL_PER_TOKEN_CFG, False, 1, 1, 2, 1, id="fp8-pc-tp-upsize"),
+        # A block amax at a TP change is recalibrated from the expert weights, not loaded yet.
+        pytest.param(_FP8_2D_BLOCK_FC1_CFG, False, 1, 1, 2, 1, id="fp8-2d-block-tp-upsize"),
+        pytest.param(_FP8_2D_BLOCK_FC1_CFG, False, 2, 1, 1, 1, id="fp8-2d-block-tp-downsize"),
         pytest.param(
             mtq.NVFP4_W4A4_WEIGHT_MSE_FP8_SWEEP_CFG,
             True,
