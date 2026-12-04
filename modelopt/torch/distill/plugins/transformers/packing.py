@@ -19,7 +19,9 @@ from itertools import pairwise
 
 import torch
 
-__all__ = ["batch_documents", "document_batches"]
+from ..._bypass_capture import _valid_token_mask
+
+__all__ = ["batch_documents", "document_batches", "empty_document_batch"]
 
 
 def batch_documents(documents, token_budget, *, max_documents=8):
@@ -156,3 +158,20 @@ def document_batches(batch):
                 document["valid_mask"] = document["_packed_seq_ids"].bool()
             result.append(document)
     return result
+
+
+def empty_document_batch(batch):
+    """Reuse a forwardable document with no valid loss targets for a padding slot."""
+    # A vision placeholder, mRoPE position or recurrent context cannot be replaced
+    # by an arbitrary first token. Preserve the document's complete forward inputs.
+    document = dict(batch)
+    mask = _valid_token_mask(batch)
+    if mask is None:
+        tokens = batch.get("input_ids")
+        if tokens is None:
+            tokens = batch["inputs_embeds"]
+        mask = torch.empty(tokens.shape[:2], dtype=torch.bool, device=tokens.device)
+    document["valid_mask"] = torch.zeros_like(mask, dtype=torch.bool)
+    if document.get("loss_mask") is not None:
+        document["loss_mask"] = torch.zeros_like(document["loss_mask"], dtype=torch.bool)
+    return document
