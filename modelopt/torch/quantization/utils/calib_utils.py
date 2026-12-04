@@ -419,6 +419,7 @@ class GPTQHelper:
         # Set by update_weights(); listed here for documentation.
         self.weight: torch.Tensor | None = None
         self.h_inv: torch.Tensor | None = None
+        self._patched = False
 
     @property
     def weight_quantizer(self):
@@ -444,6 +445,7 @@ class GPTQHelper:
             return out
 
         bind_forward_method(self.module, hessian_forward, self.CACHE_NAME)
+        self._patched = True
 
     def accumulate(self, inputs):
         """Add a batch of this weight's inputs, after input quantization, to the Hessian."""
@@ -453,9 +455,10 @@ class GPTQHelper:
         )
 
     def cleanup(self):
-        """Unpatch the module's forward method, if :meth:`setup` patched it and it still is."""
-        if hasattr(self.module, self.CACHE_NAME):
+        """Unpatch the module's forward method, if this helper's :meth:`setup` patched it."""
+        if self._patched:
             unpatch_forward_method(self.module, self.CACHE_NAME)
+            self._patched = False
 
     def sync_hessian_across_dp(self):
         """Merge the Hessians of this module's data-parallel replicas, which saw different data."""
@@ -675,6 +678,8 @@ def register_gptq_helper(backend: str, factory: type[GPTQHelper]) -> None:
     When :func:`modelopt.torch.quantization.model_calib.gptq` encounters a
     module whose ``weight_quantizer.backend`` matches ``backend``, it will
     construct ``factory`` instead of the default ``GPTQHelper``.
+    A subclass customizes the update by overriding ``_update_weights``;
+    ``update_weights`` wraps it and frees the helper when it returns or raises.
     """
     _GPTQ_HELPER_REGISTRY[backend] = factory
 
