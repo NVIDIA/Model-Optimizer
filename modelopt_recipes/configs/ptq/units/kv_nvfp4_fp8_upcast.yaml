@@ -15,12 +15,19 @@
 
 # QuantizerCfgList snippet that enables NVFP4 KV-cache quantizers matching engines that upcast the
 # NVFP4 cache to FP8 for attention (such as vLLM): global scale amax / 448 and E4M3 rounding
-# of the dequantized values (`fp8_upcast`). Add `use_constant_amax: true` to skip KV calibration.
+# of the dequantized values (`fp8_upcast`). Those engines also cast the query to E4M3 with the
+# exported query scale, so Q is FP8 with scale 1. Add `use_constant_amax: true` to the K/V entry to
+# skip KV calibration.
 
 # modelopt-schema: modelopt.torch.quantization.config.QuantizerCfgListConfig
 imports:
   nvfp4: configs/numerics/nvfp4
+  fp8: configs/numerics/fp8
 ---
+  - quantizer_name: '*q_bmm_quantizer'
+    cfg:
+      $import: fp8
+      use_constant_amax: true
   - quantizer_name: '*[kv]_bmm_quantizer'
     cfg:
       $import: nvfp4
