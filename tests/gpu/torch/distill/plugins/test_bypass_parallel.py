@@ -349,7 +349,7 @@ def native_workers(_dist_pools):
 
 
 def _native_projection_worker(rank, size, frozen_format):
-    from _test_utils.transformers_families import build_model, cases
+    from _test_utils.torch.transformers_models import get_tiny_qwen3_moe
     from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.tensor import DTensor
     from transformers.distributed.utils import TransformersDeviceMesh
@@ -359,10 +359,19 @@ def _native_projection_worker(rank, size, frozen_format):
     assert size == 4
     torch.cuda.set_device(rank)
     torch.manual_seed(61)
-    record = cases(["qwen3_moe"])[0]
-    record["minimum_pattern_prefix"] = 2
-    record["config"]["mlp_only_layers"] = [0]
-    model = build_model(record, torch.device("cuda", rank))
+    with torch.device("cuda", rank):
+        model = get_tiny_qwen3_moe(
+            vocab_size=128,
+            hidden_size=256,
+            intermediate_size=512,
+            moe_intermediate_size=256,
+            num_attention_heads=4,
+            max_position_embeddings=1024,
+            mlp_only_layers=[0],
+            use_cache=False,
+            attn_implementation="eager",
+            experts_implementation="eager",
+        ).eval()
     batch = {"input_ids": torch.randint(3, 100, (2, 8), device=torch.device("cuda", rank))}
     frozen_cfg = (
         {"num_bits": (4, 3), "axis": None}
