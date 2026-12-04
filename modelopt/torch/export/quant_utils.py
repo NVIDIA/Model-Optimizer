@@ -83,6 +83,65 @@ from .quant_format import (
 logger = logging.getLogger(__name__)
 
 
+def validate_weight_only_quantizers(
+    model: nn.Module,
+    *,
+    supported_formats=None,
+    require_fake: bool = False,
+    excluded_prefixes=(),
+    module_patterns=None,
+) -> None:
+    """Reject quantization a weight-only export cannot preserve, without changing the model.
+
+    Weight quantizers are owned by a module's ``weight_quantizer``, including its children.
+    ``supported_formats`` restricts their raw ``num_bits`` values when supplied.
+    ``module_patterns`` restricts their owning module paths using shell-style patterns.
+    ``excluded_prefixes`` names complete module subtrees, such as an omitted MTP predictor.
+    """
+    prefixes = tuple(prefix.rstrip(".") for prefix in excluded_prefixes)
+    modules = [
+        (name, module)
+        for name, module in model.named_modules()
+        if not any(
+            not prefix or name == prefix or name.startswith(prefix + ".") for prefix in prefixes
+        )
+    ]
+    weight_owners = defaultdict(set)
+    for name, module in modules:
+        weight_quantizer = getattr(module, "weight_quantizer", None)
+        if isinstance(weight_quantizer, nn.Module):
+            for quantizer in weight_quantizer.modules():
+                if isinstance(quantizer, TensorQuantizer):
+                    weight_owners[id(quantizer)].add(name)
+    for name, quantizer in modules:
+        if not isinstance(quantizer, TensorQuantizer):
+            continue
+        if (
+            quantizer.pre_quant_scale is not None
+            or quantizer.rotate_is_enabled
+            or quantizer.rotate_back_is_enabled
+        ):
+            raise ValueError(f"Weight-only export cannot discard quantizer transforms: {name}.")
+        if not (quantizer.is_enabled and quantizer._if_quant):
+            continue
+        owners = weight_owners.get(id(quantizer))
+        if not owners:
+            raise ValueError(f"Weight-only export cannot preserve an activation quantizer: {name}.")
+        if module_patterns is not None and any(
+            not any(fnmatch.fnmatchcase(owner, pattern) for pattern in module_patterns)
+            for owner in owners
+        ):
+            raise ValueError(
+                f"Weight-only export does not support quantized modules {sorted(owners)}."
+            )
+        if supported_formats is not None and quantizer.num_bits not in supported_formats:
+            raise ValueError(
+                f"Weight-only export does not support {quantizer.num_bits!r} at {name}."
+            )
+        if require_fake and not quantizer.fake_quant:
+            raise ValueError(f"Weight-only export cannot fold a real weight quantizer: {name}.")
+
+
 def _has_large_fp8_scale(value: torch.Tensor) -> bool:
     """Return whether an FP8 scale exceeds the recommended threshold."""
     return bool(torch.any(value > 0.5))

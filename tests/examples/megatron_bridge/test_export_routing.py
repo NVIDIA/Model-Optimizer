@@ -27,6 +27,7 @@ from _test_utils.torch.distributed.utils import spawn_multiprocess_job
 from _test_utils.torch.transformers_models import create_tiny_qwen3_5_moe_vl_dir
 
 import modelopt.torch.quantization as mtq
+from modelopt.torch.export.plugins.mcore_common import all_mcore_hf_export_mapping
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
 from modelopt.torch.quantization.ggml.common import pin_packed_weight, pinned_importance
 
@@ -208,8 +209,7 @@ def test_a_language_model_only_checkpoint_loads_over_the_hf_weights_for_bridge_o
     assert preloaded == expect_preload
 
 
-@pytest.mark.parametrize("parent", [None, "parent"], ids=["without-parent", "with-parent"])
-def test_checkpoint_load_preserves_quantizer_lineage(parent):
+def test_checkpoint_load_restores_selected_checkpoint_once():
     export = _export_script()
     model = [torch.nn.Linear(4, 4)]
     loads = []
@@ -218,8 +218,6 @@ def test_checkpoint_load_preserves_quantizer_lineage(parent):
         local_checkpoint_path="hf",
         vllm_fakequant_export=False,
     )
-    if parent is not None:
-        args.quantizer_parent_path = parent
 
     def load(chunks, path, **kwargs):
         assert chunks is model
@@ -235,31 +233,52 @@ def test_checkpoint_load_preserves_quantizer_lineage(parent):
     ):
         export.load_quantized_checkpoint(_Bridge(), model, args)
 
-    if parent is None:
-        assert loads == [("trained/resolved", {})]
-    else:
-        assert loads == [
-            ("parent/resolved", {"restore_modelopt_state": True}),
-            ("trained/resolved", {"restore_modelopt_state": False}),
-        ]
+    assert loads == [("trained/resolved", {})]
 
 
-def _deepseek_v4_args(tmp_path, **overrides):
+@pytest.fixture
+def native_policy(monkeypatch):
+    monkeypatch.setitem(
+        all_mcore_hf_export_mapping,
+        "NativePolicyForCausalLM",
+        {
+            "main_model_only": True,
+            "unsharded_weights_only": True,
+            "sequential_experts_only": True,
+            "require_empty_output": True,
+            "per_layer_quantization_config": True,
+            "preserve_parameter_dtype": True,
+            "weight_only": True,
+            "supported_weight_formats": ("iq2_xxs",),
+            "quantized_module_patterns": (
+                "*.mlp.experts.local_experts.*.linear_fc1",
+                "*.mlp.experts.local_experts.*.linear_fc2",
+            ),
+        },
+    )
+
+
+def _export_args(tmp_path, source_config=None, **overrides):
     source = tmp_path / "source"
     source.mkdir(exist_ok=True)
     (source / "config.json").write_text(
-        json.dumps({"model_type": "deepseek_v4", "n_routed_experts": 256})
+        json.dumps(
+            source_config
+            or {"architectures": ["NativePolicyForCausalLM"], "num_local_experts": 256}
+        )
     )
     return _args(
         **{
             "hf_model_name_or_path": str(source),
             "local_checkpoint_path": str(source),
+            "megatron_path": "trained/iter_0000500",
             "export_unified_hf_path": str(tmp_path / "export"),
             "trust_remote_code": False,
             "exclude_mtp": True,
             "no_moe_grouped_gemm": True,
             "ep_size": 8,
             "vllm_fakequant_export": False,
+            "export_capabilities": {"supported_weight_formats": ("iq2_xxs",)},
             "num_layers_in_first_pipeline_stage": None,
             "num_layers_in_last_pipeline_stage": None,
             **overrides,
@@ -298,11 +317,11 @@ def _iq2_routed_model():
     return model, linear, inputs
 
 
-def test_deepseek_v4_export_accepts_explicit_main_model_topology(tmp_path):
+def test_native_mapping_accepts_explicit_main_model_topology(tmp_path, native_policy):
     export = _export_script()
-    args = _deepseek_v4_args(tmp_path)
+    args = _export_args(tmp_path)
     assert export.validate_export_request(
-        args, {"model_type": "deepseek_v4", "n_routed_experts": 256}
+        args, {"architectures": ["NativePolicyForCausalLM"], "num_local_experts": 256}
     )
 
 
@@ -310,6 +329,7 @@ def test_deepseek_v4_export_accepts_explicit_main_model_topology(tmp_path):
     "invalid",
     [
         {"tp_size": 2},
+        {"tp_size": 2, "source_config": {"architectures": ["ToyForCausalLM"]}},
         {"pp_size": 2},
         {"ep_size": 0},
         {"ep_size": 3},
@@ -317,12 +337,12 @@ def test_deepseek_v4_export_accepts_explicit_main_model_topology(tmp_path):
         {"no_moe_grouped_gemm": False},
         {"nonempty_output": True},
     ],
-    ids=["tp", "pp", "ep", "ep-divisor", "mtp", "grouped", "nonempty-output"],
+    ids=["tp", "native-tp", "pp", "ep", "ep-divisor", "mtp", "grouped", "nonempty-output"],
 )
-def test_deepseek_v4_rejects_invalid_request_before_model_load(tmp_path, invalid):
+def test_native_mapping_rejects_invalid_request_before_model_load(tmp_path, invalid, native_policy):
     export = _export_script()
     overrides = {key: value for key, value in invalid.items() if key != "nonempty_output"}
-    args = _deepseek_v4_args(tmp_path, **overrides)
+    args = _export_args(tmp_path, **overrides)
     if invalid.get("nonempty_output"):
         output = tmp_path / "export"
         output.mkdir()
@@ -340,25 +360,64 @@ def test_deepseek_v4_rejects_invalid_request_before_model_load(tmp_path, invalid
     load.assert_not_called()
 
 
-def test_deepseek_v4_fake_export_rejects_activation_quantization_before_folding(tmp_path):
+@pytest.mark.parametrize("invalid", ["activation", "format", "module"])
+def test_weight_only_fake_export_validates_before_folding(tmp_path, invalid):
     export = _export_script()
     model, linear, _ = _iq2_routed_model()
-    linear.input_quantizer.enable()
+    args = _export_args(tmp_path)
+    if invalid == "activation":
+        linear.input_quantizer.enable()
+    elif invalid == "format":
+        args.export_capabilities["supported_weight_formats"] = ("nvfp4",)
+    else:
+        args.export_capabilities["quantized_module_patterns"] = ("other_projection",)
     with (
         patch.object(export.mtq, "fold_weight") as fold,
         patch.object(export, "export_unified_hf") as write,
         pytest.raises(ValueError),
     ):
-        export.export_deepseek_v4_fakequant([model], _deepseek_v4_args(tmp_path), False)
+        export.export_weight_only_fakequant([model], args, False)
     fold.assert_not_called()
     write.assert_not_called()
 
 
-def test_deepseek_v4_main_uses_mcore_for_fake_export(tmp_path):
+@pytest.mark.parametrize("case", ["weight-only", "exclude-mtp", "bridge"])
+def test_main_routes_fake_export_by_writer_option(tmp_path, case):
     export = _export_script()
-    model, _, _ = _iq2_routed_model()
-    args = _deepseek_v4_args(tmp_path, vllm_fakequant_export=True)
+    linear = _int8_weight_only_linear()
+    model = torch.nn.Sequential(linear)
+    args = _export_args(
+        tmp_path,
+        source_config={"architectures": ["ToyForCausalLM"], "num_experts": 8},
+        vllm_fakequant_export=True,
+        exclude_mtp=case == "exclude-mtp",
+        modelopt_megatron_exporter=case == "weight-only",
+    )
+    architecture = "ToyForCausalLM"
+    capabilities = {"preserve_parameter_dtype": True}
+    if args.exclude_mtp:
+        capabilities["main_model_only"] = True
+    if case == "bridge":
+        linear.input_quantizer.enable()
+    model.register_parameter("retained", torch.nn.Parameter(torch.tensor([0.125])))
+    retained = model.retained.detach().clone()
+    expected = linear.weight_quantizer(linear.weight).detach().clone()
+
+    def write(exported_model, source, **options):
+        assert exported_model is model
+        assert source == args.local_checkpoint_path
+        assert options.get("export_mtp", True) == (not args.exclude_mtp)
+        torch.testing.assert_close(linear.weight, expected, rtol=0, atol=0)
+        torch.testing.assert_close(model.retained, retained, rtol=0, atol=0)
+        assert model.retained.dtype == torch.float32
+        assert not linear.weight_quantizer.is_enabled
+
+    bridge = _Bridge()
     with (
+        patch.dict(
+            export.all_mcore_hf_export_mapping,
+            {architecture: capabilities},
+        ),
         patch.object(
             export, "ensure_local_checkpoint", return_value=(None, args.local_checkpoint_path)
         ),
@@ -368,22 +427,30 @@ def test_deepseek_v4_main_uses_mcore_for_fake_export(tmp_path):
         patch.object(
             export,
             "load_mbridge_model_from_hf",
-            return_value=(_Bridge(), None, [model], model, None),
-        ),
+            return_value=(bridge, None, [model], model, None),
+        ) as build,
         patch.object(export, "unwrap_model", side_effect=lambda model: model),
         patch.object(export, "load_quantized_checkpoint"),
-        patch.object(
-            export, "export_vllm_fakequant", side_effect=AssertionError("Bridge fake exporter")
-        ),
-        patch.object(export, "export_unified_hf") as mcore_export,
+        patch.object(export, "export_vllm_fakequant") as bridge_export,
+        patch.object(export, "export_mcore_gpt_to_hf", side_effect=write) as mcore_export,
     ):
         export.main(args)
-    mcore_export.assert_called_once()
-    assert mcore_export.call_args.args[0] is model
+    assert build.call_args.kwargs["provider_overrides"].get("mtp_num_layers") == (
+        0 if args.exclude_mtp else None
+    )
+    if case == "bridge":
+        bridge_export.assert_called_once_with(bridge, [model], args.export_unified_hf_path)
+        mcore_export.assert_not_called()
+        assert linear.weight_quantizer.is_enabled and linear.input_quantizer.is_enabled
+    else:
+        bridge_export.assert_not_called()
+        mcore_export.assert_called_once()
+        assert mcore_export.call_args.args[0] is model
+        assert args.modelopt_megatron_exporter
     assert args.checkpoint_exported
 
 
-def test_deepseek_v4_fake_export_folds_current_trained_iq_codes(tmp_path):
+def test_weight_only_fake_export_folds_current_trained_iq_codes(tmp_path):
     export = _export_script()
     model, linear, inputs = _iq2_routed_model()
     codec = GGML_FORMAT_REGISTRY["iq2_xxs"]
@@ -421,5 +488,5 @@ def test_deepseek_v4_fake_export_folds_current_trained_iq_codes(tmp_path):
             export.mtq, "initialize_qdq_weights", side_effect=AssertionError("QAD reinitialized")
         ),
     ):
-        export.export_deepseek_v4_fakequant([model], _deepseek_v4_args(tmp_path), False)
+        export.export_weight_only_fakequant([model], _export_args(tmp_path), False)
     mcore_export.assert_called_once()

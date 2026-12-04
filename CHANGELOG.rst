@@ -49,7 +49,7 @@ Changelog
 
 - ``examples/megatron_bridge/export_quantized_megatron_to_hf.py`` now exports through Megatron-Bridge (``AutoBridge.save_hf_pretrained_modelopt``) at any tensor, expert or pipeline parallelism when the installed Megatron-Bridge provides it and can export every enabled quantizer, writing the quantization config inline in ``config.json`` only (no ``hf_quant_config.json``). Otherwise, e.g. for KV-cache quantizers before Megatron-Bridge #7057, GGML / IQ formats, ``--export_extra_modules`` or a model whose bridge post-processes exported weights (e.g. Nemotron 3.5 Super VL), ModelOpt's Megatron exporter writes it at ``--tp_size 1`` (GGML / IQ also at ``--pp_size 1``); ``--modelopt_megatron_exporter`` selects it explicitly. A VLM's language-model-only QAD checkpoint is loaded over the source's Hugging Face weights, so Megatron-Bridge's export carries the source's vision tower.
 - Minitron pruning supports Qwen3.5-VL's hybrid language model (Megatron-Bridge 0.8+), dropping whole decoder layers when pruning depth.
-- Add main-model DeepSeek-V4 QAD export to packed HF IQ2_XXS or floating-point fake-quantized HF weights, preserving native tensor names and non-expert dtypes. Use per-expert linears, TP1/PP1 and ``--exclude_mtp``; add ``--quantizer_parent_path`` when the trained checkpoint needs its original GPTQ quantization state.
+- Add shared main-model-only and weight-only fake-quantized Megatron HF export controls. Export restores the selected native checkpoint's ModelOpt state and preserves non-expert dtypes.
 
 *Misc*
 

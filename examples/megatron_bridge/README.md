@@ -440,46 +440,6 @@ python ../vllm_serve/vllm_serve_fakequant.py /tmp/Qwen3-8B-NVFP4-QAD-vllm-fq -tp
 
 Weight-only formats leave no quantizer enabled after folding, so no sidecars are written and stock `vllm serve` loads the export as a plain BF16 checkpoint. This mode needs a Megatron-Bridge that writes the quantizer sidecars; see [Pre-Requisites](#pre-requisites).
 
-### DeepSeek-V4 QAD to packed IQ2_XXS
-
-The ModelOpt exporter supports the **main model** of DeepSeek-V4 with routed-expert
-IQ2_XXS weights, at **TP1/PP1** and expert parallelism. Use per-expert linears and
-explicitly exclude auxiliary MTP/DSpark blocks. For a weights-only QAD checkpoint,
-restore the matching GPTQ parent's ModelOpt state first:
-
-```bash
-torchrun --nnodes 2 --nproc_per_node 4 export_quantized_megatron_to_hf.py \
-    --hf_model_name_or_path "<deepseek-v4-flash>" --trust_remote_code \
-    --quantizer_parent_path /path/to/matching-gptq-qdq-checkpoint \
-    --megatron_path /path/to/qad/checkpoints/iter_0000500 \
-    --tp_size 1 --pp_size 1 --ep_size 8 --no_moe_grouped_gemm \
-    --exclude_mtp \
-    --export_unified_hf_path /path/to/new-packed-iq2-hf
-```
-
-Supply cluster-specific `torchrun` rendezvous options on each node. Omit
-`--quantizer_parent_path` when the trained checkpoint already contains its complete
-ModelOpt state. The parent must be the checkpoint used to initialize this student;
-do not substitute a fake-quantized HF export. The loader restores the parent's
-quantization state, then the trained weights without overwriting that state.
-Export refreshes current IQ2 codes with the preserved scales and importance;
-it does not repeat QDQ initialization or training.
-
-The writer preserves native `layers.*` names, global expert IDs, non-expert dtypes,
-FP32 hyper-connections, and integer routing tables. Packed experts use uint8 GGML
-blocks with 66 bytes per 256 weights. Both inline `config.json` and
-`hf_quant_config.json` describe the per-layer IQ2 formats under `MIXED_PRECISION`.
-The destination must be new or empty; missing native tensors and duplicate shard
-keys fail export. Serve with a DSV4 ModelOpt-IQ2-capable runtime such as the
-compatible vLLM/b12x build; exporter tests alone do not establish runtime support,
-memory fit, or accuracy.
-
-Add `--vllm_fakequant_export` and choose another empty destination for evaluation.
-This DSV4 weight-only path uses the same native writer after folding quantized
-weights, preserving FP32 and integer tensors without re-encoding the source's FP8
-weights. It rejects active activation/KV-cache quantizers. MTP export, grouped
-experts, and non-IQ2_XXS quantizers are outside this DSV4 path.
-
 ### Full-rank routed-expert QAD
 
 Use an adapter-free, fake-quantized student with uncompressed floating weights.
@@ -502,6 +462,19 @@ Reuse the selection and `--student_megatron_path` with ModelOpt state on native 
 selection fails if that state has not been restored before wrapping. Native checkpointing
 restores FP32 masters, Adam state, and training counters afterward.
 Use Bridge/Core versions with HybridModel support.
+
+Export the trained native checkpoint with the [standard export command](#post-training-quantization),
+setting `--megatron_path` to the saved QAD iteration. The checkpoint must contain its
+ModelOpt reconstruction state and tensor shards. `--exclude_mtp` selects ModelOpt's
+native writer and omits auxiliary MTP blocks; the model mapping's topology and
+expert-layout constraints are checked before loading.
+
+For a weight-only floating-point export, add
+`--vllm_fakequant_export --modelopt_megatron_exporter`. This folds the weight
+quantizers and uses ModelOpt's writer, preserving mapping-specific parameter
+dtypes and rejecting active activation/KV-cache quantizers. See the
+[fake-quantized evaluation export](#evaluating-a-qad-checkpoint-in-vllm-with-fake-quantization)
+for the default Megatron-Bridge route and its quantizer sidecars.
 
 ### QDQ weights from PTQ
 
