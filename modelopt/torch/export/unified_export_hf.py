@@ -2244,8 +2244,9 @@ def export_hf_checkpoint(
     Under ``torch.distributed`` (e.g. FSDP2), all ranks participate in the
     collective state-dict gather inside ``_export_transformers_checkpoint``;
     only rank 0 writes files. A final barrier syncs the other ranks. A model
-    every rank holds whole (not sharded) is written by rank 0 alone, as
-    ``save_pretrained`` does, and the other ranks return without waiting for it.
+    every rank holds whole (neither sharded nor offloaded) is written by rank 0
+    alone, as ``save_pretrained`` does, and the other ranks return without
+    waiting for it.
 
     Args:
         model: The full torch model to export. The actual quantized model may be a submodule.
