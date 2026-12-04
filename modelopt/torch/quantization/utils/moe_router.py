@@ -19,14 +19,22 @@ from typing import Any
 
 import torch
 
+from ..nn import QuantModuleRegistry
+
 __all__ = []
 
 
 def _validate_router_weighting(model: torch.nn.Module, enabled: bool) -> None:
     for module in model.modules():
+        quant_cls = (
+            type(module)
+            if isinstance(module, _PostFC2RouterWeightingMixin)
+            else QuantModuleRegistry.get(type(module))
+        )
         if (
-            isinstance(module, _PostFC2RouterWeightingMixin)
-            and module._modelopt_router_weight_after_fc2 != enabled
+            quant_cls is not None
+            and issubclass(quant_cls, _PostFC2RouterWeightingMixin)
+            and getattr(module, "_modelopt_router_weight_after_fc2", False) != enabled
         ):
             raise ValueError(
                 "moe_router_weight_after_fc2 mismatch with the converted model. "

@@ -882,7 +882,10 @@ def detect_resume_point(checkpoint_dir: str) -> tuple[int, dict] | None:
     Returns ``(start_layer, manifest)`` if there is work to resume,
     or ``None`` if the directory is empty, corrupt, or calibration was already complete.
     """
-    manifest = _read_manifest(checkpoint_dir)
+    return _resume_point(_read_manifest(checkpoint_dir))
+
+
+def _resume_point(manifest: dict | None) -> tuple[int, dict] | None:
     if manifest is None:
         return None
     last = manifest.get("last_completed_layer")
@@ -982,8 +985,8 @@ class _CheckpointState:
         if not checkpoint_dir:
             return None
         os.makedirs(checkpoint_dir, exist_ok=True)
-        info = detect_resume_point(checkpoint_dir)
         manifest = _read_manifest(checkpoint_dir)
+        info = _resume_point(manifest)
         if manifest is not None:
             for key, new_value in (
                 ("num_layers", num_layers),

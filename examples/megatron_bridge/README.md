@@ -145,30 +145,24 @@ To see the full usage for advanced configurations, run `torchrun --nproc_per_nod
 
 ### Match MoE FC2 calibration to vLLM
 
-Pass `--moe_router_weight_after_fc2` to `quantize.py` to calibrate and fake-quantize
-unweighted routed-expert FC2 activations, then apply router probabilities to the
-FC2 output (including bias). The equivalent recipe setting is:
+Pass `--moe_router_weight_after_fc2` to `quantize.py` (default: off), or set:
 
 ```yaml
 quantize:
   moe_router_weight_after_fc2: true
-  # Keep the recipe's existing quant_cfg and algorithm here.
 ```
 
-This option defaults to false. It supports SequentialMLP and TEGroupedMLP without
-the TE operation fuser, and cannot be combined with `moe_apply_probs_on_input`
-or zero-copy expert buffers. It changes the weighting placement,
-not the exact rounding behavior of every vLLM backend.
+FC2 calibrates and quantizes `a` instead of `p*a`, then router probability `p`
+weights its output, including bias. Keep ModelOpt state so QAD restores the
+student's setting. Exact vLLM rounding may differ.
 
-The choice is saved in ModelOpt state. `distill.py` restores it for the quantized
-QAD student automatically; the teacher keeps its original forward. Keep ModelOpt
-state when saving and resuming checkpoints. Existing checkpoints calibrated on
-probability-weighted FC2 inputs need fresh PTQ calibration on an unquantized model
-with this option before QAD; export does not repair their activation ranges.
-Recalibration and sharded restore into an already quantized model reject a
-placement mismatch. Use a fresh layerwise checkpoint directory when changing
-placement. Newly saved ModelOpt state requires a version that supports this option,
-even when it is disabled; retain an older checkpoint for code rollback.
+Supports SequentialMLP and TEGroupedMLP without the TE operation fuser.
+Incompatible with `moe_apply_probs_on_input` and zero-copy expert buffers.
+
+Changing placement requires fresh PTQ on an unquantized model and a fresh layerwise
+directory; export cannot fix old scales. For code rollback, use an older checkpoint
+and discard newer layerwise directories. New quantization checkpoints require
+option-aware code, even with the option off.
 
 ### Vision-Language Models (VLMs)
 

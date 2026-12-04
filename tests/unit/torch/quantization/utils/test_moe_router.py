@@ -192,6 +192,35 @@ def test_restored_model_recalibration(tmp_path, enabled, requested, config_class
     assert resumed[0]._modelopt_router_weight_after_fc2 == enabled
 
 
+@pytest.mark.parametrize("requested", [False, True])
+def test_staged_expert_router_placement(requested):
+    hidden, counts, probs = _inputs()
+    model = nn.Sequential(nn.Linear(4, 3, bias=False))
+    config = _config(False)
+    config["quant_cfg"][1]["quantizer_name"] = "*input_quantizer"
+    mtq.quantize(model, config, lambda m: m(hidden))
+    expert = _Expert()
+    expert.linear_fc2 = model[0]
+    model[0] = expert
+    quantizer = expert.linear_fc2.input_quantizer
+    amax = quantizer.amax.clone()
+    config = _config(requested)
+    if requested:
+        config["quant_cfg"] = [{"quantizer_name": "*", "enable": False}]
+
+        def unexpected_calibration(model):
+            pytest.fail("An unconverted expert must be rejected before calibration")
+
+        with pytest.raises(ValueError, match="moe_router_weight_after_fc2"):
+            mtq.quantize(model, config, unexpected_calibration)
+        assert quantizer.is_enabled
+        torch.testing.assert_close(quantizer.amax, amax)
+    else:
+        mtq.quantize(model, config, lambda m: m[0](hidden, counts, probs))
+        torch.testing.assert_close(quantizer.amax, (hidden.relu() * probs[:, None]).abs().max())
+    assert type(model[0]) is _Expert
+
+
 @pytest.mark.parametrize("enabled", [None, False, True])
 def test_layerwise_checkpoint_rejects_router_placement_change(tmp_path, monkeypatch, enabled):
     monkeypatch.setattr(
