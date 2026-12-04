@@ -2813,9 +2813,8 @@ def gptq(
         for handle in gptq_handles.values():
             handle.cleanup()
 
-    # One scope from the first patched forward to the last update: a failure anywhere, such as
-    # running out of memory allocating the expert Hessians, or Ctrl-C, leaves no linear feeding an
-    # abandoned helper and no Hessian alive as long as the traceback.
+    # One scope from the first patched forward to the last update: any failure, Ctrl-C included,
+    # leaves no linear feeding an abandoned helper and no Hessian alive with the traceback.
     try:
         for name, m in quantized_layers:
             handle = gptq_handles[name] = _make_gptq_handle(name, m)
