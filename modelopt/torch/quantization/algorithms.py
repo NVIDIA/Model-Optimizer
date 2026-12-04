@@ -80,7 +80,13 @@ from .ggml import GGML_FORMAT_REGISTRY
 from .ggml.common import PIN_OVERRIDES_WEIGHT, drop_search_scales
 from .nn import QuantLinearConvBase, QuantModule, SequentialQuantizer, TensorQuantizer
 from .utils import enable_weight_access_and_writeback, is_quantized_linear, module_name_maps
-from .utils.core_utils import _expert_module_names, _fsdp2_sharded_alone, _group_ranks
+from .utils.core_utils import (
+    _expert_module_names,
+    _fsdp2_sharded_alone,
+    _group_ranks,
+    _storage_byte_span,
+    _storage_overlap,
+)
 
 
 def _is_hf_quant_fused_experts_module(module: nn.Module) -> bool:
@@ -358,13 +364,8 @@ def _refuse_layerwise_dirs(recipe: "QuantRecipe", search_rewrites_weights: bool)
 
 
 def _storage_span(tensor: torch.Tensor):
-    """``tensor``'s storage and the bytes of it ``tensor`` spans; None if it holds no data here."""
-    if tensor.is_meta or isinstance(tensor, DTensor) or tensor.numel() == 0:
-        return None
-    start = tensor.storage_offset() * tensor.element_size()
-    last = sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride()))
-    storage = (tensor.device, tensor.untyped_storage().data_ptr())
-    return storage, start, start + (last + 1) * tensor.element_size()
+    """The absolute bytes ``tensor`` spans on its device; None if it holds no data here."""
+    return None if isinstance(tensor, DTensor) else _storage_byte_span(tensor)
 
 
 def _iter_tensor_quantizers(module: nn.Module):
@@ -434,11 +435,8 @@ def _check_restorable(model: nn.Module, params: dict) -> None:
     rewriting each rank's share of them has been validated.
     """
     uses = defaultdict(int)
-    spans = defaultdict(list)  # storage -> (parameter, first byte, end byte) of each parameter
     for _, param in model.named_parameters(remove_duplicate=False):
         uses[param] += 1
-        if uses[param] == 1 and (span := _storage_span(param)) is not None:
-            spans[span[0]].append((param, *span[1:]))
     # Each rank's share of the routed experts an expert-parallel load shards: DTensors from
     # transformers 5.16, plain tensors before. Megatron's experts, under no recorded plan, are each
     # whole on its rank.
@@ -472,14 +470,14 @@ def _check_restorable(model: nn.Module, params: dict) -> None:
                 f"16-bit or wider float; {name}'s are {param.dtype}. Dequantize the model "
                 "first, or search it with a calibration that leaves weights unchanged."
             )
-        span = _storage_span(param)
-        if uses[param] > 1 or (
-            span is not None
-            and any(
-                other is not param and first < span[2] and span[1] < end
-                for other, first, end in spans[span[0]]
-            )
-        ):
+    # device -> (first byte, end byte, selected, parameter) of each parameter's absolute storage
+    spans = defaultdict(list)
+    for param in uses:
+        if (span := _storage_span(param)) is not None:
+            spans[span[0]].append((*span[1:], param in params, param))
+    overlap = _storage_overlap(spans)
+    for param, name in params.items():
+        if uses[param] > 1 or (overlap is not None and overlap[3] is param):
             raise NotImplementedError(
                 f"{name}'s weight shares its storage with another parameter (tied weights, or "
                 "a view of them), which a weight-rewriting AutoQuantize candidate would change "

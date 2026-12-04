@@ -207,6 +207,11 @@ class TensorQuantizer(nn.Module):
         "pre_bwd_fn",
         # quantizer cache for custom backends, like luts
         "_quantizer_cache",
+        # Repair execution state belongs to the active policy, not model checkpoints.
+        "_local_repair_state",
+        "_local_repair_active",
+        "_local_repair_open",
+        "_fake_quantize",
         # Runtime-only set of storage attributes tied to shared state. The tied
         # aliases are rebuilt from calibration config and tensor state during restore.
         "_shared_quant_tied_attrs",
@@ -1432,6 +1437,8 @@ class TensorQuantizer(nn.Module):
         If `properties_only` is True, only the quantizer properties such as `num_bits`, `axis` etc are included.
         For restoring the quantizer fully including the parameters and buffers, use `properties_only=False`.
         """
+        if not properties_only and "_local_repair_open" in self.__dict__:
+            raise RuntimeError("Close the active IQ repair policy before saving quantizer state")
         modelopt_state = {}
         for k in self._get_properties_for_modelopt_state():
             modelopt_state[k] = getattr(self, k)

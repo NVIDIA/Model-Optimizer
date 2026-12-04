@@ -56,7 +56,11 @@ from modelopt.torch.quantization.algorithms import (
     _whole_over,
     estimate_quant_compression,
 )
-from modelopt.torch.quantization.config import _base_disable_all, _default_disabled_quantizer_cfg
+from modelopt.torch.quantization.config import (
+    _base_disable_all,
+    _default_disabled_quantizer_cfg,
+    _load_quantizer_attribute_dict,
+)
 from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.utils import safe_load, safe_save
 from modelopt.torch.utils.distributed import (
@@ -185,6 +189,20 @@ def test_quant_recipe(quant_cfg, other_quant_cfg, is_less_than):
     )
     explicit_default["moe_router_weight_after_fc2"] = False
     assert QuantRecipe(explicit_default, name="EXPLICIT_DEFAULT") == qr_this
+
+
+@pytest.mark.parametrize("numerics", ["nvfp4", "nvfp4_static"])
+def test_nvfp4_numerics_priced_at_stored_bits(numerics):
+    # Dynamic and static NVFP4 store the same 4-bit values plus one FP8 scale per 16 elements.
+    weight_cfg = _load_quantizer_attribute_dict(f"configs/numerics/{numerics}")
+    quant_cfg = {
+        "quant_cfg": [
+            *_base_disable_all,
+            {"quantizer_name": "*weight_quantizer", "cfg": weight_cfg},
+        ],
+        "algorithm": "max",
+    }
+    assert estimate_quant_compression(mtq.config.QuantizeConfig(**quant_cfg)) == 4.5 / 16
 
 
 def test_module_search_space_signature_is_canonical_and_uses_full_configs():
