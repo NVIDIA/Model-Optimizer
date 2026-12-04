@@ -25,6 +25,13 @@ import pytest
 from _test_utils.onnx.lib_test_models import find_init
 
 import modelopt.onnx.quantization as moq
+import modelopt.onnx.quantization.int4 as int4
+import modelopt.onnx.trt_utils as trt_utils
+from modelopt.onnx.quantization.int4 import (
+    get_weight_scale,
+    get_x_w_mean_for_subgraph,
+    run_awq_scale_search_per_node,
+)
 from modelopt.onnx.quantization.int4 import quantize as quantize_int4
 from modelopt.onnx.utils import save_onnx
 
@@ -144,6 +151,49 @@ def test_int4_rtn(tmp_path):
         w=np.random.rand(577, 3), in_shape=(8, 557), out_shape=(8, 3), tmp_path=tmp_path
     )
     onnx_model = quantize_int4(onnx_path, "rtn", block_size=8)  # Ensure it passes.
+
+
+def test_int4_rtn_simplified_layer_norm(tmp_path, monkeypatch):
+    """quantize() accepts ONNX Runtime's default-domain SimplifiedLayerNormalization."""
+    # TensorRT plugin discovery parses the model before validation; keep this a CPU-only run.
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    rng = np.random.default_rng(0)
+    graph = onnx.helper.make_graph(
+        [
+            onnx.helper.make_node(
+                "SimplifiedLayerNormalization", ["x", "scale"], ["normalized"], name="norm"
+            ),
+            onnx.helper.make_node("MatMul", ["normalized", "w"], ["y"], name="mm"),
+        ],
+        "simplified_layer_norm_matmul",
+        [onnx.helper.make_tensor_value_info("x", onnx.TensorProto.FLOAT, [1, 16])],
+        [onnx.helper.make_tensor_value_info("y", onnx.TensorProto.FLOAT, [1, 8])],
+        [
+            onnx.numpy_helper.from_array(np.ones(16, dtype=np.float32), "scale"),
+            onnx.numpy_helper.from_array(rng.random((16, 8), dtype=np.float32), "w"),
+        ],
+    )
+    model = onnx.helper.make_model(
+        graph, opset_imports=[onnx.helper.make_opsetid("", 21)], ir_version=10
+    )
+    onnx_path = os.path.join(tmp_path, "simplified_layer_norm.onnx")
+    save_onnx(model, onnx_path)
+    output_path = os.path.join(tmp_path, "simplified_layer_norm.int4.onnx")
+
+    moq.quantize(
+        onnx_path,
+        "int4",
+        calibration_method="rtn",
+        calibration_eps=["cpu"],
+        output_path=output_path,
+        block_size=8,
+    )
+
+    quantized = onnx.load(output_path)
+    onnx.checker.check_model(quantized)
+    ops = {(node.domain, node.op_type) for node in quantized.graph.node}
+    assert ("", "SimplifiedLayerNormalization") in ops
+    assert ("", "DequantizeLinear") in ops
 
 
 @pytest.mark.parametrize(("block_size", "layers_8bit"), [(8, None), (-1, None), (8, "mm")])
@@ -439,3 +489,134 @@ def test_awq_no_temp_file_leak(tmp_path, monkeypatch, calibration_method, use_ex
         assert not os.path.exists(augmented_path), f"Leaked: {augmented_path}"
         if use_external_data_format:
             assert not os.path.exists(augmented_path + "_data"), f"Leaked: {augmented_path}_data"
+
+
+def _reference_block_normalization(
+    weight: np.ndarray, block_size: int, damping: float
+) -> np.ndarray:
+    """Normalize consecutive axis-0 blocks and average the input-channel axis."""
+    scale = np.zeros_like(weight)
+    for start in range(0, weight.shape[0], block_size):
+        block = weight[start : start + block_size]
+        amax = np.abs(block).max(axis=0, keepdims=True)
+        scale[start : start + block_size] = np.abs(block) / (amax + damping)
+    return scale.mean(1)
+
+
+@pytest.mark.parametrize(
+    ("ci", "co"),
+    [
+        (16, 3),  # ci divisible by block_size
+        (10, 3),  # ci not divisible by block_size, needs padding
+        (4, 3),  # ci == block_size: the per-channel route mixed-precision INT8 layers take
+    ],
+)
+def test_get_weight_scale_matches_reference(ci, co):
+    rng = np.random.RandomState(0)
+    weight = rng.randn(ci, co)
+    block_size = 4
+
+    scale = get_weight_scale(weight.copy(), block_size)
+
+    assert scale.shape == (ci,)
+    np.testing.assert_allclose(
+        scale,
+        _reference_block_normalization(weight, block_size, np.finfo(weight.dtype).tiny),
+    )
+
+
+def test_awq_scale_search_per_node_supports_rank3_batched_matmul(tmp_path):
+    """Per-node AWQ-Lite supports its previously accepted rank-3 MatMul weight."""
+    rng = np.random.RandomState(2)
+    x = rng.randn(4, 4).astype(np.float32)
+    weight = rng.randn(4, 4, 4).astype(np.float32)
+    block_size = 2
+    input_info = onnx.helper.make_tensor_value_info("x", onnx.TensorProto.FLOAT, [4, 4])
+    act_info = onnx.helper.make_tensor_value_info("act", onnx.TensorProto.FLOAT, [4, 4])
+    output_info = onnx.helper.make_tensor_value_info("y", onnx.TensorProto.FLOAT, [4, 4, 4])
+    weight_initializer = onnx.numpy_helper.from_array(weight, name="w")
+    graph = onnx.helper.make_graph(
+        [
+            onnx.helper.make_node("Identity", ["x"], ["act"]),
+            onnx.helper.make_node("MatMul", ["act", "w"], ["y"]),
+        ],
+        "rank3_matmul",
+        [input_info],
+        [output_info, act_info],
+        [weight_initializer],
+    )
+    model = onnx.helper.make_model(graph, opset_imports=[onnx.helper.make_opsetid("", 21)])
+    augmented_onnx_path = str(tmp_path / "rank3_matmul.onnx")
+    save_onnx(model, augmented_onnx_path)
+    session = ort.InferenceSession(augmented_onnx_path, providers=["CPUExecutionProvider"])
+    act_tensor = gs.Variable("act", dtype=np.float32, shape=(4, 4))
+
+    awq_lite, clip_alphas = run_awq_scale_search_per_node(
+        [(act_tensor, weight_initializer, False, 0, "")],
+        augmented_onnx_path,
+        block_size,
+        False,
+        session,
+        [None],
+        [{"x": x}],
+        "",
+        False,
+        False,
+        [],
+        {},
+        [],
+    )
+
+    weight_scale = awq_lite[0].weight_scale
+    if int4.has_cupy:
+        weight_scale = int4.np.asnumpy(weight_scale)
+    np.testing.assert_allclose(
+        weight_scale,
+        _reference_block_normalization(weight, block_size, np.finfo(weight.dtype).tiny),
+        rtol=1e-6,
+    )
+    assert awq_lite[0].best_scale.shape == (4, 4)
+    assert clip_alphas == {}
+
+
+@pytest.mark.parametrize(
+    ("ci", "co_parts"),
+    [
+        (16, [3, 2]),  # ci divisible by block_size
+        (10, [3, 2]),  # ci not divisible by block_size, needs padding
+    ],
+)
+def test_get_x_w_mean_for_subgraph_matches_reference(ci, co_parts):
+    """get_x_w_mean_for_subgraph must block rows the same way get_weight_scale does.
+
+    Regression test: it reshaped the concatenated weight straight into
+    (block_size, -1), which interleaves rows from different blocks instead of
+    keeping each block's `block_size` consecutive rows together, and never
+    padded a `ci` that doesn't divide evenly into `block_size`.
+    """
+    rng = np.random.RandomState(1)
+    block_size = 4
+    weight_parts = [rng.randn(ci, co) for co in co_parts]
+    wa_pack = [(None, onnx.numpy_helper.from_array(w), False, 0, "") for w in weight_parts]
+    x = rng.randn(5, ci)
+
+    # get_x_w_mean_for_subgraph uses int4.py's own module-level `np`, which is cupy
+    # when CUDA is available: pass x through the same name so it is a cupy array in
+    # that case, like production callers already do, and convert the outputs back
+    # for comparison with plain numpy.
+    x_m, w_m = get_x_w_mean_for_subgraph(
+        wa_pack, list(range(len(wa_pack))), "unused_path", int4.np.asarray(x), block_size
+    )
+    if int4.has_cupy:
+        x_m = int4.np.asnumpy(x_m)
+        w_m = int4.np.asnumpy(w_m)
+
+    concatenated = np.concatenate(weight_parts, axis=1)
+    expected_x_m = (np.abs(x).sum(axis=0) / x.shape[0]).reshape(-1)
+    np.testing.assert_allclose(x_m, expected_x_m, rtol=1e-6)
+    assert w_m.shape == (ci,)
+    np.testing.assert_allclose(
+        w_m,
+        _reference_block_normalization(concatenated, block_size, 1e-6),
+        rtol=1e-5,
+    )
