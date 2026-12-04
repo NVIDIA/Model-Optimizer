@@ -687,6 +687,18 @@ class QuantizerAttributeConfig(ModeloptBaseConfig):
         """,
     )
 
+    fp8_upcast: bool = ModeloptField(
+        default=False,
+        title="Simulate an engine that upcasts NVFP4 to FP8 for compute.",
+        description="""NVFP4 (dynamic block-16, E4M3 block scales) only. Engines that run attention on
+        an NVFP4 KV cache in FP8 (such as vLLM's SM100 kernels) use the FP8 tensor scale ``amax / 448`` as
+        the NVFP4 global scale, so block scales stay at most ``448 / 6`` and dequantized values are
+        E4M3 values. If True, the fake quant reproduces this: global scale ``amax / 448`` instead of
+        ``amax / (6 * 448)``, then E4M3 rounding at that scale. Use it on KV-cache quantizers whose
+        cache scale is exported as ``amax / 448``; NVFP4 weight and activation export reject it.
+        """,
+    )
+
     @field_validator("constant_amax")
     @classmethod
     def validate_constant_amax(cls, v):
@@ -706,6 +718,23 @@ class QuantizerAttributeConfig(ModeloptBaseConfig):
         assert not (self.use_constant_amax and self.constant_amax is not None), (
             "use_constant_amax and constant_amax are mutually exclusive; set only one."
         )
+        return self
+
+    @model_validator(mode="after")
+    def validate_fp8_upcast(self):
+        """Allow ``fp8_upcast`` only on dynamic NVFP4 with E4M3 block scales."""
+        if self.fp8_upcast:
+            block_sizes = self.block_sizes or {}
+            assert (
+                self.num_bits == (2, 1)
+                and block_sizes.get("type") == "dynamic"
+                and block_sizes.get("scale_bits") == (4, 3)
+                and not block_sizes.get("four_over_six", False)
+                and self.backend is None
+                and self.bias is None
+            ), (
+                "fp8_upcast requires symmetric dynamic NVFP4 (E2M1, E4M3 block scales) without four_over_six."
+            )
         return self
 
 

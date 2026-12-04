@@ -142,6 +142,22 @@ def fp8_quantize_scale(block_amax, global_scale):
 
 
 @triton.jit
+def nvfp4_fp8_upcast_qdq(x, block_amax, global_scale, N: tl.constexpr):
+    """NVFP4 fake quantization read back as FP8 E4M3, as engines that upcast NVFP4 to FP8 compute it.
+
+    ``global_scale`` is the FP8 tensor scale ``amax / 448``, so block scales stay at most
+    ``448 / 6`` and each E2M1 x block-scale product is rounded once to E4M3.
+    """
+    FP8_E4M3_MAX: tl.constexpr = 448.0
+    block_scale = tl.minimum(libdevice.div_rn(block_amax, 6.0 * global_scale), FP8_E4M3_MAX)
+    block_scale = block_scale.to(tl.float8e4nv).to(tl.float32)
+    # In units of global_scale the E2M1 x block-scale products are exact in float32, so the E4M3
+    # rounding resolves their (frequent) ties as the engine's upcast does.
+    x_fp8 = nvfp4_scalar_quant(libdevice.div_rn(x, global_scale), block_scale, N)
+    return x_fp8.to(tl.float8e4nv).to(tl.float32) * global_scale
+
+
+@triton.jit
 def nvfp4_scalar_qdq(
     x,  # [N] float32, already loaded
     block_amax,  # float32 scalar: per-block amax

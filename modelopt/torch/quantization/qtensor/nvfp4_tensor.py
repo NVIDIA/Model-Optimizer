@@ -65,6 +65,12 @@ def cutlass_fp4_scale_to_modelopt_fp4_scale(
     return padded[:m, :n].contiguous().view(torch.float8_e4m3fn)
 
 
+def _reject_fp8_upcast(quantizer) -> None:
+    # The NVFP4 scales exported here use the global scale amax / (6 * 448); fp8_upcast simulates amax / 448.
+    if getattr(quantizer, "_fp8_upcast", False):
+        raise NotImplementedError("fp8_upcast quantizers export only as KV-cache scales.")
+
+
 class NVFP4QTensor(BaseQuantizedTensor):
     """Implements the NVFP4 quantization on tensors for more efficient storage or computation.
 
@@ -117,6 +123,7 @@ class NVFP4QTensor(BaseQuantizedTensor):
         Returns:
             The global scaling factor as a float tensor.
         """
+        _reject_fp8_upcast(weight_quantizer)
         m_fp8 = fp8_max_for_normalization(weight_quantizer)
         global_amax = cls._get_static_global_amax(weight_quantizer)
         if global_amax is not None:
@@ -235,6 +242,7 @@ class NVFP4QTensor(BaseQuantizedTensor):
         if not quantizer.is_enabled:
             return None
 
+        _reject_fp8_upcast(quantizer)
         amax = quantizer.export_amax()
 
         if amax is None:

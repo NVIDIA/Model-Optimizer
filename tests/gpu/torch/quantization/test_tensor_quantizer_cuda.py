@@ -146,6 +146,43 @@ class TestTensorQuantizerfp4:
 
         torch.testing.assert_close(quantizer(x), x, rtol=0, atol=0)
 
+    @pytest.mark.parametrize("use_constant_amax", [False, True])
+    def test_fp4_fp8_upcast_matches_fp8_engine(self, use_constant_amax):
+        """``fp8_upcast`` reproduces engines that upcast NVFP4 to FP8: global amax / 448, then E4M3."""
+        cfg = {"num_bits": (2, 1), "block_sizes": {-1: 16, "type": "dynamic", "scale_bits": (4, 3)}}
+        x = torch.randn(4, 8, 64, 128, device="cuda", dtype=torch.bfloat16) * 0.05
+        x[..., :4] *= 40  # outlier channels, as in K
+        quantizers = [
+            tensor_quantizer.TensorQuantizer(
+                QuantizerAttributeConfig(
+                    **cfg, fp8_upcast=upcast, use_constant_amax=use_constant_amax
+                )
+            ).cuda()
+            for upcast in (True, False)
+        ]
+        if not use_constant_amax:
+            for quantizer in quantizers:
+                quantizer.amax = x.float().abs().amax()
+        amax = 448.0 if use_constant_amax else x.float().abs().amax()
+
+        # The engine's NVFP4 write (block scale block_amax / (6 g) with g = amax / 448), read as FP8.
+        g = amax / 448.0
+        blocks = x.float().reshape(*x.shape[:-1], -1, 16)
+        sf = (blocks.abs().amax(-1, keepdim=True) / (6.0 * g)).to(torch.float8_e4m3fn).float()
+        # Normalized by the reciprocal of the block scale, as both kernels do; it decides E2M1 ties.
+        scaled = blocks * torch.reciprocal(sf * g)
+        grid = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device="cuda")
+        # Round to nearest E2M1, ties to the even mantissa.
+        bounds = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], device="cuda")
+        mag = scaled.abs()
+        idx = torch.bucketize(mag, bounds, right=True)
+        tie = torch.isin(mag, bounds) & (idx % 2 == 1)
+        e2m1 = grid[idx - tie.long()] * scaled.sign()
+        ref = ((e2m1 * sf).to(torch.float8_e4m3fn).float() * g).reshape(x.shape).to(x.dtype)
+
+        torch.testing.assert_close(quantizers[0](x), ref, rtol=0, atol=0)
+        assert not torch.equal(quantizers[1](x), ref)
+
 
 def test_use_constant_amax_captures_in_cuda_graph():
     """The cast-mode amax makes no host copy, so the quantizer can be captured in a CUDA graph."""

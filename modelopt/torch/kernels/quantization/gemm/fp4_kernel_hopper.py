@@ -23,7 +23,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ..common.nvfp4_quant import fp8_quantize_scale, nvfp4_scalar_quant
+from ..common.nvfp4_quant import fp8_quantize_scale, nvfp4_fp8_upcast_qdq, nvfp4_scalar_quant
 from .fp4_kernel import _torch_dtype_to_tl
 
 __all__ = ["fp4_fake_quant_block"]
@@ -46,6 +46,7 @@ def fp4_fake_quant_kernel(
     TILE_N: tl.constexpr,
     NUM_FP4_BLOCKS: tl.constexpr,
     OUT_DTYPE: tl.constexpr,
+    FP8_UPCAST: tl.constexpr,
 ):
     """Applies FP4 fake quantization to one ``(TILE_M, TILE_N)`` tile.
 
@@ -73,12 +74,15 @@ def fp4_fake_quant_kernel(
 
     tile_reshaped = tl.reshape(tile, (TILE_M, NUM_FP4_BLOCKS, BLOCK_SIZE))
     block_max = tl.max(tl.abs(tile_reshaped), axis=2, keep_dims=True)
-    block_max_quant = fp8_quantize_scale(block_max, global_scale_safe)
-    # Like the CUDA extension, a zero, inf or NaN global amax uses a unit block scale.
-    block_max_quant = tl.where(global_scale_valid, block_max_quant, 1.0)
+    if FP8_UPCAST:
+        x_quant = nvfp4_fp8_upcast_qdq(tile_reshaped, block_max, global_scale_safe, BLOCK_SIZE)
+    else:
+        block_max_quant = fp8_quantize_scale(block_max, global_scale_safe)
+        # Like the CUDA extension, a zero, inf or NaN global amax uses a unit block scale.
+        block_max_quant = tl.where(global_scale_valid, block_max_quant, 1.0)
 
-    # Only a zero block scale zeroes the block; small nonzero scales quantize normally.
-    x_quant = nvfp4_scalar_quant(tile_reshaped, block_max_quant, BLOCK_SIZE)
+        # Only a zero block scale zeroes the block; small nonzero scales quantize normally.
+        x_quant = nvfp4_scalar_quant(tile_reshaped, block_max_quant, BLOCK_SIZE)
     tile_quant = tl.reshape(x_quant, (TILE_M, TILE_N))
 
     tl.store(y_ptrs, tile_quant.to(OUT_DTYPE), mask=mask)
@@ -92,6 +96,7 @@ def fp4_fake_quant_block(
     tile_cols: int = 64,
     num_warps: int | None = None,
     num_stages: int | None = None,
+    fp8_upcast: bool = False,
 ) -> torch.Tensor:
     """FP4 fake quantization implementation using 2D tiling.
 
@@ -106,6 +111,8 @@ def fp4_fake_quant_block(
             the nearest multiple of ``block_size`` internally.
         num_warps (int | None, optional): Override for Triton warps. Autotuned when ``None``.
         num_stages (int | None, optional): Override for pipeline stages. Autotuned when ``None``.
+        fp8_upcast (bool, optional): Use the FP8 tensor scale ``global_amax / 448`` as the global
+            scale and round the dequantized values to E4M3, as engines that upcast NVFP4 to FP8 do.
 
     Returns:
         torch.Tensor: Fake-quantized tensor matching the input shape and dtype.
@@ -124,7 +131,8 @@ def fp4_fake_quant_block(
     tile_cols_aligned = ((tile_cols + block_size - 1) // block_size) * block_size
     num_fp4_blocks = tile_cols_aligned // block_size
 
-    global_scale = (global_amax.float() / (6.0 * 448.0)).to(x.device).reshape(-1)
+    global_scale = (global_amax.float() / (448.0 if fp8_upcast else 6.0 * 448.0)).to(x.device)
+    global_scale = global_scale.reshape(-1)
     if global_scale.numel() == 1:
         rows_per_scale = max(M, 1)
     elif len(x_shape) > 1 and global_scale.numel() == x_shape[0]:
@@ -143,6 +151,7 @@ def fp4_fake_quant_block(
         "TILE_N": tile_cols_aligned,
         "NUM_FP4_BLOCKS": num_fp4_blocks,
         "OUT_DTYPE": _torch_dtype_to_tl(x_dtype),
+        "FP8_UPCAST": fp8_upcast,
     }
     if num_warps is not None:
         launch_kwargs["num_warps"] = num_warps

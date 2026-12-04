@@ -347,6 +347,26 @@ class TensorQuantizerTester:
         with pytest.raises(Exception, match="mutually exclusive"):
             QuantizerAttributeConfig(num_bits=8, use_constant_amax=True, constant_amax=2688.0)
 
+    @pytest.mark.parametrize(
+        "cfg",
+        [
+            {"num_bits": (4, 3)},
+            {"num_bits": (2, 1), "block_sizes": {-1: 16, "type": "dynamic", "scale_bits": (8, 0)}},
+            {
+                "num_bits": (2, 1),
+                "block_sizes": {
+                    -1: 16,
+                    "type": "dynamic",
+                    "scale_bits": (4, 3),
+                    "four_over_six": True,
+                },
+            },
+        ],
+    )
+    def test_fp8_upcast_requires_dynamic_nvfp4(self, cfg):
+        with pytest.raises(Exception, match="fp8_upcast requires symmetric dynamic NVFP4"):
+            QuantizerAttributeConfig(**cfg, fp8_upcast=True)
+
     def test_modelopt_state(self):
         # Test loading of amax from ref to test
         tensor_quantizer_ref = TensorQuantizer(QuantizerAttributeConfig(num_bits=4), amax=10.0)

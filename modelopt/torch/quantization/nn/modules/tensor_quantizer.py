@@ -49,6 +49,7 @@ from ...tensor_quant import (
     fake_tensor_quant,
     fp4_cast_ste,
     int_cast_ste,
+    nvfp4_fp8_upcast_fake_quant,
     scaled_e4m3,
     static_blockwise_fp4_fake_quant,
 )
@@ -242,6 +243,7 @@ class TensorQuantizer(nn.Module):
 
         self._use_constant_amax = False
         self._constant_amax = None
+        self._fp8_upcast = False
         self.set_from_attribute_config(quant_attribute_cfg)
 
         self._if_quant = if_quant
@@ -924,6 +926,10 @@ class TensorQuantizer(nn.Module):
         elif self._block_sizes.get("scale_bits") == (4, 3):
             # NVFP4 default quantization
             # Return real quantized tensor and store scales inside TensorQuantizer
+            if self._fp8_upcast:
+                raise NotImplementedError(
+                    "fp8_upcast is a KV-cache fake-quant mode and is not supported via mtq.compress."
+                )
             if self._block_sizes.get("four_over_six", False):
                 raise NotImplementedError(
                     "NVFP4 Four-Over-Six (4/6) is not supported via mtq.compress: the per-block "
@@ -973,6 +979,8 @@ class TensorQuantizer(nn.Module):
             if block_size is None:
                 raise ValueError("block size for dynamic quantization not found.")
 
+            if self._fp8_upcast:
+                return nvfp4_fp8_upcast_fake_quant(inputs, amax, block_size, self._pass_through_bwd)
             outputs = dynamic_block_quant(
                 inputs,
                 block_size,
