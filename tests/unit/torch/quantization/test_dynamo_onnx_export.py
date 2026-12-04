@@ -769,9 +769,9 @@ def test_helper_exports_fp8_autoquant(tmp_path, opset):
 
 
 class _OptionalLinearSqrtToFloat(nn.Module):
-    def __init__(self, dtype=torch.float16):
+    def __init__(self, dtype=torch.float16, out_features=64):
         super().__init__()
-        self.linear = nn.Linear(256, 64, bias=False, dtype=dtype)
+        self.linear = nn.Linear(256, out_features, bias=False, dtype=dtype)
         self.use_linear = True
 
     def forward(self, inputs):
@@ -780,9 +780,13 @@ class _OptionalLinearSqrtToFloat(nn.Module):
         return inputs.abs().sqrt().float()
 
 
-def test_helper_exports_fp16_int4_awq_at_opset23(tmp_path):
+# An odd output width packs two weight rows into one byte.
+@pytest.mark.parametrize("out_features", [64, 65])
+def test_helper_exports_fp16_int4_awq_at_opset23(tmp_path, out_features):
     inputs = (torch.randn(2, 256, dtype=torch.float16),)
-    model = _quantize(_OptionalLinearSqrtToFloat().eval(), inputs, mtq.INT4_AWQ_CFG)
+    model = _quantize(
+        _OptionalLinearSqrtToFloat(out_features=out_features).eval(), inputs, mtq.INT4_AWQ_CFG
+    )
 
     exported = _helper_export(model, inputs, 23, tmp_path)
     # The cast from the FP16 Sqrt to the FP32 output must survive INT4 packing.
@@ -799,8 +803,8 @@ def test_helper_exports_fp16_int4_awq_at_opset23(tmp_path):
     weight, scale = initializers[dq.input[0]], initializers[dq.input[1]]
     assert (weight.data_type, list(weight.dims), list(scale.dims)) == (
         onnx.TensorProto.INT4,
-        [64, 256],
-        [64, 2],
+        [out_features, 256],
+        [out_features, 2],
     )
     assert (_attribute(dq, "axis"), _attribute(dq, "block_size")) == (1, 128)
 
@@ -971,14 +975,22 @@ def test_helper_rejects_block_size_mismatch_before_capture(
         get_onnx_bytes_and_metadata(model, (torch.randn(2, 30),), dynamo_export=True)
 
 
-def test_helper_rejects_clipped_nvfp4_weight_amax_before_capture(
-    fail_dynamo_capture, block_quant_export_only
+@pytest.mark.parametrize("case", ["clipped_weight", "zero_activation"])
+def test_helper_rejects_unmatched_nvfp4_amax_before_capture(
+    case, fail_dynamo_capture, block_quant_export_only
 ):
     inputs = (torch.randn(2, 32),)
-    model = _quantize(nn.Linear(32, 32).eval(), inputs, mtq.NVFP4_DEFAULT_CFG)
-    # Packing recomputes the weight scale from the weight, which would drop this clipping.
-    model.weight_quantizer._amax.mul_(0.5)
-    with pytest.raises(ValueError, match="NVFP4 amax that differs"):
+    if case == "clipped_weight":
+        model = _quantize(nn.Linear(32, 32).eval(), inputs, mtq.NVFP4_DEFAULT_CFG)
+        # Packing recomputes the weight scale from the weight, which would drop this clipping.
+        model.weight_quantizer._amax.mul_(0.5)
+        message = "NVFP4 amax that differs"
+    else:
+        # Eager uses unit block scales for a zero range; the export would scale each block.
+        calibration_inputs = (torch.zeros(2, 32),)
+        model = _quantize(nn.Linear(32, 32).eval(), calibration_inputs, mtq.NVFP4_DEFAULT_CFG)
+        message = "zero NVFP4 range"
+    with pytest.raises(ValueError, match=message):
         get_onnx_bytes_and_metadata(model, inputs, dynamo_export=True)
 
 

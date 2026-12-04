@@ -223,10 +223,12 @@ class INT4QuantExporter(ONNXQuantExporter):
             weight_name = node.input[0]
             weight = numpy_helper.to_array(initializer_map[weight_name])
             weight_shape = weight.shape
-            weights_int4_np = pack_weights_to_int4(weight)
+            # INT4 packs elements in flat order, so odd rows only need an even element count.
+            weights_int4_np = pack_weights_to_int4(weight.reshape(-1))
             weights_int4_onnx = onnx.numpy_helper.from_array(weights_int4_np, weight_name)
             weights_int4_onnx.data_type = onnx.TensorProto.INT4
-            weights_int4_onnx.dims[0] = weight_shape[0]
+            del weights_int4_onnx.dims[:]
+            weights_int4_onnx.dims.extend(weight_shape)
             initializer_map[weight_name].CopyFrom(weights_int4_onnx)
             logger.debug(f"Converted {weight_name} to INT4 precision")
 

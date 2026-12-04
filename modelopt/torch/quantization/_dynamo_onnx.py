@@ -240,6 +240,15 @@ def _validate_dynamo_quantization(model: nn.Module):
                 _check_int8_scale_underflow(quantizer, f"{module_name}.{suffix}", tensor)
             elif quant_format == "nvfp4" and tensor is not None:
                 _check_nvfp4_weight_amax(quantizer, f"{module_name}.{suffix}", tensor)
+            elif quant_format == "nvfp4":
+                assert quantizer is not None
+                if not quantizer._amax.any():
+                    # Eager falls back to unit block scales, which TRT_FP4DynamicQuantize can't use.
+                    raise ValueError(
+                        f"Quantizer '{module_name}.{suffix}' has a zero NVFP4 range, which Dynamo "
+                        "ONNX export cannot match. Calibrate it with data that reaches this layer "
+                        "or disable it."
+                    )
         if not is_conv:
             formats.add(module_format)
         for suffix, quantizer, quant_format in (
