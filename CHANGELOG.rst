@@ -96,6 +96,7 @@ Changelog
 - Fix blocked INT4 ONNX exports using the wrong dequantization axis for transposed weights, which prevented TensorRT and ONNX Runtime from executing affected models. Re-export affected models.
 - Fix ONNX INT4 AWQ-Lite computing per-block weight scales from the wrong rows, which skewed the scale search. Re-run AWQ-Lite quantization on affected models.
 - Fix ONNX quantization failing with "No Op registered" on models that use ONNX Runtime's default-domain ``SimplifiedLayerNormalization``, such as onnx-community Llama, Qwen3 and Gemma 3 exports. With TensorRT Python installed on Linux, TensorRT plugin discovery can still reject these models.
+- Fix FP16/BF16 deployment with TensorRT 11 by encoding the requested precision in standard ONNX graphs while preserving input/output types. TensorRT 11 implicit quantization modes, calibration caches, and custom-plugin FP16/BF16 builds require offline conversion or quantization followed by ``stronglyTyped`` deployment.
 
 *Speculative Decoding*
 
