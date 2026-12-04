@@ -1311,8 +1311,9 @@ def apply_column_major_transformation(
     for name in list(scales.keys()):
         scales[name] = scales[name].T
 
-    for name in list((zero_points or {}).keys()):
-        zero_points[name] = zero_points[name].T
+    if zero_points:
+        for name in list(zero_points.keys()):
+            zero_points[name] = zero_points[name].T
 
 
 def cast_initializer_to_dtype(

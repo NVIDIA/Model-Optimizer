@@ -25,9 +25,9 @@ import pytest
 from _test_utils.onnx.lib_test_models import find_init
 
 import modelopt.onnx.quantization as moq
-from modelopt.onnx.quantization import qdq_utils
 import modelopt.onnx.quantization.int4 as int4
 import modelopt.onnx.trt_utils as trt_utils
+from modelopt.onnx.quantization import qdq_utils
 from modelopt.onnx.quantization.int4 import (
     get_weight_scale,
     get_x_w_mean_for_subgraph,
@@ -359,7 +359,14 @@ def test_column_major_gemm_no_trans_b(tmp_path, calibration_method, use_zero_poi
         use_external_data_format=False,
         use_column_major=True,
     )
-    session = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"])
+    # Check the exported graph as written. On the Windows CI runners (AVX2, no VNNI), ORT's graph
+    # optimizations insert a QuantizeLinear for the int8 DequantizeLinear -> Transpose without a
+    # zero point, and that inserted node fails ORT's own type check (int8 vs uint8).
+    options = ort.SessionOptions()
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    session = ort.InferenceSession(
+        model.SerializeToString(), options, providers=["CPUExecutionProvider"]
+    )
     y = session.run(None, {"x": x})[0].astype(np.float32)
     ref = x @ w
     assert np.abs(y - ref).max() / np.abs(ref).max() < 0.1
