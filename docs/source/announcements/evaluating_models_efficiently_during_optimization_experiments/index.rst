@@ -216,8 +216,11 @@ calculate confidence intervals and p-values. What you can compare later depends 
 you use:
 
 - **Within an experiment**, use paired analysis when both checkpoints answer the same questions.
-- **Across experiments**, report an aggregate score per checkpoint. Keep per-question results for
-  paired analysis when you can match the question IDs.
+- **Across experiments.** When checkpoints are evaluated on different days, server versions, or
+  hardware, session-to-session drift can exceed within-session noise. Complete runs
+  (repetition-level) are then the safer unit for uncertainty, and ideally the reference checkpoint
+  is re-run in the same session. Keep per-question results for paired analysis when you can
+  match the question IDs.
 
 Is question-level analysis reliable on real benchmarks compared with repetition-level analysis?
 We compare the two approaches by spending the same response budget on more questions or
