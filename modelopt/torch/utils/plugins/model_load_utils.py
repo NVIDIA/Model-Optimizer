@@ -740,6 +740,25 @@ def _refused_together(label: str, alone: bool):
         dist.all_reduce(label, refuse, combine=lambda _: None)
 
 
+def _builds_mtp(hook_type: str, ckpt_path: str) -> bool:
+    """Whether ``hook_type``'s loading hook builds an MTP head for this checkpoint."""
+    from modelopt.torch.models.hf import checkpoint_has_mtp
+
+    return checkpoint_has_mtp(hook_type, ckpt_path)
+
+
+def _one_mtp_build(builds: list[bool]) -> bool:
+    """Whether every rank builds the MTP head; ranks that differ are refused."""
+    if len(set(builds)) > 1:
+        building = [r for r, b in enumerate(builds) if b]
+        raise ValueError(
+            f"Rank(s) {building} would build this checkpoint's MTP head by their loading hook and "
+            "the other ranks would not, so the ranks would hold different models under one plan: "
+            "pass the same model_type, config and checkpoint on every rank."
+        )
+    return builds[0]
+
+
 def _read_config(path, auto_class, trust_remote_code: bool = False, **hub_options):
     """``path``'s config as ``auto_class.from_pretrained`` reads it: config_class, or AutoConfig."""
     if (reader := getattr(auto_class, "config_class", None)) is not None:
@@ -1030,7 +1049,8 @@ def load_pretrained(
       (:func:`~modelopt.torch.models.hf.prepare_model_for_loading`), e.g. to keep the MTP head a
       Nemotron-H checkpoint carries. ``model_type`` selects it; when omitted, the type of the
       ``config`` passed for the load, else of the checkpoint's config. A sharded load cannot run
-      it, so it refuses a checkpoint the hook would build modules for.
+      it, so it refuses a checkpoint the hook would build modules for; a plan left to decide
+      loads such a checkpoint whole.
     * The checkpoint tensors the model has no parameter for are recorded
       (:func:`record_unplaced_source_keys`), so the export carries them over unchanged. The model
       is returned alone: ``output_loading_info=True`` is refused. So is a ``variant``: the record
@@ -1141,13 +1161,38 @@ def load_pretrained(
     trust_remote_code = kwargs.get("trust_remote_code", False)
     hf_config = kwargs.get("hf_config")
     if decided:
+        # The fetch checked the checkpoint's root, not the subfolder joined to it since: a rank that
+        # cannot see that fails every rank here, before any rank reads its config below.
+        with _refused_together("checkpoint subfolder", alone):
+            if not os.path.isdir(ckpt_path):
+                raise RuntimeError(
+                    f"The checkpoint's subfolder {subfolder!r} is at {ckpt_path}, which this rank "
+                    "cannot see. Put the checkpoint on storage shared by every node."
+                )
+        # A config with a blank type loads by the checkpoint's hook, read below in any case: read
+        # it before planning, so the plan follows that hook too. As the read may run the
+        # checkpoint's code, in a step of its own that every rank takes, once the fetch has failed
+        # every rank or none.
+        with _refused_together("loading hook", alone):
+            chosen = hf_config if hf_config is not None else config
+            blank_type = chosen is not None and not getattr(chosen, "model_type", None)
+            if model_type is None and blank_type:
+                model_type = _read_config(
+                    ckpt_path, auto_class, trust_remote_code, **hub_options
+                ).model_type
         plan, hf_config = resolve_distribution_plan(
             ckpt_path,
             config=config,
             auto_class=auto_class,
             trust_remote_code=trust_remote_code,
+            model_type=model_type,
             **hub_options,
         )
+        # Each rank builds rank 0's plan by its own loading hook, which alone builds an MTP head:
+        # ranks that differ on it would hold different models under one plan, and wait in
+        # collectives the others never join. Refused on every rank before any weight loads.
+        hook = model_type if model_type is not None else getattr(hf_config, "model_type", "") or ""
+        dist.all_reduce("MTP head agreed", lambda: _builds_mtp(hook, ckpt_path), _one_mtp_build)
         if _route(plan) is not None:
             kwargs.setdefault("hf_config", hf_config)
     elif plan is None:
@@ -1893,9 +1938,24 @@ def _ep_degree(ep_size, model_type: str | None = None) -> int | str:
 
 
 def _decide_distribution(
-    ckpt_path: str, hf_config, world_size: int, ep_size, dense, trust_remote_code: bool, auto_class
+    ckpt_path: str,
+    hf_config,
+    world_size: int,
+    ep_size,
+    dense,
+    trust_remote_code: bool,
+    auto_class,
+    hook_type: str,
 ) -> DistributionPlan:
-    """The plan :func:`resolve_distribution_plan` returns, decided by this rank alone."""
+    """The plan :func:`resolve_distribution_plan` returns, decided by this rank alone.
+
+    ``hook_type`` is the model type whose loading hook the load runs, which a ``model_type``
+    passed to :func:`load_pretrained` can set apart from ``hf_config``'s: the hook, not the config,
+    says whether the load builds an MTP head.
+    """
+    # Importing modelopt.torch.models registers every model spec, as in load_pretrained.
+    from modelopt.torch.models.hf import checkpoint_has_mtp
+
     # What the caller set the EP degree and the dense layout with, for a refusal to name them.
     knob = "MODELOPT_EP_DEGREE" if ep_size is None else "ep_size"
     replicate = "MODELOPT_FSDP_SIZE=1" if dense is None else "dense='replicate'"
@@ -1917,6 +1977,14 @@ def _decide_distribution(
     # A replication both knobs ask for is the caller's choice, and loads; one reached from "auto"
     # would leave an expert-parallel MoE whole on every rank unasked, and is refused below.
     asked_to_replicate = ep_asked and ep_size == 1 and dense == "replicate"
+    if asked_to_replicate:
+        # Nothing about the model changes it, so return before the meta build, after which rank 0
+        # loaded Nemotron-3-Super with its routed experts uninitialized.
+        print_rank_0(
+            f"{hf_config.model_type}: ep_size=1 and dense='replicate' as asked, so every rank "
+            "holds the whole model."
+        )
+        return DistributionPlan(world_size)
     if (
         (auto_class not in (None, AutoModelForCausalLM) or _init_quantized_weights())
         and ep_size in ("auto", 1)
@@ -1933,6 +2001,20 @@ def _decide_distribution(
             f"dense={dense!r} ask to shard. To give every rank the whole model, plan ep_size=1 and "
             "dense='replicate' (MODELOPT_EP_DEGREE=1, MODELOPT_FSDP_SIZE=1)."
         )
+    if (
+        ep_size in ("auto", 1)
+        and dense in ("auto", "replicate")
+        and checkpoint_has_mtp(hook_type, ckpt_path)
+    ):
+        # Neither sharded load builds the MTP head the checkpoint carries (_sharded_load_kwargs
+        # refuses it), so with nothing asking to shard, plan the whole load, which builds it.
+        warn_rank_0(
+            f"{hf_config.model_type}: every rank loads the whole model, since this checkpoint "
+            "carries an MTP head, which neither the expert-parallel nor the FSDP2 load builds. "
+            "Each rank needs a whole copy to fit its GPU, and host memory on each node for the "
+            "copies its ranks stage while they load; fewer ranks per node eases the latter."
+        )
+        return DistributionPlan(world_size)
     # Building writes to the config it builds from, and only rank 0 decides: build from a copy, so
     # the config returned with the plan, which a sharded load builds from, is alike on every rank.
     hf_config = copy.deepcopy(hf_config)
@@ -2004,7 +2086,7 @@ def _decide_distribution(
             f"{knob}={ep_size} must divide the routed experts {hf_config.model_type} shards "
             f"({num_experts})."
         )
-    if refusal is not None and ep_size == 1 and not asked_to_replicate:
+    if refusal is not None and ep_size == 1:
         # It loads as a dense model does, whole on every rank or FSDP2-sharded, whether the decision
         # or the caller set the EP degree to 1: say why its experts are not sharded, and the fix
         # where the load names one. A replication both knobs ask for is the caller's choice.
@@ -2070,12 +2152,7 @@ def _decide_distribution(
         raise NotImplementedError(
             f"The dense part of {hf_config.model_type} cannot be sharded {unshardable}.{remedy}"
         )
-    if experts and asked_to_replicate:
-        print_rank_0(
-            f"{hf_config.model_type}: ep_size=1 and dense='replicate' as asked, so every rank "
-            "holds the whole MoE."
-        )
-    elif experts and refusal is None and ep_size == 1 and dense == "replicate":
+    if experts and refusal is None and ep_size == 1 and dense == "replicate":
         # The ways out besides sharding the experts, then what the FSDP2 load takes: inside the
         # list, that caveat would read as part of the ways after it.
         others = (
@@ -2124,6 +2201,7 @@ def resolve_distribution_plan(
     cache_dir: str | os.PathLike | None = None,
     local_files_only: bool = False,
     subfolder: str | None = None,
+    model_type: str | None = None,
 ) -> tuple[DistributionPlan, PretrainedConfig]:
     """Decide how this run distributes ``ckpt_path``'s model over its ranks.
 
@@ -2181,9 +2259,13 @@ def resolve_distribution_plan(
     (:attr:`~modelopt.torch.models.EPSpec.prepare`). A plan that
     leaves an expert-parallel MoE whole on every rank raises, unless both knobs ask for exactly
     that: ``ep_size=1`` with ``dense="replicate"`` (``MODELOPT_EP_DEGREE=1`` and
-    ``MODELOPT_FSDP_SIZE=1``) replicates it, noting that every rank holds the whole MoE. An MoE the
+    ``MODELOPT_FSDP_SIZE=1``) replicates it, as it does any model, before anything is built. An MoE the
     expert-parallel load cannot take is planned as a dense model is, at an EP degree left to the
-    decision or set to 1, with a warning saying why.
+    decision or set to 1, with a warning saying why. A checkpoint carrying an MTP head that the
+    selected loading hook builds, and neither sharded load does, is planned whole on every rank
+    unless the knobs ask to shard it; MTP tensors no hook builds are carried through and still shard.
+    ``model_type`` selects that hook, as :func:`load_pretrained` takes it: when ``None``, the
+    config's type; no hook for a type without one, a blank type included.
     """
     # Each rank reads the checkpoint for itself. One that cannot must fail every rank here, rather
     # than leave the others waiting in a broadcast below for a rank that already raised.
@@ -2266,10 +2348,24 @@ def resolve_distribution_plan(
             return True
 
         dist.all_reduce("model spec", spec_stated, all)
+
+    # Planning runs none of the checkpoint's code to find the hook: a config handed in with a blank
+    # type finds none, as one of a type without a hook.
+    hook_type = model_type
+    if hook_type is None:
+        hook_type = getattr(hf_config, "model_type", None) or ""
+
     plan = dist.broadcast_from(
         "plan",
         lambda: _decide_distribution(
-            ckpt_path, stated[0], world_size, ep_size, dense, trust_remote_code, auto_class
+            ckpt_path,
+            stated[0],
+            world_size,
+            ep_size,
+            dense,
+            trust_remote_code,
+            auto_class,
+            hook_type,
         ),
     )
     if plan != DistributionPlan():
