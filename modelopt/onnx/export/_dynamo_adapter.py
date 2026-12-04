@@ -96,7 +96,10 @@ def _sync_initializer_metadata(graph: onnx.GraphProto) -> None:
         if weight is None or not values:
             continue
         scale = initializers.get(node.input[1])
-        elem_type = scale.data_type if scale is not None else values[0].type.tensor_type.elem_type
+        # Opset 23 DQ outputs its explicit output_dtype, else the scale's type.
+        elem_type = _attribute(node, "output_dtype") or (
+            scale.data_type if scale is not None else values[0].type.tensor_type.elem_type
+        )
         for value in values:
             value.CopyFrom(
                 onnx.helper.make_tensor_value_info(node.output[0], elem_type, weight.dims)

@@ -16,6 +16,7 @@
 """Behavior-level tests for the private Dynamo ONNX graph adapter."""
 
 import numpy as np
+import onnx
 import pytest
 from onnx import TensorProto, helper, numpy_helper
 
@@ -713,8 +714,10 @@ def test_normalize_leaves_fp8_attention_activation_qdq_intact(domain, operand):
 
 
 def test_int4_packer_ignores_standard_int8_qdq_in_dynamo_graph():
-    weight = _tensor("weight", np.ones((4, 2)))
-    int4_scale = _tensor("int4_scale", np.ones((4, 1)))
+    # An odd first dimension checks that packing keeps the logical shape.
+    values = np.arange(-3, 3, dtype=np.float32).reshape(3, 2)
+    weight = _tensor("weight", values)
+    int4_scale = _tensor("int4_scale", np.ones((3, 1)))
     int8_scale = _tensor("int8_scale", 0.25)
     int8_zero = _tensor("int8_zero", 0, np.int8)
     model = _model(
@@ -747,12 +750,17 @@ def test_int4_packer_ignores_standard_int8_qdq_in_dynamo_graph():
             int8_scale,
             int8_zero,
         ],
-        inputs=[_value("input")],
+        inputs=[_value("input", shape=(2, 3))],
         outputs=[_value("output", shape=(2, 2))],
     )
 
     normalize_dynamo_weight_paths(model)
     INT4QuantExporter.process_model(model)
+
+    packed = next(tensor for tensor in model.graph.initializer if tensor.name == "weight")
+    assert packed.data_type == TensorProto.INT4
+    assert list(packed.dims) == [3, 2]
+    np.testing.assert_array_equal(numpy_helper.to_array(packed), values)
 
     int8_dq = next(node for node in model.graph.node if node.output[0] == "output")
     assert int8_dq.op_type == "DequantizeLinear" and len(int8_dq.input) == 3
@@ -897,6 +905,30 @@ def test_finalize_synchronizes_initializer_and_dq_metadata_and_drops_unused_trt_
     assert [dim.dim_value for dim in dq_type.shape.dim] == [2, 4]
     assert output_type.elem_type == TensorProto.FLOAT16
     assert [dim.dim_value for dim in output_type.shape.dim] == [2, 4]
+
+
+def test_finalize_keeps_explicit_dq_output_dtype():
+    # Opset 23 DQ can output FP16 from an FP32 scale.
+    model = _model(
+        [
+            helper.make_node(
+                "DequantizeLinear",
+                ["weight", "scale"],
+                ["weight_dq"],
+                output_dtype=TensorProto.FLOAT16,
+            ),
+            helper.make_node("Relu", ["weight_dq"], ["output"]),
+        ],
+        initializers=[_tensor("weight", np.ones((2, 4)), np.uint8), _tensor("scale", 0.5)],
+        outputs=[_value("output", TensorProto.FLOAT16)],
+        value_info=[_value("weight_dq", TensorProto.FLOAT16)],
+    )
+
+    finalize_dynamo_export(model, 23)
+
+    (dq_value,) = (value for value in model.graph.value_info if value.name == "weight_dq")
+    assert dq_value.type.tensor_type.elem_type == TensorProto.FLOAT16
+    onnx.checker.check_model(model, full_check=True)
 
 
 @pytest.mark.parametrize(

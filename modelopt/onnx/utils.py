@@ -1798,6 +1798,23 @@ def fold_dq_fp32_to_fp16_casts(
 
     retyped_dq_outputs: set[str] = set()
 
+    def _dq_chain(dq_node: onnx.NodeProto) -> list[onnx.NodeProto]:
+        """Return the DQ and the DQs that produce its scale, outermost first."""
+        chain = [dq_node]
+        while len(chain) <= 4 and len(chain[-1].input) >= 2:
+            scale_producer = producer_map.get(chain[-1].input[1])
+            if scale_producer is None or scale_producer.op_type not in dq_ops:
+                break
+            chain.append(scale_producer)
+        return chain
+
+    # A kept DQ needs its whole scale chain in FP32, including scales other chains share.
+    kept_chains = [
+        _dq_chain(node) for node in onnx_model.graph.node if node.name in keep_fp32_dq_nodes
+    ]
+    kept_dq_outputs = {dq.output[0] for chain in kept_chains for dq in chain}
+    kept_scales = {dq.input[1] for chain in kept_chains for dq in chain if len(dq.input) >= 2}
+
     def _convert_fp32_init_to_fp16(init: onnx.TensorProto) -> None:
         scale_data = np.frombuffer(init.raw_data, dtype=np.float32)
         if not scale_data.size:
@@ -1806,23 +1823,13 @@ def fold_dq_fp32_to_fp16_casts(
         init.raw_data = scale_data.astype(np.float16).tobytes()
         del init.float_data[:]
 
-    def _retype_dq_chain(dq_node: onnx.NodeProto, depth: int = 0) -> None:
+    def _retype_dq_chain(chain: list[onnx.NodeProto]) -> None:
         """Propagate FP16 output type down through a DQ's scale chain."""
-        if depth > 4 or len(dq_node.input) < 2:
-            return
-        scale_name = dq_node.input[1]
-        scale_init = initializer_map.get(scale_name)
-        if scale_init is not None:
-            if scale_init.data_type == onnx.TensorProto.FLOAT:
+        for dq in chain:
+            scale_init = initializer_map.get(dq.input[1]) if len(dq.input) >= 2 else None
+            if scale_init is not None and scale_init.data_type == onnx.TensorProto.FLOAT:
                 _convert_fp32_init_to_fp16(scale_init)
-            return
-        scale_producer = producer_map.get(scale_name)
-        if scale_producer is None or scale_producer.op_type not in dq_ops:
-            return
-        _retype_dq_chain(scale_producer, depth + 1)
-        if scale_name in value_info_map:
-            value_info_map[scale_name].type.tensor_type.elem_type = onnx.TensorProto.FLOAT16
-        retyped_dq_outputs.add(scale_name)
+        retyped_dq_outputs.update(dq.output[0] for dq in chain[1:])
 
     nodes_to_remove = []
     for node in onnx_model.graph.node:
@@ -1837,14 +1844,16 @@ def fold_dq_fp32_to_fp16_casts(
             continue
 
         producer = producer_map.get(node.input[0])
-        if (
-            producer is None
-            or producer.op_type not in dq_ops
-            or producer.name in keep_fp32_dq_nodes
+        if producer is None or producer.op_type not in dq_ops:
+            continue
+        chain = _dq_chain(producer)
+        if any(
+            dq.output[0] in kept_dq_outputs or (len(dq.input) >= 2 and dq.input[1] in kept_scales)
+            for dq in chain
         ):
             continue
 
-        _retype_dq_chain(producer)
+        _retype_dq_chain(chain)
 
         _bypass_cast_node(onnx_model, node)
         nodes_to_remove.append(node)
