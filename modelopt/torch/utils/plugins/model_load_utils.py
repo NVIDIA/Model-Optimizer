@@ -1500,13 +1500,14 @@ def get_model(
         experts_implementation: The MoE experts implementation to load, e.g. ``"eager"``;
             ``None`` leaves the choice to transformers.
         offload_folder: Where the weights beyond the GPU and CPU budgets stream from. The
-            speculative, pack-quantized and MXFP4 load paths ignore it, with a warning.
+            general load requires this if automatic placement needs disk. The speculative,
+            pack-quantized and MXFP4 load paths ignore it, with a warning.
         max_cpu_memory_gb: The host-memory budget in GiB, read only with ``offload_folder``.
         max_gpu_memory_gb: Each GPU's budget in GiB, in place of ``gpu_mem_percentage``, read
             only with ``offload_folder``.
     """
     # Only callers of this need accelerate, an optional dependency, as for build_meta_causal_lm.
-    from accelerate import infer_auto_device_map, init_empty_weights
+    from accelerate import init_empty_weights
     from accelerate.utils import get_max_memory
 
     # Importing modelopt.torch.models registers every model spec; only callers of this need them.
@@ -1750,11 +1751,15 @@ def get_model(
                 f"Offload folder: {offload_folder}\n"
                 "Weights exceeding GPU+CPU budgets will be streamed from disk."
             )
-        elif not pinned:
+        elif not pinned and device_map not in (None, "cpu"):
             # A pinned copy goes onto its rank's GPU whole, by a map that ignores max_memory: sizing
             # it over the node's GPUs would print a limit the load does not apply.
-            inferred_device_map = infer_auto_device_map(model, max_memory=max_memory)
-            if "cpu" in inferred_device_map.values():
+            # Use the loader's reserve and no-split policy, then keep its decision: a second
+            # automatic placement can change as memory availability changes between the calls.
+            inferred_device_map = hf_modeling_utils._get_device_map(
+                model, device_map, model_kwargs.get("max_memory"), None
+            )
+            if "cpu" in inferred_device_map.values() and "max_memory" not in model_kwargs:
                 for _device in max_memory:
                     if isinstance(_device, int):
                         max_memory[_device] *= gpu_mem_percentage
@@ -1766,6 +1771,18 @@ def get_model(
                     "reduce the calibration `batch_size` manually."
                 )
                 model_kwargs["max_memory"] = max_memory
+                inferred_device_map = hf_modeling_utils._get_device_map(
+                    model, device_map, max_memory, None
+                )
+
+            if "disk" in inferred_device_map.values():
+                raise ValueError(
+                    "Automatic model placement requires disk offload, but offload_folder was "
+                    "not provided. Free device memory or configure offload_folder and explicit "
+                    "memory budgets before loading. "
+                    f"Available memory before placement: {_fmt_max_memory(max_memory)}."
+                )
+            device_map = inferred_device_map
 
         model_kwargs2 = _apply_dtype_to_config(model_kwargs, config_dtype, ptq.dtype_kwarg)
         if _disk_offload:
