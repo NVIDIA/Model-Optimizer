@@ -30,6 +30,7 @@ from modelopt.torch.speculative.config import (
     ExternalDraftConfig,
     MedusaConfig,
     SoloSpecConfig,
+    TreeHeadConfig,
 )
 from modelopt.torch.speculative.plugins.hf_training_args import DataArguments as SpecDataArgs
 from modelopt.torch.speculative.plugins.hf_training_args import ModelArguments as SpecModelArgs
@@ -628,6 +629,13 @@ class ModelOptSoloSpecRecipe(ModelOptSpeculativeRecipeBase):
         title="SoloSpec config",
         description="SoloSpec speculative decoding configuration.",
         validate_default=True,
+    )
+    tree_head: TreeHeadConfig | None = ModeloptField(
+        default=None,
+        title="Tree head config",
+        description="The tree shape that solospec_tools/measure_acceptance.py records and decodes "
+        "with, and the head that solospec_tools/train_tree_head.py trains; None decodes chains. "
+        "main.py does not read it.",
     )
 
     @model_validator(mode="after")

@@ -434,12 +434,12 @@ def tree_generate(
     reach, D = min(``backend.max_depth``, ``n_nodes`` - 1). A re-scorer ``head`` scores them, called
     as ``head(ids [1, D, K], lp [1, D, K], root [1], backend.input_embeddings, draft hidden rows
     [1, D, H])`` for ``(scores, none)`` (see :func:`build_trees`); its ``num_candidates`` and
-    ``depth`` must be ``candidates`` and D. Without one, stock scores over the top
-    ``stock_candidates`` do. S&M with noise ``seed`` commits the verifier's samples at
-    ``temperature``, cut to ``top_k`` and ``top_p`` (greedy at temperature 0), so the completion
-    does not depend on the tree. Stops after ``max_new_tokens`` tokens or before one of
-    ``stop_token_ids``. With ``record_topk``, each step is recorded with the top ``record_topk``
-    tokens of its distributions (see :class:`TreeStepRecorder`).
+    ``depth`` must be ``candidates`` and D, and its ``backend`` None or ``backend.name``. Without
+    one, stock scores over the top ``stock_candidates`` do. S&M with noise ``seed`` commits the
+    verifier's samples at ``temperature``, cut to ``top_k`` and ``top_p`` (greedy at temperature
+    0), so the completion does not depend on the tree. Stops after ``max_new_tokens`` tokens or
+    before one of ``stop_token_ids``. With ``record_topk``, each step is recorded with the top
+    ``record_topk`` tokens of its distributions (see :class:`TreeStepRecorder`).
     """
     if input_ids.dim() != 1 or not len(input_ids):
         raise ValueError("tree_generate takes one non-empty prompt [S].")
@@ -464,6 +464,9 @@ def tree_generate(
             f"The head scores {head.num_candidates} candidates of {head.depth} rows, not "
             f"{candidates} of {rows}."
         )
+    # Heads of two drafters can share every shape; scoring with the wrong one only lowers AL.
+    if head is not None and head.backend not in (None, backend.name):
+        raise ValueError(f"The head was trained for {head.backend}, not {backend.name}.")
     embed = backend.input_embeddings
     topk = min(max(candidates, record_topk), vocab - 1)
     stops = set(stop_token_ids)

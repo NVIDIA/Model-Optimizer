@@ -34,6 +34,7 @@ __all__ = [
     "MTPConfig",
     "MedusaConfig",
     "SoloSpecConfig",
+    "TreeHeadConfig",
     "eagle3_default_config",
     "eagle_mtp_default_config",
     "kimik2_eagle_default_config",
@@ -976,3 +977,46 @@ class SoloSpecConfig(ModeloptBaseConfig):
                 f"{self.solospec_block_len}."
             )
         return self
+
+
+class TreeHeadConfig(ModeloptBaseConfig):
+    """Tree decoding of a block drafter: the tree shape, and the re-scorer head and its training.
+
+    The defaults are the method's reference settings; see
+    :mod:`modelopt.torch.speculative.tree_decoding` and :mod:`modelopt.torch.speculative.tree_head`.
+    """
+
+    n_nodes: int = ModeloptField(default=12, ge=2, description="Tree size, root included.")
+    candidates: int = ModeloptField(
+        default=20,
+        ge=1,
+        description="Top drafter candidates per row that a tree and the head take.",
+    )
+    stock_candidates: int = ModeloptField(
+        default=6, ge=1, description="Candidates per row of stock trees."
+    )
+    rank: int = ModeloptField(default=512, ge=1, description="Rank of the parent-candidate term.")
+    mlp_dim: int = ModeloptField(default=512, ge=1, description="Width of the head's MLP.")
+    mlp_layers: int = ModeloptField(default=1, ge=1, description="Hidden layers of the head's MLP.")
+    hidden_features: int = ModeloptField(
+        default=32, ge=1, description="Features the MLP takes from the drafter's hidden states."
+    )
+    candidate_dropout: float = ModeloptField(
+        default=0.5, ge=0.0, lt=1.0, description="Training dropout on the candidates' embeddings."
+    )
+    hidden_dropout: float = ModeloptField(
+        default=0.1, ge=0.0, lt=1.0, description="Training dropout on the hidden-state features."
+    )
+    epochs: int = ModeloptField(default=90, ge=1, description="Most training epochs.")
+    patience: int = ModeloptField(
+        default=30, ge=1, description="Epochs without a better validation AL before stopping."
+    )
+    batch_size: int = ModeloptField(default=256, ge=1, description="Recorded steps per update.")
+    lr: float = ModeloptField(default=3e-4, gt=0.0, description="Peak learning rate.")
+    lr_wide: float = ModeloptField(
+        default=6e-5,
+        gt=0.0,
+        description="Peak learning rate of the projections from embeddings and hidden states.",
+    )
+    weight_decay: float = ModeloptField(default=0.03, ge=0.0, description="AdamW weight decay.")
+    warmup: int = ModeloptField(default=500, ge=0, description="Linear warmup updates.")
