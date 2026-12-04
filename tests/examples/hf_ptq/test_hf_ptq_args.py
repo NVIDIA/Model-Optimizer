@@ -18,6 +18,7 @@ import getpass
 import importlib
 import json
 import sys
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -28,6 +29,7 @@ from _test_utils.mlflow import clean_env  # noqa: F401
 from _test_utils.torch.transformers_models import get_tiny_qwen3
 from transformers import Qwen3_5MoeConfig, Qwen3MoeConfig
 
+import modelopt.torch.quantization as mtq
 from modelopt.recipe import load_recipe
 from modelopt.recipe.config import (
     AutoQuantizeConfig,
@@ -778,6 +780,117 @@ def test_a_finalizing_run_sizes_its_batch_for_the_finalize_algorithm(monkeypatch
 def test_calib_seq_must_be_positive(monkeypatch):
     with pytest.raises(SystemExit):
         _parse_hf_ptq_args(monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B", "--calib_seq", "0")
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--kld_top_k", "16"],  # a KLD option without --kld_eval
+        ["--kld_eval", "--kld_num_examples", "0"],
+        ["--kld_eval", "--kld_score_tokens", "-1"],
+        ["--kld_eval", "--sparsity_fmt", "sparsegpt"],
+        ["--kld_eval", "--low_memory_mode"],
+    ],
+)
+def test_kld_eval_rejects_unusable_flags(monkeypatch, flags):
+    with pytest.raises(SystemExit):
+        _parse_hf_ptq_args(monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B", *flags)
+
+
+@pytest.mark.parametrize("world_size", ["1", "2"])
+def test_kld_eval_refuses_only_a_multi_process_launch(monkeypatch, world_size):
+    # Slurm sets RANK and WORLD_SIZE even for a single process.
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", world_size)
+    args = ("--pyt_ckpt_path", "/models/Qwen3-0.6B", "--kld_eval")
+    if world_size == "1":
+        _parse_hf_ptq_args(monkeypatch, *args)
+    else:
+        with pytest.raises(SystemExit):
+            _parse_hf_ptq_args(monkeypatch, *args)
+
+
+def _stubbed_kld_quantize_main(monkeypatch, capsys, qformat="int8"):
+    """Parse a --kld_eval run, stub data and export, and return ``(hf_ptq, run, exports)``.
+
+    ``run(model)`` calls ``quantize_main`` on a tiny Qwen3; ``exports`` collects what was printed
+    before each export.
+    """
+    hf_ptq, args = _parse_hf_ptq_args(
+        monkeypatch,
+        *("--pyt_ckpt_path", "/models/Qwen3-0.6B", "--qformat", qformat, "--batch_size", "1"),
+        *("--kld_eval", "--kld_max_new_tokens", "4", "--kld_top_k", "8", "--kld_score_tokens", "0"),
+    )
+    monkeypatch.setattr(hf_ptq, "make_calib_dataloader", lambda *a, **k: (None, None))
+    monkeypatch.setattr(hf_ptq, "pre_quantize", lambda *a: (None, None, None))
+    monkeypatch.setattr(hf_ptq.kld_eval, "load_prompts", lambda *a: [[2, 3, 4, 5]])
+    monkeypatch.setattr(
+        hf_ptq,
+        "mono_quantize",
+        lambda args, cfg, full_model, *a: mtq.quantize(
+            full_model, mtq.INT8_DEFAULT_CFG, lambda m: m(torch.tensor([[2, 3, 4, 5]]))
+        ),
+    )
+    exports = []
+    monkeypatch.setattr(hf_ptq, "post_quantize", lambda *a: exports.append(capsys.readouterr().out))
+    tokenizer = SimpleNamespace(pad_token_id=0, eos_token_id=1)
+
+    def run(model):
+        hf_ptq.quantize_main(
+            args, model, model, "qwen3", False, None, tokenizer, torch.device("cpu")
+        )
+
+    return hf_ptq, run, exports
+
+
+@pytest.mark.parametrize(
+    ("qformat", "unsupported"),
+    [
+        ("iq2_s", None),  # a --qformat preset that calibrates layerwise
+        ("int8", "encoder_decoder"),
+        ("int8", "cannot_generate"),
+    ],
+)
+def test_kld_eval_refuses_before_calibrating(monkeypatch, capsys, qformat, unsupported):
+    hf_ptq, run, _ = _stubbed_kld_quantize_main(monkeypatch, capsys, qformat)
+    model = get_tiny_qwen3().eval()
+    if unsupported == "encoder_decoder":
+        model.config.is_encoder_decoder = True
+    elif unsupported == "cannot_generate":
+        monkeypatch.setattr(model, "can_generate", lambda: False)
+
+    def calibrate(*a, **k):
+        raise AssertionError("refused too late: calibration data was requested")
+
+    monkeypatch.setattr(hf_ptq, "make_calib_dataloader", calibrate)
+    with pytest.raises(ValueError, match="--kld_eval does not support"):
+        run(model)
+
+
+def test_kld_eval_scores_the_quantized_model_before_export(monkeypatch, capsys):
+    _, run, exports = _stubbed_kld_quantize_main(monkeypatch, capsys)
+
+    run(get_tiny_qwen3().eval())
+
+    prefix = "Conditional top-k KL: "
+    (line,) = [x for x in exports[0].splitlines() if x.startswith(prefix)]
+    assert float(line.removeprefix(prefix).split()[0]) > 0
+
+
+def test_kld_eval_still_exports_when_scoring_fails(monkeypatch, capsys):
+    hf_ptq, run, exports = _stubbed_kld_quantize_main(monkeypatch, capsys)
+
+    def score(*a):
+        raise RuntimeError("CUDA out of memory")
+
+    monkeypatch.setattr(hf_ptq.kld_eval, "score", score)
+    # Even when warnings are errors, the export comes first.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(UserWarning, match="CUDA out of memory"):
+            run(get_tiny_qwen3().eval())
+
+    assert len(exports) == 1
 
 
 def test_mlflow_rejects_a_bad_tracking_uri(monkeypatch):

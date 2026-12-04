@@ -14,9 +14,10 @@
 # limitations under the License.
 
 import pickle
+import sys
 from collections import UserDict
 from collections.abc import Mapping
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 
 import pytest
 import torch
@@ -24,9 +25,11 @@ import torch.nn as nn
 
 import modelopt.torch.quantization as mtq
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
+from modelopt.torch.quantization.ggml.common import pin_packed_weight, pinned_packed_weight
 from modelopt.torch.quantization.nn import QuantLinearConvBase, TensorQuantizer
 from modelopt.torch.quantization.nn.modules.quant_linear import RealQuantLinear
 from modelopt.torch.quantization.qtensor import INT4QTensor, QTensorWrapper
+from modelopt.torch.quantization.repair import IQRepairPolicy, plan_iq_repair
 from modelopt.torch.quantization.utils.core_utils import (
     enable_weight_access_and_writeback,
     has_accelerate_offload,
@@ -35,8 +38,9 @@ from modelopt.torch.quantization.utils.core_utils import (
 try:
     from accelerate import cpu_offload, disk_offload
     from accelerate import hooks as accelerate_hooks
-    from accelerate.hooks import AlignDevicesHook, ModelHook, add_hook_to_module
+    from accelerate.hooks import AlignDevicesHook, ModelHook, SequentialHook, add_hook_to_module
     from accelerate.utils import set_module_tensor_to_device
+    from accelerate.utils.offload import PrefixedDataset
 
 except ImportError:
     pytest.skip("accelerate not available", allow_module_level=True)
@@ -53,6 +57,38 @@ def offload_weight_access(*args, **kwargs):
 def offload_dispatch(*args, **kwargs):
     pytest.importorskip("transformers")
     return enable_weight_access_and_writeback(*args, **kwargs)
+
+
+class LazyWeights(Mapping):
+    """A lazy backing map that fails the test if it is ever read."""
+
+    def __init__(self, message):
+        self.message = message
+
+    def __getitem__(self, key):
+        pytest.fail(self.message)
+
+    def __iter__(self):
+        return iter(("weight",))
+
+    def __len__(self):
+        return 1
+
+
+class RedirectedDict(dict):
+    def __getitem__(self, key):
+        return super().__getitem__("cpu." + key)
+
+    def __contains__(self, key):
+        return super().__contains__("cpu." + key)
+
+
+class RedirectedWeights(UserDict):
+    def __getitem__(self, key):
+        return self.data["cpu." + key]
+
+    def __contains__(self, key):
+        return "cpu." + key in self.data
 
 
 def test_linear_with_accelerate_monkey_patched_forward():
@@ -437,32 +473,8 @@ def test_weight_access_writeback_failure_preserves_backing_maps(
 def test_weight_access_refuses_custom_mapping_before_onload(mapping_mode, monkeypatch):
     model = nn.Linear(4, 4, bias=False)
 
-    class LazyWeights(Mapping):
-        def __getitem__(self, key):
-            pytest.fail("Preflight read an unknown lazy mapping")
-
-        def __iter__(self):
-            return iter(("weight",))
-
-        def __len__(self):
-            return 1
-
-    class RedirectedDict(dict):
-        def __getitem__(self, key):
-            return super().__getitem__("cpu." + key)
-
-        def __contains__(self, key):
-            return super().__contains__("cpu." + key)
-
-    class RedirectedWeights(UserDict):
-        def __getitem__(self, key):
-            return self.data["cpu." + key]
-
-        def __contains__(self, key):
-            return "cpu." + key in self.data
-
     mapping = (
-        LazyWeights()
+        LazyWeights("Preflight read an unknown lazy mapping")
         if mapping_mode == "unknown"
         else (RedirectedDict if mapping_mode == "custom_dict" else RedirectedWeights)(
             {"cpu.weight": model.weight.detach().double()}
@@ -853,3 +865,390 @@ def test_failed_weight_access_preserves_unmanaged_lazy_initialization(lazy_kind)
             (inputs - state["running_mean"]) / (state["running_var"] + owner.lazy.eps).sqrt(),
         )
     assert owner.weight.is_meta
+
+
+@pytest.mark.parametrize(
+    "mapping_mode",
+    [
+        "resident_buffer_publication",
+        "resident_child_publication",
+        "shared_userdict",
+        "independent_userdict",
+        "unknown",
+        "custom_userdict",
+        "custom_dict",
+        "conflicting_hooks",
+        "same_backing_hooks",
+        "sequential_shared_slot",
+        "resident_shared_slot",
+        "resident_shared_slot_missing",
+        "resident_shared_backing",
+        "resident_independent",
+        "active_shared_slot",
+        "active_independent",
+    ],
+)
+def test_iq_plan_checks_resident_offload_mapping_backings(mapping_mode, monkeypatch):
+    model = nn.ModuleList([nn.Linear(256, 2, bias=False) for _ in range(2)])
+    mtq.quantize(
+        model,
+        {
+            "quant_cfg": [
+                {"quantizer_name": "*", "enable": False},
+                {
+                    "quantizer_name": "*weight_quantizer",
+                    "cfg": {"num_bits": "iq1_m", "backend": "ggml"},
+                },
+            ],
+            "algorithm": None,
+        },
+    )
+
+    if mapping_mode in ("resident_buffer_publication", "resident_child_publication"):
+        frozen = nn.Module()
+        name = "weight" if mapping_mode == "resident_child_publication" else "bias"
+        frozen.register_parameter(name, nn.Parameter(torch.ones(2, 256)))
+        model[1] = frozen
+        resident = model[0]
+        if mapping_mode == "resident_child_publication":
+            resident = nn.Module()
+            model[0].resident = resident
+        if name in resident._parameters:
+            delattr(resident, name)
+        resident.register_buffer(name, torch.full((2, 256), 7.0))
+        key = "resident.weight" if mapping_mode == "resident_child_publication" else name
+        mapping = UserDict({"weight": model[0].weight.detach().double(), key: torch.ones(2, 256)})
+        add_hook_to_module(
+            model[0], AlignDevicesHook(execution_device="cpu", offload=True, weights_map=mapping)
+        )
+        add_hook_to_module(
+            frozen,
+            AlignDevicesHook(
+                execution_device="cpu",
+                offload=True,
+                weights_map=PrefixedDataset(mapping, "resident.")
+                if mapping_mode == "resident_child_publication"
+                else mapping,
+            ),
+        )
+        parameter, buffer = model[0].weight, getattr(resident, name)
+        with pytest.raises(ValueError, match="publication slot"):
+            plan_iq_repair([model[0]], root_model=model)
+        assert model[0].weight is parameter and getattr(resident, name) is buffer
+        torch.testing.assert_close(mapping[key], torch.ones(2, 256))
+        return
+
+    shared = model[0].weight.detach()
+    mappings = [UserDict(owner.state_dict()) for owner in model]
+    if mapping_mode == "same_backing_hooks":
+        for weights in mappings:
+            weights["weight"] = weights["weight"].double()
+    if mapping_mode in ("conflicting_hooks", "same_backing_hooks"):
+        parent_weights = {
+            f"{index}.{name}": value.clone() if mapping_mode == "conflicting_hooks" else value
+            for index, weights in enumerate(mappings)
+            for name, value in weights.items()
+        }
+        add_hook_to_module(
+            model,
+            AlignDevicesHook(
+                execution_device="cpu",
+                offload=True,
+                place_submodules=True,
+                weights_map=parent_weights,
+            ),
+        )
+    resident_values = [owner.weight.detach().clone() for owner in model]
+    if mapping_mode in (
+        "resident_shared_slot",
+        "resident_shared_slot_missing",
+        "active_shared_slot",
+    ):
+        mappings[1] = mappings[0]
+    for index, (owner, weights) in enumerate(zip(model, mappings, strict=True)):
+        if mapping_mode in ("shared_userdict", "resident_shared_backing"):
+            weights["weight"] = shared
+        if mapping_mode in ("custom_userdict", "custom_dict"):
+            mapping_class = (
+                RedirectedWeights if mapping_mode == "custom_userdict" else RedirectedDict
+            )
+            weights = mapping_class(
+                {"cpu." + name: value.double() for name, value in weights.items()}
+            )
+        add_hook_to_module(
+            owner,
+            AlignDevicesHook(
+                execution_device="cpu",
+                offload=True,
+                weights_map=LazyWeights("Ownership inspection read an unknown lazy backing")
+                if mapping_mode == "unknown"
+                else weights,
+            ),
+        )
+        if mapping_mode.startswith("resident_"):
+            owner.weight = nn.Parameter(resident_values[index])
+    if mapping_mode == "sequential_shared_slot":
+        # The first hook is independent; the second publishes through the frozen owner.
+        hidden = AlignDevicesHook(execution_device="cpu", offload=True, weights_map=mappings[1])
+        hidden.original_devices = {"weight": torch.device("cpu")}
+        model[0]._hf_hook = SequentialHook(model[0]._hf_hook, SequentialHook(hidden))
+    if mapping_mode == "resident_shared_slot_missing":
+        del mappings[0]["weight"]
+    active = mapping_mode.startswith("active_")
+    context = enable_weight_access_and_writeback(model, model) if active else nullcontext()
+    # Two live owners publishing different parameters into one backing slot cannot both persist.
+    publication = (
+        pytest.raises(ValueError, match="conflicting sources")
+        if mapping_mode == "active_shared_slot"
+        else nullcontext()
+    )
+    with publication, context:
+        if active:
+            assert all(not owner._hf_hook.offload for owner in model)
+            for owner, value in zip(model, resident_values, strict=True):
+                owner.weight = nn.Parameter(value)
+        if mapping_mode in (
+            "independent_userdict",
+            "same_backing_hooks",
+            "resident_independent",
+            "active_independent",
+        ):
+            plan_iq_repair([model[0]], root_model=model)
+        else:
+            refusal = (
+                "mapping"
+                if mapping_mode in ("unknown", "custom_userdict", "custom_dict")
+                else "conflicting backings"
+                if mapping_mode in ("conflicting_hooks", "sequential_shared_slot")
+                else "physical"
+                if mapping_mode in ("shared_userdict", "resident_shared_backing")
+                else "publication slot"
+            )
+            with pytest.raises(ValueError, match=refusal):
+                plan_iq_repair([model[0]], root_model=model)
+
+
+@pytest.mark.parametrize(
+    ("offload_mode", "failure_stage"),
+    [
+        (mode, stage)
+        for mode in ("cpu_offload", "disk_offload")
+        for stage in (
+            "local_writeback",
+            "peer",
+            "peer_recovery_cleanup",
+            "success_unpinned",
+        )
+    ]
+    + [("cpu_offload", "success_parent_unpinned")],
+)
+def test_iq_finalize_writeback_failure_restores_state_for_retry(
+    offload_mode, failure_stage, tmp_path, monkeypatch
+):
+    model = nn.ModuleList([nn.Linear(256, 2, bias=False) for _ in range(2)])
+    mtq.quantize(
+        model,
+        {
+            "quant_cfg": [
+                {"quantizer_name": "*", "enable": False},
+                {
+                    "quantizer_name": "*weight_quantizer",
+                    "cfg": {"num_bits": "iq1_m", "backend": "ggml"},
+                },
+            ],
+            "algorithm": None,
+        },
+    )
+    for owner in model:
+        quantizer = owner.weight_quantizer
+        quantizer.pre_quant_scale = torch.linspace(0.5, 1.5, 256)
+        if not failure_stage.endswith("unpinned"):
+            source = owner.weight * quantizer.pre_quant_scale
+            pin_packed_weight(
+                quantizer,
+                "iq1_m",
+                GGML_FORMAT_REGISTRY["iq1_m"].pack(source, quantizer),
+                source=source,
+            )
+    parent_owner = "parent" in failure_stage
+    original = {name: value.detach().clone() for name, value in model.state_dict().items()}
+    if offload_mode == "cpu_offload":
+        # Native CPU onload casts these master weights back to FP32, preventing aliases from
+        # disguising a peer rollback that only restores the temporary onloaded tensors.
+        masters = reference = {
+            name: value.double() if value.is_floating_point() else value.clone()
+            for name, value in original.items()
+        }
+        if parent_owner:
+            add_hook_to_module(
+                model,
+                AlignDevicesHook(
+                    execution_device="cpu",
+                    offload=True,
+                    offload_buffers=True,
+                    weights_map=masters,
+                    place_submodules=True,
+                ),
+            )
+        else:
+            cpu_offload(model, execution_device="cpu", offload_buffers=True, state_dict=masters)
+    else:
+        reference = original
+        disk_offload(model, tmp_path / "offload", execution_device="cpu", offload_buffers=True)
+    dataset = model._hf_hook.weights_map if parent_owner else model[0]._hf_hook.weights_map.dataset
+    policy = IQRepairPolicy()
+    plan = plan_iq_repair(list(model) if parent_owner else [model], root_model=model)
+
+    window = 0
+
+    @contextmanager
+    def weight_access(**kwargs):
+        nonlocal window
+        window += 1
+        with enable_weight_access_and_writeback(model, model, **kwargs):
+            yield
+
+    failure = RuntimeError("late IQ writeback failure")
+    armed = True
+
+    def fail_writeback(module, state_dict, prefix, local_metadata):
+        nonlocal armed
+        if armed and failure_stage == "local_writeback":
+            armed = False
+            raise failure
+
+    agreements = []
+
+    def synchronize_error(error):
+        nonlocal armed
+        agreements.append(error)
+        if armed and failure_stage.startswith("peer"):
+            armed = False
+            raise failure
+
+    set_tensor = accelerate_hooks.set_module_tensor_to_device
+    recovery_fault_armed = failure_stage == "peer_recovery_cleanup"
+    quantizer = model[0].weight_quantizer
+
+    def fail_partial_recovery(owner, name, device, *args, **kwargs):
+        nonlocal recovery_fault_armed
+        if (
+            recovery_fault_armed
+            and window == 2
+            and owner is quantizer
+            and name == "_ggml_pinned_iq1_m_source"
+            and str(device) == "meta"
+        ):
+            recovery_fault_armed = False
+            owner.register_buffer("recovery_scratch", torch.ones(1), persistent=False)
+            raise RuntimeError("one-shot recovery cleanup failure")
+        return set_tensor(owner, name, device, *args, **kwargs)
+
+    try:
+        with offload_weight_access(model, writeback=False):
+            fields = [
+                field
+                for index in range(len(plan.units))
+                for field in policy.prepare_plan(plan, index)
+            ]
+        with torch.no_grad():
+            for field in fields:
+                field.add_(0.25)
+        inputs = torch.randn(3, 256)
+        with offload_weight_access(model, writeback=False):
+            expected = [owner(inputs).detach() for owner in model]
+        native = [owner.weight_quantizer._local_repair_state.native_payload() for owner in model]
+        devices = {name: value.device for name, value in model.state_dict().items()}
+        registrations = {
+            owner.weight_quantizer: (
+                owner.weight_quantizer._buffers.copy(),
+                owner.weight_quantizer._non_persistent_buffers_set.copy(),
+                {name: tensor.device for name, tensor in owner.weight_quantizer._buffers.items()},
+            )
+            for owner in model
+        }
+        if failure_stage.startswith("success"):
+            policy.finalize_(weight_access=weight_access, synchronize_error=synchronize_error)
+            assert policy._pending_rollback is None
+            assert all(
+                not hasattr(owner.weight_quantizer, "_local_repair_state") for owner in model
+            )
+            assert all(parameter.requires_grad for parameter in model.parameters())
+            with offload_weight_access(model, writeback=False):
+                for owner, payload in zip(model, native, strict=True):
+                    torch.testing.assert_close(
+                        pinned_packed_weight(owner.weight_quantizer, "iq1_m"),
+                        payload,
+                        rtol=0,
+                        atol=0,
+                    )
+                    decoded = GGML_FORMAT_REGISTRY["iq1_m"].dequantize(
+                        payload, torch.tensor(owner.weight.shape), dtype=owner.weight.dtype
+                    )
+                    torch.testing.assert_close(owner.weight, decoded, rtol=0, atol=0)
+            assert any(
+                "_ggml_pinned_iq1_m" in key for key in getattr(dataset, "state_dict", dataset)
+            )
+            return
+        monkeypatch.setattr(accelerate_hooks, "set_module_tensor_to_device", fail_partial_recovery)
+        handle = model[0].register_state_dict_post_hook(fail_writeback)
+        try:
+            with pytest.raises(RuntimeError) as error:
+                policy.finalize_(weight_access=weight_access, synchronize_error=synchronize_error)
+            assert error.value is failure
+        finally:
+            handle.remove()
+        if failure_stage == "peer_recovery_cleanup":
+            assert agreements[-1] is not None
+            assert not recovery_fault_armed
+            assert policy._pending_rollback is not None
+            for quantizer, (buffers, nonpersistent, placement) in registrations.items():
+                saved_buffers, saved_nonpersistent, *_ = policy._pending_rollback[1][quantizer]
+                assert all(saved_buffers[name] is tensor for name, tensor in buffers.items())
+                assert saved_buffers.keys() == buffers.keys()
+                assert {name: tensor.device for name, tensor in saved_buffers.items()} == placement
+                assert saved_nonpersistent == nonpersistent
+            monkeypatch.setattr(accelerate_hooks, "set_module_tensor_to_device", set_tensor)
+            with pytest.raises(RuntimeError, match="Recover the failed IQ finalization"):
+                policy.close()
+            policy.recover(weight_access, synchronize_error)
+            assert agreements[-1] is None
+            assert all(
+                not hasattr(owner.weight_quantizer, "_local_repair_state") for owner in model
+            )
+        assert {name: value.device for name, value in model.state_dict().items()} == devices
+        assert all(owner._hf_hook.offload for owner in model)
+        assert all(owner.weight_quantizer._enable_pre_quant_scale for owner in model)
+        for name, value in reference.items():
+            torch.testing.assert_close(dataset[name], value, rtol=0, atol=0)
+        with offload_weight_access(model, writeback=False):
+            state = model.state_dict()
+            assert state.keys() == original.keys()
+            for name, value in original.items():
+                torch.testing.assert_close(state[name], value, rtol=0, atol=0)
+        if failure_stage == "peer_recovery_cleanup":
+            return
+        assert all(hasattr(owner.weight_quantizer, "_local_repair_state") for owner in model)
+        for owner, output in zip(model, expected, strict=True):
+            torch.testing.assert_close(owner(inputs), output, rtol=0, atol=0)
+        policy.finalize_(weight_access=weight_access, synchronize_error=synchronize_error)
+        assert agreements[-1] is None
+        with offload_weight_access(model, writeback=False):
+            for owner, payload in zip(model, native, strict=True):
+                torch.testing.assert_close(
+                    pinned_packed_weight(owner.weight_quantizer, "iq1_m"), payload, rtol=0, atol=0
+                )
+        with offload_weight_access(model, writeback=False):
+            for owner, output in zip(model, expected, strict=True):
+                torch.testing.assert_close(owner(inputs), output, rtol=0, atol=0)
+        assert all(not owner.weight_quantizer._enable_pre_quant_scale for owner in model)
+        assert all(not hasattr(owner.weight_quantizer, "_local_repair_state") for owner in model)
+        assert all(parameter.requires_grad for parameter in model.parameters())
+    finally:
+        primary = sys.exception()
+        try:
+            policy.close()
+        except BaseException as cleanup:
+            if primary is None:
+                raise
+            primary.add_note(f"Policy close also failed: {cleanup!r}")
