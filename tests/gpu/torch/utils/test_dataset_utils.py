@@ -29,7 +29,7 @@ from huggingface_hub import get_token
 from transformers import AutoTokenizer
 
 from modelopt.recipe import load_recipe
-from modelopt.recipe.auto_quantize import get_autoquant_memory_probe
+from modelopt.torch.quantization.recipe_auto_quantize import get_autoquant_memory_probe
 from modelopt.torch.utils.dataset_utils import (
     DATASET_COMBOS,
     get_dataset_dataloader,

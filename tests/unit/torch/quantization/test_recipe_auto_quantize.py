@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for ``modelopt.recipe.auto_quantize``."""
+"""Tests for ``modelopt.torch.quantization.recipe_auto_quantize``."""
 
 import json
 import warnings
@@ -31,8 +31,8 @@ from _test_utils.torch.transformers_models import (
 from safetensors.torch import load_file
 from transformers import WhisperConfig, WhisperForConditionalGeneration
 
-import modelopt.recipe.auto_quantize as autoquant
 import modelopt.torch.quantization as mtq
+import modelopt.torch.quantization.recipe_auto_quantize as autoquant
 from modelopt.recipe import load_recipe
 from modelopt.recipe.config import AutoQuantizeConfig, AutoQuantizeConstraints
 from modelopt.recipe.presets import QUANT_CFG_CHOICES
@@ -314,7 +314,7 @@ def test_kl_padding_exclusion_is_scoped_to_kv_autoquant(monkeypatch, search_doma
     monkeypatch.setattr(autoquant.mtq, "auto_quantize", fake_auto_quantize)
     model = Model()
 
-    autoquant.auto_quantize(
+    autoquant.auto_quantize_from_config(
         model, [batch], SimpleNamespace(), batch_size=1, kv_cache_qformat="none", full_model=model
     )
 
@@ -358,7 +358,7 @@ def test_autoquant_counts_score_size_over_the_ranks_only_under_fsdp2(
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        searched = autoquant.auto_quantize(
+        searched = autoquant.auto_quantize_from_config(
             model, [None] * 8, SimpleNamespace(), batch_size=1, kv_cache_qformat="none"
         )
     assert searched is model
@@ -448,7 +448,10 @@ def test_autoquant_label_free_recipe_calls_mtq(
     model = LogitsModel()
 
     assert (
-        autoquant.auto_quantize(model, [batch], aq, batch_size=1, kv_cache_qformat="none") is model
+        autoquant.auto_quantize_from_config(
+            model, [batch], aq, batch_size=1, kv_cache_qformat="none"
+        )
+        is model
     )
     expected_method = {"method": method, **method_options} if method_options else method
     assert captured["method"] == expected_method
@@ -483,7 +486,7 @@ def test_w4a8_awq_recipe_large_head(tmp_path, decoder_only):
         else f"general/auto_quantize/{recipe_name}"
     )
     ids = torch.arange(16, 32).unsqueeze(0)
-    model = autoquant.auto_quantize(
+    model = autoquant.auto_quantize_from_config(
         model,
         [{"input_ids": ids, "labels": ids}],
         load_recipe(path).auto_quantize,
@@ -596,7 +599,7 @@ def test_kv_autoquant_invokes_public_api(monkeypatch):
     aq = load_recipe("general/auto_quantize/kv_fp8_nvfp4_cast_kl_div_at_5p4bits").auto_quantize
     data = [{"input_ids": torch.randint(0, model.config.vocab_size, (1, 8))}]
 
-    autoquant.auto_quantize(
+    autoquant.auto_quantize_from_config(
         model, data, aq, batch_size=1, kv_cache_qformat="none", full_model=model
     )
 
@@ -624,6 +627,6 @@ def test_composed_kv_autoquant_rejects_enabled_actual_kv_quantizers():
     aq = load_recipe("general/auto_quantize/kv_fp8_nvfp4_cast_kl_div_at_5p4bits").auto_quantize
 
     with pytest.raises(ValueError, match="preceding quantization stage left K/V"):
-        autoquant.auto_quantize(
+        autoquant.auto_quantize_from_config(
             model, [], aq, batch_size=1, kv_cache_qformat="none", full_model=model
         )

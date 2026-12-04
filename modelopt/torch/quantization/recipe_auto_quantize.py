@@ -25,24 +25,26 @@ import torch
 from torch.utils.data import DataLoader
 
 import modelopt.torch.quantization as mtq
+
+# modelopt.recipe imports this package, so the package __init__ must not import this module.
+from modelopt.recipe.config import ModelOptAutoQuantizeRecipe
+from modelopt.recipe.loader import load_recipe
+from modelopt.recipe.presets import KV_CACHE_NONE, KV_QUANT_CFG_CHOICES, QUANT_CFG_CHOICES
 from modelopt.torch.opt.searcher import is_directory_checkpoint
-from modelopt.torch.quantization.algorithms import AUTO_QUANTIZE_SEARCHERS
-from modelopt.torch.quantization.kv_cache_auto_quant import _forward_kl
-from modelopt.torch.quantization.model_quant import _process_search_space
-from modelopt.torch.quantization.utils.core_utils import update_quant_cfg_with_kv_cache_quant
 from modelopt.torch.utils import distributed as dist
 from modelopt.torch.utils import safe_load
 from modelopt.torch.utils.dataset_utils import create_forward_loop, model_type_is_enc_dec
 from modelopt.torch.utils.distributed import distribution_plan
 
-from .config import ModelOptAutoQuantizeRecipe
-from .loader import load_recipe
-from .presets import KV_CACHE_NONE, KV_QUANT_CFG_CHOICES, QUANT_CFG_CHOICES
+from .algorithms import AUTO_QUANTIZE_SEARCHERS
+from .kv_cache_auto_quant import _forward_kl
+from .model_quant import _process_search_space
+from .utils.core_utils import update_quant_cfg_with_kv_cache_quant
 
 __all__ = [
-    "auto_quantize",
     "auto_quantize_finalize_config",
     "auto_quantize_finalizes",
+    "auto_quantize_from_config",
     "get_autoquant_memory_probe",
     "quantize_config_explicitly_enables_kv",
     "recipe_is_auto_quantize",
@@ -118,7 +120,7 @@ _AUTO_QUANTIZE_QFORMATS: frozenset[str] = frozenset(
 )
 
 
-def auto_quantize(
+def auto_quantize_from_config(
     language_model: torch.nn.Module,
     calib_dataloader: DataLoader,
     aq_config,
@@ -133,11 +135,11 @@ def auto_quantize(
 ):
     """Recipe-driven auto_quantize, organized around an AutoQuantizeConfig.
 
-    The sole AutoQuantize entry point: it is driven by the recipe's AutoQuantizeConfig and optional
-    fixed PTQ config, then wraps ``mtq.auto_quantize``. The search runs on text batches: image-text
-    calibration data is not supported. Over several ranks it needs the dense weights FSDP2-sharded,
-    as hf_ptq's ``--use_fsdp2`` shards them: it reduces no score across ranks that each hold a
-    replica, which could then choose different formats.
+    It is driven by the recipe's AutoQuantizeConfig and optional fixed PTQ config, then wraps
+    ``mtq.auto_quantize``. The search runs on text batches: image-text calibration data is not
+    supported. Over several ranks it needs the dense weights FSDP2-sharded, as hf_ptq's
+    ``--use_fsdp2`` shards them: it reduces no score across ranks that each hold a replica, which
+    could then choose different formats.
 
     Args:
         batch_size: The samples in each batch of ``calib_dataloader``.

@@ -50,14 +50,6 @@ import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
 import modelopt.torch.sparsity as mts
 from modelopt.recipe import ModelOptAutoQuantizeRecipe, ModelOptPTQRecipe, load_recipe
-from modelopt.recipe.auto_quantize import (
-    auto_quantize,
-    auto_quantize_finalize_config,
-    auto_quantize_finalizes,
-    get_autoquant_memory_probe,
-    quantize_config_explicitly_enables_kv,
-    recipe_is_auto_quantize,
-)
 from modelopt.recipe.presets import (
     KV_CACHE_NONE,
     KV_QUANT_CFG_CHOICES,
@@ -87,6 +79,14 @@ from modelopt.torch.models.hf import (
 )
 from modelopt.torch.quantization.config import need_calibration
 from modelopt.torch.quantization.plugins.accelerate import init_quantized_weights
+from modelopt.torch.quantization.recipe_auto_quantize import (
+    auto_quantize_finalize_config,
+    auto_quantize_finalizes,
+    auto_quantize_from_config,
+    get_autoquant_memory_probe,
+    quantize_config_explicitly_enables_kv,
+    recipe_is_auto_quantize,
+)
 from modelopt.torch.quantization.utils import is_quantized
 from modelopt.torch.quantization.utils.cast_mxfp4_to_nvfp4 import (
     apply_to_model as apply_cast_mxfp4_to_nvfp4,
@@ -669,7 +669,7 @@ def _run_auto_quantize_recipe(
         )
         fixed_quantize_config = None
 
-    auto_quantize(
+    auto_quantize_from_config(
         full_model,
         calib_dataloader,
         aq_config=primary,
@@ -687,7 +687,7 @@ def _run_auto_quantize_recipe(
     )
 
     if followup_kv is not None:
-        auto_quantize(
+        auto_quantize_from_config(
             full_model,
             calib_dataloader,
             aq_config=followup_kv,
