@@ -16,6 +16,7 @@
 """One-call Bypass repair of an existing IQ-quantized student."""
 
 import logging
+import sys
 
 import torch
 from torch import nn
@@ -54,10 +55,18 @@ def bypass(
     Returns:
         The supplied student, finalized for ordinary ModelOpt save/export.
     """
-    config = config if isinstance(config, BypassConfig) else BypassConfig(**(config or {}))
+    if torch.is_inference_mode_enabled():
+        raise ValueError("Bypass trains replay gradients; call it outside torch.inference_mode()")
+    if config is None:
+        config = BypassConfig()
+    elif isinstance(config, dict):
+        config = BypassConfig(**config)
+    elif not isinstance(config, BypassConfig):
+        raise TypeError("Bypass config must be a BypassConfig, a dict, or None")
     if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
         raise ValueError("Distributed Bypass requires its native placement integration")
-    if getattr(getattr(student, "config", None), "model_type", None):
+    transformers = sys.modules.get("transformers")
+    if transformers is not None and isinstance(student, transformers.PreTrainedModel):
         raise ValueError("Transformers Bypass requires its 5.23.x integration")
     adapter = ModuleBypassAdapter()
     units = adapter.resolve_units(student, teacher, config)

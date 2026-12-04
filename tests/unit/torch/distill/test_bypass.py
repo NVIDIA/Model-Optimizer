@@ -239,6 +239,13 @@ def test_lion_conflicting_gradients_and_effective_schedule():
     torch.testing.assert_close(
         optimizer.state[parameter]["exp_avg"], torch.tensor([0.0188, -0.0386])
     )
+    # The FP32 moment is allocated once, not rebuilt as a discarded default every update.
+    calls = []
+    zeros_like = torch.zeros_like
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(torch, "zeros_like", lambda *a, **k: calls.append(1) or zeros_like(*a, **k))
+        optimizer.step()
+    assert not calls
     config = BypassConfig(num_steps=23, max_lr=0.001, warmup_fraction=0.1)
     last = 0.001 * (1 + math.cos(math.pi * 0.95)) / 2
     for step, expected in {1: 0.001 / 3, 3: 0.001, 4: 0.001, 14: 0.0005, 23: last}.items():

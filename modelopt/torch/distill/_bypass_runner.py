@@ -81,6 +81,9 @@ class _BypassRunner:
                     statistics[unit.name][1].add_(count)
 
         for batch in batches:
+            if not training:
+                # Held-out batches stream after finalization; check each budget before replay.
+                self.adapter.validate_batch(batch, self.config)
             for microbatch in self.adapter.microbatches(batch, self.config.micro_batch_size):
                 self.adapter.teacher_microbatch(self.teacher, self.units, microbatch, consume)
         if set(statistics) != set(self.modules):
@@ -119,14 +122,23 @@ class _BypassRunner:
 
     def run(self, train_dataloader, validation_dataloader=None):
         """Finalize the supplied student and restore all caller modes/gradient flags."""
-        devices = sorted(
-            {
-                p.device.index
-                for model in (self.student, self.teacher)
-                for p in (*model.parameters(), *model.buffers())
-                if p.is_cuda
-            }
-        )
+        devices = set()
+        for module in (*self.student.modules(), *self.teacher.modules()):
+            hook = getattr(module, "_hf_hook", None)
+            # Accelerate offload keeps weights off-device and computes on each hook's device.
+            for hook in getattr(hook, "hooks", (hook,)):
+                device = getattr(hook, "execution_device", None)
+                if device is not None:
+                    device = torch.device("cuda", device) if isinstance(device, int) else device
+                    device = torch.device(device)
+                    if device.type == "cuda":
+                        devices.add(
+                            torch.cuda.current_device() if device.index is None else device.index
+                        )
+            for tensor in (*module.parameters(recurse=False), *module.buffers(recurse=False)):
+                if tensor.is_cuda:
+                    devices.add(tensor.device.index)
+        devices = sorted(devices)
         with torch.random.fork_rng(devices=devices):
             torch.random.default_generator.manual_seed(self.config.seed)
             for device in devices:

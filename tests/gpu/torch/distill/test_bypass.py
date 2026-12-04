@@ -23,6 +23,7 @@ import sys
 import time
 from collections import OrderedDict
 from contextlib import ExitStack
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -31,6 +32,7 @@ from torch import nn
 import modelopt.torch.distill as mtd
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
+from modelopt.torch.distill._bypass_runner import _BypassRunner
 from modelopt.torch.quantization.ggml import IQ_FORMAT_REGISTRY
 from modelopt.torch.quantization.ggml.common import pinned_packed_weight
 from modelopt.torch.quantization.ggml.scale_fields import decode_scale_fields, replace_scale_fields
@@ -301,6 +303,59 @@ def test_bypass_rejects_misaligned_loss_masks_before_slicing(heldout):
             },
             validation_dataloader=[malformed] if heldout else None,
         )
+
+
+def test_bypass_validates_held_out_budgets_and_public_arguments():
+    student, teacher, batches = _problem()
+    recipe = {"num_steps": 1, "global_batch_size": 2, "sequence_length": 3, "modules": ["mlp"]}
+    with pytest.raises(ValueError, match="sequence_length"):
+        mtd.bypass(
+            copy.deepcopy(student),
+            teacher,
+            batches,
+            recipe,
+            validation_dataloader=[torch.randn(2, 4, 256)],
+        )
+    with pytest.raises(TypeError, match="BypassConfig"):
+        mtd.bypass(student, teacher, batches, [])
+    with torch.inference_mode(), pytest.raises(ValueError, match="inference_mode"):
+        mtd.bypass(student, teacher, batches, recipe)
+    plain = copy.deepcopy(student)
+    plain.config = SimpleNamespace(model_type="llama")
+    before = copy.deepcopy(plain.state_dict())
+    with torch.no_grad():
+        assert mtd.bypass(plain, teacher, batches, recipe) is plain
+    assert any(not torch.equal(v, before[k]) for k, v in plain.state_dict().items())
+    transformers = pytest.importorskip("transformers")
+    hf = transformers.LlamaForCausalLM(
+        transformers.LlamaConfig(
+            vocab_size=8,
+            hidden_size=8,
+            intermediate_size=8,
+            num_hidden_layers=1,
+            num_attention_heads=1,
+        )
+    )
+    with pytest.raises(ValueError, match="Transformers Bypass"):
+        mtd.bypass(hf, hf, batches, {"num_steps": 0})
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA generator selection")
+def test_bypass_forks_rng_on_accelerate_execution_devices(monkeypatch):
+    accelerate = pytest.importorskip("accelerate")
+    student, teacher, batches = _problem()
+    device = torch.cuda.device_count() - 1
+    accelerate.cpu_offload(teacher, execution_device=torch.device("cuda", device))
+    assert not any(p.is_cuda for p in (*teacher.parameters(), *student.parameters()))
+    forked, fork = [], torch.random.fork_rng
+    monkeypatch.setattr(
+        torch.random,
+        "fork_rng",
+        lambda devices, **kwargs: forked.append(list(devices)) or fork(devices, **kwargs),
+    )
+    monkeypatch.setattr(_BypassRunner, "_run", lambda runner, *_: runner.student)
+    mtd.bypass(student, teacher, batches, {"num_steps": 1, "global_batch_size": 2})
+    assert forked == [[device]]
 
 
 @pytest.mark.parametrize(
