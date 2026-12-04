@@ -87,6 +87,7 @@ Changelog
 - Detect the first-projection quantization format and block size when restoring older fused-expert wrappers whose quantizers use the legacy ``gate_up_proj_weight_quantizers`` name.
 
 - GPT-OSS expert forwards now use replacement quantizers after configuration and clear cached quantized weights and execution flags when a forward fails.
+- ``export_hf_checkpoint`` of a model saved with ``save_pretrained`` first no longer fails with ``Invalid device string: 'bfloat16'``. When every rank of a ``torch.distributed`` run exports a replicated model, rank 0 now writes the checkpoint, as ``save_pretrained`` does, and the other ranks no longer fail.
 
 
 *ONNX*
