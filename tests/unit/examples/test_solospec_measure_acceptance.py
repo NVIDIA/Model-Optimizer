@@ -32,6 +32,8 @@ import modelopt.torch.speculative as mtsp
 from modelopt.recipe import load_recipe
 from modelopt.torch.speculative.plugins.solospec_decode import solospec_generate
 from modelopt.torch.speculative.plugins.solospec_draft import MIN_TRANSFORMERS_VERSION
+from modelopt.torch.speculative.plugins.solospec_tree import SoloSpecTreeBackend
+from modelopt.torch.speculative.tree_decoding import tree_generate
 
 pytestmark = pytest.mark.skipif(
     Version(transformers.__version__) < Version(MIN_TRANSFORMERS_VERSION),
@@ -54,8 +56,8 @@ def _solospec_model(model_dir, adapter=None):
     return model.eval()
 
 
-def test_main_writes_each_chats_decoding(tmp_path):
-    """main() decodes its share of the chats as solospec_generate does; the shards summarize."""
+def _tiny_model_and_adapter(tmp_path):
+    """The tiny NemotronH's directory, with a trained-like adapter saved to ``tmp_path / adapter``."""
     model_dir = create_tiny_nemotron_h_dir(
         tmp_path, with_tokenizer=True, dtype=torch.float32, max_position_embeddings=256
     )
@@ -66,6 +68,12 @@ def test_main_writes_each_chats_decoding(tmp_path):
             if "lora_" in name:
                 p.normal_(std=0.05)
     trained.save_adapter(tmp_path / "adapter")
+    return model_dir
+
+
+def test_main_writes_each_chats_decoding(tmp_path):
+    """main() decodes its share of the chats as solospec_generate does; the shards summarize."""
+    model_dir = _tiny_model_and_adapter(tmp_path)
     messages = [[{"role": "user", "content": f"question {i} about {i * 7}"}] for i in range(5)]
     chats = tmp_path / "chats.jsonl"
     # A trailing blank line, as editors leave, holds no chat.
@@ -101,6 +109,76 @@ def test_main_writes_each_chats_decoding(tmp_path):
     assert summary["chats"] == 5
     assert summary["pooled_al"] == tokens / blocks
     assert summary["mean_al"] == pytest.approx(sum(r["tokens"] / r["blocks"] for r in records) / 5)
+
+
+def test_main_decodes_and_records_trees(tmp_path):
+    """With --tree_nodes, main() decodes each chat by trees, with its own noise seed, as
+    tree_generate does, here from templated prompt_ids; --record_topk records every step,
+    grouped by chat, and the first shard saves the input embeddings."""
+    model_dir = _tiny_model_and_adapter(tmp_path)
+    prompts = [[1, 5, 9, 13, 2, 7], [3, 4, 5, 6], [8, 8, 2, 9, 10, 11, 12]]
+    chats = tmp_path / "chats.jsonl"
+    chats.write_text(
+        "".join(
+            json.dumps({"prompt_ids": p, "source_id": f"c{i}"}) + "\n"
+            for i, p in enumerate(prompts)
+        )
+    )
+    tree = {"n_nodes": 6, "candidates": 5, "stock_candidates": 3}
+    measure_acceptance.main(
+        [
+            "--recipe",
+            RECIPE,
+            "--adapter",
+            str(tmp_path / "adapter"),
+            "--model",
+            str(model_dir),
+            "--prompts",
+            str(chats),
+            "--output_dir",
+            str(tmp_path / "out"),
+            "--max_new_tokens",
+            "20",
+            "--temperature",
+            "1",
+            "--top_p",
+            "0.9",
+            "--seed",
+            "5",
+            "--tree_nodes",
+            str(tree["n_nodes"]),
+            "--tree_candidates",
+            str(tree["candidates"]),
+            "--tree_stock_candidates",
+            str(tree["stock_candidates"]),
+            "--record_topk",
+            "8",
+            *OVERRIDES,
+        ]
+    )
+    model = _solospec_model(model_dir, str(tmp_path / "adapter"))
+    stops = (model.generation_config.eos_token_id,)
+    lines = (tmp_path / "out" / "shard_00000.jsonl").read_text().splitlines()
+    requests = (tmp_path / "out" / "steps_00000" / "requests.jsonl").read_text().splitlines()
+    for i, (line, request) in enumerate(zip(lines, requests, strict=True)):
+        out = tree_generate(
+            SoloSpecTreeBackend(model),
+            torch.tensor(prompts[i]),
+            20,
+            seed=5 + i,
+            stop_token_ids=stops,
+            temperature=1.0,
+            top_p=0.9,
+            **tree,
+        )
+        record, request = json.loads(line), json.loads(request)
+        assert record["source_id"] == request["group"] == f"c{i}"
+        assert record["completion_ids"] == out.tokens
+        assert record["block_tokens"] == out.block_tokens
+        assert request["stream"] == out.stream and request["steps"] == len(out.block_tokens)
+    torch.testing.assert_close(
+        torch.load(tmp_path / "out" / "input_embeddings.pt"), model.get_input_embeddings().weight
+    )
 
 
 def test_main_needs_its_inputs_without_summarize(capsys):

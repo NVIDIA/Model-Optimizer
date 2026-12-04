@@ -30,6 +30,7 @@ from dataclasses import dataclass, replace
 import torch
 import torch.nn.functional as F
 
+from ..tree_decoding import truncate_probs
 from .hf_solospec import HFSoloSpecModel, _fp32_logits_fn
 from .solospec_draft import clean_pass
 from .solospec_lora import set_lora_enabled
@@ -50,23 +51,6 @@ class SoloSpecGeneration:
     def acceptance_length(self) -> float:
         """Tokens per draft-verify step."""
         return len(self.tokens) / max(len(self.block_tokens), 1)
-
-
-def truncate_probs(probs: torch.Tensor, top_k: int = 0, top_p: float = 1.0) -> torch.Tensor:
-    """``probs`` [..., vocab] cut to their top ``top_k`` (ties kept) and nucleus ``top_p``, renormalized.
-
-    The nucleus keeps the most probable tokens up to the first one that takes the kept probability
-    to ``top_p``. As in the authors' evaluator, it measures the probabilities left by top-k without
-    renormalizing them. ``top_k`` 0 and ``top_p`` 1 cut nothing.
-    """
-    kept = probs
-    if 0 < top_k < probs.shape[-1]:
-        kept = kept.masked_fill(kept < kept.topk(top_k, dim=-1).values[..., -1:], 0)
-    if top_p < 1:
-        ranked, order = kept.sort(dim=-1, descending=True)
-        before = F.pad(ranked.cumsum(-1)[..., :-1], (1, 0))
-        kept = kept.scatter(-1, order, ranked.masked_fill(before >= top_p, 0))
-    return kept / kept.sum(-1, keepdim=True)
 
 
 def _accept_greedy(proposals: torch.Tensor, verifier_logits: torch.Tensor) -> tuple[int, int]:
