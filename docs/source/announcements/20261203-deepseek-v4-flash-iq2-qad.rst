@@ -276,34 +276,33 @@ checkpoint; do not recreate the student from its PTQ export.
 We verified the step-500 packed IQ2_XXS HF export against the evaluated checkpoint,
 excluding MTP/DSpark blocks.
 
-Both export steps require the implementation in `DSV4 exporter PR #3727`_. After
-completing the `Megatron-Bridge prerequisites`_, install its pinned revision from
-the ModelOpt repository root. The PTQ and QAD steps above do not require this
-exporter revision.
+Both export steps use `shared exporter controls PR #3727`_ and `DSV4 mapping PR #3730`_.
+After completing the `Megatron-Bridge prerequisites`_, install their combined
+pinned revision from the ModelOpt repository root. The PTQ and QAD steps above
+do not require this exporter revision.
 
 .. code-block:: bash
 
-   git fetch https://github.com/NVIDIA/Model-Optimizer.git cec65aabbe31d494ae12a0189c2ede1fd9a42cc3
+   git fetch https://github.com/NVIDIA/Model-Optimizer.git a973cc0d8b2a7c50fd223ab70cada10693e5cc51
    git switch --detach FETCH_HEAD
    python -m pip install --no-deps -e .
 
-Restore the GPTQ parent's quantization state and export the step-500 weights to
-a new directory:
+Restore the step-500 native checkpoint, including its saved ModelOpt quantization
+state, and export to a new directory:
 
 .. code-block:: bash
 
    torchrun --nnodes 2 --nproc_per_node 4 \
      examples/megatron_bridge/export_quantized_megatron_to_hf.py \
      --hf_model_name_or_path "<deepseek-v4-flash>" --trust_remote_code \
-     --quantizer_parent_path "$OUTPUT_ROOT/ptq-qdq" \
      --megatron_path "$OUTPUT_ROOT/qad/checkpoints/iter_0000500" \
      --tp_size 1 --pp_size 1 --ep_size 8 --no_moe_grouped_gemm \
      --exclude_mtp \
      --export_unified_hf_path "$OUTPUT_ROOT/qad-step500-packed-iq2"
 
-* ``--quantizer_parent_path`` restores GPTQ state before loading trained weights.
-  Export refreshes IQ2 codes using fixed super-block scales and importance,
-  preserving non-expert dtypes.
+Export refreshes IQ2 codes using the checkpoint's saved super-block scales and
+importance, preserving non-expert dtypes.
+
 * ``--exclude_mtp`` omits MTP/DSpark blocks.
 
 The HF config includes per-layer ModelOpt IQ2 descriptors for a compatible
@@ -314,19 +313,17 @@ validated for this step-500 packed checkpoint.**
 ========================
 
 For evaluation, use the exporter installation from step 4 with the same native
-checkpoint and parent quantization state, adding ``--vllm_fakequant_export``.
-This folds IQ2 values into floating-point weights and preserves non-expert
-tensor dtypes:
+checkpoint. Add ``--vllm_fakequant_export --modelopt_megatron_exporter`` to fold IQ2
+values into floating-point weights while preserving non-expert tensor dtypes:
 
 .. code-block:: bash
 
    torchrun --nnodes 2 --nproc_per_node 4 \
      examples/megatron_bridge/export_quantized_megatron_to_hf.py \
      --hf_model_name_or_path "<deepseek-v4-flash>" --trust_remote_code \
-     --quantizer_parent_path "$OUTPUT_ROOT/ptq-qdq" \
      --megatron_path "$OUTPUT_ROOT/qad/checkpoints/iter_0000500" \
      --tp_size 1 --pp_size 1 --ep_size 8 --no_moe_grouped_gemm \
-     --exclude_mtp --vllm_fakequant_export \
+     --exclude_mtp --vllm_fakequant_export --modelopt_megatron_exporter \
      --export_unified_hf_path "$OUTPUT_ROOT/qad-step500-fakequant"
 
 A fake-quantized HF export carries quantized weight values in floating-point
@@ -345,13 +342,14 @@ References
 * `Nemotron-Cascade-2-SFT-Data`_
 * `QDQ preparation documentation`_ and `full-rank routed-expert QAD <https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/megatron_bridge#full-rank-routed-expert-qad>`__
 * `Megatron checkpoint export CLI <https://github.com/NVIDIA/Model-Optimizer/blob/main/examples/megatron_bridge/export_quantized_megatron_to_hf.py>`__
-* `DSV4 exporter PR #3727`_
+* `Shared exporter controls PR #3727`_ and `DSV4 mapping PR #3730`_
 * :download:`Measured checkpoint scores and output lengths <assets/deepseek-v4-flash-iq2-qad-production-results.csv>`
 * `GLM-5.3-Flash IQ2 PTQ and QAD case study <20261028-glm53-flash-iq2.html>`__
 
 .. _Megatron-Bridge examples: https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/megatron_bridge
 .. _Megatron-Bridge prerequisites: https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/megatron_bridge#pre-requisites
-.. _DSV4 exporter PR #3727: https://github.com/NVIDIA/Model-Optimizer/pull/3727
+.. _shared exporter controls PR #3727: https://github.com/NVIDIA/Model-Optimizer/pull/3727
+.. _DSV4 mapping PR #3730: https://github.com/NVIDIA/Model-Optimizer/pull/3730
 .. _dataset preparation guide: https://github.com/NVIDIA/Model-Optimizer/blob/main/examples/dataset/MEGATRON_DATA_PREP.md#chat-jsonl-blends-for-assistant-only-loss
 .. _Nemotron-Cascade-2-SFT-Data: https://huggingface.co/datasets/nvidia/Nemotron-Cascade-2-SFT-Data
 .. _QDQ preparation documentation: https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/megatron_bridge#qdq-weights-from-ptq
