@@ -1069,11 +1069,12 @@ def _convert_custom_backends(model: nn.Module) -> None:
     Under FSDP2 the converters run first on each module with a weight that FSDP2 shards, inside
     the window that gathers its weights (:func:`_convert_fsdp2_shards`), then on the model.
 
-    On an expert-parallel model the converters run on every rank, each on its own experts, and
-    every rank raises if any rank's converters fail: the export's next step, a forward, is a
-    collective that a failed rank would not join. The ranks then check again that each
-    fused-experts projection is quantized for all its experts or none, since a converter may
-    disable quantizers. An offloaded model is refused before any converter runs.
+    On a model that FSDP2 or expert parallelism holds over several ranks, the converters run on
+    every rank, each on its own experts, and every rank raises if any rank's converters fail: the
+    export's next step, a forward, is a collective that a failed rank would not join. On an
+    expert-parallel model the ranks then check again that each fused-experts projection is
+    quantized for all its experts or none, since a converter may disable quantizers. An offloaded
+    model is refused before any converter runs.
     """
     if not _QUANT_BACKEND_EXPORT_CONVERTERS:
         return
@@ -1081,14 +1082,18 @@ def _convert_custom_backends(model: nn.Module) -> None:
     # without one: a direct caller's export of such a model converts it as one process's would.
     # An expert-parallel load always records its plan.
     plan = recorded_distribution_plan(model)
-    if plan is None or not plan.is_expert_parallel:
+    expert_parallel = plan is not None and plan.is_expert_parallel
+    if not (expert_parallel or is_fsdp2_model(model)):
         _run_export_converters(model)
         return
-    # The ranks hold different experts and their quantizers, so they can decide differently.
+    # Each rank converts on its own outside the FSDP2 windows: the rest of the model, such as the
+    # attention's quantizers, which own no sharded weight, and under expert parallelism its own
+    # experts. A converter can fail there on one rank alone.
     with fail_together("export converters"):
         _run_export_converters(model)
-    # A converter may disable quantizers, so the ranks agree again before any of them folds.
-    _agree_on_fused_expert_quantization(model)
+    if expert_parallel:
+        # A converter may disable quantizers, so the ranks agree again before any of them folds.
+        _agree_on_fused_expert_quantization(model)
 
 
 def _run_export_converters(model: nn.Module) -> None:

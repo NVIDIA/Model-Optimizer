@@ -242,6 +242,62 @@ def test_a_registered_converter_does_not_need_a_plan_for_a_model_that_does_not_u
     cpu_dist_workers.run(_export_a_model_without_a_plan_on_two_ranks)
 
 
+def _one_fsdp2_rank_fails_to_convert_the_attention_job(rank, size):
+    faulthandler.dump_traceback_later(45, exit=True)
+    failure = ValueError("this attention cannot be converted")
+    calls = []
+
+    def convert(module):
+        calls.append(module)
+        if rank == 1:
+            raise failure
+        for quantizer in module.modules():
+            if isinstance(quantizer, TensorQuantizer) and quantizer.backend == BACKEND:
+                quantizer.disable()
+
+    register_quant_backend(BACKEND, _toy_fake_quant, export_converter=convert)
+    try:
+        model = get_tiny_llama(dtype=torch.float32)
+        mesh = init_device_mesh("cpu", (size,))
+        for layer in model.model.layers:
+            fully_shard(layer, mesh=mesh)
+        fully_shard(model, mesh=mesh)
+        quant_cfg = [
+            {"quantizer_name": "*", "enable": False},
+            {"quantizer_name": "*[kv]_bmm_quantizer", "cfg": TOY_CFG},
+        ]
+        model = mtq.quantize(model, {"quant_cfg": quant_cfg, "algorithm": None})
+
+        raised = None
+        with bounded_collectives():
+            # Not pytest.raises, as in the expert-parallel case below.
+            try:
+                _convert_custom_backends(model)
+            except (ValueError, RuntimeError) as e:
+                raised = e
+
+        # The attention owns no sharded weight, so no window converts its quantizers: the
+        # converter gets the model, outside any window, on each rank alone.
+        assert calls == [model], calls
+        if rank == 1:
+            assert raised is failure, raised
+        else:
+            assert isinstance(raised, RuntimeError), raised
+            assert "rank 1 failed" in str(raised) and str(failure) in str(raised), raised
+    finally:
+        unregister_quant_backend(BACKEND)
+        faulthandler.cancel_dump_traceback_later()
+
+
+def test_a_converter_failing_on_one_fsdp2_rank_outside_the_windows_fails_every_rank(
+    cpu_dist_workers,
+):
+    """Under FSDP2, a converter that fails on one rank outside the windows, where it converts the
+    quantizers of a module that owns no sharded weight, fails every rank before any of them goes
+    on to the export's next collective."""
+    cpu_dist_workers.run(_one_fsdp2_rank_fails_to_convert_the_attention_job)
+
+
 # Fused experts, sharded over the ranks by expert parallelism.
 _EXPERTS, _HIDDEN = 4, 8
 _PROJECTIONS = ("gate_up_proj", "down_proj")
