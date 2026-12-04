@@ -352,7 +352,7 @@ class ModuleBypassAdapter:
             raise ValueError("Bypass batches cannot be empty")
 
     def microbatches(self, batch, size):
-        """Slice batch-leading inputs; other 1D dict metadata stays shared.
+        """Slice batch-leading inputs and the primary input; other 1D dict metadata stays shared.
 
         Adapters with other auxiliary sample layouts must override this method.
         """
@@ -360,6 +360,22 @@ class ModuleBypassAdapter:
         mask = _valid_token_mask(batch)
         if mask is not None and (not mask.ndim or mask.shape[0] != samples):
             raise ValueError("Bypass loss mask must match the original batch's sample dimension")
+        sample_keys = (
+            "input_ids",
+            "hidden_states",
+            "inputs_embeds",
+            "valid_mask",
+            "loss_mask",
+            "attention_mask",
+            "labels",
+            "sample_ids",
+            "document_ids",
+        )
+        if isinstance(batch, dict) and all(batch.get(name) is None for name in sample_keys[:3]):
+            # batch_size fell back to the first tensor input; slice it even when it is 1D.
+            sample_keys += (
+                next(k for k, v in batch.items() if isinstance(v, torch.Tensor) and v.ndim),
+            )
         for start in range(0, samples, size):
 
             def sliced(value, sample_vector=True):
@@ -376,30 +392,15 @@ class ModuleBypassAdapter:
                 )
 
             if isinstance(batch, dict):
-                yield {
-                    key: sliced(
-                        value,
-                        key
-                        in (
-                            "input_ids",
-                            "hidden_states",
-                            "inputs_embeds",
-                            "valid_mask",
-                            "loss_mask",
-                            "attention_mask",
-                            "labels",
-                            "sample_ids",
-                            "document_ids",
-                        ),
-                    )
-                    for key, value in batch.items()
-                }
+                yield {key: sliced(value, key in sample_keys) for key, value in batch.items()}
             else:
                 yield sliced(batch)
 
     def forward_teacher(self, teacher, args, kwargs):
         """Preserve the supplied callable's real forward and outer hooks."""
-        if "use_cache" in inspect.signature(teacher.forward).parameters:
+        # Override a supplied use_cache; inject one only when forward declares it, since
+        # **kwargs wrappers may pass it to callees that reject it.
+        if "use_cache" in kwargs or "use_cache" in inspect.signature(teacher.forward).parameters:
             kwargs = {**kwargs, "use_cache": False}
         return teacher(*args, **kwargs)
 

@@ -47,6 +47,13 @@ def test_optional_unset_inputs_preserve_batch_size_and_sequence_budget(input_nam
     with pytest.raises(ValueError, match="sequence_length"):
         adapter.validate_batch({"x": batch[input_name]}, BypassConfig(sequence_length=2))
     assert all(item[input_name].shape == (1, 3, 4) for item in adapter.microbatches(batch, 1))
+    # A custom one-dimensional primary input is sliced; unrelated 1D metadata stays shared.
+    custom = {"x": torch.arange(4.0), "meta": torch.arange(4.0)}
+    assert adapter.batch_size(custom) == 4
+    adapter.validate_batch(custom, BypassConfig(sequence_length=1))
+    items = list(adapter.microbatches(custom, 2))
+    assert [item["x"].tolist() for item in items] == [[0.0, 1.0], [2.0, 3.0]]
+    assert all(item["meta"] is custom["meta"] for item in items)
     del batch["cache_position"]
     batch[input_name] = None if invalid_kind == "missing" else torch.tensor(0)
     invalid = (torch.tensor(0),) if invalid_kind == "scalar_tuple" else batch
@@ -133,6 +140,23 @@ def test_teacher_stream_leaves_replay_grad_mode_to_consumer(training, fail):
     assert teacher[0].weight.grad is None and inputs.grad is None
     assert (student[0].weight.grad is not None) == training
     assert not teacher[0]._forward_hooks and not teacher[0]._forward_pre_hooks
+
+
+@pytest.mark.parametrize("supplied", [{}, {"use_cache": True}])
+@pytest.mark.parametrize("declared", [True, False])
+def test_teacher_forward_disables_cache(declared, supplied):
+    class Teacher(torch.nn.Module):
+        def forward(self, x, use_cache=None, **kwargs):
+            return use_cache
+
+    class CatchAll(torch.nn.Module):
+        def forward(self, x, **kwargs):
+            return kwargs.get("use_cache", "unset")
+
+    teacher = Teacher() if declared else CatchAll()
+    expected = False if declared or supplied else "unset"
+    actual = ModuleBypassAdapter().forward_teacher(teacher, (torch.ones(1),), dict(supplied))
+    assert actual is expected
 
 
 @pytest.mark.parametrize(
