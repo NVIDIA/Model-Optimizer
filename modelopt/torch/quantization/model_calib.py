@@ -2921,7 +2921,6 @@ def gptq(
         _restore_forwards()  # nothing left to restore after a successful calibration
         for handle in helpers:
             handle.free()  # each update frees its own helper; this frees those a failure left
-    del gptq_handles, expert_handles, helpers
 
     clear_cuda_cache()
     print_rank_0(f"GPTQ time: {time.time() - total_start:.2f}s")
