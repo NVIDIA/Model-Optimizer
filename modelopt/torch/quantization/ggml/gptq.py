@@ -216,6 +216,12 @@ class GGMLGPTQHelper(GPTQHelper):
         """
         return self.local_hessian_scales and ggml_format.num_choices > 0 and self.n_samples > 0
 
+    def free(self):
+        """Also release the payload and working tensors an update, finished or failed, leaves."""
+        self._packed = self._unrounded = self._importance = self._searched = None
+        self._search_scales = None
+        super().free()
+
     def _update_weights(self, block_size, perc_damp, weight, device):
         """Run the GPTQ update, then pin the chosen payload to the weight quantizer.
 
@@ -243,12 +249,8 @@ class GGMLGPTQHelper(GPTQHelper):
             source=weight if self._searched else None,
             search_scales=search_scales,
         )
-        try:
-            if hook is not None:
-                hook(self, original, hessian, self._packed.to(weight.device), perc_damp)
-        finally:
-            self._packed = self._unrounded = self._importance = self._searched = None
-            self._search_scales = None
+        if hook is not None:
+            hook(self, original, hessian, self._packed.to(weight.device), perc_damp)
         target = weight.device if device is None else torch.device(device)
         if target.type == "cuda" and target != weight.device:
             # The weight's GPU's allocator does not see the copies into it running on this
