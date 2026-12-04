@@ -184,34 +184,44 @@ def test_functional_weight_only_mxfp4_export_packs_mxfp4_blocks():
 
 
 @pytest.mark.parametrize(
-    "quant_cfg", [mtq.FP8_DEFAULT_CFG, mtq.INT8_WEIGHT_ONLY_CFG], ids=["fp8", "int8_wo"]
+    ("quant_cfg", "dtype"),
+    [
+        (mtq.FP8_DEFAULT_CFG, torch.bfloat16),
+        (mtq.INT8_WEIGHT_ONLY_CFG, torch.bfloat16),
+        (mtq.INT8_WEIGHT_ONLY_CFG, torch.float16),
+    ],
+    ids=["fp8", "int8_wo", "int8_wo-fp16"],
 )
-def test_functional_export_matches_the_fake_quantized_bf16_weight(quant_cfg):
+def test_functional_export_matches_the_fake_quantized_weight(quant_cfg, dtype):
     torch.manual_seed(0)
-    module = nn.Linear(64, 64, bias=False).to(torch.bfloat16)
+    module = nn.Linear(64, 64, bias=False).to(dtype)
     is_int8 = quant_cfg is mtq.INT8_WEIGHT_ONLY_CFG
     if is_int8:
         with torch.no_grad():
-            # Channels the live quantizer zeroes: ranges of zero up to 2**-24.
-            module.weight[1:4] = torch.tensor([0, 2**-25, 2**-24]).unsqueeze(1)
-    mtq.quantize(
-        module, copy.deepcopy(quant_cfg), lambda m: m(torch.randn(2, 64, dtype=torch.bfloat16))
-    )
+            # Ranges of zero up to 2**-24, which the live quantizer zeroes, and 2**-23, an FP16
+            # subnormal it keeps.
+            module.weight[1:5] = torch.tensor([0, 2**-25, 2**-24, 2**-23]).unsqueeze(1)
+    mtq.quantize(module, copy.deepcopy(quant_cfg), lambda m: m(torch.randn(2, 64, dtype=dtype)))
     if is_int8:
         with torch.no_grad():
-            # Updated past the calibrated range, as training or refit can: row 0 clips to -128,
+            # Updated past the calibrated range, as training or refit can: rows 0 and 4 clip,
             # and row 1, calibrated to zero, stays zero.
             module.weight[0, 0] = -2 * module.weight[0].abs().max()
-            module.weight[1, 0] = 2
+            module.weight[1, 0] = module.weight[4, 0] = 2
     state = capture_quantized_weight_export_state(module)
 
-    exported = export_quantized_weight_tensors(module.weight, state, torch.bfloat16)
+    exported = export_quantized_weight_tensors(module.weight, state, dtype)
 
-    dequantized = exported["weight"].float() * exported["weight_scale"].reshape(-1, 1)
+    dequantized = (exported["weight"].float() * exported["weight_scale"].reshape(-1, 1)).to(dtype)
     expected = module.weight_quantizer(module.weight)
     if is_int8:
-        assert not expected[1:4].any()
-    torch.testing.assert_close(dequantized.to(torch.bfloat16), expected, rtol=0, atol=0)
+        assert not expected[1:4].any() and expected[4].any()
+        # Fake quant rounds w * (127 / amax) and the packer, as in HF PTQ, w / (amax / 127); they
+        # can round an exact .5 tie apart.
+        scaled = module.weight.float() * (127 / module.weight_quantizer.amax.float())
+        ties = scaled.abs().frac() == 0.5
+        dequantized, expected = dequantized[~ties], expected[~ties]
+    torch.testing.assert_close(dequantized, expected, rtol=0, atol=0)
 
 
 _CAPTURE_FORMAT_CONFIGS = {

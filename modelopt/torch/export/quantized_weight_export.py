@@ -443,7 +443,7 @@ def _int8_zeroed_channels(amax: torch.Tensor, on_cuda: bool) -> torch.Tensor:
 
     The CUDA kernel zeroes ``amax < 2**-24`` and the torch fallback ``amax <= 2**-24``.
     """
-    amax, epsilon = amax.float(), 1.0 / (1 << 24)
+    epsilon = 1.0 / (1 << 24)
     zeroed = amax < epsilon
     # Resolve which kernel runs only for a range of exactly 2**-24, as that can build the extension.
     at_epsilon = amax == epsilon
@@ -504,7 +504,7 @@ def capture_quantized_weight_export_state(
         if weight_scale is None:
             raise RuntimeError(f"Missing calibrated weight scale for {weight_name!r}")
         tensors.append(_state_tensor("weight_scale", weight_scale, cpu=cpu))
-    elif quantization_format in (QUANTIZATION_FP8_PC_PT, QUANTIZATION_INT8_WO):
+    elif quantization_format == QUANTIZATION_FP8_PC_PT:
         weight_scale = get_scaling_factor(weight_quantizer)
         if weight_scale is None or weight_quantizer.axis is None:
             raise RuntimeError(f"Missing calibrated per-channel scale for {weight_name!r}")
@@ -517,16 +517,15 @@ def capture_quantized_weight_export_state(
                 cpu=cpu,
             )
         )
-        if quantization_format == QUANTIZATION_INT8_WO:
-            tensors.append(
-                _axis_scale_state(
-                    "weight_zeroed_channels",
-                    _int8_zeroed_channels(weight_quantizer.amax, weight.is_cuda),
-                    packed_shape,
-                    weight_quantizer.axis,
-                    cpu=cpu,
-                )
-            )
+    elif quantization_format == QUANTIZATION_INT8_WO:
+        if weight_quantizer.amax is None:
+            raise RuntimeError(f"Missing calibrated per-channel scale for {weight_name!r}")
+        # The live quantizer reads the range in float32, not floored to the source dtype's tiny.
+        amax, maxbound = weight_quantizer.amax.float(), weight_quantizer.maxbound
+        weight_scale = torch.where(amax > 0, amax, maxbound) / maxbound
+        zeroed = _int8_zeroed_channels(amax, weight.is_cuda)
+        for name, value in (("weight_scale", weight_scale), ("weight_zeroed_channels", zeroed)):
+            tensors.append(_axis_scale_state(name, value, packed_shape, 0, cpu=cpu))
     elif quantization_format == QUANTIZATION_FP8_PB_WO:
         weight_scale = get_scaling_factor(weight_quantizer)
         if weight_scale is None:
