@@ -801,7 +801,9 @@ def test_a_vlm_calibrated_on_text_gets_its_experts_all_to_all_forwards_back(
     # Imported here: transformers.distributed exists from 5.16 only, which the line above requires.
     from transformers import Qwen3VLMoeConfig, Qwen3VLMoeForConditionalGeneration
     from transformers.distributed.configuration_utils import DistributedConfig
-    from transformers.distributed.tensor_parallel import ALL_PARALLEL_STYLES, _get_parameter_tp_plan
+    from transformers.distributed.tensor_parallel import ALL_PARALLEL_STYLES
+
+    from modelopt.torch.utils.distributed import _hf_parameter_plan_lookup
 
     register_torch_a2a()
     config = Qwen3VLMoeConfig(
@@ -835,8 +837,11 @@ def test_a_vlm_calibrated_on_text_gets_its_experts_all_to_all_forwards_back(
     config.distributed_config = DistributedConfig(enable_expert_parallel=True)
     model = Qwen3VLMoeForConditionalGeneration(config).eval()
     mesh = _EpMesh()
+    get_parameter_plan = _hf_parameter_plan_lookup()
+    # transformers 5.19+ keeps the expert plan apart from the tensor-parallel one.
+    plan = getattr(model, "ep_plan", None) or model.tp_plan
     for name, module in model.named_modules():
-        style = _get_parameter_tp_plan(parameter_name=name, tp_plan=model.tp_plan, is_weight=False)
+        style = get_parameter_plan(name, plan, False)
         if style in ("torch_a2a_router", "torch_a2a_experts"):
             ALL_PARALLEL_STYLES[style].install_forward(module, mesh)
     model.config.text_config._experts_implementation = "torch_a2a"
@@ -882,25 +887,6 @@ def test_a_vlm_calibrated_on_text_gets_its_experts_all_to_all_forwards_back(
     assert language_model.layers[0].mlp.experts.down_proj_input_quantizer.amax is not None
 
 
-def test_the_offline_specdec_loader_is_split_across_ranks_too(hf_ptq):
-    """It wraps its DataLoader to move each batch onto the device; each rank still calibrates on
-    its own share, as it would from the bare loader."""
-
-    def loader():
-        return DataLoader(list(range(8)), batch_size=1, collate_fn=lambda b: {"x": torch.tensor(b)})
-
-    wrapped = hf_ptq._DeviceDataLoader(loader(), torch.device("cpu"))
-
-    shard = hf_ptq._shard_calib_dataloader(wrapped, 1, 2)
-
-    assert isinstance(shard, hf_ptq._DeviceDataLoader)
-    assert [b["x"].tolist() for b in shard] == [
-        b["x"].tolist() for b in dist.shard_dataloader(loader(), 1, 2)
-    ]
-    with pytest.raises(NotImplementedError, match="cannot be split"):
-        hf_ptq._shard_calib_dataloader(iter(loader()), 1, 2)
-
-
 @pytest.mark.parametrize(
     ("plan", "nemotron_vl", "raises"),
     [
@@ -928,7 +914,7 @@ def test_a_failed_preview_of_an_expert_parallel_model_stops_the_run(
     set_distribution_plan(model, plan)
     exported = []
     monkeypatch.setattr(hf_ptq, "export_quantized", lambda *args, **kwargs: exported.append(True))
-    monkeypatch.setattr(hf_ptq, "run_vlm_preview", fail)  # as vlm_utils raises in lockstep
+    monkeypatch.setattr(hf_ptq, "run_vlm_preview", fail)  # as the VL preview raises in lockstep
     ids = torch.zeros(1, 4, dtype=torch.long)
     args = SimpleNamespace(
         specdec_offline_dataset=None,

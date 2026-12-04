@@ -24,7 +24,11 @@ import torch
 import modelopt.torch.quantization as mtq
 from modelopt.torch.quantization import model_calib
 from modelopt.torch.quantization.utils import calib_utils
-from modelopt.torch.quantization.utils.calib_utils import GPTQHelper, update_hessian
+from modelopt.torch.quantization.utils.calib_utils import (
+    GPTQHelper,
+    compute_hessian_inverse,
+    update_hessian,
+)
 from modelopt.torch.utils.distributed import ParallelState
 
 
@@ -125,6 +129,68 @@ def test_update_hessian_zero_token_input_noops():
     assert updated_hessian is hessian
     assert new_n_samples == n_samples
     torch.testing.assert_close(hessian, expected_hessian)
+
+
+def test_hessian_inverse_is_the_upper_cholesky_factor_of_the_damped_inverse():
+    inputs = torch.randn(64, 16, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    hessian = inputs.T @ inputs
+    weight = torch.randn(4, 16, dtype=torch.float64)
+    weight[:, 3] = 0  # a dead column decouples from the others
+    damped = hessian.clone()
+    damped[3, :] = damped[:, 3] = 0
+    damped[3, 3] = 1
+    damped += 0.1 * damped.diagonal().mean() * torch.eye(16, dtype=torch.float64)
+
+    upper = compute_hessian_inverse(hessian, weight, perc_damp=0.1)
+
+    assert torch.equal(upper, upper.triu())
+    torch.testing.assert_close(upper.T @ upper, torch.linalg.inv(damped))
+
+
+@pytest.mark.parametrize(
+    ("lowest_eigenvalue", "damping"), [(-0.05, 0.1), (-0.5, 1.0), (-2.0, None)]
+)
+def test_a_hessian_that_does_not_factor_is_retried_with_more_damping(lowest_eigenvalue, damping):
+    # Against a mean diagonal near 1.4, 1% damping leaves each Hessian indefinite. The lowest
+    # eigenvalue -0.05 factors at 10x the damping, -0.5 at 100x, and -2 never does, so it falls
+    # back to the identity, which would leave the weight to plain rounding.
+    generator = torch.Generator().manual_seed(0)
+    basis, _ = torch.linalg.qr(torch.randn(16, 16, dtype=torch.float64, generator=generator))
+    eigenvalues = torch.linspace(1.0, 2.0, 16, dtype=torch.float64)
+    eigenvalues[0] = lowest_eigenvalue
+    hessian = basis @ torch.diag(eigenvalues) @ basis.T
+    eye = torch.eye(16, dtype=torch.float64)
+
+    upper = compute_hessian_inverse(hessian, torch.ones(4, 16, dtype=torch.float64), 0.01)
+
+    if damping is None:
+        assert torch.equal(upper, eye)
+    else:
+        assert torch.equal(upper, upper.triu())
+        damped = hessian + damping * hessian.diagonal().mean() * eye
+        torch.testing.assert_close(upper.T @ upper, torch.linalg.inv(damped))
+
+
+@pytest.mark.parametrize(
+    ("hessian", "perc_damp"),
+    [
+        (torch.zeros(16, 16), 0.01),  # a never-routed expert's
+        (torch.diag(torch.tensor([1.0] * 15 + [-1.0])), 0.0),  # undamped, as gptq() accepts
+    ],
+)
+def test_a_hessian_damping_cannot_change_is_not_retried(monkeypatch, hessian, perc_damp):
+    # Damping scales perc_damp by the diagonal's mean; with either zero, a retry would factor the
+    # same matrix again.
+    factorizations = []
+    cholesky_ex = torch.linalg.cholesky_ex
+    monkeypatch.setattr(
+        torch.linalg, "cholesky_ex", lambda h: factorizations.append(h) or cholesky_ex(h)
+    )
+
+    upper = compute_hessian_inverse(hessian, torch.ones(4, 16), perc_damp)
+
+    assert torch.equal(upper, torch.eye(16))
+    assert len(factorizations) == 1
 
 
 @pytest.mark.parametrize(("input_quantized", "forwards"), [(False, 1), (True, 2)])

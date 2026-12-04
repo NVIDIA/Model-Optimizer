@@ -26,8 +26,8 @@ from ..module import SparseModule, SpDMRegistry
 
 
 class _MegatronParallelLinear(SparseModule):
-    def _get_shard_axis_dict(self, state_dict):
-        raise NotImplementedError
+    # The mask's TP shard axis: an attribute, not _get_shard_axis_dict, which quantization overrides.
+    _weight_mask_shard_axis: int
 
     def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
         # Ensure metadata has dp_cp_group to avoid None subscript errors
@@ -41,12 +41,13 @@ class _MegatronParallelLinear(SparseModule):
             if k == "_weight_mask"
         }
 
-        sharded_axis_dict = self._get_shard_axis_dict(sparse_state_dict)
-
         if sparse_state_dict:
             sharded_state_dict.update(
                 **make_sharded_tensors_for_checkpoint(
-                    sparse_state_dict, prefix, sharded_axis_dict, sharded_offsets
+                    sparse_state_dict,
+                    prefix,
+                    {"_weight_mask": self._weight_mask_shard_axis},
+                    sharded_offsets,
                 )
             )
 
@@ -57,23 +58,33 @@ class _MegatronParallelLinear(SparseModule):
     {ColumnParallelLinear: "megatron.core.tensor_parallel.layers.ColumnParallelLinear"}
 )
 class _MegatronColumnParallelLinear(_MegatronParallelLinear):
-    def _get_shard_axis_dict(self, state_dict):
-        return {"_weight_mask": 0}
+    _weight_mask_shard_axis = 0
 
 
 @SpDMRegistry.register(
     {RowParallelLinear: "megatron.core.tensor_parallel.layers.RowParallelLinear"}
 )
 class _MegatronRowParallelLinear(_MegatronParallelLinear):
-    def _get_shard_axis_dict(self, state_dict):
-        return {"_weight_mask": 1}
+    _weight_mask_shard_axis = 1
 
 
 @SpDMRegistry.register({megatron_mlp.MLP: "megatron.core.transformer.mlp.MLP"})
 class _SparseMegatronMLP(_MegatronMLP):
     """Module to support special handling of `linear_fc1` in `sharded_state_dict()` of MCore `MLP`."""
 
-    _modelopt_state_keys = [r"\._weight_mask$"]
+    def _setup(self):
+        super()._setup()
+        # Whether a gated linear_fc1's mask is planned in Megatron's SwiGLU layout (gate and up rows
+        # under their own keys, correct at any TP size). Checkpoints saved before keep one key. A
+        # later mode's conversion (e.g. quantization) runs this again: keep the restored choice. Gone
+        # on the final export, so sparsifying again starts in the new layout.
+        if not hasattr(self, "_swiglu_weight_mask"):
+            self._register_temp_attribute("_swiglu_weight_mask", True)
+
+    def _is_swiglu_state(self, key, sharded_tensor) -> bool:
+        if key.endswith("linear_fc1._weight_mask"):
+            return self._swiglu_weight_mask
+        return super()._is_swiglu_state(key, sharded_tensor)
 
 
 def _get_extra_rules():

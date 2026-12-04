@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 from unittest.mock import Mock
 
 import numpy as np
@@ -22,6 +23,7 @@ from onnx import TensorProto, helper, numpy_helper
 
 import modelopt.onnx.autocast.graphsanitizer as graphsanitizer
 from modelopt.onnx.autocast.graphsanitizer import GraphSanitizer
+from modelopt.onnx.utils import register_simplified_layer_norm_schema
 
 
 def create_layernorm_model(input_shape, epsilon=1e-5, axis=-1, add_scale=True, add_bias=True):
@@ -233,6 +235,133 @@ def test_convert_fp64_initializers():
             assert converted_data.dtype == np.float32
         elif init.name == "fp32_weights":
             assert init.data_type == TensorProto.FLOAT
+
+
+def test_convert_fp64_initializers_clamps_out_of_range_values():
+    """Values FP32 cannot represent must be clamped, not cast to infinity."""
+    x = helper.make_tensor_value_info("X", TensorProto.FLOAT, [2])
+    y = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [2])
+    fp64_max = np.finfo(np.float64).max
+
+    graph = helper.make_graph(
+        nodes=[
+            helper.make_node("Clip", ["X", "lower", "upper"], ["Y"], name="clip"),
+        ],
+        name="fp64_out_of_range",
+        inputs=[x],
+        outputs=[y],
+        initializer=[
+            numpy_helper.from_array(np.array([-fp64_max], np.float64), name="lower"),
+            numpy_helper.from_array(np.array([fp64_max], np.float64), name="upper"),
+        ],
+    )
+    sanitizer = GraphSanitizer(helper.make_model(graph))
+
+    assert sanitizer._convert_fp64_initializers() is True
+
+    fp32_max = np.finfo(np.float32).max
+    converted = {
+        init.name: numpy_helper.to_array(init) for init in sanitizer.model.graph.initializer
+    }
+    for name in ("lower", "upper"):
+        assert np.all(np.isfinite(converted[name])), f"{name} was cast to infinity"
+    assert converted["lower"] == -fp32_max
+    assert converted["upper"] == fp32_max
+
+
+def test_convert_fp64_initializers_preserves_infinity():
+    """An infinity the model already held is not a value FP32 cannot represent."""
+    x = helper.make_tensor_value_info("X", TensorProto.FLOAT, [3])
+    y = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [3])
+    # An oversized finite value alongside the infinities must not drag them down with it.
+    values = np.array([np.inf, -np.inf, np.finfo(np.float64).max], dtype=np.float64)
+
+    graph = helper.make_graph(
+        nodes=[helper.make_node("Mul", ["X", "mixed"], ["Y"], name="mul")],
+        name="fp64_with_infinity",
+        inputs=[x],
+        outputs=[y],
+        initializer=[numpy_helper.from_array(values, name="mixed")],
+    )
+    sanitizer = GraphSanitizer(helper.make_model(graph))
+
+    assert sanitizer._convert_fp64_initializers() is True
+
+    converted = numpy_helper.to_array(
+        next(init for init in sanitizer.model.graph.initializer if init.name == "mixed")
+    )
+    assert converted[0] == np.inf
+    assert converted[1] == -np.inf
+    assert converted[2] == np.finfo(np.float32).max
+
+
+@pytest.mark.parametrize("op_type", ["Constant", "ConstantOfShape"])
+def test_convert_fp64_nodes_clamps_out_of_range_values(op_type):
+    """A node's FP64 value attribute must be clamped the same way an initializer is."""
+    x = helper.make_tensor_value_info("X", TensorProto.FLOAT, [2])
+    y = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [2])
+    value = numpy_helper.from_array(
+        np.array([np.finfo(np.float64).max], np.float64), name="big_value"
+    )
+
+    initializer = []
+    if op_type == "ConstantOfShape":
+        producer = helper.make_node(
+            "ConstantOfShape", ["shape"], ["big"], name="big_node", value=value
+        )
+        initializer.append(numpy_helper.from_array(np.array([2], dtype=np.int64), name="shape"))
+    else:
+        producer = helper.make_node("Constant", [], ["big"], name="big_node", value=value)
+
+    graph = helper.make_graph(
+        nodes=[producer, helper.make_node("Mul", ["X", "big"], ["Y"], name="mul")],
+        name="fp64_node_out_of_range",
+        inputs=[x],
+        outputs=[y],
+        initializer=initializer,
+    )
+    sanitizer = GraphSanitizer(helper.make_model(graph))
+
+    assert sanitizer._convert_fp64_nodes() is True
+
+    converted = next(
+        numpy_helper.to_array(attr.t)
+        for node in sanitizer.model.graph.node
+        if node.name == "big_node"
+        for attr in node.attribute
+        if attr.name == "value"
+    )
+    assert np.all(np.isfinite(converted)), f"{op_type} value was cast to infinity"
+    assert converted == np.finfo(np.float32).max
+
+
+def test_convert_fp64_nodes_warning_names_the_output_tensor(caplog):
+    """The clamp warning must name the Constant's output tensor, not the node.
+
+    Regression test: the warning was built from f"{node.op_type} node {node.name}",
+    which identifies the node, not the tensor whose values are out of range -- the
+    same mistake _convert_fp64_initializers avoids by passing initializer.name.
+    """
+    x = helper.make_tensor_value_info("X", TensorProto.FLOAT, [1])
+    y = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1])
+    value = numpy_helper.from_array(
+        np.array([np.finfo(np.float64).max], np.float64), name="big_value"
+    )
+    producer = helper.make_node("Constant", [], ["big_output"], name="big_node", value=value)
+
+    graph = helper.make_graph(
+        nodes=[producer, helper.make_node("Mul", ["X", "big_output"], ["Y"], name="mul")],
+        name="fp64_node_warning_name",
+        inputs=[x],
+        outputs=[y],
+    )
+    sanitizer = GraphSanitizer(helper.make_model(graph))
+
+    with caplog.at_level(logging.WARNING):
+        assert sanitizer._convert_fp64_nodes() is True
+
+    assert any("big_output" in record.message for record in caplog.records)
+    assert not any("big_node" in record.message for record in caplog.records)
 
 
 def test_convert_fp64_io_types():
@@ -486,3 +615,23 @@ def test_find_custom_nodes_uses_source_model_path(tmp_path, monkeypatch, is_trt_
         set_trt_plugin_domain.assert_called_once_with(model, {"CustomOp"})
     else:
         set_trt_plugin_domain.assert_not_called()
+
+
+def test_simplified_layer_norm_schema_keeps_custom_op_classification(monkeypatch):
+    monkeypatch.setattr(graphsanitizer, "TRT_PYTHON_AVAILABLE", False)
+    register_simplified_layer_norm_schema()
+    x = helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 4])
+    y = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 4])
+    scale = numpy_helper.from_array(np.ones(4, dtype=np.float32), "scale")
+    node = helper.make_node(
+        "SimplifiedLayerNormalization", ["X", "scale"], ["Y"], domain="com.microsoft"
+    )
+    graph = helper.make_graph([node], "sln_graph", [x], [y], [scale])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 21)])
+
+    sanitizer = GraphSanitizer(model, min_opset=21)
+    sanitizer.find_custom_nodes()
+    sanitizer.replace_custom_domain_nodes()
+
+    assert sanitizer.custom_ops == {"SimplifiedLayerNormalization"}
+    assert sanitizer.model.graph.node[0].domain == "com.microsoft"

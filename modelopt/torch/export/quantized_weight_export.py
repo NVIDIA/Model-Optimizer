@@ -24,6 +24,7 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+from torch.distributed.tensor import DTensor
 
 from modelopt import __version__
 from modelopt.torch.quantization.qtensor import (
@@ -162,12 +163,19 @@ def _same_storage(left: object, right: object) -> bool:
         return True
     if not isinstance(left, torch.Tensor) or not isinstance(right, torch.Tensor):
         return False
+    if isinstance(left, DTensor) or isinstance(right, DTensor):
+        if not isinstance(left, DTensor) or not isinstance(right, DTensor):
+            return False
+        if left.device_mesh != right.device_mesh:
+            return False
+        return _same_storage(left.to_local(), right.to_local())
     if left.device.type == "meta" or right.device.type == "meta":
         return False
     return (
         left.device == right.device
         and left.numel() == right.numel()
-        and left.untyped_storage().data_ptr() == right.untyped_storage().data_ptr()
+        # Distinct empty local shards all report data_ptr() == 0, so compare storage identity.
+        and torch._C._is_alias_of(left, right)
         and left.storage_offset() == right.storage_offset()
     )
 
@@ -354,6 +362,16 @@ def _resolve_quantized_weight_export_inputs(
     ):
         raise _UnsupportedQuantizedWeightExportFormatError(
             f"Functional export does not support rotated quantizers for {weight_name!r}"
+        )
+    # AWQ / SmoothQuant fold its inverse into the weight; a disabled quantizer still applies it.
+    # A scale disabled by resmoothing is fine here, except FP4 resolves it to unsupported AWQ.
+    if any(
+        isinstance(quantizer, TensorQuantizer) and quantizer.pre_quant_scale is not None
+        for quantizer in (weight_quantizer, input_quantizer)
+    ):
+        raise _UnsupportedQuantizedWeightExportFormatError(
+            f"Functional export does not support pre_quant_scale (AWQ / SmoothQuant) for "
+            f"{weight_name!r}"
         )
     if not weight_quantizer.is_enabled:
         return None

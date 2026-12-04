@@ -31,7 +31,9 @@ from onnx.helper import (
     make_tensor_value_info,
 )
 from onnx_graphsurgeon.exporters.onnx_exporter import OnnxExporter
+from onnxruntime.capi._pybind_state import get_all_operator_schema
 
+import modelopt.onnx.trt_utils as trt_utils
 import modelopt.onnx.utils as onnx_utils
 from modelopt.onnx.quantization.gs_patching import _export_tensor_proto, _export_value_info_proto
 from modelopt.onnx.trt_utils import load_onnx_model
@@ -856,3 +858,78 @@ def test_infer_types_falls_back_to_standalone_when_onnx_fails():
     assert value_info_types.get("vals") == onnx.TensorProto.FLOAT
     assert value_info_types.get("inds") == onnx.TensorProto.INT64  # TopK indices
     assert output_types.get("out") == onnx.TensorProto.FLOAT
+
+
+def test_unset_input_dimension_keeps_its_rank():
+    value_info = make_tensor_value_info("X", onnx.TensorProto.FLOAT, [1, 4, 3])
+    value_info.type.tensor_type.shape.dim[1].ClearField("dim_value")
+    graph = make_graph(
+        [make_node("Relu", ["X"], ["Y"], name="relu")],
+        "unset_dim",
+        [value_info],
+        [make_tensor_value_info("Y", onnx.TensorProto.FLOAT, [1, 4, 3])],
+    )
+    model = make_model(graph, producer_name="modelopt test", opset_imports=[make_opsetid("", 17)])
+
+    assert onnx_utils.get_input_shapes(model)["X"] == [1, 1, 3]
+
+
+def test_get_shapes_keep_rank_for_unknown_dims():
+    # A dim with neither dim_value nor dim_param is valid ONNX and must still count as a dim.
+    tensor = make_tensor_value_info("t", onnx.TensorProto.FLOAT, ["batch", None, 8, -1])
+    graph = make_graph([], "unknown_dims", [tensor], [tensor])
+    model = make_model(graph, opset_imports=[make_opsetid("", 17)])
+
+    assert onnx_utils.get_input_shapes(model) == {"t": [1, 1, 8, 1]}
+    assert onnx_utils.get_output_shapes(model) == {"t": [1, 1, 8, 1]}
+
+
+def test_load_onnx_model_with_simplified_layer_norm(tmp_path, monkeypatch):
+    """load_onnx_model accepts ONNX Runtime's default-domain SimplifiedLayerNormalization."""
+    # TensorRT plugin discovery parses the model before validation; keep this a CPU-only load.
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    graph = make_graph(
+        [
+            make_node("SimplifiedLayerNormalization", ["X", "scale"], ["normalized"]),
+            make_node("Relu", ["normalized"], ["Y"]),
+        ],
+        "simplified_layer_norm",
+        [make_tensor_value_info("X", onnx.TensorProto.FLOAT16, [1, 4])],
+        [make_tensor_value_info("Y", onnx.TensorProto.FLOAT, [1, 4])],
+        [onnx.numpy_helper.from_array(np.ones(4, dtype=np.float32), name="scale")],
+    )
+    model_path = str(tmp_path / "simplified_layer_norm.onnx")
+    onnx.save(make_model(graph, opset_imports=[make_opsetid("", 21)], ir_version=10), model_path)
+
+    loaded_model, *_ = load_onnx_model(model_path)
+
+    assert loaded_model.graph.node[0].domain == ""
+    # Y is typed like scale, not like X, and shaped like X.
+    (normalized,) = (vi for vi in loaded_model.graph.value_info if vi.name == "normalized")
+    assert normalized.type.tensor_type.elem_type == onnx.TensorProto.FLOAT
+    assert [d.dim_value for d in normalized.type.tensor_type.shape.dim] == [1, 4]
+
+
+def test_simplified_layer_norm_schema_matches_onnxruntime():
+    (ort_schema,) = (
+        schema
+        for schema in get_all_operator_schema()
+        if schema.name == "SimplifiedLayerNormalization" and not schema.domain
+    )
+    schema = onnx_utils._simplified_layer_norm_schema()
+
+    def params(parameters, type_attr):
+        return [(p.name, getattr(p, type_attr), p.option.name) for p in parameters]
+
+    assert schema.since_version == ort_schema.since_version
+    assert params(schema.inputs, "type_str") == params(ort_schema.inputs, "typeStr")
+    assert params(schema.outputs, "type_str") == params(ort_schema.outputs, "typeStr")
+    assert {c.type_param_str: set(c.allowed_type_strs) for c in schema.type_constraints} == {
+        c.type_param_str: set(c.allowed_type_strs) for c in ort_schema.type_constraints
+    }
+    assert {name: a.type.name for name, a in schema.attributes.items()} == {
+        name: a.type.name for name, a in ort_schema.attributes.items()
+    }
+    for name, ort_attribute in ort_schema.attributes.items():
+        ort_default = onnx.AttributeProto.FromString(ort_attribute._default_value)
+        assert schema.attributes[name].default_value == ort_default, name
