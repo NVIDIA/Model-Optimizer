@@ -58,6 +58,7 @@ from modelopt.torch.quantization.nn import (
     SequentialQuantizer,
     TensorQuantizer,
 )
+from modelopt.torch.quantization.qtensor.nvfp4_tensor import NVFP4QTensor
 
 
 class _FakeAttention(torch.nn.Module):
@@ -292,6 +293,24 @@ def test_get_kv_cache_scaling_factor_can_disable_fp8_clamping():
 
     assert all(torch.equal(scale, torch.tensor([1.0])) for scale in clamped_scales)
     assert all(torch.equal(scale, torch.tensor([0.5])) for scale in unclamped_scales)
+
+
+def test_fp8_upcast_exports_only_kv_cache_scales():
+    """fp8_upcast simulates the KV-cache scale amax / 448; NVFP4 weight/activation scales differ."""
+    cfg = QuantizerAttributeConfig(
+        num_bits=(2, 1),
+        block_sizes={-1: 16, "type": "dynamic", "scale_bits": (4, 3)},
+        fp8_upcast=True,
+    )
+    attention = torch.nn.Module()
+    attention.k_bmm_quantizer = TensorQuantizer(cfg, amax=torch.tensor(224.0))
+    attention.v_bmm_quantizer = TensorQuantizer(cfg, amax=torch.tensor(224.0))
+
+    assert all(torch.equal(s, torch.tensor(0.5)) for s in get_kv_cache_scaling_factor(attention))
+    with pytest.raises(NotImplementedError, match="fp8_upcast"):
+        NVFP4QTensor.get_weights_scaling_factor_2_from_quantizer(attention.k_bmm_quantizer)
+    with pytest.raises(NotImplementedError, match="fp8_upcast"):
+        NVFP4QTensor.get_activation_scaling_factor(attention.k_bmm_quantizer)
 
 
 def test_large_fp8_scale_check_is_device_agnostic():

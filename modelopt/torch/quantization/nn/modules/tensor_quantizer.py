@@ -335,6 +335,23 @@ class TensorQuantizer(nn.Module):
         if self.is_mx_format:
             self._pass_through_bwd = True
 
+    def _check_fp8_upcast(self):
+        """Reject an effective ``fp8_upcast`` configuration the config validator would reject.
+
+        Partial updates and attribute setters bypass ``QuantizerAttributeConfig`` validation, so
+        this runs before dispatch rather than on update, which would leave a refused update applied.
+        """
+        if self._fp8_upcast and not (
+            self.is_nvfp4_dynamic
+            and not self._block_sizes.get("four_over_six", False)
+            and getattr(self, "backend", None) is None
+            and self.bias is None
+        ):
+            raise ValueError(
+                "fp8_upcast requires symmetric dynamic NVFP4 (E2M1, E4M3 block scales) without"
+                " four_over_six."
+            )
+
     @staticmethod
     def attribute_config_from_modelopt_state(state: dict[str, Any]) -> dict[str, Any]:
         """Return the :class:`QuantizerAttributeConfig` fields of a properties-only quantizer state.
@@ -961,6 +978,7 @@ class TensorQuantizer(nn.Module):
 
     def _fake_quantize(self, inputs):
         """Fake quantization."""
+        self._check_fp8_upcast()
         if self.backend is not None:
             if self.backend not in _QUANT_FUNCTIONAL_BACKENDS:
                 raise KeyError(f"Quant backend '{self.backend}' is not registered.")
@@ -980,9 +998,6 @@ class TensorQuantizer(nn.Module):
                 raise ValueError("block size for dynamic quantization not found.")
 
             if self._fp8_upcast:
-                # A partial config update can change the format after fp8_upcast was validated.
-                if self._num_bits != (2, 1) or self.block_sizes.get("scale_bits") != (4, 3):
-                    raise ValueError("fp8_upcast applies only to dynamic NVFP4 quantizers.")
                 return nvfp4_fp8_upcast_fake_quant(inputs, amax, block_size, self._pass_through_bwd)
             outputs = dynamic_block_quant(
                 inputs,
@@ -2187,7 +2202,7 @@ def _try_stacked_fake_quant(weight: torch.Tensor, quantizers: nn.ModuleList) -> 
         return None
 
     if tensor_quant._nvfp4_triton_kernel_enabled() and all(
-        q.is_nvfp4_dynamic and q.block_sizes.get(-1) == 16 for q in plain
+        q.is_nvfp4_dynamic and q.block_sizes.get(-1) == 16 and not q._fp8_upcast for q in plain
     ):
         amaxes = []
         for q in plain:

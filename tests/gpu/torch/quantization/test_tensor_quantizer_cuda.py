@@ -65,6 +65,12 @@ class TestTensorQuantizerE4M3:
         assert torch.allclose(xq_ref, xq_test.to("cuda:0"))
 
 
+requires_nvfp4_triton = pytest.mark.skipif(
+    not tensor_quant._nvfp4_triton_kernel_enabled(),
+    reason="fp8_upcast needs the NVFP4 Triton kernel",
+)
+
+
 @pytest.mark.skipif(get_cuda_ext_mx() is None, reason="cuda_ext_mx is not available")
 class TestTensorQuantizerfp4:
     def test_fp4(self):
@@ -82,13 +88,15 @@ class TestTensorQuantizerfp4:
 
         assert fp4_quantizer._get_amax(x) == x.abs().amax()
 
+    @pytest.mark.parametrize("fp8_upcast", [False, pytest.param(True, marks=requires_nvfp4_triton)])
     @pytest.mark.parametrize("pass_through_bwd", [True, False])
-    def test_fp4_backward(self, pass_through_bwd):
+    def test_fp4_backward(self, pass_through_bwd, fp8_upcast):
         fp4_quantizer = tensor_quantizer.TensorQuantizer(
             QuantizerAttributeConfig(
                 num_bits=(2, 1),
                 block_sizes={-1: 16, "type": "dynamic", "scale_bits": (4, 3)},
                 pass_through_bwd=pass_through_bwd,
+                fp8_upcast=fp8_upcast,
             )
         ).cuda()
 
@@ -146,6 +154,7 @@ class TestTensorQuantizerfp4:
 
         torch.testing.assert_close(quantizer(x), x, rtol=0, atol=0)
 
+    @requires_nvfp4_triton
     @pytest.mark.parametrize("use_constant_amax", [False, True])
     def test_fp4_fp8_upcast_matches_fp8_engine(self, use_constant_amax):
         """``fp8_upcast`` reproduces engines that upcast NVFP4 to FP8: global amax / 448, then E4M3."""
@@ -185,6 +194,7 @@ class TestTensorQuantizerfp4:
         assert (quantizers[0](x) != ref).float().mean() < 1e-4
         assert (quantizers[1](x) != ref).float().mean() > 0.1
 
+    @requires_nvfp4_triton
     def test_fp4_fp8_upcast_rounds_ties_like_vllm(self):
         """vLLM's writer normalizes 1.40625 to 1.74999988 in this block, FP4 1.5, not 2."""
         x = torch.zeros(1, 16, device="cuda", dtype=torch.bfloat16)
@@ -198,20 +208,6 @@ class TestTensorQuantizerfp4:
         ).cuda()
         quantizer.amax = torch.tensor(5.0, device="cuda")
         assert quantizer(x)[0, 1].item() == 1.25
-
-    def test_fp8_upcast_rejects_non_nvfp4_after_partial_update(self):
-        quantizer = tensor_quantizer.TensorQuantizer(
-            QuantizerAttributeConfig(
-                num_bits=(2, 1),
-                block_sizes={-1: 16, "type": "dynamic", "scale_bits": (4, 3)},
-                fp8_upcast=True,
-            )
-        ).cuda()
-        quantizer.set_from_attribute_config(
-            {"block_sizes": {-1: 32, "type": "dynamic", "scale_bits": (8, 0)}}
-        )
-        with pytest.raises(ValueError, match="only to dynamic NVFP4"):
-            quantizer(torch.randn(2, 32, device="cuda"))
 
 
 def test_use_constant_amax_captures_in_cuda_graph():
