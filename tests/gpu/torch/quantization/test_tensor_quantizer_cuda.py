@@ -180,8 +180,38 @@ class TestTensorQuantizerfp4:
         e2m1 = grid[idx - tie.long()] * scaled.sign()
         ref = ((e2m1 * sf).to(torch.float8_e4m3fn).float() * g).reshape(x.shape).to(x.dtype)
 
-        torch.testing.assert_close(quantizers[0](x), ref, rtol=0, atol=0)
-        assert not torch.equal(quantizers[1](x), ref)
+        # The kernel, like vLLM's writer, normalizes with approximate reciprocals, which can break
+        # an E2M1 tie the other way than this exactly-rounded reference.
+        assert (quantizers[0](x) != ref).float().mean() < 1e-4
+        assert (quantizers[1](x) != ref).float().mean() > 0.1
+
+    def test_fp4_fp8_upcast_rounds_ties_like_vllm(self):
+        """vLLM's writer normalizes 1.40625 to 1.74999988 in this block, FP4 1.5, not 2."""
+        x = torch.zeros(1, 16, device="cuda", dtype=torch.bfloat16)
+        x[0, 0], x[0, 1] = 5.0, 1.40625
+        quantizer = tensor_quantizer.TensorQuantizer(
+            QuantizerAttributeConfig(
+                num_bits=(2, 1),
+                block_sizes={-1: 16, "type": "dynamic", "scale_bits": (4, 3)},
+                fp8_upcast=True,
+            )
+        ).cuda()
+        quantizer.amax = torch.tensor(5.0, device="cuda")
+        assert quantizer(x)[0, 1].item() == 1.25
+
+    def test_fp8_upcast_rejects_non_nvfp4_after_partial_update(self):
+        quantizer = tensor_quantizer.TensorQuantizer(
+            QuantizerAttributeConfig(
+                num_bits=(2, 1),
+                block_sizes={-1: 16, "type": "dynamic", "scale_bits": (4, 3)},
+                fp8_upcast=True,
+            )
+        ).cuda()
+        quantizer.set_from_attribute_config(
+            {"block_sizes": {-1: 32, "type": "dynamic", "scale_bits": (8, 0)}}
+        )
+        with pytest.raises(ValueError, match="only to dynamic NVFP4"):
+            quantizer(torch.randn(2, 32, device="cuda"))
 
 
 def test_use_constant_amax_captures_in_cuda_graph():

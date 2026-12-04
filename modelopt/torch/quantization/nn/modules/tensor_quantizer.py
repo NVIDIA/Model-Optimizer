@@ -980,6 +980,9 @@ class TensorQuantizer(nn.Module):
                 raise ValueError("block size for dynamic quantization not found.")
 
             if self._fp8_upcast:
+                # A partial config update can change the format after fp8_upcast was validated.
+                if self._num_bits != (2, 1) or self.block_sizes.get("scale_bits") != (4, 3):
+                    raise ValueError("fp8_upcast applies only to dynamic NVFP4 quantizers.")
                 return nvfp4_fp8_upcast_fake_quant(inputs, amax, block_size, self._pass_through_bwd)
             outputs = dynamic_block_quant(
                 inputs,

@@ -75,7 +75,7 @@ def fp4_fake_quant_kernel(
     tile_reshaped = tl.reshape(tile, (TILE_M, NUM_FP4_BLOCKS, BLOCK_SIZE))
     block_max = tl.max(tl.abs(tile_reshaped), axis=2, keep_dims=True)
     if FP8_UPCAST:
-        x_quant = nvfp4_fp8_upcast_qdq(tile_reshaped, block_max, global_scale_safe, BLOCK_SIZE)
+        x_quant = nvfp4_fp8_upcast_qdq(tile_reshaped, block_max, global_scale_safe)
     else:
         block_max_quant = fp8_quantize_scale(block_max, global_scale_safe)
         # Like the CUDA extension, a zero, inf or NaN global amax uses a unit block scale.
