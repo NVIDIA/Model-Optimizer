@@ -26,6 +26,7 @@ from torch import nn
 
 from .export_onnx import onnx_dtype_map
 from .nn import TensorQuantizer
+from .tensor_quant import _FP8_ZERO_AMAX_THRESHOLD
 
 __all__ = []
 
@@ -346,7 +347,7 @@ def _translate_quantize_op(
         else:
             amax = _OPSET.CastLike(amax, inputs)
             amax = _OPSET.Where(
-                _OPSET.LessOrEqual(amax, 448.0 / torch.finfo(torch.float32).max),
+                _OPSET.LessOrEqual(amax, _FP8_ZERO_AMAX_THRESHOLD),
                 _OPSET.CastLike(1.0, amax),
                 amax,
             )
