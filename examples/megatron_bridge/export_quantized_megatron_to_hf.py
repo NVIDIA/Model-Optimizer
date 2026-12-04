@@ -21,10 +21,10 @@ The process is as follows:
   3. Export the model to a HuggingFace (unified) checkpoint. Megatron-Bridge writes it at any
      TP / EP / PP when it provides ``AutoBridge.save_hf_pretrained_modelopt`` and can export every
      enabled quantizer (e.g. the KV-cache ones only since Megatron-Bridge #7057). Otherwise, and for
-     what it doesn't cover (GGML / IQ formats, --export_extra_modules), ModelOpt's Megatron
-     exporter writes it at tensor_model_parallel_size=1: use --pp_size and/or --ep_size to shard a
-     large model, except GGML / IQ formats (TP=1 and PP=1). A VLM's language-model-only (QAD)
-     checkpoint is loaded over the HF weights, so its export carries the HF vision tower.
+     what it doesn't cover (--export_extra_modules), ModelOpt's Megatron exporter writes it at
+     tensor_model_parallel_size=1: use --pp_size and/or --ep_size to shard a large model, except
+     GGML / IQ formats (TP=1 and PP=1). A VLM's language-model-only (QAD) checkpoint is loaded
+     over the HF weights, so its export carries the HF vision tower.
 
 Example usage to export an FP8 checkpoint produced by quantize.py:
 
@@ -203,7 +203,7 @@ def get_args() -> argparse.Namespace:
         default=1,
         help=(
             "Tensor parallel size. Megatron-Bridge's exports support any; ModelOpt's Megatron "
-            "exporter (GGML / IQ formats, --export_extra_modules) needs 1."
+            "exporter (e.g. --export_extra_modules) needs 1."
         ),
     )
     parser.add_argument("--pp_size", type=int, default=1, help="Pipeline parallel size")
@@ -427,10 +427,11 @@ def bridge_export_unsupported(
 
     Returns the reason (None if it can) and whether the checkpoint has GGML / IQ formats, which
     ModelOpt's Megatron exporter writes at TP=1 and PP=1 only. Megatron-Bridge's export needs
-    ``AutoBridge.save_hf_pretrained_modelopt`` and doesn't cover GGML / IQ formats, extra modules
-    (EAGLE), or models whose bridge it rejects (see :func:`bridge_rejected_by_quantized_export`),
-    and packs fewer weight formats (see :func:`unexportable_weight`). Older Megatron-Bridge
-    versions also reject some quantizers (e.g. KV-cache ones).
+    ``AutoBridge.save_hf_pretrained_modelopt`` and doesn't cover extra modules (EAGLE) or models
+    whose bridge it rejects (see :func:`bridge_rejected_by_quantized_export`), and packs fewer
+    weight formats (see :func:`unexportable_weight`), e.g. not a GGML / IQ weight whose TP shards
+    would split its blocks. Older Megatron-Bridge versions also reject some quantizers (e.g.
+    KV-cache ones).
     """
     try:
         from megatron.bridge.models.conversion.modelopt_utils import check_exportable_quantizers
@@ -469,17 +470,15 @@ def bridge_export_unsupported(
     # The same model bridge on every rank.
     if (rejected := bridge_rejected_by_quantized_export(bridge)) is not None:
         return f"Megatron-Bridge's quantized export rejects {rejected}", ggml
-    if ggml:
-        return "the checkpoint has GGML / IQ formats", True
     if unexportable:
         detail = f": {weight}" if weight is not None else " on another rank"
-        return f"Megatron-Bridge can't pack some quantized weights{detail}", False
+        return f"Megatron-Bridge can't pack some quantized weights{detail}", ggml
     try:
         # Collective: raises on every rank if any rank holds a quantizer it can't export.
         check_exportable_quantizers(model)
     except RuntimeError as e:
-        return f"Megatron-Bridge can't export some quantizers ({e})", False
-    return None, False
+        return f"Megatron-Bridge can't export some quantizers ({e})", ggml
+    return None, ggml
 
 
 def use_bridge_export(bridge, model: list, args: argparse.Namespace) -> bool:
