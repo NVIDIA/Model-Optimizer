@@ -19,6 +19,7 @@ Changelog
 - GPTQ now defaults to ``fused=True``, running the fused Triton update for static NVFP4 weights on SM89+ (4/6 scaling and other formats keep the unfused loop). Set ``fused: false`` to restore the previous behavior.
 - The fused NVFP4 GPTQ update runs its kernel 2-3x faster, with the same results.
 - GPTQ retries a Hessian that does not factor at 10x and then 100x the damping before falling back to plain rounding, so weights whose Hessian a few outlier input channels dominate are still calibrated by GPTQ.
+- ``mtq.auto_quantize``'s weight search now runs on a model whose routed experts are sharded expert-parallel: each rank scores its own share of the calibration data, and every rank picks the same formats. In our tests those matched one process scoring the same batches, except where floating-point order tipped a near tie. On a model ``load_pretrained`` distributes over several ranks, replicated, FSDP2-sharded or expert-parallel, a search now refuses a format whose activation quantizers use a static bias, which calibration would load on each rank from its own data, or not at all, and, on an expert-parallel model, GPTQ candidates on the routed experts and a static scale of their inputs kept per token or in static blocks, whose shape routing changes; use a dynamic bias, and per-tensor or fixed-size dynamic-block scales for the experts' inputs.
 
 - FSDP2 weight access accepts opt-in ``rollback=True`` to isolate staged aliases and coordinate recoverable local failures; callers retain backups to restore any values already published.
 
@@ -31,6 +32,7 @@ Changelog
 
 - ``examples/hf_ptq/convert_ggml_to_int8.py`` now also converts GGML exports that hold other formats (FP8, NVFP4, KV cache quantization): their GGML layers become ModelOpt ``INT8_PB_WO`` layers beside the rest of the export, which vLLM newer than 0.34.0 serves. Exports with only GGML layers still become compressed-tensors, and fused MoE experts now convert in both.
 - ``register_quant_backend`` takes an optional ``export_converter``: a function that converts, in place, the quantizers of a custom quantization backend into ones that the export writes, such as static NVFP4 weight quantizers holding the backend's scales. The Hugging Face checkpoint exports of a transformers model (``export_hf_checkpoint``, ``examples/llm_qat/export.py`` and ``export_speculative_decoding``) run it before they build the quantization config and pack the weights, so such a model exports without a conversion step of its own. A sharded (FSDP2 or expert-parallel), offloaded or layerwise export refuses such a model.
+- Add ``examples/hf_ptq/kld_eval_vllm.py``: it prints the conditional top-k KL divergence between a checkpoint that ``hf_ptq.py`` exported and the checkpoint it was quantized from, with both run in vLLM 0.32 or later.
 
 *Quantization - Recipes*
 
@@ -39,6 +41,8 @@ Changelog
 - Add a sub-4-bit AutoQuantize recipe for NVIDIA Nemotron 3.5 Bolt 74B-A9B at 2.0625 expert bits, under ``models/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16/auto_quantize/``. ``examples/hf_ptq/hf_ptq.py`` now loads, searches and finalizes this checkpoint, with ``--trust_remote_code``.
 
 *Speculative Decoding*
+
+- Offline training of the plain DFlash draft now supports context parallelism (``training.cp_size > 1``); other DFlash-family setups with ``cp_size > 1`` now raise an error.
 
 *Megatron Framework (M-LM / M-Bridge)*
 
@@ -54,10 +58,14 @@ Changelog
 **Backward Breaking Changes**
 
 - A distributed ``mtq.auto_quantize`` weight search now resumes only when every rank holds its own file from the same run, world size, distribution plan, parallel groups and DTensor weight placements. Pipeline-parallel searches, tensor- or expert-parallel runs given a file written before this release, and one process given a file that several ranks wrote with this release no longer resume: start over with a new checkpoint path, or re-solve the saved scores with ``mtq.get_auto_quantize_config(search_state, constraints)``.
+- On a model ``load_pretrained`` distributes over several ranks, replicated or FSDP2-sharded, ``mtq.auto_quantize``'s weight search now refuses a format whose activation quantizers use a static bias, and so the checkpoints of such searches; use a dynamic bias, or search in a single process.
+- The Qwen3-8B DFlash2 streaming launcher example (``tools/launcher/examples/Qwen/Qwen3-8B/hf_streaming_dflash2.yaml``) now exports the drafter to ``/scratchspace/dflash2/export`` (was ``/scratchspace/export``) and pins its vLLM image by digest, which Slurm can pull only with enroot 4.0 or later. On older enroot, point both vLLM tasks' ``slurm_config.container`` at a ``.sqsh`` built from that digest, as the example's header shows.
+- Accelerate weight-access windows now materialize offloaded descendants of composite modules, skip writeback after a body failure, and restore pre-window registrations and backing maps; callers restore in-place or already-published values from their own backups. Writable windows require supported resident backing maps; use a plain ``dict`` or Accelerate's CPU-backed loader instead of custom mappings (read-only windows still accept them).
 
 **Deprecations**
 
 - ``modelopt.torch.export.export_mcore_gpt_to_hf`` is deprecated and planned for removal in 0.51.0; it now emits a ``DeprecationWarning``. Where it supports the checkpoint, export with Megatron-Bridge's ``AutoBridge.save_hf_pretrained_modelopt`` instead, as ``examples/megatron_bridge/export_quantized_megatron_to_hf.py`` does (set up as in `examples/megatron_bridge/README.md <https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/megatron_bridge#pre-requisites>`_); the function's docstring lists what Megatron-Bridge doesn't export yet.
+- ``export_mcore_gpt_to_hf`` doesn't support Megatron-Bridge 0.8's hybrid Qwen3.5 models and now refuses them; export them with Megatron-Bridge's ``AutoBridge.save_hf_pretrained_modelopt``, which doesn't cover GGML / IQ formats or EAGLE modules.
 
 **Bug Fixes**
 
@@ -72,6 +80,7 @@ Changelog
 - Fix Hugging Face exports of a model downloaded with ``huggingface_hub`` 1.32 or later into the configured Hugging Face cache (``HF_HUB_CACHE``) missing ``tokenizer.json`` and other files the Hub stores with Git LFS (e.g. ``tokenizer.model``), and the Kimi-K3 and DeepSeek-V4 NVFP4 converters failing on such a model. Copy the missing files from the source checkpoint into affected exports (or re-export them) and rerun failed conversions.
 - Calibration of a model spread over several GPUs no longer fails with an illegal memory access under ``PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True``: clearing the CUDA cache now waits for every GPU's queued work first.
 - AutoQuantize now counts the ``up_proj`` of non-gated fused MoE experts in its cost, which counted only half of each such expert and so exceeded ``effective_bits``. A search resumed from an older checkpoint solves with recomputed costs; re-solving such a checkpoint without the model with ``get_auto_quantize_config`` warns that its costs may be stale.
+- On a tensor-parallel model from transformers 5.16, AutoQuantize now counts a sharded linear's DTensor weight once in its cost rather than once per tensor-parallel rank; such a model's earlier checkpoint is refused rather than resumed (see Backward Breaking Changes). An FSDP2 search that selects a SmoothQuant format now folds its scales into the sharded weights instead of failing at its end.
 
 *ONNX*
 
@@ -80,6 +89,7 @@ Changelog
 - Fix ``--dq_only`` ONNX export producing a model that ONNX Runtime cannot load when the weights are quantized to an unsigned type. Such exports now load and match the source model.
 - Fix blocked INT4 ONNX exports using the wrong dequantization axis for transposed weights, which prevented TensorRT and ONNX Runtime from executing affected models. Re-export affected models.
 - Fix ONNX INT4 AWQ-Lite computing per-block weight scales from the wrong rows, which skewed the scale search. Re-run AWQ-Lite quantization on affected models.
+- Fix ONNX quantization failing with "No Op registered" on models that use ONNX Runtime's default-domain ``SimplifiedLayerNormalization``, such as onnx-community Llama, Qwen3 and Gemma 3 exports. With TensorRT Python installed on Linux, TensorRT plugin discovery can still reject these models.
 
 *Speculative Decoding*
 
@@ -89,6 +99,10 @@ Changelog
 - Fix restoring a Megatron checkpoint of non-gated grouped MoE experts (e.g. squared ReLU) with per-channel weight quantizers (e.g. ``INT8_DEFAULT_CFG``, ``FP8_PER_CHANNEL_PER_TOKEN_CFG``) at another tensor-parallel size, which failed with a CUDA device-side assert or a checkpoint shape mismatch. Gated (SwiGLU) experts' per-channel state must still load at the expert tensor-parallel size it was saved at: ``restore_sharded_modelopt_state`` into an unquantized model now raises at another size, but a load into an already quantized model does not check it.
 - Fix a sparse gated (SwiGLU) MLP's ``linear_fc1`` weight mask loading on the wrong rows when a Megatron checkpoint is restored at another tensor-parallel size. Checkpoints saved by earlier versions (and re-saves of them) keep the old layout and load only through ``restore_sharded_modelopt_state`` into a model that isn't sparsified yet, at their saved tensor-parallel size (at another size their masks load on the wrong rows, with no error); any other load fails with a missing key, so load such a checkpoint without ModelOpt state (weights only) with an earlier version.
 - ``export_mcore_gpt_to_hf`` and Megatron-Bridge's quantized export now refuse AWQ (including weight-only ``INT4_AWQ_CFG``) and SmoothQuant models instead of writing weights still scaled by the AWQ / SmoothQuant ``pre_quant_scale``. Quantize and export such models from Hugging Face with ``examples/hf_ptq/hf_ptq.py``, and re-export affected checkpoints.
+- Fix calibration with context parallelism failing on newer Megatron-Core with ``get_batch_on_this_cp_rank() missing 1 required positional argument: 'dynamic_cp'``.
+- ``export_mcore_gpt_to_hf`` now refuses quantization formats it writes no valid quantization config for (e.g. INT4, MXFP8, MXFP4) instead of exporting weights the checkpoint does not describe, and refuses an export whose config-writing rank (the last pipeline stage's first rank) holds no quantized layer while other ranks do. Quantize and export the Hugging Face model instead, or use Megatron-Bridge's ``AutoBridge.save_hf_pretrained_modelopt`` for the formats it supports.
+- Fix a sparse Megatron model quantized on top saving only the first tensor-parallel rank's weight masks in its checkpoint at tensor-parallel size > 1. Such checkpoints saved by earlier versions no longer load, even at their saved tensor-parallel size: re-save them from the original sparse model (restoring and re-saving one cannot recover the missing masks).
+- Fix quantizing Megatron-Core MoE models with grouped GEMM experts on Transformer Engine 2.21 and later, which failed or left the expert weights unquantized.
 
 *Misc*
 

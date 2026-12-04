@@ -32,6 +32,7 @@ from modelopt.onnx.utils import (
     get_dynamic_graph_inputs,
     get_tensor_by_name,
     parse_shapes_spec,
+    register_simplified_layer_norm_schema,
     save_onnx,
 )
 
@@ -468,6 +469,9 @@ def _load_onnx_model(
     custom_ops = []
     has_custom_op = False
     trt_unavailable = False
+
+    # Before shape inference, so ONNX can infer and check this ONNX Runtime op.
+    register_simplified_layer_norm_schema()
 
     # Infer shapes
     onnx.shape_inference.infer_shapes_path(onnx_path)

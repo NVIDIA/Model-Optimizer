@@ -30,12 +30,13 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack, nullcontext
-from typing import Any
+from typing import Any, cast
 
 import regex as re
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 from tqdm import tqdm
 
@@ -78,8 +79,8 @@ from .conversion import set_quantizer_by_cfg
 from .ggml import GGML_FORMAT_REGISTRY
 from .ggml.common import PIN_OVERRIDES_WEIGHT, drop_search_scales
 from .nn import QuantLinearConvBase, QuantModule, SequentialQuantizer, TensorQuantizer
-from .utils import is_quantized_linear
-from .utils.core_utils import _fsdp2_sharded_alone, _group_ranks
+from .utils import enable_weight_access_and_writeback, is_quantized_linear, module_name_maps
+from .utils.core_utils import _expert_module_names, _fsdp2_sharded_alone, _group_ranks
 
 
 def _is_hf_quant_fused_experts_module(module: nn.Module) -> bool:
@@ -178,6 +179,149 @@ def _rewrites_weights(recipe: "QuantRecipe") -> bool:
     return bool(_algorithm_methods(recipe.config.algorithm) & _WEIGHT_REWRITING_METHODS)
 
 
+def _configures_static_bias(recipe: "QuantRecipe") -> bool:
+    """Whether an entry of ``recipe`` configures a static bias, enabled or not."""
+    return any(
+        # A bias holds the axes it reduces over, static unless its type says dynamic.
+        (bias := getattr(config, "bias", None)) and bias.get("type", "static") == "static"
+        for entry in recipe.config.quant_cfg
+        for config in (entry.cfg if isinstance(entry.cfg, list) else [entry.cfg])
+    )
+
+
+def _resolved_quantizers(
+    model: nn.Module,
+    hparams: list["QuantRecipeHparam"],
+    module_names: dict[int, str],
+    fixed_recipe: "QuantRecipe | None",
+) -> list[tuple[Any, str, TensorQuantizer]]:
+    """``(format, name, quantizer)`` of each quantizer the formats resolved to.
+
+    Each format's in the search groups, then the fixed baseline's outside them.
+    """
+    found: list[tuple[Any, str, TensorQuantizer]] = [
+        (recipe, f"{module_names[id(module)]}.{attr}", leaf)
+        for hparam in hparams
+        for recipe, by_module in hparam._all_quantizer_choices.items()
+        for module, by_attr in by_module.items()
+        for attr, quantizer in by_attr.items()
+        for leaf in _iter_tensor_quantizers(quantizer)
+    ]
+    found += [
+        (fixed_recipe, name, quantizer)
+        for name, quantizer in model.named_modules()
+        if isinstance(quantizer, TensorQuantizer)
+    ]
+    return found
+
+
+def _quantizes_weight(name: str) -> bool:
+    """Whether the quantizer named ``name`` quantizes a weight, as max calibration names them."""
+    return any(part.endswith(("weight_quantizer", "weight_quantizers")) for part in name.split("."))
+
+
+def _calibrates_amax(quantizer: TensorQuantizer) -> bool:
+    """Whether ``quantizer`` is enabled and not pinned to a constant amax."""
+    return (
+        quantizer.is_enabled
+        and not quantizer._use_constant_amax
+        and quantizer._constant_amax is None
+    )
+
+
+def _refuse_static_bias_on_several_ranks(
+    model: nn.Module,
+    hparams: list["QuantRecipeHparam"],
+    module_names: dict[int, str],
+    fixed_recipe: "QuantRecipe | None",
+) -> None:
+    """Refuse a static bias, but a calibrated weight's, on a model distributed over several ranks.
+
+    Each rank calibrates an activation quantizer's static bias on its own data and keeps it: nothing
+    syncs it, and a rank whose experts routing gave no tokens fails loading it alone. A weight
+    quantizer's comes from its weight, which every rank holding the weight holds alike. One pinned
+    to a constant amax, an activation's or a weight's, gets no bias from calibration, which its
+    quantization still reads, on the ranks that run it alone. Read off the quantizers each format
+    resolved to, as only an enabled quantizer uses a static bias: an entry disabled itself, or whose
+    match a later entry disables, uses none.
+    """
+    plan = recorded_distribution_plan(model)
+    if plan is None or plan.world_size == 1:
+        return
+    for recipe, name, quantizer in _resolved_quantizers(model, hparams, module_names, fixed_recipe):
+        if not (
+            quantizer.is_enabled and quantizer.bias is not None and quantizer.bias_type == "static"
+        ):
+            continue
+        if not _calibrates_amax(quantizer):
+            raise NotImplementedError(
+                f"'{recipe}' uses a static bias for {name}, a quantizer pinned to a constant amax, "
+                "for which calibration loads no bias. Use a dynamic bias, or drop the constant amax."
+            )
+        if not _quantizes_weight(name):
+            raise NotImplementedError(
+                f"'{recipe}' uses a static bias for {name}, which calibration loads on each rank "
+                "from its own data on a model distributed over several ranks. Use a dynamic bias "
+                "for activations, or search in a single process."
+            )
+
+
+def _shaped_by_routed_tokens(quantizer: TensorQuantizer) -> bool:
+    """Whether ``quantizer``, on a routed expert's input ``[tokens, hidden]``, follows their number.
+
+    Under expert parallelism the all-to-all hands each rank's experts as many tokens as routing sends
+    them, which changes with each batch and rank. A static scale kept along the tokens, by an axis or
+    by block sizes of ``None`` that leave them out, and static blocks, whose reshape fixes the
+    input's shape in every forward, calibrating or not, would change shape on one rank alone, which
+    raises inside the experts' forward while its peers wait in the all-to-all. Per-tensor and
+    per-channel (``axis=-1``) scales and dynamic blocks do not.
+    """
+    if not quantizer.is_enabled:
+        return False
+    blocks = quantizer.block_sizes or {}
+    sized = [key for key in blocks if isinstance(key, int)]
+    if sized and quantizer._fake_quant and all(blocks[key] is None for key in sized):
+        # The forward keeps, as its axis, the dims of [tokens, hidden] these leave out.
+        axes = tuple(dim for dim in (0, 1) if dim not in {key % 2 for key in sized})
+        static_blocks = False
+    else:
+        axes = (quantizer.axis,) if isinstance(quantizer.axis, int) else (quantizer.axis or ())
+        static_blocks = quantizer.is_static_block_quant
+    return static_blocks or (
+        _calibrates_amax(quantizer)
+        and not quantizer._dynamic
+        and any(axis % 2 == 0 for axis in axes)
+    )
+
+
+def _refuse_token_shaped_expert_scales(
+    model: nn.Module,
+    hparams: list["QuantRecipeHparam"],
+    module_names: dict[int, str],
+    fixed_recipe: "QuantRecipe | None",
+) -> None:
+    """Refuse, on an expert-parallel plan, routed experts' input scales the tokens they receive shape.
+
+    See :func:`_shaped_by_routed_tokens`.
+    """
+    plan = recorded_distribution_plan(model)
+    if plan is None or not plan.is_expert_parallel:
+        return
+    experts = _expert_module_names(model)
+    for recipe, name, quantizer in _resolved_quantizers(model, hparams, module_names, fixed_recipe):
+        if (
+            not _quantizes_weight(name)
+            and any(name.startswith(f"{e}.") for e in experts)
+            and _shaped_by_routed_tokens(quantizer)
+        ):
+            raise NotImplementedError(
+                f"'{recipe}' quantizes {name} with a static scale or block layout shaped by the "
+                "tokens routing sends the experts, which changes with each batch and rank on an "
+                "expert-parallel model. Scale the routed experts' inputs per tensor or in dynamic "
+                "blocks of a fixed size."
+            )
+
+
 def _refuse_layerwise_dirs(recipe: "QuantRecipe", search_rewrites_weights: bool) -> None:
     """Refuse layerwise directories whose contents would outlive the candidate's calibration."""
     for entry in _algorithm_entries(recipe.config.algorithm):
@@ -192,6 +336,14 @@ def _refuse_layerwise_dirs(recipe: "QuantRecipe", search_rewrites_weights: bool)
                 f"AutoQuantize candidate {recipe} sets layerwise.export_dir, whose export would "
                 "leave the model in export form before scoring. Drop export_dir and export the "
                 "searched model afterwards."
+            )
+        # Layerwise calibration keeps no checkpoint in a run of several processes, which it would
+        # refuse only once the search has converted the model.
+        if layerwise.checkpoint_dir and is_distributed_run():
+            raise NotImplementedError(
+                f"AutoQuantize candidate {recipe} sets a layerwise checkpoint_dir, which layerwise "
+                "calibration does not support in a run of several processes. Drop checkpoint_dir: "
+                "auto_quantize's own checkpoint resumes the search."
             )
         # A resume that restores the layers' weights loads them into new Parameters, which the
         # source-weight restore after a rewriting candidate's calibration does not reach.
@@ -278,7 +430,8 @@ def _check_restorable(model: nn.Module, params: dict) -> None:
 
     ``params`` maps each weight to its group's name. Such a weight must be materialized and
     unsharded, stored as a float the GGML decoder writes, and hold storage no other parameter
-    shares.
+    shares. Routed experts an expert-parallel load shards over the ranks are refused too: no search
+    rewriting each rank's share of them has been validated.
     """
     uses = defaultdict(int)
     spans = defaultdict(list)  # storage -> (parameter, first byte, end byte) of each parameter
@@ -286,7 +439,26 @@ def _check_restorable(model: nn.Module, params: dict) -> None:
         uses[param] += 1
         if uses[param] == 1 and (span := _storage_span(param)) is not None:
             spans[span[0]].append((param, *span[1:]))
+    # Each rank's share of the routed experts an expert-parallel load shards: DTensors from
+    # transformers 5.16, plain tensors before. Megatron's experts, under no recorded plan, are each
+    # whole on its rank.
+    plan = recorded_distribution_plan(model)
+    shards = (
+        {
+            id(param)
+            for name in _expert_module_names(model)
+            for param in model.get_submodule(name).parameters()
+        }
+        if plan is not None and plan.is_expert_parallel
+        else set()
+    )
     for param, name in params.items():
+        if id(param) in shards:
+            raise NotImplementedError(
+                f"Weight-rewriting AutoQuantize candidates do not rewrite routed experts sharded "
+                f"expert-parallel, as {name}'s are. Search them with a calibration that leaves "
+                "weights unchanged, or in a single process."
+            )
         if param.is_meta or isinstance(param, DTensor):
             raise NotImplementedError(
                 f"Weight-rewriting AutoQuantize candidates need materialized, unsharded "
@@ -558,13 +730,22 @@ class QuantRecipe(CustomHPType):
     def fold_pqs_to_weights(model):
         """Fold the pre_quant_scale in weight_quantizers to weights."""
         model_calib._ENABLE_FOLDING_PQS_TO_WEIGHTS = True
+        names = module_name_maps(model)
+        for unit in model.modules():
+            if isinstance(unit, FSDPModule):
+                # kl_div's forwards, with no backward after them, leave the root unit's weights whole,
+                # and those of any unit set not to reshard after forward: temporaries the next
+                # reshard drops. Resharded, the window below writes the fold to the shards.
+                unit.reshard()
         for name, module in model.named_modules():
             if is_quantized_linear(module):
                 with SequentialQuantizer.convert_to_single_quantizer(module):
                     if module.weight_quantizer.pre_quant_scale is not None:
                         weight_pqs = module.weight_quantizer.pre_quant_scale
                         delattr(module.weight_quantizer, "_pre_quant_scale")
-                        model_calib._apply_weight_pre_quant_scale(module, weight_pqs)
+                        # An FSDP2 shard or an offloaded weight is whole only in this window.
+                        with enable_weight_access_and_writeback(module, model, names):
+                            model_calib._apply_weight_pre_quant_scale(module, weight_pqs)
 
 
 class QuantRecipeHparam(Hparam):
@@ -813,6 +994,42 @@ class QuantRecipeHparam(Hparam):
             total_score += score
         return total_score
 
+    def weight_layouts(self) -> list[tuple[ParallelState | None, list[tuple[int, tuple]]]]:
+        """Each quant module's parallel state, and each weight's size with the groups to sum it over.
+
+        A plain tensor is this rank's shard over the TP and EP groups, and a DTensor is whole over its
+        mesh, as for the routed experts transformers shards expert-parallel: a weight is summed over
+        the TP and EP groups its mesh leaves out. Makes no collective call.
+        """
+        layouts = []
+        for quant_module in self.quant_modules:
+            parallel_state = getattr(quant_module, "parallel_state", None)
+            groups = (
+                ()
+                if parallel_state is None
+                else (
+                    parallel_state.tensor_parallel_group,
+                    parallel_state.expert_model_parallel_group,
+                )
+            )
+            weights = (
+                _get_module_weights(quant_module)
+                if _AutoQuantizeBaseSearcher._is_auto_quantize_module(quant_module)
+                else []
+            )
+            summed_over = [
+                tuple(
+                    group
+                    for group in groups
+                    if group.is_initialized() and not _mesh_spans(weight, group)
+                )
+                for weight in weights
+            ]
+            layouts.append(
+                (parallel_state, [(w.numel(), over) for w, over in zip(weights, summed_over)])
+            )
+        return layouts
+
     def get_cost(self, recipe: QuantRecipe, cost_weight: float | None = None) -> float:
         """Get the cost for a given recipe.
 
@@ -821,31 +1038,23 @@ class QuantRecipeHparam(Hparam):
         """
         cost_weight = self.cost_weight if cost_weight is None else cost_weight
         cost = 0
-        for quant_module in self.quant_modules:
-            weight_size = (
-                _AutoQuantizeBaseSearcher._get_total_weight_size([quant_module]) * cost_weight
+        for parallel_state, weights in self.weight_layouts():
+            numels: dict[tuple, int] = {}
+            for numel, groups in weights:
+                numels[groups] = numels.get(groups, 0) + numel
+            weight_size = sum(
+                DistributedProcessGroup.get_dist_syncd_obj(numel * cost_weight, list(groups), sum)
+                if groups
+                else numel * cost_weight
+                for groups, numel in numels.items()
             )
-            parallel_state = getattr(quant_module, "parallel_state", None)
-
-            if parallel_state is None:
-                cost += weight_size * recipe.compression
-                continue
-
-            weight_size = DistributedProcessGroup.get_dist_syncd_obj(
-                weight_size,
-                [
-                    parallel_state.tensor_parallel_group,
-                    parallel_state.expert_model_parallel_group,
-                ],
-                sum,
-            )
-
-            # Across data parallel groups, the weight size is the same for all the ranks.
-            weight_size = DistributedProcessGroup.get_dist_syncd_obj(
-                weight_size,
-                [parallel_state.data_parallel_group],
-                lambda a: a[0],
-            )
+            if parallel_state is not None:
+                # Across data parallel groups, the weight size is the same for all the ranks.
+                weight_size = DistributedProcessGroup.get_dist_syncd_obj(
+                    weight_size,
+                    [parallel_state.data_parallel_group],
+                    lambda a: a[0],
+                )
             cost += weight_size * recipe.compression
 
         return cost
@@ -910,6 +1119,34 @@ def _comparable(value: Any) -> Any:
     if isinstance(value, numbers.Real):
         return repr(float(value))
     return repr(value)
+
+
+def _group_name(group: DistributedProcessGroup) -> str:
+    """The name of an initialized ``group``'s communicator, which torch gives alike on its ranks."""
+    process_group = group.group or torch.distributed.group.WORLD
+    return cast("torch.distributed.ProcessGroup", process_group).group_name
+
+
+def _mesh_spans(weight: torch.Tensor, group: DistributedProcessGroup) -> bool:
+    """Whether ``weight`` is a DTensor whose mesh holds every rank of ``group``: whole over it."""
+    if not isinstance(weight, DTensor):
+        return False
+    return _whole_over(set(weight.device_mesh.mesh.flatten().tolist()), set(_group_ranks(group)))
+
+
+def _whole_over(mesh_ranks: set[int], group_ranks: set[int]) -> bool:
+    """Whether a DTensor on ``mesh_ranks`` is whole over ``group_ranks``, or this rank's part of it.
+
+    A mesh holding some of the group's ranks but not all leaves the tensor a part that other ranks
+    of the group share, which no sum over the group counts once.
+    """
+    shared = mesh_ranks & group_ranks
+    if len(shared) not in (1, len(group_ranks)):
+        raise NotImplementedError(
+            f"AutoQuantize cannot count a DTensor whose mesh holds {len(shared)} of the "
+            f"{len(group_ranks)} ranks of a group its module is sharded over."
+        )
+    return shared == group_ranks
 
 
 def _parallel_groups(parallel_state: ParallelState) -> dict[str, DistributedProcessGroup]:
@@ -1810,10 +2047,11 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
     def _batches(self, num_steps: int, check_step: Callable[[], None] | None = None):
         """Up to ``num_steps`` of the data loader's batches.
 
-        Where the forwards run collectives of their own, FSDP2's gathers, a rank whose loader runs out
-        first would leave the others in them: there, the ranks step together (``_lockstep_batches``),
-        each step after ``check_step``. Elsewhere they step on their own, without it: raised on one
-        rank alone, it would leave the others in the caller's next collective.
+        Where the forwards run collectives of their own, the experts' all-to-alls under expert
+        parallelism or FSDP2's gathers, a rank whose loader runs out first would leave the others in
+        them: there, the ranks step together (``_lockstep_batches``), each step after
+        ``check_step``. Elsewhere they step on their own, without it: raised on one rank alone, it
+        would leave the others in the caller's next collective.
         """
         data_loader = self.config["data_loader"]
         if self._forwards_synchronize:
@@ -1988,7 +2226,11 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         self.disabled_layers = self.config["disabled_layers"]
         self.cost_denominator = getattr(self, "cost_denominator", None)
         self.checkpoint_rank = rank()
-        self._forwards_synchronize = is_distributed_run() and is_fsdp2_model(self.model)
+        distribution = recorded_distribution_plan(self.model)
+        self._forwards_synchronize = is_distributed_run() and (
+            (distribution is not None and distribution.is_expert_parallel)
+            or is_fsdp2_model(self.model)
+        )
         self.checkpoint_world_size = world_size
         self.distribution_plan = plan
         # Rank and plan say whose shard a file holds, not which run wrote it: a resume keeps the ID
@@ -2055,6 +2297,11 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                 quant_recipe_hparams
             )
             module_names = {id(module): name for name, module in self.model.named_modules()}
+            for refuse in (
+                _refuse_static_bias_on_several_ranks,
+                _refuse_token_shaped_expert_scales,
+            ):
+                refuse(self.model, quant_recipe_hparams, module_names, fixed_recipe)
             parallel_layout = _parallel_layout(
                 quant_recipe_hparams, module_names, _fsdp2_sharded_alone(self.model)
             )
@@ -2101,10 +2348,17 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                 None,
                 parallel_layout,
             ):
+                if [e[:2] for e in restored_parallel_layout] != [e[:2] for e in parallel_layout]:
+                    raise ValueError(
+                        "The AutoQuantize checkpoint was written for other parallel groups than "
+                        "this rank's. Resume with the same tensor-, expert- and data-parallel "
+                        "groups, or use a new checkpoint path."
+                    )
                 raise ValueError(
-                    "The AutoQuantize checkpoint was written for other parallel groups or weight "
-                    "shards than this rank's. Resume with the same tensor-, expert- and "
-                    "data-parallel groups and weight placements, or use a new checkpoint path."
+                    "The AutoQuantize checkpoint records other weight shards than this rank's, or "
+                    "no layout of a DTensor weight's shards, as one written under a transformers "
+                    "release that loads the weights as plain shards does. Use a new checkpoint "
+                    "path, or re-solve its scores with get_auto_quantize_config()."
                 )
         if is_distributed_run():
             # A file that records no run (written before it was recorded) proves its calibration one
@@ -2284,15 +2538,6 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         effective_bits = (total_cost / total_weight_size) * 16
         print_rank_0(f"{prefix} effective bits: {effective_bits:.2f}")
         return effective_bits
-
-    @staticmethod
-    def _get_total_weight_size(modules):
-        return sum(
-            sum(weight.numel() for weight in _get_module_weights(module))
-            if _AutoQuantizeBaseSearcher._is_auto_quantize_module(module)
-            else 0
-            for module in modules
-        )
 
     @staticmethod
     def _get_total_weight_size_from_candidate_stats(candidate_stats):

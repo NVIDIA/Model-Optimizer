@@ -23,6 +23,7 @@ import pytest
 import torch
 from _test_utils.examples.megatron_example_runner import _load_example_module
 from _test_utils.torch.distributed.utils import spawn_multiprocess_job
+from _test_utils.torch.transformers_models import create_tiny_qwen3_5_moe_vl_dir
 
 import modelopt.torch.quantization as mtq
 
@@ -99,6 +100,44 @@ def test_a_bridge_that_post_processes_exported_weights_falls_back_to_modelopt():
     bridge._model_bridge = _PostProcessing()
     with patch.object(export, "unexportable_weight", return_value=None):
         assert not export.use_bridge_export(bridge, [torch.nn.Linear(4, 4)], _args())
+
+
+def _hybrid_qwen3_5(source, export_dir, rank, size):
+    # Imported in the worker, so the pytest process never loads Megatron-Core or Megatron-Bridge.
+    import megatron.bridge.models.conversion.modelopt_utils as modelopt_utils
+    from _test_utils.torch.megatron.models import get_mcore_hybrid_model
+
+    from modelopt.torch.export import export_mcore_gpt_to_hf
+
+    model = get_mcore_hybrid_model(initialize_megatron=True, num_layers=2, skip_moe=True)
+    with pytest.raises(NotImplementedError, match="save_hf_pretrained_modelopt"):
+        export_mcore_gpt_to_hf(model, source, export_dir=str(export_dir))
+    assert not export_dir.exists()
+
+    bridge = _Bridge()
+    bridge.hf_pretrained = SimpleNamespace(
+        config=SimpleNamespace(architectures=["Qwen3_5MoeForConditionalGeneration"])
+    )
+    forced = {"modelopt_megatron_exporter": True}
+    for overrides, refusal in [
+        (forced, "drop --modelopt_megatron_exporter"),
+        ({**forced, "export_extra_modules": True}, r"Neither .*\(--export_extra_modules\)"),
+    ]:
+        # Raised before the --tp_size 1 error, which a rerun at TP=1 would only get past to this.
+        # Megatron-Bridge's own preflight passes.
+        with (
+            patch.object(modelopt_utils, "check_exportable_quantizers"),
+            pytest.raises(NotImplementedError, match=refusal),
+        ):
+            _export_script().use_bridge_export(bridge, [model], _args(tp_size=2, **overrides))
+
+
+def test_a_hybrid_model_without_hybrid_rules_is_refused(tmp_path):
+    """Megatron-Bridge 0.8 builds Qwen3.5 as a hybrid model, which only Megatron-Bridge exports."""
+    source = create_tiny_qwen3_5_moe_vl_dir(tmp_path)
+    spawn_multiprocess_job(
+        1, partial(_hybrid_qwen3_5, str(source), tmp_path / "export"), backend="nccl"
+    )
 
 
 class _Vlm(torch.nn.Module):
