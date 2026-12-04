@@ -3,7 +3,7 @@
 DeepSeek-V4-Flash at 2 Bits per Routed Expert Weight: IQ2_XXS PTQ Recipes and QAD
 #################################################################################
 
-:Author: Hung-Yueh Chiang
+:Author: Model Optimizer Team
 :Date: December 3, 2026
 :Tags: quantization, ggml, iq2, gptq, qad, megatron-bridge
 
@@ -273,15 +273,11 @@ checkpoint; do not recreate the student from its PTQ export.
 4. Export for deployment
 ========================
 
-We exported the step-500 native QAD checkpoint to packed IQ2_XXS HF weights on
-two nodes with four GPUs each, using TP1, PP1, CP1, EP8, and ETP1. Fresh processes
-verified all **33,024 packed expert tensors** and their BF16-decoded values against
-the evaluated step-500 export; all **1,199 retained tensors** matched in bytes
-and dtype. The export contains 43 main-model layers and no MTP/DSpark blocks.
+We verified the step-500 packed IQ2_XXS HF export against the evaluated checkpoint,
+excluding MTP/DSpark blocks.
 
-Restore the GPTQ parent's quantization state, load the trained step-500 weights,
-and export to a new directory. With DSV4 packed-export support installed, the
-CLI interface is:
+With DSV4 packed-export support installed, restore the GPTQ parent's quantization
+state and export the step-500 weights to a new directory:
 
 .. code-block:: bash
 
@@ -294,16 +290,10 @@ CLI interface is:
      --exclude_mtp \
      --export_unified_hf_path "$OUTPUT_ROOT/qad-step500-packed-iq2"
 
-The full-size validation used a checkpoint-compatible DSV4 model builder with
-ModelOpt's checkpoint loader and packed exporter APIs. The CLI example shows
-the same restore/export sequence; its complete model-building entry point was
-not GPU-tested in that validation.
-
-``--quantizer_parent_path`` restores the original GPTQ quantization state before
-loading the trained step-500 weights. Export refreshes the IQ2 codes from those
-trained weights using the preserved scales and importance. It keeps non-expert
-tensor dtypes, including FP32 hyper-connections and integer routing tables.
-``--exclude_mtp`` exports the main model without auxiliary MTP/DSpark blocks.
+* ``--quantizer_parent_path`` restores GPTQ state before loading trained weights.
+  Export refreshes IQ2 codes using fixed super-block scales and importance,
+  preserving non-expert dtypes.
+* ``--exclude_mtp`` omits MTP/DSpark blocks.
 
 The HF config includes per-layer ModelOpt IQ2 descriptors for a compatible
 vLLM/b12x runtime. **DGX Spark serving, accuracy, and performance have not been
@@ -328,10 +318,8 @@ weights and preserves non-expert tensor dtypes:
      --export_unified_hf_path "$OUTPUT_ROOT/qad-step500-fakequant"
 
 A fake-quantized HF export carries quantized weight values in floating-point
-tensors; it is separate from a packed IQ2 serving artifact. The measured starting
-export had zero QAD updates and excluded auxiliary MTP/DSpark blocks. Follow the
-`fake-quantized evaluation instructions`_ for serving, and compare per-benchmark
-accuracy and output lengths as well as their means.
+tensors for evaluation. Follow the `fake-quantized evaluation instructions`_ for
+serving.
 
 Evaluation settings: FP8 KV cache, temperature 1.0, and top-p 1.0. Repeats:
 eight for GPQA/SciCode, sixteen for AA-LCR, one for HLE, and ten for
