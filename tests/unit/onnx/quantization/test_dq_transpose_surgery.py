@@ -24,7 +24,11 @@ import onnxruntime as ort
 import pytest
 from onnx import TensorProto, helper, numpy_helper
 
-from modelopt.onnx.graph_surgery.dq_transpose import transpose_dequantize_linear_weights
+from modelopt.onnx.graph_surgery.dq_transpose import (
+    _pack_int4,
+    _unpack_int4,
+    transpose_dequantize_linear_weights,
+)
 
 IN_FEATURES = 16
 OUT_FEATURES = 32
@@ -280,6 +284,115 @@ def test_default_axis_is_corrected(tmp_path):
     assert axis_attrs == [0], f"expected a single axis=0 attribute, got {axis_attrs}"
 
     feeds = {"input": np.random.RandomState(999).randn(BATCH, SEQ, IN_FEATURES).astype(np.float32)}
+    np.testing.assert_allclose(
+        _run_unoptimized(modified, feeds)[0],
+        _run_unoptimized(original, feeds)[0],
+        atol=1e-5,
+        rtol=1e-5,
+    )
+
+
+@pytest.mark.parametrize(
+    ("signed", "values"),
+    [
+        (True, np.array([[-8, -1, 0], [1, 7, -5], [3, -4, 2]], dtype=np.int8)),
+        (False, np.array([[0, 1, 7], [8, 12, 15], [3, 9, 5]], dtype=np.int8)),
+    ],
+)
+def test_pack_unpack_int4_roundtrip_odd_elements(signed, values):
+    packed = _pack_int4(values, signed=signed)
+    assert len(packed) == (values.size + 1) // 2
+    np.testing.assert_array_equal(_unpack_int4(packed, values.shape, signed=signed), values)
+
+
+def _make_int4_tensor(name: str, values: np.ndarray, data_type: int) -> onnx.TensorProto:
+    tensor = onnx.TensorProto()
+    tensor.name = name
+    tensor.data_type = data_type
+    tensor.dims.extend(values.shape)
+    tensor.raw_data = _pack_int4(values, signed=(data_type == TensorProto.INT4))
+    return tensor
+
+
+@pytest.mark.parametrize("data_type", [TensorProto.INT4, TensorProto.UINT4])
+@pytest.mark.parametrize("use_external_data", [False, True])
+def test_transpose_int4_blocked_dq_with_2d_scale_and_zp(tmp_path, data_type, use_external_data):
+    """INT4/UINT4 blocked DQ weights, 2D scales, and 2D zero points transpose with ORT parity."""
+    rng = np.random.RandomState(7)
+    # 64x64 INT4 weight = 2048 bytes (>1024 byte external-data threshold).
+    in_features, out_features, block_size = 64, 64, 16
+    low, high = (-8, 8) if data_type == TensorProto.INT4 else (0, 16)
+
+    w_vals = rng.randint(low, high, size=(in_features, out_features)).astype(np.int8)
+    s_vals = (rng.rand(in_features // block_size, out_features).astype(np.float32) * 0.05) + 0.01
+    zp_vals = rng.randint(low, high, size=(in_features // block_size, out_features)).astype(np.int8)
+    # Include a 1D non-MatMul DQ node to verify non-2D / non-MatMul DQ nodes are left untouched.
+    bias_q = rng.randint(-10, 10, size=(out_features,)).astype(np.int8)
+    bias_s = np.array(0.02, dtype=np.float32)
+    bias_zp = np.array(0, dtype=np.int8)
+
+    nodes = [
+        helper.make_node(
+            "DequantizeLinear",
+            ["w_q4", "w_scale", "w_zp"],
+            ["w_dq"],
+            name="dq_w4",
+            axis=0,
+            block_size=block_size,
+        ),
+        helper.make_node("Gemm", ["input", "w_dq"], ["gemm_out"], name="gemm_0"),
+        helper.make_node(
+            "DequantizeLinear",
+            ["bias_q", "bias_s", "bias_zp"],
+            ["bias_dq"],
+            name="dq_bias_1d",
+        ),
+        helper.make_node("Add", ["gemm_out", "bias_dq"], ["output"], name="add_bias"),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "int4_blocked_gemm",
+        [helper.make_tensor_value_info("input", TensorProto.FLOAT, [BATCH, in_features])],
+        [helper.make_tensor_value_info("output", TensorProto.FLOAT, [BATCH, out_features])],
+        initializer=[
+            _make_int4_tensor("w_q4", w_vals, data_type),
+            numpy_helper.from_array(s_vals, name="w_scale"),
+            _make_int4_tensor("w_zp", zp_vals, data_type),
+            numpy_helper.from_array(bias_q, name="bias_q"),
+            numpy_helper.from_array(bias_s, name="bias_s"),
+            numpy_helper.from_array(bias_zp, name="bias_zp"),
+        ],
+    )
+    original = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 21)])
+    original.ir_version = 10
+    onnx.checker.check_model(original)
+
+    orig_path = str(tmp_path / "int4_orig.onnx")
+    out_path = str(tmp_path / "out" / "int4_transposed.onnx")
+    onnx.save(original, orig_path)
+
+    transpose_dequantize_linear_weights(
+        model_path=orig_path,
+        output_path=out_path,
+        use_external_data=use_external_data,
+        verbose=False,
+    )
+    if use_external_data:
+        assert os.path.isfile(out_path + "_data")
+
+    modified = onnx.load(out_path, load_external_data=True)
+
+    inits = {i.name: i for i in modified.graph.initializer}
+    assert list(inits["w_q4_transposed"].dims) == [out_features, in_features]
+    assert list(inits["w_scale_transposed"].dims) == [out_features, in_features // block_size]
+    assert list(inits["w_zp_transposed"].dims) == [out_features, in_features // block_size]
+    assert "bias_q" in inits and "bias_q_transposed" not in inits
+
+    dq_w4 = next(n for n in modified.graph.node if n.name == "dq_w4")
+    assert next(a.i for a in dq_w4.attribute if a.name == "axis") == 1
+    assert len([n for n in modified.graph.node if n.op_type == "Transpose"]) == 1
+
+    feeds = {"input": rng.randn(BATCH, in_features).astype(np.float32)}
     np.testing.assert_allclose(
         _run_unoptimized(modified, feeds)[0],
         _run_unoptimized(original, feeds)[0],
