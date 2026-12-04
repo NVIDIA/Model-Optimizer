@@ -912,13 +912,34 @@ def test_helper_rejects_uncalibrated_quantizer_before_capture(fail_dynamo_captur
         get_onnx_bytes_and_metadata(model, inputs, dynamo_export=True)
 
 
-def test_helper_rejects_unsupported_mixed_formats_before_capture(fail_dynamo_capture):
-    inputs = (torch.randn(2, 128),)
-    model = nn.Sequential(
-        _quantize(nn.Linear(128, 128).eval(), inputs, mtq.FP8_DEFAULT_CFG),
-        _quantize(nn.Linear(128, 128).eval(), inputs, mtq.INT4_AWQ_CFG),
-    )
-    with pytest.raises(NotImplementedError, match="mixed AutoQuant only for FP8 with NVFP4"):
+@pytest.mark.parametrize("case", ["fp8_int4", "int8_conv_fp8", "int8_fp8_conv"])
+def test_helper_rejects_unsupported_mixed_formats_before_capture(case, fail_dynamo_capture):
+    if case == "fp8_int4":
+        inputs = (torch.randn(2, 128),)
+        model = nn.Sequential(
+            _quantize(nn.Linear(128, 128).eval(), inputs, mtq.FP8_DEFAULT_CFG),
+            _quantize(nn.Linear(128, 128).eval(), inputs, mtq.INT4_AWQ_CFG),
+        )
+        message = "mixed AutoQuant only for FP8 with NVFP4"
+    else:
+        # An otherwise INT8 model with an FP8 Linear, or with a second Conv in FP8.
+        mixed_conv = case == "int8_fp8_conv"
+        fp8_layer = "1" if mixed_conv else "linear"
+        config = copy.deepcopy(mtq.INT8_DEFAULT_CFG)
+        config["quant_cfg"].extend(
+            {
+                "quantizer_name": f"{fp8_layer}.{name}_quantizer",
+                "cfg": {"num_bits": (4, 3), "axis": None},
+            }
+            for name in ("weight", "input")
+        )
+        module = (
+            nn.Sequential(nn.Conv2d(3, 4, 1), nn.Conv2d(4, 4, 1)) if mixed_conv else _ConvLinear()
+        )
+        inputs = (torch.randn(2, 3, 32, 32),)
+        model = _quantize(module.eval(), inputs, config)
+        message = "one Conv format per model"
+    with pytest.raises(NotImplementedError, match=message):
         get_onnx_bytes_and_metadata(model, inputs, dynamo_export=True)
 
 

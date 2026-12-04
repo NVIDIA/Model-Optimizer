@@ -190,6 +190,7 @@ def _check_nvfp4_weight_amax(quantizer, name: str, weight: torch.Tensor) -> None
 def _validate_dynamo_quantization(model: nn.Module):
     """Validate the helper-owned Dynamo contract and observe block-quantized ranks."""
     formats = set()
+    conv_formats = set()
     block_quantizers = {}
     quantized_weights = {}
     slot_quantizers = set()
@@ -249,8 +250,7 @@ def _validate_dynamo_quantization(model: nn.Module):
                         "ONNX export cannot match. Calibrate it with data that reaches this layer "
                         "or disable it."
                     )
-        if not is_conv:
-            formats.add(module_format)
+        (conv_formats if is_conv else formats).add(module_format)
         for suffix, quantizer, quant_format in (
             ("input_quantizer", input_quantizer, input_format),
             ("weight_quantizer", weight_quantizer, weight_format),
@@ -280,6 +280,13 @@ def _validate_dynamo_quantization(model: nn.Module):
     if len(formats) > 1 and formats != {"fp8", "nvfp4"}:
         raise NotImplementedError(
             "Dynamo ONNX export supports mixed AutoQuant only for FP8 with NVFP4."
+        )
+    # TensorRT quantizes Conv only in FP8 or INT8, so each format pairs with one Conv format.
+    expected_conv_format = "int8" if formats & {"int8", "int4"} else "fp8"
+    if len(conv_formats) > 1 or (formats and conv_formats - {expected_conv_format}):
+        raise NotImplementedError(
+            "Dynamo ONNX export supports one Conv format per model: FP8 with FP8, NVFP4 and MXFP8 "
+            "layers, and INT8 with INT8 and INT4 layers."
         )
 
     hooks = []
