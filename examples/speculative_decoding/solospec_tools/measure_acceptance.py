@@ -13,9 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Acceptance length of a SoloSpec adapter, by SoloSpec decoding of chat prompts in PyTorch.
+"""Acceptance length of a SoloSpec adapter or a DFlash-family drafter, by decoding chats in PyTorch.
 
-The base model and the adapter load as the SoloSpec recipe trained them, so the drafter routes and
+SoloSpec: the base model and the adapter load as the recipe trained them, so the drafter routes and
 quantizes as in training. Each chat is rendered by the chat template with the generation prompt,
 then decoded by draft-verify steps (``solospec_generate``) until a stop token of the generation
 config or ``--max_new_tokens``. One record per chat goes to ``<output_dir>/shard_<rank>.jsonl``:
@@ -32,6 +32,12 @@ chains. Trees verify by sample-and-match, each chat with its own noise seed (``-
 line number), so a chat's completion does not depend on the trees. ``--record_topk 64`` also
 records every step for head training in ``<output_dir>/steps_<rank>``; the first shard saves the
 model's input embeddings, which the head reads, to ``<output_dir>/input_embeddings.pt``.
+
+A DFlash-family recipe (DFlash, DFlash2 or LiLiCorr) decodes by trees only, grown from the
+drafter's backbone rows (``DFlashTreeBackend``): ``--adapter`` is then the exported drafter, loaded
+as ``dflash_init_checkpoint``, and a recipe whose block size, mask token or target layers differ
+from its config.json is refused. ``--tree_nodes <block size> --tree_stock_candidates 1`` drafts
+top-1 chains: at temperature 0, greedy chain decoding, except that MASK is never proposed.
 
 The prompt file is JSONL with ``messages`` in OpenAI format (a trailing empty assistant turn is
 dropped), or a corpus record's templated ``prompt_ids``, and an optional ``source_id``. Run one
@@ -55,8 +61,9 @@ from transformers import AutoTokenizer
 
 import modelopt.torch.speculative as mtsp
 from modelopt.recipe import load_recipe
-from modelopt.recipe.config import ModelOptSoloSpecRecipe
+from modelopt.recipe.config import ModelOptDFlashRecipe, ModelOptSoloSpecRecipe
 from modelopt.torch.speculative.config import TreeHeadConfig
+from modelopt.torch.speculative.plugins.dflash_tree import DFlashTreeBackend
 from modelopt.torch.speculative.plugins.solospec_decode import solospec_generate
 from modelopt.torch.speculative.plugins.solospec_tree import SoloSpecTreeBackend
 from modelopt.torch.speculative.tree_decoding import TreeStepRecorder, tree_generate
@@ -110,8 +117,31 @@ def _resolve_tree_flags(args, tree: TreeHeadConfig | None):
             setattr(args, flag, value)
 
 
+def _check_drafter_config(model, drafter):
+    """Refuse a recipe that differs from the exported ``drafter`` in what its weights do not fix."""
+    path = Path(drafter)
+    config = json.loads(((path if path.is_dir() else path.parent) / "config.json").read_text())
+    draft = config.get("dflash_config", {})
+    saved = {
+        "block_size": config.get("block_size", draft.get("block_size")),
+        "mask_token_id": draft.get("mask_token_id"),
+        "target_layer_ids": draft.get("target_layer_ids"),
+    }
+    loaded = {
+        "block_size": model.dflash_block_size,
+        "mask_token_id": model.mask_token_id,
+        "target_layer_ids": list(model.target_layer_ids),
+    }
+    if saved != loaded:
+        raise ValueError(
+            f"The recipe gives the drafter {loaded}, its config.json {saved}: set dflash_block_size, "
+            "dflash_mask_token_id and dflash_architecture_config.target_layer_ids to the drafter's."
+        )
+
+
 def _load(args, recipe):
-    """The tokenizer and the SoloSpec model of the recipe, with the adapter, on this process's GPU."""
+    """The tokenizer, the recipe's model, converted with the adapter or the exported drafter, on
+    this process's GPU, and the tree backend class that decodes it."""
     path = args.model or recipe.model.model_name_or_path
     if not path:
         raise ValueError(
@@ -128,12 +158,25 @@ def _load(args, recipe):
         config_overrides=recipe.model.config_overrides,
         causal_lm=True,
     )
+    if isinstance(recipe, ModelOptDFlashRecipe):
+        config = recipe.dflash.model_dump()
+        config.update(dflash_offline=False, dflash_init_checkpoint=args.adapter)
+        if config["dflash_mask_token_id"] is None:
+            config["dflash_mask_token_id"] = getattr(tokenizer, "mask_token_id", None)
+        if config["dflash_mask_token_id"] is None:
+            raise ValueError(
+                "dflash.dflash_mask_token_id is required: set it in the recipe or use a tokenizer "
+                "that defines mask_token_id."
+            )
+        mtsp.convert(model, [("dflash", config)])
+        _check_drafter_config(model, args.adapter)
+        return tokenizer, model.eval(), DFlashTreeBackend
     config = recipe.solospec.model_dump()
     config["solospec_init_adapter"] = args.adapter
     if config["solospec_mask_token_id"] is None:
         config["solospec_mask_token_id"] = tokenizer.mask_token_id
     mtsp.convert(model, [("solospec", config)])
-    return tokenizer, model.eval()
+    return tokenizer, model.eval(), SoloSpecTreeBackend
 
 
 def main(argv=None):
@@ -141,8 +184,10 @@ def main(argv=None):
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--summarize", metavar="DIR", help="Print the AL of DIR's shards and exit.")
-    parser.add_argument("--recipe", help="The SoloSpec recipe the adapter was trained with.")
-    parser.add_argument("--adapter", help="Adapter directory, as training writes it.")
+    parser.add_argument("--recipe", help="The recipe the adapter or drafter was trained with.")
+    parser.add_argument(
+        "--adapter", help="SoloSpec adapter directory, as training writes it, or exported drafter."
+    )
     parser.add_argument("--model", help="Base model, if not the recipe's.")
     parser.add_argument("--prompts", help="JSONL file of chats.")
     parser.add_argument("--output_dir", help="Directory of the record shards.")
@@ -178,24 +223,28 @@ def main(argv=None):
         parser.error("--rank must be at least 0 and below --world_size")
 
     recipe = load_recipe(args.recipe, overrides=overrides)
-    if not isinstance(recipe, ModelOptSoloSpecRecipe):
-        raise ValueError(f"{args.recipe} is a {type(recipe).__name__}, not a SoloSpec recipe.")
+    if not isinstance(recipe, (ModelOptSoloSpecRecipe, ModelOptDFlashRecipe)):
+        raise ValueError(
+            f"{args.recipe} is a {type(recipe).__name__}, not a SoloSpec or DFlash recipe."
+        )
     _resolve_tree_flags(args, recipe.tree_head)
     if not args.tree_nodes and (args.tree_head or args.record_topk):
         parser.error(
             "--tree_head and --record_topk need trees (--tree_nodes or the recipe's tree_head)"
         )
+    if isinstance(recipe, ModelOptDFlashRecipe) and not args.tree_nodes:
+        parser.error("a DFlash recipe needs trees (--tree_nodes or the recipe's tree_head)")
 
-    tokenizer, model = _load(args, recipe)
+    tokenizer, model, backend_class = _load(args, recipe)
     device = model.get_input_embeddings().weight.device
     stops = model.generation_config.eos_token_id
     stops = tuple(stops if isinstance(stops, list) else [] if stops is None else [stops])
     shard = Path(args.output_dir) / f"shard_{args.rank:05d}.jsonl"
     shard.parent.mkdir(parents=True, exist_ok=True)
     head = TreeHead.load(args.tree_head, device) if args.tree_head else None
-    backend = SoloSpecTreeBackend(model)
+    backend = backend_class(model) if args.tree_nodes else None
     recorder = None
-    if args.record_topk:
+    if backend and args.record_topk:
         settings = {k: v for k, v in vars(args).items() if k not in ("rank", "summarize")}
         recorder = TreeStepRecorder(
             shard.parent / f"steps_{args.rank:05d}",
@@ -214,7 +263,7 @@ def main(argv=None):
                     return_dict=True,
                 )["input_ids"]
             sampling = {"temperature": args.temperature, "top_k": args.top_k, "top_p": args.top_p}
-            if args.tree_nodes:
+            if backend:
                 out = tree_generate(
                     backend,
                     torch.tensor(ids, device=device),
