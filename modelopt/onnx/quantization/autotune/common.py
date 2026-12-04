@@ -817,6 +817,11 @@ class Config:
       output, as the concat_elimination quantization pass does; set it False when the final
       quantization does not apply that pass (not in its passes, or per-node calibration)
       (default: True).
+    - final_nodes_to_quantize: Node names the final quantization is given as nodes_to_quantize;
+      they replace the nodes a candidate's placement implies when deciding which tensors share
+      a Concat scale (default: None, the placement's nodes).
+    - final_nodes_to_exclude: Node names the final quantization excludes; the Concat scale
+      sharing leaves them out, as the quantizer does (default: None).
     - default_q_zero_point: Zero-point for Q/DQ; 0 for int8, 128 for uint8 (default: 0).
     - default_quant_type: Quantization type; "int8" (default) or "fp8".
     - default_dq_dtype: Dtype for DequantizeLinear output; "float32" (default) or "float16".
@@ -859,3 +864,5 @@ class Config:
     # Candidate scale assignment (after the existing fields to keep positional order)
     use_varied_activation_scales: bool = True
     concat_elimination: bool = True
+    final_nodes_to_quantize: list[str] | None = None
+    final_nodes_to_exclude: list[str] | None = None

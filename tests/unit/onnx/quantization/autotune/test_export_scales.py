@@ -410,14 +410,21 @@ def _candidate_and_calibrated_scales(
     calibration_method,
     tmp_path,
     monkeypatch,
+    nodes_to_quantize=None,
+    nodes_to_exclude=None,
     calibrate_per_node=False,
 ):
     """Activation scales of the candidate and of the model calibrated for the same ``points``.
 
     The quantizer gets what get_ort_quantization_config derives, as ``quantize(autotune=...)``
-    passes it; the candidate gets the Config ``quantize()`` gives Autotune.
+    passes it, with the caller's ``nodes_to_quantize`` and ``nodes_to_exclude``; the candidate
+    gets the Config ``quantize()`` gives Autotune for them.
     """
-    config = Config(concat_elimination=not calibrate_per_node)
+    config = Config(
+        concat_elimination=not calibrate_per_node,
+        final_nodes_to_quantize=nodes_to_quantize,
+        final_nodes_to_exclude=nodes_to_exclude,
+    )
     candidate = _activation_scales(export_qdq_onnx(model, points, config))
     autotuner = QDQAutotuner(model)
     autotuner.initialize(Config())
@@ -434,8 +441,8 @@ def _candidate_and_calibrated_scales(
         calibration_data_reader=CalibrationDataProvider(path, calibration_data),
         calibration_eps=["cpu"],
         op_types_to_quantize=op_types,
-        nodes_to_quantize=nodes,
-        nodes_to_exclude=[],
+        nodes_to_quantize=nodes_to_quantize or nodes,
+        nodes_to_exclude=list(nodes_to_exclude or []),
         high_precision_dtype="fp32",
         calibrate_per_node=calibrate_per_node,
         autotune=True,
@@ -459,6 +466,39 @@ def test_candidate_scale_sharing_matches_the_calibrated_model(
     assert set(calibrated) == {"x", "y"}
     assert (calibrated["x"] == calibrated["y"]) is shared_input
     assert (candidate["x"] == candidate["y"]) is shared_input
+
+
+@pytest.mark.parametrize("calibration_method", ["max", "entropy"])
+@pytest.mark.parametrize(
+    ("nodes_to_quantize", "nodes_to_exclude"),
+    [
+        (None, ["concat1", "concat2"]),
+        (["add1"], None),
+        (["add1", "concat1", "concat2"], ["concat1", "concat2"]),
+    ],
+    ids=["both_concats_excluded", "only_add_given", "concats_given_and_excluded"],
+)
+def test_candidate_scale_sharing_follows_the_final_node_selection(
+    tmp_path, monkeypatch, calibration_method, nodes_to_quantize, nodes_to_exclude
+):
+    """Q/DQ on the two Add inputs, but neither Concat is quantized in the end.
+
+    No quantized node reads b then, so x and y keep separate scales although the Concats share b.
+    """
+    model = _concat_add_model(shared_input=True)
+    points = _points(model, [("add1", 0, "x"), ("add1", 1, "y")])
+    candidate, calibrated = _candidate_and_calibrated_scales(
+        model,
+        points,
+        calibration_method,
+        tmp_path,
+        monkeypatch,
+        nodes_to_quantize=nodes_to_quantize,
+        nodes_to_exclude=nodes_to_exclude,
+    )
+    assert set(calibrated) == {"x", "y"}
+    assert calibrated["x"] != calibrated["y"]
+    assert candidate["x"] != candidate["y"]
 
 
 def _restore_ort_calibration_after_test(monkeypatch):

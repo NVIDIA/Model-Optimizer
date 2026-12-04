@@ -174,6 +174,11 @@ def _region_matches_filter(region, graph, filter_patterns: list[str]) -> bool:
     return False
 
 
+def _sorted_names(names: list[str] | None) -> list[str] | None:
+    """Node names in a canonical order for the state file, or None when there are none."""
+    return sorted(set(names)) if names else None
+
+
 def region_pattern_autotuning_workflow(
     model_or_path: str | onnx.ModelProto,
     output_dir: Path | None = None,
@@ -187,6 +192,8 @@ def region_pattern_autotuning_workflow(
     verbose: bool = False,
     model_transform: Callable[[onnx.ModelProto], onnx.ModelProto] | None = None,
     concat_elimination: bool = True,
+    final_nodes_to_quantize: list[str] | None = None,
+    final_nodes_to_exclude: list[str] | None = None,
 ) -> QDQAutotuner:
     """Run automated Q/DQ (Quantization/Dequantization) optimization on an ONNX model.
 
@@ -235,6 +242,11 @@ def region_pattern_autotuning_workflow(
         concat_elimination: Whether the final quantization applies the concat_elimination pass
             (per-node calibration does not), so candidates share Concat scales the same way
             (default: True).
+        final_nodes_to_quantize: Node names the final quantization is given as
+            nodes_to_quantize, if any; candidates share Concat scales over them instead of the
+            nodes their placement implies.
+        final_nodes_to_exclude: Node names the final quantization excludes (patterns already
+            expanded); candidates treat them as unquantized, as the final quantization does.
 
     Returns:
         QDQAutotuner instance after autotuning
@@ -279,6 +291,8 @@ def region_pattern_autotuning_workflow(
         default_dq_dtype=default_dq_dtype,
         verbose=verbose,
         concat_elimination=concat_elimination,
+        final_nodes_to_quantize=_sorted_names(final_nodes_to_quantize),
+        final_nodes_to_exclude=_sorted_names(final_nodes_to_exclude),
     )
 
     autotuner = QDQAutotuner(model)

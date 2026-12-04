@@ -225,6 +225,24 @@ def test_workflow_passes_concat_elimination_to_config(monkeypatch, tmp_path, con
     assert config.concat_elimination is concat_elimination
 
 
+def test_workflow_passes_the_final_node_selection_to_config(monkeypatch, tmp_path):
+    autotuner = Mock(regions=[], baseline_latency_ms=None)
+    autotuner.export_onnx.return_value = onnx.ModelProto().SerializeToString()
+    monkeypatch.setattr(workflows, "QDQAutotuner", lambda model: autotuner)
+    monkeypatch.setattr(workflows, "benchmark_onnx_model", lambda *args, **kwargs: 1.0)
+
+    workflows.region_pattern_autotuning_workflow(
+        onnx.ModelProto(),
+        output_dir=tmp_path,
+        final_nodes_to_quantize=[],
+        final_nodes_to_exclude=["b", "a", "b"],
+    )
+
+    config = autotuner.initialize.call_args.args[0]
+    assert config.final_nodes_to_quantize is None
+    assert config.final_nodes_to_exclude == ["a", "b"]
+
+
 @pytest.mark.parametrize("transformed", [False, True])
 def test_workflow_warns_only_when_resume_keeps_the_uniform_scale(
     monkeypatch, tmp_path, caplog, transformed

@@ -441,6 +441,8 @@ The ``Config`` class controls autotuner behavior:
        default_q_scale=0.1,                   # weight Q/DQ scale
        use_varied_activation_scales=True,     # False: default_q_scale on activations too
        concat_elimination=True,               # share Concat scales as the concat_elimination pass does
+       final_nodes_to_quantize=None,          # nodes_to_quantize of the final quantization, if any
+       final_nodes_to_exclude=None,           # nodes the final quantization excludes
        default_q_zero_point=0,
        top_percent_to_mutate=0.1,
        minimum_schemes_to_mutate=10,

@@ -267,6 +267,19 @@ def build_scale_group_map(
     return {name: representatives.get(name, name) for name in quantized_tensors}
 
 
+def _final_quantized_nodes(graph: gs.Graph, placement_nodes: set[int], config: Config) -> set[int]:
+    """Indices of the nodes the final quantization quantizes for a placement.
+
+    As INT8/FP8 ``quantize()`` select them: ``config.final_nodes_to_quantize`` replace the nodes
+    the placement implies, and ``config.final_nodes_to_exclude`` are removed from either.
+    """
+    if config.final_nodes_to_quantize:
+        wanted = set(config.final_nodes_to_quantize)
+        placement_nodes = {idx for idx, node in enumerate(graph.nodes) if node.name in wanted}
+    excluded = set(config.final_nodes_to_exclude or ())
+    return {idx for idx in placement_nodes if graph.nodes[idx].name not in excluded}
+
+
 def _to_grid(value: float, bfloat16: bool) -> int:
     """Return the 16-bit pattern of the float16 or bfloat16 value nearest to ``value``."""
     if bfloat16:
@@ -434,9 +447,14 @@ def insert_qdq_at_tensors(
             for ip in resolved_insertion_points
             if not isinstance(tensor_map.get(ip.tensor_name), gs.Constant)
         }
-        # The nodes get_ort_quantization_config would hand the quantizer for this placement.
-        quantized_nodes = get_quantized_node_indices(
-            graph, get_covered_inputs(graph, resolved_insertion_points, tensor_users_map)
+        # The nodes get_ort_quantization_config would hand the quantizer for this placement,
+        # after the selection the final quantization applies to them.
+        quantized_nodes = _final_quantized_nodes(
+            graph,
+            get_quantized_node_indices(
+                graph, get_covered_inputs(graph, resolved_insertion_points, tensor_users_map)
+            ),
+            config,
         )
         scale_group_map = build_scale_group_map(
             graph,

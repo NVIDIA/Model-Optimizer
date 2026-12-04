@@ -59,6 +59,7 @@ from modelopt.onnx.quantization.fp8 import quantize as quantize_fp8
 from modelopt.onnx.quantization.graph_rewrites import cast_custom_ops, remove_redundant_cast_nodes
 from modelopt.onnx.quantization.graph_selection import (
     find_nodes_from_mha_to_exclude,
+    find_nodes_to_exclude,
     get_input_shapes,
     validate_op_types_spelling,
 )
@@ -341,6 +342,9 @@ def _find_nodes_to_quantize_autotune(
     trtexec_args: str | None = None,
     remote_model_path: str | None = None,
     concat_elimination: bool = True,
+    nodes_to_quantize: list[str] | None = None,
+    nodes_to_exclude: list[str] | None = None,
+    op_types_to_exclude: list[str] | None = None,
 ) -> _AutotuneContext:
     """Extracts quantization information from Autotune to provide ORT quantization."""
     logger.info("Running Auto Q/DQ with TensorRT")
@@ -391,6 +395,11 @@ def _find_nodes_to_quantize_autotune(
 
     precision_map = {"fp16": "float16", "fp32": "float32", "bf16": "bfloat16"}
     try:
+        # What quantize_int8/quantize_fp8 quantize with autotune: these nodes_to_quantize if
+        # given, else Autotune's, minus the exclusions expanded as they expand them.
+        final_nodes_to_exclude = find_nodes_to_exclude(
+            gs.import_onnx(onnx_model), nodes_to_exclude or [], op_types_to_exclude or []
+        )
         autotuner = region_pattern_autotuning_workflow(
             onnx_model,
             output_dir=resolved_output_dir,
@@ -404,6 +413,8 @@ def _find_nodes_to_quantize_autotune(
             verbose=verbose,
             model_transform=model_transform,
             concat_elimination=concat_elimination,
+            final_nodes_to_quantize=nodes_to_quantize,
+            final_nodes_to_exclude=final_nodes_to_exclude,
         )
         return _AutotuneContext(
             ort_config=autotuner.get_ort_quantization_config(),
@@ -866,6 +877,9 @@ def quantize(
                 concat_elimination=bool(passes)
                 and "concat_elimination" in passes
                 and not calibrate_per_node,
+                nodes_to_quantize=nodes_to_quantize,
+                nodes_to_exclude=nodes_to_exclude,
+                op_types_to_exclude=op_types_to_exclude,
             )
             (
                 nodes_to_quantize_autotune,
