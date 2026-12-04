@@ -35,6 +35,7 @@ import modelopt.torch.quantization as mtq
 from modelopt.torch.export import distributed_writer, unified_export_hf
 from modelopt.torch.export.model_utils import (
     TiedWeightMap,
+    extract_and_prepare_language_model_from_vl,
     get_language_model_from_vl,
     is_multimodal_model,
 )
@@ -102,6 +103,16 @@ def test_language_model_extraction_rejects_competing_roots_when_strict():
 
     with pytest.raises(ValueError, match="multiple language-model roots"):
         get_language_model_from_vl(model, strict=True)
+
+
+def test_language_model_preparation_fails_closed_on_competing_roots():
+    full_model = torch.nn.Module()
+    full_model.model = torch.nn.Module()
+    full_model.model.language_model = torch.nn.Module()
+    full_model.language_model = torch.nn.Module()
+
+    with pytest.raises(ValueError, match="multiple language-model roots"):
+        extract_and_prepare_language_model_from_vl(full_model)
 
 
 @pytest.mark.parametrize(
