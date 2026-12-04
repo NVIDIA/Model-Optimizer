@@ -817,6 +817,7 @@ def _functional_child_worker(rank, size, route):
         block = torch.nn.Module()
         block.linear_attn = FunctionalParent()
         model.model.layers = torch.nn.ModuleList([block])
+        model.get_decoder = lambda: model.model
         parent = block.linear_attn
         reference = copy.deepcopy(parent)
         inputs = torch.randn(2, 4, 6)
@@ -1016,15 +1017,15 @@ def _unequal_documents_worker(rank, size, padding_failure=False):
         local = {key: value[rank : rank + 1] for key, value in batch.items()}
         if padding_failure == "head_setup":
 
-            def embeddings():
+            def decoder():
                 if rank == 1:
                     raise OSError("output-head setup failure")
+                return teacher
 
             with (
                 bounded_collectives(10),
-                # A real output head is needed for shared-embedding inspection.
-                patch.object(teacher, "get_output_embeddings", lambda: teacher.mlp, create=True),
-                patch.object(teacher, "get_input_embeddings", embeddings, create=True),
+                # Deciding whether the task head is observed resolves the text decoder.
+                patch.object(teacher, "get_decoder", decoder, create=True),
                 pytest.raises(ValueError, match="output-head setup failure") as refusal,
             ):
                 adapter.teacher_microbatch(teacher, units, local, lambda *_: None)
