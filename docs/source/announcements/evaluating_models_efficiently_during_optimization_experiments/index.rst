@@ -263,6 +263,11 @@ cost of a higher risk of a false positive. For final evaluation results, set the
 after the staged preliminary evaluation and before the final run. Use only responses from that
 run for the final test.
 
+For release evaluations, follow the minimum-run requirements in the
+`ModelOpt results-comparison skill
+<https://github.com/NVIDIA/Model-Optimizer/blob/main/skills/modelopt-compare-results/SKILL.md#comparability-checklist>`__,
+including at least eight valid SciCode runs per checkpoint.
+
 .. image:: images/scicode-cap-data-volume.svg
    :alt: SciCode cap-hit rate evidence excluding the 44 recovery-training subtasks: blue points increase coverage from ten to 294 subtasks with one repetition; green points add repetitions on all 294 subtasks, reaching 2,352 responses per model. The ten-subtask subset has no observed cap hits and no informative bootstrap interval. The lower panel shows permutation p-values.
    :width: 640px
