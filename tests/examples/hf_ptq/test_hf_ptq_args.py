@@ -116,6 +116,37 @@ def test_fsdp2_default_batch_size_is_limited_to_autoquant(
     assert args.batch_size == expected
 
 
+def test_hf_ptq_kv_autoquant_invokes_public_api(monkeypatch):
+    """The HF entry point runs the real public KV AutoQuant path on an offline Qwen fixture."""
+    hf_ptq = _import_hf_ptq(monkeypatch)
+    monkeypatch.setattr(
+        tensor_quant,
+        "dynamic_block_quantize_op",
+        lambda inputs, *_args, **_kwargs: torch.zeros_like(inputs),
+    )
+    model = get_tiny_qwen3(num_hidden_layers=1)
+    aq = load_recipe("general/auto_quantize/kv_fp8_nvfp4_cast_kl_div_at_5p4bits").auto_quantize
+    args = SimpleNamespace(
+        qformat="fp8",
+        calib_with_images=False,
+        inference_pipeline_parallel=1,
+        use_fsdp2=False,
+        kv_cache_qformat="none",
+        batch_size=1,
+        auto_quantize_checkpoint=None,
+        kv_auto_quantize_checkpoint=None,
+    )
+    data = [{"input_ids": torch.randint(0, model.config.vocab_size, (1, 8))}]
+
+    hf_ptq.auto_quantize(args, model, data, aq, full_model=model)
+
+    attention = model.model.layers[0].self_attn
+    assert attention.k_bmm_quantizer.num_bits == (2, 1)
+    assert attention.v_bmm_quantizer.num_bits == (2, 1)
+    assert attention.k_bmm_quantizer.amax == 448.0
+    assert attention.v_bmm_quantizer.amax == 448.0
+
+
 def test_hf_ptq_runs_weight_then_kv_autoquantize_stages(monkeypatch):
     hf_ptq = _import_hf_ptq(monkeypatch)
     weight_aq = AutoQuantizeConfig(
@@ -140,16 +171,10 @@ def test_hf_ptq_runs_weight_then_kv_autoquantize_stages(monkeypatch):
     )
     recipe = ModelOptAutoQuantizeRecipe(auto_quantize=weight_aq, kv_auto_quantize=kv_aq)
     calls = []
-    monkeypatch.setattr(
-        hf_ptq, "auto_quantize_from_config", lambda *_args, **kwargs: calls.append(kwargs)
-    )
+    monkeypatch.setattr(hf_ptq, "auto_quantize", lambda *_args, **kwargs: calls.append(kwargs))
 
     hf_ptq._run_auto_quantize_recipe(
         SimpleNamespace(
-            calib_with_images=False,
-            inference_pipeline_parallel=1,
-            kv_cache_qformat="none",
-            batch_size=1,
             auto_quantize_checkpoint="weight-search.pth",
             kv_auto_quantize_checkpoint="kv-search.pth",
         ),
@@ -290,11 +315,8 @@ def test_hf_ptq_refuses_finalize_and_shards_before_searching(monkeypatch, refusa
     )
     if refusal == "distributed":
         monkeypatch.setattr("modelopt.torch.utils.distributed.is_initialized", lambda: True)
-    monkeypatch.setattr(
-        hf_ptq, "auto_quantize_from_config", lambda *_args, **_kwargs: pytest.fail("searched")
-    )
+    monkeypatch.setattr(hf_ptq, "auto_quantize", lambda *_args, **_kwargs: pytest.fail("searched"))
     args = SimpleNamespace(
-        kv_cache_qformat="none",
         auto_quantize_checkpoint="search.pth",
         kv_auto_quantize_checkpoint=None,
         auto_quantize_format_shard=(0, 2),
@@ -393,7 +415,6 @@ def test_hf_ptq_runs_fixed_ptq_before_kv_autoquantize(monkeypatch):
         calib_with_images=False,
         inference_pipeline_parallel=1,
         use_fsdp2=False,
-        kv_cache_qformat="none",
         batch_size=1,
         auto_quantize_checkpoint=None,
         kv_auto_quantize_checkpoint=None,
@@ -442,7 +463,6 @@ def test_fixed_ptq_then_kv_rejects_explicit_kv_before_calibration(monkeypatch):
     kv_aq = load_recipe("general/auto_quantize/kv_fp8_nvfp4_cast_kl_div_at_5p4bits").auto_quantize
     recipe = ModelOptAutoQuantizeRecipe(quantize=fixed, auto_quantize=kv_aq)
     args = SimpleNamespace(
-        kv_cache_qformat="none",
         auto_quantize_checkpoint=None,
         kv_auto_quantize_checkpoint=None,
         local_checkpoint_path="dummy",
@@ -489,13 +509,13 @@ def test_weight_autoquant_then_kv_rejects_fixed_kv_before_weight_search(monkeypa
     )
     monkeypatch.setattr(
         hf_ptq,
-        "auto_quantize_from_config",
+        "auto_quantize",
         lambda *_args, **_kwargs: pytest.fail("weight AutoQuantize must not start"),
     )
 
     with pytest.raises(ValueError, match="fixed quantize stage explicitly enables K/V"):
         hf_ptq._run_auto_quantize_recipe(
-            SimpleNamespace(auto_quantize_checkpoint=None, kv_cache_qformat="none"),
+            SimpleNamespace(),
             recipe,
             torch.nn.Module(),
             torch.nn.Module(),
@@ -504,6 +524,34 @@ def test_weight_autoquant_then_kv_rejects_fixed_kv_before_weight_search(monkeypa
             [],
             False,
         )
+
+
+def test_composed_kv_autoquant_rejects_enabled_actual_kv_quantizers(monkeypatch):
+    hf_ptq = _import_hf_ptq(monkeypatch)
+    model = get_tiny_qwen3(num_hidden_layers=1)
+    hf_ptq.mtq.quantize(
+        model,
+        {
+            "quant_cfg": [
+                {
+                    "quantizer_name": "*[kv]_bmm_quantizer",
+                    "cfg": {"num_bits": (4, 3), "constant_amax": 1.0},
+                }
+            ],
+            "algorithm": None,
+        },
+    )
+    args = SimpleNamespace(
+        calib_with_images=False,
+        inference_pipeline_parallel=1,
+        use_fsdp2=False,
+        kv_cache_qformat="none",
+        batch_size=1,
+    )
+    aq = load_recipe("general/auto_quantize/kv_fp8_nvfp4_cast_kl_div_at_5p4bits").auto_quantize
+
+    with pytest.raises(ValueError, match="preceding quantization stage left K/V"):
+        hf_ptq.auto_quantize(args, model, [], aq, full_model=model)
 
 
 @pytest.mark.parametrize(
