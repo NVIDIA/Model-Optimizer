@@ -24,6 +24,7 @@ from torch.distributed.tensor import DTensor, Shard
 import modelopt.torch.export.quantized_weight_export as weight_export
 import modelopt.torch.quantization as mtq
 from modelopt.torch.export.convert_hf_config import convert_hf_quant_config_format
+from modelopt.torch.export.quant_format import GGML_FORMATS
 from modelopt.torch.export.quantized_weight_export import (
     build_hf_quantization_config,
     capture_kv_cache_export_state,
@@ -36,7 +37,10 @@ from modelopt.torch.export.quantized_weight_export import (
     select_quantized_weight_export_state,
     split_quantized_weight_export_state,
 )
+from modelopt.torch.export.unified_export_hf import _export_quantized_weight
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
+from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
+from modelopt.torch.quantization.ggml.common import pin_packed_weight
 from modelopt.torch.quantization.model_calib import (
     disable_pre_quant_scale_and_resmooth,
     max_calibrate,
@@ -695,9 +699,89 @@ def test_functional_format_builds_canonical_hf_config(
 
 
 def test_all_functional_formats_have_canonical_hf_config_coverage():
-    assert {case[0] for case in _FUNCTIONAL_FORMAT_CASES} == set(
+    # GGML formats are covered by test_functional_ggml_export_matches_hf_export.
+    assert {case[0] for case in _FUNCTIONAL_FORMAT_CASES} | GGML_FORMATS == set(
         weight_export._FUNCTIONAL_WEIGHT_EXPORT_FORMATS
     )
+
+
+def _ggml_linear(num_bits, weight):
+    module = nn.Linear(weight.shape[1], weight.shape[0], bias=False, dtype=weight.dtype)
+    module.weight.data.copy_(weight)
+    module.weight_quantizer = TensorQuantizer(
+        QuantizerAttributeConfig(
+            num_bits=num_bits,
+            block_sizes={-1: GGML_FORMAT_REGISTRY[num_bits].block_size},
+            backend="ggml",
+        )
+    )
+    module.input_quantizer = TensorQuantizer()
+    module.input_quantizer.disable()
+    return module
+
+
+@pytest.mark.parametrize("pinned", [False, True], ids=["plain", "gptq_pinned"])
+@pytest.mark.parametrize("num_bits", sorted(GGML_FORMATS))
+def test_functional_ggml_export_matches_hf_export(num_bits, pinned):
+    ggml_format = GGML_FORMAT_REGISTRY[num_bits]
+    torch.manual_seed(0)
+    module = _ggml_linear(num_bits, torch.randn(4, 512, dtype=torch.bfloat16))
+    if pinned:
+        # As GPTQ leaves it: codes searched for another weight, pinned with their importance.
+        packed, _ = ggml_format.quantize(module.weight.detach() * 0.5)
+        pin_packed_weight(module.weight_quantizer, num_bits, packed, torch.rand(512) + 0.5)
+    spec = get_quantized_weight_export_spec(module)
+
+    exported = export_quantized_weight_tensors(
+        module.weight, capture_quantized_weight_export_state(module), torch.bfloat16
+    )
+
+    _export_quantized_weight(module, torch.bfloat16)
+    assert list(exported) == ["weight"]
+    assert torch.equal(exported["weight"], module.weight)
+    assert spec == weight_export._QuantizedWeightExportSpec(num_bits, ggml_format.block_size, False)
+    config = build_hf_quantization_config({"model.layers.0.mlp.down_proj.weight": spec})
+    assert config["quant_algo"] == num_bits.upper()
+    assert config["packing"] == "ggml"
+    assert config["group_size"] == ggml_format.block_size
+    assert config["block_payload_bytes"] == ggml_format.block_bytes
+
+
+@pytest.mark.parametrize("num_bits", ["iq2_s", "q8_0"])
+def test_functional_ggml_state_follows_tensor_parallel_shards(num_bits):
+    """Column- and row-parallel shards merge, and fused rows select, to the full weight's payload."""
+
+    def export(weight, state):
+        return export_quantized_weight_tensors(weight, state, torch.bfloat16)["weight"]
+
+    torch.manual_seed(0)
+    weight = torch.randn(8, 512, dtype=torch.bfloat16)
+    state = capture_quantized_weight_export_state(_ggml_linear(num_bits, weight))
+    full = export(weight, state)
+
+    for dim in (0, 1):
+        shards = [
+            capture_quantized_weight_export_state(_ggml_linear(num_bits, shard))
+            for shard in weight.chunk(2, dim)
+        ]
+        assert torch.equal(export(weight, merge_quantized_weight_export_states(shards, dim)), full)
+    up = select_quantized_weight_export_state(state, 0, range(4, 8))
+    assert torch.equal(export(weight[4:], up), full[4:])
+    # Whole blocks may be reordered along the input dimension; values within a block may not.
+    block_size = state.block_size
+    swapped = torch.cat((torch.arange(block_size, 2 * block_size), torch.arange(block_size)))
+    selected = select_quantized_weight_export_state(state, 1, swapped)
+    assert torch.equal(export(weight[:, swapped], selected), full[:, [1, 0]])
+    with pytest.raises(ValueError, match="each block's values in order"):
+        select_quantized_weight_export_state(state, 1, [1, 0, *range(2, 2 * block_size)])
+
+
+def test_functional_ggml_export_refuses_blocks_straddling_shards():
+    # E.g. one of two row-parallel shards of a 768-feature input: its middle block spans both.
+    module = _ggml_linear("iq2_s", torch.randn(4, 384, dtype=torch.bfloat16))
+
+    with pytest.raises(NotImplementedError, match=r"256-value blocks.*384 input features"):
+        get_quantized_weight_export_spec(module)
 
 
 def test_static_nvfp4_merge_recomputes_scales_from_merged_amax():

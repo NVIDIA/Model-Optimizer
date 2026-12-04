@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+test_eagle:
+  - base_model: openai/gpt-oss-120b
+    model_id: nvidia/gpt-oss-120b-Eagle3-long-context
+    tensor_parallel_size: 8
+    mini_sm: 89
+    backends:
+      trtllm:
+        template: eagle3
+      sglang:
+        template: eagle3
