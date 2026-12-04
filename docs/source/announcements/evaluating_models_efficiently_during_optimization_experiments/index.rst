@@ -204,8 +204,11 @@ evaluation speed:
   Multiple complete passes can be expensive. If scores vary widely across runs, you need more
   repetitions to reach the same precision.
 - **Question-level: get accurate results quickly for the domain represented by a benchmark.**
-  Use representative questions: compute an average score per question across repetitions, then
-  estimate uncertainty across questions. With sufficiently independent questions, this approach can support faster experimentation.
+  Use representative questions. Draw a seeded random subset, stratified by category where the
+  benchmark has categories, and freeze the question IDs for both models before looking at results.
+  Compute an average score per question across repetitions, then estimate uncertainty across
+  questions. With sufficiently independent questions, this approach can support faster
+  experimentation.
 
 In both approaches, we produce the same aggregate mean score by averaging across all questions
 and repetitions. Using question-level versus repetition-level analysis only changes how we
