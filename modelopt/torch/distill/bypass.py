@@ -37,6 +37,7 @@ def bypass(
     config=None,
     *,
     validation_dataloader=None,
+    device_mesh=None,
 ) -> nn.Module:
     """Optimize IQ native scales on streamed frozen teacher boundary inputs.
 
@@ -52,6 +53,7 @@ def bypass(
             default validity from ``_packed_seq_ids``, where zero denotes padding.
         config: A :class:`BypassConfig`, a dict, or None for the defaults.
         validation_dataloader: Optional held-out batches for finalized-student valid-token MSE.
+        device_mesh: Caller-owned placement mesh, adopted by supported integrations.
 
     For HF PTQ, use
     :meth:`TransformersBypassAdapter.weight_patterns
@@ -77,8 +79,11 @@ def bypass(
     if transformers is not None and isinstance(student, transformers.PreTrainedModel):
         from .plugins.transformers import TransformersBypassAdapter
 
-        adapter = TransformersBypassAdapter()
+        adapter = TransformersBypassAdapter(device_mesh)
+        adapter.adopt(student)
     else:
+        if device_mesh is not None:
+            raise ValueError("Generic Torch mesh adoption requires the distributed Bypass runtime")
         adapter = ModuleBypassAdapter()
     units = adapter.resolve_units(student, teacher, config)
     plan = plan_iq_repair(
