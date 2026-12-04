@@ -144,20 +144,23 @@ class MXFP8QuantExporter(ONNXQuantExporter):
     def post_process(onnx_model: onnx.ModelProto) -> onnx.ModelProto:
         """Post-processes the ONNX model for MXFP8 quantization.
 
-        Sets DQ output type to FP16. For TorchScript graphs, also updates GELU nodes to use tanh
-        approximation and casts Sqrt outputs to FP16.
+        Sets FP32 DQ output types to FP16. For TorchScript graphs, sets every DQ output type to FP16,
+        updates GELU nodes to use tanh approximation and casts Sqrt outputs to FP16.
         """
         logger.info("Post-processing MXFP8 quantized model")
         graph = onnx_model.graph
+        dynamo_nodes = [n for n in graph.node if n.name.startswith(_DYNAMO_MXFP8_NODE_PREFIX)]
 
-        # Set output type of DQ to FP16
+        # Set output type of DQ to FP16. Dynamo DQs output the source type, and only FP32 graphs
+        # are converted to FP16 later, so BF16 and FP16 DQs keep theirs.
         for node in graph.node:
             if node.op_type == "TRT_MXFP8DequantizeLinear":
                 for attr in node.attribute:
-                    if attr.name == "output_dtype":
+                    if attr.name == "output_dtype" and (
+                        not dynamo_nodes or attr.i == onnx_dtype_map["Float"]
+                    ):
                         attr.i = onnx_dtype_map["Half"]
 
-        dynamo_nodes = [n for n in graph.node if n.name.startswith(_DYNAMO_MXFP8_NODE_PREFIX)]
         if dynamo_nodes:
             # Dynamo emits only the casts and Gelu approximation the model computes, so the
             # TorchScript rewrites below would change its types and math.

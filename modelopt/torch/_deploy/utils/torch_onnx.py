@@ -445,6 +445,34 @@ def _disable_fp8_conv_weight_quantizers(model: nn.Module):
             module.weight_quantizer.enable()
 
 
+def _block_nvfp4_weight_dequantize(graph: onnx.GraphProto) -> list[str]:
+    """Returns the DQ pairs that unpack NVFP4 weights, for FP16 conversion to leave in FP32.
+
+    A weight's per-tensor scale is its amax / 2688, which FP16 cannot hold for weights below about
+    1.6e-4, so only the DQ result may be cast. The NVFP4 packer also lists these initializers as
+    graph inputs, which FP16 conversion would cast, so this removes them from the inputs.
+    """
+    fp4_weights = {
+        tensor.name
+        for tensor in graph.initializer
+        if tensor.data_type == onnx.TensorProto.FLOAT4E2M1
+    }
+    producers = {output: node for node in graph.node for output in node.output}
+    blocked = []
+    for node in graph.node:
+        if node.op_type == "DequantizeLinear" and node.input[0] in fp4_weights:
+            blocked.append(node)
+            scale_dq = producers.get(node.input[1])
+            if scale_dq is not None and scale_dq.op_type == "DequantizeLinear":
+                blocked.append(scale_dq)
+    initializers = {tensor.name for tensor in graph.initializer}
+    blocked_initializers = {name for node in blocked for name in node.input if name in initializers}
+    inputs = [value for value in graph.input if value.name not in blocked_initializers]
+    graph.ClearField("input")
+    graph.input.extend(inputs)
+    return [node.name for node in blocked]
+
+
 def quantize_weights(
     model: nn.Module, onnx_model: onnx.ModelProto, *, dynamo_export: bool = False
 ) -> onnx.ModelProto:
@@ -749,6 +777,9 @@ def get_onnx_bytes_and_metadata(
         is_bf16_fp8_noop or is_fp16_qdq_noop
     ):
         if (dynamo_export and uses_fp4) or uses_other_unsupported_quantizer or uses_fp8:
+            nvfp4_weight_dqs = (
+                _block_nvfp4_weight_dequantize(onnx_opt_graph.graph) if dynamo_export else []
+            )
             blocked_ops = (
                 ["Div"]
                 if preserve_block_io_types
@@ -766,14 +797,15 @@ def get_onnx_bytes_and_metadata(
                     if preserve_dynamo_qdq_precision
                     and node.op_type in {"QuantizeLinear", "DequantizeLinear"}
                     and not any(attr.name == "block_size" for attr in node.attribute)
-                ],
+                ]
+                + nvfp4_weight_dqs,
             )
             # Change FP32 cast nodes feeding into Concat/Add to FP16
             op_list = ["Concat", "Add", "Sqrt", "LayerNormalization", "Clip", "Mul", "Exp"]
             onnx_opt_graph = change_casts_to_fp16(onnx_opt_graph, op_list)
             # Dynamo FP8 and INT8 need FP32 scales even when the surrounding graph is FP16.
             if not preserve_dynamo_qdq_precision:
-                onnx_opt_graph = fold_dq_fp32_to_fp16_casts(onnx_opt_graph)
+                onnx_opt_graph = fold_dq_fp32_to_fp16_casts(onnx_opt_graph, nvfp4_weight_dqs)
                 onnx_opt_graph = fold_qdq_scale_fp16_to_fp32_casts(onnx_opt_graph)
             if preserve_block_io_types:
                 _sync_initializer_metadata(onnx_opt_graph.graph)

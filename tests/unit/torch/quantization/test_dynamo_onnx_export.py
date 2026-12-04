@@ -196,7 +196,7 @@ def _constant(model, name):
 
 
 def _assert_fp16_gemm_with_float_io(model):
-    graph = model.graph
+    graph = onnx.shape_inference.infer_shapes(model).graph
     tensor_types = {
         value.name: value.type.tensor_type.elem_type
         for value in (*graph.input, *graph.value_info, *graph.output)
@@ -493,6 +493,46 @@ def test_helper_exports_biased_nvfp4_precision_contract(
     )
     assert {node.domain for node in exported.graph.node if node.op_type == "DequantizeLinear"} == {
         ""
+    }
+
+
+def test_helper_keeps_small_nvfp4_weight_scales(tmp_path, block_quant_export_only):
+    inputs = (torch.randn(2, 64),)
+    model = nn.Linear(64, 64, bias=False).eval()
+    with torch.no_grad():
+        model.weight.uniform_(-1e-5, 1e-5)
+    model = _quantize(model, inputs, mtq.NVFP4_DEFAULT_CFG)
+    exported = _helper_export(model, inputs, 23, tmp_path)
+    _assert_fp16_gemm_with_float_io(exported)
+    initializers = {tensor.name: tensor for tensor in exported.graph.initializer}
+    (weight_dq,) = [
+        node
+        for node in exported.graph.node
+        if node.op_type == "DequantizeLinear"
+        and node.input[0] in initializers
+        and initializers[node.input[0]].data_type == onnx.TensorProto.FLOAT4E2M1
+    ]
+    # The per-tensor scale, amax / 2688, is below FP16's smallest subnormal.
+    weight_graph = onnx.utils.Extractor(exported).extract_model([], [weight_dq.output[0]])
+    (weight,) = ReferenceEvaluator(weight_graph).run(None, {})
+    torch.testing.assert_close(
+        torch.from_numpy(weight), model.weight, atol=model.weight.abs().max().item() / 4, rtol=0
+    )
+
+
+def test_helper_keeps_bf16_mxfp8_dequantize_types(tmp_path, block_quant_export_only):
+    inputs = (torch.randn(2, 64, dtype=torch.bfloat16),)
+    model = nn.Linear(64, 64, dtype=torch.bfloat16).eval()
+    model = _quantize(model, inputs, mtq.MXFP8_DEFAULT_CFG)
+    exported = _helper_export(model, inputs, 23, tmp_path)
+    producers = {output: node for node in exported.graph.node for output in node.output}
+    initializers = {tensor.name: tensor for tensor in exported.graph.initializer}
+    (gemm,) = [node for node in exported.graph.node if node.op_type == "Gemm"]
+    *operands, bias = gemm.input
+    assert initializers[bias].data_type == onnx.TensorProto.BFLOAT16
+    assert {producers[name].op_type for name in operands} == {"TRT_MXFP8DequantizeLinear"}
+    assert {_attribute(producers[name], "output_dtype") for name in operands} == {
+        onnx.TensorProto.BFLOAT16
     }
 
 
