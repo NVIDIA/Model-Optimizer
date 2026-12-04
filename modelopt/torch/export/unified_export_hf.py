@@ -113,7 +113,7 @@ from modelopt.torch.utils.distributed import (
     is_fsdp2_model,
     recorded_distribution_plan,
 )
-from modelopt.torch.utils.distributed import is_initialized as is_dist_initialized
+from modelopt.torch.utils.distributed import rank as dist_rank
 from modelopt.torch.utils.fsdp2_utils import fsdp2_root_unsharded
 from modelopt.torch.utils.perf import maybe_clear_cuda_cache
 
@@ -2395,8 +2395,8 @@ def export_hf_checkpoint(
     # The rank used to gate the single-writer steps below. It must be the real rank whenever the
     # checkpoint is written cooperatively -- under expert parallelism every process would otherwise
     # read 0 here, all of them would rewrite config.json at once, and one would truncate the file
-    # another was reading. A non-sharded export does write the whole checkpoint from every process,
-    # which is what the 0 is for.
+    # another was reading. The save_pretrained path below sets it to the real rank as well; the
+    # offloaded streaming path writes the whole checkpoint from every process.
     rank = torch.distributed.get_rank() if (is_fsdp2_sharded or is_ep_sharded) else 0
     # Offloaded models take the streaming path: it materializes one layer at a time and
     # writes each straight to a shard file, so peak memory is one layer plus one shard
@@ -2540,19 +2540,21 @@ def export_hf_checkpoint(
             # above replaces it): it can't handle quantized state dicts (RuntimeError on 0-d scalar
             # scale tensors). Patch both the source and importing module since modeling_utils does
             # `from core_model_loading import revert_weight_conversion`.
-            _patches = _patch_revert_weight_conversion()
-            try:
-                model.save_pretrained(
-                    export_dir,
-                    state_dict=export_state_dict,
-                    save_modelopt_state=save_modelopt_state,
-                    max_shard_size=max_shard_size,
-                )
-            finally:
-                _unpatch_revert_weight_conversion(_patches)
-            # Under torch.distributed, save_pretrained writes on rank 0 only, so only it has a
-            # config.json to edit.
-            rank = torch.distributed.get_rank() if is_dist_initialized() else 0
+            # Every rank holds the whole model, so rank 0 alone writes it, as save_pretrained does
+            # under torch.distributed (ModelOpt's save_pretrained hook would also write
+            # modelopt_state.pth on every rank).
+            rank = dist_rank()
+            if rank == 0:
+                _patches = _patch_revert_weight_conversion()
+                try:
+                    model.save_pretrained(
+                        export_dir,
+                        state_dict=export_state_dict,
+                        save_modelopt_state=save_modelopt_state,
+                        max_shard_size=max_shard_size,
+                    )
+                finally:
+                    _unpatch_revert_weight_conversion(_patches)
 
         if rank == 0:
             _write_hf_export_config(model, hf_quant_config, export_dir)
