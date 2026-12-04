@@ -513,7 +513,7 @@ def validate_tp_output_quantizer(quantizer, view, *, has_bias=False):
             )
         if member.rotate_is_enabled or member.rotate_back_is_enabled:
             try:
-                output_view.intervals(member.rotate_block_size or view.shape[0])
+                output_view.intervals(_rotation_block(member, view.shape[0]))
             except ValueError as exc:
                 raise ValueError(
                     "Colwise TP output rotation requires complete local blocks."
@@ -547,7 +547,7 @@ def validate_tp_output_quantizer(quantizer, view, *, has_bias=False):
 
 def _validate_rowwise_activation_statistics(quantizer, view, blocks, channel_block):
     if quantizer.rotate_is_enabled or quantizer.rotate_back_is_enabled:
-        view.intervals(quantizer.rotate_block_size or view.shape[-1])
+        view.intervals(_rotation_block(quantizer, view.shape[-1]))
     if not quantizer.is_enabled:
         return
     if quantizer._if_calib:
