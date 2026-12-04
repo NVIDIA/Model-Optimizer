@@ -295,7 +295,11 @@ class _QuantTEGroupedLinear(_ParallelLinear):
                 f"MSE/static/QAD amax for this expert."
             )
             wq_i.reset_amax()
-            max_calibrate(wq_i, lambda wq, w=weight_i: wq(w), distributed_sync=False)
+            # A sharded restore runs before the weights load (e.g. Megatron-Bridge's), so NaNs in
+            # that memory must not fail calibration; the checkpoint's amax replaces it.
+            max_calibrate(
+                wq_i, lambda wq, w=weight_i: wq(torch.nan_to_num(w)), distributed_sync=False
+            )
 
     def iter_weights_for_calibration(self):
         """Yield ``(weight_i, weight_quantizer)`` for each of the ``num_gemms`` grouped weights."""
