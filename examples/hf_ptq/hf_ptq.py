@@ -1236,6 +1236,7 @@ def quantize_main(
         # checkpoint directory main() downloaded.
         apply_cast_mxfp4_to_nvfp4(language_model, args.local_checkpoint_path)
 
+    kld_failure = None
     if kld_reference is not None:
         # Like the post-PTQ preview, a failed optional score must not discard the calibration.
         # --kld_eval runs in one process, so no other rank waits on this one.
@@ -1243,7 +1244,8 @@ def quantize_main(
             kl = kld_eval.score(full_model, kld_reference)
             print(f"Conditional top-k KL: {kl:.6f} nats")
         except Exception as e:
-            warnings.warn(f"--kld_eval scoring failed, exporting without a score: {e}")
+            # Only the message, so the traceback does not keep the reference alive during export.
+            kld_failure = str(e)
         del kld_reference
 
     post_quantize(
@@ -1260,6 +1262,9 @@ def quantize_main(
         preview_input_text,
         calib_dataloader,
     )
+    if kld_failure is not None:
+        # Warned after export, so a warnings-as-errors policy cannot cost the checkpoint.
+        warnings.warn(f"--kld_eval scoring failed, exported without a score: {kld_failure}")
 
 
 def parse_args() -> argparse.Namespace:

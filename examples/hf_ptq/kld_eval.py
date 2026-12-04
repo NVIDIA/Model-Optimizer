@@ -227,8 +227,9 @@ def _generate(model, prompts, generation, pad_token_id):
     # The caller pairs rows with prompts by position, so anything else would mispair silently.
     if not isinstance(sequences, torch.Tensor) or sequences.shape[0] != len(prompts):
         raise RuntimeError(
-            f"generate returned {type(sequences).__name__} with {len(sequences)} rows for "
-            f"{len(prompts)} prompts; --kld_eval needs one greedy continuation per prompt."
+            f"generate returned {type(sequences).__name__} of shape "
+            f"{tuple(getattr(sequences, 'shape', ()))} for {len(prompts)} prompts; "
+            "--kld_eval needs one greedy continuation per prompt."
         )
     return sequences[:, width:].tolist()
 

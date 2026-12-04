@@ -804,7 +804,7 @@ python hf_ptq.py --pyt_ckpt_path <model> --recipe general/ptq/nvfp4_default-kv_f
 # ... Conditional top-k KL: <score> nats
 ```
 
-Before calibration, the original model writes its greedy continuations in batches of `--kld_generation_batch_size` (64) and keeps its top-k log-probabilities in host memory, up to 2.5 GB at the defaults; after calibration, the quantized model is scored against them. The score measures the quantization as `hf_ptq.py` simulates it, not the kernels a serving engine runs. The evaluation writes no artifact of its own, though Hugging Face may cache the dataset, and the flag does not change the exported checkpoint. If scoring fails, the run warns and exports without a score.
+Before calibration, the original model writes its greedy continuations in batches of `--kld_generation_batch_size` (64) and keeps its top-k log-probabilities in host memory, up to 2.5 GB at the defaults; after calibration, the quantized model is scored against them. The score measures the quantization as `hf_ptq.py` simulates it, not the kernels a serving engine runs. The evaluation writes no artifact of its own, though Hugging Face may cache the dataset, and the flag does not change the exported checkpoint. If scoring fails, the run exports without a score and then warns.
 
 The evaluation runs in a single process (the model may span several GPUs) on text-only, decoder-only models. It refuses `torchrun` launches, layerwise calibration (from `--recipe` or a `--qformat` preset such as `iq2_s`), `--low_memory_mode`, `--offload_folder`, sparsity and offline speculative decoding.
 

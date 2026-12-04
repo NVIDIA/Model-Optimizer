@@ -18,6 +18,7 @@ import getpass
 import importlib
 import json
 import sys
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -883,8 +884,11 @@ def test_kld_eval_still_exports_when_scoring_fails(monkeypatch, capsys):
         raise RuntimeError("CUDA out of memory")
 
     monkeypatch.setattr(hf_ptq.kld_eval, "score", score)
-    with pytest.warns(UserWarning, match="CUDA out of memory"):
-        run(get_tiny_qwen3().eval())
+    # Even when warnings are errors, the export comes first.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(UserWarning, match="CUDA out of memory"):
+            run(get_tiny_qwen3().eval())
 
     assert len(exports) == 1
 
