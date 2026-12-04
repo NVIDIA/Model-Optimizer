@@ -37,6 +37,7 @@ from ..._bypass_capture import (
     has_iq_weights,
     validate_unit_ownership,
 )
+from .output_head import calibrating_head
 from .packing import batch_documents, document_batches, empty_document_batch
 
 __all__ = ["TransformersBypassAdapter"]
@@ -701,7 +702,10 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
 
     def _logits_to_keep(self, teacher, units):
         """Skip unused vocabulary logits unless a selected boundary observes the task head."""
-        if not _accepts_logits_to_keep(getattr(teacher, "thinker", teacher)):
+        if not _accepts_logits_to_keep(getattr(teacher, "thinker", teacher)) or (
+            # A unit-free forward may be a PTQ loop that calibrates the head on every token.
+            not units and calibrating_head(teacher)
+        ):
             return {}
         try:
             inside = {id(module) for module in self._decoder(teacher).modules()}
@@ -753,9 +757,7 @@ class TransformersBypassAdapter(ModuleBypassAdapter):
                 or not model.supports_context_parallel
                 or config._attn_implementation != "sdpa"
                 or not getattr(config, "is_causal", True)
-                or any(
-                    not getattr(attention, "is_causal", True) for attention in attentions
-                )
+                or any(not getattr(attention, "is_causal", True) for attention in attentions)
                 or not backends
                 # Ring scopes disable math; FlashAttention alone cannot run heads above 256.
                 or (

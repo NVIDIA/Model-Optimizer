@@ -25,12 +25,6 @@ for _model_type in ("qwen3_5", "qwen3_5_text"):
             model_type=_model_type,
             min_transformers_version="5.5",
             bypass_spec=BypassSpec(
-                decoder_paths=(
-                    "model.language_model.layers",
-                    "language_model.layers",
-                    "model.layers",
-                    "layers",
-                ),
                 batch_packed_documents=True,
                 functional_children=("linear_attn.conv1d",),
             ),

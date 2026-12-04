@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Skip an unselected task head while preserving its module and outer hooks."""
+"""Task-head projection, calibration and post-head math for Bypass diagnostics."""
 
 import importlib
 from contextlib import contextmanager
@@ -24,7 +24,7 @@ from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import DTensor
 from torch.nn.modules import module as module_hooks
 
-__all__ = ["bypass_head_context"]
+__all__ = ["OutputHeadProjection", "calibrating_head", "capture_head_inputs"]
 
 
 def _shares_input_embedding(model, head):
@@ -36,63 +36,30 @@ def _shares_input_embedding(model, head):
         return False
 
 
-@contextmanager
-def bypass_head_context(model, units, head, *, head_paths=None):
-    """Avoid allocating unused vocabulary logits; restore any existing forward override."""
-    if head is None or _shares_input_embedding(model, head):
-        yield
-        return
-    if not units:
-        # Quantization imports are delayed to avoid the distill/quantization initialization cycle.
-        from modelopt.torch.quantization.model_calib import _WeightInputHook
-        from modelopt.torch.quantization.nn import TensorQuantizer
-        from modelopt.torch.quantization.utils.calib_utils import GPTQHelper
-
-        # Keep these markers aligned with model_calib's GPTQ/AWQ input capture
-        # and TensorQuantizer calibration, which require real projection inputs.
-        calibrating = any(
-            hasattr(module, GPTQHelper.CACHE_NAME)
-            or getattr(module, "_weight_input_capture", False)
-            or any(
-                isinstance(hook, _WeightInputHook) for hook in module._forward_pre_hooks.values()
-            )
-            or (isinstance(module, TensorQuantizer) and module.is_enabled and module._if_calib)
-            for module in head.modules()
-        )
-        if calibrating:
-            yield
-            return
-    paths = (
-        [path for path, child in model.named_modules(remove_duplicate=False) if child is head]
-        if head_paths is None
-        else head_paths
-    )
-    selected = any(
-        not unit.teacher_path
-        or path == unit.teacher_path
-        or path.startswith(unit.teacher_path + ".")
-        for unit in units
-        for path in paths
-    )
-    if selected or not paths:
-        yield
-        return
-    had_override, previous = "forward" in head.__dict__, head.__dict__.get("forward")
-
-    def unused_logits(*args, **kwargs):
-        hidden = args[0] if args else kwargs.get("hidden_states", kwargs.get("input"))
-        if not isinstance(hidden, torch.Tensor):
-            raise ValueError("A Bypass output head requires tensor hidden states")
-        return hidden.new_zeros((*hidden.shape[:-1], 1))
-
-    head.forward = unused_logits
+def calibrating_head(model):
+    """Whether a quantization pass is calibrating the task head on its real projection inputs."""
+    task = getattr(model, "thinker", model)
+    getter = getattr(task, "get_output_embeddings", None)
     try:
-        yield
-    finally:
-        if had_override:
-            head.forward = previous
-        else:
-            delattr(head, "forward")
+        head = getter() if callable(getter) else None
+    except NotImplementedError:
+        head = None
+    if head is None or _shares_input_embedding(model, head):
+        return False
+    # Quantization imports are delayed to avoid the distill/quantization initialization cycle.
+    from modelopt.torch.quantization.model_calib import _WeightInputHook
+    from modelopt.torch.quantization.nn import TensorQuantizer
+    from modelopt.torch.quantization.utils.calib_utils import GPTQHelper
+
+    # Keep these markers aligned with model_calib's GPTQ/AWQ input capture
+    # and TensorQuantizer calibration, which require every token's projection input.
+    return any(
+        hasattr(module, GPTQHelper.CACHE_NAME)
+        or getattr(module, "_weight_input_capture", False)
+        or any(isinstance(hook, _WeightInputHook) for hook in module._forward_pre_hooks.values())
+        or (isinstance(module, TensorQuantizer) and module.is_enabled and module._if_calib)
+        for module in head.modules()
+    )
 
 
 def softcapped_logits(model, logits):
