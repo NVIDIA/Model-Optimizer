@@ -35,16 +35,12 @@ from autoquant_utils import (
     _recipe_is_auto_quantize,
     auto_quantize,
 )
-from cast_mxfp4_to_nvfp4 import apply_to_model as apply_cast_mxfp4_to_nvfp4
 from example_utils import (
     HF_PTQ,
-    _layerwise_blocks,
     _prepare_quant_cfg,
     build_quant_cfg,
     exports_tensorrt_llm_checkpoint,
-    layerwise_export_requested,
     mlflow_run,
-    recipe_layerwise_blocks,
     resolve_distribution,
     save_source_config,
 )
@@ -92,7 +88,15 @@ from modelopt.torch.models.hf import (
 from modelopt.torch.quantization.config import need_calibration
 from modelopt.torch.quantization.plugins.accelerate import init_quantized_weights
 from modelopt.torch.quantization.utils import is_quantized
-from modelopt.torch.quantization.utils.layerwise_calib import get_max_layerwise_batch_size
+from modelopt.torch.quantization.utils.cast_mxfp4_to_nvfp4 import (
+    apply_to_model as apply_cast_mxfp4_to_nvfp4,
+)
+from modelopt.torch.quantization.utils.layerwise_calib import (
+    get_max_layerwise_batch_size,
+    layerwise_blocks,
+    layerwise_export_requested,
+    recipe_layerwise_blocks,
+)
 from modelopt.torch.speculative.eagle.utils import (
     EagleOfflineDataCollator,
     OfflineSupervisedDataset,
@@ -1038,7 +1042,7 @@ def quantize_main(
         # This run only calibrates the frozen formats with finalize_algorithm, so its batch is
         # sized for that algorithm (one layer at a time, if layerwise) rather than for the search.
         is_layerwise = any(
-            block.get("enable", False) for block in _layerwise_blocks(aq_config.finalize_algorithm)
+            block.get("enable", False) for block in layerwise_blocks(aq_config.finalize_algorithm)
         )
 
     # The value is a placeholder, replaced with --export_path below; presence is the switch.
@@ -1070,7 +1074,7 @@ def quantize_main(
         preset_layerwise = recipe is None and any(
             block.get("enable", False)
             for name in args.qformat.split(",")
-            for block in _layerwise_blocks(QUANT_CFG_CHOICES.get(name, {}).get("algorithm"))
+            for block in layerwise_blocks(QUANT_CFG_CHOICES.get(name, {}).get("algorithm"))
         )
         refusals = {
             "layerwise calibration": is_layerwise or args.layerwise_export or preset_layerwise,
