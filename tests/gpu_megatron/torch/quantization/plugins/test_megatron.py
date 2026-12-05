@@ -2878,8 +2878,6 @@ def _test_ggml_legacy_gated_pin_checkpoint(
     del source
     torch.distributed.barrier()
 
-    target = create_model()
-    plugin = sys.modules[restore_sharded_modelopt_state.__module__]
     reset = TensorQuantizer._reset_pytorch_state_from_metadata
 
     def poison_placeholders(quantizer, metadata):
@@ -2889,6 +2887,37 @@ def _test_ggml_legacy_gated_pin_checkpoint(
                 tensor.zero_()
             elif name.startswith(PINNED_IMPORTANCE_PREFIX):
                 tensor.fill_(-1)
+
+    if mbridge:
+        # Megatron-Bridge is optional; import after the test's importorskip guard.
+        from modelopt.torch.utils.plugins.mbridge import load_modelopt_megatron_checkpoint
+
+        target = create_model()
+        for load_number in range(2):
+            if load_number:
+                for name, tensor in target.named_buffers():
+                    if PINNED_PAYLOAD_PREFIX in name or PINNED_IMPORTANCE_PREFIX in name:
+                        tensor.zero_()
+            with patch.object(
+                TensorQuantizer, "_reset_pytorch_state_from_metadata", poison_placeholders
+            ):
+                load_modelopt_megatron_checkpoint(
+                    [target], str(tmp_path), restore_modelopt_state=load_number == 0
+                )
+            restored = target.state_dict()
+            for name, tensor in expected.items():
+                assert restored[name].dtype == tensor.dtype
+                assert torch.equal(restored[name].cpu(), tensor), name
+            # The public loader forgets the checkpoint's read layout even after its weight load.
+            keys = _saved_keys(target)
+            for name in expected:
+                if PINNED_PAYLOAD_PREFIX in name:
+                    assert {f"{name}_w", f"{name}_v"} <= keys
+                    assert name not in keys
+        return
+
+    target = create_model()
+    plugin = sys.modules[restore_sharded_modelopt_state.__module__]
 
     for reload_number in range(2):
         if reload_number:
@@ -2947,32 +2976,6 @@ def _test_ggml_legacy_gated_pin_checkpoint(
         buffers["_ggml_pinned_iq2_xxs"]["shape"] = [shape[0] * 2, *shape[1:]]
         with pytest.raises(NotImplementedError, match="saved tensor parallelism"):
             _swiglu_layout(fc1, other_tp, unsplit)
-
-    if mbridge:
-        from modelopt.torch.utils.plugins.mbridge import load_modelopt_megatron_checkpoint
-
-        target = create_model()
-        for load_number in range(2):
-            if load_number:
-                for name, tensor in target.named_buffers():
-                    if PINNED_PAYLOAD_PREFIX in name or PINNED_IMPORTANCE_PREFIX in name:
-                        tensor.zero_()
-            with patch.object(
-                TensorQuantizer, "_reset_pytorch_state_from_metadata", poison_placeholders
-            ):
-                load_modelopt_megatron_checkpoint(
-                    [target], str(tmp_path), restore_modelopt_state=load_number == 0
-                )
-            restored = target.state_dict()
-            for name, tensor in expected.items():
-                assert restored[name].dtype == tensor.dtype
-                assert torch.equal(restored[name].cpu(), tensor), name
-            # The public loader forgets the checkpoint's read layout even after its weight load.
-            keys = _saved_keys(target)
-            for name in expected:
-                if PINNED_PAYLOAD_PREFIX in name:
-                    assert {f"{name}_w", f"{name}_v"} <= keys
-                    assert name not in keys
 
 
 @pytest.mark.parametrize("legacy", [True, False], ids=["unsplit-pin", "split-pin"])
