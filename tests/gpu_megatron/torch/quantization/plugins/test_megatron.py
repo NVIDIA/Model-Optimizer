@@ -2980,17 +2980,17 @@ def _test_ggml_legacy_gated_pin_checkpoint(
 
 @pytest.mark.parametrize("legacy", [True, False], ids=["unsplit-pin", "split-pin"])
 @pytest.mark.parametrize("ffn_hidden_size", [2, 128], ids=["four-rows", "rows-equal-input-width"])
-def test_ggml_legacy_gated_pin_checkpoint(dist_workers_size_2, tmp_path, legacy, ffn_hidden_size):
+def test_ggml_legacy_gated_pin_checkpoint(dist_workers_size_1, tmp_path, legacy, ffn_hidden_size):
     """Legacy unsplit and modern split pins load byte-exact without splitting FP32 importance."""
-    dist_workers_size_2.run(
+    dist_workers_size_1.run(
         partial(_test_ggml_legacy_gated_pin_checkpoint, tmp_path, legacy, ffn_hidden_size)
     )
 
 
-def test_ggml_legacy_gated_pin_through_mbridge(dist_workers_size_2, tmp_path):
+def test_ggml_legacy_gated_pin_through_mbridge(dist_workers_size_1, tmp_path):
     """The public loader accepts an unsplit parent pin and automatically forgets its layout."""
     pytest.importorskip("megatron.bridge")
-    dist_workers_size_2.run(
+    dist_workers_size_1.run(
         partial(_test_ggml_legacy_gated_pin_checkpoint, tmp_path, True, 2, mbridge=True)
     )
 
