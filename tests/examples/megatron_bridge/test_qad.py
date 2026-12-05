@@ -465,7 +465,10 @@ auto_quantize:
             for entry in assignment["quant_cfg"]:
                 bits = (entry.get("cfg") or {}).get("num_bits")
                 if bits in ("iq2_xxs", "iq2_xs"):
-                    assert f"{entry['quantizer_name']}._ggml_pinned_{bits}" in initial
+                    # Megatron saves gated FC1 payloads as separate gate/up tensors.
+                    suffixes = ("_w", "_v") if ".linear_fc1." in entry["quantizer_name"] else ("",)
+                    for suffix in suffixes:
+                        assert f"{entry['quantizer_name']}._ggml_pinned_{bits}{suffix}" in initial
     pins = {k: v for k, v in initial.items() if "_ggml_pinned_" in k or "_ggml_importance_" in k}
     assert any("k_bmm_quantizer._amax" in key for key in initial)
     assert pins and any("_ggml_importance_" in k for k in pins)
