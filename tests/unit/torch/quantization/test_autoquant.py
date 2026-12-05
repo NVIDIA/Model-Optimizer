@@ -1855,7 +1855,8 @@ def test_estimate_quant_compression_per_entry_effective_bits():
 
 
 @pytest.mark.parametrize("method", ["gradient", "kl_div", "aumann_shapley"])
-def test_auto_quantize_checkpoint_resume(method, tmp_path, capsys):
+@pytest.mark.parametrize("preloaded", [False, True])
+def test_auto_quantize_checkpoint_resume(method, preloaded, tmp_path, capsys):
     """Test that checkpoint can be used to resume an interrupted search."""
     model = SimpleLinear()
     checkpoint_path = str(tmp_path / "autoquant_resume_checkpoint.pth")
@@ -1879,6 +1880,12 @@ def test_auto_quantize_checkpoint_resume(method, tmp_path, capsys):
     capsys.readouterr()
 
     # Second run: resume with same constraint should produce same results
+    checkpoint_state = safe_load(checkpoint_path, weights_only=True) if preloaded else None
+    resume_path = checkpoint_path
+    if preloaded:
+        changed = tmp_path / "changed.pth"
+        changed.write_bytes(b"This path must not be deserialized.")
+        resume_path = str(changed)
     model_2 = SimpleLinear()
     model_2, state_dict_2 = mtq.auto_quantize(
         model_2,
@@ -1891,7 +1898,8 @@ def test_auto_quantize_checkpoint_resume(method, tmp_path, capsys):
         num_score_steps=2,
         verbose=True,
         method=method,
-        checkpoint=checkpoint_path,
+        checkpoint=resume_path,
+        checkpoint_state=checkpoint_state,
     )
 
     # Verify the restore message was printed on second run

@@ -1040,13 +1040,13 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             config["format_shard"] = (index, count)
         return config
 
-    def validate_search_input(self, constraints, config) -> None:
+    def validate_search_input(self, constraints, config, *, checkpoint_state=None) -> None:
         """Validate method-specific inputs before quantizing the model."""
         # Refuse scores of another method or scoring options before the model is converted, so the
         # caller can retry the same model with another checkpoint. The search restores the state
         # read here rather than reading the checkpoint again.
         self.config = config
-        self._preloaded_state = None
+        self._preloaded_state = checkpoint_state
         self.reset_search()
         loaded = self.load_search_checkpoint()
         state = self.state_dict()
@@ -1064,10 +1064,12 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
     def load_search_checkpoint(self) -> bool:
         state, self._preloaded_state = getattr(self, "_preloaded_state", None), None
         if state is not None:  # read by validate_search_input; search() reset the attributes
-            for key, value in state.items():
-                setattr(self, key, value)
-            return bool(state)
-        loaded = super().load_search_checkpoint(strict=False)
+            for key in self.default_state_dict:
+                if key in state:
+                    setattr(self, key, state[key])
+            loaded = bool(state)
+        else:
+            loaded = super().load_search_checkpoint(strict=False)
         # safe_save stores the defaultdict as a dict, which scoring after a resume fills by name.
         self.candidate_stats = defaultdict(dict, self.candidate_stats)
         return loaded

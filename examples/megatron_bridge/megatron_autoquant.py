@@ -199,7 +199,7 @@ def _checkpoint_state(checkpoint, recipe, provenance):
 def _same_stage(values):
     if len(set(values)) != 1:
         raise ValueError(
-            "Incomplete AutoQuantize scores across ranks; restart search in a new checkpoint directory."
+            "Incomplete AutoQuantize checkpoint state across ranks; restart search in a new checkpoint directory."
         )
     return values[0]
 
@@ -247,11 +247,15 @@ def run_auto_quantize(
     # A directory with a trailing separator cannot trigger BaseSearcher's legacy single-file fallback.
     checkpoint = str(Path(checkpoint).absolute()) + os.sep if checkpoint is not None else None
     state = _checkpoint_state(checkpoint, recipe, provenance)
-    finalize = dist.all_reduce(
-        "Bridge AutoQuantize finalization stage",
-        lambda: aq.finalize_algorithm is not None and bool(state and state.get("candidate_stats")),
+    stage = dist.all_reduce(
+        "Bridge AutoQuantize checkpoint stage",
+        lambda: (
+            bool(state and state.get("quantizer_states")),
+            bool(state and state.get("candidate_stats")),
+        ),
         _same_stage,
     )
+    finalize = aq.finalize_algorithm is not None and stage[1]
 
     def calibrate(module):
         for batch in data_loader:
@@ -286,6 +290,7 @@ def run_auto_quantize(
                 len(data_loader), max(math.ceil(aq.score_size / score_batch_size), 1)
             ),
             checkpoint=checkpoint,
+            checkpoint_state=state or {},
             verbose=True,
         )
         if aq.finalize_algorithm is not None:

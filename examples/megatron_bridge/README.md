@@ -175,8 +175,10 @@ this flow and must name a directory. Its per-rank files and Bridge provenance si
 changing the source, recipe, calibration arguments, or parallel layout needs a new
 search path. Reuse checks hash the resolved model files (streamed once on rank zero)
 and each rank's tokenized calibration inputs. Keep source weights and calibration data
-unchanged between runs. An interrupted search with scores missing on some ranks is
-refused before finalization; restart it with a new empty checkpoint directory.
+unchanged between runs. Ranks must agree on whether calibration and scores are saved;
+an interrupted search with either stage missing on some ranks is refused before search
+or finalization. Restart it with a new empty checkpoint directory. Search consumes the
+state Bridge validated without reopening its file.
 
 The saved student is uncompressed and retains ModelOpt quantization state. Use
 `distill.py --student_megatron_path <export_megatron_path>` with the original HF

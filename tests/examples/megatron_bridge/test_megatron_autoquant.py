@@ -17,23 +17,27 @@
 
 import copy
 import shutil
+from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
+from _test_utils.examples.megatron_example_runner import _load_example_module
+from _test_utils.torch.distributed.utils import bounded_collectives, spawn_multiprocess_job
 from safetensors.torch import save_file
 from torch import nn
 
 import modelopt.torch.opt as mto
-from examples.megatron_bridge.megatron_autoquant import (
-    auto_quantize_provenance,
-    run_auto_quantize,
-    validate_auto_quantize,
-)
 from modelopt.recipe import ModelOptAutoQuantizeRecipe
 from modelopt.torch.quantization.hf_to_megatron import ModuleMapping
 from modelopt.torch.quantization.utils import is_quantized
-from modelopt.torch.utils import safe_save
+from modelopt.torch.utils import safe_load, safe_save
+
+_autoquant = _load_example_module("megatron_autoquant.py", "megatron_bridge")
+auto_quantize_provenance = _autoquant.auto_quantize_provenance
+run_auto_quantize = _autoquant.run_auto_quantize
+validate_auto_quantize = _autoquant.validate_auto_quantize
 
 
 class _MoE(nn.Module):
@@ -108,7 +112,7 @@ def _recipe(finalize=None, method="kl_div"):
 @pytest.mark.parametrize(
     ("method", "finalize"), [("gradient", None), ("kl_div", None), ("kl_div", "max")]
 )
-def test_search_checkpoint_trains_after_roundtrip(tmp_path, method, finalize):
+def test_search_checkpoint_trains_after_roundtrip(tmp_path, method, finalize, monkeypatch):
     """HF selectors reach native experts; the selected student survives checkpointing and KD."""
     torch.manual_seed(1)
     model = _MoE().eval()
@@ -127,10 +131,21 @@ def test_search_checkpoint_trains_after_roundtrip(tmp_path, method, finalize):
     }
     ready = run_auto_quantize(model, **kwargs)
     assert ready == (finalize is None)
-    if not ready:
-        model = _MoE().eval()
-        model.load_state_dict(source)
-        assert run_auto_quantize(model, **kwargs)
+    model = _MoE().eval()
+    model.load_state_dict(source)
+    if finalize is None:
+        read_checkpoint = _autoquant._checkpoint_state
+
+        def replace_after_validation(checkpoint, *args):
+            state = read_checkpoint(checkpoint, *args)
+            path = Path(checkpoint) / "rank0.pth"
+            replacement = path.with_suffix(".replacement")
+            replacement.write_bytes(b"Replaced after Bridge validated the original state.")
+            replacement.replace(path)
+            return state
+
+        monkeypatch.setattr(_autoquant, "_checkpoint_state", replace_after_validation)
+    assert run_auto_quantize(model, **kwargs)
     for layer in model.decoder.layers:
         choices = {
             getattr(e, fc).weight_quantizer.num_bits
@@ -227,6 +242,41 @@ def test_distributed_checkpoint_refuses_legacy_single_file(tmp_path):
         assert not (tmp_path / "legacy0.pth.bridge.json").exists()
     finally:
         torch.distributed.destroy_process_group()
+
+
+def _mixed_checkpoint_stages(root, rank, size):
+    for finalize in (None, "max"):
+        checkpoint = Path(root) / str(finalize)
+        recipe = _recipe(finalize)
+        data = [torch.randn(2, 16)]
+        kwargs = {
+            "mappings": _MAPPINGS,
+            "layer_indices": [0, 1],
+            "forward_step": lambda m, x: m(x),
+            "checkpoint": str(checkpoint),
+        }
+        assert run_auto_quantize(_MoE().eval(), recipe, data, **kwargs) == (finalize is None)
+        path = checkpoint / f"rank{rank}.pth"
+        if rank == 0:
+            state = safe_load(path, weights_only=True)
+            state["candidate_stats"] = {}
+            safe_save(state, path)
+        else:
+            path.unlink()
+        torch.distributed.barrier()
+
+        def refuse_forward(model, batch):
+            raise ValueError("Incomplete checkpoints must be refused before forwarding.")
+
+        model = _MoE().eval()
+        with bounded_collectives(), pytest.raises(ValueError):
+            run_auto_quantize(model, recipe, data, **{**kwargs, "forward_step": refuse_forward})
+        assert not is_quantized(model)
+
+
+@pytest.mark.timeout(90)
+def test_distributed_checkpoint_refuses_mixed_calibration(tmp_path):
+    spawn_multiprocess_job(2, partial(_mixed_checkpoint_stages, str(tmp_path)), backend="gloo")
 
 
 @pytest.mark.parametrize("activation_only", [False, True])

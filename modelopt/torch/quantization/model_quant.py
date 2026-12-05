@@ -934,6 +934,7 @@ def auto_quantize(
     module_search_spaces: list[dict[str, Any]] | None = None,
     fixed_quantization_config: dict[str, Any] | str | None = None,
     format_shard: tuple[int, int] | None = None,
+    checkpoint_state: dict[str, Any] | None = None,
 ):
     r"""Perform optimal per-layer quantization by searching for the best quantization formats per-layer.
 
@@ -1122,6 +1123,9 @@ def auto_quantize(
         checkpoint: (Optional) Path to checkpoint file for saving/restoring auto_quantize search state.
             If the checkpoint file exists, the search state will be restored from it, skipping the
             expensive score estimation step.
+        checkpoint_state: Optional already-loaded weight-search state. When provided, restore
+            from this state without reading ``checkpoint``; an empty dict starts fresh.
+            ``checkpoint`` remains the destination for saved progress.
         module_search_spaces: Optional module-specific candidate overrides. Each entry contains
             ``module_name_patterns`` (one or more glob patterns), ``quantization_formats``, and
             optional ``allow_no_quant`` (default True). A matching entry replaces the global
@@ -1228,6 +1232,8 @@ def auto_quantize(
     is_kv_search = constraints is not None and constraints.get("cost_model") == COST_MODEL_KV_CACHE
     if is_kv_search and format_shard is not None:
         raise ValueError("format_shard is not supported for KV-cache AutoQuantize.")
+    if is_kv_search and checkpoint_state is not None:
+        raise ValueError("checkpoint_state is supported for weight AutoQuantize only.")
     if is_kv_search:
         assert constraints is not None
         assert quantization_formats is not None
@@ -1324,7 +1330,9 @@ def auto_quantize(
     # already-sanitized config inside search(), which is a no-op.
     search_config = searcher.sanitize_search_config(search_config)
     search_constraints = cast("ConstraintsDict", constraints or {})
-    searcher.validate_search_input(search_constraints, search_config)
+    searcher.validate_search_input(
+        search_constraints, search_config, checkpoint_state=checkpoint_state
+    )
 
     # A weight-rewriting candidate's refusals need the converted quantizers to tell which weights it
     # rewrites, as does a format shard's check of its count against the searched formats. A failure
