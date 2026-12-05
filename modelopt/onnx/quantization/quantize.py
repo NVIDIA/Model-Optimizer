@@ -38,6 +38,7 @@ import platform
 import shutil
 import tempfile
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -116,6 +117,11 @@ def _has_qdq_site(model: onnx.ModelProto) -> bool:
     return any(node.op_type in {"QuantizeLinear", "DequantizeLinear"} for node in model.graph.node)
 
 
+def _validate_autotune_source(model: onnx.ModelProto) -> None:
+    if _has_qdq_site(model):
+        raise ValueError("Autotune requires an unquantized source model without Q/DQ nodes")
+
+
 def _normalize_quantize_mode_for_opset(quantize_mode: str) -> str:
     """Map variants like "int4_awq", "int4_rtn", "nvfp4" to their base precision types for lookup purposes."""
     mode_lower = quantize_mode.lower()
@@ -157,6 +163,9 @@ def _preprocess_onnx(
     simplify: bool = False,
     quantize_mode: str = "int8",
     opset: int | None = None,
+    *,
+    autotune: bool = False,
+    ir_repair_cleanup: ExitStack | None = None,
 ) -> tuple[str, onnx.ModelProto, list[str], bool, bool, bool, dict, dict]:
     logger.info(f"Preprocessing the model {onnx_path}")
     intermediate_generated_files = []
@@ -170,7 +179,10 @@ def _preprocess_onnx(
         override_shapes,
         use_external_data_format,
         intermediate_generated_files,
+        _ir_repair_cleanup=ir_repair_cleanup,
     )
+    if autotune:
+        _validate_autotune_source(onnx_model)
 
     # Clear stale type metadata to prevent type check failures in ORT
     if clear_stale_value_info(onnx_model):
@@ -772,232 +784,238 @@ def quantize(
             output_dir = os.path.dirname(os.path.join(os.getcwd(), output_path))
         assert os.path.exists(output_dir), f'output directory "{output_dir}" does not exist'
 
-    # We need to preprocess the model with naming, weight duplication etc.
-    enable_shared_constants_duplication = kwargs.get("enable_shared_constants_duplication", True)
-    (
-        onnx_path,
-        onnx_model,
-        intermediate_generated_files,
-        has_custom_op,
-        has_dds_op,
-        use_external_data_format,
-        custom_ops_to_cast_fp32,
-        custom_ops_to_quantize,
-    ) = _preprocess_onnx(
-        onnx_path,
-        use_external_data_format,
-        output_path,
-        enable_shared_constants_duplication,
-        trt_plugins,
-        trt_plugins_precision,
-        override_shapes,  # type: ignore[arg-type]
-        simplify,
-        quantize_mode,
-        opset,
-    )
-    if autotune and _has_qdq_site(onnx_model):
-        raise ValueError("Autotune requires an unquantized source model without Q/DQ nodes")
-
-    original_calibration_eps = list(calibration_eps)
-    trt_plugins = update_trt_ep_support(calibration_eps, has_dds_op, has_custom_op, trt_plugins)  # type: ignore[arg-type]
-
-    if input_shapes_profile is not None:
-        input_shapes_profile = _realign_input_shapes_profile(
-            input_shapes_profile, original_calibration_eps, calibration_eps
+    with ExitStack() as ir_repair_cleanup:
+        # We need to preprocess the model with naming, weight duplication etc.
+        enable_shared_constants_duplication = kwargs.get(
+            "enable_shared_constants_duplication", True
         )
-    elif model_id:
-        input_shapes_profile = create_input_shapes_profile(
-            model_id, calibration_eps, trust_remote_code=trust_remote_code
-        )
-
-    if calibration_data_reader is None:
-        if calibration_data is None:
-            calibration_data_reader = RandomDataProvider(onnx_path, calibration_shapes)
-        else:
-            calibration_data_reader = CalibrationDataProvider(
-                onnx_path, calibration_data, calibration_shapes
-            )
-
-    nodes_to_quantize = nodes_to_quantize or []
-    nodes_to_exclude = nodes_to_exclude or []
-
-    # Check op types spelling in 'op_types_to_exclude' and '_to_quantize'
-    validate_op_types_spelling(onnx_path, op_types_to_quantize, op_types_to_exclude)
-
-    # (1) If disable_mha_qdq is set, don't add Q/DQ layers to MatMuls in MHA pattern.
-    # (2) else when quantize_mode == "int8", if seq_len > 512, don't add Q/DQ layers to
-    # MatMuls in MHA pattern.
-    # (3) else when quantize_mode == "fp8", if head_size > 256 or head_size <= 8
-    # or mha doesn't meet fp8 fMHA v2 pattern, don't add Q/DQ layers to MatMuls in MHA pattern.
-    if not (target_dla and quantize_mode == "int8"):
-        nodes_to_exclude = find_nodes_from_mha_to_exclude(
+        (
+            onnx_path,
+            onnx_model,
+            intermediate_generated_files,
+            has_custom_op,
+            has_dds_op,
+            use_external_data_format,
+            custom_ops_to_cast_fp32,
+            custom_ops_to_quantize,
+        ) = _preprocess_onnx(
             onnx_path,
             use_external_data_format,
-            nodes_to_exclude,
-            disable_mha_qdq,
+            output_path,
+            enable_shared_constants_duplication,
+            trt_plugins,
+            trt_plugins_precision,
+            override_shapes,  # type: ignore[arg-type]
+            simplify,
             quantize_mode,
-            intermediate_generated_files,
-            calibration_data_reader,
-            calibration_eps,
-            input_shapes_profile,
-            trt_rtx_backend,
+            opset,
+            autotune=autotune,
+            ir_repair_cleanup=None if keep_intermediate_files else ir_repair_cleanup,
         )
-
-    if calibrate_per_node and not calibration_shapes:
-        calibration_shapes = get_input_shapes(onnx_path)
-
-    autotune_context = None
-    if quantize_mode in ["fp8", "int8"]:
         if autotune:
-            autotune_context = _find_nodes_to_quantize_autotune(
-                onnx_model,
+            # Preprocessing can also transform the graph.
+            _validate_autotune_source(onnx_model)
+
+        original_calibration_eps = list(calibration_eps)
+        trt_plugins = update_trt_ep_support(calibration_eps, has_dds_op, has_custom_op, trt_plugins)  # type: ignore[arg-type]
+
+        if input_shapes_profile is not None:
+            input_shapes_profile = _realign_input_shapes_profile(
+                input_shapes_profile, original_calibration_eps, calibration_eps
+            )
+        elif model_id:
+            input_shapes_profile = create_input_shapes_profile(
+                model_id, calibration_eps, trust_remote_code=trust_remote_code
+            )
+
+        if calibration_data_reader is None:
+            if calibration_data is None:
+                calibration_data_reader = RandomDataProvider(onnx_path, calibration_shapes)
+            else:
+                calibration_data_reader = CalibrationDataProvider(
+                    onnx_path, calibration_data, calibration_shapes
+                )
+
+        nodes_to_quantize = nodes_to_quantize or []
+        nodes_to_exclude = nodes_to_exclude or []
+
+        # Check op types spelling in 'op_types_to_exclude' and '_to_quantize'
+        validate_op_types_spelling(onnx_path, op_types_to_quantize, op_types_to_exclude)
+
+        # (1) If disable_mha_qdq is set, don't add Q/DQ layers to MatMuls in MHA pattern.
+        # (2) else when quantize_mode == "int8", if seq_len > 512, don't add Q/DQ layers to
+        # MatMuls in MHA pattern.
+        # (3) else when quantize_mode == "fp8", if head_size > 256 or head_size <= 8
+        # or mha doesn't meet fp8 fMHA v2 pattern, don't add Q/DQ layers to MatMuls in MHA pattern.
+        if not (target_dla and quantize_mode == "int8"):
+            nodes_to_exclude = find_nodes_from_mha_to_exclude(
+                onnx_path,
+                use_external_data_format,
+                nodes_to_exclude,
+                disable_mha_qdq,
                 quantize_mode,
-                trt_plugins,
-                high_precision_dtype,
-                direct_io_types=direct_io_types,
+                intermediate_generated_files,
+                calibration_data_reader,
+                calibration_eps,
+                input_shapes_profile,
+                trt_rtx_backend,
+            )
+
+        if calibrate_per_node and not calibration_shapes:
+            calibration_shapes = get_input_shapes(onnx_path)
+
+        autotune_context = None
+        if quantize_mode in ["fp8", "int8"]:
+            if autotune:
+                autotune_context = _find_nodes_to_quantize_autotune(
+                    onnx_model,
+                    quantize_mode,
+                    trt_plugins,
+                    high_precision_dtype,
+                    direct_io_types=direct_io_types,
+                    op_types_to_exclude_fp16=op_types_to_exclude_fp16,
+                    custom_ops_to_cast_fp32=custom_ops_to_cast_fp32,
+                    opset=opset,
+                    mha_accumulation_dtype=mha_accumulation_dtype,
+                    output_dir=autotune_output_dir,
+                    num_schemes_per_region=autotune_num_schemes_per_region,
+                    pattern_cache_file=autotune_pattern_cache_file,
+                    state_file=autotune_state_file,
+                    qdq_baseline_model=autotune_qdq_baseline,
+                    node_filter_list=autotune_node_filter_list,
+                    verbose=autotune_verbose,
+                    use_trtexec=autotune_use_trtexec,
+                    timing_cache_file=autotune_timing_cache,
+                    warmup_runs=autotune_warmup_runs,
+                    timing_runs=autotune_timing_runs,
+                    trtexec_args=autotune_trtexec_args,
+                    remote_model_path=autotune_remote_model_path,
+                    # Per-node calibration ranges every tensor on its own and ignores the
+                    # concat_elimination groups, so no Concat shares a scale in the final model then.
+                    concat_elimination=bool(passes)
+                    and "concat_elimination" in passes
+                    and not calibrate_per_node,
+                    nodes_to_quantize=nodes_to_quantize,
+                    nodes_to_exclude=nodes_to_exclude,
+                    op_types_to_exclude=op_types_to_exclude,
+                )
+                (
+                    nodes_to_quantize_autotune,
+                    op_types_to_quantize_autotune,
+                    no_quantize_inputs,
+                    op_types_needing_output_quant,
+                ) = autotune_context.ort_config
+                op_types_to_quantize = op_types_to_quantize or op_types_to_quantize_autotune
+                nodes_to_quantize = nodes_to_quantize or nodes_to_quantize_autotune
+                kwargs["no_quantize_inputs"] = no_quantize_inputs
+                kwargs["op_types_needing_output_quant"] = op_types_needing_output_quant
+
+            kwargs["target_dla"] = target_dla
+            quantize_func = quantize_int8 if quantize_mode == "int8" else quantize_fp8
+            onnx_model = _run_with_autotune_cleanup(
+                autotune_context,
+                quantize_func,
+                onnx_path=onnx_path,
+                calibration_method=calibration_method or "entropy",
+                calibration_data_reader=calibration_data_reader,
+                calibration_cache_path=calibration_cache_path,
+                calibration_shapes=calibration_shapes,
+                calibration_eps=calibration_eps,
+                op_types_to_quantize=op_types_to_quantize,
+                op_types_to_exclude=op_types_to_exclude,
                 op_types_to_exclude_fp16=op_types_to_exclude_fp16,
                 custom_ops_to_cast_fp32=custom_ops_to_cast_fp32,
-                opset=opset,
-                mha_accumulation_dtype=mha_accumulation_dtype,
-                output_dir=autotune_output_dir,
-                num_schemes_per_region=autotune_num_schemes_per_region,
-                pattern_cache_file=autotune_pattern_cache_file,
-                state_file=autotune_state_file,
-                qdq_baseline_model=autotune_qdq_baseline,
-                node_filter_list=autotune_node_filter_list,
-                verbose=autotune_verbose,
-                use_trtexec=autotune_use_trtexec,
-                timing_cache_file=autotune_timing_cache,
-                warmup_runs=autotune_warmup_runs,
-                timing_runs=autotune_timing_runs,
-                trtexec_args=autotune_trtexec_args,
-                remote_model_path=autotune_remote_model_path,
-                # Per-node calibration ranges every tensor on its own and ignores the
-                # concat_elimination groups, so no Concat shares a scale in the final model then.
-                concat_elimination=bool(passes)
-                and "concat_elimination" in passes
-                and not calibrate_per_node,
                 nodes_to_quantize=nodes_to_quantize,
                 nodes_to_exclude=nodes_to_exclude,
-                op_types_to_exclude=op_types_to_exclude,
+                use_external_data_format=use_external_data_format,
+                intermediate_generated_files=intermediate_generated_files,
+                trt_extra_plugin_lib_paths=trt_plugins,
+                high_precision_dtype=high_precision_dtype,
+                mha_accumulation_dtype=mha_accumulation_dtype,
+                passes=passes,
+                log_level=log_level,
+                calibrate_per_node=calibrate_per_node,
+                custom_ops_to_quantize=list(custom_ops_to_quantize.keys()),
+                direct_io_types=direct_io_types,
+                opset=opset,
+                autotune=autotune,
+                input_shapes_profile=input_shapes_profile,
+                trt_rtx_backend=trt_rtx_backend,
+                **kwargs,
             )
-            (
-                nodes_to_quantize_autotune,
-                op_types_to_quantize_autotune,
-                no_quantize_inputs,
-                op_types_needing_output_quant,
-            ) = autotune_context.ort_config
-            op_types_to_quantize = op_types_to_quantize or op_types_to_quantize_autotune
-            nodes_to_quantize = nodes_to_quantize or nodes_to_quantize_autotune
-            kwargs["no_quantize_inputs"] = no_quantize_inputs
-            kwargs["op_types_needing_output_quant"] = op_types_needing_output_quant
 
-        kwargs["target_dla"] = target_dla
-        quantize_func = quantize_int8 if quantize_mode == "int8" else quantize_fp8
-        onnx_model = _run_with_autotune_cleanup(
-            autotune_context,
-            quantize_func,
-            onnx_path=onnx_path,
-            calibration_method=calibration_method or "entropy",
-            calibration_data_reader=calibration_data_reader,
-            calibration_cache_path=calibration_cache_path,
-            calibration_shapes=calibration_shapes,
-            calibration_eps=calibration_eps,
-            op_types_to_quantize=op_types_to_quantize,
-            op_types_to_exclude=op_types_to_exclude,
-            op_types_to_exclude_fp16=op_types_to_exclude_fp16,
-            custom_ops_to_cast_fp32=custom_ops_to_cast_fp32,
-            nodes_to_quantize=nodes_to_quantize,
-            nodes_to_exclude=nodes_to_exclude,
-            use_external_data_format=use_external_data_format,
-            intermediate_generated_files=intermediate_generated_files,
-            trt_extra_plugin_lib_paths=trt_plugins,
-            high_precision_dtype=high_precision_dtype,
-            mha_accumulation_dtype=mha_accumulation_dtype,
-            passes=passes,
-            log_level=log_level,
-            calibrate_per_node=calibrate_per_node,
-            custom_ops_to_quantize=list(custom_ops_to_quantize.keys()),
-            direct_io_types=direct_io_types,
-            opset=opset,
-            autotune=autotune,
-            input_shapes_profile=input_shapes_profile,
-            trt_rtx_backend=trt_rtx_backend,
-            **kwargs,
-        )
-
-    elif "int4" in quantize_mode:
-        onnx_model = quantize_int4(
-            onnx_path=onnx_path,
-            calibration_method=calibration_method or "awq_clip",
-            calibration_data_reader=calibration_data_reader,
-            calibration_eps=calibration_eps,
-            use_external_data_format=use_external_data_format,
-            block_size=block_size,
-            nodes_to_exclude=nodes_to_exclude,
-            use_zero_point=use_zero_point,
-            log_level=log_level,
-            input_shapes_profile=input_shapes_profile,
-            trt_rtx_backend=trt_rtx_backend,
-            **kwargs,
-        )
-    else:
-        raise RuntimeError(f"Invalid quantization mode choice: {quantize_mode}")
-
-    if onnx_model:
-        if quantize_mode in ["int8", "fp8"]:
-            if dq_only:
-                onnx_model = _run_with_autotune_cleanup(autotune_context, qdq_to_dq, onnx_model)
-            if custom_ops_to_quantize:
-                onnx_model = _run_with_autotune_cleanup(
-                    autotune_context,
-                    remove_input_dq_and_output_q,
-                    onnx_model,
-                    quantizable_custom_ops=custom_ops_to_quantize,
-                )
-            if direct_io_types:
-                onnx_model = _run_with_autotune_cleanup(
-                    autotune_context, remove_graph_input_q, onnx_model
-                )
-            if autotune_context is not None:
-                onnx_model = _run_with_autotune_cleanup(
-                    autotune_context,
-                    _apply_autotune_final_guard,
-                    onnx_model,
-                    autotune_context,
-                    use_external_data_format=use_external_data_format,
-                )
+        elif "int4" in quantize_mode:
+            onnx_model = quantize_int4(
+                onnx_path=onnx_path,
+                calibration_method=calibration_method or "awq_clip",
+                calibration_data_reader=calibration_data_reader,
+                calibration_eps=calibration_eps,
+                use_external_data_format=use_external_data_format,
+                block_size=block_size,
+                nodes_to_exclude=nodes_to_exclude,
+                use_zero_point=use_zero_point,
+                log_level=log_level,
+                input_shapes_profile=input_shapes_profile,
+                trt_rtx_backend=trt_rtx_backend,
+                **kwargs,
+            )
         else:
-            remove_redundant_cast_nodes(onnx_model.graph)
+            raise RuntimeError(f"Invalid quantization mode choice: {quantize_mode}")
 
-        graph = _run_with_autotune_cleanup(autotune_context, gs.import_onnx, onnx_model)
-        _run_with_autotune_cleanup(autotune_context, print_stat, graph)
-        _run_with_autotune_cleanup(
-            autotune_context, save_onnx, onnx_model, output_path, use_external_data_format
-        )
-        if autotune_context is not None and not _has_qdq_site(onnx_model):
-            logger.info(f"Autotune high-precision ONNX model is saved as {output_path}")
-        else:
-            logger.info(f"Quantized onnx model is saved as {output_path}")
+        if onnx_model:
+            if quantize_mode in ["int8", "fp8"]:
+                if dq_only:
+                    onnx_model = _run_with_autotune_cleanup(autotune_context, qdq_to_dq, onnx_model)
+                if custom_ops_to_quantize:
+                    onnx_model = _run_with_autotune_cleanup(
+                        autotune_context,
+                        remove_input_dq_and_output_q,
+                        onnx_model,
+                        quantizable_custom_ops=custom_ops_to_quantize,
+                    )
+                if direct_io_types:
+                    onnx_model = _run_with_autotune_cleanup(
+                        autotune_context, remove_graph_input_q, onnx_model
+                    )
+                if autotune_context is not None:
+                    onnx_model = _run_with_autotune_cleanup(
+                        autotune_context,
+                        _apply_autotune_final_guard,
+                        onnx_model,
+                        autotune_context,
+                        use_external_data_format=use_external_data_format,
+                    )
+            else:
+                remove_redundant_cast_nodes(onnx_model.graph)
 
-    if autotune_context is not None:
-        autotune_context.cleanup()
+            graph = _run_with_autotune_cleanup(autotune_context, gs.import_onnx, onnx_model)
+            _run_with_autotune_cleanup(autotune_context, print_stat, graph)
+            _run_with_autotune_cleanup(
+                autotune_context, save_onnx, onnx_model, output_path, use_external_data_format
+            )
+            if autotune_context is not None and not _has_qdq_site(onnx_model):
+                logger.info(f"Autotune high-precision ONNX model is saved as {output_path}")
+            else:
+                logger.info(f"Quantized onnx model is saved as {output_path}")
 
-    # Check if intermediate files should be deleted
-    if not keep_intermediate_files:
-        logger.info("Cleaning up intermediate files")
-        for file in intermediate_generated_files:
-            if os.path.exists(file):
-                os.remove(file)
-            if use_external_data_format and os.path.exists(file + "_data"):
-                os.remove(file + "_data")
+        if autotune_context is not None:
+            autotune_context.cleanup()
 
-    # Check if the quantized model is valid
-    try:
-        logger.info("Validating quantized model")
-        onnx.checker.check_model(output_path)
-    except C.ValidationError as e:
-        logger.warning("ONNX model checker failed, check your deployment status")
-        logger.warning(e)
+        # Check if intermediate files should be deleted
+        if not keep_intermediate_files:
+            logger.info("Cleaning up intermediate files")
+            for file in intermediate_generated_files:
+                if os.path.exists(file):
+                    os.remove(file)
+                if use_external_data_format and os.path.exists(file + "_data"):
+                    os.remove(file + "_data")
 
-    logger.info("Quantization process completed")
+        # Check if the quantized model is valid
+        try:
+            logger.info("Validating quantized model")
+            onnx.checker.check_model(output_path)
+        except C.ValidationError as e:
+            logger.warning("ONNX model checker failed, check your deployment status")
+            logger.warning(e)
+
+        logger.info("Quantization process completed")

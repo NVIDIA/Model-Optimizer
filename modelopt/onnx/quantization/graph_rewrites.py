@@ -26,7 +26,7 @@ from modelopt.onnx.quantization.graph_indexing import (
     get_tensor_consumer_nodes,
     match_fp8_mha_pattern,
 )
-from modelopt.onnx.utils import export_onnx
+from modelopt.onnx.utils import export_onnx, get_compatible_ir_version
 
 __all__ = [
     "cast_custom_ops",
@@ -122,8 +122,7 @@ def cast_custom_ops(onnx_model: onnx.ModelProto, ops_to_cast: dict) -> onnx.Mode
     graph.cleanup().toposort()
 
     onnx_model = export_onnx(graph)
-    # TODO: remove manual ir_version change once ORT supports ir_version 11
-    onnx_model.ir_version = 10
+    onnx_model.ir_version = get_compatible_ir_version(onnx_model)
 
     return onnx_model
 
