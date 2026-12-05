@@ -270,6 +270,8 @@ class GPTModelExporter:
         self.all_mcore_mappings = all_mcore_hf_export_mapping[self.arch]
         if self.rules.get("main_model_only") and (export_mtp or export_extra_modules):
             raise NotImplementedError(f"{self.arch} export requires main-model-only output.")
+        if not export_mtp:
+            exclude_mtp_from_hf_config(self._hf_config)
         if prepare_config := self.rules.get("prepare_config"):
             prepare_config(self)
         else:
@@ -284,7 +286,6 @@ class GPTModelExporter:
             if self.rules.get("fold_attn_mlp_layer_pairs", False):
                 self._hf_text_config.num_hidden_layers = language_model.config.num_layers // 2
         if not export_mtp:
-            exclude_mtp_from_hf_config(self._hf_config)
             layer_types = getattr(self._hf_text_config, "layer_types", None)
             if (
                 isinstance(layer_types, list)
@@ -1997,6 +1998,7 @@ class GPTModelExporter:
     ):
         if is_mtp:
             prefix = self._mtp_prefix(prefix)
+        dtype_override = dtype
         if dtype is None:
             dtype = self.dtype
 
@@ -2005,6 +2007,10 @@ class GPTModelExporter:
             return
 
         name_to_value, qformat, block_size = self._get_quantized_state(module, dtype, prefix=prefix)
+        if dtype_override is not None and qformat is QUANTIZATION_NONE:
+            for name in ("weight", "bias"):
+                if name in name_to_value:
+                    name_to_value[name] = name_to_value[name].to(dtype_override)
         self._record_layer_quant_config(prefix, qformat, block_size)
 
         weight = name_to_value.pop("weight")
