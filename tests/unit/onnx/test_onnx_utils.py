@@ -791,13 +791,14 @@ def test_load_onnx_model_repairs_fp4_ir(tmp_path, external, input_ir):
 
 
 @pytest.mark.parametrize("keep", [False, True])
-def test_quantize_owns_repaired_fp4_intermediates(tmp_path, keep):
+@pytest.mark.parametrize("external", [False, True])
+def test_quantize_owns_repaired_fp4_intermediates(tmp_path, keep, external):
     weight = onnx.TensorProto(
         name="w", data_type=onnx.TensorProto.FLOAT4E2M1, dims=[4096], raw_data=b"\x21" * 2048
     )
     scale = make_tensor("scale", onnx.TensorProto.FLOAT, [], [1.0])
     graph = make_graph(
-        [make_node("DequantizeLinear", ["w", "scale"], ["y"], name="decode")],
+        [make_node("DequantizeLinear", ["w", "scale"], ["y"])],
         "weights",
         [],
         [make_tensor_value_info("y", onnx.TensorProto.FLOAT, [4096])],
@@ -807,25 +808,30 @@ def test_quantize_owns_repaired_fp4_intermediates(tmp_path, keep):
     onnx.save(
         make_model(graph, opset_imports=[make_opsetid("", 23)], ir_version=10),
         path,
-        save_as_external_data=True,
+        save_as_external_data=external,
         location="weights.bin",
         size_threshold=1024,
     )
+    # Naming this node would replace a previous intermediate before AutoTune rejects it.
+    (tmp_path / "model_named.onnx").write_bytes(b"previous model")
+    (tmp_path / "model_named.onnx_data").write_bytes(b"previous weights")
+    originals = {file: file.read_bytes() for file in tmp_path.iterdir()}
     with pytest.raises(ValueError, match="Autotune requires an unquantized source model"):
         quantize(
             str(path),
             quantize_mode="int8",
             autotune=True,
-            use_external_data_format=True,
+            use_external_data_format=external,
             keep_intermediate_files=keep,
             calibration_eps=["cpu"],
         )
 
     repairs = list(tmp_path.glob("*_ir11.onnx"))
-    assert len(repairs) == len(list(tmp_path.glob("*_ir11.onnx_data"))) == int(keep)
+    assert len(repairs) == int(keep)
+    assert len(list(tmp_path.glob("*_ir11.onnx_data"))) == int(keep and external)
     if keep:
         assert onnx.load(repairs[0]).graph.initializer[0].raw_data == weight.raw_data
-    assert (tmp_path / "weights.bin").read_bytes() == weight.raw_data
+    assert all(file.read_bytes() == content for file, content in originals.items())
 
 
 @pytest.mark.parametrize(

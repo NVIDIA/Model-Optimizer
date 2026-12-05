@@ -117,6 +117,11 @@ def _has_qdq_site(model: onnx.ModelProto) -> bool:
     return any(node.op_type in {"QuantizeLinear", "DequantizeLinear"} for node in model.graph.node)
 
 
+def _validate_autotune_source(model: onnx.ModelProto) -> None:
+    if _has_qdq_site(model):
+        raise ValueError("Autotune requires an unquantized source model without Q/DQ nodes")
+
+
 def _normalize_quantize_mode_for_opset(quantize_mode: str) -> str:
     """Map variants like "int4_awq", "int4_rtn", "nvfp4" to their base precision types for lookup purposes."""
     mode_lower = quantize_mode.lower()
@@ -159,6 +164,7 @@ def _preprocess_onnx(
     quantize_mode: str = "int8",
     opset: int | None = None,
     *,
+    autotune: bool = False,
     ir_repair_cleanup: ExitStack | None = None,
 ) -> tuple[str, onnx.ModelProto, list[str], bool, bool, bool, dict, dict]:
     logger.info(f"Preprocessing the model {onnx_path}")
@@ -175,6 +181,8 @@ def _preprocess_onnx(
         intermediate_generated_files,
         _ir_repair_cleanup=ir_repair_cleanup,
     )
+    if autotune:
+        _validate_autotune_source(onnx_model)
 
     # Clear stale type metadata to prevent type check failures in ORT
     if clear_stale_value_info(onnx_model):
@@ -801,10 +809,12 @@ def quantize(
             simplify,
             quantize_mode,
             opset,
+            autotune=autotune,
             ir_repair_cleanup=None if keep_intermediate_files else ir_repair_cleanup,
         )
-        if autotune and _has_qdq_site(onnx_model):
-            raise ValueError("Autotune requires an unquantized source model without Q/DQ nodes")
+        if autotune:
+            # Preprocessing can also transform the graph.
+            _validate_autotune_source(onnx_model)
 
         original_calibration_eps = list(calibration_eps)
         trt_plugins = update_trt_ep_support(calibration_eps, has_dds_op, has_custom_op, trt_plugins)  # type: ignore[arg-type]
