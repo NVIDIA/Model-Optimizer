@@ -133,7 +133,7 @@ misspelled or doubled hook fails instead of being skipped.
 | `prepare_for_loading(checkpoint_path, trust_remote_code, *, model_class)` | `prepare_model_for_loading` | no context |
 | `has_mtp_weights(checkpoint_path)` | `checkpoint_has_mtp` | `False` |
 | `prefers_bundled_code(hf_config, checkpoint_path, config_kwargs)` | `prefers_bundled_code` | `False` |
-| `prepare_for_calibration(model)` | `prepare_model_for_calibration` | nothing |
+| `prepare_for_calibration(model)` | `prepare_model_for_calibration` | runs a skipped MTP head during calibration if the decoder exposes `get_mtp_hidden_states` ([`mtp_calibration.py`](mtp_calibration.py)) |
 | `forward_calibration_batch(model, batch)` | `forward_calibration_batch` | the caller's plain forward (returns `False`) |
 | `load_calibration_processor(checkpoint_path, trust_remote_code)` | `load_calibration_processor` | `None`: the model brings no calibration data |
 | `make_calibration_dataloader(model, processor, dataset_names, calib_size, batch_size, device)` | `make_calibration_dataloader` | `None`: the caller's text or image-text data |

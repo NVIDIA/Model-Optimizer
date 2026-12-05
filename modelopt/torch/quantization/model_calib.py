@@ -462,6 +462,30 @@ def _every_rank_calibrating() -> Generator[None, None, None]:
         _EVERY_RANK_CALIBRATES = every_rank_calibrates
 
 
+# How many calibrations are running: _calibrating counts each until it returns or raises.
+_RUNNING_CALIBRATIONS = 0
+
+
+@contextmanager
+def _calibrating() -> Generator[None, None, None]:
+    """Mark a calibration as running for the block, which ends with it even when it raises.
+
+    A forward that only calibration should trigger, such as the MTP head that a model's forward skips, checks
+    :func:`_calibration_running` instead of quantizer state that a failed calibration may leave set.
+    """
+    global _RUNNING_CALIBRATIONS
+    _RUNNING_CALIBRATIONS += 1
+    try:
+        yield
+    finally:
+        _RUNNING_CALIBRATIONS -= 1
+
+
+def _calibration_running() -> bool:
+    """Whether a calibration (:func:`_calibrating`) is running."""
+    return _RUNNING_CALIBRATIONS > 0
+
+
 @torch.no_grad()
 def max_calibrate(
     model: nn.Module,
@@ -1262,13 +1286,16 @@ def _expert_slices(offs: torch.Tensor, num_experts: int, rows: int):
 
 
 class _WeightInputHook:
-    """Identify active input collectors so auxiliary modules can request a calibration forward."""
+    """Identify active input collectors so auxiliary modules can request a calibration forward.
+
+    Wraps a forward pre-hook or forward hook and discards its result, so it never replaces inputs or outputs.
+    """
 
     def __init__(self, hook: Callable):
         self.hook = hook
 
-    def __call__(self, module, args):
-        self.hook(module, args)
+    def __call__(self, module, *args):
+        self.hook(module, *args)
 
 
 def _register_weight_input_hooks(model, names, capture, on_weight=None):
@@ -2848,7 +2875,7 @@ def gptq(
                         expert_handles.update((id(quantizers[i]), h) for i, h in per_expert.items())
                         hooks.append(
                             input_quantizer.register_forward_hook(
-                                _make_expert_hook(module, per_expert)
+                                _WeightInputHook(_make_expert_hook(module, per_expert))
                             )
                         )
 
