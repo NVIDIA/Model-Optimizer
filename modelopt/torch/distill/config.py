@@ -149,7 +149,9 @@ class ExportStudentConfig(ModeloptBaseConfig):
 class BypassConfig(ModeloptBaseConfig):
     """Streaming native IQ scale repair on frozen teacher boundary inputs.
 
-    ``modules`` contains exact boundary paths; ``sequence_length`` is the maximum input length.
+    ``modules`` contains exact boundary paths; ``layer_indices`` selects logical decoder
+    positions. The decoder-aware Transformers adapter intersects ``modules`` and
+    ``layer_indices`` when both are given. ``sequence_length`` is the maximum input length.
     The training loader must supply enough unique data for every global update without recycling.
     """
 
@@ -163,3 +165,4 @@ class BypassConfig(ModeloptBaseConfig):
     max_grad_norm: float = ModeloptField(default=1.0, gt=0, allow_inf_nan=False)
     seed: int = ModeloptField(default=42, ge=0, le=2**64 - 1)
     modules: list[str] | None = ModeloptField(default=None)
+    layer_indices: list[int] | None = ModeloptField(default=None)

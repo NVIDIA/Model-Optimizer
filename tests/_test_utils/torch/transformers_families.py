@@ -1,0 +1,344 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Random HF prefixes of every Bypass family, without pretrained weights.
+
+Prefer the ``get_tiny_*`` builders in ``transformers_models`` for tests of a single family; these
+helpers cover the all-family sweeps and the families without a builder.
+"""
+
+import copy
+import inspect
+import sys
+from contextlib import contextmanager
+
+import pytest
+import torch
+import transformers
+from _test_utils.torch.misc import set_seed
+from _test_utils.torch.transformers_models import SEED
+from transformers import AutoConfig, PretrainedConfig
+
+# Canonical HF model type and real task class.
+_FAMILIES = {
+    "llama": "LlamaForCausalLM",
+    "qwen3": "Qwen3ForCausalLM",
+    "qwen3_moe": "Qwen3MoeForCausalLM",
+    "qwen3_next": "Qwen3NextForCausalLM",
+    "qwen3_vl_moe": "Qwen3VLMoeForConditionalGeneration",
+    "qwen3_5_moe": "Qwen3_5MoeForConditionalGeneration",
+    "deepseek_v3": "DeepseekV3ForCausalLM",
+    "deepseek_v32": "DeepseekV32ForCausalLM",
+    "deepseek_v4": "DeepseekV4ForCausalLM",
+    "kimi_k25": "Kimi_K25ForConditionalGeneration",
+    "minimax_m3_vl": "MiniMaxM3SparseForConditionalGeneration",
+    "nemotron_h": "NemotronHForCausalLM",
+    "nemotron_h_omni": "NemotronH_Omni_Reasoning_V3",
+}
+
+# Released layer patterns the official defaults lack.
+# model_type -> (model_id, revision, minimum_pattern_prefix)
+_RELEASES = {
+    "minimax_m3_vl": (
+        "MiniMaxAI/MiniMax-M3.1-Flash",
+        "2f33a8b9ae49ce7b51c994df97166a7fd059bc2e",
+        4,
+    ),
+    "deepseek_v4": (
+        "deepseek-ai/DeepSeek-V4-Pro-0813",
+        "72e1d3230f6c080a530b0a1d46f8eb4602340597",
+        5,
+    ),
+    "llama": ("Nanbeige/Nanbeige4.3-33B", "df919e1e2cf077a22204c78b6c826bf3db18bc08", 1),
+    "qwen3_5_moe": ("Qwen/Qwen3.5-122B-A10B", "dc4d348443bc740c68e2d77492492c11606384d5", 4),
+    "nemotron_h_omni": (
+        "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16",
+        "fb0ee0bc6b3f70342afd8d84cb80dbadbaa8a1fe",
+        8,
+    ),
+}
+
+
+def _release_config(model_id, revision):
+    """Download only ``config.json`` at the pinned revision; skip when the Hub is unreachable."""
+    try:
+        raw, _ = PretrainedConfig.get_config_dict(model_id, revision=revision)
+    except OSError as exc:
+        pytest.skip(f"Cannot download the {model_id}@{revision} config: {exc}")
+    return raw
+
+
+def cases(families=None):
+    """Use pinned release configs when listed, official defaults otherwise."""
+    result = []
+    for family, task in _FAMILIES.items():
+        if families is not None and family not in families:
+            continue
+        if family in _RELEASES:
+            model_id, revision, depth = _RELEASES[family]
+            # The config is downloaded lazily, by tiny_config() inside the test.
+            record = {"model_id": model_id, "revision": revision, "minimum_pattern_prefix": depth}
+        else:
+            raw = AutoConfig.for_model(family).to_dict()
+            # Retain every official default pattern, including both dense and routed MLPs.
+            depth = 2
+            if family in ("qwen3_next", "nemotron_h", "deepseek_v3", "deepseek_v32", "kimi_k25"):
+                depth = 4
+            record = {"config": raw, "minimum_pattern_prefix": depth, "model_id": family}
+        record.update(family=family, architectures=[task])
+        result.append(record)
+    return result
+
+
+def tiny_config(record):
+    """Shrink dimensions while retaining the exact distinct decoder prefix."""
+    if "config" in record:
+        raw = copy.deepcopy(record["config"])
+    else:
+        raw = _release_config(record["model_id"], record["revision"])
+    raw.pop("auto_map", None)
+    decode = getattr(PretrainedConfig, "_decode_special_floats", None)
+    if decode is not None:
+        raw = decode(raw)
+    if "llm_config" in raw:
+        raw["text_config"] = raw.pop("llm_config")
+    text = raw.get("text_config", raw)
+    prefix = record["minimum_pattern_prefix"]
+    if not prefix:
+        raise ValueError("Checkpoint has no registered native architecture")
+    original_layers = text.get("num_hidden_layers", len(text.get("layers_block_type", [])))
+    selected_layers = list(range(prefix))
+    # Per-layer discriminators and source identities retain their global indices.
+    for key, value in list(text.items()):
+        if isinstance(value, list) and len(value) >= original_layers and key != "architectures":
+            text[key] = [value[index] for index in selected_layers]
+        elif key in ("kv_source_layer_ids", "index_source_layer_ids", "dspark_target_layer_ids"):
+            text[key] = [i for i in value if i < prefix]
+    dimensions = {
+        "vocab_size": 128,
+        "hidden_size": 256,
+        "intermediate_size": 512,
+        "dense_intermediate_size": 512,
+        "moe_intermediate_size": 256,
+        "shared_intermediate_size": 256,
+        "shared_expert_intermediate_size": 256,
+        "num_hidden_layers": prefix,
+        "attn_res_block_size": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 64,
+        "v_head_dim": 64,
+        "qk_rope_head_dim": 16,
+        "qk_nope_head_dim": 16,
+        "q_lora_rank": 32,
+        "kv_lora_rank": 32,
+        "o_lora_rank": 32,
+        "o_groups": 1,
+        "n_routed_experts": 4,
+        "num_local_experts": 4,
+        "num_experts": 4,
+        "num_experts_per_tok": 2,
+        "num_experts_per_token": 2,
+        "num_shared_experts": 1,
+        "num_expert_group": 1,
+        "routed_expert_hidden_size": 256,
+        "n_group": 1,
+        "topk_group": 1,
+        "n_shared_experts": 1,
+        "swa_num_attention_heads": 4,
+        "swa_num_key_value_heads": 2,
+        "swa_head_dim": 64,
+        "swa_v_head_dim": 64,
+        "linear_head_dim": 16,
+        "linear_num_heads": 4,
+        "linear_key_head_dim": 16,
+        "linear_value_head_dim": 16,
+        "linear_num_key_heads": 2,
+        "linear_num_value_heads": 4,
+        "linear_conv_kernel_dim": 4,
+        "max_position_embeddings": 1024,
+        "index_head_dim": 64,
+        "index_n_heads": 4,
+        "index_topk": 4,
+        "index_kpool": 4,
+        "hc_mult": 2,
+        "hc_count": 2,
+        "hc_lowrank": 4,
+        "hc_sinkhorn_iters": 3,
+        "indexer_budget": 4,
+        "indexer_n_heads": 2,
+        "indexer_kv_heads": 1,
+        "indexer_head_dim": 64,
+        "candidate_topk_blocks": 2,
+        "candidate_block_size": 4,
+        "engram_n_heads": 2,
+        "engram_head_dim": 8,
+        "engram_vocab_size": 128,
+        "engram_compressed_vocab_size": 128,
+        "engram_num_embeddings": [4096, 4096],
+        "ple_embed_dim": 64,
+        "ple_conv_kernel_size": 4,
+        "num_nextn_predict_layers": 0,
+        "mtp_num_hidden_layers": 0,
+        "num_mtp_modules": 0,
+        "dspark_block_size": 0,
+        "dspark_noise_token_id": 0,
+        "moe_latent_size": 256,
+        "moe_shared_expert_intermediate_size": 256,
+        "mamba_head_dim": 64,
+        "mamba_num_heads": 8,
+        "ssm_state_size": 16,
+        "n_groups": 1,
+        "chunk_size": 16,
+        "conv_kernel": 4,
+    }
+    if text.get("qk_rope_head_dim") == 0:
+        dimensions["qk_rope_head_dim"] = 0
+    if "qk_head_dim" in text:
+        dimensions["qk_head_dim"] = dimensions["qk_nope_head_dim"] + dimensions["qk_rope_head_dim"]
+    if "rotary_dim" in text:
+        dimensions["rotary_dim"] = 32
+    if "linear_num_value_heads" in text:
+        ratio = text["linear_num_value_heads"] // text["linear_num_key_heads"]
+        dimensions["linear_num_value_heads"] = 2 * ratio
+    if "q_lora_rank" in text and text["q_lora_rank"] is None:
+        dimensions["q_lora_rank"] = None
+    mla = text.get("model_type") in ("deepseek_v3", "deepseek_v32")
+    if mla:
+        dimensions["num_key_value_heads"] = dimensions["num_attention_heads"]
+    architecture = record["architectures"][0]
+    if architecture.startswith("DeepseekV4"):
+        dimensions["num_key_value_heads"] = 1
+    for key, value in dimensions.items():
+        if key in text or key in ("hidden_size", "vocab_size", "num_hidden_layers"):
+            text[key] = value
+    if mla:
+        # These serialized derived fields otherwise overwrite __post_init__ geometry.
+        text.pop("head_dim", None)
+        text.pop("qk_head_dim", None)
+    text.update(
+        dtype="bfloat16",
+        torch_dtype="bfloat16",
+        pad_token_id=0,
+        bos_token_id=1,
+        eos_token_id=2,
+        tie_word_embeddings=False,
+    )
+    raw.update(tie_word_embeddings=False)
+    raw.pop("quantization_config", None)
+    text.pop("quantization_config", None)
+    vision = raw.get("vision_config")
+    if isinstance(vision, dict):
+        for key, value in {
+            "depth": 1,
+            "num_hidden_layers": 1,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_heads": 2,
+            "num_attention_heads": 2,
+            "out_hidden_size": 256,
+            "projection_intermediate_size": 64,
+            "patch_size": 2,
+            "temporal_patch_size": 2,
+            "spatial_merge_size": 2,
+            "image_size": 8,
+            "head_dim": 16,
+            "max_img_size": 16,
+            "min_num_patches": 4,
+            "max_num_patches": 64,
+            "num_cls_tokens": 1,
+            "num_registers": 0,
+        }.items():
+            if key in vision:
+                vision[key] = value
+        for key, value in list(vision.items()):
+            if isinstance(value, list) and key == "vit_window_attn_types":
+                vision[key] = value[:1]
+            elif key == "deepstack_visual_indexes":
+                vision[key] = [0]
+    if raw["model_type"] == "nemotron_h_omni":
+        raw.pop("sound_config", None)
+        raw["audio_config"] = None
+        raw["vision_config"] = {
+            "model_type": "radio",
+            "hidden_size": 32,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "patch_size": 2,
+            "image_size": 8,
+            "max_img_size": 16,
+            "num_cls_tokens": 1,
+            "num_registers": 0,
+            "summary_idxs": [0],
+            "video_temporal_patch_size": 2,
+        }
+        raw.update(force_image_size=8, vision_hidden_size=32, projector_hidden_size=64)
+        raw.pop("vit_hidden_size", None)
+    sparse = text.get("sparse_attention_config")
+    if isinstance(sparse, dict):
+        sparse.update(
+            sparse_index_dim=64, sparse_num_index_heads=2, sparse_topk_blocks=2, sparse_block_size=4
+        )
+        for key, value in list(sparse.items()):
+            if isinstance(value, list):
+                sparse[key] = value[:prefix]
+    text.update(use_cache=False)
+    config = AutoConfig.for_model(raw.pop("model_type"), **raw)
+    config.get_text_config()._attn_implementation = "eager"
+    config.get_text_config()._experts_implementation = "eager"
+    return config
+
+
+def build_model(record, device):
+    """Instantiate the actual HF class directly, without model weights."""
+    config = tiny_config(record)
+    set_seed(SEED)
+    with torch.device(device):
+        model = getattr(transformers, record["architectures"][0])(config)
+    return model.to(dtype=torch.bfloat16).eval()
+
+
+@contextmanager
+def hf_torch_kernels(model):
+    """Select official HF Torch references for bounded portable-math tests only."""
+    names = (
+        "causal_conv1d_fn",
+        "causal_conv1d_update",
+        "torch_chunk_gated_delta_rule",
+        "torch_recurrent_gated_delta_rule",
+        "chunk_gated_delta_rule",
+        "fused_recurrent_gated_delta_rule",
+        "chunk_kimi_delta_attention",
+        "recurrent_kimi_delta_attention",
+        "mamba2_chunk_scan",
+        "mamba2_selective_state_update",
+        "mamba2_split_conv1d_scan_combined",
+    )
+    namespaces = {sys.modules[type(module).__module__] for module in model.modules()}
+    replaced = []
+    try:
+        for namespace in namespaces:
+            for name in names:
+                function = getattr(namespace, name, None)
+                if not callable(function):
+                    continue
+                original = inspect.unwrap(function)
+                if original is not function and original.__module__ == namespace.__name__:
+                    replaced.append((namespace, name, function))
+                    setattr(namespace, name, original)
+        yield
+    finally:
+        for namespace, name, function in reversed(replaced):
+            setattr(namespace, name, function)

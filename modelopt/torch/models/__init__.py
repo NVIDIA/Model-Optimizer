@@ -40,6 +40,7 @@ from modelopt.torch.utils import import_plugin
 
 from .moe import is_moe
 from .specs import (
+    BypassSpec,
     EPSpec,
     ExportSpec,
     ModelSpec,
@@ -62,6 +63,7 @@ from .specs import (
 # cannot drift silently: an entry that no longer exists fails at import, and one that is
 # no longer used fails lint.
 __all__ = [
+    "BypassSpec",
     "EPSpec",
     "ExportSpec",
     "MoESpec",
