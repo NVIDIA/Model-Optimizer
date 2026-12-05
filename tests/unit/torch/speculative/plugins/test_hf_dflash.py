@@ -895,6 +895,71 @@ class TestDFlashExporter:
         assert any("layers.0" in k for k in sd)
 
 
+BASE_HIDDEN = 32  # get_tiny_llama's hidden_size
+
+
+def _converted_with_width(hidden_size):
+    """A tiny DFlash model whose draft runs at ``hidden_size`` (None: the base's)."""
+    model = get_tiny_llama(num_hidden_layers=4)
+    mtsp.convert(model, [("dflash", get_dflash_config(hidden_size=hidden_size))])
+    return model
+
+
+class TestDFlashDraftWidth:
+    """A plain DFlash draft may run at a width other than the target's."""
+
+    @pytest.mark.parametrize("width", [None, BASE_HIDDEN])
+    def test_equal_width_is_unchanged(self, width, tmp_path):
+        model = _converted_with_width(width)
+        assert isinstance(model.dflash_module.input_adapter, torch.nn.Identity)
+        assert isinstance(model.dflash_module.output_adapter, torch.nn.Identity)
+        model.get_exporter().export(tmp_path)
+        with open(tmp_path / "config.json") as f:
+            assert "target_hidden_size" not in json.load(f)
+
+    @pytest.mark.parametrize("width", [BASE_HIDDEN // 2, BASE_HIDDEN * 3 // 2])
+    def test_export_writes_the_target_width_and_adapters(self, width, tmp_path):
+        from safetensors.torch import load_file
+
+        _converted_with_width(width).get_exporter().export(tmp_path)
+        with open(tmp_path / "config.json") as f:
+            cfg = json.load(f)
+        assert cfg["hidden_size"] == width
+        assert cfg["target_hidden_size"] == BASE_HIDDEN
+        sd = load_file(str(tmp_path / "model.safetensors"))
+        assert sd["input_adapter.weight"].shape == (width, BASE_HIDDEN)
+        assert sd["output_adapter.weight"].shape == (BASE_HIDDEN, width)
+        assert sd["fc.weight"].shape == (width, NUM_DRAFT_LAYERS * BASE_HIDDEN)
+        assert "input_adapter.bias" not in sd and "output_adapter.bias" not in sd
+
+    def test_training_step_trains_the_adapters(self):
+        model = _converted_with_width(BASE_HIDDEN // 2)
+        model.train()
+        loss = model(**_dflash_batch(model.dflash_config.vocab_size)).loss
+        assert torch.isfinite(loss)
+        loss.backward()
+        for name in ("input_adapter", "output_adapter", "fc"):
+            grad = getattr(model.dflash_module, name).weight.grad
+            assert grad is not None and grad.abs().sum() > 0, name
+
+    def test_variants_require_the_target_width(self):
+        config = get_dflash_config(hidden_size=BASE_HIDDEN // 2)
+        config["dflash_architecture_config"].update(projector_type="dspark", markov_rank=4)
+        with pytest.raises(ValueError, match="Only the plain DFlash draft"):
+            mtsp.convert(get_tiny_llama(num_hidden_layers=4), [("dflash", config)])
+
+    def test_save_and_restore(self, tmp_path):
+        mto.enable_huggingface_checkpointing()
+        model_ref = _converted_with_width(BASE_HIDDEN // 2)
+        model_ref.save_pretrained(tmp_path / "modelopt_model")
+        model_test = AutoModelForCausalLM.from_pretrained(tmp_path / "modelopt_model")
+        assert model_test.dflash_module.input_adapter.weight.shape == (
+            BASE_HIDDEN // 2,
+            BASE_HIDDEN,
+        )
+        tf_modelopt_state_and_output_tester(model_ref, model_test)
+
+
 class TestEnsureGenerationTags:
     """Test _ensure_generation_tags masking with the local tiny tokenizer.
 

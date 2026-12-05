@@ -282,6 +282,20 @@ class HFDFlashModel(DFlashModel):
 
         # hidden_size and vocab_size MUST match the base model.
         self.dflash_config.hidden_size = base_config.hidden_size
+        # Except that a plain DFlash draft may set its own hidden_size: the base embedding,
+        # lm_head and hidden states stay at the base width, and DFlashModule maps between the
+        # two with width adapters. Read the raw dict, since Qwen3Config has a default hidden_size.
+        self.dflash_config.target_hidden_size = base_config.hidden_size
+        draft_hidden_size = config.dflash_architecture_config.get("hidden_size")
+        if draft_hidden_size and draft_hidden_size != base_config.hidden_size:
+            if self._projector_type not in (None, "dflash"):
+                raise ValueError(
+                    f"projector_type={self._projector_type!r} requires the draft's hidden_size "
+                    f"to match the base model's ({base_config.hidden_size}), got "
+                    f"dflash_architecture_config.hidden_size={draft_hidden_size}. "
+                    "Only the plain DFlash draft supports another width."
+                )
+            self.dflash_config.hidden_size = draft_hidden_size
         self.dflash_config.vocab_size = base_config.vocab_size
 
         # Inherit architecture settings from base model when not specified by user

@@ -27,16 +27,26 @@ def get_dflash_config(
     block_size: int = DFLASH_BLOCK_SIZE,
     num_layers: int = DFLASH_NUM_DRAFT_LAYERS,
     offline: bool | None = None,
+    hidden_size: int | None = None,
 ):
     """DFlash config sized for a tiny model: no torch.compile, token 0 as the mask token.
 
     ``offline`` is only written when set, so callers that don't care keep the default.
+    ``hidden_size`` sets a draft width of its own, with small attention and MLP sizes to match.
     """
     config = deepcopy(DFLASH_DEFAULT_CFG["config"])
     config["dflash_block_size"] = block_size
     config["dflash_use_torch_compile"] = False
     config["dflash_mask_token_id"] = 0  # use token 0 as mask for tiny model
     config["dflash_architecture_config"] = {"num_hidden_layers": num_layers}
+    if hidden_size is not None:
+        config["dflash_architecture_config"].update(
+            hidden_size=hidden_size,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=8,
+            intermediate_size=2 * hidden_size,
+        )
     if offline is not None:
         config["dflash_offline"] = offline
     return config

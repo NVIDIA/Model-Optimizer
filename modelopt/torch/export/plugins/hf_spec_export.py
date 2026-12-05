@@ -419,6 +419,13 @@ class DFlashExporter(SpeculativeDecodingExporter):
             "num_target_layers": base_config.num_hidden_layers,
         }
 
+        # A draft whose width differs from the target's carries input_adapter and
+        # output_adapter; SGLang sizes them and fc from target_hidden_size. Written only
+        # then, so equal-width exports are unchanged.
+        target_hidden_size = getattr(draft_config, "target_hidden_size", None)
+        if target_hidden_size is not None and target_hidden_size != config["hidden_size"]:
+            config["target_hidden_size"] = target_hidden_size
+
         # Add layer_types if present (Qwen3-style)
         if hasattr(draft_config, "layer_types"):
             config["layer_types"] = draft_config.layer_types
