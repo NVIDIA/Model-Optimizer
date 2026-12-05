@@ -317,10 +317,18 @@ def test_fp8_upcast_exports_only_kv_cache_scales():
     # activations) computes the NVFP4 weight scale itself, bypassing the helpers above.
     plain_nvfp4 = cfg.model_copy(update={"fp8_upcast": False})
     fp8 = QuantizerAttributeConfig(num_bits=(4, 3))
-    for weight_cfg, input_cfg in ((cfg, fp8), (plain_nvfp4, cfg)):
+
+    def sequential_with_upcast():
+        return SequentialQuantizer(TensorQuantizer(cfg, amax=torch.tensor(1.0)), TensorQuantizer())
+
+    for weight_cfg, input_quantizer in (
+        (cfg, TensorQuantizer(fp8, amax=torch.tensor(1.0))),
+        (plain_nvfp4, TensorQuantizer(cfg, amax=torch.tensor(1.0))),
+        (plain_nvfp4, sequential_with_upcast()),
+    ):
         linear = torch.nn.Linear(16, 16)
         linear.weight_quantizer = TensorQuantizer(weight_cfg, amax=torch.tensor(1.0))
-        linear.input_quantizer = TensorQuantizer(input_cfg, amax=torch.tensor(1.0))
+        linear.input_quantizer = input_quantizer
         for export in (get_quantization_format, capture_quantized_weight_export_state):
             with pytest.raises(NotImplementedError, match="fp8_upcast"):
                 export(linear)
