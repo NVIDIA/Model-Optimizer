@@ -22,12 +22,18 @@ from _test_utils.torch.quantization.quant_utils import quant
 from modelopt.torch.quantization import tensor_quant
 from modelopt.torch.quantization import utils as quant_utils
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
+from modelopt.torch.quantization.conversion import maybe_promote_nvfp4_static_quantizer
 from modelopt.torch.quantization.model_calib import (
     enable_stats_collection,
     finish_stats_collection,
     max_calibrate,
 )
-from modelopt.torch.quantization.nn import QuantLinear, SequentialQuantizer, TensorQuantizer
+from modelopt.torch.quantization.nn import (
+    QuantLinear,
+    SequentialQuantizer,
+    StaticBlockScaleQuantizer,
+    TensorQuantizer,
+)
 from modelopt.torch.quantization.qtensor.nvfp4_tensor import NVFP4QTensor
 
 
@@ -346,6 +352,55 @@ class TensorQuantizerTester:
         """use_constant_amax and constant_amax cannot both be set."""
         with pytest.raises(Exception, match="mutually exclusive"):
             QuantizerAttributeConfig(num_bits=8, use_constant_amax=True, constant_amax=2688.0)
+
+    @pytest.mark.parametrize(
+        "cfg",
+        [
+            {"num_bits": (4, 3)},
+            {"num_bits": (2, 1), "block_sizes": {-1: 16, "type": "dynamic", "scale_bits": (8, 0)}},
+            {"num_bits": (2, 1), "block_sizes": {-1: 32, "type": "dynamic", "scale_bits": (4, 3)}},
+            {
+                "num_bits": (2, 1),
+                "block_sizes": {-1: 16, "type": "dynamic", "scale_bits": (4, 3)},
+                "bias": {-1: None, "type": "static"},
+            },
+            {
+                "num_bits": (2, 1),
+                "block_sizes": {
+                    -1: 16,
+                    "type": "dynamic",
+                    "scale_bits": (4, 3),
+                    "four_over_six": True,
+                },
+            },
+        ],
+    )
+    def test_fp8_upcast_requires_dynamic_nvfp4(self, cfg):
+        with pytest.raises(Exception, match="fp8_upcast requires symmetric dynamic"):
+            QuantizerAttributeConfig(**cfg, fp8_upcast=True)
+        # A partial update bypasses the config validator; the quantizer refuses to run instead.
+        quantizer = TensorQuantizer(QuantizerAttributeConfig(**cfg)).to(self.device)
+        quantizer.set_from_attribute_config({"fp8_upcast": True})
+        with pytest.raises(ValueError, match="fp8_upcast requires symmetric dynamic"):
+            quantizer(torch.randn(2, 16, device=self.device))
+
+    def test_fp8_upcast_refused_on_static_nvfp4(self):
+        """Static NVFP4 quantizers override ``_fake_quantize``; promoted or restored, they refuse."""
+        tq = TensorQuantizer(
+            QuantizerAttributeConfig(
+                num_bits=(2, 1), block_sizes={-1: 16, "type": "static", "scale_bits": (4, 3)}
+            ),
+            amax=torch.ones(2, 1),
+        )
+        quantizer = StaticBlockScaleQuantizer.from_tensor_quantizer(tq, torch.tensor(1.0))
+        quantizer.set_from_attribute_config({"fp8_upcast": True})
+        restored = TensorQuantizer(amax=torch.ones(2, 1))
+        state = quantizer.get_modelopt_state()
+        maybe_promote_nvfp4_static_quantizer(restored, state)
+        restored.set_from_modelopt_state(state)
+        for q in (quantizer, restored):
+            with pytest.raises(ValueError, match="fp8_upcast requires symmetric dynamic"):
+                q.to(self.device)(torch.randn(2, 16, device=self.device))
 
     def test_modelopt_state(self):
         # Test loading of amax from ref to test

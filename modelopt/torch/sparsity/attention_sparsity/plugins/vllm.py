@@ -171,6 +171,9 @@ def _bmm_qdq_from_layer(layer, attr: str, default_amax: float | None):
     quantizer = getattr(layer, attr, None)
     if quantizer is None or not getattr(quantizer, "is_enabled", False):
         return None, default_amax
+    if getattr(quantizer, "_fp8_upcast", False):
+        # The kernel's NVFP4 QDQ uses the global scale amax / (6 * 448) and no FP8 read.
+        raise NotImplementedError(f"{attr} with fp8_upcast is not supported in the fused kernel")
     if (
         getattr(quantizer, "is_nvfp4_dynamic", False)
         and (quantizer.block_sizes or {}).get(-1) == 16

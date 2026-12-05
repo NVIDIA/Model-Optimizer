@@ -142,6 +142,34 @@ def fp8_quantize_scale(block_amax, global_scale):
 
 
 @triton.jit
+def _rcp_approx_ftz(x):
+    return tl.inline_asm_elementwise(
+        "rcp.approx.ftz.f32 $0, $1;", "=f,f", [x], dtype=tl.float32, is_pure=True, pack=1
+    )
+
+
+@triton.jit
+def nvfp4_fp8_upcast_qdq(x, block_amax, k_scale):
+    """NVFP4 fake quantization read back as FP8 E4M3, as engines that upcast NVFP4 to FP8 compute it.
+
+    Reproduces the rounding of vLLM's NVFP4 KV-cache writer, including its approximate
+    reciprocals, which decide E2M1 codes at rounding boundaries. ``k_scale`` is the FP8 tensor scale
+    ``amax / 448``; the writer's global scale is its reciprocal, so block scales stay at most
+    ``448 / 6`` and each E2M1 x block-scale product is rounded once to E4M3 when read.
+    """
+    global_scale = libdevice.div_rn(tl.full(k_scale.shape, 1.0, tl.float32), k_scale)
+    block_scale = global_scale * (block_amax * _rcp_approx_ftz(tl.full((), 6.0, tl.float32)))
+    block_scale = tl.minimum(block_scale, 448.0).to(tl.float8e4nv).to(tl.float32)
+    out_scale = tl.where(
+        block_scale != 0.0, _rcp_approx_ftz(block_scale * _rcp_approx_ftz(global_scale)), 0.0
+    )
+    q = fp4_round_magnitude(tl.abs(x) * out_scale)
+    q = tl.where(x >= 0, q, -q)
+    # E2M1 x E4M3 products are exact in float32; the E4M3 cast models the FP8 upcast.
+    return (q * block_scale).to(tl.float8e4nv).to(tl.float32) * k_scale
+
+
+@triton.jit
 def nvfp4_scalar_qdq(
     x,  # [N] float32, already loaded
     block_amax,  # float32 scalar: per-block amax
