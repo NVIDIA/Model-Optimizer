@@ -241,14 +241,12 @@ def _check_fused_consistency(
     )
 
 
-def _globs(missing: Sequence[_Quantizer], num_layers: int, experts: Sequence[int]) -> list[str]:
-    """Megatron globs selecting exactly ``missing``: a ``*`` for the layer when all layers are in."""
+def _group_quantizers(quantizers: Sequence[_Quantizer], experts: Sequence[int]) -> dict:
     groups: dict[tuple[str, str], dict[int | None, set]] = defaultdict(lambda: defaultdict(set))
-    for quantizer in missing:
+    for quantizer in quantizers:
         groups[(quantizer.mapping.megatron, quantizer.suffix)][quantizer.layer].add(
             quantizer.experts
         )
-    globs = []
     for (template, suffix), by_layer in groups.items():
         every_expert = set(itertools.product(experts, repeat=max(template.count("*") - 1, 0)))
         if any(selected != every_expert for selected in by_layer.values()):
@@ -256,6 +254,13 @@ def _globs(missing: Sequence[_Quantizer], num_layers: int, experts: Sequence[int
                 f"A quant_cfg entry picks experts of {template} by index. Megatron-Core numbers "
                 "experts per rank, so select all experts or none."
             )
+    return groups
+
+
+def _globs(missing: Sequence[_Quantizer], num_layers: int, experts: Sequence[int]) -> list[str]:
+    """Megatron globs selecting exactly ``missing``: a ``*`` for the layer when all layers are in."""
+    globs = []
+    for (template, suffix), by_layer in _group_quantizers(missing, experts).items():
         layers = sorted(layer for layer in by_layer if layer is not None)
         every_layer = None in by_layer or len(layers) == num_layers
         modules = [template] if every_layer else [_fill(template, (layer,)) for layer in layers]
@@ -286,7 +291,8 @@ def translate_quant_cfg_to_megatron(
 
     A layer index in a glob (``*layers.7.*``) is a transformers (global) one and the copies follow
     ``layer_indices`` accordingly, but the original entry still matches this rank's local indices,
-    so such globs are unreliable under pipeline parallelism. Experts cannot be picked by index.
+    so such globs are unreliable under pipeline parallelism. Transformers expert selectors must
+    cover all experts; native-only Megatron patterns retain their rank-local meaning.
 
     Args:
         quant_cfg: The ``quant_cfg`` in any form :func:`normalize_quant_cfg_list` accepts.
@@ -317,7 +323,10 @@ def translate_quant_cfg_to_megatron(
         translated.append(entry)
         if match is None:
             continue
-        missing = [q for q in quantizers if not match(q.name) and any(match(name) for name in q.hf)]
+        selected = [q for q in quantizers if any(match(name) for name in q.hf)]
+        # A glob can also match rank-local expert names; validate its global HF coverage first.
+        _group_quantizers(selected, experts)
+        missing = [q for q in selected if not match(q.name)]
         translated.extend(
             entry.model_copy(update={"quantizer_name": glob})
             for glob in _globs(missing, len(layer_indices), experts)

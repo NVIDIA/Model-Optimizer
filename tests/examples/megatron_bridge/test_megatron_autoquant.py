@@ -229,7 +229,10 @@ def test_distributed_checkpoint_refuses_legacy_single_file(tmp_path):
         torch.distributed.destroy_process_group()
 
 
-def test_finalization_keeps_no_quant_and_disabled_modules_over_fixed_baseline(tmp_path):
+@pytest.mark.parametrize("activation_only", [False, True])
+def test_finalization_keeps_no_quant_and_disabled_modules_over_fixed_baseline(
+    tmp_path, activation_only
+):
     torch.manual_seed(1)
     model = _MoE().eval()
     model.output_layer = nn.Linear(16, 16)
@@ -241,6 +244,11 @@ def test_finalization_keeps_no_quant_and_disabled_modules_over_fixed_baseline(tm
             {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}},
         ]
     }
+    if activation_only:
+        recipe.quantize.quant_cfg = [
+            {"quantizer_name": "*", "enable": False},
+            {"quantizer_name": "proj.input_quantizer", "cfg": {"num_bits": 8, "axis": None}},
+        ]
     recipe.auto_quantize.constraints.effective_bits = 16
     recipe.auto_quantize.module_search_spaces[0].allow_no_quant = True
     recipe.auto_quantize.disabled_layers = ["*lm_head"]
@@ -264,8 +272,12 @@ def test_finalization_keeps_no_quant_and_disabled_modules_over_fixed_baseline(tm
     restored = _MoE().eval()
     restored.output_layer = nn.Linear(16, 16)
     restored = mto.restore(restored, path)
-    assert restored.proj.weight_quantizer.is_enabled
-    assert restored.proj.weight_quantizer.num_bits == 8
+    assert restored.proj.weight_quantizer.is_enabled != activation_only
+    assert restored.proj.input_quantizer.is_enabled == activation_only
+    fixed_quantizer = (
+        restored.proj.input_quantizer if activation_only else restored.proj.weight_quantizer
+    )
+    assert fixed_quantizer.num_bits == 8
     assert all(
         not layer.weight_quantizer.is_enabled
         for name, layer in restored.named_modules()

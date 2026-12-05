@@ -256,6 +256,11 @@ def _entry(glob, **kwargs):
             _names(FC1, LINEAR[:1]) | _names(FC2, LINEAR[:1]) | _names(PROJ, LINEAR[:1]),
             id="already_matching_or_megatron_spelled",
         ),
+        pytest.param(
+            [_entry("*local_experts.0.linear_fc2.weight_quantizer")],
+            {name for name in _names(FC2, LINEAR[:1]) if ".local_experts.0." in name},
+            id="native_only_expert_index",
+        ),
         # A piece configured alone is fine when a later entry settles the fused module as a whole.
         pytest.param([_entry("*q_proj*"), DISABLE_ALL], set(), id="piece_then_disable_all"),
         pytest.param(
@@ -338,6 +343,8 @@ def test_packed_experts_parameter_maps_onto_either_experts_layout(fc1):
         ([_entry("*experts.37.down_proj*")], "linear_fc2"),
         ([_entry("*experts.[2][0-9].down_proj*")], "linear_fc2"),
         ([_entry("*.[2][0-9].down_proj*")], "linear_fc2"),
+        ([_entry("*experts.0.*weight_quantizer")], "linear_fc1"),
+        ([_entry("*experts.[01].*weight_quantizer")], "linear_fc1"),
     ],
     ids=[
         "gate_without_up",
@@ -349,6 +356,8 @@ def test_packed_experts_parameter_maps_onto_either_experts_layout(fc1):
         "expert37",
         "two_digit_expert_range",
         "expert_range_without_literal_experts",
+        "expert_index_also_matches_native",
+        "expert_range_also_matches_native",
     ],
 )
 def test_entries_a_megatron_module_cannot_express_raise(entries, megatron_module):
