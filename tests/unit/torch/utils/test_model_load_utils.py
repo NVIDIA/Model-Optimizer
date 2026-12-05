@@ -6191,13 +6191,20 @@ def test_get_model_loads_with_the_requested_experts_implementation(tmp_path):
     assert model.config._experts_implementation == "eager"
 
 
-@pytest.mark.parametrize("placement", ["cpu", "cpu_spill", "integrated_gpu_spill"])
+@pytest.mark.parametrize("placement", ["cpu", "tied_cpu", "cpu_spill", "integrated_gpu_spill"])
 def test_get_model_checks_final_placement_before_loading(monkeypatch, tmp_path, placement):
     """Exercise real placement and local weight loading with controlled memory budgets."""
-    source = LlamaForCausalLM(LlamaConfig(**_TINY))
+    source = LlamaForCausalLM(LlamaConfig(**_TINY, tie_word_embeddings=placement == "tied_cpu"))
     source.save_pretrained(tmp_path)
     size = sum(p.numel() * p.element_size() for p in source.parameters())
     memory = {"cpu": 16 * size} if placement == "cpu" else {"cpu": 1}
+    if placement == "tied_cpu":
+        # Fits only when the shared embedding/LM-head weight is counted once.
+        memory = {"cpu": int(size * 1.05)}
+        assert (
+            memory["cpu"]
+            < size + source.lm_head.weight.numel() * source.lm_head.weight.element_size()
+        )
     if placement == "integrated_gpu_spill":
         # Preflight's full budget fits; the loader's 10% reserve makes it spill to disk.
         memory = {0: int(size * 1.05)}
@@ -6215,13 +6222,15 @@ def test_get_model_checks_final_placement_before_loading(monkeypatch, tmp_path, 
         return original(*args, **kwargs)
 
     monkeypatch.setattr(model_load_utils, "load_pretrained", load)
-    if placement != "cpu":
+    if placement not in ("cpu", "tied_cpu"):
         with pytest.raises(ValueError):
             model_load_utils.get_model(str(tmp_path), device="cuda")
         assert not loads, "Disk placement must be refused before the checkpoint loader runs"
     else:
         model = model_load_utils.get_model(str(tmp_path), device="cuda")
         assert loads == [{"": "cpu"}]
+        if placement == "tied_cpu":
+            assert model.lm_head.weight is model.model.embed_tokens.weight
         for name, value in source.state_dict().items():
             torch.testing.assert_close(model.state_dict()[name], value, rtol=0, atol=0)
 
@@ -6374,22 +6383,45 @@ def test_get_model_uses_expected_dtype_kwarg(
 
 
 @pytest.mark.parametrize(
-    ("model_type", "architecture", "device_count", "use_seq_device_map", "expected_device_map"),
+    (
+        "model_type",
+        "architecture",
+        "device_count",
+        "use_seq_device_map",
+        "expected_device_map",
+        "quantization_config",
+    ),
     [
         # DiffusionGemma ties encoder/decoder weights; "auto" can split a tied pair
         # across GPUs, so multi-GPU loads must fall back to "sequential".
-        ("diffusion_gemma", "DiffusionGemmaForConditionalGeneration", 2, False, "sequential"),
+        ("diffusion_gemma", "DiffusionGemmaForConditionalGeneration", 2, False, "sequential", None),
         # Single GPU cannot split a tied pair, so it keeps the unrestricted "auto" map.
-        ("diffusion_gemma", "DiffusionGemmaForConditionalGeneration", 1, False, "auto"),
+        ("diffusion_gemma", "DiffusionGemmaForConditionalGeneration", 1, False, "auto", None),
         # "gemma" is a substring of "diffusiongemma"; other Gemmas must not match.
-        ("gemma3", "Gemma3ForCausalLM", 2, False, "auto"),
+        ("gemma3", "Gemma3ForCausalLM", 2, False, "auto", None),
         # T5 and BART cannot take a device map at all, whatever the run asks for.
-        ("t5", "T5ForConditionalGeneration", 2, False, None),
-        ("t5", "T5ForConditionalGeneration", 2, True, None),
-        ("bart", "BartForConditionalGeneration", 2, False, None),
+        ("t5", "T5ForConditionalGeneration", 2, False, None, None),
+        ("t5", "T5ForConditionalGeneration", 2, True, None, None),
+        ("bart", "BartForConditionalGeneration", 2, False, None, None),
         # A wrapper that cannot take "auto" loads on one device, unless the run asks for sequential.
-        ("NemotronH_Nano_VL_V2", "NemotronH_Nano_VL_V2", 2, False, None),
-        ("NemotronH_Nano_VL_V2", "NemotronH_Nano_VL_V2", 2, True, "sequential"),
+        ("NemotronH_Nano_VL_V2", "NemotronH_Nano_VL_V2", 2, False, None, None),
+        ("NemotronH_Nano_VL_V2", "NemotronH_Nano_VL_V2", 2, True, "sequential", None),
+        (
+            "llama",
+            "LlamaForCausalLM",
+            1,
+            False,
+            "auto",
+            {"quant_method": "bitsandbytes", "load_in_4bit": True},
+        ),
+        (
+            "llama",
+            "LlamaForCausalLM",
+            1,
+            False,
+            "auto",
+            {"quant_method": "bitsandbytes", "load_in_8bit": True},
+        ),
     ],
 )
 def test_get_model_device_map(
@@ -6400,6 +6432,7 @@ def test_get_model_device_map(
     device_count,
     use_seq_device_map,
     expected_device_map,
+    quantization_config,
 ):
     calls = {}
     hf_config = SimpleNamespace(
@@ -6407,6 +6440,7 @@ def test_get_model_device_map(
         dtype=torch.float16,
         model_type=model_type,
         torch_dtype=torch.bfloat16,
+        quantization_config=quantization_config,
     )
 
     class FakeModel(torch.nn.Module):  # load_pretrained records its plan on every module
@@ -6452,7 +6486,11 @@ def test_get_model_device_map(
         use_seq_device_map=use_seq_device_map,
     )
 
-    expected_placement = None if expected_device_map is None else {"": 0}
+    expected_placement = (
+        expected_device_map
+        if quantization_config is not None or expected_device_map is None
+        else {"": 0}
+    )
     assert calls["from_pretrained"]["device_map"] == expected_placement
     # Sequential keeps its explicit budget; automatic placement uses the loader's reserve.
     if expected_device_map == "sequential":
@@ -6583,17 +6621,17 @@ def test_get_tokenizer_pad_token(monkeypatch, pad_token, eos_token, expected_pad
 
 
 @pytest.mark.parametrize(
-    ("device", "world_size", "device_map"),
+    ("device", "world_size", "device_map", "has_budget"),
     [
-        ("cuda:1", 4, {"": "cuda:1"}),
-        (torch.device("cuda:1"), 4, {"": "cuda:1"}),
-        ("cuda:1", 1, "auto"),
-        (torch.device("cpu"), 1, "cpu"),
+        ("cuda:1", 4, {"": "cuda:1"}, False),
+        (torch.device("cuda:1"), 4, {"": "cuda:1"}, False),
+        ("cuda:1", 1, {"": "cpu"}, True),
+        (torch.device("cpu"), 1, "cpu", False),
     ],
     ids=["str", "torch_device", "single_process", "cpu"],
 )
 def test_a_rank_device_pins_the_whole_model_to_it(
-    monkeypatch, tmp_path, device, world_size, device_map
+    monkeypatch, tmp_path, device, world_size, device_map, has_budget
 ):
     """Under torchrun each rank asks for its own cuda:<local_rank>; "auto" would let every rank's
     accelerate pick the same idle GPU. A single process spreads the model over the GPUs, whatever
@@ -6603,6 +6641,13 @@ def test_a_rank_device_pins_the_whole_model_to_it(
     LlamaConfig(architectures=["LlamaForCausalLM"], **_TINY).save_pretrained(tmp_path)
     # No GPU on the node holds the model, so sizing it over the node limits its memory.
     monkeypatch.setattr("accelerate.utils.get_max_memory", lambda: {0: 0, "cpu": 1 << 40})
+    placement_module = importlib.import_module(modeling_utils._get_device_map.__module__)
+    monkeypatch.setattr(
+        placement_module,
+        "get_max_memory",
+        lambda max_memory=None: dict(max_memory or {0: 0, "cpu": 1 << 40}),
+    )
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
     placed = []
 
     plan = DistributionPlan(world_size)
@@ -6616,7 +6661,7 @@ def test_a_rank_device_pins_the_whole_model_to_it(
 
     model_load_utils.get_model(str(tmp_path), device=device, distribution=plan)
 
-    assert placed == [(device_map, world_size == 1)]
+    assert placed == [(device_map, has_budget)]
 
 
 @pytest.mark.parametrize(

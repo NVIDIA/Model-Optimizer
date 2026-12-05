@@ -1500,7 +1500,7 @@ def get_model(
         experts_implementation: The MoE experts implementation to load, e.g. ``"eager"``;
             ``None`` leaves the choice to transformers.
         offload_folder: Where the weights beyond the GPU and CPU budgets stream from. The
-            general load requires this if automatic placement needs disk. The speculative,
+            dense general load requires this if automatic placement needs disk. The speculative,
             pack-quantized and MXFP4 load paths ignore it, with a warning.
         max_cpu_memory_gb: The host-memory budget in GiB, read only with ``offload_folder``.
         max_gpu_memory_gb: Each GPU's budget in GiB, in place of ``gpu_mem_percentage``, read
@@ -1751,7 +1751,12 @@ def get_model(
                 f"Offload folder: {offload_folder}\n"
                 "Weights exceeding GPU+CPU budgets will be streamed from disk."
             )
-        elif not pinned and device_map not in (None, "cpu"):
+        elif (
+            not pinned
+            and device_map not in (None, "cpu")
+            and _ckpt_quant_method(hf_config, ckpt_path) != "bitsandbytes"
+        ):
+            # Native bitsandbytes loading sizes converted weights; a dense meta map is not valid.
             # A pinned copy goes onto its rank's GPU whole, by a map that ignores max_memory: sizing
             # it over the node's GPUs would print a limit the load does not apply.
             # Use the loader's reserve and no-split policy, then keep its decision: a second
