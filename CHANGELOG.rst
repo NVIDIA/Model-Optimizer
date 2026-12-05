@@ -44,6 +44,7 @@ Changelog
 *Speculative Decoding*
 
 - Offline training of the plain DFlash draft now supports context parallelism (``training.cp_size > 1``); other DFlash-family setups with ``cp_size > 1`` now raise an error.
+- Add the ``modelopt-measure-acceptance-length`` agent skill, which measures a drafter's acceptance length against a running vLLM server with AIPerf and explains how that number relates to ``specdec_bench``'s ``Average_AL``.
 
 *Megatron Framework (M-LM / M-Bridge)*
 
