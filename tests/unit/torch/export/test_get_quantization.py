@@ -68,8 +68,11 @@ class _FakeAttention(torch.nn.Module):
         self.v_bmm_quantizer = TensorQuantizer()
 
 
+@pytest.mark.parametrize("if_quant", [True, False])
 @pytest.mark.parametrize("container", [None, SequentialQuantizer, GroupedQuantizer])
-def test_weight_only_validation_uses_weight_ownership_and_checks_container_children(container):
+def test_weight_only_validation_uses_weight_ownership_and_checks_container_children(
+    container, if_quant
+):
     model = torch.nn.Linear(4, 4)
     quantizers = [TensorQuantizer(QuantizerAttributeConfig(num_bits="iq2_xxs", backend="ggml"))]
     if container is not None:
@@ -77,6 +80,9 @@ def test_weight_only_validation_uses_weight_ownership_and_checks_container_child
             TensorQuantizer(QuantizerAttributeConfig(num_bits="iq2_xxs", backend="ggml"))
         )
     model.weight_quantizer = container(*quantizers) if container else quantizers[0]
+    if not if_quant:
+        for quantizer in quantizers:
+            quantizer.disable_quant()
     model.input_quantizer = TensorQuantizer()
     model.input_quantizer.disable()
     validate_weight_only_quantizers(
@@ -118,6 +124,9 @@ def test_weight_only_validation_rejects_enabled_nonweight_quantizers(name):
     model.add_module(name, quantizer)
     with pytest.raises(ValueError):
         validate_weight_only_quantizers(model)
+    quantizer.disable_quant()
+    validate_weight_only_quantizers(model)
+    quantizer.enable_quant()
     quantizer.disable()
     validate_weight_only_quantizers(model)
 
@@ -140,9 +149,12 @@ def test_weight_only_validation_rejects_applied_transforms_even_when_quantizer_d
             validate_weight_only_quantizers(model)
 
 
-def test_weight_only_validation_can_require_fake_weights_without_mutating_real_quantizers():
+@pytest.mark.parametrize("if_quant", [True, False])
+def test_weight_only_validation_can_require_fake_weights_without_mutating_real_quantizers(if_quant):
     model = torch.nn.Linear(4, 4)
     model.weight_quantizer = TensorQuantizer(QuantizerAttributeConfig(fake_quant=False))
+    if not if_quant:
+        model.weight_quantizer.disable_quant()
     validate_weight_only_quantizers(model)
     with pytest.raises(ValueError):
         validate_weight_only_quantizers(model, require_fake=True)
