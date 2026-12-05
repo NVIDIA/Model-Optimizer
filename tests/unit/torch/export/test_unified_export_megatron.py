@@ -71,7 +71,7 @@ def _constructor_fixture(monkeypatch, architecture):
 
 
 @pytest.mark.parametrize("architecture", ["LlamaForCausalLM", "DeepseekV3ForCausalLM"])
-@pytest.mark.parametrize("depth", [3, 4])
+@pytest.mark.parametrize("depth", [3, 4, 5])
 def test_constructor_excludes_mtp_for_existing_architectures(monkeypatch, architecture, depth):
     model, config = _constructor_fixture(monkeypatch, architecture)
     config.num_hidden_layers = 4
@@ -125,9 +125,12 @@ def test_custom_mapping_exports_precise_weights_and_checks_its_source_inventory(
             "required_source_keys": required_source_keys,
             "preserve_parameter_dtype": True,
             "projection": NameRemapping("layers.{}.projection."),
+            "router": NameRemapping("router."),
         },
     )
-    exporter = GPTModelExporter(model, source, dtype=torch.bfloat16, export_mtp=False)
+    exporter = GPTModelExporter(
+        model, source, dtype=torch.bfloat16, export_mtp=False, moe_router_dtype="fp32"
+    )
     assert config.num_hidden_layers == 2
     assert config.hidden_size == 8
     assert config.num_nextn_predict_layers == 0
@@ -144,9 +147,16 @@ def test_custom_mapping_exports_precise_weights_and_checks_its_source_inventory(
     # The same captured inventory drives mapping decisions and the final self-check.
     save_file({"changed_source.weight": original}, source / "model.safetensors")
     exporter._verify_exported_keys(output, source)
-    save_file({"unexpected.weight": original}, output / "model.safetensors")
+    save_file({**exporter._state_dict, "unexpected.weight": original}, output / "model.safetensors")
     with pytest.raises(RuntimeError):
         exporter._verify_exported_keys(output, source)
+
+    router = torch.nn.Linear(2, 2, dtype=torch.bfloat16)
+    exporter.rules["router"](router, dtype=exporter.moe_router_dtype)
+    for name in ("weight", "bias"):
+        actual = exporter._state_dict[f"router.{name}"]
+        assert actual.dtype == torch.float32
+        torch.testing.assert_close(actual, getattr(router, name).float(), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("missing_backbone", [False, True])
