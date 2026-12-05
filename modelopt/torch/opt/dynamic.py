@@ -545,7 +545,8 @@ class DynamicModule(nn.Module):
             if isinstance(val, torch.Tensor):
                 val = val.detach().clone()
                 if k in self._parameters:
-                    val = Parameter(val)
+                    parameter = self._parameters[k]
+                    val = Parameter(val, requires_grad=parameter is None or parameter.requires_grad)
             manager.pop_da(k)  # remove dynamic attribute from manager
             setattr(self, k, val)  # now we set it as regular attribute/parameter/buffer
 
