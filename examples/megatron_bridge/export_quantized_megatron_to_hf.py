@@ -47,6 +47,9 @@ without them (e.g. weight-only GGML IQ2) need no sidecars and serve with stock v
         --vllm_fakequant_export \
         --export_unified_hf_path /tmp/Qwen3-8B-NVFP4-QAD-vllm-fq
 
+Use --modelopt_megatron_exporter with --vllm_fakequant_export for weight-only checkpoints
+that need ModelOpt's native writer. --exclude_mtp selects that writer and omits MTP blocks.
+
 See `README.md` in this directory for more details.
 """
 
@@ -54,13 +57,10 @@ import argparse
 import json
 import re
 import warnings
+from functools import partial
 from pathlib import Path
 
 import torch
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
-from megatron.bridge.models.hf_pretrained.utils import is_safe_repo
-from megatron.core.models.hybrid.hybrid_model import HybridModel
-from megatron.core.utils import unwrap_model
 from mlflow_utils import (
     NON_PARAMS,
     add_mlflow_args,
@@ -77,22 +77,47 @@ from modelopt.torch.export import (
     ensure_local_checkpoint,
     export_mcore_gpt_to_hf,
 )
+from modelopt.torch.export.plugins.mcore_common import all_mcore_hf_export_mapping
 from modelopt.torch.export.plugins.vllm_fakequant_megatron import (
     check_mcore_vllm_fakequant_quantizers,
 )
-from modelopt.torch.export.quant_utils import uses_iq_quantization
+from modelopt.torch.export.quant_utils import uses_iq_quantization, validate_weight_only_quantizers
 from modelopt.torch.export.quantized_weight_export import get_quantized_weight_export_spec
 from modelopt.torch.export.unified_export_megatron import has_hybrid_export_rules
 from modelopt.torch.utils import print_args, print_rank_0
 from modelopt.torch.utils.mlflow import Tool, masked_args
-from modelopt.torch.utils.plugins.mbridge import (
-    get_language_model,
-    is_vlm_config,
-    load_mbridge_model_from_hf,
-    load_modelopt_megatron_checkpoint,
-    resolve_modelopt_megatron_checkpoint,
-    use_moe_grouped_gemm,
+
+
+def _mbridge_call(name, *args, **kwargs):
+    # Keep --help and metadata preflight usable without importing Megatron or initializing CUDA.
+    from modelopt.torch.utils.plugins import mbridge
+
+    return getattr(mbridge, name)(*args, **kwargs)
+
+
+get_language_model = partial(_mbridge_call, "get_language_model")
+is_vlm_config = partial(_mbridge_call, "is_vlm_config")
+load_mbridge_model_from_hf = partial(_mbridge_call, "load_mbridge_model_from_hf")
+load_modelopt_megatron_checkpoint = partial(_mbridge_call, "load_modelopt_megatron_checkpoint")
+resolve_modelopt_megatron_checkpoint = partial(
+    _mbridge_call, "resolve_modelopt_megatron_checkpoint"
 )
+use_moe_grouped_gemm = partial(_mbridge_call, "use_moe_grouped_gemm")
+
+
+def is_safe_repo(*args, **kwargs):
+    # Optional native dependencies are needed only after metadata preflight.
+    from megatron.bridge.models.hf_pretrained.utils import is_safe_repo as check
+
+    return check(*args, **kwargs)
+
+
+def unwrap_model(model):
+    # Importing Megatron can initialize CUDA; metadata-only checks do not need it.
+    from megatron.core.utils import unwrap_model as unwrap
+
+    return unwrap(model)
+
 
 EXPORT = Tool(
     name="megatron_bridge_export",
@@ -124,6 +149,11 @@ def get_args() -> argparse.Namespace:
         help="Path to the quantized Megatron checkpoint produced by quantize.py.",
     )
     parser.add_argument(
+        "--exclude_mtp",
+        action="store_true",
+        help="Omit MTP blocks when building and exporting with ModelOpt's native writer.",
+    )
+    parser.add_argument(
         "--export_unified_hf_path",
         type=str,
         required=True,
@@ -146,7 +176,8 @@ def get_args() -> argparse.Namespace:
             "Fold the weight quantizers into BF16 weights and save through Megatron-Bridge, for "
             "accuracy evaluation in vLLM of formats it has no kernels for (e.g. NVFP4 QAD on "
             "Hopper, GGML IQ2). Enabled activation and KV-cache quantizers go to "
-            "quantizer_state.pth and quant_recipe.yaml sidecars for vllm_serve_fakequant.py."
+            "quantizer_state.pth and quant_recipe.yaml sidecars for vllm_serve_fakequant.py. "
+            "Combine with --modelopt_megatron_exporter for weight-only export through ModelOpt."
         ),
     )
     parser.add_argument(
@@ -207,6 +238,115 @@ def get_args() -> argparse.Namespace:
     return args
 
 
+def validate_export_request(args: argparse.Namespace, source_config: dict) -> dict:
+    """Validate native-writer capabilities before loading a model or creating output."""
+    architectures = source_config.get("architectures") or []
+    rules = all_mcore_hf_export_mapping.get(architectures[0] if architectures else "", {})
+    capabilities = {
+        name: rules[name]
+        for name in (
+            "main_model_only",
+            "unsharded_weights_only",
+            "sequential_experts_only",
+            "require_empty_output",
+            "per_layer_quantization_config",
+            "preserve_parameter_dtype",
+            "weight_only",
+            "supported_weight_formats",
+            "quantized_module_patterns",
+        )
+        if name in rules
+    }
+    if (args.modelopt_megatron_exporter or args.exclude_mtp) and args.tp_size != 1:
+        raise ValueError("ModelOpt's native writer requires --tp_size 1.")
+    if capabilities.get("main_model_only"):
+        if not args.exclude_mtp:
+            raise ValueError("The selected mapping requires explicit --exclude_mtp.")
+        if args.export_extra_modules:
+            raise ValueError("The selected mapping supports main-model export only.")
+    if capabilities.get("unsharded_weights_only"):
+        if args.tp_size != 1 or args.pp_size != 1:
+            raise ValueError("The selected mapping requires --tp_size 1 --pp_size 1.")
+        if any(
+            getattr(args, name, None) is not None
+            for name in ("num_layers_in_first_pipeline_stage", "num_layers_in_last_pipeline_stage")
+        ):
+            raise ValueError("The selected mapping does not support pipeline layer overrides.")
+    if args.ep_size < 1:
+        raise ValueError("--ep_size must be positive.")
+    text_config = source_config.get("text_config") or source_config
+    num_experts = next(
+        (
+            text_config[key]
+            for key in ("num_local_experts", "n_routed_experts", "num_experts")
+            if text_config.get(key) is not None
+        ),
+        None,
+    )
+    if num_experts is not None and num_experts % args.ep_size:
+        raise ValueError("The routed expert count must be divisible by --ep_size.")
+    if capabilities.get("sequential_experts_only") and not args.no_moe_grouped_gemm:
+        raise ValueError("The selected mapping requires explicit --no_moe_grouped_gemm.")
+    if capabilities.get("require_empty_output"):
+        output = Path(args.export_unified_hf_path)
+        if output.is_symlink() or (
+            output.exists() and (not output.is_dir() or any(output.iterdir()))
+        ):
+            raise ValueError("The selected mapping needs a fresh, empty output directory.")
+    return capabilities
+
+
+def preflight_export(args: argparse.Namespace) -> dict:
+    """Agree on the source metadata, output and topology on every rank before loading weights."""
+
+    def inspect():
+        config = json.loads((Path(args.local_checkpoint_path) / "config.json").read_text())
+        capabilities = validate_export_request(args, config)
+        return (
+            capabilities,
+            config,
+            str(Path(args.export_unified_hf_path).resolve()),
+            args.tp_size,
+            args.pp_size,
+            args.ep_size,
+            args.num_layers_in_first_pipeline_stage,
+            args.num_layers_in_last_pipeline_stage,
+            args.megatron_path,
+            getattr(args, "exclude_mtp", False),
+            args.vllm_fakequant_export,
+            args.modelopt_megatron_exporter,
+            args.export_extra_modules,
+        )
+
+    def agree(found):
+        if any(value != found[0] for value in found[1:]):
+            raise ValueError("Export source, destination or parallelism differs across ranks.")
+        return found[0][0]
+
+    return dist.all_reduce("Export metadata preflight", inspect, combine=agree)
+
+
+def export_weight_only_fakequant(model: list, args, trust_remote_code: bool) -> None:
+    """Fold unwrapped chunks and use ModelOpt's writer without source-format requantization."""
+    capabilities = args.export_capabilities
+
+    def check():
+        for chunk in model:
+            validate_weight_only_quantizers(
+                chunk,
+                supported_formats=capabilities.get("supported_weight_formats"),
+                module_patterns=capabilities.get("quantized_module_patterns"),
+                require_fake=True,
+                excluded_prefixes=("mtp",) if args.exclude_mtp else (),
+            )
+        return True
+
+    dist.all_reduce("Weight-only fake export", check, combine=all)
+    for chunk in model:
+        mtq.fold_weight(chunk)
+    export_unified_hf(model[0], args, trust_remote_code)
+
+
 def export_vllm_fakequant(bridge, model: list, export_dir: str) -> None:
     """Fold the weight quantizers into BF16 weights and save them with Megatron-Bridge.
 
@@ -214,6 +354,9 @@ def export_vllm_fakequant(bridge, model: list, export_dir: str) -> None:
     ``quantizer_state.pth`` and ``quant_recipe.yaml``, the sidecars ``vllm_serve_fakequant.py``
     loads; it writes none when no quantizer is left enabled (e.g. weight-only formats).
     """
+    # Native Bridge is optional until this export path is selected.
+    from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
+
     if not hasattr(MegatronModelBridge, "build_modelopt_quantizer_recipe"):
         raise RuntimeError(
             "--vllm_fakequant_export needs a Megatron-Bridge that writes the quantizer sidecars "
@@ -263,6 +406,9 @@ def bridge_rejected_by_quantized_export(bridge) -> str | None:
     """
     # TODO: drop the post-processing check once Megatron-Bridge supports quantization-safe export
     # post-processing (OMNIML-6311).
+    # Native Bridge is optional until this export path is selected.
+    from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
+
     try:
         model_bridge_type = type(bridge._model_bridge)
     except (AttributeError, ValueError, NotImplementedError):  # no resolvable model bridge
@@ -346,6 +492,9 @@ def use_bridge_export(bridge, model: list, args: argparse.Namespace) -> bool:
     unsupported, ggml = bridge_export_unsupported(bridge, model, args)
     if unsupported is None:
         return True
+    # Native Core is optional until exporter routing inspects a built model.
+    from megatron.core.models.hybrid.hybrid_model import HybridModel
+
     # Before the parallelism errors below, which a rerun at the parallelism they ask for wouldn't
     # get past. The same model type on every rank.
     language_model, _ = get_language_model(unwrap_model(model[0]))
@@ -442,6 +591,7 @@ def export_unified_hf(unwrapped_model, args: argparse.Namespace, trust_remote_co
         warnings.filterwarnings(
             "ignore", "export_mcore_gpt_to_hf is deprecated", DeprecationWarning
         )
+        options = {"export_mtp": False} if getattr(args, "exclude_mtp", False) else {}
         export_mcore_gpt_to_hf(
             unwrapped_model,
             args.local_checkpoint_path,
@@ -449,6 +599,7 @@ def export_unified_hf(unwrapped_model, args: argparse.Namespace, trust_remote_co
             dtype=torch.bfloat16,
             export_dir=args.export_unified_hf_path,
             trust_remote_code=trust_remote_code,
+            **options,
         )
 
 
@@ -459,16 +610,26 @@ def main(args: argparse.Namespace):
     args.hub_model_id, args.local_checkpoint_path = ensure_local_checkpoint(
         args.hf_model_name_or_path
     )
+    args.export_capabilities = preflight_export(args)
+    if args.exclude_mtp:
+        args.modelopt_megatron_exporter = True
     trust_remote_code = is_safe_repo(
         trust_remote_code=args.trust_remote_code, hf_path=args.local_checkpoint_path
     )
-    if args.vllm_fakequant_export and args.modelopt_megatron_exporter:
-        raise ValueError(
-            "--modelopt_megatron_exporter selects the unified export's exporter; it doesn't apply "
-            "to --vllm_fakequant_export."
-        )
     if args.vllm_fakequant_export and args.export_extra_modules:
         raise ValueError("--export_extra_modules is not supported with --vllm_fakequant_export.")
+
+    provider_overrides = {
+        "tensor_model_parallel_size": args.tp_size,
+        "pipeline_model_parallel_size": args.pp_size,
+        "expert_model_parallel_size": args.ep_size,
+        "expert_tensor_parallel_size": 1,  # Expert tensor parallelism is not supported
+        "num_layers_in_first_pipeline_stage": args.num_layers_in_first_pipeline_stage,
+        "num_layers_in_last_pipeline_stage": args.num_layers_in_last_pipeline_stage,
+        "pipeline_dtype": torch.bfloat16,
+    }
+    if args.exclude_mtp:
+        provider_overrides["mtp_num_layers"] = 0
 
     # Build the model structure from HF
     bridge, _provider, model, _unwrapped_model, _tokenizer = load_mbridge_model_from_hf(
@@ -479,15 +640,7 @@ def main(args: argparse.Namespace):
             trust_remote_code=trust_remote_code,
             force_sequential=args.no_moe_grouped_gemm,
         ),
-        provider_overrides={
-            "tensor_model_parallel_size": args.tp_size,
-            "pipeline_model_parallel_size": args.pp_size,
-            "expert_model_parallel_size": args.ep_size,
-            "expert_tensor_parallel_size": 1,  # Expert tensor parallelism is not supported
-            "num_layers_in_first_pipeline_stage": args.num_layers_in_first_pipeline_stage,
-            "num_layers_in_last_pipeline_stage": args.num_layers_in_last_pipeline_stage,
-            "pipeline_dtype": torch.bfloat16,
-        },
+        provider_overrides=provider_overrides,
         init_model_parallel=True,
         # The weights come from the Megatron checkpoint. Megatron-Bridge saves the whole in-memory
         # model, and a VLM's QAD checkpoint holds only the language model, so load the HF vision
@@ -503,7 +656,12 @@ def main(args: argparse.Namespace):
 
     if args.vllm_fakequant_export:
         print_rank_0(f"Exporting vLLM fake-quant checkpoint to {args.export_unified_hf_path}...")
-        export_vllm_fakequant(bridge, model, args.export_unified_hf_path)
+        if args.modelopt_megatron_exporter:
+            export_weight_only_fakequant(
+                [unwrap_model(chunk) for chunk in model], args, trust_remote_code
+            )
+        else:
+            export_vllm_fakequant(bridge, model, args.export_unified_hf_path)
     elif use_bridge_export(bridge, model, args):
         export_bridge_hf(bridge, model, args)
     else:

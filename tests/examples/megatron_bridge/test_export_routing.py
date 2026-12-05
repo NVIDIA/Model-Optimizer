@@ -15,6 +15,7 @@
 """Which exporter export_quantized_megatron_to_hf.py picks, alike on every rank."""
 
 import argparse
+import json
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -26,7 +27,10 @@ from _test_utils.torch.distributed.utils import spawn_multiprocess_job
 from _test_utils.torch.transformers_models import create_tiny_qwen3_5_moe_vl_dir
 
 import modelopt.torch.quantization as mtq
+from modelopt.torch.export.plugins.mcore_common import all_mcore_hf_export_mapping
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
+from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
+from modelopt.torch.quantization.ggml.common import pin_packed_weight, pinned_importance
 from modelopt.torch.quantization.nn import TensorQuantizer
 
 
@@ -47,6 +51,12 @@ class _Bridge:
 def _int8_w8a8_linear():
     linear = torch.nn.Linear(16, 16)
     mtq.quantize(linear, mtq.INT8_DEFAULT_CFG, lambda m: m(torch.randn(2, 16)))
+    return linear
+
+
+def _int8_weight_only_linear():
+    linear = torch.nn.Linear(16, 16)
+    mtq.quantize(linear, mtq.INT8_WEIGHT_ONLY_CFG, lambda m: m(torch.randn(2, 16)))
     return linear
 
 
@@ -248,3 +258,311 @@ def test_a_language_model_only_checkpoint_loads_over_the_hf_weights_for_bridge_o
     )
     assert loaded == ["iter_1"]
     assert preloaded == expect_preload
+
+
+def test_checkpoint_load_restores_selected_checkpoint_once():
+    export = _export_script()
+    model = [torch.nn.Linear(4, 4)]
+    loads = []
+    args = _args(
+        megatron_path="trained",
+        local_checkpoint_path="hf",
+        vllm_fakequant_export=False,
+    )
+
+    def load(chunks, path, **kwargs):
+        assert chunks is model
+        loads.append((path, kwargs))
+
+    with (
+        patch.object(
+            export,
+            "resolve_modelopt_megatron_checkpoint",
+            side_effect=lambda chunks, path: (f"{path}/resolved", False),
+        ),
+        patch.object(export, "load_modelopt_megatron_checkpoint", side_effect=load),
+    ):
+        export.load_quantized_checkpoint(_Bridge(), model, args)
+
+    assert loads == [("trained/resolved", {})]
+
+
+@pytest.fixture
+def native_policy(monkeypatch):
+    monkeypatch.setitem(
+        all_mcore_hf_export_mapping,
+        "NativePolicyForCausalLM",
+        {
+            "main_model_only": True,
+            "unsharded_weights_only": True,
+            "sequential_experts_only": True,
+            "require_empty_output": True,
+            "per_layer_quantization_config": True,
+            "preserve_parameter_dtype": True,
+            "weight_only": True,
+            "supported_weight_formats": ("iq2_xxs",),
+            "quantized_module_patterns": (
+                "*.mlp.experts.local_experts.*.linear_fc1",
+                "*.mlp.experts.local_experts.*.linear_fc2",
+            ),
+        },
+    )
+
+
+def _export_args(tmp_path, source_config=None, **overrides):
+    source = tmp_path / "source"
+    source.mkdir(exist_ok=True)
+    (source / "config.json").write_text(
+        json.dumps(
+            source_config
+            or {"architectures": ["NativePolicyForCausalLM"], "num_local_experts": 256}
+        )
+    )
+    return _args(
+        **{
+            "hf_model_name_or_path": str(source),
+            "local_checkpoint_path": str(source),
+            "megatron_path": "trained/iter_0000500",
+            "export_unified_hf_path": str(tmp_path / "export"),
+            "trust_remote_code": False,
+            "exclude_mtp": True,
+            "no_moe_grouped_gemm": True,
+            "ep_size": 8,
+            "vllm_fakequant_export": False,
+            "export_capabilities": {"supported_weight_formats": ("iq2_xxs",)},
+            "num_layers_in_first_pipeline_stage": None,
+            "num_layers_in_last_pipeline_stage": None,
+            **overrides,
+        }
+    )
+
+
+def _iq2_routed_model():
+    torch.manual_seed(1234)
+    linear = torch.nn.Linear(256, 2, bias=False, dtype=torch.bfloat16)
+    inputs = torch.randn(2, 256, dtype=torch.bfloat16)
+    mtq.quantize(
+        linear,
+        {
+            "quant_cfg": [
+                {"quantizer_name": "*", "enable": False},
+                {
+                    "quantizer_name": "*weight_quantizer",
+                    "cfg": {"num_bits": "iq2_xxs", "backend": "ggml"},
+                    "enable": True,
+                },
+            ],
+            "algorithm": "max",
+        },
+        forward_loop=lambda model: model(inputs),
+    )
+    model = torch.nn.Module()
+    model.decoder = torch.nn.Module()
+    model.decoder.layers = torch.nn.ModuleList([torch.nn.Identity(), torch.nn.Module()])
+    model.decoder.layers[1].inner_layer = torch.nn.Module()
+    mlp = torch.nn.Module()
+    model.decoder.layers[1].inner_layer.mlp = mlp
+    mlp.experts = torch.nn.Module()
+    mlp.experts.local_experts = torch.nn.ModuleList([torch.nn.Module()])
+    mlp.experts.local_experts[0].linear_fc1 = linear
+    return model, linear, inputs
+
+
+def test_native_mapping_accepts_explicit_main_model_topology(tmp_path, native_policy):
+    export = _export_script()
+    args = _export_args(tmp_path)
+    assert export.validate_export_request(
+        args, {"architectures": ["NativePolicyForCausalLM"], "num_local_experts": 256}
+    )
+
+
+@pytest.mark.parametrize(
+    "override", ["num_layers_in_first_pipeline_stage", "num_layers_in_last_pipeline_stage"]
+)
+def test_preflight_rejects_pipeline_layer_placement_disagreement(tmp_path, override):
+    export = _export_script()
+    args = _export_args(
+        tmp_path,
+        source_config={"architectures": ["ToyForCausalLM"]},
+        pp_size=2,
+        exclude_mtp=False,
+    )
+
+    def disagree(_label, inspect, combine):
+        first = inspect()
+        assert combine([first, first]) == first[0]
+        setattr(args, override, 2)
+        return combine([first, inspect()])
+
+    with (
+        patch.object(export.dist, "all_reduce", side_effect=disagree),
+        pytest.raises(ValueError, match="parallelism differs across ranks"),
+    ):
+        export.preflight_export(args)
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"tp_size": 2},
+        {"tp_size": 2, "source_config": {"architectures": ["ToyForCausalLM"]}},
+        {"pp_size": 2},
+        {"ep_size": 0},
+        {"ep_size": 3},
+        {"exclude_mtp": False},
+        {"no_moe_grouped_gemm": False},
+        {"nonempty_output": True},
+    ],
+    ids=["tp", "native-tp", "pp", "ep", "ep-divisor", "mtp", "grouped", "nonempty-output"],
+)
+def test_native_mapping_rejects_invalid_request_before_model_load(tmp_path, invalid, native_policy):
+    export = _export_script()
+    overrides = {key: value for key, value in invalid.items() if key != "nonempty_output"}
+    args = _export_args(tmp_path, **overrides)
+    if invalid.get("nonempty_output"):
+        output = tmp_path / "export"
+        output.mkdir()
+        (output / "existing.safetensors").write_bytes(b"existing checkpoint")
+
+    with (
+        patch.object(
+            export, "ensure_local_checkpoint", return_value=(None, args.local_checkpoint_path)
+        ),
+        patch.object(export, "is_safe_repo", return_value=False),
+        patch.object(export, "load_mbridge_model_from_hf") as load,
+        pytest.raises(ValueError),
+    ):
+        export.main(args)
+    load.assert_not_called()
+
+
+@pytest.mark.parametrize("invalid", ["activation", "format", "module"])
+def test_weight_only_fake_export_validates_before_folding(tmp_path, invalid):
+    export = _export_script()
+    model, linear, _ = _iq2_routed_model()
+    args = _export_args(tmp_path)
+    if invalid == "activation":
+        linear.input_quantizer.enable()
+    elif invalid == "format":
+        args.export_capabilities["supported_weight_formats"] = ("nvfp4",)
+    else:
+        args.export_capabilities["quantized_module_patterns"] = ("other_projection",)
+    with (
+        patch.object(export.mtq, "fold_weight") as fold,
+        patch.object(export, "export_unified_hf") as write,
+        pytest.raises(ValueError),
+    ):
+        export.export_weight_only_fakequant([model], args, False)
+    fold.assert_not_called()
+    write.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["weight-only", "exclude-mtp", "bridge"])
+def test_main_routes_fake_export_by_writer_option(tmp_path, case):
+    export = _export_script()
+    linear = _int8_weight_only_linear()
+    model = torch.nn.Sequential(linear)
+    args = _export_args(
+        tmp_path,
+        source_config={"architectures": ["ToyForCausalLM"], "num_experts": 8},
+        vllm_fakequant_export=True,
+        exclude_mtp=case == "exclude-mtp",
+        modelopt_megatron_exporter=case == "weight-only",
+    )
+    architecture = "ToyForCausalLM"
+    capabilities = {"preserve_parameter_dtype": True}
+    if args.exclude_mtp:
+        capabilities["main_model_only"] = True
+    if case == "bridge":
+        linear.input_quantizer.enable()
+    model.register_parameter("retained", torch.nn.Parameter(torch.tensor([0.125])))
+    retained = model.retained.detach().clone()
+    expected = linear.weight_quantizer(linear.weight).detach().clone()
+
+    def write(exported_model, source, **options):
+        assert exported_model is model
+        assert source == args.local_checkpoint_path
+        assert options.get("export_mtp", True) == (not args.exclude_mtp)
+        torch.testing.assert_close(linear.weight, expected, rtol=0, atol=0)
+        torch.testing.assert_close(model.retained, retained, rtol=0, atol=0)
+        assert model.retained.dtype == torch.float32
+        assert not linear.weight_quantizer.is_enabled
+
+    bridge = _Bridge()
+    with (
+        patch.dict(
+            export.all_mcore_hf_export_mapping,
+            {architecture: capabilities},
+        ),
+        patch.object(
+            export, "ensure_local_checkpoint", return_value=(None, args.local_checkpoint_path)
+        ),
+        patch.object(export, "is_safe_repo", return_value=False),
+        patch.object(export, "is_vlm_config", return_value=False),
+        patch.object(export, "use_moe_grouped_gemm", return_value=False),
+        patch.object(
+            export,
+            "load_mbridge_model_from_hf",
+            return_value=(bridge, None, [model], model, None),
+        ) as build,
+        patch.object(export, "unwrap_model", side_effect=lambda model: model),
+        patch.object(export, "load_quantized_checkpoint"),
+        patch.object(export, "export_vllm_fakequant") as bridge_export,
+        patch.object(export, "export_mcore_gpt_to_hf", side_effect=write) as mcore_export,
+    ):
+        export.main(args)
+    assert build.call_args.kwargs["provider_overrides"].get("mtp_num_layers") == (
+        0 if args.exclude_mtp else None
+    )
+    if case == "bridge":
+        bridge_export.assert_called_once_with(bridge, [model], args.export_unified_hf_path)
+        mcore_export.assert_not_called()
+        assert linear.weight_quantizer.is_enabled and linear.input_quantizer.is_enabled
+    else:
+        bridge_export.assert_not_called()
+        mcore_export.assert_called_once()
+        assert mcore_export.call_args.args[0] is model
+        assert args.modelopt_megatron_exporter
+    assert args.checkpoint_exported
+
+
+def test_weight_only_fake_export_folds_current_trained_iq_codes(tmp_path):
+    export = _export_script()
+    model, linear, inputs = _iq2_routed_model()
+    codec = GGML_FORMAT_REGISTRY["iq2_xxs"]
+    quantizer = linear.weight_quantizer
+    packed_before = codec.pack(linear.weight, quantizer).clone()
+    importance = torch.linspace(0.5, 1.5, 256)
+    pin_packed_weight(
+        quantizer, "iq2_xxs", packed_before, importance=importance, source=linear.weight
+    )
+    # Initialize once before the simulated QAD update, then leave the last forward's cache behind.
+    mtq.initialize_qdq_weights(model)
+    linear(inputs)
+    with torch.no_grad():
+        linear.weight.add_(0.125)
+
+    refreshed = codec.pack(linear.weight, quantizer)
+    assert not torch.equal(refreshed, packed_before)
+    torch.testing.assert_close(
+        codec.payload_scales(refreshed.reshape(-1, codec.block_bytes)),
+        codec.payload_scales(packed_before.reshape(-1, codec.block_bytes)),
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(pinned_importance(quantizer, "iq2_xxs"), importance, rtol=0, atol=0)
+    expected = codec.dequantize(refreshed, torch.tensor(linear.weight.shape), dtype=torch.bfloat16)
+
+    def write(exported_model, args, trust_remote_code):
+        assert exported_model is model
+        torch.testing.assert_close(linear.weight, expected, rtol=0, atol=0)
+        assert not linear.weight_quantizer.is_enabled
+
+    with (
+        patch.object(export, "export_unified_hf", side_effect=write) as mcore_export,
+        patch.object(
+            export.mtq, "initialize_qdq_weights", side_effect=AssertionError("QAD reinitialized")
+        ),
+    ):
+        export.export_weight_only_fakequant([model], _export_args(tmp_path), False)
+    mcore_export.assert_called_once()
