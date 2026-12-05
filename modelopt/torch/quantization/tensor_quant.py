@@ -661,6 +661,8 @@ class NVFP4FP8UpcastFakeQuantFunction(Function):
         """Forward method; the global scale is the FP8 tensor scale ``amax / 448``."""
         if not _nvfp4_triton_kernel_enabled():
             raise RuntimeError("NVFP4 fp8_upcast needs the Triton NVFP4 kernel (compute 8.9+).")
+        if amax.numel() != 1:  # one global scale per tensor, as in dynamic_block_quant
+            amax = amax.amax()
         _save_for_backward_if_needed(ctx, pass_through_bwd, inputs, amax)
         return triton_kernel.fp4_fake_quant_block(
             inputs, amax, block_size=block_size, fp8_upcast=True

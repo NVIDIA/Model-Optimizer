@@ -344,13 +344,14 @@ class TensorQuantizer(nn.Module):
         """
         if self._fp8_upcast and not (
             self.is_nvfp4_dynamic
+            and self._block_sizes.get(-1) == 16
             and not self._block_sizes.get("four_over_six", False)
             and getattr(self, "backend", None) is None
             and self.bias is None
         ):
             raise ValueError(
-                "fp8_upcast requires symmetric dynamic NVFP4 (E2M1, E4M3 block scales) without"
-                " four_over_six."
+                "fp8_upcast requires symmetric dynamic block-16 NVFP4 (E2M1, E4M3 block scales)"
+                " without four_over_six."
             )
 
     @staticmethod

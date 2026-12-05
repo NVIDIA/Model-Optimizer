@@ -1117,13 +1117,18 @@ def test_forward_resolves_calibrated_skip_softmax_threshold(monkeypatch):
     assert "target_sparse_ratio" not in captured
 
 
-def test_unsupported_nvfp4_bmm_block_size_raises():
-    """P/V mappings reject NVFP4 quantizers that are not block-16."""
-    quantizer = SimpleNamespace(
-        is_enabled=True,
-        is_nvfp4_dynamic=True,
-        block_sizes={-1: 32},
-    )
+@pytest.mark.parametrize(
+    "quantizer",
+    [
+        SimpleNamespace(is_enabled=True, is_nvfp4_dynamic=True, block_sizes={-1: 32}),
+        # The kernel's NVFP4 QDQ does not simulate the FP8 read.
+        SimpleNamespace(
+            is_enabled=True, is_nvfp4_dynamic=True, block_sizes={-1: 16}, _fp8_upcast=True
+        ),
+    ],
+)
+def test_unsupported_nvfp4_bmm_quantizer_raises(quantizer):
+    """P/V mappings reject NVFP4 quantizers the kernel does not reproduce."""
     layer = SimpleNamespace(p_bmm_quantizer=quantizer, v_bmm_quantizer=quantizer)
     with pytest.raises(NotImplementedError, match="p_bmm_quantizer"):
         vllm_plugin._p_qdq_from_layer(layer)

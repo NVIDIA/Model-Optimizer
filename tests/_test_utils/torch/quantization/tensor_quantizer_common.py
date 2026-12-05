@@ -358,6 +358,7 @@ class TensorQuantizerTester:
         [
             {"num_bits": (4, 3)},
             {"num_bits": (2, 1), "block_sizes": {-1: 16, "type": "dynamic", "scale_bits": (8, 0)}},
+            {"num_bits": (2, 1), "block_sizes": {-1: 32, "type": "dynamic", "scale_bits": (4, 3)}},
             {
                 "num_bits": (2, 1),
                 "block_sizes": {-1: 16, "type": "dynamic", "scale_bits": (4, 3)},
@@ -375,12 +376,12 @@ class TensorQuantizerTester:
         ],
     )
     def test_fp8_upcast_requires_dynamic_nvfp4(self, cfg):
-        with pytest.raises(Exception, match="fp8_upcast requires symmetric dynamic NVFP4"):
+        with pytest.raises(Exception, match="fp8_upcast requires symmetric dynamic"):
             QuantizerAttributeConfig(**cfg, fp8_upcast=True)
         # A partial update bypasses the config validator; the quantizer refuses to run instead.
         quantizer = TensorQuantizer(QuantizerAttributeConfig(**cfg)).to(self.device)
         quantizer.set_from_attribute_config({"fp8_upcast": True})
-        with pytest.raises(ValueError, match="fp8_upcast requires symmetric dynamic NVFP4"):
+        with pytest.raises(ValueError, match="fp8_upcast requires symmetric dynamic"):
             quantizer(torch.randn(2, 16, device=self.device))
 
     def test_fp8_upcast_refused_on_static_nvfp4(self):
@@ -398,7 +399,7 @@ class TensorQuantizerTester:
         maybe_promote_nvfp4_static_quantizer(restored, state)
         restored.set_from_modelopt_state(state)
         for q in (quantizer, restored):
-            with pytest.raises(ValueError, match="fp8_upcast requires symmetric dynamic NVFP4"):
+            with pytest.raises(ValueError, match="fp8_upcast requires symmetric dynamic"):
                 q.to(self.device)(torch.randn(2, 16, device=self.device))
 
     def test_modelopt_state(self):

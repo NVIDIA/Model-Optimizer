@@ -152,8 +152,8 @@ def _rcp_approx_ftz(x):
 def nvfp4_fp8_upcast_qdq(x, block_amax, k_scale):
     """NVFP4 fake quantization read back as FP8 E4M3, as engines that upcast NVFP4 to FP8 compute it.
 
-    Follows vLLM's NVFP4 KV-cache writer step for step, including its approximate reciprocals,
-    which decide E2M1 codes at rounding boundaries. ``k_scale`` is the FP8 tensor scale
+    Reproduces the rounding of vLLM's NVFP4 KV-cache writer, including its approximate
+    reciprocals, which decide E2M1 codes at rounding boundaries. ``k_scale`` is the FP8 tensor scale
     ``amax / 448``; the writer's global scale is its reciprocal, so block scales stay at most
     ``448 / 6`` and each E2M1 x block-scale product is rounded once to E4M3 when read.
     """

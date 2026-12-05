@@ -27,7 +27,7 @@ Changelog
 
 - Add a `QAKTO tutorial <https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/megatron_bridge/tutorials/Qwen3.6-35B-A3B/kto/>`_
   for reducing doomed reasoning loops in NVFP4 Qwen3.6-35B-A3B, with benchmark results and NeMo RL training examples.
-- Add ``fp8_upcast`` for NVFP4 KV-cache quantizers (unit ``configs/ptq/units/kv_nvfp4_fp8_upcast``, which also casts the query to FP8) so QAT and RL rollouts simulate an NVFP4 KV cache the way engines that upcast it to FP8 for attention, such as vLLM, compute it. The exported KV-cache scales do not change.
+- Add ``fp8_upcast`` for NVFP4 KV-cache quantizers (unit ``configs/ptq/units/kv_nvfp4_fp8_upcast``, which also casts the query to FP8) so QAT and RL rollouts simulate an NVFP4 KV cache the way engines that upcast it to FP8 for attention, such as vLLM on SM100 GPUs, compute it. The exported KV-cache scales do not change.
 
 *Quantization - Export & Deployment*
 

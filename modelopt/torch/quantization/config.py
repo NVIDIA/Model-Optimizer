@@ -722,18 +722,20 @@ class QuantizerAttributeConfig(ModeloptBaseConfig):
 
     @model_validator(mode="after")
     def validate_fp8_upcast(self):
-        """Allow ``fp8_upcast`` only on dynamic NVFP4 with E4M3 block scales."""
+        """Allow ``fp8_upcast`` only on dynamic block-16 NVFP4 with E4M3 block scales."""
         if self.fp8_upcast:
             block_sizes = self.block_sizes or {}
             assert (
                 self.num_bits == (2, 1)
                 and block_sizes.get("type") == "dynamic"
+                and block_sizes.get(-1) == 16
                 and block_sizes.get("scale_bits") == (4, 3)
                 and not block_sizes.get("four_over_six", False)
                 and self.backend is None
                 and self.bias is None
             ), (
-                "fp8_upcast requires symmetric dynamic NVFP4 (E2M1, E4M3 block scales) without four_over_six."
+                "fp8_upcast requires symmetric dynamic block-16 NVFP4 (E2M1, E4M3 block scales) without"
+                " four_over_six."
             )
         return self
 
