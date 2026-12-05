@@ -1,0 +1,715 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Quantize a model with quantizers placed on its exported graph by the ONNX path's placement rules.
+
+Module-based quantization only quantizes the inputs of quantizable modules, so functional ops between
+modules (residual adds, squeeze-and-excitation multiplies, pooling) stay unquantized and TensorRT
+cannot fuse them. Here the model is exported with :func:`torch.export.export`, the ONNX quantization
+path decides the Q/DQ placement on its ONNX export, and :class:`TensorQuantizer` modules are inserted
+into the exported graph at the same places, one quantizer per quantized tensor.
+"""
+
+from __future__ import annotations
+
+import ast
+import math
+import operator
+import types
+from collections import Counter
+from typing import TYPE_CHECKING, Any, Literal
+
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+from torch import fx
+from torch._export.serde.dynamic_shapes import _dump_dynamic_shapes, _load_dynamic_shapes
+from torch.export.dynamic_shapes import _DimHint
+from torch.fx.graph_module import _USER_PRESERVED_ATTRIBUTES_KEY
+from torch.nn.modules._functions import SyncBatchNorm as _SyncBatchNormFunction
+from torch.utils import _pytree as pytree
+
+from modelopt.torch.opt.config import ModeloptBaseConfig, ModeloptField
+from modelopt.torch.opt.conversion import ModeloptStateManager, apply_mode
+from modelopt.torch.opt.mode import ModeDescriptor
+from modelopt.torch.utils.distributed import ParallelState
+
+from .mode import QuantizeModeRegistry
+from .model_quant import quantize
+from .nn import TensorQuantizer
+from .utils import replace_function
+
+if TYPE_CHECKING:
+    import onnx
+
+    from modelopt.onnx.quantization.placement import QdqPlacement
+    from modelopt.torch.opt.searcher import ForwardLoop
+
+__all__ = ["GraphPlacementConfig", "convert_graph_sync_batchnorm", "quantize_graph"]
+
+_SUPPORTED_ALGORITHMS = (None, "max")
+_MODE = "quantize_graph_placement"
+
+aten = torch.ops.aten
+
+
+class GraphPlacementConfig(ModeloptBaseConfig):
+    """Configuration of the graph placement mode."""
+
+    quantize_mode: Literal["int8", "fp8"] = ModeloptField(
+        default="int8",
+        title="Placement rules",
+        description="The ONNX path's quantize mode whose Q/DQ placement rules are applied.",
+    )
+    placement_kwargs: dict[str, Any] = ModeloptField(
+        default={},
+        title="Placement options",
+        description="Extra options for modelopt.onnx.quantization.quantize, e.g. nodes_to_exclude.",
+    )
+    dynamic_shapes: dict[str, Any] | None = ModeloptField(
+        default=None,
+        title="Dynamic shapes",
+        description="The dynamic_shapes of torch.export.export, serialized; None for static shapes.",
+    )
+
+
+def quantize_graph(
+    model: torch.nn.Module,
+    config: dict[str, Any],
+    args: tuple[torch.Tensor, ...],
+    forward_loop: ForwardLoop | None = None,
+    quantize_mode: str = "int8",
+    dynamic_shapes: dict[str, Any] | tuple[Any, ...] | list[Any] | None = None,
+    **placement_kwargs,
+) -> fx.GraphModule:
+    """Quantize ``model`` with quantizers placed on its graph as ModelOpt's ONNX path places Q/DQ.
+
+    The model is captured with ``torch.export`` with the shapes of ``args``, once in eval mode and
+    once in train mode, and the quantizers are placed on the eval graph.
+    Quantizers are named so that ``config`` patterns apply as for module-based quantization:
+    ``<module>.weight_quantizer`` for weights, ``<module>.input_quantizer`` or
+    ``<module>.<tensor>_input_quantizer`` for activations.
+
+    The returned graph module shares the parameters of ``model``. Its ``train()`` and ``eval()``
+    switch between the two graphs, so train-only code such as stochastic depth or auxiliary heads
+    runs as in ``model``. The train graph shares the quantizers of the tensors both graphs read;
+    ops that run only in train mode are not quantized. A model that cannot be exported in train
+    mode can be quantized, and its ``train()`` raises. Save and restore it with
+    :meth:`mto.save<modelopt.torch.opt.conversion.save>` and
+    :meth:`mto.restore<modelopt.torch.opt.conversion.restore>` on the original model; restore
+    exports the model again.
+
+    Example:
+
+    .. code-block:: python
+
+        batch = torch.export.Dim("batch", min=1, max=256)
+        size = torch.export.Dim("size", min=64, max=512)
+        gm = mtq.quantize_graph(
+            model,
+            mtq.INT8_DEFAULT_CFG,
+            (images,),
+            forward_loop,
+            dynamic_shapes=({0: batch, 2: size, 3: size},),
+        )
+
+    Args:
+        config: A quantization config as for :func:`quantize`. Only ``"max"`` calibration is supported.
+        args: Example positional tensor inputs for ``torch.export``.
+        quantize_mode: Placement rules to use: ``"int8"`` or ``"fp8"``.
+        dynamic_shapes: The dynamic dimensions of ``args``, as for :func:`torch.export.export`.
+            Other dimensions keep the size of ``args``. As in ``torch.export``, an example size of
+            0 or 1 cannot be dynamic. The ONNX path places Q/DQ as for an ONNX model with these
+            dynamic dimensions. A range must be given with a named ``torch.export.Dim``, since a
+            ``Dim.DYNAMIC(min=..., max=...)`` range cannot be saved for restore.
+        placement_kwargs: Extra placement options for :func:`modelopt.onnx.quantization.quantize`,
+            e.g. ``nodes_to_exclude`` (ONNX node names).
+
+    Returns:
+        The exported graph module with quantizers inserted and calibrated.
+    """
+    algorithm = config.get("algorithm")
+    method = algorithm.get("method") if isinstance(algorithm, dict) else algorithm
+    if method not in _SUPPORTED_ALGORITHMS:
+        raise ValueError(
+            f"Graph placement supports calibration {_SUPPORTED_ALGORITHMS}, not {method!r}."
+        )
+    if not all(isinstance(arg, torch.Tensor) for arg in args):
+        raise ValueError("Graph placement supports only positional tensor inputs.")
+    if any(
+        isinstance(dim, _DimHint) and (dim.min is not None or dim.max is not None)
+        for dim in pytree.tree_leaves(dynamic_shapes)
+    ):
+        raise ValueError(
+            "Give a range of a dynamic dimension with a named torch.export.Dim, e.g. "
+            "Dim('batch', min=1, max=64): the range of a Dim.DYNAMIC cannot be saved for restore."
+        )
+
+    placement_config = {
+        "quantize_mode": quantize_mode,
+        "placement_kwargs": placement_kwargs,
+        "dynamic_shapes": None
+        if dynamic_shapes is None
+        else _dump_dynamic_shapes(dynamic_shapes, args, to_dict=True),
+    }
+    graph_module = apply_mode(
+        model,
+        [(_MODE, placement_config)],
+        registry=QuantizeModeRegistry,
+        mode_kwargs={"args": args},
+    )
+    return quantize(graph_module, config, forward_loop)
+
+
+def convert_graph_sync_batchnorm(
+    graph_module: fx.GraphModule, process_group: dist.ProcessGroup | None = None
+) -> fx.GraphModule:
+    """Make the batch norms of a :func:`quantize_graph` model compute statistics across ranks.
+
+    The counterpart of :meth:`torch.nn.SyncBatchNorm.convert_sync_batchnorm`, which finds no batch
+    norm modules in an exported graph. Like :class:`torch.nn.SyncBatchNorm`, it syncs in training
+    mode only. A restored model needs to be converted again.
+
+    Args:
+        graph_module: The graph module returned by :func:`quantize_graph`.
+        process_group: The group to compute statistics across; the default group if ``None``.
+
+    Returns:
+        ``graph_module``, converted in place.
+    """
+    graph = _train_graph(graph_module)
+    for node in [n for n in graph.nodes if n.target == aten.batch_norm.default]:
+        name = f"{node.name}_sync"
+        graph_module.add_submodule(name, _GraphSyncBatchNorm(process_group))
+        with graph.inserting_after(node):
+            synced = graph.call_module(name, node.args)
+        node.replace_all_uses_with(synced)
+        graph.erase_node(node)
+    if graph is graph_module.graph:
+        graph_module.recompile()
+    return graph_module
+
+
+class _GraphSyncBatchNorm(torch.nn.Module):
+    """Runs a batch norm of the train graph, with the arguments of ``aten.batch_norm``."""
+
+    def __init__(self, process_group: dist.ProcessGroup | None):
+        super().__init__()
+        self.process_group = process_group
+
+    def forward(
+        self, input, weight, bias, running_mean, running_var, training, momentum, eps, cudnn
+    ):
+        group = self.process_group or dist.group.WORLD
+        # Only batch statistics are synced, as torch.nn.SyncBatchNorm does.
+        if training and dist.is_initialized() and dist.get_world_size(group) > 1:
+            return _SyncBatchNormFunction.apply(
+                input,
+                weight,
+                bias,
+                running_mean,
+                running_var,
+                eps,
+                momentum,
+                group,
+                dist.get_world_size(group),
+            )
+        return aten.batch_norm(
+            input, weight, bias, running_mean, running_var, training, momentum, eps, cudnn
+        )
+
+
+@QuantizeModeRegistry.register_mode
+class GraphPlacementModeDescriptor(ModeDescriptor):
+    """Mode that exports the model and inserts quantizers where the ONNX path places Q/DQ."""
+
+    @property
+    def name(self) -> str:
+        """Returns the value (str representation) of the mode."""
+        return _MODE
+
+    @property
+    def config_class(self) -> type[ModeloptBaseConfig]:
+        """Specifies the config class for the mode."""
+        return GraphPlacementConfig
+
+    @property
+    def convert(self):
+        """The mode's entrypoint for converting a model."""
+        return _convert
+
+    @property
+    def restore(self):
+        """The mode's entrypoint for restoring a model."""
+        return _restore
+
+
+def _convert(
+    model: torch.nn.Module, config: GraphPlacementConfig, args: tuple[torch.Tensor, ...]
+) -> tuple[fx.GraphModule, dict[str, Any]]:
+    # The ONNX path is an optional dependency of the torch path.
+    from modelopt.onnx.quantization.placement import find_qdq_placement
+
+    exported = _export(model, args, config.dynamic_shapes)
+    # The exporter decomposes the graph further before translating it; the ONNX model refers to
+    # the nodes of its decomposed program.
+    program = torch.onnx.export(exported, dynamo=True, verbose=False)
+    placement = find_qdq_placement(
+        program.model_proto, config.quantize_mode, **config.placement_kwargs
+    )
+    graph_module = exported.module()
+    insertions = _map_placement(
+        graph_module,
+        id(exported.graph),
+        program.exported_program.graph,
+        program.model_proto,
+        placement,
+    )
+    metadata = {
+        "inputs": [(tuple(arg.shape), str(arg.dtype).removeprefix("torch.")) for arg in args],
+        "insertions": insertions,
+    }
+    return _build(model, graph_module, args, config.dynamic_shapes, insertions), metadata
+
+
+def _restore(
+    model: torch.nn.Module, config: GraphPlacementConfig, metadata: dict[str, Any]
+) -> fx.GraphModule:
+    device = next(model.parameters(), torch.empty(0)).device
+    args = tuple(
+        torch.zeros(shape, dtype=getattr(torch, dtype), device=device)
+        for shape, dtype in metadata["inputs"]
+    )
+    graph_module = _export(model, args, config.dynamic_shapes).module()
+    return _build(model, graph_module, args, config.dynamic_shapes, metadata["insertions"])
+
+
+def _build(
+    model: torch.nn.Module,
+    graph_module: fx.GraphModule,
+    args: tuple,
+    dynamic_shapes: dict[str, Any] | None,
+    insertions: list[dict[str, Any]],
+) -> fx.GraphModule:
+    """Insert the quantizers into the eval export ``graph_module`` and add the train graph."""
+    # A model whose train mode cannot be captured still quantizes for deployment; train() refuses.
+    try:
+        train_module = _export(model, args, dynamic_shapes, training=True).module()
+        train_insertions = _follow_insertions(graph_module.graph, train_module.graph, insertions)
+    except Exception as error:  # e.g. a model that needs targets in train mode
+        train_graph, train_error = None, f"{type(error).__name__}: {error}"
+    else:
+        train_graph, train_error = _adopt_graph(graph_module, train_module), None
+        _insert_quantizers(graph_module, train_graph, train_insertions)
+    _insert_quantizers(graph_module, graph_module.graph, insertions)
+    graph_module.recompile()
+    return _replace_model(model, graph_module, train_graph, train_error)
+
+
+def _export(
+    model: torch.nn.Module,
+    args: tuple,
+    dynamic_shapes: dict[str, Any] | None,
+    training: bool = False,
+) -> torch.export.ExportedProgram:
+    # The ONNX path quantizes the matmuls inside attention, so attention is traced from its math
+    # form.
+    modes = {module: module.training for module in model.modules()}
+    # Non-strict export puts copies of plain attributes back on the model; keep the modelopt state
+    # that the mode's state manager is recording into.
+    state_keys = (ModeloptStateManager._state_key, ModeloptStateManager._state_version_key)
+    state = {key: vars(model)[key] for key in state_keys if key in vars(model)}
+    model.train(training)
+    try:
+        with replace_function(F, "scaled_dot_product_attention", _sdpa_math):
+            shapes = None if dynamic_shapes is None else _load_dynamic_shapes(dynamic_shapes, True)
+            return torch.export.export(model, args, dynamic_shapes=shapes, strict=False)
+    finally:
+        for module, mode in modes.items():
+            module.training = mode
+        vars(model).update(state)
+
+
+def _sdpa_math(
+    query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False
+):
+    # The reference implementation of F.scaled_dot_product_attention from its documentation.
+    if enable_gqa:
+        key = key.repeat_interleave(query.size(-3) // key.size(-3), -3)
+        value = value.repeat_interleave(query.size(-3) // value.size(-3), -3)
+    scale = 1 / math.sqrt(query.size(-1)) if scale is None else scale
+    scores = query @ key.transpose(-2, -1) * scale
+    if is_causal:
+        attn_mask = torch.ones(
+            query.size(-2), key.size(-2), dtype=torch.bool, device=query.device
+        ).tril()
+    if attn_mask is not None and attn_mask.dtype == torch.bool:
+        scores = scores.masked_fill(~attn_mask, float("-inf"))
+    elif attn_mask is not None:
+        scores = scores + attn_mask
+    weights = torch.softmax(scores, dim=-1)
+    if dropout_p > 0:
+        weights = torch.dropout(weights, dropout_p, train=True)
+    return weights @ value
+
+
+def _adopt_graph(graph_module: fx.GraphModule, train_module: fx.GraphModule) -> fx.Graph:
+    """Return the graph of ``train_module`` with its attributes resolved on ``graph_module``."""
+    graph = train_module.graph
+    for node in graph.nodes:
+        if node.op not in ("get_attr", "call_module"):
+            continue
+        attr = _get_attr(train_module, node.target)
+        try:
+            shared = _get_attr(graph_module, node.target) is attr
+        except AttributeError:
+            shared = False
+        if shared:  # the parameters and buffers of the model
+            continue
+        # E.g. the export's guards or constants, which differ between the exports.
+        name = "_train_" + node.target.replace(".", "_")
+        if isinstance(attr, torch.nn.Module):
+            graph_module.add_submodule(name, attr)
+        elif isinstance(attr, torch.Tensor) and not isinstance(attr, torch.nn.Parameter):
+            graph_module.register_buffer(name, attr, persistent=False)
+        else:
+            raise ValueError(f"The train graph reads '{node.target}' that the eval graph lacks.")
+        node.target = name
+    graph.owning_module = graph_module
+    return graph
+
+
+def _get_attr(module: torch.nn.Module, target: str) -> Any:
+    for item in target.split("."):
+        module = getattr(module, item)
+    return module
+
+
+def _node_keys(graph: fx.Graph) -> dict[fx.Node, tuple]:
+    """Key the nodes of an export so that the nodes of another export of the model match them.
+
+    An op is keyed by its module and its order among the same ops of the module, so ops that only
+    one export traces, e.g. stochastic depth or an auxiliary head, leave the keys of others as is.
+    """
+    keys: dict[fx.Node, tuple] = {}
+    counts: Counter = Counter()
+    for node in graph.nodes:
+        if node.op in ("placeholder", "get_attr"):
+            keys[node] = (node.op, node.target)
+        elif node.op == "output":
+            keys[node] = (node.op,)
+        else:
+            stack = node.meta.get("nn_module_stack") or {}
+            scope = (node.op, next(reversed(stack.values()))[0] if stack else "", str(node.target))
+            keys[node] = (*scope, counts[scope])
+            counts[scope] += 1
+    return keys
+
+
+def _follow_insertions(
+    graph: fx.Graph, train_graph: fx.Graph, insertions: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Map quantizer insertions on the eval ``graph`` to ``train_graph``.
+
+    A quantizer goes on the same input of the same consumer, which in train mode may read the
+    tensor through a train-only op, e.g. a residual add through stochastic depth.
+    """
+    keys, train_keys = _node_keys(graph), _node_keys(train_graph)
+    train_nodes = {key: node for node, key in train_keys.items()}
+    eval_keys = set(keys.values())
+    nodes = {node.name: node for node in graph.nodes}
+    followed = []
+    for insertion in insertions:
+        source = nodes[insertion["source"]]
+        consumers_of: dict[fx.Node, list[fx.Node]] = {}
+        for consumer in map(nodes.__getitem__, insertion["consumers"]):
+            train_consumer = train_nodes.get(keys[consumer])
+            if train_consumer is None:  # runs in eval mode only
+                continue
+            inputs, train_inputs = _node_inputs(consumer), _node_inputs(train_consumer)
+            for index in (i for i, node in enumerate(inputs) if node is source):
+                train_source = train_inputs[index] if index < len(train_inputs) else None
+                # The input must be the source's counterpart or a train-only op.
+                if train_source is None or (
+                    train_source is not train_nodes.get(keys[source])
+                    and train_keys[train_source] in eval_keys
+                ):
+                    raise ValueError(
+                        f"Cannot place quantizer '{insertion['name']}' on the train graph: "
+                        f"the inputs of '{consumer.name}' differ from those in the eval graph."
+                    )
+                consumers_of.setdefault(train_source, []).append(train_consumer)
+        for train_source, consumers in consumers_of.items():
+            names = [consumer.name for consumer in dict.fromkeys(consumers)]
+            followed.append(
+                {"name": insertion["name"], "source": train_source.name, "consumers": names}
+            )
+    return followed
+
+
+def _node_inputs(node: fx.Node) -> list[fx.Node]:
+    inputs: list[fx.Node] = []
+    fx.node.map_arg((node.args, node.kwargs), inputs.append)
+    return inputs
+
+
+def _train_graph(graph_module: fx.GraphModule) -> fx.Graph:
+    graph = graph_module._graphs[True]
+    if graph is None:
+        raise NotImplementedError(
+            "The model could not be exported in train mode, so its graph cannot be trained: "
+            + graph_module._train_error
+        )
+    return graph
+
+
+def _replace_model(
+    model: torch.nn.Module,
+    graph_module: fx.GraphModule,
+    train_graph: fx.Graph | None,
+    train_error: str | None,
+) -> fx.GraphModule:
+    # The graph module replaces the model, so it carries the modelopt state from here on.
+    if ModeloptStateManager.is_converted(model, is_root=True):
+        ModeloptStateManager.transfer_state_dict(model, graph_module)
+    attributes = {
+        # Calibration syncs the inserted quantizers over the data-parallel group, the default group.
+        "parallel_state": ParallelState(),
+        "train": types.MethodType(_train, graph_module),
+        "eval": types.MethodType(torch.nn.Module.eval, graph_module),
+        "_graphs": {False: graph_module.graph, True: train_graph},
+        "_train_error": train_error,
+    }
+    vars(graph_module).update(attributes)
+    # GraphModule's deepcopy keeps only these of the instance attributes, bound to the copy.
+    graph_module.meta.setdefault(_USER_PRESERVED_ATTRIBUTES_KEY, {}).update(attributes)
+    graph_module.train(model.training)
+    return graph_module
+
+
+def _train(self: fx.GraphModule, mode: bool = True) -> fx.GraphModule:
+    graph = _train_graph(self) if mode else self._graphs[False]
+    if graph is not self.graph:
+        self.graph = graph  # recompiles
+    return torch.nn.Module.train(self, mode)
+
+
+def _map_placement(
+    graph_module: fx.GraphModule,
+    graph_id: int,
+    decomposed: fx.Graph,
+    onnx_model: onnx.ModelProto,
+    placement: QdqPlacement,
+) -> list[dict[str, Any]]:
+    """Map the ONNX placement to quantizer insertions on ``graph_module``, by node name."""
+    nodes = {node.name: node for node in graph_module.graph.nodes}
+    decomposed_nodes = {node.name: node for node in decomposed.nodes}
+
+    def original(decomposed_node: fx.Node) -> fx.Node | None:
+        # The exporter's decomposition records which node of the exported graph each node is from.
+        sources = decomposed_node.meta.get("from_node")
+        while sources:
+            if sources[-1].graph_id == graph_id:
+                return nodes.get(sources[-1].name)
+            sources = sources[-1].from_node
+        return None
+
+    def traced(decomposed_node: fx.Node) -> fx.Node:
+        node = original(decomposed_node)
+        if node is None:
+            raise ValueError(
+                f"Cannot trace decomposed node '{decomposed_node.name}' to the export."
+            )
+        return node
+
+    # Nodes the decomposition dropped as identities in eval mode, e.g. dropout.
+    kept = {original(node) for node in decomposed.nodes}
+    elided = {node for node in graph_module.graph.nodes if node.op == "call_function"} - kept
+
+    params = {node.target: node for node in graph_module.graph.nodes if node.op == "get_attr"}
+    placeholders = [node for node in graph_module.graph.nodes if node.op == "placeholder"]
+    # Graph inputs are named after the forward arguments in ONNX but may be renamed in FX.
+    inputs = dict(zip((value.name for value in onnx_model.graph.input), placeholders, strict=True))
+    onnx_nodes = {node.name: node for node in onnx_model.graph.node}
+    producers = {output: node for node in onnx_model.graph.node for output in node.output}
+    initializer_numel = {
+        init.name: int(torch.Size(init.dims).numel()) for init in onnx_model.graph.initializer
+    }
+
+    insertions = []
+    for tensor in placement.tensors.values():
+        consumers = list(
+            dict.fromkeys(
+                traced(decomposed_nodes[_fx_node_name(onnx_nodes[name])])
+                for name, _ in tensor.consumers
+            )
+        )
+        if tensor.name in inputs:
+            source = inputs[tensor.name]
+        elif tensor.name in params:
+            source = params[tensor.name]
+        elif tensor.name in decomposed_nodes:
+            source = traced(decomposed_nodes[tensor.name])
+            # The tensor must be the output of the exported node, not internal to its decomposition.
+            if not any(
+                user.op == "output" or original(user) is not source
+                for user in decomposed_nodes[tensor.name].users
+            ):
+                raise ValueError(
+                    f"Quantized tensor '{tensor.name}' is internal to the decomposition of "
+                    f"'{source.name}' and has no counterpart in the exported graph."
+                )
+        elif (getitem := _split_output(tensor.name, producers, decomposed_nodes)) is not None:
+            source = traced(getitem)
+        elif tensor.is_constant:
+            source = _find_folded_param(tensor.name, consumers, initializer_numel[tensor.name])
+        else:
+            raise ValueError(
+                f"Quantized tensor '{tensor.name}' is internal to the ONNX translation of "
+                f"{[c.name for c in consumers]} and has no counterpart in the exported graph."
+            )
+
+        edges = dict.fromkeys(_reader_of(source, consumer, elided) for consumer in consumers)
+        if len({input_ for _, input_ in edges}) != 1:
+            raise ValueError(
+                f"The readers of quantized tensor '{tensor.name}' read it through different "
+                "nodes in the exported graph, so one quantizer cannot serve them."
+            )
+        consumers = [reader for reader, _ in edges]
+        source = next(iter(edges))[1]
+        name = _quantizer_name(source, consumers[0], tensor.axis is not None, insertions)
+        insertions.append(
+            {"name": name, "source": source.name, "consumers": [c.name for c in consumers]}
+        )
+    return insertions
+
+
+def _insert_quantizers(
+    graph_module: fx.GraphModule, graph: fx.Graph, insertions: list[dict[str, Any]]
+) -> None:
+    nodes = {node.name: node for node in graph.nodes}
+    missing = {i["source"] for i in insertions} | {c for i in insertions for c in i["consumers"]}
+    missing -= nodes.keys()
+    if missing:
+        raise ValueError(
+            f"The exported graph has no nodes {sorted(missing)} to place quantizers on."
+        )
+    last_placeholder = [node for node in graph.nodes if node.op == "placeholder"][-1]
+    modules = dict(graph_module.named_modules())
+    for insertion in insertions:
+        source = nodes[insertion["source"]]
+        # The eval and train graphs share a quantizer, as may several sources in the train graph.
+        if insertion["name"] not in modules:
+            modules[insertion["name"]] = TensorQuantizer()
+            graph_module.add_submodule(insertion["name"], modules[insertion["name"]])
+        with graph.inserting_after(last_placeholder if source.op == "placeholder" else source):
+            quantized = graph.call_module(insertion["name"], (source,))
+        for consumer in insertion["consumers"]:
+            nodes[consumer].replace_input_with(source, quantized)
+    graph.lint()
+
+
+def _fx_node_name(onnx_node: onnx.NodeProto) -> str:
+    # The exporter records the FX node an ONNX node was translated from as the last name scope.
+    metadata = {prop.key: prop.value for prop in onnx_node.metadata_props}
+    return ast.literal_eval(metadata["pkg.torch.onnx.name_scopes"])[-1]
+
+
+def _reader_of(source: fx.Node, consumer: fx.Node, elided: set[fx.Node]) -> tuple[fx.Node, fx.Node]:
+    """Return the FX node reading ``source`` for ``consumer`` and the input it reads it through.
+
+    An ONNX node fused from several FX nodes (e.g. Conv with a folded BatchNorm) records the last
+    of them; the reader is then one of its ancestors. The reader may read ``source`` through
+    ``elided`` nodes (eval-mode identities such as dropout); the quantizer goes after them so they
+    still apply in train mode.
+    """
+    pending, seen = [consumer], set()
+    while pending:
+        node = pending.pop()
+        for input_ in node.all_input_nodes:
+            through = input_
+            while through in elided and through.args and isinstance(through.args[0], fx.Node):
+                through = through.args[0]
+            if through is source:
+                return node, input_
+        seen.add(node)
+        pending.extend(n for n in node.all_input_nodes if n not in seen and n.op == "call_function")
+    raise ValueError(f"No FX node at or above '{consumer.name}' reads '{source.name}'.")
+
+
+def _split_output(
+    tensor_name: str, producers: dict[str, onnx.NodeProto], decomposed_nodes: dict[str, fx.Node]
+) -> fx.Node | None:
+    """Return the ``getitem`` of an ``aten.split`` that the exporter folded into an ONNX Split."""
+    # The folded Split has no FX metadata, so output k is matched to getitem k of the only split
+    # of the same input.
+    producer = producers.get(tensor_name)
+    if producer is None or producer.op_type != "Split" or producer.input[0] not in decomposed_nodes:
+        return None
+    index = list(producer.output).index(tensor_name)
+    splits = [
+        user
+        for user in decomposed_nodes[producer.input[0]].users
+        if user.target in (torch.ops.aten.split.Tensor, torch.ops.aten.split_with_sizes.default)
+    ]
+    getitems = [
+        user
+        for split in splits
+        for user in split.users
+        if user.target is operator.getitem and user.args[1] == index
+    ]
+    return getitems[0] if len(splits) == 1 and len(getitems) == 1 else None
+
+
+def _find_folded_param(tensor_name: str, consumers: list[fx.Node], numel: int) -> fx.Node:
+    # The exporter folds parameter transforms (e.g. the transposed weight of a batched linear) into
+    # new initializers; the parameter is the consumer's only parameter input of the same size.
+    candidates = {
+        arg
+        for consumer in consumers
+        for arg in consumer.all_input_nodes
+        if arg.op == "get_attr" and arg.meta["val"].numel() == numel
+    }
+    if len(candidates) != 1:
+        raise ValueError(
+            f"Cannot map quantized ONNX constant '{tensor_name}' to a parameter of "
+            f"{[c.name for c in consumers]}: candidates {[c.target for c in candidates]}."
+        )
+    return candidates.pop()
+
+
+def _quantizer_name(
+    source: fx.Node, first_consumer: fx.Node, per_channel: bool, insertions: list[dict[str, Any]]
+) -> str:
+    if source.op == "get_attr":
+        owner, _, attr = source.target.rpartition(".")
+        suffix = "weight_quantizer" if per_channel else "input_quantizer"
+        leaf = suffix if attr == "weight" and per_channel else f"{attr}_{suffix}"
+    else:
+        stack = first_consumer.meta.get("nn_module_stack", {})
+        owner = next(reversed(stack.values()))[0] if stack else ""
+        # The activation input of a module's own op (e.g. a Conv2d's conv) is its input_quantizer.
+        own_op = any(
+            arg.op == "get_attr" and arg.target.startswith(f"{owner}.")
+            for arg in first_consumer.all_input_nodes
+        )
+        leaf = "input_quantizer" if own_op else f"{source.name}_input_quantizer"
+        if own_op and any(i["name"] == _join(owner, leaf) for i in insertions):
+            leaf = f"{source.name}_input_quantizer"
+    return _join(owner, leaf)
+
+
+def _join(owner: str, leaf: str) -> str:
+    return f"{owner}.{leaf}" if owner else leaf
