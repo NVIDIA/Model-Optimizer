@@ -191,6 +191,29 @@ def test_gptq_on_a_ggml_format_pins_the_payload_it_chose():
     assert weighted_error(decoded) < weighted_error(plain.weight_quantizer(plain.weight))
 
 
+def test_a_failed_update_releases_the_ggml_payload_and_working_tensors(monkeypatch):
+    """A helper whose update raises after encoding keeps neither its payload nor the full-weight
+    unrounded copy alive for as long as the traceback."""
+    helpers = []
+    init = ggml_gptq.GGMLGPTQHelper.__init__
+
+    def record_init(helper, *args, **kwargs):
+        init(helper, *args, **kwargs)
+        helpers.append(helper)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError
+
+    monkeypatch.setattr(ggml_gptq.GGMLGPTQHelper, "__init__", record_init)
+    monkeypatch.setattr(ggml_gptq, "pin_packed_weight", fail)
+    with pytest.raises(RuntimeError):
+        _gptq_model(num_bits="iq2_s")
+
+    assert len(helpers) == 1
+    temporaries = ("_packed", "_unrounded", "_importance", "_search_scales")
+    assert all(getattr(helpers[0], name) is None for name in temporaries)
+
+
 @pytest.mark.parametrize(
     ("num_bits", "importance_weighted", "weighted"),
     [
