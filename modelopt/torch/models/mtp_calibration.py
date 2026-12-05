@@ -19,7 +19,7 @@ Some models keep their MTP head as a submodule of the decoder but run it only on
 never reaches it: its input quantizers collect no statistics and activation-based weight searches (AWQ, GPTQ, local
 Hessian) see no inputs, so the head cannot be exported quantized. A decoder that exposes
 ``get_mtp_hidden_states(input_ids, hidden_states, attention_mask)`` runs the head from its own outputs and the token
-ids; :func:`install_mtp_calibration_forward` calls it after each decoder forward while the head is being calibrated.
+ids; :func:`install_mtp_calibration_forward` calls it after each model call that calibrates the head.
 :func:`~modelopt.torch.models.hf.prepare_model_for_calibration` installs it for model types without a calibration
 hook of their own.
 
@@ -28,11 +28,12 @@ quantizers after them.
 """
 
 import inspect
+import threading
 
 import torch
 from torch import nn
 
-from modelopt.torch.quantization.model_calib import _WeightInputHook
+from modelopt.torch.quantization.model_calib import _calibration_running, _WeightInputHook
 from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.quantization.utils.calib_utils import GPTQHelper
 
@@ -52,10 +53,13 @@ def _find_mtp_decoder(model: nn.Module) -> nn.Module | None:
 
 
 def _mtp_is_calibrating(mtp: nn.Module) -> bool:
-    """Whether a quantizer of ``mtp`` collects statistics or a weight search caches its inputs.
+    """Whether a calibration runs and a quantizer of ``mtp`` collects statistics or a weight search caches its inputs.
 
-    Both happen only during calibration, so evaluation and AutoQuantize scoring forwards skip the head.
+    Evaluation and AutoQuantize scoring forwards skip the head, and so does every forward once a calibration has
+    ended, even one that failed and left a quantizer collecting.
     """
+    if not _calibration_running():
+        return False
     for module in mtp.modules():
         if isinstance(module, TensorQuantizer) and module.is_enabled and module._if_calib:
             return True
@@ -71,21 +75,32 @@ def _mtp_is_calibrating(mtp: nn.Module) -> bool:
     return False
 
 
+class _ModelCalls(threading.local):
+    """The calls to the model in progress on a thread, innermost last, each with its own inputs."""
+
+    def __init__(self):
+        self.stack: list[dict] = []
+
+
 def install_mtp_calibration_forward(model: nn.Module) -> bool:
-    """Run the MTP head of ``model`` after each decoder forward that calibrates it; return whether it has one.
+    """Run the MTP head of ``model`` after each model call that calibrates it; return whether it has one.
 
     Idempotent. The token ids and attention mask come from the call to ``model`` itself, passed positionally or
     by keyword, because a multimodal wrapper may pass its language model ``inputs_embeds`` only; the hidden states
-    are the decoder output (``last_hidden_state`` or the first element of a tuple).
+    are the decoder output of that call (``last_hidden_state`` or the first element of a tuple). The head runs when
+    the call returns, unless the call ran it already. Nested calls, and calls on other threads, keep their own
+    inputs.
     """
+    if not isinstance(model, nn.Module):
+        return False
     decoder = _find_mtp_decoder(model)
     if decoder is None:
         return False
     if getattr(decoder, _INSTALLED, False):
         return True
-    call: dict = {}
+    calls = _ModelCalls()
 
-    def record_inputs(module, args, kwargs):
+    def enter(module, args, kwargs):
         try:  # name the positional arguments, e.g. ``model(input_ids, attention_mask)``
             named = inspect.signature(module.forward).bind_partial(*args, **kwargs).arguments
         except (TypeError, ValueError):
@@ -93,24 +108,49 @@ def install_mtp_calibration_forward(model: nn.Module) -> bool:
         # a forward taking ``(*args, **kwargs)`` names neither input: fall back to the keywords and first argument
         input_ids = named.get("input_ids", kwargs.get("input_ids", args[0] if args else None))
         is_ids = torch.is_tensor(input_ids) and not input_ids.is_floating_point()
-        call["input_ids"] = input_ids if is_ids else None
-        call["attention_mask"] = named.get("attention_mask", kwargs.get("attention_mask"))
+        calls.stack.append(
+            {
+                "input_ids": input_ids if is_ids else None,
+                "attention_mask": named.get("attention_mask", kwargs.get("attention_mask")),
+                "hidden_states": None,
+                "ran_mtp": False,
+            }
+        )
 
-    def run_mtp(_module, _args, _kwargs, output):
-        input_ids = call.get("input_ids")
-        if input_ids is None or not _mtp_is_calibrating(decoder.mtp):
+    def record_hidden_states(_module, _args, output):
+        if not calls.stack:  # the decoder called on its own, outside a call to the model
             return
         hidden_states = getattr(output, "last_hidden_state", None)
         if hidden_states is None and isinstance(output, (tuple, list)) and output:
             hidden_states = output[0]
-        # e.g. image tokens expanded inside the decoder: the token ids no longer match the positions
-        if hidden_states is None or hidden_states.shape[:2] != input_ids.shape[:2]:
-            return
-        decoder.get_mtp_hidden_states(input_ids, hidden_states, call.get("attention_mask"))
+        calls.stack[-1]["hidden_states"] = hidden_states
 
-    model.register_forward_pre_hook(record_inputs, with_kwargs=True)
-    decoder.register_forward_hook(run_mtp, with_kwargs=True)
-    # forget the call's inputs when it returns or raises, so a later direct decoder call cannot reuse them
-    model.register_forward_hook(lambda *_: call.clear(), always_call=True)
+    def mark_mtp_ran(*_):
+        if calls.stack:
+            calls.stack[-1]["ran_mtp"] = True
+
+    def run_mtp(_module, _args, _output):
+        if not calls.stack:
+            return
+        call = calls.stack[-1]
+        input_ids, hidden_states = call["input_ids"], call["hidden_states"]
+        if call["ran_mtp"] or input_ids is None or not torch.is_tensor(hidden_states):
+            return
+        # e.g. image tokens expanded inside the decoder: the token ids no longer match the positions
+        if hidden_states.shape[:2] != input_ids.shape[:2] or not _mtp_is_calibrating(decoder.mtp):
+            return
+        decoder.get_mtp_hidden_states(input_ids, hidden_states, call["attention_mask"])
+
+    def leave(*_):
+        if calls.stack:
+            calls.stack.pop()
+
+    model.register_forward_pre_hook(enter, with_kwargs=True, prepend=True)
+    decoder.register_forward_hook(record_hidden_states)
+    # a call that runs the head itself, e.g. on request, does not get a second run
+    for module in (decoder.mtp, *decoder.mtp.children()):
+        module.register_forward_pre_hook(mark_mtp_ran)
+    model.register_forward_hook(run_mtp)  # when the call returns
+    model.register_forward_hook(leave, always_call=True)  # when it returns or raises
     setattr(decoder, _INSTALLED, True)
     return True

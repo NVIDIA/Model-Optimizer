@@ -81,17 +81,29 @@ class _Model(nn.Module):
         return self.lm_head(out.last_hidden_state)
 
 
-def _calibrate(prepare=True):
+def _mtp_int8_cfg():
+    cfg = copy.deepcopy(mtq.INT8_DEFAULT_CFG)
+    # the default exclusions disable every '*mtp.*' quantizer; a recipe that quantizes the head re-enables it
+    cfg["quant_cfg"].append({"quantizer_name": "*mtp.*", "enable": True})
+    return cfg
+
+
+def _calibrate(prepare=True, forward_loop=None, on_model=None):
     torch.manual_seed(0)
     model = _Model()
     if prepare:
         hf.prepare_model_for_calibration(model)
         hf.prepare_model_for_calibration(model)  # idempotent: still one MTP forward per batch
-    data = [torch.randint(0, VOCAB, (2, 8)) for _ in range(2)]
-    cfg = copy.deepcopy(mtq.INT8_DEFAULT_CFG)
-    # the default exclusions disable every '*mtp.*' quantizer; a recipe that quantizes the head re-enables it
-    cfg["quant_cfg"].append({"quantizer_name": "*mtp.*", "enable": True})
-    return mtq.quantize(model, cfg, lambda m: [m(ids) for ids in data])
+    if on_model is not None:
+        on_model(model)
+    if forward_loop is None:
+        data = [torch.randint(0, VOCAB, (2, 8)) for _ in range(2)]
+
+        def forward_loop(m):
+            for ids in data:
+                m(ids)
+
+    return mtq.quantize(model, _mtp_int8_cfg(), forward_loop)
 
 
 @pytest.mark.parametrize("prepare", [True, False])
@@ -106,29 +118,75 @@ def test_skipped_mtp_head_is_calibrated(prepare):
 
 @pytest.mark.parametrize("as_kwargs", [False, True])
 def test_mtp_head_gets_the_token_ids_and_mask_of_the_model_call(as_kwargs):
-    model = _calibrate()
-    seen = []
-    model.model.mtp.register_forward_pre_hook(
-        lambda _m, args: seen.append((args[0].clone(), args[3]))
-    )
-    quantizer = model.model.mtp.eh_proj.input_quantizer
-    quantizer.enable_calib()  # another calibration pass, e.g. a re-calibration by AutoQuantize
     ids = torch.randint(0, VOCAB, (2, 8))
     mask = torch.ones_like(ids)
     mask[0, -3:] = 0  # a padded row
-    model(input_ids=ids, attention_mask=mask) if as_kwargs else model(ids, mask)
-    quantizer.disable_calib()
+    seen = []
+
+    def watch_head(model):
+        model.model.mtp.register_forward_pre_hook(lambda _m, args: seen.append(args))
+
+    def forward_loop(model):
+        model(input_ids=ids, attention_mask=mask) if as_kwargs else model(ids, mask)
+
+    _calibrate(forward_loop=forward_loop, on_model=watch_head)
     assert len(seen) == 1
-    seen_ids, seen_mask = seen[0]
+    seen_ids, _, _, seen_mask = seen[0]
     assert torch.equal(seen_ids, ids)
     assert seen_mask is not None
     assert torch.equal(seen_mask, mask)
+
+
+def test_a_call_that_runs_the_head_itself_runs_it_once():
+    data = [torch.randint(0, VOCAB, (2, 8)) for _ in range(2)]
+    model = _calibrate(forward_loop=lambda m: [m(ids, run_mtp=True) for ids in data])
+    assert model.model.mtp.eh_proj.input_quantizer.amax is not None
+    assert model.model.mtp_calls == 2  # one per calibration batch, the call's own
+
+
+def test_nested_model_calls_keep_their_own_inputs():
+    outer, inner = torch.randint(0, VOCAB, (2, 8)), torch.randint(0, VOCAB, (2, 8))
+    seen = []
+
+    def nest_a_call(model):
+        model.model.mtp.register_forward_pre_hook(lambda _m, args: seen.append(args[0]))
+
+        def call_the_model_again(_layer, _args, _output):
+            if not nested:
+                nested.append(True)
+                model(inner)  # a second call while the first is still in its decoder
+
+        nested = []
+        model.model.layer.register_forward_hook(call_the_model_again)
+
+    _calibrate(forward_loop=lambda m: m(outer), on_model=nest_a_call)
+    assert [ids.data_ptr() for ids in seen] == [inner.data_ptr(), outer.data_ptr()]
+
+
+def test_a_failed_calibration_leaves_the_head_skipped():
+    ids = torch.randint(0, VOCAB, (2, 8))
+
+    def failing_forward_loop(model):
+        model(ids)
+        raise RuntimeError("calibration data ran out")
+
+    torch.manual_seed(0)
+    model = _Model()
+    hf.prepare_model_for_calibration(model)
+    with pytest.raises(RuntimeError, match="calibration data ran out"):
+        mtq.quantize(model, _mtp_int8_cfg(), failing_forward_loop)
+    assert model.model.mtp_calls == 1
+    # the failure may leave the head's quantizers collecting; an ordinary forward still skips the head
+    model(ids)
+    assert model.model.mtp_calls == 1
 
 
 def test_models_without_mtp_head_are_left_alone():
     model = nn.Sequential(nn.Linear(HIDDEN, HIDDEN))
     assert not install_mtp_calibration_forward(model)
     assert not model._forward_pre_hooks
+    # a stand-in that is not a module at all, as some callers pass
+    hf.prepare_model_for_calibration(SimpleNamespace(device=torch.device("cpu")))
 
 
 def _weight_search(method, quantizer_name, monkeypatch, experts=None):

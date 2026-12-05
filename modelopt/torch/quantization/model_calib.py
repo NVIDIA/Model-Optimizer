@@ -462,6 +462,30 @@ def _every_rank_calibrating() -> Generator[None, None, None]:
         _EVERY_RANK_CALIBRATES = every_rank_calibrates
 
 
+# How many calibrations are running: _calibrating counts each until it returns or raises.
+_RUNNING_CALIBRATIONS = 0
+
+
+@contextmanager
+def _calibrating() -> Generator[None, None, None]:
+    """Mark a calibration as running for the block, which ends with it even when it raises.
+
+    A forward that only calibration should trigger, such as the MTP head that a model's forward skips, checks
+    :func:`_calibration_running` instead of quantizer state that a failed calibration may leave set.
+    """
+    global _RUNNING_CALIBRATIONS
+    _RUNNING_CALIBRATIONS += 1
+    try:
+        yield
+    finally:
+        _RUNNING_CALIBRATIONS -= 1
+
+
+def _calibration_running() -> bool:
+    """Whether a calibration (:func:`_calibrating`) is running."""
+    return _RUNNING_CALIBRATIONS > 0
+
+
 @torch.no_grad()
 def max_calibrate(
     model: nn.Module,
