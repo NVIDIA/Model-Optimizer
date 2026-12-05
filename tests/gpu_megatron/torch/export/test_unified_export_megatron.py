@@ -362,6 +362,7 @@ def test_megatron_ggml_export_rejects_tensor_parallelism(qformat):
     )
     exporter = object.__new__(GPTModelExporter)
     exporter.model = torch.nn.Sequential(linear)
+    exporter.rules = {}
 
     with (
         patch.object(exporter, "_is_sidecar_writer_rank", return_value=False),
@@ -755,6 +756,7 @@ def test_megatron_ggml_export_rejects_pipeline_parallelism(qformat):
     )
     exporter = object.__new__(GPTModelExporter)
     exporter.model = torch.nn.Sequential(linear)
+    exporter.rules = {}
 
     with (
         patch.object(exporter, "_is_sidecar_writer_rank", return_value=False),
@@ -2154,12 +2156,19 @@ def test_grouped_mlp_slicing_scalar_scale_is_shared_by_both_shards():
         torch.testing.assert_close(exporter._state_dict[f"experts.0.{proj}.weight_scale"], scale)
 
 
-def test_grouped_mlp_slicing_records_unquantized_experts_as_excluded():
+@pytest.mark.parametrize("preserve_dtype", [False, True])
+def test_grouped_mlp_slicing_records_unquantized_experts_as_excluded(preserve_dtype):
     """exclude_modules is an explicit list: unquantized experts must be named in it, or a
     mixed-precision checkpoint leaves the runtime no signal for them.
     """
     exporter = _make_exporter_for_grouped_mlp()  # stub yields qformat None
+    exporter.rules = {"preserve_parameter_dtype": preserve_dtype}
+    exporter._get_quantization_format = lambda module: None
+    exporter._get_quantized_state = GPTModelExporter._get_quantized_state.__get__(exporter)
     module = _FakeTEGroupedMLP(num_gemms=2, local_expert_indices=[0, 1])
+    for name, weight in module._weights.items():
+        module._weights[name] = weight.float() + 0.000123
+        setattr(module, name, module._weights[name])
 
     exporter._grouped_mlp_slicing(
         module, "experts.{}", gate_proj_name="gate_proj", up_proj_name="up_proj"
@@ -2171,6 +2180,14 @@ def test_grouped_mlp_slicing_records_unquantized_experts_as_excluded():
         "experts.1.gate_proj",
         "experts.1.up_proj",
     }
+    for expert in range(2):
+        weight = module._weights[f"weight{expert}"]
+        if not preserve_dtype:
+            weight = weight.to(exporter.dtype)
+        for projection, reference in zip(("gate_proj", "up_proj"), weight.chunk(2)):
+            actual = exporter._state_dict[f"experts.{expert}.{projection}.weight"]
+            assert actual.dtype == reference.dtype
+            torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
 
 def test_grouped_mlp_slicing_collects_all_missing_expert_weights():
