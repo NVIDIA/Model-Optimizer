@@ -37,6 +37,8 @@ from modelopt.torch.quantization.nn import TensorQuantizer
 
 
 def _constructor_fixture(monkeypatch, architecture):
+    pytest.importorskip("transformers")
+
     class FakeGPT(torch.nn.Module):
         pass
 
@@ -70,13 +72,22 @@ def _constructor_fixture(monkeypatch, architecture):
 
 
 @pytest.mark.parametrize("architecture", ["LlamaForCausalLM", "DeepseekV3ForCausalLM"])
-def test_constructor_excludes_mtp_for_existing_architectures(monkeypatch, architecture):
+@pytest.mark.parametrize("depth", [3, 4])
+def test_constructor_excludes_mtp_for_existing_architectures(monkeypatch, architecture, depth):
     model, config = _constructor_fixture(monkeypatch, architecture)
+    config.num_hidden_layers = 4
+    config.layer_types = ["attention"] * 4 + ["nextn_predict"]
+    model.config.num_layers = depth
+    if depth != 4:
+        with pytest.raises(ValueError, match="layer_types"):
+            GPTModelExporter(model, "unused-source", export_mtp=False)
+        return
     exporter = GPTModelExporter(model, "unused-source", export_mtp=False)
     assert exporter._get_mtp_state_dict() == {}
     assert config.num_nextn_predict_layers == 0
     assert config.num_hidden_layers == model.config.num_layers
     assert config.hidden_size == model.config.hidden_size
+    assert len(config.layer_types) == depth
     assert config.rms_norm_eps == 1e-6
 
 
@@ -139,6 +150,31 @@ def test_custom_mapping_exports_precise_weights_and_checks_its_source_inventory(
         exporter._verify_exported_keys(output, source)
 
 
+@pytest.mark.parametrize("missing_backbone", [False, True])
+def test_main_model_self_check_excludes_separate_mtp_namespace(
+    monkeypatch, tmp_path, missing_backbone
+):
+    model, _ = _constructor_fixture(monkeypatch, "NemotronHForCausalLM")
+    exporter = GPTModelExporter(model, "unused-source", export_mtp=False)
+    source, output = tmp_path / "source", tmp_path / "output"
+    source.mkdir()
+    output.mkdir()
+    backbone = "backbone.layers.0.mixer.in_proj.weight"
+    save_file(
+        {backbone: torch.ones(1), "mtp.layers.0.enorm.weight": torch.ones(1)},
+        source / "model.safetensors",
+    )
+    save_file(
+        {"backbone.layers.0.other.weight" if missing_backbone else backbone: torch.ones(1)},
+        output / "model.safetensors",
+    )
+    if missing_backbone:
+        with pytest.raises(RuntimeError, match="in_proj"):
+            exporter._verify_exported_keys(output, source)
+    else:
+        exporter._verify_exported_keys(output, source)
+
+
 def _staged_exporter(monkeypatch, source):
     model, config = _constructor_fixture(monkeypatch, "LlamaForCausalLM")
     model.config.num_layers = 1
@@ -195,6 +231,7 @@ def test_required_inventory_is_validated_before_publication(
     assert not list(tmp_path.glob(".export.*"))
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX directory modes and umask")
 @pytest.mark.parametrize(("existing_mode", "umask"), [(0o755, 0o077), (None, 0o027)])
 def test_published_directory_preserves_existing_mode_or_honors_umask(
     monkeypatch, tmp_path, existing_mode, umask
@@ -253,6 +290,8 @@ def test_destination_claim_rejects_a_second_export_before_it_writes(monkeypatch,
 def test_weight_only_fake_export_writes_current_iq_values_without_packed_metadata_or_mtp(
     monkeypatch, tmp_path
 ):
+    pytest.importorskip("transformers")
+
     class FakeGPT(torch.nn.Module):
         pass
 
@@ -369,6 +408,10 @@ def test_weight_only_fake_export_writes_current_iq_values_without_packed_metadat
         "mtp.0.norm.weight": torch.ones(2, dtype=torch.bfloat16),
     }
     save_file(source_tensors, source / "model.safetensors")
+    save_file(
+        {key: torch.zeros_like(value) for key, value in source_tensors.items()},
+        destination / "model.safetensors",
+    )
     script = _load_example_module("export_quantized_megatron_to_hf.py", "megatron_bridge")
     script.export_weight_only_fakequant(
         [model],
@@ -385,6 +428,13 @@ def test_weight_only_fake_export_writes_current_iq_values_without_packed_metadat
     config = json.loads((destination / "config.json").read_text())
     assert config["num_nextn_predict_layers"] == 0
     assert "quantization_config" not in config
+    assert not (destination / "model.safetensors").exists()
+    torch.testing.assert_close(
+        uem.get_safetensor(destination, "model.layers.0.mlp.down_proj.weight"),
+        expected,
+        rtol=0,
+        atol=0,
+    )
     for filename in ("hf_quant_config.json", "quantizer_state.pth", "quant_recipe.yaml"):
         assert not (destination / filename).exists()
     index = json.loads((destination / "model.safetensors.index.json").read_text())
