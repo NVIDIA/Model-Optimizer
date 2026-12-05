@@ -240,6 +240,11 @@ def _validate_search_inputs(
     seen_names = set()
     for index, (raw_config, name) in enumerate(quantization_formats):
         config = QuantizeConfig(**raw_config)
+        if config.moe_router_weight_after_fc2:
+            raise ValueError(
+                "moe_router_weight_after_fc2=True is not supported by KV-cache auto_quantize. "
+                "Use quantize() on a fresh model instead."
+            )
         _validate_kv_only_config(config)
         if name is None:
             k_bits, v_bits = _candidate_kv_bits(config)
@@ -445,7 +450,10 @@ def _search_signature(
         "candidates": [
             {
                 "name": name,
-                "config": config.model_dump(mode="json", exclude_none=True),
+                # Keep disabled placement identical to pre-option checkpoint identities.
+                "config": config.model_dump(
+                    mode="json", exclude_none=True, exclude={"moe_router_weight_after_fc2"}
+                ),
             }
             for name, config in candidates
         ],

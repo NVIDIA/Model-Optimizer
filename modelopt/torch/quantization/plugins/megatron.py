@@ -84,6 +84,7 @@ from ..nn.modules.quant_linear import RealQuantLinear
 from ..qtensor import QTensorWrapper
 from ..utils import sync_moe_expert_amax
 from ..utils.layerwise_calib import LayerActivationCollector
+from ..utils.moe_router import _PostFC2RouterWeightingMixin
 from .custom import CUSTOM_MODEL_PLUGINS, _ParallelLinear
 from .gated_delta_net import GatedDeltaNetStateQuantMixin
 from .transformer_engine import _QuantTEGroupedLinear, _QuantTELayerNormLinear, _QuantTELinear
@@ -1374,7 +1375,7 @@ class _RealQuantMegatronRowParallelLinear(
 
 
 @QuantModuleRegistry.register({megatron_moe.SequentialMLP: "megatron_moe_SequentialMLP"})
-class _MegatronSequentialMLP(DynamicModule):
+class _MegatronSequentialMLP(_PostFC2RouterWeightingMixin, DynamicModule):
     def _setup(self):
         if (
             self.config.expert_model_parallel_size > 1
@@ -1728,7 +1729,7 @@ class _MegatronTEGroupedRowParallelLinear(
 
 
 @QuantModuleRegistry.register({megatron_moe.TEGroupedMLP: "megatron_moe_TEGroupedMLP"})
-class _MegatronTEGroupedMLP(_MegatronMLP):
+class _MegatronTEGroupedMLP(_PostFC2RouterWeightingMixin, _MegatronMLP):
     def _setup(self):
         if not hasattr(self, "parallel_state") or self.parallel_state is None:
             self.parallel_state = ParallelState(

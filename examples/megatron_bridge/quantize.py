@@ -132,6 +132,11 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--hf_model_name_or_path", type=str, required=True)
     parser.add_argument("--trust_remote_code", action="store_true")
     parser.add_argument(
+        "--moe_router_weight_after_fc2",
+        action="store_true",
+        help="Calibrate unweighted expert FC2 inputs for vLLM; saved and restored for QAD.",
+    )
+    parser.add_argument(
         "--no_moe_grouped_gemm",
         action="store_true",
         help=(
@@ -309,7 +314,10 @@ def get_quant_config(args: argparse.Namespace) -> dict:
             raise TypeError(
                 f"Expected a PTQ recipe but got {type(recipe).__name__} from {args.recipe}"
             )
-        return recipe.quantize.model_dump()
+        config = recipe.quantize.model_dump()
+        if args.moe_router_weight_after_fc2:
+            config["moe_router_weight_after_fc2"] = True
+        return config
 
     if args.quant_cfg in QUANT_CFG_CHOICES:
         mtq_config = QUANT_CFG_CHOICES[args.quant_cfg]
@@ -334,6 +342,8 @@ def get_quant_config(args: argparse.Namespace) -> dict:
         kv_cache_quant_cfg = KV_QUANT_CFG_CHOICES[args.kv_cache_quant]["quant_cfg"]
         mtq_config = mtq.utils.update_quant_cfg_with_kv_cache_quant(mtq_config, kv_cache_quant_cfg)
 
+    if args.moe_router_weight_after_fc2:
+        mtq_config["moe_router_weight_after_fc2"] = True
     return mtq_config
 
 

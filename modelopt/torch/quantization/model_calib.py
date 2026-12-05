@@ -2553,6 +2553,10 @@ def layerwise_calibrate(
         save_every=save_every,
         calib_mutates_weights=calib_mutates_weights,
         save_layer_state=exporter is None,
+        moe_router_weight_after_fc2=any(
+            getattr(module, "_modelopt_router_weight_after_fc2", False)
+            for module in model.modules()
+        ),
     )
     start_layer = ckpt.start_layer if ckpt else 0
 

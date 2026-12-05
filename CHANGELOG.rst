@@ -52,6 +52,8 @@ Changelog
 - Minitron pruning supports Qwen3.5-VL's hybrid language model (Megatron-Bridge 0.8+), dropping whole decoder layers when pruning depth.
 - Megatron-Bridge's quantized export (``AutoBridge.save_hf_pretrained_modelopt``, which ``examples/megatron_bridge/export_quantized_megatron_to_hf.py`` uses) now writes INT8 weight-only (``INT8_WEIGHT_ONLY_CFG``) checkpoints, with the same weights, scales and ``W8A16`` quantization config as the Hugging Face PTQ export.
 
+- Add opt-in ``moe_router_weight_after_fc2`` for Megatron PTQ and QAD checkpoints to calibrate unweighted expert FC2 activations for serving paths that apply router probabilities after FC2.
+
 *Misc*
 
 - Add `Evaluating Models Efficiently During Optimization Experiments

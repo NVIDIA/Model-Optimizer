@@ -143,6 +143,28 @@ torchrun --nproc_per_node 2 export_quantized_megatron_to_hf.py \
 
 To see the full usage for advanced configurations, run `torchrun --nproc_per_node 1 quantize.py --help` (or `export_quantized_megatron_to_hf.py --help`).
 
+### Match MoE FC2 calibration to vLLM
+
+Pass `--moe_router_weight_after_fc2` to `quantize.py` (default: off), or set:
+
+```yaml
+quantize:
+  moe_router_weight_after_fc2: true
+```
+
+FC2 calibrates and quantizes `a` instead of `p*a`, then router probability `p`
+weights its output, including bias. Keep ModelOpt state so QAD restores the
+student's setting. Exact vLLM rounding may differ.
+
+Supports SequentialMLP and TEGroupedMLP without the TE operation fuser.
+Incompatible with `moe_apply_probs_on_input` and zero-copy expert buffers.
+Unavailable in AutoQuantize.
+
+Changing placement requires fresh PTQ on an unquantized model and a fresh layerwise
+directory; export cannot fix old scales. For code rollback, use an older checkpoint
+and discard newer layerwise directories. New quantization checkpoints require
+option-aware code, even with the option off.
+
 ### Vision-Language Models (VLMs)
 
 For a vision-language model (e.g. Qwen3.5-VL, Gemma3-VL), `quantize.py` automatically quantizes only the **language model** and leaves the vision tower and vision-language projector in full precision, then saves the full VLM back as a Megatron checkpoint. The calibration modality is inferred from `--calib_dataset_name`:

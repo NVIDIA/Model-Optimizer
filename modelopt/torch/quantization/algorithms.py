@@ -656,6 +656,11 @@ class QuantRecipe(CustomHPType):
             assert name is not None, "name must be provided for custom quantization formats"
 
         self.config = mtq_config.QuantizeConfig(**quant_cfg)  # type: ignore [arg-type]
+        if self.config.moe_router_weight_after_fc2:
+            raise ValueError(
+                "moe_router_weight_after_fc2=True is not supported by auto_quantize. "
+                "Use quantize() on a fresh model instead."
+            )
 
         # Disable KV Cache quantization
         # Currently KV Cache quantization is enabled for some quantization formats and disabled for others
@@ -667,12 +672,15 @@ class QuantRecipe(CustomHPType):
         self.compression = estimate_quant_compression(self.config)
 
         self._str_repr: str = f"{name}(effective-bits: {self.compression * 16})"
-        self._config_signature = self.config.model_dump_json()
+        self._config_signature = self.checkpoint_signature
 
     @property
     def checkpoint_signature(self) -> str:
         """Return the canonical identity used for ordering and checkpoint validation."""
-        return getattr(self, "_config_signature", self.config.model_dump_json())
+        if hasattr(self, "_config_signature"):
+            return self._config_signature
+        # The disabled option must not change identities saved before it existed.
+        return self.config.model_dump_json(exclude={"moe_router_weight_after_fc2"})
 
     @property
     def is_no_quant(self) -> bool:
