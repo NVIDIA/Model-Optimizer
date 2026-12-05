@@ -49,6 +49,7 @@ _REQUIRED_SECTION_PER_RECIPE_TYPE: dict[RecipeType, str] = {
     RecipeType.SPECULATIVE_DFLASH: "dflash",
     RecipeType.SPECULATIVE_MEDUSA: "medusa",
     RecipeType.SPECULATIVE_EXTERNAL: "external",
+    RecipeType.SPECULATIVE_SOLOSPEC: "solospec",
 }
 
 
@@ -113,8 +114,9 @@ def load_recipe(
 
     * A ``.yml`` / ``.yaml`` file with ``metadata`` and one of ``quantize`` (PTQ),
       ``eagle`` (EAGLE speculative decoding), ``dflash`` (DFlash speculative
-      decoding) or ``medusa`` (Medusa speculative decoding) sections. The suffix
-      may be omitted and will be probed automatically.
+      decoding), ``medusa`` (Medusa speculative decoding) or ``solospec`` (SoloSpec
+      speculative decoding) sections. The suffix may be omitted and will be probed
+      automatically.
 
       .. _recipe-alias:
 

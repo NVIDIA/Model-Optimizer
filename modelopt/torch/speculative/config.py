@@ -33,6 +33,7 @@ __all__ = [
     "ExternalDraftConfig",
     "MTPConfig",
     "MedusaConfig",
+    "SoloSpecConfig",
     "eagle3_default_config",
     "eagle_mtp_default_config",
     "kimik2_eagle_default_config",
@@ -805,5 +806,159 @@ class EagleConfig(ModeloptBaseConfig):
                 f"eagle_export_rope_scaling is set but eagle_architecture_config has "
                 f"rope_type='{rope_type}'. Export rope overwrite is only valid when the "
                 f"training rope_type is 'default' (no scaling)."
+            )
+        return self
+
+
+class SoloSpecConfig(ModeloptBaseConfig):
+    """SoloSpec config: self-speculation whose drafter is the base model plus a LoRA adapter."""
+
+    solospec_lora_rank: int = ModeloptField(
+        default=512, ge=1, description="Rank of the drafter LoRA."
+    )
+    solospec_lora_alpha: float = ModeloptField(
+        default=1024.0,
+        gt=0.0,
+        description="LoRA alpha; the adapter output is scaled by alpha / rank.",
+    )
+    solospec_init_adapter: str | None = ModeloptField(
+        default=None,
+        description="PEFT adapter directory to start from. Its rank and alpha replace the two "
+        "fields above, with a warning when they differ.",
+    )
+    solospec_block_len: int = ModeloptField(
+        default=32,
+        ge=2,
+        description="Draft rows per training window (pending token + masked rows). One row would take "
+        "a recurrent mixer's single-token path, which writes the cached state in place.",
+    )
+    solospec_passes: int = ModeloptField(
+        default=3,
+        ge=1,
+        description="Consecutive draft blocks per window, chained by the verify carry.",
+    )
+    solospec_windows_per_seq: int = ModeloptField(
+        default=8, ge=1, description="Pass-0 windows drawn from each training sequence (at most)."
+    )
+    solospec_mask_token_id: int | None = ModeloptField(
+        default=None,
+        description="Token id of the MASK rows (18 for Nemotron-3.5), which the drafter never "
+        "proposes; no completion token a record trains on may be it, a prompt token may. "
+        "Unset, main.py takes tokenizer.mask_token_id.",
+    )
+    solospec_carry_topk: int = ModeloptField(
+        default=8, ge=1, description="Verifier top-k kept in the soft-carry rows."
+    )
+    solospec_tv_weight: float = ModeloptField(
+        default=2.7, ge=0.0, description="Weight of the total-variation distance to the verifier."
+    )
+    solospec_ce_weight: float = ModeloptField(
+        default=0.3, ge=0.0, description="Weight of the cross entropy on the corpus token."
+    )
+    solospec_temperature: float = ModeloptField(
+        default=1.0,
+        gt=0.0,
+        description="Temperature of the drafter's and verifier's distributions in TV (and so EL) "
+        "and of the verifier's top-k probabilities in the carry; CE is not tempered.",
+    )
+    solospec_out_k: int | None = ModeloptField(
+        default=8,
+        ge=1,
+        description="TV and CE are taken on the union of the drafter's and the verifier's top-k "
+        "tokens, as the authors' offline trainer does; None takes them on the full vocabulary, as "
+        "their online trainer does.",
+    )
+    solospec_loss_rows: Literal["online", "all"] = ModeloptField(
+        default="online",
+        description="Supervised rows: the accepted rows plus the first rejected one (online), or "
+        "every drafted row (all).",
+    )
+    solospec_objective: Literal["tv", "el"] = ModeloptField(
+        default="tv",
+        description="Term weighted by solospec_tv_weight: the TV mean over the supervised rows (tv), "
+        "or the expected-length loss, one minus the mean over those rows of the chance that the "
+        "row and every row before it are accepted, with 1 - TV as each row's chance (el).",
+    )
+    solospec_tv_pos_decay: float = ModeloptField(
+        default=0.0,
+        ge=0.0,
+        description="Block row r weighs exp(-gamma * r) in a window's TV mean.",
+    )
+    solospec_ce_pos_decay: float = ModeloptField(
+        default=0.0,
+        ge=0.0,
+        description="Block row r weighs exp(-gamma * r) in a window's CE mean.",
+    )
+    solospec_pool_windows: bool = ModeloptField(
+        default=False,
+        description="Pool a pass's TV and CE means over the rows of all the forward's windows, so "
+        "that a window weighs by its supervised rows, as the authors' online trainer pools the "
+        "blocks of one forward; the EL term stays a mean per window. The pool then spans the "
+        "windows of training.per_device_train_batch_size sequences, which a resumed run must "
+        "keep. Off, each window's means count once.",
+    )
+    solospec_anchor_weight: float = ModeloptField(
+        default=0.0,
+        ge=0.0,
+        description="Weight of the anchor terms on row 0, which holds the pending token: its TV to "
+        "the verifier's distribution over that token plus its CE on it, per (window, pass). The "
+        "authors' online trainer weighs both 0.1.",
+    )
+    solospec_min_remaining: int = ModeloptField(
+        default=2,
+        ge=2,
+        description="Rows a window needs left in the sequence, from 2 (its pending token and a "
+        "target) to solospec_block_len.",
+    )
+    solospec_serving_dt_limit: bool | None = ModeloptField(
+        default=None,
+        description="NemotronH only: drop transformers' Mamba dt >= time_step_min clamp, as "
+        "vLLM/SGLang serve the verifier (unset means True). Set False to keep the clamp.",
+    )
+
+    solospec_draft_moe_topk: int | None = ModeloptField(
+        default=None,
+        ge=1,
+        description="Experts each token routes to in the draft pass, at most the model's own "
+        "number; None routes as the model does. The verifier always routes as the model does.",
+    )
+    solospec_draft_moe_shared_topk: int | None = ModeloptField(
+        default=None,
+        ge=1,
+        description="Experts that all rows of a draft block share, those with the highest router "
+        "probabilities pooled over the block's rows; None routes every row on its own.",
+    )
+    solospec_draft_weight_quant: Literal["nvfp4"] | None = ModeloptField(
+        default=None,
+        description="Fake-quantize the decoder's linear weights and the output head for the draft "
+        "pass, as a drafter served from quantized copies reads them (nvfp4: blocks of 16 with FP8 "
+        "scales); the verifier keeps the checkpoint's weights. Only nn.Linear layers are "
+        "fake-quantized, and their input widths must be multiples of 16. Fused MoE experts, which "
+        "transformers holds as 3-D parameters, are read as loaded, so an NVFP4 drafter needs a "
+        "base whose experts already hold their NVFP4 values.",
+    )
+
+    @model_validator(mode="after")
+    def _check_loss_and_routing(self) -> "SoloSpecConfig":
+        # EL already weighs a row by the chance that the rows before it are accepted.
+        if self.solospec_objective == "el" and self.solospec_tv_pos_decay:
+            raise ValueError(
+                "solospec_objective 'el' has no TV mean to decay: set solospec_tv_pos_decay to 0."
+            )
+        if self.solospec_draft_moe_topk and self.solospec_draft_moe_shared_topk:
+            raise ValueError(
+                "Set solospec_draft_moe_topk or solospec_draft_moe_shared_topk, not both."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_window_rows(self) -> "SoloSpecConfig":
+        # The data module ends a sequence passes x block_len rows after its last anchor: a larger
+        # requirement would stop that window early, or refuse it.
+        if self.solospec_min_remaining > self.solospec_block_len:
+            raise ValueError(
+                f"solospec_min_remaining {self.solospec_min_remaining} exceeds solospec_block_len "
+                f"{self.solospec_block_len}, the rows a window drafts: set it to at most "
+                f"{self.solospec_block_len}."
             )
         return self

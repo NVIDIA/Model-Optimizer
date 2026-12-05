@@ -1,0 +1,472 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""SoloSpec draft mode on transformers' stock decoder forward.
+
+The drafter is the base model with its LoRA enabled. It never re-encodes the prefix: block rows read
+the verifier's (LoRA-off) committed context. Attention rows see the verifier K/V of the prefix plus
+the block's own rows; recurrent rows run a causal chain from the verifier state at the window anchor
+and write nothing back; MoE and MLP layers keep no state.
+
+The stock forward does all of this when given a read-only cache over that context and a
+per-layer-type mask dict, as transformers supports from 5.18 on. That relies on transformers
+internals, to re-check before raising the version cap: the fields of DynamicLayer and
+LinearAttentionLayer, the decoder reading its masks from a dict by layer type, recurrent mixers
+scanning a block of rows from a cached state, and config._attn_implementation.
+"""
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+from functools import partial
+
+import torch
+import torch.nn.functional as F
+import transformers
+from packaging.version import Version
+from torch import nn
+from transformers.cache_utils import Cache, DynamicCache, DynamicLayer, LinearAttentionLayer
+
+from modelopt.torch.quantization.qtensor.nvfp4_tensor import NVFP4QTensor
+
+__all__ = [
+    "CleanContext",
+    "DraftWeights",
+    "MixerInputRecorder",
+    "check_draftable",
+    "clean_pass",
+    "draft_attention_mask",
+    "draft_forward",
+    "draft_valid_rows",
+    "drafting_rows",
+    "nvfp4_fake_quant",
+    "recurrent_mixers",
+]
+
+MIN_TRANSFORMERS_VERSION = "5.18"
+# The layer types draft mode runs: attention layers read the prefix K/V, recurrent layers start
+# from the anchor state, and MoE and MLP layers keep no state.
+_LAYER_TYPES = frozenset({"full_attention", "linear_attention", "moe", "mlp"})
+
+
+def _check_transformers():
+    if Version(transformers.__version__) < Version(MIN_TRANSFORMERS_VERSION):
+        raise RuntimeError(
+            f"SoloSpec needs transformers>={MIN_TRANSFORMERS_VERSION}, found "
+            f"{transformers.__version__}: older recurrent mixers cannot draft a block of rows from "
+            "a cached state, and every model family shares one floor."
+        )
+
+
+def _layer_ids(config, layer_type: str) -> list[int]:
+    """Indices of the layers of ``layer_type`` in the text config ``config``."""
+    return [i for i, t in enumerate(config.layer_types) if t == layer_type]
+
+
+def check_draftable(config):
+    """Refuse a text ``config`` whose decoder draft mode cannot run."""
+    layer_types = set(config.layer_types)
+    if layer_types - _LAYER_TYPES:
+        raise NotImplementedError(
+            f"SoloSpec cannot draft through {sorted(layer_types - _LAYER_TYPES)} layers, only "
+            f"through {sorted(_LAYER_TYPES)}."
+        )
+
+
+def _check_runtime(model):
+    """Refuse a model that no longer computes like the served verifier."""
+    if model.use_kernels:
+        raise ValueError(
+            "SoloSpec drives transformers' own modules, which hub kernels replace: load the model "
+            "without use_kernels."
+        )
+
+
+@dataclass
+class CleanContext:
+    """Verifier context of the windows of a batch of sequences.
+
+    Window ``w`` drafts the rows at positions ``[anchors[w], anchors[w] + block_len)`` of sequence
+    ``sequence[w]``; its committed prefix is ``[0, anchors[w])`` of that sequence.
+    """
+
+    anchors: torch.Tensor  # [W] int64
+    hidden: torch.Tensor  # [B, S, hidden] final (post-norm) hidden states
+    keys: dict[int, torch.Tensor]  # attention layer -> [B, kv_heads, S, head_dim]
+    values: dict[int, torch.Tensor]  # attention layer -> [B, kv_heads, S, head_dim]
+    conv: dict[int, torch.Tensor]  # recurrent layer -> [W, conv_dim, conv_kernel] conv window
+    recurrent: dict[int, torch.Tensor]  # recurrent layer -> [W, ...] recurrent state
+    sequence: torch.Tensor  # [W] int64, the batch row of each window
+
+
+@torch.no_grad()
+def clean_pass(
+    model,
+    input_ids: torch.Tensor,
+    anchors: torch.Tensor,
+    recurrent_mixer=None,
+    sequence: torch.Tensor | None = None,
+    lengths: torch.Tensor | None = None,
+) -> CleanContext:
+    """Run the verifier over ``input_ids`` [B, S] and capture the context of each anchor.
+
+    Anchor ``w`` lies in batch row ``sequence[w]`` (row 0 if ``sequence`` is None), whose first
+    ``lengths[b]`` tokens are its sequence (all S if ``lengths`` is None). The rows are right-padded,
+    which no position of a sequence reads, and the anchors of a sequence are strictly increasing.
+
+    ``recurrent_mixer`` is the family's :class:`RecurrentMixer`, if it has recurrent layers. With its
+    ``anchor_states``, one forward records the mixer inputs, from which the states after the rows
+    before each anchor follow. Otherwise the batch is fed in segments that end at the anchors, so
+    after each segment the stock cache holds the states of the windows anchored there. Attention K/V
+    accumulate across segments. The caller must disable LoRA: this pass is the verifier.
+    """
+    _check_runtime(model)
+    batch, width = input_ids.shape
+    device = input_ids.device
+    if sequence is None:
+        sequence = torch.zeros(len(anchors), dtype=torch.long, device=device)
+    if lengths is None:
+        lengths = torch.full((batch,), width, dtype=torch.long, device=device)
+    anchor_list, sequence_list, length_list = anchors.tolist(), sequence.tolist(), lengths.tolist()
+    for b in range(batch):
+        own = [a for a, q in zip(anchor_list, sequence_list) if q == b]
+        if not own or own != sorted(set(own)) or not all(0 < a <= length_list[b] for a in own):
+            raise ValueError(
+                f"the anchors of sequence {b} must be non-empty, strictly increasing and in "
+                f"[1, {length_list[b]}]."
+            )
+    if sequence_list != sorted(sequence_list):
+        raise ValueError("windows must come grouped by sequence, in batch order.")
+
+    config = model.config.get_text_config(decoder=True)
+    recurrent_ids = _layer_ids(config, "linear_attention")
+    attention_ids = _layer_ids(config, "full_attention")
+    decoder = model.get_decoder()
+    cache = DynamicCache(config=config)
+    conv: dict[int, list[torch.Tensor]] = {i: [] for i in recurrent_ids}
+    recurrent: dict[int, list[torch.Tensor]] = {i: [] for i in recurrent_ids}
+    taken: list[int] = []  # windows in the order their states were taken
+    hidden = []
+    start = 0
+    anchor_states = getattr(recurrent_mixer, "anchor_states", None) if recurrent_ids else None
+    # Without recurrent states to read at the anchors, or with their closed form, one forward serves.
+    ends = sorted(set(anchor_list)) if recurrent_ids and anchor_states is None else []
+    mixers = recurrent_mixers(model, recurrent_mixer.attr) if anchor_states is not None else {}
+    with MixerInputRecorder(mixers) as recorder:
+        for k, end in enumerate([*ends, width]):
+            if end > start:
+                out = decoder(
+                    input_ids=input_ids[:, start:end],
+                    past_key_values=cache,
+                    position_ids=torch.arange(start, end, device=device)[None].expand(batch, -1),
+                    use_cache=True,
+                )
+                hidden.append(out.last_hidden_state)
+                start = end
+            if k < len(ends):
+                here = [w for w, a in enumerate(anchor_list) if a == end]
+                rows = torch.tensor([sequence_list[w] for w in here], device=device)
+                for i in recurrent_ids:
+                    conv[i].append(cache.layers[i].conv_states[0][rows])
+                    recurrent[i].append(cache.layers[i].recurrent_states[0][rows])
+                taken += here
+
+    if anchor_states is not None:
+        conv_at, recurrent_at = anchor_states(mixers, recorder.inputs, anchors, sequence)
+    else:
+        order = torch.tensor(taken, device=device).argsort()
+        conv_at = {i: torch.cat(v)[order] for i, v in conv.items()}
+        recurrent_at = {i: torch.cat(v)[order] for i, v in recurrent.items()}
+    return CleanContext(
+        anchors=anchors.to(device=device, dtype=torch.long),
+        hidden=torch.cat(hidden, dim=1),
+        keys={i: cache.layers[i].keys for i in attention_ids},
+        values={i: cache.layers[i].values for i in attention_ids},
+        conv=conv_at,
+        recurrent=recurrent_at,
+        sequence=sequence,
+    )
+
+
+class _PrefixLayer(DynamicLayer):
+    """Attention cache view: the verifier K/V of the prefix, never extended."""
+
+    def __init__(self, keys: torch.Tensor, values: torch.Tensor):
+        super().__init__()
+        self.keys, self.values = keys, values
+        self.dtype, self.device = keys.dtype, keys.device
+        self.is_initialized = True
+
+    def update(self, key_states, value_states, *args, **kwargs):
+        return (
+            torch.cat([self.keys, key_states], dim=-2),
+            torch.cat([self.values, value_states], dim=-2),
+        )
+
+
+class _AnchorStateLayer(LinearAttentionLayer):
+    """Recurrent cache view: the verifier state at each window's anchor, never written.
+
+    Writing in place would also bump the version of the initial state that the scan kernel saves
+    for backward.
+    """
+
+    def __init__(self, conv: torch.Tensor, recurrent: torch.Tensor):
+        super().__init__()
+        self.conv_states[0], self.recurrent_states[0] = conv, recurrent
+        self.conv_kernel_size[0] = conv.shape[-1]
+        self.is_conv_states_initialized[0] = self.is_recurrent_states_initialized[0] = True
+        self.has_previous_state[0] = True
+        self.dtype, self.device = conv.dtype, conv.device
+
+    def update_conv_state(self, conv_states, state_idx=0, **kwargs):
+        return torch.cat([self.conv_states[state_idx], conv_states], dim=-1)
+
+    def update_recurrent_state(self, recurrent_states, state_idx=0, **kwargs):
+        return recurrent_states
+
+
+class _SoloSpecDraftCache(Cache):
+    """Read-only cache that makes the stock decoder forward run in draft mode.
+
+    The batch dimension of the draft forward indexes the windows of ``ctx``, which read the prefix
+    K/V of their own sequences.
+    """
+
+    def __init__(self, config, ctx: CleanContext):
+        """Build the per-layer views of ``ctx`` for the layers of the text config ``config``."""
+        num_windows = len(ctx.anchors)
+        layers = []
+        for i in range(len(config.layer_types)):
+            if i in ctx.keys:
+                keys, values = ctx.keys[i], ctx.values[i]
+                if keys.shape[0] == 1:  # windows of one sequence share its K/V without a copy
+                    keys = keys.expand(num_windows, -1, -1, -1)
+                    values = values.expand(num_windows, -1, -1, -1)
+                else:
+                    keys, values = keys[ctx.sequence], values[ctx.sequence]
+                layers.append(_PrefixLayer(keys, values))
+            elif i in ctx.conv:
+                layers.append(_AnchorStateLayer(ctx.conv[i], ctx.recurrent[i]))
+            elif config.layer_types[i] == "linear_attention":
+                # A fresh state would draft the layer as if the prefix were empty.
+                raise ValueError(f"The context holds no recurrent state of layer {i}.")
+            else:
+                # MoE/MLP layers keep no state; DynamicCache uses the same placeholder for them.
+                layers.append(LinearAttentionLayer())
+        super().__init__(layers=layers)
+
+
+def draft_attention_mask(
+    anchors: torch.Tensor,
+    ctx_len: int,
+    block_len: int,
+    causal: bool = False,
+    valid_rows: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Boolean ``[W, 1, block_len, ctx_len + block_len]`` mask, True where attention is allowed.
+
+    Row ``r`` of window ``w`` sees the prefix keys before ``anchors[w]`` and the block's own rows:
+    all of them (draft mode) or only rows ``<= r`` (``causal``, which reproduces the verifier).
+    Rows at or past ``valid_rows[w]`` lie beyond the end of the sequence: they are padding and are
+    never visible.
+    """
+    device = anchors.device
+    prefix = torch.arange(ctx_len, device=device)[None, :] < anchors[:, None]
+    block = torch.ones(block_len, block_len, dtype=torch.bool, device=device)
+    if causal:
+        block = block.tril()
+    block = block[None].expand(len(anchors), -1, -1)
+    if valid_rows is not None:
+        rows = torch.arange(block_len, device=device)
+        block = block & (rows[None, None, :] < valid_rows[:, None, None])
+    mask = torch.cat([prefix[:, None, :].expand(-1, block_len, -1), block], dim=-1)
+    return mask[:, None]
+
+
+# The valid rows of the draft forward in flight, for the hooks it runs.
+_VALID_ROWS: list = [None]
+
+
+def draft_valid_rows() -> torch.Tensor | None:
+    """Each window's block rows inside its sequence [W], in the draft forward in flight."""
+    return _VALID_ROWS[0]
+
+
+@contextmanager
+def drafting_rows(valid_rows: torch.Tensor):
+    """Make :func:`draft_valid_rows` return ``valid_rows`` until exit."""
+    saved, _VALID_ROWS[0] = _VALID_ROWS[0], valid_rows
+    try:
+        yield
+    finally:
+        _VALID_ROWS[0] = saved
+
+
+def draft_forward(
+    model,
+    ctx: CleanContext,
+    inputs_embeds: torch.Tensor,
+    causal: bool = False,
+    valid_rows: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Run block rows ``inputs_embeds`` [W, block_len, hidden] in draft mode.
+
+    Returns the final (post-norm) hidden states [W, block_len, hidden]. LoRA state is the caller's
+    choice; SoloSpec drafts with LoRA on.
+    """
+    config = model.config.get_text_config(decoder=True)
+    # Checked on every call: the attention implementation can change after convert.
+    attn_impl = config._attn_implementation
+    if attn_impl not in ("sdpa", "eager"):
+        raise ValueError(f"draft_forward needs an arbitrary attention mask; got {attn_impl!r}.")
+    anchors = ctx.anchors
+    num_windows, block_len, _ = inputs_embeds.shape
+    if num_windows != len(anchors):
+        raise ValueError(f"{num_windows} block rows for {len(anchors)} windows.")
+    ctx_len = next(iter(ctx.keys.values())).shape[-2]
+    mask = draft_attention_mask(anchors, ctx_len, block_len, causal=causal, valid_rows=valid_rows)
+    if attn_impl == "eager":
+        # The eager path adds the mask to the scores.
+        mask = torch.zeros(mask.shape, dtype=inputs_embeds.dtype, device=mask.device).masked_fill(
+            ~mask, torch.finfo(inputs_embeds.dtype).min
+        )
+    rows = valid_rows if valid_rows is not None else anchors.new_full((num_windows,), block_len)
+    with drafting_rows(rows):
+        out = model.get_decoder()(
+            inputs_embeds=inputs_embeds,
+            attention_mask={"full_attention": mask, "linear_attention": None},
+            past_key_values=_SoloSpecDraftCache(config, ctx),
+            position_ids=anchors[:, None] + torch.arange(block_len, device=anchors.device),
+            use_cache=True,
+        )
+    return out.last_hidden_state
+
+
+def recurrent_mixers(model, attr: str) -> dict[int, torch.nn.Module]:
+    """The mixers of the recurrent (``linear_attention``) layers, by layer index.
+
+    ``attr`` is the decoder-layer attribute that holds the mixer.
+    """
+    layers = model.get_decoder().layers
+    config = model.config.get_text_config(decoder=True)
+    return {i: getattr(layers[i], attr) for i in _layer_ids(config, "linear_attention")}
+
+
+class MixerInputRecorder:
+    """Record the (normed) input rows of the given mixers during the next forward.
+
+    Used as a context: exiting removes the hooks and, after a forward that did not raise, raises
+    unless every mixer recorded its rows: the states that follow from them would be missing.
+    """
+
+    def __init__(self, mixers: dict[int, torch.nn.Module]):
+        """Hook ``mixers``, by layer index."""
+        self.inputs: dict[int, torch.Tensor] = {}
+        self._layers = sorted(mixers)
+        self._handles = [m.register_forward_pre_hook(self._hook(i)) for i, m in mixers.items()]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        for handle in self._handles:
+            handle.remove()
+        missing = [i for i in self._layers if i not in self.inputs]
+        if exc_type is None and missing:
+            raise RuntimeError(
+                f"The forward recorded no input of the recurrent mixers of layers {missing}: their "
+                "states cannot advance."
+            )
+
+    def _hook(self, layer: int):
+        def hook(_module, args):
+            self.inputs[layer] = args[0].detach()
+
+        return hook
+
+
+_NVFP4_BLOCK = 16
+
+
+def nvfp4_fake_quant(weight: torch.Tensor) -> torch.Tensor:
+    """``weight`` [..., in] quantized to NVFP4 and back, in its own dtype.
+
+    NVFP4 holds E2M1 values in blocks of 16 inputs with FP8 scales under one FP32 scale, as
+    ModelOpt quantizes for export.
+    """
+    qtensor, scale, double_scale = NVFP4QTensor.quantize(weight, _NVFP4_BLOCK)
+    out = qtensor.dequantize(
+        dtype=torch.float32,
+        scale=scale,
+        double_scale=double_scale,
+        block_sizes={-1: _NVFP4_BLOCK},
+    )
+    return out.reshape(weight.shape).to(weight.dtype)
+
+
+class DraftWeights:
+    """Fake-quantized weights that the draft pass's linear layers read; the verifier reads its own.
+
+    Every ``nn.Linear`` of ``decoder`` and the output ``head`` gets the non-persistent buffer
+    ``solospec_draft_weight``, which its forward reads while :meth:`active`. Built before the LoRA
+    is added, so the adapter's own layers stay exact. Weights outside ``nn.Linear`` layers, such as
+    fused MoE experts, stay as loaded.
+    """
+
+    def __init__(self, decoder: nn.Module, head: nn.Linear):
+        """Give the linear layers of ``decoder`` and ``head`` their draft weights.
+
+        Raises, changing nothing, if :meth:`check` refuses them.
+        """
+        self.check(decoder, head)
+        self._active = False
+        for module in [*decoder.modules(), head]:
+            if isinstance(module, nn.Linear):
+                with torch.no_grad():
+                    draft = nvfp4_fake_quant(module.weight)
+                module.register_buffer("solospec_draft_weight", draft, persistent=False)
+                module.forward = partial(self._forward, module, module.forward)
+
+    @staticmethod
+    def check(decoder: nn.Module, head: nn.Linear):
+        """Refuse ``decoder`` and ``head`` if :meth:`__init__` cannot fake-quantize them.
+
+        It cannot fake-quantize a linear layer whose input width the block does not divide.
+        """
+        odd = {
+            name: module.in_features
+            for name, module in [*decoder.named_modules(), ("output head", head)]
+            if isinstance(module, nn.Linear) and module.in_features % _NVFP4_BLOCK
+        }
+        if odd:
+            raise NotImplementedError(
+                f"SoloSpec cannot fake-quantize the linear layers {odd} to NVFP4, as their input "
+                f"widths are not multiples of its {_NVFP4_BLOCK}-input blocks: unset "
+                "solospec_draft_weight_quant."
+            )
+
+    def _forward(self, module, forward, x):
+        if self._active:
+            return F.linear(x, module.solospec_draft_weight, module.bias)
+        return forward(x)
+
+    @contextmanager
+    def active(self):
+        """Switch every layer to its fake-quantized weight, and back on exit."""
+        self._active = True
+        try:
+            yield
+        finally:
+            self._active = False
