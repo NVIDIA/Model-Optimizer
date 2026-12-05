@@ -604,7 +604,7 @@ def restore_sharded_modelopt_state(
     if converted:
         with dist.fail_together("ModelOpt router weighting placement"):
             for mode, state in common_modelopt_state["modelopt_state_dict"]:
-                if mode == "quantize":
+                if mode in ("quantize", "auto_quantize"):
                     # Quantization is optional for this checkpointing plugin.
                     from modelopt.torch.quantization.utils.moe_router import (
                         _validate_router_weighting,

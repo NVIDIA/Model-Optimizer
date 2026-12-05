@@ -4253,11 +4253,14 @@ def _moe_fc2_parallel_setup(distributed_setup_size_1):
 
 
 @pytest.mark.parametrize("moe_grouped_gemm", [False, True])
-@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize(
+    ("checkpoint_mode", "enabled"),
+    [("quantize", False), ("quantize", True), ("auto_quantize", False)],
+)
 @pytest.mark.parametrize("activation_func", ["squared_relu", "swiglu"])
 @pytest.mark.usefixtures("_moe_fc2_parallel_setup")
 def test_moe_fc2_calibrates_unweighted_activation(
-    tmp_path, moe_grouped_gemm, enabled, activation_func
+    tmp_path, moe_grouped_gemm, checkpoint_mode, enabled, activation_func
 ):
     """Native sequential and TE grouped experts collect a and restore that choice for QAD."""
 
@@ -4306,7 +4309,10 @@ def test_moe_fc2_calibrates_unweighted_activation(
     }
     baseline, _ = experts(hidden, counts, probs)
     baseline = baseline.detach()
+    # Exercise the actual saved mode; AutoQuantize keeps the default pre-FC2 placement.
+    mto.apply_mode(model, [(checkpoint_mode, config)])
     mtq.quantize(model, config, lambda m: m(hidden, counts, probs))
+    assert mto.modelopt_state(model)["modelopt_state_dict"][0][0] == checkpoint_mode
     expected_amaxes = []
     for name, activation in unweighted.items():
         if enabled:
