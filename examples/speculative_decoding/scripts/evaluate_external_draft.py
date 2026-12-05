@@ -70,6 +70,8 @@ def expected_rounds(accept: np.ndarray, draft_length: int | None) -> float:
 
 
 def trace(args):
+    if args.temperature <= 0:
+        raise SystemExit("greedy decoding (temperature 0) is not supported; use temperature > 0")
     # Reuse SpecDec Bench's SPEED-Bench loader (prepare the data with its prepare_data.py).
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "specdec_bench"))
     from specdec_bench import datasets
@@ -81,8 +83,7 @@ def trace(args):
     template_args = json.loads(args.chat_template_args)
     prompts = []
     for r in requests:
-        messages = [{"role": "system", "content": r.system_prompt}] if r.system_prompt else []
-        messages.append({"role": "user", "content": r.turns[0]})
+        messages = [{"role": "user", "content": r.turns[0]}]  # first turn only
         text = tok.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True, **template_args
         )
@@ -140,11 +141,13 @@ def score(args):
     with open(args.trace) as f:
         meta = json.loads(f.readline())["meta"]
         records = [json.loads(line) for line in f]
+    temperature = meta["temperature"] if args.temperature is None else args.temperature
+    if min(temperature, meta["temperature"]) <= 0:
+        raise SystemExit("greedy decoding (temperature 0) is not supported; use temperature > 0")
     if AutoTokenizer.from_pretrained(args.draft).get_vocab() != (
         AutoTokenizer.from_pretrained(meta["target"]).get_vocab()
     ):
         raise SystemExit("draft and target vocabularies differ; swap the draft's vocabulary first")
-    temperature = args.temperature or meta["temperature"]
     model = AutoModelForCausalLM.from_pretrained(args.draft, dtype=torch.bfloat16)
     model = model.to(args.device).eval()
 
