@@ -285,6 +285,14 @@ class GPTModelExporter:
                 self._hf_text_config.num_hidden_layers = language_model.config.num_layers // 2
         if not export_mtp:
             exclude_mtp_from_hf_config(self._hf_config)
+            layer_types = getattr(self._hf_text_config, "layer_types", None)
+            if (
+                isinstance(layer_types, list)
+                and len(layer_types) != self._hf_text_config.num_hidden_layers
+            ):
+                raise ValueError(
+                    "HF layer_types must match the exported decoder depth after MTP exclusion."
+                )
         if self.rules.get("required_source_keys"):
             if os.path.isdir(str(pretrained_model_name_or_path)):
                 self._source_checkpoint_keys = _read_checkpoint_keys(pretrained_model_name_or_path)
@@ -429,11 +437,7 @@ class GPTModelExporter:
         """Claim a new destination and publish only the collectively validated checkpoint."""
 
         def writer_result(result):
-            results = [result]
-            if torch.distributed.is_initialized():
-                results = [None] * torch.distributed.get_world_size()
-                torch.distributed.all_gather_object(results, result)
-            return next(value for value in results if value is not None)
+            return next(value for value in allgather(result) if value is not None)
 
         directory = Path(save_directory).absolute()
         claim = directory.with_name(f".{directory.name}.modelopt-export")
@@ -474,6 +478,8 @@ class GPTModelExporter:
             if is_writer_rank:
                 try:
                     # Same-filesystem rename publishes config, shards and index together.
+                    if os.name == "nt" and directory.exists():
+                        directory.rmdir()  # Windows cannot replace even an empty directory.
                     os.rename(temporary_directory, directory)
                     result = ""
                 except Exception as error:
@@ -607,15 +613,6 @@ class GPTModelExporter:
                             "copied into the export. Get a local copy first with "
                             "modelopt.torch.export.ensure_local_checkpoint and pass that directory."
                         )
-                if quantization is None:
-                    # Floating weights must not inherit packed or Bridge fake-quant recipes.
-                    for filename in (
-                        "hf_quant_config.json",
-                        "quantizer_state.pth",
-                        "quant_recipe.yaml",
-                    ):
-                        (Path(save_directory) / filename).unlink(missing_ok=True)
-
             # The live MTP export runs EP collectives, so every last-stage main rank joins it; the
             # collective-free copy from the source checkpoint only runs on the writer.
             mtp_state_dict = self._get_mtp_state_dict(copy_from_pretrained=is_stage_layer_writer)
@@ -725,6 +722,16 @@ class GPTModelExporter:
         if is_writer_rank:
             try:
                 self._verify_exported_keys(save_directory, pretrained_model_name_or_path)
+                # A prior monolithic checkpoint takes precedence over the new sharded index.
+                (Path(save_directory) / "model.safetensors").unlink(missing_ok=True)
+                if quantization is None:
+                    # Floating weights must not inherit packed or Bridge fake-quant recipes.
+                    for filename in (
+                        "hf_quant_config.json",
+                        "quantizer_state.pth",
+                        "quant_recipe.yaml",
+                    ):
+                        (Path(save_directory) / filename).unlink(missing_ok=True)
             except Exception as e:
                 # Any escape would strand peers in the all_gather below, which is what this
                 # block exists to prevent.
@@ -811,7 +818,15 @@ class GPTModelExporter:
                     break
                 exported_modules.add(prefix)
         missing = set()
+        mtp_prefix = None
+        if not getattr(self, "_export_mtp", True) and not self.rules.get(
+            "mtp_in_decoder_layers", False
+        ):
+            mtp_rule = self.all_mcore_mappings.get("mtp.eh_proj")
+            mtp_prefix = mtp_rule.target_name_or_prefix.split("layers.")[0] if mtp_rule else "mtp."
         for key in source:
+            if mtp_prefix and key.startswith(mtp_prefix):
+                continue
             layer = re.search(r"\.layers\.(\d+)\.", key)
             if layer is None:
                 continue  # see the note above: decoder layers only
@@ -2237,7 +2252,10 @@ class GPTModelExporter:
                 state_weight = name_to_value.pop("weight", None)
                 seen_qformat, seen_block_size = qformat, block_size
 
-                if qformat in GGML_FORMATS:
+                if qformat in GGML_FORMATS or (
+                    qformat is QUANTIZATION_NONE
+                    and getattr(self, "rules", {}).get("preserve_parameter_dtype", False)
+                ):
                     weight = state_weight
                 else:
                     weight = state_dict[weight_key].to(self.dtype).cpu()

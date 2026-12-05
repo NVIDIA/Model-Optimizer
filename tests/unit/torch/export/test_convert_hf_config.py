@@ -16,7 +16,6 @@
 from types import SimpleNamespace
 
 import pytest
-from transformers import PretrainedConfig
 
 import modelopt.torch.export.quant_format as quant_format
 import modelopt.torch.quantization.ggml as ggml
@@ -29,8 +28,11 @@ from modelopt.torch.export.unified_export_hf import _revert_hf_quant_config_name
 from modelopt.torch.quantization.ggml import IQ_FORMAT_REGISTRY
 
 
-@pytest.mark.parametrize("config_type", [dict, SimpleNamespace, PretrainedConfig])
+@pytest.mark.parametrize("config_type", [dict, SimpleNamespace, "transformers"])
 def test_exclude_mtp_clears_existing_root_and_text_fields_only(config_type):
+    if config_type == "transformers":
+        # Transformers is optional in the torch-only installation.
+        config_type = pytest.importorskip("transformers").PretrainedConfig
     text = config_type(mtp_num_hidden_layers=2, mtp_num_layers=1, num_hidden_layers=4)
     config = config_type(num_nextn_predict_layers=3, text_config=text, num_hidden_layers=8)
     exclude_mtp_from_hf_config(config)
