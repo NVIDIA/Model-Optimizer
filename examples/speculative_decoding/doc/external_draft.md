@@ -217,6 +217,76 @@ script rejects it. The training output is the artifact.
 directories. Ship `config.json`, `generation_config.json`, the weights and the tokenizer
 files.
 
+## Evaluation: offline acceptance length
+
+[`scripts/evaluate_external_draft.py`](../scripts/evaluate_external_draft.py) measures the acceptance length (AL) of a
+standalone draft without serving it. This is how the acceptance lengths for the `Qwen/Qwen3.8-27B` standalone drafts
+were measured. It needs no serving backend for the draft, so it also works for tracking checkpoints during training.
+
+It only works for standalone drafts, which see nothing but the token ids. Drafts conditioned on the target's hidden
+states (EAGLE, MTP heads) cannot be scored this way, see [Standalone drafts only](#standalone-drafts-only). The
+draft must use the target's vocabulary, so a draft from another model family needs the vocabulary swap above first.
+
+### Usage
+
+The prompts come from SPEED-Bench, prepared with SpecDec Bench (see
+[`examples/specdec_bench`](../../specdec_bench/README.md)):
+
+```bash
+cd examples/specdec_bench
+python3 prepare_data.py --dataset speed --config qualitative
+```
+
+Then sample the target once with vLLM. This saves the generated tokens and each token's logprob under the target's
+sampling distribution after temperature, top-k and top-p. Only the first turn of each conversation is used, and the
+temperature must be above 0:
+
+```bash
+cd ../speculative_decoding
+python3 scripts/evaluate_external_draft.py trace \
+    --target Qwen/Qwen3.8-27B \
+    --dataset_path ../specdec_bench/data/speed/qualitative \
+    --output qwen38_qualitative.jsonl \
+    --temperature 1.0 --top_k 20 --top_p 0.95 \
+    --max_tokens 4096 --tp_size 8
+```
+
+Then score any number of drafts on that trace. One draft forward pass per sequence gives the AL at every draft length,
+and `inf` is unbounded drafting. The draft's sampling settings should match how it is served:
+
+```bash
+python3 scripts/evaluate_external_draft.py score \
+    --draft nvidia/Llama-3.2-1B-Qwen3.8-27B-Draft \
+    --trace qwen38_qualitative.jsonl \
+    --top_k 20 --top_p 0.95 \
+    --draft_lengths 7,11,16,inf \
+    --output llama1b.json
+```
+
+### How it works
+
+For each generated token $x_i$, the trace has the target's logprob $\log p(x_i)$ and `score` gets the draft's
+$\log q(x_i)$ from one teacher-forced pass. Under rejection sampling, the probability that $x_i$ came from an accepted
+draft proposal is
+
+$$a_i = \min\left(1, \frac{q(x_i)}{p(x_i)}\right).$$
+
+Given the sequence, each proposal is accepted or rejected independently, so the expected number of verification rounds
+for each output follows exactly from the $a_i$. At draft length $k$, a round ends at a rejection or after $k$ accepted
+proposals. AL is the number of generated tokens divided by the expected number of rounds, pooled within each category.
+The script reports AL per category, the mean over categories (the figure quoted for Qwen3.8-27B), and AL pooled over all
+tokens.
+
+$p$ and $q$ must be the distributions actually sampled from in deployment. `trace` records $p$ after the target's
+temperature, top-k and top-p, and `score` should use the draft's serving settings. Scoring a model against its own trace
+accepts about 99.4% of tokens, because of small bf16 differences between vLLM and transformers.
+
+### Standalone drafts only
+
+This needs $q(x_i)$ to depend only on the tokens before $x_i$, which holds for a standalone draft. EAGLE and MTP heads
+also read the target's hidden state at the start of each round, so their proposals depend on where rounds start. Use
+the live [SpecDec Bench](../../specdec_bench/README.md) for those.
+
 ## Reference Configuration (Llama-3.2-1B drafting for Qwen3.8-27B)
 
 A cross-tokenizer draft: Llama-3.2-1B-Instruct re-indexed onto Qwen3.8-27B's
