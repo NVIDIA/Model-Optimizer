@@ -122,10 +122,12 @@ def validate_weight_only_quantizers(
             or quantizer.rotate_back_is_enabled
         ):
             raise ValueError(f"Weight-only export cannot discard quantizer transforms: {name}.")
-        if not (quantizer.is_enabled and quantizer._if_quant):
+        if not quantizer.is_enabled:
             continue
         owners = weight_owners.get(id(quantizer))
         if not owners:
+            if not quantizer._if_quant:
+                continue
             raise ValueError(f"Weight-only export cannot preserve an activation quantizer: {name}.")
         if module_patterns is not None and any(
             not any(fnmatch.fnmatchcase(owner, pattern) for pattern in module_patterns)
