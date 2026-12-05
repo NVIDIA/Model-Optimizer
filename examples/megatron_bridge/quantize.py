@@ -488,7 +488,9 @@ def main(args: argparse.Namespace):
                         "seq_length",
                     )
                 },
-            },
+            }
+            if args.auto_quantize_checkpoint is not None
+            else None,
         )
         if not ready:
             return
