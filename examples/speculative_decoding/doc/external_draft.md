@@ -238,10 +238,11 @@ python3 prepare_data.py --dataset speed --config qualitative
 ```
 
 Then sample the target once with vLLM. This saves the generated tokens and each token's logprob under the target's
-sampling distribution after temperature, top-k and top-p:
+sampling distribution after temperature, top-k and top-p. Only the first turn of each conversation is used, and the
+temperature must be above 0:
 
 ```bash
-cd examples/speculative_decoding
+cd ../speculative_decoding
 python3 scripts/evaluate_external_draft.py trace \
     --target Qwen/Qwen3.8-27B \
     --dataset_path ../specdec_bench/data/speed/qualitative \
