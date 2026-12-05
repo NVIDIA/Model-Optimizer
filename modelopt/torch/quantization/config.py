@@ -1903,8 +1903,13 @@ def need_calibration(config: QuantizeConfig | Mapping[str, Any]) -> bool:
     if config["algorithm"] is not None and config["algorithm"] != "max":
         return True
 
-    def _not_dynamic(cfg):
-        return cfg.get("enable", True) and cfg.get("type", "") != "dynamic"
+    def _needs_amax_calibration(cfg):
+        return (
+            cfg.get("enable", True)
+            and cfg.get("type", "") != "dynamic"
+            and cfg.get("use_constant_amax") is not True
+            and cfg.get("constant_amax") is None
+        )
 
     raw_quant_cfg: RawQuantizeQuantCfgType | DeprecatedQuantCfgType = config.get("quant_cfg") or []
     quant_cfg: list[QuantizerCfgEntry] = normalize_quant_cfg_list(raw_quant_cfg)
@@ -1917,13 +1922,13 @@ def need_calibration(config: QuantizeConfig | Mapping[str, Any]) -> bool:
         # Sequential quantizers (e.g. W4A8) have a list of cfg dicts
         if isinstance(raw_cfg, list):
             for _config in raw_cfg:
-                if _not_dynamic(_config):
+                if _needs_amax_calibration(_config):
                     return True
             continue
         cfg = dict(raw_cfg or {})
         if "enable" in entry:
             cfg["enable"] = entry["enable"]
-        if _not_dynamic(cfg):
+        if _needs_amax_calibration(cfg):
             return True
 
     return False
