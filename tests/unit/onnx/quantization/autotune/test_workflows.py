@@ -17,9 +17,11 @@ import sys
 import tempfile
 from pathlib import Path
 
+import numpy as np
 import onnx
 import pytest
 from _test_utils.onnx.quantization.autotune import models as _test_models
+from onnx import TensorProto, helper, numpy_helper
 
 import modelopt.onnx.quantization.autotune.__main__ as autotune_cli
 import modelopt.onnx.quantization.autotune.workflows as workflows
@@ -151,6 +153,188 @@ def test_workflow_transformed_resume_remeasures_baseline_and_resolves_type(
 
     assert autotuner.config.default_quant_type == expected_type
     assert autotuner.baseline_latency_ms == pytest.approx(1.25)
+
+
+def _scale_and_zero_point(name, size=1):
+    return [
+        numpy_helper.from_array(np.full(size, 0.1, dtype=np.float32), f"{name}_scale"),
+        numpy_helper.from_array(np.zeros(size, dtype=np.int8), f"{name}_zero_point"),
+    ]
+
+
+def _create_float_model():
+    """Small float model: Conv -> Relu -> GlobalAveragePool -> Flatten -> MatMul."""
+    graph = helper.make_graph(
+        [
+            helper.make_node("Conv", ["x", "W"], ["c"], pads=[1, 1, 1, 1]),
+            helper.make_node("Relu", ["c"], ["r"]),
+            helper.make_node("GlobalAveragePool", ["r"], ["p"]),
+            helper.make_node("Flatten", ["p"], ["f"]),
+            helper.make_node("MatMul", ["f", "W2"], ["y"]),
+        ],
+        "float",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 8, 8, 8])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 16])],
+        [
+            numpy_helper.from_array(np.zeros((16, 8, 3, 3), dtype=np.float32), "W"),
+            numpy_helper.from_array(np.zeros((16, 16), dtype=np.float32), "W2"),
+        ],
+    )
+    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+
+
+def _create_ort_qdq_baseline():
+    """QDQ baseline in ONNX Runtime quantize_static style: Q/DQ outputs get new names."""
+
+    def qdq(tensor):
+        return [
+            helper.make_node(
+                "QuantizeLinear",
+                [tensor, f"{tensor}_scale", f"{tensor}_zero_point"],
+                [f"{tensor}_QuantizeLinear_Output"],
+            ),
+            helper.make_node(
+                "DequantizeLinear",
+                [f"{tensor}_QuantizeLinear_Output", f"{tensor}_scale", f"{tensor}_zero_point"],
+                [f"{tensor}_DequantizeLinear_Output"],
+            ),
+        ]
+
+    initializers = [
+        numpy_helper.from_array(np.zeros((16, 8, 3, 3), dtype=np.int8), "W_quantized"),
+        numpy_helper.from_array(np.zeros((16, 16), dtype=np.int8), "W2_quantized"),
+        *_scale_and_zero_point("W", 16),
+        *_scale_and_zero_point("W2", 16),
+    ]
+    for name in ["x", "c", "r", "p", "f"]:
+        initializers += _scale_and_zero_point(name)
+
+    graph = helper.make_graph(
+        [
+            helper.make_node(
+                "DequantizeLinear",
+                ["W_quantized", "W_scale", "W_zero_point"],
+                ["W_DequantizeLinear_Output"],
+            ),
+            helper.make_node(
+                "DequantizeLinear",
+                ["W2_quantized", "W2_scale", "W2_zero_point"],
+                ["W2_DequantizeLinear_Output"],
+            ),
+            *qdq("x"),
+            helper.make_node(
+                "Conv", ["x_DequantizeLinear_Output", "W_DequantizeLinear_Output"], ["c"]
+            ),
+            *qdq("c"),
+            helper.make_node("Relu", ["c_DequantizeLinear_Output"], ["r"]),
+            *qdq("r"),
+            helper.make_node("GlobalAveragePool", ["r_DequantizeLinear_Output"], ["p"]),
+            *qdq("p"),
+            helper.make_node("Flatten", ["p_DequantizeLinear_Output"], ["f"]),
+            *qdq("f"),
+            helper.make_node(
+                "MatMul", ["f_DequantizeLinear_Output", "W2_DequantizeLinear_Output"], ["y"]
+            ),
+        ],
+        "qdq_baseline",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 8, 8, 8])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 16])],
+        initializers,
+    )
+    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+
+
+def _create_float_named_qdq_baseline():
+    """QDQ baseline whose DequantizeLinear inputs keep the float tensor names."""
+    initializers = [
+        numpy_helper.from_array(np.zeros((16, 8, 3, 3), dtype=np.float32), "W"),
+        numpy_helper.from_array(np.zeros((16, 16), dtype=np.float32), "W2"),
+        *_scale_and_zero_point("W", 16),
+        *_scale_and_zero_point("c"),
+        *_scale_and_zero_point("W2", 16),
+    ]
+    graph = helper.make_graph(
+        [
+            helper.make_node("DequantizeLinear", ["W", "W_scale", "W_zero_point"], ["W_dq"]),
+            helper.make_node("Conv", ["x", "W_dq"], ["c"]),
+            helper.make_node("DequantizeLinear", ["c", "c_scale", "c_zero_point"], ["c_dq"]),
+            helper.make_node("Relu", ["c_dq"], ["r"]),
+            helper.make_node("GlobalAveragePool", ["r"], ["p"]),
+            helper.make_node("Flatten", ["p"], ["f"]),
+            helper.make_node("DequantizeLinear", ["W2", "W2_scale", "W2_zero_point"], ["W2_dq"]),
+            helper.make_node("MatMul", ["f", "W2_dq"], ["y"]),
+        ],
+        "qdq_baseline",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 8, 8, 8])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 16])],
+        initializers,
+    )
+    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+
+
+def _scheme_point_counts(autotuner):
+    return [
+        len(scheme.node_inputs) + len(scheme.child_region_inputs) + len(scheme.region_outputs)
+        for pattern_schemes in autotuner.pattern_cache.pattern_schemes
+        for scheme in pattern_schemes.schemes
+    ]
+
+
+def _resolved_tensor_names(autotuner):
+    names = set()
+    for pattern_schemes in autotuner.pattern_cache.pattern_schemes:
+        for scheme in pattern_schemes.schemes:
+            for region in autotuner.regions:
+                resolved = pattern_schemes.pattern.matches(region, autotuner.graph, scheme)
+                names.update(point.tensor_name for point in resolved)
+    return names
+
+
+def _run_workflow_with_baseline(monkeypatch, tmp_path, baseline_model):
+    """Run the workflow with a mocked benchmark, capturing what the baseline import seeds."""
+    baseline_path = tmp_path / "baseline_qdq.onnx"
+    onnx.save(baseline_model, baseline_path)
+    monkeypatch.setattr(workflows, "benchmark_onnx_model", lambda *args, **kwargs: 1.0)
+
+    imported = {}
+    real_import = QDQAutotuner.import_insertion_points
+
+    def spy(self, quantized_tensors):
+        imported["names"] = set(quantized_tensors)
+        real_import(self, quantized_tensors)
+        imported["points"] = _scheme_point_counts(self)
+        imported["resolved"] = _resolved_tensor_names(self)
+
+    monkeypatch.setattr(QDQAutotuner, "import_insertion_points", spy)
+    workflows.region_pattern_autotuning_workflow(
+        _create_float_model(),
+        output_dir=tmp_path / "out",
+        qdq_baseline_model=str(baseline_path),
+        num_schemes_per_region=1,
+    )
+    return imported
+
+
+def test_workflow_qdq_baseline_import_maps_ort_quantized_names(monkeypatch, tmp_path):
+    """An ONNX Runtime style QDQ baseline seeds the same points as its float-named sites."""
+    imported = _run_workflow_with_baseline(monkeypatch, tmp_path, _create_ort_qdq_baseline())
+
+    assert imported["points"] == [3]
+    # Activation names are mapped back to the float tensors they quantize.
+    assert {"x", "c", "r", "p", "f"} <= imported["names"]
+    assert "c_QuantizeLinear_Output" not in imported["names"]
+    # The weight sites resolve through the linear ops' paired inputs.
+    assert {"W", "W2"} <= imported["resolved"]
+
+
+def test_workflow_qdq_baseline_import_keeps_float_named_tensors(monkeypatch, tmp_path):
+    """A baseline already using float tensor names imports exactly as before."""
+    imported = _run_workflow_with_baseline(
+        monkeypatch, tmp_path, _create_float_named_qdq_baseline()
+    )
+
+    assert imported["names"] == {"W", "c", "W2"}
+    assert imported["points"] == [2]
 
 
 def test_workflow_cleans_temporary_output_dir_when_omitted(monkeypatch, tmp_path):
