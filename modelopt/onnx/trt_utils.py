@@ -356,6 +356,8 @@ def load_onnx_model(
     override_shapes: str | None = None,
     use_external_data_format: bool = False,
     intermediate_generated_files: list[str] | None = None,
+    *,
+    _ir_repair_cleanup: ExitStack | None = None,
 ) -> tuple[onnx.ModelProto, bool, list[str], str, bool]:
     """Load ONNX model. If 'tensorrt' is installed, check if the model has custom ops and ensure it's supported by ORT.
 
@@ -452,11 +454,14 @@ def load_onnx_model(
     onnx_model = export_onnx(graph)
 
     ir_version = get_compatible_ir_version(onnx_model)
+    if ir_version > MAX_IR_VERSION and saved_ir_version == ir_version and not has_custom_op:
+        # A GraphSurgeon export can change only the in-memory label of an already valid file.
+        onnx_model.ir_version = ir_version
     versions = (onnx_model.ir_version, saved_ir_version)
+    needs_newer_ir_file = ir_version > MAX_IR_VERSION and any(v != ir_version for v in versions)
     needs_downgrade = max(versions) > ir_version
-    needs_upgrade = ir_version > MAX_IR_VERSION and min(versions) < ir_version
     with ExitStack() as rollback:
-        if needs_upgrade:
+        if needs_newer_ir_file:
             # Reserve both outputs before saving so separate loads can use the same source.
             with tempfile.NamedTemporaryFile(
                 dir=Path(model_path).parent, suffix=f"_ir{ir_version}.onnx", delete=False
@@ -481,11 +486,14 @@ def load_onnx_model(
 
         # Validate the new file itself and avoid the protobuf size limit for large models.
         onnx.checker.check_model(
-            model_path if needs_upgrade or use_external_data_format else onnx_model
+            model_path if needs_newer_ir_file or use_external_data_format else onnx_model
         )
-        if needs_upgrade and intermediate_generated_files is not None:
-            intermediate_generated_files.append(model_path)
-        rollback.pop_all()
+        if needs_newer_ir_file and _ir_repair_cleanup is not None:
+            _ir_repair_cleanup.enter_context(rollback.pop_all())
+        else:
+            if needs_newer_ir_file and intermediate_generated_files is not None:
+                intermediate_generated_files.append(model_path)
+            rollback.pop_all()
 
     return (
         onnx_model,

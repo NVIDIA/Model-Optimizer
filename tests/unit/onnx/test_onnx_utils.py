@@ -35,6 +35,7 @@ from onnxruntime.capi._pybind_state import get_all_operator_schema
 
 import modelopt.onnx.trt_utils as trt_utils
 import modelopt.onnx.utils as onnx_utils
+from modelopt.onnx.quantization import quantize
 from modelopt.onnx.quantization.gs_patching import _export_tensor_proto, _export_value_info_proto
 from modelopt.onnx.trt_utils import load_onnx_model
 from modelopt.onnx.utils import (
@@ -739,11 +740,12 @@ def test_ir_version_support(tmp_path, input_ir, expected_ir):
 
 
 @pytest.mark.parametrize("external", [False, True])
-def test_load_onnx_model_repairs_fp4_ir(tmp_path, external):
+@pytest.mark.parametrize("input_ir", [10, 11, 12])
+def test_load_onnx_model_repairs_fp4_ir(tmp_path, external, input_ir):
     dtype = onnx.TensorProto.FLOAT4E2M1
     weight = onnx.TensorProto(name="w", data_type=dtype, dims=[4096], raw_data=b"\x21" * 2048)
     graph = make_graph([], "weights", [], [make_tensor_value_info("w", dtype, [4096])], [weight])
-    model = make_model(graph, opset_imports=[make_opsetid("", 23)], ir_version=10)
+    model = make_model(graph, opset_imports=[make_opsetid("", 23)], ir_version=input_ir)
     path = str(tmp_path / "fp4.onnx")
     onnx.save(model, path, save_as_external_data=external, location="weights.bin", size_threshold=0)
 
@@ -757,10 +759,14 @@ def test_load_onnx_model_repairs_fp4_ir(tmp_path, external):
             path, use_external_data_format=external, intermediate_generated_files=intermediate
         )
         assert loaded.ir_version == 11
-        assert intermediate[-1] == checked_path
         assert use_external == external
-        assert os.path.exists(checked_path + "_data") == external
-    assert len(set(intermediate)) == 2
+        if input_ir == 11:
+            assert checked_path == path
+            assert not intermediate
+        else:
+            assert intermediate[-1] == checked_path
+            assert os.path.exists(checked_path + "_data") == external
+    assert len(set(intermediate)) == (0 if input_ir == 11 else 2)
     for checked_path in intermediate:
         saved = onnx.load(checked_path)
         assert saved.ir_version == 11
@@ -781,7 +787,45 @@ def test_load_onnx_model_repairs_fp4_ir(tmp_path, external):
             intermediate_generated_files=intermediate,
         )
     assert set(tmp_path.iterdir()) == before_failure
-    assert len(intermediate) == 2
+    assert len(intermediate) == (0 if input_ir == 11 else 2)
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_quantize_owns_repaired_fp4_intermediates(tmp_path, keep):
+    weight = onnx.TensorProto(
+        name="w", data_type=onnx.TensorProto.FLOAT4E2M1, dims=[4096], raw_data=b"\x21" * 2048
+    )
+    scale = make_tensor("scale", onnx.TensorProto.FLOAT, [], [1.0])
+    graph = make_graph(
+        [make_node("DequantizeLinear", ["w", "scale"], ["y"], name="decode")],
+        "weights",
+        [],
+        [make_tensor_value_info("y", onnx.TensorProto.FLOAT, [4096])],
+        [weight, scale],
+    )
+    path = tmp_path / "model.onnx"
+    onnx.save(
+        make_model(graph, opset_imports=[make_opsetid("", 23)], ir_version=10),
+        path,
+        save_as_external_data=True,
+        location="weights.bin",
+        size_threshold=1024,
+    )
+    with pytest.raises(ValueError, match="Autotune requires an unquantized source model"):
+        quantize(
+            str(path),
+            quantize_mode="int8",
+            autotune=True,
+            use_external_data_format=True,
+            keep_intermediate_files=keep,
+            calibration_eps=["cpu"],
+        )
+
+    repairs = list(tmp_path.glob("*_ir11.onnx"))
+    assert len(repairs) == len(list(tmp_path.glob("*_ir11.onnx_data"))) == int(keep)
+    if keep:
+        assert onnx.load(repairs[0]).graph.initializer[0].raw_data == weight.raw_data
+    assert (tmp_path / "weights.bin").read_bytes() == weight.raw_data
 
 
 @pytest.mark.parametrize(
