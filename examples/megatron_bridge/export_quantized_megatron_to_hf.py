@@ -241,7 +241,7 @@ def get_args() -> argparse.Namespace:
 def validate_export_request(args: argparse.Namespace, source_config: dict) -> dict:
     """Validate native-writer capabilities before loading a model or creating output."""
     architectures = source_config.get("architectures") or []
-    rules = all_mcore_hf_export_mapping.get(architectures[0] if architectures else None, {})
+    rules = all_mcore_hf_export_mapping.get(architectures[0] if architectures else "", {})
     capabilities = {
         name: rules[name]
         for name in (
