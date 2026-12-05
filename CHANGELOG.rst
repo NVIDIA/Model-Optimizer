@@ -52,6 +52,10 @@ Changelog
 - Minitron pruning supports Qwen3.5-VL's hybrid language model (Megatron-Bridge 0.8+), dropping whole decoder layers when pruning depth.
 - Megatron-Bridge's quantized export (``AutoBridge.save_hf_pretrained_modelopt``, which ``examples/megatron_bridge/export_quantized_megatron_to_hf.py`` uses) now writes INT8 weight-only (``INT8_WEIGHT_ONLY_CFG``) checkpoints, with the same weights, scales and ``W8A16`` quantization config as the Hugging Face PTQ export.
 
+*Sparsity*
+
+- Add the training-free Sol-Attn sparse attention method (``method: "sol_attn"``, ``mtsa.SOL_ATTN_DEFAULT``) for image and video diffusion models. It replaces eligible BF16, head-dim-128 self-attention SDPA calls on SM80+ GPUs and requires the external ``sol_attn`` kernel package; see ``examples/diffusers/sparsity/wan22_sol_attn.py``.
+
 *Misc*
 
 - Add `Evaluating Models Efficiently During Optimization Experiments
@@ -123,6 +127,10 @@ Changelog
 - Fix quantizing Megatron-Core MoE models with grouped GEMM experts on Transformer Engine 2.21 and later, which failed or left the expert weights unquantized.
 - ``export_mcore_gpt_to_hf(..., export_extra_modules=True)`` now refuses an EAGLE-1 draft (``use_aux_hidden_state=False``, as in the default EAGLE config) with a clear error instead of failing with an ``AttributeError``; it exports EAGLE-3 drafts, now with their ``d2t`` mapping when the draft vocabulary is smaller than the target's.
 - Fix restoring a Megatron checkpoint of grouped MoE experts with block-scaled weight quantizers (e.g. FP8 2D blocks) at another expert tensor-parallel size before its weights load (as Megatron-Bridge does), which could fail with ``detected nan values in amax``.
+
+*Sparsity*
+
+- Fix VSA (and other sparse attention methods that replace ``F.scaled_dot_product_attention``) leaving SDPA patched globally after an exception inside the attention forward, e.g. a missing kernel package.
 
 *Misc*
 
