@@ -6191,6 +6191,41 @@ def test_get_model_loads_with_the_requested_experts_implementation(tmp_path):
     assert model.config._experts_implementation == "eager"
 
 
+@pytest.mark.parametrize("placement", ["cpu", "cpu_spill", "integrated_gpu_spill"])
+def test_get_model_checks_final_placement_before_loading(monkeypatch, tmp_path, placement):
+    """Exercise real placement and local weight loading with controlled memory budgets."""
+    source = LlamaForCausalLM(LlamaConfig(**_TINY))
+    source.save_pretrained(tmp_path)
+    size = sum(p.numel() * p.element_size() for p in source.parameters())
+    memory = {"cpu": 16 * size} if placement == "cpu" else {"cpu": 1}
+    if placement == "integrated_gpu_spill":
+        # Preflight's full budget fits; the loader's 10% reserve makes it spill to disk.
+        memory = {0: int(size * 1.05)}
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: int(0 in memory))
+    placement_module = importlib.import_module(modeling_utils._get_device_map.__module__)
+    monkeypatch.setattr(
+        placement_module, "get_max_memory", lambda max_memory=None: dict(max_memory or memory)
+    )
+    monkeypatch.setattr("accelerate.utils.get_max_memory", lambda: memory.copy())
+    loads = []
+    original = model_load_utils.load_pretrained
+
+    def load(*args, **kwargs):
+        loads.append(kwargs["device_map"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(model_load_utils, "load_pretrained", load)
+    if placement != "cpu":
+        with pytest.raises(ValueError):
+            model_load_utils.get_model(str(tmp_path), device="cuda")
+        assert not loads, "Disk placement must be refused before the checkpoint loader runs"
+    else:
+        model = model_load_utils.get_model(str(tmp_path), device="cuda")
+        assert loads == [{"": "cpu"}]
+        for name, value in source.state_dict().items():
+            torch.testing.assert_close(model.state_dict()[name], value, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("failure_at", [1, 2])
 def test_get_model_preserves_preparation_error(monkeypatch, tmp_path, failure_at):
     config = LlamaConfig(architectures=["LlamaForCausalLM"], **_TINY)
@@ -6403,7 +6438,11 @@ def test_get_model_device_map(
     )
     monkeypatch.setattr("accelerate.init_empty_weights", lambda include_buffers: nullcontext())
     monkeypatch.setattr("accelerate.utils.get_max_memory", lambda: {0: 1024})
-    monkeypatch.setattr("accelerate.infer_auto_device_map", lambda model, max_memory: {"": 0})
+    monkeypatch.setattr(
+        modeling_utils,
+        "_get_device_map",
+        lambda model, device_map, max_memory, hf_quantizer: {"": 0},
+    )
     monkeypatch.setattr(torch.cuda, "device_count", lambda: device_count)
 
     model_load_utils.get_model(
@@ -6413,8 +6452,9 @@ def test_get_model_device_map(
         use_seq_device_map=use_seq_device_map,
     )
 
-    assert calls["from_pretrained"]["device_map"] == expected_device_map
-    # Sequential caps per-GPU memory; "auto" must stay unrestricted.
+    expected_placement = None if expected_device_map is None else {"": 0}
+    assert calls["from_pretrained"]["device_map"] == expected_placement
+    # Sequential keeps its explicit budget; automatic placement uses the loader's reserve.
     if expected_device_map == "sequential":
         assert calls["from_pretrained"]["max_memory"] == {0: 1024 * 0.8}
     elif not use_seq_device_map:
