@@ -13,16 +13,386 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CPU tests for the Megatron exporter's cross-rank export preflight."""
+"""CPU tests for the Megatron exporter's mapping API and cross-rank preflight."""
 
+import json
+import os
+import stat
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 import torch
+from safetensors.torch import load_file, save_file
 
+import modelopt.torch.export.unified_export_megatron as uem
+import modelopt.torch.quantization as mtq
+from modelopt.torch.export.plugins.mcore_custom import NameRemapping
 from modelopt.torch.export.unified_export_megatron import GPTModelExporter
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
+from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
+from modelopt.torch.quantization.ggml.common import pin_packed_weight
 from modelopt.torch.quantization.nn import TensorQuantizer
 
 
-def _agree_on_an_unquantized_writer(rank, size):
+def _constructor_fixture(monkeypatch, architecture):
+    class FakeGPT(torch.nn.Module):
+        pass
+
+    class FakeHybrid(torch.nn.Module):
+        pass
+
+    class FakeLlava(torch.nn.Module):
+        pass
+
+    model = FakeGPT()
+    model.config = SimpleNamespace(
+        num_layers=4,
+        hidden_size=16,
+        kv_channels=8,
+        num_attention_heads=2,
+        num_query_groups=2,
+        ffn_hidden_size=32,
+    )
+    config = SimpleNamespace(
+        architectures=[architecture],
+        num_hidden_layers=2,
+        hidden_size=8,
+        num_nextn_predict_layers=1,
+        rms_norm_eps=1e-6,
+    )
+    monkeypatch.setattr(uem, "GPTModel", FakeGPT, raising=False)
+    monkeypatch.setattr(uem, "HybridModel", FakeHybrid, raising=False)
+    monkeypatch.setattr(uem, "LLaVAModel", FakeLlava, raising=False)
+    monkeypatch.setattr(uem.transformers.AutoConfig, "from_pretrained", lambda *a, **k: config)
+    return model, config
+
+
+@pytest.mark.parametrize("architecture", ["LlamaForCausalLM", "DeepseekV3ForCausalLM"])
+def test_constructor_excludes_mtp_for_existing_architectures(monkeypatch, architecture):
+    model, config = _constructor_fixture(monkeypatch, architecture)
+    exporter = GPTModelExporter(model, "unused-source", export_mtp=False)
+    assert exporter._get_mtp_state_dict() == {}
+    assert config.num_nextn_predict_layers == 0
+    assert config.num_hidden_layers == model.config.num_layers
+    assert config.hidden_size == model.config.hidden_size
+    assert config.rms_norm_eps == 1e-6
+
+
+def test_custom_mapping_exports_precise_weights_and_checks_its_source_inventory(
+    monkeypatch, tmp_path
+):
+    architecture = "MappingDrivenForCausalLM"
+    model, config = _constructor_fixture(monkeypatch, architecture)
+    layer = torch.nn.Module()
+    layer.projection = torch.nn.Linear(2, 2, bias=False, dtype=torch.float32)
+    with torch.no_grad():
+        layer.projection.weight.copy_(torch.tensor([[0.123456789, 2.0], [3.0, -0.234567891]]))
+    original = layer.projection.weight.detach().clone()
+    source = tmp_path / "source"
+    source.mkdir()
+    save_file(
+        {"layers.0.projection.weight": original, "mtp.0.weight": torch.ones(1)},
+        source / "model.safetensors",
+    )
+
+    def prepare_config(exporter):
+        exporter._hf_text_config.num_hidden_layers = exporter.model.config.num_layers // 2
+
+    def export_decoder_layer(exporter, decoder_layer, layer_id):
+        exporter.rules["projection"](decoder_layer.projection, layer_id)
+
+    def required_source_keys(source_keys, exported_keys, config, export_mtp):
+        return {key for key in source_keys if export_mtp or not key.startswith("mtp.")}
+
+    monkeypatch.setitem(
+        uem.all_mcore_hf_export_mapping,
+        architecture,
+        {
+            "prepare_config": prepare_config,
+            "export_decoder_layer": export_decoder_layer,
+            "required_source_keys": required_source_keys,
+            "preserve_parameter_dtype": True,
+            "projection": NameRemapping("layers.{}.projection."),
+        },
+    )
+    exporter = GPTModelExporter(model, source, dtype=torch.bfloat16, export_mtp=False)
+    assert config.num_hidden_layers == 2
+    assert config.hidden_size == 8
+    assert config.num_nextn_predict_layers == 0
+    exporter._get_decoder_layer_state_dict(layer, 0)
+    assert set(exporter._state_dict) == {"layers.0.projection.weight"}
+    exported = exporter._state_dict["layers.0.projection.weight"]
+    assert exported.dtype == torch.float32
+    assert torch.equal(exported, original)
+    assert torch.equal(layer.projection.weight, original)
+
+    output = tmp_path / "output"
+    output.mkdir()
+    save_file(exporter._state_dict, output / "model.safetensors")
+    # The same captured inventory drives mapping decisions and the final self-check.
+    save_file({"changed_source.weight": original}, source / "model.safetensors")
+    exporter._verify_exported_keys(output, source)
+    save_file({"unexpected.weight": original}, output / "model.safetensors")
+    with pytest.raises(RuntimeError):
+        exporter._verify_exported_keys(output, source)
+
+
+def _staged_exporter(monkeypatch, source):
+    model, config = _constructor_fixture(monkeypatch, "LlamaForCausalLM")
+    model.config.num_layers = 1
+    model.decoder = torch.nn.Module()
+    exporter = GPTModelExporter(model, str(source), export_mtp=False)
+    exporter._hf_config = uem.transformers.PretrainedConfig(**vars(config))
+    exporter._hf_text_config = exporter._hf_config
+    exporter.rules = {
+        "require_empty_output": True,
+        "required_source_keys": lambda source, exported, config, export_mtp: source,
+    }
+    exporter._source_checkpoint_keys = set(load_file(source / "model.safetensors"))
+    exporter._layer_state_dicts = {1: {"layers.0.weight": torch.arange(4)}}
+    for name in (
+        "get_pipeline_model_parallel_rank",
+        "get_tensor_model_parallel_rank",
+        "get_expert_tensor_parallel_rank",
+        "get_expert_data_parallel_rank",
+        "get_data_parallel_rank",
+        "get_expert_model_parallel_rank",
+    ):
+        monkeypatch.setattr(uem, name, lambda: 0, raising=False)
+    monkeypatch.setattr(uem, "get_pipeline_model_parallel_world_size", lambda: 1, raising=False)
+    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    return exporter
+
+
+@pytest.mark.parametrize("missing_key", [False, True])
+@pytest.mark.parametrize("existing_empty_directory", [False, True])
+def test_required_inventory_is_validated_before_publication(
+    monkeypatch, tmp_path, missing_key, existing_empty_directory
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    tensors = {"layers.0.weight": torch.arange(4)}
+    if missing_key:
+        tensors["layers.0.missing.weight"] = torch.ones(1)
+    save_file(tensors, source / "model.safetensors")
+    exporter = _staged_exporter(monkeypatch, source)
+    destination = tmp_path / "export"
+    if existing_empty_directory:
+        destination.mkdir()
+
+    if missing_key:
+        with pytest.raises(RuntimeError, match="inventory mismatch"):
+            exporter.save_pretrained(str(destination), str(source))
+        assert not destination.exists() or list(destination.iterdir()) == []
+    else:
+        exporter.save_pretrained(str(destination), str(source))
+        index = json.loads((destination / "model.safetensors.index.json").read_text())
+        assert set(index["weight_map"]) == set(tensors)
+        assert (destination / "config.json").is_file()
+    assert not list(tmp_path.glob(".export.*"))
+
+
+@pytest.mark.parametrize(("existing_mode", "umask"), [(0o755, 0o077), (None, 0o027)])
+def test_published_directory_preserves_existing_mode_or_honors_umask(
+    monkeypatch, tmp_path, existing_mode, umask
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    save_file({"layers.0.weight": torch.arange(4)}, source / "model.safetensors")
+    exporter = _staged_exporter(monkeypatch, source)
+    destination = tmp_path / "export"
+    if existing_mode is not None:
+        destination.mkdir(mode=existing_mode)
+        destination.chmod(existing_mode)
+
+    previous_umask = os.umask(umask)
+    try:
+        exporter.save_pretrained(str(destination), str(source))
+    finally:
+        os.umask(previous_umask)
+
+    expected_mode = existing_mode if existing_mode is not None else 0o777 & ~umask
+    assert stat.S_IMODE(destination.stat().st_mode) == expected_mode
+    index = json.loads((destination / "model.safetensors.index.json").read_text())
+    assert set(index["weight_map"]) == {"layers.0.weight"}
+    assert (destination / "config.json").is_file()
+    assert not list(tmp_path.glob(".export.*"))
+
+
+def test_destination_claim_rejects_a_second_export_before_it_writes(monkeypatch, tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    save_file({"layers.0.weight": torch.arange(4)}, source / "model.safetensors")
+    exporter = _staged_exporter(monkeypatch, source)
+    competitor = _staged_exporter(monkeypatch, source)
+    destination = tmp_path / "export"
+    competed = False
+    original_preflight = exporter._any_rank_uses_iq_quantization
+
+    def competing_preflight():
+        nonlocal competed
+        if not competed:
+            competed = True
+            before = sorted(path.name for path in tmp_path.iterdir())
+            with pytest.raises(FileExistsError):
+                competitor.save_pretrained(str(destination), str(source))
+            assert sorted(path.name for path in tmp_path.iterdir()) == before
+            assert not destination.exists()
+        return original_preflight()
+
+    monkeypatch.setattr(exporter, "_any_rank_uses_iq_quantization", competing_preflight)
+    exporter.save_pretrained(str(destination), str(source))
+    assert competed
+    assert (destination / "model.safetensors.index.json").is_file()
+    assert not list(tmp_path.glob(".export.*"))
+
+
+def test_weight_only_fake_export_writes_current_iq_values_without_packed_metadata_or_mtp(
+    monkeypatch, tmp_path
+):
+    class FakeGPT(torch.nn.Module):
+        pass
+
+    class FakeTransformerLayer(torch.nn.Module):
+        pass
+
+    # Only the unavailable Core types/topology are substituted; conversion and writing are real.
+    for name, value in (
+        ("GPTModel", FakeGPT),
+        ("HybridModel", torch.nn.Identity),
+        ("LLaVAModel", torch.nn.Identity),
+        ("TransformerLayer", FakeTransformerLayer),
+        ("MambaLayer", torch.nn.Identity),
+        ("IdentityOp", torch.nn.Identity),
+        ("HyperConnectionHybridLayer", None),
+    ):
+        monkeypatch.setattr(uem, name, value, raising=False)
+    for name in (
+        "get_pipeline_model_parallel_rank",
+        "get_tensor_model_parallel_rank",
+        "get_expert_tensor_parallel_rank",
+        "get_expert_data_parallel_rank",
+        "get_data_parallel_rank",
+        "get_expert_model_parallel_rank",
+    ):
+        monkeypatch.setattr(uem, name, lambda: 0, raising=False)
+    for name in (
+        "get_pipeline_model_parallel_world_size",
+        "get_tensor_model_parallel_world_size",
+    ):
+        monkeypatch.setattr(uem, name, lambda: 1, raising=False)
+    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+
+    torch.manual_seed(1234)
+    model = FakeGPT()
+    model.config = SimpleNamespace(
+        num_layers=1,
+        hidden_size=2,
+        kv_channels=2,
+        num_attention_heads=1,
+        num_query_groups=1,
+        ffn_hidden_size=256,
+        gated_linear_unit=True,
+    )
+    model.pre_process = False
+    model.share_embeddings_and_output_weights = True
+    model.decoder = torch.nn.Module()
+    layer = FakeTransformerLayer()
+    layer.layer_number = 1
+    layer.input_layernorm = layer.pre_mlp_layernorm = layer.self_attention = torch.nn.Identity()
+    layer.mlp = torch.nn.Module()
+    layer.mlp.linear_fc1 = torch.nn.Linear(2, 512, bias=False, dtype=torch.bfloat16)
+    layer.mlp.linear_fc1.config = model.config
+    linear = layer.mlp.linear_fc2 = torch.nn.Linear(256, 2, bias=False, dtype=torch.bfloat16)
+    model.decoder.layers = torch.nn.ModuleList([layer])
+    model.decoder.final_layernorm = torch.nn.LayerNorm(2, bias=False, dtype=torch.bfloat16)
+    mtq.quantize(
+        linear,
+        {
+            "quant_cfg": [
+                {"quantizer_name": "*", "enable": False},
+                {
+                    "quantizer_name": "*weight_quantizer",
+                    "cfg": {
+                        "num_bits": "iq2_xxs",
+                        "block_sizes": {-1: 256},
+                        "backend": "ggml",
+                    },
+                    "enable": True,
+                },
+            ],
+            "algorithm": "max",
+        },
+        lambda module: module(torch.ones(1, 256, dtype=torch.bfloat16)),
+    )
+    codec = GGML_FORMAT_REGISTRY["iq2_xxs"]
+    quantizer = linear.weight_quantizer
+    pinned = codec.pack(linear.weight, quantizer).clone()
+    pin_packed_weight(quantizer, "iq2_xxs", pinned, source=linear.weight)
+    mtq.initialize_qdq_weights(model)
+    linear(torch.ones(1, 256, dtype=torch.bfloat16))
+    with torch.no_grad():
+        linear.weight.add_(0.125)
+    current = codec.pack(linear.weight, quantizer)
+    assert not torch.equal(current, pinned)
+    expected = codec.dequantize(current, torch.tensor(linear.weight.shape), dtype=torch.bfloat16)
+    assert not torch.equal(expected, linear.weight)
+
+    source, destination = tmp_path / "source", tmp_path / "export"
+    source.mkdir()
+    uem.transformers.LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        hidden_size=2,
+        intermediate_size=256,
+        num_hidden_layers=1,
+        num_attention_heads=1,
+        num_key_value_heads=1,
+        num_nextn_predict_layers=1,
+        quantization_config={"quant_method": "modelopt", "quant_algo": "IQ2_XXS"},
+    ).save_pretrained(source)
+    (source / "hf_quant_config.json").write_text(
+        json.dumps({"quantization": {"quant_algo": "IQ2_XXS"}})
+    )
+    (source / "quant_recipe.yaml").write_text("stale_source_recipe: true\n")
+    destination.mkdir()
+    torch.save({"stale_destination_state": torch.ones(1)}, destination / "quantizer_state.pth")
+    (destination / "quant_recipe.yaml").write_text("stale_destination_recipe: true\n")
+    source_tensors = {
+        "model.layers.0.mlp.gate_proj.weight": layer.mlp.linear_fc1.weight[:256].detach(),
+        "model.layers.0.mlp.up_proj.weight": layer.mlp.linear_fc1.weight[256:].detach(),
+        "model.layers.0.mlp.down_proj.weight": linear.weight.detach(),
+        "model.norm.weight": model.decoder.final_layernorm.weight.detach(),
+        "mtp.0.norm.weight": torch.ones(2, dtype=torch.bfloat16),
+    }
+    save_file(source_tensors, source / "model.safetensors")
+    mtq.fold_weight(model)
+    uem.export_mcore_gpt_to_hf(
+        model,
+        str(source),
+        export_dir=str(destination),
+        export_mtp=False,
+    )
+
+    config = json.loads((destination / "config.json").read_text())
+    assert config["num_nextn_predict_layers"] == 0
+    assert "quantization_config" not in config
+    for filename in ("hf_quant_config.json", "quantizer_state.pth", "quant_recipe.yaml"):
+        assert not (destination / filename).exists()
+    index = json.loads((destination / "model.safetensors.index.json").read_text())
+    actual = {}
+    for shard in set(index["weight_map"].values()):
+        actual.update(load_file(destination / shard))
+    assert set(actual) == set(source_tensors) - {"mtp.0.norm.weight"}
+    for name, tensor in actual.items():
+        assert tensor.dtype == torch.bfloat16
+        reference = expected if name.endswith("down_proj.weight") else source_tensors[name]
+        torch.testing.assert_close(tensor, reference, rtol=0, atol=0)
+
+
+def _agree_on_an_unquantized_writer(rank, size, save_directory):
     linear = torch.nn.Linear(16, 16, bias=False)
     if rank == 0:
         linear.weight_quantizer = TensorQuantizer(QuantizerAttributeConfig(num_bits=(4, 3)))
@@ -38,8 +408,21 @@ def _agree_on_an_unquantized_writer(rank, size):
         [],
         True,
     )
+    exporter.arch = "MappingDrivenForCausalLM"
+    with exporter._export_directory(save_directory, is_writer_rank=rank == size - 1) as temporary:
+        assert not Path(save_directory).exists()
+        (Path(temporary) / f"rank{rank}").write_text(str(rank))
+        torch.distributed.barrier()
+    assert {path.name for path in Path(save_directory).iterdir()} == {
+        f"rank{worker}" for worker in range(size)
+    }
+    with (
+        pytest.raises(FileExistsError),
+        exporter._export_directory(save_directory, is_writer_rank=rank == size - 1),
+    ):
+        pytest.fail("An occupied destination must be rejected on every rank")
 
 
-def test_preflight_agrees_over_gloo_without_cuda(cpu_dist_workers):
-    """The export preflight's metadata exchange runs on a CPU / Gloo process group."""
-    cpu_dist_workers.run(_agree_on_an_unquantized_writer)
+def test_preflight_agrees_over_gloo_without_cuda(cpu_dist_workers, tmp_path):
+    """Preflight and staged publication agree with the last rank as the writer."""
+    cpu_dist_workers.run(_agree_on_an_unquantized_writer, str(tmp_path / "export"))

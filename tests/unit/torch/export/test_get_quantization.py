@@ -50,6 +50,7 @@ from modelopt.torch.export.quant_utils import (
     process_layer_quant_config,
     seed_carried_over_exclusions,
     uses_iq_quantization,
+    validate_weight_only_quantizers,
 )
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.nn import (
@@ -65,6 +66,102 @@ class _FakeAttention(torch.nn.Module):
         super().__init__()
         self.k_bmm_quantizer = TensorQuantizer()
         self.v_bmm_quantizer = TensorQuantizer()
+
+
+@pytest.mark.parametrize("container", [None, SequentialQuantizer, GroupedQuantizer])
+def test_weight_only_validation_uses_weight_ownership_and_checks_container_children(container):
+    model = torch.nn.Linear(4, 4)
+    quantizers = [TensorQuantizer(QuantizerAttributeConfig(num_bits="iq2_xxs", backend="ggml"))]
+    if container is not None:
+        quantizers.append(
+            TensorQuantizer(QuantizerAttributeConfig(num_bits="iq2_xxs", backend="ggml"))
+        )
+    model.weight_quantizer = container(*quantizers) if container else quantizers[0]
+    model.input_quantizer = TensorQuantizer()
+    model.input_quantizer.disable()
+    validate_weight_only_quantizers(
+        model, supported_formats=("iq2_xxs",), require_fake=True, module_patterns=("",)
+    )
+    with pytest.raises(ValueError):
+        validate_weight_only_quantizers(model, module_patterns=("weight_quantizer*",))
+
+    quantizers[-1].num_bits = "iq2_xs"
+    with pytest.raises(ValueError):
+        validate_weight_only_quantizers(model, supported_formats=("iq2_xxs",))
+    validate_weight_only_quantizers(model)
+    quantizers[-1].disable()
+    validate_weight_only_quantizers(model, supported_formats=("iq2_xxs",))
+
+
+@pytest.mark.parametrize("other", ["attention", "hyper_connection", "experts_extra"])
+def test_weight_only_validation_limits_quantized_owner_modules(other):
+    model = torch.nn.Module()
+    model.experts = torch.nn.Sequential(torch.nn.Linear(4, 4))
+    model.experts[0].weight_quantizer = SequentialQuantizer(TensorQuantizer(), TensorQuantizer())
+    validate_weight_only_quantizers(model, module_patterns=("experts.*",))
+
+    other_module = torch.nn.Sequential(torch.nn.Linear(4, 4))
+    other_module[0].weight_quantizer = TensorQuantizer()
+    model.add_module(other, other_module)
+    with pytest.raises(ValueError):
+        validate_weight_only_quantizers(model, module_patterns=("experts.*",))
+    other_module[0].weight_quantizer.disable()
+    validate_weight_only_quantizers(model, module_patterns=("experts.*",))
+
+
+@pytest.mark.parametrize(
+    "name", ["input_quantizer", "k_bmm_quantizer", "looks_like_weight_quantizer"]
+)
+def test_weight_only_validation_rejects_enabled_nonweight_quantizers(name):
+    model = torch.nn.Linear(4, 4)
+    quantizer = TensorQuantizer()
+    model.add_module(name, quantizer)
+    with pytest.raises(ValueError):
+        validate_weight_only_quantizers(model)
+    quantizer.disable()
+    validate_weight_only_quantizers(model)
+
+
+@pytest.mark.parametrize("transform", ["pre_quant_scale", "rotate", "rotate_back"])
+def test_weight_only_validation_rejects_applied_transforms_even_when_quantizer_disabled(transform):
+    model = torch.nn.Linear(4, 4)
+    attributes = (
+        {"rotate": {"enable": True, "mode": transform}} if transform != "pre_quant_scale" else {}
+    )
+    quantizer = model.weight_quantizer = TensorQuantizer(QuantizerAttributeConfig(**attributes))
+    if transform == "pre_quant_scale":
+        quantizer.pre_quant_scale = torch.full((4,), 2.0)
+    quantizer.disable()
+    with pytest.raises(ValueError):
+        validate_weight_only_quantizers(model)
+    if transform == "pre_quant_scale":
+        assert torch.equal(quantizer(torch.ones(4)), torch.full((4,), 2.0))
+        with quantizer.disable_pre_quant_scale():
+            validate_weight_only_quantizers(model)
+
+
+def test_weight_only_validation_can_require_fake_weights_without_mutating_real_quantizers():
+    model = torch.nn.Linear(4, 4)
+    model.weight_quantizer = TensorQuantizer(QuantizerAttributeConfig(fake_quant=False))
+    validate_weight_only_quantizers(model)
+    with pytest.raises(ValueError):
+        validate_weight_only_quantizers(model, require_fake=True)
+    assert not model.weight_quantizer.fake_quant
+
+
+def test_weight_only_validation_excludes_only_the_requested_subtree():
+    model = torch.nn.Module()
+    model.mtp = torch.nn.Linear(4, 4)
+    model.mtp.input_quantizer = TensorQuantizer()
+    model.mtp.input_quantizer.pre_quant_scale = torch.ones(4)
+    model.mtp_extra = torch.nn.Linear(4, 4)
+    model.mtp_extra.output_quantizer = TensorQuantizer()
+    with pytest.raises(ValueError):
+        validate_weight_only_quantizers(model, excluded_prefixes=("mtp",))
+    model.mtp_extra.output_quantizer.disable()
+    validate_weight_only_quantizers(model, excluded_prefixes=("mtp.",))
+    with pytest.raises(ValueError):
+        validate_weight_only_quantizers(model)
 
 
 @pytest.mark.parametrize(
@@ -108,6 +205,27 @@ def test_iq_quantization_config(
     assert hf_config["effective_bits"] == effective_bits
     assert hf_config["packing"] == "ggml"
     assert hf_config["block_payload_bytes"] == payload_bytes
+
+    per_layer = process_layer_quant_config(
+        {
+            "0.quantization": num_bits,
+            "0.awq_block_size": block_size,
+            "1.quantization": num_bits,
+            "1.awq_block_size": block_size,
+        },
+        force_mixed_precision=True,
+    )
+    assert per_layer["quant_algo"] == "MIXED_PRECISION"
+    assert per_layer["quantized_layers"] == {
+        layer: {
+            "quant_algo": num_bits.upper(),
+            "group_size": block_size,
+            "effective_bits": effective_bits,
+            "block_payload_bytes": payload_bytes,
+            "packing": "ggml",
+        }
+        for layer in ("0", "1")
+    }
 
 
 def _quantize_sequential(layer_cfgs):

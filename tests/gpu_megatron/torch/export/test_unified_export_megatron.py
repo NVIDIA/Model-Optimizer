@@ -362,6 +362,7 @@ def test_megatron_ggml_export_rejects_tensor_parallelism(qformat):
     )
     exporter = object.__new__(GPTModelExporter)
     exporter.model = torch.nn.Sequential(linear)
+    exporter.rules = {}
 
     with (
         patch.object(exporter, "_is_sidecar_writer_rank", return_value=False),
@@ -755,6 +756,7 @@ def test_megatron_ggml_export_rejects_pipeline_parallelism(qformat):
     )
     exporter = object.__new__(GPTModelExporter)
     exporter.model = torch.nn.Sequential(linear)
+    exporter.rules = {}
 
     with (
         patch.object(exporter, "_is_sidecar_writer_rank", return_value=False),
