@@ -110,6 +110,35 @@ class _QuantTELinear(_ParallelLinear):
     _quantized_linear_fn = te_quantized_linear_fn
 
 
+def _per_channel_amax_shape(quantizer: TensorQuantizer, weight: torch.Tensor) -> torch.Size | None:
+    """The shape ``quantizer``'s per-channel amax takes for ``weight``, None if its own already fits.
+
+    Judged by the buffer's own layout (its channel dims, of size > 1), as the kernels broadcast it,
+    not by the configured axis. A one-entry amax (e.g. a constant_amax pin) fits every weight.
+    """
+    amax = getattr(quantizer, "_amax", None)
+    if amax is None or quantizer.block_sizes or amax.numel() == 1 or amax.dim() != weight.dim():
+        return None
+    if all(a in (1, w) for a, w in zip(amax.shape, weight.shape)):
+        return None
+    return torch.Size(1 if a == 1 else w for a, w in zip(amax.shape, weight.shape))
+
+
+def _per_channel_amax_misfits(quantizer: torch.nn.Module, weight: torch.Tensor) -> list:
+    """``quantizer``'s leaves whose per-channel amax doesn't fit the channels of ``weight``."""
+    # A quantizer that doesn't quantize with its amax (disabled, quantization off, or
+    # use_constant_amax) keeps the shape it was saved with.
+    return [
+        leaf
+        for leaf in quantizer.modules()
+        if isinstance(leaf, TensorQuantizer)
+        and leaf.is_enabled
+        and leaf._if_quant
+        and not leaf._use_constant_amax
+        and _per_channel_amax_shape(leaf, weight) is not None
+    ]
+
+
 # Register the public te.pytorch.GroupedLinear class
 @QuantModuleRegistry.register({te_grouped_linear.GroupedLinear: "te_GroupedLinear"})
 class _QuantTEGroupedLinear(_ParallelLinear):
@@ -126,6 +155,12 @@ class _QuantTEGroupedLinear(_ParallelLinear):
         self._functionals_to_replace = value
 
     def _setup(self):
+        if getattr(self, "single_grouped_weight", False):
+            # TE 2.21+ (Megatron-Core ``moe_single_grouped_weight``): one ``weight`` for all GEMMs.
+            raise NotImplementedError(
+                "ModelOpt quantization does not support Transformer Engine GroupedLinear with "
+                "single_grouped_weight=True; build the model with single_grouped_weight=False."
+            )
         if getattr(self, "fuse_wgrad_accumulation", False):
             warnings.warn(
                 "fuse_wgrad_accumulation is not supported with ModelOpt quantization. "
@@ -192,14 +227,23 @@ class _QuantTEGroupedLinear(_ParallelLinear):
             weight_i = getattr(self, f"weight{i}", None)
             if weight_i is None:
                 continue
-            if weight_i.device.type != "cuda":
-                continue  # export loads weights on CPU; the fp4 dry-run needs CUDA — keep loaded amax
             wq_i = self.weight_quantizer[i]
-            q = wq_i[0] if isinstance(wq_i, SequentialQuantizer) else wq_i
-            if not hasattr(q, "_amax") or q._amax is None:
-                continue
             if any(pin_names(leaf) for leaf in wq_i.modules() if isinstance(leaf, TensorQuantizer)):
                 # GGML pins hold no codes to dry-run until the weights load.
+                continue
+            # A per-channel amax restored at another TP size, which the per-channel kernels would
+            # index past its end (a device-side assert). In a sharded restore its values load with
+            # the weights, so it takes this weight's shape only, without reading the (maybe not yet
+            # loaded) weight. Another restore loads the buffers as saved.
+            misfits = []
+            if getattr(self, "_modelopt_resharding_restore", False):
+                misfits = _per_channel_amax_misfits(wq_i, weight_i)
+            for leaf in misfits:
+                leaf._amax = leaf._amax.new_empty(_per_channel_amax_shape(leaf, weight_i))
+            if misfits or weight_i.device.type != "cuda":
+                continue  # export loads weights on CPU; the fp4 dry-run needs CUDA — keep loaded amax
+            q = wq_i[0] if isinstance(wq_i, SequentialQuantizer) else wq_i
+            if not hasattr(q, "_amax") or q._amax is None:
                 continue
             prev_fake = getattr(q, "_fake_quant", True)
             q._fake_quant = True
@@ -251,7 +295,11 @@ class _QuantTEGroupedLinear(_ParallelLinear):
                 f"MSE/static/QAD amax for this expert."
             )
             wq_i.reset_amax()
-            max_calibrate(wq_i, lambda wq, w=weight_i: wq(w), distributed_sync=False)
+            # A sharded restore runs before the weights load (e.g. Megatron-Bridge's), so NaNs in
+            # that memory must not fail calibration; the checkpoint's amax replaces it.
+            max_calibrate(
+                wq_i, lambda wq, w=weight_i: wq(torch.nan_to_num(w)), distributed_sync=False
+            )
 
     def iter_weights_for_calibration(self):
         """Yield ``(weight_i, weight_quantizer)`` for each of the ``num_gemms`` grouped weights."""
@@ -284,8 +332,7 @@ class _QuantTEGroupedLinear(_ParallelLinear):
         # `num_gemms` comes from `self.num_gemms` (set by the public
         # `GroupedLinear.__init__`) rather than from introspecting `*args`, so it's
         # unaffected by that churn.
-        # `*weights_and_biases` is always the trailing variadic — 2 * num_gemms tensors
-        # (weights, then biases).
+        # `*weights_and_biases` is the trailing variadic: weights, then biases.
         # See `te_quantized_linear_fn` for why we look up `_forward` here.
         # `_forward` path receives a leading None (placeholder ctx); `_apply` does not.
         orig_forward = getattr(
@@ -297,7 +344,12 @@ class _QuantTEGroupedLinear(_ParallelLinear):
         ctx_offset = 0 if func_name == "_forward" else 1
         inp_pos = sig_params.index("inp") - ctx_offset
         num_gemms = self.num_gemms
-        weights_start = len(args) - 2 * num_gemms
+        if "fwd_args" in sig_params:
+            # TE 2.21+: `(inp, fwd_args, *weights_and_biases)`, with no biases when `bias=False`.
+            weights_start = sig_params.index("fwd_args") + 1 - ctx_offset
+        else:
+            # TE <= 2.20 always passes num_gemms biases after the weights.
+            weights_start = len(args) - 2 * num_gemms
 
         new_args = list(args)
         new_args[inp_pos] = self.input_quantizer(args[inp_pos])

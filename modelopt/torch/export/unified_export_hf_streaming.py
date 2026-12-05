@@ -52,6 +52,7 @@ from .quant_utils import (
 )
 from .registry import ExportContext
 from .unified_export_hf import (
+    _convert_custom_backends,
     _dispatch_export_handler,
     _prepare_model_for_export,
     _prepare_moe_inputs,
@@ -343,12 +344,18 @@ def _export_transformers_checkpoint_streaming(
         ``quantization_config`` into ``config.json``.
 
     Raises:
-        NotImplementedError: if the model's conversion mapping regroups tensors.
+        NotImplementedError: if the model's conversion mapping regroups tensors, or if an enabled
+            quantizer uses a custom backend with an export converter, which this export does not
+            run (see ``register_quant_backend``).
         RuntimeError: if decoder layers cannot be discovered for layer-wise materialization.
     """
     # Deferred: modelopt.torch.quantization imports modelopt.torch.export, so importing the
     # per-model PTQ module at module scope here would risk an import cycle.
     from modelopt.torch.models.step3p5.modeling_ptq import _reconstruct_fused_moe_linear
+
+    # Refuses a model that needs an export converter, since it is offloaded, before anything is
+    # written.
+    _convert_custom_backends(model)
 
     export_dir = Path(export_dir)
     # Materialization dispatch walks the module tree from the root; without these maps each
