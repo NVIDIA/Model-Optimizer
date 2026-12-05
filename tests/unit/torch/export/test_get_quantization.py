@@ -51,6 +51,7 @@ from modelopt.torch.export.quant_utils import (
     seed_carried_over_exclusions,
     uses_iq_quantization,
 )
+from modelopt.torch.export.quantized_weight_export import capture_quantized_weight_export_state
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.nn import (
     GroupedQuantizer,
@@ -311,6 +312,16 @@ def test_fp8_upcast_exports_only_kv_cache_scales():
         NVFP4QTensor.get_weights_scaling_factor_2_from_quantizer(attention.k_bmm_quantizer)
     with pytest.raises(NotImplementedError, match="fp8_upcast"):
         NVFP4QTensor.get_activation_scaling_factor(attention.k_bmm_quantizer)
+
+    # W4A8 (FP8 activations) supplies the NVFP4 global scale itself, so the format check refuses.
+    linear = torch.nn.Linear(16, 16)
+    linear.weight_quantizer = TensorQuantizer(cfg, amax=torch.tensor(1.0))
+    linear.input_quantizer = TensorQuantizer(
+        QuantizerAttributeConfig(num_bits=(4, 3)), amax=torch.tensor(1.0)
+    )
+    for export in (get_quantization_format, capture_quantized_weight_export_state):
+        with pytest.raises(NotImplementedError, match="fp8_upcast"):
+            export(linear)
 
 
 def test_large_fp8_scale_check_is_device_agnostic():

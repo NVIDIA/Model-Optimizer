@@ -338,8 +338,9 @@ class TensorQuantizer(nn.Module):
     def _check_fp8_upcast(self):
         """Reject an effective ``fp8_upcast`` configuration the config validator would reject.
 
-        Partial updates and attribute setters bypass ``QuantizerAttributeConfig`` validation, so
-        this runs before dispatch rather than on update, which would leave a refused update applied.
+        Partial updates, attribute setters and state restores bypass ``QuantizerAttributeConfig``
+        validation, so ``forward`` checks before quantizing, ahead of any subclass's
+        ``_fake_quantize``; checking on update would leave a refused update applied.
         """
         if self._fp8_upcast and not (
             self.is_nvfp4_dynamic
@@ -978,7 +979,6 @@ class TensorQuantizer(nn.Module):
 
     def _fake_quantize(self, inputs):
         """Fake quantization."""
-        self._check_fp8_upcast()
         if self.backend is not None:
             if self.backend not in _QUANT_FUNCTIONAL_BACKENDS:
                 raise KeyError(f"Quant backend '{self.backend}' is not registered.")
@@ -1321,6 +1321,7 @@ class TensorQuantizer(nn.Module):
             self.collect(inputs)
 
         if self._if_quant:
+            self._check_fp8_upcast()
             # Check if the input tensor is contiguous
             # Non-contiguous tensors will generate incorrect FP4 quantization results
             if hasattr(inputs, "is_contiguous") and not inputs.is_contiguous():
