@@ -16,6 +16,7 @@
 """Exercise native-name recipe search, finalization, and checkpoint reuse without Megatron."""
 
 import copy
+import mmap
 import shutil
 from functools import partial
 from pathlib import Path
@@ -110,9 +111,16 @@ def _recipe(finalize=None, method="kl_div"):
 
 
 @pytest.mark.parametrize(
-    ("method", "finalize"), [("gradient", None), ("kl_div", None), ("kl_div", "max")]
+    ("method", "finalize", "resume"),
+    [
+        ("gradient", None, "replaced"),
+        ("kl_div", None, "replaced"),
+        ("kl_div", "max", "complete"),
+        ("gradient", None, "calibration"),
+        ("kl_div", None, "calibration"),
+    ],
 )
-def test_search_checkpoint_trains_after_roundtrip(tmp_path, method, finalize, monkeypatch):
+def test_search_checkpoint_trains_after_roundtrip(tmp_path, method, finalize, resume, monkeypatch):
     """HF selectors reach native experts; the selected student survives checkpointing and KD."""
     torch.manual_seed(1)
     model = _MoE().eval()
@@ -131,9 +139,15 @@ def test_search_checkpoint_trains_after_roundtrip(tmp_path, method, finalize, mo
     }
     ready = run_auto_quantize(model, **kwargs)
     assert ready == (finalize is None)
+    initial_output = model(data[0]).detach() if ready else None
+    if resume == "calibration":
+        path = Path(kwargs["checkpoint"]) / "rank0.pth"
+        state = safe_load(path, weights_only=True)
+        state["candidate_stats"].clear()
+        safe_save(state, path)
     model = _MoE().eval()
     model.load_state_dict(source)
-    if finalize is None:
+    if resume == "replaced":
         read_checkpoint = _autoquant._checkpoint_state
 
         def replace_after_validation(checkpoint, *args):
@@ -145,7 +159,13 @@ def test_search_checkpoint_trains_after_roundtrip(tmp_path, method, finalize, mo
             return state
 
         monkeypatch.setattr(_autoquant, "_checkpoint_state", replace_after_validation)
-    assert run_auto_quantize(model, **kwargs)
+    # Check recovery even when the caller enables shared checkpoint mappings.
+    with torch.serialization.set_default_mmap_options(mmap.MAP_SHARED):
+        assert run_auto_quantize(model, **kwargs)
+    if resume == "calibration":
+        model = _MoE().eval()
+        model.load_state_dict(source)
+        assert run_auto_quantize(model, **kwargs)
     for layer in model.decoder.layers:
         choices = {
             getattr(e, fc).weight_quantizer.num_bits
@@ -159,6 +179,8 @@ def test_search_checkpoint_trains_after_roundtrip(tmp_path, method, finalize, mo
             for fc in ("linear_fc1", "linear_fc2")
         )
     expected = model(data[0]).detach()
+    if initial_output is not None:
+        torch.testing.assert_close(expected, initial_output, rtol=0, atol=0)
     path = tmp_path / "student.pth"
     mto.save(model, path)
     restored = mto.restore(_MoE().eval(), path)

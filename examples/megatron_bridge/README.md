@@ -174,8 +174,9 @@ and saves the Megatron checkpoint. `--auto_quantize_checkpoint` is required for
 this flow and must name a directory. Its per-rank files and Bridge provenance sidecars must remain together;
 changing the source, recipe, calibration arguments, or parallel layout needs a new
 search path. Reuse checks hash the resolved model files (streamed once on rank zero)
-and each rank's tokenized calibration inputs. Keep source weights and calibration data
-unchanged between runs. Ranks must agree on whether calibration and scores are saved;
+and each rank's tokenized calibration inputs. Use a fixed source snapshot: keep source
+weights and calibration data unchanged throughout each invocation (including model
+loading) and between runs. Ranks must agree on whether calibration and scores are saved;
 an interrupted search with either stage missing on some ranks is refused before search
 or finalization. Restart it with a new empty checkpoint directory. Search consumes the
 state Bridge validated without reopening its file.

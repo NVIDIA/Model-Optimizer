@@ -188,8 +188,9 @@ def _checkpoint_state(checkpoint, recipe, provenance):
         else:
             metadata.parent.mkdir(parents=True, exist_ok=True)
             metadata.write_text(json.dumps({"signature": signature}))
+        # A calibration-only resume saves back to this file after scoring.
         state = (
-            safe_load(path, map_location="cpu", mmap=True, weights_only=True)
+            safe_load(path, map_location="cpu", mmap=False, weights_only=True)
             if path.is_file()
             else None
         )
