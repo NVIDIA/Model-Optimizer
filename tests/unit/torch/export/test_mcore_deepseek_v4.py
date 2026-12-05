@@ -357,6 +357,8 @@ def test_native_qad_config_replaces_source_fp8_and_excludes_mtp():
 
 
 def _constructor_fixture(monkeypatch, architecture):
+    pytest.importorskip("transformers")
+
     class FakeGPT(nn.Module):
         pass
 
