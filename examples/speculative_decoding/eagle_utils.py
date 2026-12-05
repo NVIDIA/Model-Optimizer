@@ -281,16 +281,6 @@ class EagleTrainerWithAccLog(Trainer):
                     f"master -- which costs acceptance length, but is the only option if the "
                     f"optimizer is the point (adamw_8bit and adafactor both land here)."
                 )
-            # `optim` defaults to adamw_torch_fused, and the fused kernel writes the update
-            # straight into the parameter it was handed -- which for us is the bf16 model
-            # weight, not the fp32 master, so the master would never advance. foreach is the
-            # multi-tensor path and is equivalent here.
-            if kwargs.pop("fused", False):
-                kwargs.setdefault("foreach", True)
-                print_rank_0(
-                    "dflash_fp32_master_weights: using the foreach AdamW path instead of "
-                    "the fused one, which cannot hold master weights."
-                )
             decay = self.get_decay_parameter_names(model)
             named = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
             self.optimizer = MasterWeightAdamW(
