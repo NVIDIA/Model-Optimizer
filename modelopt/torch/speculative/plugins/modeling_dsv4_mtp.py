@@ -109,7 +109,11 @@ class DeepSeekV4MTPModule(MTPModule):
 
     @contextmanager
     def fsdp2_context(self):
-        """Keep native controls in FP32 while FSDP2 gathers large projections in BF16."""
+        """Keep native controls in FP32 during Trainer/Accelerate FSDP2 preparation.
+
+        The caller must look up `torch.distributed.fsdp.fully_shard` inside this context.
+        Helpers such as `fsdp2_wrap` that imported the function earlier bypass the hook.
+        """
         fully_shard = fsdp.fully_shard
 
         def wrap(module, **kwargs):
@@ -382,10 +386,15 @@ class DeepSeekV4MTPAdapter(NativeMTPAdapter):
     @staticmethod
     def _native_tensors(state, config):
         """Map module state or lazy checkpoint slices to one native tensor at a time."""
+        gate_up_key = "decoder.mlp.experts.gate_up_proj"
+        down_key = "decoder.mlp.experts.down_proj"
+        unmapped = state.keys() - _DIRECT_STATE_KEYS.values() - {gate_up_key, down_key}
+        if unmapped:
+            raise NativeMTPCheckpointError(f"No native checkpoint mapping for {sorted(unmapped)}")
         for source, target in _DIRECT_STATE_KEYS.items():
             yield "mtp.0." + source, state[target][:]
-        gate_up = state["decoder.mlp.experts.gate_up_proj"]
-        down = state["decoder.mlp.experts.down_proj"]
+        gate_up = state[gate_up_key]
+        down = state[down_key]
         width = config.moe_intermediate_size
         for i in range(config.n_routed_experts):
             yield f"mtp.0.ffn.experts.{i}.w1.weight", gate_up[i, :width]
