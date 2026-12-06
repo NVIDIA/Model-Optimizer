@@ -102,23 +102,32 @@ The other four train bases derived from published checkpoints, as the authors di
   `nvidia/Qwen3.6-35B-A3B-NVFP4@1355db6a`, `nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00`) dequantized into
   the layout of the BF16 release (`nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16@a9904d24`,
   `Qwen/Qwen3.6-35B-A3B@995ad96e`, `google/gemma-4-26B-A4B-it@b2a81a03`). Each quantized weight is
-  dequantized in FP32 and rounded once to BF16 (NVFP4: E2M1 value x FP8 block scale x FP32
-  `weight_scale_2`; FP8: value x `weight_scale`), and every other tensor is kept. Where the release
+  dequantized in FP32 and rounded once to BF16 (NVFP4: E2M1 value x (FP8 block scale x FP32
+  `weight_scale_2`); FP8: value x `weight_scale`), and every other tensor is kept. Where the release
   fuses the experts, their weights are stacked into its tensors, gate rows before up rows in
   `gate_up_proj`. Gemma-4-26B-A4B's NVFP4 checkpoint quantizes only the routed experts, yet the
   stock release cannot stand in for it: the recipe drafts with `solospec_draft_weight_quant: nvfp4`,
   which fake-quantizes linear layers but not fused experts, so only this base gives the draft NVFP4
-  experts.
+  experts. `python solospec_tools/dequantize_base.py --base <BF16 release> --quantized <NVFP4
+  checkpoint> --output <dir>` builds such a base. It rebuilds NemotronH's validated base value for
+  value; Qwen3.6's and Gemma-4-26B's validated bases multiplied the E2M1 value by the block scale
+  first, so about 0.1% of their expert values differ from its output by one BF16 rounding step.
 - **DiffusionGemma-26B-A4B**: its decoder rewrapped as Gemma-4, which decodes causally. The base
   takes `google/gemma-4-26B-A4B-it@b2a81a03`'s config, tokenizer, processor and every tensor outside
   `model.language_model.`, and each `model.language_model.<k>` from `model.decoder.<k>` of
   `google/diffusiongemma-26B-A4B-it@0f28bc42`; the decoder's `self_conditioning` tensors are
   dropped. SoloSpec refuses the `diffusion_gemma` checkpoint itself, by its model type, so rewrap
-  it first.
+  it first: `python solospec_tools/rewrap_diffusiongemma.py --gemma4 <gemma-4-26B-A4B-it>
+  --diffusiongemma <diffusiongemma-26B-A4B-it> --output <dir>` rebuilds the validated base tensor
+  for tensor.
 
 The recipes' corpora were decoded greedily (temperature 0) from prompts that the base's chat
 template rendered with the generation prompt, passed to the engine as token ids; each record holds
-`prompt_ids` and `completion_ids` as the engine returned them.
+`prompt_ids` and `completion_ids` as the engine returned them. `solospec_tools/generate_corpus.py`
+generates such a corpus with vLLM, which it needs, one process per GPU, with the thinking fraction
+and lengths that the bullets below give per recipe as its flags. Greedy decoding is not
+batch-invariant, so a rerun reproduces only some completions token for token, each still the
+base's own greedy output.
 
 - **Thinking** is off for NemotronH, Qwen3.8-27B and Gemma-4-26B-A4B, and on for half of the
   prompts of the other three, chosen by a hash of the prompt's messages, so that the choice does
