@@ -144,6 +144,40 @@ def test_tied_endpoints_and_mixed_headers_on_cpu_and_meta(tmp_path):
 
 
 @pytest.mark.parametrize(
+    ("scale_dtype", "storage_dtype"),
+    [(torch.uint8, "U8"), (torch.int8, "I8"), (torch.float8_e8m0fnu, "F8_E8M0")],
+)
+def test_native_training_checkpoint_saves_export_metadata(tmp_path, scale_dtype, storage_dtype):
+    source = tmp_path / "base"
+    source.mkdir()
+    expected = write_dsv4_mtp_checkpoint(source, scale_dtype=scale_dtype)
+    config_path = source / "config.json"
+    config_bytes = config_path.read_bytes() + b"\r\n"
+    config_path.write_bytes(config_bytes)
+
+    model = create_native_mtp_boost_model(source)
+    source.rename(tmp_path / "moved-base")
+    checkpoint = tmp_path / "training"
+    model.save_pretrained(checkpoint)
+
+    metadata = json.loads((checkpoint / "config.json").read_text())["mtp_export"]
+    assert metadata["version"] == 1
+    assert metadata["base_config"].encode("utf-8") == config_bytes
+    tensors = metadata["tensors"]
+    assert set(tensors) == {key for key in expected if key.startswith("mtp.0.")}
+    assert tensors["mtp.0.e_proj.weight"] == {
+        "dtype": "F8_E4M3",
+        "scale": {"dtype": storage_dtype, "shape": [1, 1]},
+    }
+    assert tensors["mtp.0.ffn.experts.0.w1.weight"] == {
+        "dtype": "I8",
+        "scale": {"dtype": storage_dtype, "shape": [96, 4]},
+    }
+    assert tensors["mtp.0.enorm.weight"] == {"dtype": "BF16", "scale": None}
+    assert tensors["mtp.0.hc_head_scale"] == {"dtype": "F32", "scale": None}
+
+
+@pytest.mark.parametrize(
     "filename",
     ["config.json", "model.safetensors.index.json", "model.safetensors", "mtp.safetensors"],
 )
