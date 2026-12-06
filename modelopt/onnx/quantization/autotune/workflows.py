@@ -35,7 +35,6 @@ from modelopt.onnx.quantization.autotune.benchmark import (
     default_timing_cache_file,
 )
 from modelopt.onnx.quantization.autotune.common import Config, PatternCache
-from modelopt.onnx.quantization.qdq_utils import get_quantized_tensors
 
 _benchmark_instance = None
 
@@ -177,6 +176,31 @@ def _region_matches_filter(region, graph, filter_patterns: list[str]) -> bool:
 def _sorted_names(names: list[str] | None) -> list[str] | None:
     """Node names in a canonical order for the state file, or None when there are none."""
     return sorted(set(names)) if names else None
+
+
+def _baseline_float_tensors(qdq_model: onnx.ModelProto) -> set[str]:
+    """Names of the float tensors that a QDQ baseline quantizes.
+
+    ``get_quantized_tensors`` returns the quantized side of each ``DequantizeLinear``; tools such
+    as ONNX Runtime give it a new name (``c_QuantizeLinear_Output`` for ``c``), which matches no
+    tensor in the float model. Each ``DequantizeLinear`` fed by a ``QuantizeLinear`` is mapped to
+    that ``QuantizeLinear``'s input instead. A weight-only ``DequantizeLinear`` on an initializer
+    is left out: insertion points quantize the weights of Conv, ConvTranspose, Gemm and MatMul
+    together with their activation input, so the activation site already seeds it.
+    """
+    graph = qdq_model.graph
+    producers = {output: node for node in graph.node for output in node.output}
+    initializers = {initializer.name for initializer in graph.initializer}
+    float_tensors = set()
+    for node in graph.node:
+        if node.op_type != "DequantizeLinear" or node.input[0] in initializers:
+            continue
+        producer = producers.get(node.input[0])
+        if producer is not None and producer.op_type == "QuantizeLinear":
+            float_tensors.add(producer.input[0])
+        else:
+            float_tensors.add(node.input[0])
+    return float_tensors
 
 
 def region_pattern_autotuning_workflow(
@@ -378,7 +402,7 @@ def region_pattern_autotuning_workflow(
         if qdq_baseline_path.exists():
             logger.info(f"Importing patterns from QDQ baseline: {qdq_baseline_model}")
             qdq_model = onnx.load(str(qdq_baseline_path))
-            quantized_tensors = get_quantized_tensors(qdq_model)
+            quantized_tensors = _baseline_float_tensors(qdq_model)
             logger.debug(f"Found {len(quantized_tensors)} quantized tensors in baseline")
             autotuner.import_insertion_points(quantized_tensors)
             logger.info("Pattern import complete")
