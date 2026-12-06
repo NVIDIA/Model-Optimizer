@@ -85,6 +85,10 @@ quantization
 
 
 
+   modelopt.torch.quantization.repair
+
+
+
    modelopt.torch.quantization.repair_formats
 
 

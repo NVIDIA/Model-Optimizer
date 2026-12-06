@@ -46,6 +46,7 @@ adapter
    
       create_native_mtp_boost_model
       get_native_mtp_adapter
+      load_native_mtp_for_export
       register_native_mtp_adapter
    
    

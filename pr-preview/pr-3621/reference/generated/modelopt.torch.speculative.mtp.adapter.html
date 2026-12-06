@@ -2,7 +2,7 @@
 <html lang="en" data-accent-color="green" data-content_root="../../">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>adapter - Model Optimizer 0.0.1.dev1+ga19c2b161</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="plugins" href="modelopt.torch.speculative.plugins.html" /><link rel="prev" title="mtp" href="modelopt.torch.speculative.mtp.html" /><script>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>adapter - Model Optimizer 0.0.1.dev1+g14c5886ff</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="plugins" href="modelopt.torch.speculative.plugins.html" /><link rel="prev" title="mtp" href="modelopt.torch.speculative.mtp.html" /><script>
     function setColorMode(t){let e=document.documentElement;e.setAttribute("data-color-mode",t);let a=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches,s=t;"auto"===t&&(s=a?"dark":"light"),"light"===s?(e.classList.remove("dark"),e.classList.add("light")):(e.classList.remove("light"),e.classList.add("dark"))}
     setColorMode(localStorage._theme||"auto");
   </script><link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=e1a1ceaf" />
@@ -104,6 +104,13 @@ data-aria-dark="Switch to auto color mode">
 </ul>
 </li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/quantization_aware_training_and_distillation.html">Quantization-Aware Training and Distillation</a></li>
+<li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/evaluation/index.html">Evaluation</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../announcements/evaluating_models_efficiently_during_optimization_experiments/index.html">Evaluating Models Efficiently During Optimization Experiments</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="../../announcements/evaluating_models_efficiently_during_optimization_experiments/reproducibility/index.html">Reproducibility notes</a></li>
+</ul>
+</li>
+</ul>
+</li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/2_save_load.html">Saving &amp; Restoring</a></li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/3_pruning.html">Pruning</a></li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/4_distillation.html">Distillation</a></li>
@@ -190,6 +197,7 @@ data-aria-dark="Switch to auto color mode">
 </li>
 <li class="toctree-l2 current"><a class="reference internal" href="modelopt.torch.html">torch</a><ul class="current">
 <li class="toctree-l3"><a class="reference internal" href="modelopt.torch.distill.html">distill</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.bypass.html">modelopt.torch.distill.bypass</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.config.html">config</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.distillation.html">distillation</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.distillation_model.html">distillation_model</a></li>
@@ -325,6 +333,7 @@ data-aria-dark="Switch to auto color mode">
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.nn.html">nn</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.plugins.html">plugins</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.qtensor.html">qtensor</a></li>
+<li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.repair.html">repair</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.repair_formats.html">repair_formats</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.tensor_quant.html">tensor_quant</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.utils.html">utils</a></li>
@@ -407,14 +416,15 @@ data-aria-dark="Switch to auto color mode">
 <li><a class="reference internal" href="#modelopt.torch.speculative.mtp.adapter.NativeMTPAdapter.create"><code class="docutils literal notranslate"><span class="pre">NativeMTPAdapter.create()</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.torch.speculative.mtp.adapter.NativeMTPAdapter.export_tensors"><code class="docutils literal notranslate"><span class="pre">NativeMTPAdapter.export_tensors()</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.torch.speculative.mtp.adapter.NativeMTPAdapter.load_mtp"><code class="docutils literal notranslate"><span class="pre">NativeMTPAdapter.load_mtp()</span></code></a></li>
+<li><a class="reference internal" href="#modelopt.torch.speculative.mtp.adapter.NativeMTPAdapter.load_mtp_for_export"><code class="docutils literal notranslate"><span class="pre">NativeMTPAdapter.load_mtp_for_export()</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.torch.speculative.mtp.adapter.NativeMTPAdapter.name"><code class="docutils literal notranslate"><span class="pre">NativeMTPAdapter.name</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.torch.speculative.mtp.adapter.NativeMTPAdapter.supports"><code class="docutils literal notranslate"><span class="pre">NativeMTPAdapter.supports()</span></code></a></li>
-<li><a class="reference internal" href="#modelopt.torch.speculative.mtp.adapter.NativeMTPAdapter.validate_export_config"><code class="docutils literal notranslate"><span class="pre">NativeMTPAdapter.validate_export_config()</span></code></a></li>
 </ul>
 </li>
 <li><a class="reference internal" href="#modelopt.torch.speculative.mtp.adapter.NativeMTPCheckpointError"><code class="docutils literal notranslate"><span class="pre">NativeMTPCheckpointError</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.torch.speculative.mtp.adapter.create_native_mtp_boost_model"><code class="docutils literal notranslate"><span class="pre">create_native_mtp_boost_model()</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.torch.speculative.mtp.adapter.get_native_mtp_adapter"><code class="docutils literal notranslate"><span class="pre">get_native_mtp_adapter()</span></code></a></li>
+<li><a class="reference internal" href="#modelopt.torch.speculative.mtp.adapter.load_native_mtp_for_export"><code class="docutils literal notranslate"><span class="pre">load_native_mtp_for_export()</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.torch.speculative.mtp.adapter.register_native_mtp_adapter"><code class="docutils literal notranslate"><span class="pre">register_native_mtp_adapter()</span></code></a></li>
 </ul>
 </div><div id="ethical-ad-placement" data-ea-publisher="readthedocs"></div></div>
@@ -464,7 +474,7 @@ data-aria-dark="Switch to auto color mode">
   <article class="yue dark-code" role="main">
           <section id="adapter">
 <h1>adapter<a class="headerlink" href="#adapter" title="Link to this heading">#</a></h1>
-<p id="module-modelopt.torch.speculative.mtp.adapter">Adapter dispatch for checkpoint-native MTP training.</p>
+<p id="module-modelopt.torch.speculative.mtp.adapter">Adapter dispatch for checkpoint-native MTP training and export.</p>
 <p class="rubric">Classes</p>
 <div class="table-wrapper autosummary longtable docutils container">
 <table class="autosummary longtable docutils align-default">
@@ -485,7 +495,10 @@ data-aria-dark="Switch to auto color mode">
 <tr class="row-even"><td><p><a class="reference internal" href="#modelopt.torch.speculative.mtp.adapter.get_native_mtp_adapter" title="modelopt.torch.speculative.mtp.adapter.get_native_mtp_adapter"><code class="xref py py-obj docutils literal notranslate"><span class="pre">get_native_mtp_adapter</span></code></a></p></td>
 <td><p>Resolve exactly one matching adapter, or validate the explicitly selected one.</p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.torch.speculative.mtp.adapter.register_native_mtp_adapter" title="modelopt.torch.speculative.mtp.adapter.register_native_mtp_adapter"><code class="xref py py-obj docutils literal notranslate"><span class="pre">register_native_mtp_adapter</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.torch.speculative.mtp.adapter.load_native_mtp_for_export" title="modelopt.torch.speculative.mtp.adapter.load_native_mtp_for_export"><code class="xref py py-obj docutils literal notranslate"><span class="pre">load_native_mtp_for_export</span></code></a></p></td>
+<td><p>Build the native MTP module on meta from a consolidated HF training checkpoint.</p></td>
+</tr>
+<tr class="row-even"><td><p><a class="reference internal" href="#modelopt.torch.speculative.mtp.adapter.register_native_mtp_adapter" title="modelopt.torch.speculative.mtp.adapter.register_native_mtp_adapter"><code class="xref py py-obj docutils literal notranslate"><span class="pre">register_native_mtp_adapter</span></code></a></p></td>
 <td><p>Register one named checkpoint implementation; duplicate names are rejected.</p></td>
 </tr>
 </tbody>
@@ -519,7 +532,7 @@ FakeBase construction. Never load the target backbone for offline training.</p>
 
 <dl class="py method">
 <dt class="sig sig-object py" id="modelopt.torch.speculative.mtp.adapter.NativeMTPAdapter.export_tensors">
-<span class="property"><span class="k"><span class="pre">classmethod</span></span><span class="w"> </span></span><span class="sig-name descname"><span class="pre">export_tensors</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">model_path</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">mtp</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">state</span></span></em>, <em class="sig-param"><span class="keyword-only-separator o"><abbr title="Keyword-only parameters separator (PEP 3102)"><span class="pre">*</span></abbr></span></em>, <em class="sig-param"><span class="n"><span class="pre">device</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#modelopt.torch.speculative.mtp.adapter.NativeMTPAdapter.export_tensors" title="Link to this definition">#</a></dt>
+<span class="property"><span class="k"><span class="pre">classmethod</span></span><span class="w"> </span></span><span class="sig-name descname"><span class="pre">export_tensors</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">mtp</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">state</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">layout</span></span></em>, <em class="sig-param"><span class="keyword-only-separator o"><abbr title="Keyword-only parameters separator (PEP 3102)"><span class="pre">*</span></abbr></span></em>, <em class="sig-param"><span class="n"><span class="pre">device</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#modelopt.torch.speculative.mtp.adapter.NativeMTPAdapter.export_tensors" title="Link to this definition">#</a></dt>
 <dd><p>Yield native <code class="docutils literal notranslate"><span class="pre">(name,</span> <span class="pre">tensor)</span></code> pairs from lazy training-checkpoint slices.</p>
 <p><code class="docutils literal notranslate"><span class="pre">mtp</span></code> is the module loaded on meta for shape and configuration metadata.
 The export framework validates <code class="docutils literal notranslate"><span class="pre">state</span></code> against it and owns checkpoint writing.</p>
@@ -543,6 +556,24 @@ The export framework validates <code class="docutils literal notranslate"><span 
 </dl>
 </dd></dl>
 
+<dl class="py method">
+<dt class="sig sig-object py" id="modelopt.torch.speculative.mtp.adapter.NativeMTPAdapter.load_mtp_for_export">
+<span class="property"><span class="k"><span class="pre">classmethod</span></span><span class="w"> </span></span><span class="sig-name descname"><span class="pre">load_mtp_for_export</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">base_config</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">training_config</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">layout</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#modelopt.torch.speculative.mtp.adapter.NativeMTPAdapter.load_mtp_for_export" title="Link to this definition">#</a></dt>
+<dd><p>Validate the saved config and tensor layout and build an MTP module on meta.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>base_config</strong> (<em>dict</em>)</p></li>
+<li><p><strong>training_config</strong> (<em>dict</em>)</p></li>
+<li><p><strong>layout</strong> (<em>dict</em>)</p></li>
+</ul>
+</dd>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p>MTPModule</p>
+</dd>
+</dl>
+</dd></dl>
+
 <dl class="py attribute">
 <dt class="sig sig-object py" id="modelopt.torch.speculative.mtp.adapter.NativeMTPAdapter.name">
 <span class="sig-name descname"><span class="pre">name</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">str</span></span><a class="headerlink" href="#modelopt.torch.speculative.mtp.adapter.NativeMTPAdapter.name" title="Link to this definition">#</a></dt>
@@ -558,23 +589,6 @@ The export framework validates <code class="docutils literal notranslate"><span 
 </dd>
 <dt class="field-even">Return type<span class="colon">:</span></dt>
 <dd class="field-even"><p><em>bool</em></p>
-</dd>
-</dl>
-</dd></dl>
-
-<dl class="py method">
-<dt class="sig sig-object py" id="modelopt.torch.speculative.mtp.adapter.NativeMTPAdapter.validate_export_config">
-<span class="property"><span class="k"><span class="pre">classmethod</span></span><span class="w"> </span></span><span class="sig-name descname"><span class="pre">validate_export_config</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">mtp</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">training_config</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#modelopt.torch.speculative.mtp.adapter.NativeMTPAdapter.validate_export_config" title="Link to this definition">#</a></dt>
-<dd><p>Reject training settings incompatible with the native deployment configuration.</p>
-<dl class="field-list simple">
-<dt class="field-odd">Parameters<span class="colon">:</span></dt>
-<dd class="field-odd"><ul class="simple">
-<li><p><strong>mtp</strong> (<em>Module</em>)</p></li>
-<li><p><strong>training_config</strong> (<em>dict</em>)</p></li>
-</ul>
-</dd>
-<dt class="field-even">Return type<span class="colon">:</span></dt>
-<dd class="field-even"><p><em>None</em></p>
 </dd>
 </dl>
 </dd></dl>
@@ -620,6 +634,24 @@ The export framework validates <code class="docutils literal notranslate"><span 
 </dd>
 <dt class="field-even">Return type<span class="colon">:</span></dt>
 <dd class="field-even"><p><a class="reference internal" href="modelopt.torch.fastgen.config.html#modelopt.torch.fastgen.config.EMAConfig.type" title="modelopt.torch.fastgen.config.EMAConfig.type"><em>type</em></a>[<a class="reference internal" href="#modelopt.torch.speculative.mtp.adapter.NativeMTPAdapter" title="modelopt.torch.speculative.mtp.adapter.NativeMTPAdapter"><em>NativeMTPAdapter</em></a>]</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="modelopt.torch.speculative.mtp.adapter.load_native_mtp_for_export">
+<span class="sig-name descname"><span class="pre">load_native_mtp_for_export</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">training_checkpoint</span></span></em>, <em class="sig-param"><span class="keyword-only-separator o"><abbr title="Keyword-only parameters separator (PEP 3102)"><span class="pre">*</span></abbr></span></em>, <em class="sig-param"><span class="n"><span class="pre">device</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">'cpu'</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#modelopt.torch.speculative.mtp.adapter.load_native_mtp_for_export" title="Link to this definition">#</a></dt>
+<dd><p>Build the native MTP module on meta from a consolidated HF training checkpoint.</p>
+<p>The module’s exporter streams weights from the checkpoint and requantizes them on <code class="docutils literal notranslate"><span class="pre">device</span></code>.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>training_checkpoint</strong> (<em>str</em><em> | </em><em>Path</em>)</p></li>
+<li><p><strong>device</strong> (<em>device</em><em> | </em><em>str</em>)</p></li>
+</ul>
+</dd>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p>MTPModule</p>
 </dd>
 </dl>
 </dd></dl>

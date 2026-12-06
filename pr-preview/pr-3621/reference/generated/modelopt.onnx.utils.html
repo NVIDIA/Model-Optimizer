@@ -2,7 +2,7 @@
 <html lang="en" data-accent-color="green" data-content_root="../../">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>utils - Model Optimizer 0.0.1.dev1+ga19c2b161</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="torch" href="modelopt.torch.html" /><link rel="prev" title="trt_utils" href="modelopt.onnx.trt_utils.html" /><script>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>utils - Model Optimizer 0.0.1.dev1+g14c5886ff</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="torch" href="modelopt.torch.html" /><link rel="prev" title="trt_utils" href="modelopt.onnx.trt_utils.html" /><script>
     function setColorMode(t){let e=document.documentElement;e.setAttribute("data-color-mode",t);let a=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches,s=t;"auto"===t&&(s=a?"dark":"light"),"light"===s?(e.classList.remove("dark"),e.classList.add("light")):(e.classList.remove("light"),e.classList.add("dark"))}
     setColorMode(localStorage._theme||"auto");
   </script><link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=e1a1ceaf" />
@@ -104,6 +104,13 @@ data-aria-dark="Switch to auto color mode">
 </ul>
 </li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/quantization_aware_training_and_distillation.html">Quantization-Aware Training and Distillation</a></li>
+<li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/evaluation/index.html">Evaluation</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../announcements/evaluating_models_efficiently_during_optimization_experiments/index.html">Evaluating Models Efficiently During Optimization Experiments</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="../../announcements/evaluating_models_efficiently_during_optimization_experiments/reproducibility/index.html">Reproducibility notes</a></li>
+</ul>
+</li>
+</ul>
+</li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/2_save_load.html">Saving &amp; Restoring</a></li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/3_pruning.html">Pruning</a></li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/4_distillation.html">Distillation</a></li>
@@ -190,6 +197,7 @@ data-aria-dark="Switch to auto color mode">
 </li>
 <li class="toctree-l2"><a class="reference internal" href="modelopt.torch.html">torch</a><ul>
 <li class="toctree-l3"><a class="reference internal" href="modelopt.torch.distill.html">distill</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.bypass.html">modelopt.torch.distill.bypass</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.config.html">config</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.distillation.html">distillation</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.distillation_model.html">distillation_model</a></li>
@@ -325,6 +333,7 @@ data-aria-dark="Switch to auto color mode">
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.nn.html">nn</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.plugins.html">plugins</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.qtensor.html">qtensor</a></li>
+<li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.repair.html">repair</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.repair_formats.html">repair_formats</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.tensor_quant.html">tensor_quant</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.utils.html">utils</a></li>
@@ -450,6 +459,7 @@ data-aria-dark="Switch to auto color mode">
 <li><a class="reference internal" href="#modelopt.onnx.utils.randomize_weights"><code class="docutils literal notranslate"><span class="pre">randomize_weights()</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.onnx.utils.randomize_weights_onnx_bytes"><code class="docutils literal notranslate"><span class="pre">randomize_weights_onnx_bytes()</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.onnx.utils.read_f16_tensor_as_fp32"><code class="docutils literal notranslate"><span class="pre">read_f16_tensor_as_fp32()</span></code></a></li>
+<li><a class="reference internal" href="#modelopt.onnx.utils.register_simplified_layer_norm_schema"><code class="docutils literal notranslate"><span class="pre">register_simplified_layer_norm_schema()</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.onnx.utils.remove_node_training_mode"><code class="docutils literal notranslate"><span class="pre">remove_node_training_mode()</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.onnx.utils.remove_redundant_casts"><code class="docutils literal notranslate"><span class="pre">remove_redundant_casts()</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.onnx.utils.remove_weights_data"><code class="docutils literal notranslate"><span class="pre">remove_weights_data()</span></code></a></li>
@@ -645,31 +655,34 @@ data-aria-dark="Switch to auto color mode">
 <tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.onnx.utils.read_f16_tensor_as_fp32" title="modelopt.onnx.utils.read_f16_tensor_as_fp32"><code class="xref py py-obj docutils literal notranslate"><span class="pre">read_f16_tensor_as_fp32</span></code></a></p></td>
 <td><p>Reads a float16 or bfloat16 tensor as a float32 numpy ndarray.</p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="#modelopt.onnx.utils.remove_node_training_mode" title="modelopt.onnx.utils.remove_node_training_mode"><code class="xref py py-obj docutils literal notranslate"><span class="pre">remove_node_training_mode</span></code></a></p></td>
+<tr class="row-even"><td><p><a class="reference internal" href="#modelopt.onnx.utils.register_simplified_layer_norm_schema" title="modelopt.onnx.utils.register_simplified_layer_norm_schema"><code class="xref py py-obj docutils literal notranslate"><span class="pre">register_simplified_layer_norm_schema</span></code></a></p></td>
+<td><p>Register ONNX Runtime's SimplifiedLayerNormalization with ONNX once per process.</p></td>
+</tr>
+<tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.onnx.utils.remove_node_training_mode" title="modelopt.onnx.utils.remove_node_training_mode"><code class="xref py py-obj docutils literal notranslate"><span class="pre">remove_node_training_mode</span></code></a></p></td>
 <td><p>Remove <cite>training_mode</cite> attribute and extra training outputs from nodes of a given op type.</p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.onnx.utils.remove_redundant_casts" title="modelopt.onnx.utils.remove_redundant_casts"><code class="xref py py-obj docutils literal notranslate"><span class="pre">remove_redundant_casts</span></code></a></p></td>
+<tr class="row-even"><td><p><a class="reference internal" href="#modelopt.onnx.utils.remove_redundant_casts" title="modelopt.onnx.utils.remove_redundant_casts"><code class="xref py py-obj docutils literal notranslate"><span class="pre">remove_redundant_casts</span></code></a></p></td>
 <td><p>Removes both sequential casts and casts that don't change precision.</p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="#modelopt.onnx.utils.remove_weights_data" title="modelopt.onnx.utils.remove_weights_data"><code class="xref py py-obj docutils literal notranslate"><span class="pre">remove_weights_data</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.onnx.utils.remove_weights_data" title="modelopt.onnx.utils.remove_weights_data"><code class="xref py py-obj docutils literal notranslate"><span class="pre">remove_weights_data</span></code></a></p></td>
 <td><p>Removes raw weight data from the onnx model.</p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.onnx.utils.save_onnx" title="modelopt.onnx.utils.save_onnx"><code class="xref py py-obj docutils literal notranslate"><span class="pre">save_onnx</span></code></a></p></td>
+<tr class="row-even"><td><p><a class="reference internal" href="#modelopt.onnx.utils.save_onnx" title="modelopt.onnx.utils.save_onnx"><code class="xref py py-obj docutils literal notranslate"><span class="pre">save_onnx</span></code></a></p></td>
 <td><p>Save an ONNX model to given path.</p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="#modelopt.onnx.utils.save_onnx_bytes_to_dir" title="modelopt.onnx.utils.save_onnx_bytes_to_dir"><code class="xref py py-obj docutils literal notranslate"><span class="pre">save_onnx_bytes_to_dir</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.onnx.utils.save_onnx_bytes_to_dir" title="modelopt.onnx.utils.save_onnx_bytes_to_dir"><code class="xref py py-obj docutils literal notranslate"><span class="pre">save_onnx_bytes_to_dir</span></code></a></p></td>
 <td><p>Saves the onnx bytes to a directory with specified file name.</p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.onnx.utils.topologically_sort_graph_nodes" title="modelopt.onnx.utils.topologically_sort_graph_nodes"><code class="xref py py-obj docutils literal notranslate"><span class="pre">topologically_sort_graph_nodes</span></code></a></p></td>
+<tr class="row-even"><td><p><a class="reference internal" href="#modelopt.onnx.utils.topologically_sort_graph_nodes" title="modelopt.onnx.utils.topologically_sort_graph_nodes"><code class="xref py py-obj docutils literal notranslate"><span class="pre">topologically_sort_graph_nodes</span></code></a></p></td>
 <td><p>Stable-sort graph nodes so tensor producers precede consumers.</p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="#modelopt.onnx.utils.update_domain" title="modelopt.onnx.utils.update_domain"><code class="xref py py-obj docutils literal notranslate"><span class="pre">update_domain</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.onnx.utils.update_domain" title="modelopt.onnx.utils.update_domain"><code class="xref py py-obj docutils literal notranslate"><span class="pre">update_domain</span></code></a></p></td>
 <td><p>Updates the domain of all the nodes of the specified op_type to the specified domain.</p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.onnx.utils.validate_batch_size" title="modelopt.onnx.utils.validate_batch_size"><code class="xref py py-obj docutils literal notranslate"><span class="pre">validate_batch_size</span></code></a></p></td>
+<tr class="row-even"><td><p><a class="reference internal" href="#modelopt.onnx.utils.validate_batch_size" title="modelopt.onnx.utils.validate_batch_size"><code class="xref py py-obj docutils literal notranslate"><span class="pre">validate_batch_size</span></code></a></p></td>
 <td><p>Returns True if all the model inputs has batch dimension equal to batch_size.</p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="#modelopt.onnx.utils.validate_onnx" title="modelopt.onnx.utils.validate_onnx"><code class="xref py py-obj docutils literal notranslate"><span class="pre">validate_onnx</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.onnx.utils.validate_onnx" title="modelopt.onnx.utils.validate_onnx"><code class="xref py py-obj docutils literal notranslate"><span class="pre">validate_onnx</span></code></a></p></td>
 <td><p>Returns True if the onnx_bytes is valid, else False.</p></td>
 </tr>
 </tbody>
@@ -809,7 +822,7 @@ Distance from second node.</p>
 
 <dl class="py function">
 <dt class="sig sig-object py" id="modelopt.onnx.utils.fold_dq_fp32_to_fp16_casts">
-<span class="sig-name descname"><span class="pre">fold_dq_fp32_to_fp16_casts</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">onnx_model</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#modelopt.onnx.utils.fold_dq_fp32_to_fp16_casts" title="Link to this definition">#</a></dt>
+<span class="sig-name descname"><span class="pre">fold_dq_fp32_to_fp16_casts</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">onnx_model</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">keep_fp32_dq_nodes</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">()</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#modelopt.onnx.utils.fold_dq_fp32_to_fp16_casts" title="Link to this definition">#</a></dt>
 <dd><p>Remove Cast(FP32-&gt;FP16) nodes after DequantizeLinear by setting DQ output to FP16.</p>
 <p>When convert_float_to_float16 blocks DequantizeLinear, it inserts Cast nodes to bridge
 the FP32 DQ output to the FP16 graph. This function removes those Cast nodes by:
@@ -821,7 +834,11 @@ is produced by another DQ, recursively retype the inner DQ’s chain so the whol
 chain produces FP16 tensors under strongly-typed TRT parsing.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
-<dd class="field-odd"><p><strong>onnx_model</strong> (<em>ModelProto</em>) – The ONNX model with DQ -&gt; Cast(FP32-&gt;FP16) patterns.</p>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>onnx_model</strong> (<em>ModelProto</em>) – The ONNX model with DQ -&gt; Cast(FP32-&gt;FP16) patterns.</p></li>
+<li><p><strong>keep_fp32_dq_nodes</strong> (<em>Collection</em><em>[</em><em>str</em><em>]</em>) – Names of nodes left in FP32 because FP16 cannot hold their scale.
+Casts of their DQ outputs stay.</p></li>
+</ul>
 </dd>
 <dt class="field-even">Returns<span class="colon">:</span></dt>
 <dd class="field-even"><p>The ONNX model with Cast nodes removed and DQ outputs set to FP16.</p>
@@ -1479,6 +1496,17 @@ leaving unreachable value_info entries.</p>
 <dt class="sig sig-object py" id="modelopt.onnx.utils.read_f16_tensor_as_fp32">
 <span class="sig-name descname"><span class="pre">read_f16_tensor_as_fp32</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">tensor</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#modelopt.onnx.utils.read_f16_tensor_as_fp32" title="Link to this definition">#</a></dt>
 <dd><p>Reads a float16 or bfloat16 tensor as a float32 numpy ndarray.</p>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="modelopt.onnx.utils.register_simplified_layer_norm_schema">
+<span class="sig-name descname"><span class="pre">register_simplified_layer_norm_schema</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="headerlink" href="#modelopt.onnx.utils.register_simplified_layer_norm_schema" title="Link to this definition">#</a></dt>
+<dd><p>Register ONNX Runtime’s SimplifiedLayerNormalization with ONNX once per process.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p><em>None</em></p>
+</dd>
+</dl>
 </dd></dl>
 
 <dl class="py function">

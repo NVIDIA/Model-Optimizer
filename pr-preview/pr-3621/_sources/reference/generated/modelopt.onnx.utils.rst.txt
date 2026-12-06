@@ -84,6 +84,7 @@ utils
       randomize_weights
       randomize_weights_onnx_bytes
       read_f16_tensor_as_fp32
+      register_simplified_layer_norm_schema
       remove_node_training_mode
       remove_redundant_casts
       remove_weights_data

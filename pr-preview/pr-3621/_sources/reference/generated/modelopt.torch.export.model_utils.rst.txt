@@ -44,6 +44,7 @@ model\_utils
    .. autosummary::
       :nosignatures:
    
+      extract_and_prepare_language_model_from_vl
       get_language_model_from_vl
       get_model_type
       is_multimodal_model

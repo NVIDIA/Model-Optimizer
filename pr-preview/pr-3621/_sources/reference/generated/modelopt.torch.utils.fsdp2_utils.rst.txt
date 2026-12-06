@@ -37,6 +37,7 @@ fsdp2\_utils
    .. autosummary::
       :nosignatures:
    
+      fsdp2_call_context
       fsdp2_root_unsharded
       fsdp2_wrap
    
