@@ -487,6 +487,8 @@ class _QuantLayerNormLinearFunc(torch.autograd.Function):
 @QuantModuleRegistry.register({te.pytorch.LayerNormLinear: "te_LayerNormLinear"})
 class _QuantTELayerNormLinear(_ParallelLinear):
     _functionals_to_replace = []
+    # The GEMM reads the normalized forward argument: calibration reads it from the input quantizer.
+    _fused_input_norm = True
 
     def _setup(self):
         super()._setup()
