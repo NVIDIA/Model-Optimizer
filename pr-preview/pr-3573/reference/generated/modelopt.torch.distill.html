@@ -2,7 +2,7 @@
 <html lang="en" data-accent-color="green" data-content_root="../../">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>distill - Model Optimizer 0.0.1.dev1+gb098f16c8</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="config" href="modelopt.torch.distill.config.html" /><link rel="prev" title="torch" href="modelopt.torch.html" /><script>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>distill - Model Optimizer 0.0.1.dev1+g902306736</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="modelopt.torch.distill.bypass" href="modelopt.torch.distill.bypass.html" /><link rel="prev" title="torch" href="modelopt.torch.html" /><script>
     function setColorMode(t){let e=document.documentElement;e.setAttribute("data-color-mode",t);let a=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches,s=t;"auto"===t&&(s=a?"dark":"light"),"light"===s?(e.classList.remove("dark"),e.classList.add("light")):(e.classList.remove("light"),e.classList.add("dark"))}
     setColorMode(localStorage._theme||"auto");
   </script><link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=e1a1ceaf" />
@@ -104,6 +104,13 @@ data-aria-dark="Switch to auto color mode">
 </ul>
 </li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/quantization_aware_training_and_distillation.html">Quantization-Aware Training and Distillation</a></li>
+<li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/evaluation/index.html">Evaluation</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../announcements/evaluating_models_efficiently_during_optimization_experiments/index.html">Evaluating Models Efficiently During Optimization Experiments</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="../../announcements/evaluating_models_efficiently_during_optimization_experiments/reproducibility/index.html">Reproducibility notes</a></li>
+</ul>
+</li>
+</ul>
+</li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/2_save_load.html">Saving &amp; Restoring</a></li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/3_pruning.html">Pruning</a></li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/4_distillation.html">Distillation</a></li>
@@ -190,6 +197,7 @@ data-aria-dark="Switch to auto color mode">
 </li>
 <li class="toctree-l2 current"><a class="reference internal" href="modelopt.torch.html">torch</a><ul class="current">
 <li class="toctree-l3 current"><a class="current reference internal" href="#">distill</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.bypass.html">modelopt.torch.distill.bypass</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.config.html">config</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.distillation.html">distillation</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.distillation_model.html">distillation_model</a></li>
@@ -325,6 +333,7 @@ data-aria-dark="Switch to auto color mode">
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.nn.html">nn</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.plugins.html">plugins</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.qtensor.html">qtensor</a></li>
+<li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.repair.html">repair</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.repair_formats.html">repair_formats</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.tensor_quant.html">tensor_quant</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.utils.html">utils</a></li>
@@ -445,31 +454,34 @@ data-aria-dark="Switch to auto color mode">
 <div class="table-wrapper autosummary longtable docutils container">
 <table class="autosummary longtable docutils align-default">
 <tbody>
-<tr class="row-odd"><td><p><a class="reference internal" href="modelopt.torch.distill.config.html#module-modelopt.torch.distill.config" title="modelopt.torch.distill.config"><code class="xref py py-obj docutils literal notranslate"><span class="pre">modelopt.torch.distill.config</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="modelopt.torch.distill.bypass.html#modelopt.torch.distill.bypass" title="modelopt.torch.distill.bypass"><code class="xref py py-obj docutils literal notranslate"><span class="pre">modelopt.torch.distill.bypass</span></code></a>(student, ...)</p></td>
+<td><p>Optimize IQ native scales on streamed frozen teacher boundary inputs.</p></td>
+</tr>
+<tr class="row-even"><td><p><a class="reference internal" href="modelopt.torch.distill.config.html#module-modelopt.torch.distill.config" title="modelopt.torch.distill.config"><code class="xref py py-obj docutils literal notranslate"><span class="pre">modelopt.torch.distill.config</span></code></a></p></td>
 <td><p>Configurations for distillation modes.</p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="modelopt.torch.distill.distillation.html#module-modelopt.torch.distill.distillation" title="modelopt.torch.distill.distillation"><code class="xref py py-obj docutils literal notranslate"><span class="pre">modelopt.torch.distill.distillation</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="modelopt.torch.distill.distillation.html#module-modelopt.torch.distill.distillation" title="modelopt.torch.distill.distillation"><code class="xref py py-obj docutils literal notranslate"><span class="pre">modelopt.torch.distill.distillation</span></code></a></p></td>
 <td><p>API for converting a model into a <cite>modelopt.torch.distill.DistillationModel</cite> to be used directly in training.</p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="modelopt.torch.distill.distillation_model.html#module-modelopt.torch.distill.distillation_model" title="modelopt.torch.distill.distillation_model"><code class="xref py py-obj docutils literal notranslate"><span class="pre">modelopt.torch.distill.distillation_model</span></code></a></p></td>
+<tr class="row-even"><td><p><a class="reference internal" href="modelopt.torch.distill.distillation_model.html#module-modelopt.torch.distill.distillation_model" title="modelopt.torch.distill.distillation_model"><code class="xref py py-obj docutils literal notranslate"><span class="pre">modelopt.torch.distill.distillation_model</span></code></a></p></td>
 <td><p>Meta-model wrapper to support knowledge-distillation learning.</p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="modelopt.torch.distill.layerwise_distillation_model.html#module-modelopt.torch.distill.layerwise_distillation_model" title="modelopt.torch.distill.layerwise_distillation_model"><code class="xref py py-obj docutils literal notranslate"><span class="pre">modelopt.torch.distill.layerwise_distillation_model</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="modelopt.torch.distill.layerwise_distillation_model.html#module-modelopt.torch.distill.layerwise_distillation_model" title="modelopt.torch.distill.layerwise_distillation_model"><code class="xref py py-obj docutils literal notranslate"><span class="pre">modelopt.torch.distill.layerwise_distillation_model</span></code></a></p></td>
 <td><p>Meta-model wrapper to support layerwise-enabled knowledge-distillation learning.</p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="modelopt.torch.distill.loss_balancers.html#module-modelopt.torch.distill.loss_balancers" title="modelopt.torch.distill.loss_balancers"><code class="xref py py-obj docutils literal notranslate"><span class="pre">modelopt.torch.distill.loss_balancers</span></code></a></p></td>
+<tr class="row-even"><td><p><a class="reference internal" href="modelopt.torch.distill.loss_balancers.html#module-modelopt.torch.distill.loss_balancers" title="modelopt.torch.distill.loss_balancers"><code class="xref py py-obj docutils literal notranslate"><span class="pre">modelopt.torch.distill.loss_balancers</span></code></a></p></td>
 <td><p>Basic loss balancers for Distillation task.</p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="modelopt.torch.distill.losses.html#module-modelopt.torch.distill.losses" title="modelopt.torch.distill.losses"><code class="xref py py-obj docutils literal notranslate"><span class="pre">modelopt.torch.distill.losses</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="modelopt.torch.distill.losses.html#module-modelopt.torch.distill.losses" title="modelopt.torch.distill.losses"><code class="xref py py-obj docutils literal notranslate"><span class="pre">modelopt.torch.distill.losses</span></code></a></p></td>
 <td><p>Different types of distillation losses.</p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="modelopt.torch.distill.mode.html#module-modelopt.torch.distill.mode" title="modelopt.torch.distill.mode"><code class="xref py py-obj docutils literal notranslate"><span class="pre">modelopt.torch.distill.mode</span></code></a></p></td>
+<tr class="row-even"><td><p><a class="reference internal" href="modelopt.torch.distill.mode.html#module-modelopt.torch.distill.mode" title="modelopt.torch.distill.mode"><code class="xref py py-obj docutils literal notranslate"><span class="pre">modelopt.torch.distill.mode</span></code></a></p></td>
 <td><p>Module implementing and describing modes that can be used during the NAS convert process.</p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="modelopt.torch.distill.plugins.html#module-modelopt.torch.distill.plugins" title="modelopt.torch.distill.plugins"><code class="xref py py-obj docutils literal notranslate"><span class="pre">modelopt.torch.distill.plugins</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="modelopt.torch.distill.plugins.html#module-modelopt.torch.distill.plugins" title="modelopt.torch.distill.plugins"><code class="xref py py-obj docutils literal notranslate"><span class="pre">modelopt.torch.distill.plugins</span></code></a></p></td>
 <td><p>Handles distillation plugins for third-party modules.</p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="modelopt.torch.distill.registry.html#module-modelopt.torch.distill.registry" title="modelopt.torch.distill.registry"><code class="xref py py-obj docutils literal notranslate"><span class="pre">modelopt.torch.distill.registry</span></code></a></p></td>
+<tr class="row-even"><td><p><a class="reference internal" href="modelopt.torch.distill.registry.html#module-modelopt.torch.distill.registry" title="modelopt.torch.distill.registry"><code class="xref py py-obj docutils literal notranslate"><span class="pre">modelopt.torch.distill.registry</span></code></a></p></td>
 <td><p>A dynamic module registry that holds information about available DynamicModules for Distillation-related purposes.</p></td>
 </tr>
 </tbody>
@@ -490,10 +502,10 @@ data-aria-dark="Switch to auto color mode">
         <span>Previous</span><div class="title">torch</div></div>
     </a>
   </div><div class="navigation-next">
-    <a href="modelopt.torch.distill.config.html">
+    <a href="modelopt.torch.distill.bypass.html">
       <div class="page-info">
         <span>Next</span>
-        <div class="title">config</div>
+        <div class="title">modelopt.torch.distill.bypass</div>
       </div>
       <i class="i-lucide chevron-right"></i>
     </a>

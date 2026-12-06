@@ -2,7 +2,7 @@
 <html lang="en" data-accent-color="green" data-content_root="../">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Loading Hugging Face models across ranks - Model Optimizer 0.0.1.dev1+gb098f16c8</title><link rel="index" title="Index" href="../genindex.html" /><link rel="search" title="Search" href="../search.html" /><link rel="next" title="Quantization Configuration (quant_cfg)" href="_quant_cfg.html" /><link rel="prev" title="PyTorch Quantization" href="_pytorch_quantization.html" /><script>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Loading Hugging Face models across ranks - Model Optimizer 0.0.1.dev1+g902306736</title><link rel="index" title="Index" href="../genindex.html" /><link rel="search" title="Search" href="../search.html" /><link rel="next" title="Quantization Configuration (quant_cfg)" href="_quant_cfg.html" /><link rel="prev" title="PyTorch Quantization" href="_pytorch_quantization.html" /><script>
     function setColorMode(t){let e=document.documentElement;e.setAttribute("data-color-mode",t);let a=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches,s=t;"auto"===t&&(s=a?"dark":"light"),"light"===s?(e.classList.remove("dark"),e.classList.add("light")):(e.classList.remove("light"),e.classList.add("dark"))}
     setColorMode(localStorage._theme||"auto");
   </script><link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=e1a1ceaf" />
@@ -104,6 +104,13 @@ data-aria-dark="Switch to auto color mode">
 </ul>
 </li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="quantization_aware_training_and_distillation.html">Quantization-Aware Training and Distillation</a></li>
+<li class="toctree-l1 _expand"><a class="reference internal" href="evaluation/index.html">Evaluation</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="../announcements/evaluating_models_efficiently_during_optimization_experiments/index.html">Evaluating Models Efficiently During Optimization Experiments</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="../announcements/evaluating_models_efficiently_during_optimization_experiments/reproducibility/index.html">Reproducibility notes</a></li>
+</ul>
+</li>
+</ul>
+</li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="2_save_load.html">Saving &amp; Restoring</a></li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="3_pruning.html">Pruning</a></li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="4_distillation.html">Distillation</a></li>
@@ -190,6 +197,7 @@ data-aria-dark="Switch to auto color mode">
 </li>
 <li class="toctree-l2"><a class="reference internal" href="../reference/generated/modelopt.torch.html">torch</a><ul>
 <li class="toctree-l3"><a class="reference internal" href="../reference/generated/modelopt.torch.distill.html">distill</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="../reference/generated/modelopt.torch.distill.bypass.html">modelopt.torch.distill.bypass</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../reference/generated/modelopt.torch.distill.config.html">config</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../reference/generated/modelopt.torch.distill.distillation.html">distillation</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../reference/generated/modelopt.torch.distill.distillation_model.html">distillation_model</a></li>
@@ -325,6 +333,7 @@ data-aria-dark="Switch to auto color mode">
 <li class="toctree-l4"><a class="reference internal" href="../reference/generated/modelopt.torch.quantization.nn.html">nn</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../reference/generated/modelopt.torch.quantization.plugins.html">plugins</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../reference/generated/modelopt.torch.quantization.qtensor.html">qtensor</a></li>
+<li class="toctree-l4"><a class="reference internal" href="../reference/generated/modelopt.torch.quantization.repair.html">repair</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../reference/generated/modelopt.torch.quantization.repair_formats.html">repair_formats</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../reference/generated/modelopt.torch.quantization.tensor_quant.html">tensor_quant</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../reference/generated/modelopt.torch.quantization.utils.html">utils</a></li>
@@ -485,7 +494,8 @@ there is one (an unquantized checkpoint, a later transformers); none when both k
 replication. An EP degree above 1 that a knob or argument asks for stands, and the load refuses
 what it cannot take. A plan that leaves an expert-parallel MoE whole on every rank, which no knob
 asked for, is refused, naming the ways out; <code class="docutils literal notranslate"><span class="pre">MODELOPT_EP_DEGREE=1</span></code> with <code class="docutils literal notranslate"><span class="pre">MODELOPT_FSDP_SIZE=1</span></code>
-asks for it.</p>
+asks for it. The exception is a checkpoint carrying an MTP head that neither sharded load builds:
+left to decide, it loads whole on every rank (see below).</p>
 <p>A refusal on any rank raises on every rank, before the load, and says how to load the model whole:
 <code class="docutils literal notranslate"><span class="pre">MODELOPT_FSDP_SIZE=1</span></code> for a plan the load decided, or
 <code class="docutils literal notranslate"><span class="pre">distribution=DistributionPlan(&lt;ranks&gt;,</span> <span class="pre">dense=&quot;replicate&quot;)</span></code>; for an expert-parallel plan,
@@ -525,7 +535,10 @@ the other loads do, unless <code class="docutils literal notranslate"><span clas
 <li><p>Each keeps the checkpoint’s dtype, so it refuses a <code class="docutils literal notranslate"><span class="pre">dtype</span></code>. The FSDP2 load reads the tensors as
 stored, so it refuses a quantized checkpoint; the expert-parallel load loads unquantized ones
 only. Neither can run the model type’s loading hook, so each refuses a checkpoint the hook would
-build modules for, such as a Nemotron-H MTP head.</p></li>
+build modules for, such as a Nemotron-H MTP head. Left to decide, the plan loads such a
+checkpoint whole on every rank instead, by the hook <code class="docutils literal notranslate"><span class="pre">model_type</span></code> selects. Each rank’s GPU then
+holds a whole copy, and each node’s host memory the copies its ranks stage while they load (about
+225 GiB per rank for Nemotron-3-Super-120B in BF16), so fewer ranks per node may be needed.</p></li>
 <li><p>Each shards onto every rank’s own GPU, and a rank without one is refused with the others. The
 expert-parallel load runs with one GPU per process, each bound to <code class="docutils literal notranslate"><span class="pre">cuda:0</span></code>, too.</p></li>
 <li><p>A single process, or a group of one, reads no knob: it takes the FSDP2 load only from a plan

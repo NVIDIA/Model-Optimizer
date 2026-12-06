@@ -2,7 +2,7 @@
 <html lang="en" data-accent-color="green" data-content_root="../../">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>qdq_utils - Model Optimizer 0.0.1.dev1+gb098f16c8</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="quant_utils" href="modelopt.onnx.quantization.quant_utils.html" /><link rel="prev" title="qdq_graph" href="modelopt.onnx.quantization.qdq_graph.html" /><script>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>qdq_utils - Model Optimizer 0.0.1.dev1+g902306736</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="quant_utils" href="modelopt.onnx.quantization.quant_utils.html" /><link rel="prev" title="qdq_graph" href="modelopt.onnx.quantization.qdq_graph.html" /><script>
     function setColorMode(t){let e=document.documentElement;e.setAttribute("data-color-mode",t);let a=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches,s=t;"auto"===t&&(s=a?"dark":"light"),"light"===s?(e.classList.remove("dark"),e.classList.add("light")):(e.classList.remove("light"),e.classList.add("dark"))}
     setColorMode(localStorage._theme||"auto");
   </script><link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=e1a1ceaf" />
@@ -104,6 +104,13 @@ data-aria-dark="Switch to auto color mode">
 </ul>
 </li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/quantization_aware_training_and_distillation.html">Quantization-Aware Training and Distillation</a></li>
+<li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/evaluation/index.html">Evaluation</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../announcements/evaluating_models_efficiently_during_optimization_experiments/index.html">Evaluating Models Efficiently During Optimization Experiments</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="../../announcements/evaluating_models_efficiently_during_optimization_experiments/reproducibility/index.html">Reproducibility notes</a></li>
+</ul>
+</li>
+</ul>
+</li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/2_save_load.html">Saving &amp; Restoring</a></li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/3_pruning.html">Pruning</a></li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/4_distillation.html">Distillation</a></li>
@@ -190,6 +197,7 @@ data-aria-dark="Switch to auto color mode">
 </li>
 <li class="toctree-l2"><a class="reference internal" href="modelopt.torch.html">torch</a><ul>
 <li class="toctree-l3"><a class="reference internal" href="modelopt.torch.distill.html">distill</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.bypass.html">modelopt.torch.distill.bypass</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.config.html">config</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.distillation.html">distillation</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.distillation_model.html">distillation_model</a></li>
@@ -325,6 +333,7 @@ data-aria-dark="Switch to auto color mode">
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.nn.html">nn</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.plugins.html">plugins</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.qtensor.html">qtensor</a></li>
+<li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.repair.html">repair</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.repair_formats.html">repair_formats</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.tensor_quant.html">tensor_quant</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.utils.html">utils</a></li>
@@ -577,7 +586,7 @@ data-aria-dark="Switch to auto color mode">
 </div>
 <dl class="py function">
 <dt class="sig sig-object py" id="modelopt.onnx.quantization.qdq_utils.apply_column_major_transformation">
-<span class="sig-name descname"><span class="pre">apply_column_major_transformation</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">gemm_weights_quantized</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">scales</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#modelopt.onnx.quantization.qdq_utils.apply_column_major_transformation" title="Link to this definition">#</a></dt>
+<span class="sig-name descname"><span class="pre">apply_column_major_transformation</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">gemm_weights_quantized</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">scales</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">zero_points</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#modelopt.onnx.quantization.qdq_utils.apply_column_major_transformation" title="Link to this definition">#</a></dt>
 <dd><p>Transpose quantized weights and scales in-place for column-major storage.</p>
 <p>Note: After calling this function and inserting DQ nodes with axis=1,
 you should call insert_transpose_nodes_for_column_major() on the graph.</p>
@@ -586,6 +595,8 @@ you should call insert_transpose_nodes_for_column_major() on the graph.</p>
 <dd class="field-odd"><ul class="simple">
 <li><p><strong>gemm_weights_quantized</strong> (<em>dict</em>) – Dictionary mapping weight names to quantized weight arrays</p></li>
 <li><p><strong>scales</strong> (<em>dict</em>) – Dictionary mapping weight names to scale arrays</p></li>
+<li><p><strong>zero_points</strong> (<em>dict</em><em> | </em><em>None</em>) – Optional dictionary mapping weight names to zero-point arrays, which keep
+the same layout as the scales</p></li>
 </ul>
 </dd>
 <dt class="field-even">Return type<span class="colon">:</span></dt>
@@ -682,7 +693,7 @@ each DequantizeLinear node, excluding scale and zero-point inputs).</p>
 
 <dl class="py function">
 <dt class="sig sig-object py" id="modelopt.onnx.quantization.qdq_utils.insert_dq_nodes">
-<span class="sig-name descname"><span class="pre">insert_dq_nodes</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">graph</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">scales</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">quantized_weights</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">attributes</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">zero_points</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">layer_info</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#modelopt.onnx.quantization.qdq_utils.insert_dq_nodes" title="Link to this definition">#</a></dt>
+<span class="sig-name descname"><span class="pre">insert_dq_nodes</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">graph</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">scales</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">quantized_weights</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">attributes</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">zero_points</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">layer_info</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">transposed_weights</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">column_major</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">False</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#modelopt.onnx.quantization.qdq_utils.insert_dq_nodes" title="Link to this definition">#</a></dt>
 <dd><p>Insert new initializers and DQ nodes into graph.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
@@ -693,6 +704,10 @@ each DequantizeLinear node, excluding scale and zero-point inputs).</p>
 <li><p><strong>dq_only</strong> – Whether to only insert dq nodes.</p></li>
 <li><p><strong>layer_info</strong> (<em>dict</em><em>[</em><em>str</em><em>, </em><em>dict</em><em>] </em><em>| </em><em>None</em>) – Optional dictionary mapping tensor names to precision (old format) or
 to layer configuration dict (new format with precision, block_size, axis).</p></li>
+<li><p><strong>transposed_weights</strong> (<em>set</em><em>[</em><em>str</em><em>] </em><em>| </em><em>None</em>) – Weights of a <code class="docutils literal notranslate"><span class="pre">Gemm</span></code> with <code class="docutils literal notranslate"><span class="pre">transB=1</span></code>, stored as <code class="docutils literal notranslate"><span class="pre">[N,</span> <span class="pre">K]</span></code> (or as
+<code class="docutils literal notranslate"><span class="pre">[K,</span> <span class="pre">N]</span></code> after the column-major transpose). Other weights are stored as <code class="docutils literal notranslate"><span class="pre">[K,</span> <span class="pre">N]</span></code>
+(or <code class="docutils literal notranslate"><span class="pre">[N,</span> <span class="pre">K]</span></code>). The per-channel DQ axis follows the stored layout.</p></li>
+<li><p><strong>column_major</strong> (<em>bool</em>) – Whether <code class="docutils literal notranslate"><span class="pre">apply_column_major_transformation</span></code> was applied to the weights.</p></li>
 <li><p><strong>quantized_weights</strong> (<em>dict</em><em>[</em><em>str</em><em>, </em><em>ndarray</em><em>]</em>)</p></li>
 <li><p><strong>attributes</strong> (<em>dict</em><em>[</em><em>str</em><em>, </em><em>Any</em><em>] </em><em>| </em><em>None</em>)</p></li>
 <li><p><strong>zero_points</strong> (<em>dict</em><em>[</em><em>str</em><em>, </em><em>ndarray</em><em>] </em><em>| </em><em>None</em>)</p></li>
@@ -736,7 +751,7 @@ to layer configuration dict (new format with precision, block_size, axis).</p></
 
 <dl class="py function">
 <dt class="sig sig-object py" id="modelopt.onnx.quantization.qdq_utils.insert_transpose_nodes_for_column_major">
-<span class="sig-name descname"><span class="pre">insert_transpose_nodes_for_column_major</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">graph</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#modelopt.onnx.quantization.qdq_utils.insert_transpose_nodes_for_column_major" title="Link to this definition">#</a></dt>
+<span class="sig-name descname"><span class="pre">insert_transpose_nodes_for_column_major</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">graph</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">weight_names</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#modelopt.onnx.quantization.qdq_utils.insert_transpose_nodes_for_column_major" title="Link to this definition">#</a></dt>
 <dd><p>Add a single Transpose node after each DequantizeLinear for column-major weights.</p>
 <p>This implements the simple transformation: A &#64; B = A &#64; ((B^T)^T)
 where B^T is stored in the DequantizeLinear node, and we add a Transpose
@@ -748,7 +763,12 @@ After:  DQ(W^T) -&gt; Transpose -&gt; W -&gt; MatMul/Gemm</p>
 </dl>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
-<dd class="field-odd"><p><strong>graph</strong> (<em>Graph</em>) – ONNX GraphSurgeon graph to modify in-place</p>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>graph</strong> (<em>Graph</em>) – ONNX GraphSurgeon graph to modify in-place</p></li>
+<li><p><strong>weight_names</strong> (<em>Iterable</em><em>[</em><em>str</em><em>] </em><em>| </em><em>None</em>) – Weights that were stored transposed (see <code class="docutils literal notranslate"><span class="pre">apply_column_major_transformation</span></code>).
+Only their DQ outputs are rewritten; other DQ nodes in the graph are left alone. If
+None, every DQ output feeding a MatMul/Gemm is rewritten.</p></li>
+</ul>
 </dd>
 </dl>
 </dd></dl>
@@ -878,7 +898,7 @@ After:  DQ(W^T) -&gt; Transpose -&gt; W -&gt; MatMul/Gemm</p>
 <dd class="field-odd"><ul class="simple">
 <li><p><strong>name</strong> (<em>str</em>)</p></li>
 <li><p><strong>shape</strong> (<em>Sequence</em><em>[</em><em>int</em><em>]</em>)</p></li>
-<li><p><strong>dtype</strong> (<em>&lt;google.protobuf.internal.enum_type_wrapper.EnumTypeWrapper object at 0x7fd2a03c6db0&gt;</em>)</p></li>
+<li><p><strong>dtype</strong> (<em>&lt;google.protobuf.internal.enum_type_wrapper.EnumTypeWrapper object at 0x7f647a27ee40&gt;</em>)</p></li>
 </ul>
 </dd>
 <dt class="field-even">Return type<span class="colon">:</span></dt>

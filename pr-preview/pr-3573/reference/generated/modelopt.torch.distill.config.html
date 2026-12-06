@@ -2,7 +2,7 @@
 <html lang="en" data-accent-color="green" data-content_root="../../">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>config - Model Optimizer 0.0.1.dev1+gb098f16c8</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="distillation" href="modelopt.torch.distill.distillation.html" /><link rel="prev" title="distill" href="modelopt.torch.distill.html" /><script>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>config - Model Optimizer 0.0.1.dev1+g902306736</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="distillation" href="modelopt.torch.distill.distillation.html" /><link rel="prev" title="modelopt.torch.distill.bypass" href="modelopt.torch.distill.bypass.html" /><script>
     function setColorMode(t){let e=document.documentElement;e.setAttribute("data-color-mode",t);let a=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches,s=t;"auto"===t&&(s=a?"dark":"light"),"light"===s?(e.classList.remove("dark"),e.classList.add("light")):(e.classList.remove("light"),e.classList.add("dark"))}
     setColorMode(localStorage._theme||"auto");
   </script><link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=e1a1ceaf" />
@@ -104,6 +104,13 @@ data-aria-dark="Switch to auto color mode">
 </ul>
 </li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/quantization_aware_training_and_distillation.html">Quantization-Aware Training and Distillation</a></li>
+<li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/evaluation/index.html">Evaluation</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../announcements/evaluating_models_efficiently_during_optimization_experiments/index.html">Evaluating Models Efficiently During Optimization Experiments</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="../../announcements/evaluating_models_efficiently_during_optimization_experiments/reproducibility/index.html">Reproducibility notes</a></li>
+</ul>
+</li>
+</ul>
+</li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/2_save_load.html">Saving &amp; Restoring</a></li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/3_pruning.html">Pruning</a></li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/4_distillation.html">Distillation</a></li>
@@ -190,6 +197,7 @@ data-aria-dark="Switch to auto color mode">
 </li>
 <li class="toctree-l2 current"><a class="reference internal" href="modelopt.torch.html">torch</a><ul class="current">
 <li class="toctree-l3 current"><a class="reference internal" href="modelopt.torch.distill.html">distill</a><ul class="current">
+<li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.bypass.html">modelopt.torch.distill.bypass</a></li>
 <li class="toctree-l4 current"><a class="current reference internal" href="#">config</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.distillation.html">distillation</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.distillation_model.html">distillation_model</a></li>
@@ -325,6 +333,7 @@ data-aria-dark="Switch to auto color mode">
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.nn.html">nn</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.plugins.html">plugins</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.qtensor.html">qtensor</a></li>
+<li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.repair.html">repair</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.repair_formats.html">repair_formats</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.tensor_quant.html">tensor_quant</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.utils.html">utils</a></li>
@@ -403,6 +412,20 @@ data-aria-dark="Switch to auto color mode">
       <i class="i-lucide close"></i>
     </button>
     <div class="sy-scrollbar sy-rside-inner px-6 xl:top-16 xl:sticky xl:pl-0 pt-6 pb-4"><div class="localtoc"><h3>On this page</h3><ul>
+<li><a class="reference internal" href="#modelopt.torch.distill.config.BypassConfig"><code class="docutils literal notranslate"><span class="pre">BypassConfig</span></code></a><ul>
+<li><a class="reference internal" href="#modelopt.torch.distill.config.BypassConfig.global_batch_size"><code class="docutils literal notranslate"><span class="pre">BypassConfig.global_batch_size</span></code></a></li>
+<li><a class="reference internal" href="#modelopt.torch.distill.config.BypassConfig.max_grad_norm"><code class="docutils literal notranslate"><span class="pre">BypassConfig.max_grad_norm</span></code></a></li>
+<li><a class="reference internal" href="#modelopt.torch.distill.config.BypassConfig.max_lr"><code class="docutils literal notranslate"><span class="pre">BypassConfig.max_lr</span></code></a></li>
+<li><a class="reference internal" href="#modelopt.torch.distill.config.BypassConfig.micro_batch_size"><code class="docutils literal notranslate"><span class="pre">BypassConfig.micro_batch_size</span></code></a></li>
+<li><a class="reference internal" href="#modelopt.torch.distill.config.BypassConfig.model_config"><code class="docutils literal notranslate"><span class="pre">BypassConfig.model_config</span></code></a></li>
+<li><a class="reference internal" href="#modelopt.torch.distill.config.BypassConfig.modules"><code class="docutils literal notranslate"><span class="pre">BypassConfig.modules</span></code></a></li>
+<li><a class="reference internal" href="#modelopt.torch.distill.config.BypassConfig.num_steps"><code class="docutils literal notranslate"><span class="pre">BypassConfig.num_steps</span></code></a></li>
+<li><a class="reference internal" href="#modelopt.torch.distill.config.BypassConfig.scheduler"><code class="docutils literal notranslate"><span class="pre">BypassConfig.scheduler</span></code></a></li>
+<li><a class="reference internal" href="#modelopt.torch.distill.config.BypassConfig.seed"><code class="docutils literal notranslate"><span class="pre">BypassConfig.seed</span></code></a></li>
+<li><a class="reference internal" href="#modelopt.torch.distill.config.BypassConfig.sequence_length"><code class="docutils literal notranslate"><span class="pre">BypassConfig.sequence_length</span></code></a></li>
+<li><a class="reference internal" href="#modelopt.torch.distill.config.BypassConfig.warmup_fraction"><code class="docutils literal notranslate"><span class="pre">BypassConfig.warmup_fraction</span></code></a></li>
+</ul>
+</li>
 <li><a class="reference internal" href="#modelopt.torch.distill.config.ExportStudentConfig"><code class="docutils literal notranslate"><span class="pre">ExportStudentConfig</span></code></a><ul>
 <li><a class="reference internal" href="#modelopt.torch.distill.config.ExportStudentConfig.model_config"><code class="docutils literal notranslate"><span class="pre">ExportStudentConfig.model_config</span></code></a></li>
 </ul>
@@ -471,18 +494,86 @@ data-aria-dark="Switch to auto color mode">
 <div class="table-wrapper autosummary longtable docutils container">
 <table class="autosummary longtable docutils align-default">
 <tbody>
-<tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.torch.distill.config.ExportStudentConfig" title="modelopt.torch.distill.config.ExportStudentConfig"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ExportStudentConfig</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.torch.distill.config.BypassConfig" title="modelopt.torch.distill.config.BypassConfig"><code class="xref py py-obj docutils literal notranslate"><span class="pre">BypassConfig</span></code></a></p></td>
+<td><p>Streaming native IQ scale repair on frozen teacher boundary inputs.</p></td>
+</tr>
+<tr class="row-even"><td><p><a class="reference internal" href="#modelopt.torch.distill.config.ExportStudentConfig" title="modelopt.torch.distill.config.ExportStudentConfig"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ExportStudentConfig</span></code></a></p></td>
 <td><p>Configuration for the export_student mode.</p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="#modelopt.torch.distill.config.KDLossConfig" title="modelopt.torch.distill.config.KDLossConfig"><code class="xref py py-obj docutils literal notranslate"><span class="pre">KDLossConfig</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.torch.distill.config.KDLossConfig" title="modelopt.torch.distill.config.KDLossConfig"><code class="xref py py-obj docutils literal notranslate"><span class="pre">KDLossConfig</span></code></a></p></td>
 <td><p>Configuration for the Knowledge-Distillation mode.</p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.torch.distill.config.LayerwiseKDConfig" title="modelopt.torch.distill.config.LayerwiseKDConfig"><code class="xref py py-obj docutils literal notranslate"><span class="pre">LayerwiseKDConfig</span></code></a></p></td>
+<tr class="row-even"><td><p><a class="reference internal" href="#modelopt.torch.distill.config.LayerwiseKDConfig" title="modelopt.torch.distill.config.LayerwiseKDConfig"><code class="xref py py-obj docutils literal notranslate"><span class="pre">LayerwiseKDConfig</span></code></a></p></td>
 <td><p>Configuration for the Layerwise Knowledge-Distillation mode.</p></td>
 </tr>
 </tbody>
 </table>
 </div>
+<dl class="py class">
+<dt class="sig sig-object py" id="modelopt.torch.distill.config.BypassConfig">
+<span class="property"><span class="k"><span class="pre">class</span></span><span class="w"> </span></span><span class="sig-name descname"><span class="pre">BypassConfig</span></span><a class="headerlink" href="#modelopt.torch.distill.config.BypassConfig" title="Link to this definition">#</a></dt>
+<dd><p>Bases: <a class="reference internal" href="modelopt.torch.opt.config.html#modelopt.torch.opt.config.ModeloptBaseConfig" title="modelopt.torch.opt.config.ModeloptBaseConfig"><code class="xref py py-class docutils literal notranslate"><span class="pre">ModeloptBaseConfig</span></code></a></p>
+<p>Streaming native IQ scale repair on frozen teacher boundary inputs.</p>
+<p><code class="docutils literal notranslate"><span class="pre">modules</span></code> contains exact boundary paths; <code class="docutils literal notranslate"><span class="pre">sequence_length</span></code> is the maximum input length.
+The training loader must supply enough unique data for every global update without recycling.</p>
+<dl class="py attribute">
+<dt class="sig sig-object py" id="modelopt.torch.distill.config.BypassConfig.global_batch_size">
+<span class="sig-name descname"><span class="pre">global_batch_size</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">int</span></span><a class="headerlink" href="#modelopt.torch.distill.config.BypassConfig.global_batch_size" title="Link to this definition">#</a></dt>
+<dd></dd></dl>
+
+<dl class="py attribute">
+<dt class="sig sig-object py" id="modelopt.torch.distill.config.BypassConfig.max_grad_norm">
+<span class="sig-name descname"><span class="pre">max_grad_norm</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">float</span></span><a class="headerlink" href="#modelopt.torch.distill.config.BypassConfig.max_grad_norm" title="Link to this definition">#</a></dt>
+<dd></dd></dl>
+
+<dl class="py attribute">
+<dt class="sig sig-object py" id="modelopt.torch.distill.config.BypassConfig.max_lr">
+<span class="sig-name descname"><span class="pre">max_lr</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">float</span></span><a class="headerlink" href="#modelopt.torch.distill.config.BypassConfig.max_lr" title="Link to this definition">#</a></dt>
+<dd></dd></dl>
+
+<dl class="py attribute">
+<dt class="sig sig-object py" id="modelopt.torch.distill.config.BypassConfig.micro_batch_size">
+<span class="sig-name descname"><span class="pre">micro_batch_size</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">int</span></span><a class="headerlink" href="#modelopt.torch.distill.config.BypassConfig.micro_batch_size" title="Link to this definition">#</a></dt>
+<dd></dd></dl>
+
+<dl class="py attribute">
+<dt class="sig sig-object py" id="modelopt.torch.distill.config.BypassConfig.model_config">
+<span class="sig-name descname"><span class="pre">model_config</span></span><span class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">{'extra':</span> <span class="pre">'forbid',</span> <span class="pre">'validate_assignment':</span> <span class="pre">True}</span></span><a class="headerlink" href="#modelopt.torch.distill.config.BypassConfig.model_config" title="Link to this definition">#</a></dt>
+<dd><p>Configuration for the model, should be a dictionary conforming to [<cite>ConfigDict</cite>][pydantic.config.ConfigDict].</p>
+</dd></dl>
+
+<dl class="py attribute">
+<dt class="sig sig-object py" id="modelopt.torch.distill.config.BypassConfig.modules">
+<span class="sig-name descname"><span class="pre">modules</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">list</span><span class="p"><span class="pre">[</span></span><span class="pre">str</span><span class="p"><span class="pre">]</span></span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><a class="headerlink" href="#modelopt.torch.distill.config.BypassConfig.modules" title="Link to this definition">#</a></dt>
+<dd></dd></dl>
+
+<dl class="py attribute">
+<dt class="sig sig-object py" id="modelopt.torch.distill.config.BypassConfig.num_steps">
+<span class="sig-name descname"><span class="pre">num_steps</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">int</span></span><a class="headerlink" href="#modelopt.torch.distill.config.BypassConfig.num_steps" title="Link to this definition">#</a></dt>
+<dd></dd></dl>
+
+<dl class="py attribute">
+<dt class="sig sig-object py" id="modelopt.torch.distill.config.BypassConfig.scheduler">
+<span class="sig-name descname"><span class="pre">scheduler</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">Literal</span><span class="p"><span class="pre">[</span></span><span class="s"><span class="pre">'cosine'</span></span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="s"><span class="pre">'constant'</span></span><span class="p"><span class="pre">]</span></span></span><a class="headerlink" href="#modelopt.torch.distill.config.BypassConfig.scheduler" title="Link to this definition">#</a></dt>
+<dd></dd></dl>
+
+<dl class="py attribute">
+<dt class="sig sig-object py" id="modelopt.torch.distill.config.BypassConfig.seed">
+<span class="sig-name descname"><span class="pre">seed</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">int</span></span><a class="headerlink" href="#modelopt.torch.distill.config.BypassConfig.seed" title="Link to this definition">#</a></dt>
+<dd></dd></dl>
+
+<dl class="py attribute">
+<dt class="sig sig-object py" id="modelopt.torch.distill.config.BypassConfig.sequence_length">
+<span class="sig-name descname"><span class="pre">sequence_length</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">int</span></span><a class="headerlink" href="#modelopt.torch.distill.config.BypassConfig.sequence_length" title="Link to this definition">#</a></dt>
+<dd></dd></dl>
+
+<dl class="py attribute">
+<dt class="sig sig-object py" id="modelopt.torch.distill.config.BypassConfig.warmup_fraction">
+<span class="sig-name descname"><span class="pre">warmup_fraction</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">float</span></span><a class="headerlink" href="#modelopt.torch.distill.config.BypassConfig.warmup_fraction" title="Link to this definition">#</a></dt>
+<dd></dd></dl>
+
+</dd></dl>
+
 <dl class="py class">
 <dt class="sig sig-object py" id="modelopt.torch.distill.config.ExportStudentConfig">
 <span class="property"><span class="k"><span class="pre">class</span></span><span class="w"> </span></span><span class="sig-name descname"><span class="pre">ExportStudentConfig</span></span><a class="headerlink" href="#modelopt.torch.distill.config.ExportStudentConfig" title="Link to this definition">#</a></dt>
@@ -594,10 +685,10 @@ If any of the args are Dataclasses, they are dumped as a dict and cannot be rest
   </svg>
   <span>Back to top</span>
 </button><div class="navigation flex print:hidden"><div class="navigation-prev">
-    <a href="modelopt.torch.distill.html">
+    <a href="modelopt.torch.distill.bypass.html">
       <i class="i-lucide chevron-left"></i>
       <div class="page-info">
-        <span>Previous</span><div class="title">distill</div></div>
+        <span>Previous</span><div class="title">modelopt.torch.distill.bypass</div></div>
     </a>
   </div><div class="navigation-next">
     <a href="modelopt.torch.distill.distillation.html">
