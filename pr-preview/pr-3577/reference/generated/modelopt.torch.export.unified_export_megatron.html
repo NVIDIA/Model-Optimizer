@@ -2,7 +2,7 @@
 <html lang="en" data-accent-color="green" data-content_root="../../">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>unified_export_megatron - Model Optimizer 0.0.1.dev1+g0777573ac</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="fastgen" href="modelopt.torch.fastgen.html" /><link rel="prev" title="unified_export_hf_streaming" href="modelopt.torch.export.unified_export_hf_streaming.html" /><script>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>unified_export_megatron - Model Optimizer 0.0.1.dev1+g3045d788f</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="fastgen" href="modelopt.torch.fastgen.html" /><link rel="prev" title="unified_export_hf_streaming" href="modelopt.torch.export.unified_export_hf_streaming.html" /><script>
     function setColorMode(t){let e=document.documentElement;e.setAttribute("data-color-mode",t);let a=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches,s=t;"auto"===t&&(s=a?"dark":"light"),"light"===s?(e.classList.remove("dark"),e.classList.add("light")):(e.classList.remove("light"),e.classList.add("dark"))}
     setColorMode(localStorage._theme||"auto");
   </script><link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=e1a1ceaf" />
@@ -104,6 +104,13 @@ data-aria-dark="Switch to auto color mode">
 </ul>
 </li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/quantization_aware_training_and_distillation.html">Quantization-Aware Training and Distillation</a></li>
+<li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/evaluation/index.html">Evaluation</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../announcements/evaluating_models_efficiently_during_optimization_experiments/index.html">Evaluating Models Efficiently During Optimization Experiments</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="../../announcements/evaluating_models_efficiently_during_optimization_experiments/reproducibility/index.html">Reproducibility notes</a></li>
+</ul>
+</li>
+</ul>
+</li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/2_save_load.html">Saving &amp; Restoring</a></li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/3_pruning.html">Pruning</a></li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/4_distillation.html">Distillation</a></li>
@@ -190,6 +197,7 @@ data-aria-dark="Switch to auto color mode">
 </li>
 <li class="toctree-l2 current"><a class="reference internal" href="modelopt.torch.html">torch</a><ul class="current">
 <li class="toctree-l3"><a class="reference internal" href="modelopt.torch.distill.html">distill</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.bypass.html">modelopt.torch.distill.bypass</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.config.html">config</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.distillation.html">distillation</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.distillation_model.html">distillation_model</a></li>
@@ -325,6 +333,7 @@ data-aria-dark="Switch to auto color mode">
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.nn.html">nn</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.plugins.html">plugins</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.qtensor.html">qtensor</a></li>
+<li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.repair.html">repair</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.repair_formats.html">repair_formats</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.tensor_quant.html">tensor_quant</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.utils.html">utils</a></li>
@@ -479,8 +488,8 @@ The source’s non-model files (tokenizer, processor, generation config, remote 
 are copied into the export from a local directory only; for a model ID they are
 skipped with a warning. Get a local copy first with
 <cite>modelopt.torch.export.ensure_local_checkpoint</cite> to include them.</p></li>
-<li><p><strong>export_extra_modules</strong> (<em>bool</em>) – If True, export extra modules like medusa_heads or
-eagle_module. Otherwise, only export the base model.</p></li>
+<li><p><strong>export_extra_modules</strong> (<em>bool</em>) – If True, export extra modules like an EAGLE-3 eagle_module.
+Otherwise, only export the base model.</p></li>
 <li><p><strong>dtype</strong> (<em>dtype</em>) – The weights data type to export the unquantized layers.</p></li>
 <li><p><strong>export_dir</strong> (<em>Path</em><em> | </em><em>str</em>) – The target export path.</p></li>
 <li><p><strong>clamp_kv_cache_scales</strong> (<em>bool</em>) – Whether to clamp FP8 KV cache scaling factors to at least 1.0.</p></li>
@@ -489,6 +498,46 @@ eagle_module. Otherwise, only export the base model.</p></li>
 </ul>
 </dd>
 </dl>
+<div class="deprecated">
+<p><span class="versionmodified deprecated">Deprecated since version 0.50.0: </span>Planned for removal in 0.51.0. Where it supports the checkpoint, export with
+Megatron-Bridge’s <code class="docutils literal notranslate"><span class="pre">AutoBridge.save_hf_pretrained_modelopt</span></code> instead.
+<code class="docutils literal notranslate"><span class="pre">examples/megatron_bridge/export_quantized_megatron_to_hf.py</span></code> does this and copies the
+source’s non-model files. It checks only what Megatron-Bridge can export: otherwise it
+falls back to this function, which exports the checkpoint only within its own limits (see
+below). <code class="docutils literal notranslate"><span class="pre">save_hf_pretrained_modelopt</span></code> needs a Megatron-Bridge newer than the one in
+<code class="docutils literal notranslate"><span class="pre">nemo:26.10</span></code>; ModelOpt tests it at the commit <code class="docutils literal notranslate"><span class="pre">examples/megatron_bridge/README.md</span></code>
+names. To call it directly, from the quantized model chunks and the local HF source
+checkpoint:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span data-line="1"><span class="n">bridge</span> <span class="o">=</span> <span class="n">AutoBridge</span><span class="o">.</span><span class="n">from_hf_pretrained</span><span class="p">(</span><span class="n">hf_path</span><span class="p">)</span>
+</span><span data-line="2"><span class="n">bridge</span><span class="o">.</span><span class="n">save_hf_pretrained_modelopt</span><span class="p">(</span><span class="n">model_chunks</span><span class="p">,</span> <span class="n">export_dir</span><span class="p">,</span> <span class="n">source_path</span><span class="o">=</span><span class="n">hf_path</span><span class="p">)</span>
+</span><span data-line="3"><span class="c1"># Megatron-Bridge saves only the config, tokenizer and remote code; carry over the</span>
+</span><span data-line="4"><span class="c1"># source's other non-model files (chat templates, assets) as this function does.</span>
+</span><span data-line="5"><span class="k">if</span> <span class="n">torch</span><span class="o">.</span><span class="n">distributed</span><span class="o">.</span><span class="n">get_rank</span><span class="p">()</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+</span><span data-line="6">    <span class="n">copy_non_model_files</span><span class="p">(</span><span class="n">hf_path</span><span class="p">,</span> <span class="n">export_dir</span><span class="p">)</span>
+</span></pre></div>
+</div>
+<p>Megatron-Bridge writes the model as it is in memory, so <code class="docutils literal notranslate"><span class="pre">model_chunks</span></code> must hold the
+whole loaded model. For a VLM checkpoint that holds only the language model, load the HF
+weights first (<code class="docutils literal notranslate"><span class="pre">bridge.load_hf_weights(model_chunks,</span> <span class="pre">hf_path)</span></code>) and the checkpoint over
+them, as the example does; unlike this function, Megatron-Bridge doesn’t copy the vision
+tower from <code class="docutils literal notranslate"><span class="pre">source_path</span></code>.</p>
+<p>Megatron-Bridge doesn’t export these yet:</p>
+<ul class="simple">
+<li><p>EAGLE modules (<code class="docutils literal notranslate"><span class="pre">export_extra_modules=True</span></code>);</p></li>
+<li><p>models whose Megatron-Bridge bridge post-processes the exported weights (e.g.
+Nemotron 3.5 Super VL);</p></li>
+<li><p>KV-cache quantizers, with a Megatron-Bridge older than NVIDIA-NeMo/Megatron-Bridge#7057
+(including the commit the README names).</p></li>
+</ul>
+<p>This function covers them only for the architectures in its rule tables
+(<code class="docutils literal notranslate"><span class="pre">modelopt/torch/export/plugins/mcore_*.py</span></code>) and at TP=1. A quantized base model also
+needs a weight format it records in the quantization metadata; the separate EAGLE draft
+export doesn’t. For example, it has no rules for Gemma3-VL or Megatron-Bridge 0.8’s hybrid
+Qwen3.5 (which it refuses), and writes no quantization metadata when only KV-cache
+quantizers are enabled.</p>
+<p>Neither path exports Medusa heads: Megatron-Bridge won’t add them, and this function fails
+for a Medusa model with <code class="docutils literal notranslate"><span class="pre">export_extra_modules=True</span></code>.</p>
+</div>
 </dd></dl>
 
 <dl class="py function">

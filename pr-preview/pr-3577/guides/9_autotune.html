@@ -2,7 +2,7 @@
 <html lang="en" data-accent-color="green" data-content_root="../">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Autotune (ONNX) - Model Optimizer 0.0.1.dev1+g0777573ac</title><link rel="index" title="Index" href="../genindex.html" /><link rel="search" title="Search" href="../search.html" /><link rel="next" title="Recipes" href="10_recipes.html" /><link rel="prev" title="AutoCast (ONNX)" href="8_autocast.html" /><script>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Autotune (ONNX) - Model Optimizer 0.0.1.dev1+g3045d788f</title><link rel="index" title="Index" href="../genindex.html" /><link rel="search" title="Search" href="../search.html" /><link rel="next" title="Recipes" href="10_recipes.html" /><link rel="prev" title="AutoCast (ONNX)" href="8_autocast.html" /><script>
     function setColorMode(t){let e=document.documentElement;e.setAttribute("data-color-mode",t);let a=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches,s=t;"auto"===t&&(s=a?"dark":"light"),"light"===s?(e.classList.remove("dark"),e.classList.add("light")):(e.classList.remove("light"),e.classList.add("dark"))}
     setColorMode(localStorage._theme||"auto");
   </script><link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=e1a1ceaf" />
@@ -104,6 +104,13 @@ data-aria-dark="Switch to auto color mode">
 </ul>
 </li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="quantization_aware_training_and_distillation.html">Quantization-Aware Training and Distillation</a></li>
+<li class="toctree-l1 _expand"><a class="reference internal" href="evaluation/index.html">Evaluation</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="../announcements/evaluating_models_efficiently_during_optimization_experiments/index.html">Evaluating Models Efficiently During Optimization Experiments</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="../announcements/evaluating_models_efficiently_during_optimization_experiments/reproducibility/index.html">Reproducibility notes</a></li>
+</ul>
+</li>
+</ul>
+</li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="2_save_load.html">Saving &amp; Restoring</a></li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="3_pruning.html">Pruning</a></li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="4_distillation.html">Distillation</a></li>
@@ -190,6 +197,7 @@ data-aria-dark="Switch to auto color mode">
 </li>
 <li class="toctree-l2"><a class="reference internal" href="../reference/generated/modelopt.torch.html">torch</a><ul>
 <li class="toctree-l3"><a class="reference internal" href="../reference/generated/modelopt.torch.distill.html">distill</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="../reference/generated/modelopt.torch.distill.bypass.html">modelopt.torch.distill.bypass</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../reference/generated/modelopt.torch.distill.config.html">config</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../reference/generated/modelopt.torch.distill.distillation.html">distillation</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../reference/generated/modelopt.torch.distill.distillation_model.html">distillation_model</a></li>
@@ -325,6 +333,7 @@ data-aria-dark="Switch to auto color mode">
 <li class="toctree-l4"><a class="reference internal" href="../reference/generated/modelopt.torch.quantization.nn.html">nn</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../reference/generated/modelopt.torch.quantization.plugins.html">plugins</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../reference/generated/modelopt.torch.quantization.qtensor.html">qtensor</a></li>
+<li class="toctree-l4"><a class="reference internal" href="../reference/generated/modelopt.torch.quantization.repair.html">repair</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../reference/generated/modelopt.torch.quantization.repair_formats.html">repair_formats</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../reference/generated/modelopt.torch.quantization.tensor_quant.html">tensor_quant</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../reference/generated/modelopt.torch.quantization.utils.html">utils</a></li>
@@ -964,18 +973,22 @@ export must switch to the bytes-only call or consume the saved model by path.</p
 </span><span data-line="3"><span class="n">config</span> <span class="o">=</span> <span class="n">Config</span><span class="p">(</span>
 </span><span data-line="4">    <span class="n">default_quant_type</span><span class="o">=</span><span class="s2">"int8"</span><span class="p">,</span>             <span class="c1"># "int8" or "fp8"</span>
 </span><span data-line="5">    <span class="n">default_dq_dtype</span><span class="o">=</span><span class="s2">"float32"</span><span class="p">,</span>            <span class="c1"># float16, float32, bfloat16 (bfloat16 needs NumPy with np.bfloat16)</span>
-</span><span data-line="6">    <span class="n">default_q_scale</span><span class="o">=</span><span class="mf">0.1</span><span class="p">,</span>
-</span><span data-line="7">    <span class="n">default_q_zero_point</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span>
-</span><span data-line="8">    <span class="n">top_percent_to_mutate</span><span class="o">=</span><span class="mf">0.1</span><span class="p">,</span>
-</span><span data-line="9">    <span class="n">minimum_schemes_to_mutate</span><span class="o">=</span><span class="mi">10</span><span class="p">,</span>
-</span><span data-line="10">    <span class="n">maximum_mutations</span><span class="o">=</span><span class="mi">3</span><span class="p">,</span>
-</span><span data-line="11">    <span class="n">maximum_generation_attempts</span><span class="o">=</span><span class="mi">100</span><span class="p">,</span>
-</span><span data-line="12">    <span class="n">pattern_cache_minimum_distance</span><span class="o">=</span><span class="mi">4</span><span class="p">,</span>
-</span><span data-line="13">    <span class="n">pattern_cache_max_entries_per_pattern</span><span class="o">=</span><span class="mi">32</span><span class="p">,</span>
-</span><span data-line="14">    <span class="n">maximum_sequence_region_size</span><span class="o">=</span><span class="mi">10</span><span class="p">,</span>
-</span><span data-line="15">    <span class="n">minimum_topdown_search_size</span><span class="o">=</span><span class="mi">10</span><span class="p">,</span>
-</span><span data-line="16">    <span class="n">verbose</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
-</span><span data-line="17"><span class="p">)</span>
+</span><span data-line="6">    <span class="n">default_q_scale</span><span class="o">=</span><span class="mf">0.1</span><span class="p">,</span>                   <span class="c1"># weight Q/DQ scale</span>
+</span><span data-line="7">    <span class="n">use_varied_activation_scales</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>     <span class="c1"># False: default_q_scale on activations too</span>
+</span><span data-line="8">    <span class="n">concat_elimination</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>               <span class="c1"># share Concat scales as the concat_elimination pass does</span>
+</span><span data-line="9">    <span class="n">final_nodes_to_quantize</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>          <span class="c1"># nodes_to_quantize of the final quantization, if any</span>
+</span><span data-line="10">    <span class="n">final_nodes_to_exclude</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>           <span class="c1"># nodes the final quantization excludes</span>
+</span><span data-line="11">    <span class="n">default_q_zero_point</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span>
+</span><span data-line="12">    <span class="n">top_percent_to_mutate</span><span class="o">=</span><span class="mf">0.1</span><span class="p">,</span>
+</span><span data-line="13">    <span class="n">minimum_schemes_to_mutate</span><span class="o">=</span><span class="mi">10</span><span class="p">,</span>
+</span><span data-line="14">    <span class="n">maximum_mutations</span><span class="o">=</span><span class="mi">3</span><span class="p">,</span>
+</span><span data-line="15">    <span class="n">maximum_generation_attempts</span><span class="o">=</span><span class="mi">100</span><span class="p">,</span>
+</span><span data-line="16">    <span class="n">pattern_cache_minimum_distance</span><span class="o">=</span><span class="mi">4</span><span class="p">,</span>
+</span><span data-line="17">    <span class="n">pattern_cache_max_entries_per_pattern</span><span class="o">=</span><span class="mi">32</span><span class="p">,</span>
+</span><span data-line="18">    <span class="n">maximum_sequence_region_size</span><span class="o">=</span><span class="mi">10</span><span class="p">,</span>
+</span><span data-line="19">    <span class="n">minimum_topdown_search_size</span><span class="o">=</span><span class="mi">10</span><span class="p">,</span>
+</span><span data-line="20">    <span class="n">verbose</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+</span><span data-line="21"><span class="p">)</span>
 </span></pre></div>
 </div>
 </section>
@@ -1055,7 +1068,7 @@ export must switch to the bytes-only call or consume the saved model by path.</p
 <dl class="option-list">
 <dt><kbd>--quant_type</kbd></dt>
 <dd><p>Possible choices: int8, fp8</p>
-<p>Quantization data type (default: int8)</p>
+<p>Quantization data type (default: int8, or inherited from an explicit –state_file)</p>
 <p>Default: <code class="docutils literal notranslate"><span class="pre">'int8'</span></code></p>
 </dd>
 <dt><kbd>--default_dq_dtype</kbd></dt>

@@ -2,7 +2,7 @@
 <html lang="en" data-accent-color="green" data-content_root="../../">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>autotune - Model Optimizer 0.0.1.dev1+g0777573ac</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="calib_utils" href="modelopt.onnx.quantization.calib_utils.html" /><link rel="prev" title="quantization" href="modelopt.onnx.quantization.html" /><script>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>autotune - Model Optimizer 0.0.1.dev1+g3045d788f</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="calib_utils" href="modelopt.onnx.quantization.calib_utils.html" /><link rel="prev" title="quantization" href="modelopt.onnx.quantization.html" /><script>
     function setColorMode(t){let e=document.documentElement;e.setAttribute("data-color-mode",t);let a=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches,s=t;"auto"===t&&(s=a?"dark":"light"),"light"===s?(e.classList.remove("dark"),e.classList.add("light")):(e.classList.remove("light"),e.classList.add("dark"))}
     setColorMode(localStorage._theme||"auto");
   </script><link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=e1a1ceaf" />
@@ -104,6 +104,13 @@ data-aria-dark="Switch to auto color mode">
 </ul>
 </li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/quantization_aware_training_and_distillation.html">Quantization-Aware Training and Distillation</a></li>
+<li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/evaluation/index.html">Evaluation</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../announcements/evaluating_models_efficiently_during_optimization_experiments/index.html">Evaluating Models Efficiently During Optimization Experiments</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="../../announcements/evaluating_models_efficiently_during_optimization_experiments/reproducibility/index.html">Reproducibility notes</a></li>
+</ul>
+</li>
+</ul>
+</li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/2_save_load.html">Saving &amp; Restoring</a></li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/3_pruning.html">Pruning</a></li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/4_distillation.html">Distillation</a></li>
@@ -190,6 +197,7 @@ data-aria-dark="Switch to auto color mode">
 </li>
 <li class="toctree-l2"><a class="reference internal" href="modelopt.torch.html">torch</a><ul>
 <li class="toctree-l3"><a class="reference internal" href="modelopt.torch.distill.html">distill</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.bypass.html">modelopt.torch.distill.bypass</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.config.html">config</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.distillation.html">distillation</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.distillation_model.html">distillation_model</a></li>
@@ -325,6 +333,7 @@ data-aria-dark="Switch to auto color mode">
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.nn.html">nn</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.plugins.html">plugins</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.qtensor.html">qtensor</a></li>
+<li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.repair.html">repair</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.repair_formats.html">repair_formats</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.tensor_quant.html">tensor_quant</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.utils.html">utils</a></li>
@@ -433,10 +442,13 @@ data-aria-dark="Switch to auto color mode">
 </li>
 <li><a class="reference internal" href="#modelopt.onnx.quantization.autotune.Config"><code class="docutils literal notranslate"><span class="pre">Config</span></code></a><ul>
 <li><a class="reference internal" href="#modelopt.onnx.quantization.autotune.Config.__init__"><code class="docutils literal notranslate"><span class="pre">Config.__init__()</span></code></a></li>
+<li><a class="reference internal" href="#modelopt.onnx.quantization.autotune.Config.concat_elimination"><code class="docutils literal notranslate"><span class="pre">Config.concat_elimination</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.onnx.quantization.autotune.Config.default_dq_dtype"><code class="docutils literal notranslate"><span class="pre">Config.default_dq_dtype</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.onnx.quantization.autotune.Config.default_q_scale"><code class="docutils literal notranslate"><span class="pre">Config.default_q_scale</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.onnx.quantization.autotune.Config.default_q_zero_point"><code class="docutils literal notranslate"><span class="pre">Config.default_q_zero_point</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.onnx.quantization.autotune.Config.default_quant_type"><code class="docutils literal notranslate"><span class="pre">Config.default_quant_type</span></code></a></li>
+<li><a class="reference internal" href="#modelopt.onnx.quantization.autotune.Config.final_nodes_to_exclude"><code class="docutils literal notranslate"><span class="pre">Config.final_nodes_to_exclude</span></code></a></li>
+<li><a class="reference internal" href="#modelopt.onnx.quantization.autotune.Config.final_nodes_to_quantize"><code class="docutils literal notranslate"><span class="pre">Config.final_nodes_to_quantize</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.onnx.quantization.autotune.Config.maximum_generation_attempts"><code class="docutils literal notranslate"><span class="pre">Config.maximum_generation_attempts</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.onnx.quantization.autotune.Config.maximum_mutations"><code class="docutils literal notranslate"><span class="pre">Config.maximum_mutations</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.onnx.quantization.autotune.Config.maximum_sequence_region_size"><code class="docutils literal notranslate"><span class="pre">Config.maximum_sequence_region_size</span></code></a></li>
@@ -446,6 +458,7 @@ data-aria-dark="Switch to auto color mode">
 <li><a class="reference internal" href="#modelopt.onnx.quantization.autotune.Config.pattern_cache_minimum_distance"><code class="docutils literal notranslate"><span class="pre">Config.pattern_cache_minimum_distance</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.onnx.quantization.autotune.Config.performance_threshold"><code class="docutils literal notranslate"><span class="pre">Config.performance_threshold</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.onnx.quantization.autotune.Config.top_percent_to_mutate"><code class="docutils literal notranslate"><span class="pre">Config.top_percent_to_mutate</span></code></a></li>
+<li><a class="reference internal" href="#modelopt.onnx.quantization.autotune.Config.use_varied_activation_scales"><code class="docutils literal notranslate"><span class="pre">Config.use_varied_activation_scales</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.onnx.quantization.autotune.Config.verbose"><code class="docutils literal notranslate"><span class="pre">Config.verbose</span></code></a></li>
 </ul>
 </li>
@@ -960,7 +973,21 @@ autodoc-generated attribute docs. Key fields:</p>
 <li><p>verbose: Enable detailed logging of autotuning progress (default: False).</p></li>
 <li><p>performance_threshold: Minimum speedup ratio to accept a scheme;
 1.0 = no improvement required, 1.02 = 2% improvement (default: 1.02).</p></li>
-<li><p>default_q_scale: Default scale for Q/DQ nodes; typical range 0.01-0.1 (default: 0.1).</p></li>
+<li><p>default_q_scale: Scale for Q/DQ nodes on weights; typical range 0.01-0.1 (default: 0.1).
+Also used for activations when use_varied_activation_scales is False.</p></li>
+<li><p>use_varied_activation_scales: Give activations per-tensor scales that differ across
+every requantization boundary (see export_utils.build_activation_scales) rather than
+default_q_scale everywhere, which leaves no rescale for TensorRT to perform
+(default: True).</p></li>
+<li><p>concat_elimination: Share one activation scale across a Concat’s quantized inputs and
+output, as the concat_elimination quantization pass does; set it False when the final
+quantization does not apply that pass (not in its passes, or per-node calibration)
+(default: True).</p></li>
+<li><p>final_nodes_to_quantize: Node names the final quantization is given as nodes_to_quantize;
+they replace the nodes a candidate’s placement implies when deciding which tensors share
+a Concat scale (default: None, the placement’s nodes).</p></li>
+<li><p>final_nodes_to_exclude: Node names the final quantization excludes; the Concat scale
+sharing leaves them out, as the quantizer does (default: None).</p></li>
 <li><p>default_q_zero_point: Zero-point for Q/DQ; 0 for int8, 128 for uint8 (default: 0).</p></li>
 <li><p>default_quant_type: Quantization type; “int8” (default) or “fp8”.</p></li>
 <li><p>default_dq_dtype: Dtype for DequantizeLinear output; “float32” (default) or “float16”.</p></li>
@@ -975,7 +1002,7 @@ autodoc-generated attribute docs. Key fields:</p>
 </ul>
 <dl class="py method">
 <dt class="sig sig-object py" id="modelopt.onnx.quantization.autotune.Config.__init__">
-<span class="sig-name descname"><span class="pre">__init__</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">verbose</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">False</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">performance_threshold</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">1.02</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">default_q_scale</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">0.1</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">default_q_zero_point</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">0</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">default_quant_type</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">'int8'</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">default_dq_dtype</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">'float32'</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">maximum_sequence_region_size</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">10</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">minimum_topdown_search_size</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">10</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">top_percent_to_mutate</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">0.1</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">minimum_schemes_to_mutate</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">10</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">maximum_mutations</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">3</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">maximum_generation_attempts</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">100</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">pattern_cache_minimum_distance</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">4</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">pattern_cache_max_entries_per_pattern</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">32</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#modelopt.onnx.quantization.autotune.Config.__init__" title="Link to this definition">#</a></dt>
+<span class="sig-name descname"><span class="pre">__init__</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">verbose</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">False</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">performance_threshold</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">1.02</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">default_q_scale</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">0.1</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">default_q_zero_point</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">0</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">default_quant_type</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">'int8'</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">default_dq_dtype</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">'float32'</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">maximum_sequence_region_size</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">10</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">minimum_topdown_search_size</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">10</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">top_percent_to_mutate</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">0.1</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">minimum_schemes_to_mutate</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">10</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">maximum_mutations</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">3</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">maximum_generation_attempts</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">100</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">pattern_cache_minimum_distance</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">4</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">pattern_cache_max_entries_per_pattern</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">32</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">use_varied_activation_scales</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">True</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">concat_elimination</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">True</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">final_nodes_to_quantize</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">final_nodes_to_exclude</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#modelopt.onnx.quantization.autotune.Config.__init__" title="Link to this definition">#</a></dt>
 <dd><dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
@@ -993,6 +1020,10 @@ autodoc-generated attribute docs. Key fields:</p>
 <li><p><strong>maximum_generation_attempts</strong> (<em>int</em>)</p></li>
 <li><p><strong>pattern_cache_minimum_distance</strong> (<em>int</em>)</p></li>
 <li><p><strong>pattern_cache_max_entries_per_pattern</strong> (<em>int</em>)</p></li>
+<li><p><strong>use_varied_activation_scales</strong> (<em>bool</em>)</p></li>
+<li><p><strong>concat_elimination</strong> (<em>bool</em>)</p></li>
+<li><p><strong>final_nodes_to_quantize</strong> (<em>list</em><em>[</em><em>str</em><em>] </em><em>| </em><em>None</em>)</p></li>
+<li><p><strong>final_nodes_to_exclude</strong> (<em>list</em><em>[</em><em>str</em><em>] </em><em>| </em><em>None</em>)</p></li>
 </ul>
 </dd>
 <dt class="field-even">Return type<span class="colon">:</span></dt>
@@ -1000,6 +1031,11 @@ autodoc-generated attribute docs. Key fields:</p>
 </dd>
 </dl>
 </dd></dl>
+
+<dl class="py attribute">
+<dt class="sig sig-object py" id="modelopt.onnx.quantization.autotune.Config.concat_elimination">
+<span class="sig-name descname"><span class="pre">concat_elimination</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">bool</span></span><span class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">True</span></span><a class="headerlink" href="#modelopt.onnx.quantization.autotune.Config.concat_elimination" title="Link to this definition">#</a></dt>
+<dd></dd></dl>
 
 <dl class="py attribute">
 <dt class="sig sig-object py" id="modelopt.onnx.quantization.autotune.Config.default_dq_dtype">
@@ -1019,6 +1055,16 @@ autodoc-generated attribute docs. Key fields:</p>
 <dl class="py attribute">
 <dt class="sig sig-object py" id="modelopt.onnx.quantization.autotune.Config.default_quant_type">
 <span class="sig-name descname"><span class="pre">default_quant_type</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">str</span></span><span class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">'int8'</span></span><a class="headerlink" href="#modelopt.onnx.quantization.autotune.Config.default_quant_type" title="Link to this definition">#</a></dt>
+<dd></dd></dl>
+
+<dl class="py attribute">
+<dt class="sig sig-object py" id="modelopt.onnx.quantization.autotune.Config.final_nodes_to_exclude">
+<span class="sig-name descname"><span class="pre">final_nodes_to_exclude</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">list</span><span class="p"><span class="pre">[</span></span><span class="pre">str</span><span class="p"><span class="pre">]</span></span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">None</span></span><a class="headerlink" href="#modelopt.onnx.quantization.autotune.Config.final_nodes_to_exclude" title="Link to this definition">#</a></dt>
+<dd></dd></dl>
+
+<dl class="py attribute">
+<dt class="sig sig-object py" id="modelopt.onnx.quantization.autotune.Config.final_nodes_to_quantize">
+<span class="sig-name descname"><span class="pre">final_nodes_to_quantize</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">list</span><span class="p"><span class="pre">[</span></span><span class="pre">str</span><span class="p"><span class="pre">]</span></span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">None</span></span><a class="headerlink" href="#modelopt.onnx.quantization.autotune.Config.final_nodes_to_quantize" title="Link to this definition">#</a></dt>
 <dd></dd></dl>
 
 <dl class="py attribute">
@@ -1064,6 +1110,11 @@ autodoc-generated attribute docs. Key fields:</p>
 <dl class="py attribute">
 <dt class="sig sig-object py" id="modelopt.onnx.quantization.autotune.Config.top_percent_to_mutate">
 <span class="sig-name descname"><span class="pre">top_percent_to_mutate</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">float</span></span><span class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">0.1</span></span><a class="headerlink" href="#modelopt.onnx.quantization.autotune.Config.top_percent_to_mutate" title="Link to this definition">#</a></dt>
+<dd></dd></dl>
+
+<dl class="py attribute">
+<dt class="sig sig-object py" id="modelopt.onnx.quantization.autotune.Config.use_varied_activation_scales">
+<span class="sig-name descname"><span class="pre">use_varied_activation_scales</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">bool</span></span><span class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">True</span></span><a class="headerlink" href="#modelopt.onnx.quantization.autotune.Config.use_varied_activation_scales" title="Link to this definition">#</a></dt>
 <dd></dd></dl>
 
 <dl class="py attribute">

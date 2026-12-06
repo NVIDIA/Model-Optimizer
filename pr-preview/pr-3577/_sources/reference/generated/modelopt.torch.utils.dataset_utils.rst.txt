@@ -26,6 +26,13 @@ dataset\_utils
    .. Overview table of available classes in the module
    
    
+   .. rubric:: Classes
+
+   .. autosummary::
+      :nosignatures:
+   
+      DeviceDataLoader
+   
    
 
 
@@ -45,5 +52,6 @@ dataset\_utils
       get_max_batch_size
       get_supported_datasets
       prepare_messages_for_chat_template
+      shard_calib_dataloader
    
    

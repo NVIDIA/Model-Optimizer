@@ -2,7 +2,7 @@
 <html lang="en" data-accent-color="green" data-content_root="../../">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>model_quant - Model Optimizer 0.0.1.dev1+g0777573ac</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="nn" href="modelopt.torch.quantization.nn.html" /><link rel="prev" title="model_calib" href="modelopt.torch.quantization.model_calib.html" /><script>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>model_quant - Model Optimizer 0.0.1.dev1+g3045d788f</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="nn" href="modelopt.torch.quantization.nn.html" /><link rel="prev" title="model_calib" href="modelopt.torch.quantization.model_calib.html" /><script>
     function setColorMode(t){let e=document.documentElement;e.setAttribute("data-color-mode",t);let a=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches,s=t;"auto"===t&&(s=a?"dark":"light"),"light"===s?(e.classList.remove("dark"),e.classList.add("light")):(e.classList.remove("light"),e.classList.add("dark"))}
     setColorMode(localStorage._theme||"auto");
   </script><link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=e1a1ceaf" />
@@ -104,6 +104,13 @@ data-aria-dark="Switch to auto color mode">
 </ul>
 </li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/quantization_aware_training_and_distillation.html">Quantization-Aware Training and Distillation</a></li>
+<li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/evaluation/index.html">Evaluation</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../announcements/evaluating_models_efficiently_during_optimization_experiments/index.html">Evaluating Models Efficiently During Optimization Experiments</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="../../announcements/evaluating_models_efficiently_during_optimization_experiments/reproducibility/index.html">Reproducibility notes</a></li>
+</ul>
+</li>
+</ul>
+</li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/2_save_load.html">Saving &amp; Restoring</a></li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/3_pruning.html">Pruning</a></li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/4_distillation.html">Distillation</a></li>
@@ -190,6 +197,7 @@ data-aria-dark="Switch to auto color mode">
 </li>
 <li class="toctree-l2 current"><a class="reference internal" href="modelopt.torch.html">torch</a><ul class="current">
 <li class="toctree-l3"><a class="reference internal" href="modelopt.torch.distill.html">distill</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.bypass.html">modelopt.torch.distill.bypass</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.config.html">config</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.distillation.html">distillation</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.distillation_model.html">distillation_model</a></li>
@@ -325,6 +333,7 @@ data-aria-dark="Switch to auto color mode">
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.nn.html">nn</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.plugins.html">plugins</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.qtensor.html">qtensor</a></li>
+<li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.repair.html">repair</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.repair_formats.html">repair_formats</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.tensor_quant.html">tensor_quant</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.utils.html">utils</a></li>
@@ -680,7 +689,30 @@ configurations the search considers – see
 <code class="xref py py-mod docutils literal notranslate"><span class="pre">modelopt.torch.quantization._auto_quantize_shapley</span></code>.</p></li>
 <li><p><strong>checkpoint</strong> (<em>str</em><em> | </em><em>None</em>) – (Optional) Path to checkpoint file for saving/restoring auto_quantize search state.
 If the checkpoint file exists, the search state will be restored from it, skipping the
-expensive score estimation step.</p></li>
+expensive score estimation step. On several ranks each rank saves and restores a file
+of its own, which a resume needs at the same world size (for the weight search also
+from the same rank, distribution plan, parallel groups and DTensor weight placements),
+or every rank refuses it.
+The ranks must search the same layers, with the same arguments, as data, FSDP2 and
+expert parallelism shard them; pipeline-parallel stages, which do not, start over from
+a new path, as the search records no pipeline groups to compare a stage’s ranks by. One
+process refuses a weight search’s file that a run of several ranks wrote: pass its
+search state and the constraints to <a class="reference internal" href="#modelopt.torch.quantization.model_quant.get_auto_quantize_config" title="modelopt.torch.quantization.model_quant.get_auto_quantize_config"><code class="xref py py-func docutils literal notranslate"><span class="pre">get_auto_quantize_config()</span></code></a> to re-solve its
+scores, which a pipeline stage’s file holds for its own layers only. So is a file that
+records no layout of a tensor- or expert-parallel DTensor weight’s shards, as one written
+before this release, or under a transformers release that loads such weights as plain
+shards, does, refused: start over from a new path, or re-solve its scores as above, with
+the costs it stored, which, in a file written before this release, count a
+tensor-parallel DTensor weight once per rank.
+Weight costs are recomputed from the model on restore (scores are kept), so a
+checkpoint saved before a cost fix solves against the current budget. The cost refresh
+itself does not write the checkpoint; a search may still save it, e.g. to finish
+calibration or scoring, or after solving (<code class="docutils literal notranslate"><span class="pre">aumann_shapley</span></code>, <code class="docutils literal notranslate"><span class="pre">cost_model=&quot;kv_cache&quot;</span></code>).
+The returned search state carries the recomputed costs, so Python callers can finalize
+from it directly. Re-solving a checkpoint saved before the fix without the model
+(<a class="reference internal" href="#modelopt.torch.quantization.model_quant.get_auto_quantize_config" title="modelopt.torch.quantization.model_quant.get_auto_quantize_config"><code class="xref py py-func docutils literal notranslate"><span class="pre">get_auto_quantize_config()</span></code></a> with <code class="docutils literal notranslate"><span class="pre">constraints</span></code>, as HF PTQ’s finalize rerun does)
+warns that its costs may be stale; such file-only workflows should rescore into a new
+checkpoint to finalize with corrected costs.</p></li>
 <li><p><strong>module_search_spaces</strong> (<em>list</em><em>[</em><em>dict</em><em>[</em><em>str</em><em>, </em><em>Any</em><em>]</em><em>] </em><em>| </em><em>None</em>) – Optional module-specific candidate overrides. Each entry contains
 <code class="docutils literal notranslate"><span class="pre">module_name_patterns</span></code> (one or more glob patterns), <code class="docutils literal notranslate"><span class="pre">quantization_formats</span></code>, and
 optional <code class="docutils literal notranslate"><span class="pre">allow_no_quant</span></code> (default True). A matching entry replaces the global
@@ -742,6 +774,38 @@ Layers with the same group key share the same quantization format.</p></li>
 </span><span data-line="12"><span class="n">model</span><span class="p">,</span> <span class="n">state_dict</span> <span class="o">=</span> <span class="n">auto_quantize</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="o">...</span><span class="p">)</span>
 </span></pre></div>
 </div>
+</div>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>On a model distributed over several ranks – data-parallel, FSDP2-sharded, or with its
+routed experts sharded expert-parallel as
+<code class="xref py py-func docutils literal notranslate"><span class="pre">load_pretrained()</span></code> loads one – every
+rank calls <code class="docutils literal notranslate"><span class="pre">auto_quantize</span></code> on its own share of the data, and must run the same number of
+calibration and scoring batches. On a model <code class="docutils literal notranslate"><span class="pre">load_pretrained</span></code> distributed, pass
+<code class="docutils literal notranslate"><span class="pre">quantization_formats</span></code>: the default’s NVFP4 AWQ-Lite candidate keeps its calibration on
+each rank, which such a model refuses, as it refuses imatrix candidates and a format whose
+activation quantizers use a static bias; routed experts sharded expert-parallel refuse GPTQ
+candidates too, which rewrite weights, and static input scales shaped by the tokens routing
+sends them (per token, or in static blocks). A per-channel scale of their inputs needs every
+rank’s experts to receive calibration tokens. A search over several processes
+refuses a layerwise <code class="docutils literal notranslate"><span class="pre">checkpoint_dir</span></code>, which layerwise calibration keeps only in one
+process: <code class="docutils literal notranslate"><span class="pre">checkpoint</span></code> resumes the search. The scores are summed over the ranks, so every
+rank picks the same formats. In our tests, where each candidate’s calibration synced its
+statistics over the ranks, those matched what one process picks scoring every rank’s
+batches as they are, with the same loss, except where the order of floating-point sums
+tipped a near tie, but that is not guaranteed: under expert parallelism a dynamic
+activation scale covers the tokens the all-to-all pools from several ranks, and a process
+that batches the data otherwise, or averages its loss over each batch’s tokens, can pick
+other formats. Every rank must pass the same arguments, rules and checkpoint files of one
+run, and a model built alike, its modules registered in the same order, as
+<code class="docutils literal notranslate"><span class="pre">load_pretrained</span></code> builds it. On an FSDP2 or expert-parallel model the ranks fetch each
+batch together, so a data loader that fails to start or to give a batch (except under the
+<code class="docutils literal notranslate"><span class="pre">&quot;kv_cache&quot;</span></code> cost model), or runs out first, on one rank fails every rank. One rank’s
+non-finite gradients fail every rank, on an FSDP2 or expert-parallel model at the next step
+and otherwise once all have scored. Several of the search’s checks, e.g. of a pipeline
+stage’s budget, also refuse it on every rank when one rank fails them. Other failures on one
+rank, e.g. out of memory in a forward or backward, leave the others waiting, in that step’s
+collectives or the search’s next one, for the launcher (torchrun) to tear the job down.</p>
 </div>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
@@ -873,7 +937,10 @@ forwards do not re-rotate the already-folded weights.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
-<li><p><strong>search_state</strong> – The state dict returned by <a class="reference internal" href="#modelopt.torch.quantization.model_quant.auto_quantize" title="modelopt.torch.quantization.model_quant.auto_quantize"><code class="xref py py-func docutils literal notranslate"><span class="pre">auto_quantize()</span></code></a>.</p></li>
+<li><p><strong>search_state</strong> – The state dict returned by <a class="reference internal" href="#modelopt.torch.quantization.model_quant.auto_quantize" title="modelopt.torch.quantization.model_quant.auto_quantize"><code class="xref py py-func docutils literal notranslate"><span class="pre">auto_quantize()</span></code></a>. Its scores pick formats
+for the layers it scored alone, a pipeline-parallel rank’s its own stage’s; the config
+also carries the fixed configuration’s patterns and the picked formats’ own, such as
+K/V-cache ones, which can match modules outside them.</p></li>
 <li><p><strong>constraints</strong> – Optional dict, e.g. <code class="docutils literal notranslate"><span class="pre">{&quot;effective_bits&quot;:</span> <span class="pre">5.5}</span></code>, to re-solve for a
 different target without re-running calibration or scoring.</p></li>
 <li><p><strong>verbose</strong> – If True, prints the per-layer recipe assignments.</p></li>
