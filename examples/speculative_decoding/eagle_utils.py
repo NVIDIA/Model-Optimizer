@@ -514,7 +514,9 @@ class EagleTrainingPlot(TrainerCallback):
         """Log training acc and estimate AR during log step."""
         if not hasattr(state, "training_accs") or len(state.training_accs) == 0:
             return control
-        average_acc = np.mean(state.training_accs, axis=0)
+        # A CUDA-graphed DFlash step leaves its accuracy on the device; read it here, once.
+        accs = [[[float(a) for a in row] for row in acc] for acc in state.training_accs]
+        average_acc = np.mean(accs, axis=0)
         # Always print accuracy to console
         try:
             acc_str = ", ".join(f"{a:.4f}" for a in np.array(average_acc).flatten())

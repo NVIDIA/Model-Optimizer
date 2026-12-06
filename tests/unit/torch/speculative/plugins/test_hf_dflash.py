@@ -363,6 +363,21 @@ class TestFlexAttentionConflicts:
         assert restored.dflash_module._body() != restored.dflash_module._forward_body
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [{}, {"dflash_offline": True, "dflash_use_flex_attention": False}],
+    ids=["online-base", "anchor-count-per-batch"],
+)
+def test_cuda_graph_is_rejected_where_one_capture_cannot_serve(overrides):
+    """One capture replays every step only for offline batches with a fixed anchor count."""
+    config = get_dflash_config()
+    config.update(dflash_cuda_graph=True, **overrides)
+    model = get_tiny_llama(num_hidden_layers=4)
+    model.config.num_orig_hidden_layers = 4
+    with pytest.raises(ValueError, match="dflash_cuda_graph"):
+        mtsp.convert(model, [("dflash", config)])
+
+
 class TestFlexTiles:
     """One BlockMask serves every layer, whatever each layer's head_dim."""
 
