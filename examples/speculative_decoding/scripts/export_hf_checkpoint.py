@@ -16,16 +16,20 @@
 """Export a HF checkpoint (with ModelOpt state) for deployment."""
 
 import argparse
+import json
+from pathlib import Path
 
 import torch
 
 import modelopt.torch.opt as mto
 from modelopt.torch.export import export_speculative_decoding
+from modelopt.torch.speculative.mtp import load_native_mtp_for_export
 from modelopt.torch.speculative.utils import (
     CONFIG_OVERRIDES_HELP,
     load_vlm_or_llm,
     parse_config_overrides,
 )
+from modelopt.torch.utils.plugins.hf_checkpoint_utils import resolve_checkpoint_file
 
 
 def parse_args():
@@ -43,30 +47,34 @@ def parse_args():
         default=None,
         help=CONFIG_OVERRIDES_HELP,
     )
-    parser.add_argument(
-        "--base_model", help="Original local native checkpoint, required for MTP export."
-    )
     parser.add_argument("--device", help="Device for native MTP requantization (default: cpu).")
     return parser.parse_args()
 
 
+def _is_native_mtp_checkpoint(model_path: str) -> bool:
+    config_path = Path(model_path) / "config.json"
+    if not config_path.is_file():
+        return False
+
+    # Legacy HF checkpoints may link to external configs. Native export enforces containment.
+    target = config_path.resolve(strict=True)
+    bounded_config = resolve_checkpoint_file(target.parent, target.name)
+    config = json.loads(bounded_config.read_text(encoding="utf-8"))
+    return isinstance(config, dict) and ("mtp_boost" in config or "mtp_export" in config)
+
+
 def main():
-    """Export a trained draft, dispatching native MTP checkpoints to their adapter."""
+    """Export a trained speculative decoding checkpoint."""
     args = parse_args()
-    if args.base_model:
+    if _is_native_mtp_checkpoint(args.model_path):
         if args.config_overrides:
             raise ValueError(
                 "Native MTP export uses the original configuration; omit --config_overrides."
             )
-        export_speculative_decoding(
-            args.model_path,
-            export_dir=args.export_path,
-            base_model=args.base_model,
-            device=args.device or "cpu",
-        )
+        model = load_native_mtp_for_export(args.model_path, device=args.device or "cpu")
     else:
         if args.device:
-            raise ValueError("--device requires --base_model for native MTP export.")
+            raise ValueError("--device is only supported for native MTP checkpoints.")
         mto.enable_huggingface_checkpointing()
         model = load_vlm_or_llm(
             args.model_path,
@@ -74,9 +82,9 @@ def main():
             trust_remote_code=args.trust_remote_code,
             config_overrides=parse_config_overrides(args.config_overrides),
         )
-        model.eval()
-        with torch.inference_mode():
-            export_speculative_decoding(model, export_dir=args.export_path)
+    model.eval()
+    with torch.inference_mode():
+        export_speculative_decoding(model, export_dir=args.export_path)
     print(f"Exported checkpoint to {args.export_path}")
 
 

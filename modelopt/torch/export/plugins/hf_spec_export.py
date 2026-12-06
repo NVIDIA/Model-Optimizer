@@ -22,6 +22,7 @@ from abc import ABC, abstractmethod
 from contextlib import ExitStack
 from copy import deepcopy
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
@@ -35,6 +36,9 @@ from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
 
 from ..quant_aware_conversion import revert_quant_config_names
 from .hf_spec_configs import kimik2_eagle_template_config, llama_eagle_template_config
+
+if TYPE_CHECKING:
+    from modelopt.torch.speculative.mtp.adapter import _NativeMTPExportSource
 
 ALL_SPEC_MODES = ["eagle", "dflash"]
 
@@ -110,7 +114,9 @@ KIMIK2_EAGLE_SINGLE_LAYER = {
 
 
 def has_spec_opt(model: nn.Module):
-    """Check if the model has speculative decoding optimization."""
+    """Check for a speculative optimization mode or a checkpoint-backed native MTP draft."""
+    if getattr(model, "_native_mtp_export_source", None) is not None:
+        return True
     opt_modes = getattr(model, "_modelopt_state", [])
     return any(mode[0] in ALL_SPEC_MODES for mode in opt_modes)
 
@@ -141,16 +147,15 @@ class SpeculativeDecodingExporter(ABC):
 class NativeMTPExporter(SpeculativeDecodingExporter):
     """Stream a saved MTP checkpoint into its adapter's native deployment layout."""
 
-    def __init__(self, training_checkpoint: str | Path, base_model: str | Path, *, device="cpu"):
-        """Keep checkpoint paths so export never materializes the complete MTP model."""
-        self.training_checkpoint = Path(training_checkpoint)
-        self.base_model = Path(base_model).resolve()
-        self.device = device
+    def __init__(self, model: nn.Module, source: "_NativeMTPExportSource"):
+        """Use the draft's meta tensors to validate the weights streamed from disk."""
+        super().__init__(model)
+        self.source = source
 
     def export(self, export_dir: Path | str, dtype: torch.dtype | None = None):
         """Write only native MTP tensors and the original model configuration."""
         # Speculative plugins import this module; the streaming writer imports unified export.
-        from modelopt.torch.speculative.mtp import NativeMTPCheckpointError, get_native_mtp_adapter
+        from modelopt.torch.speculative.mtp import NativeMTPCheckpointError
 
         from ..unified_export_hf_streaming import _StreamingShardWriter
 
@@ -159,34 +164,14 @@ class NativeMTPExporter(SpeculativeDecodingExporter):
         output = Path(export_dir).absolute()
         if output.exists():
             raise FileExistsError(f"Native MTP export destination already exists: {output}")
-        try:
-            training_config_path = resolve_checkpoint_file(self.training_checkpoint, "config.json")
-        except ValueError as exc:
-            raise NativeMTPCheckpointError(
-                f"{exc}. For a trusted checkpoint, place config.json inside the checkpoint directory."
-            ) from exc
-        config = json.loads(training_config_path.read_text(encoding="utf-8"))
-        if not isinstance(config, dict) or not isinstance(config.get("mtp_boost"), dict):
-            raise NativeMTPCheckpointError("Expected an MTP boosting training checkpoint")
-        training_config = config.get("mtp_config")
-        if not isinstance(training_config, dict):
-            raise NativeMTPCheckpointError("Expected a saved mtp_config in the training checkpoint")
-        base_config_bytes = resolve_checkpoint_file(self.base_model, "config.json").read_bytes()
-        base_config = json.loads(base_config_bytes)
-        if not isinstance(base_config, dict):
-            raise NativeMTPCheckpointError("Expected a JSON object in the base model config.json")
-        adapter = get_native_mtp_adapter(
-            self.base_model, config["mtp_boost"].get("mtp_adapter", "auto")
-        )
-        mtp = adapter.load_mtp_for_export(self.base_model, base_config, training_config)
-        expected = mtp.state_dict()
-        trained_map = indexed_weight_map(self.training_checkpoint)
-        trained_keys = {
-            key.removeprefix("eagle_module.")
-            for key in trained_map
+        checkpoint = self.source.checkpoint
+        expected = self.model.state_dict()
+        trained_shards = {
+            key.removeprefix("eagle_module."): shard
+            for key, shard in indexed_weight_map(checkpoint).items()
             if key.startswith("eagle_module.")
         }
-        if trained_keys != set(expected):
+        if trained_shards.keys() != expected.keys():
             raise NativeMTPCheckpointError(
                 "Expected a complete HF MTP training checkpoint matching the native model"
             )
@@ -195,16 +180,16 @@ class NativeMTPExporter(SpeculativeDecodingExporter):
             handles = {
                 name: stack.enter_context(
                     safe_open(
-                        resolve_checkpoint_file(self.training_checkpoint, name, max_bytes=None),
+                        resolve_checkpoint_file(checkpoint, name, max_bytes=None),
                         framework="pt",
                     )
                 )
-                for name in {trained_map["eagle_module." + key] for key in expected}
+                for name in set(trained_shards.values())
             }
             state = {}
             for key, parameter in expected.items():
                 saved_key = "eagle_module." + key
-                tensor = handles[trained_map[saved_key]].get_slice(saved_key)
+                tensor = handles[trained_shards[key]].get_slice(saved_key)
                 if tensor.get_shape() != list(parameter.shape) or tensor.get_dtype() not in (
                     "BF16",
                     "F32",
@@ -215,12 +200,12 @@ class NativeMTPExporter(SpeculativeDecodingExporter):
             with tempfile.TemporaryDirectory(prefix=".mtp-export-", dir=output.parent) as temporary:
                 staging = Path(temporary)
                 writer = _StreamingShardWriter(staging, max_shard_size=_NATIVE_MTP_SHARD_SIZE)
-                for name, tensor in adapter.export_tensors(
-                    self.base_model, mtp, state, device=self.device
+                for name, tensor in self.source.adapter.export_tensors(
+                    self.model, state, self.source.layout, device=self.source.device
                 ):
                     writer.add(name, tensor.detach().cpu().contiguous())
                 writer.finalize()
-                (staging / "config.json").write_bytes(base_config_bytes)
+                (staging / "config.json").write_bytes(self.source.base_config_text.encode("utf-8"))
                 if output.exists():
                     raise FileExistsError(output)
                 staging.rename(output)

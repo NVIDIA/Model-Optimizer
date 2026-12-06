@@ -52,6 +52,10 @@ from .modeling_mtp import MTPModule, MTPModuleOutput, create_mtp_model
 
 __all__ = ["DeepSeekV4MTPAdapter", "DeepSeekV4MTPModule"]
 
+_NATIVE_FLOAT_DTYPES = {"BF16": torch.bfloat16, "F32": torch.float32, "F16": torch.float16}
+_NATIVE_QUANTIZED_DTYPES = ("I8", "U8", "F8_E4M3")
+_NATIVE_SCALE_DTYPES = {"I8": torch.int8, "U8": torch.uint8, "F8_E8M0": torch.float8_e8m0fnu}
+
 
 _DIRECT_STATE_KEYS = {
     "attn.attn_sink": "decoder.self_attn.sinks",
@@ -271,16 +275,13 @@ class DeepSeekV4MTPAdapter(NativeMTPAdapter):
         return create_mtp_model(mtp, base, config)
 
     @classmethod
-    def _load_native(cls, model_path, dtype, device, *, with_base, config_data=None):
+    def _load_native(cls, model_path, dtype, device, *, with_base):
         if dtype != torch.bfloat16:
             raise ValueError("DSV4 native MTP training requires BF16 projection weights")
         device = torch.device("cpu" if device is None else device)
-        base_config = None
-        if with_base or config_data is None:
-            config_path = resolve_checkpoint_file(Path(model_path), "config.json")
-            base_config = config_path.read_bytes().decode("utf-8")
-            config_data = json.loads(base_config)
-        config, base_layers = cls._native_config(config_data)
+        config_path = resolve_checkpoint_file(Path(model_path), "config.json")
+        base_config = config_path.read_bytes().decode("utf-8")
+        config, base_layers = cls._native_config(json.loads(base_config))
         with torch.device("meta"):
             mtp = DeepSeekV4MTPModule(config).to(dtype=dtype)
             for module in mtp._fp32_control_modules():
@@ -424,8 +425,8 @@ class DeepSeekV4MTPAdapter(NativeMTPAdapter):
             targets["norm.weight"] = base.norm.weight
         return targets
 
-    @staticmethod
-    def _checkpoint_tensors(model_path, weight_map, targets, stack):
+    @classmethod
+    def _checkpoint_tensors(cls, model_path, weight_map, targets, stack):
         """Open lazy weight/scale pairs and validate all headers before allocating weights."""
         handles = {}
 
@@ -445,18 +446,13 @@ class DeepSeekV4MTPAdapter(NativeMTPAdapter):
         for key, target in targets.items():
             source = tensor_slice(key)
             shape, fmt = source.get_shape(), source.get_dtype()
-            quantized = fmt in ("I8", "U8", "F8_E4M3")
+            quantized = fmt in _NATIVE_QUANTIZED_DTYPES
             if quantized and (not key.endswith(".weight") or len(shape) != 2):
                 raise NativeMTPCheckpointError(f"Expected a quantized matrix at {key}")
             if fmt in ("I8", "U8"):
                 shape[-1] *= 2
-            if tuple(shape) != tuple(target.shape) or fmt not in (
-                "I8",
-                "U8",
-                "F8_E4M3",
-                "BF16",
-                "F32",
-                "F16",
+            if tuple(shape) != tuple(target.shape) or (
+                not quantized and fmt not in _NATIVE_FLOAT_DTYPES
             ):
                 raise NativeMTPCheckpointError(
                     f"Unsupported tensor {key}: {fmt} {shape}, expected {tuple(target.shape)}"
@@ -466,22 +462,31 @@ class DeepSeekV4MTPAdapter(NativeMTPAdapter):
                 scale_key = key.removesuffix(".weight") + ".scale"
                 scale = tensor_slice(scale_key)
                 expected.add(scale_key)
-                scale_shape = (
-                    [math.ceil(shape[0] / 128), math.ceil(shape[1] / 128)]
-                    if fmt == "F8_E4M3"
-                    else [shape[0], shape[1] // 32]
-                )
-                if (
-                    (fmt != "F8_E4M3" and shape[1] % 32)
-                    or scale.get_shape() != scale_shape
-                    or scale.get_dtype() not in ("I8", "U8", "F8_E8M0")
-                ):
-                    raise NativeMTPCheckpointError(f"Invalid native block scales for {key}")
+                cls._validate_scale_layout(key, shape, fmt, scale.get_dtype(), scale.get_shape())
             sources[key] = source, scale
         extra = {k for k in weight_map if k.startswith("mtp.")} - expected
         if extra:
             raise NativeMTPCheckpointError(f"Unrecognized native MTP tensors: {sorted(extra)}")
         return sources
+
+    @staticmethod
+    def _validate_scale_layout(key, shape, fmt, scale_dtype, scale_shape):
+        if not key.endswith(".weight") or len(shape) != 2:
+            raise NativeMTPCheckpointError(f"Expected a quantized matrix at {key}")
+        expected = (
+            [math.ceil(shape[0] / 128), math.ceil(shape[1] / 128)]
+            if fmt == "F8_E4M3"
+            else [shape[0], shape[1] // 32]
+        )
+        if (
+            (fmt != "F8_E4M3" and shape[1] % 32)
+            or not isinstance(scale_dtype, str)
+            or scale_dtype not in _NATIVE_SCALE_DTYPES
+            or not isinstance(scale_shape, list)
+            or any(type(dim) is not int for dim in scale_shape)
+            or scale_shape != expected
+        ):
+            raise NativeMTPCheckpointError(f"Invalid native block scales for {key}")
 
     @staticmethod
     def _load_weight(key, target, source, scale):
@@ -501,12 +506,29 @@ class DeepSeekV4MTPAdapter(NativeMTPAdapter):
         target.copy_(weight)
 
     @classmethod
-    def load_mtp_for_export(cls, model_path, base_config, training_config):
-        """Build and validate the draft against the same config snapshot the export will use."""
-        mtp, _ = cls._load_native(
-            model_path, torch.bfloat16, "meta", with_base=False, config_data=base_config
-        )
-        cls._validate_export_config(mtp.config, training_config)
+    def load_mtp_for_export(cls, base_config, training_config, layout):
+        """Build the draft on meta and validate the recorded native tensor layout."""
+        config, _ = cls._native_config(base_config)
+        cls._validate_export_config(config, training_config)
+        with torch.device("meta"):
+            mtp = DeepSeekV4MTPModule(config)
+        targets = dict(cls._native_tensors(mtp.state_dict(), config))
+        if layout.keys() != targets.keys():
+            raise NativeMTPCheckpointError("Saved mtp_export layout must match the native tensors")
+        for key, target in targets.items():
+            entry = layout[key]
+            fmt = entry.get("dtype") if isinstance(entry, dict) else None
+            if not isinstance(fmt, str) or (
+                fmt not in _NATIVE_FLOAT_DTYPES and fmt not in _NATIVE_QUANTIZED_DTYPES
+            ):
+                raise NativeMTPCheckpointError(f"Invalid native tensor dtype for {key}")
+            scale = entry.get("scale")
+            if fmt in _NATIVE_QUANTIZED_DTYPES and isinstance(scale, dict):
+                cls._validate_scale_layout(
+                    key, target.shape, fmt, scale.get("dtype"), scale.get("shape")
+                )
+            elif fmt in _NATIVE_QUANTIZED_DTYPES or scale is not None:
+                raise NativeMTPCheckpointError(f"Invalid native block scales for {key}")
         return mtp
 
     @staticmethod
@@ -564,41 +586,32 @@ class DeepSeekV4MTPAdapter(NativeMTPAdapter):
             )
 
     @classmethod
-    def export_tensors(cls, model_path, mtp, state, *, device):
+    def export_tensors(cls, mtp, state, layout, *, device):
         """Yield trained tensors in native DSV4 layouts, including quantization scales."""
-        native_map = indexed_weight_map(model_path)
-        with ExitStack() as stack:
-            native = cls._checkpoint_tensors(
-                model_path, native_map, cls._load_targets(mtp, None, native_map), stack
-            )
-            for key, value in cls._native_tensors(state, mtp.config):
-                source_tensor, source_scale = native[key]
-                fmt = source_tensor.get_dtype()
-                dtype = {"F32": torch.float32, "F16": torch.float16}.get(fmt, torch.bfloat16)
-                value = value.to(device=device, dtype=dtype).contiguous()
-                if fmt != "F8_E4M3":
-                    low, high = torch.aminmax(value)
-                    if not (torch.isfinite(low) & torch.isfinite(high)):
-                        raise NativeMTPCheckpointError(f"Non-finite {fmt} export tensor: {key}")
-                if source_scale is None:
-                    encoded = value
-                elif fmt == "F8_E4M3":
-                    encoded, scale = quantize_bf16_to_fp8_ue8m0(value)
-                else:
-                    quantized, scale = MXFP4QTensor.quantize(value, block_size=32)
-                    # Through UE8M0 exponent 125 (byte 252), all E2M1 values fit in BF16.
-                    if (scale > 252).any() and not torch.isfinite(
-                        quantized.dequantize(scale=scale, block_sizes={-1: 32})
-                    ).all():
-                        raise NativeMTPCheckpointError(
-                            f"MXFP4 output decodes non-finitely for {key}"
-                        )
-                    encoded = quantized._quantized_data.view(
-                        torch.int8 if fmt == "I8" else torch.uint8
-                    )
-                yield key, encoded
-                if source_scale is not None:
-                    scale = scale.reshape(source_scale.get_shape()).view(
-                        torch.uint8 if source_scale.get_dtype() == "U8" else torch.float8_e8m0fnu
-                    )
-                    yield key.removesuffix(".weight") + ".scale", scale
+        for key, value in cls._native_tensors(state, mtp.config):
+            fmt = layout[key]["dtype"]
+            scale_layout = layout[key].get("scale")
+            dtype = _NATIVE_FLOAT_DTYPES.get(fmt, torch.bfloat16)
+            value = value.to(device=device, dtype=dtype).contiguous()
+            if fmt != "F8_E4M3":
+                low, high = torch.aminmax(value)
+                if not (torch.isfinite(low) & torch.isfinite(high)):
+                    raise NativeMTPCheckpointError(f"Non-finite {fmt} export tensor: {key}")
+            if scale_layout is None:
+                encoded = value
+            elif fmt == "F8_E4M3":
+                encoded, scale = quantize_bf16_to_fp8_ue8m0(value)
+            else:
+                quantized, scale = MXFP4QTensor.quantize(value, block_size=32)
+                # Through UE8M0 exponent 125 (byte 252), all E2M1 values fit in BF16.
+                if (scale > 252).any() and not torch.isfinite(
+                    quantized.dequantize(scale=scale, block_sizes={-1: 32})
+                ).all():
+                    raise NativeMTPCheckpointError(f"MXFP4 output decodes non-finitely for {key}")
+                encoded = quantized._quantized_data.view(torch.int8 if fmt == "I8" else torch.uint8)
+            yield key, encoded
+            if scale_layout is not None:
+                scale = scale.reshape(scale_layout["shape"]).view(
+                    _NATIVE_SCALE_DTYPES[scale_layout["dtype"]]
+                )
+                yield key.removesuffix(".weight") + ".scale", scale

@@ -18,6 +18,7 @@
 import json
 import re
 import runpy
+import shutil
 import sys
 from pathlib import Path
 
@@ -33,8 +34,15 @@ from _test_utils.torch.speculative.mtp import write_dsv4_mtp_checkpoint
 
 from modelopt.torch.export import export_speculative_decoding
 from modelopt.torch.export.plugins import hf_spec_export
-from modelopt.torch.speculative.mtp import NativeMTPCheckpointError, create_native_mtp_boost_model
-from modelopt.torch.speculative.plugins.modeling_dsv4_mtp import DeepSeekV4MTPAdapter
+from modelopt.torch.speculative.mtp import (
+    NativeMTPCheckpointError,
+    create_native_mtp_boost_model,
+    load_native_mtp_for_export,
+)
+from modelopt.torch.speculative.plugins.modeling_dsv4_mtp import (
+    DeepSeekV4MTPAdapter,
+    DeepSeekV4MTPModule,
+)
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import indexed_weight_map
 
 
@@ -272,7 +280,7 @@ def test_invalid_native_checkpoint_fails_before_loading(tmp_path, corruption):
 
 
 @pytest.mark.parametrize("sharded", [True, False])
-@pytest.mark.parametrize("scale_dtype", [torch.uint8, torch.float8_e8m0fnu])
+@pytest.mark.parametrize("scale_dtype", [torch.uint8, torch.int8, torch.float8_e8m0fnu])
 def test_native_export_reloads_trained_mtp_without_backbone(
     tmp_path, monkeypatch, sharded, scale_dtype
 ):
@@ -297,14 +305,17 @@ def test_native_export_reloads_trained_mtp_without_backbone(
             model.eagle_module.enorm.weight.fill_(f16_value)
     checkpoint = tmp_path / "trained"
     model.save_pretrained(checkpoint, max_shard_size="32KB" if sharded else "5GB")
-    if sharded:
-        # Export must not need frozen target tensors, even to copy or link their shards.
-        (source / "target.safetensors").unlink()
-        monkeypatch.setattr(hf_spec_export, "_NATIVE_MTP_SHARD_SIZE", 32_000)
+    config_bytes = (source / "config.json").read_bytes()
+    shutil.rmtree(source)
     output = tmp_path / "export"
-    export_speculative_decoding(
-        checkpoint if sharded else str(checkpoint), base_model=source, export_dir=output
-    )
+    export_model = load_native_mtp_for_export(checkpoint)
+    assert isinstance(export_model, DeepSeekV4MTPModule)
+    assert all(parameter.is_meta for parameter in export_model.parameters())
+    if sharded:
+        monkeypatch.setattr(hf_spec_export, "_NATIVE_MTP_SHARD_SIZE", 32_000)
+        export_speculative_decoding(export_model, export_dir=output)
+    else:
+        _run_native_export_cli(checkpoint, output, monkeypatch)
     restored = DeepSeekV4MTPAdapter.load_mtp(output, dtype=torch.bfloat16, device="cpu")
     for name, value in model.eagle_module.state_dict().items():
         actual = restored.state_dict()[name]
@@ -342,22 +353,22 @@ def test_native_export_reloads_trained_mtp_without_backbone(
     assert len(keys) == len(set(keys))
     assert set(keys) == set(weight_map)
     assert all(key.startswith("mtp.0.") for key in keys)
-    assert (output / "config.json").read_bytes() == (source / "config.json").read_bytes()
+    assert (output / "config.json").read_bytes() == config_bytes
     with pytest.raises(FileExistsError):
-        export_speculative_decoding(checkpoint, base_model=source, export_dir=output)
-    for kwargs in ({}, {"base_model": source, "dtype": torch.bfloat16}):
-        with pytest.raises(ValueError):
-            export_speculative_decoding(checkpoint, export_dir=tmp_path / "invalid", **kwargs)
-        assert not (tmp_path / "invalid").exists()
+        export_speculative_decoding(export_model, export_dir=output)
+    with pytest.raises(ValueError):
+        export_speculative_decoding(
+            export_model, export_dir=tmp_path / "invalid", dtype=torch.bfloat16
+        )
+    assert not (tmp_path / "invalid").exists()
     incomplete_checkpoint = tmp_path / "incomplete-training"
     incomplete_checkpoint.mkdir()
     (incomplete_checkpoint / "config.json").write_bytes((checkpoint / "config.json").read_bytes())
+    incomplete_model = load_native_mtp_for_export(incomplete_checkpoint)
     saved = {"eagle_module.e_proj.weight": model.eagle_module.e_proj.weight.detach()}
     save_file(saved, incomplete_checkpoint / "model.safetensors")
     with pytest.raises(NativeMTPCheckpointError):
-        export_speculative_decoding(
-            incomplete_checkpoint, base_model=source, export_dir=tmp_path / "incomplete"
-        )
+        export_speculative_decoding(incomplete_model, export_dir=tmp_path / "incomplete")
     assert not (tmp_path / "incomplete").exists()
 
 
@@ -384,17 +395,11 @@ def test_native_export_rejects_external_training_files(tmp_path, filename):
 
     output = tmp_path / "export"
     with pytest.raises(ValueError, match="outside the checkpoint directory"):
-        export_speculative_decoding(checkpoint, base_model=source, export_dir=output)
+        export_speculative_decoding(load_native_mtp_for_export(checkpoint), export_dir=output)
     assert not output.exists()
 
 
-def test_native_export_cli_rejects_external_config(tmp_path, monkeypatch):
-    checkpoint = tmp_path / "training"
-    checkpoint.mkdir()
-    unrelated = tmp_path / "unrelated.txt"
-    unrelated.write_text("not a checkpoint file")
-    (checkpoint / "config.json").symlink_to(unrelated)
-    output = tmp_path / "export"
+def _run_native_export_cli(checkpoint, output, monkeypatch):
     script = (
         Path(__file__).resolve().parents[5]
         / "examples/speculative_decoding/scripts/export_hf_checkpoint.py"
@@ -402,19 +407,20 @@ def test_native_export_cli_rejects_external_config(tmp_path, monkeypatch):
     monkeypatch.setattr(
         sys,
         "argv",
-        [
-            str(script),
-            "--model_path",
-            str(checkpoint),
-            "--export_path",
-            str(output),
-            "--base_model",
-            str(tmp_path / "native"),
-        ],
+        [str(script), "--model_path", str(checkpoint), "--export_path", str(output)],
     )
+    runpy.run_path(str(script), run_name="__main__")
 
+
+def test_native_export_cli_rejects_external_config(tmp_path, monkeypatch):
+    checkpoint = tmp_path / "training"
+    checkpoint.mkdir()
+    external_config = tmp_path / "external-config.json"
+    external_config.write_text(json.dumps({"mtp_boost": {}}))
+    (checkpoint / "config.json").symlink_to(external_config)
+    output = tmp_path / "export"
     with pytest.raises(ValueError, match=r"place config\.json inside the checkpoint directory"):
-        runpy.run_path(str(script), run_name="__main__")
+        _run_native_export_cli(checkpoint, output, monkeypatch)
     assert not output.exists()
 
 
@@ -436,34 +442,39 @@ def test_native_export_rejects_same_shape_config_mismatch(tmp_path, field):
 
     output = tmp_path / "export"
     with pytest.raises(NativeMTPCheckpointError, match=field):
-        export_speculative_decoding(checkpoint, base_model=source, export_dir=output)
+        export_speculative_decoding(load_native_mtp_for_export(checkpoint), export_dir=output)
     assert not output.exists()
 
 
-def test_native_export_validates_and_writes_one_config_snapshot(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("corruption", "error"),
+    [
+        ("missing", "Missing mtp_export metadata"),
+        ("version", "Unsupported mtp_export metadata version"),
+        ("boolean_version", "Unsupported mtp_export metadata version"),
+        ("scale", "Invalid native block scales"),
+    ],
+)
+def test_native_export_rejects_invalid_metadata(tmp_path, monkeypatch, corruption, error):
     source = tmp_path / "native"
     source.mkdir()
     write_dsv4_mtp_checkpoint(source)
     checkpoint = tmp_path / "training"
     create_native_mtp_boost_model(source).save_pretrained(checkpoint)
     output = tmp_path / "export"
-    config_path = source / "config.json"
-    original_bytes = config_path.read_bytes()
-    refreshed_config = json.loads(original_bytes)
-    refreshed_config["sliding_window"] *= 2
-    supports = DeepSeekV4MTPAdapter.supports
+    config_path = checkpoint / "config.json"
+    config = json.loads(config_path.read_text())
+    if corruption == "missing":
+        del config["mtp_export"]
+    elif corruption in ("version", "boolean_version"):
+        config["mtp_export"]["version"] = True if corruption == "boolean_version" else 2
+    else:
+        config["mtp_export"]["tensors"]["mtp.0.e_proj.weight"]["scale"]["shape"] = [2, 2]
+    config_path.write_text(json.dumps(config))
 
-    def refresh_after_selection(cls, model_path):
-        supported = supports(model_path)
-        config_path.write_text(json.dumps(refreshed_config))
-        return supported
-
-    monkeypatch.setattr(DeepSeekV4MTPAdapter, "supports", classmethod(refresh_after_selection))
-
-    export_speculative_decoding(checkpoint, base_model=source, export_dir=output)
-
-    assert config_path.read_bytes() != original_bytes
-    assert (output / "config.json").read_bytes() == original_bytes
+    with pytest.raises(NativeMTPCheckpointError, match=error):
+        _run_native_export_cli(checkpoint, output, monkeypatch)
+    assert not output.exists()
 
 
 @pytest.mark.parametrize("value", [float("nan"), torch.finfo(torch.bfloat16).max])
@@ -479,7 +490,7 @@ def test_native_export_rejects_nonfinite_expert_weights(tmp_path, value):
 
     output = tmp_path / "export"
     with pytest.raises(NativeMTPCheckpointError, match=r"mtp\.0\.ffn\.experts\.0\.w1\.weight"):
-        export_speculative_decoding(checkpoint, base_model=source, export_dir=output)
+        export_speculative_decoding(load_native_mtp_for_export(checkpoint), export_dir=output)
     assert not output.exists()
     assert not list(tmp_path.glob(".mtp-export-*"))
 
@@ -507,6 +518,6 @@ def test_native_export_rejects_nonfinite_unquantized_weights(tmp_path, native_dt
 
     output = tmp_path / "export"
     with pytest.raises(NativeMTPCheckpointError, match=re.escape(key)):
-        export_speculative_decoding(checkpoint, base_model=source, export_dir=output)
+        export_speculative_decoding(load_native_mtp_for_export(checkpoint), export_dir=output)
     assert not output.exists()
     assert not list(tmp_path.glob(".mtp-export-*"))
