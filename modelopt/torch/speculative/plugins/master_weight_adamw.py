@@ -71,11 +71,6 @@ class MasterWeightAdamW(torch.optim.AdamW):
                 loss = closure()
 
         for group in self.param_groups:
-            if group.get("fused"):
-                raise ValueError(
-                    "fused AdamW writes through to the parameters it is given, which is not "
-                    "compatible with fp32 master weights. Use foreach instead."
-                )
             if group.get("differentiable"):
                 raise ValueError(
                     "differentiable AdamW builds a graph through the update, but this "
@@ -85,6 +80,9 @@ class MasterWeightAdamW(torch.optim.AdamW):
                 )
             amsgrad = group.get("amsgrad", False)
             capturable = group.get("capturable", False)
+            # The fused kernel updates the tensors it is handed -- the fp32 masters -- in one
+            # pass, and like `capturable` it keeps the step count on the parameter's device.
+            fused = bool(group.get("fused"))
             downcast, targets, grads, exp_avgs, exp_avg_sqs, max_exp_avg_sqs, steps = (
                 [],
                 [],
@@ -119,15 +117,14 @@ class MasterWeightAdamW(torch.optim.AdamW):
                 for key in ("exp_avg", "exp_avg_sq", *(("max_exp_avg_sq",) if amsgrad else ())):
                     if key not in state:
                         state[key] = torch.zeros_like(reference)
+                # torch keeps this on the parameter's device under `capturable` and `fused`,
+                # and those updates assert on it; everywhere else a CPU scalar is the
+                # documented fast path. Moved when a resume switches between the two.
+                step_device = p.device if capturable or fused else torch.device("cpu")
                 if "step" not in state:
-                    # torch keeps this on the parameter's device under `capturable`, and the
-                    # multi-tensor update asserts on it; everywhere else a CPU scalar is the
-                    # documented fast path.
-                    state["step"] = torch.zeros(
-                        (), dtype=torch.float32, device=p.device if capturable else "cpu"
-                    )
-                elif capturable and state["step"].device != p.device:
-                    state["step"] = state["step"].to(p.device)
+                    state["step"] = torch.zeros((), dtype=torch.float32, device=step_device)
+                elif state["step"].device != step_device:
+                    state["step"] = state["step"].to(step_device)
                 target = state["master"] if needs_master else p
                 if needs_master:
                     downcast.append((p, target))
@@ -159,6 +156,7 @@ class MasterWeightAdamW(torch.optim.AdamW):
                 maximize=group.get("maximize", False),
                 foreach=group.get("foreach"),
                 capturable=capturable,
+                fused=fused,
             )
             for param, master in downcast:
                 param.copy_(master)
@@ -176,7 +174,12 @@ class MasterWeightAdamW(torch.optim.AdamW):
         fp32: a checkpoint written by plain ``AdamW`` saved bf16 moments, and restoring those
         verbatim would leave the feature inert for the whole resumed run.
         """
+        # Which kernel runs the update is this run's choice, not state to restore: a
+        # checkpoint from a foreach run must not switch a fused run back, nor the reverse.
+        kernels = [(group.get("fused"), group.get("foreach")) for group in self.param_groups]
         super().load_state_dict(state_dict)
+        for group, (fused, foreach) in zip(self.param_groups, kernels):
+            group["fused"], group["foreach"] = fused, foreach
         # The positional id -> parameter map the base class builds, rather than an integer
         # index into a flattened parameter list: FSDP2 restores through torch's distributed
         # checkpoint, which keys the state by module FQN and deliberately does not convert
@@ -198,12 +201,6 @@ class MasterWeightAdamW(torch.optim.AdamW):
                         device=param.device, dtype=torch.float32, copy=True
                     )
         for group in self.param_groups:
-            if group.get("fused"):
-                # Every hyperparameter comes from the checkpoint, not from this run, so a
-                # checkpoint saved under the default `adamw_torch_fused` restores `fused` here
-                # and undoes what built this optimizer in the first place -- and `step()`
-                # refuses fused before it ever reaches the master.
-                group["fused"], group["foreach"] = False, True
             for param in group["params"]:
                 state = self.state.get(param)
                 if state is not None and param.dtype == torch.float32 and "master" in state:

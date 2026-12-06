@@ -1135,13 +1135,12 @@ class TestDFlashFp32MasterWeights:
             seen = {state[key].dtype for state in restored.state.values()}
             assert seen == {torch.float32}, f"{key}: {seen}"
 
-    def test_resume_does_not_restore_the_fused_kernel(self):
-        """``load_state_dict`` takes every hyperparameter from the checkpoint, not this run.
+    @pytest.mark.parametrize("saved_fused", [True, False])
+    def test_resume_keeps_this_runs_kernel(self, saved_fused):
+        """``load_state_dict`` restores state, not which kernel this run chose.
 
-        ``TrainingArguments.optim`` defaults to ``adamw_torch_fused``, so a checkpoint written
-        before the flag was on carries ``fused``; restoring it undoes the switch to foreach
-        that building this optimizer performs, and ``step()`` refuses fused before it reaches
-        the master. The resume would fail on the most ordinary checkpoint there is.
+        ``TrainingArguments.optim`` defaults to ``adamw_torch_fused``, so most checkpoints
+        carry ``fused``; a run that chose foreach must keep it, and the reverse.
         """
         model = _converted(fp32_master_weights=True)
         model.train()
@@ -1152,13 +1151,30 @@ class TestDFlashFp32MasterWeights:
         model.zero_grad(set_to_none=True)
         saved = plain.state_dict()
         for group in saved["param_groups"]:
-            group["fused"] = True
+            group["fused"] = saved_fused
 
-        resumed = MasterWeightAdamW(trainable, lr=1e-2, foreach=True)
+        resumed = MasterWeightAdamW(trainable, lr=1e-2, fused=not saved_fused)
         resumed.load_state_dict(saved)
-        assert not any(group["fused"] for group in resumed.param_groups)
+        assert all(bool(group["fused"]) is not saved_fused for group in resumed.param_groups)
         model(**_dflash_batch(model.dflash_config.vocab_size)).loss.backward()
         resumed.step()
+
+    def test_fused_matches_foreach(self):
+        """The fused kernel is handed the fp32 masters, so it trains what foreach trains."""
+        masters = []
+        for kernel in ({"foreach": True}, {"fused": True}):
+            weight = torch.nn.Parameter(
+                torch.randn(32, 32, generator=torch.Generator().manual_seed(0)).bfloat16()
+            )
+            optimizer = MasterWeightAdamW([weight], lr=1e-2, **kernel)
+            for step in range(3):
+                # Fixed gradients: ones from a forward would let one bf16 rounding flip in
+                # either kernel change every later step's gradient.
+                generator = torch.Generator().manual_seed(step + 1)
+                weight.grad = torch.randn(32, 32, generator=generator).bfloat16()
+                optimizer.step()
+            masters.append(optimizer.state[weight]["master"])
+        torch.testing.assert_close(masters[1], masters[0])
 
     def test_resume_drops_a_master_the_parameter_no_longer_needs(self):
         """A master left on an fp32 parameter goes stale and later rolls the weights back.
