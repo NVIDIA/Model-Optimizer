@@ -486,6 +486,50 @@ def test_awq_lite_shared_weight(tmp_path, op, same_input, use_column_major):
         assert np.abs(y - ref).max() / np.abs(ref).max() < 0.1
 
 
+def test_pre_quant_scale_names_stay_unique_for_shared_weight():
+    # The extra Mul for a second activation must not reuse a name already in the graph.
+    x1 = gs.Variable("x1", dtype=np.float32, shape=(4, 8))
+    x2 = gs.Variable("x2", dtype=np.float32, shape=(4, 8))
+    w_dq_out = gs.Variable(qdq_utils._dq_out_name("w"), dtype=np.float32, shape=(8, 8))
+    dq = gs.Node(
+        "DequantizeLinear",
+        "dq",
+        inputs=[
+            gs.Constant("wq", np.eye(8, dtype=np.int8)),
+            gs.Constant("ws", np.array(1, np.float32)),
+        ],
+        outputs=[w_dq_out],
+    )
+    taken = gs.Variable(qdq_utils._pqs_out_name("w_x2"), dtype=np.float32, shape=(4, 8))
+    ident = gs.Node("Identity", qdq_utils._pqs_name("w_x2"), inputs=[x2], outputs=[taken])
+    outs = [gs.Variable(f"y{i}", dtype=np.float32, shape=(4, 8)) for i in range(3)]
+    nodes = [
+        dq,
+        ident,
+        gs.Node("MatMul", "mm0", inputs=[x1, w_dq_out], outputs=[outs[0]]),
+        gs.Node("MatMul", "mm1", inputs=[x2, w_dq_out], outputs=[outs[1]]),
+        gs.Node("Relu", "relu", inputs=[taken], outputs=[outs[2]]),
+    ]
+    graph = gs.Graph(nodes, inputs=[x1, x2], outputs=outs, opset=21)
+
+    qdq_utils.insert_pre_quant_scale_nodes(
+        graph, {"w": "x1"}, {"w": np.full((1, 8), 2.0, np.float32)}
+    )
+
+    model = gs.export_onnx(graph)
+    onnx.checker.check_model(model, full_check=True)
+    names = [node.name for node in model.graph.node]
+    assert len(names) == len(set(names))
+    x1v = np.ones((4, 8), np.float32)
+    x2v = np.full((4, 8), 3.0, np.float32)
+    y0, y1, y2 = ort.InferenceSession(
+        model.SerializeToString(), providers=["CPUExecutionProvider"]
+    ).run(None, {"x1": x1v, "x2": x2v})
+    np.testing.assert_allclose(y0, x1v / 2)
+    np.testing.assert_allclose(y1, x2v / 2)
+    np.testing.assert_allclose(y2, x2v)
+
+
 @pytest.mark.parametrize("calibration_method", ["awq_lite", "awq_full"])
 @pytest.mark.parametrize(
     ("reuse_activations", "random_activation"),

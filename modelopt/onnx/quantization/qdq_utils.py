@@ -307,10 +307,16 @@ def insert_pre_quant_scale_nodes(
             pqs_in = node.inputs[0]
             mul_node = act_to_mul.get(pqs_in.name)
             if mul_node is None:
-                # The first Mul keeps the usual names; extra ones are named after their input.
-                name = (
-                    weight_tensor_name if not act_to_mul else f"{weight_tensor_name}_{pqs_in.name}"
-                )
+                # The first Mul keeps the usual names; extra ones are named after their input,
+                # with a counter if that name is already taken.
+                name = weight_tensor_name
+                if act_to_mul:
+                    base = name = f"{weight_tensor_name}_{pqs_in.name}"
+                    suffix = 1
+                    while _pqs_name(name) in taken_names or _pqs_out_name(name) in taken_names:
+                        name = f"{base}_{suffix}"
+                        suffix += 1
+                taken_names.update((_pqs_name(name), _pqs_out_name(name)))
                 pqs_out = make_gs_pre_quant_scale_output(
                     name, shape=pqs_in.shape, dtype=scale.dtype
                 )
@@ -321,6 +327,7 @@ def insert_pre_quant_scale_nodes(
                 mul_nodes.append(mul_node)
             node.inputs[0] = mul_node.outputs[0]
 
+    taken_names = set(graph.tensors()) | {node.name for node in graph.nodes}
     mul_nodes: list[gs.Node] = []
     for w_name, scale in pre_quant_scale.items():
         inv_scale = 1.0 / scale
