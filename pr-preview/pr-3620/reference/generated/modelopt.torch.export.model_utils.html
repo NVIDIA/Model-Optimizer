@@ -2,7 +2,7 @@
 <html lang="en" data-accent-color="green" data-content_root="../../">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>model_utils - Model Optimizer 0.0.1.dev1+g8cd0716be</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="moe_utils" href="modelopt.torch.export.moe_utils.html" /><link rel="prev" title="layerwise_export" href="modelopt.torch.export.layerwise_export.html" /><script>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>model_utils - Model Optimizer 0.0.1.dev1+gc317c290c</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="moe_utils" href="modelopt.torch.export.moe_utils.html" /><link rel="prev" title="layerwise_export" href="modelopt.torch.export.layerwise_export.html" /><script>
     function setColorMode(t){let e=document.documentElement;e.setAttribute("data-color-mode",t);let a=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches,s=t;"auto"===t&&(s=a?"dark":"light"),"light"===s?(e.classList.remove("dark"),e.classList.add("light")):(e.classList.remove("light"),e.classList.add("dark"))}
     setColorMode(localStorage._theme||"auto");
   </script><link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=e1a1ceaf" />
@@ -104,6 +104,13 @@ data-aria-dark="Switch to auto color mode">
 </ul>
 </li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/quantization_aware_training_and_distillation.html">Quantization-Aware Training and Distillation</a></li>
+<li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/evaluation/index.html">Evaluation</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../announcements/evaluating_models_efficiently_during_optimization_experiments/index.html">Evaluating Models Efficiently During Optimization Experiments</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="../../announcements/evaluating_models_efficiently_during_optimization_experiments/reproducibility/index.html">Reproducibility notes</a></li>
+</ul>
+</li>
+</ul>
+</li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/2_save_load.html">Saving &amp; Restoring</a></li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/3_pruning.html">Pruning</a></li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/4_distillation.html">Distillation</a></li>
@@ -190,6 +197,7 @@ data-aria-dark="Switch to auto color mode">
 </li>
 <li class="toctree-l2 current"><a class="reference internal" href="modelopt.torch.html">torch</a><ul class="current">
 <li class="toctree-l3"><a class="reference internal" href="modelopt.torch.distill.html">distill</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.bypass.html">modelopt.torch.distill.bypass</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.config.html">config</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.distillation.html">distillation</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.distillation_model.html">distillation_model</a></li>
@@ -325,6 +333,7 @@ data-aria-dark="Switch to auto color mode">
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.nn.html">nn</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.plugins.html">plugins</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.qtensor.html">qtensor</a></li>
+<li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.repair.html">repair</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.repair_formats.html">repair_formats</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.tensor_quant.html">tensor_quant</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.utils.html">utils</a></li>
@@ -409,6 +418,7 @@ data-aria-dark="Switch to auto color mode">
 <li><a class="reference internal" href="#modelopt.torch.export.model_utils.TiedWeightMap.group_key"><code class="docutils literal notranslate"><span class="pre">TiedWeightMap.group_key()</span></code></a></li>
 </ul>
 </li>
+<li><a class="reference internal" href="#modelopt.torch.export.model_utils.extract_and_prepare_language_model_from_vl"><code class="docutils literal notranslate"><span class="pre">extract_and_prepare_language_model_from_vl()</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.torch.export.model_utils.get_language_model_from_vl"><code class="docutils literal notranslate"><span class="pre">get_language_model_from_vl()</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.torch.export.model_utils.get_model_type"><code class="docutils literal notranslate"><span class="pre">get_model_type()</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.torch.export.model_utils.is_multimodal_model"><code class="docutils literal notranslate"><span class="pre">is_multimodal_model()</span></code></a></li>
@@ -471,13 +481,16 @@ data-aria-dark="Switch to auto color mode">
 <div class="table-wrapper autosummary longtable docutils container">
 <table class="autosummary longtable docutils align-default">
 <tbody>
-<tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.torch.export.model_utils.get_language_model_from_vl" title="modelopt.torch.export.model_utils.get_language_model_from_vl"><code class="xref py py-obj docutils literal notranslate"><span class="pre">get_language_model_from_vl</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.torch.export.model_utils.extract_and_prepare_language_model_from_vl" title="modelopt.torch.export.model_utils.extract_and_prepare_language_model_from_vl"><code class="xref py py-obj docutils literal notranslate"><span class="pre">extract_and_prepare_language_model_from_vl</span></code></a></p></td>
+<td><p>Extract language model from VL model and disable quantization for non-language components.</p></td>
+</tr>
+<tr class="row-even"><td><p><a class="reference internal" href="#modelopt.torch.export.model_utils.get_language_model_from_vl" title="modelopt.torch.export.model_utils.get_language_model_from_vl"><code class="xref py py-obj docutils literal notranslate"><span class="pre">get_language_model_from_vl</span></code></a></p></td>
 <td><p>Extract the language model lineage from a Vision-Language Model (VLM).</p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="#modelopt.torch.export.model_utils.get_model_type" title="modelopt.torch.export.model_utils.get_model_type"><code class="xref py py-obj docutils literal notranslate"><span class="pre">get_model_type</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.torch.export.model_utils.get_model_type" title="modelopt.torch.export.model_utils.get_model_type"><code class="xref py py-obj docutils literal notranslate"><span class="pre">get_model_type</span></code></a></p></td>
 <td><p>Try get the TensorRT-LLM model type from the model name.</p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.torch.export.model_utils.is_multimodal_model" title="modelopt.torch.export.model_utils.is_multimodal_model"><code class="xref py py-obj docutils literal notranslate"><span class="pre">is_multimodal_model</span></code></a></p></td>
+<tr class="row-even"><td><p><a class="reference internal" href="#modelopt.torch.export.model_utils.is_multimodal_model" title="modelopt.torch.export.model_utils.is_multimodal_model"><code class="xref py py-obj docutils literal notranslate"><span class="pre">is_multimodal_model</span></code></a></p></td>
 <td><p>Check if a model is a Vision-Language Model (VLM) or multimodal model.</p></td>
 </tr>
 </tbody>
@@ -543,6 +556,23 @@ visits first.</p>
 </dl>
 </dd></dl>
 
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="modelopt.torch.export.model_utils.extract_and_prepare_language_model_from_vl">
+<span class="sig-name descname"><span class="pre">extract_and_prepare_language_model_from_vl</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">full_model</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#modelopt.torch.export.model_utils.extract_and_prepare_language_model_from_vl" title="Link to this definition">#</a></dt>
+<dd><p>Extract language model from VL model and disable quantization for non-language components.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>full_model</strong> (<em>Module</em>) – The full VLM model</p>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The language model, or None if not a VLM</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p><em>Module</em> | <em>None</em></p>
+</dd>
+</dl>
 </dd></dl>
 
 <dl class="py function">

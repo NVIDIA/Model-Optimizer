@@ -37,6 +37,8 @@ vlm\_dataset\_utils
    .. autosummary::
       :nosignatures:
    
+      create_vlm_calibration_forward
+      create_vlm_calibration_loop
       get_supported_vlm_datasets
       get_vlm_dataset_dataloader
    
