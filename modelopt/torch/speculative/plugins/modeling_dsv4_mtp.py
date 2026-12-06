@@ -279,7 +279,9 @@ class DeepSeekV4MTPAdapter(NativeMTPAdapter):
         if dtype != torch.bfloat16:
             raise ValueError("DSV4 native MTP training requires BF16 projection weights")
         device = torch.device("cpu" if device is None else device)
-        config, base_layers = cls._native_config(model_path)
+        config_path = resolve_checkpoint_file(Path(model_path), "config.json")
+        base_config = config_path.read_bytes().decode("utf-8")
+        config, base_layers = cls._native_config(json.loads(base_config))
         with torch.device("meta"):
             mtp = DeepSeekV4MTPModule(config).to(dtype=dtype)
             for module in mtp._fp32_control_modules():
@@ -293,6 +295,22 @@ class DeepSeekV4MTPAdapter(NativeMTPAdapter):
         with ExitStack() as stack, torch.no_grad():
             targets = cls._load_targets(mtp, base, weight_map)
             sources = cls._checkpoint_tensors(model_path, weight_map, targets, stack)
+            if base is not None:
+                # Trainer saves this config, so export can use the already validated headers.
+                base.config.mtp_export = {
+                    "version": 1,
+                    "base_config": base_config,
+                    "tensors": {
+                        key: {
+                            "dtype": weight.get_dtype(),
+                            "scale": {"dtype": scale.get_dtype(), "shape": scale.get_shape()}
+                            if scale is not None
+                            else None,
+                        }
+                        for key, (weight, scale) in sources.items()
+                        if key.startswith("mtp.0.")
+                    },
+                }
             if device.type != "meta":
                 mtp.to_empty(device=device)
                 if base is not None:
@@ -333,11 +351,7 @@ class DeepSeekV4MTPAdapter(NativeMTPAdapter):
         )
 
     @staticmethod
-    def _native_config(model_path):
-        with resolve_checkpoint_file(Path(model_path), "config.json").open(
-            encoding="utf-8"
-        ) as stream:
-            data = json.load(stream)
+    def _native_config(data):
         if data.get("model_type") != "deepseek_v4" or data.get("num_nextn_predict_layers") != 1:
             raise NativeMTPCheckpointError("Expected DeepSeek-V4 with exactly one native MTP layer")
         base_layers = data["num_hidden_layers"]
