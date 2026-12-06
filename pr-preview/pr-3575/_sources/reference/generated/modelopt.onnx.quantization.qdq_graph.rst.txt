@@ -46,6 +46,7 @@ qdq\_graph
       get_layer_info
       get_layer_precision_mapping
       get_resize_scales
+      group_scale_sharing_tensors
       print_stat
       remove_partial_input_qdq
       remove_scalar_input_qdq

@@ -2,7 +2,7 @@
 <html lang="en" data-accent-color="green" data-content_root="../../">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>vlm_dataset_utils - Model Optimizer 0.0.1.dev1+g62d658e50</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="Contact us" href="../../support/1_contact.html" /><link rel="prev" title="tensor" href="modelopt.torch.utils.tensor.html" /><script>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>vlm_dataset_utils - Model Optimizer 0.0.1.dev1+g540ad7ce7</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="Contact us" href="../../support/1_contact.html" /><link rel="prev" title="tensor" href="modelopt.torch.utils.tensor.html" /><script>
     function setColorMode(t){let e=document.documentElement;e.setAttribute("data-color-mode",t);let a=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches,s=t;"auto"===t&&(s=a?"dark":"light"),"light"===s?(e.classList.remove("dark"),e.classList.add("light")):(e.classList.remove("light"),e.classList.add("dark"))}
     setColorMode(localStorage._theme||"auto");
   </script><link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=e1a1ceaf" />
@@ -104,6 +104,13 @@ data-aria-dark="Switch to auto color mode">
 </ul>
 </li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/quantization_aware_training_and_distillation.html">Quantization-Aware Training and Distillation</a></li>
+<li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/evaluation/index.html">Evaluation</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../announcements/evaluating_models_efficiently_during_optimization_experiments/index.html">Evaluating Models Efficiently During Optimization Experiments</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="../../announcements/evaluating_models_efficiently_during_optimization_experiments/reproducibility/index.html">Reproducibility notes</a></li>
+</ul>
+</li>
+</ul>
+</li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/2_save_load.html">Saving &amp; Restoring</a></li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/3_pruning.html">Pruning</a></li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/4_distillation.html">Distillation</a></li>
@@ -190,6 +197,7 @@ data-aria-dark="Switch to auto color mode">
 </li>
 <li class="toctree-l2 current"><a class="reference internal" href="modelopt.torch.html">torch</a><ul class="current">
 <li class="toctree-l3"><a class="reference internal" href="modelopt.torch.distill.html">distill</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.bypass.html">modelopt.torch.distill.bypass</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.config.html">config</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.distillation.html">distillation</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.distillation_model.html">distillation_model</a></li>
@@ -325,6 +333,7 @@ data-aria-dark="Switch to auto color mode">
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.nn.html">nn</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.plugins.html">plugins</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.qtensor.html">qtensor</a></li>
+<li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.repair.html">repair</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.repair_formats.html">repair_formats</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.tensor_quant.html">tensor_quant</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.utils.html">utils</a></li>
@@ -403,6 +412,8 @@ data-aria-dark="Switch to auto color mode">
       <i class="i-lucide close"></i>
     </button>
     <div class="sy-scrollbar sy-rside-inner px-6 xl:top-16 xl:sticky xl:pl-0 pt-6 pb-4"><div class="localtoc"><h3>On this page</h3><ul>
+<li><a class="reference internal" href="#modelopt.torch.utils.vlm_dataset_utils.create_vlm_calibration_forward"><code class="docutils literal notranslate"><span class="pre">create_vlm_calibration_forward()</span></code></a></li>
+<li><a class="reference internal" href="#modelopt.torch.utils.vlm_dataset_utils.create_vlm_calibration_loop"><code class="docutils literal notranslate"><span class="pre">create_vlm_calibration_loop()</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.torch.utils.vlm_dataset_utils.get_supported_vlm_datasets"><code class="docutils literal notranslate"><span class="pre">get_supported_vlm_datasets()</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.torch.utils.vlm_dataset_utils.get_vlm_dataset_dataloader"><code class="docutils literal notranslate"><span class="pre">get_vlm_dataset_dataloader()</span></code></a></li>
 </ul>
@@ -457,6 +468,12 @@ data-aria-dark="Switch to auto color mode">
 <div class="table-wrapper autosummary longtable docutils container">
 <table class="autosummary longtable docutils align-default">
 <tbody>
+<tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.torch.utils.vlm_dataset_utils.create_vlm_calibration_forward" title="modelopt.torch.utils.vlm_dataset_utils.create_vlm_calibration_forward"><code class="xref py py-obj docutils literal notranslate"><span class="pre">create_vlm_calibration_forward</span></code></a></p></td>
+<td><p>Return <code class="docutils literal notranslate"><span class="pre">forward(batch)</span></code>, which runs one multimodal calibration batch through the VLM.</p></td>
+</tr>
+<tr class="row-even"><td><p><a class="reference internal" href="#modelopt.torch.utils.vlm_dataset_utils.create_vlm_calibration_loop" title="modelopt.torch.utils.vlm_dataset_utils.create_vlm_calibration_loop"><code class="xref py py-obj docutils literal notranslate"><span class="pre">create_vlm_calibration_loop</span></code></a></p></td>
+<td><p>Create a calibration loop for VLM models that handles multimodal inputs.</p></td>
+</tr>
 <tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.torch.utils.vlm_dataset_utils.get_supported_vlm_datasets" title="modelopt.torch.utils.vlm_dataset_utils.get_supported_vlm_datasets"><code class="xref py py-obj docutils literal notranslate"><span class="pre">get_supported_vlm_datasets</span></code></a></p></td>
 <td><p>Retrieves a list of vlm datasets supported.</p></td>
 </tr>
@@ -466,6 +483,45 @@ data-aria-dark="Switch to auto color mode">
 </tbody>
 </table>
 </div>
+<dl class="py function">
+<dt class="sig sig-object py" id="modelopt.torch.utils.vlm_dataset_utils.create_vlm_calibration_forward">
+<span class="sig-name descname"><span class="pre">create_vlm_calibration_forward</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">full_model</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#modelopt.torch.utils.vlm_dataset_utils.create_vlm_calibration_forward" title="Link to this definition">#</a></dt>
+<dd><p>Return <code class="docutils literal notranslate"><span class="pre">forward(batch)</span></code>, which runs one multimodal calibration batch through the VLM.</p>
+<p>It filters the batch kwargs to the parameters the model’s forward accepts, then calls the
+appropriate forward method. <a class="reference internal" href="#modelopt.torch.utils.vlm_dataset_utils.create_vlm_calibration_loop" title="modelopt.torch.utils.vlm_dataset_utils.create_vlm_calibration_loop"><code class="xref py py-func docutils literal notranslate"><span class="pre">create_vlm_calibration_loop()</span></code></a> runs it over a dataloader; an
+expert-parallel run hands it to <code class="docutils literal notranslate"><span class="pre">distributed_forward_loop</span></code> instead.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>full_model</strong> – The full VLM model</p>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>A function that runs one batch through <code class="docutils literal notranslate"><span class="pre">full_model</span></code></p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="modelopt.torch.utils.vlm_dataset_utils.create_vlm_calibration_loop">
+<span class="sig-name descname"><span class="pre">create_vlm_calibration_loop</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">full_model</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">calib_dataloader</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#modelopt.torch.utils.vlm_dataset_utils.create_vlm_calibration_loop" title="Link to this definition">#</a></dt>
+<dd><p>Create a calibration loop for VLM models that handles multimodal inputs.</p>
+<p>It runs every batch through <a class="reference internal" href="#modelopt.torch.utils.vlm_dataset_utils.create_vlm_calibration_forward" title="modelopt.torch.utils.vlm_dataset_utils.create_vlm_calibration_forward"><code class="xref py py-func docutils literal notranslate"><span class="pre">create_vlm_calibration_forward()</span></code></a>. An expert-parallel model
+calibrates through <code class="docutils literal notranslate"><span class="pre">distributed_forward_loop</span></code> instead, handed that forward and the experts’
+<code class="docutils literal notranslate"><span class="pre">ep_mesh</span></code>, as <code class="docutils literal notranslate"><span class="pre">hf_ptq.py</span></code> does: on transformers 5.16 and later, quantizer insertion drops
+the experts’ all-to-all forwards, which that loop re-installs before the first batch and this
+one does not.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>full_model</strong> – The full VLM model</p></li>
+<li><p><strong>calib_dataloader</strong> – DataLoader yielding multimodal batches</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>A calibration function that can be passed to mtq.quantize()</p>
+</dd>
+</dl>
+</dd></dl>
+
 <dl class="py function">
 <dt class="sig sig-object py" id="modelopt.torch.utils.vlm_dataset_utils.get_supported_vlm_datasets">
 <span class="sig-name descname"><span class="pre">get_supported_vlm_datasets</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="headerlink" href="#modelopt.torch.utils.vlm_dataset_utils.get_supported_vlm_datasets" title="Link to this definition">#</a></dt>

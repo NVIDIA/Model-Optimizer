@@ -31,6 +31,7 @@ config
    .. autosummary::
       :nosignatures:
    
+      BypassConfig
       ExportStudentConfig
       KDLossConfig
       LayerwiseKDConfig

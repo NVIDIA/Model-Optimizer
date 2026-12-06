@@ -2,7 +2,7 @@
 <html lang="en" data-accent-color="green" data-content_root="../../">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>tensor_quantizer - Model Optimizer 0.0.1.dev1+g62d658e50</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="plugins" href="modelopt.torch.quantization.plugins.html" /><link rel="prev" title="quant_rnn" href="modelopt.torch.quantization.nn.modules.quant_rnn.html" /><script>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>tensor_quantizer - Model Optimizer 0.0.1.dev1+g540ad7ce7</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="plugins" href="modelopt.torch.quantization.plugins.html" /><link rel="prev" title="quant_rnn" href="modelopt.torch.quantization.nn.modules.quant_rnn.html" /><script>
     function setColorMode(t){let e=document.documentElement;e.setAttribute("data-color-mode",t);let a=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches,s=t;"auto"===t&&(s=a?"dark":"light"),"light"===s?(e.classList.remove("dark"),e.classList.add("light")):(e.classList.remove("light"),e.classList.add("dark"))}
     setColorMode(localStorage._theme||"auto");
   </script><link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=e1a1ceaf" />
@@ -104,6 +104,13 @@ data-aria-dark="Switch to auto color mode">
 </ul>
 </li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/quantization_aware_training_and_distillation.html">Quantization-Aware Training and Distillation</a></li>
+<li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/evaluation/index.html">Evaluation</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../announcements/evaluating_models_efficiently_during_optimization_experiments/index.html">Evaluating Models Efficiently During Optimization Experiments</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="../../announcements/evaluating_models_efficiently_during_optimization_experiments/reproducibility/index.html">Reproducibility notes</a></li>
+</ul>
+</li>
+</ul>
+</li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/2_save_load.html">Saving &amp; Restoring</a></li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/3_pruning.html">Pruning</a></li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/4_distillation.html">Distillation</a></li>
@@ -190,6 +197,7 @@ data-aria-dark="Switch to auto color mode">
 </li>
 <li class="toctree-l2 current"><a class="reference internal" href="modelopt.torch.html">torch</a><ul class="current">
 <li class="toctree-l3"><a class="reference internal" href="modelopt.torch.distill.html">distill</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.bypass.html">modelopt.torch.distill.bypass</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.config.html">config</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.distillation.html">distillation</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.distillation_model.html">distillation_model</a></li>
@@ -325,6 +333,7 @@ data-aria-dark="Switch to auto color mode">
 <li class="toctree-l4 current"><a class="reference internal" href="modelopt.torch.quantization.nn.html">nn</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.plugins.html">plugins</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.qtensor.html">qtensor</a></li>
+<li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.repair.html">repair</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.repair_formats.html">repair_formats</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.tensor_quant.html">tensor_quant</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.utils.html">utils</a></li>
@@ -1271,7 +1280,7 @@ float32, so a float64 one comes back rounded to float32 precision.</p>
 
 <dl class="py function">
 <dt class="sig sig-object py" id="modelopt.torch.quantization.nn.modules.tensor_quantizer.register_quant_backend">
-<span class="sig-name descname"><span class="pre">register_quant_backend</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">name</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">entrypoint</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#modelopt.torch.quantization.nn.modules.tensor_quantizer.register_quant_backend" title="Link to this definition">#</a></dt>
+<span class="sig-name descname"><span class="pre">register_quant_backend</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">name</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">entrypoint</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">export_converter</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#modelopt.torch.quantization.nn.modules.tensor_quantizer.register_quant_backend" title="Link to this definition">#</a></dt>
 <dd><p>Register a custom quantization backend.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
@@ -1282,6 +1291,24 @@ the inputs and the tensor quantizer as arguments and returns the quantized tenso
 See <a class="reference internal" href="modelopt.torch.quantization.config.html#modelopt.torch.quantization.config.QuantizerAttributeConfig" title="modelopt.torch.quantization.config.QuantizerAttributeConfig"><code class="xref py py-class docutils literal notranslate"><span class="pre">modelopt.torch.quantization.config.QuantizerAttributeConfig</span></code></a>
 for details on choosing from the registered backends via the <code class="docutils literal notranslate"><span class="pre">backend</span></code> and
 <code class="docutils literal notranslate"><span class="pre">backend_extra_args</span></code> fields.</p></li>
+<li><p><strong>export_converter</strong> (<em>Callable</em><em>[</em><em>[</em><em>Module</em><em>]</em><em>, </em><em>None</em><em>] </em><em>| </em><em>None</em>) – Optional. A callable that takes a model and, in place, converts every
+enabled quantizer of this backend into a built-in one that the export writes (such as
+a static NVFP4 weight quantizer holding the backend’s scales) or disables it, since the
+export does not know the backend’s format. The Hugging Face checkpoint exports of a
+transformers model call it as they prepare a model with an enabled quantizer of this
+backend, before they build the quantization config and pack the weights:
+<code class="docutils literal notranslate"><span class="pre">export_hf_checkpoint</span></code>, <code class="docutils literal notranslate"><span class="pre">examples/llm_qat/export.py</span></code> and
+<code class="docutils literal notranslate"><span class="pre">export_speculative_decoding</span></code>, which exports the whole model before it keeps the
+draft model’s weights. A sharded (FSDP2 or expert-parallel), offloaded or layerwise
+export refuses such a model instead, before any converter runs, and the export raises
+if an enabled quantizer of a backend with a converter is left after the converters
+run. Like the rest of the export, the converter changes the model in place, and it
+returns nothing, since the caller of the export keeps the same model. The
+converted quantizers are then exported as any built-in ones: for example, NVFP4 layers
+that take the same input, such as q/k/v or gate/up, get the largest of their global
+scales so that serving can fuse them, and the block scales of the others are
+requantized to it, so a converter that needs exact scales should give those layers
+one global amax.</p></li>
 </ul>
 </dd>
 <dt class="field-even">Return type<span class="colon">:</span></dt>

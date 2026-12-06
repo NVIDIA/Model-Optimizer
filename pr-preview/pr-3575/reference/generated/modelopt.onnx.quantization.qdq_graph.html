@@ -2,7 +2,7 @@
 <html lang="en" data-accent-color="green" data-content_root="../../">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>qdq_graph - Model Optimizer 0.0.1.dev1+g62d658e50</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="qdq_utils" href="modelopt.onnx.quantization.qdq_utils.html" /><link rel="prev" title="precision_utils" href="modelopt.onnx.quantization.precision_utils.html" /><script>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>qdq_graph - Model Optimizer 0.0.1.dev1+g540ad7ce7</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="qdq_utils" href="modelopt.onnx.quantization.qdq_utils.html" /><link rel="prev" title="precision_utils" href="modelopt.onnx.quantization.precision_utils.html" /><script>
     function setColorMode(t){let e=document.documentElement;e.setAttribute("data-color-mode",t);let a=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches,s=t;"auto"===t&&(s=a?"dark":"light"),"light"===s?(e.classList.remove("dark"),e.classList.add("light")):(e.classList.remove("light"),e.classList.add("dark"))}
     setColorMode(localStorage._theme||"auto");
   </script><link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=e1a1ceaf" />
@@ -104,6 +104,13 @@ data-aria-dark="Switch to auto color mode">
 </ul>
 </li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/quantization_aware_training_and_distillation.html">Quantization-Aware Training and Distillation</a></li>
+<li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/evaluation/index.html">Evaluation</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../announcements/evaluating_models_efficiently_during_optimization_experiments/index.html">Evaluating Models Efficiently During Optimization Experiments</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="../../announcements/evaluating_models_efficiently_during_optimization_experiments/reproducibility/index.html">Reproducibility notes</a></li>
+</ul>
+</li>
+</ul>
+</li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/2_save_load.html">Saving &amp; Restoring</a></li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/3_pruning.html">Pruning</a></li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/4_distillation.html">Distillation</a></li>
@@ -190,6 +197,7 @@ data-aria-dark="Switch to auto color mode">
 </li>
 <li class="toctree-l2"><a class="reference internal" href="modelopt.torch.html">torch</a><ul>
 <li class="toctree-l3"><a class="reference internal" href="modelopt.torch.distill.html">distill</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.bypass.html">modelopt.torch.distill.bypass</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.config.html">config</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.distillation.html">distillation</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.distillation_model.html">distillation_model</a></li>
@@ -325,6 +333,7 @@ data-aria-dark="Switch to auto color mode">
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.nn.html">nn</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.plugins.html">plugins</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.qtensor.html">qtensor</a></li>
+<li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.repair.html">repair</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.repair_formats.html">repair_formats</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.tensor_quant.html">tensor_quant</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.utils.html">utils</a></li>
@@ -412,6 +421,7 @@ data-aria-dark="Switch to auto color mode">
 <li><a class="reference internal" href="#modelopt.onnx.quantization.qdq_graph.get_layer_info"><code class="docutils literal notranslate"><span class="pre">get_layer_info()</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.onnx.quantization.qdq_graph.get_layer_precision_mapping"><code class="docutils literal notranslate"><span class="pre">get_layer_precision_mapping()</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.onnx.quantization.qdq_graph.get_resize_scales"><code class="docutils literal notranslate"><span class="pre">get_resize_scales()</span></code></a></li>
+<li><a class="reference internal" href="#modelopt.onnx.quantization.qdq_graph.group_scale_sharing_tensors"><code class="docutils literal notranslate"><span class="pre">group_scale_sharing_tensors()</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.onnx.quantization.qdq_graph.print_stat"><code class="docutils literal notranslate"><span class="pre">print_stat()</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.onnx.quantization.qdq_graph.remove_partial_input_qdq"><code class="docutils literal notranslate"><span class="pre">remove_partial_input_qdq()</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.onnx.quantization.qdq_graph.remove_scalar_input_qdq"><code class="docutils literal notranslate"><span class="pre">remove_scalar_input_qdq()</span></code></a></li>
@@ -493,19 +503,22 @@ data-aria-dark="Switch to auto color mode">
 <tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.onnx.quantization.qdq_graph.get_resize_scales" title="modelopt.onnx.quantization.qdq_graph.get_resize_scales"><code class="xref py py-obj docutils literal notranslate"><span class="pre">get_resize_scales</span></code></a></p></td>
 <td><p>Record Resize op's old scale value before converting to fp16.</p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="#modelopt.onnx.quantization.qdq_graph.print_stat" title="modelopt.onnx.quantization.qdq_graph.print_stat"><code class="xref py py-obj docutils literal notranslate"><span class="pre">print_stat</span></code></a></p></td>
+<tr class="row-even"><td><p><a class="reference internal" href="#modelopt.onnx.quantization.qdq_graph.group_scale_sharing_tensors" title="modelopt.onnx.quantization.qdq_graph.group_scale_sharing_tensors"><code class="xref py py-obj docutils literal notranslate"><span class="pre">group_scale_sharing_tensors</span></code></a></p></td>
+<td><p>Map the tensors that end up with one scaling factor to a common representative.</p></td>
+</tr>
+<tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.onnx.quantization.qdq_graph.print_stat" title="modelopt.onnx.quantization.qdq_graph.print_stat"><code class="xref py py-obj docutils literal notranslate"><span class="pre">print_stat</span></code></a></p></td>
 <td><p>Collect and print stats of the quantized model.</p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.onnx.quantization.qdq_graph.remove_partial_input_qdq" title="modelopt.onnx.quantization.qdq_graph.remove_partial_input_qdq"><code class="xref py py-obj docutils literal notranslate"><span class="pre">remove_partial_input_qdq</span></code></a></p></td>
+<tr class="row-even"><td><p><a class="reference internal" href="#modelopt.onnx.quantization.qdq_graph.remove_partial_input_qdq" title="modelopt.onnx.quantization.qdq_graph.remove_partial_input_qdq"><code class="xref py py-obj docutils literal notranslate"><span class="pre">remove_partial_input_qdq</span></code></a></p></td>
 <td><p>Modifies the onnx model by removing QDQ nodes from the marked inputs, ex.</p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="#modelopt.onnx.quantization.qdq_graph.remove_scalar_input_qdq" title="modelopt.onnx.quantization.qdq_graph.remove_scalar_input_qdq"><code class="xref py py-obj docutils literal notranslate"><span class="pre">remove_scalar_input_qdq</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.onnx.quantization.qdq_graph.remove_scalar_input_qdq" title="modelopt.onnx.quantization.qdq_graph.remove_scalar_input_qdq"><code class="xref py py-obj docutils literal notranslate"><span class="pre">remove_scalar_input_qdq</span></code></a></p></td>
 <td><p>Keep single-element (scalar) constant inputs unquantized.</p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.onnx.quantization.qdq_graph.should_quantize_to_8bit" title="modelopt.onnx.quantization.qdq_graph.should_quantize_to_8bit"><code class="xref py py-obj docutils literal notranslate"><span class="pre">should_quantize_to_8bit</span></code></a></p></td>
+<tr class="row-even"><td><p><a class="reference internal" href="#modelopt.onnx.quantization.qdq_graph.should_quantize_to_8bit" title="modelopt.onnx.quantization.qdq_graph.should_quantize_to_8bit"><code class="xref py py-obj docutils literal notranslate"><span class="pre">should_quantize_to_8bit</span></code></a></p></td>
 <td><p>Check if layer should be quantized to 8 bits.</p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="#modelopt.onnx.quantization.qdq_graph.validate_8bit_layers" title="modelopt.onnx.quantization.qdq_graph.validate_8bit_layers"><code class="xref py py-obj docutils literal notranslate"><span class="pre">validate_8bit_layers</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.onnx.quantization.qdq_graph.validate_8bit_layers" title="modelopt.onnx.quantization.qdq_graph.validate_8bit_layers"><code class="xref py py-obj docutils literal notranslate"><span class="pre">validate_8bit_layers</span></code></a></p></td>
 <td><p>Validate the format of layers_8bit string.</p></td>
 </tr>
 </tbody>
@@ -718,6 +731,43 @@ Defaults to [r”/lm_head”].</p></li>
 <p>Because low precision scale will lead to wrong shape. For example, if 7 is
 resized to 6, fp32 scale should be 6/7 = 0.85714. After converting to fp16,
 it becomes 0.85693 but 7 * 0.85693 = 5.9985 &lt; 6.</p>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="modelopt.onnx.quantization.qdq_graph.group_scale_sharing_tensors">
+<span class="sig-name descname"><span class="pre">group_scale_sharing_tensors</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">graph</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">is_quantized_node</span></span></em>, <em class="sig-param"><span class="keyword-only-separator o"><abbr title="Keyword-only parameters separator (PEP 3102)"><span class="pre">*</span></abbr></span></em>, <em class="sig-param"><span class="n"><span class="pre">through_rearrange_ops</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">False</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#modelopt.onnx.quantization.qdq_graph.group_scale_sharing_tensors" title="Link to this definition">#</a></dt>
+<dd><p>Map the tensors that end up with one scaling factor to a common representative.</p>
+<p>Concat elimination gives one scaling factor to the quantized activation inputs and the
+output of each Concat whose output is quantized. A tensor counts as quantized when a
+quantized node reads it, even without Q/DQ of its own, so such a tensor can still join the
+groups of two Concats that read it.</p>
+<p>With <code class="docutils literal notranslate"><span class="pre">through_rearrange_ops</span></code>, tensors joined by ops that only rearrange values (Reshape,
+Transpose, …), also through unquantized tensors, are grouped as well. They hold the same
+values, so calibration gives them one scaling factor without being told; only a model built
+without calibration needs them grouped explicitly. The members of a Concat group are the
+exception: concat elimination widens their range to that of the group, so they stay out of
+the groups the rearranging ops form, while the tensors on either side of them stay together.
+Only the output of a group formed by one Concat keeps its rearranging neighbors: it holds
+every value of the group, so its own range is already the group’s. (Under histogram-based
+calibration, that holds only approximately.)</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>graph</strong> (<em>Graph</em>) – Graph to search.</p></li>
+<li><p><strong>is_quantized_node</strong> (<em>Callable</em><em>[</em><em>[</em><em>Node</em><em>]</em><em>, </em><em>bool</em><em>]</em>) – Whether the quantizer quantizes a node of <code class="docutils literal notranslate"><span class="pre">graph</span></code>.</p></li>
+<li><p><strong>through_rearrange_ops</strong> (<em>bool</em>) – Whether to also group tensors joined by rearranging ops.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>Mapping from every grouped tensor to the lexicographically smallest name in its group.
+Tensors that share a scaling factor with nothing are left out. With
+<code class="docutils literal notranslate"><span class="pre">through_rearrange_ops</span></code>, the mapping also covers the tensors that only link a
+rearranging chain, quantized or not.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p><em>dict</em>[<em>str</em>, <em>str</em>]</p>
+</dd>
+</dl>
 </dd></dl>
 
 <dl class="py function">

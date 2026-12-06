@@ -2,7 +2,7 @@
 <html lang="en" data-accent-color="green" data-content_root="../../">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>dataset_utils - Model Optimizer 0.0.1.dev1+g62d658e50</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="distributed" href="modelopt.torch.utils.distributed.html" /><link rel="prev" title="cpp_extension" href="modelopt.torch.utils.cpp_extension.html" /><script>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>dataset_utils - Model Optimizer 0.0.1.dev1+g540ad7ce7</title><link rel="index" title="Index" href="../../genindex.html" /><link rel="search" title="Search" href="../../search.html" /><link rel="next" title="distributed" href="modelopt.torch.utils.distributed.html" /><link rel="prev" title="cpp_extension" href="modelopt.torch.utils.cpp_extension.html" /><script>
     function setColorMode(t){let e=document.documentElement;e.setAttribute("data-color-mode",t);let a=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches,s=t;"auto"===t&&(s=a?"dark":"light"),"light"===s?(e.classList.remove("dark"),e.classList.add("light")):(e.classList.remove("light"),e.classList.add("dark"))}
     setColorMode(localStorage._theme||"auto");
   </script><link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=e1a1ceaf" />
@@ -104,6 +104,13 @@ data-aria-dark="Switch to auto color mode">
 </ul>
 </li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/quantization_aware_training_and_distillation.html">Quantization-Aware Training and Distillation</a></li>
+<li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/evaluation/index.html">Evaluation</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../announcements/evaluating_models_efficiently_during_optimization_experiments/index.html">Evaluating Models Efficiently During Optimization Experiments</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="../../announcements/evaluating_models_efficiently_during_optimization_experiments/reproducibility/index.html">Reproducibility notes</a></li>
+</ul>
+</li>
+</ul>
+</li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/2_save_load.html">Saving &amp; Restoring</a></li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/3_pruning.html">Pruning</a></li>
 <li class="toctree-l1 _expand"><a class="reference internal" href="../../guides/4_distillation.html">Distillation</a></li>
@@ -190,6 +197,7 @@ data-aria-dark="Switch to auto color mode">
 </li>
 <li class="toctree-l2 current"><a class="reference internal" href="modelopt.torch.html">torch</a><ul class="current">
 <li class="toctree-l3"><a class="reference internal" href="modelopt.torch.distill.html">distill</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.bypass.html">modelopt.torch.distill.bypass</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.config.html">config</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.distillation.html">distillation</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.distill.distillation_model.html">distillation_model</a></li>
@@ -325,6 +333,7 @@ data-aria-dark="Switch to auto color mode">
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.nn.html">nn</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.plugins.html">plugins</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.qtensor.html">qtensor</a></li>
+<li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.repair.html">repair</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.repair_formats.html">repair_formats</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.tensor_quant.html">tensor_quant</a></li>
 <li class="toctree-l4"><a class="reference internal" href="modelopt.torch.quantization.utils.html">utils</a></li>
@@ -403,6 +412,10 @@ data-aria-dark="Switch to auto color mode">
       <i class="i-lucide close"></i>
     </button>
     <div class="sy-scrollbar sy-rside-inner px-6 xl:top-16 xl:sticky xl:pl-0 pt-6 pb-4"><div class="localtoc"><h3>On this page</h3><ul>
+<li><a class="reference internal" href="#modelopt.torch.utils.dataset_utils.DeviceDataLoader"><code class="docutils literal notranslate"><span class="pre">DeviceDataLoader</span></code></a><ul>
+<li><a class="reference internal" href="#modelopt.torch.utils.dataset_utils.DeviceDataLoader.__init__"><code class="docutils literal notranslate"><span class="pre">DeviceDataLoader.__init__()</span></code></a></li>
+</ul>
+</li>
 <li><a class="reference internal" href="#modelopt.torch.utils.dataset_utils.create_forward_loop"><code class="docutils literal notranslate"><span class="pre">create_forward_loop()</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.torch.utils.dataset_utils.download_hf_dataset_as_jsonl"><code class="docutils literal notranslate"><span class="pre">download_hf_dataset_as_jsonl()</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.torch.utils.dataset_utils.get_dataset_dataloader"><code class="docutils literal notranslate"><span class="pre">get_dataset_dataloader()</span></code></a></li>
@@ -411,6 +424,7 @@ data-aria-dark="Switch to auto color mode">
 <li><a class="reference internal" href="#modelopt.torch.utils.dataset_utils.get_max_batch_size"><code class="docutils literal notranslate"><span class="pre">get_max_batch_size()</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.torch.utils.dataset_utils.get_supported_datasets"><code class="docutils literal notranslate"><span class="pre">get_supported_datasets()</span></code></a></li>
 <li><a class="reference internal" href="#modelopt.torch.utils.dataset_utils.prepare_messages_for_chat_template"><code class="docutils literal notranslate"><span class="pre">prepare_messages_for_chat_template()</span></code></a></li>
+<li><a class="reference internal" href="#modelopt.torch.utils.dataset_utils.shard_calib_dataloader"><code class="docutils literal notranslate"><span class="pre">shard_calib_dataloader()</span></code></a></li>
 </ul>
 </div><div id="ethical-ad-placement" data-ea-publisher="readthedocs"></div></div>
   </aside>
@@ -456,6 +470,16 @@ data-aria-dark="Switch to auto color mode">
           <section id="dataset-utils">
 <h1>dataset_utils<a class="headerlink" href="#dataset-utils" title="Link to this heading">#</a></h1>
 <p id="module-modelopt.torch.utils.dataset_utils">Utility functions for getting samples and forward loop function for different datasets.</p>
+<p class="rubric">Classes</p>
+<div class="table-wrapper autosummary longtable docutils container">
+<table class="autosummary longtable docutils align-default">
+<tbody>
+<tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.torch.utils.dataset_utils.DeviceDataLoader" title="modelopt.torch.utils.dataset_utils.DeviceDataLoader"><code class="xref py py-obj docutils literal notranslate"><span class="pre">DeviceDataLoader</span></code></a></p></td>
+<td><p>Wrapper around a DataLoader that moves each batch to a target device.</p></td>
+</tr>
+</tbody>
+</table>
+</div>
 <p class="rubric">Functions</p>
 <div class="table-wrapper autosummary longtable docutils container">
 <table class="autosummary longtable docutils align-default">
@@ -484,9 +508,33 @@ data-aria-dark="Switch to auto color mode">
 <tr class="row-even"><td><p><a class="reference internal" href="#modelopt.torch.utils.dataset_utils.prepare_messages_for_chat_template" title="modelopt.torch.utils.dataset_utils.prepare_messages_for_chat_template"><code class="xref py py-obj docutils literal notranslate"><span class="pre">prepare_messages_for_chat_template</span></code></a></p></td>
 <td><p>Prepare OpenAI-style messages before <code class="docutils literal notranslate"><span class="pre">apply_chat_template</span></code>.</p></td>
 </tr>
+<tr class="row-odd"><td><p><a class="reference internal" href="#modelopt.torch.utils.dataset_utils.shard_calib_dataloader" title="modelopt.torch.utils.dataset_utils.shard_calib_dataloader"><code class="xref py py-obj docutils literal notranslate"><span class="pre">shard_calib_dataloader</span></code></a></p></td>
+<td><p>This rank's share of the calibration data, in the loader type it came in.</p></td>
+</tr>
 </tbody>
 </table>
 </div>
+<dl class="py class">
+<dt class="sig sig-object py" id="modelopt.torch.utils.dataset_utils.DeviceDataLoader">
+<span class="property"><span class="k"><span class="pre">class</span></span><span class="w"> </span></span><span class="sig-name descname"><span class="pre">DeviceDataLoader</span></span><a class="headerlink" href="#modelopt.torch.utils.dataset_utils.DeviceDataLoader" title="Link to this definition">#</a></dt>
+<dd><p>Bases: <code class="xref py py-class docutils literal notranslate"><span class="pre">object</span></code></p>
+<p>Wrapper around a DataLoader that moves each batch to a target device.</p>
+<dl class="py method">
+<dt class="sig sig-object py" id="modelopt.torch.utils.dataset_utils.DeviceDataLoader.__init__">
+<span class="sig-name descname"><span class="pre">__init__</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">dataloader</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">device</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#modelopt.torch.utils.dataset_utils.DeviceDataLoader.__init__" title="Link to this definition">#</a></dt>
+<dd><p>Wrap <code class="docutils literal notranslate"><span class="pre">dataloader</span></code>, moving each batch it yields to <code class="docutils literal notranslate"><span class="pre">device</span></code>.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>dataloader</strong> (<em>DataLoader</em>)</p></li>
+<li><p><strong>device</strong> (<em>device</em>)</p></li>
+</ul>
+</dd>
+</dl>
+</dd></dl>
+
+</dd></dl>
+
 <dl class="py function">
 <dt class="sig sig-object py" id="modelopt.torch.utils.dataset_utils.create_forward_loop">
 <span class="sig-name descname"><span class="pre">create_forward_loop</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">model</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dataset_name</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">'cnn_dailymail'</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">tokenizer</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">batch_size</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">1</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">num_samples</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">512</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">max_sample_length</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">512</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">device</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">include_labels</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">False</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dataloader</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">allowed_non_tensor_keys</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#modelopt.torch.utils.dataset_utils.create_forward_loop" title="Link to this definition">#</a></dt>
@@ -760,6 +808,20 @@ so Nemotron v3 chat templates can iterate them with Jinja2 <code class="docutils
 </dd>
 <dt class="field-even">Return type<span class="colon">:</span></dt>
 <dd class="field-even"><p><em>list</em>[<em>dict</em>]</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="modelopt.torch.utils.dataset_utils.shard_calib_dataloader">
+<span class="sig-name descname"><span class="pre">shard_calib_dataloader</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">calib_dataloader</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">rank</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">world_size</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#modelopt.torch.utils.dataset_utils.shard_calib_dataloader" title="Link to this definition">#</a></dt>
+<dd><p>This rank’s share of the calibration data, in the loader type it came in.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>rank</strong> (<em>int</em>)</p></li>
+<li><p><strong>world_size</strong> (<em>int</em>)</p></li>
+</ul>
 </dd>
 </dl>
 </dd></dl>
