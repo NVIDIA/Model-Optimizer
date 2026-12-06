@@ -23,7 +23,7 @@ from pathlib import Path
 import pytest
 import torch
 import transformers
-from _test_utils.torch.transformers_models import create_tiny_nemotron_h_dir
+from _test_utils.torch.transformers_models import create_tiny_llama_dir, create_tiny_nemotron_h_dir
 from packaging.version import Version
 
 import modelopt.torch.speculative as mtsp
@@ -73,6 +73,28 @@ def _solospec(tmp_path):
     return recipe, model_dir, tmp_path / "adapter", overrides
 
 
+def _dflash(tmp_path):
+    """The general DFlash recipe, a tiny Llama and a drafter exported for it."""
+    recipe = str(_ROOT / "modelopt_recipes/general/speculative_decoding/dflash.yaml")
+    overrides = [
+        "dflash.dflash_block_size=6",
+        "dflash.dflash_mask_token_id=0",
+        "dflash.dflash_architecture_config.num_hidden_layers=2",
+    ]
+    model_dir = create_tiny_llama_dir(
+        tmp_path,
+        with_tokenizer=True,
+        dtype=torch.float32,
+        num_hidden_layers=4,
+        max_position_embeddings=256,
+    )
+    model = transformers.AutoModelForCausalLM.from_pretrained(model_dir, dtype=torch.float32)
+    torch.manual_seed(0)
+    mtsp.convert(model, [("dflash", load_recipe(recipe, overrides=overrides).dflash.model_dump())])
+    model.get_exporter().export(tmp_path / "drafter")
+    return recipe, model_dir, tmp_path / "drafter", overrides
+
+
 @pytest.mark.parametrize(
     "drafter",
     [
@@ -83,12 +105,15 @@ def _solospec(tmp_path):
                 reason=f"SoloSpec needs transformers>={MIN_TRANSFORMERS_VERSION}",
             ),
         ),
+        "dflash",
     ],
 )
 def test_recorded_trees_train_a_head_that_decodes_losslessly(tmp_path, drafter):
     """Steps recorded by measure_acceptance.py train a head, stamped for their drafter, that
     decodes the completions stock trees decode; steps that do not replay are refused."""
-    recipe, model_dir, adapter, overrides = {"solospec": _solospec}[drafter](tmp_path)
+    recipe, model_dir, adapter, overrides = {"solospec": _solospec, "dflash": _dflash}[drafter](
+        tmp_path
+    )
     torch.manual_seed(1)
     chats = tmp_path / "chats.jsonl"
     chats.write_text(
@@ -101,19 +126,22 @@ def test_recorded_trees_train_a_head_that_decodes_losslessly(tmp_path, drafter):
     def decode(out, *extra):
         args = f"--recipe {recipe} --adapter {adapter} --model {model_dir}"
         args += f" --prompts {chats} --output_dir {out} --max_new_tokens 24 --temperature 1"
-        measure_acceptance.main([*args.split(), *TREE, *extra, *overrides])
+        measure_acceptance.main([*args.split(), *TREE, *overrides, *extra])
         return [json.loads(line) for line in (out / "shard_00000.jsonl").read_text().splitlines()]
 
+    if drafter == "dflash":  # a recipe unlike the drafter in what its weights do not fix
+        with pytest.raises(ValueError):
+            decode(tmp_path / "mismatched", "dflash.dflash_block_size=8")
     stock = decode(tmp_path / "records", "--record_topk", "8")
     args = f"--data {tmp_path / 'records'} --output_dir {tmp_path / 'head'} --val_fraction 0.3"
     args += " --candidates 5 --rank 8 --mlp_dim 16 --hidden_features 4 --epochs 2 --batch_size 16"
     args += " --warmup 2 --device cuda"
     train_tree_head.main(args.split())
     history = json.loads((tmp_path / "head" / "history.json").read_text())
+    assert (history["args"]["n_nodes"], history["args"]["stock_candidates"]) == (6, 3)  # recorded
     assert [c["epoch"] for c in history["curve"]] == [0, 1, 2]
     assert history["train_steps"] > 0 and history["val_steps"] > 0
     head = TreeHead.load(tmp_path / "head" / "tree_head.pt")
-    assert (history["args"]["n_nodes"], history["args"]["stock_candidates"]) == (6, 3)  # recorded
     assert (head.num_candidates, head.depth, head.backend) == (5, 5, drafter)
     scored = decode(tmp_path / "scored", "--tree_head", str(tmp_path / "head" / "tree_head.pt"))
     assert [r["completion_ids"] for r in scored] == [r["completion_ids"] for r in stock]

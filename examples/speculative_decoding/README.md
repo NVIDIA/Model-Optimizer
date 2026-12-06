@@ -508,7 +508,9 @@ python scripts/export_hf_checkpoint.py \
 
 ### Results
 
-See [doc/dflash.md](doc/dflash.md) for design details, benchmark results, and open items.
+See [doc/dflash.md](doc/dflash.md) for design details, benchmark results, and open items. An
+exported DFlash, DFlash2 or LiLiCorr drafter can also be measured by tree decoding in PyTorch, with
+a trained re-scorer head ([doc/dflash.md](doc/dflash.md#tree-decoding-pytorch-reference)).
 
 ## SoloSpec
 
@@ -550,6 +552,8 @@ node ([doc/solospec.md](doc/solospec.md#tree-decoding-and-the-re-scorer-head)). 
 `tree_head` section sets the trees and the head, and a
 [launcher example](../../tools/launcher/examples/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/hf_solospec_tree_head.yaml)
 runs the drafter's training, the recording, the head's training and the measuring as tasks.
+`measure_acceptance.py` also takes exported DFlash, DFlash2 and LiLiCorr drafters, and
+`train_tree_head.py` trains on their recordings ([doc/dflash.md](doc/dflash.md#tree-decoding-pytorch-reference)).
 
 See [doc/solospec.md](doc/solospec.md) for the corpus format and sampling, how each recipe's base
 and corpus are built, the training setup, checkpoints, the model families and recipes, and
