@@ -139,3 +139,7 @@ class TrainingArguments(BaseModel):
     # CP and full_determinism force it on. Mirrors HF's field (transformers>=5.15) so older
     # versions accept it.
     dataloader_in_order: bool = False
+    # Copy each batch to the GPU on a side stream while the previous step computes, instead of
+    # on the compute stream between steps; worth it when batches are large (streamed hidden
+    # states are hundreds of MB per step).
+    dataloader_prefetch_to_device: bool = False
