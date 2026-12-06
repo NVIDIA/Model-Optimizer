@@ -15,10 +15,14 @@
 
 """Native DSV4 checkpoint loading and real decoder training on small CPU tensors."""
 
+import builtins
+import io
 import json
+import os
 import re
 import runpy
 import shutil
+import stat
 import sys
 from pathlib import Path
 
@@ -34,6 +38,7 @@ from _test_utils.torch.speculative.mtp import write_dsv4_mtp_checkpoint
 
 from modelopt.torch.export import export_speculative_decoding
 from modelopt.torch.export.plugins import hf_spec_export
+from modelopt.torch.opt import modelopt_state
 from modelopt.torch.speculative.mtp import (
     NativeMTPCheckpointError,
     create_native_mtp_boost_model,
@@ -412,16 +417,53 @@ def _run_native_export_cli(checkpoint, output, monkeypatch):
     runpy.run_path(str(script), run_name="__main__")
 
 
-def test_native_export_cli_rejects_external_config(tmp_path, monkeypatch):
+@pytest.mark.parametrize("has_unconverted_state", [False, True])
+def test_native_export_cli_rejects_external_config_before_opening(
+    tmp_path, monkeypatch, has_unconverted_state
+):
     checkpoint = tmp_path / "training"
     checkpoint.mkdir()
+    if has_unconverted_state:
+        torch.save(modelopt_state(torch.nn.Identity()), checkpoint / "modelopt_state.pth")
     external_config = tmp_path / "external-config.json"
     external_config.write_text(json.dumps({"mtp_boost": {}}))
-    (checkpoint / "config.json").symlink_to(external_config)
+    config = checkpoint / "config.json"
+    config.symlink_to(external_config)
+    original_open = io.open
+
+    def guard_config_open(file, *args, **kwargs):
+        if isinstance(file, (str, Path)) and Path(file) in (config, external_config):
+            pytest.fail("Export opened the external config before checking containment")
+        return original_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(io, "open", guard_config_open)
+    monkeypatch.setattr(builtins, "open", guard_config_open)
     output = tmp_path / "export"
     with pytest.raises(ValueError, match=r"place config\.json inside the checkpoint directory"):
         _run_native_export_cli(checkpoint, output, monkeypatch)
     assert not output.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory permissions")
+def test_native_export_publishes_with_normal_directory_permissions(tmp_path):
+    source = tmp_path / "native"
+    source.mkdir()
+    write_dsv4_mtp_checkpoint(source)
+    checkpoint = tmp_path / "training"
+    create_native_mtp_boost_model(source).save_pretrained(checkpoint)
+    model = load_native_mtp_for_export(checkpoint)
+
+    output = tmp_path / "export"
+    ordinary_directory = tmp_path / "ordinary"
+    previous_umask = os.umask(0o027)
+    try:
+        ordinary_directory.mkdir()
+        export_speculative_decoding(model, export_dir=output)
+    finally:
+        os.umask(previous_umask)
+
+    assert stat.S_IMODE(output.stat().st_mode) == stat.S_IMODE(ordinary_directory.stat().st_mode)
+    assert not list(tmp_path.glob(".mtp-export-*"))
 
 
 @pytest.mark.parametrize("field", ["sliding_window", "rope_parameters"])

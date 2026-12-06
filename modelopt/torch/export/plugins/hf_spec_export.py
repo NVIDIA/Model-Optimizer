@@ -38,6 +38,7 @@ from ..quant_aware_conversion import revert_quant_config_names
 from .hf_spec_configs import kimik2_eagle_template_config, llama_eagle_template_config
 
 if TYPE_CHECKING:
+    from modelopt.torch.opt.conversion import ModeloptStateList
     from modelopt.torch.speculative.mtp.adapter import _NativeMTPExportSource
 
 ALL_SPEC_MODES = ["eagle", "dflash"]
@@ -113,12 +114,15 @@ KIMIK2_EAGLE_SINGLE_LAYER = {
 }
 
 
+def _has_spec_opt_mode(opt_modes: "ModeloptStateList") -> bool:
+    return any(mode in ALL_SPEC_MODES for mode, _ in opt_modes)
+
+
 def has_spec_opt(model: nn.Module):
     """Check for a speculative optimization mode or a checkpoint-backed native MTP draft."""
     if getattr(model, "_native_mtp_export_source", None) is not None:
         return True
-    opt_modes = getattr(model, "_modelopt_state", [])
-    return any(mode[0] in ALL_SPEC_MODES for mode in opt_modes)
+    return _has_spec_opt_mode(getattr(model, "_modelopt_state", []))
 
 
 def has_quant_opt(model: nn.Module):
@@ -198,7 +202,9 @@ class NativeMTPExporter(SpeculativeDecodingExporter):
                 state[key] = tensor
             output.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix=".mtp-export-", dir=output.parent) as temporary:
-                staging = Path(temporary)
+                # Keep staging private while giving the published directory normal permissions.
+                staging = Path(temporary) / "checkpoint"
+                staging.mkdir()
                 writer = _StreamingShardWriter(staging, max_shard_size=_NATIVE_MTP_SHARD_SIZE)
                 for name, tensor in self.source.adapter.export_tensors(
                     self.model, state, self.source.layout, device=self.source.device

@@ -47,6 +47,7 @@ from modelopt.recipe.config import (
     ModelOptExternalDraftRecipe,
     ModelOptMedusaRecipe,
 )
+from modelopt.torch.opt import enable_huggingface_checkpointing
 from modelopt.torch.speculative.mtp import adapter as adapter_registry
 
 _EXAMPLE_DIR = Path(__file__).resolve().parents[3] / "examples" / "speculative_decoding"
@@ -432,6 +433,7 @@ def test_converted_model_setup_round_trip(main_mod, tmp_path, mode, recipe_cls, 
     [("eagle", {"eagle_use_torch_compile": False}), ("dflash", get_dflash_config())],
 )
 def test_legacy_export_cli_accepts_linked_config(tmp_path, monkeypatch, mode, config):
+    enable_huggingface_checkpointing()
     model = _tiny_causal_lm()
     mtsp.convert(model, [(mode, config)])
     checkpoint = tmp_path / "checkpoint"

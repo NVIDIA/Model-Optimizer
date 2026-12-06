@@ -23,6 +23,8 @@ import torch
 
 import modelopt.torch.opt as mto
 from modelopt.torch.export import export_speculative_decoding
+from modelopt.torch.export.plugins.hf_spec_export import _has_spec_opt_mode
+from modelopt.torch.opt.plugins.huggingface import _MODELOPT_STATE_SAVE_NAME
 from modelopt.torch.speculative.mtp import load_native_mtp_for_export
 from modelopt.torch.speculative.utils import (
     CONFIG_OVERRIDES_HELP,
@@ -51,15 +53,28 @@ def parse_args():
     return parser.parse_args()
 
 
+def _has_legacy_speculative_state(checkpoint: Path) -> bool:
+    try:
+        state_path = resolve_checkpoint_file(checkpoint, _MODELOPT_STATE_SAVE_NAME)
+    except ValueError:
+        return False
+    state = mto.load_modelopt_state(state_path, weights_only=True)
+    return _has_spec_opt_mode(state["modelopt_state_dict"])
+
+
 def _is_native_mtp_checkpoint(model_path: str) -> bool:
-    config_path = Path(model_path) / "config.json"
-    if not config_path.is_file():
+    checkpoint = Path(model_path)
+    config_path = checkpoint / "config.json"
+    if not (config_path.exists() or config_path.is_symlink()):
         return False
 
-    # Legacy HF checkpoints may link to external configs. Native export enforces containment.
-    target = config_path.resolve(strict=True)
-    bounded_config = resolve_checkpoint_file(target.parent, target.name)
-    config = json.loads(bounded_config.read_text(encoding="utf-8"))
+    try:
+        config_path = resolve_checkpoint_file(checkpoint, "config.json")
+    except ValueError:
+        # Only legacy speculative checkpoints can delegate linked configs to Transformers.
+        # The native loader reports the containment error without reading the config.
+        return not (config_path.is_symlink() and _has_legacy_speculative_state(checkpoint))
+    config = json.loads(config_path.read_text(encoding="utf-8"))
     return isinstance(config, dict) and ("mtp_boost" in config or "mtp_export" in config)
 
 
