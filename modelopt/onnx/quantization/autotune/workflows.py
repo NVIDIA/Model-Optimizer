@@ -184,16 +184,15 @@ def _baseline_float_tensors(qdq_model: onnx.ModelProto) -> set[str]:
     ``get_quantized_tensors`` returns the quantized side of each ``DequantizeLinear``; tools such
     as ONNX Runtime give it a new name (``c_QuantizeLinear_Output`` for ``c``), which matches no
     tensor in the float model. Each ``DequantizeLinear`` fed by a ``QuantizeLinear`` is mapped to
-    that ``QuantizeLinear``'s input instead. A weight-only ``DequantizeLinear`` on an initializer
-    is left out: insertion points quantize the weights of Conv, ConvTranspose, Gemm and MatMul
-    together with their activation input, so the activation site already seeds it.
+    that ``QuantizeLinear``'s input instead. Any other ``DequantizeLinear`` keeps its input name:
+    ModelOpt's DQ-only exports store quantized weights under the float weight name, which must
+    keep seeding, while a renamed weight such as ``w_quantized`` simply matches nothing.
     """
     graph = qdq_model.graph
     producers = {output: node for node in graph.node for output in node.output}
-    initializers = {initializer.name for initializer in graph.initializer}
     float_tensors = set()
     for node in graph.node:
-        if node.op_type != "DequantizeLinear" or node.input[0] in initializers:
+        if node.op_type != "DequantizeLinear":
             continue
         producer = producers.get(node.input[0])
         if producer is not None and producer.op_type == "QuantizeLinear":

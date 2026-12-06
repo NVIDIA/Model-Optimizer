@@ -27,6 +27,7 @@ import modelopt.onnx.quantization.autotune.__main__ as autotune_cli
 import modelopt.onnx.quantization.autotune.workflows as workflows
 from modelopt.onnx.quantization.autotune.autotuner import QDQAutotuner
 from modelopt.onnx.quantization.autotune.common import Config
+from modelopt.onnx.quantization.qdq_utils import qdq_to_dq
 
 
 def _save_checkpoint(model, state_path: Path, quant_type: str, baseline_ms: float = 1.0) -> bytes:
@@ -250,15 +251,51 @@ def _float_and_ort_style_qdq_models():
 
 
 def test_baseline_float_tensors_follow_quantize_linear_back_to_float_names():
-    """Renamed Q outputs map to the float tensors they quantize; weight-only DQs are left out."""
+    """Renamed Q outputs map to the float tensors they quantize; other DQ inputs keep their name."""
     _, qdq_model = _float_and_ort_style_qdq_models()
 
-    assert workflows._baseline_float_tensors(qdq_model) == {"x", "c"}
+    assert workflows._baseline_float_tensors(qdq_model) == {"x", "c", "w_quantized"}
 
 
-def test_workflow_seeds_insertion_points_from_ort_style_qdq_baseline(monkeypatch, tmp_path):
-    """A QDQ baseline with renamed Q/DQ outputs seeds non-empty schemes (#3739)."""
-    float_model, qdq_model = _float_and_ort_style_qdq_models()
+def _modelopt_dq_only_models():
+    """A MatMul model and its ModelOpt DQ-only export, whose weight DQ keeps the float name."""
+    io = (
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 8])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 4])],
+    )
+    weight = numpy_helper.from_array(np.ones((8, 4), dtype=np.float32), "w")
+    float_model = helper.make_model(
+        helper.make_graph([helper.make_node("MatMul", ["x", "w"], ["y"])], "float", *io, [weight]),
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    qdq_model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("QuantizeLinear", ["w", "scale", "zero_point"], ["w_q"]),
+                helper.make_node("DequantizeLinear", ["w_q", "scale", "zero_point"], ["w_dq"]),
+                helper.make_node("MatMul", ["x", "w_dq"], ["y"]),
+            ],
+            "qdq",
+            *io,
+            [
+                weight,
+                numpy_helper.from_array(np.array(0.1, dtype=np.float32), "scale"),
+                numpy_helper.from_array(np.array(0, dtype=np.int8), "zero_point"),
+            ],
+        ),
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    return float_model, qdq_to_dq(qdq_model)
+
+
+@pytest.mark.parametrize(
+    "make_models",
+    [_float_and_ort_style_qdq_models, _modelopt_dq_only_models],
+    ids=["ort_qdq", "modelopt_dq_only"],
+)
+def test_workflow_seeds_insertion_points_from_qdq_baseline(make_models, monkeypatch, tmp_path):
+    """ORT baselines with renamed Q/DQ outputs (#3739) and ModelOpt DQ-only exports both seed."""
+    float_model, qdq_model = make_models()
     baseline_path = tmp_path / "baseline.onnx"
     onnx.save(qdq_model, str(baseline_path))
     imported = []
