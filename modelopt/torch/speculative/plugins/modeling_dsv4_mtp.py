@@ -115,30 +115,19 @@ class DeepSeekV4MTPModule(MTPModule):
         def wrap(module, **kwargs):
             if module is self:
                 policy = kwargs.get("mp_policy", fsdp.MixedPrecisionPolicy())
+                fp32_policy = replace(policy, param_dtype=torch.float32, reduce_dtype=torch.float32)
                 fully_shard(list(self.decoder.self_attn.children()), **kwargs)
                 fully_shard(
                     self._fp32_control_modules(),
-                    **{
-                        **kwargs,
-                        "mp_policy": replace(
-                            policy, param_dtype=torch.float32, cast_forward_inputs=False
-                        ),
-                    },
+                    **{**kwargs, "mp_policy": replace(fp32_policy, cast_forward_inputs=False)},
                 )
-                fully_shard(
-                    self.decoder.mlp.gate,
-                    **{
-                        **kwargs,
-                        "mp_policy": replace(policy, param_dtype=torch.float32),
-                    },
-                )
-            elif (
-                isinstance(module, nn.Module)
-                and not isinstance(self, fsdp.FSDPModule)
-                and self in module.modules()
-            ):
-                # A root-only caller still needs the native precision groups before wrapping the root.
-                wrap(self, **kwargs)
+                fully_shard(self.decoder.mlp.gate, **{**kwargs, "mp_policy": fp32_policy})
+            elif not isinstance(self, fsdp.FSDPModule):
+                if module is self.decoder or (isinstance(module, list) and self.decoder in module):
+                    raise ValueError("Wrap DeepSeekV4MTPModule or the root before its decoder")
+                if isinstance(module, nn.Module) and self in module.modules():
+                    # A root-only caller still needs the native precision groups before wrapping the root.
+                    wrap(self, **kwargs)
             return fully_shard(module, **kwargs)
 
         with replace_function(fsdp, "fully_shard", wrap, "_modelopt_mtp_fully_shard"):

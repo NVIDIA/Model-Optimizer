@@ -138,15 +138,18 @@ def _fsdp_preserves_controls(rank, size, path):
     with torch.no_grad():
         mtp.decoder.mlp.gate.weight.zero_()
         mtp.decoder.mlp.gate.e_score_correction_bias.copy_(bias)
-    policy = fsdp.MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+    policy = fsdp.MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.bfloat16)
     implementation = fsdp.fully_shard
     with mtp.fsdp2_context():
+        with pytest.raises(ValueError, match="DeepSeekV4MTPModule"):
+            fsdp.fully_shard(mtp.decoder, mp_policy=policy)
         fsdp.fully_shard(model, mp_policy=policy)
     assert fsdp.fully_shard is implementation
 
     controls = [mtp.decoder.attn_hc, mtp.decoder.ffn_hc, mtp.hc_head, mtp.decoder.self_attn]
 
     def check_precision(module, _inputs):
+        assert fsdp.fully_shard.state(module)._mp_policy.reduce_dtype == torch.float32
         assert all(p.dtype == torch.float32 for p in module.parameters(recurse=False))
         if module is mtp.decoder.mlp.gate:
             torch.testing.assert_close(module.e_score_correction_bias, bias, rtol=0, atol=0)
