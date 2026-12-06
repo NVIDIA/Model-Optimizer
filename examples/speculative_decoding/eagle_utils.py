@@ -397,6 +397,30 @@ class LoRAWarmupCallback(TrainerCallback):
         return control
 
 
+class StopAtStepCallback(TrainerCallback):
+    """Stop and save at ``stop_step``; ``max_steps`` still sets the learning-rate schedule."""
+
+    def __init__(self, stop_step: int):
+        self.stop_step = stop_step
+
+    def on_train_begin(self, args, state, control, **kwargs):
+        """Refuse a stop step outside (resumed step, max_steps]."""
+        if not state.global_step < self.stop_step <= state.max_steps:
+            raise ValueError(
+                f"training.stop_step {self.stop_step} must lie after the step training starts "
+                f"from ({state.global_step}) and at most at max_steps ({state.max_steps})."
+            )
+        return control
+
+    def on_step_end(self, args, state, control, **kwargs):
+        """End training at ``stop_step`` with a checkpoint, as at the end of the schedule."""
+        if state.global_step >= self.stop_step:
+            control.should_training_stop = True
+            if args.save_strategy != "no":
+                control.should_save = True
+        return control
+
+
 class DFlashFSDP2ShardedSDExportCallback(TrainerCallback):
     """Export the DFlash draft module after each checkpoint save, for FSDP2 sharded runs.
 

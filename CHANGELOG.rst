@@ -44,6 +44,7 @@ Changelog
 *Speculative Decoding*
 
 - Offline training of the plain DFlash draft now supports context parallelism (``training.cp_size > 1``); other DFlash-family setups with ``cp_size > 1`` now raise an error.
+- Add SoloSpec training, in which a model drafts for itself with a LoRA adapter, through ``examples/speculative_decoding/main.py`` with a ``speculative_solospec`` recipe; the first recipe trains NVIDIA Nemotron 3.5 Lightning 30B-A3B. See ``examples/speculative_decoding/doc/solospec.md``.
 
 *Megatron Framework (M-LM / M-Bridge)*
 
