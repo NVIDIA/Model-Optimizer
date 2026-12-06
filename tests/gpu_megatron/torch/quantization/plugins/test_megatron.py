@@ -79,6 +79,7 @@ import modelopt.torch.opt as mto
 import modelopt.torch.peft as mtpeft
 import modelopt.torch.quantization as mtq
 from modelopt.recipe import load_recipe
+from modelopt.torch.opt.config_loader import load_config
 from modelopt.torch.opt.dynamic import DynamicModule
 from modelopt.torch.opt.plugins.mcore_dist_checkpointing import (
     restore_sharded_modelopt_state,
@@ -86,6 +87,7 @@ from modelopt.torch.opt.plugins.mcore_dist_checkpointing import (
 )
 from modelopt.torch.quantization._auto_quantize_cost import _get_module_weights
 from modelopt.torch.quantization.algorithms import QuantRecipe, _AutoQuantizeBaseSearcher
+from modelopt.torch.quantization.config import QuantizerCfgListConfig
 from modelopt.torch.quantization.ggml.common import PINNED_IMPORTANCE_PREFIX, PINNED_PAYLOAD_PREFIX
 from modelopt.torch.quantization.nn import QuantModuleRegistry, SequentialQuantizer, TensorQuantizer
 from modelopt.torch.quantization.nn.modules.quant_linear import RealQuantLinear
@@ -3437,6 +3439,46 @@ def test_kv_cache_quant(dist_workers_size_1, config):
     is only available with transformer_impl="modelopt" or "transformer_engine" (not "local").
     """
     dist_workers_size_1.run(partial(_test_kv_cache_quant_helper, config))
+
+
+def _test_fp8_attention_result(rank, size):
+    initialize_for_megatron(tensor_model_parallel_size=size, seed=SEED)
+    model = (
+        get_mcore_gpt_model(
+            tensor_model_parallel_size=size, num_layers=1, transformer_impl="modelopt"
+        )
+        .cuda()
+        .eval()
+    )
+    forward = get_forward(model)
+    mtq.quantize(model, mtq.FP8_KV_CFG, forward)
+    core_attention = model.decoder.layers[0].self_attention.core_attention
+    assert not core_attention.attn_result_quantizer.is_enabled
+
+    outputs = []
+
+    def capture_result(module, args, result):
+        outputs.append(result.detach().clone())
+
+    config = load_config(
+        "configs/ptq/units/megatron_attention_result_fp8", schema_type=QuantizerCfgListConfig
+    )
+    with torch.no_grad(), core_attention.register_forward_hook(capture_result):
+        forward(model)
+        mtq.set_quantizer_by_cfg(model, config)
+        forward(model)
+
+    original, rounded = outputs
+    assert original.dtype == rounded.dtype == torch.bfloat16
+    fp8_max = torch.finfo(torch.float8_e4m3fn).max
+    expected = original.clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn).to(original.dtype)
+    assert not torch.equal(original, expected)
+    torch.testing.assert_close(rounded, expected, rtol=0, atol=0)
+
+
+def test_fp8_attention_result(dist_workers_size_1):
+    """Match unit-scale FP8 rounding at the core attention output."""
+    dist_workers_size_1.run(_test_fp8_attention_result)
 
 
 INDEXER_FP8_CFG = {

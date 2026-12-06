@@ -150,15 +150,15 @@ def restore_quantizer_state(model: nn.Module, config: QuantizeConfig, metadata: 
         return model
 
     quantizer_state_dict = dict(metadata["quantizer_state"])
+    current_quantizer_state = quantizer_state(model)
+    optional_handles = {"gdn_state_quantizer", "gdn_w_quantizer", "attn_result_quantizer"}
     # Older checkpoints predate these disabled handles; preserve their baseline path.
-    for name, module in _linear_attention_modules(model).items():
-        for handle in ("gdn_state_quantizer", "gdn_w_quantizer"):
-            key = f"{name}.{handle}" if name else handle
-            quantizer = getattr(module, handle)
-            if key not in quantizer_state_dict and not quantizer.is_enabled:
-                quantizer_state_dict[key] = quantizer.get_modelopt_state()
-    unmatched_keys = quantizer_state_dict.keys() - quantizer_state(model).keys()
-    extra_keys = quantizer_state(model).keys() - quantizer_state_dict.keys()
+    for key in current_quantizer_state.keys() - quantizer_state_dict.keys():
+        state = current_quantizer_state[key]
+        if key.rsplit(".", 1)[-1] in optional_handles and state.get("_disabled"):
+            quantizer_state_dict[key] = state
+    unmatched_keys = quantizer_state_dict.keys() - current_quantizer_state.keys()
+    extra_keys = current_quantizer_state.keys() - quantizer_state_dict.keys()
 
     if unmatched_keys:
         raise ApplyModeError(f"Unmatched keys in quantizer state_dict: {unmatched_keys}")
