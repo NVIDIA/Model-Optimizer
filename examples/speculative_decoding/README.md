@@ -508,15 +508,14 @@ to a new directory:
 ```bash
 python examples/speculative_decoding/scripts/export_hf_checkpoint.py \
   --model_path /path/to/mtp-training \
-  --base_model /path/to/DeepSeek-V4-Pro \
-  --export_path /path/to/DeepSeek-V4-Pro-MTP-boosted \
-  --device cuda
+  --export_path /path/to/DeepSeek-V4-Pro-MTP-boosted
 ```
 
-Export restores the native quantized format and writes only the boosted MTP
-weights and configuration. Serve this alongside the original target checkpoint,
-which supplies the backbone and tokenizer. Keep the training checkpoint for
-resuming training.
+The script detects native MTP from the training checkpoint metadata and uses it
+to restore the native quantized format. Add `--device cuda` to run native MTP
+requantization on a GPU. Serve the export alongside the same immutable target
+revision used for training, which supplies the backbone and tokenizer. Keep the
+training checkpoint for resuming training.
 
 Loading the exported MTP checkpoint as a separate draft was tested with vLLM
 0.32.0. Set `speculative_config.model` to the exported directory.
