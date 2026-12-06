@@ -121,6 +121,10 @@ def test_native_meta_loading_keeps_rotary_buffers_real(tmp_path):
     for name, value in DeepSeekV4MTPAdapter._native_tensors(meta.state_dict(), meta.config):
         assert value.dtype == expected[name].dtype
 
+    meta.register_buffer("new_decoder_state", torch.empty(1, device="meta"))
+    with pytest.raises(NativeMTPCheckpointError, match="new_decoder_state"):
+        DeepSeekV4MTPAdapter._load_targets(meta, None, {})
+
 
 def test_tied_endpoints_and_mixed_headers_on_cpu_and_meta(tmp_path):
     expected = write_dsv4_mtp_checkpoint(tmp_path, tied=True, sharded=False)
