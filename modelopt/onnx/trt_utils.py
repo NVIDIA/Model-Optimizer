@@ -31,6 +31,7 @@ from modelopt.onnx.utils import (
     get_dynamic_graph_inputs,
     get_tensor_by_name,
     parse_shapes_spec,
+    register_simplified_layer_norm_schema,
     save_onnx,
 )
 
@@ -127,7 +128,10 @@ def get_custom_layers(
         Dictionary containing tensors information: {'tensor_name': {'shape': tensor.shape, 'dtype': tensor.dtype}}
     """
     if not TRT_PYTHON_AVAILABLE:
-        raise ImportError("TensorRT Python bindings are required for custom-layer introspection.")
+        raise ImportError(
+            "TensorRT Python bindings could not be imported and are required for custom-layer "
+            "introspection. Install or repair a compatible TensorRT installation."
+        )
 
     logger.debug("Checking for custom TensorRT ops")
 
@@ -367,6 +371,9 @@ def load_onnx_model(
     """
     custom_ops = []
     has_custom_op = False
+
+    # Before shape inference, so ONNX can infer and check this ONNX Runtime op.
+    register_simplified_layer_norm_schema()
 
     # Infer shapes
     onnx.shape_inference.infer_shapes_path(onnx_path)

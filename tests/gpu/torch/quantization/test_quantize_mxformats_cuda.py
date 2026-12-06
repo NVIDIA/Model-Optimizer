@@ -24,7 +24,7 @@ if get_cuda_ext_mx() is None:
 
 cuda_ext_mx = get_cuda_ext_mx()
 
-shapes = [[8, 32], [128, 256]]
+shapes = [[8, 32], [128, 256], [0, 32], [8, 0]]  # the last two are empty
 block_sizes = [8, 16, 32]
 dtypes = [torch.float, torch.half, torch.bfloat16]
 num_bits_all = [8, (2, 1), (3, 2), (2, 3), (4, 3), (5, 2)]
@@ -54,6 +54,7 @@ def test_encode(shape, block_size, dtype, num_bits, scale_bits):
     )
 
     assert y.dtype == x.dtype
+    assert y.shape == x.shape
 
 
 @pytest.mark.parametrize("dtype", dtypes)

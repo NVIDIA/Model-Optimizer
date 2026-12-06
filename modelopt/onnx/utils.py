@@ -15,13 +15,15 @@
 
 """Utility functions related to onnx."""
 
+import atexit
+import contextlib
 import copy
 import io
 import os
 import sys
 import tempfile
 import uuid
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from typing import Any
 
 import numpy as np
@@ -109,6 +111,78 @@ def export_onnx(graph: gs.Graph, **kwargs) -> onnx.ModelProto:
             if value_info.name in tensors:
                 exported_graph.value_info.remove(value_info)
     return model
+
+
+# ONNX Runtime's fused RMSNorm op, used by onnx-community LLM exports; ONNX doesn't define it.
+_SIMPLIFIED_LAYER_NORM_OP = "SimplifiedLayerNormalization"
+
+
+def _infer_simplified_layer_norm(ctx: Any) -> None:
+    """Type Y like scale and shape it like X; type the optional inv_std_var from stash_type."""
+    x_type, scale_type = ctx.get_input_type(0), ctx.get_input_type(1)
+    if x_type is None or scale_type is None or not scale_type.tensor_type.elem_type:
+        return
+    y_type = onnx.TypeProto()
+    y_type.tensor_type.elem_type = scale_type.tensor_type.elem_type
+    if x_type.tensor_type.HasField("shape"):
+        y_type.tensor_type.shape.CopyFrom(x_type.tensor_type.shape)
+    ctx.set_output_type(0, y_type)
+    if ctx.get_num_outputs() > 1 and ctx.has_output(1):
+        stash_type = ctx.get_attribute("stash_type")
+        inv_std_type = onnx.TypeProto()
+        inv_std_type.tensor_type.elem_type = stash_type.i if stash_type else onnx.TensorProto.FLOAT
+        ctx.set_output_type(1, inv_std_type)
+
+
+def _simplified_layer_norm_schema() -> onnx.defs.OpSchema:
+    """ONNX Runtime's SimplifiedLayerNormalization interface, version 1."""
+    op_schema = onnx.defs.OpSchema
+    float_types = ["tensor(float16)", "tensor(float)", "tensor(double)", "tensor(bfloat16)"]
+    schema = op_schema(
+        _SIMPLIFIED_LAYER_NORM_OP,
+        "",
+        1,
+        inputs=[op_schema.FormalParameter("X", "T"), op_schema.FormalParameter("scale", "V")],
+        outputs=[
+            op_schema.FormalParameter("Y", "V"),
+            op_schema.FormalParameter(
+                "inv_std_var", "U", param_option=op_schema.FormalParameterOption.Optional
+            ),
+        ],
+        type_constraints=[
+            ("T", float_types, ""),
+            ("U", ["tensor(float)", "tensor(double)"], ""),
+            ("V", float_types, ""),
+        ],
+        # Known gap: ONNX Runtime allows unknown attributes on this op, but OpSchema can't express
+        # that, so onnx.checker rejects them.
+        attributes=[
+            op_schema.Attribute("axis", onnx.helper.make_attribute("axis", -1)),
+            op_schema.Attribute("epsilon", onnx.helper.make_attribute("epsilon", 1e-5)),
+            op_schema.Attribute("stash_type", onnx.helper.make_attribute("stash_type", 1)),
+        ],
+    )
+    schema.set_type_and_shape_inference_function(_infer_simplified_layer_norm)
+    return schema
+
+
+def _deregister_simplified_layer_norm_schema() -> None:
+    with contextlib.suppress(onnx.defs.SchemaError):
+        onnx.defs.deregister_schema(_SIMPLIFIED_LAYER_NORM_OP, 1, "")
+
+
+def register_simplified_layer_norm_schema() -> None:
+    """Register ONNX Runtime's SimplifiedLayerNormalization with ONNX once per process."""
+    if onnx.defs.has(_SIMPLIFIED_LAYER_NORM_OP, ""):
+        return
+    try:
+        onnx.defs.register_schema(_simplified_layer_norm_schema())
+    except onnx.defs.SchemaError:
+        if not onnx.defs.has(_SIMPLIFIED_LAYER_NORM_OP, ""):
+            raise
+        return  # another thread registered it first
+    # ONNX 1.21 crashes at exit if a Python inference function is still registered.
+    atexit.register(_deregister_simplified_layer_norm_schema)
 
 
 def get_input_names_from_bytes(model_bytes: bytes, external_inputs_only: bool = True) -> list[str]:
@@ -1749,7 +1823,9 @@ def remove_redundant_casts(onnx_model: onnx.ModelProto) -> onnx.ModelProto:
     return onnx_model
 
 
-def fold_dq_fp32_to_fp16_casts(onnx_model: onnx.ModelProto) -> onnx.ModelProto:
+def fold_dq_fp32_to_fp16_casts(
+    onnx_model: onnx.ModelProto, keep_fp32_dq_nodes: Collection[str] = ()
+) -> onnx.ModelProto:
     """Remove Cast(FP32->FP16) nodes after DequantizeLinear by setting DQ output to FP16.
 
     When convert_float_to_float16 blocks DequantizeLinear, it inserts Cast nodes to bridge
@@ -1764,6 +1840,8 @@ def fold_dq_fp32_to_fp16_casts(onnx_model: onnx.ModelProto) -> onnx.ModelProto:
 
     Args:
         onnx_model: The ONNX model with DQ -> Cast(FP32->FP16) patterns.
+        keep_fp32_dq_nodes: Names of nodes left in FP32 because FP16 cannot hold their scale.
+            Casts of their DQ outputs stay.
 
     Returns:
         The ONNX model with Cast nodes removed and DQ outputs set to FP16.
@@ -1794,6 +1872,23 @@ def fold_dq_fp32_to_fp16_casts(onnx_model: onnx.ModelProto) -> onnx.ModelProto:
 
     retyped_dq_outputs: set[str] = set()
 
+    def _dq_chain(dq_node: onnx.NodeProto) -> list[onnx.NodeProto]:
+        """Return the DQ and the DQs that produce its scale, outermost first."""
+        chain = [dq_node]
+        while len(chain) <= 4 and len(chain[-1].input) >= 2:
+            scale_producer = producer_map.get(chain[-1].input[1])
+            if scale_producer is None or scale_producer.op_type not in dq_ops:
+                break
+            chain.append(scale_producer)
+        return chain
+
+    # A kept DQ needs its whole scale chain in FP32, including scales other chains share.
+    kept_chains = [
+        _dq_chain(node) for node in onnx_model.graph.node if node.name in keep_fp32_dq_nodes
+    ]
+    kept_dq_outputs = {dq.output[0] for chain in kept_chains for dq in chain}
+    kept_scales = {dq.input[1] for chain in kept_chains for dq in chain if len(dq.input) >= 2}
+
     def _convert_fp32_init_to_fp16(init: onnx.TensorProto) -> None:
         scale_data = np.frombuffer(init.raw_data, dtype=np.float32)
         if not scale_data.size:
@@ -1802,23 +1897,13 @@ def fold_dq_fp32_to_fp16_casts(onnx_model: onnx.ModelProto) -> onnx.ModelProto:
         init.raw_data = scale_data.astype(np.float16).tobytes()
         del init.float_data[:]
 
-    def _retype_dq_chain(dq_node: onnx.NodeProto, depth: int = 0) -> None:
+    def _retype_dq_chain(chain: list[onnx.NodeProto]) -> None:
         """Propagate FP16 output type down through a DQ's scale chain."""
-        if depth > 4 or len(dq_node.input) < 2:
-            return
-        scale_name = dq_node.input[1]
-        scale_init = initializer_map.get(scale_name)
-        if scale_init is not None:
-            if scale_init.data_type == onnx.TensorProto.FLOAT:
+        for dq in chain:
+            scale_init = initializer_map.get(dq.input[1]) if len(dq.input) >= 2 else None
+            if scale_init is not None and scale_init.data_type == onnx.TensorProto.FLOAT:
                 _convert_fp32_init_to_fp16(scale_init)
-            return
-        scale_producer = producer_map.get(scale_name)
-        if scale_producer is None or scale_producer.op_type not in dq_ops:
-            return
-        _retype_dq_chain(scale_producer, depth + 1)
-        if scale_name in value_info_map:
-            value_info_map[scale_name].type.tensor_type.elem_type = onnx.TensorProto.FLOAT16
-        retyped_dq_outputs.add(scale_name)
+        retyped_dq_outputs.update(dq.output[0] for dq in chain[1:])
 
     nodes_to_remove = []
     for node in onnx_model.graph.node:
@@ -1835,8 +1920,14 @@ def fold_dq_fp32_to_fp16_casts(onnx_model: onnx.ModelProto) -> onnx.ModelProto:
         producer = producer_map.get(node.input[0])
         if producer is None or producer.op_type not in dq_ops:
             continue
+        chain = _dq_chain(producer)
+        if any(
+            dq.output[0] in kept_dq_outputs or (len(dq.input) >= 2 and dq.input[1] in kept_scales)
+            for dq in chain
+        ):
+            continue
 
-        _retype_dq_chain(producer)
+        _retype_dq_chain(chain)
 
         _bypass_cast_node(onnx_model, node)
         nodes_to_remove.append(node)

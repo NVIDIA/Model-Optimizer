@@ -22,6 +22,7 @@ import onnx_graphsurgeon as gs
 import onnxruntime as ort
 import pytest
 from onnx import TensorProto, helper, numpy_helper
+from onnx.reference import ReferenceEvaluator
 
 from modelopt.onnx.export import (
     FP8QuantExporter,
@@ -30,11 +31,12 @@ from modelopt.onnx.export import (
     NVFP4QuantExporter,
 )
 from modelopt.onnx.export.nvfp4_exporter import _cast_fp4
-from modelopt.onnx.quantization.gs_patching import _export_value_info_proto
+from modelopt.onnx.quantization.gs_patching import _export_value_info_proto, patch_gs_modules
 from modelopt.onnx.quantization.qdq_utils import (
     _cast_fp8,
     apply_column_major_transformation,
     fp4qdq_to_2dq,
+    insert_dq_nodes,
     insert_transpose_nodes_for_column_major,
     qdq_to_dq,
     quantize_weights_to_int4,
@@ -542,6 +544,76 @@ class TestFP8QuantExporter:
         )
         assert output_scale.data_type == TensorProto.BFLOAT16
 
+    @pytest.mark.parametrize("compute_dtype", [np.float32, np.float16])
+    def test_fp8_packing_preserves_clipping_and_casts(self, compute_dtype):
+        weights = gs.Constant(
+            "weight", np.array([[1.0, 0.0, -1.0], [0.5, 0.25, -0.25]], dtype=np.float32)
+        )
+        scale = gs.Constant("linear/weight_quantizer/scale", np.array(0.5 / 448, dtype=np.float32))
+        q = gs.Variable("q", dtype=TensorProto.FLOAT8E4M3FN, shape=(2, 3))
+        dq = gs.Variable("dq", dtype=np.float32, shape=(2, 3))
+        cast = gs.Variable("cast", dtype=compute_dtype, shape=(2, 3))
+        transposed = gs.Variable("transposed", dtype=compute_dtype, shape=(3, 2))
+        inputs = gs.Variable("inputs", dtype=compute_dtype, shape=(1, 3))
+        output = gs.Variable("output", dtype=compute_dtype, shape=(1, 2))
+        graph = gs.Graph(
+            nodes=[
+                gs.Node(op="TRT_FP8QuantizeLinear", inputs=[weights, scale], outputs=[q]),
+                gs.Node(op="TRT_FP8DequantizeLinear", inputs=[q, scale], outputs=[dq]),
+                gs.Node(
+                    op="Cast",
+                    inputs=[dq],
+                    outputs=[cast],
+                    attrs={
+                        "to": TensorProto.FLOAT16
+                        if compute_dtype == np.float16
+                        else TensorProto.FLOAT
+                    },
+                ),
+                gs.Node(
+                    op="Transpose", inputs=[cast], outputs=[transposed], attrs={"perm": [1, 0]}
+                ),
+                gs.Node(op="MatMul", inputs=[inputs, transposed], outputs=[output]),
+            ],
+            inputs=[inputs],
+            outputs=[output],
+            opset=23,
+        )
+
+        converted = FP8QuantExporter.compress_weights(gs.export_onnx(graph))
+        onnx.checker.check_model(converted, full_check=True)
+        actual = ReferenceEvaluator(converted).run(
+            None, {"inputs": np.array([[1.0, 2.0, 3.0]], dtype=compute_dtype)}
+        )[0]
+        assert actual.dtype == compute_dtype
+        np.testing.assert_allclose(actual, np.array([[-1.0, 0.25]], dtype=compute_dtype))
+
+    def test_fp8_packing_keeps_weights_that_share_a_scale_apart(self):
+        # The second weight's name matches the shared scale's prefix, so both fallbacks collide.
+        scale = gs.Constant("block.weight/scale", np.array(1 / 448, dtype=np.float32))
+        inputs = gs.Variable("inputs", dtype=np.float32, shape=(1, 2))
+        nodes, outputs = [], []
+        for index, (name, value) in enumerate([("w0", 1.0), ("block.weight", -0.5)]):
+            weight = gs.Constant(name, np.full((2, 2), value, dtype=np.float32))
+            q = gs.Variable(f"q{index}", dtype=TensorProto.FLOAT8E4M3FN, shape=(2, 2))
+            dq = gs.Variable(f"dq{index}", dtype=np.float32, shape=(2, 2))
+            output = gs.Variable(f"y{index}", dtype=np.float32, shape=(1, 2))
+            nodes += [
+                gs.Node(op="TRT_FP8QuantizeLinear", inputs=[weight, scale], outputs=[q]),
+                gs.Node(op="TRT_FP8DequantizeLinear", inputs=[q, scale], outputs=[dq]),
+                gs.Node(op="MatMul", inputs=[inputs, dq], outputs=[output]),
+            ]
+            outputs.append(output)
+        graph = gs.Graph(nodes=nodes, inputs=[inputs], outputs=outputs, opset=23)
+
+        converted = FP8QuantExporter.compress_weights(gs.export_onnx(graph))
+        onnx.checker.check_model(converted, full_check=True)
+        actual = ReferenceEvaluator(converted).run(
+            None, {"inputs": np.ones((1, 2), dtype=np.float32)}
+        )
+        np.testing.assert_allclose(actual[0], [[2.0, 2.0]])
+        np.testing.assert_allclose(actual[1], [[-1.0, -1.0]])
+
 
 class TestMXFP8QuantExporter:
     """Test suite for MXFP8QuantExporter."""
@@ -706,6 +778,28 @@ class TestFP4QDQTo2DQ:
             # Verify Cast nodes are added for input type conversion
             cast_nodes = [node for node in converted_model.graph.node if node.op_type == "Cast"]
             assert len(cast_nodes) >= 1  # At least one cast node should be added
+
+    def test_fp4qdq_conversion_packs_odd_rows(self):
+        # Three rows of one 16-element block each; every value is on the FP4 grid.
+        grid = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=np.float32)
+        weight = np.stack([np.concatenate([grid, -grid]) * scale for scale in (1, 2, 0.5)])
+        graph = helper.make_graph(
+            [
+                helper.make_node("TRT_FP4QDQ", ["weight"], ["weight_dq"], block_size=16),
+                helper.make_node("Identity", ["weight_dq"], ["output"]),
+            ],
+            "odd_rows",
+            [],
+            [helper.make_tensor_value_info("output", TensorProto.FLOAT, [3, 16])],
+            [numpy_helper.from_array(weight, "weight")],
+            value_info=[helper.make_tensor_value_info("weight_dq", TensorProto.FLOAT, [3, 16])],
+        )
+
+        converted = NVFP4QuantExporter.process_model(helper.make_model(graph))
+
+        packed = next(i for i in converted.graph.initializer if i.name == "weight_f4")
+        assert list(packed.dims) == [3, 16]
+        np.testing.assert_array_equal(ReferenceEvaluator(converted).run(None, {})[0], weight)
 
 
 def create_test_model_with_int4_dq_matmul():
@@ -1579,3 +1673,45 @@ class TestLegacyEdgeLLMShims:
         assert "linear.weight_f8_scale" in initializer_names
         assert "linear.weight_f8_scale_f32_scale" in initializer_names
         assert "linear.weight" not in initializer_names
+
+
+@pytest.mark.parametrize("blocked_axis", [0, 1])
+@pytest.mark.parametrize("declared_axis", [0, 1])
+def test_insert_dq_uses_stored_blocked_layout(blocked_axis, declared_axis, monkeypatch):
+    """Inserted DQ must dequantize the stored layout, including transposed Gemm weights."""
+    # Restore GraphSurgeon hooks after exercising the real insertion helper.
+    for owner, attribute in [
+        (gs, "make_constant"),
+        (gs, "make_variable"),
+        (gs.exporters.onnx_exporter.OnnxExporter, "export_tensor_proto"),
+        (gs.exporters.onnx_exporter.OnnxExporter, "export_value_info_proto"),
+    ]:
+        monkeypatch.setattr(owner, attribute, getattr(owner, attribute, None), raising=False)
+    patch_gs_modules()
+    rng = np.random.default_rng(7125744)
+    shape = (256, 16) if blocked_axis == 0 else (16, 256)
+    quantized = rng.integers(-8, 8, size=shape, dtype=np.int8)
+    scale_shape = list(shape)
+    scale_shape[blocked_axis] //= 128
+    scale = rng.uniform(0.01, 0.03, size=scale_shape).astype(np.float32)
+    x = gs.Variable("x", dtype=np.float32, shape=(2, 256))
+    weight = gs.Constant("weight", np.zeros(shape, dtype=np.float32))
+    y = gs.Variable("y", dtype=np.float32, shape=(2, 16))
+    node = gs.Node("Gemm", "gemm", inputs=[x, weight], outputs=[y], attrs={"transB": blocked_axis})
+    graph = gs.Graph([node], inputs=[x], outputs=[y], opset=21)
+    attributes = {"axis": declared_axis, "block_size": 128}
+    insert_dq_nodes(graph, {"weight": scale}, {"weight": quantized}, attributes=attributes)
+    model = gs.export_onnx(graph)
+    model.ir_version = 10
+    onnx.checker.check_model(model)
+    data = rng.normal(size=(2, 256)).astype(np.float32)
+    dequantized = quantized.astype(np.float32) * np.repeat(scale, 128, axis=blocked_axis)
+    expected = data @ (dequantized.T if blocked_axis else dequantized)
+    options = ort.SessionOptions()
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    options.intra_op_num_threads = 1
+    session = ort.InferenceSession(
+        model.SerializeToString(), sess_options=options, providers=["CPUExecutionProvider"]
+    )
+    np.testing.assert_allclose(session.run(None, {"x": data})[0], expected, atol=1e-6, rtol=1e-5)
+    assert attributes == {"axis": declared_axis, "block_size": 128}

@@ -42,6 +42,7 @@ from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
     copy_off_index_safetensors,
     locate_source_keys,
     off_index_safetensors_files,
+    resolve_checkpoint_file,
     sanitize_hf_config_for_deployment,
 )
 
@@ -75,6 +76,11 @@ except ImportError:
     _TRANSFORMERS_MODEL_TYPES = ()
     _TRANSFORMERS_CONFIG_TYPES = ()
 
+try:
+    from transformers.configuration_utils import remap_legacy_layer_types
+except ImportError:  # transformers without the layer type renames has nothing to restore
+    remap_legacy_layer_types = None
+
 
 from modelopt.torch.opt.conversion import ModeloptStateManager, modelopt_state
 from modelopt.torch.opt.plugins.huggingface import _MODELOPT_STATE_SAVE_NAME
@@ -85,6 +91,7 @@ from modelopt.torch.quantization.algorithms import (
 )
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
 from modelopt.torch.quantization.nn import SequentialQuantizer, TensorQuantizer
+from modelopt.torch.quantization.nn.modules.tensor_quantizer import _QUANT_BACKEND_EXPORT_CONVERTERS
 from modelopt.torch.quantization.qtensor import MXFP8QTensor, NVFP4QTensor
 from modelopt.torch.quantization.qtensor.base_qtensor import QTensorWrapper
 from modelopt.torch.quantization.qtensor.nvfp4_tensor import (
@@ -104,7 +111,9 @@ from modelopt.torch.utils.distributed import (
     broadcast_from,
     distribution_plan,
     is_fsdp2_model,
+    recorded_distribution_plan,
 )
+from modelopt.torch.utils.distributed import rank as dist_rank
 from modelopt.torch.utils.fsdp2_utils import fsdp2_root_unsharded
 from modelopt.torch.utils.perf import maybe_clear_cuda_cache
 
@@ -924,6 +933,11 @@ def _dispatch_export_handler(name: str, sub_module: nn.Module, ctx: ExportContex
 def _resolve_export_dtype(model: nn.Module, dtype: torch.dtype | None) -> torch.dtype:
     """Return the export dtype, defaulting to the model's own and warning on a mismatch."""
     configured_dtype = getattr(model.config, "dtype", None)
+    # transformers' save_pretrained rewrites config.dtype in place as a string, e.g. "bfloat16".
+    if isinstance(configured_dtype, str):
+        configured_dtype = getattr(torch, configured_dtype.removeprefix("torch."), None)
+        if not isinstance(configured_dtype, torch.dtype):
+            configured_dtype = None
     if dtype is None:
         if configured_dtype is not None:
             return configured_dtype
@@ -1031,12 +1045,80 @@ def _process_quantized_modules(
             _dispatch_export_handler(name, sub_module, ctx)
 
 
+def _backends_to_convert(model: nn.Module) -> set[str]:
+    """The backends with an export converter that an enabled quantizer of ``model`` uses."""
+    return {
+        module.backend
+        for module in model.modules()
+        if isinstance(module, TensorQuantizer)
+        and module.is_enabled
+        and getattr(module, "backend", None) in _QUANT_BACKEND_EXPORT_CONVERTERS
+    }
+
+
+def _convert_custom_backends(model: nn.Module) -> None:
+    """Run the export converter of each custom backend that the quantizers of ``model`` use.
+
+    See ``export_converter`` of :func:`~modelopt.torch.quantization.nn.register_quant_backend`.
+    Each converter runs once, and only while an enabled quantizer still uses its backend, so a
+    converter that also converts another backend's quantizers leaves nothing for that backend's
+    converter.
+
+    A sharded or offloaded model is refused before any converter runs. Under FSDP2 every rank
+    holds the same quantizers, so every rank refuses; the expert-parallel export runs this inside
+    :func:`_process_together`, which raises on every rank if any rank fails.
+    """
+    if not _QUANT_BACKEND_EXPORT_CONVERTERS or not (backends := _backends_to_convert(model)):
+        return
+    if any(_hf_shard_flags(model)) or has_accelerate_offload(model):
+        raise NotImplementedError(
+            f"The quantizers of the backends {sorted(backends)} need their export converters, "
+            "which the export does not run on a sharded (FSDP2 or expert-parallel) or offloaded "
+            "model. Export the model from a single process, without offload."
+        )
+    converted: set[str] = set()
+    while pending := sorted(_backends_to_convert(model) - converted):
+        converted.add(pending[0])
+        _QUANT_BACKEND_EXPORT_CONVERTERS[pending[0]](model)
+    if left := _backends_to_convert(model):
+        raise RuntimeError(
+            f"Enabled quantizers of the backends {sorted(left)} are left after their export "
+            "converters ran. A converter must convert or disable every enabled quantizer of its "
+            "backend."
+        )
+
+
+def _check_export_offload(model, *, whole_state=False):
+    """Agree before dispatching an FSDP2 export, and keep whole-state export off offloaded models."""
+    plan = recorded_distribution_plan(model) if isinstance(model, nn.Module) else None
+    if bool(plan is not None and plan.is_fsdp_dense) or (
+        isinstance(model, nn.Module) and is_fsdp2_model(model)
+    ):
+        if all_reduce(
+            "accelerate offload",
+            lambda: has_accelerate_offload(model, include_suspended=True),
+            any,
+        ):
+            raise NotImplementedError(
+                "Reload the FSDP2 model without Accelerate CPU/disk offload before export. "
+                "Closing a weight-access window leaves the offload hooks installed."
+            )
+    elif whole_state and has_accelerate_offload(model):
+        raise NotImplementedError(
+            "_export_transformers_checkpoint does not support disk/CPU-offloaded models. "
+            "Use export_hf_checkpoint() which dispatches to _export_transformers_checkpoint_streaming."
+        )
+
+
 def _prepare_model_for_export(model, dtype, is_modelopt_qlora):
     """Run the shared export setup. Packing the weights is a separate step.
 
     Both export paths call this so they cannot drift. Returns the dtype, the tied-weight map and
     the quant config.
     """
+    _check_export_offload(model, whole_state=True)
+
+    _convert_custom_backends(model)
     dtype = _resolve_export_dtype(model, dtype)
     # One tied-weight map for the whole export (amax sync + final dedup in postprocess_state_dict).
     # Sourced from HF's name-based all_tied_weights_keys, so it is correct even under FSDP/offload.
@@ -1046,14 +1128,6 @@ def _prepare_model_for_export(model, dtype, is_modelopt_qlora):
     # Resmooth and requantize fused layers
     # TODO: Handle mixed precision
     requantize_resmooth_fused_llm_layers(model)
-
-    # Offloaded models need their weights materialized layer-by-layer, which this
-    # whole-state-dict path cannot do; export_hf_checkpoint() streams them instead.
-    if has_accelerate_offload(model):
-        raise NotImplementedError(
-            "_export_transformers_checkpoint does not support disk/CPU-offloaded models. "
-            "Use export_hf_checkpoint() which dispatches to _export_transformers_checkpoint_streaming."
-        )
 
     # Remove all hooks from the model
     try:
@@ -1174,7 +1248,10 @@ def _export_transformers_checkpoint(
         quant_config: config information to export hf_quant_cfg.json
 
     Raises:
-        NotImplementedError: if the model has accelerate offload hooks.
+        NotImplementedError: if the model has accelerate offload hooks, or is sharded or offloaded
+            and an enabled quantizer uses a custom backend with an export converter.
+        RuntimeError: if an enabled quantizer of a backend with an export converter is left after
+            the converters run.
     """
     dtype, tied_map, quant_config = _prepare_model_for_export(model, dtype, is_modelopt_qlora)
 
@@ -1773,7 +1850,17 @@ def _write_hf_export_config(
     original_config = f"{export_dir}/config.json"
     with open(original_config) as file:
         config_data = json.load(file)
-    sanitize_hf_config_for_deployment(config_data, model)
+    # Read only when a restore can use it: transformers' layer-type remap, or a remote
+    # ``AutoConfig`` that may read the source's field names.
+    auto_map = config_data.get("auto_map")
+    has_auto_config = isinstance(auto_map, dict) and "AutoConfig" in auto_map
+    needs_source = has_auto_config or remap_legacy_layer_types is not None
+    source_config = _source_config_json(model) if needs_source else None
+    if remap_legacy_layer_types is not None:
+        # Before the sanitize step: it trims trailing MTP entries from layer_types, and the
+        # restore only matches a list that is still exactly the remap of the source's.
+        _restore_source_layer_types(config_data, source_config, getattr(model, "config", None))
+    sanitize_hf_config_for_deployment(config_data, model, source_config)
     if quantization_config is not None:
         config_data["quantization_config"] = quantization_config
     if export_sparse_attention_config is not None:
@@ -1840,6 +1927,60 @@ def _source_checkpoint(model: nn.Module) -> str | None:
         or getattr(getattr(model, "config", None), "_name_or_path", None)
         or None
     )
+
+
+def _source_config_json(model: nn.Module) -> Any:
+    """The source checkpoint's ``config.json`` as parsed, or ``{}`` if it cannot be read.
+
+    Read through ``resolve_checkpoint_file``, which keeps the file inside the checkpoint directory
+    and bounds its size.
+    """
+    ckpt = _source_checkpoint(model)
+    # RuntimeError: a symlink loop on Python < 3.13, and the RecursionError of a deeply nested file.
+    with contextlib.suppress(OSError, ValueError, RuntimeError):
+        if ckpt:
+            return json.loads(
+                resolve_checkpoint_file(Path(ckpt), "config.json").read_text(encoding="utf-8")
+            )
+    return {}
+
+
+def _remapped_layer_types(layer_types: list) -> list | None:
+    """Transformers' remap of ``layer_types``, or ``None`` when it cannot be applied.
+
+    The remap is a transformers internal, and this runs on the last write of an export, so a
+    changed contract warns and leaves the config as transformers wrote it.
+    """
+    if remap_legacy_layer_types is None or not all(isinstance(t, str) for t in layer_types):
+        return None
+    try:
+        return remap_legacy_layer_types(layer_types)
+    except Exception as exc:
+        warnings.warn(f"Could not restore the source layer_types spelling ({exc}).")
+        return None
+
+
+def _restore_source_layer_types(config_data: dict, source: Any, config: Any) -> None:
+    """Spell ``layer_types`` as the source ``config.json`` does, in the config and its sub-configs.
+
+    transformers renames some layer types on load (``deepseek_sparse_attention`` becomes
+    ``indexed_attention`` in 5.18), and runtimes validate against the names the checkpoint ships.
+    The source's list is restored only where it is exactly what transformers' remap turns it into,
+    so a list the export edited or trimmed keeps its handling. Only the live config nodes are
+    followed, not any dict that happens to sit in the file.
+    """
+    if not isinstance(source, dict):
+        return
+    for key in ("layer_types", "mtp_layer_types"):  # the lists transformers' remap rewrites
+        source_types = source.get(key)
+        remapped = _remapped_layer_types(source_types) if isinstance(source_types, list) else None
+        if remapped is not None and remapped == config_data.get(key):
+            config_data[key] = source_types
+    for key, sub_config in getattr(config, "__dict__", {}).items():
+        if isinstance(sub_config, _TRANSFORMERS_CONFIG_TYPES) and isinstance(
+            config_data.get(key), dict
+        ):
+            _restore_source_layer_types(config_data[key], source.get(key), sub_config)
 
 
 def carryable_unplaced_keys(model: nn.Module) -> list[str]:
@@ -2040,11 +2181,7 @@ def _source_distributed_config_attrs(model: nn.Module):
     that cannot be read counts as having none. The run's values come back on exit, since the
     sharded model still reads them (transformers' ``tp_plan`` checks ``distributed_config``).
     """
-    source: Any = {}
-    ckpt = _source_checkpoint(model)
-    if ckpt and Path(ckpt, "config.json").is_file():
-        with contextlib.suppress(OSError, ValueError):
-            source = json.loads(Path(ckpt, "config.json").read_text())
+    source = _source_config_json(model)
 
     _missing = object()
     saved: list[tuple[Any, str, Any]] = []
@@ -2106,7 +2243,10 @@ def export_hf_checkpoint(
 
     Under ``torch.distributed`` (e.g. FSDP2), all ranks participate in the
     collective state-dict gather inside ``_export_transformers_checkpoint``;
-    only rank 0 writes files. A final barrier syncs the other ranks.
+    only rank 0 writes files. A final barrier syncs the other ranks. A model
+    every rank holds whole (neither sharded nor offloaded) is written by rank 0
+    alone, as ``save_pretrained`` does, and the other ranks return without
+    waiting for it.
 
     Args:
         model: The full torch model to export. The actual quantized model may be a submodule.
@@ -2175,6 +2315,7 @@ def export_hf_checkpoint(
             )
         # Each rank holds only its own experts' quantizers, so they are agreed on before any folds.
         _agree_on_fused_expert_quantization(model)
+    _check_export_offload(model)
     # Either form of sharding, including the hybrid where both hold: a model can be FSDP2-dense AND
     # expert-parallel, so these are tracked separately rather than as an either/or.
     _sharded_export = _ep_sharded or _fsdp2_sharded
@@ -2257,8 +2398,8 @@ def export_hf_checkpoint(
     # The rank used to gate the single-writer steps below. It must be the real rank whenever the
     # checkpoint is written cooperatively -- under expert parallelism every process would otherwise
     # read 0 here, all of them would rewrite config.json at once, and one would truncate the file
-    # another was reading. A non-sharded export does write the whole checkpoint from every process,
-    # which is what the 0 is for.
+    # another was reading. The save_pretrained path below sets it to the real rank as well; the
+    # offloaded streaming path writes the whole checkpoint from every process.
     rank = torch.distributed.get_rank() if (is_fsdp2_sharded or is_ep_sharded) else 0
     # Offloaded models take the streaming path: it materializes one layer at a time and
     # writes each straight to a shard file, so peak memory is one layer plus one shard
@@ -2402,16 +2543,21 @@ def export_hf_checkpoint(
             # above replaces it): it can't handle quantized state dicts (RuntimeError on 0-d scalar
             # scale tensors). Patch both the source and importing module since modeling_utils does
             # `from core_model_loading import revert_weight_conversion`.
-            _patches = _patch_revert_weight_conversion()
-            try:
-                model.save_pretrained(
-                    export_dir,
-                    state_dict=export_state_dict,
-                    save_modelopt_state=save_modelopt_state,
-                    max_shard_size=max_shard_size,
-                )
-            finally:
-                _unpatch_revert_weight_conversion(_patches)
+            # Every rank holds the whole model, so rank 0 alone writes it, as save_pretrained does
+            # under torch.distributed (ModelOpt's save_pretrained hook would also write
+            # modelopt_state.pth on every rank).
+            rank = dist_rank()
+            if rank == 0:
+                _patches = _patch_revert_weight_conversion()
+                try:
+                    model.save_pretrained(
+                        export_dir,
+                        state_dict=export_state_dict,
+                        save_modelopt_state=save_modelopt_state,
+                        max_shard_size=max_shard_size,
+                    )
+                finally:
+                    _unpatch_revert_weight_conversion(_patches)
 
         if rank == 0:
             _write_hf_export_config(model, hf_quant_config, export_dir)
