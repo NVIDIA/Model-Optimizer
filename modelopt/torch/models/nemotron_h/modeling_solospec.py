@@ -22,7 +22,7 @@ import torch.nn.functional as F
 from transformers.activations import ACT2FN
 
 from modelopt.torch.speculative.plugins.solospec_draft import recurrent_mixers
-from modelopt.torch.speculative.plugins.solospec_families import overriding, register_modeling
+from modelopt.torch.speculative.plugins.solospec_families import register_modeling, route_topk
 
 # Registers on import; exports nothing.
 __all__: list[str] = []
@@ -221,14 +221,7 @@ def draft_topk(model, k: int):
     from transformers.models.nemotron_h.modeling_nemotron_h import NemotronHTopkRouter
 
     routers = [m for m in model.modules() if isinstance(m, NemotronHTopkRouter)]
-    if not routers:
-        raise NotImplementedError("This NemotronH has no MoE layers to route.")
-    native = min(r.top_k for r in routers)
-    if k > native:
-        raise ValueError(
-            f"solospec_draft_moe_topk {k} exceeds the model's {native} experts per token."
-        )
-    return overriding(routers, "top_k", k)
+    return route_topk(routers, "top_k", k, "NemotronH")
 
 
 register_modeling(

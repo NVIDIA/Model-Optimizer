@@ -19,7 +19,7 @@ Gemma4RMSNorm is intentionally absent from ``weight_plus_one_norm_names`` until 
 +1 handling is validated on Gemma4.
 """
 
-from ..specs import ExportSpec, ModelSpec, MoESpec, register
+from ..specs import ExportSpec, ModelSpec, MoESpec, SoloSpecSpec, register
 
 __all__: list[str] = []
 
@@ -38,11 +38,20 @@ _GEMMA4_MOE_SPEC = MoESpec(
     gate_up_pair=("gate_proj", "up_proj"),
 )
 
+# The text attention's q/k/v/o, as the authors' Gemma-4 adapters (a global layer with K = V has no
+# v_proj). The names match within the decoder's layer list, the vision-language wrapper and the
+# text-only model, but not the vision tower's projections, which a bare suffix would catch too.
+# Shared with ``gemma4_text`` like the MoE layout.
+_GEMMA4_SOLOSPEC_SPEC = SoloSpecSpec(
+    lora_target_modules=r"(?:model\.(?:language_model\.)?layers\.)?\d+\.self_attn\.[qkvo]_proj"
+)
+
 register(
     ModelSpec(
         model_type="gemma4",
         min_transformers_version="5.5",
         export_spec=ExportSpec(grouped_expert_export=True),
         moe_spec=_GEMMA4_MOE_SPEC,
+        solospec_spec=_GEMMA4_SOLOSPEC_SPEC,
     )
 )

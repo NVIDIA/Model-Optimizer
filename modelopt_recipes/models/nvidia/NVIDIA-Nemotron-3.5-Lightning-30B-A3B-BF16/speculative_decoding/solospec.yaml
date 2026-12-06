@@ -11,8 +11,11 @@ metadata:
   description: SoloSpec training of Nemotron-3.5-Lightning-30B-A3B as its own drafter.
 
 model:
-  # nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4@cc84af2f dequantized to BF16: the weights
-  # the authors trained on; they served NVFP4. The BF16 release is not validated with this recipe.
+  # nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16@a9904d24 with the quantized weights of
+  # nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4@cc84af2f, dequantized to BF16: the weights
+  # the authors trained on; they served NVFP4. The BF16 release itself is not validated with this
+  # recipe. See "Preparing the base and the corpus" in
+  # examples/speculative_decoding/doc/solospec.md.
   model_name_or_path: <path to the dequantized base>
   # Draft mode patches transformers' own NemotronH.
   trust_remote_code: false
