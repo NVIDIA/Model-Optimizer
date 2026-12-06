@@ -443,6 +443,49 @@ def test_column_major_shared_weight(tmp_path, calibration_method, op):
         assert np.abs(y - ref).max() / np.abs(ref).max() < 0.1
 
 
+@pytest.mark.parametrize("use_column_major", [False, True])
+@pytest.mark.parametrize("same_input", [True, False])
+@pytest.mark.parametrize("op", ["Gemm", "MatMul"])
+def test_awq_lite_shared_weight(tmp_path, op, same_input, use_column_major):
+    # A weight read by two nodes is quantized as W * scale, so both nodes need their input
+    # divided by the scale. With one input this used to crash ("node not in the graph"), and
+    # with two inputs the first node silently lost its pre-quant scale.
+    rng = np.random.default_rng(0)
+    w = (rng.standard_normal((48, 32)) * np.logspace(-1, 1, 48)[:, None]).astype(np.float32)
+    x1 = (rng.standard_normal((16, 32)) * np.logspace(-1, 1, 32)).astype(np.float32)
+    x2 = rng.standard_normal((16, 32)).astype(np.float32)
+    g1 = gs.Variable("x1", dtype=np.float32, shape=x1.shape)
+    g2 = gs.Variable("x2", dtype=np.float32, shape=x2.shape)
+    inputs = [g1, g1] if same_input else [g1, g2]
+    weight = gs.Constant("w", w if op == "Gemm" else np.ascontiguousarray(w.T))
+    attrs = {"transB": 1} if op == "Gemm" else {}
+    outputs = [gs.Variable(f"y{i}", dtype=np.float32, shape=(16, 48)) for i in range(2)]
+    nodes = [
+        gs.Node(op, f"node{i}", inputs=[inputs[i], weight], outputs=[outputs[i]], attrs=dict(attrs))
+        for i in range(2)
+    ]
+    graph_inputs = [g1] if same_input else [g1, g2]
+    onnx_path = os.path.join(tmp_path, "shared.onnx")
+    save_onnx(
+        gs.export_onnx(gs.Graph(nodes, inputs=graph_inputs, outputs=outputs, opset=21)), onnx_path
+    )
+    feed = {"x1": x1} if same_input else {"x1": x1, "x2": x2}
+
+    model = quantize_int4(
+        onnx_path,
+        "awq_lite",
+        [feed],
+        block_size=8,
+        use_external_data_format=False,
+        use_column_major=use_column_major,
+    )
+    onnx.checker.check_model(model)
+    session = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"])
+    refs = [x1 @ w.T, (x1 if same_input else x2) @ w.T]
+    for y, ref in zip(session.run(None, feed), refs):
+        assert np.abs(y - ref).max() / np.abs(ref).max() < 0.1
+
+
 @pytest.mark.parametrize("calibration_method", ["awq_lite", "awq_full"])
 @pytest.mark.parametrize(
     ("reuse_activations", "random_activation"),
