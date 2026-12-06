@@ -85,6 +85,7 @@ from transformers.utils import ModelOutput
 
 from ..dflash.conversion import DFlashDMRegistry
 from ..dflash.dflash_model import DFlashModel
+from .dflash_cuda_graph import StepGraph
 from .dflash_flex_attention import build_draft_block_mask
 from .dflash_losses import (
     DraftLogits,
@@ -208,6 +209,11 @@ class HFDFlashModel(DFlashModel):
 
     # The process group the context is sharded over; set by enable_context_parallel.
     _context_group = None
+
+    # Set while the forward runs to be captured by ``dflash_cuda_graph``: the step then skips
+    # its host syncs, which only short-circuit a batch with nothing to train and read the
+    # accuracy for logging.
+    _graph_safe = False
 
     @property
     def _base_model(self):
@@ -457,6 +463,8 @@ class HFDFlashModel(DFlashModel):
             self.dflash_module.compile_body()
 
         self._objective = self._build_objective(config)
+        if self.dflash_cuda_graph:
+            self._check_cuda_graph()
         # Here, not in DFlashModel.modify: only here is it known whether the variant
         # pins the scheme, and a pin the loss cannot see afterwards is what made the
         # D-PACE notice below name the wrong field for DSpark and Domino.
@@ -491,6 +499,71 @@ class HFDFlashModel(DFlashModel):
     def _build_objective(self, config):
         """The block objective, ``[(name, weight, term)]``: KD from the base model, or CE."""
         return [objective_term("kd" if config.dflash_self_logit_distillation else "ce", 1.0)]
+
+    def _check_cuda_graph(self):
+        """Refuse ``dflash_cuda_graph`` where one capture cannot replay every step."""
+        if not self.dflash_offline:
+            raise ValueError(
+                "dflash_cuda_graph needs offline or streaming training: the online base model "
+                "runs inside the step. Unset dflash_cuda_graph."
+            )
+        if not (self.dflash_use_torch_compile or self.dflash_use_flex_attention):
+            raise ValueError(
+                "dflash_cuda_graph needs a fixed anchor count, which dflash_use_torch_compile "
+                "or dflash_use_flex_attention gives. Unset dflash_cuda_graph."
+            )
+        owner = next(cls for cls in type(self).__mro__ if "_compute_loss" in vars(cls))
+        if owner is not HFDFlashModel:
+            raise ValueError(
+                f"dflash_cuda_graph is not supported by {type(self).__name__}: "
+                f"{owner.__name__}._compute_loss may sync with the host. Unset dflash_cuda_graph."
+            )
+
+    def _graphed_forward(self, input_ids, attention_mask, labels, kwargs):
+        """The training forward, replayed from the step captured on the first call."""
+        if self._context_group is not None:
+            raise ValueError("dflash_cuda_graph does not support context parallelism.")
+        base = kwargs["base_model_outputs"]
+        inputs = {"input_ids": input_ids, "attention_mask": attention_mask, "labels": labels}
+        inputs["loss_mask"] = kwargs.get("loss_mask")
+        inputs |= {f"base.{key}": value for key, value in base.items() if torch.is_tensor(value)}
+        inputs = {key: value for key, value in inputs.items() if value is not None}
+        flags = {key: value for key, value in base.items() if not torch.is_tensor(value)}
+        params = {name: p for name, p in self.named_parameters() if p.requires_grad}
+        captured = self.__dict__.get("_step_graph")
+        if captured is None:
+            if any(type(p).__name__ == "DTensor" for p in params.values()):
+                raise ValueError("dflash_cuda_graph does not support FSDP2.")
+            graph = StepGraph(functools.partial(self._graph_step, flags), inputs, params)
+            # A plain attribute, so the graph stays out of the module tree and the state dict.
+            self.__dict__["_step_graph"] = captured = (graph, flags, list(params))
+        graph, graph_flags, graph_params = captured
+        if flags != graph_flags or list(params) != graph_params or not graph.accepts(inputs):
+            raise ValueError(
+                "dflash_cuda_graph replays the step it captured on the first batch: pad every "
+                "batch to training_seq_len, and keep the trainable parameters unchanged."
+            )
+        loss, (accuracy, *metric_values) = graph(inputs)
+        return ModelOutput(
+            loss=loss,
+            logits=None,
+            train_acc=[[accuracy]],
+            draft_metrics=dict(zip(self._graph_metric_names, metric_values)),
+        )
+
+    def _graph_step(self, flags, params, **inputs):
+        """One eager, host-sync-free training forward on ``params``: what ``StepGraph`` captures."""
+        base = {key[5:]: inputs.pop(key) for key in list(inputs) if key.startswith("base.")}
+        self._graph_safe = True
+        try:
+            out = torch.func.functional_call(
+                self, params, args=(), kwargs={**inputs, "base_model_outputs": base | flags}
+            )
+        finally:
+            self._graph_safe = False
+        self._graph_metric_names = sorted(out.draft_metrics)
+        metrics = [out.draft_metrics[name] for name in self._graph_metric_names]
+        return out.loss, out.train_acc[0][0], *metrics
 
     def _base_device(self):
         """Device the frozen base model sits on. ``meta`` during a from_pretrained restore."""
@@ -686,11 +759,11 @@ class HFDFlashModel(DFlashModel):
         cap = (valid_counts.max() - 1).clamp(min=0, max=max_n)
 
         indices = torch.arange(max_anchor + 1, device=device).unsqueeze(0).expand(bsz, -1)
-        fill = torch.tensor(seq_len + 1, device=device)
+        fill = torch.full((), seq_len + 1, dtype=torch.long, device=device)
         masked_indices = torch.where(valid, indices, fill)
 
         random_vals = torch.rand(bsz, max_anchor + 1, device=device)
-        random_vals = torch.where(valid, random_vals, torch.tensor(2.0, device=device))
+        random_vals = torch.where(valid, random_vals, torch.full((), 2.0, device=device))
 
         _, sorted_idx = random_vals.sort(dim=1)
         gathered = torch.gather(masked_indices, 1, sorted_idx)
@@ -701,7 +774,7 @@ class HFDFlashModel(DFlashModel):
         anchors = torch.where(cols < cap, gathered[:, :max_n], fill).sort(dim=1).values
 
         keep = cols < torch.minimum(valid_counts, cap).unsqueeze(1)
-        anchors = torch.where(keep, anchors, torch.tensor(0, dtype=torch.long, device=device))
+        anchors = torch.where(keep, anchors, torch.zeros((), dtype=torch.long, device=device))
         if self._context_group is not None:
             # Every rank of the group has to draft the same blocks, whatever its RNG state.
             dist.broadcast(anchors, group=self._context_group, group_src=0)
@@ -724,7 +797,7 @@ class HFDFlashModel(DFlashModel):
         noise_ids[batch_idx, block_starts_exp] = torch.where(
             block_keep_mask,
             anchor_tokens,
-            torch.tensor(self.mask_token_id, dtype=torch.long, device=device),
+            torch.full((), self.mask_token_id, dtype=torch.long, device=device),
         )
         return self._base_model_embeddings(noise_ids)
 
@@ -1017,7 +1090,7 @@ class HFDFlashModel(DFlashModel):
         A step whose position weights leave nothing to train gets ``_zero_output``.
         """
         final, backbone = ctx.logits
-        if not ctx.trainable:
+        if not self._graph_safe and not ctx.trainable:
             return self._zero_output(ctx, self._draft_zero_loss(final.device, through=(final,)))
         loss, metrics = objective_loss(self._objective, ctx, "final")
         with torch.no_grad():
@@ -1083,6 +1156,9 @@ class HFDFlashModel(DFlashModel):
                 **kwargs,
             )
 
+        if self.dflash_cuda_graph and not self._graph_safe:
+            return self._graphed_forward(input_ids, attention_mask, labels, kwargs)
+
         seq_len = input_ids.shape[1]
         block_size = self.dflash_block_size
         device = input_ids.device
@@ -1136,7 +1212,7 @@ class HFDFlashModel(DFlashModel):
         )
         n_blocks = anchor_positions.shape[1]
 
-        if n_blocks == 0 or not block_keep_mask.any():
+        if n_blocks == 0 or (not self._graph_safe and not block_keep_mask.any()):
             # An all-masked answer-only batch: nothing to train, but DDP still reduces.
             # draft_metrics is empty rather than absent: the forward's output carries the
             # key on every step, so a reader never has to ask whether this was such a batch.
@@ -1180,8 +1256,8 @@ class HFDFlashModel(DFlashModel):
             logits=base_outputs.logits,
             # The loss path's only host sync, and it is here rather than inside the loss
             # because the example trainer averages train_acc with numpy, which cannot
-            # take a CUDA tensor.
-            train_acc=[[out.accuracy.item()]],
+            # take a CUDA tensor. A captured step keeps it on the device.
+            train_acc=[[out.accuracy if self._graph_safe else out.accuracy.item()]],
             draft_metrics=out.metrics,
         )
 

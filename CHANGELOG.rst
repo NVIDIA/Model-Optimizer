@@ -44,6 +44,7 @@ Changelog
 *Speculative Decoding*
 
 - Offline training of the plain DFlash draft now supports context parallelism (``training.cp_size > 1``); other DFlash-family setups with ``cp_size > 1`` now raise an error.
+- Add ``dflash_cuda_graph`` to the DFlash config: offline and streaming DFlash training captures its forward and backward as CUDA graphs on the first step and replays them, instead of launching each kernel from Python. Every batch must be padded to ``training.training_seq_len``; context parallelism and FSDP2 are not supported.
 
 *Megatron Framework (M-LM / M-Bridge)*
 

@@ -163,6 +163,18 @@ class DFlashConfig(ModeloptBaseConfig):
         ),
     )
 
+    dflash_cuda_graph: bool = ModeloptField(
+        default=False,
+        description=(
+            "Capture the training step's forward and backward as CUDA graphs on the first step "
+            "and replay them afterwards, so the host no longer issues each kernel. Needs "
+            "offline or streaming training (base_model_outputs in the batch), a fixed anchor "
+            "count (dflash_use_torch_compile or dflash_use_flex_attention) and every batch "
+            "padded to one shape; not supported with context parallelism or FSDP2. Supported "
+            "by the dflash projector type."
+        ),
+    )
+
     dflash_swa_window_size: int | None = ModeloptField(
         default=None,
         description=(

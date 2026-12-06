@@ -20,11 +20,13 @@ These tests require a CUDA GPU. CPU-only tests are in tests/unit/.
 
 import pytest
 import torch
+from _test_utils.torch.distributed.utils import spawn_multiprocess_job
 from _test_utils.torch.speculative.dflash import get_dflash_config
 from _test_utils.torch.transformers_models import get_tiny_llama
 
 import modelopt.torch.speculative as mtsp
 from modelopt.torch.speculative.plugins.dflash_flex_attention import is_block_mask
+from modelopt.torch.speculative.plugins.hf_dflash import HFDFlashModel
 
 BLOCK_SIZE = 4
 NUM_DRAFT_LAYERS = 2
@@ -428,3 +430,69 @@ class TestDFlashFlexAttentionGPU:
         grads = [p.grad for p in compiled.dflash_module.parameters() if p.grad is not None]
         assert grads, "no draft gradients were produced"
         assert all(torch.isfinite(g).all() for g in grads)
+
+
+def _evenly_spaced_anchors(self, seq_len, loss_mask, device):
+    """A replay re-draws the captured step's random numbers, so the two runs would sample
+    different blocks; evenly spaced anchors give both the same ones."""
+    bsz, n = loss_mask.shape[0], self._num_anchors
+    anchors = (torch.arange(n, device=device) * (seq_len // n)).unsqueeze(0).expand(bsz, -1)
+    keep = loss_mask.gather(1, anchors) > 0.5
+    return torch.where(keep, anchors, torch.zeros_like(anchors)), keep
+
+
+def _train_ddp(rank, cuda_graph, seq_len=256, steps=3):
+    torch.manual_seed(0)
+    model = get_tiny_llama(num_hidden_layers=4)
+    model.config.num_orig_hidden_layers = 4
+    config = get_dflash_config(block_size=16, offline=True)
+    config.update(
+        dflash_use_flex_attention=True,  # fixes the anchor count, which one capture needs
+        dflash_num_anchors=16,
+        dflash_cuda_graph=cuda_graph,
+    )
+    mtsp.convert(model, [("dflash", config)])
+    model = model.cuda().train()
+    ddp = torch.nn.parallel.DistributedDataParallel(model, device_ids=[rank])
+    params = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(params, lr=1e-3)
+    generator = torch.Generator().manual_seed(1 + rank)
+    hidden, dtype = model.config.hidden_size, next(model.dflash_module.parameters()).dtype
+    losses = []
+    for step in range(steps):
+        loss_mask = torch.ones(2, seq_len)
+        loss_mask[:, : 40 + 10 * step] = 0  # a prompt of a different length each step
+        aux = torch.randn(2, seq_len, len(model.target_layer_ids) * hidden, generator=generator)
+        out = ddp(
+            input_ids=torch.randint(
+                1, model.config.vocab_size, (2, seq_len), generator=generator
+            ).cuda(),
+            attention_mask=torch.ones(2, seq_len, dtype=torch.long, device="cuda"),
+            loss_mask=loss_mask.cuda(),
+            base_model_outputs={
+                "aux_hidden_states": aux.to("cuda", dtype),
+                "base_model_hidden_states": torch.randn(2, seq_len, hidden, generator=generator).to(
+                    "cuda", dtype
+                ),
+            },
+        )
+        out.loss.backward()
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        losses.append(out.loss.item())
+    return losses, [p.detach().clone() for p in params]
+
+
+def _cuda_graph_trains_what_eager_trains(rank, size):
+    HFDFlashModel._sample_anchor_positions = _evenly_spaced_anchors
+    eager_losses, eager_weights = _train_ddp(rank, cuda_graph=False)
+    graph_losses, graph_weights = _train_ddp(rank, cuda_graph=True)
+    assert graph_losses == eager_losses
+    assert all(torch.equal(g, e) for g, e in zip(graph_weights, eager_weights))
+
+
+def test_cuda_graph_trains_what_eager_trains():
+    """``dflash_cuda_graph`` under DDP, whose gradient accumulators predate the capture."""
+    spawn_multiprocess_job(
+        min(2, torch.cuda.device_count()), _cuda_graph_trains_what_eager_trains, backend="nccl"
+    )
