@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 import numpy as np
 import torch
 import transformers
+from accelerate.utils import send_to_device
 from datasets import load_dataset
 from scripts.ar_validate import validate_ar
 from transformers import Trainer, TrainerCallback
@@ -36,7 +37,7 @@ from modelopt.torch.speculative.eagle.utils import (
 )
 from modelopt.torch.speculative.plugins.master_weight_adamw import MasterWeightAdamW
 from modelopt.torch.speculative.utils import get_ttt_msk_func
-from modelopt.torch.utils import print_rank_0
+from modelopt.torch.utils import print_rank_0, warn_rank_0
 from modelopt.torch.utils.distributed import is_master
 from modelopt.torch.utils.plugins.transformers_dataset import (
     LanguageDataCollator,
@@ -229,6 +230,61 @@ def make_speculative_data_module(
     }
 
 
+def _record_stream(batch, stream):
+    """Tell the caching allocator that ``stream`` uses every CUDA tensor in ``batch``."""
+    if isinstance(batch, torch.Tensor):
+        if batch.is_cuda:
+            batch.record_stream(stream)
+    elif isinstance(batch, dict):
+        for value in batch.values():
+            _record_stream(value, stream)
+    elif isinstance(batch, (list, tuple)):
+        for value in batch:
+            _record_stream(value, stream)
+
+
+class _DevicePrefetcher:
+    """Copies the next batch to the GPU on a side stream while the current step runs.
+
+    accelerate's loader copies each batch on the compute stream as it is fetched, so the
+    copy sits between two steps' kernels and the host blocks on it.
+    """
+
+    def __init__(self, device):
+        self.device = device
+        self.stream = torch.cuda.Stream(device)
+        self.iterator, self.exhausted, self.ready = None, False, []
+
+    def take(self, iterator, num_batches):
+        """Return ``num_batches`` batches of ``iterator``, on the device and safe to use."""
+        if iterator is not self.iterator:
+            self.iterator, self.exhausted, self.ready = iterator, False, []
+        while len(self.ready) < num_batches and self.fetch():
+            pass
+        taken, self.ready = self.ready[:num_batches], self.ready[num_batches:]
+        compute = torch.cuda.current_stream(self.device)
+        for batch, copied in taken:
+            compute.wait_event(copied)
+            _record_stream(batch, compute)
+        return [batch for batch, _ in taken]
+
+    def fetch(self):
+        """Pull one more batch and start its copy; False once the epoch is exhausted."""
+        if self.iterator is None or self.exhausted:
+            return False
+        try:
+            batch = next(self.iterator)
+        except StopIteration:
+            self.exhausted = True
+            return False
+        with torch.cuda.stream(self.stream):
+            batch = send_to_device(batch, self.device, non_blocking=True)
+            copied = torch.cuda.Event()
+            copied.record()
+        self.ready.append((batch, copied))
+        return True
+
+
 class EagleTrainerWithAccLog(Trainer):
     """Wrapper around Trainer that logs training accuracy."""
 
@@ -240,6 +296,15 @@ class EagleTrainerWithAccLog(Trainer):
     ):
         super().__init__(*args, **kwargs)
         self.lora_lr_multiplier = lora_lr_multiplier
+        self._prefetcher = None
+        if getattr(self.args, "dataloader_prefetch_to_device", False):
+            if self.args.device.type == "cuda":
+                self._prefetcher = _DevicePrefetcher(self.args.device)
+            else:
+                warn_rank_0(
+                    "dataloader_prefetch_to_device copies batches on a CUDA side stream; "
+                    f"ignored on {self.args.device.type}."
+                )
         # compute_loss drops num_items_in_batch, so Trainer must average the mean loss.
         self.model_accepts_loss_kwargs = False
 
@@ -249,7 +314,18 @@ class EagleTrainerWithAccLog(Trainer):
         # accelerate's wrapper forwards attribute reads to the torch loader, not writes.
         loader = getattr(dataloader, "base_dataloader", dataloader)
         loader.in_order = getattr(self.args, "dataloader_in_order", True)
+        if self._prefetcher is not None and hasattr(dataloader, "device"):
+            # Leave batches on the host; `_DevicePrefetcher` copies them off the compute stream.
+            dataloader.device = None
         return dataloader
+
+    def get_batch_samples(self, epoch_iterator, num_batches, device):
+        """Take batches the prefetcher already copied, when ``dataloader_prefetch_to_device``."""
+        if self._prefetcher is None:
+            return super().get_batch_samples(epoch_iterator, num_batches, device)
+        batches = self._prefetcher.take(epoch_iterator, num_batches)
+        # The base class still counts the items, whichever way this transformers version does.
+        return super().get_batch_samples(iter(batches), len(batches), device)
 
     def create_optimizer(self, model=None):
         """Override to give LoRA parameters a higher learning rate.
@@ -337,9 +413,13 @@ class EagleTrainerWithAccLog(Trainer):
             if not self.model_accepts_loss_kwargs and self.compute_loss_func is None:
                 # Trainer already averages these losses before calling backward.
                 self.accelerator.gradient_accumulation_steps = 1
-            return super().training_step(*args, **kwargs)
+            loss = super().training_step(*args, **kwargs)
         finally:
             self.accelerator.gradient_accumulation_steps = accumulation_steps
+        if self._prefetcher is not None and not self._prefetcher.ready:
+            # This step's backward is queued, so the next batch's copy overlaps it.
+            self._prefetcher.fetch()
+        return loss
 
     def _prepare_context_parallel_inputs(self, model, inputs):
         """Let a DFlash draft shard its own context, without torch's ring attention.

@@ -13,9 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""``training.dataloader_in_order`` reaches the torch loader the speculative-decoding trainer iterates.
+"""Data-loading options of the speculative-decoding trainer.
 
-It starts DataLoader worker processes, so it lives here rather than in ``tests/unit``.
+``training.dataloader_in_order`` reaches the torch loader the trainer iterates, and
+``training.dataloader_prefetch_to_device`` trains the same steps. They start DataLoader worker
+processes or need a GPU, so they live here rather than in ``tests/unit``.
 """
 
 import importlib.util
@@ -89,3 +91,52 @@ def test_dataloader_in_order_reaches_the_torch_loader(main_mod, tmp_path, in_ord
         release.set()
     assert sorted(order) == list(range(8))
     assert (order == sorted(order)) == in_order, order
+
+
+class _Regression(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(4, 1)
+
+    def forward(self, x, y):
+        return {"loss": torch.nn.functional.mse_loss(self.linear(x), y)}
+
+
+class _Points(torch.utils.data.Dataset):
+    def __len__(self):
+        return 10
+
+    def __getitem__(self, idx):
+        generator = torch.Generator().manual_seed(idx)
+        return {"x": torch.randn(4, generator=generator), "y": torch.randn(1, generator=generator)}
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="copies batches on a CUDA side stream")
+def test_dataloader_prefetch_to_device_trains_the_same_steps(main_mod, tmp_path):
+    """Prefetching moves when each batch is copied, not which batches train, across epochs
+    and a short last accumulation step."""
+    weights = []
+    for prefetch in (False, True):
+        torch.manual_seed(0)
+        model = _Regression()
+        trainer = main_mod.EagleTrainerWithAccLog(
+            model=model,
+            args=main_mod.HfTrainingArguments(
+                output_dir=str(tmp_path / str(prefetch)),
+                per_device_train_batch_size=2,
+                gradient_accumulation_steps=2,
+                num_train_epochs=2,
+                dataloader_prefetch_to_device=prefetch,
+                train_sampling_strategy="sequential",
+                remove_unused_columns=False,
+                save_strategy="no",
+                report_to="none",
+            ),
+            train_dataset=_Points(),
+        )
+        assert (trainer._prefetcher is not None) == prefetch
+        trainer.train()
+        # 5 batches per epoch in accumulation steps of 2, 2 and 1.
+        assert trainer.state.global_step == 6
+        weights.append(model.linear.weight.detach().cpu())
+    assert torch.equal(weights[0], weights[1])
