@@ -115,7 +115,7 @@ class _Points(torch.utils.data.Dataset):
 def test_dataloader_prefetch_to_device_trains_the_same_steps(main_mod, tmp_path):
     """Prefetching moves when each batch is copied, not which batches train, across epochs
     and a short last accumulation step."""
-    weights = []
+    weights, steps = [], []
     for prefetch in (False, True):
         torch.manual_seed(0)
         model = _Regression()
@@ -136,7 +136,9 @@ def test_dataloader_prefetch_to_device_trains_the_same_steps(main_mod, tmp_path)
         )
         assert (trainer._prefetcher is not None) == prefetch
         trainer.train()
-        # 5 batches per epoch in accumulation steps of 2, 2 and 1.
-        assert trainer.state.global_step == 6
+        steps.append(trainer.state.global_step)
         weights.append(model.linear.weight.detach().cpu())
+    # On one GPU, 5 batches per epoch in accumulation steps of 2, 2 and 1; Trainer's
+    # DataParallel over more GPUs batches them differently, the same way both times.
+    assert steps[0] == steps[1] > 0
     assert torch.equal(weights[0], weights[1])
