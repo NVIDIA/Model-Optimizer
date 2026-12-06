@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Megatron-Bridge: use --no_moe_grouped_gemm and --output_qdq_weight
+# to save an uncompressed QDQ student for QAD.
+
+# modelopt-schema: modelopt.recipe.config.ModelOptPTQRecipe
+imports:
+  experts: configs/ptq/presets/model/iq2_xxs_experts_only
+
+metadata:
+  description: >-
+    DeepSeek-V4-Flash-0731 routed-expert IQ2_XXS weight-only quantization with layerwise GPTQ.
+    Shared experts, attention, MTP and other parameters are not selected for quantization.
+quantize:
+  $import: experts
+  algorithm:
+    method: gptq
+    block_size: 256
+    perc_damp: 0.3
+    importance_weighted: true
+    layerwise:
+      enable: true
