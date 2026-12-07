@@ -46,6 +46,7 @@ from modelopt.torch.utils import clear_cuda_cache, print_rank_0, warn_rank_0
 from modelopt.torch.utils.distributed import (
     DistributedProcessGroup,
     ParallelState,
+    allgather,
     fail_together,
     is_master,
     recorded_distribution_plan,
@@ -64,6 +65,7 @@ from .nn import (
     StaticBlockScaleQuantizer,
     TensorQuantizer,
 )
+from .nn.modules.tensor_quantizer import _collective_device
 from .utils import (
     SHARED_PATTERNS,
     ModuleNames,
@@ -91,6 +93,7 @@ from .utils.calib_utils import (
     track_calib_forward_memory,
     update_expert_weights,
 )
+from .utils.core_utils import _group_ranks
 
 __all__ = [
     "CalibratorFactory",
@@ -1357,71 +1360,102 @@ def _register_weight_input_hooks(model, names, capture, on_weight=None):
     return handles
 
 
+def _hessian_owner(names: ModuleNames, quantizer_name: str) -> nn.Module:
+    """The quantized module whose weight the quantizer ``quantizer_name`` quantizes."""
+    parts = quantizer_name.split(".")
+    for end in range(len(parts) - 1, 0, -1):
+        module = names.name_to_module.get(".".join(parts[:end]))
+        if isinstance(module, QuantModule):
+            return module
+    raise RuntimeError(f"local_hessian: no quantized module owns {quantizer_name}")
+
+
 @torch.no_grad()
 def _sync_local_hessians(
-    names, accumulators: dict, input_dtype: torch.dtype, bucket_numel: int = 1 << 28
+    names: ModuleNames,
+    accumulators: dict,
+    input_dtype: torch.dtype,
+    bucket_numel: int = 1 << 28,
 ) -> None:
-    """Sum every weight quantizer's per-block Hessian and sample count over all ranks.
+    """Sum every weight quantizer's per-block Hessian and sample count over the ranks holding it.
 
-    Ranks agree on the set and order of weights through their quantizer names: a rank that never
-    fed a weight (an expert none of its tokens reached) adds a zero Hessian, so every rank issues
-    the same collectives. Hessians are reduced in flat buckets of up to ``bucket_numel`` floats.
+    A weight is reduced over the data-parallel group of the module owning it, as GPTQ's
+    ``sync_hessian_across_dp`` does: every rank under data parallelism or FSDP2, and otherwise only
+    the replicas of a tensor-parallel shard, a pipeline stage or an expert-parallel shard of the
+    experts, whose same-named weights on other ranks are different weights. Groups are reduced in
+    the order of their ranks, so every rank issues them alike. Within a group, the ranks agree on
+    the weights and their order through quantizer names gathered with tensor collectives (loaded
+    ``weights_only``); a rank that never fed a weight (an expert none of its tokens reached) adds a
+    zero Hessian, so every rank issues the same collectives. Hessians are reduced in flat buckets
+    of up to ``bucket_numel`` floats, staged on the group's collective device; a rank keeps each
+    Hessian where it accumulated it, and creates a missing one where the weight quantizer's
+    calibrated amax lives, the device its weight search runs on.
     """
-    local = {
-        names.module_to_name[qid]: (acc.cout, acc.cin, acc.block_size)
-        for qid, acc in accumulators.items()
-        if acc.is_enabled and qid in names.module_to_name
-    }
-    gathered: list = [None] * dist.get_world_size()
-    dist.all_gather_object(gathered, local)
-    shapes: dict = {}
-    for rank_shapes in gathered:
-        shapes.update(rank_shapes)
-    if not shapes:
-        return
-    device = (
-        torch.device("cuda", torch.cuda.current_device())
-        if torch.cuda.is_available()
-        else torch.device("cpu")
-    )
-    ordered = []
-    for name in sorted(shapes):
-        quantizer = names.name_to_module[name]
-        acc = accumulators.get(id(quantizer))
-        if acc is None:
-            acc = _LocalHessianAccumulator(*shapes[name], input_dtype)
-            accumulators[id(quantizer)] = acc
-        if acc.hessian_per_block is None:
-            acc.hessian_per_block = torch.zeros(
-                acc.num_blocks_per_cin, acc.block_size, acc.block_size, device=device
-            )
-        ordered.append(acc)
+    groups: dict[tuple[int, ...], DistributedProcessGroup] = {}
+    for module in names.name_to_module.values():
+        state = module.parallel_state if isinstance(module, QuantModule) else None
+        if state is not None and state.data_parallel_group.is_initialized():
+            group = state.data_parallel_group
+            if group.world_size() > 1:
+                groups.setdefault(tuple(sorted(_group_ranks(group))), group)
+    local: dict[tuple[int, ...], dict[str, tuple[int, int, int]]] = defaultdict(dict)
+    for qid, acc in accumulators.items():
+        name = names.module_to_name.get(qid)
+        if name is None or not acc.is_enabled:
+            continue
+        group = _hessian_owner(names, name).parallel_state.data_parallel_group
+        if group.is_initialized() and group.world_size() > 1:
+            local[tuple(sorted(_group_ranks(group)))][name] = (acc.cout, acc.cin, acc.block_size)
 
-    def reduce(bucket):
-        flat = torch.cat([a.hessian_per_block.reshape(-1).to(device) for a in bucket])
-        dist.all_reduce(flat)
-        offset = 0
-        for a in bucket:
-            n = a.hessian_per_block.numel()
-            a.hessian_per_block.copy_(flat[offset : offset + n].view_as(a.hessian_per_block))
-            offset += n
+    for key in sorted(groups):
+        group = groups[key]
+        device = _collective_device(group.group)
+        shapes: dict[str, tuple[int, int, int]] = {}
+        for rank_shapes in allgather(local.get(key, {}), group=group.group):
+            shapes.update(rank_shapes)
+        if not shapes:
+            continue
+        ordered = []
+        for name in sorted(shapes):
+            quantizer = names.name_to_module[name]
+            acc = accumulators.get(id(quantizer))
+            if acc is None:
+                acc = _LocalHessianAccumulator(*shapes[name], input_dtype)
+                accumulators[id(quantizer)] = acc
+            if acc.hessian_per_block is None:
+                amax = getattr(quantizer, "_amax", None)
+                home = amax.device if isinstance(amax, torch.Tensor) else None
+                home = home or _quantizer_state_device(_hessian_owner(names, name)) or device
+                acc.hessian_per_block = torch.zeros(
+                    acc.num_blocks_per_cin, acc.block_size, acc.block_size, device=home
+                )
+            ordered.append(acc)
 
-    bucket, size = [], 0
-    for acc in ordered:
-        bucket.append(acc)
-        size += acc.hessian_per_block.numel()
-        if size >= bucket_numel:
+        def reduce(bucket, group=group, device=device):
+            flat = torch.cat([a.hessian_per_block.reshape(-1).to(device) for a in bucket])
+            dist.all_reduce(flat, group=group.group)
+            offset = 0
+            for a in bucket:
+                n = a.hessian_per_block.numel()
+                a.hessian_per_block.copy_(flat[offset : offset + n].view_as(a.hessian_per_block))
+                offset += n
+
+        bucket, size = [], 0
+        for acc in ordered:
+            bucket.append(acc)
+            size += acc.hessian_per_block.numel()
+            if size >= bucket_numel:
+                reduce(bucket)
+                bucket, size = [], 0
+        if bucket:
             reduce(bucket)
-            bucket, size = [], 0
-    if bucket:
-        reduce(bucket)
-    counts = torch.tensor(
-        [float(a.num_samples) for a in ordered], device=device, dtype=torch.float64
-    )
-    dist.all_reduce(counts)
-    for acc, count in zip(ordered, counts.tolist()):
-        acc.num_samples = int(count)
-        acc._normalized_hessian = None
+        counts = torch.tensor(
+            [float(a.num_samples) for a in ordered], device=device, dtype=torch.float64
+        )
+        dist.all_reduce(counts, group=group.group)
+        for acc, count in zip(ordered, counts.tolist()):
+            acc.num_samples = int(count)
+            acc._normalized_hessian = None
 
 
 @torch.no_grad()
@@ -1544,9 +1578,9 @@ def local_hessian_calibrate(
         for handle in handles:
             handle.remove()
 
-    # Each rank accumulated H over its own data: sum H and the sample counts over the ranks, so the
-    # weight search below sees the Hessian of all the calibration data and picks the same scales on
-    # every rank (FSDP2 / data parallel, where every rank holds the whole weight during its forward).
+    # Each rank accumulated H over its own data: sum H and the sample counts over each weight's
+    # data-parallel replicas, so the weight search below sees the Hessian of all their calibration
+    # data and picks the same scales on every replica.
     if dist_is_initialized() and dist_size() > 1:
         if distributed_sync:
             _sync_local_hessians(names, accumulators, getattr(torch, hessian_input_dtype))
