@@ -28,6 +28,7 @@ import modelopt.torch.quantization as mtq
 from modelopt.torch.quantization.conversion import set_quantizer_attributes_partial
 from modelopt.torch.quantization.extensions import get_cuda_ext_mx
 from modelopt.torch.quantization.nn import GroupedQuantizer, QuantModule
+from modelopt.torch.quantization.utils.calib_utils import forward_and_gemm_input
 from modelopt.torch.quantization.utils.core_utils import apply_without_qdq
 
 
@@ -366,6 +367,22 @@ def test_layernorm_linear_backward_matches_autograd(transform, unquantized_rows)
     # Loose enough for QDQ rounding flips from TE's norm kernel; missing VJPs are O(1) off.
     for actual, reference in zip(gradients(layer), expected):
         torch.testing.assert_close(actual, reference, rtol=1e-2, atol=1e-2)
+
+
+@torch.no_grad()
+def test_layernorm_linear_calibration_reads_the_normalized_input():
+    """GPTQ, AWQ, local Hessian and imatrix read a ``LayerNormLinear``'s GEMM input, which is the
+    normalized forward argument, not the argument itself."""
+    set_seed()
+    model = nn.Sequential(te.pytorch.LayerNormLinear(32, 16, normalization="RMSNorm")).cuda()
+    model[0].layer_norm_weight.uniform_(0.5, 2.0)
+    mtq.quantize(model, mtq.INT8_DEFAULT_CFG, lambda m: m(torch.randn(4, 32, device="cuda")))
+    layer = model[0]
+    x = 10 * torch.randn(4, 32, device="cuda")
+    out, gemm_input = forward_and_gemm_input(layer, layer.forward, x)
+    rms = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + layer.eps)
+    torch.testing.assert_close(gemm_input, x * rms * layer.layer_norm_weight)
+    torch.testing.assert_close(out, layer(x))
 
 
 @pytest.mark.parametrize(
