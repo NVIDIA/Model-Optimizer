@@ -504,9 +504,10 @@ class _QuantLayerNormLinearFunc(torch.autograd.Function):
                     return original_gemm(a, b, *gemm_args, **gemm_kwargs)
                 # The input transforms' VJP goes on this rank's dgrad before TE reduces it across
                 # TP ranks, whose transforms can differ (e.g. SmoothQuant scales of standalone
-                # column-parallel layers aren't synced); a userbuffer reduce-scatter is moved out of
-                # the GEMM for this. A quantized output (TE FP8) leaves no such point: there it goes
-                # on the weight instead, at the cost of rounding the transformed weight.
+                # column-parallel layers aren't synced), which is why _QuantTELayerNormLinear turns
+                # off TE's userbuffer dgrad reduce-scatter. A quantized output (TE FP8) leaves no such
+                # point: there it goes on the weight instead, at the cost of rounding the transformed
+                # weight.
                 if (
                     gemm_kwargs.get("extra_output") is not None
                     or gemm_kwargs.get("quantization_params") is not None
@@ -552,17 +553,6 @@ class _QuantLayerNormLinearFunc(torch.autograd.Function):
 
         weight_transforms = _has_transforms(weight_quantizer)
         input_transforms = _has_transforms(input_quantizer)
-        # TE >= 2.22 keeps the backward flags in ``ctx.backward_objects``.
-        args = getattr(ctx, "backward_objects", None) or ctx
-        if getattr(args, "ub_overlap_rs_dgrad", False):
-            # TE then reduce-scatters the dgrad after the GEMM, as without userbuffers. All TP ranks
-            # must agree, as they run that reduce-scatter together, but their transforms can differ.
-            any_transforms = torch.tensor(input_transforms, device=grad_outputs[0].device)
-            torch.distributed.all_reduce(
-                any_transforms, op=torch.distributed.ReduceOp.MAX, group=args.tp_group
-            )
-            if any_transforms.item():
-                args.ub_overlap_rs_dgrad = False
         with replace_function(te_layernorm_linear, "general_gemm", _patched_general_gemm):
             # During backward, the patch does not exist; autograd will automatically use
             # _QuantLayerNormLinearFunc.backward
@@ -591,6 +581,15 @@ class _QuantTELayerNormLinear(_ParallelLinear):
                 "Setting fuse_wgrad_accumulation to False."
             )
             self.fuse_wgrad_accumulation = False
+        if getattr(self, "ub_overlap_rs_dgrad", False):
+            # The backward applies the input transforms' VJP (e.g. a pre-quant scale) to each TP
+            # rank's dgrad between its GEMM and the reduce-scatter, which this fuses. Set here, so
+            # all ranks agree whatever transforms each has, with no collective in the backward.
+            warnings.warn(
+                "ub_overlap_rs_dgrad is not supported with ModelOpt quantization of LayerNormLinear. "
+                "Setting ub_overlap_rs_dgrad to False: the dgrad is reduce-scattered after its GEMM."
+            )
+            self.ub_overlap_rs_dgrad = False
 
     def fold_weight(self, keep_attrs: bool = False):
         """Fold the weight quantizer, keeping the rows the forward pass leaves unquantized."""
