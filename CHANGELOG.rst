@@ -96,6 +96,8 @@ Changelog
 - GPT-OSS expert forwards now use replacement quantizers after configuration and clear cached quantized weights and execution flags when a forward fails.
 - ``export_hf_checkpoint`` of a model saved with ``save_pretrained`` first no longer fails with ``Invalid device string: 'bfloat16'``. When every rank of a ``torch.distributed`` run exports a replicated model, rank 0 now writes the checkpoint, as ``save_pretrained`` does, and the other ranks no longer fail.
 - AutoQuantize now prices static NVFP4 weights (``configs/numerics/nvfp4_static``) at 4.5 effective bits, like dynamic NVFP4, instead of 4; searches over the static presets no longer overshoot the budget. A search checkpoint saved with a static-NVFP4 format under the old price does not resume; rerun the search with a fresh checkpoint path.
+- GPTQ, local Hessian, imatrix, AWQ-lite and AWQ-clip now calibrate Transformer Engine ``LayerNormLinear`` modules, such as Megatron's ``linear_qkv`` and ``linear_fc1`` in the Transformer Engine spec, on the normalized input their GEMM reads instead of the input before the fused norm. Re-calibrate models quantized with these algorithms on such modules.
+- Applying a config that names many quantizers exactly, such as a finalized AutoQuantize config or the one a quantized checkpoint restores, no longer walks the whole model for each name, which took hours on large MoE models.
 
 
 *ONNX*
@@ -105,7 +107,8 @@ Changelog
 - Fix ``--dq_only`` ONNX export producing a model that ONNX Runtime cannot load when the weights are quantized to an unsigned type. Such exports now load and match the source model.
 - Fix blocked INT4 ONNX exports using the wrong dequantization axis for transposed weights, which prevented TensorRT and ONNX Runtime from executing affected models. Re-export affected models.
 - Fix ONNX INT4 AWQ-Lite computing per-block weight scales from the wrong rows, which skewed the scale search. Re-run AWQ-Lite quantization on affected models.
-- Fix ONNX quantization failing with "No Op registered" on models that use ONNX Runtime's default-domain ``SimplifiedLayerNormalization``, such as onnx-community Llama, Qwen3 and Gemma 3 exports. With TensorRT Python installed on Linux, TensorRT plugin discovery can still reject these models.
+- Fix ONNX quantization and ONNX AutoCast failing with "No Op registered" on models that use ONNX Runtime's default-domain ``SimplifiedLayerNormalization``, such as onnx-community Llama, Qwen3 and Gemma 3 exports. With TensorRT Python installed on Linux, TensorRT plugin discovery can still reject these models.
+- Fix ONNX AutoCast failing or crashing without ``--calibration_data`` on LLM exports that use ``GroupQueryAttention`` or ``RotaryEmbedding``. The random reference inputs now keep integer ``attention_mask`` inputs at all ones, so the derived ``seqlens_k`` stays valid, and integer ``position_ids`` inputs at 0.
 - Standalone ONNX AutoTune now rejects checkpoint resumes whose saved quantization type conflicts with an explicit ``--quant_type`` (or the default ``int8`` for an auto-discovered checkpoint when ``--quant_type`` is omitted), while explicit ``--state_file`` resumes without ``--quant_type`` inherit the saved type and calibrated PTQ AutoTune continues to re-profile. Pass the checkpoint's ``--quant_type`` to resume, or use a fresh output directory and omit or change ``--state_file`` to start over.
 - Fix INT4 ONNX quantization with ``awq_clip`` or ``awq_lite`` of ``Gemm`` nodes with ``transB=1`` (what ``torch.onnx.export`` writes for ``nn.Linear`` on a 2-D input) whose weight is left at 8 bit by mixed quantization: the per-channel scales were applied along the input dimension, so square weights gave wrong outputs with no error. Re-quantize affected models.
 - Fix INT4 ONNX quantization with ``use_column_major=True`` and ``awq_clip`` or ``rtn_dq`` for a weight shared by several ``MatMul`` or ``Gemm`` nodes: only the first consumer was rewritten for the transposed storage, so the model failed to run. Weights left at 8 bit by mixed quantization on ``MatMul`` or ``Gemm`` nodes with ``transB=0`` now also get their per-channel scales on the output dimension in column-major mode (square weights gave wrong outputs with no error). Asymmetric ``awq_lite`` (``use_zero_point=True``) on ``Gemm`` nodes with ``transB=1`` now also runs in column-major mode, since its zero points follow the scales. Column-major ``awq_lite`` also no longer drops the inverse pre-quant scale on ``MatMul``/``Gemm`` nodes fed directly by a graph input, which gave wrong outputs with no error.
@@ -125,6 +128,11 @@ Changelog
 - Fix quantizing Megatron-Core MoE models with grouped GEMM experts on Transformer Engine 2.21 and later, which failed or left the expert weights unquantized.
 - ``export_mcore_gpt_to_hf(..., export_extra_modules=True)`` now refuses an EAGLE-1 draft (``use_aux_hidden_state=False``, as in the default EAGLE config) with a clear error instead of failing with an ``AttributeError``; it exports EAGLE-3 drafts, now with their ``d2t`` mapping when the draft vocabulary is smaller than the target's.
 - Fix restoring a Megatron checkpoint of grouped MoE experts with block-scaled weight quantizers (e.g. FP8 2D blocks) at another expert tensor-parallel size before its weights load (as Megatron-Bridge does), which could fail with ``detected nan values in amax``.
+- Fix Minitron pruning and NAS of Mamba and hybrid models such as Nemotron-H failing with Megatron-Core 0.21, and GatedDeltaNet state quantization refusing fla-core 0.6.
+- Fix restoring a Megatron checkpoint of grouped MoE experts with block-scaled weight quantizers (e.g. FP8 2D blocks) at another expert tensor-parallel size before its weights load (as Megatron-Bridge does), which could fail with ``detected nan values in amax`` or, for 1D blocks (e.g. INT4), a CUDA device-side assert or a checkpoint shape mismatch.
+- Fix saving a Megatron checkpoint of a quantized MoE model with sequential experts (``moe_grouped_gemm=False``) whose expert tensor-parallel size differs from the tensor-parallel size, e.g. ``--no_moe_grouped_gemm`` in ``examples/megatron_bridge`` at TP > 1, which failed with ``Invalid access pattern``. Such checkpoints now also load at another (expert) tensor-parallel size; earlier versions load them only into a model whose expert and dense tensor-parallel groups coincide (e.g. both of size 1).
+- Fix QAT / QAD gradients of Transformer Engine ``LayerNormLinear`` layers (e.g. Megatron-Core's fused-norm ``linear_qkv`` / ``linear_fc1`` and Gated DeltaNet's ``in_proj``) whose quantizers scale or rotate their inputs (AWQ / SmoothQuant ``pre_quant_scale``, ``rotate``): the backward ignored these transforms, so the input and weight gradients did not match the quantized forward. Such quantized layers now turn off Transformer Engine's ``ub_overlap_rs_dgrad`` userbuffer overlap, with a warning.
+- Fix a gated (SwiGLU) ``linear_fc1``'s 2D-block weight quantizer state (e.g. ``FP8_2D_BLOCKWISE_WEIGHT_ONLY_CFG``) silently loading on the wrong rows when a Megatron checkpoint is restored at another (expert) tensor-parallel size. Restore such checkpoints with ``restore_sharded_modelopt_state``.
 
 *Misc*
 
@@ -299,6 +307,7 @@ Changelog
 - Fix the Hugging Face export of a quantized Wan VAE (``AutoencoderKLWan``), which declared NVFP4 or FP8 in its ``quantization_config`` but saved its ``Conv3d`` weights unquantized: NVFP4 weights are now packed with their scales, other formats raise an error, and ``examples/diffusers`` quantizes only the decoder convolutions that text-to-video calibration runs. Re-quantize affected VAEs with the updated example: a VAE restored with ``--restore-from`` from an older example checkpoint keeps its uncalibrated encoder quantizers, and exporting it now raises.
 - The Hugging Face export of a diffusers model now raises an error, instead of writing a checkpoint without ``input_scale``, when a component's static input quantizers (e.g. NVFP4 or FP8) were never calibrated, as with Wan 2.2's ``transformer_2`` calibrated with ``--n-steps 1``. Calibrate with enough denoising steps to run every quantized component and re-export.
 - Nemotron-3.5-Super-VL exports made with Transformers 5.18 or newer now keep the config field names (such as ``llm_config``) that serving frameworks need to load them. Re-export affected checkpoints.
+- Fix ``examples/vllm_serve/vllm_serve_fakequant.py`` calibration failing on vLLM 0.34.0 and later with ``TypeError: _reserved_block_count() missing 1 required keyword-only argument: 'vllm_config'``.
 
 *ONNX*
 
@@ -315,6 +324,7 @@ Changelog
 - Fix BF16-to-FP8 ONNX export with ``ml_dtypes`` 0.7.0 producing NaN FP8 weights for very small convolution weights.
 - Fix AutoCast turning FP64 initializers and ``Constant`` values that exceed the FP32 range into infinities. They are now clamped to the largest FP32 value and the affected tensor is named in a warning.
 - Fix AutoCast flipping the sign of an initializer value too small for the target precision; such values now keep their sign.
+- Fix INT4 AWQ ONNX export from PyTorch writing the wrong dequantization axis for ``nn.Linear`` layers exported as ``Gemm`` with ``transB=1``, such as a ViT classifier head, which made TensorRT reject the model. Re-export affected models.
 
 *Speculative Decoding*
 
