@@ -32,7 +32,7 @@ from modelopt.torch.utils.import_utils import import_plugin
 from .backends.gemm_registry import disable_real_quant_gemm, enable_real_quant_gemm
 from .config import CompressCfgType, CompressConfig
 from .conversion import _replace_quant_module, set_quantizer_attributes_partial
-from .nn import SequentialQuantizer
+from .nn import SequentialQuantizer, TensorQuantizer
 from .nn.modules.quant_linear import RealQuantLinear
 from .qtensor import QTensorWrapper, pack_real_quantize_weight
 from .utils import is_quantized_linear
@@ -51,10 +51,55 @@ with import_plugin("megatron"):
 RealQuantModuleRegistry = _DMRegistryCls("RealQuant")
 
 
+def _validate_int4_block_sizes(model: nn.Module, compress_cfg: dict[str, bool]) -> None:
+    weight_quantizer_names = None
+    for name, module in model.named_modules():
+        quantizer = getattr(module, "weight_quantizer", None)
+        if not name or not isinstance(quantizer, TensorQuantizer) or not quantizer.is_enabled:
+            continue
+        blocks = quantizer.block_sizes
+        if quantizer.num_bits != 4 or not blocks:
+            continue
+        if blocks.get("scale_bits") == 8 and blocks.get("scale_block_sizes"):
+            continue  # NF4 uses a different packer.
+
+        block_size = blocks.get(-1)
+        if not isinstance(block_size, int) or block_size <= 0:
+            continue
+        weight = getattr(module, "weight", None)
+        if weight is None or weight.ndim < 2 or weight.is_meta or weight.element_size() <= 1:
+            continue
+        width = weight.shape[-1]
+        # The INT4 packer flattens the weight. A partial block is safe only for a single row.
+        if width % block_size == 0 or weight.numel() <= width:
+            continue
+
+        if weight_quantizer_names is None:
+            # Compression rules see only the first registered path to a shared quantizer.
+            weight_quantizer_names = {
+                child: path
+                for path, child in model.named_modules()
+                if isinstance(child, TensorQuantizer) and "weight_quantizer" in path
+            }
+        should_compress = not quantizer.fake_quant
+        if quantizer_name := weight_quantizer_names.get(quantizer):
+            should_compress = compress_cfg.get("default", should_compress)
+            for pattern, enabled in compress_cfg.items():
+                if pattern != "default" and fnmatch.fnmatch(quantizer_name, pattern):
+                    should_compress = enabled
+        if should_compress:
+            raise NotImplementedError(
+                f"{name}: INT4 compression requires the input dimension ({width}) to be "
+                f"divisible by the block size ({block_size})."
+            )
+
+
 def compress_convert(
     model,
     config: CompressConfig,
     skip_real_quantize_weight: bool = False,
+    *,
+    restoring: bool = False,
 ) -> ConvertReturnType:
     """Compress entry point.
 
@@ -66,6 +111,7 @@ def compress_convert(
         skip_real_quantize_weight: Whether to skip the real quantize step. Currently, it is
             only set to True in the Megatron restore path to unify the restore behavior regardless
             of whether the model is initialized on meta device or not.
+        restoring: Allow the packed layouts already stored in a compressed checkpoint.
 
     Returns:
         The compressed model.
@@ -80,6 +126,9 @@ def compress_convert(
                 f"{name}: compressing a sequential weight quantizer (as in W4A8) is not supported, "
                 "even when the compress config excludes the layer."
             )
+    if not skip_real_quantize_weight and not restoring:
+        _validate_int4_block_sizes(model, config.compress)
+
     for _, module in model.named_modules():
         if is_quantized_linear(module) and type(module) not in RealQuantModuleRegistry:
             class_to_register = RealQuantLinear
@@ -161,6 +210,7 @@ def compress_restore(
         model,
         config,
         skip_real_quantize_weight=("q_tensor_state" not in metadata),
+        restoring=True,
     )
     # restore scale state in weight quantizer
     if "real_quantizer_state" in metadata:
@@ -209,6 +259,7 @@ def compress(model, config: CompressCfgType = None):
 
     This function compresses weights in layers that have an enabled `weight_quantizer` with
     a supported quantization format. The compression is controlled by a pattern-based configuration.
+    INT4 weights with multiple rows require the input dimension to be divisible by the block size.
 
     Args:
         model: The quantized model to compress.

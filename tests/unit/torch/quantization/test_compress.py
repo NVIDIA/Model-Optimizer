@@ -22,6 +22,27 @@ from torch import nn
 import modelopt.torch.quantization as mtq
 from modelopt.torch.quantization.compress import is_real_quantized
 from modelopt.torch.quantization.nn import GroupedQuantizer
+from modelopt.torch.quantization.qtensor import QTensorWrapper
+
+
+@pytest.mark.parametrize(("width", "rows"), [(192, 4), (160, 3)])
+def test_compress_refuses_partial_int4_blocks_before_changing_the_model(width, rows):
+    torch.manual_seed(0)
+    model = nn.Sequential(nn.Linear(256, width), nn.Linear(width, rows))
+    inputs = torch.randn(2, 256)
+    mtq.quantize(model, mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG, lambda m: m(inputs))
+    expected = model(inputs)
+
+    with pytest.raises(NotImplementedError):
+        mtq.compress(model)
+
+    assert not is_real_quantized(model)
+    torch.testing.assert_close(model(inputs), expected)
+
+    mtq.compress(model, config={"compress": {"default": True, "1.weight_quantizer": False}})
+    assert isinstance(model[0].weight, QTensorWrapper)
+    assert model[1].weight_quantizer.fake_quant
+    torch.testing.assert_close(model(inputs), expected)
 
 
 @pytest.mark.parametrize("grouped", [False, True], ids=["linear", "grouped"])
