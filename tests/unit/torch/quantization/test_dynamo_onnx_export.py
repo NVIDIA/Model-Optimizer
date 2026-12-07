@@ -19,13 +19,14 @@ import copy
 
 import pytest
 import torch
-from _test_utils.torch.deploy.lib_test_models import LeNet5
 from _test_utils.torch.quantization.models import SimpleLinear
 from torch import nn
 
 onnx = pytest.importorskip("onnx")
 pytest.importorskip("onnxscript")
 
+# LeNet5's module imports the ONNX deploy utilities, so it must follow the skips.
+from _test_utils.torch.deploy.lib_test_models import LeNet5
 from onnx.reference import ReferenceEvaluator
 
 import modelopt.torch.quantization as mtq
@@ -327,7 +328,7 @@ def test_helper_uses_same_lowering_after_strict_capture_retry(monkeypatch, tmp_p
         tmp_path,
     )
 
-    assert True in attempts
+    assert attempts[:2] == [False, True]
     assert {node.op_type for node in exported.graph.node} >= {
         "QuantizeLinear",
         "DequantizeLinear",
@@ -356,6 +357,8 @@ def test_int8_fp16_bias_preserves_source_dtype(tmp_path):
     )
     assert _attribute(weight_q, "axis") == 0
     assert initializers[weight_q.input[2]].data_type == onnx.TensorProto.INT8
+    (gemm,) = [node for node in exported.graph.node if node.op_type == "Gemm"]
+    assert initializers[gemm.input[2]].data_type == onnx.TensorProto.FLOAT16
 
 
 @pytest.mark.parametrize(
@@ -440,11 +443,18 @@ def test_helper_int8_scale_underflow_matches_eager_or_rejects(
     torch.testing.assert_close(actual, model(*inputs).to(actual.dtype))
 
 
+@pytest.mark.parametrize("pool_only", [False, True], ids=["all", "pool-only"])
 @pytest.mark.parametrize("config", [mtq.INT8_DEFAULT_CFG, mtq.FP8_DEFAULT_CFG], ids=["int8", "fp8"])
-def test_helper_exports_activation_only_pooling(tmp_path, config):
+def test_helper_exports_activation_only_pooling(tmp_path, config, pool_only):
     # Quantized pooling has an input quantizer but no weight quantizer.
     inputs = (LeNet5.gen_input(2),)
     model = _quantize(LeNet5().eval(), inputs, config)
+    if pool_only:
+        # Without a weighted module, the pooling quantizers alone must select the FP8 exporter.
+        for module in model.modules():
+            if hasattr(module, "weight_quantizer"):
+                module.weight_quantizer.disable()
+                module.input_quantizer.disable()
 
     exported = _helper_export(model, inputs, 23, tmp_path)
     if config is mtq.FP8_DEFAULT_CFG:
@@ -533,6 +543,8 @@ def test_helper_keeps_small_nvfp4_scales(tmp_path, block_quant_export_only, out_
     torch.testing.assert_close(
         torch.from_numpy(onnx.numpy_helper.to_array(activation_scale)).reshape(()) * 2688,
         model.input_quantizer._amax.float().reshape(()),
+        atol=0,
+        rtol=1e-5,
     )
     weight_graph = onnx.utils.Extractor(exported).extract_model([], [weight_dq.output[0]])
     (weight,) = ReferenceEvaluator(weight_graph).run(None, {})

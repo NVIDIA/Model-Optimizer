@@ -399,23 +399,27 @@ def is_int8_quantized(model: nn.Module) -> bool:
 def is_fp8_quantized(model: nn.Module, *, dynamo_export: bool = False) -> bool:
     """Check if the model is quantized in FP8 mode.
 
-    With ``dynamo_export``, weight-only FP8 Conv layers also count: Dynamo captures their weights
-    for the FP8 packer.
+    With ``dynamo_export``, weight-only FP8 Conv layers and activation-only FP8 modules, such as
+    quantized pooling, also count: Dynamo leaves their Q/DQ for the FP8 exporter to lower.
     """
     for _, module in model.named_modules():
+        if not hasattr(module, "input_quantizer"):
+            continue
+        input_quantizer = module.input_quantizer
+        # Exclude MXFP8 which also uses (4,3) but has block_sizes with scale_bits
+        if input_quantizer.block_sizes and input_quantizer.block_sizes.get("scale_bits") == (8, 0):
+            continue
+        input_fp8 = input_quantizer.is_enabled and input_quantizer._num_bits == (4, 3)
+        if not hasattr(module, "weight_quantizer"):
+            if dynamo_export and input_fp8:
+                return True
+            continue
         if (
-            hasattr(module, "weight_quantizer")
-            and hasattr(module, "input_quantizer")
-            and module.weight_quantizer.is_enabled
+            module.weight_quantizer.is_enabled
             and module.weight_quantizer._num_bits == (4, 3)
             and (
-                (module.input_quantizer.is_enabled and module.input_quantizer._num_bits == (4, 3))
+                input_fp8
                 or (dynamo_export and isinstance(module, (nn.Conv1d, nn.Conv2d, nn.Conv3d)))
-            )
-            # Exclude MXFP8 which also uses (4,3) but has block_sizes with scale_bits
-            and not (
-                module.input_quantizer.block_sizes
-                and module.input_quantizer.block_sizes.get("scale_bits", None) == (8, 0)
             )
         ):
             return True
