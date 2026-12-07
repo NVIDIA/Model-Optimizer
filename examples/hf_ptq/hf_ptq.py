@@ -27,9 +27,11 @@ import numpy as np
 import torch
 from accelerate.hooks import remove_hook_from_module
 from autoquant_utils import (
+    ScoreText,
     _auto_quantize_finalize_config,
     _auto_quantize_finalizes,
     _check_auto_quantize_shard_args,
+    _conditional_top_k_stages,
     _get_autoquant_memory_probe,
     _quantize_config_explicitly_enables_kv,
     _recipe_is_auto_quantize,
@@ -596,6 +598,7 @@ def _run_auto_quantize_recipe(
     calibration_only: bool,
     calib_dataloader: DataLoader,
     vlm_wrapper: bool,
+    score_text: ScoreText | None = None,
 ) -> bool:
     """Run the recipe's fixed PTQ, weight search, and KV search in order.
 
@@ -657,6 +660,7 @@ def _run_auto_quantize_recipe(
             if primary_is_kv
             else args.auto_quantize_checkpoint
         ),
+        score_text=score_text,
     )
 
     if followup_kv is not None:
@@ -670,6 +674,7 @@ def _run_auto_quantize_recipe(
             # The weight search owns --auto_quantize_checkpoint, so a follow-up KV search must
             # never use the KV-primary legacy fallback and collide with the weight state.
             checkpoint=args.kv_auto_quantize_checkpoint,
+            score_text=score_text,
         )
     if format_shard is not None:
         print(f"Saved format shard {format_shard}; merge every shard to solve.")
@@ -1036,9 +1041,26 @@ def quantize_main(
             print("Layerwise export: forcing --skip_generate, the model is left in export form.")
         args.skip_generate = True
 
+    # Searches that score the base checkpoint's continuations; a finalizing run reuses saved scores.
+    score_stages = []
+    if aq_config is not None and not _auto_quantize_finalizes(recipe, args):
+        score_stages = _conditional_top_k_stages(recipe)
+
+    def continuation_limits() -> dict[str, bool]:
+        """Model limits of the continuations that --kld_eval and those searches score."""
+        spec = get_ptq_spec(model_type)
+        return {
+            "multimodal models": is_multimodal_model(full_model) or bool(spec.vlm_wrapper),
+            "models that cannot generate": spec.generation_unsupported is not None
+            or not full_model.can_generate(),
+            # Scoring feeds prompt and continuation as one decoder-only sequence.
+            "encoder-decoder models": getattr(full_model.config, "is_encoder_decoder", False),
+            "a tokenizer without a pad or EOS token": tokenizer is None
+            or (tokenizer.pad_token_id is None and tokenizer.eos_token_id is None),
+        }
+
     if args.kld_eval:
         # Refuse before calibrating, so a run that cannot be scored costs nothing.
-        spec = get_ptq_spec(model_type)
         # is_layerwise reads only --recipe; a --qformat preset can calibrate layerwise too.
         preset_layerwise = recipe is None and any(
             block.get("enable", False)
@@ -1047,13 +1069,7 @@ def quantize_main(
         )
         refusals = {
             "layerwise calibration": is_layerwise or args.layerwise_export or preset_layerwise,
-            "multimodal models": is_multimodal_model(full_model) or spec.vlm_wrapper,
-            "models that cannot generate": spec.generation_unsupported
-            or not full_model.can_generate(),
-            # Scoring feeds prompt and continuation as one decoder-only sequence.
-            "encoder-decoder models": getattr(full_model.config, "is_encoder_decoder", False),
-            "a tokenizer without a pad or EOS token": tokenizer is None
-            or (tokenizer.pad_token_id is None and tokenizer.eos_token_id is None),
+            **continuation_limits(),
             # These runs save AutoQuantize scores and leave no quantized model to score.
             "an AutoQuantize format shard": getattr(args, "auto_quantize_format_shard", None),
             "an AutoQuantize search that defers calibration": aq_config is not None
@@ -1063,6 +1079,24 @@ def quantize_main(
         for what, refused in refusals.items():
             if refused:
                 raise ValueError(f"--kld_eval does not support {what}.")
+    if score_stages:
+        unsupported = {
+            # As distributed_run decides: Slurm sets RANK=0 and WORLD_SIZE=1 for one process too.
+            "several processes": int(os.environ.get("WORLD_SIZE", "1")) > 1 or args.use_fsdp2,
+            "AutoQuantize format shards": getattr(args, "auto_quantize_format_shard", None)
+            is not None,
+            "--low_memory_mode": args.low_memory_mode,
+            "--offload_folder": args.offload_folder is not None,
+        }
+        if not any(unsupported.values()):
+            unsupported = continuation_limits()
+        unsupported_setup = next((what for what, found in unsupported.items() if found), None)
+        if unsupported_setup is not None:
+            warnings.warn(
+                "AutoQuantize scores on the leading calibration batches instead of the base "
+                f"checkpoint's continuations, which do not support {unsupported_setup} yet."
+            )
+            score_stages = []
 
     if args.batch_size == 0:
         # For VL models with image-text calibration, skip automatic batch size detection
@@ -1146,27 +1180,42 @@ def quantize_main(
     )
 
     kld_reference = None
-    if args.kld_eval:
-        assert tokenizer is not None  # refused above; narrows the type
+    score_text = None
+    if args.kld_eval or score_stages:
+        assert tokenizer is not None  # refused or fallen back above; narrows the type
+        pad_token_id = (
+            tokenizer.eos_token_id if tokenizer.pad_token_id is None else tokenizer.pad_token_id
+        )
+        # One generation serves both: each takes the prompts it needs from the start.
+        num_prompts = max(
+            [stage.score_size for stage in score_stages]
+            + ([args.kld_num_examples] if args.kld_eval else [])
+        )
         prompts = kld_eval.load_prompts(
             tokenizer,
             args.kld_dataset,
-            args.kld_num_examples,
+            num_prompts,
             args.kld_max_new_tokens,
             kld_eval.max_context(full_model.config),
         )
-        kld_reference = kld_eval.collect_reference(
+        continuations = kld_eval.generate_continuations(
             full_model,
             prompts,
-            pad_token_id=tokenizer.eos_token_id
-            if tokenizer.pad_token_id is None
-            else tokenizer.pad_token_id,
+            pad_token_id=pad_token_id,
             max_new_tokens=args.kld_max_new_tokens,
             generation_batch_size=args.kld_generation_batch_size,
-            top_k=args.kld_top_k,
-            score_tokens=args.kld_score_tokens,
             seed=args.kld_seed,
         )
+        if args.kld_eval:
+            kld_reference = kld_eval.collect_reference(
+                full_model,
+                prompts[: args.kld_num_examples],
+                continuations[: args.kld_num_examples],
+                top_k=args.kld_top_k,
+                score_tokens=args.kld_score_tokens,
+            )
+        if score_stages:
+            score_text = ScoreText(prompts, continuations, pad_token_id, args.kld_score_tokens)
 
     if aq_config is not None:
         assert isinstance(recipe, ModelOptAutoQuantizeRecipe)
@@ -1179,6 +1228,7 @@ def quantize_main(
             calibration_only,
             calib_dataloader,
             vlm_wrapper,
+            score_text,
         ):
             return
 
@@ -1664,12 +1714,24 @@ def parse_args() -> argparse.Namespace:
 
 def _check_kld_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     options = [name for name in vars(args) if name.startswith("kld_") and name != "kld_eval"]
+    changed = [name for name in options if getattr(args, name) != parser.get_default(name)]
+    # An AutoQuantize search scoring with the conditional top-k KL scores the same continuations;
+    # its top-k and prompt count come from the recipe.
+    scores_continuations = args.recipe is not None and bool(
+        _conditional_top_k_stages(load_recipe(args.recipe))
+    )
+    eval_only = [f"--{n}" for n in changed if n in ("kld_num_examples", "kld_top_k")]
+    if not args.kld_eval and eval_only and scores_continuations:
+        parser.error(f"{', '.join(eval_only)} only apply with --kld_eval.")
+    if not args.kld_eval and changed and not scores_continuations:
+        parser.error(
+            f"{', '.join(f'--{n}' for n in changed)} only apply with --kld_eval or an "
+            "AutoQuantize recipe that scores with the conditional top-k KL."
+        )
+    if args.kld_eval or scores_continuations:
+        kld_eval.check_options(args, parser)
     if not args.kld_eval:
-        changed = [f"--{n}" for n in options if getattr(args, n) != parser.get_default(n)]
-        if changed:
-            parser.error(f"{', '.join(changed)} only apply with --kld_eval.")
         return
-    kld_eval.check_options(args, parser)
     # The reference stays in this process's memory and is scored by the same process.
     refusals = {
         # As distributed_run decides: Slurm sets RANK=0 and WORLD_SIZE=1 for one process too.

@@ -21,9 +21,10 @@ in nats with both distributions renormalized over the original model's top-k tok
 within each prompt and then across prompts. Probability the quantized model moves outside the
 top-k set does not count. ``kld_eval_vllm.py`` computes it with both models run in vLLM.
 
-For ``hf_ptq.py --kld_eval``, ``collect_reference`` runs on the original model before calibration
-and keeps, in host memory, its greedy continuations and its top-k log-probabilities at the scored
-positions; ``score`` runs on the quantized model before export.
+For ``hf_ptq.py --kld_eval``, ``generate_continuations`` and ``collect_reference`` run on the
+original model before calibration and keep, in host memory, its greedy continuations and its top-k
+log-probabilities at the scored positions; ``score`` runs on the quantized model before export.
+An AutoQuantize search that scores with the conditional top-k KL reuses the continuations.
 """
 
 import inspect
@@ -95,7 +96,7 @@ def load_prompts(tokenizer, dataset, num_examples, max_new_tokens, context_limit
 
     rows = load_dataset(dataset, split="test")
     if num_examples > len(rows):
-        raise ValueError(f"--kld_num_examples {num_examples} exceeds the {len(rows)} rows.")
+        raise ValueError(f"{num_examples} prompts asked for; {dataset} has {len(rows)}.")
     prompts = []
     for index, row in enumerate(rows.select(range(num_examples))):
         prompt = tokenizer.apply_chat_template(
@@ -137,18 +138,10 @@ def check_finite(kl):
 # no_grad, not inference_mode: buffers a forward caches (e.g. rotary tables) must stay usable by
 # calibration methods that backpropagate.
 @torch.no_grad()
-def collect_reference(
-    model,
-    prompts,
-    *,
-    pad_token_id,
-    max_new_tokens,
-    generation_batch_size,
-    top_k,
-    score_tokens,
-    seed,
+def generate_continuations(
+    model, prompts, *, pad_token_id, max_new_tokens, generation_batch_size, seed
 ):
-    """Generate the original model's continuations and keep its top-k log-probabilities."""
+    """The original model's greedy continuation of each prompt, up to and including its EOS."""
     model.eval()
     eos = model.generation_config.eos_token_id
     eos_ids = set(eos if isinstance(eos, list) else [] if eos is None else [eos])
@@ -163,29 +156,38 @@ def collect_reference(
         eos_token_id=eos,
         pad_token_id=pad_token_id,
     )
-    reference = []
+    continuations = []
     devices = list(range(torch.cuda.device_count()))
     # Fork the RNG so the seed does not change what calibration draws next.
     with torch.random.fork_rng(devices=devices):
         torch.manual_seed(seed)
         for start in range(0, len(prompts), generation_batch_size):
             batch = prompts[start : start + generation_batch_size]
-            for prompt, tokens in zip(batch, _generate(model, batch, generation, pad_token_id)):
+            for tokens in _generate(model, batch, generation, pad_token_id):
                 end = next((i + 1 for i, t in enumerate(tokens) if t in eos_ids), len(tokens))
-                continuation = tokens[:end]
-                positions = spaced_positions(len(continuation), score_tokens)
-                logits = _logits(model, prompt, continuation, positions)
-                values, ids = logits.topk(min(top_k, logits.shape[-1]), dim=-1)
-                reference.append(
-                    _Sample(
-                        prompt,
-                        continuation,
-                        positions,
-                        ids.to("cpu", torch.int32),
-                        F.log_softmax(values.float(), dim=-1).cpu(),
-                    )
-                )
-                del logits, values, ids
+                continuations.append(tokens[:end])
+    return continuations
+
+
+@torch.no_grad()
+def collect_reference(model, prompts, continuations, *, top_k, score_tokens):
+    """Keep the original model's top-k log-probabilities at the scored positions."""
+    model.eval()
+    reference = []
+    for prompt, continuation in zip(prompts, continuations, strict=True):
+        positions = spaced_positions(len(continuation), score_tokens)
+        logits = _logits(model, prompt, continuation, positions)
+        values, ids = logits.topk(min(top_k, logits.shape[-1]), dim=-1)
+        reference.append(
+            _Sample(
+                prompt,
+                continuation,
+                positions,
+                ids.to("cpu", torch.int32),
+                F.log_softmax(values.float(), dim=-1).cpu(),
+            )
+        )
+        del logits, values, ids
     return reference
 
 

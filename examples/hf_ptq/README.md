@@ -521,6 +521,18 @@ leaving the original recipe unchanged.
 For models without backprop support (e.g. Llama-4), use the `kl_div` scoring method — see the shipped
 `general/auto_quantize/nvfp4_fp8_kl_div_at_5p4bits` recipe.
 
+`kl_div`, `aumann_shapley` and KV-cache searches score with the conditional top-k KL that
+[`--kld_eval`](#conditional-top-k-kl-before-export) reports. Before calibration, the original
+model writes greedy continuations of the first `score_size` prompts of `--kld_dataset` (with the
+`--kld_dataset`, `--kld_max_new_tokens`, `--kld_generation_batch_size`, `--kld_score_tokens` and
+`--kld_seed` options), and the search scores each candidate on them. With `--kld_eval` as well, the
+continuations are generated once for both. Generation makes the search slower, even when it resumes
+saved scores. Set `method_options: {kl_measure: full_vocab_sum}` to score the full-vocabulary KL
+on the calibration batches as before; score checkpoints written before this change resume only
+with that option. Multimodal, encoder-decoder, `--low_memory_mode` and `--offload_folder` runs
+score on the leading calibration batches instead, and `torchrun` or FSDP2 runs and format shards
+score the full-vocabulary KL; each warns.
+
 Weight AutoQuantize recipes still apply KV cache as a uniform post-step and fall back to
 `--kv_cache_qformat` (default `fp8_cast`) unless they set an explicit `kv_cache` field.
 
