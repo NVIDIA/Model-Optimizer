@@ -125,6 +125,7 @@ Changelog
 - Fix quantizing Megatron-Core MoE models with grouped GEMM experts on Transformer Engine 2.21 and later, which failed or left the expert weights unquantized.
 - ``export_mcore_gpt_to_hf(..., export_extra_modules=True)`` now refuses an EAGLE-1 draft (``use_aux_hidden_state=False``, as in the default EAGLE config) with a clear error instead of failing with an ``AttributeError``; it exports EAGLE-3 drafts, now with their ``d2t`` mapping when the draft vocabulary is smaller than the target's.
 - Fix restoring a Megatron checkpoint of grouped MoE experts with block-scaled weight quantizers (e.g. FP8 2D blocks) at another expert tensor-parallel size before its weights load (as Megatron-Bridge does), which could fail with ``detected nan values in amax``.
+- Fix Minitron pruning and NAS of Mamba and hybrid models such as Nemotron-H failing with Megatron-Core 0.21, and GatedDeltaNet state quantization refusing fla-core 0.6.
 - Fix a gated (SwiGLU) ``linear_fc1``'s 2D-block weight quantizer state (e.g. ``FP8_2D_BLOCKWISE_WEIGHT_ONLY_CFG``) loading on the wrong rows, with no error, when a Megatron checkpoint of dense layers, shared experts or grouped experts is restored at another (expert) tensor-parallel size. Restore such checkpoints with ``restore_sharded_modelopt_state``: Megatron-Bridge's and Megatron-LM's own loads of them into an already quantized model at another size raise for grouped experts, and for dense layers already restored at another size.
 
 *Misc*
