@@ -594,6 +594,19 @@ def megatron_replace_quant_module_hook(model: torch.nn.Module):
 CUSTOM_MODEL_PLUGINS.add(megatron_replace_quant_module_hook)
 
 
+def _checkpoint_tp_group(linear):
+    """The TP group Megatron shards ``linear``'s weight with in checkpoints.
+
+    TE-backed linears keep it as ``_tp_group``: TE's own ``tp_group`` can be unset for experts whose
+    communication the token dispatcher handles.
+    """
+    group = getattr(linear, "_tp_group", None)
+    if group is None:
+        group = getattr(linear, "tp_group", None)
+    # Megatron's helper falls back to its default groups only when given neither group.
+    return get_tensor_model_parallel_group_if_none(group)
+
+
 class _MegatronParallelLinear(_ParallelLinear):
     _functionals_to_replace = [
         (megatron_parallel, "linear_with_grad_accumulation_and_async_allreduce"),
@@ -828,7 +841,7 @@ class _MegatronParallelLinear(_ParallelLinear):
                 sharded_axis_dict,
                 sharded_offsets,
                 # Sharded like the weight: an expert linear's TP group is the expert TP group.
-                tp_group=getattr(self, "tp_group", None),
+                tp_group=_checkpoint_tp_group(self),
                 dp_cp_group=metadata["dp_cp_group"],
             )
         )

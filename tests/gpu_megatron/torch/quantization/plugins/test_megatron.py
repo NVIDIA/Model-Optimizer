@@ -90,6 +90,7 @@ from modelopt.torch.quantization.ggml.common import PINNED_IMPORTANCE_PREFIX, PI
 from modelopt.torch.quantization.nn import QuantModuleRegistry, SequentialQuantizer, TensorQuantizer
 from modelopt.torch.quantization.nn.modules.quant_linear import RealQuantLinear
 from modelopt.torch.quantization.plugins.megatron import (
+    _checkpoint_tp_group,
     _has_swiglu_rows,
     _initialize_grouped_weight_quantizer_state,
     _MegatronParallelLinear,
@@ -2819,7 +2820,7 @@ def _whole_pinned_effective_weights(model, gated):
     whole = {}
     for name, weight in _pinned_effective_weights(model).items():
         # An expert's TP group is the expert TP group.
-        group = model.get_submodule(name).tp_group
+        group = _checkpoint_tp_group(model.get_submodule(name))
         shards = [torch.empty_like(weight) for _ in range(group.size())]
         torch.distributed.all_gather(shards, weight, group=group)
         if gated and name.endswith("linear_fc1"):
@@ -2831,7 +2832,16 @@ def _whole_pinned_effective_weights(model, gated):
 
 
 def _test_ggml_payload_tp_reshard(
-    tmp_path, preparation, activation_func, moe, sequential, loader, rank, size, save_tp=None
+    tmp_path,
+    preparation,
+    activation_func,
+    moe,
+    sequential,
+    loader,
+    rank,
+    size,
+    save_tp=None,
+    transformer_impl="local",
 ):
     # MoE: (TP, expert TP) sizes to save at; the experts' default to the dense ones.
     save_tp, save_etp = save_tp or (size, size)
@@ -2846,6 +2856,7 @@ def _test_ggml_payload_tp_reshard(
             etp_size=etp_size if moe else None,
             moe_shared_expert_intermediate_size=512 if moe else None,
             route_all_experts=True,
+            transformer_impl=transformer_impl,
         )
 
     initialize_for_megatron(
@@ -2892,6 +2903,9 @@ def _test_ggml_payload_tp_reshard(
         # Sequential experts at an expert TP size other than the dense one.
         ("ptq", "swiglu", True, False, "sharded", (2, 1)),
         ("ptq", "squared_relu", True, False, "sharded", (1, 2)),
+        # TE sequential experts, as --no_moe_grouped_gemm builds them: at expert TP > 1, TE's own
+        # tp_group is unset (Megatron communicates for them).
+        ("ptq", "swiglu", True, False, "sharded", (1, 2, "transformer_engine")),
         ("ptq", "swiglu", False, True, "sharded", None),
         # Pinned row-parallel linear_fc2 and gated linear_fc1, through Megatron-Bridge's loader.
         ("ptq", "swiglu", False, False, "mbridge", None),
@@ -2912,7 +2926,8 @@ def test_ggml_payload_tp_reshard(
             moe,
             sequential,
             loader,
-            save_tp=save_tp,
+            save_tp=save_tp and save_tp[:2],
+            transformer_impl=save_tp[2] if save_tp and len(save_tp) > 2 else "local",
         )
     )
 
