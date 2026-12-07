@@ -153,6 +153,9 @@ def _block_amax_misfits(quantizer: torch.nn.Module, weight: torch.Tensor) -> boo
         amax, block_sizes = getattr(leaf, "_amax", None), leaf.block_sizes
         if amax is None or not block_sizes or block_sizes.get("type") == "dynamic":
             continue
+        if leaf._constant_amax is not None:
+            # A configured constant amax is one value for every block.
+            continue
         blocks = 1
         for ax, size in enumerate(weight.shape):
             block = block_sizes.get(ax) or block_sizes.get(ax - weight.dim())
