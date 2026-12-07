@@ -20,8 +20,9 @@ draft block, so most of the dense ``[B, 1, Q, KV]`` mask is empty. SDPA computes
 on its memory-efficient fallback (the fused kernels reject arbitrary masks and cap
 ``head_dim`` at 256); FlexAttention takes the mask as a predicate and skips empty tiles.
 
-K/V are repeated to the query head count rather than using ``enable_gqa=True``, whose
-backward is ~10x slower.
+The ``triton`` backend repeats K/V to the query head count rather than using
+``enable_gqa=True``, whose backward is slower; the ``flash`` backend (FlashAttention-4) reads
+the grouped heads directly.
 """
 
 import torch
@@ -46,14 +47,18 @@ _MAX_DEFAULT_TILE_HEAD_DIM = 256
 
 _PINNED_TILE_MASK_BLOCK_SIZE = 64
 _DEFAULT_TILE_MASK_BLOCK_SIZE = 128
+# FlashAttention-4 needs the Q block to be a multiple of its two 128-row Q tiles on Blackwell.
+_FLASH_MASK_BLOCK_SIZE = (256, 128)
 
 
-def _tiles(head_dim):
+def _tiles(head_dim, backend="triton"):
     """``(BlockMask block size, kernel_options)`` for attention at ``head_dim``.
 
     The block size must be divisible by the kernel's BLOCK_M/BLOCK_N: the pinned 32x32 tiles
     allow the finer 64, while the autotuner may pick default tiles up to 128.
     """
+    if backend == "flash":
+        return _FLASH_MASK_BLOCK_SIZE, {"BACKEND": "FLASH"}
     if head_dim > _MAX_DEFAULT_TILE_HEAD_DIM:
         return _PINNED_TILE_MASK_BLOCK_SIZE, _LARGE_HEAD_DIM_KERNEL_OPTIONS
     return _DEFAULT_TILE_MASK_BLOCK_SIZE, None
@@ -78,7 +83,7 @@ def is_block_mask(mask) -> bool:
     return isinstance(mask, BlockMask)
 
 
-def build_draft_block_mask(mask_mod, bsz, q_len, kv_len, device, head_dims):
+def build_draft_block_mask(mask_mod, bsz, q_len, kv_len, device, head_dims, backend="triton"):
     """Block-sparse ``BlockMask`` of the draft attention's ``mask_mod``.
 
     One mask serves every layer, so it takes the largest block size among the layers'
@@ -92,25 +97,29 @@ def build_draft_block_mask(mask_mod, bsz, q_len, kv_len, device, head_dims):
         q_len,
         kv_len,
         device=device,
-        BLOCK_SIZE=max(_tiles(head_dim)[0] for head_dim in head_dims),
+        BLOCK_SIZE=max(_tiles(head_dim, backend)[0] for head_dim in head_dims),
     )
 
 
-def flex_attention_forward(query, key, value, block_mask, scaling):
+def flex_attention_forward(query, key, value, block_mask, scaling, backend="triton"):
     """FlexAttention with the draft's BlockMask. Returns ``[B, q_len, n_heads, head_dim]``.
 
     The layout matches what HF's ``sdpa_attention_forward`` returns so the caller's
     ``reshape(bsz, q_len, -1)`` is unchanged.
     """
     compiled_flex_attention, _ = _flex_ops()
-    n_rep = query.shape[1] // key.shape[1]
-    _, kernel_options = _tiles(query.shape[-1])
+    _, kernel_options = _tiles(query.shape[-1], backend)
+    enable_gqa = backend == "flash"
+    if not enable_gqa:
+        n_rep = query.shape[1] // key.shape[1]
+        key, value = repeat_kv(key, n_rep), repeat_kv(value, n_rep)
     attn_output = compiled_flex_attention(
         query,
-        repeat_kv(key, n_rep),
-        repeat_kv(value, n_rep),
+        key,
+        value,
         block_mask=block_mask,
         scale=scaling,
+        enable_gqa=enable_gqa,
         kernel_options=kernel_options,
     )
     return attn_output.transpose(1, 2).contiguous()

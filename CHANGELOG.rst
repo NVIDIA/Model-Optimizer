@@ -44,6 +44,7 @@ Changelog
 *Speculative Decoding*
 
 - Offline training of the plain DFlash draft now supports context parallelism (``training.cp_size > 1``); other DFlash-family setups with ``cp_size > 1`` now raise an error.
+- DFlash-family drafts trained with ``dflash_use_flex_attention`` can compute their attention with FlashAttention-4 by setting ``dflash_flex_attention_backend: flash``, which is faster on Blackwell GPUs and needs the ``flash-attn-4`` package.
 
 *Megatron Framework (M-LM / M-Bridge)*
 
