@@ -284,7 +284,12 @@ def _has_swiglu_rows(tensor: torch.Tensor, rows: int, row_block: int = 1) -> boo
     if tensor.dtype == torch.uint8 and tensor.dim() == 1:
         return False
     if row_block > 1:
-        return tensor.dim() > 1 and rows % row_block == 0 and tensor.shape[0] == rows // row_block
+        # Only whole blocks of gate rows, then of up rows: a block across both has no such place.
+        return (
+            tensor.dim() > 1
+            and rows % (2 * row_block) == 0
+            and tensor.shape[0] == rows // row_block
+        )
     return tensor.dim() > 0 and tensor.shape[0] >= rows and tensor.shape[0] % rows == 0
 
 

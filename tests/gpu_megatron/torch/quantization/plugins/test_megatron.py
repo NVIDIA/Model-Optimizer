@@ -2609,6 +2609,34 @@ def test_swiglu_rejected_checkpoints(dist_workers_size_2, tmp_path):
     dist_workers_size_2.run(partial(_test_swiglu_rejected_checkpoints, tmp_path))
 
 
+def _test_swiglu_block_across_gate_and_up(tmp_path, rank, size):
+    initialize_for_megatron(tensor_model_parallel_size=size, seed=SEED)
+    # 128 linear_fc1 rows per TP=2 rank: one 128-row block holds both gate and up rows.
+    create_model = partial(
+        _gpt_model_provider, size, 512, activation_func="swiglu", ffn_hidden_size=128
+    )
+    source = create_model()
+    mtq.quantize(source, copy.deepcopy(FP8_2D), get_forward(source))
+    expected = {
+        name: buffer.clone()
+        for name, buffer in source.named_buffers()
+        if "linear_fc1.weight_quantizer" in name and name.endswith("_amax")
+    }
+    assert expected
+    _save(tmp_path, source)
+    target = create_model()
+    restore_sharded_modelopt_state([target], tmp_path)
+    target = load_distributed_checkpoint(tmp_path, target)
+    buffers = dict(target.named_buffers())
+    for name, amax in expected.items():
+        assert torch.equal(buffers[name], amax), name
+
+
+def test_swiglu_block_across_gate_and_up(dist_workers_size_2, tmp_path):
+    """2D-block state whose blocks span gate and up rows keeps its plain layout at the same TP size."""
+    dist_workers_size_2.run(partial(_test_swiglu_block_across_gate_and_up, tmp_path))
+
+
 def test_trtllm_nvfp4_scale_has_no_swiglu_rows():
     """TRT-LLM's NVFP4 scale is flat uint8 in CUTLASS's tile order: it keeps its plain key."""
     rows = 128
