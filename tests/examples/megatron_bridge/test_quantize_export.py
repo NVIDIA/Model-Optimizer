@@ -33,6 +33,7 @@ from _test_utils.torch.transformers_models import (
     create_tiny_qwen3_moe_dir,
     create_tiny_qwen3vl_dir,
 )
+from megatron.core import dist_checkpointing
 
 # Per-architecture export *mappings* are covered in-process by
 # tests/gpu_megatron/torch/export/test_unified_export_megatron.py; these cases cover the script
@@ -167,6 +168,10 @@ def test_quantize_and_export(
     run_example_command(quantize_cmd, example_path="megatron_bridge", setup_free_port=True)
     assert (megatron_path / "latest_checkpointed_iteration.txt").exists()
     assert_has_modelopt_state(megatron_path)
+    for state_dir in megatron_path.rglob("modelopt_state"):
+        state = dist_checkpointing.load_common_state_dict(state_dir)
+        quantize_state = next(s for mode, s in state["modelopt_state_dict"] if mode == "quantize")
+        assert quantize_state["config"]["moe_router_weight_after_fc2"] is True
     if fake_hub_checkpoint.active:
         assert (
             fake_hub_checkpoint.saved_tokenizer_model(megatron_path)

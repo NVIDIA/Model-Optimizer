@@ -120,13 +120,19 @@ def test_fc2_calibration_and_qad_restore(tmp_path, enabled, dtype):
     )
     checkpoint = tmp_path / "ptq.pth"
     mto.save(model, checkpoint)
+    saved_state = copy.deepcopy(mto.modelopt_state(model))
+    for _, state in saved_state["modelopt_state_dict"]:
+        if not enabled:
+            # Legacy QAD checkpoints contain weights and scales, but no placement setting.
+            state["config"].pop("moe_router_weight_after_fc2", None)
+    if not enabled:
+        torch.save(
+            {"modelopt_state": saved_state, "model_state_dict": model.state_dict()}, checkpoint
+        )
     # Distributed Megatron restore first loads common state without quantizer metadata.
-    common = copy.deepcopy(mto.modelopt_state(model))
+    common = copy.deepcopy(saved_state)
     for _, state in common["modelopt_state_dict"]:
         state["metadata"].pop("quantizer_state", None)
-        if not enabled:
-            # Checkpoints predating this option must retain native weighting.
-            state["config"].pop("moe_router_weight_after_fc2", None)
     common_restored = mto.restore_from_modelopt_state(nn.Sequential(_Expert(dtype)), common)
     assert common_restored[0]._modelopt_router_weight_after_fc2 == enabled
     restored = mto.restore(nn.Sequential(_Expert(dtype)), checkpoint)
@@ -143,12 +149,13 @@ def test_fc2_calibration_and_qad_restore(tmp_path, enabled, dtype):
     else:
         reference = (reference + restored[0].bias * p[:, None]).to(dtype)
     torch.testing.assert_close(output, reference, rtol=0, atol=0)
+    output.float().sum().backward()
+    assert p.grad is not None and torch.isfinite(p.grad).all()
+    assert restored[0].linear_fc2.weight.grad.abs().sum() > 0
+    assert restored[0].bias.grad.abs().sum() > 0
     if enabled:
-        output.float().sum().backward()
         expected_dp = F.linear(quantized, restored[0].linear_fc2.weight) + restored[0].bias
         torch.testing.assert_close(p.grad, expected_dp.float().sum(-1), rtol=0.02, atol=0.02)
-        assert restored[0].linear_fc2.weight.grad.abs().sum() > 0
-        assert restored[0].bias.grad.abs().sum() > 0
         # Zero-probability rows contribute neither output nor weight/bias gradients.
         torch.testing.assert_close(output[-1], torch.zeros_like(output[-1]))
 

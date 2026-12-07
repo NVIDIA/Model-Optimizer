@@ -1664,8 +1664,8 @@ class QuantizeConfig(ModeloptBaseConfig):
         default=False,
         title="Apply Megatron expert router probabilities after FC2",
         description=(
-            "Calibrate and fake-quantize unweighted FC2 activations to match serving paths "
-            "that apply router probabilities after FC2. Saved for QAD checkpoint restore. "
+            "Checkpoint placement state, set automatically by Megatron-Bridge PTQ. "
+            "QAD restores the saved value; legacy checkpoints without this field use False. "
             "Supports Megatron SequentialMLP and TEGroupedMLP without the operation fuser."
         ),
     )

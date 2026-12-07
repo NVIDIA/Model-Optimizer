@@ -143,27 +143,21 @@ torchrun --nproc_per_node 2 export_quantized_megatron_to_hf.py \
 
 To see the full usage for advanced configurations, run `torchrun --nproc_per_node 1 quantize.py --help` (or `export_quantized_megatron_to_hf.py --help`).
 
-### Match MoE FC2 calibration to vLLM
+### MoE FC2 calibration
 
-Pass `--moe_router_weight_after_fc2` to `quantize.py` (default: off), or set:
-
-```yaml
-quantize:
-  moe_router_weight_after_fc2: true
-```
-
-FC2 calibrates and quantizes `a` instead of `p*a`, then router probability `p`
-weights its output, including bias. Keep ModelOpt state so QAD restores the
-student's setting. Exact vLLM rounding may differ.
+New Bridge PTQ runs automatically calibrate and quantize unweighted expert FC2
+activations `a`, then apply router probability `p` to the FC2 output, including
+bias. Keep ModelOpt state: QAD restores the saved placement, and legacy
+checkpoints without placement metadata retain pre-FC2 weighting. This matches
+the placement in common serving paths, including vLLM; exact rounding may differ.
 
 Supports SequentialMLP and TEGroupedMLP without the TE operation fuser.
 Incompatible with `moe_apply_probs_on_input` and zero-copy expert buffers.
 Unavailable in AutoQuantize.
 
-Changing placement requires fresh PTQ on an unquantized model and a fresh layerwise
-directory; export cannot fix old scales. For code rollback, use an older checkpoint
-and discard newer layerwise directories. New quantization checkpoints require
-option-aware code, even with the option off.
+To change a legacy checkpoint's placement, run fresh PTQ on an unquantized model
+with a fresh layerwise directory; export cannot fix old scales. For code rollback,
+retain an older checkpoint and its layerwise directory.
 
 ### Vision-Language Models (VLMs)
 
