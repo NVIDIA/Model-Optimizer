@@ -65,30 +65,33 @@ def _canonical_attr_default(raw: onnx.AttributeProto | bytes | None) -> object:
 
 
 def _schema_signature(schema, *, is_ort: bool) -> tuple:
+    """Build a comparable signature for an ONNX or ONNX Runtime operator schema."""
     type_attr = "typeStr" if is_ort else "type_str"
-    is_native = True if is_ort else bool(schema.file and schema.file != "unknown")
-    return (
-        is_native,
-        schema.since_version,
-        tuple(
-            (p.name, getattr(p, type_attr), getattr(p.option, "name", None)) for p in schema.inputs
-        ),
-        tuple(
-            (p.name, getattr(p, type_attr), getattr(p.option, "name", None)) for p in schema.outputs
-        ),
-        tuple(
-            sorted(
-                (
-                    k,
-                    getattr(v.type, "name", None),
-                    bool(v.required),
-                    _canonical_attr_default(
-                        getattr(v, "_default_value", b"") if is_ort else v.default_value
-                    ),
-                )
-                for k, v in schema.attributes.items()
+
+    def _params(formal_params) -> tuple:
+        return tuple(
+            (p.name, getattr(p, type_attr), getattr(p.option, "name", None)) for p in formal_params
+        )
+
+    attrs = tuple(
+        sorted(
+            (
+                name,
+                getattr(attr.type, "name", None),
+                bool(attr.required),
+                _canonical_attr_default(
+                    getattr(attr, "_default_value", b"") if is_ort else attr.default_value
+                ),
             )
-        ),
+            for name, attr in schema.attributes.items()
+        )
+    )
+    return (
+        is_ort or bool(schema.file and schema.file != "unknown"),
+        schema.since_version,
+        _params(schema.inputs),
+        _params(schema.outputs),
+        attrs,
     )
 
 
@@ -466,6 +469,12 @@ def _load_onnx_model(
     intermediate_generated_files: list[str] | None = None,
     allow_cpu_fallback: bool = True,
 ) -> tuple[onnx.ModelProto, bool, list[str], str, bool, bool]:
+    """Internal implementation of ``load_onnx_model()`` that also reports TensorRT unavailability.
+
+    Accepts ``allow_cpu_fallback`` and returns an additional sixth boolean (``trt_unavailable``)
+    so ``quantize()`` can narrow calibration EPs and revalidate standard ONNX ops without changing
+    the public 5-tuple return signature of ``load_onnx_model()``.
+    """
     custom_ops = []
     has_custom_op = False
     trt_unavailable = False
