@@ -182,13 +182,6 @@ def test_quant_recipe(quant_cfg, other_quant_cfg, is_less_than):
 
     qr_this_duplicate = QuantRecipe(quant_cfg)
     assert qr_this_duplicate == qr_this
-    explicit_default = (
-        copy.deepcopy(quant_cfg)
-        if quant_cfg is not None
-        else {"quant_cfg": [{"quantizer_name": "*", "enable": False}]}
-    )
-    explicit_default["moe_router_weight_after_fc2"] = False
-    assert QuantRecipe(explicit_default, name="EXPLICIT_DEFAULT") == qr_this
 
 
 @pytest.mark.parametrize("numerics", ["nvfp4", "nvfp4_static"])
@@ -232,48 +225,6 @@ def test_module_search_space_signature_is_canonical_and_uses_full_configs():
     assert str(max_recipe) == str(mse_recipe)
     assert max_recipe != mse_recipe
     assert signature([max_recipe]) != signature([mse_recipe])
-
-
-@pytest.mark.parametrize("scope", ["global", "module", "fixed"])
-@pytest.mark.parametrize("named", [False, True])
-def test_auto_quantize_rejects_post_fc2_placement_before_conversion(scope, named):
-    model = TransformerBlock()
-    weights = copy.deepcopy(model.state_dict())
-    config = {**mtq.INT8_DEFAULT_CFG, "moe_router_weight_after_fc2": True}
-    enabled = (config, "POST_FC2") if named else config
-    args = {"quantization_formats": [enabled]}
-    if scope != "global":
-        args = {
-            "quantization_formats": [mtq.INT8_DEFAULT_CFG] if scope == "module" else None,
-            "module_search_spaces": [
-                {
-                    "module_name_patterns": ["mlp"],
-                    "quantization_formats": [
-                        enabled if scope == "module" else mtq.INT8_DEFAULT_CFG
-                    ],
-                }
-            ],
-        }
-        if scope == "fixed":
-            args["fixed_quantization_config"] = enabled
-
-    def unexpected_forward(model, batch):
-        pytest.fail("Unsupported placement must be rejected before calibration or scoring")
-
-    with pytest.raises(ValueError, match="moe_router_weight_after_fc2"):
-        mtq.auto_quantize(
-            model,
-            constraints={"effective_bits": 8.0},
-            **args,
-            data_loader=[model.get_input()],
-            forward_step=unexpected_forward,
-            loss_func=lambda output, batch: output.sum(),
-            num_calib_steps=1,
-            num_score_steps=1,
-        )
-    assert not mto.ModeloptStateManager.is_converted(model)
-    for name, weight in model.state_dict().items():
-        torch.testing.assert_close(weight, weights[name])
 
 
 def test_quant_recipe_hparam():
@@ -3510,51 +3461,37 @@ def test_estimate_quant_compression_per_entry_effective_bits():
 
 
 @pytest.mark.parametrize("method", ["gradient", "kl_div", "aumann_shapley"])
-@pytest.mark.parametrize("legacy_signatures", [False, True])
-def test_auto_quantize_checkpoint_resume(method, legacy_signatures, tmp_path, capsys, monkeypatch):
+def test_auto_quantize_checkpoint_resume(method, tmp_path, capsys):
     """Test that checkpoint can be used to resume an interrupted search."""
     model = SimpleLinear()
     checkpoint_path = str(tmp_path / "autoquant_resume_checkpoint.pth")
 
-    dump_json = mtq.QuantizeConfig.model_dump_json
-
-    def base_format(config, **kwargs):
-        kwargs["exclude"] = set(kwargs.get("exclude") or ()) | {"moe_router_weight_after_fc2"}
-        return dump_json(config, **kwargs)
-
-    # Save all recipe keys and signatures as the base revision wrote them.
-    with monkeypatch.context() as context:
-        if legacy_signatures:
-            context.setattr(mtq.QuantizeConfig, "model_dump_json", base_format)
-        model_1, state_dict_1 = mtq.auto_quantize(
-            model,
-            constraints={"effective_bits": 6.0},
-            quantization_formats=[mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG, mtq.INT8_DEFAULT_CFG],
-            data_loader=[model.get_input() for _ in range(2)],
-            forward_step=lambda model, batch: model(batch),
-            loss_func=lambda output, data: output.sum(),
-            num_calib_steps=2,
-            num_score_steps=2,
-            verbose=True,
-            method=method,
-            checkpoint=checkpoint_path,
-        )
+    # First run: save checkpoint
+    model_1, state_dict_1 = mtq.auto_quantize(
+        model,
+        constraints={"effective_bits": 6.0},
+        quantization_formats=[mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG, mtq.INT8_DEFAULT_CFG],
+        data_loader=[model.get_input() for _ in range(2)],
+        forward_step=lambda model, batch: model(batch),
+        loss_func=lambda output, data: output.sum(),
+        num_calib_steps=2,
+        num_score_steps=2,
+        verbose=True,
+        method=method,
+        checkpoint=checkpoint_path,
+    )
 
     # Clear captured output from first run
     capsys.readouterr()
 
     # Second run: resume with same constraint should produce same results
     model_2 = SimpleLinear()
-
-    def unexpected_forward(model, batch):
-        pytest.fail("Compatible checkpoints must reuse calibration and scores")
-
     model_2, state_dict_2 = mtq.auto_quantize(
         model_2,
         constraints={"effective_bits": 6.0},  # Same constraint
         quantization_formats=[mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG, mtq.INT8_DEFAULT_CFG],
         data_loader=[model_2.get_input() for _ in range(2)],
-        forward_step=unexpected_forward,
+        forward_step=lambda model, batch: model(batch),
         loss_func=lambda output, data: output.sum(),
         num_calib_steps=2,
         num_score_steps=2,

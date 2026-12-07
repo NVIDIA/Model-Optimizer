@@ -87,6 +87,7 @@ from .utils.core_utils import (
     _storage_byte_span,
     _storage_overlap,
 )
+from .utils.moe_router import _router_weighting, _set_router_weighting
 
 
 def _is_hf_quant_fused_experts_module(module: nn.Module) -> bool:
@@ -656,11 +657,6 @@ class QuantRecipe(CustomHPType):
             assert name is not None, "name must be provided for custom quantization formats"
 
         self.config = mtq_config.QuantizeConfig(**quant_cfg)  # type: ignore [arg-type]
-        if self.config.moe_router_weight_after_fc2:
-            raise ValueError(
-                "moe_router_weight_after_fc2=True is not supported by auto_quantize. "
-                "Use quantize() on a fresh model instead."
-            )
 
         # Disable KV Cache quantization
         # Currently KV Cache quantization is enabled for some quantization formats and disabled for others
@@ -679,8 +675,7 @@ class QuantRecipe(CustomHPType):
         """Return the canonical identity used for ordering and checkpoint validation."""
         if hasattr(self, "_config_signature"):
             return self._config_signature
-        # The disabled option must not change identities saved before it existed.
-        return self.config.model_dump_json(exclude={"moe_router_weight_after_fc2"})
+        return self.config.model_dump_json()
 
     @property
     def is_no_quant(self) -> bool:
@@ -1348,6 +1343,7 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
     candidate_stats: dict[str, dict[str, Any]]
     best: dict[str, Any]
     quantizer_states: dict
+    moe_router_weight_after_fc2: bool | None
     method_name: str | None = None
     method_config_keys: frozenset[str] = frozenset()
     # Hands back the unconverted model for a failure before calibration; ``auto_quantize`` sets it
@@ -1413,6 +1409,7 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             "disabled_layers": None,
             "candidate_stats": defaultdict(dict),
             "quantizer_states": {},
+            "moe_router_weight_after_fc2": None,
             "format_shard": None,
             "num_calib_steps": None,
             "num_score_steps": None,
@@ -2193,6 +2190,10 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         from .utils import get_quantizer_state_dict, set_quantizer_state_dict
 
         super().before_search()
+        if self.quantizer_states or self.candidate_stats:
+            # Legacy search ranges and scores were collected with pre-FC2 weighting.
+            _set_router_weighting(self.model, bool(self.moe_router_weight_after_fc2))
+        self.moe_router_weight_after_fc2 = _router_weighting(self.model)
         self.constraints = normalize_auto_quantize_constraints(self.model, self.constraints)
         self.config["cost_model"] = self.constraints["cost_model"]
         self.config["cost"] = self.constraints.get("cost", {})
@@ -2706,6 +2707,7 @@ def _monotone_scores(raw_scores):
 
 
 _SHARD_INVARIANT_STATE = (
+    "moe_router_weight_after_fc2",
     "method",
     "scoring_config",
     "cost_model",
@@ -2777,7 +2779,10 @@ def merge_auto_quantize_shards(shard_states: Sequence[dict]) -> dict:
     }
     for state in shards[1:]:
         for key in _SHARD_INVARIANT_STATE:
-            if state.get(key) != merged.get(key):
+            actual, expected = state.get(key), merged.get(key)
+            if key == "moe_router_weight_after_fc2":
+                actual, expected = bool(actual), bool(expected)
+            if actual != expected:
                 raise ValueError(f"Format shards were run with different search setups ({key}).")
         if state["candidate_stats"].keys() != merged["candidate_stats"].keys():
             raise ValueError("Format shards were run with different quantization groups.")

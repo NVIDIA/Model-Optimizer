@@ -25,6 +25,7 @@ from modelopt.torch.opt.mode import (
     ConvertReturnType,
     ModeConfigList,
     ModeDescriptor,
+    ModeState,
     RestoreEntrypoint,
     UpdateEntrypoint,
     _ModeRegistryCls,
@@ -97,6 +98,12 @@ class QuantizeModeDescriptor(ModeDescriptor):
     def config_class(self) -> type[ModeloptBaseConfig]:
         """Specifies the config class for the mode."""
         return QuantizeConfig
+
+    def migrate_state(self, state: ModeState) -> None:
+        """Preserve placement from checkpoints written with the former config field."""
+        key = "moe_router_weight_after_fc2"
+        if key in state["config"]:
+            state["metadata"].setdefault(key, state["config"].pop(key))
 
     @property
     def next_prohibited_modes(self) -> set[str] | None:

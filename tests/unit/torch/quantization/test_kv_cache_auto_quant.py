@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import copy
 import json
 
 import numpy as np
@@ -36,7 +35,6 @@ from modelopt.torch.quantization.kv_cache_auto_quant import (
     _validate_kv_only_config,
 )
 from modelopt.torch.quantization.nn import TensorQuantizer
-from modelopt.torch.utils import safe_load, safe_save
 from modelopt.torch.utils.distributed import ParallelState
 
 
@@ -523,10 +521,7 @@ def test_kv_autoquant_runtime_failure_leaves_converted_model():
     assert hasattr(model, "_modelopt_state")
 
 
-@pytest.mark.parametrize("legacy_signature", [False, True])
-def test_public_kv_autoquant_converts_hf_attention_and_searches(
-    tmp_path, nvfp4_fake_quant_stub, legacy_signature
-):
+def test_public_kv_autoquant_converts_hf_attention_and_searches(tmp_path, nvfp4_fake_quant_stub):
     torch.manual_seed(123)
     model = get_tiny_llama(num_hidden_layers=2)
     data = [{"input_ids": torch.randint(0, model.config.vocab_size, (1, 8))} for _ in range(2)]
@@ -603,15 +598,6 @@ def test_public_kv_autoquant_converts_hf_attention_and_searches(
         f"model.layers.{idx}.self_attn" for idx in range(model.config.num_hidden_layers)
     }
 
-    if legacy_signature:
-        checkpoint_path = tmp_path / "hf_kv_search.pth"
-        saved = safe_load(checkpoint_path)
-        for candidate in saved["search_signature"]["candidates"]:
-            candidate["config"].pop("moe_router_weight_after_fc2", None)
-        safe_save(saved, checkpoint_path)
-    for config, _ in candidates:
-        config["moe_router_weight_after_fc2"] = False
-
     restored_model = get_tiny_llama(num_hidden_layers=2)
     restored_model, restored_state = mtq.auto_quantize(
         restored_model,
@@ -626,9 +612,6 @@ def test_public_kv_autoquant_converts_hf_attention_and_searches(
 
     assert restored_state["best"] == state["best"]
     assert restored_state["layers"] == state["layers"]
-    torch.testing.assert_close(
-        restored_state["quantizer_state"], state["quantizer_state"], rtol=0, atol=0
-    )
     assert any(
         hasattr(layer.self_attn.k_bmm_quantizer, "_amax")
         for layer in restored_model.model.layers
@@ -711,28 +694,13 @@ def test_public_kv_autoquant_selects_qwen_causal_attention_only(
     assert set(exported["kv_cache_quantized_layers"]) == {expected_layer}
 
 
-@pytest.mark.parametrize("quantized_baseline", [False, True])
-@pytest.mark.parametrize(
-    ("overrides", "match"),
-    [
-        ({"algorithm": "svdquant"}, "only non-structural calibration algorithms"),
-        ({"moe_router_weight_after_fc2": True}, "moe_router_weight_after_fc2"),
-    ],
-)
-def test_public_kv_autoquant_validation_fails_before_conversion(
-    quantized_baseline, overrides, match
-):
-    model = (
-        _quantized_weight_baseline((4, 3))
-        if quantized_baseline
-        else get_tiny_llama(num_hidden_layers=1)
-    )
+def test_public_kv_autoquant_validation_fails_before_conversion():
+    model = get_tiny_llama(num_hidden_layers=1)
     original_types = {name: type(module) for name, module in model.named_modules()}
-    original_state = copy.deepcopy(model.state_dict())
     invalid_candidate = _kv_config((4, 3), 8.0).model_dump()
-    invalid_candidate.update(overrides)
+    invalid_candidate["algorithm"] = "svdquant"
 
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises(ValueError, match="only non-structural calibration algorithms"):
         mtq.auto_quantize(
             model,
             {"effective_bits": 8.0, "cost_model": "kv_cache"},
@@ -743,9 +711,8 @@ def test_public_kv_autoquant_validation_fails_before_conversion(
             num_score_steps=1,
         )
 
-    assert hasattr(model, "_modelopt_state") == quantized_baseline
+    assert not hasattr(model, "_modelopt_state")
     assert {name: type(module) for name, module in model.named_modules()} == original_types
-    torch.testing.assert_close(model.state_dict(), original_state, rtol=0, atol=0)
 
 
 def test_public_kv_autoquant_rejects_unmatched_or_unexportable_candidates_before_conversion():

@@ -145,7 +145,7 @@ To see the full usage for advanced configurations, run `torchrun --nproc_per_nod
 
 ### MoE FC2 calibration
 
-New Bridge PTQ runs automatically calibrate and quantize unweighted expert FC2
+New Megatron MoE PTQ and AutoQuantize runs automatically calibrate unweighted FC2
 activations `a`, then apply router probability `p` to the FC2 output, including
 bias. Keep ModelOpt state: QAD restores the saved placement, and legacy
 checkpoints without placement metadata retain pre-FC2 weighting. This matches
@@ -153,11 +153,9 @@ the placement in common serving paths, including vLLM; exact rounding may differ
 
 Supports SequentialMLP and TEGroupedMLP without the TE operation fuser.
 Incompatible with `moe_apply_probs_on_input` and zero-copy expert buffers.
-Unavailable in AutoQuantize.
 
 To change a legacy checkpoint's placement, run fresh PTQ on an unquantized model
-with a fresh layerwise directory; export cannot fix old scales. For code rollback,
-retain an older checkpoint and its layerwise directory.
+with a fresh layerwise directory; export cannot fix old scales.
 
 ### Vision-Language Models (VLMs)
 

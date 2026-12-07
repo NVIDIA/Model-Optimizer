@@ -293,7 +293,7 @@ def get_args() -> argparse.Namespace:
 
 
 def get_quant_config(args: argparse.Namespace) -> dict:
-    """Build a new PTQ config with post-FC2 router weighting for serving."""
+    """Build the ModelOpt quantization config dict from the parsed arguments."""
     if args.recipe is not None:
         # A YAML recipe is authoritative: it encodes quant_cfg + algorithm + KV-cache config
         # directly, so the --quant_cfg / --kv_cache_quant / --weight_only customizations below
@@ -310,7 +310,6 @@ def get_quant_config(args: argparse.Namespace) -> dict:
                 f"Expected a PTQ recipe but got {type(recipe).__name__} from {args.recipe}"
             )
         config = recipe.quantize.model_dump()
-        config["moe_router_weight_after_fc2"] = True
         return config
 
     if args.quant_cfg in QUANT_CFG_CHOICES:
@@ -336,7 +335,6 @@ def get_quant_config(args: argparse.Namespace) -> dict:
         kv_cache_quant_cfg = KV_QUANT_CFG_CHOICES[args.kv_cache_quant]["quant_cfg"]
         mtq_config = mtq.utils.update_quant_cfg_with_kv_cache_quant(mtq_config, kv_cache_quant_cfg)
 
-    mtq_config["moe_router_weight_after_fc2"] = True
     return mtq_config
 
 

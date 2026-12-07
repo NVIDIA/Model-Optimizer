@@ -17,19 +17,24 @@
 
 import copy
 import json
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
 import torch
+from _test_utils.torch.transformers_models import get_tiny_llama
 from torch import nn
 from torch.nn import functional as F
+from transformers import LlamaForCausalLM
 
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
+import modelopt.torch.quantization.mode as quantization_mode
 from modelopt.torch.opt.dynamic import DynamicModule
 from modelopt.torch.quantization.nn import QuantModuleRegistry
 from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCollector
 from modelopt.torch.quantization.utils.moe_router import _PostFC2RouterWeightingMixin
+from modelopt.torch.utils import safe_load, safe_save
 
 
 class _Expert(nn.Module):
@@ -76,6 +81,21 @@ class _ExpertModel(nn.Module):
     def forward(self, hidden, counts, probs):
         return self.layers[0](hidden, counts, probs)
 
+    @property
+    def expert(self):
+        return self.layers[0]
+
+
+class _ExpertLM(LlamaForCausalLM):
+    def __init__(self):
+        super().__init__(get_tiny_llama(num_hidden_layers=1).config)
+        self.expert = _Expert()
+        self.projection = nn.Linear(3, self.config.hidden_size)
+
+    def forward(self, hidden, counts, probs):
+        hidden, _ = self.expert(hidden, counts, probs)
+        return super().forward(inputs_embeds=self.projection(hidden).unsqueeze(0)).logits
+
 
 @pytest.fixture(autouse=True)
 def register_expert():
@@ -86,9 +106,8 @@ def register_expert():
     QuantModuleRegistry.unregister(_Expert)
 
 
-def _config(enabled):
+def _config():
     return {
-        "moe_router_weight_after_fc2": enabled,
         "quant_cfg": [
             {"quantizer_name": "*", "enable": False},
             {
@@ -100,19 +119,36 @@ def _config(enabled):
     }
 
 
+def _quantize(model, enabled, forward_loop, config=None):
+    config = _config() if config is None else config
+    if not enabled:
+        # Generate pre-feature checkpoints through the real converter's restore path.
+        mto.apply_mode(model, [("quantize", config)], mode_kwargs={"_post_fc2": False})
+    return mtq.quantize(model, config, forward_loop)
+
+
 def _inputs(dtype=torch.float32):
     hidden = torch.tensor([[-1, 2, 8, 0.5], [4, -2, 1, 3], [6, 2, -1, 4]], dtype=dtype)
     probs = torch.tensor([0.125, 0.75, 0.0], dtype=torch.float32)
     return hidden, torch.tensor([3]), probs
 
 
-@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize(
+    ("enabled", "layout"),
+    [
+        (True, "metadata"),
+        (False, "metadata"),
+        (False, "legacy"),
+        (True, "config"),
+        (False, "config"),
+    ],
+)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_fc2_calibration_and_qad_restore(tmp_path, enabled, dtype):
+def test_fc2_calibration_and_qad_restore(tmp_path, enabled, layout, dtype):
     """Collect a rather than p*a, and preserve that choice and router gradients on restore."""
     model = nn.Sequential(_Expert(dtype))
     hidden, counts, probs = _inputs(dtype)
-    mtq.quantize(model, _config(enabled), lambda m: m[0](hidden, counts, probs))
+    _quantize(model, enabled, lambda m: m[0](hidden, counts, probs))
     activation = hidden.relu()
     expected_input = activation if enabled else (activation * probs[:, None]).to(dtype)
     torch.testing.assert_close(
@@ -121,11 +157,12 @@ def test_fc2_calibration_and_qad_restore(tmp_path, enabled, dtype):
     checkpoint = tmp_path / "ptq.pth"
     mto.save(model, checkpoint)
     saved_state = copy.deepcopy(mto.modelopt_state(model))
-    for _, state in saved_state["modelopt_state_dict"]:
-        if not enabled:
-            # Legacy QAD checkpoints contain weights and scales, but no placement setting.
-            state["config"].pop("moe_router_weight_after_fc2", None)
-    if not enabled:
+    if layout != "metadata":
+        for mode, state in saved_state["modelopt_state_dict"]:
+            if mode in ("quantize", "auto_quantize"):
+                state["metadata"].pop("moe_router_weight_after_fc2", None)
+                if layout == "config":
+                    state["config"]["moe_router_weight_after_fc2"] = enabled
         torch.save(
             {"modelopt_state": saved_state, "model_state_dict": model.state_dict()}, checkpoint
         )
@@ -136,6 +173,10 @@ def test_fc2_calibration_and_qad_restore(tmp_path, enabled, dtype):
     common_restored = mto.restore_from_modelopt_state(nn.Sequential(_Expert(dtype)), common)
     assert common_restored[0]._modelopt_router_weight_after_fc2 == enabled
     restored = mto.restore(nn.Sequential(_Expert(dtype)), checkpoint)
+    assert restored[0]._modelopt_router_weight_after_fc2 == enabled
+    restored_state = mto.modelopt_state(restored)["modelopt_state_dict"][0][1]
+    assert "moe_router_weight_after_fc2" not in restored_state["config"]
+    assert restored_state["metadata"]["moe_router_weight_after_fc2"] == enabled
     # This is the QAD student's real fake-quantized forward, with gradients to p and W.
     p = probs.clone().requires_grad_()
     output, bias = restored[0](hidden, counts, p)
@@ -166,61 +207,41 @@ def test_post_fc2_rejects_incompatible_execution(conflict):
     target = model[0].config if conflict == "moe_apply_probs_on_input" else model[0]
     setattr(target, conflict, True)
     with pytest.raises(ValueError, match="moe_router_weight_after_fc2"):
-        mtq.quantize(model, _config(True), lambda m: m[0](*_inputs()))
+        mtq.quantize(model, _config(), lambda m: m[0](*_inputs()))
     assert type(model[0]) is _Expert
     assert type(model[0].linear_fc2) is nn.Linear
 
 
 def test_post_fc2_rejects_zero_copy_buffers():
     model = nn.Sequential(_Expert())
-    mtq.quantize(model, _config(True), lambda m: m[0](*_inputs()))
+    mtq.quantize(model, _config(), lambda m: m[0](*_inputs()))
     with pytest.raises(ValueError, match="zero-copy"):
         model[0](*_inputs(), output_buffer=torch.empty(3, 3))
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.parametrize("requested", [None, False, True])
 @pytest.mark.parametrize("config_class", [dict, mtq.QuantizeConfig])
-def test_restored_model_recalibration(tmp_path, enabled, requested, config_class):
+def test_restored_model_recalibration(tmp_path, enabled, config_class):
     # The ordinary MLP inherits its native forward after conversion, as Megatron MLPs do.
     model = nn.Sequential(_Expert(), _MLP())
-    mtq.quantize(model, _config(enabled), lambda m: m[0](*_inputs()))
+    _quantize(model, enabled, lambda m: m[0](*_inputs()))
     checkpoint = tmp_path / "ptq.pth"
     mto.save(model, checkpoint)
     restored = mto.restore(nn.Sequential(_Expert(), _MLP()), checkpoint)
-    config = _config(requested)
-    if requested is None:
-        del config["moe_router_weight_after_fc2"]
-    config = config_class(**config)
-    if requested is not None and requested != enabled:
-        config["quant_cfg"] = [{"quantizer_name": "*", "enable": False}]
-        amax = restored[0].linear_fc2.input_quantizer.amax.clone()
-
-        def unexpected_calibration(model):
-            pytest.fail("A placement mismatch must fail before calibration")
-
-        with pytest.raises(ValueError, match="moe_router_weight_after_fc2"):
-            mtq.quantize(restored, config, unexpected_calibration)
-        assert restored[0].linear_fc2.input_quantizer.is_enabled
-        torch.testing.assert_close(restored[0].linear_fc2.input_quantizer.amax, amax)
-    else:
-        mtq.quantize(restored, config, lambda m: m[0](*_inputs()))
-        hidden, _, probs = _inputs()
-        expected = hidden.relu() if enabled else hidden.relu() * probs[:, None]
-        torch.testing.assert_close(
-            restored[0].linear_fc2.input_quantizer.amax, expected.abs().max()
-        )
+    mtq.quantize(restored, config_class(**_config()), lambda m: m[0](*_inputs()))
+    hidden, _, probs = _inputs()
+    expected = hidden.relu() if enabled else hidden.relu() * probs[:, None]
+    torch.testing.assert_close(restored[0].linear_fc2.input_quantizer.amax, expected.abs().max())
     assert restored[0]._modelopt_router_weight_after_fc2 == enabled
     mto.save(restored, checkpoint)
     resumed = mto.restore(nn.Sequential(_Expert(), _MLP()), checkpoint)
     assert resumed[0]._modelopt_router_weight_after_fc2 == enabled
 
 
-@pytest.mark.parametrize("requested", [False, True])
-def test_staged_expert_router_placement(requested):
+def test_staged_expert_router_placement():
     hidden, counts, probs = _inputs()
     model = nn.Sequential(nn.Linear(4, 3, bias=False))
-    config = _config(False)
+    config = _config()
     config["quant_cfg"][1]["quantizer_name"] = "*input_quantizer"
     mtq.quantize(model, config, lambda m: m(hidden))
     expert = _Expert()
@@ -228,21 +249,85 @@ def test_staged_expert_router_placement(requested):
     model[0] = expert
     quantizer = expert.linear_fc2.input_quantizer
     amax = quantizer.amax.clone()
-    config = _config(requested)
-    if requested:
-        config["quant_cfg"] = [{"quantizer_name": "*", "enable": False}]
+    config["quant_cfg"] = [{"quantizer_name": "*", "enable": False}]
 
-        def unexpected_calibration(model):
-            pytest.fail("An unconverted expert must be rejected before calibration")
+    def unexpected_calibration(model):
+        pytest.fail("An unconverted expert must be rejected before calibration")
 
-        with pytest.raises(ValueError, match="moe_router_weight_after_fc2"):
-            mtq.quantize(model, config, unexpected_calibration)
-        assert quantizer.is_enabled
-        torch.testing.assert_close(quantizer.amax, amax)
-    else:
-        mtq.quantize(model, config, lambda m: m[0](hidden, counts, probs))
-        torch.testing.assert_close(quantizer.amax, (hidden.relu() * probs[:, None]).abs().max())
+    with pytest.raises(ValueError, match="moe_router_weight_after_fc2"):
+        mtq.quantize(model, config, unexpected_calibration)
+    assert quantizer.is_enabled
+    torch.testing.assert_close(quantizer.amax, amax)
     assert type(model[0]) is _Expert
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("cost_model", ["weight", "kv_cache"])
+def test_auto_quantize_router_placement_resume(tmp_path, monkeypatch, cost_model, legacy):
+    model = _ExpertModel() if cost_model == "weight" else _ExpertLM()
+    weights = copy.deepcopy(model.state_dict())
+    checkpoint = tmp_path / "search.pth"
+    forward = (lambda m, b: m(*b)[0]) if cost_model == "weight" else (lambda m, b: m(*b))
+    formats = (
+        [mtq.INT8_DEFAULT_CFG]
+        if cost_model == "weight"
+        else [
+            {
+                "quant_cfg": [
+                    {"quantizer_name": "*[kv]_bmm_quantizer", "cfg": {"num_bits": (4, 3)}}
+                ],
+                "algorithm": "max",
+                "effective_bits": 8.0,
+            }
+        ]
+    )
+    kwargs = {
+        "constraints": {"effective_bits": 8.0, "cost_model": cost_model},
+        "quantization_formats": formats,
+        "data_loader": [_inputs()],
+        "forward_step": forward,
+        "num_calib_steps": 1,
+        "num_score_steps": 1,
+        "checkpoint": str(checkpoint),
+    }
+    if cost_model == "weight":
+        kwargs["loss_func"] = lambda output, batch: output.square().mean()
+    with monkeypatch.context() as context:
+        if legacy:
+            # Emulate the old default while running the real converter, calibration and search.
+            context.setattr(
+                quantization_mode,
+                "convert_to_quantized_model",
+                partial(quantization_mode.convert_to_quantized_model, _post_fc2=False),
+            )
+        searched, _ = mtq.auto_quantize(model, **kwargs)
+    expected = not legacy
+    assert searched.expert._modelopt_router_weight_after_fc2 == expected
+    reference = forward(searched, _inputs()).detach()
+    if legacy:
+        state = safe_load(checkpoint)
+        state.pop("moe_router_weight_after_fc2")
+        safe_save(state, checkpoint)
+    restored = type(model)()
+    restored.load_state_dict(weights)
+
+    def unexpected_forward(*args):
+        pytest.fail("Resume must reuse saved calibration and scores")
+
+    kwargs["forward_step"] = unexpected_forward
+    restored, state = mtq.auto_quantize(restored, **kwargs)
+    assert restored.expert._modelopt_router_weight_after_fc2 == expected
+    assert state["moe_router_weight_after_fc2"] == expected
+    torch.testing.assert_close(forward(restored, _inputs()), reference, rtol=0, atol=0)
+    saved = mto.modelopt_state(restored)["modelopt_state_dict"][0][1]
+    assert saved["metadata"]["moe_router_weight_after_fc2"] == expected
+    if cost_model == "kv_cache" and legacy:
+        baseline = mtq.quantize(type(model)(), _config(), lambda m: m(*_inputs()))
+        amax = baseline.expert.linear_fc2.input_quantizer.amax.clone()
+        with pytest.raises(ValueError, match="moe_router_weight_after_fc2"):
+            mtq.auto_quantize(baseline, **kwargs)
+        assert baseline.expert._modelopt_router_weight_after_fc2 is True
+        torch.testing.assert_close(baseline.expert.linear_fc2.input_quantizer.amax, amax)
 
 
 @pytest.mark.parametrize("enabled", [None, False, True])
@@ -252,20 +337,19 @@ def test_layerwise_checkpoint_rejects_router_placement_change(tmp_path, monkeypa
         "_decoder_layer_support",
         [(lambda m: isinstance(m, _ExpertModel), lambda m: m.layers)],
     )
-    config = _config(bool(enabled))
+    config = _config()
     config["algorithm"] = {
         "method": "max",
         "layerwise": {"enable": True, "checkpoint_dir": str(tmp_path)},
     }
     model = _ExpertModel()
-    mtq.quantize(model, config, lambda m: m(*_inputs()))
+    _quantize(model, bool(enabled), lambda m: m(*_inputs()), config)
     manifest_path = tmp_path / "manifest.json"
     manifest = json.loads(manifest_path.read_text())
     if enabled is None:
         manifest.pop("moe_router_weight_after_fc2", None)
         manifest_path.write_text(json.dumps(manifest))
     before = manifest_path.read_bytes()
-    config["moe_router_weight_after_fc2"] = not enabled
     with pytest.raises(ValueError, match="moe_router_weight_after_fc2"):
-        mtq.quantize(_ExpertModel(), config, lambda m: m(*_inputs()))
+        _quantize(_ExpertModel(), not bool(enabled), lambda m: m(*_inputs()), config)
     assert manifest_path.read_bytes() == before

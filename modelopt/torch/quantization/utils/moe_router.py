@@ -26,6 +26,24 @@ from ..nn import QuantModuleRegistry
 __all__ = []
 
 
+def _router_weighting(model: torch.nn.Module) -> bool | None:
+    """Return the shared post-FC2 placement, or None when there are no Megatron experts."""
+    experts = [m for m in model.modules() if isinstance(m, _PostFC2RouterWeightingMixin)]
+    if not experts:
+        return None
+    enabled = experts[0]._modelopt_router_weight_after_fc2
+    _validate_router_weighting(model, enabled)
+    return enabled
+
+
+def _set_router_weighting(model: torch.nn.Module, enabled: bool) -> None:
+    for module in model.modules():
+        if isinstance(module, _PostFC2RouterWeightingMixin):
+            if enabled:
+                module._validate_post_fc2_router_weighting()
+            module._modelopt_router_weight_after_fc2 = enabled
+
+
 def _validate_router_weighting(model: torch.nn.Module, enabled: bool) -> None:
     for module in model.modules():
         # Registry lookup must not build another wrapper around an already converted class.
@@ -42,7 +60,10 @@ def _validate_router_weighting(model: torch.nn.Module, enabled: bool) -> None:
         if (
             quant_cls is not None
             and issubclass(quant_cls, _PostFC2RouterWeightingMixin)
-            and getattr(module, "_modelopt_router_weight_after_fc2", False) != enabled
+            and (
+                not isinstance(module, _PostFC2RouterWeightingMixin)
+                or module._modelopt_router_weight_after_fc2 != enabled
+            )
         ):
             raise ValueError(
                 "moe_router_weight_after_fc2 mismatch with the converted model. "

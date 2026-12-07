@@ -1660,16 +1660,6 @@ class QuantizeConfig(ModeloptBaseConfig):
         validate_default=True,
     )
 
-    moe_router_weight_after_fc2: bool = ModeloptField(
-        default=False,
-        title="Apply Megatron expert router probabilities after FC2",
-        description=(
-            "Checkpoint placement state, set automatically by Megatron-Bridge PTQ. "
-            "QAD restores the saved value; legacy checkpoints without this field use False. "
-            "Supports Megatron SequentialMLP and TEGroupedMLP without the operation fuser."
-        ),
-    )
-
     effective_bits: float | None = ModeloptField(
         default=None,
         title="Effective bits per element (autoquant cost override)",

@@ -171,7 +171,8 @@ def test_quantize_and_export(
     for state_dir in megatron_path.rglob("modelopt_state"):
         state = dist_checkpointing.load_common_state_dict(state_dir)
         quantize_state = next(s for mode, s in state["modelopt_state_dict"] if mode == "quantize")
-        assert quantize_state["config"]["moe_router_weight_after_fc2"] is True
+        assert "moe_router_weight_after_fc2" not in quantize_state["config"]
+        assert quantize_state["metadata"]["moe_router_weight_after_fc2"] is True
     if fake_hub_checkpoint.active:
         assert (
             fake_hub_checkpoint.saved_tokenizer_model(megatron_path)

@@ -4255,7 +4255,7 @@ def _moe_fc2_parallel_setup(distributed_setup_size_1):
 @pytest.mark.parametrize("moe_grouped_gemm", [False, True])
 @pytest.mark.parametrize(
     ("checkpoint_mode", "enabled"),
-    [("quantize", False), ("quantize", True), ("auto_quantize", False)],
+    [("quantize", False), ("quantize", True), ("auto_quantize", False), ("auto_quantize", True)],
 )
 @pytest.mark.parametrize("activation_func", ["squared_relu", "swiglu"])
 @pytest.mark.usefixtures("_moe_fc2_parallel_setup")
@@ -4297,7 +4297,6 @@ def test_moe_fc2_calibrates_unweighted_activation(
         handle.remove()
 
     config = {
-        "moe_router_weight_after_fc2": enabled,
         "quant_cfg": [
             {"quantizer_name": "*", "enable": False},
             {
@@ -4309,8 +4308,12 @@ def test_moe_fc2_calibrates_unweighted_activation(
     }
     baseline, _ = experts(hidden, counts, probs)
     baseline = baseline.detach()
-    # Exercise the actual saved mode; AutoQuantize keeps the default pre-FC2 placement.
-    mto.apply_mode(model, [(checkpoint_mode, config)])
+    # Cover both saved modes and legacy pre-FC2 checkpoints alongside the new default.
+    mto.apply_mode(
+        model,
+        [(checkpoint_mode, config)],
+        mode_kwargs=None if enabled else {"_post_fc2": False},
+    )
     mtq.quantize(model, config, lambda m: m(hidden, counts, probs))
     assert mto.modelopt_state(model)["modelopt_state_dict"][0][0] == checkpoint_mode
     expected_amaxes = []
@@ -4340,13 +4343,10 @@ def test_moe_fc2_calibrates_unweighted_activation(
     restore_sharded_modelopt_state(restored_models, checkpoint)
     restored = load_distributed_checkpoint(checkpoint, restored_models[0])
     assert restored._modelopt_router_weight_after_fc2 == enabled
-    mismatched_config = copy.deepcopy(config)
-    mismatched_config["moe_router_weight_after_fc2"] = not enabled
-    with pytest.raises(ValueError, match="moe_router_weight_after_fc2"):
-        mtq.quantize(restored, mismatched_config, lambda m: m(hidden, counts, probs))
-    # Reusing a converted sharded target must also preserve the checkpoint's placement.
-    mismatched_config["algorithm"] = None
-    mismatched = mtq.quantize(create_model(), mismatched_config)
+    # Reusing a converted sharded target must preserve the checkpoint's placement.
+    mismatched = mto.apply_mode(
+        create_model(), [("quantize", config)], mode_kwargs={"_post_fc2": not enabled}
+    )
     with pytest.raises(ValueError, match="moe_router_weight_after_fc2"):
         restore_sharded_modelopt_state([mismatched], checkpoint)
     assert mismatched._modelopt_router_weight_after_fc2 != enabled
