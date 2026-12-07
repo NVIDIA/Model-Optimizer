@@ -85,6 +85,7 @@ from modelopt.torch.opt.plugins.mcore_dist_checkpointing import (
     restore_sharded_modelopt_state,
     save_sharded_modelopt_state,
 )
+from modelopt.torch.quantization import tensor_quant
 from modelopt.torch.quantization._auto_quantize_cost import _get_module_weights
 from modelopt.torch.quantization.algorithms import QuantRecipe, _AutoQuantizeBaseSearcher
 from modelopt.torch.quantization.config import QuantizerCfgListConfig
@@ -3414,6 +3415,7 @@ def _test_kv_cache_quant_helper(config, rank, size):
             # Verify K and V quantizers are enabled (main purpose of KV cache configs)
             assert module.k_bmm_quantizer.is_enabled, f"K quantizer not enabled in {name}"
             assert module.v_bmm_quantizer.is_enabled, f"V quantizer not enabled in {name}"
+            assert not module.attn_result_quantizer.is_enabled
 
     assert te_attention_found, "No TEDotProductAttention with KV cache quantizers found in model"
 
@@ -3445,27 +3447,36 @@ def _test_fp8_attention_result(rank, size):
     initialize_for_megatron(tensor_model_parallel_size=size, seed=SEED)
     model = (
         get_mcore_gpt_model(
-            tensor_model_parallel_size=size, num_layers=1, transformer_impl="modelopt"
+            tensor_model_parallel_size=size,
+            num_layers=1,
+            num_attention_heads=4,
+            transformer_impl="modelopt",
         )
         .cuda()
         .eval()
     )
     forward = get_forward(model)
-    mtq.quantize(model, mtq.FP8_KV_CFG, forward)
+    config = load_config(
+        "configs/ptq/units/kv_nvfp4_fp8_upcast", schema_type=QuantizerCfgListConfig
+    )
+    mtq.quantize(
+        model,
+        {"quant_cfg": [{"quantizer_name": "*", "enable": False}, *config], "algorithm": "max"},
+        forward,
+    )
     core_attention = model.decoder.layers[0].self_attention.core_attention
-    assert not core_attention.attn_result_quantizer.is_enabled
+    assert core_attention.attn_result_quantizer.is_enabled
 
     outputs = []
 
     def capture_result(module, args, result):
         outputs.append(result.detach().clone())
 
-    config = load_config(
-        "configs/ptq/units/megatron_attention_result_fp8", schema_type=QuantizerCfgListConfig
-    )
     with torch.no_grad(), core_attention.register_forward_hook(capture_result):
-        forward(model)
-        mtq.set_quantizer_by_cfg(model, config)
+        with mtq.set_quantizer_by_cfg_context(
+            model, [{"quantizer_name": "*attn_result_quantizer", "enable": False}]
+        ):
+            forward(model)
         forward(model)
 
     original, rounded = outputs
@@ -3476,6 +3487,10 @@ def _test_fp8_attention_result(rank, size):
     torch.testing.assert_close(rounded, expected, rtol=0, atol=0)
 
 
+@pytest.mark.skipif(
+    not tensor_quant._nvfp4_triton_kernel_enabled(),
+    reason="fp8_upcast needs the NVFP4 Triton kernel",
+)
 def test_fp8_attention_result(dist_workers_size_1):
     """Match unit-scale FP8 rounding at the core attention output."""
     dist_workers_size_1.run(_test_fp8_attention_result)

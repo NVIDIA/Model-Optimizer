@@ -1747,7 +1747,7 @@ class _QuantCoreAttention(QuantModule):
     """Core attention (TEDotProductAttention, DSAttention) with KV cache quantization.
 
     Adds q/k/v_bmm_quantizers that quantize the post-RoPE query, key and value tensors.
-    The opt-in attn_result_quantizer emulates rounding of the attention result
+    TEDotProductAttention also has an opt-in quantizer for the attention result
     before the output projection.
     """
 
@@ -1756,8 +1756,10 @@ class _QuantCoreAttention(QuantModule):
         self.q_bmm_quantizer = TensorQuantizer()
         self.k_bmm_quantizer = TensorQuantizer()
         self.v_bmm_quantizer = TensorQuantizer()
-        self.attn_result_quantizer = TensorQuantizer()
-        self.attn_result_quantizer.disable()
+        self.attn_result_quantizer: TensorQuantizer | None = None
+        if isinstance(self, TEDotProductAttention):
+            self.attn_result_quantizer = TensorQuantizer()
+            self.attn_result_quantizer.disable()
 
         # Set parallel_state for distributed sync of BMM quantizers
         try:
@@ -1782,8 +1784,9 @@ class _QuantCoreAttention(QuantModule):
             value = self.v_bmm_quantizer(value)
         key = self.k_bmm_quantizer(key)
         result = super().forward(query, key, value, *args, **kwargs)
-        if self.attn_result_quantizer.is_enabled:
-            result = self.attn_result_quantizer(result)
+        result_quantizer = self.attn_result_quantizer
+        if result_quantizer is not None and result_quantizer.is_enabled:
+            result = result_quantizer(result)
         return result
 
     def modelopt_post_restore(self, name=""):
@@ -1794,6 +1797,8 @@ class _QuantCoreAttention(QuantModule):
             self.v_bmm_quantizer,
             self.attn_result_quantizer,
         ):
+            if tq is None:
+                continue
             # TODO: Add support for non-scalar states such as
             # Affine KVCache  bias vector which is per head per channel
             if not all(v.numel() == 1 for v in tq.state_dict().values()):
