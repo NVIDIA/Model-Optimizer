@@ -96,7 +96,7 @@ Changelog
 - ``export_hf_checkpoint`` of a model saved with ``save_pretrained`` first no longer fails with ``Invalid device string: 'bfloat16'``. When every rank of a ``torch.distributed`` run exports a replicated model, rank 0 now writes the checkpoint, as ``save_pretrained`` does, and the other ranks no longer fail.
 - AutoQuantize now prices static NVFP4 weights (``configs/numerics/nvfp4_static``) at 4.5 effective bits, like dynamic NVFP4, instead of 4; searches over the static presets no longer overshoot the budget. A search checkpoint saved with a static-NVFP4 format under the old price does not resume; rerun the search with a fresh checkpoint path.
 - GPTQ, local Hessian, imatrix, AWQ-lite and AWQ-clip now calibrate Transformer Engine ``LayerNormLinear`` modules, such as Megatron's ``linear_qkv`` and ``linear_fc1`` in the Transformer Engine spec, on the normalized input their GEMM reads instead of the input before the fused norm. Re-calibrate models quantized with these algorithms on such modules.
-- On most models, applying a config that names many quantizers exactly, such as a finalized AutoQuantize config or the one a quantized checkpoint restores, no longer walks the whole model for each name, which took hours on large MoE models.
+- Applying a config that names many quantizers exactly, such as a finalized AutoQuantize config or the one a quantized checkpoint restores, no longer walks the whole model for each name, which took hours on large MoE models.
 
 
 *ONNX*

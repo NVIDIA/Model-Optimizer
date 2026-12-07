@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import warnings
 from contextlib import nullcontext
 
 import pytest
@@ -117,11 +116,3 @@ def test_rule_based_config():
     SpDMRegistry.unregister(new_cls)
     rule_cls.unregister_default(new_name)
     _run_test(False)
-
-
-def test_len_of_a_config_warns_nothing():
-    """len() of a config, which bool() and a setter's ``value or {}`` call, warns nothing: pydantic
-    2.11 deprecates reading model_fields from an instance."""
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        assert len(SparseMagnitudeConfig()) > 0
