@@ -302,10 +302,13 @@ def insert_pre_quant_scale_nodes(
             and node.inputs[1].name == _dq_out_name(weight_tensor_name)
         ]
         consumers.sort(key=lambda node: node.inputs[0].name != input_tensor_name)
-        act_to_mul: dict[str, gs.Node] = {}
+        act_to_mul: dict[tuple[str, bool], gs.Node] = {}
+        transposed_scale_tensor = None
         for node in consumers:
             pqs_in = node.inputs[0]
-            mul_node = act_to_mul.get(pqs_in.name)
+            # A Gemm with transA=1 reads its activation as [K, M], so the scale goes on axis 0.
+            trans_a = node.op == "Gemm" and bool(node.attrs.get("transA", 0))
+            mul_node = act_to_mul.get((pqs_in.name, trans_a))
             if mul_node is None:
                 # The first Mul keeps the usual names; extra ones are named after their input,
                 # with a counter if that name is already taken.
@@ -320,10 +323,23 @@ def insert_pre_quant_scale_nodes(
                 pqs_out = make_gs_pre_quant_scale_output(
                     name, shape=pqs_in.shape, dtype=scale.dtype
                 )
+                scale_tensor = pre_quant_scale_tensor
+                if trans_a:
+                    if transposed_scale_tensor is None:
+                        transposed_name = f"{pre_quant_scale_tensor.name}_transposed"
+                        suffix = 1
+                        while transposed_name in taken_names:
+                            transposed_name = f"{pre_quant_scale_tensor.name}_transposed_{suffix}"
+                            suffix += 1
+                        taken_names.add(transposed_name)
+                        transposed_scale_tensor = gs.Constant(
+                            transposed_name, np.asarray(scale).reshape(-1, 1)
+                        )
+                    scale_tensor = transposed_scale_tensor
                 mul_node = make_gs_pre_quant_scale_node(
-                    name, inputs=[pqs_in, pre_quant_scale_tensor], outputs=[pqs_out]
+                    name, inputs=[pqs_in, scale_tensor], outputs=[pqs_out]
                 )
-                act_to_mul[pqs_in.name] = mul_node
+                act_to_mul[(pqs_in.name, trans_a)] = mul_node
                 mul_nodes.append(mul_node)
             node.inputs[0] = mul_node.outputs[0]
 

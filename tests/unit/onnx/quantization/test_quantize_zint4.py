@@ -530,6 +530,44 @@ def test_pre_quant_scale_names_stay_unique_for_shared_weight():
     np.testing.assert_allclose(y2, x2v)
 
 
+def test_pre_quant_scale_on_shared_weight_trans_a_gemm():
+    # A Gemm with transA=1 that shares the weight reads its activation as [K, M], so its
+    # inverse scale must go on axis 0.
+    k, m, n = 8, 4, 6
+    x1 = gs.Variable("x1", dtype=np.float32, shape=(m, k))
+    x2 = gs.Variable("x2", dtype=np.float32, shape=(k, m))
+    w = np.random.default_rng(0).integers(-8, 8, (k, n)).astype(np.int8)
+    w_dq_out = gs.Variable(qdq_utils._dq_out_name("w"), dtype=np.float32, shape=(k, n))
+    dq = gs.Node(
+        "DequantizeLinear",
+        "dq",
+        inputs=[gs.Constant("wq", w), gs.Constant("ws", np.array(1, np.float32))],
+        outputs=[w_dq_out],
+    )
+    outs = [gs.Variable(f"y{i}", dtype=np.float32, shape=(m, n)) for i in range(2)]
+    nodes = [
+        dq,
+        gs.Node("MatMul", "mm", inputs=[x1, w_dq_out], outputs=[outs[0]]),
+        gs.Node("Gemm", "gemm", inputs=[x2, w_dq_out], outputs=[outs[1]], attrs={"transA": 1}),
+    ]
+    graph = gs.Graph(nodes, inputs=[x1, x2], outputs=outs, opset=21)
+    scale = np.arange(1, k + 1, dtype=np.float32).reshape(1, k)
+
+    qdq_utils.insert_pre_quant_scale_nodes(graph, {"w": "x1"}, {"w": scale})
+
+    model = gs.export_onnx(graph)
+    onnx.checker.check_model(model, full_check=True)
+    rng = np.random.default_rng(1)
+    x1v = rng.standard_normal((m, k)).astype(np.float32)
+    x2v = rng.standard_normal((k, m)).astype(np.float32)
+    y0, y1 = ort.InferenceSession(
+        model.SerializeToString(), providers=["CPUExecutionProvider"]
+    ).run(None, {"x1": x1v, "x2": x2v})
+    wf = w.astype(np.float32)
+    np.testing.assert_allclose(y0, (x1v / scale) @ wf, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(y1, (x2v.T / scale) @ wf, rtol=1e-5, atol=1e-5)
+
+
 @pytest.mark.parametrize("calibration_method", ["awq_lite", "awq_full"])
 @pytest.mark.parametrize(
     ("reuse_activations", "random_activation"),
