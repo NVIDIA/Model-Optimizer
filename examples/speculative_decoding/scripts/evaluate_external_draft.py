@@ -58,6 +58,7 @@ import json
 import math
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -138,8 +139,11 @@ def trace(args):
     meta["top_p"] = args.top_p
     # Write then rename, so an interrupted run neither leaves a partial trace that scores
     # as a complete one nor destroys an earlier trace at the same path.
-    tmp = Path(f"{args.output}.{os.getpid()}.tmp")  # per process: runs may overlap
-    with open(tmp, "w") as f:
+    dest = Path(args.output)
+    # A uniquely named file, so overlapping runs, even on different hosts, never share one.
+    with tempfile.NamedTemporaryFile(
+        "w", dir=dest.parent, prefix=f"{dest.name}.", suffix=".tmp", delete=False
+    ) as f:
         f.write(json.dumps({"meta": meta}) + "\n")
         for r, p, o in zip(requests, prompts, outputs):
             out = o.outputs[0]
@@ -147,7 +151,8 @@ def trace(args):
             rec = {"question_id": r.question_id, "category": r.category}
             rec.update(prompt_ids=p["prompt_token_ids"], output_ids=list(out.token_ids))
             f.write(json.dumps({**rec, "output_logprobs": lps}) + "\n")
-    os.replace(tmp, args.output)
+    os.chmod(f.name, 0o644)  # NamedTemporaryFile creates it private (0600)
+    os.replace(f.name, dest)
     print(f"wrote {len(outputs)} traces to {args.output}")
 
 
