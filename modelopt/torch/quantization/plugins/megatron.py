@@ -1747,13 +1747,19 @@ class _QuantCoreAttention(QuantModule):
     """Core attention (TEDotProductAttention, DSAttention) with KV cache quantization.
 
     Adds q/k/v_bmm_quantizers that quantize the post-RoPE query, key and value tensors.
+    TEDotProductAttention also has an opt-in quantizer for the attention result
+    before the output projection.
     """
 
     def _setup(self):
-        """Initialize quantizers for Q, K, V tensors."""
+        """Initialize the attention quantizers."""
         self.q_bmm_quantizer = TensorQuantizer()
         self.k_bmm_quantizer = TensorQuantizer()
         self.v_bmm_quantizer = TensorQuantizer()
+        self.attn_result_quantizer: TensorQuantizer | None = None
+        if isinstance(self, TEDotProductAttention):
+            self.attn_result_quantizer = TensorQuantizer()
+            self.attn_result_quantizer.disable()
 
         # Set parallel_state for distributed sync of BMM quantizers
         try:
@@ -1766,7 +1772,7 @@ class _QuantCoreAttention(QuantModule):
         )
 
     def forward(self, query, key, value, *args, **kwargs):
-        """Apply post-RoPE quantization to KV cache."""
+        """Quantize the attention inputs and optionally round the result."""
         # Quantize Q, K, V
         query = self.q_bmm_quantizer(query)
         if value is None:
@@ -1777,16 +1783,27 @@ class _QuantCoreAttention(QuantModule):
         else:
             value = self.v_bmm_quantizer(value)
         key = self.k_bmm_quantizer(key)
-        return super().forward(query, key, value, *args, **kwargs)
+        result = super().forward(query, key, value, *args, **kwargs)
+        result_quantizer = self.attn_result_quantizer
+        if result_quantizer is not None and result_quantizer.is_enabled:
+            result = result_quantizer(result)
+        return result
 
     def modelopt_post_restore(self, name=""):
         """Restore quantizer states after model loading."""
-        for tq in [self.q_bmm_quantizer, self.k_bmm_quantizer, self.v_bmm_quantizer]:
+        for tq in (
+            self.q_bmm_quantizer,
+            self.k_bmm_quantizer,
+            self.v_bmm_quantizer,
+            self.attn_result_quantizer,
+        ):
+            if tq is None:
+                continue
             # TODO: Add support for non-scalar states such as
             # Affine KVCache  bias vector which is per head per channel
             if not all(v.numel() == 1 for v in tq.state_dict().values()):
                 raise NotImplementedError(
-                    "Only scalar states are supported for KV Cache/BMM Quantizers"
+                    "Only scalar states are supported for core attention quantizers"
                 )
         # dtype and device should have been set in `megatron_replace_quant_module_hook`
         # via `_configure_attention_for_kv_cache_quant`

@@ -24,6 +24,10 @@ from torch import nn
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
 import modelopt.torch.quantization.nn.modules.tensor_quantizer as quantizer_module
+from modelopt.torch.opt.config_loader import load_config
+from modelopt.torch.opt.conversion import ApplyModeError
+from modelopt.torch.quantization.config import QuantizerCfgListConfig
+from modelopt.torch.quantization.conversion import restore_quantizer_state
 from modelopt.torch.quantization.utils import enable_weight_cache, weight_cache_scope
 
 SEQUENTIAL_CFG = {
@@ -40,6 +44,52 @@ SEQUENTIAL_CFG = {
     ],
     "algorithm": "max",
 }
+
+
+def test_restore_checkpoint_saved_before_attention_result_quantization():
+    model = nn.Module()
+    model.attn_result_quantizer = quantizer_module.TensorQuantizer()
+    model.attn_result_quantizer.disable()
+    metadata = {"quantizer_state": {}}
+    config = mtq.QuantizeConfig()
+
+    restore_quantizer_state(model, config, metadata)
+    assert not model.attn_result_quantizer.is_enabled
+    assert not metadata["quantizer_state"]
+
+    model.attn_result_quantizer.enable()
+    with pytest.raises(ApplyModeError):
+        restore_quantizer_state(model, config, metadata)
+
+
+@pytest.mark.parametrize(
+    "fp8_quantizer_names",
+    [("q_bmm_quantizer",), ("q_bmm_quantizer", "attn_result_quantizer")],
+    ids=["qkv-only", "with-attention-result"],
+)
+def test_nvfp4_kv_fp8_upcast_unit(fp8_quantizer_names):
+    nvfp4_quantizer_names = ("k_bmm_quantizer", "v_bmm_quantizer")
+    model = nn.ModuleDict(
+        {
+            name: quantizer_module.TensorQuantizer()
+            for name in (*fp8_quantizer_names, *nvfp4_quantizer_names)
+        }
+    )
+    config = load_config(
+        "configs/ptq/units/kv_nvfp4_fp8_upcast", schema_type=QuantizerCfgListConfig
+    )
+    mtq.set_quantizer_by_cfg(model, [{"quantizer_name": "*", "enable": False}, *config])
+
+    for name in fp8_quantizer_names:
+        quantizer = model[name]
+        assert quantizer.is_enabled
+        assert quantizer.num_bits == (4, 3)
+        assert quantizer._use_constant_amax
+    for name in nvfp4_quantizer_names:
+        quantizer = model[name]
+        assert quantizer.is_enabled
+        assert quantizer.is_nvfp4_dynamic
+        assert quantizer._fp8_upcast
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

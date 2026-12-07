@@ -1,6 +1,6 @@
 # PTQ Config Units
 
-Reusable building blocks for composing PTQ quantization configurations.
+Reusable building blocks for composing PTQ and QAT configurations.
 Each file defines one or more `quant_cfg` entries that can be imported
 into recipes or presets via `$import`.
 
@@ -24,7 +24,7 @@ recipes (under `general/` or `models/`) or presets (under `presets/`).
 | `kv_nvfp4.yaml` | NVFP4 KV cache quantizer entry; supported on Blackwell+ GPUs |
 | `kv_nvfp4_affine.yaml` | NVFP4 affine KV cache quantizer entries; supported on Blackwell+ GPUs |
 | `kv_nvfp4_cast.yaml` | NVFP4 KV cache with constant amax (skips KV calibration); supported on Blackwell+ GPUs |
-| `kv_nvfp4_fp8_upcast.yaml` | NVFP4 KV cache and FP8 query simulated as vLLM's SM100 (TRT-LLM-gen) NVFP4 KV-cache attention computes them, upcasting the cache to FP8 |
+| `kv_nvfp4_fp8_upcast.yaml` | FP8 query and NVFP4 KV-cache readback for vLLM's SM100 TRT-LLM-gen path, with FP8 attention result rounding in Megatron |
 | `kv_nvfp4_rotate.yaml` | NVFP4 rotated KV cache quantizer entries; supported on Blackwell+ GPUs |
 | `kv_nvfp4_mla.yaml` | Fake quantization of the vLLM MLA KV cache: NVFP4 latent (`*kv_c_bmm_quantizer`, global scale fixed to 1) and FP8 RoPE key (`*k_pe_bmm_quantizer`, scale 1); compute capability 8.9+ GPUs |
 | `mamba_moe_disabled_quantizers.yaml` | Shared Mamba-MoE quantizer exclusions |
@@ -40,3 +40,24 @@ recipes (under `general/` or `models/`) or presets (under `presets/`).
 | `indexer_q_nvfp4.yaml` | NVFP4 fake quantization of the sparse-attention indexer query (`*indexer_q_quantizer`), global scale fixed to 1; Blackwell+ GPUs |
 | `moe_dispatch_nvfp4.yaml` | NVFP4 fake quantization of the MoE expert-parallel dispatch (`*dispatch_quantizer`, vLLM); Blackwell+ GPUs |
 | `moe_combine_nvfp4.yaml` | NVFP4 fake quantization of the MoE expert-parallel combine (`*combine_quantizer`, vLLM); Blackwell+ GPUs |
+
+## Megatron QAT with NVFP4 KV
+
+Import `kv_nvfp4_fp8_upcast` in your `ModelOptPTQRecipe` YAML and append
+the entry to the existing `quantize.quant_cfg` list.
+
+```yaml
+imports:
+  kv_nvfp4_fp8_upcast: configs/ptq/units/kv_nvfp4_fp8_upcast
+
+quantize:
+  quant_cfg:
+    - $import: kv_nvfp4_fp8_upcast
+```
+
+The unit quantizes Q, K, and V before core attention. In Megatron,
+`TEDotProductAttention` also rounds its result to FP8 E4M3 at scale 1 and
+passes it to the output projection in the original dtype.
+
+To emulate only Q, K, and V quantization, append a rule with
+`quantizer_name: '*attn_result_quantizer'` and `enable: false` after the import.
