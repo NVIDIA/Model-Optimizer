@@ -100,6 +100,7 @@ from modelopt.torch.quantization.plugins.megatron import (
     _QuantMegatronTEGroupedLinear,
     _QuantTEMCoreRowParallelLinear,
     _resolve_output_layer_untied,
+    _row_block,
     _swiglu_layout,
     _swiglu_row_buffers,
     get_mcore_layerwise_calibration_layers,
@@ -1156,9 +1157,11 @@ def _grouped_amax(linear, leaf, amax, value, saved_etp=None):
     """``amax`` holding ``value``; per channel, scaled by each global output channel (exact in BF16).
 
     Channels are numbered as ranks at expert TP size ``saved_etp`` (default: this one) save them: a
-    gated linear_fc1's rows as each of those ranks' gate rows, then its up rows.
+    gated linear_fc1's rows as each of those ranks' gate rows, then its up rows. 2D blocks' rows of
+    blocks are numbered alike.
     """
-    if leaf.axis is None or leaf.block_sizes or amax.numel() == 1:
+    per_channel = leaf.axis is not None and not leaf.block_sizes
+    if amax.numel() == 1 or not (per_channel or (leaf.block_sizes or {}).get(-2)):
         return torch.full_like(amax, value)
     rows = amax.shape[0]
     index = torch.arange(rows, device=amax.device)
@@ -1174,7 +1177,7 @@ def _grouped_amax(linear, leaf, amax, value, saved_etp=None):
         else:
             index = index + rows * etp_rank
     channels = (index + 1).to(amax.dtype)
-    return channels.view(-1, *[1] * (amax.dim() - 1)) * 2 ** (value - 1)
+    return (channels.view(-1, *[1] * (amax.dim() - 1)) * 2 ** (value - 1)).expand_as(amax)
 
 
 def _set_te_grouped_weight_quantizer_state(model, ep_rank, num_local_experts):
@@ -1569,7 +1572,9 @@ def test_te_grouped_gated_per_channel_reshard_then_native_load(dist_workers_size
 @pytest.mark.parametrize("converted", [False, True, "native"], ids=["fresh", "converted", "native"])
 @pytest.mark.parametrize(("save_tp_size", "load_tp_size"), [(2, 1), (1, 2)], ids=["2to1", "1to2"])
 @pytest.mark.parametrize(
-    "quant_cfg", [mtq.INT8_DEFAULT_CFG, mtq.FP8_PER_CHANNEL_PER_TOKEN_CFG], ids=["int8", "fp8_pc"]
+    "quant_cfg",
+    [mtq.INT8_DEFAULT_CFG, mtq.FP8_PER_CHANNEL_PER_TOKEN_CFG, _FP8_2D_BLOCK_FC1_CFG],
+    ids=["int8", "fp8_pc", "fp8_2d_block"],
 )
 def test_te_grouped_gated_per_channel_reshard(
     dist_workers_size_2, tmp_path, quant_cfg, save_tp_size, load_tp_size, converted
@@ -2054,6 +2059,7 @@ def _replacing_extra_state(suffix, payload, ranks):
 
 FP8_PC = mtq.FP8_PER_CHANNEL_PER_TOKEN_CFG
 # linear_fc1's weight amax per input channel, [1, in]: no rows, though saved viewed as [rows, -1].
+FP8_2D = mtq.FP8_2D_BLOCKWISE_WEIGHT_ONLY_CFG
 FP8_PER_INPUT = copy.deepcopy(FP8_PC)
 FP8_PER_INPUT["quant_cfg"] += [
     {"quantizer_name": "*weight_quantizer", "enable": False},
@@ -2062,10 +2068,13 @@ FP8_PER_INPUT["quant_cfg"] += [
 
 
 def _swiglu_fc1_row_state(model, layer_offset=0):
-    """Each gated linear_fc1's per-row weight quantizer buffers and LoRA B, as ``[rows, -1]``."""
+    """Each gated linear_fc1's per-row weight quantizer buffers and LoRA B, as ``[rows, -1]``.
+
+    2D-block state as ``[rows of blocks, -1]``.
+    """
     states = {}
     for name, module in model.named_modules():
-        if name.endswith("mlp.linear_fc1"):
+        if name.endswith(("mlp.linear_fc1", "shared_experts.linear_fc1")):
             # Name it by its global layer, which a pipeline stage numbers from layer_offset.
             name = re.sub(r"layers\.(\d+)", lambda m: f"layers.{int(m[1]) + layer_offset}", name)
             rows = module.weight.shape[0]
@@ -2073,8 +2082,9 @@ def _swiglu_fc1_row_state(model, layer_offset=0):
             if hasattr(module, "lora_B"):
                 tensors["lora_B"] = module.lora_B
             for tensor_name, tensor in tensors.items():
-                if tensor.dim() > 0 and tensor.shape[0] >= rows and tensor.shape[0] % rows == 0:
-                    states[f"{name}.{tensor_name}"] = tensor.detach().reshape(rows, -1)
+                block = _row_block(module, tensor_name)
+                if _has_swiglu_rows(tensor, rows, block):
+                    states[f"{name}.{tensor_name}"] = tensor.detach().reshape(rows // block, -1)
     return states
 
 
@@ -2150,15 +2160,36 @@ def _rewriting_fc1_state(rewrite):
 
 
 def _test_swiglu_weight_quantizer_tp_reshard(
-    tmp_path, config, legacy, compress, lora, save_tp, load_tp, load_pp, rank, size, mbridge=False
+    tmp_path,
+    config,
+    legacy,
+    compress,
+    lora,
+    save_tp,
+    load_tp,
+    load_pp,
+    rank,
+    size,
+    mbridge=False,
+    shared_expert=False,
 ):
-    initialize_for_megatron(tensor_model_parallel_size=save_tp, seed=SEED)
+    # A shared expert's (and its routed experts') gated linear_fc1 too.
+    moe = (
+        {"num_moe_experts": 2, "moe_shared_expert_intermediate_size": 512} if shared_expert else {}
+    )
+    initialize_for_megatron(
+        tensor_model_parallel_size=save_tp,
+        expert_tensor_parallel_size=save_tp if moe else None,
+        seed=SEED,
+    )
     # 256 linear_fc1 rows, 128 per TP=2 rank: per input channel, its 512 columns are 4 per row.
     shape = {
         "activation_func": "swiglu",
         "ffn_hidden_size": 128 if config == FP8_PER_INPUT else None,
+        "route_all_experts": bool(moe),
+        **moe,
     }
-    source = _gpt_model_provider(save_tp, 512, **shape)
+    source = _gpt_model_provider(save_tp, 512, etp_size=save_tp if moe else None, **shape)
     mtq.quantize(source, copy.deepcopy(config), get_forward(source))
     if compress:
         # Only linear_fc1: compressed linear_proj scales can't change TP size.
@@ -2190,7 +2221,12 @@ def _test_swiglu_weight_quantizer_tp_reshard(
         with pytest.raises(ValueError, match="don't split"):
             _swiglu_layout(fc1, {"modelopt_swiglu_legacy_numels": numels})
     # Only a gated linear_fc1 with per-row state saves the SwiGLU layout, when asked, and marks it.
-    fc1s = {name for name, _ in source.named_modules() if name.endswith("mlp.linear_fc1")}
+    fc1s = {
+        f"{name}.linear_fc1"
+        for name, module in source.named_modules()
+        if isinstance(module, _QuantMegatronMLP)
+    }
+    assert not moe or any("shared_experts" in name for name in fc1s)
     assert not _swiglu_marked(source)
     with _saving_swiglu_rows():
         assert _swiglu_marked(source) == (fc1s if per_row else set())
@@ -2208,10 +2244,20 @@ def _test_swiglu_weight_quantizer_tp_reshard(
     destroy_model_parallel()
 
     initialize_for_megatron(
-        tensor_model_parallel_size=load_tp, pipeline_model_parallel_size=load_pp, seed=SEED
+        tensor_model_parallel_size=load_tp,
+        pipeline_model_parallel_size=load_pp,
+        expert_tensor_parallel_size=load_tp if moe else None,
+        seed=SEED,
     )
 
-    create_target = partial(_gpt_model_provider, load_tp, 512, pp_size=load_pp, **shape)
+    create_target = partial(
+        _gpt_model_provider,
+        load_tp,
+        512,
+        pp_size=load_pp,
+        etp_size=load_tp if moe else None,
+        **shape,
+    )
 
     target = create_target()
     tp_rank = get_tensor_model_parallel_rank()
@@ -2346,6 +2392,9 @@ def _test_swiglu_weight_quantizer_tp_reshard(
         _save(same_tp, target, modelopt_state=False)
         held = {k: v.clone() for k, v in _swiglu_fc1_row_state(target, layer_offset=offset).items()}
         restore_sharded_modelopt_state([target], tmp_path)
+        # A plain Megatron load of it reads no layout: planned in the one read before, refused.
+        with pytest.raises(ValueError, match="without reading the checkpoint's layout"):
+            load_distributed_checkpoint(same_tp, target)
         with torch.no_grad():
             for state in _swiglu_fc1_row_state(target).values():
                 state.zero_()
@@ -2577,6 +2626,10 @@ def test_trtllm_nvfp4_scale_has_no_swiglu_rows():
         pytest.param(mtq.INT4_AWQ_CFG, True, True, False, 2, 1, 1, id="int4_awq-compressed-legacy"),
         pytest.param(FP8_PC, True, False, True, 2, 2, 1, id="fp8_per_channel-lora-legacy"),
         pytest.param(FP8_PER_INPUT, False, False, False, 2, 2, 1, id="fp8_per_input_channel"),
+        # 2D blocks: whole rows of blocks are placed like rows.
+        pytest.param(FP8_2D, False, False, False, 2, 1, 1, id="fp8_2d_block"),
+        pytest.param(FP8_2D, True, False, False, 2, 1, 1, id="fp8_2d_block-legacy-tp2to1"),
+        pytest.param(FP8_2D, True, False, False, 1, 2, 1, id="fp8_2d_block-legacy-tp1to2"),
     ],
 )
 def test_swiglu_weight_quantizer_tp_reshard(
@@ -2615,6 +2668,25 @@ def test_swiglu_legacy_checkpoint_through_mbridge(dist_workers_size_2, tmp_path)
             1,
             1,
             mbridge=True,
+        )
+    )
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["swiglu", "legacy"])
+def test_swiglu_shared_expert_tp_reshard(dist_workers_size_2, tmp_path, legacy):
+    """A shared expert's gated linear_fc1 saves and reloads its per-row state like an MLP's."""
+    dist_workers_size_2.run(
+        partial(
+            _test_swiglu_weight_quantizer_tp_reshard,
+            tmp_path,
+            FP8_PC,
+            legacy,
+            False,
+            False,
+            2,
+            1,
+            1,
+            shared_expert=True,
         )
     )
 
