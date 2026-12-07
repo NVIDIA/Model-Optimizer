@@ -454,6 +454,22 @@ def test_helper_int8_scale_underflow_matches_eager_or_rejects(
     torch.testing.assert_close(actual, model(*inputs).to(actual.dtype))
 
 
+def test_helper_int8_pool_only_fp16_keeps_small_scale(tmp_path, monkeypatch):
+    # FP16 cannot hold 1e-6 / 127; the Q/DQ scale must stay FP32 to keep eager's clipping range.
+    monkeypatch.setenv("MODELOPT_SKIP_WEIGHT_QUANT_CHECK", "1")  # The model has no weights.
+    calibration = (torch.full((1, 1, 2, 2), 1e-6),)
+    model = _quantize(nn.Sequential(nn.MaxPool2d(2)).eval(), calibration, mtq.INT8_DEFAULT_CFG)
+    ones = torch.ones(1, 1, 2, 2)
+    exported = _helper_export(model, (ones,), 23, tmp_path, weights_dtype="fp16")
+    graph_input = exported.graph.input[0]
+    input_dtype = onnx.helper.tensor_dtype_to_np_dtype(graph_input.type.tensor_type.elem_type)
+    (actual,) = _ort_session(exported).run(
+        None, {graph_input.name: ones.numpy().astype(input_dtype)}
+    )
+    # The FP16 output holds 1e-6 to within one subnormal step.
+    torch.testing.assert_close(torch.from_numpy(actual).float(), model(ones), rtol=0, atol=2**-24)
+
+
 @pytest.mark.parametrize("pool_only", [False, True], ids=["all", "pool-only"])
 @pytest.mark.parametrize("config", [mtq.INT8_DEFAULT_CFG, mtq.FP8_DEFAULT_CFG], ids=["int8", "fp8"])
 def test_helper_exports_activation_only_pooling(tmp_path, config, pool_only):

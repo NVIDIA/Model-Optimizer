@@ -70,6 +70,7 @@ from modelopt.onnx.utils import (
     remove_redundant_casts,
 )
 from modelopt.torch.quantization.export_onnx import configure_linear_module_onnx_quantizers
+from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.utils import flatten_tree, standardize_named_model_args
 from modelopt.torch.utils._pytree import TreeSpec
 
@@ -397,9 +398,20 @@ def is_mxfp8_quantized(model: nn.Module) -> bool:
     return False
 
 
-def is_int8_quantized(model: nn.Module) -> bool:
-    """Check if the model is quantized in INT8 mode."""
+def is_int8_quantized(model: nn.Module, *, dynamo_export: bool = False) -> bool:
+    """Check if the model is quantized in INT8 mode.
+
+    With ``dynamo_export``, any enabled INT8 quantizer counts, such as one on quantized pooling or a
+    module output: the Dynamo export must keep its Q/DQ scales in FP32.
+    """
     for _, module in model.named_modules():
+        if (
+            dynamo_export
+            and isinstance(module, TensorQuantizer)
+            and module.is_enabled
+            and module._num_bits == 8
+        ):
+            return True
         if (
             hasattr(module, "weight_quantizer")
             and hasattr(module, "input_quantizer")
@@ -615,7 +627,7 @@ def get_onnx_bytes_and_metadata(
     uses_fp4 = is_fp4_quantized(model)
     uses_mxfp8 = is_mxfp8_quantized(model)
     uses_fp8 = is_fp8_quantized(model, dynamo_export=dynamo_export)
-    uses_int8 = is_int8_quantized(model)
+    uses_int8 = is_int8_quantized(model, dynamo_export=dynamo_export)
     preserve_dynamo_qdq_precision = dynamo_export and (uses_fp8 or uses_int8)
     uses_int4 = is_int4_quantized(model)
     uses_other_unsupported_quantizer = uses_int4 or uses_mxfp8 or uses_int8
