@@ -23,7 +23,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from _test_utils.examples.megatron_example_runner import _load_example_module
 from safetensors.torch import load_file, save_file
 
 import modelopt.torch.export.unified_export_megatron as uem
@@ -445,17 +444,12 @@ def test_weight_only_fake_export_writes_current_iq_values_without_packed_metadat
         {key: torch.zeros_like(value) for key, value in source_tensors.items()},
         destination / "model.safetensors",
     )
-    script = _load_example_module("export_quantized_megatron_to_hf.py", "megatron_bridge")
-    script.export_weight_only_fakequant(
-        [model],
-        SimpleNamespace(
-            export_capabilities={"supported_weight_formats": ("iq2_xxs",)},
-            exclude_mtp=True,
-            export_extra_modules=False,
-            local_checkpoint_path=str(source),
-            export_unified_hf_path=str(destination),
-        ),
-        False,
+    mtq.fold_weight(model)
+    uem.export_mcore_gpt_to_hf(
+        model,
+        str(source),
+        export_dir=str(destination),
+        export_mtp=False,
     )
 
     config = json.loads((destination / "config.json").read_text())

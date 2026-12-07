@@ -34,9 +34,9 @@ Example usage to export an FP8 checkpoint produced by quantize.py:
         --pp_size 2 \
         --export_unified_hf_path /tmp/Qwen3-8B-FP8-hf
 
-With --vllm_fakequant_export, the weight quantizers are instead folded into BF16 weights and the
-model is saved through Megatron-Bridge (any TP / EP / PP, LLMs and VLMs). The enabled activation and
-KV-cache quantizers go to quantizer_state.pth and quant_recipe.yaml sidecars, which
+With --vllm_fakequant_export, weight quantizers are folded into floating-point weights and
+Megatron-Bridge saves the model with each parameter's native dtype (any TP / EP / PP, LLMs and VLMs).
+The enabled activation and KV-cache quantizers go to quantizer_state.pth and quant_recipe.yaml sidecars, which
 examples/vllm_serve/vllm_serve_fakequant.py loads to evaluate the checkpoint with vLLM. Formats
 without them (e.g. weight-only GGML IQ2) need no sidecars and serve with stock vLLM:
 
@@ -47,19 +47,21 @@ without them (e.g. weight-only GGML IQ2) need no sidecars and serve with stock v
         --vllm_fakequant_export \
         --export_unified_hf_path /tmp/Qwen3-8B-NVFP4-QAD-vllm-fq
 
-Use --modelopt_megatron_exporter with --vllm_fakequant_export for weight-only checkpoints
-that need ModelOpt's compatibility writer. --exclude_mtp omits MTP blocks without changing
-the packed export's preference for AutoBridge.save_hf_pretrained_modelopt. Weight-only mappings
-requiring parameter dtype preservation select the compatibility fake writer automatically.
+Fake-quantized evaluation requires AutoBridge.save_hf_pretrained with
+preserve_parameter_dtype=True. --exclude_mtp omits MTP blocks with either writer; packed
+deployment prefers AutoBridge.save_hf_pretrained_modelopt and retains the native compatibility
+fallback for unsupported checkpoints.
 
 See `README.md` in this directory for more details.
 """
 
 import argparse
+import inspect
 import json
 import re
 import warnings
 from functools import partial
+from importlib import import_module
 from pathlib import Path
 
 import torch
@@ -74,19 +76,13 @@ from mlflow_utils import (
 
 import modelopt.torch.quantization as mtq
 import modelopt.torch.utils.distributed as dist
-from modelopt.torch.export import (
-    copy_non_model_files,
-    ensure_local_checkpoint,
-    export_mcore_gpt_to_hf,
-)
+from modelopt.torch.export import copy_non_model_files, ensure_local_checkpoint
 from modelopt.torch.export.convert_hf_config import exclude_mtp_from_hf_config
-from modelopt.torch.export.plugins.mcore_common import all_mcore_hf_export_mapping
-from modelopt.torch.export.plugins.vllm_fakequant_megatron import (
+from modelopt.torch.export.plugins.vllm_fakequant_megatron_checks import (
     check_mcore_vllm_fakequant_quantizers,
 )
-from modelopt.torch.export.quant_utils import uses_iq_quantization, validate_weight_only_quantizers
+from modelopt.torch.export.quant_utils import uses_iq_quantization
 from modelopt.torch.export.quantized_weight_export import get_quantized_weight_export_spec
-from modelopt.torch.export.unified_export_megatron import has_hybrid_export_rules
 from modelopt.torch.utils import print_args, print_rank_0
 from modelopt.torch.utils.mlflow import Tool, masked_args
 
@@ -176,11 +172,11 @@ def get_args() -> argparse.Namespace:
         "--vllm_fakequant_export",
         action="store_true",
         help=(
-            "Fold the weight quantizers into BF16 weights and save through Megatron-Bridge, for "
+            "Fold weight quantizers and save with native parameter dtypes through Megatron-Bridge, for "
             "accuracy evaluation in vLLM of formats it has no kernels for (e.g. NVFP4 QAD on "
             "Hopper, GGML IQ2). Enabled activation and KV-cache quantizers go to "
             "quantizer_state.pth and quant_recipe.yaml sidecars for vllm_serve_fakequant.py. "
-            "Combine with --modelopt_megatron_exporter for weight-only export through ModelOpt."
+            "Requires Megatron-Bridge's preserve_parameter_dtype export support."
         ),
     )
     parser.add_argument(
@@ -241,12 +237,49 @@ def get_args() -> argparse.Namespace:
     return args
 
 
+def _native_exporter():
+    # The deprecated backend is optional for Bridge-only export, including after its removal.
+    module_name = "modelopt.torch.export.unified_export_megatron"
+    try:
+        backend = import_module(module_name)
+    except ModuleNotFoundError as error:
+        if error.name != module_name:
+            raise
+        raise RuntimeError(
+            "The native Megatron export fallback is unavailable; use a Megatron-Bridge "
+            "with save_hf_pretrained_modelopt support for this checkpoint."
+        ) from error
+    if not callable(getattr(backend, "export_mcore_gpt_to_hf", None)):
+        raise RuntimeError(
+            "The native Megatron export fallback has been removed; use "
+            "Megatron-Bridge's save_hf_pretrained_modelopt for this checkpoint."
+        )
+    return backend
+
+
 def validate_export_request(
     args: argparse.Namespace, source_config: dict, *, native: bool = False
 ) -> dict:
     """Validate shared metadata, and the native mapping only when that writer is selected."""
+    if args.ep_size < 1:
+        raise ValueError("--ep_size must be positive.")
+    text_config = source_config.get("text_config") or source_config
+    num_experts = next(
+        (
+            text_config[key]
+            for key in ("num_local_experts", "n_routed_experts", "num_experts")
+            if text_config.get(key) is not None
+        ),
+        None,
+    )
+    if num_experts is not None and num_experts % args.ep_size:
+        raise ValueError("The routed expert count must be divisible by --ep_size.")
+    if not native:
+        return {}
     architectures = source_config.get("architectures") or []
-    rules = all_mcore_hf_export_mapping.get(architectures[0] if architectures else "", {})
+    rules = _native_exporter().all_mcore_hf_export_mapping.get(
+        architectures[0] if architectures else "", {}
+    )
     capabilities = {
         name: rules[name]
         for name in (
@@ -262,21 +295,6 @@ def validate_export_request(
         )
         if name in rules
     }
-    if args.ep_size < 1:
-        raise ValueError("--ep_size must be positive.")
-    text_config = source_config.get("text_config") or source_config
-    num_experts = next(
-        (
-            text_config[key]
-            for key in ("num_local_experts", "n_routed_experts", "num_experts")
-            if text_config.get(key) is not None
-        ),
-        None,
-    )
-    if num_experts is not None and num_experts % args.ep_size:
-        raise ValueError("The routed expert count must be divisible by --ep_size.")
-    if not native:
-        return capabilities
     if args.tp_size != 1:
         raise ValueError("ModelOpt's native writer requires --tp_size 1.")
     if capabilities.get("main_model_only"):
@@ -334,38 +352,20 @@ def preflight_export(args: argparse.Namespace, *, native: bool = False) -> dict:
     return dist.all_reduce("Export metadata preflight", inspect, combine=agree)
 
 
-def export_weight_only_fakequant(model: list, args, trust_remote_code: bool) -> None:
-    """Fold unwrapped chunks and use ModelOpt's writer without source-format requantization."""
-    capabilities = args.export_capabilities
-
-    def check():
-        for chunk in model:
-            validate_weight_only_quantizers(
-                chunk,
-                supported_formats=capabilities.get("supported_weight_formats"),
-                module_patterns=capabilities.get("quantized_module_patterns"),
-                require_fake=True,
-                excluded_prefixes=("mtp",) if args.exclude_mtp else (),
-            )
-        return True
-
-    dist.all_reduce("Weight-only fake export", check, combine=all)
-    for chunk in model:
-        mtq.fold_weight(chunk)
-    export_unified_hf(model[0], args, trust_remote_code)
-
-
 def export_vllm_fakequant(bridge, model: list, export_dir: str) -> None:
-    """Fold the weight quantizers into BF16 weights and save them with Megatron-Bridge.
+    """Fold weight quantizers and save their native floating-point dtypes with Megatron-Bridge.
 
     Megatron-Bridge writes the enabled quantizers' ranges and settings under HF names to
     ``quantizer_state.pth`` and ``quant_recipe.yaml``, the sidecars ``vllm_serve_fakequant.py``
     loads; it writes none when no quantizer is left enabled (e.g. weight-only formats).
     """
-    # Native Bridge is optional until this export path is selected.
-    from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
-
-    if not hasattr(MegatronModelBridge, "build_modelopt_quantizer_recipe"):
+    if "preserve_parameter_dtype" not in inspect.signature(bridge.save_hf_pretrained).parameters:
+        raise RuntimeError(
+            "--vllm_fakequant_export needs Megatron-Bridge's "
+            "save_hf_pretrained(..., preserve_parameter_dtype=True) support; upgrade "
+            "Megatron-Bridge using the Pre-Requisites in examples/megatron_bridge/README.md."
+        )
+    if not callable(getattr(bridge._model_bridge, "build_modelopt_quantizer_recipe", None)):
         raise RuntimeError(
             "--vllm_fakequant_export needs a Megatron-Bridge that writes the quantizer sidecars "
             "(quantizer_state.pth and quant_recipe.yaml); see the Pre-Requisites in "
@@ -374,9 +374,9 @@ def export_vllm_fakequant(bridge, model: list, export_dir: str) -> None:
     for chunk in model:
         check_mcore_vllm_fakequant_quantizers(unwrap_model(chunk))
         mtq.fold_weight(unwrap_model(chunk))
-    bridge.save_hf_pretrained(model, export_dir)
+    bridge.save_hf_pretrained(model, export_dir, preserve_parameter_dtype=True)
     if dist.is_master():
-        # The weights are BF16, so a pre-quantized source's quantization config would misdescribe them.
+        # Folded weights must not retain the source checkpoint's packed quantization config.
         config_path = Path(export_dir) / "config.json"
         config = json.loads(config_path.read_text())
         if config.pop("quantization_config", None) is not None:
@@ -506,7 +506,7 @@ def use_bridge_export(bridge, model: list, args: argparse.Namespace) -> bool:
     # Before the parallelism errors below, which a rerun at the parallelism they ask for wouldn't
     # get past. The same model type on every rank.
     language_model, _ = get_language_model(unwrap_model(model[0]))
-    if isinstance(language_model, HybridModel) and not has_hybrid_export_rules(
+    if isinstance(language_model, HybridModel) and not _native_exporter().has_hybrid_export_rules(
         arch := bridge.hf_pretrained.config.architectures[0]
     ):
         if args.modelopt_megatron_exporter:
@@ -600,7 +600,7 @@ def export_unified_hf(unwrapped_model, args: argparse.Namespace, trust_remote_co
             "ignore", "export_mcore_gpt_to_hf is deprecated", DeprecationWarning
         )
         options = {"export_mtp": False} if getattr(args, "exclude_mtp", False) else {}
-        export_mcore_gpt_to_hf(
+        _native_exporter().export_mcore_gpt_to_hf(
             unwrapped_model,
             args.local_checkpoint_path,
             export_extra_modules=export_extra_modules,
@@ -618,14 +618,18 @@ def main(args: argparse.Namespace):
     args.hub_model_id, args.local_checkpoint_path = ensure_local_checkpoint(
         args.hf_model_name_or_path
     )
+    if args.vllm_fakequant_export and args.modelopt_megatron_exporter:
+        raise ValueError(
+            "--vllm_fakequant_export uses Megatron-Bridge and cannot be combined with "
+            "--modelopt_megatron_exporter."
+        )
+    if args.vllm_fakequant_export and args.export_extra_modules:
+        raise ValueError("--export_extra_modules is not supported with --vllm_fakequant_export.")
     native_requested = args.modelopt_megatron_exporter or args.export_extra_modules
-    args.export_capabilities = preflight_export(args, native=native_requested)
+    preflight_export(args, native=native_requested)
     trust_remote_code = is_safe_repo(
         trust_remote_code=args.trust_remote_code, hf_path=args.local_checkpoint_path
     )
-    if args.vllm_fakequant_export and args.export_extra_modules:
-        raise ValueError("--export_extra_modules is not supported with --vllm_fakequant_export.")
-
     provider_overrides = {
         "tensor_model_parallel_size": args.tp_size,
         "pipeline_model_parallel_size": args.pp_size,
@@ -666,23 +670,12 @@ def main(args: argparse.Namespace):
 
     if args.vllm_fakequant_export:
         print_rank_0(f"Exporting vLLM fake-quant checkpoint to {args.export_unified_hf_path}...")
-        if args.modelopt_megatron_exporter or (
-            args.export_capabilities.get("weight_only", False)
-            and args.export_capabilities.get("preserve_parameter_dtype", False)
-        ):
-            # Bridge's ordinary fake save can restore a source model's quantized dtypes.
-            if not native_requested:
-                args.export_capabilities = preflight_export(args, native=True)
-            export_weight_only_fakequant(
-                [unwrap_model(chunk) for chunk in model], args, trust_remote_code
-            )
-        else:
-            export_vllm_fakequant(bridge, model, args.export_unified_hf_path)
+        export_vllm_fakequant(bridge, model, args.export_unified_hf_path)
     elif use_bridge_export(bridge, model, args):
         export_bridge_hf(bridge, model, args)
     else:
         if not native_requested:
-            args.export_capabilities = preflight_export(args, native=True)
+            preflight_export(args, native=True)
         export_unified_hf(unwrapped_model, args, trust_remote_code)
     args.checkpoint_exported = True
     print_rank_0(f"Exported HuggingFace checkpoint to {args.export_unified_hf_path}")

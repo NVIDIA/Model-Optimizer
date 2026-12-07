@@ -85,9 +85,7 @@ def test_weight_only_validation_uses_weight_ownership_and_checks_container_child
             quantizer.disable_quant()
     model.input_quantizer = TensorQuantizer()
     model.input_quantizer.disable()
-    validate_weight_only_quantizers(
-        model, supported_formats=("iq2_xxs",), require_fake=True, module_patterns=("",)
-    )
+    validate_weight_only_quantizers(model, supported_formats=("iq2_xxs",), module_patterns=("",))
     with pytest.raises(ValueError):
         validate_weight_only_quantizers(model, module_patterns=("weight_quantizer*",))
 
@@ -150,18 +148,6 @@ def test_weight_only_validation_rejects_applied_transforms_even_when_quantizer_d
         assert torch.equal(quantizer(torch.ones(4)), torch.full((4,), 2.0))
         with quantizer.disable_pre_quant_scale():
             validate_weight_only_quantizers(model)
-
-
-@pytest.mark.parametrize("if_quant", [True, False])
-def test_weight_only_validation_can_require_fake_weights_without_mutating_real_quantizers(if_quant):
-    model = torch.nn.Linear(4, 4)
-    model.weight_quantizer = TensorQuantizer(QuantizerAttributeConfig(fake_quant=False))
-    if not if_quant:
-        model.weight_quantizer.disable_quant()
-    validate_weight_only_quantizers(model)
-    with pytest.raises(ValueError):
-        validate_weight_only_quantizers(model, require_fake=True)
-    assert not model.weight_quantizer.fake_quant
 
 
 def test_weight_only_validation_excludes_only_the_requested_subtree():
