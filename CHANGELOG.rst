@@ -127,7 +127,7 @@ Changelog
 - Fix restoring a Megatron checkpoint of grouped MoE experts with block-scaled weight quantizers (e.g. FP8 2D blocks) at another expert tensor-parallel size before its weights load (as Megatron-Bridge does), which could fail with ``detected nan values in amax``.
 - Fix Minitron pruning and NAS of Mamba and hybrid models such as Nemotron-H failing with Megatron-Core 0.21, and GatedDeltaNet state quantization refusing fla-core 0.6.
 - Fix restoring a Megatron checkpoint of grouped MoE experts with block-scaled weight quantizers (e.g. FP8 2D blocks) at another expert tensor-parallel size before its weights load (as Megatron-Bridge does), which could fail with ``detected nan values in amax`` or, for 1D blocks (e.g. INT4), a CUDA device-side assert or a checkpoint shape mismatch.
-- Fix QAT / QAD gradients of Transformer Engine ``LayerNormLinear`` layers (e.g. Megatron-Core's fused-norm ``linear_qkv`` / ``linear_fc1`` and Gated DeltaNet's ``in_proj``) whose quantizers scale or rotate their inputs (AWQ / SmoothQuant ``pre_quant_scale``, ``rotate``): the backward ignored these transforms, so the input and weight gradients did not match the quantized forward.
+- Fix QAT / QAD gradients of Transformer Engine ``LayerNormLinear`` layers (e.g. Megatron-Core's fused-norm ``linear_qkv`` / ``linear_fc1`` and Gated DeltaNet's ``in_proj``) whose quantizers scale or rotate their inputs (AWQ / SmoothQuant ``pre_quant_scale``, ``rotate``): the backward ignored these transforms, so the input and weight gradients did not match the quantized forward. Such quantized layers now turn off Transformer Engine's ``ub_overlap_rs_dgrad`` userbuffer overlap, with a warning.
 
 *Misc*
 
