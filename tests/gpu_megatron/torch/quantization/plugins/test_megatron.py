@@ -1299,6 +1299,18 @@ _FP8_2D_BLOCK_FC1_CFG = {
     "algorithm": "max",
 }
 
+# INT4 in blocks of 16 along the input, on the column-parallel experts only.
+_INT4_BLOCK_FC1_CFG = {
+    "quant_cfg": [
+        {"quantizer_name": "*", "enable": False},
+        {
+            "quantizer_name": "*experts*linear_fc1.weight_quantizer",
+            "cfg": {"num_bits": 4, "block_sizes": {-1: 16}},
+        },
+    ],
+    "algorithm": "max",
+}
+
 
 def _test_te_grouped_sharded_state_dict_reshard_helper(
     save_tp_size,
@@ -1486,6 +1498,8 @@ def _test_te_grouped_sharded_state_dict_reshard_helper(
         # A block amax at a TP change is recalibrated from the expert weights, not loaded yet.
         pytest.param(_FP8_2D_BLOCK_FC1_CFG, False, 1, 1, 2, 1, id="fp8-2d-block-tp-upsize"),
         pytest.param(_FP8_2D_BLOCK_FC1_CFG, False, 2, 1, 1, 1, id="fp8-2d-block-tp-downsize"),
+        pytest.param(_INT4_BLOCK_FC1_CFG, False, 1, 1, 2, 1, id="int4-block-tp-upsize"),
+        pytest.param(_INT4_BLOCK_FC1_CFG, False, 2, 1, 1, 1, id="int4-block-tp-downsize"),
         pytest.param(
             mtq.NVFP4_W4A4_WEIGHT_MSE_FP8_SWEEP_CFG,
             True,

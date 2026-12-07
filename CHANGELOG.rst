@@ -123,7 +123,7 @@ Changelog
 - Fix a sparse Megatron model quantized on top saving only the first tensor-parallel rank's weight masks in its checkpoint at tensor-parallel size > 1. Such checkpoints saved by earlier versions no longer load, even at their saved tensor-parallel size: re-save them from the original sparse model (restoring and re-saving one cannot recover the missing masks).
 - Fix quantizing Megatron-Core MoE models with grouped GEMM experts on Transformer Engine 2.21 and later, which failed or left the expert weights unquantized.
 - ``export_mcore_gpt_to_hf(..., export_extra_modules=True)`` now refuses an EAGLE-1 draft (``use_aux_hidden_state=False``, as in the default EAGLE config) with a clear error instead of failing with an ``AttributeError``; it exports EAGLE-3 drafts, now with their ``d2t`` mapping when the draft vocabulary is smaller than the target's.
-- Fix restoring a Megatron checkpoint of grouped MoE experts with block-scaled weight quantizers (e.g. FP8 2D blocks) at another expert tensor-parallel size before its weights load (as Megatron-Bridge does), which could fail with ``detected nan values in amax``.
+- Fix restoring a Megatron checkpoint of grouped MoE experts with block-scaled weight quantizers (e.g. FP8 2D blocks) at another expert tensor-parallel size before its weights load (as Megatron-Bridge does), which could fail with ``detected nan values in amax`` or, for 1D blocks (e.g. INT4), a CUDA device-side assert or a checkpoint shape mismatch.
 
 *Misc*
 
