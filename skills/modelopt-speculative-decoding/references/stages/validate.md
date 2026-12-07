@@ -17,18 +17,19 @@ whose name varies by launch mode (Slurm: `sbatch_*.out`, local Docker: `*.log`).
 ## Step 1 — Check task outcomes
 
 Every task in the YAML must have run, succeeded and left its output. Decide from the
-scheduler's final state (on Slurm, `sacct`: only `COMPLETED` with exit `0:0` passes), not
-from the log; the log, read as in `review-logs.md`, explains a failure. A task still
-`PENDING` with reason `DependencyNeverSatisfied` never ran because an earlier task
-failed: do not wait for it.
+scheduler's final state (on Slurm, `sacct`: only `COMPLETED` with exit `0:0` passes;
+locally, `nemo experiment status <id>`), not from the log; the log, read as in
+`review-logs.md`, explains a failure. A task still `PENDING` with reason
+`DependencyNeverSatisfied` never ran because an earlier task failed: do not wait for it.
 
 A clean exit is not always a pass, and a failed task's own result says why:
 
-- `common/specdec/vllm_smoke_test.sh` writes `pass` and `stage` to `SMOKE_JSON`. Before
-  concluding vLLM cannot serve the target, rule out a `SERVER_TIMEOUT` too short for its
-  size, serve flags it needs that the training example sets (`SERVE_EXTRA_ARGS` such as
-  `--trust-remote-code`, `SERVE_MAX_MODEL_LEN`, `SERVE_BLOCK_SIZE`; the script takes the
-  same `SERVE_*` variables) and, with `DRAFT_MODEL` set, a missing export.
+- `common/specdec/vllm_smoke_test.sh` writes `pass` and `stage` to `SMOKE_JSON` when set
+  (otherwise read its log). Before concluding vLLM cannot serve the target, rule out a
+  `SERVER_TIMEOUT` too short for its size, serve flags it needs that the training example
+  sets (`SERVE_EXTRA_ARGS` such as `--trust-remote-code`, `SERVE_MAX_MODEL_LEN`,
+  `SERVE_BLOCK_SIZE`; the script takes the same `SERVE_*` variables) and, with
+  `DRAFT_MODEL` set, a missing export.
 - `common/vllm/query.sh` exits 0 even when `query.py` fails: its data is complete only
   when every shard has a non-empty `.jsonl` and its `.done` marker, and the shard count and
   rows match what the task was set to produce. `query.py` lowers the shard count for small
@@ -45,7 +46,7 @@ If any task failed, go to `triage.md` instead.
 
 In the training log, the loss should fall and never be NaN, and the run should reach its
 planned number of steps. Where the run has a regression gate (`check_regression.py`),
-confirm its `=== Regression Check ===` block is in the log, since it runs with
+confirm its `=== Regression Check (` block is in the log, since it runs with
 `|| true`. Never report the training pipeline's own acceptance rate for Domino or DSpark:
 it runs the backbone without their head.
 
@@ -53,7 +54,7 @@ For a streaming run, also check `EAGLE_CAPTURE_IDS`: a wrong id caps acceptance 
 without any error. It must equal the recipe's layer ids (`target_layer_ids`, or EAGLE3's
 `eagle_aux_hidden_state_layer_ids`; if unset, the defaults from `build_target_layer_ids`
 in `modeling_dflash.py` or `default_eagle_aux_layer_ids` in `hf_eagle.py`), each plus 1,
-then the target's `num_hidden_layers` unless `data.final_aux_is_base_hidden` is set.
+then the target's `num_hidden_layers` unless `data.final_aux_is_base_hidden` is `true`.
 
 ## Step 3 — Check acceptance length
 
@@ -61,13 +62,13 @@ Read *Quality gate* in `../algorithms/<algorithm>.md` first: it names the metric
 threshold, if any. Benchmark tasks exit 0 whatever the acceptance length: read it from
 the output and compare it with the threshold yourself. A DSpark drafter's acceptance
 length comes from serving the export on vLLM (`quick_check.sh --engine VLLM
---speculative_algorithm DSPARK`); Domino has no acceptance evaluation yet, so its gate
-is Step 2's regression check.
+--speculative_algorithm DSPARK --draft_model_dir <export> --block_size <the drafter's>`);
+Domino has no acceptance evaluation yet, so its gate is Step 2's regression check.
 
 When comparing two drafters, their acceptance lengths are comparable only if their
-benchmark YAMLs differ in nothing but the drafter: path, algorithm and its block size or
-draft length, and output directory. Quote the `diff` in the report; any other difference
-voids the comparison, so fix it and re-run.
+benchmark YAMLs differ in no setting but the drafter: path, algorithm and its block size
+or draft length, and output directory. Quote the `diff` in the report; any other setting
+difference (comments aside) voids the comparison, so fix it and re-run.
 
 ## Step 4 — Produce validation report
 
