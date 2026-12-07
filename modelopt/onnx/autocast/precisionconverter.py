@@ -217,6 +217,8 @@ class PrecisionConverter:
         # We remove any existing casts to FP16/BF16/FP32, as we will be adding our own
         self._remove_preexisting_casts()
 
+        self._type_untyped_custom_op_outputs()
+
         # Convert inputs to reduced precision type
         if not self.keep_io_types:
             for input in self.model.graph.input:
@@ -336,6 +338,43 @@ class PrecisionConverter:
         for vi in self.model.graph.value_info:
             if vi.type.tensor_type.elem_type == onnx.TensorProto.UNDEFINED:
                 vi.type.tensor_type.elem_type = self.low_precision_type.onnx_type
+
+    def _type_untyped_custom_op_outputs(self) -> None:
+        """Give an untyped custom op output the float type of the op's first input.
+
+        ONNX shape inference cannot type the outputs of ops it has no schema for. Such an output
+        would be treated as not castable, so no cast would separate it from consumers in another
+        precision. Only the first output is typed, since other outputs may hold integer data. This
+        is the same assumption ``_propagate_types_shapes_custom_ops`` makes after conversion.
+        """
+        if not self.custom_ops:
+            return
+        for node in self.model.graph.node:
+            if node.op_type not in self.custom_ops or not node.input or not node.output:
+                continue
+            output_name = node.output[0]
+            output_info = self.value_info_map.get(output_name)
+            if not output_name or (
+                output_info is not None
+                and output_info.type.tensor_type.elem_type != onnx.TensorProto.UNDEFINED
+            ):
+                continue
+            if node.input[0] in self.value_info_map:
+                input_type = self.value_info_map[node.input[0]].type.tensor_type.elem_type
+            elif node.input[0] in self.initializer_map:
+                input_type = self.initializer_map[node.input[0]].data_type
+            else:
+                continue
+            if input_type not in ONNX_TYPES:
+                continue
+            if output_info is None:
+                output_info = self.model.graph.value_info.add()
+                output_info.name = output_name
+                self.value_info_map[output_name] = output_info
+            output_info.type.tensor_type.elem_type = input_type
+            logger.debug(
+                f"Typed custom op output {output_name} as {onnx.TensorProto.DataType.Name(input_type)}"
+            )
 
     def _propagate_types_shapes_custom_ops(self, model):
         """Propagate types and shapes after insertion of 'Cast' nodes or other graph modifications."""
