@@ -1,0 +1,35 @@
+# Saved 1,730-question multimodal cohort with explicit options; 16 repeats.
+config_paths:
+  - common.yaml
+  - resources_servers/mcqa/configs/mcqa.yaml
+mmmu_pro_resources:
+  _inherit_from: mcqa
+  resources_servers:
+    mcqa:
+      grading_mode: strict_single_letter_boxed
+mmmu_pro_agent:
+  _inherit_from: mcqa_simple_agent
+  responses_api_agents:
+    simple_agent:
+      max_steps: 1
+      resources_server:
+        type: resources_servers
+        name: mmmu_pro_resources
+      datasets:
+        - name: mmmu_pro
+          type: benchmark
+          jsonl_fpath: ${oc.env:GYM_DATA_DIR}/mmmu_pro_v3.jsonl
+          prompt_config:
+          prepare_script:
+          num_repeats: 16
+mmmu_pro_environment:
+  _inherit_from: mcqa_environment_server
+  environment_servers:
+    single_agent_turn_legacy:
+      resources_server:
+        type: resources_servers
+        name: mmmu_pro_resources
+      agent_server:
+        type: responses_api_agents
+        name: mmmu_pro_agent
+num_repeats: 16
