@@ -252,13 +252,13 @@ python3 scripts/evaluate_external_draft.py trace \
 ```
 
 Then score any number of drafts on that trace. One draft forward pass per sequence gives the AL at every draft length,
-and `inf` is unbounded drafting. The draft's sampling settings should match how it is served:
+and `inf` is unbounded drafting. The draft's temperature, top-k and top-p default to the target's, as recorded in the
+trace; pass `--temperature`, `--top_k` and `--top_p` if the draft is served with others:
 
 ```bash
 python3 scripts/evaluate_external_draft.py score \
     --draft nvidia/Llama-3.2-1B-Qwen3.8-27B-Draft \
     --trace qwen38_qualitative.jsonl \
-    --top_k 20 --top_p 0.95 \
     --draft_lengths 7,11,16,inf \
     --output llama1b.json
 ```
@@ -276,6 +276,11 @@ for each output follows exactly from the $a_i$. At draft length $k$, a round end
 proposals. AL is the number of generated tokens divided by the expected number of rounds, pooled within each category.
 The script reports AL per category, the mean over categories (the figure quoted for Qwen3.8-27B), and AL pooled over all
 tokens.
+
+That assumes the draft samples its proposals from $q$ (probabilistic drafting), which is how the Qwen3.8-27B numbers
+were measured. vLLM drafts greedily unless the speculative config sets `draft_sample_method: probabilistic`. A greedy
+draft proposes its most likely token, and a position is then accepted exactly when $x_i$ is that token. Pass
+`--draft_sampling greedy` to score that mode; greedy drafting usually gives a lower AL against a sampled target.
 
 $p$ and $q$ must be the distributions actually sampled from in deployment. `trace` records $p$ after the target's
 temperature, top-k and top-p, and `score` should use the draft's serving settings. Scoring a model against its own trace

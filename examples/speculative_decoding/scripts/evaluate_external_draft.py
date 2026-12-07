@@ -35,6 +35,8 @@ top-k and top-p, at the same prefix.
 2. At a position where the draft proposes, the emitted token x comes from an accepted
    proposal with probability min(p(x), q(x)), out of p(x) in total. Given x, the proposal
    was therefore accepted with probability a = min(1, q(x) / p(x)).
+   A greedy draft (--draft_sampling greedy) proposes its argmax d instead, accepted with
+   probability p(d), and a rejection never resamples d: given x, a = 1 if x = d, else 0.
 3. A standalone draft conditions only on the tokens before the position, which the trace
    fixes. Its proposal there is a fresh draw that does not depend on where the round
    started or on what happened at other positions. So, given the trace, the accept events
@@ -56,9 +58,7 @@ different inputs depending on where the round started, so it does not apply to t
 import argparse
 import json
 import math
-import os
 import sys
-import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -137,13 +137,7 @@ def trace(args):
     outputs = llm.generate(prompts, sampling)
     meta = {"target": args.target, "temperature": args.temperature, "top_k": args.top_k}
     meta["top_p"] = args.top_p
-    # Write then rename, so an interrupted run neither leaves a partial trace that scores
-    # as a complete one nor destroys an earlier trace at the same path.
-    dest = Path(args.output)
-    # A uniquely named file, so overlapping runs, even on different hosts, never share one.
-    with tempfile.NamedTemporaryFile(
-        "w", dir=dest.parent, prefix=f"{dest.name}.", suffix=".tmp", delete=False
-    ) as f:
+    with open(args.output, "w") as f:
         f.write(json.dumps({"meta": meta}) + "\n")
         for r, p, o in zip(requests, prompts, outputs):
             out = o.outputs[0]
@@ -151,8 +145,6 @@ def trace(args):
             rec = {"question_id": r.question_id, "category": r.category}
             rec.update(prompt_ids=p["prompt_token_ids"], output_ids=list(out.token_ids))
             f.write(json.dumps({**rec, "output_logprobs": lps}) + "\n")
-    os.chmod(f.name, 0o644)  # NamedTemporaryFile creates it private (0600)
-    os.replace(f.name, dest)
     print(f"wrote {len(outputs)} traces to {args.output}")
 
 
@@ -174,12 +166,13 @@ def draft_logprobs(logits, tokens, temperature, top_k, top_p):
 def score(args):
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    if args.output and Path(args.output).exists() and os.path.samefile(args.output, args.trace):
-        raise SystemExit("--output would overwrite the trace; choose another path")
     with open(args.trace) as f:
         meta = json.loads(f.readline())["meta"]
         records = [json.loads(line) for line in f]
+    # The draft's sampling settings default to the target's, as recorded in the trace.
     temperature = meta["temperature"] if args.temperature is None else args.temperature
+    top_k = meta["top_k"] if args.top_k is None else args.top_k
+    top_p = meta["top_p"] if args.top_p is None else args.top_p
     if min(temperature, meta["temperature"]) <= 0:
         raise SystemExit("greedy decoding (temperature 0) is not supported; use temperature > 0")
     if AutoTokenizer.from_pretrained(args.draft).get_vocab() != (
@@ -202,25 +195,28 @@ def score(args):
         # Logits at positions len(prompt)-1 .. end-1 predict the generated tokens.
         logits = model(ids, logits_to_keep=len(out) + 1).logits[0, :-1]
         target = torch.tensor(out, device=args.device)
-        q = (
-            torch.cat(
+        if args.draft_sampling == "greedy":
+            # The draft proposes its argmax and the verifier treats q as one-hot, so a
+            # proposal is accepted with probability p(argmax) and a rejection never resamples
+            # it: given the trace, position i was accepted exactly when x_i is the argmax.
+            accept = (logits.argmax(-1) == target).cpu().double().numpy()
+        else:
+            chunks = range(0, len(out), args.chunk)
+            q = torch.cat(
                 [
                     draft_logprobs(
                         logits[s : s + args.chunk],
                         target[s : s + args.chunk],
                         temperature,
-                        args.top_k,
-                        args.top_p,
+                        top_k,
+                        top_p,
                     )
-                    for s in range(0, len(out), args.chunk)
+                    for s in chunks
                 ]
             )
-            .cpu()
-            .double()
-            .numpy()
-        )
-        p = np.asarray(rec["output_logprobs"], dtype=np.float64)
-        accept = np.exp(np.minimum(0.0, q - p))  # min(1, q(x)/p(x)) at the target's token x
+            p = np.asarray(rec["output_logprobs"], dtype=np.float64)
+            # min(1, q(x)/p(x)) at the target's token x
+            accept = np.exp(np.minimum(0.0, q.cpu().double().numpy() - p))
         cat = rec.get("category") or "all"
         tokens[cat] = tokens.get(cat, 0) + len(out)
         for d in lengths:
@@ -232,8 +228,9 @@ def score(args):
         "draft": args.draft,
         "trace": args.trace,
         "temperature": temperature,
-        "top_k": args.top_k,
-        "top_p": args.top_p,
+        "top_k": top_k,
+        "top_p": top_p,
+        "draft_sampling": args.draft_sampling,
         "per_category": {},
         "category_mean": {},
         "pooled": {},
@@ -281,8 +278,14 @@ def main():
         "--draft_lengths", default="7,11,16,inf", help="comma separated; inf = unbounded"
     )
     s.add_argument("--temperature", type=float, default=None, help="default: the trace's")
-    s.add_argument("--top_k", type=int, default=0, help="draft top-k; 0 = off")
-    s.add_argument("--top_p", type=float, default=1.0, help="draft top-p")
+    s.add_argument("--top_k", type=int, default=None, help="draft top-k; default: the trace's")
+    s.add_argument("--top_p", type=float, default=None, help="draft top-p; default: the trace's")
+    s.add_argument(
+        "--draft_sampling",
+        choices=["probabilistic", "greedy"],
+        default="probabilistic",
+        help="how the draft proposes: sampled from q, or its argmax (vLLM's default)",
+    )
     s.add_argument("--chunk", type=int, default=1024, help="positions per softmax chunk")
     s.add_argument("--device", default="cuda")
 
