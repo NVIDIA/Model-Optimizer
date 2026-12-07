@@ -307,7 +307,7 @@ class PolicyShardWriter:
         if exc_type is not None:
             print(
                 f"Export failed after {self.num_conversations} conversations. "
-                f"{len(self._published())} completed shard(s) remain in {self.output_dir} "
+                f"The {self.shard_idx} shard(s) it completed remain in {self.output_dir} "
                 "and are a partial dump; remove them before training or re-exporting.",
                 file=sys.stderr,
             )
