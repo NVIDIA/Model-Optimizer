@@ -121,6 +121,18 @@ whole conversations longer than it, scored turns included, and prints how many i
 collator pads every sample to `training_seq_len`, so over-sizing spends the difference on
 padding and under-sizing drops the long conversations from the dump.
 
+If you have prompts but no target responses yet, `compute_sparse_policy_vllm.py` generates the
+responses and records the policy in the same vLLM pass, so the target runs once instead of twice.
+It takes the same input, drops each conversation's final assistant turn if there is one, and
+generates a new one at temperature 1 with the given top-k and top-p. The output is the same shard
+format, and no generation-tag chat template is needed.
+
+```bash
+python collect_hidden_states/compute_sparse_policy_vllm.py \
+  --model $TARGET --input-data $CONVERSATIONS --output-dir $POLICY_DIR \
+  --top-k 20 --top-p 0.95 --max-seq-len $SEQ_LEN
+```
+
 On a large corpus the first run spends a long time building the memmapped cache beside the
 shards. Under `torchrun` only rank 0 builds it and the others wait, so build it once in a
 single process first and point every run at the same `data.sparse_cache_dir`:

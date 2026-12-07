@@ -18,31 +18,29 @@
 import gzip
 import importlib.util
 import json
+import math
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 from modelopt.torch.speculative.external.sparse_data import SparsePolicyDataset
 
-_PRODUCER = (
-    Path(__file__).parents[4]
-    / "examples"
-    / "speculative_decoding"
-    / "collect_hidden_states"
-    / "compute_sparse_policy_hf.py"
+_PRODUCERS = (
+    Path(__file__).parents[4] / "examples" / "speculative_decoding" / "collect_hidden_states"
 )
 
 VOCAB = 64
 TOPK = 8
 
 
-def _load_producer():
+def _load_producer(name):
     """Import the example script by path; it is not an installed module."""
-    sys.path.insert(0, str(_PRODUCER.parent))
+    sys.path.insert(0, str(_PRODUCERS))
     try:
-        spec = importlib.util.spec_from_file_location("compute_sparse_policy_hf", _PRODUCER)
+        spec = importlib.util.spec_from_file_location(name, _PRODUCERS / f"{name}.py")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         return module
@@ -62,7 +60,8 @@ pytest.importorskip("transformers")
 # fail to collect rather than skip.
 from modelopt.torch.speculative.plugins.hf_external import HFExternalDraftModel
 
-producer = _load_producer()
+producer = _load_producer("compute_sparse_policy_hf")
+vllm_producer = _load_producer("compute_sparse_policy_vllm")
 
 
 def test_record_round_trips_with_the_shift_the_loss_expects(tmp_path):
@@ -119,3 +118,36 @@ def test_multi_turn_spans_do_not_swallow_the_user_turns():
     # the second turn's prompt carries the intervening user turn as context, unscored
     assert len(first["gen_ids"]) == 3 and len(second["gen_ids"]) == 3
     assert len(second["prompt_ids"]) == 9
+
+
+def test_vllm_record_round_trips(tmp_path):
+    """The vLLM dump's records decode to the policy vLLM returned, at the right positions."""
+    prompt, gen = [1, 2, 3], [7, 9]
+    lp = lambda p: SimpleNamespace(logprob=math.log(p) if p else -math.inf)  # noqa: E731
+    # Position 0: vLLM returns top_k entries plus the sampled token (11) outside them, and
+    # the nucleus dropped one slot. Position 1: the sampled token is among the top_k.
+    completion = SimpleNamespace(
+        token_ids=gen,
+        logprobs=[
+            {5: lp(0.7), 7: lp(0.3), 8: lp(0), 11: lp(0)},
+            {9: lp(0.6), 4: lp(0.4), 6: lp(0)},
+        ],
+    )
+    record = vllm_producer.policy_record("c0", prompt, completion, top_k=3)
+    shard = tmp_path / "p.jsonl.gz"
+    with gzip.open(shard, "wt") as f:
+        f.write(json.dumps(record) + "\n")
+
+    item = SparsePolicyDataset([str(shard)], max_length=16, top_k=3)[0]
+    assert item["input_ids"].tolist() == prompt + gen
+    assert item["loss_mask"].tolist() == [0, 0, 0, 1, 1]
+    # The policy for gen[i] is stored at its own sequence index, as the HF dump stores it.
+    got = {
+        t: {
+            k: round(float(p), 2)
+            for k, p in zip(item["teacher_topk_tok"][t].tolist(), item["teacher_topk_prob"][t])
+            if p > 0
+        }
+        for t in (3, 4)
+    }
+    assert got == {3: {5: 0.7, 7: 0.3}, 4: {9: 0.6, 4: 0.4}}
