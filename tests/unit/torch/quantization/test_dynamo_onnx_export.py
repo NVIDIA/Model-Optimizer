@@ -182,6 +182,20 @@ def _attribute(node, name):
     )
 
 
+def _ort_session(model):
+    # The reference evaluator lacks opset-23 INT8 Q/DQ, and the Windows x64 extra pins
+    # ONNX Runtime 1.22, which cannot load opset 23; the export checks still run there.
+    ort = pytest.importorskip("onnxruntime", minversion="1.24")
+    # Run the exported graph as written. On x86 CPUs, ORT's Q/DQ rewrites change its numerics:
+    # AVX2 QGemm saturates u8*s8 pair sums at full-range INT8 values, and S8-to-U8 conversion
+    # breaks the Q node that propagation copies past MaxPool.
+    options = ort.SessionOptions()
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    return ort.InferenceSession(
+        model.SerializeToString(), options, providers=["CPUExecutionProvider"]
+    )
+
+
 def _constant(model, name):
     initializer = next((item for item in model.graph.initializer if item.name == name), None)
     if initializer is not None:
@@ -431,10 +445,7 @@ def test_helper_int8_scale_underflow_matches_eager_or_rejects(
         return
 
     exported = _helper_export(model, inputs, 23, tmp_path, weights_dtype=weights_dtype)
-    # The reference evaluator lacks opset-23 INT8 Q/DQ, and the Windows x64 extra pins
-    # ONNX Runtime 1.22, which cannot load opset 23; the export checks above still run there.
-    ort = pytest.importorskip("onnxruntime", minversion="1.24")
-    session = ort.InferenceSession(exported.SerializeToString(), providers=["CPUExecutionProvider"])
+    session = _ort_session(exported)
     graph_input = exported.graph.input[0]
     input_dtype = onnx.helper.tensor_dtype_to_np_dtype(graph_input.type.tensor_type.elem_type)
     actual = torch.from_numpy(
@@ -459,9 +470,7 @@ def test_helper_exports_activation_only_pooling(tmp_path, config, pool_only):
     exported = _helper_export(model, inputs, 23, tmp_path)
     if config is mtq.FP8_DEFAULT_CFG:
         return  # ONNX Runtime CPU cannot run TensorRT FP8 Q/DQ.
-    ort = pytest.importorskip("onnxruntime", minversion="1.24")
-    session = ort.InferenceSession(exported.SerializeToString(), providers=["CPUExecutionProvider"])
-    (actual,) = session.run(None, {exported.graph.input[0].name: inputs[0].numpy()})
+    (actual,) = _ort_session(exported).run(None, {exported.graph.input[0].name: inputs[0].numpy()})
     torch.testing.assert_close(torch.from_numpy(actual), model(*inputs))
 
 
