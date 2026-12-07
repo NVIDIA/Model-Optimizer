@@ -205,6 +205,49 @@ def test_run_with_random_inputs_gqa_attention_mask(calibrate_per_node):
     assert np.isfinite(results["Y"].absmax if calibrate_per_node else results["Y"]).all()
 
 
+@pytest.mark.parametrize("calibrate_per_node", [False, True])
+def test_run_with_random_inputs_rotary_position_ids(calibrate_per_node):
+    """Random inputs keep RotaryEmbedding's integer position_ids at a valid position."""
+    seq, hidden, num_heads, max_positions = 4, 16, 2, 8
+    half_head = hidden // num_heads // 2
+    graph = helper.make_graph(
+        [
+            helper.make_node(
+                "RotaryEmbedding",
+                ["X", "position_ids", "cos", "sin"],
+                ["Y"],
+                name="rope",
+                domain="com.microsoft",
+                num_heads=num_heads,
+            ),
+            helper.make_node("Cast", ["position_ids"], ["positions"], name="cast", to=1),
+        ],
+        "rotary",
+        [
+            helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, seq, hidden]),
+            helper.make_tensor_value_info("position_ids", TensorProto.INT64, [1, seq]),
+        ],
+        [
+            helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, seq, hidden]),
+            helper.make_tensor_value_info("positions", TensorProto.FLOAT, [1, seq]),
+        ],
+        [
+            numpy_helper.from_array(np.ones((max_positions, half_head), np.float32), "cos"),
+            numpy_helper.from_array(np.zeros((max_positions, half_head), np.float32), "sin"),
+        ],
+    )
+    model = helper.make_model(
+        graph,
+        opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)],
+        ir_version=10,
+    )
+
+    results = ReferenceRunner(model).run(calibrate_per_node=calibrate_per_node)
+    positions = results["positions"]
+    assert (positions.absmax if calibrate_per_node else np.abs(positions).max()) == 0
+    assert np.isfinite(results["Y"].absmax if calibrate_per_node else results["Y"]).all()
+
+
 def test_run_with_json_inputs(reference_runner):
     """Test running inference with JSON inputs."""
     # Create test inputs

@@ -98,7 +98,7 @@ Changelog
 - Fix blocked INT4 ONNX exports using the wrong dequantization axis for transposed weights, which prevented TensorRT and ONNX Runtime from executing affected models. Re-export affected models.
 - Fix ONNX INT4 AWQ-Lite computing per-block weight scales from the wrong rows, which skewed the scale search. Re-run AWQ-Lite quantization on affected models.
 - Fix ONNX quantization and ONNX AutoCast failing with "No Op registered" on models that use ONNX Runtime's default-domain ``SimplifiedLayerNormalization``, such as onnx-community Llama, Qwen3 and Gemma 3 exports. With TensorRT Python installed on Linux, TensorRT plugin discovery can still reject these models.
-- Fix ONNX AutoCast failing or crashing without ``--calibration_data`` on LLM exports that use ``GroupQueryAttention``. The random reference inputs now keep integer ``attention_mask`` inputs at all ones, so the derived ``seqlens_k`` stays valid.
+- Fix ONNX AutoCast failing or crashing without ``--calibration_data`` on LLM exports that use ``GroupQueryAttention`` or ``RotaryEmbedding``. The random reference inputs now keep integer ``attention_mask`` inputs at all ones, so the derived ``seqlens_k`` stays valid, and integer ``position_ids`` inputs at 0.
 - Standalone ONNX AutoTune now rejects checkpoint resumes whose saved quantization type conflicts with an explicit ``--quant_type`` (or the default ``int8`` for an auto-discovered checkpoint when ``--quant_type`` is omitted), while explicit ``--state_file`` resumes without ``--quant_type`` inherit the saved type and calibrated PTQ AutoTune continues to re-profile. Pass the checkpoint's ``--quant_type`` to resume, or use a fresh output directory and omit or change ``--state_file`` to start over.
 
 *Speculative Decoding*
