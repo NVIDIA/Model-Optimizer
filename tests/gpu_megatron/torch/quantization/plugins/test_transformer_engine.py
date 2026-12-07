@@ -27,6 +27,7 @@ import modelopt.torch.quantization as mtq
 from modelopt.torch.quantization.conversion import set_quantizer_attributes_partial
 from modelopt.torch.quantization.extensions import get_cuda_ext_mx
 from modelopt.torch.quantization.nn import GroupedQuantizer, QuantModule
+from modelopt.torch.quantization.utils.calib_utils import forward_and_gemm_input
 
 
 class TELinear(nn.Module):
@@ -321,6 +322,22 @@ def test_quantize_forward_backward():
 
         # In-directly tests that gradients were computed correctly
         assert linear.weight.grad is not None and linear.weight.grad.abs().sum() > 0.0
+
+
+@torch.no_grad()
+def test_layernorm_linear_calibration_reads_the_normalized_input():
+    """GPTQ, AWQ, local Hessian and imatrix read a ``LayerNormLinear``'s GEMM input, which is the
+    normalized forward argument, not the argument itself."""
+    set_seed()
+    model = nn.Sequential(te.pytorch.LayerNormLinear(32, 16, normalization="RMSNorm")).cuda()
+    model[0].layer_norm_weight.uniform_(0.5, 2.0)
+    mtq.quantize(model, mtq.INT8_DEFAULT_CFG, lambda m: m(torch.randn(4, 32, device="cuda")))
+    layer = model[0]
+    x = 10 * torch.randn(4, 32, device="cuda")
+    out, gemm_input = forward_and_gemm_input(layer, layer.forward, x)
+    rms = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + layer.eps)
+    torch.testing.assert_close(gemm_input, x * rms * layer.layer_norm_weight)
+    torch.testing.assert_close(out, layer(x))
 
 
 @pytest.mark.parametrize(
