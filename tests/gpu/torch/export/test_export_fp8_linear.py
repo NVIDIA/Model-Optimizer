@@ -22,6 +22,7 @@ lives under ``tests/gpu/`` rather than ``tests/unit/``.
 import pytest
 import torch
 import torch.nn as nn
+import transformers
 
 pytest.importorskip("transformers.integrations.finegrained_fp8")
 from transformers.integrations.finegrained_fp8 import FP8Linear
@@ -74,12 +75,13 @@ def _mlp_only_nvfp4_cfg() -> dict:
     }
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_unquantized_fp8_linear_exported_in_export_dtype(dtype):
-    """An FP8 source layer the recipe leaves unquantized is written in the export dtype,
-    not in torch's default dtype (fp32)."""
+    """An FP8 source layer the recipe leaves unquantized is dequantized straight into the export
+    dtype, not rounded through the model's dtype (bf16 here) or torch's default dtype (fp32)."""
     torch.manual_seed(0)
     model = _FP8Block().cuda()
+    model.config = transformers.PretrainedConfig(dtype=torch.bfloat16)
     blocks = model.attn.weight.float().reshape(DIM // BLOCK, BLOCK, DIM // BLOCK, BLOCK)
     scale = model.attn.weight_scale_inv[:, None, :, None]
     expected = (blocks * scale).reshape(DIM, DIM).to(dtype)

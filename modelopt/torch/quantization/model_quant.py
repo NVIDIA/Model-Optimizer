@@ -1718,12 +1718,17 @@ def fold_weight(model: nn.Module, keep_attrs: bool = False):
     Any weight-quantizer rotation is folded into the weights and disabled so subsequent
     forwards do not re-rotate the already-folded weights.
     """
-    for module in model.modules():
-        if isinstance(module, QuantModule):
-            module._validate_fold_weight()
+    _validate_fold_weights(model)
     for name, module in model.named_modules():
         if isinstance(module, QuantModule):
             module.fold_weight(keep_attrs)
+
+
+def _validate_fold_weights(model: nn.Module) -> None:
+    """Refuse a model any of whose modules cannot fold, before anything reads or changes weights."""
+    for module in model.modules():
+        if isinstance(module, QuantModule):
+            module._validate_fold_weight()
 
 
 @torch.no_grad()
@@ -1882,6 +1887,8 @@ def temporarily_fold_weights(
         snapshot_device: Device used to store parameter snapshots. ``None`` keeps each snapshot
             on the parameter's device; ``"cpu"`` avoids the additional accelerator memory.
     """
+    # Before the snapshots, which would hold a dequantized copy of every packed weight first.
+    _validate_fold_weights(model)
     fold_pairs = []
     for module in model.modules():
         if not isinstance(module, QuantModule):

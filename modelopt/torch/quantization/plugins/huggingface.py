@@ -1551,11 +1551,12 @@ class _QuantFP8Linear(QuantModule):
         """Yield the weight dequantized as ``unpack_weight()`` would, for export encodes those values.
 
         The stored FP8 values lack their scales, so calibrating on them would put the weight amax
-        in the FP8 range. A disabled weight quantizer, which reads no values, and a meta weight
-        (offloaded) get the weight as stored.
+        in the FP8 range. A weight quantizer with every stage disabled, which reads no values, and
+        a meta weight (offloaded) get the weight as stored.
         """
         weight = self.weight
-        if weight.element_size() == 1 and not weight.is_meta and self.weight_quantizer.is_enabled:
+        stages = self._initialization_members(self.weight_quantizer)
+        if weight.element_size() == 1 and not weight.is_meta and any(q.is_enabled for q in stages):
             weight = self._dequantize_weight(self._materialized_dtype())
         yield weight, self.weight_quantizer
 
@@ -1569,10 +1570,19 @@ class _QuantFP8Linear(QuantModule):
             raise ValueError("Call unpack_weight() before folding native FP8 linear weights.")
         super()._validate_fold_weight()
 
-    def unpack_weight(self):
-        """Dequantize the weight into the model's dtype, so the forward can run it."""
+    def unpack_weight(self, dtype: torch.dtype | None = None):
+        """Dequantize the weight into ``dtype``, the model's by default, so the forward can run it.
+
+        An offloaded (meta) weight is refused before anything changes: unpacking its placeholder
+        would drop the scales without dequantizing the values held in the offload store.
+        """
+        if self.weight.is_meta or self.weight_scale_inv.is_meta:
+            raise ValueError(
+                f"{type(self).__name__} cannot unpack an offloaded (meta) FP8 weight. Load the "
+                "checkpoint dequantized instead, e.g. with FineGrainedFP8Config(dequantize=True)."
+            )
         self.weight = nn.Parameter(
-            self._dequantize_weight(self._materialized_dtype()), requires_grad=False
+            self._dequantize_weight(dtype or self._materialized_dtype()), requires_grad=False
         )
         if hasattr(self, "weight_scale_inv"):
             del self.weight_scale_inv

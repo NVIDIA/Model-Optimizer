@@ -1238,8 +1238,15 @@ def _refuse_packed_weights(name, module, method, updates):
             raise ValueError(
                 f"{method} updates {name}.{weight_name} in place, but it is stored in 8 bits "
                 f"({weight.dtype}), so the update would be lost. Call unpack_weight() on the "
-                "module before calibrating."
+                "module, or load the checkpoint dequantized, before calibrating."
             )
+
+
+def _refuse_packed_gptq_weights(model: nn.Module) -> None:
+    """Refuse the packed weights GPTQ would update, before any calibration state changes."""
+    for name, module in model.named_modules():
+        if _is_quant_fused_experts(module) or is_quantized_linear(module):
+            _refuse_packed_weights(name, module, "GPTQ", lambda q: q.is_enabled)
 
 
 def _expert_slices(offs: torch.Tensor, num_experts: int, rows: int):
@@ -2536,6 +2543,11 @@ def layerwise_calibrate(
             "forward_loop must not be None for layerwise calibration. "
             "Please provide a valid forward_loop callable."
         )
+    # What a layer's calibration would refuse (e.g. packed weights GPTQ or imatrix would update)
+    # is refused for the whole model before any layer is captured or written.
+    check = getattr(calib_func, "check_before_layerwise", None)
+    if check is not None:
+        check(model)
 
     transformer_layers = LayerActivationCollector.get_decoder_layers(model)
     if transformer_layers is None or len(transformer_layers) == 0:
@@ -2760,9 +2772,7 @@ def gptq(
     total_start = time.time()
 
     fused_experts = [(n, m) for n, m in model.named_modules() if _is_quant_fused_experts(m)]
-    for name, module in model.named_modules():
-        if _is_quant_fused_experts(module) or is_quantized_linear(module):
-            _refuse_packed_weights(name, module, "GPTQ", lambda q: q.is_enabled)
+    _refuse_packed_gptq_weights(model)
 
     # TODO: Add support for other scale setting strateiges like weight-mse or local-hessian
     # The Hessian pass below is GPTQ's own forward; max only runs one if activations need amax.
@@ -2960,6 +2970,10 @@ def gptq(
     print_rank_0(f"GPTQ time: {time.time() - total_start:.2f}s")
 
 
+# Layerwise calibration runs it on the whole model before it captures or writes any layer.
+gptq.check_before_layerwise = _refuse_packed_gptq_weights
+
+
 # Calibration rows squared at a time, bounding imatrix's float32 temporaries to this slice of an
 # input rather than twice the whole of it.
 _IMATRIX_ROW_CHUNK = 1024
@@ -3070,13 +3084,8 @@ def imatrix_calibrate(model: nn.Module, forward_loop: ForwardLoop | None = None)
     print_rank_0(f"imatrix: encoded {encoded} weights")
 
 
-def _encoder_targets(names, registry, algorithm: str):
-    """The modules holding weights a registered encoder accepts, and ``{id(quantizer): encoder}``.
-
-    Taken before a forward disables every weight quantizer. A weight an encoder cannot take is
-    refused here, before any forward or calibration state changes; otherwise it would fail only
-    after calibration, with the earlier weights already encoded.
-    """
+def _encoder_target_modules(names, registry):
+    """The modules holding weights a registered encoder accepts, and ``{id(quantizer): encoder}``."""
     encoders: dict[int, Any] = {}
     target_modules = []
     for name, module in names.name_to_module.items():
@@ -3090,7 +3099,17 @@ def _encoder_targets(names, registry, algorithm: str):
         if accepted:
             target_modules.append((name, module))
             encoders.update(accepted)
+    return target_modules, encoders
 
+
+def _encoder_targets(names, registry, algorithm: str):
+    """The modules holding weights a registered encoder accepts, and ``{id(quantizer): encoder}``.
+
+    Taken before a forward disables every weight quantizer. A weight an encoder cannot take is
+    refused here, before any forward or calibration state changes; otherwise it would fail only
+    after calibration, with the earlier weights already encoded.
+    """
+    target_modules, encoders = _encoder_target_modules(names, registry)
     for name, module in target_modules:
         _refuse_packed_weights(name, module, algorithm, lambda q: id(q) in encoders)
         for weight, quantizer in module.iter_weights_for_calibration():
@@ -3100,6 +3119,19 @@ def _encoder_targets(names, registry, algorithm: str):
                 except (ValueError, TypeError) as e:
                     raise type(e)(f"{algorithm} cannot encode a weight of {name}: {e}") from e
     return target_modules, encoders
+
+
+def _refuse_packed_imatrix_weights(model: nn.Module) -> None:
+    """Refuse the packed weights imatrix would encode, before any calibration state changes."""
+    target_modules, encoders = _encoder_target_modules(
+        module_name_maps(model), _IMATRIX_ENCODER_REGISTRY
+    )
+    for name, module in target_modules:
+        _refuse_packed_weights(name, module, "imatrix", lambda q: id(q) in encoders)
+
+
+# Layerwise calibration runs it on the whole model before it captures or writes any layer.
+imatrix_calibrate.check_before_layerwise = _refuse_packed_imatrix_weights
 
 
 def _encode_weights(model, names, target_modules, targets, encode) -> int:

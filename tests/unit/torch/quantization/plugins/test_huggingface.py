@@ -325,6 +325,11 @@ def test_fp8_linear_calibrates_and_unpacks_its_scaled_weight_in_the_model_dtype(
     # Folding would write the quantized scaled weight into the unscaled FP8 storage.
     with pytest.raises(ValueError, match=r"Call unpack_weight\(\)"):
         mtq.fold_weight(model)
+    # Offloaded, the weight is a placeholder: unpacking it would drop the scales and keep no values.
+    offloaded = copy.deepcopy(model[0]).to("meta")
+    with pytest.raises(ValueError, match="dequantized"):
+        offloaded.unpack_weight()
+    assert offloaded.weight.dtype == torch.float8_e4m3fn and hasattr(offloaded, "weight_scale_inv")
 
     model[0].unpack_weight()
     assert model[0].weight.dtype == torch.bfloat16
@@ -360,6 +365,62 @@ def test_native_fp8_linear_rejects_packed_weight_updates(cfg, algorithm):
         )
     assert torch.equal(model[0].weight.float(), weight)
     assert not hasattr(model[0].weight_quantizer, "_amax")
+
+
+def test_fp8_linear_calibrates_every_enabled_stage_of_a_sequential_weight_quantizer():
+    # A sequential quantizer's is_enabled reports its first stage: with that one disabled, the
+    # enabled second stage must still calibrate on the scaled weight.
+    model = nn.Sequential(FP8Linear(256, 256, block_size=(128, 128)))
+    model[0].weight_scale_inv = nn.Parameter(torch.tensor(0.01))
+    with torch.no_grad():
+        model[0].weight.copy_(torch.randn(256, 256).to(torch.float8_e4m3fn))
+    int8 = {"num_bits": 8, "axis": None}
+    quant_cfg = [
+        {"quantizer_name": "*", "enable": False},
+        {"quantizer_name": "*weight_quantizer", "cfg": [int8, int8]},
+        {"quantizer_name": "*weight_quantizer.0", "enable": False},
+    ]
+    mtq.quantize(model, {"quant_cfg": quant_cfg, "algorithm": "max"}, forward_loop=None)
+    torch.testing.assert_close(
+        model[0].weight_quantizer[1].amax, model[0].weight.float().abs().amax() * 0.01
+    )
+
+
+@pytest.mark.parametrize(
+    ("cfg", "method"),
+    [
+        ({"num_bits": 4, "block_sizes": {-1: 128}}, {"method": "gptq", "block_size": 128}),
+        ({"num_bits": "iq2_s", "block_sizes": {-1: 256}, "backend": "ggml"}, {"method": "imatrix"}),
+    ],
+    ids=["gptq", "imatrix"],
+)
+def test_layerwise_calibration_refuses_a_later_packed_fp8_linear_before_any_layer(cfg, method):
+    # Layerwise GPTQ and imatrix calibrate one layer at a time: a packed FP8 linear in the second
+    # layer must be refused before the first layer's inputs are captured or its weights rewritten.
+    model = get_tiny_llama(hidden_size=256, intermediate_size=256)
+    packed = FP8Linear(256, 256, block_size=(128, 128))
+    with torch.no_grad():
+        packed.weight.copy_(torch.randn(256, 256).to(torch.float8_e4m3fn))
+    model.model.layers[1].mlp.down_proj = packed
+    first = {n: p.detach().clone() for n, p in model.model.layers[0].named_parameters()}
+    calls = []
+
+    def forward_loop(m):
+        calls.append(1)
+        m(torch.randint(0, 32, (1, 8)))
+
+    quant_cfg = [
+        {"quantizer_name": "*", "enable": False},
+        {"quantizer_name": "*mlp*weight_quantizer", "cfg": cfg},
+    ]
+    algorithm = {**method, "layerwise": {"enable": True}}
+    with pytest.raises(ValueError, match=r"Call unpack_weight\(\)"):
+        mtq.quantize(model, {"quant_cfg": quant_cfg, "algorithm": algorithm}, forward_loop)
+    assert not calls
+    for name, param in model.model.layers[0].named_parameters():
+        assert torch.equal(param, first[name]), name
+    quantizers = [m for m in model.model.layers[0].modules() if isinstance(m, TensorQuantizer)]
+    assert quantizers and not any(hasattr(q, "_amax") for q in quantizers)
 
 
 @pytest.mark.skipif(
