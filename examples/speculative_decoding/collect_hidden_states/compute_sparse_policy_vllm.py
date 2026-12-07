@@ -132,6 +132,8 @@ def main(args: argparse.Namespace) -> None:
 
     if args.top_k < 1:
         raise ValueError(f"--top-k must be at least 1, got {args.top_k}")
+    if args.chunk_size < 1:
+        raise ValueError(f"--chunk-size must be at least 1, got {args.chunk_size}")
     tokenizer = load_tokenizer(args)
     dataset = load_conversations(args.input_data, args.dp_rank, args.dp_world_size)
 
@@ -147,7 +149,7 @@ def main(args: argparse.Namespace) -> None:
             max_logprobs=args.top_k,
             # The policy the draft is trained against is the one sampled from: after
             # top-k and top-p, renormalised. The default returns the raw distribution.
-            # Needs vLLM 0.10 or later.
+            # Needs vLLM 0.10.2 or later: earlier releases return these before top-k/top-p.
             logprobs_mode="processed_logprobs",
         )
         params = SamplingParams(
