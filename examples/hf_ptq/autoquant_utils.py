@@ -19,9 +19,11 @@ import argparse
 import copy
 import os
 import warnings
+from dataclasses import dataclass
 from fnmatch import fnmatch
 from typing import Any
 
+import kld_eval
 import torch
 from torch.utils.data import DataLoader
 
@@ -29,6 +31,7 @@ import modelopt.torch.quantization as mtq
 from modelopt.recipe import ModelOptAutoQuantizeRecipe, load_recipe
 from modelopt.recipe.presets import KV_CACHE_NONE, KV_QUANT_CFG_CHOICES, QUANT_CFG_CHOICES
 from modelopt.torch.opt.searcher import is_directory_checkpoint
+from modelopt.torch.quantization._auto_quantize_kl import SCORE_MASK_KEY
 from modelopt.torch.quantization.algorithms import AUTO_QUANTIZE_SEARCHERS
 from modelopt.torch.quantization.kv_cache_auto_quant import _forward_kl
 from modelopt.torch.quantization.model_quant import _process_search_space
@@ -118,11 +121,13 @@ def auto_quantize(
     fixed_quantize_config=None,
     allow_uniform_kv: bool = True,
     checkpoint: str | None = None,
+    score_text: "ScoreText | None" = None,
 ):
     """Recipe-driven auto_quantize, organized around an AutoQuantizeConfig.
 
     The sole AutoQuantize entry point: it is driven by the recipe's AutoQuantizeConfig and optional
-    fixed PTQ config, then wraps ``mtq.auto_quantize``.
+    fixed PTQ config, then wraps ``mtq.auto_quantize``. A search that scores with the conditional
+    top-k KL scores on ``score_text`` when given, else on the leading calibration batches.
     """
     if args.calib_with_images:
         raise NotImplementedError(
@@ -175,6 +180,10 @@ def auto_quantize(
             return model(**inputs_)
 
     elif method_name in ("kl_div", "aumann_shapley"):
+        # The full-vocabulary KL sums over the logits it gets, so drop the padding first. The
+        # conditional top-k KL averages within each sequence, so it needs them per sequence and
+        # skips the padding itself; several processes fall back to the full-vocabulary KL.
+        flatten_kv_logits = _kl_measure(inputs["method"]) == "full_vocab_sum" or world_size() > 1
 
         def forward_step(model, batch):
             inputs_ = {k: v for k, v in batch.items() if k != "labels"} if is_base_model else batch
@@ -187,7 +196,7 @@ def auto_quantize(
                 logits = full_model.lm_head(output.last_hidden_state)
             else:
                 logits = output.logits
-            if inputs["search_domain"] == "kv_cache":
+            if inputs["search_domain"] == "kv_cache" and flatten_kv_logits:
                 return _select_unpadded_logits(logits, batch)
             return logits
 
@@ -223,6 +232,16 @@ def auto_quantize(
                 "module_search_spaces": inputs["module_search_spaces"],
             }
         )
+
+    if score_text is not None and _kl_measure(inputs["method"]) == "conditional_top_k":
+        score_batches = score_text.batches(
+            inputs["score_size"],
+            # As many tokens per batch as the calibration batches, which were sized to fit.
+            args.batch_size * args.calib_seq,
+            language_model.get_input_embeddings().weight.device,
+        )
+        auto_quantize_kwargs["score_data_loader"] = score_batches
+        auto_quantize_kwargs["num_score_steps"] = len(score_batches)
 
     format_shard = getattr(args, "auto_quantize_format_shard", None)
     if format_shard is not None:
@@ -274,6 +293,9 @@ def _mtq_inputs_from_auto_quantize_config(
         # The recipe validator rejects an explicit bit budget; remove only the schema default.
         constraints.pop("effective_bits", None)
 
+    method = aq_config.auto_quantize_method
+    if method_options:
+        method = {"method": method, **method_options}
     is_kv_search = aq_config.constraints.cost_model == "kv_cache"
     if is_kv_search:
         return {
@@ -283,13 +305,10 @@ def _mtq_inputs_from_auto_quantize_config(
                 fmt.model_dump(exclude_none=True) for fmt in aq_config.candidate_formats
             ],
             "disabled_layers": aq_config.disabled_layers,
-            "method": aq_config.auto_quantize_method,
+            "method": method,
             "score_size": aq_config.score_size,
         }
 
-    method = aq_config.auto_quantize_method
-    if method_options:
-        method = {"method": method, **method_options}
     # cost_excluded_layers (sibling of disabled_layers) maps to the mtq cost key: these layers are
     # kept out of the bit-budget denominator (cost_weight 0) — e.g. VL vision towers — distinct from
     # disabled_layers, which removes them from the search.
@@ -400,6 +419,72 @@ def _quantize_config_explicitly_enables_kv(quant_cfg: dict[str, Any]) -> bool:
             for name in matched_names:
                 enabled[name] = entry["enable"]
     return any(any(enabled.values()) for enabled in enabled_by_parent.values())
+
+
+def _kl_measure(method: str | dict) -> str | None:
+    """The KL measure an ``mtq.auto_quantize`` method scores with, or None for ``gradient``."""
+    name, options = (method["method"], method) if isinstance(method, dict) else (method, {})
+    if name not in ("kl_div", "aumann_shapley"):
+        return None
+    return options.get("kl_measure", "conditional_top_k")
+
+
+def _conditional_top_k_stages(recipe) -> list:
+    """The search stages of ``recipe`` that score with the conditional top-k KL."""
+    if not isinstance(recipe, ModelOptAutoQuantizeRecipe):
+        return []
+    stages = (recipe.auto_quantize, recipe.kv_auto_quantize)
+    return [
+        stage
+        for stage in stages
+        if stage is not None
+        and _kl_measure({"method": stage.auto_quantize_method, **(stage.method_options or {})})
+        == "conditional_top_k"
+    ]
+
+
+@dataclass
+class ScoreText:
+    """The base checkpoint's greedy continuations of the ``--kld_dataset`` prompts."""
+
+    prompts: list[list[int]]
+    continuations: list[list[int]]
+    pad_token_id: int
+    score_tokens: int
+
+    def batches(self, count: int, max_tokens: int, device) -> list[dict[str, torch.Tensor]]:
+        """Scoring batches of the first ``count`` prompts with their continuations.
+
+        Each batch holds right-padded sequences of up to ``max_tokens`` tokens in all (or one
+        longer sequence), and marks in ``score_mask`` the logits that ``--kld_eval`` scores: those
+        predicting ``score_tokens`` evenly spaced continuation tokens.
+        """
+        sequences = []
+        for prompt, continuation in zip(self.prompts[:count], self.continuations[:count]):
+            positions = kld_eval.spaced_positions(len(continuation), self.score_tokens)
+            # The logit at index i predicts token i + 1.
+            sequences.append((prompt + continuation[:-1], [len(prompt) - 1 + p for p in positions]))
+        # Similar lengths pad less; scores are means per sequence, so their order does not matter.
+        sequences.sort(key=lambda sequence: len(sequence[0]))
+        batches = []
+        start = 0
+        while start < len(sequences):
+            end = start + 1
+            while end < len(sequences) and (end - start + 1) * len(sequences[end][0]) <= max_tokens:
+                end += 1
+            group = sequences[start:end]
+            input_ids = torch.full((len(group), len(group[-1][0])), self.pad_token_id)
+            attention_mask = torch.zeros_like(input_ids)
+            score_mask = torch.zeros_like(input_ids, dtype=torch.bool)
+            for row, (tokens, scored) in enumerate(group):
+                input_ids[row, : len(tokens)] = torch.tensor(tokens)
+                attention_mask[row, : len(tokens)] = 1
+                score_mask[row, scored] = True
+            batch = {"input_ids": input_ids, "attention_mask": attention_mask}
+            batch[SCORE_MASK_KEY] = score_mask
+            batches.append({key: value.to(device) for key, value in batch.items()})
+            start = end
+        return batches
 
 
 def _recipe_is_auto_quantize(recipe: str | None) -> bool:

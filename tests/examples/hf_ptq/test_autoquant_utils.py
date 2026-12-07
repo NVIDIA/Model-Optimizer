@@ -191,6 +191,12 @@ def test_kv_autoquant_recipe_builds_kv_search_inputs(autoquant_utils):
     assert "*mtp*" in inputs["disabled_layers"]
     assert "kv_cache_quant_cfg" not in inputs
 
+    # A KV search takes the method's options too, such as the KL measure.
+    full_vocab_sum = aq.model_copy(update={"method_options": {"kl_measure": "full_vocab_sum"}})
+    assert autoquant_utils._mtq_inputs_from_auto_quantize_config(full_vocab_sum, args)[
+        "method"
+    ] == {"method": "kl_div", "kl_measure": "full_vocab_sum"}
+
 
 def test_followup_kv_autoquant_suppresses_uniform_kv_fallback(autoquant_utils):
     args = SimpleNamespace(kv_cache_qformat="fp8_cast")
@@ -280,12 +286,20 @@ def test_kv_autoquant_kl_rejects_misaligned_attention_mask(autoquant_utils):
 
 
 @pytest.mark.parametrize(
-    ("search_domain", "expected_shape"),
-    [("weight", (2, 4, 3)), ("kv_cache", (4, 3))],
+    ("search_domain", "kl_measure", "processes", "expected_shape"),
+    [
+        ("weight", "full_vocab_sum", 1, (2, 4, 3)),
+        ("kv_cache", "full_vocab_sum", 1, (4, 3)),
+        # The conditional top-k KL averages per sequence and skips the padding itself.
+        ("kv_cache", "conditional_top_k", 1, (2, 4, 3)),
+        # ...but several processes fall back to the full-vocabulary KL.
+        ("kv_cache", "conditional_top_k", 2, (4, 3)),
+    ],
 )
-def test_kl_padding_exclusion_is_scoped_to_kv_autoquant(
-    autoquant_utils, monkeypatch, search_domain, expected_shape
+def test_kl_padding_exclusion_is_scoped_to_kv_full_vocab_sum(
+    autoquant_utils, monkeypatch, search_domain, kl_measure, processes, expected_shape
 ):
+    monkeypatch.setattr(autoquant_utils, "world_size", lambda: processes)
     inputs = {
         "search_domain": search_domain,
         "constraints": {"effective_bits": 8.0},
@@ -294,7 +308,7 @@ def test_kl_padding_exclusion_is_scoped_to_kv_autoquant(
         "module_search_spaces": [],
         "disabled_layers": [],
         "kv_cache_quant_cfg": None,
-        "method": "kl_div",
+        "method": {"method": "kl_div", "kl_measure": kl_measure},
         "score_size": 1,
     }
     monkeypatch.setattr(

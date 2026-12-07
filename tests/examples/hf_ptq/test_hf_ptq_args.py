@@ -791,6 +791,10 @@ def test_calib_seq_must_be_positive(monkeypatch):
     "flags",
     [
         ["--kld_top_k", "16"],  # a KLD option without --kld_eval
+        # A gradient search scores no continuations.
+        ["--recipe", "general/auto_quantize/nvfp4_fp8_at_5p4bits", "--kld_max_new_tokens", "4"],
+        # A conditional top-k KL search takes its top-k from the recipe.
+        ["--recipe", "general/auto_quantize/nvfp4_fp8_kl_div_at_5p4bits", "--kld_top_k", "16"],
         ["--kld_eval", "--kld_num_examples", "0"],
         ["--kld_eval", "--kld_score_tokens", "-1"],
         ["--kld_eval", "--sparsity_fmt", "sparsegpt"],
@@ -800,6 +804,62 @@ def test_calib_seq_must_be_positive(monkeypatch):
 def test_kld_eval_rejects_unusable_flags(monkeypatch, flags):
     with pytest.raises(SystemExit):
         _parse_hf_ptq_args(monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B", *flags)
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_conditional_top_k_search_scores_the_continuations_kld_eval_shares(
+    monkeypatch, capsys, fallback
+):
+    hf_ptq, args = _parse_hf_ptq_args(
+        monkeypatch,
+        *("--pyt_ckpt_path", "/models/Qwen3-0.6B", "--batch_size", "1"),
+        *("--recipe", "general/auto_quantize/nvfp4_fp8_kl_div_at_5p4bits"),
+        *("--kld_max_new_tokens", "2", "--kld_generation_batch_size", "128"),
+        *() if fallback else ("--kld_eval", "--kld_num_examples", "3"),
+    )
+    if fallback:
+        args.offload_folder = "offload"  # parsed alone, it would need --device_map support
+    monkeypatch.setattr(hf_ptq, "make_calib_dataloader", lambda *a, **k: (None, None))
+    monkeypatch.setattr(hf_ptq, "pre_quantize", lambda *a: (None, None, None))
+    monkeypatch.setattr(hf_ptq.kld_eval, "load_prompts", lambda _t, _d, count, *a: [[2, 3]] * count)
+    referenced = []
+    collect_reference = hf_ptq.kld_eval.collect_reference
+    monkeypatch.setattr(
+        hf_ptq.kld_eval,
+        "collect_reference",
+        lambda model, prompts, *a, **k: (
+            referenced.append(len(prompts)) or collect_reference(model, prompts, *a, **k)
+        ),
+    )
+    searched = []
+    monkeypatch.setattr(
+        hf_ptq, "_run_auto_quantize_recipe", lambda *a: searched.append(a[-1]) or False
+    )
+    model = get_tiny_qwen3().eval()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        hf_ptq.quantize_main(
+            args,
+            model,
+            model,
+            "qwen3",
+            False,
+            None,
+            SimpleNamespace(pad_token_id=0, eos_token_id=1),
+            torch.device("cpu"),
+        )
+
+    (score_text,) = searched
+    fallback_warnings = [w for w in caught if "leading calibration batches" in str(w.message)]
+    if fallback:
+        assert score_text is None and len(fallback_warnings) == 1
+        assert referenced == []
+        return
+    # One generation of the recipe's 128 prompts; --kld_eval references its first 3.
+    assert not fallback_warnings
+    assert len(score_text.prompts) == len(score_text.continuations) == 128
+    assert referenced == [3]
 
 
 @pytest.mark.parametrize("world_size", ["1", "2"])

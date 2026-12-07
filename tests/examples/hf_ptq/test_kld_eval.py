@@ -27,8 +27,18 @@ if str(_HF_PTQ_DIR) not in sys.path:
     sys.path.insert(0, str(_HF_PTQ_DIR))
 
 import kld_eval
+from autoquant_utils import ScoreText
+
+from modelopt.torch.quantization._auto_quantize_kl import SCORE_MASK_KEY, TopKReference
 
 PROMPTS = [[1, 2, 3, 4, 5], [6, 7, 8]]
+
+
+def _reference(model, top_k=16):
+    continuations = kld_eval.generate_continuations(
+        model, PROMPTS, pad_token_id=0, max_new_tokens=8, generation_batch_size=2, seed=7
+    )
+    return kld_eval.collect_reference(model, PROMPTS, continuations, top_k=top_k, score_tokens=4)
 
 
 def test_kld_is_zero_before_quantization_and_positive_after(monkeypatch, tmp_path):
@@ -36,32 +46,34 @@ def test_kld_is_zero_before_quantization_and_positive_after(monkeypatch, tmp_pat
     model = get_tiny_qwen3().eval()
 
     rng_state = torch.get_rng_state()
-    reference = kld_eval.collect_reference(
-        model,
-        PROMPTS,
-        pad_token_id=0,
-        max_new_tokens=8,
-        generation_batch_size=2,
-        top_k=16,
-        score_tokens=4,
-        seed=7,
-    )
-    # Collecting the reference must not shift the RNG that calibration draws from next.
+    reference = _reference(model)
+    # Generating the continuations must not shift the RNG that calibration draws from next.
     assert torch.equal(torch.get_rng_state(), rng_state)
 
     assert kld_eval.score(model, reference) == pytest.approx(0.0, abs=1e-6)
 
+    # AutoQuantize scores the same continuations, right-padded into one batch.
+    score_text = ScoreText(PROMPTS, [sample.continuation for sample in reference], 0, 4)
+    (batch,) = score_text.batches(len(PROMPTS), 64, "cpu")
+    assert not batch["attention_mask"].all()
+    data = {key: value for key, value in batch.items() if key != SCORE_MASK_KEY}
+    with torch.no_grad():
+        search_reference = TopKReference(model(**data).logits, data, batch[SCORE_MASK_KEY], 16)
+
     mtq.quantize(model, mtq.INT8_DEFAULT_CFG, lambda m: m(torch.tensor([PROMPTS[0]])))
-    assert kld_eval.score(model, reference) > 1e-6
+    kld = kld_eval.score(model, reference)
+    assert kld > 1e-6
+    with torch.no_grad():
+        search_kld = search_reference.kl(model(**data).logits) / search_reference.num_sequences
+    # Padding moves this tiny KL by ~0.2%; scoring positions one token off moves it by over 10%.
+    assert search_kld.item() == pytest.approx(kld, rel=2e-2)
 
     assert not any(tmp_path.iterdir()), "the evaluation must not write files"
 
 
 def test_reference_is_one_greedy_continuation_per_prompt_whatever_the_generation_config():
     model = get_tiny_qwen3().eval()
-    options = {"pad_token_id": 0, "max_new_tokens": 8, "generation_batch_size": 2}
-    options |= {"top_k": 16, "score_tokens": 4, "seed": 7}
-    greedy = kld_eval.collect_reference(model, PROMPTS, **options)
+    greedy = _reference(model)
 
     shipped = model.generation_config
     shipped.num_beams = 2
@@ -70,7 +82,7 @@ def test_reference_is_one_greedy_continuation_per_prompt_whatever_the_generation
     # Logits processors change which token is greedy; banning every greedy token forces a change.
     shipped.suppress_tokens = sorted({t for s in greedy for t in s.continuation})
     shipped.repetition_penalty = 100.0
-    reference = kld_eval.collect_reference(model, PROMPTS, **options)
+    reference = _reference(model)
 
     assert [s.continuation for s in reference] == [s.continuation for s in greedy]
     assert model.generation_config is shipped
@@ -78,10 +90,8 @@ def test_reference_is_one_greedy_continuation_per_prompt_whatever_the_generation
 
 def test_conditional_top_k_kl_ignores_probability_moved_outside_the_top_k():
     model = get_tiny_qwen3().eval()
-    options = {"pad_token_id": 0, "max_new_tokens": 8, "generation_batch_size": 2}
-    options |= {"score_tokens": 4, "seed": 7}
-    top_1 = kld_eval.collect_reference(model, PROMPTS, top_k=1, **options)
-    top_16 = kld_eval.collect_reference(model, PROMPTS, top_k=16, **options)
+    top_1 = _reference(model, top_k=1)
+    top_16 = _reference(model, top_k=16)
 
     with torch.no_grad():
         model.lm_head.weight.normal_()  # the model now prefers other tokens
