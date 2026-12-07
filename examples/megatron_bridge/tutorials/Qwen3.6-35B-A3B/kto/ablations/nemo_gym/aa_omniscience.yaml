@@ -1,0 +1,11 @@
+# Public 600-question cohort, ten repeats; the study used a Gemini 3.5 Flash judge.
+config_paths:
+  - common.yaml
+  - benchmarks/omniscience/config.yaml
+genrm_model:
+  responses_api_models:
+    openai_model:
+      openai_base_url: ${oc.env:OMNI_JUDGE_URL}
+      openai_api_key: ${oc.env:INFERENCE_API_KEY}
+      openai_model: ${oc.env:OMNI_JUDGE_MODEL_ID}
+num_repeats: 10

@@ -86,7 +86,12 @@ from modelopt.torch.opt.plugins.mcore_dist_checkpointing import (
 )
 from modelopt.torch.quantization._auto_quantize_cost import _get_module_weights
 from modelopt.torch.quantization.algorithms import QuantRecipe, _AutoQuantizeBaseSearcher
-from modelopt.torch.quantization.ggml.common import PINNED_IMPORTANCE_PREFIX, PINNED_PAYLOAD_PREFIX
+from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
+from modelopt.torch.quantization.ggml.common import (
+    PINNED_IMPORTANCE_PREFIX,
+    PINNED_PAYLOAD_PREFIX,
+    pin_packed_weight,
+)
 from modelopt.torch.quantization.nn import QuantModuleRegistry, SequentialQuantizer, TensorQuantizer
 from modelopt.torch.quantization.nn.modules.quant_linear import RealQuantLinear
 from modelopt.torch.quantization.plugins.megatron import (
@@ -1299,6 +1304,21 @@ _FP8_2D_BLOCK_FC1_CFG = {
     "algorithm": "max",
 }
 
+# INT4 in blocks of 16 along the input, on the column-parallel experts only.
+_INT4_BLOCK_FC1_CFG = {
+    "quant_cfg": [
+        {"quantizer_name": "*", "enable": False},
+        {
+            "quantizer_name": "*experts*linear_fc1.weight_quantizer",
+            "cfg": {"num_bits": 4, "block_sizes": {-1: 16}},
+        },
+    ],
+    "algorithm": "max",
+}
+# A configured constant amax: one value for every block.
+_INT4_BLOCK_CONSTANT_AMAX_FC1_CFG = copy.deepcopy(_INT4_BLOCK_FC1_CFG)
+_INT4_BLOCK_CONSTANT_AMAX_FC1_CFG["quant_cfg"][1]["cfg"]["constant_amax"] = 1.0
+
 
 def _test_te_grouped_sharded_state_dict_reshard_helper(
     save_tp_size,
@@ -1486,6 +1506,12 @@ def _test_te_grouped_sharded_state_dict_reshard_helper(
         # A block amax at a TP change is recalibrated from the expert weights, not loaded yet.
         pytest.param(_FP8_2D_BLOCK_FC1_CFG, False, 1, 1, 2, 1, id="fp8-2d-block-tp-upsize"),
         pytest.param(_FP8_2D_BLOCK_FC1_CFG, False, 2, 1, 1, 1, id="fp8-2d-block-tp-downsize"),
+        pytest.param(_INT4_BLOCK_FC1_CFG, False, 1, 1, 2, 1, id="int4-block-tp-upsize"),
+        pytest.param(_INT4_BLOCK_FC1_CFG, False, 2, 1, 1, 1, id="int4-block-tp-downsize"),
+        # Its one value fits any blocks: restored as is, without a topology change.
+        pytest.param(
+            _INT4_BLOCK_CONSTANT_AMAX_FC1_CFG, False, 2, 1, 2, 1, id="int4-block-constant-amax"
+        ),
         pytest.param(
             mtq.NVFP4_W4A4_WEIGHT_MSE_FP8_SWEEP_CFG,
             True,
@@ -2811,6 +2837,182 @@ def test_ggml_payload_sharded_state_dict(
     """Dense/grouped scale pins and effective weights survive rank-local updates and reload."""
     dist_workers_size_2.run(
         partial(_test_ggml_payload_sharded_state_dict, tmp_path, preparation, grouped, hidden_size)
+    )
+
+
+def _test_ggml_legacy_gated_pin_checkpoint(
+    tmp_path, legacy, ffn_hidden_size, rank, size, mbridge=False
+):
+    initialize_for_megatron(tensor_model_parallel_size=1, seed=SEED)
+
+    def create_model():
+        return _gpt_model_provider(
+            tp_size=1,
+            hidden_size=256,
+            ffn_hidden_size=ffn_hidden_size,
+            activation_func="swiglu",
+        )
+
+    source = create_model()
+    mtq.quantize(
+        source,
+        {
+            "quant_cfg": [
+                {"quantizer_name": "*", "enable": False},
+                {
+                    "quantizer_name": "*mlp.linear_fc1.weight_quantizer",
+                    "cfg": {"num_bits": "iq2_xxs", "backend": "ggml"},
+                    "enable": True,
+                },
+            ],
+            "algorithm": "max",
+        },
+    )
+    fmt = GGML_FORMAT_REGISTRY["iq2_xxs"]
+    for module in source.modules():
+        if isinstance(module, _QuantMegatronMLP):
+            fc1 = module.linear_fc1
+            importance = torch.linspace(0.5, 1.5, 256, device=fc1.weight.device)
+            pin_packed_weight(
+                fc1.weight_quantizer,
+                "iq2_xxs",
+                fmt.pack(fc1.weight, fc1.weight_quantizer),
+                importance=importance,
+            )
+    expected = {
+        name: tensor.detach().cpu().clone()
+        for name, tensor in source.state_dict().items()
+        if PINNED_PAYLOAD_PREFIX in name or PINNED_IMPORTANCE_PREFIX in name
+    }
+    assert expected and any(PINNED_IMPORTANCE_PREFIX in name for name in expected)
+    with _saving_like_modelopt_0_48(source) if legacy else nullcontext():
+        keys = _saved_keys(source)
+        # b735 already split the native weight. Only its packed pin used the unsplit key.
+        assert any(key.endswith("mlp.linear_fc1.weight_w") for key in keys)
+        for name in expected:
+            if PINNED_PAYLOAD_PREFIX in name:
+                wanted = {name} if legacy else {f"{name}_w", f"{name}_v"}
+                assert wanted <= keys
+            else:
+                assert name in keys and f"{name}_w" not in keys and f"{name}_v" not in keys
+        _save(tmp_path, source)
+    del source
+    torch.distributed.barrier()
+
+    reset = TensorQuantizer._reset_pytorch_state_from_metadata
+
+    def poison_placeholders(quantizer, metadata):
+        reset(quantizer, metadata)
+        for name, tensor in quantizer.named_buffers(recurse=False):
+            if name.startswith(PINNED_PAYLOAD_PREFIX):
+                tensor.zero_()
+            elif name.startswith(PINNED_IMPORTANCE_PREFIX):
+                tensor.fill_(-1)
+
+    if mbridge:
+        # Megatron-Bridge is optional; import after the test's importorskip guard.
+        from modelopt.torch.utils.plugins.mbridge import load_modelopt_megatron_checkpoint
+
+        target = create_model()
+        for load_number in range(2):
+            if load_number:
+                for name, tensor in target.named_buffers():
+                    if PINNED_PAYLOAD_PREFIX in name or PINNED_IMPORTANCE_PREFIX in name:
+                        tensor.zero_()
+            with patch.object(
+                TensorQuantizer, "_reset_pytorch_state_from_metadata", poison_placeholders
+            ):
+                load_modelopt_megatron_checkpoint(
+                    [target], str(tmp_path), restore_modelopt_state=load_number == 0
+                )
+            restored = target.state_dict()
+            for name, tensor in expected.items():
+                assert restored[name].dtype == tensor.dtype
+                assert torch.equal(restored[name].cpu(), tensor), name
+            # The public loader forgets the checkpoint's read layout even after its weight load.
+            keys = _saved_keys(target)
+            for name in expected:
+                if PINNED_PAYLOAD_PREFIX in name:
+                    assert {f"{name}_w", f"{name}_v"} <= keys
+                    assert name not in keys
+        return
+
+    target = create_model()
+    plugin = sys.modules[restore_sharded_modelopt_state.__module__]
+
+    for reload_number in range(2):
+        if reload_number:
+            for name, tensor in target.named_buffers():
+                if PINNED_PAYLOAD_PREFIX in name or PINNED_IMPORTANCE_PREFIX in name:
+                    tensor.zero_()
+        with patch.object(
+            TensorQuantizer, "_reset_pytorch_state_from_metadata", poison_placeholders
+        ):
+            restore_sharded_modelopt_state([target], tmp_path)
+        keys = _saved_keys(target)
+        for name in expected:
+            if PINNED_PAYLOAD_PREFIX in name:
+                assert ({name} if legacy else {f"{name}_w", f"{name}_v"}) <= keys
+            else:
+                assert name in keys and f"{name}_w" not in keys and f"{name}_v" not in keys
+        target = load_distributed_checkpoint(tmp_path, target)
+        restored = target.state_dict()
+        for name, tensor in expected.items():
+            assert restored[name].dtype == tensor.dtype
+            assert torch.equal(restored[name].cpu(), tensor), name
+            if PINNED_IMPORTANCE_PREFIX in name:
+                assert tensor.dtype == torch.float32
+        plugin._forget_checkpoint_layout(target)
+        modern_keys = _saved_keys(target)
+        for name in expected:
+            if PINNED_PAYLOAD_PREFIX in name:
+                assert {f"{name}_w", f"{name}_v"} <= modern_keys
+                assert name not in modern_keys
+
+    for module in target.modules():
+        if not isinstance(module, _QuantMegatronMLP):
+            continue
+        fc1 = module.linear_fc1
+        pin_name = "weight_quantizer._ggml_pinned_iq2_xxs"
+        pin = fc1.weight_quantizer._ggml_pinned_iq2_xxs
+        shape = tuple(pin.shape)
+        half = (shape[0] // 2, *shape[1:])
+        unsplit = {pin_name: shape}
+        split = {f"{pin_name}_w": half, f"{pin_name}_v": half}
+        state = quant_module_get_extra_state(fc1)
+        assert _swiglu_layout(fc1, state, unsplit)[2] == {pin_name: True}
+        assert _swiglu_layout(fc1, state, split)[2] == {pin_name: False}
+        for malformed in (
+            {},
+            {f"{pin_name}_w": half},
+            unsplit | split,
+            unsplit | {"weight_quantizer._ggml_pinned_iq2_xs": shape},
+        ):
+            with pytest.raises(ValueError):
+                _swiglu_layout(fc1, state, malformed)
+        other_tp = copy.deepcopy(state)
+        buffers = other_tp["modelopt_quantizer_state"]["weight_quantizer"][
+            "_pytorch_state_metadata"
+        ]["buffers"]
+        buffers["_ggml_pinned_iq2_xxs"]["shape"] = [shape[0] * 2, *shape[1:]]
+        with pytest.raises(NotImplementedError, match="saved tensor parallelism"):
+            _swiglu_layout(fc1, other_tp, unsplit)
+
+
+@pytest.mark.parametrize("legacy", [True, False], ids=["unsplit-pin", "split-pin"])
+@pytest.mark.parametrize("ffn_hidden_size", [2, 128], ids=["four-rows", "rows-equal-input-width"])
+def test_ggml_legacy_gated_pin_checkpoint(dist_workers_size_1, tmp_path, legacy, ffn_hidden_size):
+    """Legacy unsplit and modern split pins load byte-exact without splitting FP32 importance."""
+    dist_workers_size_1.run(
+        partial(_test_ggml_legacy_gated_pin_checkpoint, tmp_path, legacy, ffn_hidden_size)
+    )
+
+
+def test_ggml_legacy_gated_pin_through_mbridge(dist_workers_size_1, tmp_path):
+    """The public loader accepts an unsplit parent pin and automatically forgets its layout."""
+    pytest.importorskip("megatron.bridge")
+    dist_workers_size_1.run(
+        partial(_test_ggml_legacy_gated_pin_checkpoint, tmp_path, True, 2, mbridge=True)
     )
 
 

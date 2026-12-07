@@ -207,6 +207,58 @@ def test_convert_contrib_rotary_embedding(tmp_path, monkeypatch):
     )
 
 
+@pytest.mark.parametrize("entry_point", ["convert_to_mixed_precision", "convert_to_f16"])
+def test_convert_simplified_layer_norm(tmp_path, monkeypatch, entry_point):
+    """AutoCast accepts ONNX Runtime's default-domain SimplifiedLayerNormalization."""
+    # Start unregistered, as in a process that has not run quantize() first.
+    onnx_utils._deregister_simplified_layer_norm_schema()
+    monkeypatch.setattr(graphsanitizer, "TRT_PYTHON_AVAILABLE", False)
+    rng = np.random.default_rng(0)
+    graph = onnx.helper.make_graph(
+        [
+            onnx.helper.make_node(
+                "SimplifiedLayerNormalization", ["X", "scale"], ["normalized"], name="sln"
+            ),
+            onnx.helper.make_node("MatMul", ["normalized", "W"], ["Y"], name="matmul"),
+        ],
+        "simplified_layer_norm",
+        [onnx.helper.make_tensor_value_info("X", onnx.TensorProto.FLOAT, [1, 4])],
+        [onnx.helper.make_tensor_value_info("Y", onnx.TensorProto.FLOAT, [1, 4])],
+        [
+            onnx.numpy_helper.from_array(np.ones(4, dtype=np.float32), name="scale"),
+            onnx.numpy_helper.from_array(rng.standard_normal((4, 4), dtype=np.float32), name="W"),
+        ],
+    )
+    model = onnx.helper.make_model(
+        graph, opset_imports=[onnx.helper.make_opsetid("", 21)], ir_version=10
+    )
+    model_path = tmp_path / "simplified_layer_norm.onnx"
+    onnx.save(model, model_path)
+
+    if entry_point == "convert_to_mixed_precision":
+        converted = convert_to_mixed_precision(str(model_path), keep_io_types=True)
+    else:
+        converted = convert_to_f16(model, keep_io_types=True)
+
+    onnx.checker.check_model(converted)
+    initializer_types = {init.name: init.data_type for init in converted.graph.initializer}
+    assert initializer_types["scale"] == onnx.TensorProto.FLOAT16
+    assert initializer_types["W"] == onnx.TensorProto.FLOAT16
+    inputs = {"X": rng.standard_normal((1, 4), dtype=np.float32)}
+    original_session = ort.InferenceSession(
+        model.SerializeToString(), providers=["CPUExecutionProvider"]
+    )
+    converted_session = ort.InferenceSession(
+        converted.SerializeToString(), providers=["CPUExecutionProvider"]
+    )
+    np.testing.assert_allclose(
+        converted_session.run(None, inputs)[0],
+        original_session.run(None, inputs)[0],
+        rtol=2e-3,
+        atol=2e-3,
+    )
+
+
 def test_setup_mappings(simple_model):
     simple_model = onnx_utils.infer_shapes(simple_model)
     value_info_map, initializer_map, node_to_init_map = utils.setup_mappings(simple_model)
