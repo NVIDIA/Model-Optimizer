@@ -135,20 +135,7 @@ def main(args: argparse.Namespace) -> None:
     tokenizer = load_tokenizer(args)
     dataset = load_conversations(args.input_data, args.dp_rank, args.dp_world_size)
 
-    entries, prompts, num_invalid, num_skipped = [], [], 0, 0
-    for entry in dataset:
-        messages = prompt_messages(entry.get("messages") or entry.get("conversations"))
-        if messages is None:
-            num_invalid += 1
-            continue
-        text = tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
-        ids = tokenizer(text, add_special_tokens=False).input_ids
-        if len(ids) >= args.max_seq_len:
-            num_skipped += 1
-            continue
-        entries.append(entry)
-        prompts.append({"prompt_token_ids": ids})
-
+    num_invalid = num_skipped = 0
     # Refuse to overwrite an earlier dump before spending the generation on it.
     with PolicyShardWriter(args.output_dir, args.dp_rank, args.shard_size) as writer:
         llm = LLM(
@@ -160,6 +147,7 @@ def main(args: argparse.Namespace) -> None:
             max_logprobs=args.top_k,
             # The policy the draft is trained against is the one sampled from: after
             # top-k and top-p, renormalised. The default returns the raw distribution.
+            # Needs vLLM 0.10 or later.
             logprobs_mode="processed_logprobs",
         )
         params = SamplingParams(
@@ -172,17 +160,31 @@ def main(args: argparse.Namespace) -> None:
             # about 3x slower.
             detokenize=False,
         )
-        # Generate in chunks: every position's logprobs stay in host memory until its
-        # chunk is written, so one generate() over a large corpus would hold them all.
-        for start in tqdm(range(0, len(prompts), args.chunk_size), desc="Chunks"):
-            chunk = slice(start, start + args.chunk_size)
-            outputs = llm.generate(prompts[chunk], params, use_tqdm=False)
-            if len(outputs) != len(entries[chunk]):
-                raise RuntimeError(
-                    f"vLLM returned {len(outputs)} outputs for a chunk of "
-                    f"{len(entries[chunk])} prompts"
+        # Tokenize and generate in chunks: every position's logprobs stay in host memory
+        # until its chunk is written, so one generate() over a large corpus would hold
+        # them all.
+        for start in tqdm(range(0, len(dataset), args.chunk_size), desc="Chunks"):
+            entries, prompts = [], []
+            for entry in dataset.select(range(start, min(start + args.chunk_size, len(dataset)))):
+                messages = prompt_messages(entry.get("messages") or entry.get("conversations"))
+                if messages is None:
+                    num_invalid += 1
+                    continue
+                text = tokenizer.apply_chat_template(
+                    messages, add_generation_prompt=True, tokenize=False
                 )
-            for entry, output in zip(entries[chunk], outputs):
+                ids = tokenizer(text, add_special_tokens=False).input_ids
+                if len(ids) >= args.max_seq_len:
+                    num_skipped += 1
+                    continue
+                entries.append(entry)
+                prompts.append({"prompt_token_ids": ids})
+            outputs = llm.generate(prompts, params, use_tqdm=False) if prompts else []
+            if len(outputs) != len(entries):
+                raise RuntimeError(
+                    f"vLLM returned {len(outputs)} outputs for {len(entries)} prompts"
+                )
+            for entry, output in zip(entries, outputs):
                 completion = output.outputs[0]
                 if completion.token_ids:
                     record = policy_record(
