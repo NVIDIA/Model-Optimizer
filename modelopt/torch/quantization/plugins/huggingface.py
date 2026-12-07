@@ -1516,10 +1516,18 @@ class _QuantFP8Linear(QuantModule):
             scale_inv = self.weight_scale_inv.contiguous()
         return weight, scale_inv
 
-    def _dequantize_weight(self, dtype: torch.dtype) -> Tensor:
+    def _dequantize_weight(self, dtype: torch.dtype, forward: bool = False) -> Tensor:
+        """Dequantize into ``dtype``, scaling in float32 and rounding once, as the Triton kernel does.
+
+        ``forward`` scales a per-tensor weight in ``dtype`` instead, as transformers' FP8Linear does,
+        to keep a float32 copy of the weight off the forward; a weight unpacked, calibrated or
+        exported scales in float32, as a narrow dtype can flush a small scale to zero (fp16).
+        """
         weight, scale_inv = self._get_weight_and_scale_inv()
         if self.block_size is None:
-            return weight.to(dtype) * scale_inv.to(dtype)
+            if forward:
+                return weight.to(dtype) * scale_inv.to(dtype)
+            return weight.float().mul_(scale_inv.float()).to(dtype)
         if weight.is_cuda and weight_dequant is not None:
             with torch.cuda.device(weight.device):
                 return weight_dequant(weight, scale_inv, self.block_size, dtype=dtype)
@@ -1538,7 +1546,7 @@ class _QuantFP8Linear(QuantModule):
 
     def forward(self, input: Tensor) -> Tensor:
         if self.weight.element_size() == 1:
-            weight = self._dequantize_weight(input.dtype)
+            weight = self._dequantize_weight(input.dtype, forward=True)
         else:
             weight = self.weight
         return linear(

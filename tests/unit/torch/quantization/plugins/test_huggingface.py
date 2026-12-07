@@ -314,8 +314,9 @@ def test_fp8_linear_calibrates_and_unpacks_its_scaled_weight_in_the_model_dtype(
         scaled = fp8.float() * scale.repeat_interleave(128, 0).repeat_interleave(128, 1)
         scaled = scaled.bfloat16()
     else:
+        # Scaled in float32, then rounded once: 0.01 itself does not survive bf16.
         model[0].weight_scale_inv = nn.Parameter(torch.tensor(0.01))
-        scaled = fp8.to(torch.bfloat16) * torch.tensor(0.01, dtype=torch.bfloat16)
+        scaled = (fp8.float() * 0.01).bfloat16()
     quant_cfg = [
         {"quantizer_name": "*", "enable": False},
         {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8, "axis": None}},

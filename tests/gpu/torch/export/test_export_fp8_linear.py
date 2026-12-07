@@ -75,16 +75,22 @@ def _mlp_only_nvfp4_cfg() -> dict:
     }
 
 
+@pytest.mark.parametrize("per_tensor", [False, True], ids=["block_scaled", "per_tensor"])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-def test_unquantized_fp8_linear_exported_in_export_dtype(dtype):
-    """An FP8 source layer the recipe leaves unquantized is dequantized straight into the export
-    dtype, not rounded through the model's dtype (bf16 here) or torch's default dtype (fp32)."""
+def test_unquantized_fp8_linear_exported_in_export_dtype(dtype, per_tensor):
+    """An FP8 source layer the recipe leaves unquantized is scaled in float32 and rounded once into
+    the export dtype, not through the model's dtype (bf16 here), torch's default dtype (fp32) or a
+    scale cast to the export dtype first, which flushes 2**-26 to zero in fp16."""
     torch.manual_seed(0)
     model = _FP8Block().cuda()
     model.config = transformers.PretrainedConfig(dtype=torch.bfloat16)
-    blocks = model.attn.weight.float().reshape(DIM // BLOCK, BLOCK, DIM // BLOCK, BLOCK)
-    scale = model.attn.weight_scale_inv[:, None, :, None]
-    expected = (blocks * scale).reshape(DIM, DIM).to(dtype)
+    if per_tensor:
+        model.attn.weight_scale_inv = nn.Parameter(torch.tensor(2.0**-26, device="cuda"))
+        expected = (model.attn.weight.float() * 2.0**-26).to(dtype)
+    else:
+        blocks = model.attn.weight.float().reshape(DIM // BLOCK, BLOCK, DIM // BLOCK, BLOCK)
+        scale = model.attn.weight_scale_inv[:, None, :, None]
+        expected = (blocks * scale).reshape(DIM, DIM).to(dtype)
 
     x = torch.randn(4, DIM, dtype=dtype, device="cuda")
     model = mtq.quantize(model, _mlp_only_nvfp4_cfg(), lambda m: m(x))
