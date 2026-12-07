@@ -54,21 +54,25 @@ For a streaming run, also check `EAGLE_CAPTURE_IDS`: a wrong id caps acceptance 
 without any error. It must equal the recipe's layer ids (`target_layer_ids`, or EAGLE3's
 `eagle_aux_hidden_state_layer_ids`; if unset, the defaults from `build_target_layer_ids`
 in `modeling_dflash.py` or `default_eagle_aux_layer_ids` in `hf_eagle.py`), each plus 1,
-then the target's `num_hidden_layers` unless `data.final_aux_is_base_hidden` is `true`.
+then the target's `num_hidden_layers`. That last id may be omitted only when
+`data.final_aux_is_base_hidden` is `true` and the run trains on hard targets: the last
+plane is also the distillation teacher, so self-logit distillation needs the final layer.
 
 ## Step 3 — Check acceptance length
 
 Read *Quality gate* in `../algorithms/<algorithm>.md` first: it names the metric and
 threshold, if any. Benchmark tasks exit 0 whatever the acceptance length: read it from
 the output and compare it with the threshold yourself. A DSpark drafter's acceptance
-length comes from serving the export on vLLM (`quick_check.sh --engine VLLM
---speculative_algorithm DSPARK --draft_model_dir <export> --block_size <the drafter's>`);
+length comes from serving the export on vLLM: `HF_MODEL_CKPT=<target> quick_check.sh
+--engine VLLM --speculative_algorithm DSPARK --draft_model_dir <export> --block_size
+<the drafter's>`, plus a dataset flag (`--mtbench`, `--random_isl` or `--specbench`).
 Domino has no acceptance evaluation yet, so its gate is Step 2's regression check.
 
 When comparing two drafters, their acceptance lengths are comparable only if their
-benchmark YAMLs differ in no setting but the drafter: path, algorithm and its block size
-or draft length, and output directory. Quote the `diff` in the report; any other setting
-difference (comments aside) voids the comparison, so fix it and re-run.
+benchmark tasks differ in no setting but the drafter: path, algorithm and its block size
+or draft length, and output directory. Diff the benchmark tasks only (`job_name` and the
+quantization task may differ) and quote the `diff` in the report; any other setting
+difference voids the comparison, so fix it and re-run.
 
 ## Step 4 — Produce validation report
 
