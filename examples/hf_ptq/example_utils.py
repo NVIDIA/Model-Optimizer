@@ -23,9 +23,10 @@ from pathlib import Path
 from typing import Any
 
 import torch
+from autoquant_utils import _auto_quantize_hands_scores_between_runs
 from transformers import AutoConfig
 
-from modelopt.recipe import ModelOptAutoQuantizeRecipe, load_recipe
+from modelopt.recipe import load_recipe
 from modelopt.recipe.presets import QUANT_CFG_CHOICES
 from modelopt.torch.export import has_spec_opt
 from modelopt.torch.export.trtllm.enc_dec import is_trtllm_enc_dec_export
@@ -178,17 +179,34 @@ def resolve_distribution(args) -> tuple[DistributionPlan, Any]:
             "names. Drop it, or quantize without expert parallelism: with --use_fsdp2, or in a "
             "single process."
         )
+    if plan.world_size > 1 and _auto_quantize_hands_scores_between_runs(args):
+        # Before the load, rather than where the AutoQuantize stage refuses them after it.
+        raise ValueError(
+            f"{plan!r}: auto_quantize.finalize_algorithm, --auto_quantize_format_shard and "
+            "--auto_quantize_merge_shards run in one process; launch hf_ptq without torchrun "
+            "and without --use_fsdp2."
+        )
+    search = (
+        getattr(load_recipe(args.recipe), "auto_quantize", None)
+        if getattr(args, "recipe", None) is not None
+        else None
+    )
     if (
-        plan.world_size > 1
-        and not args.use_fsdp2
-        and args.recipe is not None
-        and isinstance(load_recipe(args.recipe), ModelOptAutoQuantizeRecipe)
+        plan.is_expert_parallel
+        # A weight search calibrates the recipe's fixed stage with its candidates. Before a KV-cache
+        # search, whose candidates use max, that stage runs as PTQ, like a PTQ recipe.
+        and search is not None
+        and search.constraints.cost_model != "kv_cache"
+        and _calibration_methods(args) & {"gptq", "imatrix"}
     ):
-        # Each rank would score its own data, and could pick other formats per layer.
+        # Before the load, rather than where the search refuses the experts' shards after it.
         raise NotImplementedError(
-            f"{plan!r}: AutoQuantize scores each rank's own calibration data and reduces no score "
-            "across ranks, so ranks could choose different formats per layer; launch hf_ptq "
-            "without torchrun for an AutoQuantize recipe."
+            f"{plan!r}: GPTQ or imatrix calibration in the weight search rewrites the weights it "
+            "searches, and an expert-parallel load shards the routed experts' weights over the "
+            "ranks, which the search does not rewrite. Before the load, hf_ptq cannot tell which "
+            "weights a candidate rewrites, so it refuses any. Run GPTQ with MODELOPT_EP_DEGREE=1 "
+            "MODELOPT_FSDP_SIZE=1 if the whole model fits on each GPU, and imatrix, or a model that "
+            "does not fit, in a single process."
         )
     if plan.world_size > 1 and not args.use_fsdp2 and "lsq" in _calibration_methods(args):
         # Its scale calibration is the algorithm it runs first, synced or refused as that one is,
