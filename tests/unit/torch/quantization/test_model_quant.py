@@ -360,3 +360,34 @@ def test_attention_check_warns_when_attention_quantizers_disabled(recwarn):
 
     messages = [str(w.message) for w in recwarn]
     assert any("attention quantizers" in message and "disabled" in message for message in messages)
+
+
+class SequentialAttention(nn.Module):
+    """Attention whose k_bmm_quantizer is a SequentialQuantizer (list-valued cfg)."""
+
+    def __init__(self):
+        super().__init__()
+        self.k_bmm_quantizer = quantizer_module.SequentialQuantizer(
+            quantizer_module.TensorQuantizer(),
+            quantizer_module.TensorQuantizer(),
+        )
+
+    def forward(self, hidden_states):
+        return hidden_states
+
+
+def test_attention_check_quiet_when_sequential_member_enabled(recwarn):
+    model = SequentialAttention()
+    config = {
+        "quant_cfg": [
+            {"quantizer_name": "*", "enable": False},
+            {"quantizer_name": "*k_bmm_quantizer.1", "cfg": _FP8_ATTENTION_CFG, "enable": True},
+        ],
+    }
+    inputs = torch.randn(1, 4, 8)
+    mtq.quantize(model, config, lambda m: m(inputs))
+
+    assert isinstance(model.k_bmm_quantizer, quantizer_module.SequentialQuantizer)
+    assert not model.k_bmm_quantizer[0].is_enabled
+    assert model.k_bmm_quantizer[1].is_enabled
+    assert not any("attention quantizers" in str(w.message) for w in recwarn)

@@ -651,8 +651,9 @@ def _check_plugin_quantization_took_effect(model: nn.Module, config: QuantizeCon
 
 # Suffixes of the quantizer names the attention plugins insert into recognized attention
 # classes. A config pattern (``*[qkv]_bmm_quantizer``, ``*mtp.*[kv]_bmm_quantizer``) or a
-# module name (``q_bmm_quantizer``, vLLM MLA's ``kv_c_bmm_quantizer``) counts when it
-# contains or ends with one; plain ``*output_quantizer`` and catch-alls do not.
+# module name counts when it contains one; for module names this includes SequentialQuantizer
+# members (``k_bmm_quantizer.1``), since the container's ``is_enabled`` reflects only its first
+# member. Plain ``*output_quantizer`` and catch-alls do not count.
 _ATTENTION_QUANTIZER_SUFFIXES = ("_bmm_quantizer", "softmax_quantizer", "bmm2_output_quantizer")
 
 
@@ -688,13 +689,10 @@ def _check_attention_quantization_took_effect(model: nn.Module, config: Quantize
         module
         for name, module in model.named_modules()
         if isinstance(module, (TensorQuantizer, SequentialQuantizer))
-        and any(name.endswith(suffix) for suffix in _ATTENTION_QUANTIZER_SUFFIXES)
+        and any(suffix in name for suffix in _ATTENTION_QUANTIZER_SUFFIXES)
     ]
     local = (bool(attention_quantizers), any(module.is_enabled for module in attention_quantizers))
-    per_rank: list[Any] = [local]
-    if dist.size() > 1:  # every rank calls quantize() with the same patterns
-        per_rank = [None] * dist.size()
-        torch.distributed.all_gather_object(per_rank, local)
+    per_rank = dist.allgather(local)  # every rank calls quantize() with the same patterns
     has = any(has_quantizer for has_quantizer, _ in per_rank)
     enabled = any(is_enabled for _, is_enabled in per_rank)
     if not has:
