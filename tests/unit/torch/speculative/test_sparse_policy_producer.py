@@ -166,7 +166,14 @@ def test_shard_writer_publishes_only_complete_shards(tmp_path):
     with pytest.raises(FileExistsError):  # a second export would mix with this one
         writer_cls(tmp_path, dp_rank=0, shard_size=2)
 
-    # A failure discards the open shard, but never a file another export owns: here one
+    # A failure discards the open shard: nothing partial is published or left behind.
+    failed = tmp_path / "failed"
+    with pytest.raises(RuntimeError), writer_cls(failed, dp_rank=0, shard_size=2) as writer:
+        writer.write([{"id": "0"}])
+        raise RuntimeError("generation failed")
+    assert list(failed.iterdir()) == []
+
+    # Cleanup never touches a file another export owns: here one
     # export blocks the rotation and another recreates the shard just published.
     other = tmp_path / "rank1"
     other.mkdir()
