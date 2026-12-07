@@ -52,7 +52,7 @@ Changelog
 - Minitron pruning supports Qwen3.5-VL's hybrid language model (Megatron-Bridge 0.8+), dropping whole decoder layers when pruning depth.
 - Megatron-Bridge's quantized export (``AutoBridge.save_hf_pretrained_modelopt``, which ``examples/megatron_bridge/export_quantized_megatron_to_hf.py`` uses) now writes INT8 weight-only (``INT8_WEIGHT_ONLY_CFG``) checkpoints, with the same weights, scales and ``W8A16`` quantization config as the Hugging Face PTQ export.
 - Share main-model HF configuration controls between Megatron-Bridge and the native export fallback, including MTP counts and per-layer metadata. Native fallback mappings can preserve parameter dtypes and validate checkpoint publication.
-- Add ``--exclude_mtp`` for main-model HF export while preferring Megatron-Bridge's packed deployment writer. Fake-quantized evaluation uses ``AutoBridge.save_hf_pretrained(..., preserve_parameter_dtype=True)`` and requires that Bridge feature; older versions are rejected before folding weights. The native writer remains a packed-export fallback only.
+- Add ``--exclude_mtp`` for main-model HF export while preferring Megatron-Bridge's packed deployment writer. Fake-quantized evaluation uses stock Megatron-Bridge with a matching floating-point HF reference; explicitly encoded reference formats are rejected before loading weights. The native writer remains a packed-export fallback only.
 - Add an optional native packed-HF fallback mapping for DeepSeek-V4 main-model QAD checkpoints with routed-expert IQ2_XXS weights. This fallback requires TP1/PP1, sequential experts and ``--exclude_mtp``.
 
 *Misc*

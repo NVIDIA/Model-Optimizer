@@ -1,12 +1,11 @@
 name: Megatron-Bridge from source
 description: >-
   Replace the NeMo container's Megatron-Bridge and Megatron-Core sources with a Megatron-Bridge commit and
-  its pinned Megatron-LM, and apply the bundled dtype-preserving export backport.
-  Remove once the container has these features.
+  its pinned Megatron-LM, so CI covers features newer than the container. Remove once the container has them.
 
 inputs:
   commit:
-    description: Megatron-Bridge commit matching the bundled backport and examples/megatron_bridge/README.md.
+    description: Megatron-Bridge commit. Keep in sync with examples/megatron_bridge/README.md.
     default: 24b6adc89f5429e55863abc4cee56173eb5eff1a
 
 runs:
@@ -19,8 +18,6 @@ runs:
         git -C "$src" init -q
         git -C "$src" fetch -q --depth 1 https://github.com/NVIDIA-NeMo/Megatron-Bridge.git "${{ inputs.commit }}"
         git -C "$src" checkout -q FETCH_HEAD
-        # Keep the provider API and Core pin while backporting the ordinary HF save fix.
-        git -C "$src" apply "$GITHUB_ACTION_PATH/../../../examples/megatron_bridge/patches/preserve_parameter_dtype.patch"
         git -C "$src" submodule update -q --init --depth 1 3rdparty/Megatron-LM
         # Both are editable installs in the NeMo container, so replacing the sources is enough.
         for dir in src/megatron/bridge 3rdparty/Megatron-LM/megatron; do
