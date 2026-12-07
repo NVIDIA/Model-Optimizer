@@ -99,6 +99,7 @@ Changelog
 
 *ONNX*
 
+- Fix ONNX AutoCast moving ONNX Runtime's ``com.microsoft`` ``RotaryEmbedding``, ``Attention`` and ``Unique`` to the same-named ONNX ops, which take different inputs or outputs, so ONNX Runtime rejected the converted model. Other contrib ops now move only when the ONNX op exists at the model's opset and accepts all of the node's attributes.
 - Fix ONNX AutoCast retaining one full-graph activation dump per calibration sample during inference: samples are now folded into the running per-tensor statistics as they arrive, so this retention no longer scales with the number of samples in ``calibration_data``. Loading the input data itself (a JSON input list, or a single NPZ holding multiple samples) still materializes every sample's inputs.
 - ONNX AutoCast now keeps the variance of decomposed RMSNorm and unfused LayerNorm in FP32 for both FP16 and BF16 conversion, so FP16 models converted without calibration data no longer give wrong outputs on execution providers such as TensorRT-RTX. Reconvert affected models.
 - Fix ``--dq_only`` ONNX export producing a model that ONNX Runtime cannot load when the weights are quantized to an unsigned type. Such exports now load and match the source model.

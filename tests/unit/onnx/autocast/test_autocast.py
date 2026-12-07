@@ -137,6 +137,76 @@ def test_convert_contrib_op_without_tensorrt(tmp_path, monkeypatch):
     )
 
 
+def test_convert_contrib_rotary_embedding(tmp_path, monkeypatch):
+    """AutoCast keeps ONNX Runtime's RotaryEmbedding in its contrib domain."""
+    monkeypatch.setattr(graphsanitizer, "TRT_PYTHON_AVAILABLE", False)
+    seq, hidden, num_heads, max_positions = 4, 16, 2, 8
+    half_head = hidden // num_heads // 2
+    rng = np.random.default_rng(0)
+    angles = rng.uniform(0, np.pi, (max_positions, half_head)).astype(np.float32)
+    graph = onnx.helper.make_graph(
+        [
+            onnx.helper.make_node("MatMul", ["X", "W"], ["proj"], name="proj"),
+            onnx.helper.make_node(
+                "RotaryEmbedding",
+                ["proj", "position_ids", "cos", "sin"],
+                ["Y"],
+                name="rope",
+                domain="com.microsoft",
+                num_heads=num_heads,
+            ),
+        ],
+        "rotary",
+        [
+            onnx.helper.make_tensor_value_info("X", onnx.TensorProto.FLOAT, [1, seq, hidden]),
+            onnx.helper.make_tensor_value_info("position_ids", onnx.TensorProto.INT64, [1, seq]),
+        ],
+        [onnx.helper.make_tensor_value_info("Y", onnx.TensorProto.FLOAT, [1, seq, hidden])],
+        [
+            onnx.numpy_helper.from_array(
+                rng.standard_normal((hidden, hidden), dtype=np.float32), name="W"
+            ),
+            onnx.numpy_helper.from_array(np.cos(angles), name="cos"),
+            onnx.numpy_helper.from_array(np.sin(angles), name="sin"),
+        ],
+    )
+    # Opset 14 predates ONNX's own RotaryEmbedding (opset 23), as in ONNX Runtime LLM exports.
+    model = onnx.helper.make_model(
+        graph,
+        opset_imports=[
+            onnx.helper.make_opsetid("", 14),
+            onnx.helper.make_opsetid("com.microsoft", 1),
+        ],
+        ir_version=8,
+    )
+    model_path = tmp_path / "rotary.onnx"
+    onnx.save(model, model_path)
+    inputs = {
+        "X": rng.standard_normal((1, seq, hidden), dtype=np.float32),
+        "position_ids": np.arange(seq, dtype=np.int64)[None],
+    }
+    calibration_path = tmp_path / "calibration.npz"
+    np.savez(calibration_path, **inputs)
+
+    converted = convert_to_mixed_precision(
+        str(model_path), calibration_data=str(calibration_path), keep_io_types=True
+    )
+
+    assert next(n for n in converted.graph.node if n.name == "rope").domain == "com.microsoft"
+    original_session = ort.InferenceSession(
+        model.SerializeToString(), providers=["CPUExecutionProvider"]
+    )
+    converted_session = ort.InferenceSession(
+        converted.SerializeToString(), providers=["CPUExecutionProvider"]
+    )
+    np.testing.assert_allclose(
+        converted_session.run(None, inputs)[0],
+        original_session.run(None, inputs)[0],
+        rtol=1e-2,
+        atol=1e-2,
+    )
+
+
 def test_setup_mappings(simple_model):
     simple_model = onnx_utils.infer_shapes(simple_model)
     value_info_map, initializer_map, node_to_init_map = utils.setup_mappings(simple_model)

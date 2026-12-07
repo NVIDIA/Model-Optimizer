@@ -35,6 +35,9 @@ from modelopt.onnx.trt_utils import (
     set_trt_plugin_domain,
 )
 
+# ONNX Runtime contrib ops whose same-named ONNX op takes different inputs or outputs.
+_CONTRIB_OPS_DIFFERENT_FROM_ONNX = {"Attention", "RotaryEmbedding", "Unique"}
+
 
 class GraphSanitizer:
     """A class for sanitizing ONNX model graphs, a part of the AutoCast tool."""
@@ -647,11 +650,25 @@ class GraphSanitizer:
         self.model = onnx_utils.export_onnx(gs_graph)
 
     def replace_custom_domain_nodes(self):
-        """Replace custom domain nodes with standard ONNX nodes."""
+        """Replace custom domain nodes with standard ONNX nodes.
+
+        A node moves only if the ONNX op exists at the model's opset, matches the contrib op's
+        inputs and outputs, and accepts all of the node's attributes.
+        """
+        opset = onnx_utils.get_opset_version(self.model)
         for node in self.model.graph.node:
-            if node.domain.startswith("com.microsoft") and node.op_type in self.standard_ops:
-                logger.warning(
-                    f"Replacing custom domain node {node.name}, domain {node.domain} with standard ONNX "
-                    f"node {node.op_type}"
-                )
-                node.domain = ""
+            if not node.domain.startswith("com.microsoft") or node.op_type not in self.standard_ops:
+                continue
+            if node.op_type in _CONTRIB_OPS_DIFFERENT_FROM_ONNX:
+                continue
+            try:
+                schema = onnx.defs.get_schema(node.op_type, opset, "")
+            except onnx.defs.SchemaError:
+                continue  # the ONNX op was added after the model's opset
+            if any(attr.name not in schema.attributes for attr in node.attribute):
+                continue
+            logger.warning(
+                f"Replacing custom domain node {node.name}, domain {node.domain} with standard ONNX "
+                f"node {node.op_type}"
+            )
+            node.domain = ""
