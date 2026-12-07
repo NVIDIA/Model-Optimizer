@@ -138,7 +138,7 @@ def trace(args):
     meta["top_p"] = args.top_p
     # Write then rename, so an interrupted run neither leaves a partial trace that scores
     # as a complete one nor destroys an earlier trace at the same path.
-    tmp = Path(f"{args.output}.tmp")
+    tmp = Path(f"{args.output}.{os.getpid()}.tmp")  # per process: runs may overlap
     with open(tmp, "w") as f:
         f.write(json.dumps({"meta": meta}) + "\n")
         for r, p, o in zip(requests, prompts, outputs):
@@ -184,7 +184,10 @@ def score(args):
     model = AutoModelForCausalLM.from_pretrained(args.draft, dtype=torch.bfloat16)
     model = model.to(args.device).eval()
 
-    lengths = [None if d == UNBOUNDED else int(d) for d in args.draft_lengths.split(",")]
+    # Deduplicated: a repeated length would add its rounds twice and halve its AL.
+    lengths = list(
+        dict.fromkeys(None if d == UNBOUNDED else int(d) for d in args.draft_lengths.split(","))
+    )
     tokens, rounds = {}, {}
     for i, rec in enumerate(records):
         prompt, out = rec["prompt_ids"], rec["output_ids"]
