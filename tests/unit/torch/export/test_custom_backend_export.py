@@ -364,8 +364,9 @@ def _weight_to_buffer(module):
     module.register_buffer("weight", weight)
 
 
-# How a converter can rebind a square weight its window gathered, or change its layout: all but
-# the first and the last keep the weight's storage, and so its data pointer.
+# How a converter can rebind a square weight its window gathered, or change its layout: the
+# transposes and the views keep the weight's storage, and so its data pointer. "second-name"
+# rebinds it under the name a submodule shares it by, which named_parameters() leaves out.
 _REBINDINGS = {
     "new-tensor": lambda module: setattr(module, "weight", nn.Parameter(module.weight * 2)),
     "transpose": lambda module: setattr(module, "weight", nn.Parameter(module.weight.T)),
@@ -373,6 +374,9 @@ _REBINDINGS = {
     "reshape-data": lambda module: setattr(module.weight, "data", module.weight.view(-1)),
     "dtype-data": lambda module: setattr(module.weight, "data", module.weight.view(torch.int32)),
     "buffer": _weight_to_buffer,
+    "second-name": lambda module: setattr(
+        module.alias, "weight", nn.Parameter(module.alias.weight * 2)
+    ),
 }
 
 
@@ -390,6 +394,13 @@ def _rebinding_converter_job(rank, size, rebinding):
     try:
         # No weight requires a gradient, so that one's data can be set to an int32 view.
         model = get_tiny_llama(dtype=torch.float32).requires_grad_(False)
+        name = "weight"
+        if rebinding == "second-name":
+            # A submodule shares the weight, which FSDP2 and the window then hold under both names.
+            gate_proj = model.model.layers[0].mlp.gate_proj
+            gate_proj.alias = nn.Module()
+            gate_proj.alias.weight = gate_proj.weight
+            name = "alias.weight"
         mesh = init_device_mesh("cpu", (size,))
         for layer in model.model.layers:
             fully_shard(layer, mesh=mesh)
@@ -397,6 +408,8 @@ def _rebinding_converter_job(rank, size, rebinding):
         model = _quantize(model)
         gate_proj = model.model.layers[0].mlp.gate_proj
         weight, shard = gate_proj.weight, gate_proj.weight.to_local().clone()
+        if rebinding == "second-name":
+            assert gate_proj.alias.weight is weight
 
         raised = None
         with bounded_collectives():
@@ -408,8 +421,10 @@ def _rebinding_converter_job(rank, size, rebinding):
 
         # Every rank refuses in the first window, whose rollback leaves the shards as they were.
         assert calls == [gate_proj], calls
-        assert "rebound ['weight'] of model.layers.0.mlp.gate_proj" in str(raised), raised
+        assert f"rebound ['{name}'] of model.layers.0.mlp.gate_proj" in str(raised), raised
         assert gate_proj.weight is weight
+        if rebinding == "second-name":
+            assert gate_proj.alias.weight is weight
         assert torch.equal(weight.to_local(), shard)
     finally:
         unregister_quant_backend(BACKEND)

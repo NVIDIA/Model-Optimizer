@@ -1154,7 +1154,12 @@ def _convert_fsdp2_shards(model: nn.Module) -> None:
                 continue
         except AttributeError:  # removed, with a module above it
             continue
-        gathered = {name for name, param in module.named_parameters() if id(param) in shards}
+        # Under every name a weight goes by: the window gives it back to each of them.
+        gathered = {
+            name
+            for name, param in module.named_parameters(remove_duplicate=False)
+            if id(param) in shards
+        }
         # fail_together inside the window, so that the other ranks raise an error naming the rank
         # that failed and its error, not only the window's failure, and a SystemExit exits them all.
         with (
@@ -1173,16 +1178,17 @@ def _run_converters_in_place(module: nn.Module, gathered: set[str]) -> list[str]
     """Run the converters on ``module`` in its FSDP2 window; return the gathered weights they rebound.
 
     The window writes back the tensors it gathered and gives each original parameter back to the
-    module that held it, so each gathered weight must stay the same parameter of that module,
-    viewing them as gathered: a transposed view shares their storage. Not one whose module the
-    converters replaced, as they may replace a quantizer that holds a learned scale, or that they
-    removed, unless a buffer, module or plain attribute now takes its name: the parameter given
-    back would hide a buffer or module, and a plain attribute would hide it. Returned, not raised,
-    so that no gathered tensor outlives the window, which frees them.
+    module that held it, so each gathered weight must stay the same parameter of that module, under
+    every name it is registered by, viewing them as gathered: a transposed view shares their
+    storage. Not one whose module the converters replaced, as they may replace a quantizer that
+    holds a learned scale, or that they removed, unless a buffer, module or plain attribute now
+    takes its name: the parameter given back would hide a buffer or module, and a plain attribute
+    would hide it. Returned, not raised, so that no gathered tensor outlives the window, which frees
+    them.
     """
     views = {
         n: (*_parameter_owner(module, n), p, _view(p))
-        for n, p in module.named_parameters()
+        for n, p in module.named_parameters(remove_duplicate=False)
         if n in gathered
     }
     _run_converters(module)
