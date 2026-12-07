@@ -23,8 +23,33 @@ Two steps:
            under rejection sampling at one or more draft lengths
 
 One trace serves any number of drafts, and every draft length comes from the same draft
-forward pass. See "Evaluation: offline acceptance length" in ../doc/external_draft.md for
-when this is valid and why the result is exact in expectation.
+forward pass. Usage is in "Evaluation: offline acceptance length" in ../doc/external_draft.md.
+
+Why the result is exact in expectation
+--------------------------------------
+Let p be the target's sampling distribution and q the draft's, both after temperature,
+top-k and top-p, at the same prefix.
+
+1. Rejection sampling emits tokens with exactly the target's distribution, so plain target
+   samples (the trace) have the same distribution as the outputs of a speculative run.
+2. At a position where the draft proposes, the emitted token x comes from an accepted
+   proposal with probability min(p(x), q(x)), out of p(x) in total. Given x, the proposal
+   was therefore accepted with probability a = min(1, q(x) / p(x)).
+3. A standalone draft conditions only on the tokens before the position, which the trace
+   fixes. Its proposal there is a fresh draw that does not depend on where the round
+   started or on what happened at other positions. So, given the trace, the accept events
+   are independent with the probabilities a_i, wherever the round boundaries fall.
+4. The round boundaries follow from those events: a round ends at a rejection, after
+   draft_length accepts in a row (the next token is the target's bonus token, with no
+   proposal), or at the last token. expected_rounds sums the probability of each position
+   ending a round, which is the exact expected number of rounds for the trace.
+
+AL is generated tokens divided by expected rounds, summed over the traces in a category,
+which is the ratio live benchmarks report. The only sources of error are sampling noise
+in the trace and numerical differences between this q and p and those used in serving
+(bf16, kernels). This argument needs step 3: drafts that read the target's hidden states
+(EAGLE, MTP) see different inputs depending on where the round started, so it does not
+apply to them.
 """
 
 import argparse
