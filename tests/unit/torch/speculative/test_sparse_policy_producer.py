@@ -166,16 +166,21 @@ def test_shard_writer_publishes_only_complete_shards(tmp_path):
     with pytest.raises(FileExistsError):  # a second export would mix with this one
         writer_cls(tmp_path, dp_rank=0, shard_size=2)
 
-    # A failure discards the open shard; a rotation blocked by another export's
-    # in-progress file must leave that file alone.
+    # A failure discards the open shard, but never a file another export owns: here one
+    # export blocks the rotation and another recreates the shard just published.
     other = tmp_path / "rank1"
     other.mkdir()
-    foreign = other / "policy-001-00001.jsonl.gz.tmp"
-    foreign.write_text("another export")
-    with pytest.raises(FileExistsError), writer_cls(other, dp_rank=1, shard_size=1) as writer:
+    blocking = other / "policy-001-00001.jsonl.gz.tmp"
+    blocking.write_text("another export")
+    racing = other / "policy-001-00000.jsonl.gz.tmp"
+
+    class RacedWriter(writer_cls):
+        def _open(self):
+            if self.shard_idx == 1:
+                racing.write_text("a third export")
+            super()._open()
+
+    with pytest.raises(FileExistsError), RacedWriter(other, dp_rank=1, shard_size=1) as writer:
         writer.write([{"id": "0"}])
-    assert foreign.read_text() == "another export"
-    assert [p.name for p in sorted(other.iterdir())] == [
-        "policy-001-00000.jsonl.gz",
-        "policy-001-00001.jsonl.gz.tmp",
-    ]
+    assert blocking.read_text() == "another export"
+    assert racing.read_text() == "a third export"

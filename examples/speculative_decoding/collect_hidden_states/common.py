@@ -253,7 +253,7 @@ class PolicyShardWriter:
             )
         self.shard_idx = self.written_in_shard = self.num_conversations = 0
         self.file: IO[str]
-        self.tmp: Path
+        self.tmp: Path | None = None
 
     def _published(self):
         return sorted(self.output_dir.glob(f"policy-{self.dp_rank:03d}-*.jsonl.gz"))
@@ -287,7 +287,9 @@ class PolicyShardWriter:
         self.num_conversations += 1
         if self.written_in_shard >= self.shard_size:
             self.file.close()
+            assert self.tmp is not None  # set by _open, which raises if it fails
             os.replace(self.tmp, self.tmp.with_suffix(""))
+            self.tmp = None  # published: the path may now belong to another writer
             self.shard_idx += 1
             self.written_in_shard = 0
             self._open()
@@ -296,10 +298,12 @@ class PolicyShardWriter:
         self.file.close()
         # Publish the last shard only on a clean pass. Renaming it after a failure
         # hands the trainer a truncated export that looks complete.
-        if self.written_in_shard and exc_type is None:
-            os.replace(self.tmp, self.tmp.with_suffix(""))
-        else:
-            self.tmp.unlink(missing_ok=True)
+        # self.tmp is None when the next shard failed to open: nothing of ours to touch.
+        if self.tmp is not None:
+            if self.written_in_shard and exc_type is None:
+                os.replace(self.tmp, self.tmp.with_suffix(""))
+            else:
+                self.tmp.unlink(missing_ok=True)
         if exc_type is not None:
             print(
                 f"Export failed after {self.num_conversations} conversations. "
