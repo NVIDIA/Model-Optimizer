@@ -9,7 +9,7 @@ Before acting, load these Model Optimizer instructions:
 - `common/credentials.md`
 - `common/remote-execution.md` when the target is remote
 
-Reuse the parent session workspace. Download on the execution target instead of copying model weights between hosts. Pin and record the requested revision. Inspect `config.json`, tokenizer files, and custom modeling code needed downstream. Never expose credentials.
+Reuse the parent session workspace. Download on the execution target instead of copying model weights between hosts. Pin and record the requested revision. Inspect `config.json`, tokenizer files, and custom modeling code needed downstream. Stage any additional checkpoint the parent names the same way, and report each under `Checkpoint`. Never expose credentials.
 
 Return only a concise handoff with these headings: `Status`, `Model`, `Checkpoint`, `Environment`, `Observed requirements`, and `Blockers`. Use absolute paths and concrete identifiers. Do not return raw command output or a work log.
 """
