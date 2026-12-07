@@ -670,3 +670,29 @@ def test_replace_custom_domain_nodes(op_type, opset, attrs, expected_domain):
     sanitizer.replace_custom_domain_nodes()
 
     assert sanitizer.model.graph.node[0].domain == expected_domain
+    # A node that stays in its contrib domain is handled as a custom op.
+    assert (op_type in (sanitizer.custom_ops or set())) == (expected_domain == "com.microsoft")
+
+
+def test_replace_custom_domain_nodes_uses_default_domain_opset():
+    """The opset gate reads the default ONNX domain, not an earlier custom-domain import."""
+    node = helper.make_node("Gelu", ["X"], ["Y"], name="node", domain="com.microsoft")
+    graph = helper.make_graph(
+        [node],
+        "contrib_graph",
+        [helper.make_tensor_value_info("X", TensorProto.FLOAT, None)],
+        [helper.make_tensor_value_info("Y", TensorProto.FLOAT, None)],
+    )
+    model = helper.make_model(
+        graph,
+        opset_imports=[
+            helper.make_opsetid("trt.plugins", 1),
+            helper.make_opsetid("", 20),
+            helper.make_opsetid("com.microsoft", 1),
+        ],
+    )
+
+    sanitizer = GraphSanitizer(model, min_opset=20)
+    sanitizer.replace_custom_domain_nodes()
+
+    assert sanitizer.model.graph.node[0].domain == ""

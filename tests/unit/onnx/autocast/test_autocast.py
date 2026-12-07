@@ -207,6 +207,51 @@ def test_convert_contrib_rotary_embedding(tmp_path, monkeypatch):
     )
 
 
+def test_convert_contrib_unique(tmp_path, monkeypatch):
+    """AutoCast keeps ONNX Runtime's Unique, whose outputs differ from ONNX Unique, in its domain."""
+    monkeypatch.setattr(graphsanitizer, "TRT_PYTHON_AVAILABLE", False)
+    graph = onnx.helper.make_graph(
+        [
+            onnx.helper.make_node("Relu", ["X"], ["relu"], name="relu"),
+            onnx.helper.make_node(
+                "Unique", ["relu"], ["Y", "idx", "counts"], name="unique", domain="com.microsoft"
+            ),
+        ],
+        "unique",
+        [onnx.helper.make_tensor_value_info("X", onnx.TensorProto.FLOAT, [6])],
+        [
+            onnx.helper.make_tensor_value_info("Y", onnx.TensorProto.FLOAT, ["unique"]),
+            onnx.helper.make_tensor_value_info("idx", onnx.TensorProto.INT64, [6]),
+            onnx.helper.make_tensor_value_info("counts", onnx.TensorProto.INT64, ["unique"]),
+        ],
+    )
+    model = onnx.helper.make_model(
+        graph,
+        opset_imports=[
+            onnx.helper.make_opsetid("", 21),
+            onnx.helper.make_opsetid("com.microsoft", 1),
+        ],
+        ir_version=10,
+    )
+    model_path = tmp_path / "unique.onnx"
+    onnx.save(model, model_path)
+
+    converted = convert_to_mixed_precision(str(model_path), keep_io_types=True)
+
+    assert next(n for n in converted.graph.node if n.name == "unique").domain == "com.microsoft"
+    inputs = {"X": np.array([3, 1, 3, 2, 1, 3], dtype=np.float32)}
+    original_session = ort.InferenceSession(
+        model.SerializeToString(), providers=["CPUExecutionProvider"]
+    )
+    converted_session = ort.InferenceSession(
+        converted.SerializeToString(), providers=["CPUExecutionProvider"]
+    )
+    for converted_output, original_output in zip(
+        converted_session.run(None, inputs), original_session.run(None, inputs), strict=True
+    ):
+        np.testing.assert_array_equal(converted_output, original_output)
+
+
 @pytest.mark.parametrize("entry_point", ["convert_to_mixed_precision", "convert_to_f16"])
 def test_convert_simplified_layer_norm(tmp_path, monkeypatch, entry_point):
     """AutoCast accepts ONNX Runtime's default-domain SimplifiedLayerNormalization."""
