@@ -63,16 +63,18 @@ plane is also the distillation teacher, so self-logit distillation needs the fin
 Read *Quality gate* in `../algorithms/<algorithm>.md` first: it names the metric and
 threshold, if any. Benchmark tasks exit 0 whatever the acceptance length: read it from
 the output and compare it with the threshold yourself. A DSpark drafter's acceptance
-length comes from serving the export on vLLM: `HF_MODEL_CKPT=<target> quick_check.sh
---engine VLLM --speculative_algorithm DSPARK --draft_model_dir <export> --block_size
-<the drafter's>`, plus a dataset flag (`--mtbench`, `--random_isl` or `--specbench`).
+length comes from serving the export on vLLM. From `tools/launcher`, run
+`HF_MODEL_CKPT=<target> common/specdec_bench/quick_check.sh --engine VLLM
+--speculative_algorithm DSPARK --draft_model_dir <export> --block_size <the drafter's>`,
+plus a dataset flag (`--mtbench`, `--random_isl` or `--specbench`).
 Domino has no acceptance evaluation yet, so its gate is Step 2's regression check.
 
 When comparing two drafters, their acceptance lengths are comparable only if their
 benchmark tasks differ in no setting but the drafter: path, algorithm and its block size
 or draft length, and output directory. Diff the benchmark tasks only (`job_name` and the
-quantization task may differ) and quote the `diff` in the report; any other setting
-difference voids the comparison, so fix it and re-run.
+quantization task may differ), with `<<global_vars.*>>` and CLI overrides resolved, since
+the target model often comes from `global_vars`. Quote the `diff` in the report; any other
+setting difference voids the comparison, so fix it and re-run.
 
 ## Step 4 — Produce validation report
 
