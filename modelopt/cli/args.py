@@ -26,7 +26,7 @@ import argparse
 __all__ = ["add_model_args"]
 
 # The example scripts' own spellings of the model flags from before add_model_args, by role, so
-# their existing command lines keep working.
+# their existing command lines keep working. add_model_args's docstring table lists them too.
 _OLD_MODEL_FLAGS: dict[str | None, tuple[str, ...]] = {
     None: ("--pyt_ckpt_path", "--hf_model_name_or_path"),
     "student": ("--student_hf_path",),
@@ -44,14 +44,31 @@ def add_model_args(
 ) -> None:
     """Add the model to load, ``--model_name_or_path``, and ``--trust_remote_code`` to *parser*.
 
-    ``--model_name_or_path`` (also ``--model``) takes a Hugging Face model ID or a local
-    checkpoint directory and is stored as ``args.model_name_or_path``. The example scripts'
-    older spellings, ``--pyt_ckpt_path`` and ``--hf_model_name_or_path``, keep working too.
+    The arguments it adds and every spelling each accepts. Each is stored under its flag's name,
+    e.g. ``args.model_name_or_path``.
+
+    ==========================  ================================  =================================
+    Added when                  Flag                              Also accepted
+    ==========================  ================================  =================================
+    ``role=None``               ``--model_name_or_path``          ``--model-name-or-path``,
+                                                                  ``--model``, ``--pyt_ckpt_path``,
+                                                                  ``--hf_model_name_or_path``
+    ``role="student"``          ``--student_model_name_or_path``  ``--student-model-name-or-path``,
+                                                                  ``--student_hf_path``
+    ``role="teacher"``          ``--teacher_model_name_or_path``  ``--teacher-model-name-or-path``,
+                                                                  ``--teacher_hf_path``
+    any other ``role``          ``--<role>_model_name_or_path``   ``--<role>-model-name-or-path``
+    ``trust_remote_code=True``  ``--trust_remote_code``           ``--trust-remote-code``
+    ==========================  ================================  =================================
+
+    The model flag takes a Hugging Face model ID or a local checkpoint directory;
+    ``--trust_remote_code`` is a ``store_true`` flag. ``--pyt_ckpt_path``,
+    ``--hf_model_name_or_path``, ``--student_hf_path`` and ``--teacher_hf_path`` are the example
+    scripts' older spellings, kept so their existing command lines still work.
 
     Args:
-        role: For a tool that takes several models: ``role="teacher"`` adds
-            ``--teacher_model_name_or_path`` (also the older ``--teacher_hf_path``), stored as
-            ``args.teacher_model_name_or_path``, without the ``--model`` alias.
+        role: For a tool that takes several models, the model this call adds (see the table). A
+            role gets no ``--model``, which would be ambiguous between roles.
         trust_remote_code: Whether to add ``--trust_remote_code`` too. Pass ``False`` for a
             second model of the same tool, which already added it.
 
