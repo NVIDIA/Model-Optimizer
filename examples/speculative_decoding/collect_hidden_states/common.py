@@ -34,6 +34,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from typing import IO
 
 import torch
 from datasets import load_dataset
@@ -251,7 +252,8 @@ class PolicyShardWriter:
                 "extra shards behind and training would read both."
             )
         self.shard_idx = self.written_in_shard = self.num_conversations = 0
-        self.file = self.tmp = None
+        self.file: IO[str]
+        self.tmp: Path
 
     def _published(self):
         return sorted(self.output_dir.glob(f"policy-{self.dp_rank:03d}-*.jsonl.gz"))

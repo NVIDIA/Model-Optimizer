@@ -26,9 +26,11 @@ matching the schema ``modelopt.torch.speculative.external.sparse_data`` reads.
 """
 
 import argparse
+import math
 from pathlib import Path
 
 from common import PolicyShardWriter, load_conversations, load_tokenizer
+from tqdm import tqdm
 
 
 def parse_args() -> argparse.Namespace:
@@ -61,6 +63,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--chat-template", type=Path, default=None, help="Overrides the model's.")
     parser.add_argument("--shard-size", type=int, default=2000)
+    parser.add_argument(
+        "--chunk-size",
+        type=int,
+        default=256,
+        help="Prompts per generate() call. Bounds the logprobs held in host memory.",
+    )
     parser.add_argument("--tensor-parallel-size", type=int, default=1)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--dp-rank", type=int, default=0)
@@ -92,6 +100,14 @@ def policy_row(position_logprobs: dict, top_k: int):
     entries = entries[:top_k]
     if len(entries) < top_k:
         raise ValueError(f"vLLM returned {len(entries)} logprobs at a position, expected {top_k}")
+    # The row must be the renormalised sampling distribution. A vLLM that applies
+    # processed_logprobs before top-k/top-p would return a slice of the raw one instead.
+    mass = sum(math.exp(lp.logprob) for _, lp in entries)
+    if abs(mass - 1.0) > 1e-3:
+        raise ValueError(
+            f"vLLM's processed logprobs sum to {mass:.4f}, not 1: this vLLM does not apply "
+            "top-k/top-p before returning them, so the stored policy would be wrong."
+        )
     return [t for t, _ in entries], [lp.logprob for _, lp in entries]
 
 
@@ -111,6 +127,7 @@ def policy_record(conversation_id, prompt_ids, completion, top_k: int, source=No
 
 
 def main(args: argparse.Namespace) -> None:
+    # Import lazily so --help and the unit tests work without vLLM installed.
     from vllm import LLM, SamplingParams
 
     if args.top_k < 1:
@@ -155,22 +172,27 @@ def main(args: argparse.Namespace) -> None:
             # about 3x slower.
             detokenize=False,
         )
-        outputs = llm.generate(prompts, params)
-        for entry, output in zip(entries, outputs):
-            conversation_id = entry.get("conversation_id", entry.get("uuid"))
-            completion = output.outputs[0]
-            if completion.token_ids:
-                writer.write(
-                    [
-                        policy_record(
-                            conversation_id,
-                            output.prompt_token_ids,
-                            completion,
-                            args.top_k,
-                            entry.get("source"),
-                        )
-                    ]
+        # Generate in chunks: every position's logprobs stay in host memory until its
+        # chunk is written, so one generate() over a large corpus would hold them all.
+        for start in tqdm(range(0, len(prompts), args.chunk_size), desc="Chunks"):
+            chunk = slice(start, start + args.chunk_size)
+            outputs = llm.generate(prompts[chunk], params, use_tqdm=False)
+            if len(outputs) != len(entries[chunk]):
+                raise RuntimeError(
+                    f"vLLM returned {len(outputs)} outputs for a chunk of "
+                    f"{len(entries[chunk])} prompts"
                 )
+            for entry, output in zip(entries[chunk], outputs):
+                completion = output.outputs[0]
+                if completion.token_ids:
+                    record = policy_record(
+                        entry.get("conversation_id", entry.get("uuid")),
+                        output.prompt_token_ids,
+                        completion,
+                        args.top_k,
+                        entry.get("source"),
+                    )
+                    writer.write([record])
 
     if num_skipped:
         print(f"Skipped {num_skipped} prompts of --max-seq-len tokens or more.")
