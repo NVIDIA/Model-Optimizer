@@ -23,6 +23,18 @@ The [training data manifest](kto_cascade_training_examples.json) lists source re
 | Total labels | 208 | 394 |
 | Training updates | 13 | 25 |
 
+Cascade-KTO fine-tuning took about 26 minutes on one node with four NVIDIA GB300 GPUs, totaling 1.7 GPU-hours.
+
+## KTO loss
+
+The training KTO loss fell from 0.503 to 0.136 over 25 updates, using learning rate `1e-6` and global batch size `8`.
+
+![Cascade-KTO training loss over 25 updates, with before-and-after measurements on eight reused training records.](assets/kto_cascade_training_loss.svg)
+
+The diamond markers show loss on the first eight training records before and after training.
+
+[Recorded losses (CSV)](assets/kto_cascade_training_loss.csv).
+
 ## Experiments and results
 
 We use the same results analysis as the [main KTO tutorial](../README.md#experiments-and-results). Both checkpoints were evaluated again using the [NeMo Gym configs](nemo_gym/). We used NeMo Gym because the NeMo Evaluator Launcher (NEL) evaluation protocol used for the main tutorial had been deprecated and was no longer available to us. All differences are Cascade-KTO − KTO.
@@ -45,11 +57,16 @@ Cascade-KTO averaged 65.94% accuracy versus 65.80% for KTO, with gains and losse
 | tau2-bench Telecom | 95.61% | 96.49% | +0.88 [−0.82, +2.57] | 0.154 |
 | Average (unweighted) | 65.80% | 65.94% | +0.14 | — |
 
-#### AA-LCR score discrepancy
+### Differences between NEL and NeMo Gym evaluations
 
-The same KTO checkpoint scored 68.50% (548/800) in the [main KTO tutorial](../README.md#benchmark-accuracy) and 63.50% (508/800) in this re-evaluation, a decrease of 5.00 pp. Both evaluations used 100 questions with eight responses each, policy temperature 1.0, top-p 0.95 and a 131,072-token output limit.
+The same KTO checkpoint gives different results in the [main tutorial's NEL evaluation](../README.md#experiments-and-results) and this study's NeMo Gym evaluation:
 
-AA-LCR uses a model judge to compare generated answers with reference answers. Both evaluations named the same Qwen-235B judge. The NEL evaluation fixed the judge's temperature at 0.0, top-p at 1.0, seed at 1234 and output limit at 4,096 tokens; the NeMo Gym evaluation left those settings unspecified. The saved records do not establish which judge defaults or backend revision were applied, so the cause of the score shift remains unresolved. Both checkpoints in the comparison above used the same NeMo Gym setup.
+- **AA-LCR accuracy:** 68.50% (548/800) with NEL and 63.50% (508/800) with NeMo Gym.
+- **MMLU-Pro cap hits:** 7/24,064 with NEL and 37/24,064 with NeMo Gym. Both used temperature 0.6; see the [NEL setup](../reproducibility/README.md#evaluation) and [NeMo Gym config](nemo_gym/mmlu_pro.yaml).
+
+For AA-LCR, policy temperature, top-p and output limit matched. Both evaluations named the same Qwen-235B judge. NEL explicitly set the judge's temperature, top-p, seed and output limit; NeMo Gym left these settings unspecified.
+
+The causes remain unresolved. We have not established whether the runner change explains either difference. Compare KTO and Cascade-KTO using the paired NeMo Gym results in this study.
 
 ### Check for regressions
 
@@ -130,4 +147,4 @@ Values count completion tokens. Single-response benchmarks use tokens per respon
 Cascade-KTO significantly reduced observed cap-hit rates in the paired re-evaluation: from 5.75% to 0.85% on IFBench (−4.90 pp) and from 0.123% to 0.004% on MMMU-Pro (−0.119 pp), both p < 0.001.
 Average accuracy was 65.94% for Cascade-KTO and 65.80% for KTO.
 
-**Future work.** Investigate the AA-LCR score difference between the NEL and NeMo Gym evaluations, including the effects of generation variability, judge settings and grading.
+**Future work.** Investigate the AA-LCR accuracy and MMLU-Pro cap-hit differences between NEL and NeMo Gym, including generation variability, evaluation settings and AA-LCR judging.

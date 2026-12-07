@@ -53,7 +53,7 @@ Judge-scored and interactive benchmarks also need these environment variables:
 
 `INFERENCE_API_KEY` supplies the auxiliary endpoint credential. Set these variables through your environment or credential manager. The saved records identify the model names, but not the exact checkpoint versions used.
 
-The AA-LCR config deliberately preserves the reported rerun's empty judge-parameter override: judge temperature, top-p and seed were not explicitly pinned. The [AA-LCR discrepancy note](../kto_cascade_ablation.md#aa-lcr-score-discrepancy) explains how this differs from the main tutorial. The Telecom config covers the native Gym protocol; see the [main KTO tutorial](../../README.md#cap-hit-rates) for the separate custom runner.
+The AA-LCR config deliberately preserves the reported rerun's empty judge-parameter override: judge temperature, top-p and seed were not explicitly pinned. The [evaluation discrepancy section](../kto_cascade_ablation.md#differences-between-nel-and-nemo-gym-evaluations) explains how this differs from the main tutorial. The Telecom config covers the native Gym protocol; see the [main KTO tutorial](../../README.md#cap-hit-rates) for the separate custom runner.
 
 ## Use a config
 
