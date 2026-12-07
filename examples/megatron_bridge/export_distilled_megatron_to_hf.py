@@ -206,7 +206,6 @@ def get_args() -> argparse.Namespace:
     add_model_args(
         parser,
         role="student",
-        aliases=("--student_hf_path",),
         help_text="Student HF model (used for the exported config / tokenizer, and, for VLMs, the "
         "vision tower / projector weights). Must match the model distilled by distill.py.",
     )

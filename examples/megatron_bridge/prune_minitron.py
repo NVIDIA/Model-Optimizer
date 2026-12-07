@@ -188,7 +188,7 @@ def _is_deepseek_style_moe(text_cfg) -> bool:
 
 def get_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    add_model_args(parser, aliases=("--hf_model_name_or_path",))
+    add_model_args(parser)
     parser.add_argument(
         "--no_moe_grouped_gemm",
         action="store_true",

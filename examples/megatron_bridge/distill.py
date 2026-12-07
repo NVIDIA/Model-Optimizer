@@ -153,13 +153,11 @@ def get_args():
     add_model_args(
         parser,
         role="student",
-        aliases=("--student_hf_path",),
         help_text="HuggingFace model name or path for the student (e.g. Qwen/Qwen3-0.6B)",
     )
     add_model_args(
         parser,
         role="teacher",
-        aliases=("--teacher_hf_path",),
         help_text="HuggingFace model name or path for the teacher (e.g. Qwen/Qwen3-8B)",
         trust_remote_code=False,
     )

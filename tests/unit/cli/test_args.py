@@ -29,10 +29,18 @@ def _parser(**kwargs) -> argparse.ArgumentParser:
 
 
 @pytest.mark.parametrize(
-    "flag", ["--model_name_or_path", "--model-name-or-path", "--model", "--pyt_ckpt_path"]
+    "flag",
+    [
+        "--model_name_or_path",
+        "--model-name-or-path",
+        "--model",
+        # The example scripts' older spellings.
+        "--pyt_ckpt_path",
+        "--hf_model_name_or_path",
+    ],
 )
 def test_every_spelling_sets_model_name_or_path(flag):
-    args = _parser(aliases=("--pyt_ckpt_path",)).parse_args([flag, "org/model"])
+    args = _parser().parse_args([flag, "org/model"])
     assert args.model_name_or_path == "org/model"
     assert not args.trust_remote_code
 
@@ -43,26 +51,26 @@ def test_trust_remote_code_is_opt_in(flag):
     assert args.trust_remote_code
 
 
-@pytest.mark.parametrize("alias", ["--model_name_or_path", "--model"])
-def test_an_alias_repeating_a_standard_flag_is_rejected(alias):
-    with pytest.raises(ValueError, match=alias):
-        _parser(aliases=(alias,))
-
-
 def test_model_is_required_unless_said_otherwise():
     with pytest.raises(SystemExit):
         _parser().parse_args([])
     assert _parser(required=False).parse_args([]).model_name_or_path is None
 
 
-def test_roles_compose_into_one_parser():
+@pytest.mark.parametrize(
+    ("student_flag", "teacher_flag"),
+    [
+        ("--student_model_name_or_path", "--teacher-model-name-or-path"),
+        # The distillation scripts' older spellings.
+        ("--student_hf_path", "--teacher_hf_path"),
+    ],
+)
+def test_roles_compose_into_one_parser(student_flag, teacher_flag):
     parser = argparse.ArgumentParser()
     add_model_args(parser, role="student")
     add_model_args(parser, role="teacher", trust_remote_code=False)
 
-    args = parser.parse_args(
-        ["--student_model_name_or_path", "org/small", "--teacher-model-name-or-path", "org/big"]
-    )
+    args = parser.parse_args([student_flag, "org/small", teacher_flag, "org/big"])
 
     assert (args.student_model_name_or_path, args.teacher_model_name_or_path) == (
         "org/small",

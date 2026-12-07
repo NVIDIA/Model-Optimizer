@@ -22,16 +22,22 @@ before matching.
 """
 
 import argparse
-from collections.abc import Sequence
 
 __all__ = ["add_model_args"]
+
+# The example scripts' own spellings of the model flags from before add_model_args, by role, so
+# their existing command lines keep working.
+_OLD_MODEL_FLAGS: dict[str | None, tuple[str, ...]] = {
+    None: ("--pyt_ckpt_path", "--hf_model_name_or_path"),
+    "student": ("--student_hf_path",),
+    "teacher": ("--teacher_hf_path",),
+}
 
 
 def add_model_args(
     parser: argparse.ArgumentParser,
     *,
     role: str | None = None,
-    aliases: Sequence[str] = (),
     required: bool = True,
     help_text: str | None = None,
     trust_remote_code: bool = True,
@@ -39,14 +45,13 @@ def add_model_args(
     """Add the model to load, ``--model_name_or_path``, and ``--trust_remote_code`` to *parser*.
 
     ``--model_name_or_path`` (also ``--model``) takes a Hugging Face model ID or a local
-    checkpoint directory and is stored as ``args.model_name_or_path``.
+    checkpoint directory and is stored as ``args.model_name_or_path``. The example scripts'
+    older spellings, ``--pyt_ckpt_path`` and ``--hf_model_name_or_path``, keep working too.
 
     Args:
         role: For a tool that takes several models: ``role="teacher"`` adds
-            ``--teacher_model_name_or_path``, stored as ``args.teacher_model_name_or_path``,
-            without the ``--model`` alias.
-        aliases: The tool's existing spellings of the flag, so existing command lines keep
-            working, e.g. ``("--pyt_ckpt_path",)``.
+            ``--teacher_model_name_or_path`` (also the older ``--teacher_hf_path``), stored as
+            ``args.teacher_model_name_or_path``, without the ``--model`` alias.
         trust_remote_code: Whether to add ``--trust_remote_code`` too. Pass ``False`` for a
             second model of the same tool, which already added it.
 
@@ -54,7 +59,7 @@ def add_model_args(
         .. code-block:: python
 
             parser = argparse.ArgumentParser()
-            add_model_args(parser, aliases=("--pyt_ckpt_path",))
+            add_model_args(parser)
             add_model_args(parser, role="teacher", trust_remote_code=False)
             args = parser.parse_args(
                 ["--model", "Qwen/Qwen3-8B", "--teacher_model_name_or_path", "Qwen/Qwen3-32B"]
@@ -62,13 +67,12 @@ def add_model_args(
             args.model_name_or_path, args.teacher_model_name_or_path
     """
     dest = f"{role}_model_name_or_path" if role else "model_name_or_path"
-    flags = [f"--{dest}", f"--{dest.replace('_', '-')}", *([] if role else ["--model"]), *aliases]
-    if repeated := sorted({flag for flag in flags if flags.count(flag) > 1}):
-        # argparse accepts the repeat silently, which hides a misspelled alias.
-        raise ValueError(f"aliases repeat flags add_model_args already adds: {repeated}")
     subject = f"The {role} model" if role else "The model"
     parser.add_argument(
-        *flags,
+        f"--{dest}",
+        f"--{dest.replace('_', '-')}",
+        *([] if role else ["--model"]),
+        *_OLD_MODEL_FLAGS.get(role, ()),
         dest=dest,
         required=required,
         help=help_text

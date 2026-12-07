@@ -137,7 +137,6 @@ def get_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     add_model_args(
         parser,
-        aliases=("--hf_model_name_or_path",),
         help_text=(
             "HuggingFace reference for model structure, tokenizer, config and export layout. "
             "Fake-quantized export requires a matching floating-point HF reference."
