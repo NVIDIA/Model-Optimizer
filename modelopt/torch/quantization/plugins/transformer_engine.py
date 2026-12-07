@@ -504,9 +504,9 @@ class _QuantLayerNormLinearFunc(torch.autograd.Function):
                     return original_gemm(a, b, *gemm_args, **gemm_kwargs)
                 # The input transforms' VJP goes on this rank's dgrad before TE reduces it across
                 # TP ranks, whose transforms can differ (e.g. SmoothQuant scales of standalone
-                # column-parallel layers aren't synced). A userbuffer GEMM that reduce-scatters
-                # its output itself, or a quantized output, leaves no such point: there it goes on
-                # the weight instead, at the cost of rounding the transformed weight.
+                # column-parallel layers aren't synced); a userbuffer reduce-scatter is moved out of
+                # the GEMM for this. A quantized output (TE FP8) leaves no such point: there it goes
+                # on the weight instead, at the cost of rounding the transformed weight.
                 if (
                     gemm_kwargs.get("extra_output") is not None
                     or gemm_kwargs.get("quantization_params") is not None
@@ -552,6 +552,12 @@ class _QuantLayerNormLinearFunc(torch.autograd.Function):
 
         weight_transforms = _has_transforms(weight_quantizer)
         input_transforms = _has_transforms(input_quantizer)
+        if input_transforms:
+            # TE >= 2.22 keeps the backward flags in ``ctx.backward_objects``.
+            args = getattr(ctx, "backward_objects", None) or ctx
+            # TE then reduce-scatters the dgrad after the GEMM, as without userbuffers.
+            if getattr(args, "ub_overlap_rs_dgrad", False):
+                args.ub_overlap_rs_dgrad = False
         with replace_function(te_layernorm_linear, "general_gemm", _patched_general_gemm):
             # During backward, the patch does not exist; autograd will automatically use
             # _QuantLayerNormLinearFunc.backward

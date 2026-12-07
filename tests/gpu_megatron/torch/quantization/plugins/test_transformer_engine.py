@@ -424,6 +424,61 @@ def test_layernorm_linear_backward_tp(dist_workers_size_2):
     dist_workers_size_2.run(_test_layernorm_linear_backward_tp)
 
 
+def _test_layernorm_linear_backward_userbuffers(rank, size):
+    from transformer_engine.pytorch.module.base import destroy_ub, initialize_ub
+
+    tokens, hidden = 8, 32
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        # CUDA IPC rather than multicast, which not every GPU / driver supports.
+        monkeypatch.setenv("UB_SKIPMC", "1")
+        initialize_ub(
+            [tokens, hidden],
+            size,
+            dtype=torch.bfloat16,
+            ub_cfgs={"qkv_dgrad": {"method": "ring_exchange"}},
+            bootstrap_backend="nccl",
+        )
+    try:
+        x = torch.randn(tokens // size, hidden, device="cuda", dtype=torch.bfloat16)
+        grad_output = torch.zeros(tokens, hidden // size, device="cuda", dtype=torch.bfloat16)
+        grad_output[:, 0], grad_output[:, 1] = 16, -16
+        grads = []
+        for ub_overlap_rs_dgrad in (False, True):
+            layer = te.pytorch.LayerNormLinear(
+                hidden,
+                hidden,
+                normalization="RMSNorm",
+                params_dtype=torch.bfloat16,
+                parallel_mode="column",
+                sequence_parallel=True,
+                tp_group=torch.distributed.group.WORLD,
+                tp_size=size,
+                ub_overlap_rs_dgrad=ub_overlap_rs_dgrad,
+                ub_name="qkv",
+            ).cuda()
+            mtq.quantize(nn.Sequential(layer), mtq.INT8_SMOOTHQUANT_CFG, lambda m: m(x))
+            layer.weight_quantizer.disable()
+            with torch.no_grad():
+                # As in test_layernorm_linear_backward_bf16_scale_after_dgrad.
+                layer.input_quantizer.pre_quant_scale.fill_(1.25)
+                layer.weight.zero_()
+                layer.weight[:2, 0] = torch.tensor([0.2041015625, 0.205078125])
+            inp = x.clone().requires_grad_()
+            layer(inp).backward(grad_output)
+            grads.append((inp.grad, layer.layer_norm_weight.grad))
+    finally:
+        destroy_ub()
+    # The GEMM's own reduce-scatter gives the gradients of TE's separate one.
+    for ub_grad, grad in zip(grads[1], grads[0]):
+        torch.testing.assert_close(ub_grad, grad)
+
+
+def test_layernorm_linear_backward_userbuffers(dist_workers_size_2):
+    """With TE's userbuffer dgrad reduce-scatter, the input transform VJP still goes on the dgrad:
+    in BF16 it would cancel the two weights' dgrad on the weight."""
+    dist_workers_size_2.run(_test_layernorm_linear_backward_userbuffers)
+
+
 @torch.no_grad()
 def test_layernorm_linear_calibration_reads_the_normalized_input():
     """GPTQ, AWQ, local Hessian and imatrix read a ``LayerNormLinear``'s GEMM input, which is the
