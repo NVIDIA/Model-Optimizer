@@ -443,6 +443,49 @@ def test_column_major_shared_weight(tmp_path, calibration_method, op):
         assert np.abs(y - ref).max() / np.abs(ref).max() < 0.1
 
 
+@pytest.mark.parametrize("run_per_subgraph", [False, True])
+@pytest.mark.parametrize(
+    ("ops", "out_dims"),
+    [(["Gemm", "Gemm"], [64, 16]), (["MatMul", "Gemm"], [24, 24])],
+)
+def test_awq_lite_transposed_gemm_shared_activation(tmp_path, ops, out_dims, run_per_subgraph):
+    # A Gemm with transB=1 stores its weight as [N, K]. Nodes sharing an input with it used to
+    # be checked against N instead of K, so AWQ-Lite failed with an AssertionError.
+    rng = np.random.default_rng(0)
+    k = 32
+    x = gs.Variable("x", dtype=np.float32, shape=(16, k))
+    nodes, outputs, weights = [], [], []
+    for i, (op, n) in enumerate(zip(ops, out_dims)):
+        w = rng.standard_normal((k, n)).astype(np.float32)
+        weights.append(w)
+        y = gs.Variable(f"y{i}", dtype=np.float32, shape=(16, n))
+        outputs.append(y)
+        if op == "Gemm":
+            weight = gs.Constant(f"w{i}", np.ascontiguousarray(w.T))
+            nodes.append(
+                gs.Node("Gemm", f"node{i}", inputs=[x, weight], outputs=[y], attrs={"transB": 1})
+            )
+        else:
+            weight = gs.Constant(f"w{i}", w)
+            nodes.append(gs.Node("MatMul", f"node{i}", inputs=[x, weight], outputs=[y]))
+    onnx_path = os.path.join(tmp_path, "model.onnx")
+    save_onnx(gs.export_onnx(gs.Graph(nodes, inputs=[x], outputs=outputs, opset=21)), onnx_path)
+    xv = rng.standard_normal((16, k)).astype(np.float32)
+
+    model = quantize_int4(
+        onnx_path,
+        "awq_lite",
+        [{"x": xv}],
+        block_size=8,
+        use_external_data_format=False,
+        awqlite_run_per_subgraph=run_per_subgraph,
+    )
+    session = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"])
+    for y, w in zip(session.run(None, {"x": xv}), weights):
+        ref = xv @ w
+        assert np.abs(y - ref).max() / np.abs(ref).max() < 0.15
+
+
 @pytest.mark.parametrize("calibration_method", ["awq_lite", "awq_full"])
 @pytest.mark.parametrize(
     ("reuse_activations", "random_activation"),
