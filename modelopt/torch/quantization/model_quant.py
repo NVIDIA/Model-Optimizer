@@ -649,12 +649,12 @@ def _check_plugin_quantization_took_effect(model: nn.Module, config: QuantizeCon
             )
 
 
-# Suffixes of the quantizer names the attention plugins insert into recognized attention
+# Endings of the quantizer names the attention plugins insert into recognized attention
 # classes. A config pattern (``*[qkv]_bmm_quantizer``, ``*mtp.*[kv]_bmm_quantizer``) or a
 # module name counts when it contains one; for module names this includes SequentialQuantizer
 # members (``k_bmm_quantizer.1``), since the container's ``is_enabled`` reflects only its first
 # member. Plain ``*output_quantizer`` and catch-alls do not count.
-_ATTENTION_QUANTIZER_SUFFIXES = ("_bmm_quantizer", "softmax_quantizer", "bmm2_output_quantizer")
+_ATTENTION_QUANTIZER_MARKERS = ("_bmm_quantizer", "softmax_quantizer", "bmm2_output_quantizer")
 
 
 def _check_attention_quantization_took_effect(model: nn.Module, config: QuantizeConfig) -> None:
@@ -667,7 +667,7 @@ def _check_attention_quantization_took_effect(model: nn.Module, config: Quantize
     that dispatches to an external attention function never gets quantizers, so its
     attention matmuls silently stay in the compute dtype. Intent is read like in
     :func:`_check_weight_quantization_took_effect`, except a pattern only counts when it
-    contains one of ``_ATTENTION_QUANTIZER_SUFFIXES``, and entries are keyed by
+    contains one of ``_ATTENTION_QUANTIZER_MARKERS``, and entries are keyed by
     ``(quantizer_name, parent_class)`` so a class-scoped ``enable=False`` cannot mask an
     unscoped ``enable=True``. A model may legitimately lack attention, so this warns rather
     than raises. Under ``torch.distributed`` the verdict is gathered across ranks, like in
@@ -680,7 +680,7 @@ def _check_attention_quantization_took_effect(model: nn.Module, config: Quantize
     attention_patterns = [
         pattern
         for (pattern, _), entry in last_entry_per_pattern.items()
-        if entry.enable and any(suffix in pattern for suffix in _ATTENTION_QUANTIZER_SUFFIXES)
+        if entry.enable and any(marker in pattern for marker in _ATTENTION_QUANTIZER_MARKERS)
     ]
     if not attention_patterns:
         return
@@ -689,7 +689,7 @@ def _check_attention_quantization_took_effect(model: nn.Module, config: Quantize
         module
         for name, module in model.named_modules()
         if isinstance(module, (TensorQuantizer, SequentialQuantizer))
-        and any(suffix in name for suffix in _ATTENTION_QUANTIZER_SUFFIXES)
+        and any(marker in name for marker in _ATTENTION_QUANTIZER_MARKERS)
     ]
     local = (bool(attention_quantizers), any(module.is_enabled for module in attention_quantizers))
     per_rank = dist.allgather(local)  # every rank calls quantize() with the same patterns
