@@ -151,3 +151,31 @@ def test_vllm_record_round_trips(tmp_path):
         for t in (3, 4)
     }
     assert got == {3: {5: 0.7, 7: 0.3}, 4: {9: 0.6, 4: 0.4}}
+
+
+def test_shard_writer_publishes_only_complete_shards(tmp_path):
+    """Full shards are published as they fill, the last only on a clean exit."""
+    writer_cls = vllm_producer.PolicyShardWriter
+    with writer_cls(tmp_path, dp_rank=0, shard_size=2) as writer:
+        for i in range(3):
+            writer.write([{"id": str(i)}])
+    assert [p.name for p in sorted(tmp_path.iterdir())] == [
+        "policy-000-00000.jsonl.gz",
+        "policy-000-00001.jsonl.gz",
+    ]
+    with pytest.raises(FileExistsError):  # a second export would mix with this one
+        writer_cls(tmp_path, dp_rank=0, shard_size=2)
+
+    # A failure discards the open shard; a rotation blocked by another export's
+    # in-progress file must leave that file alone.
+    other = tmp_path / "rank1"
+    other.mkdir()
+    foreign = other / "policy-001-00001.jsonl.gz.tmp"
+    foreign.write_text("another export")
+    with pytest.raises(FileExistsError), writer_cls(other, dp_rank=1, shard_size=1) as writer:
+        writer.write([{"id": "0"}])
+    assert foreign.read_text() == "another export"
+    assert [p.name for p in sorted(other.iterdir())] == [
+        "policy-001-00000.jsonl.gz",
+        "policy-001-00001.jsonl.gz.tmp",
+    ]

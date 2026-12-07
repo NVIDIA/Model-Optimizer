@@ -259,18 +259,21 @@ class PolicyShardWriter:
         return sorted(self.output_dir.glob(f"policy-{self.dp_rank:03d}-*.jsonl.gz"))
 
     def _open(self):
-        self.tmp = self.output_dir / f"policy-{self.dp_rank:03d}-{self.shard_idx:05d}.jsonl.gz.tmp"
+        tmp = self.output_dir / f"policy-{self.dp_rank:03d}-{self.shard_idx:05d}.jsonl.gz.tmp"
         # Exclusive create: the existing-shard check is a point-in-time test, so two
         # exports for the same rank can both pass it and then write the same file.
         # "xt" makes the second one fail here instead of interleaving records.
         try:
-            self.file = gzip.open(self.tmp, "xt")
+            self.file = gzip.open(tmp, "xt")
         except FileExistsError:
             raise FileExistsError(
-                f"{self.tmp} already exists: another export is writing DP rank "
+                f"{tmp} already exists: another export is writing DP rank "
                 f"{self.dp_rank} into {self.output_dir}, or a previous one was killed. "
                 "Remove the .tmp files or use a fresh --output-dir."
             ) from None
+        # Only once the file is ours: __exit__ deletes self.tmp after a failure, and a
+        # failed rotation must not delete the other export's file.
+        self.tmp = tmp
 
     def __enter__(self):
         self._open()
