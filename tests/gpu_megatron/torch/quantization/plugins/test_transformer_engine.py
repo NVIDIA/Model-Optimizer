@@ -18,6 +18,7 @@ import copy
 import pytest
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import transformer_engine as te
 from _test_utils.torch.misc import set_seed
 from _test_utils.torch.quantization.quantize_common import quantize_model_and_forward
@@ -27,6 +28,7 @@ import modelopt.torch.quantization as mtq
 from modelopt.torch.quantization.conversion import set_quantizer_attributes_partial
 from modelopt.torch.quantization.extensions import get_cuda_ext_mx
 from modelopt.torch.quantization.nn import GroupedQuantizer, QuantModule
+from modelopt.torch.quantization.utils.core_utils import apply_without_qdq
 
 
 class TELinear(nn.Module):
@@ -321,6 +323,49 @@ def test_quantize_forward_backward():
 
         # In-directly tests that gradients were computed correctly
         assert linear.weight.grad is not None and linear.weight.grad.abs().sum() > 0.0
+
+
+def _layernorm_linear_reference(layer, x):
+    """Plain-autograd LayerNormLinear with the layer's quantizers (STE) and unquantized rows."""
+    ln_out = F.rms_norm(x, (x.shape[-1],), layer.layer_norm_weight, layer.eps)
+    out = F.linear(layer.input_quantizer(ln_out), layer.weight_quantizer(layer.weight), layer.bias)
+    rows = layer._modelopt_unquantized_output_rows
+    if rows is not None:
+        row_weight = apply_without_qdq(layer.weight_quantizer, layer.weight[rows])
+        row_out = F.linear(apply_without_qdq(layer.input_quantizer, ln_out), row_weight)
+        out = torch.cat((out[:, : rows.start], row_out + layer.bias[rows], out[:, rows.stop :]), -1)
+    return out
+
+
+@pytest.mark.parametrize("unquantized_rows", [None, slice(2, 5)])
+@pytest.mark.parametrize("transform", ["pre_quant_scale", "rotate"])
+def test_layernorm_linear_backward_matches_autograd(transform, unquantized_rows):
+    """Input and weight gradients include the quantizers' pre-quant scale / rotation VJPs."""
+    set_seed()
+    model = TELinear().cuda()
+    config = mtq.INT8_SMOOTHQUANT_CFG if transform == "pre_quant_scale" else mtq.INT8_DEFAULT_CFG
+    quantize_model_and_forward(model, config, [model.get_input().cuda()])
+    layer = model.net[1]
+    if transform == "rotate":
+        pytest.importorskip("fast_hadamard_transform")
+        for quantizer in (layer.input_quantizer, layer.weight_quantizer):
+            quantizer.set_from_attribute_config({"rotate": True})
+    else:
+        assert layer.input_quantizer.pre_quant_scale is not None
+    layer._modelopt_unquantized_output_rows = unquantized_rows
+    x = torch.randn(4, 32, device="cuda")
+    grad_output = torch.randn(4, 16, device="cuda")
+
+    def gradients(forward):
+        layer.zero_grad()
+        inp = x.clone().requires_grad_()
+        forward(inp).backward(grad_output)
+        return inp.grad, layer.weight.grad, layer.layer_norm_weight.grad, layer.bias.grad
+
+    expected = gradients(lambda inp: _layernorm_linear_reference(layer, inp))
+    # Loose enough for QDQ rounding flips from TE's norm kernel; missing VJPs are O(1) off.
+    for actual, reference in zip(gradients(layer), expected):
+        torch.testing.assert_close(actual, reference, rtol=1e-2, atol=1e-2)
 
 
 @pytest.mark.parametrize(
