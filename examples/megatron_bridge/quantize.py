@@ -130,7 +130,7 @@ QUANTIZE = Tool(
 
 def get_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    add_model_args(parser)
+    add_model_args(parser, legacy_flags=("--hf_model_name_or_path",))
     parser.add_argument(
         "--no_moe_grouped_gemm",
         action="store_true",

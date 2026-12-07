@@ -208,6 +208,7 @@ def get_args() -> argparse.Namespace:
         role="student",
         help="Student HF model (used for the exported config / tokenizer, and, for VLMs, the "
         "vision tower / projector weights). Must match the model distilled by distill.py.",
+        legacy_flags=("--student_hf_path",),
     )
     parser.add_argument(
         "--megatron_path",

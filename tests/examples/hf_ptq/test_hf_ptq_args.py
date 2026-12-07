@@ -1282,7 +1282,7 @@ def test_recipe_superseded_flags_are_silent_when_defaulted(monkeypatch, recwarn)
     """The defaults quantize (--qformat fp8, --kv_cache_qformat fp8_cast), so warning on every
     run -- including runs that correctly pass --recipe -- would be pure noise. argparse only
     invokes an action for options actually present, which is what keeps this quiet."""
-    _, args = _parse_hf_ptq_args(monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B")
+    _, args = _parse_hf_ptq_args(monkeypatch, "--model_name_or_path", "/models/Qwen3-0.6B")
     deprecations = [w for w in recwarn if issubclass(w.category, FutureWarning)]
     assert not [w for w in deprecations if "is deprecated" in str(w.message)]
     # and the defaults themselves are untouched by the deprecation wiring

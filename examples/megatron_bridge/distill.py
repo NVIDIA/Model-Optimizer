@@ -154,12 +154,14 @@ def get_args():
         parser,
         role="student",
         help="HuggingFace model name or path for the student (e.g. Qwen/Qwen3-0.6B)",
+        legacy_flags=("--student_hf_path",),
     )
     add_model_args(
         parser,
         role="teacher",
         help="HuggingFace model name or path for the teacher (e.g. Qwen/Qwen3-8B)",
         add_trust_remote_code=False,
+        legacy_flags=("--teacher_hf_path",),
     )
     parser.add_argument(
         "--no_moe_grouped_gemm",

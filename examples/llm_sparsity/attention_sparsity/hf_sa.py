@@ -255,7 +255,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
 
     # Model arguments
-    add_model_args(parser, help="Specify where the PyTorch checkpoint path is")
+    add_model_args(
+        parser,
+        help="Specify where the PyTorch checkpoint path is",
+        legacy_flags=("--pyt_ckpt_path",),
+    )
     parser.add_argument(
         "--sparse_attn",
         type=str,

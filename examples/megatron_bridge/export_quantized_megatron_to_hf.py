@@ -141,6 +141,7 @@ def get_args() -> argparse.Namespace:
             "HuggingFace reference for model structure, tokenizer, config and export layout. "
             "Fake-quantized export requires a matching floating-point HF reference."
         ),
+        legacy_flags=("--hf_model_name_or_path",),
     )
     parser.add_argument(
         "--megatron_path",

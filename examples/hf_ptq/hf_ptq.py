@@ -1295,6 +1295,7 @@ def parse_args() -> argparse.Namespace:
             "full. To skip files, download it yourself (e.g. `hf download <name> --exclude "
             "'original/*'`) and pass the local path."
         ),
+        legacy_flags=("--pyt_ckpt_path",),
     )
     parser.add_argument(
         "--recipe",

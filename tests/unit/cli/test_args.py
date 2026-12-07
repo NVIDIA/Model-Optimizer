@@ -16,6 +16,7 @@
 """Tests for modelopt/cli/args.py."""
 
 import argparse
+import warnings
 
 import pytest
 
@@ -28,52 +29,82 @@ def _parser(**kwargs) -> argparse.ArgumentParser:
     return parser
 
 
-@pytest.mark.parametrize(
-    "flag",
-    [
-        "--model_name_or_path",
-        "--model-name-or-path",
-        "--model",
-        # The example scripts' older spellings.
-        "--pyt_ckpt_path",
-        "--pyt-ckpt-path",
-        "--hf_model_name_or_path",
-        "--hf-model-name-or-path",
-    ],
-)
-def test_every_spelling_sets_model_name_or_path(flag):
-    args = _parser().parse_args([flag, "org/model"])
+@pytest.mark.parametrize("legacy_flags", [(), ("--pyt_ckpt_path",)])
+@pytest.mark.parametrize("flag", ["--model_name_or_path", "--model"])
+def test_model_flags_set_model_name_or_path_without_warning(flag, legacy_flags):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        args = _parser(legacy_flags=legacy_flags).parse_args([flag, "org/model"])
     assert args.model_name_or_path == "org/model"
     assert not args.trust_remote_code
 
 
-@pytest.mark.parametrize("flag", ["--trust_remote_code", "--trust-remote-code"])
-def test_trust_remote_code_is_opt_in(flag):
-    args = _parser().parse_args(["--model", "org/model", flag])
-    assert args.trust_remote_code
+@pytest.mark.parametrize(
+    ("role", "legacy_flag"),
+    [
+        (None, "--pyt_ckpt_path"),
+        (None, "--hf_model_name_or_path"),
+        ("student", "--student_hf_path"),
+    ],
+)
+def test_legacy_flag_still_works_and_warns(role, legacy_flag):
+    dest = f"{role}_model_name_or_path" if role else "model_name_or_path"
+    parser = _parser(role=role, legacy_flags=(legacy_flag,))
+
+    with pytest.warns(FutureWarning, match=f"{legacy_flag} is deprecated .* Use --{dest} instead"):
+        args = parser.parse_args([legacy_flag, "org/model"])
+
+    assert getattr(args, dest) == "org/model"
 
 
-def test_model_is_required_unless_said_otherwise():
+def test_legacy_flags_are_opt_in_and_hidden():
     with pytest.raises(SystemExit):
-        _parser().parse_args([])
-    assert _parser(required=False).parse_args([]).model_name_or_path is None
+        _parser().parse_args(["--pyt_ckpt_path", "org/model"])
+    help_text = _parser(legacy_flags=("--pyt_ckpt_path",)).format_help()
+    assert "--model_name_or_path" in help_text
+    assert "--pyt_ckpt_path" not in help_text
+
+
+def test_legacy_flag_cannot_be_combined_with_the_model_flag():
+    parser = _parser(legacy_flags=("--pyt_ckpt_path",))
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--model", "org/a", "--pyt_ckpt_path", "org/b"])
 
 
 @pytest.mark.parametrize(
-    ("student_flag", "teacher_flag"),
-    [
-        ("--student_model_name_or_path", "--teacher-model-name-or-path"),
-        # The distillation scripts' older spellings.
-        ("--student_hf_path", "--teacher_hf_path"),
-        ("--student-hf-path", "--teacher-hf-path"),
-    ],
+    ("dashed", "value"), [("--model-name-or-path", ["org/other"]), ("--trust-remote-code", [])]
 )
-def test_roles_compose_into_one_parser(student_flag, teacher_flag):
-    parser = argparse.ArgumentParser()
-    add_model_args(parser, role="student")
-    add_model_args(parser, role="teacher", add_trust_remote_code=False)
+def test_flags_have_no_dashed_spellings(dashed, value, capsys):
+    with pytest.raises(SystemExit):
+        _parser().parse_args(["--model", "org/model", dashed, *value])
+    assert f"unrecognized arguments: {dashed}" in capsys.readouterr().err
 
-    args = parser.parse_args([student_flag, "org/small", teacher_flag, "org/big"])
+
+def test_trust_remote_code_is_opt_in():
+    assert _parser().parse_args(["--model", "org/model", "--trust_remote_code"]).trust_remote_code
+
+
+@pytest.mark.parametrize("legacy_flags", [(), ("--pyt_ckpt_path",)])
+def test_model_is_required_unless_said_otherwise(legacy_flags, capsys):
+    with pytest.raises(SystemExit):
+        _parser(legacy_flags=legacy_flags).parse_args([])
+    error = capsys.readouterr().err
+    assert "--model_name_or_path" in error
+    assert "--pyt_ckpt_path" not in error
+    parser = _parser(required=False, legacy_flags=legacy_flags)
+    assert parser.parse_args([]).model_name_or_path is None
+
+
+def test_roles_compose_into_one_parser():
+    parser = argparse.ArgumentParser()
+    add_model_args(parser, role="student", legacy_flags=("--student_hf_path",))
+    add_model_args(
+        parser, role="teacher", add_trust_remote_code=False, legacy_flags=("--teacher_hf_path",)
+    )
+
+    args = parser.parse_args(
+        ["--student_model_name_or_path", "org/small", "--teacher_model_name_or_path", "org/big"]
+    )
 
     assert (args.student_model_name_or_path, args.teacher_model_name_or_path) == (
         "org/small",
