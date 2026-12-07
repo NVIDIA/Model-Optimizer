@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import re
 import tomllib
 from pathlib import Path
@@ -20,7 +21,11 @@ from pathlib import Path
 _ROOT = Path(__file__).resolve().parents[3]
 _CODEX_AGENTS = _ROOT / ".codex" / "agents"
 _CLAUDE_AGENTS = _ROOT / ".claude" / "agents"
-_REFERENCED_DOC = re.compile(r"`((?:[\w-]+/SKILL|common/[\w-]+|references/[\w-]+)\.md)`")
+_PLUGIN_MANIFEST = _ROOT / ".claude-plugin" / "plugin.json"
+# A bare `references/...` path belongs to the last SKILL.md named before it.
+_REFERENCED_DOC = re.compile(
+    r"`((?:[\w-]+/SKILL|common/[\w-]+|(?:[\w-]+/)?references/(?:[\w-]+/)*[\w-]+)\.md)`"
+)
 
 
 def _load_claude_agent(path: Path) -> tuple[str, str]:
@@ -71,6 +76,12 @@ def test_agent_definitions_are_synchronized():
         claude[name] = (path, instructions)
 
     assert codex.keys() == claude.keys()
+
+    # The plugin installs only the agents its manifest lists.
+    listed = json.loads(_PLUGIN_MANIFEST.read_text())["agents"]
+    assert sorted(listed) == sorted(
+        f"./{path.relative_to(_ROOT)}" for path, _ in claude.values()
+    ), f"{_PLUGIN_MANIFEST} must list every agent in {_CLAUDE_AGENTS}"
 
     for name, (codex_path, codex_instructions) in codex.items():
         claude_path, claude_instructions = claude[name]
