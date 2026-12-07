@@ -22,6 +22,12 @@ with import_plugin("megatron_importer"):
 
 from .hf_spec_export import *
 from .vllm_fakequant_hf import *
+from .vllm_fakequant_megatron_checks import *
 
-with import_plugin("vllm_fakequant_megatron"):
-    from .vllm_fakequant_megatron import *
+
+def __getattr__(name):
+    if name == "export_mcore_gpt_to_hf_vllm_fq":
+        from .vllm_fakequant_megatron import export_mcore_gpt_to_hf_vllm_fq
+
+        return export_mcore_gpt_to_hf_vllm_fq
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

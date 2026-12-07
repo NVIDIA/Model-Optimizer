@@ -87,7 +87,6 @@ def validate_weight_only_quantizers(
     model: nn.Module,
     *,
     supported_formats=None,
-    require_fake: bool = False,
     excluded_prefixes=(),
     module_patterns=None,
 ) -> None:
@@ -141,8 +140,6 @@ def validate_weight_only_quantizers(
             raise ValueError(
                 f"Weight-only export does not support {quantizer.num_bits!r} at {name}."
             )
-        if require_fake and not quantizer.fake_quant:
-            raise ValueError(f"Weight-only export cannot fold a real weight quantizer: {name}.")
 
 
 def _has_large_fp8_scale(value: torch.Tensor) -> bool:
