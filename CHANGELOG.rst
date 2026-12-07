@@ -56,6 +56,7 @@ Changelog
 - Native DeepSeek-V4 Pro MTP checkpoints can now initialize offline boosting through ``create_native_mtp_boost_model``, loading BF16 MTP weights and frozen target components without the backbone.
 - External draft training on a dumped teacher policy can hold out an eval set with ``data.sparse_eval_fraction`` (with ``training.eval_strategy=steps``), which logs ``eval_loss``. Evaluation in ``examples/speculative_decoding/main.py``, which previously failed at the first eval step, now runs.
 - Add native MTP offline training recipes with FSDP2 and Trainer checkpoint resume.
+- Add ``examples/speculative_decoding/collect_hidden_states/compute_sparse_policy_vllm.py``: it generates the target's responses with vLLM and records its top-k policy in the same pass, writing the shards external draft training reads, so the target no longer runs a second time to score its own responses.
 
 *Megatron Framework (M-LM / M-Bridge)*
 

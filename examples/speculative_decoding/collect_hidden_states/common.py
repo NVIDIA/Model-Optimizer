@@ -25,9 +25,14 @@ Groups two concerns used by both the HF and vLLM dump entry points:
   ``--chat-template`` flags, loading a chat template file, verifying the
   template contains ``{% generation %}`` tags, and computing per-conversation
   ``loss_mask`` from the tokenizer's ``assistant_masks``.
+- Writing sparse-policy shards, shared by the HF and vLLM policy dumps.
 """
 
 import argparse
+import gzip
+import json
+import os
+import sys
 from pathlib import Path
 
 import torch
@@ -221,3 +226,79 @@ def tokenize_with_loss_mask(
     else:
         loss_mask = torch.ones(seq_len, dtype=torch.long)
     return input_ids, loss_mask
+
+
+class PolicyShardWriter:
+    """Write sparse-policy records to ``policy-RRR-NNNNN.jsonl.gz`` shards in ``output_dir``.
+
+    Use as a context manager. Each shard is written to a ``.tmp`` file and renamed when
+    full, and the last one only on a clean exit, so the trainer's glob never sees a
+    partial shard.
+    """
+
+    def __init__(self, output_dir: Path, dp_rank: int, shard_size: int):
+        self.output_dir, self.dp_rank, self.shard_size = Path(output_dir), dp_rank, shard_size
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        # A second, shorter export overwrites only the shard names it reaches, so the extra
+        # shards from the first run stay visible to the trainer's glob and it reads records
+        # from both. Refuse rather than silently mix two dumps.
+        existing = self._published()
+        if existing:
+            raise FileExistsError(
+                f"{self.output_dir} already holds {len(existing)} shard(s) for DP rank "
+                f"{dp_rank}, starting with {existing[0].name}. Remove them or pass a "
+                "fresh --output-dir; a shorter run here would leave the earlier dump's "
+                "extra shards behind and training would read both."
+            )
+        self.shard_idx = self.written_in_shard = self.num_conversations = 0
+        self.file = self.tmp = None
+
+    def _published(self):
+        return sorted(self.output_dir.glob(f"policy-{self.dp_rank:03d}-*.jsonl.gz"))
+
+    def _open(self):
+        self.tmp = self.output_dir / f"policy-{self.dp_rank:03d}-{self.shard_idx:05d}.jsonl.gz.tmp"
+        # Exclusive create: the existing-shard check is a point-in-time test, so two
+        # exports for the same rank can both pass it and then write the same file.
+        # "xt" makes the second one fail here instead of interleaving records.
+        try:
+            self.file = gzip.open(self.tmp, "xt")
+        except FileExistsError:
+            raise FileExistsError(
+                f"{self.tmp} already exists: another export is writing DP rank "
+                f"{self.dp_rank} into {self.output_dir}, or a previous one was killed. "
+                "Remove the .tmp files or use a fresh --output-dir."
+            ) from None
+
+    def __enter__(self):
+        self._open()
+        return self
+
+    def write(self, records: list[dict]) -> None:
+        """Write the records of one conversation; they always land in the same shard."""
+        for record in records:
+            self.file.write(json.dumps(record) + "\n")
+        self.written_in_shard += len(records)
+        self.num_conversations += 1
+        if self.written_in_shard >= self.shard_size:
+            self.file.close()
+            os.replace(self.tmp, self.tmp.with_suffix(""))
+            self.shard_idx += 1
+            self.written_in_shard = 0
+            self._open()
+
+    def __exit__(self, exc_type, exc, tb):
+        self.file.close()
+        # Publish the last shard only on a clean pass. Renaming it after a failure
+        # hands the trainer a truncated export that looks complete.
+        if self.written_in_shard and exc_type is None:
+            os.replace(self.tmp, self.tmp.with_suffix(""))
+        else:
+            self.tmp.unlink(missing_ok=True)
+        if exc_type is not None:
+            print(
+                f"Export failed after {self.num_conversations} conversations. "
+                f"{len(self._published())} completed shard(s) remain in {self.output_dir} "
+                "and are a partial dump; remove them before training or re-exporting.",
+                file=sys.stderr,
+            )
