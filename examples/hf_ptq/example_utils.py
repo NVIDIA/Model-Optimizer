@@ -15,18 +15,14 @@
 
 import argparse
 import copy
-import hashlib
 import inspect
-import json
-import os
 import warnings
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import torch
-from cast_mxfp4_to_nvfp4 import force_weight_quantizers_static
 from transformers import AutoConfig
 
 from modelopt.recipe import ModelOptAutoQuantizeRecipe, load_recipe
@@ -34,11 +30,20 @@ from modelopt.recipe.presets import QUANT_CFG_CHOICES
 from modelopt.torch.export import has_spec_opt
 from modelopt.torch.export.trtllm.enc_dec import is_trtllm_enc_dec_export
 from modelopt.torch.models import get_ptq_spec, hf_model_type
-from modelopt.torch.models.hf import checkpoint_has_mtp, forward_calibration_batch
+from modelopt.torch.models.hf import checkpoint_has_mtp
 from modelopt.torch.quantization.mode import get_modelike_from_algo_cfg
+from modelopt.torch.quantization.utils.cast_mxfp4_to_nvfp4 import force_weight_quantizers_static
+from modelopt.torch.quantization.utils.layerwise_calib import (
+    default_layerwise_resume_dir,
+    layerwise_export_block,
+    layerwise_export_requested,
+    needs_checkpoint_path_update,
+    recipe_layerwise_blocks,
+    resolve_checkpoint_dir,
+    set_layerwise_export_dir,
+)
 from modelopt.torch.utils import distributed as dist_utils
-from modelopt.torch.utils.distributed import DistributionPlan, distribution_plan
-from modelopt.torch.utils.fsdp2_utils import fsdp2_root_unsharded
+from modelopt.torch.utils.distributed import DistributionPlan
 from modelopt.torch.utils.logging import warn_rank_0
 from modelopt.torch.utils.mlflow import Tool, resolved_recipe_texts, tracked_run
 from modelopt.torch.utils.plugins.model_load_utils import (
@@ -219,105 +224,6 @@ def resolve_distribution(args) -> tuple[DistributionPlan, Any]:
     return plan, hf_config
 
 
-def preview_generate_kwargs(model) -> dict[str, Any]:
-    """Extra ``generate`` kwargs that keep every rank of a sharded model decoding a preview.
-
-    Each rank previews the first sample of its own calibration shard, so the ranks finish at
-    different steps. A model its plan shards runs a collective in every forward (the routed experts'
-    all-to-all, FSDP2's all-gathers): a rank that stopped decoding would leave the others blocked in
-    it. ``synced_gpus`` keeps every rank stepping until all of them have finished.
-    """
-    plan = distribution_plan(model)
-    sharded = plan.world_size > 1 and (plan.is_expert_parallel or plan.is_fsdp_dense)
-    return {"synced_gpus": True} if sharded else {}
-
-
-@contextmanager
-def keep_the_experts_implementation(model) -> Iterator[None]:
-    """Keep ``generate`` from switching a MoE's experts to ``batched_mm`` while it decodes.
-
-    On a GPU, ``generate`` runs the experts of a ``grouped_mm`` MoE on ``batched_mm`` for the
-    decoding stage and switches them back (``_optimize_model_for_decode``, Transformers 5.0 and
-    later). Two things follow. ModelOpt's quantizers sit on the ``eager``, ``grouped_mm`` and
-    ``torch_a2a`` forwards, which ``batched_mm`` bypasses, so the preview after PTQ would decode on
-    unquantized experts. And Transformers refuses the switch for an FSDP2-wrapped model, whose class
-    is a subclass built outside its modeling module: ``FSDPQwen3MoeForCausalLM does not support
-    setting experts implementation``. Every module of the model that has the hook is kept from it:
-    a model can generate through a submodule, as a Nemotron-VL model's ``chat`` generates through
-    its language model.
-    """
-    modules = [m for m in model.modules() if hasattr(m, "_optimize_model_for_decode")]
-    # Put back what each module itself held, if anything: a nested use, or a hook bound per instance.
-    own = [(module, vars(module).get("_optimize_model_for_decode")) for module in modules]
-    for module in modules:
-        module._optimize_model_for_decode = nullcontext
-    try:
-        yield
-    finally:
-        for module, held in own:
-            if held is None:
-                del module._optimize_model_for_decode
-            else:
-                module._optimize_model_for_decode = held
-
-
-def run_vlm_preview(
-    full_model,
-    tokenizer,
-    input_ids,
-    pyt_ckpt_path,
-    stage_name,
-    allow_fallback=False,
-    trust_remote_code=False,
-):
-    """Run text-only and VL preview generation for VLM wrappers.
-
-    Args:
-        full_model: The full VL model
-        tokenizer: The tokenizer
-        input_ids: Input tensor for generation
-        pyt_ckpt_path: Path to the model checkpoint
-        stage_name: Description of the stage (e.g., "before quantization", "after quantization")
-        allow_fallback: Whether to allow fallback to standard generate on failure
-        trust_remote_code: Whether to trust remote code for Huggingface models and tokenizers
-    Returns:
-        Generated text response or None if generation failed
-    """
-    from vlm_utils import run_text_only_generation, run_vl_preview_generation
-
-    with keep_the_experts_implementation(full_model):
-        print(f"Running text-only preview generation for the VLM wrapper ({stage_name})...")
-        question = tokenizer.decode(input_ids[0], skip_special_tokens=True)
-        lockstep = preview_generate_kwargs(full_model)
-        generation_config = {
-            "max_new_tokens": 100,
-            "do_sample": False,
-            "eos_token_id": tokenizer.eos_token_id,
-            **lockstep,
-        }
-
-        # Try text-only generation (may fail for encoder-decoder models)
-        text_response = run_text_only_generation(
-            full_model, tokenizer, question, generation_config, pyt_ckpt_path, trust_remote_code
-        )
-
-        generated_ids = None
-        if text_response is not None:
-            print(f"✅ Text-only generation successful: {text_response[:100]}...")
-            generated_ids = text_response
-        elif allow_fallback:
-            print("Text-only generation failed, falling back to standard generate...")
-            generated_ids = full_model.generate(input_ids, max_new_tokens=100, **lockstep)
-
-        # Run additional VL test with images
-        print(f"Running additional VL test with images ({stage_name})...")
-        run_vl_preview_generation(
-            full_model, tokenizer, pyt_ckpt_path, stage_name, trust_remote_code, lockstep
-        )
-
-        return generated_ids
-
-
 def _is_multimodal_config(config):
     """Check if a config indicates a multimodal model (config-only version of is_multimodal_model)."""
     return (
@@ -333,75 +239,6 @@ def forward_requires_images(model: "torch.nn.Module | type[torch.nn.Module]") ->
     """Whether ``model.forward`` cannot run without images (``pixel_values`` has no default)."""
     param = inspect.signature(model.forward).parameters.get("pixel_values")
     return param is not None and param.default is inspect.Parameter.empty
-
-
-def create_vlm_calibration_forward(full_model):
-    """Return ``forward(batch)``, which runs one multimodal calibration batch through the VLM.
-
-    It filters the batch kwargs to the parameters the model's forward accepts, then calls the
-    appropriate forward method. :func:`create_vlm_calibration_loop` runs it over a dataloader; an
-    expert-parallel run hands it to ``distributed_forward_loop`` instead.
-
-    Args:
-        full_model: The full VLM model
-
-    Returns:
-        A function that runs one batch through ``full_model``
-    """
-    # Check if model is encoder-decoder (needs decoder_input_ids instead of input_ids)
-    is_enc_dec = getattr(full_model.config, "is_encoder_decoder", False)
-
-    # Inspect model's forward signature to determine what parameters it accepts
-    forward_params = inspect.signature(full_model.forward).parameters
-    accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in forward_params.values())
-    allowed_keys = set(forward_params.keys())
-
-    def forward(batch):
-        # For encoder-decoder models, rename input_ids → decoder_input_ids
-        # and disable KV caching to avoid tuple index errors in decoder layers
-        if is_enc_dec and "input_ids" in batch and "pixel_values" in batch:
-            batch["decoder_input_ids"] = batch.pop("input_ids")
-            if "attention_mask" in batch:
-                batch["decoder_attention_mask"] = batch.pop("attention_mask")
-            batch["use_cache"] = False
-
-        # Filter batch to only include parameters the model accepts
-        if accepts_kwargs:
-            call_kwargs = batch
-        else:
-            call_kwargs = {k: v for k, v in batch.items() if k in allowed_keys}
-        # Remove None values
-        call_kwargs = {k: v for k, v in call_kwargs.items() if v is not None}
-
-        # A model whose plugin has its own calibration forward runs the batch itself.
-        if not forward_calibration_batch(full_model, call_kwargs):
-            full_model(**call_kwargs)
-
-    return forward
-
-
-def create_vlm_calibration_loop(full_model, calib_dataloader):
-    """Create a calibration loop for VLM models that handles multimodal inputs.
-
-    It runs every batch through :func:`create_vlm_calibration_forward`.
-
-    Args:
-        full_model: The full VLM model
-        calib_dataloader: DataLoader yielding multimodal batches
-
-    Returns:
-        A calibration function that can be passed to mtq.quantize()
-    """
-
-    def calibrate_loop(_model):
-        forward = create_vlm_calibration_forward(full_model)
-        full_model.eval()
-        # The safe-forward branch calls submodules directly, skipping the FSDP2 root's pre-forward.
-        with torch.no_grad(), fsdp2_root_unsharded(full_model):
-            for batch in calib_dataloader:
-                forward(batch)
-
-    return calibrate_loop
 
 
 def build_quant_cfg(
@@ -444,18 +281,6 @@ def build_quant_cfg(
             )
 
     return quant_cfg
-
-
-def generate_excludes_prompt(model) -> bool:
-    """Return whether ``model.generate()`` returns only the decoder sequence, without the prompt.
-
-    True for encoder-decoder models, so ``hf_ptq.py`` decodes their preview output whole instead
-    of slicing off a prompt-length prefix. A model whose spec says ``generate()`` includes the
-    prompt, though it is structurally encoder-decoder, is excluded (AR-style decode applies).
-    """
-    config = model.config
-    includes_prompt = get_ptq_spec(hf_model_type(config)).generate_includes_prompt
-    return bool(getattr(config, "is_encoder_decoder", False)) and includes_prompt is None
 
 
 def save_source_config(args, export_path) -> None:
@@ -558,159 +383,6 @@ def assert_layerwise_export_compatible(
                 "second checkpoint over the same --export_path that layerwise calibration "
                 "already populated."
             )
-
-
-def _layerwise_blocks(algorithm) -> list[dict]:
-    """Every ``layerwise`` block in the algorithm, which may be one entry or a list."""
-    entries = algorithm if isinstance(algorithm, list) else [algorithm]
-    return [
-        e["layerwise"]
-        for e in entries
-        if isinstance(e, dict) and isinstance(e.get("layerwise"), dict)
-    ]
-
-
-def recipe_layerwise_blocks(recipe) -> list[dict]:
-    """Every ``layerwise`` block in a recipe's algorithm(s), in order, normalized to dicts.
-
-    Reads the parsed *recipe*, where YAML gives plain dicts and the deprecated
-    ``--auto_quantize_*`` path gives config objects; :func:`_layerwise_blocks` reads the
-    resolved ``quant_cfg``, which is always dicts.
-    """
-    quantize = getattr(recipe, "quantize", None)
-    algorithm = getattr(quantize, "algorithm", None)
-    entries = algorithm if isinstance(algorithm, list) else [algorithm]
-    blocks = []
-    for entry in entries:
-        block = (
-            entry.get("layerwise") if isinstance(entry, dict) else getattr(entry, "layerwise", None)
-        )
-        if block is not None:
-            blocks.append(block if isinstance(block, dict) else block.model_dump())
-    return blocks
-
-
-def layerwise_export_requested(blocks) -> bool:
-    """Whether a recipe's ``layerwise`` blocks (:func:`recipe_layerwise_blocks`) export layerwise."""
-    return any(
-        block.get("export_dir") is not None and block.get("enable", False) for block in blocks
-    )
-
-
-def _layerwise_checkpoint_dir(algorithm) -> str | None:
-    """First ``layerwise.checkpoint_dir`` across the algorithm entries, or None."""
-    return next(
-        (b["checkpoint_dir"] for b in _layerwise_blocks(algorithm) if b.get("checkpoint_dir")),
-        None,
-    )
-
-
-def layerwise_export_block(algorithm) -> dict | None:
-    """The one ``layerwise`` block that owns per-layer export, or None.
-
-    Export finalizes each layer's shard during calibration, so a later pass would change
-    the model after its checkpoint was written: exactly one entry may set ``export_dir``,
-    and it must be the last.
-    """
-    entries = algorithm if isinstance(algorithm, list) else [algorithm]
-    exporting = [
-        (i, e["layerwise"])
-        for i, e in enumerate(entries)
-        if isinstance(e, dict)
-        and isinstance(e.get("layerwise"), dict)
-        and e["layerwise"].get("export_dir") is not None
-    ]
-    if not exporting:
-        return None
-    if len(exporting) > 1:
-        raise ValueError(
-            f"{len(exporting)} algorithm entries set layerwise.export_dir; only one "
-            "calibration pass can own the exported checkpoint."
-        )
-    index, block = exporting[0]
-    if index != len(entries) - 1:
-        raise ValueError(
-            f"layerwise.export_dir is set on algorithm entry {index} of {len(entries)}; it "
-            "must be the last, since a later pass would change the model after its shards "
-            "were written."
-        )
-    return block
-
-
-def default_layerwise_resume_dir(quant_cfg: dict, export_path: str) -> tuple[dict, bool]:
-    """Derive ``layerwise.checkpoint_dir`` from ``export_path`` when unset.
-
-    A sibling, not a child: nothing deletes the resume state, so inside ``export_path`` it
-    would ship in the checkpoint. An explicit path is left alone.
-    """
-    quant_cfg = copy.deepcopy(quant_cfg)
-    # The exporting block specifically: another pass's explicit checkpoint_dir says nothing
-    # about where this one resumes from.
-    block = layerwise_export_block(quant_cfg.get("algorithm"))
-    if block is None or block.get("checkpoint_dir") is not None:
-        return quant_cfg, False
-    block["checkpoint_dir"] = export_path.rstrip("/") + ".layerwise_resume"
-    return quant_cfg, True
-
-
-def needs_checkpoint_path_update(quant_cfg: dict) -> bool:
-    """Check if quant_cfg has a layerwise checkpoint_dir that should be auto-resolved to a unique subpath."""
-    return _layerwise_checkpoint_dir(quant_cfg.get("algorithm")) is not None
-
-
-def resolve_checkpoint_dir(quant_cfg: dict, model_path: str) -> tuple[dict, str]:
-    """Append a unique ``<model_name>_<config_hash>`` subdirectory to the layerwise checkpoint_dir.
-
-    Allows a single recipe to be reused across models without checkpoint collisions.
-    Must only be called when :func:`needs_checkpoint_path_update` returns True.
-
-    Returns ``(updated_quant_cfg, resolved_path)`` so the caller can log or
-    reference the resolved path without re-deriving the dict shape.
-    """
-    assert needs_checkpoint_path_update(quant_cfg), "no layerwise.checkpoint_dir to resolve"
-
-    name = model_path.rstrip("/")
-    if "/" in name and not os.path.isabs(name):
-        name = name.replace("/", "--")
-    else:
-        name = Path(name).name
-
-    config_hash = hashlib.sha256(json.dumps(quant_cfg, default=str).encode()).hexdigest()[:8]
-    suffix = f"{name}_{config_hash}"
-
-    quant_cfg = copy.deepcopy(quant_cfg)
-    # Each pass keeps its own base, so two layerwise passes cannot resolve onto one manifest.
-    exporting = layerwise_export_block(quant_cfg.get("algorithm"))
-    resolved = None
-    for block in _layerwise_blocks(quant_cfg.get("algorithm")):
-        if block.get("checkpoint_dir") is None:
-            continue
-        block["checkpoint_dir"] = os.path.join(block["checkpoint_dir"], suffix)
-        if resolved is None or block is exporting:
-            resolved = block["checkpoint_dir"]
-    assert resolved is not None  # needs_checkpoint_path_update found one above
-    return quant_cfg, resolved
-
-
-def set_layerwise_export_dir(quant_cfg: dict, export_path: str) -> dict:
-    """Retarget layerwise per-layer export at ``export_path``.
-
-    The recipe opts in via ``layerwise.export_dir``; its value is a placeholder, since the
-    destination is per-run. Raises when nothing was retargeted: the caller decides to skip
-    the real export from a separately parsed recipe, so a silent no-op would leave
-    ``--export_path`` empty on a run reporting success.
-    """
-    quant_cfg = copy.deepcopy(quant_cfg)
-    algorithm = quant_cfg.get("algorithm")
-    block = layerwise_export_block(algorithm)
-    if block is None:
-        raise ValueError(
-            "layerwise export is enabled but no layerwise.export_dir was found to retarget "
-            f"in algorithm={algorithm!r}. The exported shards would go to the recipe's "
-            "placeholder path instead of --export_path."
-        )
-    block["export_dir"] = export_path
-    return quant_cfg
 
 
 HF_PTQ = Tool(

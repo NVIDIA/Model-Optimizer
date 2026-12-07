@@ -63,6 +63,7 @@ from megatron.core.parallel_state import (
     get_data_parallel_group,
     get_expert_model_parallel_rank,
     get_expert_tensor_parallel_rank,
+    get_expert_tensor_parallel_world_size,
     get_pipeline_model_parallel_rank,
     get_tensor_model_parallel_group,
     get_tensor_model_parallel_rank,
@@ -71,7 +72,6 @@ from megatron.core.tensor_parallel.layers import ColumnParallelLinear, RowParall
 from megatron.core.transformer import MegatronModule, TransformerConfig
 from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.moe.experts import SequentialMLP, TEGroupedMLP
-from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
 
 import modelopt
@@ -84,6 +84,7 @@ from modelopt.torch.opt.plugins.mcore_dist_checkpointing import (
     restore_sharded_modelopt_state,
     save_sharded_modelopt_state,
 )
+from modelopt.torch.quantization._auto_quantize_cost import _get_module_weights
 from modelopt.torch.quantization.algorithms import QuantRecipe, _AutoQuantizeBaseSearcher
 from modelopt.torch.quantization.ggml.common import PINNED_IMPORTANCE_PREFIX, PINNED_PAYLOAD_PREFIX
 from modelopt.torch.quantization.nn import QuantModuleRegistry, SequentialQuantizer, TensorQuantizer
@@ -324,7 +325,10 @@ def _gpt_model_provider(
     is_hybrid=False,
     hybrid_layer_pattern=None,
     mamba_head_dim=16,
+    route_all_experts=False,
 ):
+    # At build time: Megatron-Core's alltoall dispatcher sizes its buffers from the config top-k.
+    topk = {"moe_router_topk": num_moe_experts} if route_all_experts and num_moe_experts else {}
     device_ctx = torch.device("meta") if meta_device else nullcontext()
 
     with device_ctx:
@@ -346,6 +350,7 @@ def _gpt_model_provider(
                 # EP/ETP passed via config_kwargs
                 expert_model_parallel_size=ep_size,
                 expert_tensor_parallel_size=etp_size,
+                **topk,
             )
         else:
             model = get_mcore_gpt_model(
@@ -366,6 +371,7 @@ def _gpt_model_provider(
                 moe_shared_expert_intermediate_size=moe_shared_expert_intermediate_size,
                 # MoE with TP requires sequence parallelism
                 sequence_parallel=tp_size > 1 and num_moe_experts is not None,
+                **topk,
             )
 
     if not meta_device:
@@ -857,11 +863,9 @@ def test_te_grouped_compiled_weight_quantizer_loop(
         moe_grouped_gemm=True,
         transformer_impl="transformer_engine",
         num_moe_experts=4,
+        route_all_experts=True,
     )
     forward = get_forward(model)
-    for module in model.modules():
-        if isinstance(module, TopKRouter):
-            module.topk = module.num_experts
 
     mtq.quantize(model, copy.deepcopy(mtq.INT8_DEFAULT_CFG), forward)
     grouped_modules = [
@@ -908,17 +912,14 @@ def test_te_grouped_real_compile_weight_quantizer_loop(distributed_setup_size_1,
     initialize_for_megatron(seed=SEED)
 
     def build():
-        model = _gpt_model_provider(
+        return _gpt_model_provider(
             tp_size=1,
             hidden_size=32,
             moe_grouped_gemm=True,
             transformer_impl="transformer_engine",
             num_moe_experts=4,
+            route_all_experts=True,
         )
-        for module in model.modules():
-            if isinstance(module, TopKRouter):
-                module.topk = module.num_experts
-        return model
 
     # Two identical models (same raw weights); one stays eager, one is real-compiled.
     model_eager = build()
@@ -984,13 +985,11 @@ def test_te_grouped_per_expert_quantizer_default(distributed_setup_size_1, tmp_p
             moe_grouped_gemm=True,
             transformer_impl="transformer_engine",
             num_moe_experts=4,
+            route_all_experts=True,
         )
 
     model = create_model()
     forward = get_forward(model)
-    for module in model.modules():
-        if isinstance(module, TopKRouter):
-            module.topk = module.num_experts
 
     mtq.quantize(model, copy.deepcopy(mtq.INT8_DEFAULT_CFG), forward)
 
@@ -1069,6 +1068,7 @@ def _test_te_grouped_vs_sequential_default_amax_helper(tp_size, ep_size, quant_c
         moe_grouped_gemm=True,
         transformer_impl="transformer_engine",
         num_moe_experts=4,
+        route_all_experts=True,
     )
     forward = get_forward(te_grouped, batch_size=8)
 
@@ -1079,6 +1079,7 @@ def _test_te_grouped_vs_sequential_default_amax_helper(tp_size, ep_size, quant_c
         moe_grouped_gemm=False,
         num_moe_experts=4,
         transformer_impl="modelopt",
+        route_all_experts=True,
     )
 
     # Fill each local expert's grouped weights with a distinct, known magnitude so the per-expert
@@ -1094,13 +1095,6 @@ def _test_te_grouped_vs_sequential_default_amax_helper(tp_size, ep_size, quant_c
 
     # Propagate the identical per-expert weights to the sequential model.
     copy_weights_from_grouped_to_non_grouped(te_grouped, sequential)
-
-    for module in te_grouped.modules():
-        if isinstance(module, TopKRouter):
-            module.topk = module.num_experts
-    for module in sequential.modules():
-        if isinstance(module, TopKRouter):
-            module.topk = module.num_experts
 
     mtq.quantize(te_grouped, quant_cfg, forward)
     mtq.quantize(sequential, quant_cfg, forward)
@@ -1158,15 +1152,29 @@ def test_te_grouped_vs_sequential_default_amax(dist_workers_size_1, quant_cfg):
     )
 
 
-def _grouped_amax(linear, leaf, amax, value):
-    """``amax`` holding ``value``; per channel, scaled by each global output channel (exact in BF16)."""
+def _grouped_amax(linear, leaf, amax, value, saved_etp=None):
+    """``amax`` holding ``value``; per channel, scaled by each global output channel (exact in BF16).
+
+    Channels are numbered as ranks at expert TP size ``saved_etp`` (default: this one) save them: a
+    gated linear_fc1's rows as each of those ranks' gate rows, then its up rows.
+    """
     if leaf.axis is None or leaf.block_sizes or amax.numel() == 1:
         return torch.full_like(amax, value)
-    first = 0
+    rows = amax.shape[0]
+    index = torch.arange(rows, device=amax.device)
     if isinstance(linear, _MegatronTEGroupedColumnParallelLinear):
-        first = amax.shape[0] * get_expert_tensor_parallel_rank()
-    rows = torch.arange(first + 1, first + 1 + amax.shape[0], device=amax.device, dtype=amax.dtype)
-    return rows.view(-1, *[1] * (amax.dim() - 1)) * 2 ** (value - 1)
+        etp, etp_rank = get_expert_tensor_parallel_world_size(), get_expert_tensor_parallel_rank()
+        if linear.config.gated_linear_unit:
+            half = rows // 2
+            saved_half = half * etp // (saved_etp or etp)
+            gate_or_up, channel = index // half, etp_rank * half + index % half
+            index = (
+                channel // saved_half * 2 * saved_half + gate_or_up * saved_half
+            ) + channel % saved_half
+        else:
+            index = index + rows * etp_rank
+    channels = (index + 1).to(amax.dtype)
+    return channels.view(-1, *[1] * (amax.dim() - 1)) * 2 ** (value - 1)
 
 
 def _set_te_grouped_weight_quantizer_state(model, ep_rank, num_local_experts):
@@ -1187,21 +1195,45 @@ def _set_te_grouped_weight_quantizer_state(model, ep_rank, num_local_experts):
                     global_amax.fill_(1.0 + ep_rank * num_local_experts + local_expert_idx)
 
 
-def _assert_te_grouped_weight_quantizer_state(model, expected_amax, expect_global_amax):
+def _enabled_weight_leaves(model) -> dict[str, list[bool]]:
+    """Per grouped linear, which weight-quantizer leaves are enabled (the same for every expert)."""
+    enabled = {}
+    for name, linear in model.named_modules():
+        if isinstance(linear, _QuantMegatronTEGroupedLinear):
+            quantizer = linear.weight_quantizer[0]
+            leaves = list(quantizer) if isinstance(quantizer, SequentialQuantizer) else [quantizer]
+            enabled[name] = [leaf.is_enabled for leaf in leaves]
+    return enabled
+
+
+def _assert_te_grouped_weight_quantizer_state(
+    model, expected_amax, expect_global_amax, saved_etp, source_enabled
+):
+    """Check every expert's restored weight quantizer state against the source's.
+
+    Leaves the source enabled must be restored enabled with the saved amax; the rest disabled.
+    """
     checked = 0
-    for linear in model.modules():
+    for name, linear in model.named_modules():
         if not isinstance(linear, _QuantMegatronTEGroupedLinear):
             continue
         for local_expert_idx in range(linear.num_gemms):
             quantizer = linear.weight_quantizer[local_expert_idx]
             leaves = list(quantizer) if isinstance(quantizer, SequentialQuantizer) else [quantizer]
-            for leaf in leaves:
+            for leaf, enabled in zip(leaves, source_enabled[name], strict=True):
+                assert leaf.is_enabled == enabled, (
+                    f"{name} expert {local_expert_idx}: restored enabled={leaf.is_enabled}"
+                )
+                if not enabled:
+                    continue
                 amax = getattr(leaf, "_amax", None)
                 assert amax is not None, (
                     "TEGrouped per-expert weight quantizer amax was not restored"
                 )
                 checked += 1
-                expected = _grouped_amax(linear, leaf, amax, expected_amax[local_expert_idx])
+                expected = _grouped_amax(
+                    linear, leaf, amax, expected_amax[local_expert_idx], saved_etp
+                )
                 assert torch.equal(amax, expected)
                 global_amax = getattr(leaf, "_global_amax", None)
                 if expect_global_amax:
@@ -1254,6 +1286,20 @@ def test_initialize_grouped_weight_quantizer_state_for_restore():
     assert not hasattr(mx, "_amax")
 
 
+# FP8 in 16x16 blocks (FP8_2D_BLOCKWISE_WEIGHT_ONLY_CFG's 128x128 don't fit the toy), on the column-
+# parallel experts only.
+_FP8_2D_BLOCK_FC1_CFG = {
+    "quant_cfg": [
+        {"quantizer_name": "*", "enable": False},
+        {
+            "quantizer_name": "*experts*linear_fc1.weight_quantizer",
+            "cfg": {"num_bits": (4, 3), "block_sizes": {-1: 16, -2: 16}},
+        },
+    ],
+    "algorithm": "max",
+}
+
+
 def _test_te_grouped_sharded_state_dict_reshard_helper(
     save_tp_size,
     save_ep_size,
@@ -1268,8 +1314,17 @@ def _test_te_grouped_sharded_state_dict_reshard_helper(
     load_etp_size=None,
     override_modelopt_tp_group=False,
     gated=False,
+    converted=False,
+    resave=None,
+    then_native=False,
 ):
-    """Round-trip TEGroupedMLP amax through a topology change."""
+    """Round-trip TEGroupedMLP amax through a topology change.
+
+    ``converted`` restores into a target quantized already, whose restore only reads the layout;
+    ``"native"`` loads into it without that restore, as Megatron's own loaders do. ``resave``, a
+    ``(tp_size, ep_size)``, saves the target again and restores that at those sizes.
+    ``then_native`` then loads a checkpoint saved at the target's sizes into it, as Megatron does.
+    """
     shape = {"activation_func": "swiglu"} if gated else {}
     num_experts = 4
     save_num_local_experts = num_experts // save_ep_size
@@ -1288,13 +1343,12 @@ def _test_te_grouped_sharded_state_dict_reshard_helper(
         moe_grouped_gemm=True,
         transformer_impl="transformer_engine",
         num_moe_experts=num_experts,
+        route_all_experts=True,
         **shape,
     )
     forward = get_forward(source, batch_size=8)
-    for module in source.modules():
-        if isinstance(module, TopKRouter):
-            module.topk = module.num_experts
     mtq.quantize(source, copy.deepcopy(quant_cfg), forward)
+    source_enabled = _enabled_weight_leaves(source)
     if override_modelopt_tp_group:
         _override_te_grouped_modelopt_tp_group(source, get_tensor_model_parallel_group())
     _set_te_grouped_weight_quantizer_state(
@@ -1322,28 +1376,90 @@ def _test_te_grouped_sharded_state_dict_reshard_helper(
         num_moe_experts=num_experts,
         **shape,
     )
+    if converted:
+        mtq.quantize(target, copy.deepcopy(quant_cfg), get_forward(target, batch_size=8))
     # Megatron-Bridge restores the modelopt_state into a model whose weights are not loaded yet.
     for name, param in target.named_parameters():
         if re.search(r"\.experts\.linear_fc\d\.weight\d+$", name):
             param.data.fill_(float("nan"))
     target_models = [target]
-    if gated:
-        with pytest.raises(ValueError, match="gated grouped experts"):
-            restore_sharded_modelopt_state(target_models, checkpoint_path)
+    if converted == "native":
+        # Its rows can't be planned without the checkpoint's layout: refused, not misplaced.
+        with pytest.raises(ValueError, match="without reading the checkpoint's layout"):
+            load_distributed_checkpoint(checkpoint_path, target)
         return
     restore_sharded_modelopt_state(target_models, checkpoint_path)
     target = target_models[0]
     if override_modelopt_tp_group:
         _override_te_grouped_modelopt_tp_group(target, get_tensor_model_parallel_group())
     load_distributed_checkpoint(checkpoint_path, target)
-    load_num_local_experts = num_experts // load_ep_size
-    expected_amax = tuple(
-        range(
-            1 + get_expert_model_parallel_rank() * load_num_local_experts,
-            1 + (get_expert_model_parallel_rank() + 1) * load_num_local_experts,
-        )
+
+    def expected_amax(ep_size):
+        num_local_experts = num_experts // ep_size
+        first = 1 + get_expert_model_parallel_rank() * num_local_experts
+        return tuple(range(first, first + num_local_experts))
+
+    saved_etp = save_etp_size or save_tp_size
+    _assert_te_grouped_weight_quantizer_state(
+        target, expected_amax(load_ep_size), expect_global_amax, saved_etp, source_enabled
     )
-    _assert_te_grouped_weight_quantizer_state(target, expected_amax, expect_global_amax)
+    if then_native:
+        # Its plan still follows the layout read for the first checkpoint: refused, not misplaced.
+        other = _gpt_model_provider(
+            tp_size=load_tp_size,
+            ep_size=load_ep_size,
+            hidden_size=32,
+            moe_grouped_gemm=True,
+            transformer_impl="transformer_engine",
+            num_moe_experts=num_experts,
+            **shape,
+        )
+        mtq.quantize(other, copy.deepcopy(quant_cfg), get_forward(other, batch_size=8))
+        _set_te_grouped_weight_quantizer_state(
+            other, get_expert_model_parallel_rank(), num_experts // load_ep_size
+        )
+        plain = checkpoint_path / "plain"
+        if torch.distributed.get_rank() == 0:
+            plain.mkdir()
+        torch.distributed.barrier()
+        save_distributed_checkpoint(plain, other)
+        torch.distributed.barrier()
+        with pytest.raises(ValueError, match="without reading the checkpoint's layout"):
+            load_distributed_checkpoint(plain, target)
+    if resave is None:
+        return
+    # Saved again in the checkpoint's layout, with its sizes recorded: still the saved ETP's rows.
+    resaved = checkpoint_path / "resaved"
+    if torch.distributed.get_rank() == 0:
+        resaved.mkdir()
+    torch.distributed.barrier()
+    save_distributed_checkpoint(resaved, target)
+    save_sharded_modelopt_state([target], resaved)
+    torch.distributed.barrier()
+    del target
+    destroy_model_parallel()
+    resave_tp_size, resave_ep_size = resave
+    initialize_for_megatron(
+        tensor_model_parallel_size=resave_tp_size,
+        expert_model_parallel_size=resave_ep_size,
+        seed=SEED,
+    )
+    target_models = [
+        _gpt_model_provider(
+            tp_size=resave_tp_size,
+            ep_size=resave_ep_size,
+            hidden_size=32,
+            moe_grouped_gemm=True,
+            transformer_impl="transformer_engine",
+            num_moe_experts=num_experts,
+            **shape,
+        )
+    ]
+    restore_sharded_modelopt_state(target_models, resaved)
+    target = load_distributed_checkpoint(resaved, target_models[0])
+    _assert_te_grouped_weight_quantizer_state(
+        target, expected_amax(resave_ep_size), expect_global_amax, saved_etp, source_enabled
+    )
 
 
 @pytest.mark.parametrize(
@@ -1367,6 +1483,9 @@ def _test_te_grouped_sharded_state_dict_reshard_helper(
         # Per-channel amax at a TP change: fewer rows than the weight's, then more.
         pytest.param(mtq.INT8_DEFAULT_CFG, False, 2, 1, 1, 1, id="int8-tp-downsize"),
         pytest.param(mtq.FP8_PER_CHANNEL_PER_TOKEN_CFG, False, 1, 1, 2, 1, id="fp8-pc-tp-upsize"),
+        # A block amax at a TP change is recalibrated from the expert weights, not loaded yet.
+        pytest.param(_FP8_2D_BLOCK_FC1_CFG, False, 1, 1, 2, 1, id="fp8-2d-block-tp-upsize"),
+        pytest.param(_FP8_2D_BLOCK_FC1_CFG, False, 2, 1, 1, 1, id="fp8-2d-block-tp-downsize"),
         pytest.param(
             mtq.NVFP4_W4A4_WEIGHT_MSE_FP8_SWEEP_CFG,
             True,
@@ -1411,8 +1530,26 @@ def test_te_grouped_sharded_state_dict_reshard(
     )
 
 
-def test_te_grouped_gated_per_channel_reshard_rejected(dist_workers_size_2, tmp_path):
-    """Gated experts' per-channel amax doesn't follow their weight's gate and up rows to another TP size."""
+def test_te_grouped_gated_per_channel_resave_at_another_ep(dist_workers_size_2, tmp_path):
+    """A checkpoint re-saved in an earlier ETP's layout restores at another EP size."""
+    dist_workers_size_2.run(
+        partial(
+            _test_te_grouped_sharded_state_dict_reshard_helper,
+            2,
+            1,
+            1,
+            2,
+            mtq.INT8_DEFAULT_CFG,
+            False,
+            tmp_path,
+            gated=True,
+            resave=(1, 1),
+        )
+    )
+
+
+def test_te_grouped_gated_per_channel_reshard_then_native_load(dist_workers_size_2, tmp_path):
+    """A native load after a restore at another ETP size can't use that restore's layout."""
     dist_workers_size_2.run(
         partial(
             _test_te_grouped_sharded_state_dict_reshard_helper,
@@ -1424,6 +1561,32 @@ def test_te_grouped_gated_per_channel_reshard_rejected(dist_workers_size_2, tmp_
             False,
             tmp_path,
             gated=True,
+            then_native=True,
+        )
+    )
+
+
+@pytest.mark.parametrize("converted", [False, True, "native"], ids=["fresh", "converted", "native"])
+@pytest.mark.parametrize(("save_tp_size", "load_tp_size"), [(2, 1), (1, 2)], ids=["2to1", "1to2"])
+@pytest.mark.parametrize(
+    "quant_cfg", [mtq.INT8_DEFAULT_CFG, mtq.FP8_PER_CHANNEL_PER_TOKEN_CFG], ids=["int8", "fp8_pc"]
+)
+def test_te_grouped_gated_per_channel_reshard(
+    dist_workers_size_2, tmp_path, quant_cfg, save_tp_size, load_tp_size, converted
+):
+    """Gated experts' per-channel amax follows their weight's gate and up rows to another expert TP size."""
+    dist_workers_size_2.run(
+        partial(
+            _test_te_grouped_sharded_state_dict_reshard_helper,
+            save_tp_size,
+            1,
+            load_tp_size,
+            1,
+            quant_cfg,
+            False,
+            tmp_path,
+            gated=True,
+            converted=converted,
         )
     )
 
@@ -1467,6 +1630,7 @@ def _test_te_grouped_vs_sequential_default_loss_helper(tp_size, ep_size, quant_c
         moe_grouped_gemm=True,
         transformer_impl="transformer_engine",
         num_moe_experts=4,
+        route_all_experts=True,
     )
     forward = get_forward(te_grouped, batch_size=8)
 
@@ -1477,15 +1641,9 @@ def _test_te_grouped_vs_sequential_default_loss_helper(tp_size, ep_size, quant_c
         moe_grouped_gemm=False,
         num_moe_experts=4,
         transformer_impl="modelopt",
+        route_all_experts=True,
     )
     copy_weights_from_grouped_to_non_grouped(te_grouped, sequential)
-
-    for module in te_grouped.modules():
-        if isinstance(module, TopKRouter):
-            module.topk = module.num_experts
-    for module in sequential.modules():
-        if isinstance(module, TopKRouter):
-            module.topk = module.num_experts
 
     ref_te = forward(te_grouped)
     ref_seq = forward(sequential)
@@ -1716,7 +1874,12 @@ def _auto_quantize_mamba_hybrid_cost_helper(rank, size, expert_model_parallel_si
     if expert_model_parallel_size == 1:
         # With EP=1, every rank has the full expert set. DP de-duplication should make the
         # summed no-quant cost match the local quantizable weight size on each rank.
-        local_total = _AutoQuantizeBaseSearcher._get_total_weight_size(list(model.modules()))
+        local_total = sum(
+            weight.numel()
+            for module in model.modules()
+            if _AutoQuantizeBaseSearcher._is_auto_quantize_module(module)
+            for weight in _get_module_weights(module)
+        )
         assert summed_cost == pytest.approx(local_total, rel=1e-6)
 
     if rank == 0:
@@ -2544,14 +2707,11 @@ def _test_ggml_payload_sharded_state_dict(tmp_path, preparation, grouped, hidden
             moe_grouped_gemm=grouped,
             etp_size=tp_size if grouped else None,
             transformer_impl="transformer_engine" if grouped else "local",
+            route_all_experts=True,
         )
 
     model_ref = create_model()
     config = _iq2_xs_config(preparation)
-    if grouped:
-        for module in model_ref.modules():
-            if isinstance(module, TopKRouter):
-                module.topk = module.num_experts
     mtq.quantize(model_ref, config, get_forward(model_ref))
     if preparation == "ptq":
         mtq.initialize_qdq_weights(model_ref)
@@ -2680,6 +2840,7 @@ def _test_ggml_payload_tp_reshard(
             num_moe_experts=2 if moe else None,
             etp_size=tp_size if moe else None,
             moe_shared_expert_intermediate_size=512 if moe else None,
+            route_all_experts=True,
         )
 
     initialize_for_megatron(
@@ -2688,9 +2849,6 @@ def _test_ggml_payload_tp_reshard(
         seed=SEED,
     )
     source = create_model(size)
-    for module in source.modules():
-        if isinstance(module, TopKRouter):
-            module.topk = module.num_experts
     mtq.quantize(source, _iq2_xs_config(preparation, sequential), get_forward(source))
     if preparation == "ptq":
         mtq.initialize_qdq_weights(source)
@@ -2866,6 +3024,7 @@ def _test_ggml_payload_tp_reshard_rejected(tmp_path, case, rank, size):
             moe_grouped_gemm=grouped,
             etp_size=tp_size if grouped else None,
             transformer_impl=transformer_impl,
+            route_all_experts=True,
         )
 
     initialize_for_megatron(
@@ -2874,9 +3033,6 @@ def _test_ggml_payload_tp_reshard_rejected(tmp_path, case, rank, size):
         seed=SEED,
     )
     source = create_model(save_tp)
-    for module in source.modules():
-        if isinstance(module, TopKRouter):
-            module.topk = module.num_experts
     config = _iq2_xs_config("ptq")
     for entry in config["quant_cfg"]:
         if entry.get("quantizer_name") != "*mlp*weight_quantizer":
@@ -2975,10 +3131,8 @@ def _test_ggml_expert_pins_at_another_ep(tmp_path, save_ep, rank, size):
             num_moe_experts=4,
             moe_grouped_gemm=True,
             transformer_impl="transformer_engine",
+            route_all_experts=True,
         )
-        for module in model.modules():
-            if isinstance(module, TopKRouter):
-                module.topk = module.num_experts
         if pinned_sources is None:
             return model
         _pinned(model)
@@ -3158,6 +3312,7 @@ def _test_expert_model_parallel_amax_sync(
         moe_grouped_gemm=moe_grouped_gemm,
         num_moe_experts=8,
         transformer_impl="modelopt",
+        route_all_experts=True,
     )
 
     # Initialize ALL weights based on rank to produce different amax values
@@ -3173,11 +3328,6 @@ def _test_expert_model_parallel_amax_sync(
             const_val = 0.1 + (rank * 0.5) + (weight_idx * 0.05)
             param.data.fill_(const_val)
             weight_idx += 1
-
-    # force all expert routing
-    for module in model.modules():
-        if isinstance(module, TopKRouter):
-            module.topk = module.num_experts
 
     forward = get_forward(model)
 
