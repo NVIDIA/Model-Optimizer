@@ -58,8 +58,10 @@ from .algorithms import (
     _group_name,
     _parallel_groups,
     _plan_signature,
+    _quantizes_weight,
     _refuse_layerwise_dirs,
     _rewrites_weights,
+    _shaped_by_routed_tokens,
     merge_auto_quantize_shards,
 )
 from .algorithms import get_auto_quantize_config as _get_auto_quantize_config
@@ -67,6 +69,7 @@ from .config import QuantizeAlgoCfgType
 from .kv_cache_auto_quant import (
     _KV_QUANTIZER_ATTRS,
     AutoQuantizeKVSearcher,
+    _has_tensor_parallel_dtensors,
     _validate_parallel_state,
     get_kv_cache_auto_quantize_config,
 )
@@ -924,9 +927,62 @@ def _auto_quantize_kv_cache(
     fixed_quantization_config: dict[str, Any] | str | None,
 ):
     """Run the KV-cache-specific AutoQuantize validation and search lifecycle."""
-    if dist.size() > 1 and dist.is_dtensor_sharded(model) and not dist.is_fsdp2_model(model):
-        raise NotImplementedError("Distributed KV-cache AutoQuantize supports DP/FSDP2, not TP.")
-    _validate_parallel_state(model)
+    plan = dist.recorded_distribution_plan(model)
+    ep_mesh = None
+
+    def check_layout() -> tuple[tuple | None, _ExpertMesh | None]:
+        nonlocal ep_mesh
+        # Before anything converts the model: an expert-parallel plan without its mesh raises here.
+        ep_mesh = (
+            expert_parallel_mesh(model) if plan is not None and plan.is_expert_parallel else None
+        )
+        mesh = _expert_parallel_mesh_of(model, ep_mesh) if ep_mesh is not None else None
+        # The routed experts' DTensors on the expert-parallel load's layout and FSDP2's own are
+        # not tensor parallelism; without expert parallelism an FSDP2 model is exempt whole.
+        if (
+            dist.size() > 1
+            and (ep_mesh is not None or not dist.is_fsdp2_model(model))
+            and _has_tensor_parallel_dtensors(model)
+        ):
+            raise NotImplementedError(
+                "Distributed KV-cache AutoQuantize supports DP/FSDP2 and EP, not TP."
+            )
+        _validate_parallel_state(model)
+        # The search's forwards run the routed experts' quantizers a weight search or quantization
+        # left before it: one the number of tokens routing sends them shapes, or a static bias, which
+        # a constant amax, or quantization without calibration, leaves unloaded, would raise on the
+        # ranks routing sends tokens alone.
+        for name in _expert_module_names(model) if ep_mesh is not None else ():
+            for child, quantizer in model.get_submodule(name).named_modules():
+                if not isinstance(quantizer, TensorQuantizer) or _quantizes_weight(child):
+                    continue
+                if (
+                    quantizer.is_enabled
+                    and quantizer.bias is not None
+                    and quantizer.bias_type == "static"
+                ):
+                    raise NotImplementedError(
+                        f"{name}.{child} quantizes the routed experts' inputs with a static bias, "
+                        "which each rank calibrated from the tokens routing sent its experts, or "
+                        "not at all, and the KV-cache search's forwards read it. Use a dynamic bias "
+                        "for the routed experts' inputs."
+                    )
+                if _shaped_by_routed_tokens(quantizer):
+                    raise NotImplementedError(
+                        f"{name}.{child} quantizes the routed experts' inputs with a static scale "
+                        "or block layout shaped by the tokens routing sends them, which changes "
+                        "with each batch and rank on an expert-parallel model, and the KV-cache "
+                        "search's forwards run it. Quantize the routed experts' inputs per tensor "
+                        "or in dynamic blocks of a fixed size."
+                    )
+        return _plan_signature(model), mesh
+
+    if dist.is_distributed_run():
+        # Each rank checks its own mesh, shards and experts' quantizers in one collective: one
+        # refusing alone would leave the others waiting in the search's first collective.
+        dist.all_reduce("KV-cache AutoQuantize layout", check_layout, _refuse_unlike_meshes)
+    else:
+        check_layout()
     if method not in (None, "kl_div"):
         raise ValueError("cost_model='kv_cache' requires method='kl_div'.")
     if fixed_quantization_config is not None or module_search_spaces:
@@ -989,6 +1045,9 @@ def _auto_quantize_kv_cache(
     if converted_for_search:
         model = apply_mode(model, mode="auto_quantize", registry=QuantizeModeRegistry)
         set_quantizer_by_cfg(model, [{"quantizer_name": "*", "enable": False}])
+    # Quantizer insertion, this search's or an earlier one without a forward loop, dropped the
+    # routed experts' all-to-all forwards, which the search's forwards need.
+    dist.reinstall_a2a_forwards(model, ep_mesh)
     searcher = AutoQuantizeKVSearcher()
     searcher.search(
         model,
@@ -1104,8 +1163,9 @@ def auto_quantize(
             used for the effective-bits constraint and supports ``"weight"`` (default),
             ``"active_moe"``, and ``"kv_cache"``. The KV-cache cost model dispatches to isolated
             forward-KL scoring over paired K/V formats; BF16/no-quant is its scoring reference but
-            is never solver-selectable. Distributed KV search supports data parallelism and FSDP2:
-            all ranks must use the same candidates and forward-pass count. KL is reduced over all
+            is never solver-selectable. Distributed KV search supports data parallelism, FSDP2 and
+            expert parallelism, not tensor parallelism: all ranks must use the same candidates and
+            forward-pass count. KL is reduced over all
             scored tokens, and rank 0 selects the shared recipe. Additional cost-model parameters
             are provided through the nested ``cost`` dict.
 
@@ -1269,8 +1329,10 @@ def auto_quantize(
             If the checkpoint file exists, the search state will be restored from it, skipping the
             expensive score estimation step. On several ranks each rank saves and restores a file
             of its own, which a resume needs at the same world size (for the weight search also
-            from the same rank, distribution plan, parallel groups and DTensor weight placements),
-            or every rank refuses it.
+            from the same rank, distribution plan, parallel groups and DTensor weight placements,
+            and for the KV-cache search after a weight search or quantization quantized routed
+            experts sharded expert-parallel, from a rank holding the same experts), or every rank
+            refuses it.
             The ranks must search the same layers, with the same arguments, as data, FSDP2 and
             expert parallelism shard them; pipeline-parallel stages, which do not, start over from
             a new path, as the search records no pipeline groups to compare a stage's ranks by. One
@@ -1378,13 +1440,13 @@ def auto_quantize(
         other formats. Every rank must pass the same arguments, rules and checkpoint files of one
         run, and a model built alike, its modules registered in the same order, as
         ``load_pretrained`` builds it. On an FSDP2 or expert-parallel model the ranks fetch each
-        batch together, so a data loader that fails to start or to give a batch (except under the
-        ``"kv_cache"`` cost model), or runs out first, on one rank fails every rank. One rank's
-        non-finite gradients fail every rank, on an FSDP2 or expert-parallel model at the next step
-        and otherwise once all have scored. Several of the search's checks, e.g. of a pipeline
-        stage's budget, also refuse it on every rank when one rank fails them. Other failures on one
-        rank, e.g. out of memory in a forward or backward, leave the others waiting, in that step's
-        collectives or the search's next one, for the launcher (torchrun) to tear the job down.
+        batch together, so a data loader that fails to start or to give a batch, or runs out first,
+        on one rank fails every rank. One rank's non-finite gradients fail every rank, on an FSDP2
+        or expert-parallel model at the next step and otherwise once all have scored. Several of the
+        search's checks, e.g. of a pipeline stage's budget, also refuse it on every rank when one
+        rank fails them. Other failures on one rank, e.g. out of memory in a forward or backward,
+        leave the others waiting, in that step's collectives or the search's next one, for the
+        launcher (torchrun) to tear the job down.
 
     .. note::
 
@@ -1408,13 +1470,6 @@ def auto_quantize(
         assert quantization_formats is not None
         if method_config:
             raise ValueError("cost_model='kv_cache' does not accept method-specific options.")
-        if plan is not None and plan.is_expert_parallel:  # before anything converts the model
-            raise NotImplementedError(
-                "KV-cache AutoQuantize does not support a model whose experts are sharded over "
-                f"{plan.ep_size} ranks yet: its forwards would run the experts without the "
-                "expert-parallel forwards that quantization replaces. Search the KV cache in a "
-                "single process."
-            )
         return _auto_quantize_kv_cache(
             model,
             constraints,
