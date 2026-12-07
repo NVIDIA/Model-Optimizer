@@ -103,7 +103,7 @@ Changelog
 - Fix ONNX AutoCast retaining one full-graph activation dump per calibration sample during inference: samples are now folded into the running per-tensor statistics as they arrive, so this retention no longer scales with the number of samples in ``calibration_data``. Loading the input data itself (a JSON input list, or a single NPZ holding multiple samples) still materializes every sample's inputs.
 - ONNX AutoCast now keeps the variance of decomposed RMSNorm and unfused LayerNorm in FP32 for both FP16 and BF16 conversion, so FP16 models converted without calibration data no longer give wrong outputs on execution providers such as TensorRT-RTX. Reconvert affected models.
 - Fix ``--dq_only`` ONNX export producing a model that ONNX Runtime cannot load when the weights are quantized to an unsigned type. Such exports now load and match the source model.
-- Fix blocked INT4 ONNX exports using the wrong dequantization axis for transposed weights, which prevented TensorRT and ONNX Runtime from executing affected models. This also covers INT4 AWQ exports from PyTorch of ``nn.Linear`` layers written as ``Gemm`` with ``transB=1``, such as a ViT classifier head. Re-export affected models.
+- Fix blocked INT4 ONNX exports using the wrong dequantization axis for transposed weights, which prevented TensorRT and ONNX Runtime from executing affected models. Re-export affected models.
 - Fix ONNX INT4 AWQ-Lite computing per-block weight scales from the wrong rows, which skewed the scale search. Re-run AWQ-Lite quantization on affected models.
 - Fix ONNX quantization and ONNX AutoCast failing with "No Op registered" on models that use ONNX Runtime's default-domain ``SimplifiedLayerNormalization``, such as onnx-community Llama, Qwen3 and Gemma 3 exports. With TensorRT Python installed on Linux, TensorRT plugin discovery can still reject these models.
 - Fix ONNX AutoCast failing or crashing without ``--calibration_data`` on LLM exports that use ``GroupQueryAttention`` or ``RotaryEmbedding``. The random reference inputs now keep integer ``attention_mask`` inputs at all ones, so the derived ``seqlens_k`` stays valid, and integer ``position_ids`` inputs at 0.
@@ -319,6 +319,7 @@ Changelog
 - Fix BF16-to-FP8 ONNX export with ``ml_dtypes`` 0.7.0 producing NaN FP8 weights for very small convolution weights.
 - Fix AutoCast turning FP64 initializers and ``Constant`` values that exceed the FP32 range into infinities. They are now clamped to the largest FP32 value and the affected tensor is named in a warning.
 - Fix AutoCast flipping the sign of an initializer value too small for the target precision; such values now keep their sign.
+- Fix INT4 AWQ ONNX export from PyTorch writing the wrong dequantization axis for ``nn.Linear`` layers exported as ``Gemm`` with ``transB=1``, such as a ViT classifier head, which prevented TensorRT and ONNX Runtime from executing the model. Re-export affected models.
 
 *Speculative Decoding*
 
