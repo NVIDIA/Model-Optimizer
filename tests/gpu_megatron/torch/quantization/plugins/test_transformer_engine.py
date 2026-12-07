@@ -18,6 +18,7 @@ import copy
 import pytest
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import transformer_engine as te
 from _test_utils.torch.misc import set_seed
 from _test_utils.torch.quantization.quantize_common import quantize_model_and_forward
@@ -28,6 +29,7 @@ from modelopt.torch.quantization.conversion import set_quantizer_attributes_part
 from modelopt.torch.quantization.extensions import get_cuda_ext_mx
 from modelopt.torch.quantization.nn import GroupedQuantizer, QuantModule
 from modelopt.torch.quantization.utils.calib_utils import forward_and_gemm_input
+from modelopt.torch.quantization.utils.core_utils import apply_without_qdq
 
 
 class TELinear(nn.Module):
@@ -322,6 +324,164 @@ def test_quantize_forward_backward():
 
         # In-directly tests that gradients were computed correctly
         assert linear.weight.grad is not None and linear.weight.grad.abs().sum() > 0.0
+
+
+def _layernorm_linear_reference(layer, x):
+    """Plain-autograd LayerNormLinear with the layer's quantizers (STE) and unquantized rows."""
+    ln_out = F.rms_norm(x, (x.shape[-1],), layer.layer_norm_weight, layer.eps)
+    out = F.linear(layer.input_quantizer(ln_out), layer.weight_quantizer(layer.weight), layer.bias)
+    rows = layer._modelopt_unquantized_output_rows
+    if rows is not None:
+        row_weight = apply_without_qdq(layer.weight_quantizer, layer.weight[rows])
+        row_out = F.linear(apply_without_qdq(layer.input_quantizer, ln_out), row_weight)
+        out = torch.cat((out[:, : rows.start], row_out + layer.bias[rows], out[:, rows.stop :]), -1)
+    return out
+
+
+@pytest.mark.parametrize("unquantized_rows", [None, slice(2, 5)])
+@pytest.mark.parametrize("transform", ["pre_quant_scale", "rotate"])
+def test_layernorm_linear_backward_matches_autograd(transform, unquantized_rows):
+    """Input and weight gradients include the quantizers' pre-quant scale / rotation VJPs."""
+    set_seed()
+    model = TELinear().cuda()
+    config = mtq.INT8_SMOOTHQUANT_CFG if transform == "pre_quant_scale" else mtq.INT8_DEFAULT_CFG
+    quantize_model_and_forward(model, config, [model.get_input().cuda()])
+    layer = model.net[1]
+    if transform == "rotate":
+        pytest.importorskip("fast_hadamard_transform")
+        for quantizer in (layer.input_quantizer, layer.weight_quantizer):
+            quantizer.set_from_attribute_config({"rotate": True})
+    else:
+        assert layer.input_quantizer.pre_quant_scale is not None
+    layer._modelopt_unquantized_output_rows = unquantized_rows
+    x = torch.randn(4, 32, device="cuda")
+    grad_output = torch.randn(4, 16, device="cuda")
+
+    def gradients(forward):
+        layer.zero_grad()
+        inp = x.clone().requires_grad_()
+        forward(inp).backward(grad_output)
+        return inp.grad, layer.weight.grad, layer.layer_norm_weight.grad, layer.bias.grad
+
+    expected = gradients(lambda inp: _layernorm_linear_reference(layer, inp))
+    # Loose enough for QDQ rounding flips from TE's norm kernel; missing VJPs are O(1) off.
+    for actual, reference in zip(gradients(layer), expected):
+        torch.testing.assert_close(actual, reference, rtol=1e-2, atol=1e-2)
+
+
+def test_layernorm_linear_backward_bf16_scale_after_dgrad():
+    """In BF16 the pre-quant scale's VJP goes on the dgrad, not the weight: scaling these two
+    weights by 1.25 rounds them to one value, which would cancel their dgrad."""
+    set_seed()
+    layer = te.pytorch.LayerNormLinear(32, 16, normalization="RMSNorm", params_dtype=torch.bfloat16)
+    model = nn.Sequential(layer).cuda()
+    mtq.quantize(model, mtq.INT8_SMOOTHQUANT_CFG, lambda m: m(torch.randn(4, 32).cuda().bfloat16()))
+    layer.weight_quantizer.disable()
+    with torch.no_grad():
+        layer.input_quantizer.pre_quant_scale.fill_(1.25)
+        layer.weight.zero_()
+        layer.weight[:2, 0] = torch.tensor([0.2041015625, 0.205078125])
+    grad_output = torch.zeros(4, 16, device="cuda", dtype=torch.bfloat16)
+    grad_output[:, 0], grad_output[:, 1] = 16, -16
+    x = torch.randn(4, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    layer(x).backward(grad_output)
+    # Only ln_out[:, 0] gets a gradient: 1.25 * 16 * (0.2041015625 - 0.205078125) per token.
+    rms = x.detach().float().pow(2).mean(-1).add(layer.eps).rsqrt()
+    expected_ln_weight_grad = torch.zeros(32, device="cuda")
+    expected_ln_weight_grad[0] = (-0.01953125 * x.detach()[:, 0].float() * rms).sum()
+    torch.testing.assert_close(
+        layer.layer_norm_weight.grad.float(), expected_ln_weight_grad, rtol=1e-2, atol=1e-4
+    )
+
+
+def _test_layernorm_linear_backward_tp(rank, size):
+    torch.manual_seed(0)
+    layer = te.pytorch.LayerNormLinear(
+        32, 32, normalization="RMSNorm", parallel_mode="column", tp_group=None, tp_size=size
+    )
+    layer.set_tensor_parallel_group(torch.distributed.group.WORLD)
+    model = nn.Sequential(layer).cuda()
+    x = torch.randn(4, 32, device="cuda")
+    mtq.quantize(model, mtq.INT8_SMOOTHQUANT_CFG, lambda m: m(x))
+    with torch.no_grad():
+        # Scales can differ across TP ranks: e.g. SmoothQuant doesn't sync a standalone layer's.
+        layer.input_quantizer.pre_quant_scale.fill_(1.0 + rank)
+    layer._modelopt_unquantized_output_rows = None
+    generator = torch.Generator("cuda").manual_seed(rank)
+    grad_output = torch.randn(4, 32 // size, device="cuda", generator=generator)
+    inp = x.clone().requires_grad_()
+    layer(inp).backward(grad_output)
+    # Each rank's input gradient through its own scale, summed over ranks.
+    reference = x.clone().requires_grad_()
+    _layernorm_linear_reference(layer, reference).backward(grad_output)
+    expected = reference.grad.clone()
+    torch.distributed.all_reduce(expected)
+    torch.testing.assert_close(inp.grad, expected, rtol=1e-2, atol=1e-2)
+
+
+def test_layernorm_linear_backward_tp(dist_workers_size_2):
+    """At TP 2, each rank's input transform VJP goes on its own dgrad, before TE reduces it."""
+    dist_workers_size_2.run(_test_layernorm_linear_backward_tp)
+
+
+def _test_layernorm_linear_backward_userbuffers(rank, size):
+    from transformer_engine.pytorch.module.base import destroy_ub, initialize_ub
+
+    tokens, hidden = 8, 32
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        # CUDA IPC rather than multicast, which not every GPU / driver supports.
+        monkeypatch.setenv("UB_SKIPMC", "1")
+        initialize_ub(
+            [tokens, hidden],
+            size,
+            dtype=torch.bfloat16,
+            ub_cfgs={"qkv_dgrad": {"method": "ring_exchange"}},
+            bootstrap_backend="nccl",
+        )
+    try:
+        x = torch.randn(tokens // size, hidden, device="cuda", dtype=torch.bfloat16)
+        grad_output = torch.zeros(tokens, hidden // size, device="cuda", dtype=torch.bfloat16)
+        grad_output[:, 0], grad_output[:, 1] = 16, -16
+        grads = []
+        for ub_overlap_rs_dgrad in (False, True):
+            layer = te.pytorch.LayerNormLinear(
+                hidden,
+                hidden,
+                normalization="RMSNorm",
+                params_dtype=torch.bfloat16,
+                parallel_mode="column",
+                sequence_parallel=True,
+                tp_group=torch.distributed.group.WORLD,
+                tp_size=size,
+                ub_overlap_rs_dgrad=ub_overlap_rs_dgrad,
+                ub_name="qkv",
+            ).cuda()
+            mtq.quantize(nn.Sequential(layer), mtq.INT8_DEFAULT_CFG, lambda m: m(x))
+            layer.weight_quantizer.disable()
+            with torch.no_grad():
+                # As in test_layernorm_linear_backward_bf16_scale_after_dgrad, on rank 0 only: the
+                # other rank, without input transforms, must still join its reduce-scatter.
+                if rank == 0:
+                    layer.input_quantizer.pre_quant_scale = torch.full(
+                        (hidden,), 1.25, device="cuda", dtype=torch.bfloat16
+                    )
+                layer.weight.zero_()
+                layer.weight[:2, 0] = torch.tensor([0.2041015625, 0.205078125])
+            inp = x.clone().requires_grad_()
+            layer(inp).backward(grad_output)
+            grads.append((inp.grad, layer.layer_norm_weight.grad))
+    finally:
+        destroy_ub()
+    # The GEMM's own reduce-scatter gives the gradients of TE's separate one.
+    for ub_grad, grad in zip(grads[1], grads[0]):
+        torch.testing.assert_close(ub_grad, grad)
+
+
+def test_layernorm_linear_backward_userbuffers(dist_workers_size_2):
+    """With TE's userbuffer dgrad reduce-scatter, the input transform VJP still goes on the dgrad
+    (in BF16 it would cancel the two weights' dgrad on the weight), also when only one TP rank has
+    such transforms."""
+    dist_workers_size_2.run(_test_layernorm_linear_backward_userbuffers)
 
 
 @torch.no_grad()
