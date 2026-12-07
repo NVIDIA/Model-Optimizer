@@ -26,7 +26,7 @@ from modelopt.onnx.quantization.graph_indexing import (
     get_tensor_consumer_nodes,
     match_fp8_mha_pattern,
 )
-from modelopt.onnx.utils import export_onnx
+from modelopt.onnx.utils import export_onnx, infer_shapes
 
 __all__ = [
     "cast_custom_ops",
@@ -35,6 +35,7 @@ __all__ = [
     "insert_matmul_casts",
     "remove_output_initializers",
     "remove_redundant_cast_nodes",
+    "rewrite_strided_convs",
 ]
 
 
@@ -319,3 +320,107 @@ def remove_redundant_cast_nodes(graph: onnx.GraphProto) -> None:
     logger.info(f"Removing {len(cast_indices)} redundant Cast nodes")
     for node_idx in sorted(cast_indices, reverse=True):
         del graph.node[node_idx]
+
+
+def _rewrite_patch_conv(graph: gs.Graph, conv: Node, max_stride: int) -> None:
+    """Replace one non-overlapping Conv by Reshape -> Transpose -> Reshape -> MatMul (+ bias)."""
+    x, weight = conv.inputs[0], conv.inputs[1]
+    strides = list(conv.attrs.get("strides", [1, 1]))
+    rewritable = (
+        isinstance(weight, gs.Constant)
+        and weight.values.ndim == 4
+        and list(weight.shape[2:]) == strides
+        and not any(conv.attrs.get("pads", [0, 0, 0, 0]))
+        and all(d == 1 for d in conv.attrs.get("dilations", [1, 1]))
+        and conv.attrs.get("group", 1) == 1
+        and conv.attrs.get("auto_pad", "NOTSET") in ("NOTSET", "VALID")
+        and x.shape is not None
+        and len(x.shape) == 4
+        and all(isinstance(d, int) and d % s == 0 for d, s in zip(x.shape[2:], strides))
+    )
+    if not rewritable:
+        raise ValueError(
+            f"Conv '{conv.name}' has strides {strides}, above the TensorRT Safety runtime limit of "
+            f"{max_stride}. Only a 2D Conv with a constant weight, kernel equal to stride, no padding, "
+            "dilation 1, one group and static spatial dims divisible by the stride can be rewritten."
+        )
+    c_out, c_in, kh, kw = weight.shape
+    hp, wp = x.shape[2] // kh, x.shape[3] // kw
+    batch = x.shape[0] if isinstance(x.shape[0], int) else 0  # 0 copies the input dim in Reshape
+    name, out = conv.name, conv.outputs[0]
+
+    def shape(suffix, values):
+        return gs.Constant(f"{name}_{suffix}", np.array(values, dtype=np.int64))
+
+    # Non-overlapping patches: [N, Cin, H, W] -> [N, Hp*Wp, Cin*kh*kw], ordered like the flat weight.
+    t = graph.layer(
+        op="Reshape",
+        inputs=[x, shape("patch_grid", [batch, c_in, hp, kh, wp, kw])],
+        outputs=[f"{name}_patch_grid"],
+        name=f"{name}_patch_grid",
+    )[0]
+    t = graph.layer(
+        op="Transpose",
+        inputs=[t],
+        outputs=[f"{name}_patch_order"],
+        attrs={"perm": [0, 2, 4, 1, 3, 5]},
+        name=f"{name}_patch_order",
+    )[0]
+    t = graph.layer(
+        op="Reshape",
+        inputs=[t, shape("patches", [batch, hp * wp, c_in * kh * kw])],
+        outputs=[f"{name}_patches"],
+        name=f"{name}_patches",
+    )[0]
+    w_mat = gs.Constant(
+        f"{weight.name}_matmul", np.ascontiguousarray(weight.values.reshape(c_out, -1).T)
+    )
+    t = graph.layer(
+        op="MatMul", inputs=[t, w_mat], outputs=[f"{name}_matmul"], name=f"{name}_matmul"
+    )[0]
+    if len(conv.inputs) > 2:
+        t = graph.layer(
+            op="Add", inputs=[t, conv.inputs[2]], outputs=[f"{name}_bias"], name=f"{name}_bias"
+        )[0]
+    # Back to the Conv's NCHW output so every consumer stays unchanged.
+    t = graph.layer(
+        op="Reshape",
+        inputs=[t, shape("nhwc", [batch, hp, wp, c_out])],
+        outputs=[f"{name}_nhwc"],
+        name=f"{name}_nhwc",
+    )[0]
+    conv.outputs.clear()
+    conv.inputs.clear()
+    graph.layer(
+        op="Transpose", inputs=[t], outputs=[out], attrs={"perm": [0, 3, 1, 2]}, name=f"{name}_nchw"
+    )
+
+
+def rewrite_strided_convs(
+    onnx_model: onnx.ModelProto, max_stride: int
+) -> tuple[onnx.ModelProto, int]:
+    """Rewrite every Conv with a stride above ``max_stride`` into an exact patch MatMul.
+
+    The TensorRT Safety runtime rejects Conv strides above 8, which rules out ViT-style patch
+    embeddings (kernel 16, stride 16). A Conv whose kernel equals its stride, with no padding,
+    takes non-overlapping patches, so it equals reshaping the input into patches and multiplying
+    by the flattened weight. Any other Conv over the limit raises ``ValueError``.
+
+    Returns:
+        The rewritten model (the input model if nothing matched) and the number of Convs rewritten.
+    """
+    if not any(
+        n.op_type == "Conv"
+        and any(s > max_stride for a in n.attribute if a.name == "strides" for s in a.ints)
+        for n in onnx_model.graph.node
+    ):
+        return onnx_model, 0
+    graph = gs.import_onnx(infer_shapes(onnx_model))
+    convs = [
+        n for n in graph.nodes if n.op == "Conv" and max(n.attrs.get("strides", [1])) > max_stride
+    ]
+    for conv in convs:
+        _rewrite_patch_conv(graph, conv, max_stride)
+    graph.cleanup().toposort()
+    logger.info(f"Rewrote {len(convs)} Conv(s) with stride above {max_stride} into MatMul")
+    return export_onnx(graph), len(convs)

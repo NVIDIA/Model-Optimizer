@@ -527,13 +527,15 @@ def test_autotune_verbose_sets_quantizer_log_level(
 @pytest.mark.parametrize(
     ("args", "expected"),
     [
-        ([], False),
-        (["--target_dla"], True),
+        ([], ("general", False)),
+        (["--trt_runtime", "safety"], ("safety", False)),
+        (["--target_dla"], ("general", True)),
     ],
 )
-def test_target_dla_cli(args, expected):
-    """Enable DLA targeting with a boolean flag."""
-    assert get_parser().parse_args(["--onnx_path", "model.onnx", *args]).target_dla == expected
+def test_trt_runtime_cli(args, expected):
+    """Select the TensorRT runtime; --target_dla stays a boolean alias for DLA."""
+    args = get_parser().parse_args(["--onnx_path", "model.onnx", *args])
+    assert (args.trt_runtime, args.target_dla) == expected
 
 
 @pytest.mark.parametrize("value", ["iq", "eq"])
@@ -548,3 +550,17 @@ def test_target_dla_api_rejects_non_boolean(target_dla):
     """Reject obsolete modes and non-boolean values before loading the input model."""
     with pytest.raises(ValueError, match="target_dla"):
         moq.quantize("missing.onnx", target_dla=target_dla)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"trt_runtime": "rtx"}, "trt_runtime must be one of"),
+        ({"trt_runtime": "safety", "quantize_mode": "fp8"}, "supports only int8"),
+        ({"trt_runtime": "safety", "target_dla": True}, "conflicts"),
+    ],
+)
+def test_trt_runtime_api_rejects_invalid(kwargs, match):
+    """Reject an unknown runtime and Safety combinations before loading the input model."""
+    with pytest.raises(ValueError, match=match):
+        moq.quantize("missing.onnx", **kwargs)
