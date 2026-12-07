@@ -225,6 +225,7 @@ def _load_extra_state_from_sharded_checkpoint(
                 if isinstance(apply_layout, Exception):
                     raise apply_layout
             read = {id(module): layout for _, module, layout in deferred}
+            checked = set()
             saved = _saved_quantizer_tensors(checkpoint_name)
             # The checks a converted model's layout read makes too (e.g. a recorded shape for each
             # tensor saved under a module, whose state could rebuild that buffer from another's).
@@ -237,7 +238,8 @@ def _load_extra_state_from_sharded_checkpoint(
                     )
                     if state is not None:
                         start = shard.key[: -len("_extra_state")]
-                        check(state, check_only=True, saved=saved.get(start, {}))
+                        read[id(module)] = check(state, check_only=True, saved=saved.get(start, {}))
+                        checked.add(id(module))
             _check_saved_tensors(model, shards, saved, layouts=read)
             # What each module rebuilt from its saved metadata (its buffers, and how each per-row
             # one is shaped and sharded) and the layout it read, for _agree_layouts; also a module
@@ -261,8 +263,11 @@ def _load_extra_state_from_sharded_checkpoint(
     finally:
         for module in modules:
             module._modelopt_sharded_extra_state_restore = False
-    for apply_layout, _, _ in deferred:
-        apply_layout()
+    for apply_layout, module, _ in deferred:
+        if id(module) in checked:
+            module.modelopt_apply_checkpoint_layout(read[id(module)])
+        else:
+            apply_layout()
 
 
 def _checkpoint_object(shard) -> str:
