@@ -22,6 +22,7 @@ as text.
 """
 
 import argparse
+import ast
 import importlib.util
 import json
 import os
@@ -496,6 +497,28 @@ _WIRING = {
     ),
 }
 
+# The role of each script's add_model_args call (None for the model itself), which decides the
+# model attribute the tracking reads, e.g. args.student_model_name_or_path.
+_MODEL_ROLES = {
+    "QUANTIZE": [None],
+    "PRUNE": [None],
+    "EXPORT": [None],
+    "DISTILL_EXPORT": ["student"],
+    "DISTILL": ["student", "teacher"],
+}
+
+
+def _model_roles(source):
+    calls = [
+        node
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "add_model_args"
+    ]
+    return [
+        next((ast.literal_eval(kw.value) for kw in call.keywords if kw.arg == "role"), None)
+        for call in sorted(calls, key=lambda call: call.lineno)
+    ]
+
 
 @pytest.mark.parametrize("tool", list(_WIRING))
 def test_every_script_wires_the_tracking(tool):
@@ -508,9 +531,9 @@ def test_every_script_wires_the_tracking(tool):
     assert opens_the_run in source
     # The namespace reaches print_args masked, so a user:token@ URI stays out of the job log.
     assert "print_args(masked_args(args))" in source
-    # Every args attribute the tracking reads is a flag the script registers; the model is
-    # registered through modelopt.cli.add_model_args.
-    assert "add_model_args(" in source
+    # Every args attribute the tracking reads is a flag the script registers; the model flags
+    # come from modelopt.cli.add_model_args, one call per role.
+    assert _model_roles(source) == _MODEL_ROLES[tool]
     for flag in flags:
         assert f'"{flag}"' in source
 
