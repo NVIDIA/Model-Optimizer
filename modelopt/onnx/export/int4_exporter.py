@@ -33,6 +33,14 @@ def _get_weight_dq_nodes(graph: onnx.GraphProto) -> list[onnx.NodeProto]:
     return dynamo_nodes or nodes
 
 
+def _set_dq_axis(node: onnx.NodeProto, axis: int) -> None:
+    axis_attr = next((attr for attr in node.attribute if attr.name == "axis"), None)
+    if axis_attr is None:
+        node.attribute.append(onnx.helper.make_attribute("axis", axis))
+    else:
+        axis_attr.i = axis
+
+
 class INT4QuantExporter(ONNXQuantExporter):
     """Exporter for INT4 quantization."""
 
@@ -180,9 +188,13 @@ class INT4QuantExporter(ONNXQuantExporter):
             scale = scale.reshape(scale_shape)
 
             # Transpose weights and scales if permutation was stored
+            blocked_axis = len(target_shape) - 1
             if transpose_perm is not None:
                 weight = weight.transpose(transpose_perm)
                 scale = scale.transpose(transpose_perm)
+                blocked_axis = transpose_perm.index(blocked_axis)
+            # A Gemm(transB=1) weight has no Transpose, so its blocks stay on the last axis.
+            _set_dq_axis(node, blocked_axis)
 
             # Handle scale tensor creation/update
             if scale_name not in initializer_map:
