@@ -356,6 +356,153 @@ def test_a_converter_failing_on_one_fsdp2_rank_in_a_window_fails_every_rank(
     cpu_dist_workers.run(_one_fsdp2_rank_fails_in_a_window_job, exits=exits)
 
 
+def _weight_to_buffer(module):
+    """Replace ``module``'s weight with a buffer of the same name, which the window's restored
+    weight would hide."""
+    weight = module.weight * 2
+    del module.weight
+    module.register_buffer("weight", weight)
+
+
+# How a converter can rebind a square weight its window gathered, or change its layout: all but
+# the first and the last keep the weight's storage, and so its data pointer.
+_REBINDINGS = {
+    "new-tensor": lambda module: setattr(module, "weight", nn.Parameter(module.weight * 2)),
+    "transpose": lambda module: setattr(module, "weight", nn.Parameter(module.weight.T)),
+    "transpose-data": lambda module: setattr(module.weight, "data", module.weight.T),
+    "reshape-data": lambda module: setattr(module.weight, "data", module.weight.view(-1)),
+    "dtype-data": lambda module: setattr(module.weight, "data", module.weight.view(torch.int32)),
+    "buffer": _weight_to_buffer,
+}
+
+
+def _rebinding_converter_job(rank, size, rebinding):
+    faulthandler.dump_traceback_later(45, exit=True)
+    calls = []
+
+    @torch.no_grad()
+    def convert(module):
+        calls.append(module)
+        _round_and_convert_to_fp8(module)
+        _REBINDINGS[rebinding](module)
+
+    register_quant_backend(BACKEND, _toy_fake_quant, export_converter=convert)
+    try:
+        # No weight requires a gradient, so that one's data can be set to an int32 view.
+        model = get_tiny_llama(dtype=torch.float32).requires_grad_(False)
+        mesh = init_device_mesh("cpu", (size,))
+        for layer in model.model.layers:
+            fully_shard(layer, mesh=mesh)
+        fully_shard(model, mesh=mesh)
+        model = _quantize(model)
+        gate_proj = model.model.layers[0].mlp.gate_proj
+        weight, shard = gate_proj.weight, gate_proj.weight.to_local().clone()
+
+        raised = None
+        with bounded_collectives():
+            # Not pytest.raises, as in the expert-parallel case below.
+            try:
+                _convert_custom_backends(model)
+            except RuntimeError as e:
+                raised = e
+
+        # Every rank refuses in the first window, whose rollback leaves the shards as they were.
+        assert calls == [gate_proj], calls
+        assert "rebound ['weight'] of model.layers.0.mlp.gate_proj" in str(raised), raised
+        assert gate_proj.weight is weight
+        assert torch.equal(weight.to_local(), shard)
+    finally:
+        unregister_quant_backend(BACKEND)
+        faulthandler.cancel_dump_traceback_later()
+
+
+@pytest.mark.parametrize("rebinding", list(_REBINDINGS))
+def test_a_converter_that_rebinds_a_gathered_weight_or_changes_its_layout_is_refused(
+    cpu_dist_workers, rebinding
+):
+    """Under FSDP2, the window writes back the weights it gathered: a converter that rebinds one,
+    even to a view of the same storage, changes its view through ``.data``, or replaces it with a
+    buffer, would lose its change, so every rank refuses it instead."""
+    cpu_dist_workers.run(_rebinding_converter_job, rebinding=rebinding)
+
+
+def _quantized_with_learned_scales():
+    """A tiny llama whose MLP weight quantizers each hold a learned scale, as for QAT."""
+    model = _quantize(get_tiny_llama(dtype=torch.float32))
+    for module in model.modules():
+        quantizer = getattr(module, "weight_quantizer", None)
+        if isinstance(quantizer, TensorQuantizer) and quantizer.is_enabled:
+            scale = nn.Parameter(torch.ones(module.out_features))
+            quantizer.register_parameter("learned_scale", scale)
+    return model
+
+
+def _replace_quantizers_with_sharded_scales_job(rank, size, export_dir):
+    faulthandler.dump_traceback_later(45, exit=True)
+    calls = []
+
+    def convert(module):
+        calls.append(module)
+        _round_and_convert_to_fp8(module)
+
+    register_quant_backend(BACKEND, _toy_fake_quant, export_converter=convert)
+    try:
+        # A single process's export of the same model, on every rank: the converter replaces each
+        # quantizer, and its learned scale goes with it.
+        expected, _ = _export_transformers_checkpoint(_quantized_with_learned_scales())
+        calls.clear()
+        # Quantized before fully_shard, so FSDP2 shards each learned scale with its weight.
+        model = _quantized_with_learned_scales()
+        mesh = init_device_mesh("cpu", (size,))
+        for layer in model.model.layers:
+            fully_shard(layer, mesh=mesh)
+        fully_shard(model, mesh=mesh)
+        set_distribution_plan(model, DistributionPlan(size, dense="fsdp"))
+        linears = [
+            linear
+            for layer in model.model.layers
+            for linear in (layer.mlp.gate_proj, layer.mlp.up_proj, layer.mlp.down_proj)
+        ]
+        scales = [
+            (linear.weight_quantizer, linear.weight_quantizer.learned_scale) for linear in linears
+        ]
+        assert all(isinstance(scale, DTensor) for _, scale in scales)
+
+        # No forward first: FSDP2 then sets itself up in the export's own forward, after the
+        # windows, from the parameters of the modules it tracks.
+        with bounded_collectives():
+            export_hf_checkpoint(model, export_dir=export_dir)
+
+        # Each window gathered the scale with the weight and gave it back to the quantizer that
+        # held it, which FSDP2 tracks, not to the converter's replacement.
+        assert calls == linears, calls
+        for linear, (quantizer, scale) in zip(linears, scales):
+            assert quantizer._parameters["learned_scale"] is scale
+            assert "learned_scale" not in linear.weight_quantizer._parameters
+    finally:
+        unregister_quant_backend(BACKEND)
+        faulthandler.cancel_dump_traceback_later()
+    if rank != 0:
+        return
+    exported = {
+        key: tensor
+        for path in sorted(Path(export_dir).glob("*.safetensors"))
+        for key, tensor in load_file(path).items()
+    }
+    assert exported.keys() == expected.keys()
+    for key, tensor in expected.items():
+        assert torch.equal(exported[key], tensor), key
+
+
+def test_a_converter_may_replace_a_quantizer_whose_learned_scale_fsdp2_shards(
+    tmp_path, cpu_dist_workers
+):
+    """Under FSDP2, a quantizer that holds a learned scale before ``fully_shard`` has it gathered
+    in the window with the weight. A converter may replace the quantizer: the window gives the scale
+    back to the replaced one, which FSDP2 tracks, and the export is the single process's."""
+    cpu_dist_workers.run(_replace_quantizers_with_sharded_scales_job, export_dir=str(tmp_path))
+
+
 # Fused experts, sharded over the ranks by expert parallelism.
 _EXPERTS, _HIDDEN = 4, 8
 _PROJECTIONS = ("gate_up_proj", "down_proj")

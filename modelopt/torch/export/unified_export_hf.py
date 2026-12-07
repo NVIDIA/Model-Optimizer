@@ -106,6 +106,7 @@ from modelopt.torch.quantization.utils import (
 )
 from modelopt.torch.quantization.utils.core_utils import (
     _fsdp2_sharded_alone,
+    _parameter_owner,
     fsdp2_weight_access_and_writeback_context,
     has_accelerate_offload,
 )
@@ -1125,11 +1126,12 @@ def _convert_fsdp2_shards(model: nn.Module) -> None:
     Each in the module's window (:func:`fsdp2_weight_access_and_writeback_context`), which gathers
     its weights whole and writes their in-place changes back to the shards. Every rank holds the
     same such modules, so all open the same windows, each a collective, in the same order; a
-    converter that fails in one, or rebinds a weight it gathered instead of changing it in place,
-    fails every rank, as :func:`~modelopt.torch.utils.distributed.fail_together` does. The windows
-    leave the expert-parallel experts as they are, since FSDP2 does not shard them: each rank holds
-    its own, which the converters meet in a window when a module above them owns a sharded weight,
-    and otherwise when the export calls them with the model.
+    converter that fails in one, or rebinds a weight it gathered or changes its layout instead of
+    changing it in place, fails every rank, as
+    :func:`~modelopt.torch.utils.distributed.fail_together` does. The windows leave the
+    expert-parallel experts as they are, since FSDP2 does not shard them: each rank holds its own,
+    which the converters meet in a window when a module above them owns a sharded weight, and
+    otherwise when the export calls them with the model.
     """
     shards = _fsdp2_sharded_alone(model)
     names = None
@@ -1144,23 +1146,70 @@ def _convert_fsdp2_shards(model: nn.Module) -> None:
                 if isinstance(unit, FSDPModule):
                     unit.reshard()
             names = module_name_maps(model)
-        gathered = {name for name, param in module.named_parameters() if id(param) in shards}
         name = names.module_to_name[id(module)]
+        try:
+            # A module that an earlier window's converters replaced, such as a quantizer, holds its
+            # sharded parameters again, which the window gave back, but is no longer the model's.
+            if model.get_submodule(name) is not module:
+                continue
+        except AttributeError:  # removed, with a module above it
+            continue
+        gathered = {name for name, param in module.named_parameters() if id(param) in shards}
         # fail_together inside the window, so that the other ranks raise an error naming the rank
         # that failed and its error, not only the window's failure, and a SystemExit exits them all.
         with (
             fsdp2_weight_access_and_writeback_context(module, model, names=names, rollback=True),
             fail_together(f"export converters in {name}"),
         ):
-            ptrs = {n: p.data_ptr() for n, p in module.named_parameters() if n in gathered}
-            _run_converters(module)
-            if rebound := [
-                n for n, p in module.named_parameters() if n in ptrs and p.data_ptr() != ptrs[n]
-            ]:
+            if rebound := _run_converters_in_place(module, gathered):
                 raise RuntimeError(
-                    f"The export converters rebound {rebound} of {name} instead of changing "
-                    "them in place, so FSDP2 would not write the change back to the shards."
+                    f"The export converters rebound {rebound} of {name}, or changed their shape, "
+                    "strides or dtype, instead of changing them in place, so FSDP2 would not "
+                    "write the change back to the shards."
                 )
+
+
+def _run_converters_in_place(module: nn.Module, gathered: set[str]) -> list[str]:
+    """Run the converters on ``module`` in its FSDP2 window; return the gathered weights they rebound.
+
+    The window writes back the tensors it gathered and gives each original parameter back to the
+    module that held it, so each gathered weight must stay the same parameter of that module,
+    viewing them as gathered: a transposed view shares their storage. Not one whose module the
+    converters replaced, as they may replace a quantizer that holds a learned scale, or that they
+    removed, unless a buffer, module or plain attribute now takes its name: the parameter given
+    back would hide a buffer or module, and a plain attribute would hide it. Returned, not raised,
+    so that no gathered tensor outlives the window, which frees them.
+    """
+    views = {
+        n: (*_parameter_owner(module, n), p, _view(p))
+        for n, p in module.named_parameters()
+        if n in gathered
+    }
+    _run_converters(module)
+    rebound = []
+    for n, (owner, attr, p, view) in views.items():
+        try:
+            if _parameter_owner(module, n)[0] is not owner:
+                continue
+        except AttributeError:  # removed with its module
+            continue
+        if attr in owner._parameters:
+            if owner._parameters[attr] is not p or _view(p) != view:
+                rebound.append(n)
+        elif attr in owner._buffers or attr in owner._modules or attr in owner.__dict__:
+            rebound.append(n)
+    return rebound
+
+
+def _view(tensor: torch.Tensor) -> tuple:
+    """The storage, offset, shape, strides and dtype through which ``tensor`` views its data."""
+    return (
+        tensor.untyped_storage().data_ptr(),
+        tensor.storage_offset(),
+        tensor.shape,
+        tensor.stride(),
+        tensor.dtype,
+    )
 
 
 def _run_converters(module: nn.Module) -> None:
@@ -1337,7 +1386,8 @@ def _export_transformers_checkpoint(
     Raises:
         NotImplementedError: if the model has accelerate offload hooks.
         RuntimeError: if an enabled quantizer of a backend with an export converter is left after
-            the converters run, or a converter rebinds a weight that FSDP2 gathered for it.
+            the converters run, or a converter rebinds a weight that FSDP2 gathered for it or
+            changes the weight's shape, strides or dtype.
     """
     dtype, tied_map, quant_config = _prepare_model_for_export(model, dtype, is_modelopt_qlora)
 
