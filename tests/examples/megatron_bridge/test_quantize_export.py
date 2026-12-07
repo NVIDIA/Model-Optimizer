@@ -149,7 +149,7 @@ def test_quantize_and_export(
 
     # Step 1: quantize and save a Megatron checkpoint
     quantize_args = dict(
-        hf_model_name_or_path=model_arg,
+        model_name_or_path=model_arg,
         **quantization_args,
         **{quantize_parallelism: num_gpus},
         calib_dataset_name="cnn_dailymail",
@@ -184,7 +184,7 @@ def test_quantize_and_export(
 
     # Step 2: export to HF
     export_args = dict(
-        hf_model_name_or_path=model_arg,
+        model_name_or_path=model_arg,
         megatron_path=megatron_path,
         export_unified_hf_path=hf_export_path,
         **{export_parallelism: num_gpus},
