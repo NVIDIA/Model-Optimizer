@@ -1207,11 +1207,21 @@ def _swiglu_layout(
                 raise ValueError(
                     f"The checkpoint saves {name}, but its ModelOpt state records no shape for it."
                 )
+    legacy_numels = state.get("modelopt_swiglu_legacy_numels", {})
+    for name in _blocks_across_gate_and_up(module) if gated else ():
+        # Saved as plain rows of blocks, which hold this rank's rows only at the same TP size.
+        shape = saved_shapes.get(name)
+        saved_numel = legacy_numels.get(name, None if shape is None else math.prod(shape))
+        if saved_numel is not None and saved_numel != numels[name]:
+            raise ValueError(
+                f"{name}'s blocks each hold both gate and up rows of this gated linear_fc1, so it "
+                "restores only at the (expert) tensor parallelism size it was saved at."
+            )
     if "modelopt_swiglu_quantizer_state" in state:
         return False, None, pins
     saved_numels = {name: math.prod(shape) for name, shape in saved_shapes.items()}
     # Saved in an older checkpoint's layout (see quant_module_get_extra_state).
-    saved_numels.update(state.get("modelopt_swiglu_legacy_numels", {}))
+    saved_numels.update(legacy_numels)
     if _gated_grouped_fc1(module):
         # Every expert is sized alike: one this state doesn't hold (e.g. at a smaller EP size) as
         # expert 0, as quant_module_set_extra_state restores it.
@@ -1282,6 +1292,27 @@ def _swiglu_row_buffers(module) -> dict[str, int]:
         if _PER_ROW_STATE.match(f"linear_fc1.{name}")
         and mlp._is_swiglu_row_state(f"linear_fc1.{name}", None)
     }
+
+
+def _blocks_across_gate_and_up(module) -> set[str]:
+    """A gated linear_fc1's 2D-block buffers by state-dict name whose blocks hold gate and up rows."""
+    names = set()
+    for name, buffer in module.weight_quantizer.named_buffers(prefix="weight_quantizer"):
+        expert = _EXPERT_QUANTIZER.match(name) if _gated_grouped_fc1(module) else None
+        if not _PER_ROW_STATE.match(f"linear_fc1.{name}") or (
+            _gated_grouped_fc1(module) and expert is None
+        ):
+            continue
+        rows = getattr(module, f"weight{expert[1]}" if expert else "weight").shape[0]
+        block = _row_block(module, name)
+        if (
+            block > 1
+            and buffer.dim() > 1
+            and buffer.shape[0] == -(-rows // block)
+            and not _has_swiglu_rows(buffer, rows, block)
+        ):
+            names.add(name)
+    return names
 
 
 def _row_geometry(module, state=None) -> tuple:

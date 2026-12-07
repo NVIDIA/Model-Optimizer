@@ -2636,13 +2636,13 @@ def test_swiglu_rejected_checkpoints(dist_workers_size_2, tmp_path):
     dist_workers_size_2.run(partial(_test_swiglu_rejected_checkpoints, tmp_path))
 
 
-def _test_swiglu_block_across_gate_and_up(tmp_path, rank, size):
-    initialize_for_megatron(tensor_model_parallel_size=size, seed=SEED)
-    # 128 linear_fc1 rows per TP=2 rank: one 128-row block holds both gate and up rows.
+def _test_swiglu_block_across_gate_and_up(tmp_path, save_tp, load_tp, rank, size):
+    initialize_for_megatron(tensor_model_parallel_size=save_tp, seed=SEED)
+    # 256 linear_fc1 rows: per TP=2 rank, one 128-row block holds both gate and up rows.
     create_model = partial(
-        _gpt_model_provider, size, 512, activation_func="swiglu", ffn_hidden_size=128
+        _gpt_model_provider, hidden_size=512, activation_func="swiglu", ffn_hidden_size=128
     )
-    source = create_model()
+    source = create_model(save_tp)
     mtq.quantize(source, copy.deepcopy(FP8_2D), get_forward(source))
     expected = {
         name: buffer.clone()
@@ -2651,7 +2651,17 @@ def _test_swiglu_block_across_gate_and_up(tmp_path, rank, size):
     }
     assert expected
     _save(tmp_path, source)
-    target = create_model()
+    if load_tp != save_tp:
+        torch.distributed.barrier()
+        del source
+        destroy_model_parallel()
+        initialize_for_megatron(tensor_model_parallel_size=load_tp, seed=SEED)
+        # At TP=2 a block holds rows of both; at TP=1, of the checkpoint's two ranks' blocks.
+        match = "hold both gate and up" if load_tp > save_tp else "don't split"
+        with pytest.raises(ValueError, match=match):
+            restore_sharded_modelopt_state([create_model(load_tp)], tmp_path)
+        return
+    target = create_model(load_tp)
     restore_sharded_modelopt_state([target], tmp_path)
     target = load_distributed_checkpoint(tmp_path, target)
     buffers = dict(target.named_buffers())
@@ -2659,9 +2669,13 @@ def _test_swiglu_block_across_gate_and_up(tmp_path, rank, size):
         assert torch.equal(buffers[name], amax), name
 
 
-def test_swiglu_block_across_gate_and_up(dist_workers_size_2, tmp_path):
-    """2D-block state whose blocks span gate and up rows keeps its plain layout at the same TP size."""
-    dist_workers_size_2.run(partial(_test_swiglu_block_across_gate_and_up, tmp_path))
+@pytest.mark.parametrize(("save_tp", "load_tp"), [(2, 2), (1, 2), (2, 1)])
+def test_swiglu_block_across_gate_and_up(dist_workers_size_2, tmp_path, save_tp, load_tp):
+    """2D-block state whose blocks span gate and up rows keeps its plain layout at the same TP size,
+    and is refused at another."""
+    dist_workers_size_2.run(
+        partial(_test_swiglu_block_across_gate_and_up, tmp_path, save_tp, load_tp)
+    )
 
 
 def test_trtllm_nvfp4_scale_has_no_swiglu_rows():
