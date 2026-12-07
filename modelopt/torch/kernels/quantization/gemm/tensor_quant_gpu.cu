@@ -197,9 +197,9 @@ at::Tensor NF4_dequantize_cuda(torch::Tensor quantized_data, torch::Tensor scale
   cudaSetDevice(device.index());
   // each thread de-quantize a byte of quantized_data
   AT_DISPATCH_FLOATING_TYPES(scales.type().scalarType(), "NF4_dequantize", [&] {
-    NF4_dequantize_kernel<<<blocks, block_size / 2>>>(quantized_data.data_ptr<uint8_t>(),
-                                                      scales.data_ptr<scalar_t>(),
-                                                      output.data_ptr<at::BFloat16>(), block_size);
+    NF4_dequantize_kernel<<<blocks, block_size / 2, 0, c10::cuda::getCurrentCUDAStream()>>>(
+        quantized_data.data_ptr<uint8_t>(), scales.data_ptr<scalar_t>(),
+        output.data_ptr<at::BFloat16>(), block_size);
   });
 
   return output;
@@ -262,9 +262,9 @@ torch::Tensor NF4_quantize_cuda(torch::Tensor input, torch::Tensor scales, int b
   const int blocks = numel / block_size;
   cudaSetDevice(device.index());
   AT_DISPATCH_FLOATING_TYPES(input.scalar_type(), "NF4_quantize", [&] {
-    NF4_quantize_kernel<<<blocks, block_size / 2>>>(input.data_ptr<scalar_t>(),
-                                                    scales.data_ptr<scalar_t>(),
-                                                    output.data_ptr<uint8_t>(), block_size);
+    NF4_quantize_kernel<<<blocks, block_size / 2, 0, c10::cuda::getCurrentCUDAStream()>>>(
+        input.data_ptr<scalar_t>(), scales.data_ptr<scalar_t>(), output.data_ptr<uint8_t>(),
+        block_size);
   });
   return output;
 }
@@ -310,9 +310,9 @@ at::Tensor INT4_dequantize_cuda(torch::Tensor quantized_data, torch::Tensor scal
   // each thread de-quantize a byte of quantized_data
   cudaSetDevice(device.index());
   AT_DISPATCH_FLOATING_TYPES(scales.type().scalarType(), "INT4_dequantize", [&] {
-    INT4_dequantize_kernel<<<blocks, block_size / 2>>>(quantized_data.data_ptr<uint8_t>(),
-                                                       scales.data_ptr<scalar_t>(),
-                                                       output.data_ptr<scalar_t>(), block_size);
+    INT4_dequantize_kernel<<<blocks, block_size / 2, 0, c10::cuda::getCurrentCUDAStream()>>>(
+        quantized_data.data_ptr<uint8_t>(), scales.data_ptr<scalar_t>(),
+        output.data_ptr<scalar_t>(), block_size);
   });
 
   return output;
@@ -369,9 +369,9 @@ torch::Tensor INT4_quantize_cuda(torch::Tensor input, torch::Tensor scales, int 
   const int blocks = numel / block_size;
   cudaSetDevice(device.index());
   AT_DISPATCH_FLOATING_TYPES(input.scalar_type(), "INT4_quantize", [&] {
-    INT4_quantize_kernel<<<blocks, block_size / 2>>>(input.data_ptr<scalar_t>(),
-                                                     scales.data_ptr<scalar_t>(),
-                                                     output.data_ptr<uint8_t>(), block_size);
+    INT4_quantize_kernel<<<blocks, block_size / 2, 0, c10::cuda::getCurrentCUDAStream()>>>(
+        input.data_ptr<scalar_t>(), scales.data_ptr<scalar_t>(), output.data_ptr<uint8_t>(),
+        block_size);
   });
   return output;
 }
