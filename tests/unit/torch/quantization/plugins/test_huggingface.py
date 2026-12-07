@@ -353,6 +353,8 @@ def test_native_fp8_linear_rejects_packed_weight_updates(cfg, algorithm):
     with torch.no_grad():
         model[0].weight.copy_(torch.randn(256, 256).to(torch.float8_e4m3fn))
     weight = model[0].weight.float()
+    model.train()
+    model[0].eval()
     quant_cfg = [
         {"quantizer_name": "*", "enable": False},
         {"quantizer_name": "*weight_quantizer", "cfg": cfg},
@@ -366,6 +368,8 @@ def test_native_fp8_linear_rejects_packed_weight_updates(cfg, algorithm):
         )
     assert torch.equal(model[0].weight.float(), weight)
     assert not hasattr(model[0].weight_quantizer, "_amax")
+    # A caller that catches the refusal gets its modules' modes back.
+    assert model.training and not model[0].training
 
 
 def test_fp8_linear_calibrates_every_enabled_stage_of_a_sequential_weight_quantizer():
@@ -404,6 +408,8 @@ def test_layerwise_calibration_refuses_a_later_packed_fp8_linear_before_any_laye
         packed.weight.copy_(torch.randn(256, 256).to(torch.float8_e4m3fn))
     model.model.layers[1].mlp.down_proj = packed
     first = {n: p.detach().clone() for n, p in model.model.layers[0].named_parameters()}
+    model.train()
+    model.model.layers[0].eval()
     calls = []
 
     def forward_loop(m):
@@ -422,6 +428,8 @@ def test_layerwise_calibration_refuses_a_later_packed_fp8_linear_before_any_laye
         assert torch.equal(param, first[name]), name
     quantizers = [m for m in model.model.layers[0].modules() if isinstance(m, TensorQuantizer)]
     assert quantizers and not any(hasattr(q, "_amax") for q in quantizers)
+    assert model.training and model.model.layers[1].training
+    assert not model.model.layers[0].training
 
 
 @pytest.mark.skipif(

@@ -430,23 +430,24 @@ def calibrate(
         if module is model or not _holds_only_quantizers(module)
     }
     model.eval()
+    try:
+        with forward_with_reshard(model):
+            apply_mode(
+                model,
+                mode=get_modelike_from_algo_cfg(algorithm),
+                mode_kwargs={"forward_loop": forward_loop},
+            )
 
-    with forward_with_reshard(model):
-        apply_mode(
-            model,
-            mode=get_modelike_from_algo_cfg(algorithm),
-            mode_kwargs={"forward_loop": forward_loop},
-        )
+        for name, module in model.named_modules():
+            if isinstance(module, TensorQuantizer):
+                for attr_name in ["_amax", "_pre_quant_scale"]:
+                    module.validate_attr(attr_name=attr_name, warn_error=True, name=name)
 
-    for name, module in model.named_modules():
-        if isinstance(module, TensorQuantizer):
-            for attr_name in ["_amax", "_pre_quant_scale"]:
-                module.validate_attr(attr_name=attr_name, warn_error=True, name=name)
-
-    # TODO: Re-enable when the CUDA error: unspecified launch failure is fixed.
-    # clear_cuda_cache()
-
-    restore_training_modes(model, training_modes)
+        # TODO: Re-enable when the CUDA error: unspecified launch failure is fixed.
+        # clear_cuda_cache()
+    finally:
+        # Also when calibration refuses the model, so a caller that catches it keeps its modes.
+        restore_training_modes(model, training_modes)
 
     if forward_loop_ran:
         # A fused-experts module whose forward ran past both interception hooks collected
