@@ -36,7 +36,9 @@ def _parser(**kwargs) -> argparse.ArgumentParser:
         "--model",
         # The example scripts' older spellings.
         "--pyt_ckpt_path",
+        "--pyt-ckpt-path",
         "--hf_model_name_or_path",
+        "--hf-model-name-or-path",
     ],
 )
 def test_every_spelling_sets_model_name_or_path(flag):
@@ -63,6 +65,7 @@ def test_model_is_required_unless_said_otherwise():
         ("--student_model_name_or_path", "--teacher-model-name-or-path"),
         # The distillation scripts' older spellings.
         ("--student_hf_path", "--teacher_hf_path"),
+        ("--student-hf-path", "--teacher-hf-path"),
     ],
 )
 def test_roles_compose_into_one_parser(student_flag, teacher_flag):

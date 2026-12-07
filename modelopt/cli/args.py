@@ -51,12 +51,17 @@ def add_model_args(
     Added when                  Flag                              Also accepted
     ==========================  ================================  =================================
     ``role=None``               ``--model_name_or_path``          ``--model-name-or-path``,
-                                                                  ``--model``, ``--pyt_ckpt_path``,
-                                                                  ``--hf_model_name_or_path``
+                                                                  ``--model``,
+                                                                  ``--pyt_ckpt_path``,
+                                                                  ``--pyt-ckpt-path``,
+                                                                  ``--hf_model_name_or_path``,
+                                                                  ``--hf-model-name-or-path``
     ``role="student"``          ``--student_model_name_or_path``  ``--student-model-name-or-path``,
-                                                                  ``--student_hf_path``
+                                                                  ``--student_hf_path``,
+                                                                  ``--student-hf-path``
     ``role="teacher"``          ``--teacher_model_name_or_path``  ``--teacher-model-name-or-path``,
-                                                                  ``--teacher_hf_path``
+                                                                  ``--teacher_hf_path``,
+                                                                  ``--teacher-hf-path``
     any other ``role``          ``--<role>_model_name_or_path``   ``--<role>-model-name-or-path``
     ``trust_remote_code=True``  ``--trust_remote_code``           ``--trust-remote-code``
     ==========================  ================================  =================================
@@ -84,12 +89,11 @@ def add_model_args(
             args.model_name_or_path, args.teacher_model_name_or_path
     """
     dest = f"{role}_model_name_or_path" if role else "model_name_or_path"
+    spellings = [f"--{dest}", *([] if role else ["--model"]), *_OLD_MODEL_FLAGS.get(role, ())]
     subject = f"The {role} model" if role else "The model"
     parser.add_argument(
-        f"--{dest}",
-        f"--{dest.replace('_', '-')}",
-        *([] if role else ["--model"]),
-        *_OLD_MODEL_FLAGS.get(role, ()),
+        # Each spelling followed by its dashed form; dict.fromkeys drops the second --model.
+        *dict.fromkeys(form for flag in spellings for form in (flag, flag.replace("_", "-"))),
         dest=dest,
         required=required,
         help=help_text
