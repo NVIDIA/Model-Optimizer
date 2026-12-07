@@ -405,6 +405,49 @@ def test_kv_autoquant_scores_and_applies_one_format_per_layer(tmp_path, nvfp4_fa
     assert {layer["selected"] for layer in re_solved_state["layers"].values()} == {"nvfp4"}
 
 
+def test_kv_autoquant_score_data_loader_scores_a_mean_per_sequence(tmp_path, nvfp4_fake_quant_stub):
+    sequence, unscored = torch.randn(1, 3, 8), torch.randn(1, 3, 8)
+    # Batches of one shape compute each sequence's logits bit for bit alike.
+    twice = {"x": torch.cat([sequence, sequence])}
+    padded = {
+        "x": torch.cat([sequence, unscored]),
+        "score_mask": torch.tensor([[True] * 3, [False] * 3]),
+    }
+    candidates = [
+        (_kv_config((4, 3), 8.0, algorithm=None, constant_amax=1.0).model_dump(), "fp8"),
+        (_kv_config((2, 1), 4.5, algorithm=None, constant_amax=1.0).model_dump(), "nvfp4"),
+    ]
+
+    def forward_step(model, batch):
+        assert "score_mask" not in batch
+        return model(batch["x"])
+
+    def search(score_batches, checkpoint=None, kl_measure="conditional_top_k"):
+        torch.manual_seed(123)
+        _, state = mtq.auto_quantize(
+            _ToyKVModel(),
+            {"effective_bits": 6.25, "cost_model": "kv_cache"},
+            candidates,
+            [{"x": torch.randn(2, 3, 8)}],
+            forward_step,
+            num_calib_steps=1,
+            num_score_steps=len(score_batches),
+            checkpoint=checkpoint,
+            method={"method": "kl_div", "kl_measure": kl_measure},
+            score_data_loader=score_batches if kl_measure == "conditional_top_k" else None,
+        )
+        assert state["score_reduction"] == "mean_per_sequence"
+        return {name: layer["scores"] for name, layer in state["layers"].items()}
+
+    checkpoint = str(tmp_path / "kv_search.pth")
+    expected = search([twice], checkpoint)
+    for batches in ([twice, twice], [padded]):
+        for name, scores in search(batches).items():
+            assert scores == pytest.approx(expected[name], rel=1e-5, abs=1e-12)
+    with pytest.raises(ValueError, match="does not match"):
+        search([twice], checkpoint, kl_measure="full_vocab_sum")
+
+
 def test_kv_autoquant_replay_preserves_selected_calibration_algorithm():
     candidate = _kv_config((4, 3), 8.0, algorithm="max")
     state = {

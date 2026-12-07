@@ -41,6 +41,14 @@ from ._auto_quantize_cost import (
     get_auto_quantize_cost_model,
     normalize_auto_quantize_constraints,
 )
+from ._auto_quantize_kl import (
+    TopKReference,
+    kl_scoring_config,
+    kl_search_config,
+    scoring_setup,
+    split_score_mask,
+    validate_kl_options,
+)
 from .config import QuantizeConfig, QuantizerAttributeConfig
 from .conversion import set_quantizer_by_cfg
 from .nn import TensorQuantizer
@@ -677,6 +685,7 @@ class AutoQuantizeKVSearcher(BaseSearcher):
                 "num_calib_steps": 512,
                 "num_score_steps": 128,
                 "disabled_layers": None,
+                **kl_search_config(),
             }
         )
         return config
@@ -714,6 +723,7 @@ class AutoQuantizeKVSearcher(BaseSearcher):
             raise ValueError("data_loader must be provided for KV-cache AutoQuantize.")
         if config["forward_step"] is None:
             raise ValueError("forward_step must be provided for KV-cache AutoQuantize.")
+        validate_kl_options(config, "KV-cache AutoQuantize")
         return config
 
     def load_search_checkpoint(self) -> bool:
@@ -751,9 +761,9 @@ class AutoQuantizeKVSearcher(BaseSearcher):
                 "search, or use a new checkpoint path on every rank."
             )
 
-    def _batches(self, num_steps: int):
+    def _batches(self, num_steps: int, data_loader=None):
         """Keep sharded-model forward schedules identical, including iterator exhaustion."""
-        iterator = iter(self.config["data_loader"])
+        iterator = iter(self.config["data_loader"] if data_loader is None else data_loader)
         sentinel = object()
         world_size = size()
         availability = (
@@ -865,6 +875,9 @@ class AutoQuantizeKVSearcher(BaseSearcher):
             self.config["num_score_steps"],
             _preceding_quantizer_signature(self.model),
         )
+        # Only the new measure is recorded, so checkpoints scored before it still resume.
+        if self.config["kl_measure"] == "conditional_top_k":
+            signature["kl_measure"] = kl_scoring_config(self.config)
         self._validate_distributed_state(signature)
         if self.search_signature is not None and not _checkpoint_state_is_compatible(
             self.state_dict(), signature
@@ -914,22 +927,40 @@ class AutoQuantizeKVSearcher(BaseSearcher):
         score_sums: dict[str, dict[str, torch.Tensor | None]] = {
             hparam.name: dict.fromkeys(candidate_names) for hparam in self._hparams
         }
+        top_k, score_data_loader = scoring_setup(
+            self.config, "KV-cache AutoQuantize", multi_process=size() > 1, format_shard=None
+        )
         scored_tokens = 0
+        # What the KL sums are means over: tokens for the full-vocabulary KL, else sequences.
+        score_count = 0
         scored_steps = 0
         all_logits_finite: torch.Tensor | None = None
         iterator = tqdm(
-            self._batches(self.config["num_score_steps"]),
+            self._batches(self.config["num_score_steps"], score_data_loader),
             total=self.config["num_score_steps"],
             desc="Estimating KV-cache KL sensitivity",
             disable=not self.config["verbose"],
         )
         for data in iterator:
+            if top_k is not None:
+                data, score_mask = split_score_mask(data)
             logits_ref = _get_logits(
                 self.config["forward_step"], self.model, data, validate_finite=False
             )
             batch_logits_finite = torch.isfinite(logits_ref).all()
-            log_prob_ref = torch.log_softmax(logits_ref.float(), dim=-1)
-            scored_tokens += logits_ref.numel() // logits_ref.shape[-1]
+            if top_k is None:
+                log_prob_ref = torch.log_softmax(logits_ref.float(), dim=-1)
+                scored_tokens += logits_ref.numel() // logits_ref.shape[-1]
+                score_count = scored_tokens
+
+                def kl(logits_quant, log_prob_ref=log_prob_ref):
+                    return _forward_kl(logits_quant, log_prob_ref)
+
+            else:
+                reference = TopKReference(logits_ref, data, score_mask, top_k)
+                scored_tokens += reference.num_positions
+                score_count += reference.num_sequences
+                kl = reference.kl
 
             for hparam in self._hparams:
                 for candidate_index, candidate_name in enumerate(candidate_names):
@@ -944,7 +975,7 @@ class AutoQuantizeKVSearcher(BaseSearcher):
                             f"candidate logits shapes: {tuple(logits_ref.shape)} and "
                             f"{tuple(logits_quant.shape)}."
                         )
-                    score = _forward_kl(logits_quant, log_prob_ref)
+                    score = kl(logits_quant)
                     previous_score = score_sums[hparam.name][candidate_name]
                     score_sums[hparam.name][candidate_name] = (
                         score if previous_score is None else previous_score + score
@@ -959,14 +990,14 @@ class AutoQuantizeKVSearcher(BaseSearcher):
         if scored_steps == 0:
             raise ValueError("KV-cache AutoQuantize data_loader produced no scoring batches.")
         assert all_logits_finite is not None
-        if size() > 1:
+        if size() > 1:  # full_vocab_sum: conditional top-k scores in one process
             counts = torch.tensor(
                 [scored_tokens, int(all_logits_finite)],
                 dtype=torch.int64,
                 device=self._collective_device,
             )
             dist.all_reduce(counts, op=dist.ReduceOp.SUM)
-            scored_tokens = int(counts[0])
+            scored_tokens = score_count = int(counts[0])
             all_logits_finite = counts[1] == size()
         if scored_tokens == 0:
             raise ValueError("KV-cache AutoQuantize data_loader produced no scoring tokens.")
@@ -988,7 +1019,7 @@ class AutoQuantizeKVSearcher(BaseSearcher):
             if size() > 1:
                 sums = sums.to(device=self._collective_device, dtype=torch.float64)
                 dist.all_reduce(sums, op=dist.ReduceOp.SUM)
-            layer_scores = (sums / scored_tokens).tolist()
+            layer_scores = (sums / score_count).tolist()
             scores = {}
             for candidate_name, score in zip(candidate_names, layer_scores):
                 if not math.isfinite(score):
@@ -1004,6 +1035,7 @@ class AutoQuantizeKVSearcher(BaseSearcher):
             }
         self.num_score_steps = scored_steps
         self.num_scored_tokens = scored_tokens
+        self.score_reduction = "mean_per_scored_token" if top_k is None else "mean_per_sequence"
         self.save_search_checkpoint(verbose=self.config["verbose"])
 
     def _solve(self) -> None:

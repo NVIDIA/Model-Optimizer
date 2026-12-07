@@ -183,7 +183,8 @@ def test_format_shards_saved_on_gpus_merge_on_a_host_without_them(tmp_path, monk
             forward_step=lambda m, x: m(x),
             num_calib_steps=1,
             num_score_steps=1,
-            method="kl_div",
+            # Format shards score the full-vocabulary KL, so the unsharded search must too.
+            method={"method": "kl_div", "kl_measure": "full_vocab_sum"},
             checkpoint=str(checkpoint),
             format_shard=format_shard,
         )

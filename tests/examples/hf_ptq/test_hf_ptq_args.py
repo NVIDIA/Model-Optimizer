@@ -278,14 +278,19 @@ def test_hf_ptq_finalizes_searched_and_merged_scores(monkeypatch, tmp_path):
     state["method"] = "kl_div"
     del state["scoring_config"]
     safe_save(state, tmp_path / "kl_div.pth")
-    lowest = ModelOptAutoQuantizeRecipe(
-        auto_quantize=kl_div.auto_quantize.model_copy(
-            update={"method_options": {"context_quant_level": "lowest"}}
+    # It was scored over the full vocabulary, so the default conditional top-k KL refuses it too.
+    with pytest.raises(ValueError, match="scoring options"):
+        run("kl_div.pth", kl_div)
+    full_vocab_sum = {"kl_measure": "full_vocab_sum"}
+    legacy, lowest = (
+        ModelOptAutoQuantizeRecipe(
+            auto_quantize=kl_div.auto_quantize.model_copy(update={"method_options": options})
         )
+        for options in (full_vocab_sum, {**full_vocab_sum, "context_quant_level": "lowest"})
     )
     with pytest.raises(ValueError, match="scoring options"):
         run("kl_div.pth", lowest)
-    assert run("kl_div.pth", kl_div)[0]
+    assert run("kl_div.pth", legacy)[0]
     # And Aumann-Shapley scores taken along other paths: 4 path nodes, where the recipe has 2.
     signature = {"version": 1, "path_variant": "module_output_replay_v1", "damage_link": "coverage"}
     state.update(method="aumann_shapley", scoring_signature={**signature, "num_path_nodes": 4})

@@ -63,7 +63,8 @@ def _search(batches, steps, checkpoint=None, forward_step=_logits, bits=8.0):
         forward_step=forward_step,
         num_calib_steps=steps,
         num_score_steps=steps,
-        method="kl_div",
+        # Several processes score the full-vocabulary KL, so the single-process search must too.
+        method={"method": "kl_div", "kl_measure": "full_vocab_sum"},
         checkpoint=str(checkpoint) if checkpoint is not None else None,
         verbose=False,
     )[1]

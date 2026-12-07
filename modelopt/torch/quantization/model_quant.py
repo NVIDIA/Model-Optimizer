@@ -919,9 +919,11 @@ def _auto_quantize_kv_cache(
     num_score_steps: int,
     verbose: bool,
     method: str | None,
+    method_config: dict[str, Any],
     checkpoint: str | None,
     module_search_spaces: list[dict[str, Any]] | None,
     fixed_quantization_config: dict[str, Any] | str | None,
+    score_data_loader: Iterable | None,
 ):
     """Run the KV-cache-specific AutoQuantize validation and search lifecycle."""
     if dist.size() > 1 and dist.is_dtensor_sharded(model) and not dist.is_fsdp2_model(model):
@@ -929,6 +931,11 @@ def _auto_quantize_kv_cache(
     _validate_parallel_state(model)
     if method not in (None, "kl_div"):
         raise ValueError("cost_model='kv_cache' requires method='kl_div'.")
+    if invalid := set(method_config) - {"kl_measure", "top_k"}:
+        raise ValueError(
+            f"Invalid options {sorted(invalid)} for cost_model='kv_cache'. "
+            "Supported options: ['kl_measure', 'top_k']."
+        )
     if fixed_quantization_config is not None or module_search_spaces:
         raise ValueError(
             "KV-cache AutoQuantize does not support fixed_quantization_config or "
@@ -1002,6 +1009,8 @@ def _auto_quantize_kv_cache(
             "disabled_layers": disabled_layers,
             "verbose": verbose,
             "checkpoint": checkpoint,
+            "score_data_loader": score_data_loader,
+            **method_config,
         },
     )
     return model, searcher.state_dict()
@@ -1080,6 +1089,7 @@ def auto_quantize(
     module_search_spaces: list[dict[str, Any]] | None = None,
     fixed_quantization_config: dict[str, Any] | str | None = None,
     format_shard: tuple[int, int] | None = None,
+    score_data_loader: Iterable | None = None,
 ):
     r"""Perform optimal per-layer quantization by searching for the best quantization formats per-layer.
 
@@ -1249,8 +1259,16 @@ def auto_quantize(
             (default; uses gradient-based loss estimation, linear programming search, and requires
             ``loss_func`` or ``forward_backward_step``), ``"kl_div"`` (uses KL divergence between
             unquantized and quantized outputs, relies on threshold-based binary search, and only
-            requires ``forward_step`` returning logits. Its ``"context_quant_level"`` option sets
-            the format the other searched groups take while one group's candidates are scored:
+            requires ``forward_step`` returning logits. Its ``"kl_measure"`` option picks the KL:
+            ``"conditional_top_k"`` (default) renormalizes both distributions over the
+            unquantized model's ``"top_k"`` (default 2048) most likely tokens at each scored
+            position and averages within each sequence, then across sequences, as
+            ``examples/hf_ptq/kld_eval.py`` evaluates a quantized model; ``"full_vocab_sum"``
+            sums the full-vocabulary KL over every position. A search over several processes or
+            a ``format_shard`` falls back to ``"full_vocab_sum"`` with a warning. These two
+            options also apply to ``"aumann_shapley"`` and the ``"kv_cache"`` cost model. Its
+            ``"context_quant_level"`` option sets the format the other searched groups take
+            while one group's candidates are scored:
             ``None`` (default) leaves them unquantized, ``"lowest"`` puts each at its lowest-bit
             format, and an int ``k`` at its ``k``-th quantized format from the lowest, counting
             from 0 (so ``0`` is ``"lowest"``), not counting BF16 and capped at the highest. With
@@ -1313,6 +1331,12 @@ def auto_quantize(
             with :func:`merge_auto_quantize_checkpoints` and pass the result as ``checkpoint``
             to solve. Scores are per (group, format), so the merged search is the unsharded
             one. Gradient and KL-divergence methods only.
+        score_data_loader: Optional batches to score KL-based methods (``"kl_div"``,
+            ``"aumann_shapley"`` and the ``"kv_cache"`` cost model) on, instead of the leading
+            ``data_loader`` batches; ``num_score_steps`` still caps their number. Each batch may
+            hold a boolean ``"score_mask"`` tensor of the logits' (batch, sequence) positions to
+            score, which is removed before ``forward_step`` sees the batch; without one, every
+            non-padding position is scored. Needs ``kl_measure="conditional_top_k"``.
 
     Returns: A tuple (model, state_dict) where ``model`` is the searched and quantized model and
         ``state_dict`` contains the history and detailed stats of the search procedure.
@@ -1406,8 +1430,6 @@ def auto_quantize(
     if is_kv_search:
         assert constraints is not None
         assert quantization_formats is not None
-        if method_config:
-            raise ValueError("cost_model='kv_cache' does not accept method-specific options.")
         if plan is not None and plan.is_expert_parallel:  # before anything converts the model
             raise NotImplementedError(
                 "KV-cache AutoQuantize does not support a model whose experts are sharded over "
@@ -1428,9 +1450,11 @@ def auto_quantize(
             num_score_steps=num_score_steps,
             verbose=verbose,
             method=method_name,
+            method_config=method_config,
             checkpoint=checkpoint,
             module_search_spaces=module_search_spaces,
             fixed_quantization_config=fixed_quantization_config,
+            score_data_loader=score_data_loader,
         )
 
     method_name = method_name or "gradient"
@@ -1492,6 +1516,12 @@ def auto_quantize(
         "checkpoint": checkpoint,
         "format_shard": format_shard,
     }
+    if score_data_loader is not None:
+        if "score_data_loader" not in searcher.default_search_config:
+            raise ValueError(
+                f"score_data_loader is for the KL-based methods, not method={method_name!r}."
+            )
+        search_config["score_data_loader"] = score_data_loader
     if method_config:
         # Only the selected method's declared options are accepted; core inputs (loaders,
         # steps, checkpoint, ...) cannot be overridden here.

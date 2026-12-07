@@ -16,7 +16,8 @@
 """Aumann-Shapley sensitivity scoring for AutoQuantize.
 
 The ``"aumann_shapley"`` method scores each (runtime group, candidate format) pair by how much
-damage it causes, measured in nats of KL divergence against the model's own outputs. Because
+damage it causes, measured in nats of KL divergence against the model's own outputs: by default
+the conditional top-k KL that ``kl_div`` also scores with, a mean per sequence. Because
 the model supplies its own reference, scoring needs no labels. The reference keeps any fixed or
 forced-single-format groups quantized, so scores are incremental KL relative to the baseline
 recorded in ``damage_model["damage_reference"]`` (``{"type": "unquantized"}`` when nothing is
@@ -63,6 +64,8 @@ Method-specific options in the ``method`` dictionary:
   https://arxiv.org/abs/2607.12266; ``"additive"`` sums the raw scores.
 - ``max_predicted_damage`` (default None): minimize weight cost subject to predicted damage <=
   this bound (mutually exclusive with an ``effective_bits`` constraint).
+- ``kl_measure`` (default ``"conditional_top_k"``) and ``top_k`` (default 2048): the KL measure,
+  as for ``kl_div``. ``"full_vocab_sum"`` scores the full-vocabulary KL as a mean per token.
 """
 
 import gc
@@ -79,9 +82,18 @@ from modelopt.torch.utils import print_rank_0, report_memory, warn_rank_0
 from modelopt.torch.utils.distributed import (
     DistributedProcessGroup,
     fail_together,
+    is_distributed_run,
     recorded_distribution_plan,
 )
 
+from ._auto_quantize_kl import (
+    TopKReference,
+    kl_scoring_config,
+    kl_search_config,
+    scoring_setup,
+    split_score_mask,
+    validate_kl_options,
+)
 from .algorithms import (
     AUTO_QUANTIZE_SEARCHERS,
     QuantRecipe,
@@ -150,6 +162,7 @@ class _AumannShapleyScoringSession(_AutoQuantizeCandidateReplayScoringSession):
         forward_step,
         lm_head,
         is_param_grad_enabled,
+        top_k=None,
         verbose=False,
     ):
         super().__init__(model, score_modules, is_param_grad_enabled, verbose=verbose)
@@ -158,9 +171,13 @@ class _AumannShapleyScoringSession(_AutoQuantizeCandidateReplayScoringSession):
         self.num_path_nodes = num_path_nodes
         self.forward_step = forward_step
         self.lm_head = lm_head
+        # None scores the full-vocabulary KL as a mean per token, else the conditional top-k KL
+        # as a mean per sequence.
+        self.top_k = top_k
         self.current_recipe: QuantRecipe | None = None
         self.path_position = 0.0
         self.corner_kl_sum: torch.Tensor | None = None
+        # What the KL sums are means over: tokens for the full-vocabulary KL, else sequences.
         self.score_tokens = 0
 
     def _set_all_hparams(self, recipe_of) -> None:
@@ -208,15 +225,27 @@ class _AumannShapleyScoringSession(_AutoQuantizeCandidateReplayScoringSession):
         self.current_recipe = None
         self._set_all_hparams(lambda _hparam: self.no_quant)
         with torch.no_grad():
-            ref_logits = self.forward_step(model, data)
-            ref_logprob = _get_log_prob(ref_logits, lm_head=self.lm_head).detach()
-            self.score_tokens += int(ref_logprob.numel() // ref_logprob.shape[-1])
-            del ref_logits
+            if self.top_k is None:
+                ref_logprob = _get_log_prob(
+                    self.forward_step(model, data), lm_head=self.lm_head
+                ).detach()
+                self.score_tokens += int(ref_logprob.numel() // ref_logprob.shape[-1])
+
+                def kl(logits):
+                    return _get_kl_div_loss(ref_logprob, logits, self.lm_head)
+
+            else:
+                data, score_mask = split_score_mask(data)
+                reference = TopKReference(
+                    self.forward_step(model, data), data, score_mask, self.top_k
+                )
+                self.score_tokens += reference.num_sequences
+                kl = reference.kl
 
             self._set_all_hparams(lambda hparam: hparam.choices[0])
             try:
                 corner_logits = self.forward_step(model, data)
-                corner_loss = _get_kl_div_loss(ref_logprob, corner_logits, self.lm_head).detach()
+                corner_loss = kl(corner_logits).detach()
                 self.corner_kl_sum = (
                     corner_loss if self.corner_kl_sum is None else self.corner_kl_sum + corner_loss
                 )
@@ -231,7 +260,7 @@ class _AumannShapleyScoringSession(_AutoQuantizeCandidateReplayScoringSession):
                     self.path_position = (node + 0.5) / self.num_path_nodes
                     try:
                         logits = self.forward_step(model, data)
-                        loss = _get_kl_div_loss(ref_logprob, logits, self.lm_head)
+                        loss = kl(logits)
                         loss.backward()
                         del logits, loss
                     finally:
@@ -346,7 +375,10 @@ class AutoQuantizeAumannShapleySearcher(_AutoQuantizeBackwardScoringSearcher):
     """AutoQuantize searcher scoring with Aumann-Shapley damage attributions (see module doc)."""
 
     method_name = "aumann_shapley"
-    method_config_keys = frozenset({"num_path_nodes", "damage_link", "max_predicted_damage"})
+    method_config_keys = frozenset(
+        {"num_path_nodes", "damage_link", "max_predicted_damage", "kl_measure", "top_k"}
+    )
+    scoring_config_keys = frozenset({"kl_measure", "top_k"})
 
     @property
     def default_search_config(self) -> SearchConfig:
@@ -358,9 +390,14 @@ class AutoQuantizeAumannShapleySearcher(_AutoQuantizeBackwardScoringSearcher):
                 "num_path_nodes": 2,
                 "damage_link": "coverage",
                 "max_predicted_damage": None,
+                **kl_search_config(),
             }
         )
         return config
+
+    def scoring_config_from(self, options: dict | None) -> dict:
+        """The KL measure, which checkpoints written before it was an option do not record."""
+        return kl_scoring_config(options or {})
 
     @property
     def default_state_dict(self) -> SearchStateDict:
@@ -368,6 +405,7 @@ class AutoQuantizeAumannShapleySearcher(_AutoQuantizeBackwardScoringSearcher):
         state = super().default_state_dict
         state["damage_model"] = None
         state["scoring_signature"] = None
+        state["scored_kl_measure"] = None
         return state
 
     def _damage_reference(self, no_quant) -> dict:
@@ -446,6 +484,7 @@ class AutoQuantizeAumannShapleySearcher(_AutoQuantizeBackwardScoringSearcher):
             raise ValueError(
                 f"max_predicted_damage must be a finite positive number, got {bound!r}"
             )
+        validate_kl_options(config, "aumann_shapley")
         return config
 
     def validate_search_input(
@@ -498,6 +537,10 @@ class AutoQuantizeAumannShapleySearcher(_AutoQuantizeBackwardScoringSearcher):
         model = self.model
         no_quant = QuantRecipe(quant_cfg=None)
         self._raise_if_vocab_sharded()
+        top_k, score_data_loader = scoring_setup(
+            self.config, "aumann_shapley", multi_process=is_distributed_run(), format_shard=None
+        )
+        self.scored_kl_measure = "full_vocab_sum" if top_k is None else "conditional_top_k"
         hparams = self._configurable_hparams()
         recipes = sorted({r for h in hparams for r in h.choices if r != no_quant})
         scoring_session = _AumannShapleyScoringSession(
@@ -509,6 +552,7 @@ class AutoQuantizeAumannShapleySearcher(_AutoQuantizeBackwardScoringSearcher):
             self.config["forward_step"],
             _get_lm_head(model),
             is_param_grad_enabled,
+            top_k=top_k,
             verbose=self.config.get("verbose", False),
         )
         with scoring_session:
@@ -521,6 +565,7 @@ class AutoQuantizeAumannShapleySearcher(_AutoQuantizeBackwardScoringSearcher):
                 num_iters=self.config["num_score_steps"],
                 desc="Estimating aumann_shapley scores",
                 check_step=scoring_session.raise_nonfinite,
+                data_loader=score_data_loader,
             )
 
         self._corner_kl_sum = scoring_session.corner_kl_sum
