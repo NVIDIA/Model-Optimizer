@@ -209,6 +209,48 @@ def test_onnx_export_explicit_python_scalars(model, args, input_names):
         generate_onnx_input(metadata, tuple(changed_args))
 
 
+class _NestedPythonScalarArgs(nn.Module):
+    def forward(self, x, options):
+        return x * options["a"]["scale"] + options["b"]["scale"]
+
+
+def test_ignore_nesting_checks_constants_by_full_name():
+    # Both leaves end in "scale"; dropping the nesting must not compare one against the other.
+    args = (torch.ones(1), {"options": {"a": {"scale": 2}, "b": {"scale": 3}}})
+    _, metadata = get_onnx_bytes_and_metadata(
+        _NestedPythonScalarArgs().eval(), args, dynamo_export=True, onnx_opset=23
+    )
+    assert list(generate_onnx_input(metadata, args, ignore_nesting=True)) == ["x"]
+
+
+class _ScaleArg(nn.Module):
+    def forward(self, x, scale: float = 1.0):
+        return x * scale
+
+
+def test_load_only_keeps_graph_scalar_inputs_variable(tmp_path):
+    # A loaded graph may take the scalar as an input; the loader's sample is not a capture.
+    values = [onnx.helper.make_tensor_value_info(n, onnx.TensorProto.FLOAT, [1]) for n in "xs"]
+    model = onnx.helper.make_model(
+        onnx.helper.make_graph(
+            [onnx.helper.make_node("Mul", ["x", "s"], ["out"])],
+            "load_only",
+            values,
+            [onnx.helper.make_tensor_value_info("out", onnx.TensorProto.FLOAT, [1])],
+        ),
+        opset_imports=[onnx.helper.make_opsetid("", 20)],
+    )
+    model.graph.input[1].name = model.graph.node[0].input[1] = "scale"
+    model_path = tmp_path / "scale.onnx"
+    onnx.save(model, model_path)
+
+    _, metadata = get_onnx_bytes_and_metadata(
+        _ScaleArg(), (torch.ones(1), 2.0), onnx_load_path=str(model_path), dynamo_export=True
+    )
+    inputs = generate_onnx_input(metadata, (torch.ones(1), 3.0))
+    assert inputs["scale"].item() == 3.0
+
+
 def test_legacy_export_default_opset_remains_20():
     payload, _ = get_onnx_bytes_and_metadata(nn.Identity(), (torch.ones(1),))
     exported = onnx.load_model_from_string(

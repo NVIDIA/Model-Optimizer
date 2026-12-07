@@ -275,17 +275,14 @@ def generate_onnx_input(
 
     # capture flattened args without default args that do not appear in onnx graph
     values, tree_spec = flatten_tree(named_args)
-    if not ignore_nesting:
-        flat_kv = dict(zip(tree_spec.names, values))
-    else:
-        flat_kv = {k.split(".")[-1]: v for k, v in zip(tree_spec.names, values)}
+    full_kv = dict(zip(tree_spec.names, values))
 
     # Dynamo bakes Python scalars into the graph, so a different value would be silently ignored.
+    # Check full names: dropping the nesting can make distinct arguments collide.
     for name, captured in model_metadata.get("input_constants", {}).items():
-        key = name.split(".")[-1] if ignore_nesting else name
-        if key not in flat_kv:
+        if name not in full_kv:
             continue
-        value = flat_kv[key]
+        value = full_kv[name]
         if isinstance(value, torch.Tensor):
             value = value.item() if value.numel() == 1 else value.tolist()
         if value != captured:
@@ -293,6 +290,11 @@ def generate_onnx_input(
                 f"Input {name!r} was exported as the constant {captured!r} and cannot be "
                 f"{value!r} at inference; re-export the model with the new value."
             )
+
+    if not ignore_nesting:
+        flat_kv = full_kv
+    else:
+        flat_kv = {k.split(".")[-1]: v for k, v in full_kv.items()}
 
     # We wanna consider four types of flattened args:
     # 1. Args that appear in the onnx graph
@@ -650,6 +652,7 @@ def get_onnx_bytes_and_metadata(
     # during inference.
     input_none_names = [k for k, v in zip(tree_spec_input.names, flat_input) if v is None]
     # Record the scalars Dynamo bakes into the graph so inference can reject different values.
+    # A loaded graph's own export is unknown, so the load path below does not record them.
     input_constants = {
         k: v
         for k, v in zip(tree_spec_input.names, flat_input)
@@ -703,7 +706,6 @@ def get_onnx_bytes_and_metadata(
             input_none_names,
             onnx_model_graph,
             model,
-            input_constants,
         )
         return onnx_model.to_bytes(), model_metadata
 
