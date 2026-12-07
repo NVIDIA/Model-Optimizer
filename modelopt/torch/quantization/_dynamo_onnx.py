@@ -137,8 +137,9 @@ def _classify_quantizer(quantizer, name: str) -> str | None:
             f"num_bits={num_bits!r} and block_sizes={block_sizes!r}."
         )
 
-    if quant_format == "int4" and quantizer._unsigned:
-        raise NotImplementedError("Dynamo ONNX export supports signed INT4 only.")
+    # The INT4 packer clips to [-8, 7], so a narrow [-7, 7] range would change clipped weights.
+    if quant_format == "int4" and (quantizer._unsigned or quantizer._narrow_range):
+        raise NotImplementedError("Dynamo ONNX export supports signed full-range INT4 only.")
     if quant_format == "int8" and not quantizer._unsigned and quantizer._narrow_range:
         raise NotImplementedError("ONNX does not support signed narrow-range INT8.")
     if quant_format != "mxfp8":
@@ -204,6 +205,7 @@ def _validate_dynamo_quantization(model: nn.Module):
     quantized_weights = {}
     slot_quantizers = set()
     block_formats = {"int4", "nvfp4", "mxfp8"}
+    qdq_formats = {"fp8", "int8", "nvfp4", "mxfp8"}
     for module_name, module in model.named_modules():
         input_quantizer = getattr(module, "input_quantizer", None)
         weight_quantizer = getattr(module, "weight_quantizer", None)
@@ -214,17 +216,15 @@ def _validate_dynamo_quantization(model: nn.Module):
         if input_format is None and weight_format is None:
             continue
         is_conv = isinstance(module, (nn.Conv1d, nn.Conv2d, nn.Conv3d))
-        if input_format is None and (
+        # Activation-only modules, such as quantized pooling, have no weight quantizer to match.
+        if input_format in qdq_formats and (
+            weight_quantizer is None or weight_format == input_format
+        ):
+            module_format = input_format
+        elif input_format is None and (
             weight_format == "int4" or (is_conv and weight_format == "fp8")
         ):
             module_format = weight_format
-        elif input_format == weight_format and input_format in {
-            "fp8",
-            "int8",
-            "nvfp4",
-            "mxfp8",
-        }:
-            module_format = input_format
         else:
             raise NotImplementedError(
                 f"Dynamo ONNX export does not support the quantizer combination on '{module_name}': "

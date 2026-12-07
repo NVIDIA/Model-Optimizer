@@ -19,6 +19,7 @@ import copy
 
 import pytest
 import torch
+from _test_utils.torch.deploy.lib_test_models import LeNet5
 from _test_utils.torch.quantization.models import SimpleLinear
 from torch import nn
 
@@ -437,6 +438,21 @@ def test_helper_int8_scale_underflow_matches_eager_or_rejects(
         session.run(None, {graph_input.name: inputs[0].numpy().astype(input_dtype)})[0]
     )
     torch.testing.assert_close(actual, model(*inputs).to(actual.dtype))
+
+
+@pytest.mark.parametrize("config", [mtq.INT8_DEFAULT_CFG, mtq.FP8_DEFAULT_CFG], ids=["int8", "fp8"])
+def test_helper_exports_activation_only_pooling(tmp_path, config):
+    # Quantized pooling has an input quantizer but no weight quantizer.
+    inputs = (LeNet5.gen_input(2),)
+    model = _quantize(LeNet5().eval(), inputs, config)
+
+    exported = _helper_export(model, inputs, 23, tmp_path)
+    if config is mtq.FP8_DEFAULT_CFG:
+        return  # ONNX Runtime CPU cannot run TensorRT FP8 Q/DQ.
+    ort = pytest.importorskip("onnxruntime", minversion="1.24")
+    session = ort.InferenceSession(exported.SerializeToString(), providers=["CPUExecutionProvider"])
+    (actual,) = session.run(None, {exported.graph.input[0].name: inputs[0].numpy()})
+    torch.testing.assert_close(torch.from_numpy(actual), model(*inputs))
 
 
 @pytest.mark.parametrize(
@@ -956,7 +972,7 @@ def test_helper_rejects_shared_quantized_weights_before_capture(fail_dynamo_capt
         get_onnx_bytes_and_metadata(model, inputs, dynamo_export=True)
 
 
-@pytest.mark.parametrize("case", ["unsigned_int4", "narrow_int8", "w4a8"])
+@pytest.mark.parametrize("case", ["unsigned_int4", "narrow_int4", "narrow_int8", "w4a8"])
 def test_helper_rejects_unsupported_quantizer_configs_before_capture(case, fail_dynamo_capture):
     inputs = (torch.randn(2, 128),)
     config = mtq.INT8_DEFAULT_CFG if case == "narrow_int8" else mtq.INT4_AWQ_CFG
@@ -964,7 +980,10 @@ def test_helper_rejects_unsupported_quantizer_configs_before_capture(case, fail_
 
     if case == "unsigned_int4":
         model.weight_quantizer.unsigned = True
-        message = "signed INT4 only"
+        message = "signed full-range INT4 only"
+    elif case == "narrow_int4":
+        model.weight_quantizer.narrow_range = True
+        message = "signed full-range INT4 only"
     elif case == "narrow_int8":
         model.weight_quantizer.narrow_range = True
         message = "signed narrow-range INT8"
