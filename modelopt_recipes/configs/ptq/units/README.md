@@ -21,11 +21,10 @@ recipes (under `general/` or `models/`) or presets (under `presets/`).
 | `kv_fp8.yaml` | FP8 E4M3 KV cache quantizer entry; supported on Hopper+ GPUs |
 | `kv_fp8_affine.yaml` | FP8 E4M3 affine KV cache quantizer entries; supported on Hopper+ GPUs |
 | `kv_fp8_cast.yaml` | FP8 E4M3 KV cache with constant amax (skips KV calibration); supported on Hopper+ GPUs |
-| `kv_nvfp4.yaml` | NVFP4 KV cache quantizer entry; supported on Blackwell+ GPUs |
+| `kv_nvfp4.yaml` | NVFP4 KV cache quantizer entry, simulating the FP8 read of vLLM and TRT-LLM (`nvfp4_fp8_upcast`); supported on Blackwell+ GPUs |
 | `kv_nvfp4_affine.yaml` | NVFP4 affine KV cache quantizer entries; supported on Blackwell+ GPUs |
-| `kv_nvfp4_cast.yaml` | NVFP4 KV cache with constant amax (skips KV calibration); supported on Blackwell+ GPUs |
-| `kv_nvfp4_fp8_upcast.yaml` | NVFP4 KV cache and FP8 query simulated as vLLM's SM100 (TRT-LLM-gen) NVFP4 KV-cache attention computes them, upcasting the cache to FP8 |
-| `kv_nvfp4_rotate.yaml` | NVFP4 rotated KV cache quantizer entries; supported on Blackwell+ GPUs |
+| `kv_nvfp4_cast.yaml` | NVFP4 KV cache (`nvfp4_fp8_upcast`) with constant amax (skips KV calibration); supported on Blackwell+ GPUs |
+| `kv_nvfp4_rotate.yaml` | NVFP4 rotated KV cache quantizer entries (`nvfp4_fp8_upcast`); supported on Blackwell+ GPUs |
 | `kv_nvfp4_mla.yaml` | Fake quantization of the vLLM MLA KV cache: NVFP4 latent (`*kv_c_bmm_quantizer`, global scale fixed to 1) and FP8 RoPE key (`*k_pe_bmm_quantizer`, scale 1); compute capability 8.9+ GPUs |
 | `mamba_moe_disabled_quantizers.yaml` | Shared Mamba-MoE quantizer exclusions |
 | `w8a8_fp8_fp8.yaml` | FP8 weight + activation quantizer entries (W8A8); supported on Hopper+ GPUs |

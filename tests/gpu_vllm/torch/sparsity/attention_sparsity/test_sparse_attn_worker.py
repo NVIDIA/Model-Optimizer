@@ -1117,22 +1117,28 @@ def test_forward_resolves_calibrated_skip_softmax_threshold(monkeypatch):
     assert "target_sparse_ratio" not in captured
 
 
-@pytest.mark.parametrize(
-    "quantizer",
-    [
-        SimpleNamespace(is_enabled=True, is_nvfp4_dynamic=True, block_sizes={-1: 32}),
-        # The kernel's NVFP4 QDQ does not simulate the FP8 read.
-        SimpleNamespace(
-            is_enabled=True, is_nvfp4_dynamic=True, block_sizes={-1: 16}, is_nvfp4_fp8_upcast=True
-        ),
-    ],
-)
-def test_unsupported_nvfp4_bmm_quantizer_raises(quantizer):
+def test_unsupported_nvfp4_bmm_quantizer_raises():
     """P/V mappings reject NVFP4 quantizers the kernel does not reproduce."""
+    quantizer = SimpleNamespace(is_enabled=True, is_nvfp4_dynamic=True, block_sizes={-1: 32})
     layer = SimpleNamespace(p_bmm_quantizer=quantizer, v_bmm_quantizer=quantizer)
     with pytest.raises(NotImplementedError, match="p_bmm_quantizer"):
         vllm_plugin._p_qdq_from_layer(layer)
     with pytest.raises(NotImplementedError, match="v_bmm_quantizer"):
+        vllm_plugin._v_qdq_from_layer(layer)
+
+
+def test_fp8_upcast_v_stays_module_level():
+    """An fp8_upcast KV cache blocks each token along head_dim, as the module-level V quantizer
+    does; the kernel's key-axis NVFP4 QDQ cannot simulate it, so it is never asked to."""
+    quantizer = SimpleNamespace(
+        is_enabled=True, is_nvfp4_dynamic=True, block_sizes={-1: 16}, is_nvfp4_fp8_upcast=True
+    )
+    layer = SimpleNamespace(p_bmm_quantizer=quantizer, v_bmm_quantizer=quantizer)
+    with pytest.raises(NotImplementedError, match="p_bmm_quantizer with fp8_upcast"):
+        vllm_plugin._p_qdq_from_layer(layer)
+    assert vllm_plugin._v_qdq_from_layer(layer) == (None, None)
+    layer._value_quant_in_kernel = True  # the module would skip V and leave it to the kernel
+    with pytest.raises(NotImplementedError, match="v_bmm_quantizer with fp8_upcast"):
         vllm_plugin._v_qdq_from_layer(layer)
 
 

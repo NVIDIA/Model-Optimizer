@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Dynamic NVFP4 for KV caches that engines read as FP8 (vLLM SM100 TRT-LLM-gen): global scale
+# Dynamic NVFP4 for KV caches that engines read as FP8 (vLLM, TRT-LLM): global scale
 # amax / 448 instead of amax / (6 * 448), then E4M3 rounding. KV-cache quantizers only; NVFP4
 # weight/activation export rejects it.
 

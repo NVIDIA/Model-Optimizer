@@ -653,23 +653,46 @@ class StackedNVFP4FakeQuantFunction(Function):
         return _fake_quant_backward_function(ctx, grad_outputs, num_args=3)
 
 
+def _nvfp4_fp8_upcast_eager(inputs, amax, block_size):
+    """PyTorch ``fp8_upcast`` fake quant, for CPU and GPUs without the Triton kernel.
+
+    Follows the Triton kernel with exact arithmetic where the kernel, like the engines' NVFP4
+    KV-cache writers, uses approximate reciprocals and two roundings for the block scale; rarely, an
+    E2M1 tie or a block's E4M3 scale rounds differently.
+    """
+    shape, dtype = inputs.shape, inputs.dtype
+    pad = -shape[-1] % block_size
+    x = torch.nn.functional.pad(inputs.float(), (0, pad)).unflatten(-1, (-1, block_size))
+    k_scale = amax.to(device=x.device, dtype=torch.float32) / 448.0
+    # Like the kernel, a zero, inf or NaN amax uses a unit scale.
+    k_scale = torch.where((k_scale > 0) & (k_scale < float("inf")), k_scale, 1.0)
+    block_scale = x.abs().amax(-1, keepdim=True) / (6.0 * k_scale)
+    block_scale = block_scale.clamp(max=448.0).to(torch.float8_e4m3fn).float()
+    out_scale = torch.where(block_scale != 0, torch.reciprocal(block_scale * k_scale), 0.0)
+    scaled = x.abs() * out_scale
+    bounds = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], device=x.device)
+    codes = torch.searchsorted(bounds, scaled)
+    codes += torch.isin(scaled, bounds[1::2])  # ties at 0.75, 1.75 and 3.5 round to the even code
+    e2m1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device=x.device)[codes]
+    # The FP8 read: each E2M1 x block-scale product rounded once to E4M3, saturating.
+    out = (e2m1.copysign(x) * block_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    return (out.float() * k_scale).flatten(-2)[..., : shape[-1]].to(dtype)
+
+
 class NVFP4FP8UpcastFakeQuantFunction(Function):
     """Dynamic NVFP4 fake quantization read back as FP8, as engines that upcast NVFP4 to FP8 do."""
 
     @staticmethod
     def forward(ctx, inputs, amax, block_size=16, pass_through_bwd=True):
         """Forward method; the global scale is the FP8 tensor scale ``amax / 448``."""
-        # TODO: Support fp8_upcast beyond the Triton kernel (a PyTorch fallback for CPU and
-        # pre-8.9 GPUs, the fused vLLM sparse-attention kernel, ONNX export) so it can become the
-        # NVFP4 KV-cache default once the engines' FP8 read is confirmed beyond vLLM SM100.
-        if not _nvfp4_triton_kernel_enabled():
-            raise RuntimeError("NVFP4 fp8_upcast needs the Triton NVFP4 kernel (compute 8.9+).")
         if amax.numel() != 1:  # one global scale per tensor, as in dynamic_block_quant
             amax = amax.amax()
         _save_for_backward_if_needed(ctx, pass_through_bwd, inputs, amax)
-        return triton_kernel.fp4_fake_quant_block(
-            inputs, amax, block_size=block_size, fp8_upcast=True
-        )
+        if inputs.is_cuda and _nvfp4_triton_kernel_enabled():
+            return triton_kernel.fp4_fake_quant_block(
+                inputs, amax, block_size=block_size, fp8_upcast=True
+            )
+        return _nvfp4_fp8_upcast_eager(inputs, amax, block_size)
 
     @staticmethod
     def backward(ctx, grad_outputs):

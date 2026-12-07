@@ -165,8 +165,9 @@ def nvfp4_fp8_upcast_qdq(x, block_amax, k_scale):
     )
     q = fp4_round_magnitude(tl.abs(x) * out_scale)
     q = tl.where(x >= 0, q, -q)
-    # E2M1 x E4M3 products are exact in float32; the E4M3 cast models the FP8 upcast.
-    return (q * block_scale).to(tl.float8e4nv).to(tl.float32) * k_scale
+    # E2M1 x E4M3 products are exact in float32; the saturating E4M3 cast models the FP8 upcast.
+    q = tl.minimum(tl.maximum(q * block_scale, -448.0), 448.0)
+    return q.to(tl.float8e4nv).to(tl.float32) * k_scale
 
 
 @triton.jit

@@ -1002,7 +1002,8 @@ class TensorQuantizer(nn.Module):
             if block_size is None:
                 raise ValueError("block size for dynamic quantization not found.")
 
-            if self.is_nvfp4_fp8_upcast:
+            # fp8_upcast has no ONNX form; ONNX export writes plain NVFP4 (see _check_onnx_readiness).
+            if self.is_nvfp4_fp8_upcast and not torch.onnx.is_in_onnx_export():
                 return nvfp4_fp8_upcast_fake_quant(inputs, amax, block_size, self._pass_through_bwd)
             outputs = dynamic_block_quant(
                 inputs,
@@ -1051,6 +1052,12 @@ class TensorQuantizer(nn.Module):
             assert hasattr(self, "_amax"), (
                 "Quantizer has not been calibrated. ONNX export requires the quantizer to be"
                 " calibrated. Calibrate and load amax before exporting to ONNX."
+            )
+
+        if self.is_nvfp4_fp8_upcast:
+            warnings.warn(
+                "fp8_upcast has no ONNX form; this quantizer is exported as plain NVFP4, with the"
+                " global scale amax / (6 * 448) and no FP8 rounding."
             )
 
         if self._if_calib:

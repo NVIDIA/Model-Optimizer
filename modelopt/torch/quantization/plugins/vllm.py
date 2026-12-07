@@ -355,7 +355,10 @@ CUSTOM_MODEL_PLUGINS.add(vllm_replace_quant_module_hook)
 
 
 def _set_vllm_attention_kv_default_amax(module, device: torch.device) -> None:
-    """Set a global-scale-one amax on uncalibrated block-16 NVFP4 K/V quantizers."""
+    """Set amax 448, the FP8 KV default, on uncalibrated block-16 NVFP4 K/V quantizers.
+
+    The exported KV-cache scale ``amax / 448`` is then one for both FP8 and NVFP4 KV caches.
+    """
     for name in ("k_bmm_quantizer", "v_bmm_quantizer"):
         quantizer = getattr(module, name, None)
         if (
@@ -366,9 +369,7 @@ def _set_vllm_attention_kv_default_amax(module, device: torch.device) -> None:
             or hasattr(quantizer, "_amax")
         ):
             continue
-        # fp8_upcast takes amax / 448 as the global scale, other NVFP4 amax / (6 * 448).
-        amax = 448.0 if quantizer.is_nvfp4_fp8_upcast else 6.0 * 448.0
-        quantizer.amax = torch.tensor(amax, device=device, dtype=torch.float32)
+        quantizer.amax = torch.tensor(448.0, device=device, dtype=torch.float32)
 
 
 def _set_vllm_attention_fp8_bmm2_default_amax(module, device: torch.device) -> None:

@@ -22,6 +22,7 @@ import torch
 from _test_utils.torch.quantization.tensor_quantizer_common import (
     BlockQuantTester,
     TensorQuantizerTester,
+    fp8_upcast_engine_reference,
 )
 from pydantic import ValidationError
 
@@ -179,26 +180,28 @@ class TestTensorQuantizerfp4:
             for quantizer in quantizers:
                 quantizer.amax = x.float().abs().amax()
         amax = 448.0 if use_constant_amax else x.float().abs().amax()
-
-        # The engine's NVFP4 write (block scale block_amax / (6 g) with g = amax / 448), read as FP8.
-        g = amax / 448.0
-        blocks = x.float().reshape(*x.shape[:-1], -1, 16)
-        sf = (blocks.abs().amax(-1, keepdim=True) / (6.0 * g)).to(torch.float8_e4m3fn).float()
-        # Normalized by the reciprocal of the block scale, as both kernels do; it decides E2M1 ties.
-        scaled = blocks * torch.reciprocal(sf * g)
-        grid = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device="cuda")
-        # Round to nearest E2M1, ties to the even mantissa.
-        bounds = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], device="cuda")
-        mag = scaled.abs()
-        idx = torch.bucketize(mag, bounds, right=True)
-        tie = torch.isin(mag, bounds) & (idx % 2 == 1)
-        e2m1 = grid[idx - tie.long()] * scaled.sign()
-        ref = ((e2m1 * sf).to(torch.float8_e4m3fn).float() * g).reshape(x.shape).to(x.dtype)
+        ref = fp8_upcast_engine_reference(x, amax)
 
         # The kernel, like vLLM's writer, normalizes with approximate reciprocals, which can break
         # an E2M1 tie the other way than this exactly-rounded reference.
         assert (quantizers[0](x) != ref).float().mean() < 1e-4
         assert (quantizers[1](x) != ref).float().mean() > 0.1
+
+    def test_fp4_fp8_upcast_exports_plain_nvfp4_to_onnx(self, monkeypatch):
+        """fp8_upcast has no ONNX form, so ONNX export traces plain NVFP4 and warns."""
+        block_sizes = {-1: 16, "type": "dynamic", "scale_bits": (4, 3)}
+        upcast, plain = (
+            tensor_quantizer.TensorQuantizer(
+                QuantizerAttributeConfig(num_bits=(2, 1), block_sizes={**block_sizes, **extra}),
+                amax=torch.tensor(3.0),
+            ).cuda()
+            for extra in ({"fp8_upcast": True}, {})
+        )
+        x = torch.randn(2, 64, device="cuda", dtype=torch.bfloat16)
+        monkeypatch.setattr(torch.onnx, "is_in_onnx_export", lambda: True)
+        with pytest.warns(UserWarning, match="fp8_upcast has no ONNX form"):
+            out = upcast(x)
+        torch.testing.assert_close(out, plain(x), rtol=0, atol=0)
 
     @requires_nvfp4_triton
     def test_fp4_fp8_upcast_rounds_ties_like_vllm(self):

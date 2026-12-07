@@ -37,6 +37,28 @@ from modelopt.torch.quantization.nn import (
 from modelopt.torch.quantization.qtensor.nvfp4_tensor import NVFP4QTensor
 
 
+def fp8_upcast_engine_reference(x, amax):
+    """Exactly rounded NVFP4 KV write of vLLM and TRT-LLM, read back as FP8.
+
+    Block scale ``block_amax / (6 g)`` in E4M3 with ``g = amax / 448``; E2M1 x block-scale
+    products rounded to E4M3. The engines normalize with approximate reciprocals, which can break
+    an E2M1 tie the other way.
+    """
+    g = amax / 448.0
+    blocks = x.float().reshape(*x.shape[:-1], -1, 16)
+    sf = (blocks.abs().amax(-1, keepdim=True) / (6.0 * g)).to(torch.float8_e4m3fn).float()
+    # Normalized by the reciprocal of the block scale, as the engines do; it decides E2M1 ties.
+    scaled = blocks * torch.reciprocal(sf * g)
+    grid = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device=x.device)
+    # Round to nearest E2M1, ties to the even mantissa.
+    bounds = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], device=x.device)
+    mag = scaled.abs()
+    idx = torch.bucketize(mag, bounds, right=True)
+    tie = torch.isin(mag, bounds) & (idx % 2 == 1)
+    e2m1 = grid[idx - tie.long()] * scaled.sign()
+    return ((e2m1 * sf).to(torch.float8_e4m3fn).float() * g).reshape(x.shape).to(x.dtype)
+
+
 class TensorQuantizerTester:
     device = None
 
@@ -384,6 +406,27 @@ class TensorQuantizerTester:
         quantizer.set_from_attribute_config({"block_sizes": upcast_block_sizes})
         with pytest.raises(ValueError, match="fp8_upcast requires symmetric dynamic"):
             quantizer(torch.randn(2, 16, device=self.device))
+
+    def test_fp8_upcast_matches_engine_reference(self):
+        """``fp8_upcast`` runs everywhere: the Triton kernel on 8.9+ GPUs, else a PyTorch fallback."""
+        x = torch.randn(4, 8, 64, 128, dtype=torch.bfloat16) * 0.05
+        x[..., :4] *= 40  # outlier channels, as in K
+        x = x.to(self.device)
+        amax = x.float().abs().amax()
+        block_sizes = {-1: 16, "type": "dynamic", "scale_bits": (4, 3), "fp8_upcast": True}
+        quantizer = TensorQuantizer(
+            QuantizerAttributeConfig(num_bits=(2, 1), block_sizes=block_sizes), amax=amax
+        ).to(self.device)
+        mismatch = (quantizer(x) != fp8_upcast_engine_reference(x, amax)).float().mean()
+        if x.is_cuda and tensor_quant._nvfp4_triton_kernel_enabled():
+            # The kernel uses the engines' approximate reciprocals; see the reference.
+            assert mismatch < 1e-4
+        else:
+            assert mismatch == 0
+        # A last dimension that is not a multiple of the block size is zero-padded.
+        y = x[..., :40]
+        padded = F.pad(y, (0, 8))
+        torch.testing.assert_close(quantizer(y), quantizer(padded)[..., :40], rtol=0, atol=0)
 
     def test_fp8_upcast_refused_on_static_nvfp4(self):
         """Static NVFP4 quantizers override ``_fake_quantize``; promoted or restored, they refuse."""

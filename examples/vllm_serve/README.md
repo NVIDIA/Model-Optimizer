@@ -153,7 +153,7 @@ MLA models such as DeepSeek-V3 and GLM-5.3-Flash cache one latent vector per tok
 separate keys and values; RoPE models such as DeepSeek-V3 also cache a small RoPE key. Their fake
 quantizers are `kv_c_bmm_quantizer` and `k_pe_bmm_quantizer` on vLLM's `MLAAttention`.
 `KV_QUANT_CFG` presets (e.g. `NVFP4_KV_CFG`) are extended to both automatically, with the same
-format for both. The KV-cache units in a recipe (`*[kv]_bmm_quantizer`) do not match them, so a
+format for both; NVFP4 stays plain NVFP4 there, without the `fp8_upcast` of the K/V presets. The KV-cache units in a recipe (`*[kv]_bmm_quantizer`) do not match them, so a
 recipe imports the `configs/ptq/units/kv_nvfp4_mla` unit instead, which uses NVFP4 for the latent
 and FP8 for the RoPE key. For example, `kv_nvfp4_mla_only.yaml` quantizes the MLA KV cache alone
 (weights and activations stay unquantized):

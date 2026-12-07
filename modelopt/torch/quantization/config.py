@@ -517,10 +517,11 @@ class QuantizerAttributeConfig(ModeloptBaseConfig):
             By default per-block quantization scale is not quantized.
 
             Key ``"fp8_upcast"`` (dynamic block-16 NVFP4 only) simulates engines that run attention on an
-            NVFP4 KV cache in FP8, such as vLLM's SM100 kernels: the global scale is the FP8 tensor scale
+            NVFP4 KV cache in FP8, such as vLLM and TRT-LLM: the global scale is the FP8 tensor scale
             ``amax / 448`` instead of ``amax / (6 * 448)``, and dequantized values are rounded to E4M3 at that
             scale. Use it on KV-cache quantizers whose cache scale is exported as ``amax / 448``; NVFP4
-            weight and activation export reject it. The ``configs/numerics/nvfp4_fp8_upcast`` preset sets it.
+            weight and activation export reject it, and ONNX export writes plain NVFP4. The
+            ``configs/numerics/nvfp4_fp8_upcast`` preset sets it; the NVFP4 KV-cache units use it.
 
             For example, ``block_sizes = {-1: 32}`` will quantize the last axis of the input tensor in
             blocks of size 32 with static calibration, with a total of ``numel(tensor) / 32`` scale factors.

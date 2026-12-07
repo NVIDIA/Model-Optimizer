@@ -17,12 +17,14 @@
 #
 # The deployment kernel upcasts NVFP4 KV values to FP8 before attention, so the
 # scale must land in the FP8 range.
+# K/V use the `nvfp4_fp8_upcast` numerics: vLLM and TRT-LLM write the NVFP4 KV cache with the global
+# scale 1 / k_scale (k_scale = amax / 448, the exported KV-cache scale) and read it as FP8.
 
 # modelopt-schema: modelopt.torch.quantization.config.QuantizerCfgListConfig
 imports:
-  nvfp4: configs/numerics/nvfp4
+  nvfp4_fp8_upcast: configs/numerics/nvfp4_fp8_upcast
 ---
   - quantizer_name: '*[kv]_bmm_quantizer'
     cfg:
-      $import: nvfp4
+      $import: nvfp4_fp8_upcast
       use_constant_amax: true
