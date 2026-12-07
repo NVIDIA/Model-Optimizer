@@ -87,6 +87,7 @@ from .utils.calib_utils import (
     _LOCAL_HESSIAN_ENCODER_REGISTRY,
     GPTQHelper,
     bfloat16_hessian_gemm,
+    forward_and_gemm_input,
     run_on_each_gpu,
     track_calib_forward_memory,
     update_expert_weights,
@@ -1325,6 +1326,23 @@ def _register_weight_input_hooks(model, names, capture, on_weight=None):
                 if on_weight is not None:
                     on_weight(name, weight, module.weight_quantizer)
 
+            if getattr(module, "_fused_input_norm", False):
+                # The GEMM reads the normalized input, which the forward's first call of the
+                # input quantizer receives (see ``forward_and_gemm_input``).
+                armed = [False]
+
+                def _arm(_linear, _args, armed=armed):
+                    armed[0] = True
+
+                def _gemm_input_hook(_input_quantizer, args, linear=module, armed=armed):
+                    if armed[0] and args:
+                        armed[0] = False
+                        capture(linear.weight_quantizer, linear.weight, args[0])
+
+                handles.append(module.register_forward_pre_hook(_WeightInputHook(_arm)))
+                handles.append(module.input_quantizer.register_forward_pre_hook(_gemm_input_hook))
+                continue
+
             def _dense_hook(linear, args):
                 if args:
                     capture(linear.weight_quantizer, linear.weight, args[0])
@@ -1933,7 +1951,9 @@ def awq_lite(
             delattr(self.input_quantizer, "_pre_quant_scale")
         if hasattr(self.weight_quantizer, "_pre_quant_scale"):
             delattr(self.weight_quantizer, "_pre_quant_scale")
-        out_actual = self._forward_no_awq(input, *args, **kwargs)
+        out_actual, gemm_input = forward_and_gemm_input(
+            self, self._forward_no_awq, input, *args, **kwargs
+        )
         self.weight_quantizer.enable()
 
         if input.numel() == 0 or not self.awq_lite.is_enabled:
@@ -1942,16 +1962,18 @@ def awq_lite(
 
         if AWQLiteHelper.cache_mode:
             # Get local tensor from Dtensor
-            input = input.to_local() if hasattr(input, "to_local") else input
+            gemm_input = gemm_input.to_local() if hasattr(gemm_input, "to_local") else gemm_input
 
-            self.awq_lite.act_scale += get_act_scale(self.input_quantizer(input))
+            self.awq_lite.act_scale += get_act_scale(self.input_quantizer(gemm_input))
             self.awq_lite.num_cache_steps += 1
-            self.awq_lite.num_tokens += input.numel() / input.shape[-1]
+            self.awq_lite.num_tokens += gemm_input.numel() / gemm_input.shape[-1]
             if self.awq_lite.is_input_quantized:
                 with set_quantizer_by_cfg_context(
                     self.input_quantizer, [{"quantizer_name": "*", "enable": True}]
                 ):
-                    max_calibrate(self.input_quantizer, lambda quantizer: quantizer(input), False)
+                    max_calibrate(
+                        self.input_quantizer, lambda quantizer: quantizer(gemm_input), False
+                    )
             return out_actual
 
         for alpha in self.awq_lite.loss:
@@ -2294,6 +2316,8 @@ def awq_clip(
     def forward(name, self, input, *args, **kwargs):
         # input shape : (..., cin)
         # weight shape : (cout, cin)
+        # The forward runs first: a fused-norm linear's GEMM input is known only after it.
+        out, input = forward_and_gemm_input(self, self._forward_no_awq, input, *args, **kwargs)
         if self.awq_clip.is_input_quantized:
             self.input_quantizer.enable()
             max_calibrate(self.input_quantizer, lambda input_quantizer: input_quantizer(input))
@@ -2315,7 +2339,7 @@ def awq_clip(
 
         # Disable quantization
         self.weight_quantizer.disable()
-        return self._forward_no_awq(input, *args, **kwargs)
+        return out
 
     # Pre-compute the name maps to avoid O(n^2) complexity in enable_weight_access_and_writeback
     names = module_name_maps(model)
@@ -2784,17 +2808,15 @@ def gptq(
             log_mse=log_mse,
         )
 
-    gptq_handles = {name: _make_gptq_handle(name, m) for name, m in quantized_layers}
-    for handle in gptq_handles.values():
-        handle.setup()
+    names = module_name_maps(model)
+    gptq_handles: dict[str, GPTQHelper] = {}
+    expert_handles: dict[int, GPTQHelper] = {}  # id(expert weight quantizer) -> helper
+    helpers: list[GPTQHelper] = []  # every helper made, freed however the run ends
+    hooks = []
 
     # HF fused-MoE experts: one helper per expert and projection, fed only the tokens routed to that
     # expert. The projection's shared input quantizer runs once per expert forward, so its output is
     # exactly what the expert's F.linear consumes, the input-quantized input dense GPTQ also uses.
-    names = module_name_maps(model)
-    expert_handles: dict[int, GPTQHelper] = {}  # id(expert weight quantizer) -> helper
-    hooks = []
-
     def _make_expert_hook(experts, per_expert):
         def _expert_hook(_input_quantizer, _args, output):
             if experts._grouped_offs is not None:
@@ -2813,39 +2835,54 @@ def gptq(
 
         return _expert_hook
 
-    for name, module in fused_experts:
-        with enable_weight_access_and_writeback(module, model, names):
-            for weight_name, weight, quantizers, input_quantizer in _fused_expert_projections(
-                module
-            ):
-                # This rank's experts, in quantizer order: an expert-parallel weight is a DTensor
-                # whose index names a global expert and all-gathers every expert. An expert's logged
-                # error would cost two full matmuls; gptq() logs a summary.
-                local = module._local_experts(weight)
-                per_expert = {
-                    idx: _make_gptq_handle(
-                        f"{name}.{weight_name}.{idx}", module, q, local[idx], log_mse=False
-                    )
-                    for idx, q in enumerate(quantizers)
-                    if q.is_enabled
-                }
-                if per_expert:
-                    module._weight_input_capture = True
-                    expert_handles.update((id(quantizers[i]), h) for i, h in per_expert.items())
-                    hooks.append(
-                        input_quantizer.register_forward_hook(_make_expert_hook(module, per_expert))
-                    )
+    def _restore_forwards():
+        for hook in hooks:
+            hook.remove()
+        hooks.clear()
+        for handle in gptq_handles.values():
+            handle.cleanup()
 
-    placement = Counter(
-        str(h.hessian.device) for h in [*gptq_handles.values(), *expert_handles.values()]
-    )
-    print_rank_0(
-        f"Computing Hessians for {len(gptq_handles)} linear layers and "
-        f"{len(expert_handles)} fused-expert weights ({expert_hessian_bytes / 2**30:.1f} GiB, "
-        f"on {', '.join(f'{d} x{n}' for d, n in sorted(placement.items()))})..."
-    )
-
+    # One scope from the first patched forward to the last update: any failure, Ctrl-C included,
+    # leaves no linear feeding an abandoned helper and no Hessian alive with the traceback.
     try:
+        for name, m in quantized_layers:
+            handle = gptq_handles[name] = _make_gptq_handle(name, m)
+            helpers.append(handle)
+            handle.setup()
+
+        for name, module in fused_experts:
+            with enable_weight_access_and_writeback(module, model, names):
+                for weight_name, weight, quantizers, input_quantizer in _fused_expert_projections(
+                    module
+                ):
+                    # This rank's experts, in quantizer order: an expert-parallel weight is a
+                    # DTensor whose index names a global expert and all-gathers every expert. An
+                    # expert's logged error would cost two full matmuls; gptq() logs a summary.
+                    local = module._local_experts(weight)
+                    per_expert = {
+                        idx: _make_gptq_handle(
+                            f"{name}.{weight_name}.{idx}", module, q, local[idx], log_mse=False
+                        )
+                        for idx, q in enumerate(quantizers)
+                        if q.is_enabled
+                    }
+                    helpers.extend(per_expert.values())
+                    if per_expert:
+                        module._weight_input_capture = True
+                        expert_handles.update((id(quantizers[i]), h) for i, h in per_expert.items())
+                        hooks.append(
+                            input_quantizer.register_forward_hook(
+                                _make_expert_hook(module, per_expert)
+                            )
+                        )
+
+        placement = Counter(str(h.hessian.device) for h in helpers)
+        print_rank_0(
+            f"Computing Hessians for {len(gptq_handles)} linear layers and "
+            f"{len(expert_handles)} fused-expert weights ({expert_hessian_bytes / 2**30:.1f} GiB, "
+            f"on {', '.join(f'{d} x{n}' for d, n in sorted(placement.items()))})..."
+        )
+
         with (
             set_quantizer_by_cfg_context(
                 model, [{"quantizer_name": "*weight_quantizer", "enable": False}]
@@ -2853,64 +2890,65 @@ def gptq(
             track_calib_forward_memory(),
         ):
             forward_loop(model)
+        _restore_forwards()
+
+        for handle in helpers:
+            handle.sync_hessian_across_dp()
+
+        print_rank_0("Updating weights using GPTQ algorithm...")
+        # Linears whose weights are readable as they are, such as a layerwise run's materialized
+        # layer, whose sequential-MoE experts are each a linear, update spread over the GPUs as
+        # fused experts do below; the rest, tensor-parallel shards included, each open their weight
+        # window.
+        readable = {
+            name: handle
+            for name, handle in gptq_handles.items()
+            if not requires_weight_materialization(handle.module, model, names)
+            and not is_quantized_parallel_linear(handle.module)
+        }
+        # A weight left to its window may also be a later linear's, which the batch would update
+        # first, and before the window opens its storage cannot be compared: all then update in
+        # turn.
+        if len(readable) < len(gptq_handles):
+            readable = {}
+        # Weights in one storage, tied ones or views that may overlap, update in turn, each reading
+        # the last one's result; a sequential MoE's experts each have their own storage and stay
+        # spread.
+        storage = {
+            name: (handle.module.weight.device, handle.module.weight.untyped_storage().data_ptr())
+            for name, handle in readable.items()
+        }
+        shared = Counter(storage.values())
+        readable = {n: h for n, h in readable.items() if shared[storage[n]] == 1}
+        update_expert_weights(
+            [(handle, handle.module.weight) for handle in readable.values()], block_size, perc_damp
+        )
+        for name, handle in gptq_handles.items():
+            if name in readable:
+                continue
+            with enable_weight_access_and_writeback(handle.module, model, names):
+                handle.update_weights(block_size, perc_damp)
+        for name, module in fused_experts:
+            with enable_weight_access_and_writeback(module, model, names):
+                work = [
+                    (expert_handles.pop(id(quantizer)), weight)
+                    for weight, quantizer in module.iter_weights_for_calibration()
+                    if id(quantizer) in expert_handles
+                ]
+                updated = len(work)
+                unreached = sum(handle.n_samples == 0 for handle, _ in work)
+                update_expert_weights(work, block_size, perc_damp)
+                # Its weight slices would keep this module's onloaded weights alive past the window.
+                del work
+            if updated:
+                print_rank_0(
+                    f"[{name}] GPTQ updated {updated} expert weights, {unreached} of them never "
+                    "reached by calibration"
+                )
     finally:
-        for hook in hooks:
-            hook.remove()
-
-    for handle in gptq_handles.values():
-        handle.cleanup()
-    for handle in [*gptq_handles.values(), *expert_handles.values()]:
-        handle.sync_hessian_across_dp()
-
-    print_rank_0("Updating weights using GPTQ algorithm...")
-    # Linears whose weights are readable as they are, such as a layerwise run's materialized
-    # layer, whose sequential-MoE experts are each a linear, update spread over the GPUs as fused
-    # experts do below; the rest, tensor-parallel shards included, each open their weight window.
-    readable = {
-        name: handle
-        for name, handle in gptq_handles.items()
-        if not requires_weight_materialization(handle.module, model, names)
-        and not is_quantized_parallel_linear(handle.module)
-    }
-    # A weight left to its window may also be a later linear's, which the batch would update
-    # first, and before the window opens its storage cannot be compared: all then update in turn.
-    if len(readable) < len(gptq_handles):
-        readable = {}
-    # Weights in one storage, tied ones or views that may overlap, update in turn, each reading the
-    # last one's result; a sequential MoE's experts each have their own storage and stay spread.
-    storage = {
-        name: (handle.module.weight.device, handle.module.weight.untyped_storage().data_ptr())
-        for name, handle in readable.items()
-    }
-    shared = Counter(storage.values())
-    readable = {n: h for n, h in readable.items() if shared[storage[n]] == 1}
-    update_expert_weights(
-        [(handle, handle.module.weight) for handle in readable.values()], block_size, perc_damp
-    )
-    for name, handle in gptq_handles.items():
-        if name in readable:
-            continue
-        with enable_weight_access_and_writeback(handle.module, model, names):
-            handle.update_weights(block_size, perc_damp)
-        handle.free()
-    for name, module in fused_experts:
-        with enable_weight_access_and_writeback(module, model, names):
-            work = [
-                (expert_handles.pop(id(quantizer)), weight)
-                for weight, quantizer in module.iter_weights_for_calibration()
-                if id(quantizer) in expert_handles
-            ]
-            updated = len(work)
-            unreached = sum(handle.n_samples == 0 for handle, _ in work)
-            update_expert_weights(work, block_size, perc_damp)
-            # Its weight slices would keep this module's onloaded weights alive past the window.
-            del work
-        if updated:
-            print_rank_0(
-                f"[{name}] GPTQ updated {updated} expert weights, {unreached} of them never "
-                "reached by calibration"
-            )
-    del gptq_handles, expert_handles
+        _restore_forwards()  # nothing left to restore after a successful calibration
+        for handle in helpers:
+            handle.free()  # each update frees its own helper; this frees those a failure left
 
     clear_cuda_cache()
     print_rank_0(f"GPTQ time: {time.time() - total_start:.2f}s")
