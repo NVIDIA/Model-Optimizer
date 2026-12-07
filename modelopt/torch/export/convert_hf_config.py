@@ -26,7 +26,7 @@ from .quant_format import GGML_FORMATS
 
 
 def exclude_mtp_from_hf_config(config) -> None:
-    """Disable existing MTP count fields on an owned HF config and its text config in place."""
+    """Omit MTP metadata from owned HF/text configs for Bridge or native export in place."""
     fields = ("num_nextn_predict_layers", "mtp_num_hidden_layers", "mtp_num_layers")
     text_config = (
         config.get("text_config")
@@ -43,17 +43,19 @@ def exclude_mtp_from_hf_config(config) -> None:
             (value for field in fields if isinstance(value := read(field), int) and value > 0),
             0,
         )
-        depth, layer_types = read("num_hidden_layers"), read("layer_types")
-        if (
-            count > 0
-            and isinstance(depth, int)
-            and isinstance(layer_types, list)
-            and len(layer_types) == depth + count
-        ):
-            if isinstance(target, dict):
-                target["layer_types"] = layer_types[:depth]
-            else:
-                target.layer_types = layer_types[:depth]
+        depth = read("num_hidden_layers")
+        for field in ("layer_types", "compress_ratios"):
+            values = read(field)
+            if (
+                count > 0
+                and isinstance(depth, int)
+                and isinstance(values, list)
+                and len(values) == depth + count
+            ):
+                if isinstance(target, dict):
+                    target[field] = values[:depth]
+                else:
+                    setattr(target, field, values[:depth])
         for field in fields:
             if isinstance(target, dict):
                 if field in target:
