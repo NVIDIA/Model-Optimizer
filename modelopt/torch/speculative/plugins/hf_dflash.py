@@ -295,6 +295,23 @@ class HFDFlashModel(DFlashModel):
                     f"dflash_architecture_config.hidden_size={draft_hidden_size}. "
                     "Only the plain DFlash draft supports another width."
                 )
+            # Unset sizes would take Qwen3Config's class defaults, not values sized for this
+            # width, so a draft of another width must set them.
+            unset = [
+                k
+                for k in (
+                    "num_attention_heads",
+                    "num_key_value_heads",
+                    "head_dim",
+                    "intermediate_size",
+                )
+                if k not in config.dflash_architecture_config
+            ]
+            if unset:
+                raise ValueError(
+                    f"dflash_architecture_config.hidden_size={draft_hidden_size} differs from the "
+                    f"base model's ({base_config.hidden_size}), so {unset} must be set too."
+                )
             self.dflash_config.hidden_size = draft_hidden_size
         self.dflash_config.vocab_size = base_config.vocab_size
 

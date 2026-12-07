@@ -948,6 +948,15 @@ class TestDFlashDraftWidth:
         with pytest.raises(ValueError, match="Only the plain DFlash draft"):
             mtsp.convert(get_tiny_llama(num_hidden_layers=4), [("dflash", config)])
 
+    @pytest.mark.parametrize(
+        "field", ["num_attention_heads", "num_key_value_heads", "head_dim", "intermediate_size"]
+    )
+    def test_other_width_requires_the_sizes(self, field):
+        config = get_dflash_config(hidden_size=BASE_HIDDEN // 2)
+        del config["dflash_architecture_config"][field]
+        with pytest.raises(ValueError, match=field):
+            mtsp.convert(get_tiny_llama(num_hidden_layers=4), [("dflash", config)])
+
     def test_save_and_restore(self, tmp_path):
         mto.enable_huggingface_checkpointing()
         model_ref = _converted_with_width(BASE_HIDDEN // 2)

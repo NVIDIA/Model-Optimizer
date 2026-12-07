@@ -200,8 +200,8 @@ different one, for example half or a quarter of the target's
 `embed_tokens` and `lm_head`, and `fc` still reads the target's hidden states at full
 width. Two bias-free linear layers map between the widths: `input_adapter` after the
 embedding and `output_adapter` after the draft's final norm. Set the attention and MLP
-sizes too, since they are not derived from `hidden_size`. For a Qwen3-8B target
-(`hidden_size` 4096):
+sizes too, since they are not derived from `hidden_size`; conversion raises an error
+if any of them is unset. For a Qwen3-8B target (`hidden_size` 4096):
 
 ```yaml
 dflash:
