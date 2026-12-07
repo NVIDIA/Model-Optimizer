@@ -731,6 +731,23 @@ class _MegatronParallelLinear(_ParallelLinear):
             return
         buffers = dict(self.named_buffers())
         rows = _swiglu_row_buffers(self)
+        pin_layout = layout[2] if layout is not None else {}
+        for name in saved:
+            buffer = re.sub(r"_[wv]$", "", name)
+            if buffer.startswith("weight_quantizer.") and PINNED_PAYLOAD_PREFIX in buffer:
+                if buffer not in buffers:
+                    raise ValueError(f"The checkpoint saves {name}, but its GGML pin is missing.")
+        for buffer in buffers:
+            if not buffer.startswith("weight_quantizer.") or PINNED_PAYLOAD_PREFIX not in buffer:
+                continue
+            split = {f"{buffer}_w", f"{buffer}_v"}
+            requested = {buffer} if pin_layout.get(buffer, False) else split
+            found = ({buffer} | split) & saved
+            if found != requested:
+                raise ValueError(
+                    f"The checkpoint saves GGML pin {buffer} as {sorted(found)}, but its load "
+                    f"would request {sorted(requested)}."
+                )
         # Without a layout read (e.g. its extra state isn't ModelOpt's), the load plans its own.
         legacy = layout[0] if layout is not None else not _SAVE_SWIGLU_ROWS
         for buffer in rows:
@@ -871,6 +888,7 @@ class _MegatronParallelLinear(_ParallelLinear):
         """
         self._legacy_swiglu_quantizer_state = None
         self.__dict__.pop("_legacy_swiglu_tp_ratios", None)
+        self.__dict__.pop("_legacy_swiglu_pin_state", None)
 
 
 @QuantModuleRegistry.register(
@@ -1002,7 +1020,9 @@ class _QuantMegatronMLP(_MegatronMLP):
         ):
             return False
         if PINNED_PAYLOAD_PREFIX in key:
-            return super()._is_swiglu_state(key, sharded_tensor)
+            pins = getattr(self._quantized_fc1, "_legacy_swiglu_pin_state", {})
+            name = key.rpartition("linear_fc1.")[2]
+            return super()._is_swiglu_state(key, sharded_tensor) and not pins.get(name, False)
         # Legacy checkpoints have only linear_fc1's per-row quantizer state in the old layout (e.g.
         # not LoRA's B). Without a checkpoint's layout to plan, the module's own (_SAVE_SWIGLU_ROWS).
         legacy = getattr(self._quantized_fc1, "_legacy_swiglu_quantizer_state", None)
@@ -1087,10 +1107,58 @@ def _check_rows_planned(module, layout):
 
 
 def _note_swiglu_layout(module, layout):
-    module._legacy_swiglu_quantizer_state, module._legacy_swiglu_tp_ratios = layout
+    (
+        module._legacy_swiglu_quantizer_state,
+        module._legacy_swiglu_tp_ratios,
+        module._legacy_swiglu_pin_state,
+    ) = layout
 
 
-def _swiglu_layout(module, state, saved=None) -> tuple[bool, dict[str, tuple[int, int]] | None]:
+def _ggml_pin_layout(module, state, saved) -> dict[str, bool]:
+    """Read each gated FC1 pin's unsplit or gate/up keys from actual checkpoint metadata."""
+    mlp = module.__dict__.get("_modelopt_mlp")
+    if saved is None or mlp is None or not mlp.config.gated_linear_unit:
+        return {}
+    pins = {
+        name: buffer
+        for name, buffer in module.named_buffers()
+        if name.startswith("weight_quantizer.") and PINNED_PAYLOAD_PREFIX in name
+    }
+    shapes = {
+        f"{name}.{buffer}": tuple(meta.get("shape", ()))
+        for name, substate in (state.get("modelopt_quantizer_state") or {}).items()
+        for buffer, meta in substate.get("_pytorch_state_metadata", {}).get("buffers", {}).items()
+    }
+    for name in saved:
+        buffer = re.sub(r"_[wv]$", "", name)
+        if buffer.startswith("weight_quantizer.") and PINNED_PAYLOAD_PREFIX in buffer:
+            if buffer not in pins:
+                raise ValueError(f"The checkpoint saves {name}, but its GGML pin is missing.")
+    result = {}
+    for name, buffer in pins.items():
+        split = {f"{name}_w", f"{name}_v"}
+        found = ({name} | split) & saved.keys()
+        if found == {name}:
+            # Old pins stored each TP rank's [gate, up] rows without the weight's factory.
+            # Different TP sizes need an additional row-order conversion, not plain sharding.
+            if shapes.get(name) != tuple(buffer.shape):
+                raise NotImplementedError(
+                    f"Legacy unsplit GGML pin {name} must load at its saved tensor parallelism."
+                )
+            result[name] = True
+        elif found == split:
+            result[name] = False
+        else:
+            raise ValueError(
+                f"The checkpoint must save GGML pin {name} unsplit or as one complete gate/up "
+                f"pair, not {sorted(found)}."
+            )
+    return result
+
+
+def _swiglu_layout(
+    module, state, saved=None
+) -> tuple[bool, dict[str, tuple[int, int]] | None, dict[str, bool]]:
     """How ``state``'s checkpoint laid out a gated linear_fc1's per-row quantizer state.
 
     Whether in the legacy layout, and if so the per-row state it saved at another TP size. Raises if
@@ -1099,6 +1167,7 @@ def _swiglu_layout(module, state, saved=None) -> tuple[bool, dict[str, tuple[int
     """
     # TODO(OMNIML-6311): Drop the legacy layout only once the SwiGLU writer has been the default for a
     # release (the default writer still saves it).
+    pins = _ggml_pin_layout(module, state, saved)
     saved_shapes = {
         f"{name}.{buffer}": tuple(meta["shape"])
         for name, substate in (state.get("modelopt_quantizer_state") or {}).items()
@@ -1120,7 +1189,7 @@ def _swiglu_layout(module, state, saved=None) -> tuple[bool, dict[str, tuple[int
                     f"The checkpoint saves {name}, but its ModelOpt state records no shape for it."
                 )
     if "modelopt_swiglu_quantizer_state" in state:
-        return False, None
+        return False, None, pins
     saved_numels = {name: math.prod(shape) for name, shape in saved_shapes.items()}
     # Saved in an older checkpoint's layout (see quant_module_get_extra_state).
     saved_numels.update(state.get("modelopt_swiglu_legacy_numels", {}))
@@ -1154,11 +1223,15 @@ def _swiglu_layout(module, state, saved=None) -> tuple[bool, dict[str, tuple[int
                         f"The checkpoint saved {name} as {list(shape)}, along another axis than "
                         f"this gated linear_fc1's {list(buffer.shape)}: quantize it alike."
                     )
-    return True, {
-        name: (numels[name], saved)
-        for name, saved in saved_numels.items()
-        if numels.get(name, saved) != saved
-    }
+    return (
+        True,
+        {
+            name: (numels[name], saved)
+            for name, saved in saved_numels.items()
+            if numels.get(name, saved) != saved
+        },
+        pins,
+    )
 
 
 def _swiglu_row_buffers(module) -> dict[str, int]:
