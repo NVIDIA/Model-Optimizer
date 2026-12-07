@@ -23,6 +23,7 @@ from onnx import TensorProto, helper, numpy_helper
 
 import modelopt.onnx.autocast.graphsanitizer as graphsanitizer
 from modelopt.onnx.autocast.graphsanitizer import GraphSanitizer
+from modelopt.onnx.utils import register_simplified_layer_norm_schema
 
 
 def create_layernorm_model(input_shape, epsilon=1e-5, axis=-1, add_scale=True, add_bias=True):
@@ -614,3 +615,23 @@ def test_find_custom_nodes_uses_source_model_path(tmp_path, monkeypatch, is_trt_
         set_trt_plugin_domain.assert_called_once_with(model, {"CustomOp"})
     else:
         set_trt_plugin_domain.assert_not_called()
+
+
+def test_simplified_layer_norm_schema_keeps_custom_op_classification(monkeypatch):
+    monkeypatch.setattr(graphsanitizer, "TRT_PYTHON_AVAILABLE", False)
+    register_simplified_layer_norm_schema()
+    x = helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 4])
+    y = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 4])
+    scale = numpy_helper.from_array(np.ones(4, dtype=np.float32), "scale")
+    node = helper.make_node(
+        "SimplifiedLayerNormalization", ["X", "scale"], ["Y"], domain="com.microsoft"
+    )
+    graph = helper.make_graph([node], "sln_graph", [x], [y], [scale])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 21)])
+
+    sanitizer = GraphSanitizer(model, min_opset=21)
+    sanitizer.find_custom_nodes()
+    sanitizer.replace_custom_domain_nodes()
+
+    assert sanitizer.custom_ops == {"SimplifiedLayerNormalization"}
+    assert sanitizer.model.graph.node[0].domain == "com.microsoft"

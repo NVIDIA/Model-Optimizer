@@ -371,6 +371,17 @@ class TensorQuantizerTester:
         x = torch.randn(10, 10).to(self.device)
         assert torch.allclose(tensor_quantizer_ref(x), tensor_quantizer_test(x))
 
+        tensor_quantizer_ref._local_repair_open = True
+        with pytest.raises(RuntimeError, match=r"Close.*repair"):
+            tensor_quantizer_ref.get_modelopt_state()
+        tensor_quantizer_ref.get_modelopt_state(properties_only=True)
+        del tensor_quantizer_ref._local_repair_open
+        tensor_quantizer_ref._local_repair_state = object()
+        tensor_quantizer_ref._local_repair_active = True
+        tensor_quantizer_ref._fake_quantize = lambda value: value
+        saved = tensor_quantizer_ref.get_modelopt_state()
+        assert not {"_local_repair_state", "_local_repair_active", "_fake_quantize"} & saved.keys()
+
     def test_amax_export(self):
         a = torch.randn(4, 6, 8)
 

@@ -1,0 +1,23 @@
+# Saved 80-problem / 338-subtask cohort, eight repeats; see README.md for the staged inputs.
+config_paths:
+  - common.yaml
+  - benchmarks/scicode/config.yaml
+scicode_benchmark_resources_server:
+  resources_servers:
+    scicode:
+      test_data_fpath: ${oc.env:SCICODE_TEST_DATA}
+      record_step_outputs: true
+      record_step_code: true
+scicode_benchmark_agent:
+  responses_api_agents:
+    scicode_agent:
+      datasets:
+        - name: scicode
+          type: benchmark
+          jsonl_fpath: ${oc.env:GYM_DATA_DIR}/scicode.jsonl
+          prompt_config:
+          prepare_script:
+          num_repeats: 8
+num_repeats: 8
+responses_create_params:
+  temperature: 0.6

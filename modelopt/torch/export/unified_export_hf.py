@@ -111,7 +111,9 @@ from modelopt.torch.utils.distributed import (
     broadcast_from,
     distribution_plan,
     is_fsdp2_model,
+    recorded_distribution_plan,
 )
+from modelopt.torch.utils.distributed import rank as dist_rank
 from modelopt.torch.utils.fsdp2_utils import fsdp2_root_unsharded
 from modelopt.torch.utils.perf import maybe_clear_cuda_cache
 
@@ -931,6 +933,11 @@ def _dispatch_export_handler(name: str, sub_module: nn.Module, ctx: ExportContex
 def _resolve_export_dtype(model: nn.Module, dtype: torch.dtype | None) -> torch.dtype:
     """Return the export dtype, defaulting to the model's own and warning on a mismatch."""
     configured_dtype = getattr(model.config, "dtype", None)
+    # transformers' save_pretrained rewrites config.dtype in place as a string, e.g. "bfloat16".
+    if isinstance(configured_dtype, str):
+        configured_dtype = getattr(torch, configured_dtype.removeprefix("torch."), None)
+        if not isinstance(configured_dtype, torch.dtype):
+            configured_dtype = None
     if dtype is None:
         if configured_dtype is not None:
             return configured_dtype
@@ -1081,12 +1088,36 @@ def _convert_custom_backends(model: nn.Module) -> None:
         )
 
 
+def _check_export_offload(model, *, whole_state=False):
+    """Agree before dispatching an FSDP2 export, and keep whole-state export off offloaded models."""
+    plan = recorded_distribution_plan(model) if isinstance(model, nn.Module) else None
+    if bool(plan is not None and plan.is_fsdp_dense) or (
+        isinstance(model, nn.Module) and is_fsdp2_model(model)
+    ):
+        if all_reduce(
+            "accelerate offload",
+            lambda: has_accelerate_offload(model, include_suspended=True),
+            any,
+        ):
+            raise NotImplementedError(
+                "Reload the FSDP2 model without Accelerate CPU/disk offload before export. "
+                "Closing a weight-access window leaves the offload hooks installed."
+            )
+    elif whole_state and has_accelerate_offload(model):
+        raise NotImplementedError(
+            "_export_transformers_checkpoint does not support disk/CPU-offloaded models. "
+            "Use export_hf_checkpoint() which dispatches to _export_transformers_checkpoint_streaming."
+        )
+
+
 def _prepare_model_for_export(model, dtype, is_modelopt_qlora):
     """Run the shared export setup. Packing the weights is a separate step.
 
     Both export paths call this so they cannot drift. Returns the dtype, the tied-weight map and
     the quant config.
     """
+    _check_export_offload(model, whole_state=True)
+
     _convert_custom_backends(model)
     dtype = _resolve_export_dtype(model, dtype)
     # One tied-weight map for the whole export (amax sync + final dedup in postprocess_state_dict).
@@ -1097,14 +1128,6 @@ def _prepare_model_for_export(model, dtype, is_modelopt_qlora):
     # Resmooth and requantize fused layers
     # TODO: Handle mixed precision
     requantize_resmooth_fused_llm_layers(model)
-
-    # Offloaded models need their weights materialized layer-by-layer, which this
-    # whole-state-dict path cannot do; export_hf_checkpoint() streams them instead.
-    if has_accelerate_offload(model):
-        raise NotImplementedError(
-            "_export_transformers_checkpoint does not support disk/CPU-offloaded models. "
-            "Use export_hf_checkpoint() which dispatches to _export_transformers_checkpoint_streaming."
-        )
 
     # Remove all hooks from the model
     try:
@@ -2220,7 +2243,10 @@ def export_hf_checkpoint(
 
     Under ``torch.distributed`` (e.g. FSDP2), all ranks participate in the
     collective state-dict gather inside ``_export_transformers_checkpoint``;
-    only rank 0 writes files. A final barrier syncs the other ranks.
+    only rank 0 writes files. A final barrier syncs the other ranks. A model
+    every rank holds whole (neither sharded nor offloaded) is written by rank 0
+    alone, as ``save_pretrained`` does, and the other ranks return without
+    waiting for it.
 
     Args:
         model: The full torch model to export. The actual quantized model may be a submodule.
@@ -2289,6 +2315,7 @@ def export_hf_checkpoint(
             )
         # Each rank holds only its own experts' quantizers, so they are agreed on before any folds.
         _agree_on_fused_expert_quantization(model)
+    _check_export_offload(model)
     # Either form of sharding, including the hybrid where both hold: a model can be FSDP2-dense AND
     # expert-parallel, so these are tracked separately rather than as an either/or.
     _sharded_export = _ep_sharded or _fsdp2_sharded
@@ -2371,8 +2398,8 @@ def export_hf_checkpoint(
     # The rank used to gate the single-writer steps below. It must be the real rank whenever the
     # checkpoint is written cooperatively -- under expert parallelism every process would otherwise
     # read 0 here, all of them would rewrite config.json at once, and one would truncate the file
-    # another was reading. A non-sharded export does write the whole checkpoint from every process,
-    # which is what the 0 is for.
+    # another was reading. The save_pretrained path below sets it to the real rank as well; the
+    # offloaded streaming path writes the whole checkpoint from every process.
     rank = torch.distributed.get_rank() if (is_fsdp2_sharded or is_ep_sharded) else 0
     # Offloaded models take the streaming path: it materializes one layer at a time and
     # writes each straight to a shard file, so peak memory is one layer plus one shard
@@ -2516,16 +2543,21 @@ def export_hf_checkpoint(
             # above replaces it): it can't handle quantized state dicts (RuntimeError on 0-d scalar
             # scale tensors). Patch both the source and importing module since modeling_utils does
             # `from core_model_loading import revert_weight_conversion`.
-            _patches = _patch_revert_weight_conversion()
-            try:
-                model.save_pretrained(
-                    export_dir,
-                    state_dict=export_state_dict,
-                    save_modelopt_state=save_modelopt_state,
-                    max_shard_size=max_shard_size,
-                )
-            finally:
-                _unpatch_revert_weight_conversion(_patches)
+            # Every rank holds the whole model, so rank 0 alone writes it, as save_pretrained does
+            # under torch.distributed (ModelOpt's save_pretrained hook would also write
+            # modelopt_state.pth on every rank).
+            rank = dist_rank()
+            if rank == 0:
+                _patches = _patch_revert_weight_conversion()
+                try:
+                    model.save_pretrained(
+                        export_dir,
+                        state_dict=export_state_dict,
+                        save_modelopt_state=save_modelopt_state,
+                        max_shard_size=max_shard_size,
+                    )
+                finally:
+                    _unpatch_revert_weight_conversion(_patches)
 
         if rank == 0:
             _write_hf_export_config(model, hf_quant_config, export_dir)

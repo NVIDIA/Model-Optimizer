@@ -24,8 +24,10 @@ from _test_utils.torch.quantization.quantize_common import quantize_model_and_fo
 
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
+from modelopt.torch.quantization.conversion import set_quantizer_attributes_partial
 from modelopt.torch.quantization.extensions import get_cuda_ext_mx
 from modelopt.torch.quantization.nn import GroupedQuantizer, QuantModule
+from modelopt.torch.quantization.utils.calib_utils import forward_and_gemm_input
 
 
 class TELinear(nn.Module):
@@ -46,10 +48,11 @@ class TEGroupedLinear(nn.Module):
     """Exercises `_QuantTEGroupedLinear`, used by MoE expert grouped GEMMs."""
 
     num_gemms = 3
+    bias = True
 
     def __init__(self):
         super().__init__()
-        self.net = te.pytorch.GroupedLinear(self.num_gemms, 16, 32)
+        self.net = te.pytorch.GroupedLinear(self.num_gemms, 16, 32, bias=self.bias)
 
     def forward(self, x):
         m_splits = [x.shape[0] // self.num_gemms] * self.num_gemms
@@ -57,6 +60,12 @@ class TEGroupedLinear(nn.Module):
 
     def get_input(self):
         return torch.randn(self.num_gemms * 2, 16)
+
+
+class TEGroupedLinearNoBias(TEGroupedLinear):
+    """Megatron-Core's MoE experts: TE 2.21+ passes the grouped GEMM no bias tensors."""
+
+    bias = False
 
 
 # AWQ-lite and SmoothQuant calibration (model_calib.py's `AWQLiteHelper` and its
@@ -73,7 +82,7 @@ _AWQ_SMOOTHQUANT_CFGS = [
 ]
 
 
-@pytest.mark.parametrize("model_cls", [TELinear, TEGroupedLinear])
+@pytest.mark.parametrize("model_cls", [TELinear, TEGroupedLinear, TEGroupedLinearNoBias])
 @pytest.mark.parametrize(
     "config",
     [
@@ -91,7 +100,7 @@ _AWQ_SMOOTHQUANT_CFGS = [
 )
 def test_quantize(model_cls, config):
     """Test quantize function can run without problems."""
-    if model_cls is TEGroupedLinear and config in _AWQ_SMOOTHQUANT_CFGS:
+    if issubclass(model_cls, TEGroupedLinear) and config in _AWQ_SMOOTHQUANT_CFGS:
         pytest.skip("AWQ-lite/SmoothQuant calibration doesn't support GroupedLinear yet")
 
     if (
@@ -116,9 +125,34 @@ def test_quantize(model_cls, config):
     model = model_cls().cuda()
     calib_data = [model.get_input().cuda() for _ in range(1)]
     quantize_model_and_forward(model, config, calib_data)
+    if issubclass(model_cls, TEGroupedLinear):
+        _assert_experts_quantize_their_weights(model, calib_data[0])
 
 
-def test_grouped_post_restore_preserves_weight_amax():
+def _assert_experts_quantize_their_weights(model, x):
+    """Each expert's quantizer must get that expert's weight, in inference and autograd forwards."""
+    grouped_linear = model.net
+    seen = {}
+    hooks = [
+        quantizer.register_forward_hook(lambda m, args, out, i=i: seen.update({i: args[0]}))
+        for i, quantizer in enumerate(grouped_linear.weight_quantizer)
+    ]
+    expected = {
+        i: getattr(grouped_linear, f"weight{i}").data_ptr() for i in range(grouped_linear.num_gemms)
+    }
+    try:
+        for grad_enabled in (False, True):
+            seen.clear()
+            with torch.set_grad_enabled(grad_enabled):
+                model(x)
+            assert {i: w.data_ptr() for i, w in seen.items()} == expected, grad_enabled
+    finally:
+        for hook in hooks:
+            hook.remove()
+
+
+@pytest.mark.parametrize("pinned_per_channel", [False, True])
+def test_grouped_post_restore_preserves_weight_amax(pinned_per_channel):
     """Grouped restore must not clear calibrated state for non-representative experts."""
     model = TEGroupedLinear().cuda()
     with torch.no_grad():
@@ -126,16 +160,72 @@ def test_grouped_post_restore_preserves_weight_amax():
             getattr(model.net, f"weight{index}").fill_(0.25 + index)
 
     data = model.get_input().cuda()
-    mtq.quantize(model, copy.deepcopy(mtq.FP8_DEFAULT_CFG), lambda module: module(data))
+    config = mtq.INT8_DEFAULT_CFG if pinned_per_channel else mtq.FP8_DEFAULT_CFG
+    mtq.quantize(model, copy.deepcopy(config), lambda module: module(data))
 
     quantizers = model.net.weight_quantizer
     assert isinstance(quantizers, GroupedQuantizer)
+    if pinned_per_channel:
+        # A per-channel quantizer's one-entry amax (e.g. a constant_amax pin) fits every channel.
+        for index, quantizer in enumerate(quantizers):
+            quantizer.reset_amax()
+            quantizer.amax = torch.tensor(2.0 + index, device="cuda")
     before_restore = [quantizer.amax.clone() for quantizer in quantizers]
 
     model.net.modelopt_post_restore()
 
     for quantizer, expected in zip(quantizers, before_restore):
         torch.testing.assert_close(quantizer.amax, expected)
+
+
+def test_grouped_post_restore_resizes_per_channel_amax_off_cuda():
+    """A per-channel amax restored at another TP size takes the weight's channels on any device."""
+    model = TEGroupedLinear().cuda()
+    data = model.get_input().cuda()
+    mtq.quantize(model, copy.deepcopy(mtq.INT8_DEFAULT_CFG), lambda module: module(data))
+    model.cpu()
+    for quantizer in model.net.weight_quantizer:
+        quantizer.reset_amax()
+        quantizer.amax = torch.ones(model.net.weight0.shape[0] // 2, 1)  # saved at twice the TP
+
+    # As Megatron's sharded extra-state restore runs it.
+    model.net._modelopt_resharding_restore = True
+    model.net.modelopt_post_restore()
+
+    for quantizer in model.net.weight_quantizer:
+        assert quantizer.amax.shape == (model.net.weight0.shape[0], 1)
+
+
+@pytest.mark.parametrize(
+    "case", ["disable", "disable_quant", "use_constant_amax", "fp8_other_axis", "oversized"]
+)
+def test_grouped_restore_keeps_disabled_quantizer_amax(case):
+    """A saved amax the weight still takes (or doesn't use) keeps its shape on an unchanged restore."""
+    model_quant, model_ref = TEGroupedLinear().cuda(), TEGroupedLinear().cuda()
+    data = model_quant.get_input().cuda()
+    config = mtq.FP8_PER_CHANNEL_PER_TOKEN_CFG if case == "fp8_other_axis" else mtq.INT8_DEFAULT_CFG
+    mtq.quantize(model_quant, copy.deepcopy(config), lambda module: module(data))
+    if case == "disable_quant":
+        for quantizer in model_quant.net.weight_quantizer:
+            quantizer.disable_quant()
+    if case == "oversized":
+        # The INT8 kernel indexes only the first entries of a larger per-channel amax.
+        for quantizer in model_quant.net.weight_quantizer:
+            quantizer.reset_amax()
+            quantizer.amax = torch.ones(2 * model_quant.net.weight0.shape[0], 1, device="cuda")
+    else:
+        # The configured axis no longer describes the saved amax, which the kernels still use.
+        attributes = {"axis": 1}
+        if case == "disable":
+            attributes["enable"] = False
+        elif case == "use_constant_amax":
+            attributes["use_constant_amax"] = True
+        set_quantizer_attributes_partial(model_quant, "*weight_quantizer*", attributes)
+
+    mto.restore_from_modelopt_state(model_ref, mto.modelopt_state(model_quant))
+    model_ref.load_state_dict(model_quant.state_dict())
+    for restored, saved in zip(model_ref.net.weight_quantizer, model_quant.net.weight_quantizer):
+        assert torch.equal(restored.amax, saved.amax)
 
 
 @pytest.mark.parametrize("share_weight_quantizer", [False, True])
@@ -232,6 +322,22 @@ def test_quantize_forward_backward():
 
         # In-directly tests that gradients were computed correctly
         assert linear.weight.grad is not None and linear.weight.grad.abs().sum() > 0.0
+
+
+@torch.no_grad()
+def test_layernorm_linear_calibration_reads_the_normalized_input():
+    """GPTQ, AWQ, local Hessian and imatrix read a ``LayerNormLinear``'s GEMM input, which is the
+    normalized forward argument, not the argument itself."""
+    set_seed()
+    model = nn.Sequential(te.pytorch.LayerNormLinear(32, 16, normalization="RMSNorm")).cuda()
+    model[0].layer_norm_weight.uniform_(0.5, 2.0)
+    mtq.quantize(model, mtq.INT8_DEFAULT_CFG, lambda m: m(torch.randn(4, 32, device="cuda")))
+    layer = model[0]
+    x = 10 * torch.randn(4, 32, device="cuda")
+    out, gemm_input = forward_and_gemm_input(layer, layer.forward, x)
+    rms = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + layer.eps)
+    torch.testing.assert_close(gemm_input, x * rms * layer.layer_norm_weight)
+    torch.testing.assert_close(out, layer(x))
 
 
 @pytest.mark.parametrize(

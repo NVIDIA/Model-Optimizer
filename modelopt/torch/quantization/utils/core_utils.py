@@ -22,6 +22,7 @@ import weakref
 from collections import namedtuple
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
+from functools import cache
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
@@ -216,6 +217,24 @@ def reduce_sum(input, axis=None, keepdims=True):
     return output
 
 
+def _weight_quantizer_container(module, weight_name):
+    """Resolve singular, grouped, plural and legacy first-projection layouts once."""
+    from ..nn import GroupedQuantizer, SequentialQuantizer, TensorQuantizer
+
+    singular = quantizer_attr_names(weight_name).weight_quantizer
+    container = getattr(module, singular, None)
+    if isinstance(container, TensorQuantizer | SequentialQuantizer | GroupedQuantizer):
+        return container
+    container = getattr(module, singular + "s", None)
+    if isinstance(container, nn.ModuleList):
+        return container
+    if weight_name == getattr(module, "_first_proj_attr", None) and weight_name != "gate_up_proj":
+        container = getattr(module, "gate_up_proj_weight_quantizers", None)
+        if isinstance(container, nn.ModuleList):
+            return container
+    return None
+
+
 def representative_weight_quantizer(module: nn.Module, weight_name: str = "weight"):
     """Return the representative weight quantizer for ``weight_name`` on ``module``.
 
@@ -232,18 +251,71 @@ def representative_weight_quantizer(module: nn.Module, weight_name: str = "weigh
     """
     from ..nn import GroupedQuantizer, SequentialQuantizer, TensorQuantizer
 
-    singular = quantizer_attr_names(weight_name).weight_quantizer
-    q = getattr(module, singular, None)
-    if isinstance(q, TensorQuantizer | SequentialQuantizer):
-        return q
-    if isinstance(q, GroupedQuantizer) and len(q) > 0:
-        return q[0]
-
-    plural = getattr(module, singular + "s", None)
-    if isinstance(plural, nn.ModuleList) and len(plural) > 0:
-        first = plural[0]
+    container = _weight_quantizer_container(module, weight_name)
+    if isinstance(container, TensorQuantizer | SequentialQuantizer):
+        return container
+    if isinstance(container, GroupedQuantizer | nn.ModuleList) and len(container):
+        first = container[0]
         if isinstance(first, TensorQuantizer | SequentialQuantizer):
             return first
+    return None
+
+
+def _weight_quantizer_owners(module, selected):
+    """Map selected quantizers to the physical parameters of the layouts below.
+
+    Grouped per-expert quantizers are not selectable: IQ repair planning refuses them.
+    """
+    owners = {}
+    for name in weight_attr_names(module):
+        quantizers = _weight_quantizer_container(module, name)
+        if quantizers is None:
+            continue
+        matches = selected.intersection(id(q) for q in quantizers.modules())
+        if matches:
+            if module._parameters.get(name) is None:
+                raise ValueError(
+                    f"Selected quantizer on {type(module).__name__}.{name} "
+                    "has no registered physical parameter"
+                )
+            owners.update(dict.fromkeys(matches, name))
+    if owners.keys() != selected:
+        raise ValueError("Selected quantizers have unsupported physical weight ownership")
+    return owners
+
+
+def _storage_byte_span(tensor: torch.Tensor):
+    """``(device, first byte, end byte)`` of the absolute storage ``tensor`` spans, or None.
+
+    Absolute addresses also detect overlap between tensors whose storages are distinct objects over
+    the same memory, such as two ``torch.from_numpy`` slices of one array. Layouts without
+    inspectable storage raise ``NotImplementedError``.
+    """
+    if tensor.is_meta or tensor.numel() == 0:
+        return None
+    start = tensor.untyped_storage().data_ptr() + tensor.storage_offset() * tensor.element_size()
+    last = sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride()))
+    return tensor.device, start, start + (last + 1) * tensor.element_size()
+
+
+def _storage_overlap(storage_ranges):
+    """A written interval in ``storage_ranges`` that overlaps another interval, or None.
+
+    ``storage_ranges`` maps each device to ``(first byte, end byte, write, ...)`` intervals, as
+    ``_storage_byte_span`` reports them. Unwritten intervals may overlap each other. Sorting each
+    device's intervals once and sweeping them keeps the check O(n log n) in the interval count.
+    """
+    for intervals in storage_ranges.values():
+        end, written = -1, None
+        for interval in sorted(intervals, key=lambda interval: interval[:2]):
+            start, stop, write = interval[:3]
+            if written is not None and start < written[1]:
+                return written
+            if write and start < end:
+                return interval
+            end = max(end, stop)
+            if write and (written is None or stop > written[1]):
+                written = interval
     return None
 
 
@@ -277,14 +349,6 @@ def weight_attr_names(module: nn.Module) -> "Generator[str, None, None]":
         if not isinstance(weight, nn.Parameter):
             continue
         if representative_weight_quantizer(module, name) is not None:
-            yield name
-        elif (
-            name == getattr(module, "_first_proj_attr", None)
-            and name != "gate_up_proj"
-            and isinstance(getattr(module, "gate_up_proj_weight_quantizers", None), nn.ModuleList)
-        ):
-            # Backward compatibility for older non-gated fused-experts wrappers that
-            # kept first-projection quantizers under the gate_up_proj sentinel name.
             yield name
 
 
@@ -553,6 +617,18 @@ def _fsdp2_param_groups(module: nn.Module):
         if isinstance(unit, FSDPModule)
         and (group := fully_shard.state(unit)._fsdp_param_group) is not None
     }.values()
+
+
+def _fsdp2_persistent_parameters(module: nn.Module) -> dict[tuple[nn.Module, str], nn.Parameter]:
+    """Map logical registrations to persistent shards without retaining unsharded views."""
+    parameters = {}
+    for group in _fsdp2_param_groups(module):
+        for parameter in group.fsdp_params:
+            info = parameter._module_info
+            parameters[info.module, info.param_name] = parameter.sharded_param
+            for owner, name in zip(info.shared_modules, info.shared_param_names, strict=True):
+                parameters[owner, name] = parameter.sharded_param
+    return parameters
 
 
 # Per FSDP2 unit, the parameters _fsdp2_owned_params found: the weight-access window opens once per
@@ -989,38 +1065,43 @@ def _fsdp2_rollback_weight_access_context(module, root_model, names):
 
 @contextmanager
 def enable_weight_access_and_writeback(
-    module, root_model, names: "ModuleNames | None" = None, writeback: bool = True
+    module,
+    root_model,
+    names: "ModuleNames | None" = None,
+    writeback: bool = True,
+    *,
+    rollback: bool = False,
 ):
-    """Enable weight access and writeback for a module.
+    """Materialize FSDP2, HF TP or Accelerate weights and publish edits on exit.
 
-    Useful for modules with weight not intact such as Linear layer in FSDP wrapped model or
-    HF accelerate offloaded models (CPU or disk). Under FSDP2 only the parameters FSDP2 manages
-    are gathered (see :func:`fsdp2_weight_access_and_writeback_context`).
+    ``rollback=True`` enables coordinated FSDP2 staging. Callers restore edited values from
+    their own backups; the context yields no undo callback. Other routes retain their native
+    behavior regardless of ``rollback``. Reuse ``names`` to avoid repeated whole-model scans.
+    FSDP2 access is limited to the enclosing unit and its managed descendants.
 
     Args:
-        module: The module to access weights for.
-        root_model: The root model containing the module.
-        names: Pre-built name maps from :func:`module_name_maps`. Without this, every call
-            rebuilds them, which is O(N^2) in total when called in a loop -- significant CPU
-            overhead on large models, particularly Sparse MoE architectures where each expert
-            is its own module.
-        writeback: Whether modified weights must be written back to the owning sharded/offload
-            representation when exiting the context.
+        module: Module whose weights the caller needs.
+        root_model: Logical model root used to find enclosing FSDP2 owners.
+        names: Optional reusable index built from ``root_model``; rebuild after topology changes.
+        writeback: Request the route's native writeback. Default FSDP2 also publishes on
+            body failure; Accelerate CPU aliases can retain edits even when False.
+            Callers needing value restoration must keep their own backups.
+        rollback: Enable coordinated FSDP2 staging; other routes retain native behavior.
     """
     if _get_enclosing_fsdp_module(module, root_model, names) is not None:
-        context = fsdp2_weight_access_and_writeback_context(module, root_model, writeback, names)
+        context = fsdp2_weight_access_and_writeback_context(
+            module, root_model, writeback, names, rollback=rollback
+        )
     elif is_quantized_parallel_linear(module) and hasattr(
         module, "enable_weight_access_and_writeback"
     ):
-        # HF transformers TP sharded linear layer
         context = module.enable_weight_access_and_writeback()
-    elif hasattr(module, "_hf_hook"):
+    elif has_accelerate_offload(module, include_suspended=True):
         from ..plugins.accelerate import weight_access_and_writeback_context
 
         context = weight_access_and_writeback_context(module, writeback)
     else:
         context = nullcontext()
-
     with context:
         yield
 
@@ -1028,9 +1109,11 @@ def enable_weight_access_and_writeback(
 def requires_weight_materialization(module, root_model, names: "ModuleNames | None" = None) -> bool:
     """Whether ``module``'s own weights are currently unreadable and need a window.
 
-    Mirrors the dispatch in :func:`enable_weight_access_and_writeback`, so callers
-    deciding *whether* to open a window agree with what opening one would do. Two things
-    must hold: the module owns tensors that are not directly readable right now
+    Checks the module's own weight owners; the dispatcher also accepts composite modules
+    with offloaded descendants. Gated export callers visit descendants separately, so checking
+    descendants here would repeatedly materialize containers and their children.
+    Two things must hold: the module owns tensors that are
+    not directly readable right now
     (offloaded to meta, or a sharded ``DTensor``), and a context exists that can
     materialize them. Modules already materialized are excluded -- re-entering a window
     would re-run export handlers over already-packed weights.
@@ -1049,21 +1132,49 @@ def requires_weight_materialization(module, root_model, names: "ModuleNames | No
     hook = getattr(module, "_hf_hook", None)
     if hook is None:
         return False
-    from ..plugins.accelerate import _get_offload_hook
-
-    return _get_offload_hook(hook) is not None
+    return _get_accelerate_offload_hook(hook) is not None
 
 
-def has_accelerate_offload(module: nn.Module) -> bool:
-    """Return True if any module in ``module`` has a CPU- or disk-offload accelerate hook."""
+@cache
+def _accelerate_hook_types():
+    # Keep Accelerate optional without repeating imports for every offloaded owner.
+    from accelerate.hooks import AlignDevicesHook, SequentialHook
+
+    return AlignDevicesHook, SequentialHook
+
+
+def _iter_accelerate_offload_hooks(hook, *, include_suspended=False):
+    if hook is None:
+        return
+    align_cls, sequential_cls = _accelerate_hook_types()
+
+    if (
+        isinstance(hook, align_cls)
+        and (hook.offload or (include_suspended and hasattr(hook, "original_devices")))
+        and hook.weights_map is not None
+    ):
+        yield hook
+    elif isinstance(hook, sequential_cls):
+        for h in hook.hooks:
+            yield from _iter_accelerate_offload_hooks(h, include_suspended=include_suspended)
+
+
+def _get_accelerate_offload_hook(hook, *, include_suspended=False):
+    return next(_iter_accelerate_offload_hooks(hook, include_suspended=include_suspended), None)
+
+
+def has_accelerate_offload(module: nn.Module, *, include_suspended: bool = False) -> bool:
+    """Detect offload owners, optionally including hooks suspended by an outer window."""
     try:
-        from ..plugins.accelerate import _get_offload_hook
+        return any(
+            _get_accelerate_offload_hook(
+                getattr(child, "_hf_hook", None), include_suspended=include_suspended
+            )
+            is not None
+            for child in module.modules()
+        )
     except ImportError:
         return False
-
-    return any(
-        _get_offload_hook(getattr(m, "_hf_hook", None)) is not None for m in module.modules()
-    )
 
 
 @contextmanager

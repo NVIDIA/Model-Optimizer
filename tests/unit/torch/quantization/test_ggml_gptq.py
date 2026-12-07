@@ -50,6 +50,8 @@ from modelopt.torch.quantization.utils.calib_utils import (
     gptq_blockwise_update,
 )
 from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCollector
+from modelopt.torch.utils import safe_load, safe_save
+from modelopt.torch.utils.distributed import ParallelState
 
 
 def _problem(rows=6, cols=16, seed=0):
@@ -187,6 +189,29 @@ def test_gptq_on_a_ggml_format_pins_the_payload_it_chose():
         return ((weight - original.weight) @ inputs.T).square().sum()
 
     assert weighted_error(decoded) < weighted_error(plain.weight_quantizer(plain.weight))
+
+
+def test_a_failed_update_releases_the_ggml_payload_and_working_tensors(monkeypatch):
+    """A helper whose update raises after encoding keeps neither its payload nor the full-weight
+    unrounded copy alive for as long as the traceback."""
+    helpers = []
+    init = ggml_gptq.GGMLGPTQHelper.__init__
+
+    def record_init(helper, *args, **kwargs):
+        init(helper, *args, **kwargs)
+        helpers.append(helper)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError
+
+    monkeypatch.setattr(ggml_gptq.GGMLGPTQHelper, "__init__", record_init)
+    monkeypatch.setattr(ggml_gptq, "pin_packed_weight", fail)
+    with pytest.raises(RuntimeError):
+        _gptq_model(num_bits="iq2_s")
+
+    assert len(helpers) == 1
+    temporaries = ("_packed", "_unrounded", "_importance", "_search_scales")
+    assert all(getattr(helpers[0], name) is None for name in temporaries)
 
 
 @pytest.mark.parametrize(
@@ -776,7 +801,7 @@ def _recipe(algorithm, num_bits):
     return config, num_bits
 
 
-def _search(model, inputs, formats, effective_bits):
+def _search(model, inputs, formats, effective_bits, checkpoint=None):
     _, state = mtq.auto_quantize(
         model,
         constraints={"effective_bits": effective_bits},
@@ -786,6 +811,7 @@ def _search(model, inputs, formats, effective_bits):
         loss_func=lambda output, x: output.square().sum(),
         num_calib_steps=1,
         num_score_steps=1,
+        checkpoint=checkpoint,
     )
     return state
 
@@ -813,6 +839,23 @@ def _source_weight_refused_on_one_rank_job(rank, size):
 
 def test_source_weight_refused_on_one_rank_raises_on_every_rank(cpu_dist_workers):
     cpu_dist_workers.run(_source_weight_refused_on_one_rank_job)
+
+
+def _experts_whole_on_their_rank_job(rank, size):
+    model = _two_layers()
+    for layer in model:  # each rank's own experts, whole, as Megatron's: no plan records them
+        layer._parallel_state = ParallelState(
+            -1, expert_model_parallel_group=torch.distributed.group.WORLD
+        )
+    inputs = torch.randn(4, 512, generator=torch.Generator().manual_seed(rank))
+    with bounded_collectives():  # few enough bits that GPTQ's format rewrites both
+        assert _search(model, inputs, [_recipe(GPTQ, "iq2_xxs")], 3.0)["best"]["is_satisfied"]
+
+
+def test_gptq_rewrites_experts_no_expert_parallel_load_sharded(cpu_dist_workers):
+    """Only the routed experts an expert-parallel load shards refuse GPTQ: experts each whole on
+    their rank, under an expert-parallel group but no recorded plan, are rewritten as before."""
+    cpu_dist_workers.run(_experts_whole_on_their_rank_job)
 
 
 def _raw_scores(state, recipe_name):
@@ -934,6 +977,7 @@ def test_auto_quantize_snapshots_only_the_weights_calibration_rewrites(moe, monk
         "rotated_imatrix",
         "awq_gptq",
         "layerwise_checkpoint",
+        "after_restored_codes",
     ],
 )
 def test_auto_quantize_refusal_hands_back_the_unconverted_model(case, request):
@@ -941,7 +985,18 @@ def test_auto_quantize_refusal_hands_back_the_unconverted_model(case, request):
     source = _two_layers()
     # An INT4 weight quantizer cannot hold the codes GPTQ would choose.
     formats = [(_int4_config(GPTQ), "INT4_GPTQ")]
-    if case == "tied":
+    checkpoint = None
+    if case == "after_restored_codes":
+        # GPTQ's codes, at fewer bits, restore and replay before INT8's calibration, refused for
+        # a quantizer's missing tensors: replaying the codes rewrote no weights.
+        formats = [_recipe(GPTQ, "iq2_xxs"), mtq.INT8_DEFAULT_CFG]
+        checkpoint = str(request.getfixturevalue("tmp_path") / "search.pth")
+        _search(copy.deepcopy(source), inputs, formats, 16.0, checkpoint)
+        state = safe_load(checkpoint)
+        saved = list(state["quantizer_states"].values())[-1]  # INT8's, calibrated after GPTQ's
+        del saved["state_dict"][next(name for name, t in saved["state_dict"].items() if t)]
+        safe_save(state, checkpoint)
+    elif case == "tied":
         # GPTQ would rewrite the weight under both layers.
         source[1] = torch.nn.Linear(512, 512, bias=False)
         source[1].weight = source[0].weight
@@ -983,7 +1038,7 @@ def test_auto_quantize_refusal_hands_back_the_unconverted_model(case, request):
     held = [dict(vars(config)) for config in configs]
 
     with pytest.raises((ValueError, NotImplementedError)):
-        _search(model, inputs, formats, 16.0)
+        _search(model, inputs, formats, 16.0, checkpoint)
 
     assert not mto.ModeloptStateManager.is_converted(model)
     assert [type(m) for m in model.modules()] == [type(m) for m in source.modules()]
