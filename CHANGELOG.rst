@@ -126,6 +126,7 @@ Changelog
 - ``export_mcore_gpt_to_hf(..., export_extra_modules=True)`` now refuses an EAGLE-1 draft (``use_aux_hidden_state=False``, as in the default EAGLE config) with a clear error instead of failing with an ``AttributeError``; it exports EAGLE-3 drafts, now with their ``d2t`` mapping when the draft vocabulary is smaller than the target's.
 - Fix restoring a Megatron checkpoint of grouped MoE experts with block-scaled weight quantizers (e.g. FP8 2D blocks) at another expert tensor-parallel size before its weights load (as Megatron-Bridge does), which could fail with ``detected nan values in amax``.
 - Fix Minitron pruning and NAS of Mamba and hybrid models such as Nemotron-H failing with Megatron-Core 0.21, and GatedDeltaNet state quantization refusing fla-core 0.6.
+- Fix restoring a Megatron checkpoint of grouped MoE experts with block-scaled weight quantizers (e.g. FP8 2D blocks) at another expert tensor-parallel size before its weights load (as Megatron-Bridge does), which could fail with ``detected nan values in amax`` or, for 1D blocks (e.g. INT4), a CUDA device-side assert or a checkpoint shape mismatch.
 
 *Misc*
 
