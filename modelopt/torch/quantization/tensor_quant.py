@@ -653,6 +653,27 @@ class StackedNVFP4FakeQuantFunction(Function):
         return _fake_quant_backward_function(ctx, grad_outputs, num_args=3)
 
 
+class NVFP4FP8UpcastFakeQuantFunction(Function):
+    """Dynamic NVFP4 fake quantization read back as FP8, as engines that upcast NVFP4 to FP8 do."""
+
+    @staticmethod
+    def forward(ctx, inputs, amax, block_size=16, pass_through_bwd=True):
+        """Forward method; the global scale is the FP8 tensor scale ``amax / 448``."""
+        if not _nvfp4_triton_kernel_enabled():
+            raise RuntimeError("NVFP4 fp8_upcast needs the Triton NVFP4 kernel (compute 8.9+).")
+        if amax.numel() != 1:  # one global scale per tensor, as in dynamic_block_quant
+            amax = amax.amax()
+        _save_for_backward_if_needed(ctx, pass_through_bwd, inputs, amax)
+        return triton_kernel.fp4_fake_quant_block(
+            inputs, amax, block_size=block_size, fp8_upcast=True
+        )
+
+    @staticmethod
+    def backward(ctx, grad_outputs):
+        """Implements straight through estimation with clipping."""
+        return _fake_quant_backward_function(ctx, grad_outputs, num_args=4)
+
+
 def _tensor_quant(inputs, amax, num_bits=8, unsigned=False, narrow_range=True):
     """Shared function body between TensorQuantFunction and FakeTensorQuantFunction."""
     # Fine scale, per channel scale will be handled by broadcasting, which could be tricky. Pop a warning.
@@ -753,5 +774,6 @@ scaled_e4m3 = ScaledE4M3Function.apply
 dynamic_block_quant = DynamicBlockQuantizationFunction.apply
 static_blockwise_fp4_fake_quant = StaticBlockwiseFP4FakeQuantFunction.apply
 stacked_nvfp4_fake_quant = StackedNVFP4FakeQuantFunction.apply
+nvfp4_fp8_upcast_fake_quant = NVFP4FP8UpcastFakeQuantFunction.apply
 fp4_cast_ste = FP4CastSTEFunction.apply
 int_cast_ste = IntCastSTEFunction.apply

@@ -112,12 +112,13 @@ def _new_attention(cls):
     return attention
 
 
-def _nvfp4_quantizer(*, block_size=16, enabled=True):
+def _nvfp4_quantizer(*, block_size=16, enabled=True, fp8_upcast=False):
     quantizer = TensorQuantizer(
         QuantizerAttributeConfig(
             num_bits=(2, 1),
             block_sizes={-1: block_size, "type": "dynamic", "scale_bits": (4, 3)},
             enable=enabled,
+            fp8_upcast=fp8_upcast,
         )
     )
     return quantizer
@@ -284,6 +285,10 @@ def test_attention_kv_defaults_set_only_uncalibrated_dynamic_block16_quantizers(
 
     assert layer.k_bmm_quantizer._amax.item() == 6.0 * 448.0
     assert layer.v_bmm_quantizer._amax.item() == calibrated_amax
+    # fp8_upcast's global scale is amax / 448, so global scale one is amax 448.
+    layer.k_bmm_quantizer = _nvfp4_quantizer(fp8_upcast=True)
+    vllm_plugin._set_vllm_attention_kv_default_amax(layer, torch.device("cpu"))
+    assert layer.k_bmm_quantizer._amax.item() == 448.0
     assert not hasattr(layer.q_bmm_quantizer, "_amax")
     assert not hasattr(layer.p_bmm_quantizer, "_amax")
 
