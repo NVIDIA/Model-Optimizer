@@ -1327,19 +1327,13 @@ def test_one_rank_per_node_runs_the_gpu_memory_monitor(
     assert len(launched) == launches
 
 
-def test_deterministic_attention_falls_back_to_eager(monkeypatch):
+def test_deterministic_attention_defaults_to_the_pinned_sdpa(monkeypatch):
     flags = ["--pyt_ckpt_path", "/models/Qwen3-0.6B", "--deterministic"]
     _, args = _parse_hf_ptq_args(monkeypatch, *flags)
     assert args.deterministic
-    assert args.attn_implementation == "eager"
-
-    _, args = _parse_hf_ptq_args(
-        monkeypatch, *flags, "--attn_implementation", "modelopt_sdpa_efficient"
-    )
     assert args.attn_implementation == "modelopt_sdpa_efficient"
 
-    with pytest.warns(UserWarning, match="using eager"):
-        _, args = _parse_hf_ptq_args(monkeypatch, *flags, "--attn_implementation", "sdpa")
+    _, args = _parse_hf_ptq_args(monkeypatch, *flags, "--attn_implementation", "eager")
     assert args.attn_implementation == "eager"
 
     _, args = _parse_hf_ptq_args(monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B")

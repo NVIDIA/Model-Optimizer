@@ -59,11 +59,13 @@ def test_enable_determinism():
         enable_determinism(7)
 
 
-def test_attention_falls_back_to_eager_unless_it_is_deterministic():
-    assert deterministic_attn_implementation() == "eager"
+def test_attention_is_the_pinned_sdpa_unless_eager_is_asked_for():
+    pytest.importorskip("transformers")
     assert deterministic_attn_implementation("eager") == "eager"
-    with pytest.warns(UserWarning, match="'sdpa'.*using eager"):
-        assert deterministic_attn_implementation("sdpa") == "eager"
+    assert deterministic_attn_implementation() == "modelopt_sdpa_efficient"
+    assert deterministic_attn_implementation("sdpa") == "modelopt_sdpa_efficient"
+    with pytest.warns(UserWarning, match="'flash_attention_2'.*using modelopt_sdpa_efficient"):
+        assert deterministic_attn_implementation("flash_attention_2") == "modelopt_sdpa_efficient"
 
 
 def test_the_efficient_sdpa_is_registered_with_transformers():

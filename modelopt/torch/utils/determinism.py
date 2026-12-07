@@ -65,23 +65,24 @@ def enable_determinism(seed: int) -> None:
 def deterministic_attn_implementation(requested: str | None = None) -> str:
     """Return the attention implementation to load a model with for a reproducible run.
 
-    That is ``requested`` if it is one of ``DETERMINISTIC_ATTN_IMPLEMENTATIONS``, else ``"eager"``,
-    with a warning when something else was asked for. ``"modelopt_sdpa_efficient"`` is SDPA pinned
-    to PyTorch's memory-efficient kernel, with a mask for every batch: like eager it runs one kernel
-    whatever the batch holds, and unlike eager it never builds the attention matrix. It is
-    registered with transformers here, so call this before loading the model.
+    That is ``"eager"`` if asked for, else ``"modelopt_sdpa_efficient"``, with a warning when
+    something other than SDPA was asked for. ``"modelopt_sdpa_efficient"`` is SDPA pinned to
+    PyTorch's memory-efficient kernel, with a mask for every batch: like eager it runs one kernel
+    whatever the batch holds, and unlike eager it never builds the attention matrix. It needs CUDA,
+    and a model whose attention SDPA cannot run, such as one with softcapping or sinks, refuses it:
+    ask for eager there. It is registered with transformers here, so call this before loading the
+    model.
     """
-    if requested is None or requested == "eager":
+    if requested == "eager":
         return "eager"
-    if requested not in DETERMINISTIC_ATTN_IMPLEMENTATIONS:
+    if requested not in (None, "sdpa", _SDPA_EFFICIENT):
         warn_rank_0(
             f"Attention implementation {requested!r} runs another kernel for a sample depending on "
-            f"the other samples in its batch; using eager. Reproducible runs accept "
+            f"the other samples in its batch; using {_SDPA_EFFICIENT}. Reproducible runs accept "
             f"{', '.join(DETERMINISTIC_ATTN_IMPLEMENTATIONS)}."
         )
-        return "eager"
     _register_sdpa_efficient()
-    return requested
+    return _SDPA_EFFICIENT
 
 
 def _register_sdpa_efficient() -> None:

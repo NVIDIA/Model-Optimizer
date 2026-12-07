@@ -1339,12 +1339,13 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Reproducible PTQ: calibrate with an attention implementation whose result for a "
             "sample does not depend on the other samples in its batch (that of the default SDPA "
-            "does): eager, which takes more memory than SDPA, or modelopt_sdpa_efficient, SDPA's "
-            "memory-efficient kernel for every batch, if passed as --attn_implementation. Any "
-            "other --attn_implementation falls back to eager. Also seed every random number "
-            "generator and use deterministic torch kernels (an op without one only warns). The "
-            "scales then depend on which samples are used, not on their order in the dataset or "
-            "on the batch size."
+            "does): modelopt_sdpa_efficient, SDPA's memory-efficient kernel for every batch, or "
+            "eager if passed as --attn_implementation, which takes more memory and also runs a "
+            "model whose attention SDPA cannot (softcapping, sinks). Any other "
+            "--attn_implementation, sdpa included, becomes modelopt_sdpa_efficient. Also seed every "
+            "random number generator and use deterministic torch kernels (an op without one only "
+            "warns). The scales then depend on which samples are used, not on their order in the "
+            "dataset or on the batch size."
         ),
         default=False,
         action="store_true",
