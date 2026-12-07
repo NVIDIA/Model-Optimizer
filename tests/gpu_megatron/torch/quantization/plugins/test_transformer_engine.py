@@ -369,6 +369,31 @@ def test_layernorm_linear_backward_matches_autograd(transform, unquantized_rows)
         torch.testing.assert_close(actual, reference, rtol=1e-2, atol=1e-2)
 
 
+def test_layernorm_linear_backward_bf16_scale_after_dgrad():
+    """In BF16 the pre-quant scale's VJP goes on the dgrad, not the weight: scaling these two
+    weights by 1.25 rounds them to one value, which would cancel their dgrad."""
+    set_seed()
+    layer = te.pytorch.LayerNormLinear(32, 16, normalization="RMSNorm", params_dtype=torch.bfloat16)
+    model = nn.Sequential(layer).cuda()
+    mtq.quantize(model, mtq.INT8_SMOOTHQUANT_CFG, lambda m: m(torch.randn(4, 32).cuda().bfloat16()))
+    layer.weight_quantizer.disable()
+    with torch.no_grad():
+        layer.input_quantizer.pre_quant_scale.fill_(1.25)
+        layer.weight.zero_()
+        layer.weight[:2, 0] = torch.tensor([0.2041015625, 0.205078125])
+    grad_output = torch.zeros(4, 16, device="cuda", dtype=torch.bfloat16)
+    grad_output[:, 0], grad_output[:, 1] = 16, -16
+    x = torch.randn(4, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    layer(x).backward(grad_output)
+    # Only ln_out[:, 0] gets a gradient: 1.25 * 16 * (0.2041015625 - 0.205078125) per token.
+    rms = x.detach().float().pow(2).mean(-1).add(layer.eps).rsqrt()
+    expected_ln_weight_grad = torch.zeros(32, device="cuda")
+    expected_ln_weight_grad[0] = (-0.01953125 * x.detach()[:, 0].float() * rms).sum()
+    torch.testing.assert_close(
+        layer.layer_norm_weight.grad.float(), expected_ln_weight_grad, rtol=1e-2, atol=1e-4
+    )
+
+
 @torch.no_grad()
 def test_layernorm_linear_calibration_reads_the_normalized_input():
     """GPTQ, AWQ, local Hessian and imatrix read a ``LayerNormLinear``'s GEMM input, which is the

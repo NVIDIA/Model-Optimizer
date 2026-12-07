@@ -17,6 +17,8 @@
 
 import inspect
 import warnings
+from contextlib import ExitStack
+from functools import partial
 
 import torch
 import transformer_engine as te
@@ -387,19 +389,36 @@ def _has_transforms(quantizer) -> bool:
     return any(q.pre_quant_scale is not None or q.rotate_is_enabled for q in members)
 
 
-def _transform_vjp(quantizer, grad: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    """Apply the VJP of ``quantizer``'s transforms (STE through QDQ) along ``grad``'s last dim.
+def _transform_vjp(quantizer, grad: torch.Tensor) -> torch.Tensor:
+    """Apply the VJP of ``quantizer``'s transforms (STE through QDQ) along ``grad``'s last dim."""
+    members = list(quantizer) if isinstance(quantizer, SequentialQuantizer) else [quantizer]
+    for member in reversed(members):
+        # The normalized Hadamard transform is symmetric; rotated back after QDQ, it cancels.
+        if member.rotate_is_enabled and not member.rotate_back_is_enabled:
+            grad = member._rotate_inputs(grad)
+        if member.pre_quant_scale is not None:
+            grad = (grad * member.pre_quant_scale).to(grad.dtype)
+    return grad
 
-    The transforms are linear and input-independent, so a zero primal (in the quantizer's
-    ``dtype``) gives the exact VJP.
+
+class _NormBackwardWithVJP:
+    """TE's extension ops, with the norm backwards first applying ``vjp`` to the incoming dgrad.
+
+    The input quantizer's transforms act on the GEMM input, after the norm: their VJP goes on the
+    dgrad GEMM's output once TE has reduced it across TP ranks, not on the BF16 weight before it.
     """
-    if not _has_transforms(quantizer):
-        return grad
-    with torch.enable_grad():
-        primal = torch.zeros(grad.shape, dtype=dtype, device=grad.device, requires_grad=True)
-        transformed = apply_without_qdq(quantizer, primal)
-        (vjp,) = torch.autograd.grad(transformed, primal, grad.to(transformed.dtype))
-    return vjp.to(grad.dtype)
+
+    def __init__(self, tex, vjp):
+        self._tex, self._vjp = tex, vjp
+
+    def __getattr__(self, name):
+        return getattr(self._tex, name)
+
+    def layernorm_bwd(self, dgrad, *args, **kwargs):
+        return self._tex.layernorm_bwd(self._vjp(dgrad), *args, **kwargs)
+
+    def rmsnorm_bwd(self, dgrad, *args, **kwargs):
+        return self._tex.rmsnorm_bwd(self._vjp(dgrad), *args, **kwargs)
 
 
 class _QuantLayerNormLinearFunc(torch.autograd.Function):
@@ -428,7 +447,6 @@ class _QuantLayerNormLinearFunc(torch.autograd.Function):
             # We need to recompute the quantized input for the backward pass, so we save the input_quantizer
             ctx.modelopt_input_quantizer = input_quantizer
             ctx.modelopt_weight_quantizer = weight_quantizer
-            ctx.modelopt_weight_dtype = weight.dtype
             ctx.modelopt_unquantized_rows = unquantized_rows
 
         original_gemm = te_layernorm_linear.general_gemm
@@ -475,9 +493,6 @@ class _QuantLayerNormLinearFunc(torch.autograd.Function):
             # dgrad GEMM; dx = dy * qw; Called as gemm(qw, dy, ...)
             if gemm_call_counter["count"] == 0:
                 gemm_call_counter["count"] += 1
-                # The input transforms act on the last dim, so their VJP on dy @ qw equals
-                # dy @ VJP(qw); applying it to qw keeps TE's TP / userbuffer dgrad handling.
-                a = _transform_vjp(input_quantizer, a, b.dtype)
                 return original_gemm(a, b, *gemm_args, **gemm_kwargs)
 
             # The second time, gemm is used for wgrad calculation
@@ -487,6 +502,12 @@ class _QuantLayerNormLinearFunc(torch.autograd.Function):
             # but gemm is called with the unquantized input (a)
             # So lets first get the quantized input (qinput) and then call the gemm
             qinput = input_quantizer(a)
+            # The transform VJP applies to this GEMM's gradient only, not to one it accumulates into
+            # (fused wgrad accumulation).
+            main_grad = gemm_kwargs.get("out") if weight_transforms else None
+            accumulate = gemm_kwargs.get("accumulate", False)
+            if main_grad is not None:
+                gemm_kwargs = {**gemm_kwargs, "out": None, "accumulate": False}
             outputs = original_gemm(qinput, b, *gemm_args, **gemm_kwargs)
             if outputs[0] is None:
                 return outputs
@@ -498,15 +519,32 @@ class _QuantLayerNormLinearFunc(torch.autograd.Function):
                 outputs[0][rows] = (dy.t() @ x.reshape(dy.shape[0], -1).to(dy.dtype)).to(
                     outputs[0].dtype
                 )
+            if not weight_transforms:
+                return outputs
             # This is the gradient of the transformed weight; chain it to the stored weight.
-            wgrad = _transform_vjp(weight_quantizer, outputs[0], ctx.modelopt_weight_dtype)
+            wgrad = _transform_vjp(weight_quantizer, outputs[0])
+            if main_grad is not None:
+                wgrad = main_grad.add_(wgrad) if accumulate else main_grad.copy_(wgrad)
             return (wgrad, *outputs[1:])
 
-        with replace_function(
-            te_layernorm_linear,
-            "general_gemm",
-            _patched_general_gemm,
-        ):
+        weight_transforms = _has_transforms(weight_quantizer)
+        input_transforms = _has_transforms(input_quantizer)
+        if input_transforms and ctx.return_layernorm_output:
+            # TE adds the returned norm output's gradient to dgrad before the norm backward.
+            raise NotImplementedError(
+                "Backward through a LayerNormLinear with return_layernorm_output=True whose input "
+                "quantizer scales or rotates its input isn't supported."
+            )
+        tex = te_layernorm_linear.tex
+        with ExitStack() as stack:
+            stack.enter_context(
+                replace_function(te_layernorm_linear, "general_gemm", _patched_general_gemm)
+            )
+            if input_transforms:
+                vjp = partial(_transform_vjp, input_quantizer)
+                stack.enter_context(
+                    replace_function(te_layernorm_linear, "tex", _NormBackwardWithVJP(tex, vjp))
+                )
             # During backward, the patch does not exist; autograd will automatically use
             # _QuantLayerNormLinearFunc.backward
             outputs = te_layernorm_linear._LayerNormLinear.backward(ctx, *grad_outputs)
@@ -514,7 +552,6 @@ class _QuantLayerNormLinearFunc(torch.autograd.Function):
         for name in (
             "modelopt_input_quantizer",
             "modelopt_weight_quantizer",
-            "modelopt_weight_dtype",
             "modelopt_unquantized_rows",
         ):
             delattr(ctx, name)
