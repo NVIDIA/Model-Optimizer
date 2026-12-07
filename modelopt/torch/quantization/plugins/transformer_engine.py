@@ -552,11 +552,16 @@ class _QuantLayerNormLinearFunc(torch.autograd.Function):
 
         weight_transforms = _has_transforms(weight_quantizer)
         input_transforms = _has_transforms(input_quantizer)
-        if input_transforms:
-            # TE >= 2.22 keeps the backward flags in ``ctx.backward_objects``.
-            args = getattr(ctx, "backward_objects", None) or ctx
-            # TE then reduce-scatters the dgrad after the GEMM, as without userbuffers.
-            if getattr(args, "ub_overlap_rs_dgrad", False):
+        # TE >= 2.22 keeps the backward flags in ``ctx.backward_objects``.
+        args = getattr(ctx, "backward_objects", None) or ctx
+        if getattr(args, "ub_overlap_rs_dgrad", False):
+            # TE then reduce-scatters the dgrad after the GEMM, as without userbuffers. All TP ranks
+            # must agree, as they run that reduce-scatter together, but their transforms can differ.
+            any_transforms = torch.tensor(input_transforms, device=grad_outputs[0].device)
+            torch.distributed.all_reduce(
+                any_transforms, op=torch.distributed.ReduceOp.MAX, group=args.tp_group
+            )
+            if any_transforms.item():
                 args.ub_overlap_rs_dgrad = False
         with replace_function(te_layernorm_linear, "general_gemm", _patched_general_gemm):
             # During backward, the patch does not exist; autograd will automatically use

@@ -456,11 +456,15 @@ def _test_layernorm_linear_backward_userbuffers(rank, size):
                 ub_overlap_rs_dgrad=ub_overlap_rs_dgrad,
                 ub_name="qkv",
             ).cuda()
-            mtq.quantize(nn.Sequential(layer), mtq.INT8_SMOOTHQUANT_CFG, lambda m: m(x))
+            mtq.quantize(nn.Sequential(layer), mtq.INT8_DEFAULT_CFG, lambda m: m(x))
             layer.weight_quantizer.disable()
             with torch.no_grad():
-                # As in test_layernorm_linear_backward_bf16_scale_after_dgrad.
-                layer.input_quantizer.pre_quant_scale.fill_(1.25)
+                # As in test_layernorm_linear_backward_bf16_scale_after_dgrad, on rank 0 only: the
+                # other rank, without input transforms, must still join its reduce-scatter.
+                if rank == 0:
+                    layer.input_quantizer.pre_quant_scale = torch.full(
+                        (hidden,), 1.25, device="cuda", dtype=torch.bfloat16
+                    )
                 layer.weight.zero_()
                 layer.weight[:2, 0] = torch.tensor([0.2041015625, 0.205078125])
             inp = x.clone().requires_grad_()
@@ -474,8 +478,9 @@ def _test_layernorm_linear_backward_userbuffers(rank, size):
 
 
 def test_layernorm_linear_backward_userbuffers(dist_workers_size_2):
-    """With TE's userbuffer dgrad reduce-scatter, the input transform VJP still goes on the dgrad:
-    in BF16 it would cancel the two weights' dgrad on the weight."""
+    """With TE's userbuffer dgrad reduce-scatter, the input transform VJP still goes on the dgrad
+    (in BF16 it would cancel the two weights' dgrad on the weight), also when only one TP rank has
+    such transforms."""
     dist_workers_size_2.run(_test_layernorm_linear_backward_userbuffers)
 
 
