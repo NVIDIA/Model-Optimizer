@@ -16,6 +16,7 @@
 """Tests for local Hessian-weighted MSE calibration (CPU)."""
 
 import warnings
+from datetime import timedelta
 
 import pytest
 import torch
@@ -325,6 +326,18 @@ def _data_parallel_local_hessian_job(rank, size):
         torch.distributed.all_gather(gathered, amax.contiguous())
         assert all(torch.equal(gathered[0], other) for other in gathered[1:]), name
 
+    # A quantized linear passed as the model itself, whose weight quantizer has no owner prefix.
+    torch.manual_seed(0)
+    linear = nn.Linear(16, 8)
+    mtq.quantize(linear, INT8_WEIGHT_CFG, forward_loop=lambda m: m(torch.randn(8, 16)))
+    local_hessian_calibrate(
+        linear, lambda m: [m(x) for x in _rank_batches(rank)], fp8_scale_sweep=False, debug=True
+    )
+    acc = linear._local_hessian_accumulators[id(linear.weight_quantizer)]
+    ref = _pooled_hessian(range(size))
+    assert acc.num_samples == ref.num_samples
+    assert torch.allclose(acc.hessian_per_block, ref.hessian_per_block, rtol=1e-5)
+
 
 def test_data_parallel_local_hessian_sums_hessians_over_ranks(cpu_dist_workers):
     """Every rank ends with the Hessian and count of the pooled tokens, and the same scales."""
@@ -352,3 +365,35 @@ def _replica_group_local_hessian_job(rank, size):
 def test_local_hessian_sums_only_over_the_weights_data_parallel_group(cpu_dist_workers):
     """A weight is pooled over its module's data-parallel group, not over every rank."""
     cpu_dist_workers.run(_replica_group_local_hessian_job)
+
+
+def _stage_local_job(rank, size):
+    own = [torch.distributed.new_group([r]) for r in range(size)]
+    # Times out in seconds instead of hanging if one rank waits in it for the others.
+    spanning = torch.distributed.new_group(list(range(size)), timeout=timedelta(seconds=5))
+    try:
+        # Pipeline stages: each rank's weights are its own, but only rank 0 holds a module whose
+        # quantizers are all disabled (as a recipe skips a conv) naming a group across the stages.
+        torch.manual_seed(0)
+        model = _RoutedLinears()
+        mtq.quantize(model, INT8_WEIGHT_CFG, forward_loop=lambda m: m(torch.randn(8, 16)))
+        model.shared.parallel_state = ParallelState(data_parallel_group=own[rank])
+        model.expert.parallel_state = ParallelState(
+            data_parallel_group=spanning if rank == 0 else own[rank]
+        )
+        model.expert.weight_quantizer.disable()
+        local_hessian_calibrate(
+            model, lambda m: [m(x) for x in _rank_batches(rank)], fp8_scale_sweep=False, debug=True
+        )
+        acc = model._local_hessian_accumulators[id(model.shared.weight_quantizer)]
+        ref = _pooled_hessian([rank])
+        assert torch.allclose(acc.hessian_per_block, ref.hessian_per_block, rtol=1e-5)
+    finally:
+        for group in [*own, spanning]:
+            if isinstance(group, torch.distributed.ProcessGroup):
+                torch.distributed.destroy_process_group(group)
+
+
+def test_local_hessian_skips_groups_of_disabled_modules(cpu_dist_workers):
+    """A module with every quantizer disabled joins no Hessian collective, so stages do not hang."""
+    cpu_dist_workers.run(_stage_local_job)
