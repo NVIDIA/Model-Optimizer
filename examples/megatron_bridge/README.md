@@ -53,16 +53,15 @@ Some features (e.g. [`--vllm_fakequant_export`](#evaluating-a-qad-checkpoint-in-
 export MBRIDGE_DIR=${PWD}/Megatron-Bridge
 git clone https://github.com/NVIDIA-NeMo/Megatron-Bridge.git ${MBRIDGE_DIR}
 git -C ${MBRIDGE_DIR} checkout 24b6adc89f5429e55863abc4cee56173eb5eff1a
+git -C "${MBRIDGE_DIR}" apply "${MODELOPT_DIR}/examples/megatron_bridge/patches/preserve_parameter_dtype.patch"
 git -C ${MBRIDGE_DIR} submodule update --init 3rdparty/Megatron-LM
 ```
 
-> [!IMPORTANT]
-> Temporary dependency notice: the pinned commit above does **not** include
-> `preserve_parameter_dtype`. Fake-quantized export in this branch requires a
-> pending Megatron-Bridge update; its public installation prerequisite is not
-> available yet. Update this pin before publishing these CLI changes.
+The bundled [dtype-preservation backport](patches/preserve_parameter_dtype.patch) adds the
+fake-quantized export API while keeping the current model-builder API and Megatron-Core pin.
+Its upstream implementation is in [Megatron-LM #10249](https://github.com/NVIDIA/Megatron-LM/pull/10249).
 
-and add these mounts to the `docker run` command above:
+Add these mounts to the `docker run` command above:
 
 ```bash
   -v ${MBRIDGE_DIR}/src/megatron/bridge:/opt/Megatron-Bridge/src/megatron/bridge \
