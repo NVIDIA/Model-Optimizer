@@ -53,6 +53,41 @@ def test_need_calibration():
     assert need_calibration(NVFP4_DEFAULT_CFG)
 
 
+@pytest.mark.parametrize(
+    ("amax_config", "expected"),
+    [
+        pytest.param({"use_constant_amax": True}, False, id="unit-scale"),
+        pytest.param({"constant_amax": 448.0}, False, id="explicit-amax"),
+        pytest.param({}, True, id="calibrate"),
+    ],
+)
+def test_need_calibration_with_fixed_attention_amax(amax_config, expected):
+    config = {
+        "algorithm": None,
+        "quant_cfg": [
+            {"quantizer_name": "*", "enable": False},
+            {
+                "quantizer_name": "*.experts.*input_quantizer",
+                "cfg": {"num_bits": (4, 3), "type": "dynamic"},
+            },
+            {
+                "quantizer_name": "*q_bmm_quantizer",
+                "cfg": {"num_bits": (4, 3), **amax_config},
+            },
+            {
+                "quantizer_name": "*[kv]_bmm_quantizer",
+                "cfg": {
+                    "num_bits": (2, 1),
+                    "block_sizes": {-1: 16, "type": "dynamic", "scale_bits": (4, 3)},
+                    **amax_config,
+                },
+            },
+        ],
+    }
+    assert need_calibration(config) is expected
+    assert need_calibration(QuantizeConfig(**config)) is expected
+
+
 def test_need_calibration_with_list_cfg():
     """need_calibration must handle sequential (list) cfg entries without crashing."""
     # Static list-cfg on a non-weight quantizer → needs calibration
