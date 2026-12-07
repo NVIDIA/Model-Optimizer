@@ -125,7 +125,7 @@ If you have prompts but no target responses yet, `compute_sparse_policy_vllm.py`
 responses and records the policy in the same vLLM pass, so the target runs once instead of twice.
 It takes the same input, drops each conversation's final assistant turn if there is one, and
 generates a new one at temperature 1 with the given top-k and top-p. The output is the same shard
-format, and no generation-tag chat template is needed.
+format, and no generation-tag chat template is needed. It needs vLLM 0.10 or later.
 
 ```bash
 python collect_hidden_states/compute_sparse_policy_vllm.py \
