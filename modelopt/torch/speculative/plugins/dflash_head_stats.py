@@ -30,6 +30,12 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+try:  # ships with torch's CUDA builds; without it the statistics run through torch.compile
+    import triton
+    import triton.language as tl
+except ImportError:
+    triton = None
+
 __all__ = [
     "TERMS",
     "HeadRequest",
@@ -166,6 +172,125 @@ def _compiled_chunk_stats():
     return torch.compile(_chunk_stats)
 
 
+_STATS_BLOCK = 2048
+
+if triton is not None:
+
+    @triton.jit
+    def _head_stats_kernel(
+        logits_ptr,
+        teacher_ptr,
+        targets_ptr,
+        lse_ptr,
+        kd_ce_ptr,
+        hard_ce_ptr,
+        top1_ptr,
+        kd_grad_ptr,
+        hard_grad_ptr,
+        lse_grad_ptr,
+        vocab,
+        stride_logits,
+        stride_teacher,
+        want_kd: tl.constexpr,
+        want_hard: tl.constexpr,
+        grad_kd: tl.constexpr,
+        grad_hard: tl.constexpr,
+        grad_lse: tl.constexpr,
+        block: tl.constexpr,
+    ):
+        # One row per program and two passes over its vocab: online softmax statistics of the
+        # logits and of the teacher's, then the gradients, which need both normalizers.
+        row = tl.program_id(0).to(tl.int64)
+        logits_row = logits_ptr + row * stride_logits
+        teacher_row = teacher_ptr + row * stride_teacher
+        cols = tl.arange(0, block)
+        max_z = tl.full([], float("-inf"), tl.float32)
+        sum_z = tl.zeros([], tl.float32)
+        best = tl.full([], float("-inf"), tl.float32)
+        best_idx = tl.zeros([], tl.int64)
+        max_t = tl.full([], float("-inf"), tl.float32)
+        sum_t = tl.zeros([], tl.float32)
+        sum_tz = tl.zeros([], tl.float32)  # sum over the vocab of exp(t - max_t) * z
+        for start in range(0, vocab, block):
+            idx = start + cols
+            mask = idx < vocab
+            z = tl.load(logits_row + idx, mask=mask, other=float("-inf")).to(tl.float32)
+            tile_max = tl.max(z, axis=0)
+            tile_idx = (start + tl.argmax(z, axis=0)).to(tl.int64)
+            best_idx = tl.where(tile_max > best, tile_idx, best_idx)  # the first maximum wins
+            best = tl.maximum(best, tile_max)
+            new_max = tl.maximum(max_z, tile_max)
+            sum_z = sum_z * tl.exp(max_z - new_max) + tl.sum(tl.exp(z - new_max), axis=0)
+            max_z = new_max
+            if want_kd:
+                t = tl.load(teacher_row + idx, mask=mask, other=float("-inf")).to(tl.float32)
+                new_max_t = tl.maximum(max_t, tl.max(t, axis=0))
+                rescale = tl.exp(max_t - new_max_t)
+                e = tl.exp(t - new_max_t)
+                sum_t = sum_t * rescale + tl.sum(e, axis=0)
+                sum_tz = sum_tz * rescale + tl.sum(tl.where(mask, e * z, 0.0), axis=0)
+                max_t = new_max_t
+        lse = max_z + tl.log(sum_z)
+        lse_t = max_t + tl.log(sum_t)
+        tl.store(lse_ptr + row, lse)
+        tl.store(top1_ptr + row, best_idx)
+        if want_kd:  # -sum(p * log q) = lse - sum(p * z)
+            tl.store(kd_ce_ptr + row, lse - sum_tz / sum_t)
+        target = tl.load(targets_ptr + row)
+        if want_hard:
+            tl.store(hard_ce_ptr + row, lse - tl.load(logits_row + target).to(tl.float32))
+        if grad_kd or grad_hard or grad_lse:
+            for start in range(0, vocab, block):
+                idx = start + cols
+                mask = idx < vocab
+                out = row * stride_logits + idx
+                q = tl.exp(tl.load(logits_row + idx, mask=mask, other=0.0).to(tl.float32) - lse)
+                if grad_kd:
+                    t = tl.load(teacher_row + idx, mask=mask, other=0.0).to(tl.float32)
+                    grad = q - tl.exp(t - lse_t)
+                    tl.store(kd_grad_ptr + out, grad.to(kd_grad_ptr.dtype.element_ty), mask=mask)
+                if grad_hard:
+                    grad = q - (idx == target).to(tl.float32)
+                    tl.store(
+                        hard_grad_ptr + out, grad.to(hard_grad_ptr.dtype.element_ty), mask=mask
+                    )
+                if grad_lse:
+                    tl.store(lse_grad_ptr + out, q.to(lse_grad_ptr.dtype.element_ty), mask=mask)
+
+
+def _triton_chunk_stats(raw, teacher, targets, teacher_is_logits, scale, cap, want, grads, top_k):
+    """``_chunk_stats`` for untransformed logits and no top-k, in one memory-bound kernel."""
+    rows = raw.shape[0]
+    dz = {t: torch.empty_like(raw) for t in grads}
+    vals = {t: torch.empty(rows, device=raw.device, dtype=torch.float32) for t in TERMS}
+    top1 = torch.empty(rows, device=raw.device, dtype=torch.long)
+    teacher = raw if teacher is None else teacher
+    _head_stats_kernel[(rows,)](
+        raw,
+        teacher,
+        top1 if targets is None else targets,
+        vals["lse"],
+        vals["kd_ce"],
+        vals["hard_ce"],
+        top1,
+        dz.get("kd_ce", raw),
+        dz.get("hard_ce", raw),
+        dz.get("lse", raw),
+        raw.shape[1],
+        raw.stride(0),
+        teacher.stride(0),
+        want_kd="kd_ce" in want,
+        want_hard="hard_ce" in want,
+        grad_kd="kd_ce" in grads,
+        grad_hard="hard_ce" in grads,
+        grad_lse="lse" in grads,
+        block=_STATS_BLOCK,
+        num_warps=4,
+    )
+    stats = tuple(vals[t] if t in want else None for t in TERMS)
+    return tuple(dz[t] for t in grads), stats, top1, None, None, None
+
+
 def _cat(parts):
     return None if parts[0] is None else torch.cat(parts)
 
@@ -187,6 +312,12 @@ class _FusedHead(torch.autograd.Function):
         chunk,
     ):
         stats_fn = _compiled_chunk_stats() if hidden.device.type == "cuda" else _chunk_stats
+        if (
+            triton is not None
+            and hidden.device.type == "cuda"
+            and (scale, cap, top_k) == (None, None, 0)
+        ):
+            stats_fn = _triton_chunk_stats
         # The head runs in its own dtype and the statistics in fp32, whatever autocast says.
         with torch.autocast(hidden.device.type, enabled=False):
             h = hidden.to(weight.dtype)
