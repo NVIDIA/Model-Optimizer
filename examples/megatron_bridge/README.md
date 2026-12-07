@@ -53,13 +53,8 @@ Some features (e.g. [`--vllm_fakequant_export`](#evaluating-a-qad-checkpoint-in-
 export MBRIDGE_DIR=${PWD}/Megatron-Bridge
 git clone https://github.com/NVIDIA-NeMo/Megatron-Bridge.git ${MBRIDGE_DIR}
 git -C ${MBRIDGE_DIR} checkout 24b6adc89f5429e55863abc4cee56173eb5eff1a
-git -C "${MBRIDGE_DIR}" apply "${MODELOPT_DIR}/examples/megatron_bridge/patches/preserve_parameter_dtype.patch"
 git -C ${MBRIDGE_DIR} submodule update --init 3rdparty/Megatron-LM
 ```
-
-The bundled [dtype-preservation backport](patches/preserve_parameter_dtype.patch) adds the
-fake-quantized export API while keeping the current model-builder API and Megatron-Core pin.
-Its upstream implementation is in [Megatron-LM #10249](https://github.com/NVIDIA/Megatron-LM/pull/10249).
 
 Add these mounts to the `docker run` command above:
 
@@ -444,7 +439,7 @@ The distilled checkpoint retains the ModelOpt quantization state, so it can be c
 
 #### Evaluating a QAD checkpoint in vLLM with fake quantization
 
-For **fake-quantized evaluation** of a format vLLM has no kernels for (e.g. NVFP4 on Hopper, GGML IQ2, or a custom research format), export with `--vllm_fakequant_export`. Weight quantizers are folded into floating-point weights, and Megatron-Bridge saves them with `preserve_parameter_dtype=True`: BF16, FP32, and integer tensors retain their native dtypes, without re-encoding the source quantization formats. This supports TP / EP / PP and VLMs. Enabled activation and KV-cache quantizers go to `quantizer_state.pth` (ranges) and `quant_recipe.yaml` (settings), both under HF names:
+For **fake-quantized evaluation** of a format vLLM has no kernels for (e.g. NVFP4 on Hopper, GGML IQ2, or a custom research format), export with `--vllm_fakequant_export`. Weight quantizers are folded into floating-point weights and saved with stock Megatron-Bridge. Use a matching floating-point HF reference for `--hf_model_name_or_path`, with the same tensor names, per-tensor dtypes and shard layout. Trained weights and ModelOpt state still come from `--megatron_path`; the reference is not a GPTQ parent checkpoint. This supports TP / EP / PP and VLMs. Enabled activation and KV-cache quantizers go to `quantizer_state.pth` (ranges) and `quant_recipe.yaml` (settings), both under HF names:
 
 ```bash
 torchrun --nproc_per_node 8 export_quantized_megatron_to_hf.py \
@@ -462,15 +457,16 @@ python ../vllm_serve/vllm_serve_fakequant.py /tmp/Qwen3-8B-NVFP4-QAD-vllm-fq -tp
 ```
 
 Weight-only formats leave no quantizer enabled after folding, so no sidecars are
-written and stock `vllm serve` loads the floating-point HF checkpoint. FP32 and
-integer parameters remain in those dtypes.
+written and stock `vllm serve` loads the floating-point HF checkpoint. A matching
+reference keeps BF16, FP32 and integer tensors in their respective formats.
 
-Evaluation export requires Megatron-Bridge's dtype-preserving
-`AutoBridge.save_hf_pretrained(..., preserve_parameter_dtype=True)` API and
-quantizer-sidecar support; see [Pre-Requisites](#pre-requisites). An older Bridge
-is rejected before folding weights. This evaluation path does not call the
-deprecated native writer. That writer is imported only for a selected packed
-fallback; its removal does not block Bridge evaluation.
+Evaluation export uses the existing `AutoBridge.save_hf_pretrained()` API and
+requires quantizer-sidecar support; see [Pre-Requisites](#pre-requisites). For a
+model originally stored in FP8, FP4 or packed IQ, supply an existing matching
+floating-point HF export as the reference. The metadata preflight rejects declared
+encoded formats before loading or folding weights; it does not audit tensor headers.
+This evaluation path does not call the deprecated native writer, which remains
+available only as a packed-export fallback.
 `--modelopt_megatron_exporter` selects the packed compatibility writer and cannot
 be combined with `--vllm_fakequant_export`. Packed deployment continues to prefer
 `AutoBridge.save_hf_pretrained_modelopt()`.
