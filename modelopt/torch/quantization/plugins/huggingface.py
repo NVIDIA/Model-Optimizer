@@ -1520,9 +1520,14 @@ class _QuantFP8Linear(QuantModule):
         weight, scale_inv = self._get_weight_and_scale_inv()
         if self.block_size is None:
             return weight.to(dtype) * scale_inv.to(dtype)
-        assert weight_dequant is not None, "Triton is not available"
-        with torch.cuda.device(weight.device):
-            return weight_dequant(weight, scale_inv, self.block_size, dtype=dtype)
+        if weight.is_cuda and weight_dequant is not None:
+            with torch.cuda.device(weight.device):
+                return weight_dequant(weight, scale_inv, self.block_size, dtype=dtype)
+        # Off the GPU, or without Triton: the kernel's math, each block scaled in float32.
+        rows, cols = weight.shape
+        scales = scale_inv.float().repeat_interleave(self.block_size, 0)[:rows]
+        scales = scales.repeat_interleave(self.block_size, 1)[:, :cols]
+        return (weight.float() * scales).to(dtype)
 
     def _materialized_dtype(self) -> torch.dtype:
         """The model's dtype, which the forward runs in (see record_fp8_linear_dtype_on_the_fly).
@@ -1546,10 +1551,11 @@ class _QuantFP8Linear(QuantModule):
         """Yield the weight dequantized as ``unpack_weight()`` would, for export encodes those values.
 
         The stored FP8 values lack their scales, so calibrating on them would put the weight amax
-        in the FP8 range. A meta weight (offloaded) is yielded as stored.
+        in the FP8 range. A disabled weight quantizer, which reads no values, and a meta weight
+        (offloaded) get the weight as stored.
         """
         weight = self.weight
-        if weight.element_size() == 1 and not weight.is_meta:
+        if weight.element_size() == 1 and not weight.is_meta and self.weight_quantizer.is_enabled:
             weight = self._dequantize_weight(self._materialized_dtype())
         yield weight, self.weight_quantizer
 

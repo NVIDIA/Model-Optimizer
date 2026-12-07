@@ -297,16 +297,25 @@ def test_fp8_linear_per_tensor_dequant(monkeypatch):
     )
 
 
-def test_fp8_linear_calibrates_and_unpacks_its_scaled_weight_in_the_model_dtype():
+@pytest.mark.parametrize("block_scaled", [False, True], ids=["per_tensor", "block_scaled"])
+def test_fp8_linear_calibrates_and_unpacks_its_scaled_weight_in_the_model_dtype(block_scaled):
     # The stored FP8 values lack the weight's scale: calibrated on them, the amax landed in the FP8
-    # range, and unpacked into fp32 the weight could not run in a bf16 model's forward. A per-tensor
-    # scale dequantizes without Triton, so this runs on the CPU.
+    # range, and unpacked into fp32 the weight could not run in a bf16 model's forward. Off the GPU,
+    # block-scaled weights dequantize without Triton.
     model = nn.Sequential(FP8Linear(256, 256, block_size=(128, 128)))
     model.config = transformers.PretrainedConfig(dtype=torch.bfloat16)
-    model[0].weight_scale_inv = nn.Parameter(torch.tensor(0.01))
+    fp8 = torch.randn(256, 256).to(torch.float8_e4m3fn)
     with torch.no_grad():
-        model[0].weight.copy_(torch.randn(256, 256).to(torch.float8_e4m3fn))
-    scaled = model[0].weight.to(torch.bfloat16) * torch.tensor(0.01, dtype=torch.bfloat16)
+        model[0].weight.copy_(fp8)
+    if block_scaled:
+        scale = torch.tensor([[0.01, 0.02], [0.03, 0.04]])
+        with torch.no_grad():
+            model[0].weight_scale_inv.copy_(scale)
+        scaled = fp8.float() * scale.repeat_interleave(128, 0).repeat_interleave(128, 1)
+        scaled = scaled.bfloat16()
+    else:
+        model[0].weight_scale_inv = nn.Parameter(torch.tensor(0.01))
+        scaled = fp8.to(torch.bfloat16) * torch.tensor(0.01, dtype=torch.bfloat16)
     quant_cfg = [
         {"quantizer_name": "*", "enable": False},
         {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8, "axis": None}},
