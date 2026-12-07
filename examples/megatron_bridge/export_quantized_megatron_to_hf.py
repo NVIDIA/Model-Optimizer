@@ -48,7 +48,9 @@ without them (e.g. weight-only GGML IQ2) need no sidecars and serve with stock v
         --export_unified_hf_path /tmp/Qwen3-8B-NVFP4-QAD-vllm-fq
 
 Use --modelopt_megatron_exporter with --vllm_fakequant_export for weight-only checkpoints
-that need ModelOpt's native writer. --exclude_mtp selects that writer and omits MTP blocks.
+that need ModelOpt's compatibility writer. --exclude_mtp omits MTP blocks without changing
+the packed export's preference for AutoBridge.save_hf_pretrained_modelopt. Weight-only mappings
+requiring parameter dtype preservation select the compatibility fake writer automatically.
 
 See `README.md` in this directory for more details.
 """
@@ -77,6 +79,7 @@ from modelopt.torch.export import (
     ensure_local_checkpoint,
     export_mcore_gpt_to_hf,
 )
+from modelopt.torch.export.convert_hf_config import exclude_mtp_from_hf_config
 from modelopt.torch.export.plugins.mcore_common import all_mcore_hf_export_mapping
 from modelopt.torch.export.plugins.vllm_fakequant_megatron import (
     check_mcore_vllm_fakequant_quantizers,
@@ -151,7 +154,7 @@ def get_args() -> argparse.Namespace:
     parser.add_argument(
         "--exclude_mtp",
         action="store_true",
-        help="Omit MTP blocks when building and exporting with ModelOpt's native writer.",
+        help="Omit MTP blocks from the model and exported HF configuration with either writer.",
     )
     parser.add_argument(
         "--export_unified_hf_path",
@@ -192,8 +195,8 @@ def get_args() -> argparse.Namespace:
         "--modelopt_megatron_exporter",
         action="store_true",
         help=(
-            "Export with ModelOpt's Megatron exporter (--tp_size 1 only) even where "
-            "Megatron-Bridge's quantized export applies, e.g. to compare the two."
+            "Force ModelOpt's deprecated compatibility exporter (--tp_size 1 only) instead of "
+            "Megatron-Bridge's supported packed export."
         ),
     )
 
@@ -238,8 +241,10 @@ def get_args() -> argparse.Namespace:
     return args
 
 
-def validate_export_request(args: argparse.Namespace, source_config: dict) -> dict:
-    """Validate native-writer capabilities before loading a model or creating output."""
+def validate_export_request(
+    args: argparse.Namespace, source_config: dict, *, native: bool = False
+) -> dict:
+    """Validate shared metadata, and the native mapping only when that writer is selected."""
     architectures = source_config.get("architectures") or []
     rules = all_mcore_hf_export_mapping.get(architectures[0] if architectures else "", {})
     capabilities = {
@@ -257,7 +262,22 @@ def validate_export_request(args: argparse.Namespace, source_config: dict) -> di
         )
         if name in rules
     }
-    if (args.modelopt_megatron_exporter or args.exclude_mtp) and args.tp_size != 1:
+    if args.ep_size < 1:
+        raise ValueError("--ep_size must be positive.")
+    text_config = source_config.get("text_config") or source_config
+    num_experts = next(
+        (
+            text_config[key]
+            for key in ("num_local_experts", "n_routed_experts", "num_experts")
+            if text_config.get(key) is not None
+        ),
+        None,
+    )
+    if num_experts is not None and num_experts % args.ep_size:
+        raise ValueError("The routed expert count must be divisible by --ep_size.")
+    if not native:
+        return capabilities
+    if args.tp_size != 1:
         raise ValueError("ModelOpt's native writer requires --tp_size 1.")
     if capabilities.get("main_model_only"):
         if not args.exclude_mtp:
@@ -272,19 +292,6 @@ def validate_export_request(args: argparse.Namespace, source_config: dict) -> di
             for name in ("num_layers_in_first_pipeline_stage", "num_layers_in_last_pipeline_stage")
         ):
             raise ValueError("The selected mapping does not support pipeline layer overrides.")
-    if args.ep_size < 1:
-        raise ValueError("--ep_size must be positive.")
-    text_config = source_config.get("text_config") or source_config
-    num_experts = next(
-        (
-            text_config[key]
-            for key in ("num_local_experts", "n_routed_experts", "num_experts")
-            if text_config.get(key) is not None
-        ),
-        None,
-    )
-    if num_experts is not None and num_experts % args.ep_size:
-        raise ValueError("The routed expert count must be divisible by --ep_size.")
     if capabilities.get("sequential_experts_only") and not args.no_moe_grouped_gemm:
         raise ValueError("The selected mapping requires explicit --no_moe_grouped_gemm.")
     if capabilities.get("require_empty_output"):
@@ -296,12 +303,12 @@ def validate_export_request(args: argparse.Namespace, source_config: dict) -> di
     return capabilities
 
 
-def preflight_export(args: argparse.Namespace) -> dict:
-    """Agree on the source metadata, output and topology on every rank before loading weights."""
+def preflight_export(args: argparse.Namespace, *, native: bool = False) -> dict:
+    """Agree on export metadata and the selected writer's limits on every rank."""
 
     def inspect():
         config = json.loads((Path(args.local_checkpoint_path) / "config.json").read_text())
-        capabilities = validate_export_request(args, config)
+        capabilities = validate_export_request(args, config, native=native)
         return (
             capabilities,
             config,
@@ -316,6 +323,7 @@ def preflight_export(args: argparse.Namespace) -> dict:
             args.vllm_fakequant_export,
             args.modelopt_megatron_exporter,
             args.export_extra_modules,
+            native,
         )
 
     def agree(found):
@@ -610,9 +618,8 @@ def main(args: argparse.Namespace):
     args.hub_model_id, args.local_checkpoint_path = ensure_local_checkpoint(
         args.hf_model_name_or_path
     )
-    args.export_capabilities = preflight_export(args)
-    if args.exclude_mtp:
-        args.modelopt_megatron_exporter = True
+    native_requested = args.modelopt_megatron_exporter or args.export_extra_modules
+    args.export_capabilities = preflight_export(args, native=native_requested)
     trust_remote_code = is_safe_repo(
         trust_remote_code=args.trust_remote_code, hf_path=args.local_checkpoint_path
     )
@@ -648,6 +655,9 @@ def main(args: argparse.Namespace):
         load_weights=args.vllm_fakequant_export
         and is_vlm_config(args.local_checkpoint_path, trust_remote_code=trust_remote_code),
     )
+    if args.exclude_mtp:
+        # Bridge saves its source HF config; the model provider override alone does not update it.
+        exclude_mtp_from_hf_config(bridge.hf_pretrained.config)
     # Load the quantized checkpoint (with the correct layer spec) rather than reconstructing it from the checkpoint
     # config, which avoids the non-serializable layer-spec issue for MoE / Mamba models.
     load_quantized_checkpoint(bridge, model, args)
@@ -656,7 +666,13 @@ def main(args: argparse.Namespace):
 
     if args.vllm_fakequant_export:
         print_rank_0(f"Exporting vLLM fake-quant checkpoint to {args.export_unified_hf_path}...")
-        if args.modelopt_megatron_exporter:
+        if args.modelopt_megatron_exporter or (
+            args.export_capabilities.get("weight_only", False)
+            and args.export_capabilities.get("preserve_parameter_dtype", False)
+        ):
+            # Bridge's ordinary fake save can restore a source model's quantized dtypes.
+            if not native_requested:
+                args.export_capabilities = preflight_export(args, native=True)
             export_weight_only_fakequant(
                 [unwrap_model(chunk) for chunk in model], args, trust_remote_code
             )
@@ -665,6 +681,8 @@ def main(args: argparse.Namespace):
     elif use_bridge_export(bridge, model, args):
         export_bridge_hf(bridge, model, args)
     else:
+        if not native_requested:
+            args.export_capabilities = preflight_export(args, native=True)
         export_unified_hf(unwrapped_model, args, trust_remote_code)
     args.checkpoint_exported = True
     print_rank_0(f"Exported HuggingFace checkpoint to {args.export_unified_hf_path}")

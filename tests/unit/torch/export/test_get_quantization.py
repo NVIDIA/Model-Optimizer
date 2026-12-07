@@ -118,9 +118,12 @@ def test_weight_only_validation_limits_quantized_owner_modules(other):
 @pytest.mark.parametrize(
     "name", ["input_quantizer", "k_bmm_quantizer", "looks_like_weight_quantizer"]
 )
-def test_weight_only_validation_rejects_enabled_nonweight_quantizers(name):
+@pytest.mark.parametrize("shared_weight", [False, True])
+def test_weight_only_validation_rejects_enabled_nonweight_quantizers(name, shared_weight):
     model = torch.nn.Linear(4, 4)
     quantizer = TensorQuantizer()
+    if shared_weight:
+        model.weight_quantizer = quantizer
     model.add_module(name, quantizer)
     with pytest.raises(ValueError):
         validate_weight_only_quantizers(model)

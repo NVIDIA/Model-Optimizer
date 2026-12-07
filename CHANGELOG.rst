@@ -51,7 +51,8 @@ Changelog
 - Megatron-Bridge's quantized export (``AutoBridge.save_hf_pretrained_modelopt``, and so ``examples/megatron_bridge/export_quantized_megatron_to_hf.py``) now writes the GGML / IQ formats (``iq1_s``, ``iq1_m``, ``iq2_xxs``, ``iq2_xs``, ``iq2_s``, ``q8_0``), including GPTQ's codes, at any tensor, expert or pipeline parallelism whose tensor-parallel shards hold whole blocks, bit-identical to ``export_mcore_gpt_to_hf``, which wrote them only at TP=1 and PP=1. ModelOpt's functional quantized-weight export packs them per weight, and ``examples/hf_ptq/convert_ggml_to_int8.py`` now also converts these exports, which keep their quantization config in ``config.json`` only.
 - Minitron pruning supports Qwen3.5-VL's hybrid language model (Megatron-Bridge 0.8+), dropping whole decoder layers when pruning depth.
 - Megatron-Bridge's quantized export (``AutoBridge.save_hf_pretrained_modelopt``, which ``examples/megatron_bridge/export_quantized_megatron_to_hf.py`` uses) now writes INT8 weight-only (``INT8_WEIGHT_ONLY_CFG``) checkpoints, with the same weights, scales and ``W8A16`` quantization config as the Hugging Face PTQ export.
-- Add ``--exclude_mtp`` and native weight-only fake-quantized HF export via ``--vllm_fakequant_export --modelopt_megatron_exporter``. Native exports preserve parameter dtypes for mappings that enable ``preserve_parameter_dtype``.
+- Share main-model HF configuration controls between Megatron-Bridge and the native export fallback, including MTP counts and per-layer metadata. Native fallback mappings can preserve parameter dtypes and validate checkpoint publication.
+- Add ``--exclude_mtp`` for main-model HF export while preferring Megatron-Bridge's packed deployment writer. Keep native export for compatibility, including weight-only fake-quantized evaluation where Bridge cannot preserve the required representation.
 
 *Misc*
 
@@ -96,6 +97,7 @@ Changelog
 - GPT-OSS expert forwards now use replacement quantizers after configuration and clear cached quantized weights and execution flags when a forward fails.
 - ``export_hf_checkpoint`` of a model saved with ``save_pretrained`` first no longer fails with ``Invalid device string: 'bfloat16'``. When every rank of a ``torch.distributed`` run exports a replicated model, rank 0 now writes the checkpoint, as ``save_pretrained`` does, and the other ranks no longer fail.
 - AutoQuantize now prices static NVFP4 weights (``configs/numerics/nvfp4_static``) at 4.5 effective bits, like dynamic NVFP4, instead of 4; searches over the static presets no longer overshoot the budget. A search checkpoint saved with a static-NVFP4 format under the old price does not resume; rerun the search with a fresh checkpoint path.
+- GPTQ, local Hessian, imatrix, AWQ-lite and AWQ-clip now calibrate Transformer Engine ``LayerNormLinear`` modules, such as Megatron's ``linear_qkv`` and ``linear_fc1`` in the Transformer Engine spec, on the normalized input their GEMM reads instead of the input before the fused norm. Re-calibrate models quantized with these algorithms on such modules.
 
 
 *ONNX*
@@ -125,6 +127,8 @@ Changelog
 - Fix quantizing Megatron-Core MoE models with grouped GEMM experts on Transformer Engine 2.21 and later, which failed or left the expert weights unquantized.
 - ``export_mcore_gpt_to_hf(..., export_extra_modules=True)`` now refuses an EAGLE-1 draft (``use_aux_hidden_state=False``, as in the default EAGLE config) with a clear error instead of failing with an ``AttributeError``; it exports EAGLE-3 drafts, now with their ``d2t`` mapping when the draft vocabulary is smaller than the target's.
 - Fix restoring a Megatron checkpoint of grouped MoE experts with block-scaled weight quantizers (e.g. FP8 2D blocks) at another expert tensor-parallel size before its weights load (as Megatron-Bridge does), which could fail with ``detected nan values in amax``.
+- Fix Minitron pruning and NAS of Mamba and hybrid models such as Nemotron-H failing with Megatron-Core 0.21, and GatedDeltaNet state quantization refusing fla-core 0.6.
+- Fix restoring a Megatron checkpoint of grouped MoE experts with block-scaled weight quantizers (e.g. FP8 2D blocks) at another expert tensor-parallel size before its weights load (as Megatron-Bridge does), which could fail with ``detected nan values in amax`` or, for 1D blocks (e.g. INT4), a CUDA device-side assert or a checkpoint shape mismatch.
 
 *Misc*
 
@@ -299,6 +303,7 @@ Changelog
 - Fix the Hugging Face export of a quantized Wan VAE (``AutoencoderKLWan``), which declared NVFP4 or FP8 in its ``quantization_config`` but saved its ``Conv3d`` weights unquantized: NVFP4 weights are now packed with their scales, other formats raise an error, and ``examples/diffusers`` quantizes only the decoder convolutions that text-to-video calibration runs. Re-quantize affected VAEs with the updated example: a VAE restored with ``--restore-from`` from an older example checkpoint keeps its uncalibrated encoder quantizers, and exporting it now raises.
 - The Hugging Face export of a diffusers model now raises an error, instead of writing a checkpoint without ``input_scale``, when a component's static input quantizers (e.g. NVFP4 or FP8) were never calibrated, as with Wan 2.2's ``transformer_2`` calibrated with ``--n-steps 1``. Calibrate with enough denoising steps to run every quantized component and re-export.
 - Nemotron-3.5-Super-VL exports made with Transformers 5.18 or newer now keep the config field names (such as ``llm_config``) that serving frameworks need to load them. Re-export affected checkpoints.
+- Fix ``examples/vllm_serve/vllm_serve_fakequant.py`` calibration failing on vLLM 0.34.0 and later with ``TypeError: _reserved_block_count() missing 1 required keyword-only argument: 'vllm_config'``.
 
 *ONNX*
 

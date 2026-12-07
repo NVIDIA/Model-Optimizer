@@ -44,6 +44,11 @@ def _args(**kwargs):
 
 
 class _Bridge:
+    def __init__(self):
+        self.hf_pretrained = SimpleNamespace(
+            config=SimpleNamespace(architectures=["ToyForCausalLM"], num_nextn_predict_layers=3)
+        )
+
     def save_hf_pretrained_modelopt(self, *args, **kwargs):
         raise AssertionError("not reached")
 
@@ -325,6 +330,7 @@ def _export_args(tmp_path, source_config=None, **overrides):
             "megatron_path": "trained/iter_0000500",
             "export_unified_hf_path": str(tmp_path / "export"),
             "trust_remote_code": False,
+            "checkpoint_exported": False,
             "exclude_mtp": True,
             "no_moe_grouped_gemm": True,
             "ep_size": 8,
@@ -372,7 +378,7 @@ def test_native_mapping_accepts_explicit_main_model_topology(tmp_path, native_po
     export = _export_script()
     args = _export_args(tmp_path)
     assert export.validate_export_request(
-        args, {"architectures": ["NativePolicyForCausalLM"], "num_local_experts": 256}
+        args, {"architectures": ["NativePolicyForCausalLM"], "num_local_experts": 256}, native=True
     )
 
 
@@ -418,7 +424,7 @@ def test_preflight_rejects_pipeline_layer_placement_disagreement(tmp_path, overr
 def test_native_mapping_rejects_invalid_request_before_model_load(tmp_path, invalid, native_policy):
     export = _export_script()
     overrides = {key: value for key, value in invalid.items() if key != "nonempty_output"}
-    args = _export_args(tmp_path, **overrides)
+    args = _export_args(tmp_path, modelopt_megatron_exporter=True, **overrides)
     if invalid.get("nonempty_output"):
         output = tmp_path / "export"
         output.mkdir()
@@ -457,7 +463,7 @@ def test_weight_only_fake_export_validates_before_folding(tmp_path, invalid):
     write.assert_not_called()
 
 
-@pytest.mark.parametrize("case", ["weight-only", "exclude-mtp", "bridge"])
+@pytest.mark.parametrize("case", ["weight-only", "native-main-only", "bridge", "bridge-main-only"])
 def test_main_routes_fake_export_by_writer_option(tmp_path, case):
     export = _export_script()
     linear = _int8_weight_only_linear()
@@ -466,14 +472,15 @@ def test_main_routes_fake_export_by_writer_option(tmp_path, case):
         tmp_path,
         source_config={"architectures": ["ToyForCausalLM"], "num_experts": 8},
         vllm_fakequant_export=True,
-        exclude_mtp=case == "exclude-mtp",
+        exclude_mtp=case.endswith("main-only"),
         modelopt_megatron_exporter=case == "weight-only",
     )
     architecture = "ToyForCausalLM"
-    capabilities = {"preserve_parameter_dtype": True}
-    if args.exclude_mtp:
+    bridge_route = case.startswith("bridge")
+    capabilities = {"preserve_parameter_dtype": not bridge_route, "weight_only": not bridge_route}
+    if case == "native-main-only":
         capabilities["main_model_only"] = True
-    if case == "bridge":
+    if bridge_route:
         linear.input_quantizer.enable()
     model.register_parameter("retained", torch.nn.Parameter(torch.tensor([0.125])))
     retained = model.retained.detach().clone()
@@ -514,7 +521,8 @@ def test_main_routes_fake_export_by_writer_option(tmp_path, case):
     assert build.call_args.kwargs["provider_overrides"].get("mtp_num_layers") == (
         0 if args.exclude_mtp else None
     )
-    if case == "bridge":
+    assert bridge.hf_pretrained.config.num_nextn_predict_layers == (0 if args.exclude_mtp else 3)
+    if bridge_route:
         bridge_export.assert_called_once_with(bridge, [model], args.export_unified_hf_path)
         mcore_export.assert_not_called()
         assert linear.weight_quantizer.is_enabled and linear.input_quantizer.is_enabled
@@ -522,8 +530,69 @@ def test_main_routes_fake_export_by_writer_option(tmp_path, case):
         bridge_export.assert_not_called()
         mcore_export.assert_called_once()
         assert mcore_export.call_args.args[0] is model
-        assert args.modelopt_megatron_exporter
+    assert args.modelopt_megatron_exporter == (case == "weight-only")
     assert args.checkpoint_exported
+
+
+@pytest.mark.parametrize("route", ["bridge", "native-fallback", "invalid-native-fallback"])
+def test_main_prefers_bridge_for_packed_main_model_export(tmp_path, native_policy, route):
+    export = _export_script()
+    source_config = {
+        "architectures": ["NativePolicyForCausalLM"],
+        "num_local_experts": 256,
+        "num_hidden_layers": 43,
+        "num_nextn_predict_layers": 3,
+    }
+    bridge_route = route == "bridge"
+    args = _export_args(
+        tmp_path,
+        source_config=source_config,
+        tp_size=1 if route == "native-fallback" else 2,
+        pp_size=1 if route == "native-fallback" else 2,
+        no_moe_grouped_gemm=not bridge_route,
+    )
+    bridge = _Bridge()
+    bridge.hf_pretrained.config = SimpleNamespace(**source_config)
+    model = torch.nn.Sequential(_int8_weight_only_linear())
+    model.config = SimpleNamespace(num_layers=86)
+
+    def packed_save(chunks, destination, *, source_path):
+        assert chunks == [model]
+        assert destination == args.export_unified_hf_path
+        assert source_path == args.local_checkpoint_path
+        assert bridge.hf_pretrained.config.num_nextn_predict_layers == 0
+        assert bridge.hf_pretrained.config.num_hidden_layers == 43
+
+    with (
+        patch.object(
+            export, "ensure_local_checkpoint", return_value=(None, args.local_checkpoint_path)
+        ),
+        patch.object(export, "is_safe_repo", return_value=False),
+        patch.object(export, "is_vlm_config", return_value=False),
+        patch.object(export, "use_moe_grouped_gemm", return_value=False),
+        patch.object(
+            export,
+            "load_mbridge_model_from_hf",
+            return_value=(bridge, None, [model], model, None),
+        ) as build,
+        patch.object(export, "unwrap_model", side_effect=lambda chunk: chunk),
+        patch.object(export, "load_quantized_checkpoint"),
+        patch.object(export, "use_bridge_export", return_value=bridge_route),
+        patch.object(bridge, "save_hf_pretrained_modelopt", side_effect=packed_save) as packed,
+        patch.object(export, "export_unified_hf") as native,
+        patch.object(export, "copy_non_model_files"),
+    ):
+        if route == "invalid-native-fallback":
+            with pytest.raises(ValueError, match="native writer"):
+                export.main(args)
+        else:
+            export.main(args)
+    assert build.call_args.kwargs["provider_overrides"]["mtp_num_layers"] == 0
+    assert not args.modelopt_megatron_exporter
+    assert packed.call_count == int(bridge_route)
+    assert native.call_count == int(route == "native-fallback")
+    assert args.checkpoint_exported == (route != "invalid-native-fallback")
+    assert json.loads((tmp_path / "source" / "config.json").read_text()) == source_config
 
 
 def test_weight_only_fake_export_folds_current_trained_iq_codes(tmp_path):

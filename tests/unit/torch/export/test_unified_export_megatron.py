@@ -297,6 +297,29 @@ def test_destination_claim_rejects_a_second_export_before_it_writes(monkeypatch,
     assert not list(tmp_path.glob(".export.*"))
 
 
+def test_failed_windows_publication_preserves_existing_empty_destination(monkeypatch, tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    save_file({"layers.0.weight": torch.arange(4)}, source / "model.safetensors")
+    exporter = _staged_exporter(monkeypatch, source)
+    destination = tmp_path / "export"
+    destination.mkdir(mode=0o750)
+    original_mode = stat.S_IMODE(destination.stat().st_mode)
+
+    def fail_rename(*args):
+        raise PermissionError("publication denied")
+
+    monkeypatch.setattr(
+        uem, "os", SimpleNamespace(**{**vars(os), "name": "nt", "rename": fail_rename})
+    )
+    with pytest.raises(RuntimeError, match="publication denied"):
+        exporter.save_pretrained(destination, source)
+    assert destination.is_dir()
+    assert not list(destination.iterdir())
+    assert stat.S_IMODE(destination.stat().st_mode) == original_mode
+    assert not list(tmp_path.glob(".export.*"))
+
+
 def test_weight_only_fake_export_writes_current_iq_values_without_packed_metadata_or_mtp(
     monkeypatch, tmp_path
 ):
@@ -489,6 +512,95 @@ def _agree_on_an_unquantized_writer(rank, size, save_directory):
         pytest.fail("An occupied destination must be rejected on every rank")
 
 
-def test_preflight_agrees_over_gloo_without_cuda(cpu_dist_workers, tmp_path):
+def _agree_on_export_cleanup(rank, size, save_directory):
+    exporter = object.__new__(GPTModelExporter)
+    exporter.arch = "MappingDrivenForCausalLM"
+    for cleanup, invalid_output in (("staging", False), ("claim", False), ("staging", True)):
+        destination = Path(f"{save_directory}-{cleanup}-{invalid_output}")
+        claim = destination.with_name(f".{destination.name}.modelopt-export")
+        with pytest.MonkeyPatch.context() as patch:
+            if cleanup == "staging":
+                original_cleanup = uem.tempfile.TemporaryDirectory.cleanup
+
+                def fail_cleanup(temporary):
+                    original_cleanup(temporary)
+                    raise PermissionError("staging cleanup denied")
+
+                patch.setattr(uem.tempfile.TemporaryDirectory, "cleanup", fail_cleanup)
+            else:
+                original_unlink = Path.unlink
+
+                def fail_unlink(path, *args, **kwargs):
+                    if path == claim:
+                        raise PermissionError("claim cleanup denied")
+                    return original_unlink(path, *args, **kwargs)
+
+                patch.setattr(Path, "unlink", fail_unlink)
+            outcome = None
+            try:
+                with exporter._export_directory(destination, is_writer_rank=rank == size - 1):
+                    if invalid_output:
+                        raise ValueError("inventory mismatch")
+            except Exception as error:
+                outcome = str(error)
+        outcomes = [None] * size
+        torch.distributed.all_gather_object(outcomes, outcome)
+        claim_remaining = claim.exists()
+        if rank == size - 1 and claim_remaining:
+            claim.unlink()
+        if cleanup == "staging":
+            assert not claim_remaining
+        assert all(outcomes), outcomes
+        assert outcomes[0] == outcomes[1]
+        if invalid_output:
+            assert "inventory mismatch" in outcome
+        else:
+            assert f"{cleanup} cleanup denied" in outcome
+
+
+def _agree_on_source_inventory(rank, size, save_directory):
+    for broken_inventory in (None, False, True):
+        with pytest.MonkeyPatch.context() as patch:
+            model, _ = _constructor_fixture(patch, "MappingDrivenForCausalLM")
+            patch.setitem(
+                uem.all_mcore_hf_export_mapping,
+                "MappingDrivenForCausalLM",
+                {"required_source_keys": lambda *args: set()},
+            )
+
+            def source_keys(path):
+                if rank == 0:
+                    if broken_inventory is None:
+                        return {"layers.0.weight"}
+                    if broken_inventory:
+                        return set()
+                    raise OSError("source inventory unavailable")
+                raise RuntimeError("Only the source rank should read the inventory")
+
+            patch.setattr(uem, "_read_checkpoint_keys", source_keys)
+            outcome = None
+            try:
+                exporter = GPTModelExporter(model, save_directory, export_mtp=False)
+                assert exporter._source_checkpoint_keys == {"layers.0.weight"}
+            except Exception as error:
+                outcome = str(error)
+        outcomes = [None] * size
+        torch.distributed.all_gather_object(outcomes, outcome)
+        if broken_inventory is None:
+            assert outcomes == [None] * size
+            continue
+        assert all(outcomes), outcomes
+        expected = "tensor index" if broken_inventory else "source inventory unavailable"
+        assert all(expected in value for value in outcomes)
+
+
+@pytest.mark.parametrize(
+    "worker",
+    [_agree_on_an_unquantized_writer, _agree_on_export_cleanup, _agree_on_source_inventory],
+)
+def test_preflight_agrees_over_gloo_without_cuda(cpu_dist_workers, tmp_path, worker):
     """Preflight and staged publication agree with the last rank as the writer."""
-    cpu_dist_workers.run(_agree_on_an_unquantized_writer, str(tmp_path / "export"))
+    directory = tmp_path / "export"
+    if worker is _agree_on_source_inventory:
+        directory.mkdir()
+    cpu_dist_workers.run(worker, str(directory))
