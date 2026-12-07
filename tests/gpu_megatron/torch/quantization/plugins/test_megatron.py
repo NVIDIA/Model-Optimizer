@@ -95,6 +95,7 @@ from modelopt.torch.quantization.ggml.common import (
 from modelopt.torch.quantization.nn import QuantModuleRegistry, SequentialQuantizer, TensorQuantizer
 from modelopt.torch.quantization.nn.modules.quant_linear import RealQuantLinear
 from modelopt.torch.quantization.plugins.megatron import (
+    _checkpoint_tp_group,
     _has_swiglu_rows,
     _initialize_grouped_weight_quantizer_state,
     _MegatronParallelLinear,
@@ -3116,12 +3117,14 @@ def test_ggml_legacy_gated_pin_through_mbridge(dist_workers_size_1, tmp_path):
     )
 
 
-def _whole_pinned_effective_weights(model, size, gated):
-    """Each pinned weight's effective weight across the ``size`` TP ranks, as TP=1 holds it."""
+def _whole_pinned_effective_weights(model, gated):
+    """Each pinned weight's effective weight across its TP ranks, as TP=1 holds it."""
     whole = {}
     for name, weight in _pinned_effective_weights(model).items():
-        shards = [torch.empty_like(weight) for _ in range(size)]
-        torch.distributed.all_gather(shards, weight, group=get_tensor_model_parallel_group())
+        # An expert's TP group is the expert TP group.
+        group = _checkpoint_tp_group(model.get_submodule(name))
+        shards = [torch.empty_like(weight) for _ in range(group.size())]
+        torch.distributed.all_gather(shards, weight, group=group)
         if gated and name.endswith("linear_fc1"):
             # Megatron restores a gated linear_fc1 as all gate rows, then all up rows.
             shards = [shard.chunk(2)[i] for i in range(2) for shard in shards]
@@ -3131,30 +3134,43 @@ def _whole_pinned_effective_weights(model, size, gated):
 
 
 def _test_ggml_payload_tp_reshard(
-    tmp_path, preparation, activation_func, moe, sequential, loader, rank, size
+    tmp_path,
+    preparation,
+    activation_func,
+    moe,
+    sequential,
+    loader,
+    rank,
+    size,
+    save_tp=None,
+    transformer_impl="local",
 ):
-    def create_model(tp_size):
+    # MoE: (TP, expert TP) sizes to save at; the experts' default to the dense ones.
+    save_tp, save_etp = save_tp or (size, size)
+
+    def create_model(tp_size, etp_size):
         # MoE: sequential experts and a shared expert, whose gated linear_fc1 is not an MLP's.
         return _gpt_model_provider(
             tp_size=tp_size,
             hidden_size=512,
             activation_func=activation_func,
             num_moe_experts=2 if moe else None,
-            etp_size=tp_size if moe else None,
+            etp_size=etp_size if moe else None,
             moe_shared_expert_intermediate_size=512 if moe else None,
             route_all_experts=True,
+            transformer_impl=transformer_impl,
         )
 
     initialize_for_megatron(
-        tensor_model_parallel_size=size,
-        expert_tensor_parallel_size=size if moe else None,
+        tensor_model_parallel_size=save_tp,
+        expert_tensor_parallel_size=save_etp if moe else None,
         seed=SEED,
     )
-    source = create_model(size)
+    source = create_model(save_tp, save_etp)
     mtq.quantize(source, _iq2_xs_config(preparation, sequential), get_forward(source))
     if preparation == "ptq":
         mtq.initialize_qdq_weights(source)
-    expected = _whole_pinned_effective_weights(source, size, gated=activation_func == "swiglu")
+    expected = _whole_pinned_effective_weights(source, gated=activation_func == "swiglu")
     assert expected
     _save(tmp_path, source)
     torch.distributed.barrier()
@@ -3164,7 +3180,7 @@ def _test_ggml_payload_tp_reshard(
     initialize_for_megatron(
         tensor_model_parallel_size=1, expert_tensor_parallel_size=1 if moe else None, seed=SEED
     )
-    target = create_model(1)
+    target = create_model(1, 1)
     if loader == "mbridge":
         from modelopt.torch.utils.plugins.mbridge import load_modelopt_megatron_checkpoint
 
@@ -3179,22 +3195,28 @@ def _test_ggml_payload_tp_reshard(
 
 
 @pytest.mark.parametrize(
-    ("preparation", "activation_func", "moe", "sequential", "loader"),
+    ("preparation", "activation_func", "moe", "sequential", "loader", "save_tp"),
     [
-        ("gptq", "squared_relu", False, False, "sharded"),
-        ("gptq", "swiglu", False, False, "sharded"),
-        ("ptq", "squared_relu", False, False, "sharded"),
-        ("ptq", "swiglu", False, False, "sharded"),
-        ("ptq", "swiglu", True, False, "sharded"),
-        ("ptq", "swiglu", False, True, "sharded"),
+        ("gptq", "squared_relu", False, False, "sharded", None),
+        ("gptq", "swiglu", False, False, "sharded", None),
+        ("ptq", "squared_relu", False, False, "sharded", None),
+        ("ptq", "swiglu", False, False, "sharded", None),
+        ("ptq", "swiglu", True, False, "sharded", None),
+        # Sequential experts at an expert TP size other than the dense one.
+        ("ptq", "swiglu", True, False, "sharded", (2, 1)),
+        ("ptq", "squared_relu", True, False, "sharded", (1, 2)),
+        # TE sequential experts, as --no_moe_grouped_gemm builds them: at expert TP > 1, TE's own
+        # tp_group is unset (Megatron communicates for them).
+        ("ptq", "swiglu", True, False, "sharded", (1, 2, "transformer_engine")),
+        ("ptq", "swiglu", False, True, "sharded", None),
         # Pinned row-parallel linear_fc2 and gated linear_fc1, through Megatron-Bridge's loader.
-        ("ptq", "swiglu", False, False, "mbridge"),
+        ("ptq", "swiglu", False, False, "mbridge", None),
     ],
 )
 def test_ggml_payload_tp_reshard(
-    dist_workers_size_2, tmp_path, preparation, activation_func, moe, sequential, loader
+    dist_workers_size_2, tmp_path, preparation, activation_func, moe, sequential, loader, save_tp
 ):
-    """GGML pins and effective weights quantized at TP=2 reload at TP=1."""
+    """GGML pins and effective weights quantized at TP=2 (or the given TP, expert TP) reload at TP=1."""
     if loader == "mbridge":
         pytest.importorskip("megatron.bridge")
     dist_workers_size_2.run(
@@ -3206,6 +3228,8 @@ def test_ggml_payload_tp_reshard(
             moe,
             sequential,
             loader,
+            save_tp=save_tp and save_tp[:2],
+            transformer_impl=save_tp[2] if save_tp and len(save_tp) > 2 else "local",
         )
     )
 
