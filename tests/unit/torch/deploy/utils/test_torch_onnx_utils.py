@@ -224,8 +224,8 @@ def test_ignore_nesting_checks_constants_by_full_name():
 
 
 class _ScaleArg(nn.Module):
-    def forward(self, x, scale: float = 1.0):
-        return x * scale
+    def forward(self, x, scale=1.0):
+        return x * scale.abs()  # Loading tensorizes the sample scalar, as legacy export does.
 
 
 def test_load_only_keeps_graph_scalar_inputs_variable(tmp_path):

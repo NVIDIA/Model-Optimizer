@@ -642,7 +642,8 @@ def get_onnx_bytes_and_metadata(
     # Floats/ints are tensorized when they are provided, but not tensorized when they are not
     # provided which is somewhat inconsistent (we always tensorize them!)
     named_args, _ = standardize_named_model_args(model, dummy_input)
-    if not dynamo_export:
+    # Only a fresh Dynamo export keeps Python scalars; loading a graph runs the legacy forward.
+    if not dynamo_export or onnx_load_path:
         named_args = {name: _to_expected_onnx_type(value) for name, value in named_args.items()}
 
     # Also standardize dummy_input again so we can use it
