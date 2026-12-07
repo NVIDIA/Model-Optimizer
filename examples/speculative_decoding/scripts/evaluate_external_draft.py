@@ -47,14 +47,16 @@ top-k and top-p, at the same prefix.
 AL is generated tokens divided by expected rounds, both summed over the traces in a
 category. SpecDec Bench instead averages AL over requests, so the two are not directly
 comparable. The only sources of error are sampling noise in the trace and numerical
-differences between this q and p and those used in serving (bf16, kernels). This argument needs step 3: drafts that read the target's hidden states
-(EAGLE, MTP) see different inputs depending on where the round started, so it does not
-apply to them.
+differences between this q and p and those used in serving (bf16, kernels).
+
+The argument needs step 3: drafts that read the target's hidden states (EAGLE, MTP) see
+different inputs depending on where the round started, so it does not apply to them.
 """
 
 import argparse
 import json
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -134,7 +136,10 @@ def trace(args):
     outputs = llm.generate(prompts, sampling)
     meta = {"target": args.target, "temperature": args.temperature, "top_k": args.top_k}
     meta["top_p"] = args.top_p
-    with open(args.output, "w") as f:
+    # Write then rename, so an interrupted run neither leaves a partial trace that scores
+    # as a complete one nor destroys an earlier trace at the same path.
+    tmp = Path(f"{args.output}.tmp")
+    with open(tmp, "w") as f:
         f.write(json.dumps({"meta": meta}) + "\n")
         for r, p, o in zip(requests, prompts, outputs):
             out = o.outputs[0]
@@ -142,6 +147,7 @@ def trace(args):
             rec = {"question_id": r.question_id, "category": r.category}
             rec.update(prompt_ids=p["prompt_token_ids"], output_ids=list(out.token_ids))
             f.write(json.dumps({**rec, "output_logprobs": lps}) + "\n")
+    os.replace(tmp, args.output)
     print(f"wrote {len(outputs)} traces to {args.output}")
 
 
@@ -163,7 +169,7 @@ def draft_logprobs(logits, tokens, temperature, top_k, top_p):
 def score(args):
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    if args.output and Path(args.output).resolve() == Path(args.trace).resolve():
+    if args.output and Path(args.output).exists() and os.path.samefile(args.output, args.trace):
         raise SystemExit("--output would overwrite the trace; choose another path")
     with open(args.trace) as f:
         meta = json.loads(f.readline())["meta"]
