@@ -13,6 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Command-line building blocks shared by ModelOpt tools and examples."""
+"""Command-line building blocks shared by ModelOpt tools and examples.
+
+Experimental and subject to change until the ``modelopt`` command they are built for ships.
+"""
 
 from .args import *

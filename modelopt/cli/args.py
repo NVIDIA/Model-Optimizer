@@ -19,6 +19,9 @@ Each ``add_*_args`` function adds one group of arguments to an ``argparse`` pars
 composes the groups it needs and every tool spells them the same way. Multi-word flags are also
 registered with dashes: vLLM's ``FlexibleArgumentParser`` rewrites ``--foo_bar`` to ``--foo-bar``
 before matching.
+
+This module is experimental and subject to change: the groups, their parameters and their flags may
+still change while the ``modelopt`` command they are built for takes shape.
 """
 
 import argparse
