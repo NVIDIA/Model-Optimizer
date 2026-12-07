@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 import numpy as np
 import torch
 import transformers
+from accelerate.utils import DistributedType
 from datasets import load_dataset
 from scripts.ar_validate import validate_ar
 from transformers import Trainer, TrainerCallback
@@ -242,6 +243,17 @@ class EagleTrainerWithAccLog(Trainer):
         self.lora_lr_multiplier = lora_lr_multiplier
         # compute_loss drops num_items_in_batch, so Trainer must average the mean loss.
         self.model_accepts_loss_kwargs = False
+
+    def _clip_grad_norm(self, model):
+        """Let ``MasterWeightAdamW`` apply the clip as its update reads the gradients."""
+        optimizer = getattr(self.optimizer, "optimizer", self.optimizer)  # accelerate's wrapper
+        if (
+            isinstance(optimizer, MasterWeightAdamW)
+            and self.accelerator.distributed_type in (DistributedType.NO, DistributedType.MULTI_GPU)
+            and self.accelerator.scaler is None
+        ):
+            return optimizer.clip_grad_norm_(model.parameters(), self.args.max_grad_norm)
+        return super()._clip_grad_norm(model)
 
     def get_train_dataloader(self):
         """Apply ``dataloader_in_order``, which ``Trainer`` forwards only from transformers 5.15."""

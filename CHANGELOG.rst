@@ -44,7 +44,7 @@ Changelog
 *Speculative Decoding*
 
 - Offline training of the plain DFlash draft now supports context parallelism (``training.cp_size > 1``); other DFlash-family setups with ``cp_size > 1`` now raise an error.
-- DFlash-family training with fp32 master weights (``dflash.dflash_fp32_master_weights``, on by default) now runs the AdamW update through PyTorch's fused kernel under the default ``training.optim: adamw_torch_fused`` instead of falling back to the foreach kernel, which took about 40% less optimizer time in our tests. Set ``training.optim: adamw_torch`` to keep the foreach kernel.
+- DFlash-family training with fp32 master weights (``dflash.dflash_fp32_master_weights``, on by default) now runs the AdamW update, with gradient clipping folded in, as a single fused kernel under the default ``training.optim: adamw_torch_fused`` instead of falling back to the foreach kernel, which more than halved the time spent clipping and updating in our tests. Set ``training.optim: adamw_torch`` to keep the foreach kernel.
 
 *Megatron Framework (M-LM / M-Bridge)*
 
