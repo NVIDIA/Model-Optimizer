@@ -124,10 +124,10 @@ def _per_channel_amax_shape(quantizer: TensorQuantizer, weight: torch.Tensor) ->
     return torch.Size(1 if a == 1 else w for a, w in zip(amax.shape, weight.shape))
 
 
-def _per_channel_amax_misfits(quantizer: torch.nn.Module, weight: torch.Tensor) -> list:
-    """``quantizer``'s leaves whose per-channel amax doesn't fit the channels of ``weight``."""
-    # A quantizer that doesn't quantize with its amax (disabled, quantization off, or
-    # use_constant_amax) keeps the shape it was saved with.
+def _amax_leaves(quantizer: torch.nn.Module) -> list:
+    """``quantizer``'s leaves that quantize with their amax."""
+    # A quantizer that doesn't (disabled, quantization off, or use_constant_amax) keeps the shape it
+    # was saved with.
     return [
         leaf
         for leaf in quantizer.modules()
@@ -135,8 +135,34 @@ def _per_channel_amax_misfits(quantizer: torch.nn.Module, weight: torch.Tensor) 
         and leaf.is_enabled
         and leaf._if_quant
         and not leaf._use_constant_amax
-        and _per_channel_amax_shape(leaf, weight) is not None
     ]
+
+
+def _per_channel_amax_misfits(quantizer: torch.nn.Module, weight: torch.Tensor) -> list:
+    """``quantizer``'s leaves whose per-channel amax doesn't fit the channels of ``weight``."""
+    return [
+        leaf
+        for leaf in _amax_leaves(quantizer)
+        if _per_channel_amax_shape(leaf, weight) is not None
+    ]
+
+
+def _block_amax_misfits(quantizer: torch.nn.Module, weight: torch.Tensor) -> bool:
+    """Whether a static block amax of ``quantizer`` doesn't hold one entry per block of ``weight``."""
+    for leaf in _amax_leaves(quantizer):
+        amax, block_sizes = getattr(leaf, "_amax", None), leaf.block_sizes
+        if amax is None or not block_sizes or block_sizes.get("type") == "dynamic":
+            continue
+        if leaf._constant_amax is not None:
+            # A configured constant amax is one value for every block.
+            continue
+        blocks = 1
+        for ax, size in enumerate(weight.shape):
+            block = block_sizes.get(ax) or block_sizes.get(ax - weight.dim())
+            blocks *= -(-size // block) if block else size
+        if amax.numel() != blocks:
+            return True
+    return False
 
 
 # Register the public te.pytorch.GroupedLinear class
@@ -261,8 +287,11 @@ class _QuantTEGroupedLinear(_ParallelLinear):
                 with torch.no_grad():
                     for buffer, _ in held:
                         buffer.fill_(1)
-                wq_i(weight_i)  # dry-run: succeeds iff the loaded amax fits this weight
-                shape_ok = True
+                # The block kernels index a block amax unchecked, like the per-channel ones above
+                # (a device-side assert), so its size is checked here.
+                shape_ok = not _block_amax_misfits(wq_i, weight_i)
+                if shape_ok:
+                    wq_i(weight_i)  # dry-run: succeeds iff the loaded amax fits this weight
             except Exception as e:
                 # Only a genuine amax/weight shape mismatch (a TP/EP change between save and
                 # restore) may fall through to the max|W| recompute below. A CUDA/OOM/device or
@@ -487,6 +516,8 @@ class _QuantLayerNormLinearFunc(torch.autograd.Function):
 @QuantModuleRegistry.register({te.pytorch.LayerNormLinear: "te_LayerNormLinear"})
 class _QuantTELayerNormLinear(_ParallelLinear):
     _functionals_to_replace = []
+    # The GEMM reads the normalized forward argument: calibration reads it from the input quantizer.
+    _fused_input_norm = True
 
     def _setup(self):
         super()._setup()

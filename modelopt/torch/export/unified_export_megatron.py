@@ -44,7 +44,7 @@ from modelopt.torch.quantization.nn.modules.tensor_quantizer import (
 )
 from modelopt.torch.quantization.utils import representative_weight_quantizer, weight_attr_names
 from modelopt.torch.utils import import_plugin, warn_rank_0
-from modelopt.torch.utils.distributed import allgather, gather_state_dicts
+from modelopt.torch.utils.distributed import allgather, broadcast_from, gather_state_dicts
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
     copy_non_model_files,
     load_multimodal_components,
@@ -295,14 +295,22 @@ class GPTModelExporter:
                     "HF layer_types must match the exported decoder depth after MTP exclusion."
                 )
         if self.rules.get("required_source_keys"):
-            if os.path.isdir(str(pretrained_model_name_or_path)):
-                self._source_checkpoint_keys = _read_checkpoint_keys(pretrained_model_name_or_path)
-            else:
-                self._source_checkpoint_keys = set(
-                    get_safetensors_metadata(pretrained_model_name_or_path).weight_map
+
+            def read_source_keys():
+                keys = (
+                    _read_checkpoint_keys(pretrained_model_name_or_path)
+                    if os.path.isdir(str(pretrained_model_name_or_path))
+                    else set(get_safetensors_metadata(pretrained_model_name_or_path).weight_map)
                 )
-            if not self._source_checkpoint_keys:
-                raise ValueError(f"{self.arch} export requires the source checkpoint tensor index.")
+                if not keys:
+                    raise ValueError(
+                        f"{self.arch} export requires the source checkpoint tensor index."
+                    )
+                return keys
+
+            self._source_checkpoint_keys = broadcast_from(
+                "HF source tensor inventory", read_source_keys
+            )
         # The vision tower is copied through unquantized, so deployments must not treat it as such.
         self.exclude_modules = [
             prefix.removesuffix(".") + "*" for prefix in self.vision_passthrough_prefixes or ()
@@ -444,6 +452,7 @@ class GPTModelExporter:
         claim = directory.with_name(f".{directory.name}.modelopt-export")
         claimed = False
         temporary = None
+        export_error = None
         try:
             result = None
             if is_writer_rank:
@@ -479,19 +488,43 @@ class GPTModelExporter:
             if is_writer_rank:
                 try:
                     # Same-filesystem rename publishes config, shards and index together.
+                    removed_directory_mode = None
                     if os.name == "nt" and directory.exists():
+                        original_mode = stat.S_IMODE(directory.stat().st_mode)
                         directory.rmdir()  # Windows cannot replace even an empty directory.
-                    os.rename(temporary_directory, directory)
+                        removed_directory_mode = original_mode
+                    try:
+                        os.rename(temporary_directory, directory)
+                    except Exception:
+                        if removed_directory_mode is not None and not directory.exists():
+                            directory.mkdir(mode=removed_directory_mode)
+                            directory.chmod(removed_directory_mode)
+                        raise
                     result = ""
                 except Exception as error:
                     result = f"{type(error).__name__}: {error}"
             if failure := writer_result(result):
                 raise RuntimeError(failure)
+        except BaseException as error:
+            export_error = error
+            raise
         finally:
-            if temporary is not None:
-                temporary.cleanup()
-            if claimed:
-                claim.unlink()
+            result = None
+            if is_writer_rank:
+                try:
+                    try:
+                        if temporary is not None:
+                            temporary.cleanup()
+                    finally:
+                        if claimed:
+                            claim.unlink()
+                    result = ""
+                except Exception as error:
+                    result = f"{type(error).__name__}: {error}"
+            if failure := writer_result(result):
+                if export_error is None:
+                    raise RuntimeError(failure)
+                export_error.add_note(f"Export cleanup failed: {failure}")
 
     def _save_pretrained(self, save_directory, pretrained_model_name_or_path):
         """Write and collectively validate one checkpoint before any staged publication."""
