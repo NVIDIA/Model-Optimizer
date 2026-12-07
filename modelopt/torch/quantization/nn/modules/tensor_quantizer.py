@@ -1298,9 +1298,8 @@ class TensorQuantizer(nn.Module):
         ):
             self._check_onnx_readiness(inputs)
 
-        if self._if_quant:
-            # Before _block_sizes_to_axis, which can drop block_sizes and the flag with it.
-            self._check_fp8_upcast()
+        # Before _block_sizes_to_axis, which can drop block_sizes and the flag with it.
+        self._check_fp8_upcast()
 
         if self.block_sizes is not None and self._fake_quant:
             # To support the new block_sizes representation for per-channel quantization,

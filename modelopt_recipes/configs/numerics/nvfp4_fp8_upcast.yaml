@@ -13,10 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Dynamic NVFP4 E2M1 block quantizer read back as FP8, as engines that run attention on an NVFP4
-# KV cache in FP8 compute it (vLLM's SM100 TRT-LLM-gen path): global scale amax / 448 instead of
-# amax / (6 * 448), then E4M3 rounding of the dequantized values. KV-cache quantizers only; NVFP4
-# weight and activation export reject it.
+# Dynamic NVFP4 for KV caches that engines read as FP8 (vLLM SM100 TRT-LLM-gen): global scale
+# amax / 448 instead of amax / (6 * 448), then E4M3 rounding. KV-cache quantizers only; NVFP4
+# weight/activation export rejects it.
 
 # modelopt-schema: modelopt.torch.quantization.config.QuantizerAttributeConfig
 num_bits: e2m1

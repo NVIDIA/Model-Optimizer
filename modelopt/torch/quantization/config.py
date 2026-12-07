@@ -319,6 +319,10 @@ class RotateConfig(ModeloptBaseConfig):
         return v
 
 
+# String keys block_sizes allows besides the int axes.
+_BLOCK_SIZES_STR_KEYS = ("type", "scale_bits", "scale_block_sizes", "four_over_six", "fp8_upcast")
+
+
 class QuantizerAttributeConfig(ModeloptBaseConfig):
     """Quantizer attribute type."""
 
@@ -549,11 +553,7 @@ class QuantizerAttributeConfig(ModeloptBaseConfig):
     def _get_block_quant_axes_and_sizes(block_sizes):
         if block_sizes is None:
             return None
-        return {
-            k: v
-            for k, v in block_sizes.items()
-            if k not in ["type", "scale_bits", "scale_block_sizes", "four_over_six", "fp8_upcast"]
-        }
+        return {k: v for k, v in block_sizes.items() if k not in _BLOCK_SIZES_STR_KEYS}
 
     @field_validator("block_sizes")
     @classmethod
@@ -568,13 +568,7 @@ class QuantizerAttributeConfig(ModeloptBaseConfig):
             )
         for _k, _v in v.items():
             if isinstance(_k, str):
-                assert _k in [
-                    "type",
-                    "scale_bits",
-                    "scale_block_sizes",
-                    "four_over_six",
-                    "fp8_upcast",
-                ]
+                assert _k in _BLOCK_SIZES_STR_KEYS
             else:
                 assert isinstance(_k, int) and (_v is None or isinstance(_v, int))
         return v
