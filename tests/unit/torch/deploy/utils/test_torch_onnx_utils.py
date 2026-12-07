@@ -201,6 +201,13 @@ def test_onnx_export_explicit_python_scalars(model, args, input_names):
     actual = session.run(None, {name: value.numpy() for name, value in inputs.items()})[0]
     torch.testing.assert_close(torch.from_numpy(actual), model(*inference_args))
 
+    # The graph holds the export-time scalars, so a different one must not run silently.
+    changed_args = list(inference_args)
+    index = next(i for i, value in enumerate(args) if not isinstance(value, torch.Tensor))
+    changed_args[index] = not args[index] if isinstance(args[index], bool) else args[index] + 1
+    with pytest.raises(ValueError, match="exported as the constant"):
+        generate_onnx_input(metadata, tuple(changed_args))
+
 
 def test_legacy_export_default_opset_remains_20():
     payload, _ = get_onnx_bytes_and_metadata(nn.Identity(), (torch.ones(1),))

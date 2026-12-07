@@ -280,6 +280,20 @@ def generate_onnx_input(
     else:
         flat_kv = {k.split(".")[-1]: v for k, v in zip(tree_spec.names, values)}
 
+    # Dynamo bakes Python scalars into the graph, so a different value would be silently ignored.
+    for name, captured in model_metadata.get("input_constants", {}).items():
+        key = name.split(".")[-1] if ignore_nesting else name
+        if key not in flat_kv:
+            continue
+        value = flat_kv[key]
+        if isinstance(value, torch.Tensor):
+            value = value.item() if value.numel() == 1 else value.tolist()
+        if value != captured:
+            raise ValueError(
+                f"Input {name!r} was exported as the constant {captured!r} and cannot be "
+                f"{value!r} at inference; re-export the model with the new value."
+            )
+
     # We wanna consider four types of flattened args:
     # 1. Args that appear in the onnx graph
     # 2. Args that are not their default value
@@ -635,6 +649,12 @@ def get_onnx_bytes_and_metadata(
     # we also want to record the input names that are None so we can remove them from the input
     # during inference.
     input_none_names = [k for k, v in zip(tree_spec_input.names, flat_input) if v is None]
+    # Record the scalars Dynamo bakes into the graph so inference can reject different values.
+    input_constants = {
+        k: v
+        for k, v in zip(tree_spec_input.names, flat_input)
+        if dynamo_export and v is not None and not isinstance(v, torch.Tensor)
+    }
 
     if not onnx_load_path:
         if onnx_opset is None:
@@ -678,7 +698,12 @@ def get_onnx_bytes_and_metadata(
         onnx_model = OnnxBytes(onnx_load_path)
         onnx_model_graph = onnx.load(onnx_load_path)
         model_metadata = create_model_metadata(
-            tree_spec_input, tree_spec_output, input_none_names, onnx_model_graph, model
+            tree_spec_input,
+            tree_spec_output,
+            input_none_names,
+            onnx_model_graph,
+            model,
+            input_constants,
         )
         return onnx_model.to_bytes(), model_metadata
 
@@ -750,7 +775,12 @@ def get_onnx_bytes_and_metadata(
     onnx_opt_graph = remove_node_training_mode(onnx_opt_graph, "BatchNormalization")
 
     model_metadata = create_model_metadata(
-        tree_spec_input, tree_spec_output, input_none_names, onnx_opt_graph, model
+        tree_spec_input,
+        tree_spec_output,
+        input_none_names,
+        onnx_opt_graph,
+        model,
+        input_constants,
     )
 
     if dynamo_export:
@@ -885,6 +915,7 @@ def create_model_metadata(
     input_none_names: list[str],
     onnx_graph: ModelProto,
     model: nn.Module,
+    input_constants: dict[str, Any] | None = None,
 ) -> ModelMetadata:
     """Create model metadata from the given input.
 
@@ -894,6 +925,7 @@ def create_model_metadata(
         input_none_names: List of input names with values that are None.
         onnx_opt_graph: Graph of the onnx model.
         model: Pytorch model.
+        input_constants: Python scalar inputs that Dynamo baked into the graph, by input name.
 
     Returns:
         ModelMetadata: The DeviceModel metadata.
@@ -903,6 +935,7 @@ def create_model_metadata(
         "input_shapes": get_input_shapes(onnx_graph),
         "input_onnx_names": get_input_names(onnx_graph),
         "input_none_names": input_none_names,
+        "input_constants": input_constants or {},
         "output_tree_spec": tree_spec_output,
         "output_shapes": get_output_shapes(onnx_graph),
         "output_onnx_names": get_output_names(onnx_graph),
