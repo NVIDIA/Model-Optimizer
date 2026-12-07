@@ -394,6 +394,36 @@ def test_layernorm_linear_backward_bf16_scale_after_dgrad():
     )
 
 
+def _test_layernorm_linear_backward_tp(rank, size):
+    torch.manual_seed(0)
+    layer = te.pytorch.LayerNormLinear(
+        32, 32, normalization="RMSNorm", parallel_mode="column", tp_group=None, tp_size=size
+    )
+    layer.set_tensor_parallel_group(torch.distributed.group.WORLD)
+    model = nn.Sequential(layer).cuda()
+    x = torch.randn(4, 32, device="cuda")
+    mtq.quantize(model, mtq.INT8_SMOOTHQUANT_CFG, lambda m: m(x))
+    with torch.no_grad():
+        # Scales can differ across TP ranks: e.g. SmoothQuant doesn't sync a standalone layer's.
+        layer.input_quantizer.pre_quant_scale.fill_(1.0 + rank)
+    layer._modelopt_unquantized_output_rows = None
+    generator = torch.Generator("cuda").manual_seed(rank)
+    grad_output = torch.randn(4, 32 // size, device="cuda", generator=generator)
+    inp = x.clone().requires_grad_()
+    layer(inp).backward(grad_output)
+    # Each rank's input gradient through its own scale, summed over ranks.
+    reference = x.clone().requires_grad_()
+    _layernorm_linear_reference(layer, reference).backward(grad_output)
+    expected = reference.grad.clone()
+    torch.distributed.all_reduce(expected)
+    torch.testing.assert_close(inp.grad, expected, rtol=1e-2, atol=1e-2)
+
+
+def test_layernorm_linear_backward_tp(dist_workers_size_2):
+    """At TP 2, each rank's input transform VJP goes on its own dgrad, before TE reduces it."""
+    dist_workers_size_2.run(_test_layernorm_linear_backward_tp)
+
+
 @torch.no_grad()
 def test_layernorm_linear_calibration_reads_the_normalized_input():
     """GPTQ, AWQ, local Hessian and imatrix read a ``LayerNormLinear``'s GEMM input, which is the

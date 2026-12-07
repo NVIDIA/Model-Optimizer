@@ -17,8 +17,6 @@
 
 import inspect
 import warnings
-from contextlib import ExitStack
-from functools import partial
 
 import torch
 import transformer_engine as te
@@ -401,26 +399,6 @@ def _transform_vjp(quantizer, grad: torch.Tensor) -> torch.Tensor:
     return grad
 
 
-class _NormBackwardWithVJP:
-    """TE's extension ops, with the norm backwards first applying ``vjp`` to the incoming dgrad.
-
-    The input quantizer's transforms act on the GEMM input, after the norm: their VJP goes on the
-    dgrad GEMM's output once TE has reduced it across TP ranks, not on the BF16 weight before it.
-    """
-
-    def __init__(self, tex, vjp):
-        self._tex, self._vjp = tex, vjp
-
-    def __getattr__(self, name):
-        return getattr(self._tex, name)
-
-    def layernorm_bwd(self, dgrad, *args, **kwargs):
-        return self._tex.layernorm_bwd(self._vjp(dgrad), *args, **kwargs)
-
-    def rmsnorm_bwd(self, dgrad, *args, **kwargs):
-        return self._tex.rmsnorm_bwd(self._vjp(dgrad), *args, **kwargs)
-
-
 class _QuantLayerNormLinearFunc(torch.autograd.Function):
     """Patched version of _LayerNormLinear to quantize the input to the GEMM operation."""
 
@@ -493,7 +471,23 @@ class _QuantLayerNormLinearFunc(torch.autograd.Function):
             # dgrad GEMM; dx = dy * qw; Called as gemm(qw, dy, ...)
             if gemm_call_counter["count"] == 0:
                 gemm_call_counter["count"] += 1
-                return original_gemm(a, b, *gemm_args, **gemm_kwargs)
+                if not input_transforms:
+                    return original_gemm(a, b, *gemm_args, **gemm_kwargs)
+                # The input transforms' VJP goes on this rank's dgrad before TE reduces it across
+                # TP ranks, whose transforms can differ (e.g. SmoothQuant scales of standalone
+                # column-parallel layers aren't synced). A userbuffer GEMM that reduce-scatters
+                # its output itself, or a quantized output, leaves no such point: there it goes on
+                # the weight instead, at the cost of rounding the transformed weight.
+                if (
+                    gemm_kwargs.get("extra_output") is not None
+                    or gemm_kwargs.get("quantization_params") is not None
+                ):
+                    a = _transform_vjp(input_quantizer, a)
+                    return original_gemm(a, b, *gemm_args, **gemm_kwargs)
+                outputs = original_gemm(a, b, *gemm_args, **gemm_kwargs)
+                # In place: TE may read the dgrad from the buffer the GEMM wrote (userbuffers).
+                outputs[0].copy_(_transform_vjp(input_quantizer, outputs[0]))
+                return outputs
 
             # The second time, gemm is used for wgrad calculation
             # wgrad GEMM; dqw = dy^T * x; Called as gemm(x, dy, ..);
@@ -529,22 +523,7 @@ class _QuantLayerNormLinearFunc(torch.autograd.Function):
 
         weight_transforms = _has_transforms(weight_quantizer)
         input_transforms = _has_transforms(input_quantizer)
-        if input_transforms and ctx.return_layernorm_output:
-            # TE adds the returned norm output's gradient to dgrad before the norm backward.
-            raise NotImplementedError(
-                "Backward through a LayerNormLinear with return_layernorm_output=True whose input "
-                "quantizer scales or rotates its input isn't supported."
-            )
-        tex = te_layernorm_linear.tex
-        with ExitStack() as stack:
-            stack.enter_context(
-                replace_function(te_layernorm_linear, "general_gemm", _patched_general_gemm)
-            )
-            if input_transforms:
-                vjp = partial(_transform_vjp, input_quantizer)
-                stack.enter_context(
-                    replace_function(te_layernorm_linear, "tex", _NormBackwardWithVJP(tex, vjp))
-                )
+        with replace_function(te_layernorm_linear, "general_gemm", _patched_general_gemm):
             # During backward, the patch does not exist; autograd will automatically use
             # _QuantLayerNormLinearFunc.backward
             outputs = te_layernorm_linear._LayerNormLinear.backward(ctx, *grad_outputs)
