@@ -159,7 +159,7 @@ def get_args():
         parser,
         role="teacher",
         help_text="HuggingFace model name or path for the teacher (e.g. Qwen/Qwen3-8B)",
-        trust_remote_code=False,
+        add_trust_remote_code=False,
     )
     parser.add_argument(
         "--no_moe_grouped_gemm",

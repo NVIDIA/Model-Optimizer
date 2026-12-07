@@ -71,7 +71,7 @@ def test_model_is_required_unless_said_otherwise():
 def test_roles_compose_into_one_parser(student_flag, teacher_flag):
     parser = argparse.ArgumentParser()
     add_model_args(parser, role="student")
-    add_model_args(parser, role="teacher", trust_remote_code=False)
+    add_model_args(parser, role="teacher", add_trust_remote_code=False)
 
     args = parser.parse_args([student_flag, "org/small", teacher_flag, "org/big"])
 

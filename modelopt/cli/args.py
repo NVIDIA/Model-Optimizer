@@ -40,7 +40,7 @@ def add_model_args(
     role: str | None = None,
     required: bool = True,
     help_text: str | None = None,
-    trust_remote_code: bool = True,
+    add_trust_remote_code: bool = True,
 ) -> None:
     """Add the model to load, ``--model_name_or_path``, and ``--trust_remote_code`` to *parser*.
 
@@ -63,7 +63,7 @@ def add_model_args(
                                                                   ``--teacher_hf_path``,
                                                                   ``--teacher-hf-path``
     any other ``role``          ``--<role>_model_name_or_path``   ``--<role>-model-name-or-path``
-    ``trust_remote_code=True``  ``--trust_remote_code``           ``--trust-remote-code``
+    ``add_trust_remote_code``   ``--trust_remote_code``           ``--trust-remote-code``
     ==========================  ================================  =================================
 
     The model flag takes a Hugging Face model ID or a local checkpoint directory;
@@ -74,7 +74,7 @@ def add_model_args(
     Args:
         role: For a tool that takes several models, the model this call adds (see the table). A
             role gets no ``--model``, which would be ambiguous between roles.
-        trust_remote_code: Whether to add ``--trust_remote_code`` too. Pass ``False`` for a
+        add_trust_remote_code: Whether to add ``--trust_remote_code`` too. Pass ``False`` for a
             second model of the same tool, which already added it.
 
     Example:
@@ -82,7 +82,7 @@ def add_model_args(
 
             parser = argparse.ArgumentParser()
             add_model_args(parser)
-            add_model_args(parser, role="teacher", trust_remote_code=False)
+            add_model_args(parser, role="teacher", add_trust_remote_code=False)
             args = parser.parse_args(
                 ["--model", "Qwen/Qwen3-8B", "--teacher_model_name_or_path", "Qwen/Qwen3-32B"]
             )
@@ -99,7 +99,7 @@ def add_model_args(
         help=help_text
         or f"{subject} to load: a Hugging Face model ID or a local checkpoint directory.",
     )
-    if trust_remote_code:
+    if add_trust_remote_code:
         parser.add_argument(
             "--trust_remote_code",
             "--trust-remote-code",
