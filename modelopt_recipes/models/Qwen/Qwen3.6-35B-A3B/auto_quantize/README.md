@@ -15,7 +15,7 @@ Run the command once to search, then run it again to finalize and export:
 
 ```bash
 python examples/hf_ptq/hf_ptq.py \
-  --pyt_ckpt_path Qwen/Qwen3.6-35B-A3B \
+  --model_name_or_path Qwen/Qwen3.6-35B-A3B \
   --recipe models/Qwen/Qwen3.6-35B-A3B/auto_quantize/iq2_gptq_nvfp4_fp8_experts_at_2p75bits \
   --auto_quantize_checkpoint <search.pth> \
   --export_path <output-path>

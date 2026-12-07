@@ -656,10 +656,10 @@ unsharded search, or finalizes if the recipe sets `finalize_algorithm`:
 ```bash
 RECIPE=general/auto_quantize/nvfp4_fp8_at_5p4bits  # searches two formats
 for i in 0 1; do  # one shard per GPU
-  CUDA_VISIBLE_DEVICES=$i python hf_ptq.py --pyt_ckpt_path $HF_PATH --recipe $RECIPE --batch_size 4 \
+  CUDA_VISIBLE_DEVICES=$i python hf_ptq.py --model_name_or_path $HF_PATH --recipe $RECIPE --batch_size 4 \
     --auto_quantize_checkpoint /path/to/shard$i.pth --auto_quantize_format_shard $i/2 &
 done; wait
-python hf_ptq.py --pyt_ckpt_path $HF_PATH --recipe $RECIPE \
+python hf_ptq.py --model_name_or_path $HF_PATH --recipe $RECIPE \
   --auto_quantize_merge_shards /path/to/shard0.pth,/path/to/shard1.pth \
   --auto_quantize_checkpoint /path/to/merged.pth --export_path /path/to/export
 ```
@@ -821,7 +821,7 @@ The default dataset is private to the NVIDIA organization on Hugging Face. Witho
 `--kld_eval` computes the same score inside `hf_ptq.py`, on the calibrated model before export, with the same `--kld_*` options:
 
 ```bash
-python hf_ptq.py --pyt_ckpt_path <model> --recipe general/ptq/nvfp4_default-kv_fp8_cast --kld_eval
+python hf_ptq.py --model_name_or_path <model> --recipe general/ptq/nvfp4_default-kv_fp8_cast --kld_eval
 # ... Conditional top-k KL: <score> nats
 ```
 
