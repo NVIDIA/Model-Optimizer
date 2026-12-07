@@ -1289,7 +1289,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     add_model_args(
         parser,
-        help_text=(
+        help=(
             "Model name or path to the PyTorch checkpoint to be quantized. "
             "Can be a local path or a Huggingface model name; a model name is downloaded in "
             "full. To skip files, download it yourself (e.g. `hf download <name> --exclude "

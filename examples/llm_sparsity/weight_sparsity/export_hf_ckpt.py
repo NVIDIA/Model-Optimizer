@@ -128,7 +128,7 @@ def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    add_model_args(parser, help_text="Specify where the PyTorch checkpoint path is")
+    add_model_args(parser, help="Specify where the PyTorch checkpoint path is")
     parser.add_argument(
         "--modelopt_restore_path",
         help="Path to the pruned modelopt checkpoint",

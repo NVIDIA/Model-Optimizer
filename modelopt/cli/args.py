@@ -42,7 +42,7 @@ def add_model_args(
     *,
     role: str | None = None,
     required: bool = True,
-    help_text: str | None = None,
+    help: str | None = None,
     add_trust_remote_code: bool = True,
 ) -> None:
     """Add the model to load, ``--model_name_or_path``, and ``--trust_remote_code`` to *parser*.
@@ -99,8 +99,7 @@ def add_model_args(
         *dict.fromkeys(form for flag in spellings for form in (flag, flag.replace("_", "-"))),
         dest=dest,
         required=required,
-        help=help_text
-        or f"{subject} to load: a Hugging Face model ID or a local checkpoint directory.",
+        help=help or f"{subject} to load: a Hugging Face model ID or a local checkpoint directory.",
     )
     if add_trust_remote_code:
         parser.add_argument(
