@@ -18,7 +18,7 @@
 import inspect
 import logging
 import warnings
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -1215,6 +1215,16 @@ class _QuantFusedExperts(_QuantFunctionalMixin):
                 self._fold_weight_quantizer(q, (weight_slice,), keep_attrs)
 
 
+def _floating_config_dtype(config) -> torch.dtype | None:
+    """``config.dtype`` if it is a floating dtype wider than 8 bits, else ``None``."""
+    dtype = getattr(config, "dtype", None)
+    if isinstance(dtype, str):  # save_pretrained rewrites config.dtype in place as a string
+        dtype = getattr(torch, dtype.removeprefix("torch."), None)
+    if isinstance(dtype, torch.dtype) and dtype.is_floating_point and dtype.itemsize > 1:
+        return dtype
+    return None
+
+
 class _QuantFP8Experts(_QuantFusedExperts):
     """Scale-aware PTQ for native Transformers FP8 experts, dequantized per expert."""
 
@@ -1243,10 +1253,7 @@ class _QuantFP8Experts(_QuantFusedExperts):
         Experts unpacked, or dequantized with no dtype asked for, take it, so calibration encodes
         the weights the fake-quantized forward runs on. The default dtype without a config dtype.
         """
-        dtype = getattr(self.config, "dtype", None)
-        if isinstance(dtype, torch.dtype) and dtype.is_floating_point and dtype.itemsize > 1:
-            return dtype
-        return torch.get_default_dtype()
+        return _floating_config_dtype(self.config) or torch.get_default_dtype()
 
     def get_expert_weight(self, name, idx, dtype=None):
         weight = self._local_experts(getattr(self, name))[idx]
@@ -1514,12 +1521,19 @@ class _QuantFP8Linear(QuantModule):
         if self.block_size is None:
             return weight.to(dtype) * scale_inv.to(dtype)
         assert weight_dequant is not None, "Triton is not available"
-        return weight_dequant(weight, scale_inv, self.block_size, dtype=dtype)
+        with torch.cuda.device(weight.device):
+            return weight_dequant(weight, scale_inv, self.block_size, dtype=dtype)
+
+    def _materialized_dtype(self) -> torch.dtype:
+        """The model's dtype, which the forward runs in (see record_fp8_linear_dtype_on_the_fly).
+
+        The default dtype for a linear outside a model with a config dtype.
+        """
+        return getattr(self, "_model_dtype", None) or torch.get_default_dtype()
 
     def forward(self, input: Tensor) -> Tensor:
         if self.weight.element_size() == 1:
-            with torch.cuda.device(self.weight.device):
-                weight = self._dequantize_weight(input.dtype)
+            weight = self._dequantize_weight(input.dtype)
         else:
             weight = self.weight
         return linear(
@@ -1536,8 +1550,7 @@ class _QuantFP8Linear(QuantModule):
         """
         weight = self.weight
         if weight.element_size() == 1 and not weight.is_meta:
-            with torch.cuda.device(weight.device) if weight.is_cuda else nullcontext():
-                weight = self._dequantize_weight(torch.get_default_dtype())
+            weight = self._dequantize_weight(self._materialized_dtype())
         yield weight, self.weight_quantizer
 
     def iter_weight_quantizers_for_calibration(self):
@@ -1551,11 +1564,10 @@ class _QuantFP8Linear(QuantModule):
         super()._validate_fold_weight()
 
     def unpack_weight(self):
-        with torch.cuda.device(self.weight.device):
-            self.weight = nn.Parameter(
-                self._dequantize_weight(torch.get_default_dtype()),
-                requires_grad=False,
-            )
+        """Dequantize the weight into the model's dtype, so the forward can run it."""
+        self.weight = nn.Parameter(
+            self._dequantize_weight(self._materialized_dtype()), requires_grad=False
+        )
         if hasattr(self, "weight_scale_inv"):
             del self.weight_scale_inv
 
@@ -1575,6 +1587,21 @@ if FP8Experts not in QuantModuleRegistry:
 
 if FP8Linear not in QuantModuleRegistry:
     QuantModuleRegistry.register({FP8Linear: "hf.FP8Linear"})(_QuantFP8Linear)
+
+
+def record_fp8_linear_dtype_on_the_fly(model):
+    """Record on each native FP8 linear its model's dtype, to unpack and calibrate its weight in.
+
+    An FP8 linear holds no config, and unpacked into torch's default dtype (fp32) its weight would
+    not run in a bf16 model's forward. The innermost module config with a floating dtype applies,
+    such as a VLM language model's.
+    """
+    for module in model.modules():
+        dtype = _floating_config_dtype(getattr(module, "config", None))
+        if dtype is not None:
+            for linear in module.modules():
+                if isinstance(linear, FP8Linear):
+                    linear._model_dtype = dtype
 
 
 def _has_num_experts(obj):
@@ -2073,5 +2100,6 @@ CUSTOM_MODEL_PLUGINS.update(
         register_sparse_moe_on_the_fly,
         register_hf_attentions_on_the_fly,
         convert_hf_parallel_linears_on_the_fly,
+        record_fp8_linear_dtype_on_the_fly,
     ]
 )

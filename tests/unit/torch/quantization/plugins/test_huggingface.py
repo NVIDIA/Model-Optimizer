@@ -297,24 +297,30 @@ def test_fp8_linear_per_tensor_dequant(monkeypatch):
     )
 
 
-def test_fp8_linear_weight_calibration_sees_the_scaled_weight():
-    # The stored FP8 values lack the weight's scale; calibrated on them, the amax landed in the FP8
-    # range. A per-tensor scale dequantizes without Triton, so this runs on the CPU.
+def test_fp8_linear_calibrates_and_unpacks_its_scaled_weight_in_the_model_dtype():
+    # The stored FP8 values lack the weight's scale: calibrated on them, the amax landed in the FP8
+    # range, and unpacked into fp32 the weight could not run in a bf16 model's forward. A per-tensor
+    # scale dequantizes without Triton, so this runs on the CPU.
     model = nn.Sequential(FP8Linear(256, 256, block_size=(128, 128)))
+    model.config = transformers.PretrainedConfig(dtype=torch.bfloat16)
     model[0].weight_scale_inv = nn.Parameter(torch.tensor(0.01))
     with torch.no_grad():
         model[0].weight.copy_(torch.randn(256, 256).to(torch.float8_e4m3fn))
+    scaled = model[0].weight.to(torch.bfloat16) * torch.tensor(0.01, dtype=torch.bfloat16)
     quant_cfg = [
         {"quantizer_name": "*", "enable": False},
         {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8, "axis": None}},
     ]
     mtq.quantize(model, {"quant_cfg": quant_cfg, "algorithm": "max"}, forward_loop=None)
-    torch.testing.assert_close(
-        model[0].weight_quantizer.amax, model[0].weight.float().abs().amax() * 0.01
-    )
+    torch.testing.assert_close(model[0].weight_quantizer.amax.float(), scaled.abs().amax().float())
     # Folding would write the quantized scaled weight into the unscaled FP8 storage.
     with pytest.raises(ValueError, match=r"Call unpack_weight\(\)"):
         mtq.fold_weight(model)
+
+    model[0].unpack_weight()
+    assert model[0].weight.dtype == torch.bfloat16
+    assert torch.equal(model[0].weight, scaled)
+    model(torch.randn(4, 256, dtype=torch.bfloat16))
 
 
 @pytest.mark.parametrize(

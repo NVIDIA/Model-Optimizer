@@ -921,8 +921,9 @@ def _dispatch_export_handler(name: str, sub_module: nn.Module, ctx: ExportContex
         sub_module.unpack_weight()
     elif "QuantFP8Linear" in type(sub_module).__name__ and sub_module.weight.element_size() <= 1:
         sub_module.unpack_weight()
-        # unpack_weight() dequantizes to torch's default dtype (fp32). A layer the recipe leaves
-        # unquantized is written as-is, so cast it to the export dtype like the rest of the model.
+        # unpack_weight() dequantizes to the model's dtype (torch's default without one), which the
+        # export dtype can differ from. A layer the recipe leaves unquantized is written as-is, so
+        # cast it to the export dtype like the rest of the model.
         if get_quantization_format(sub_module) == QUANTIZATION_NONE:
             sub_module.weight = nn.Parameter(sub_module.weight.to(ctx.dtype), requires_grad=False)
     handler = ExportModuleRegistry.match(sub_module)
