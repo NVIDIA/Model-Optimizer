@@ -1221,18 +1221,23 @@ def _warn_if_fused_experts_skipped(model: nn.Module, algorithm: str) -> None:
                         return
 
 
-def _refuse_packed_fused_expert_weights(name, module, method, updates):
-    """Refuse fused experts that store a projection ``method`` updates in 8 bits.
+def _refuse_packed_weights(name, module, method, updates):
+    """Refuse a linear or fused experts that store a weight ``method`` updates in 8 bits.
 
-    Such experts (native FP8 experts) hand calibration dequantized copies of their weights, so an
-    in-place update would land in a temporary and be lost. ``updates(quantizer)`` says whether
-    ``method`` writes the weight that quantizer belongs to.
+    Such modules (native FP8 linears and experts) hand calibration dequantized copies of their
+    weights, so an in-place update would land in a temporary and be lost. ``updates(quantizer)``
+    says whether ``method`` writes the weight that quantizer belongs to.
     """
-    for weight_name, weight, quantizers, _ in _fused_expert_projections(module):
-        if weight.element_size() == 1 and any(updates(q) for q in quantizers):
+    if _is_quant_fused_experts(module):
+        stored = [(n, w, qs) for n, w, qs, _ in _fused_expert_projections(module)]
+    else:
+        quantizer = getattr(module, "weight_quantizer", None)
+        stored = [("weight", getattr(module, "weight", None), [quantizer])]
+    for weight_name, weight, quantizers in stored:
+        if weight is not None and weight.element_size() == 1 and any(map(updates, quantizers)):
             raise ValueError(
                 f"{method} updates {name}.{weight_name} in place, but it is stored in 8 bits "
-                "(native FP8 experts), so the update would be lost. Call unpack_weight() on the "
+                f"({weight.dtype}), so the update would be lost. Call unpack_weight() on the "
                 "module before calibrating."
             )
 
@@ -2755,8 +2760,9 @@ def gptq(
     total_start = time.time()
 
     fused_experts = [(n, m) for n, m in model.named_modules() if _is_quant_fused_experts(m)]
-    for name, module in fused_experts:
-        _refuse_packed_fused_expert_weights(name, module, "GPTQ", lambda q: q.is_enabled)
+    for name, module in model.named_modules():
+        if _is_quant_fused_experts(module) or is_quantized_linear(module):
+            _refuse_packed_weights(name, module, "GPTQ", lambda q: q.is_enabled)
 
     # TODO: Add support for other scale setting strateiges like weight-mse or local-hessian
     # The Hessian pass below is GPTQ's own forward; max only runs one if activations need amax.
@@ -3086,10 +3092,7 @@ def _encoder_targets(names, registry, algorithm: str):
             encoders.update(accepted)
 
     for name, module in target_modules:
-        if _is_quant_fused_experts(module):
-            _refuse_packed_fused_expert_weights(
-                name, module, algorithm, lambda q: id(q) in encoders
-            )
+        _refuse_packed_weights(name, module, algorithm, lambda q: id(q) in encoders)
         for weight, quantizer in module.iter_weights_for_calibration():
             if id(quantizer) in encoders:
                 try:

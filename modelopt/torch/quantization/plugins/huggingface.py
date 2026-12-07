@@ -18,7 +18,7 @@
 import inspect
 import logging
 import warnings
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -1527,6 +1527,28 @@ class _QuantFP8Linear(QuantModule):
             self.weight_quantizer(weight),
             self.bias,
         )
+
+    def iter_weights_for_calibration(self):
+        """Yield the weight dequantized as ``unpack_weight()`` would, for export encodes those values.
+
+        The stored FP8 values lack their scales, so calibrating on them would put the weight amax
+        in the FP8 range. A meta weight (offloaded) is yielded as stored.
+        """
+        weight = self.weight
+        if weight.element_size() == 1 and not weight.is_meta:
+            with torch.cuda.device(weight.device) if weight.is_cuda else nullcontext():
+                weight = self._dequantize_weight(torch.get_default_dtype())
+        yield weight, self.weight_quantizer
+
+    def iter_weight_quantizers_for_calibration(self):
+        """Yield the weight quantizer without dequantizing the weight."""
+        yield self.weight_quantizer
+
+    def _validate_fold_weight(self):
+        # Calibration sees a dequantized copy, but folding writes the stored FP8 values.
+        if self.weight.element_size() == 1:
+            raise ValueError("Call unpack_weight() before folding native FP8 linear weights.")
+        super()._validate_fold_weight()
 
     def unpack_weight(self):
         with torch.cuda.device(self.weight.device):

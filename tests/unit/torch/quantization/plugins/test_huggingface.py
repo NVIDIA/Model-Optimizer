@@ -297,6 +297,56 @@ def test_fp8_linear_per_tensor_dequant(monkeypatch):
     )
 
 
+def test_fp8_linear_weight_calibration_sees_the_scaled_weight():
+    # The stored FP8 values lack the weight's scale; calibrated on them, the amax landed in the FP8
+    # range. A per-tensor scale dequantizes without Triton, so this runs on the CPU.
+    model = nn.Sequential(FP8Linear(256, 256, block_size=(128, 128)))
+    model[0].weight_scale_inv = nn.Parameter(torch.tensor(0.01))
+    with torch.no_grad():
+        model[0].weight.copy_(torch.randn(256, 256).to(torch.float8_e4m3fn))
+    quant_cfg = [
+        {"quantizer_name": "*", "enable": False},
+        {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8, "axis": None}},
+    ]
+    mtq.quantize(model, {"quant_cfg": quant_cfg, "algorithm": "max"}, forward_loop=None)
+    torch.testing.assert_close(
+        model[0].weight_quantizer.amax, model[0].weight.float().abs().amax() * 0.01
+    )
+    # Folding would write the quantized scaled weight into the unscaled FP8 storage.
+    with pytest.raises(ValueError, match=r"Call unpack_weight\(\)"):
+        mtq.fold_weight(model)
+
+
+@pytest.mark.parametrize(
+    ("cfg", "algorithm"),
+    [
+        ({"num_bits": 4, "block_sizes": {-1: 128}}, {"method": "gptq", "block_size": 128}),
+        ({"num_bits": "iq2_s", "block_sizes": {-1: 256}, "backend": "ggml"}, "imatrix"),
+    ],
+    ids=["gptq", "imatrix"],
+)
+def test_native_fp8_linear_rejects_packed_weight_updates(cfg, algorithm):
+    # GPTQ and imatrix write the weight in place, but calibration only sees a dequantized copy of
+    # the FP8 weight: they must refuse it before calibrating rather than lose the update.
+    model = nn.Sequential(FP8Linear(256, 256, block_size=(128, 128)))
+    with torch.no_grad():
+        model[0].weight.copy_(torch.randn(256, 256).to(torch.float8_e4m3fn))
+    weight = model[0].weight.float()
+    quant_cfg = [
+        {"quantizer_name": "*", "enable": False},
+        {"quantizer_name": "*weight_quantizer", "cfg": cfg},
+    ]
+
+    with pytest.raises(ValueError, match=r"Call unpack_weight\(\)"):
+        mtq.quantize(
+            model,
+            {"quant_cfg": quant_cfg, "algorithm": algorithm},
+            forward_loop=lambda m: m(torch.randn(4, 256)),
+        )
+    assert torch.equal(model[0].weight.float(), weight)
+    assert not hasattr(model[0].weight_quantizer, "_amax")
+
+
 @pytest.mark.skipif(
     not hasattr(transformers, "NemotronHConfig"),
     reason="NemotronH is not supported by this Transformers version",
