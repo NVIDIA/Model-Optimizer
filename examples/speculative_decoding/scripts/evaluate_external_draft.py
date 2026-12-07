@@ -44,10 +44,10 @@ top-k and top-p, at the same prefix.
    proposal), or at the last token. expected_rounds sums the probability of each position
    ending a round, which is the exact expected number of rounds for the trace.
 
-AL is generated tokens divided by expected rounds, summed over the traces in a category,
-which is the ratio live benchmarks report. The only sources of error are sampling noise
-in the trace and numerical differences between this q and p and those used in serving
-(bf16, kernels). This argument needs step 3: drafts that read the target's hidden states
+AL is generated tokens divided by expected rounds, both summed over the traces in a
+category. SpecDec Bench instead averages AL over requests, so the two are not directly
+comparable. The only sources of error are sampling noise in the trace and numerical
+differences between this q and p and those used in serving (bf16, kernels). This argument needs step 3: drafts that read the target's hidden states
 (EAGLE, MTP) see different inputs depending on where the round started, so it does not
 apply to them.
 """
@@ -163,6 +163,8 @@ def draft_logprobs(logits, tokens, temperature, top_k, top_p):
 def score(args):
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
+    if args.output and Path(args.output).resolve() == Path(args.trace).resolve():
+        raise SystemExit("--output would overwrite the trace; choose another path")
     with open(args.trace) as f:
         meta = json.loads(f.readline())["meta"]
         records = [json.loads(line) for line in f]
