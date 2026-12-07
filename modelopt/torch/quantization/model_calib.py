@@ -46,6 +46,7 @@ from modelopt.torch.utils import clear_cuda_cache, print_rank_0, warn_rank_0
 from modelopt.torch.utils.distributed import (
     DistributedProcessGroup,
     ParallelState,
+    allgather,
     fail_together,
     is_master,
     recorded_distribution_plan,
@@ -64,6 +65,7 @@ from .nn import (
     StaticBlockScaleQuantizer,
     TensorQuantizer,
 )
+from .nn.modules.tensor_quantizer import _collective_device
 from .utils import (
     SHARED_PATTERNS,
     ModuleNames,
@@ -92,6 +94,7 @@ from .utils.calib_utils import (
     track_calib_forward_memory,
     update_expert_weights,
 )
+from .utils.core_utils import _group_ranks
 
 __all__ = [
     "CalibratorFactory",
@@ -1272,7 +1275,7 @@ class _WeightInputHook:
         self.hook(module, args)
 
 
-def _register_weight_input_hooks(model, names, capture, on_weight=None):
+def _register_weight_input_hooks(model, names, capture, on_weight=None, owners=None):
     """Register forward hooks feeding each weight's input activations to ``capture``.
 
     ``capture(weight_quantizer, weight, inputs)`` runs on every forward of a weight whose quantizer
@@ -1280,7 +1283,9 @@ def _register_weight_input_hooks(model, names, capture, on_weight=None):
     input quantizers, keyed by the active expert (``_current_expert_idx``) when eager, or split per
     expert by ``_grouped_offs`` under ``grouped_mm``. Weights without a hook (conv,
     SequentialQuantizer) are never captured. ``on_weight(name, weight, weight_quantizer)``, if
-    given, is called once per hooked weight. Returns removable handles.
+    given, is called once per hooked weight. ``owners``, if given, maps the id of every weight
+    quantizer a hook can capture to the module holding its weight, whether or not tokens reach it.
+    Returns removable handles.
     """
     handles: list = []
 
@@ -1325,6 +1330,8 @@ def _register_weight_input_hooks(model, names, capture, on_weight=None):
                     continue
                 if on_weight is not None:
                     on_weight(name, weight, module.weight_quantizer)
+            if owners is not None:
+                owners[id(module.weight_quantizer)] = module
 
             if getattr(module, "_fused_input_norm", False):
                 # The GEMM reads the normalized input, which the forward's first call of the
@@ -1364,6 +1371,8 @@ def _register_weight_input_hooks(model, names, capture, on_weight=None):
                     enabled = {i for i, q in enumerate(quantizers) if q.is_enabled}
                     if not enabled:
                         continue
+                    if owners is not None:
+                        owners.update((id(quantizers[i]), module) for i in enabled)
                     module._weight_input_capture = True
                     handles.append(
                         input_quantizer.register_forward_pre_hook(
@@ -1373,6 +1382,102 @@ def _register_weight_input_hooks(model, names, capture, on_weight=None):
                         )
                     )
     return handles
+
+
+@torch.no_grad()
+def _sync_local_hessians(
+    names: ModuleNames,
+    accumulators: dict,
+    owners: dict[int, nn.Module],
+    input_dtype: torch.dtype,
+    bucket_numel: int = 1 << 28,
+) -> None:
+    """Sum every weight quantizer's per-block Hessian and sample count over the ranks holding it.
+
+    ``owners`` maps each hooked weight quantizer's id to the module holding its weight (see
+    :func:`_register_weight_input_hooks`). A weight is reduced over the data-parallel group of that
+    module, as GPTQ's ``sync_hessian_across_dp`` does: every rank under data parallelism or FSDP2,
+    and otherwise only the replicas of a tensor-parallel shard, a pipeline stage or an
+    expert-parallel shard of the experts, whose same-named weights on other ranks are different
+    weights. Only the groups of hooked weights are reduced, whether or not tokens reached them, so a
+    module whose quantizers are all disabled joins no collective, as in max calibration's amax sync,
+    and cannot leave one pipeline stage waiting for another. Groups are reduced in the order of
+    their ranks, so every rank issues them alike. Within a group, the ranks agree on the weights and
+    their order through quantizer names gathered with tensor collectives (loaded ``weights_only``);
+    a rank that never fed a weight (an expert none of its tokens reached) adds a zero Hessian, so
+    every rank issues the same collectives. Hessians are reduced in flat buckets of up to
+    ``bucket_numel`` floats, staged on the group's collective device; a rank keeps each Hessian
+    where it accumulated it, and creates a missing one where the weight quantizer's calibrated amax
+    lives, the device its weight search runs on.
+    """
+    groups: dict[tuple[int, ...], DistributedProcessGroup] = {}
+    owner_keys: dict[int, tuple[int, ...] | None] = {}  # id(owner) -> its group's key
+    for owner in owners.values():
+        if id(owner) in owner_keys:
+            continue
+        group, key = owner.parallel_state.data_parallel_group, None
+        if group.is_initialized() and group.world_size() > 1:
+            key = tuple(sorted(_group_ranks(group)))
+            groups.setdefault(key, group)
+        owner_keys[id(owner)] = key
+    local: dict[tuple[int, ...], dict[str, tuple[int, int, int]]] = defaultdict(dict)
+    for qid, acc in accumulators.items():
+        name = names.module_to_name.get(qid)
+        key = owner_keys[id(owners[qid])] if qid in owners else None
+        if name is not None and key is not None and acc.is_enabled:
+            local[key][name] = (acc.cout, acc.cin, acc.block_size)
+
+    for key in sorted(groups):
+        group = groups[key]
+        device = _collective_device(group.group)
+        shapes: dict[str, tuple[int, int, int]] = {}
+        for rank_shapes in allgather(local.get(key, {}), group=group.group):
+            shapes.update(rank_shapes)
+        if not shapes:
+            continue
+        ordered = []
+        for name in sorted(shapes):
+            quantizer = names.name_to_module[name]
+            acc = accumulators.get(id(quantizer))
+            if acc is None:
+                acc = _LocalHessianAccumulator(*shapes[name], input_dtype)
+                accumulators[id(quantizer)] = acc
+            if acc.hessian_per_block is None:
+                amax = getattr(quantizer, "_amax", None)
+                home = amax.device if isinstance(amax, torch.Tensor) else None
+                if home is None and id(quantizer) in owners:
+                    home = _quantizer_state_device(owners[id(quantizer)])
+                home = home or device
+                acc.hessian_per_block = torch.zeros(
+                    acc.num_blocks_per_cin, acc.block_size, acc.block_size, device=home
+                )
+            ordered.append(acc)
+
+        def reduce(bucket, group=group, device=device):
+            flat = torch.cat([a.hessian_per_block.reshape(-1).to(device) for a in bucket])
+            dist.all_reduce(flat, group=group.group)
+            offset = 0
+            for a in bucket:
+                n = a.hessian_per_block.numel()
+                a.hessian_per_block.copy_(flat[offset : offset + n].view_as(a.hessian_per_block))
+                offset += n
+
+        bucket, size = [], 0
+        for acc in ordered:
+            bucket.append(acc)
+            size += acc.hessian_per_block.numel()
+            if size >= bucket_numel:
+                reduce(bucket)
+                bucket, size = [], 0
+        if bucket:
+            reduce(bucket)
+        counts = torch.tensor(
+            [float(a.num_samples) for a in ordered], device=device, dtype=torch.float64
+        )
+        dist.all_reduce(counts, group=group.group)
+        for acc, count in zip(ordered, counts.tolist()):
+            acc.num_samples = int(count)
+            acc._normalized_hessian = None
 
 
 @torch.no_grad()
@@ -1484,7 +1589,10 @@ def local_hessian_calibrate(
     # Phase 2: capture each weight's input activations during a forward with weight fake-quant
     # disabled (so H = ΣXᵀX reflects full-precision weights); input quantizers are left as-is.
     warned: set = set()
-    handles = _register_weight_input_hooks(model, names, capture, on_weight=warn_fallback)
+    owners: dict[int, nn.Module] = {}  # id(weight_quantizer) -> module holding its weight
+    handles = _register_weight_input_hooks(
+        model, names, capture, on_weight=warn_fallback, owners=owners
+    )
     print_rank_0("local_hessian: Caching activations and computing local Hessian...")
     try:
         with set_quantizer_by_cfg_context(
@@ -1495,13 +1603,17 @@ def local_hessian_calibrate(
         for handle in handles:
             handle.remove()
 
-    # TODO(fridah-nv): the per-block Hessian is not synced across TP/DP ranks (max_calibrate's
-    # amax sync runs before this), so refined amaxes can diverge. All-reduce Hessian / re-sync.
+    # Each rank accumulated H over its own data: sum H and the sample counts over each weight's
+    # data-parallel replicas, so the weight search below sees the Hessian of all their calibration
+    # data and picks the same scales on every replica.
     if dist_is_initialized() and dist_size() > 1:
-        warn_rank_0(
-            "local_hessian: Hessian is not synced across ranks; refined weight amaxes may "
-            "diverge under tensor/data parallelism. Treat local_hessian as single-rank for now."
-        )
+        if distributed_sync:
+            _sync_local_hessians(names, accumulators, owners, getattr(torch, hessian_input_dtype))
+        else:
+            warn_rank_0(
+                "local_hessian: distributed_sync=False leaves each rank's Hessian local; refined "
+                "weight amaxes may diverge across ranks."
+            )
 
     # Phase 3a: encode the weights an encoder takes, freeing each Hessian once it is used.
     def encode(weight, quantizer):
