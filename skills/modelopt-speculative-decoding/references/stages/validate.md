@@ -33,8 +33,6 @@ A clean exit is not always a pass, and a failed task's own result says why:
   when every shard has a non-empty `.jsonl` and its `.done` marker, and the shard count and
   rows match what the task was set to produce. `query.py` lowers the shard count for small
   datasets, so count from the output, not the arguments.
-- The training regression check (Step 2) and benchmark tasks (Step 3) exit 0 on a low
-  metric.
 
 Check each task's expected output (*Success markers* in `../algorithms/<algorithm>.md`)
 on the filesystem, not in the log: a missing or empty artifact fails validation whatever
@@ -110,7 +108,6 @@ Add one row per task the config ran.
   tracker
 - This model is now a candidate to add as a launcher example in a dedicated PR
 
-**If FAIL:** a failed task already went to `triage.md` (Step 1). For a failed training
-check or a low acceptance length, diagnose the specific cause from the run (loss curve,
-data volume and quality, capture ids, draft capacity, hyperparameters) and suggest fixes
-targeted to it; a low acceptance length has many causes, so avoid a generic checklist.
+**If FAIL:** for a failed training or acceptance-length check, diagnose the run-specific
+cause (loss curve, data volume and quality, capture ids, draft capacity,
+hyperparameters) and suggest a fix for it, not a generic checklist.

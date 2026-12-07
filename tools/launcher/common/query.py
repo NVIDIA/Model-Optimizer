@@ -127,7 +127,9 @@ parser.add_argument(
     help="how thinking is turned off. 'suffix' (default) appends ' /no_think', Qwen3's soft "
     "switch, to each user turn and keeps it in the saved prompt, so it is wrong for other "
     "targets. 'template' passes chat_template_kwargs enable_thinking=false to the server and "
-    "saves it as the row's chat_template_kwargs, so training renders the same prompt.",
+    "saves it as the row's chat_template_kwargs. Only streaming training (hf_streaming_dataset.py) "
+    "renders with that field, so it sees the same prompt; online and offline training ignore it "
+    "and render the template's default.",
 )
 parser.add_argument(
     "--max-total-length",
