@@ -67,7 +67,7 @@ def cutlass_fp4_scale_to_modelopt_fp4_scale(
 
 def _reject_fp8_upcast(quantizer) -> None:
     # The NVFP4 scales exported here use the global scale amax / (6 * 448); fp8_upcast simulates amax / 448.
-    if getattr(quantizer, "_fp8_upcast", False):
+    if getattr(quantizer, "is_nvfp4_fp8_upcast", False):
         raise NotImplementedError("fp8_upcast quantizers export only as KV-cache scales.")
 
 

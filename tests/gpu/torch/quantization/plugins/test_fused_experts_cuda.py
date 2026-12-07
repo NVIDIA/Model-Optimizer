@@ -124,7 +124,9 @@ def test_fp8_upcast_keeps_per_expert_path(monkeypatch):
     for module in model.modules():
         if isinstance(module, hf_plugin._QuantFusedExperts):
             for quantizer in module.gate_up_proj_weight_quantizers:
-                quantizer.set_from_attribute_config({"fp8_upcast": True})
+                quantizer.set_from_attribute_config(
+                    {"block_sizes": {**quantizer.block_sizes, "fp8_upcast": True}}
+                )
     calls = []
     monkeypatch.setattr(
         tensor_quant, "stacked_nvfp4_fake_quant", lambda *args: calls.append(1) or None

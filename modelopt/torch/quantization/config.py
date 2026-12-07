@@ -499,7 +499,8 @@ class QuantizerAttributeConfig(ModeloptBaseConfig):
             useful for specifying certain quantization formats such per-token dynamic quantization which has the `amax`
             shared along the last dimension.
 
-            In addition, there can be special string keys ``"type"``, ``"scale_bits"`` and ``"scale_block_sizes"``.
+            In addition, there can be special string keys ``"type"``, ``"scale_bits"``, ``"scale_block_sizes"``,
+            ``"four_over_six"`` and ``"fp8_upcast"``.
 
             Key ``"type"`` should map to ``"dynamic"`` or ``"static"`` where ``"dynamic"``
             indicates dynamic block quantization and "static"
@@ -510,6 +511,12 @@ class QuantizerAttributeConfig(ModeloptBaseConfig):
 
             Key ``"scale_block_sizes"`` specify the block size for double quantization.
             By default per-block quantization scale is not quantized.
+
+            Key ``"fp8_upcast"`` (dynamic block-16 NVFP4 only) simulates engines that run attention on an
+            NVFP4 KV cache in FP8, such as vLLM's SM100 kernels: the global scale is the FP8 tensor scale
+            ``amax / 448`` instead of ``amax / (6 * 448)``, and dequantized values are rounded to E4M3 at that
+            scale. Use it on KV-cache quantizers whose cache scale is exported as ``amax / 448``; NVFP4
+            weight and activation export reject it. The ``configs/numerics/nvfp4_fp8_upcast`` preset sets it.
 
             For example, ``block_sizes = {-1: 32}`` will quantize the last axis of the input tensor in
             blocks of size 32 with static calibration, with a total of ``numel(tensor) / 32`` scale factors.
@@ -545,7 +552,7 @@ class QuantizerAttributeConfig(ModeloptBaseConfig):
         return {
             k: v
             for k, v in block_sizes.items()
-            if k not in ["type", "scale_bits", "scale_block_sizes", "four_over_six"]
+            if k not in ["type", "scale_bits", "scale_block_sizes", "four_over_six", "fp8_upcast"]
         }
 
     @field_validator("block_sizes")
@@ -561,7 +568,13 @@ class QuantizerAttributeConfig(ModeloptBaseConfig):
             )
         for _k, _v in v.items():
             if isinstance(_k, str):
-                assert _k in ["type", "scale_bits", "scale_block_sizes", "four_over_six"]
+                assert _k in [
+                    "type",
+                    "scale_bits",
+                    "scale_block_sizes",
+                    "four_over_six",
+                    "fp8_upcast",
+                ]
             else:
                 assert isinstance(_k, int) and (_v is None or isinstance(_v, int))
         return v
@@ -687,18 +700,6 @@ class QuantizerAttributeConfig(ModeloptBaseConfig):
         """,
     )
 
-    fp8_upcast: bool = ModeloptField(
-        default=False,
-        title="Simulate an engine that upcasts NVFP4 to FP8 for compute.",
-        description="""NVFP4 (dynamic block-16, E4M3 block scales) only. Engines that run attention on
-        an NVFP4 KV cache in FP8 (such as vLLM's SM100 kernels) use the FP8 tensor scale ``amax / 448`` as
-        the NVFP4 global scale, so block scales stay at most ``448 / 6`` and dequantized values are
-        E4M3 values. If True, the fake quant reproduces this: global scale ``amax / 448`` instead of
-        ``amax / (6 * 448)``, then E4M3 rounding at that scale. Use it on KV-cache quantizers whose
-        cache scale is exported as ``amax / 448``; NVFP4 weight and activation export reject it.
-        """,
-    )
-
     @field_validator("constant_amax")
     @classmethod
     def validate_constant_amax(cls, v):
@@ -722,9 +723,9 @@ class QuantizerAttributeConfig(ModeloptBaseConfig):
 
     @model_validator(mode="after")
     def validate_fp8_upcast(self):
-        """Allow ``fp8_upcast`` only on dynamic block-16 NVFP4 with E4M3 block scales."""
-        if self.fp8_upcast:
-            block_sizes = self.block_sizes or {}
+        """Allow ``block_sizes["fp8_upcast"]`` only on dynamic block-16 NVFP4 with E4M3 block scales."""
+        block_sizes = self.block_sizes or {}
+        if block_sizes.get("fp8_upcast", False):
             assert (
                 self.num_bits == (2, 1)
                 and block_sizes.get("type") == "dynamic"

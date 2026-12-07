@@ -243,7 +243,6 @@ class TensorQuantizer(nn.Module):
 
         self._use_constant_amax = False
         self._constant_amax = None
-        self._fp8_upcast = False
         self.set_from_attribute_config(quant_attribute_cfg)
 
         self._if_quant = if_quant
@@ -342,7 +341,7 @@ class TensorQuantizer(nn.Module):
         validation, so ``forward`` checks before quantizing, ahead of any subclass's
         ``_fake_quantize``; checking on update would leave a refused update applied.
         """
-        if self._fp8_upcast and not (
+        if self.is_nvfp4_fp8_upcast and not (
             self.is_nvfp4_dynamic
             and self._block_sizes.get(-1) == 16
             and not self._block_sizes.get("four_over_six", False)
@@ -655,6 +654,11 @@ class TensorQuantizer(nn.Module):
         )
 
     @property
+    def is_nvfp4_fp8_upcast(self):
+        """Check if ``block_sizes`` requests the NVFP4 ``fp8_upcast`` (FP8-read KV cache) simulation."""
+        return bool(self._block_sizes and self._block_sizes.get("fp8_upcast", False))
+
+    @property
     def is_nvfp4_static(self):
         """True for E2M1 weights + E4M3 per-block scales in static layout (format-only check)."""
         return (
@@ -945,7 +949,7 @@ class TensorQuantizer(nn.Module):
         elif self._block_sizes.get("scale_bits") == (4, 3):
             # NVFP4 default quantization
             # Return real quantized tensor and store scales inside TensorQuantizer
-            if self._fp8_upcast:
+            if self.is_nvfp4_fp8_upcast:
                 raise NotImplementedError(
                     "fp8_upcast is a KV-cache fake-quant mode and is not supported via mtq.compress."
                 )
@@ -998,7 +1002,7 @@ class TensorQuantizer(nn.Module):
             if block_size is None:
                 raise ValueError("block size for dynamic quantization not found.")
 
-            if self._fp8_upcast:
+            if self.is_nvfp4_fp8_upcast:
                 return nvfp4_fp8_upcast_fake_quant(inputs, amax, block_size, self._pass_through_bwd)
             outputs = dynamic_block_quant(
                 inputs,
@@ -1294,6 +1298,10 @@ class TensorQuantizer(nn.Module):
         ):
             self._check_onnx_readiness(inputs)
 
+        if self._if_quant:
+            # Before _block_sizes_to_axis, which can drop block_sizes and the flag with it.
+            self._check_fp8_upcast()
+
         if self.block_sizes is not None and self._fake_quant:
             # To support the new block_sizes representation for per-channel quantization,
             # convert the dim dict in block_sizes to axis.
@@ -1322,7 +1330,6 @@ class TensorQuantizer(nn.Module):
             self.collect(inputs)
 
         if self._if_quant:
-            self._check_fp8_upcast()
             # Check if the input tensor is contiguous
             # Non-contiguous tensors will generate incorrect FP4 quantization results
             if hasattr(inputs, "is_contiguous") and not inputs.is_contiguous():
@@ -2204,7 +2211,8 @@ def _try_stacked_fake_quant(weight: torch.Tensor, quantizers: nn.ModuleList) -> 
         return None
 
     if tensor_quant._nvfp4_triton_kernel_enabled() and all(
-        q.is_nvfp4_dynamic and q.block_sizes.get(-1) == 16 and not q._fp8_upcast for q in plain
+        q.is_nvfp4_dynamic and q.block_sizes.get(-1) == 16 and not q.is_nvfp4_fp8_upcast
+        for q in plain
     ):
         amaxes = []
         for q in plain:

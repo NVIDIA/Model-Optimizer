@@ -116,9 +116,13 @@ def _nvfp4_quantizer(*, block_size=16, enabled=True, fp8_upcast=False):
     quantizer = TensorQuantizer(
         QuantizerAttributeConfig(
             num_bits=(2, 1),
-            block_sizes={-1: block_size, "type": "dynamic", "scale_bits": (4, 3)},
+            block_sizes={
+                -1: block_size,
+                "type": "dynamic",
+                "scale_bits": (4, 3),
+                "fp8_upcast": fp8_upcast,
+            },
             enable=enabled,
-            fp8_upcast=fp8_upcast,
         )
     )
     return quantizer

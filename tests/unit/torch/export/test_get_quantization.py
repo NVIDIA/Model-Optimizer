@@ -300,8 +300,7 @@ def test_fp8_upcast_exports_only_kv_cache_scales():
     """fp8_upcast simulates the KV-cache scale amax / 448; NVFP4 weight/activation scales differ."""
     cfg = QuantizerAttributeConfig(
         num_bits=(2, 1),
-        block_sizes={-1: 16, "type": "dynamic", "scale_bits": (4, 3)},
-        fp8_upcast=True,
+        block_sizes={-1: 16, "type": "dynamic", "scale_bits": (4, 3), "fp8_upcast": True},
     )
     attention = torch.nn.Module()
     attention.k_bmm_quantizer = TensorQuantizer(cfg, amax=torch.tensor(224.0))
@@ -315,7 +314,7 @@ def test_fp8_upcast_exports_only_kv_cache_scales():
 
     # Weight exports resolve their format first, which refuses either quantizer. W4A8 (FP8
     # activations) computes the NVFP4 weight scale itself, bypassing the helpers above.
-    plain_nvfp4 = cfg.model_copy(update={"fp8_upcast": False})
+    plain_nvfp4 = cfg.model_copy(update={"block_sizes": {**cfg.block_sizes, "fp8_upcast": False}})
     fp8 = QuantizerAttributeConfig(num_bits=(4, 3))
 
     def sequential_with_upcast():

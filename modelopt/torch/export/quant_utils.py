@@ -519,7 +519,8 @@ def _get_quantization_from_quantizers(
     for parent in (weight_quantizer, input_quantizer):
         children = parent if isinstance(parent, SequentialQuantizer) else [parent]
         if any(
-            q is not None and getattr(q, "_fp8_upcast", False) and q.is_enabled for q in children
+            q is not None and getattr(q, "is_nvfp4_fp8_upcast", False) and q.is_enabled
+            for q in children
         ):
             raise NotImplementedError("fp8_upcast quantizers export only as KV-cache scales.")
 

@@ -376,11 +376,12 @@ class TensorQuantizerTester:
         ],
     )
     def test_fp8_upcast_requires_dynamic_nvfp4(self, cfg):
+        upcast_block_sizes = {**(cfg.get("block_sizes") or {}), "fp8_upcast": True}
         with pytest.raises(Exception, match="fp8_upcast requires symmetric dynamic"):
-            QuantizerAttributeConfig(**cfg, fp8_upcast=True)
+            QuantizerAttributeConfig(**{**cfg, "block_sizes": upcast_block_sizes})
         # A partial update bypasses the config validator; the quantizer refuses to run instead.
         quantizer = TensorQuantizer(QuantizerAttributeConfig(**cfg)).to(self.device)
-        quantizer.set_from_attribute_config({"fp8_upcast": True})
+        quantizer.set_from_attribute_config({"block_sizes": upcast_block_sizes})
         with pytest.raises(ValueError, match="fp8_upcast requires symmetric dynamic"):
             quantizer(torch.randn(2, 16, device=self.device))
 
@@ -393,7 +394,9 @@ class TensorQuantizerTester:
             amax=torch.ones(2, 1),
         )
         quantizer = StaticBlockScaleQuantizer.from_tensor_quantizer(tq, torch.tensor(1.0))
-        quantizer.set_from_attribute_config({"fp8_upcast": True})
+        quantizer.set_from_attribute_config(
+            {"block_sizes": {**quantizer.block_sizes, "fp8_upcast": True}}
+        )
         restored = TensorQuantizer(amax=torch.ones(2, 1))
         state = quantizer.get_modelopt_state()
         maybe_promote_nvfp4_static_quantizer(restored, state)

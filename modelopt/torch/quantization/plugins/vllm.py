@@ -367,7 +367,7 @@ def _set_vllm_attention_kv_default_amax(module, device: torch.device) -> None:
         ):
             continue
         # fp8_upcast takes amax / 448 as the global scale, other NVFP4 amax / (6 * 448).
-        amax = 448.0 if quantizer._fp8_upcast else 6.0 * 448.0
+        amax = 448.0 if quantizer.is_nvfp4_fp8_upcast else 6.0 * 448.0
         quantizer.amax = torch.tensor(amax, device=device, dtype=torch.float32)
 
 

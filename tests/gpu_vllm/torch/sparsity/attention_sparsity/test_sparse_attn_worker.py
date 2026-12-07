@@ -1123,7 +1123,7 @@ def test_forward_resolves_calibrated_skip_softmax_threshold(monkeypatch):
         SimpleNamespace(is_enabled=True, is_nvfp4_dynamic=True, block_sizes={-1: 32}),
         # The kernel's NVFP4 QDQ does not simulate the FP8 read.
         SimpleNamespace(
-            is_enabled=True, is_nvfp4_dynamic=True, block_sizes={-1: 16}, _fp8_upcast=True
+            is_enabled=True, is_nvfp4_dynamic=True, block_sizes={-1: 16}, is_nvfp4_fp8_upcast=True
         ),
     ],
 )

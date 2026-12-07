@@ -94,9 +94,13 @@ class TestTensorQuantizerfp4:
         fp4_quantizer = tensor_quantizer.TensorQuantizer(
             QuantizerAttributeConfig(
                 num_bits=(2, 1),
-                block_sizes={-1: 16, "type": "dynamic", "scale_bits": (4, 3)},
+                block_sizes={
+                    -1: 16,
+                    "type": "dynamic",
+                    "scale_bits": (4, 3),
+                    "fp8_upcast": fp8_upcast,
+                },
                 pass_through_bwd=pass_through_bwd,
-                fp8_upcast=fp8_upcast,
             )
         ).cuda()
 
@@ -158,13 +162,15 @@ class TestTensorQuantizerfp4:
     @pytest.mark.parametrize("use_constant_amax", [False, True])
     def test_fp4_fp8_upcast_matches_fp8_engine(self, use_constant_amax):
         """``fp8_upcast`` reproduces engines that upcast NVFP4 to FP8: global amax / 448, then E4M3."""
-        cfg = {"num_bits": (2, 1), "block_sizes": {-1: 16, "type": "dynamic", "scale_bits": (4, 3)}}
+        block_sizes = {-1: 16, "type": "dynamic", "scale_bits": (4, 3)}
         x = torch.randn(4, 8, 64, 128, device="cuda", dtype=torch.bfloat16) * 0.05
         x[..., :4] *= 40  # outlier channels, as in K
         quantizers = [
             tensor_quantizer.TensorQuantizer(
                 QuantizerAttributeConfig(
-                    **cfg, fp8_upcast=upcast, use_constant_amax=use_constant_amax
+                    num_bits=(2, 1),
+                    block_sizes={**block_sizes, "fp8_upcast": upcast},
+                    use_constant_amax=use_constant_amax,
                 )
             ).cuda()
             for upcast in (True, False)
@@ -202,8 +208,7 @@ class TestTensorQuantizerfp4:
         quantizer = tensor_quantizer.TensorQuantizer(
             QuantizerAttributeConfig(
                 num_bits=(2, 1),
-                block_sizes={-1: 16, "type": "dynamic", "scale_bits": (4, 3)},
-                fp8_upcast=True,
+                block_sizes={-1: 16, "type": "dynamic", "scale_bits": (4, 3), "fp8_upcast": True},
             )
         ).cuda()
         quantizer.amax = torch.tensor(5.0, device="cuda")
