@@ -29,6 +29,7 @@ from torch.distributed.tensor import DTensor
 from transformers import AutoConfig, AutoModelForCausalLM
 
 import modelopt.torch.quantization as mtq
+from modelopt.torch.quantization.config import find_quant_cfg_entry_by_path
 from modelopt.torch.quantization.plugins.accelerate import init_quantized_weights
 from modelopt.torch.quantization.qtensor import QTensorWrapper
 
@@ -163,6 +164,10 @@ def test_compress_config(model_cls, quant_config, compress_config):
 
     # Quantize and compress the model
     calib_data = [model.get_input().cuda() for _ in range(8)]
+    if quant_config == mtq.INT4_AWQ_CFG:
+        quant_config = copy.deepcopy(quant_config)
+        weight_entry = find_quant_cfg_entry_by_path(quant_config["quant_cfg"], "*weight_quantizer")
+        weight_entry["cfg"]["block_sizes"][-1] = 16
 
     def forward_loop(model, run_backward=False):
         for batch in calib_data:
