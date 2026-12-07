@@ -659,6 +659,9 @@ class NVFP4FP8UpcastFakeQuantFunction(Function):
     @staticmethod
     def forward(ctx, inputs, amax, block_size=16, pass_through_bwd=True):
         """Forward method; the global scale is the FP8 tensor scale ``amax / 448``."""
+        # TODO: Support fp8_upcast beyond the Triton kernel (a PyTorch fallback for CPU and
+        # pre-8.9 GPUs, the fused vLLM sparse-attention kernel, ONNX export) so it can become the
+        # NVFP4 KV-cache default once the engines' FP8 read is confirmed beyond vLLM SM100.
         if not _nvfp4_triton_kernel_enabled():
             raise RuntimeError("NVFP4 fp8_upcast needs the Triton NVFP4 kernel (compute 8.9+).")
         if amax.numel() != 1:  # one global scale per tensor, as in dynamic_block_quant
