@@ -823,7 +823,13 @@ class _MegatronParallelLinear(_ParallelLinear):
         sharded_state_dict = super().sharded_state_dict(prefix, sharded_offsets, metadata)
         sharded_state_dict.update(
             **make_sharded_tensors_for_checkpoint(
-                quantizer_state_dict, prefix, sharded_axis_dict, sharded_offsets
+                quantizer_state_dict,
+                prefix,
+                sharded_axis_dict,
+                sharded_offsets,
+                # Sharded like the weight: an expert linear's TP group is the expert TP group.
+                tp_group=getattr(self, "tp_group", None),
+                dp_cp_group=metadata["dp_cp_group"],
             )
         )
         return sharded_state_dict
