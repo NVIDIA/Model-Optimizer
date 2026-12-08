@@ -17,7 +17,6 @@
 
 import hashlib
 from collections.abc import Collection, Iterator
-from itertools import zip_longest
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -166,12 +165,7 @@ def deduplicate_initializers(model: ir.Model) -> int:
         key = (tensor.dtype, tuple(tensor.shape), digest.digest())
         bucket = candidates.setdefault(key, [])
         for existing in bucket:
-            if all(
-                left == right
-                for left, right in zip_longest(
-                    _tensor_chunks(existing.const_value), _tensor_chunks(tensor)
-                )
-            ):
+            if _equal_byte_streams(_tensor_chunks(existing.const_value), _tensor_chunks(tensor)):
                 value.replace_all_uses_with(existing)
                 del graph.initializers[value.name]
                 count += 1
@@ -179,6 +173,28 @@ def deduplicate_initializers(model: ir.Model) -> int:
         else:
             bucket.append(value)
     return count
+
+
+def _equal_byte_streams(left: Iterator[bytes], right: Iterator[bytes]) -> bool:
+    """Compare exact bytes without assembling either stream."""
+    left_chunks = filter(None, left)
+    right_chunks = filter(None, right)
+    left_chunk: bytes | memoryview = next(left_chunks, b"")
+    right_chunk: bytes | memoryview = next(right_chunks, b"")
+
+    while left_chunk and right_chunk:
+        size = min(len(left_chunk), len(right_chunk))
+        if bytes(left_chunk[:size]) != bytes(right_chunk[:size]):
+            return False
+
+        left_chunk = (
+            memoryview(left_chunk)[size:] if len(left_chunk) > size else next(left_chunks, b"")
+        )
+        right_chunk = (
+            memoryview(right_chunk)[size:] if len(right_chunk) > size else next(right_chunks, b"")
+        )
+
+    return not left_chunk and not right_chunk
 
 
 def _tensor_chunks(tensor: ir.TensorProtocol) -> Iterator[bytes]:
