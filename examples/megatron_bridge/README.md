@@ -161,6 +161,19 @@ after an interrupted export.
 
 To see the full usage for advanced configurations, run `torchrun --nproc_per_node 1 quantize.py --help` (or `export_quantized_megatron_to_hf.py --help`).
 
+### MoE FC2 calibration
+
+Megatron MoE PTQ and AutoQuantize calibrate unweighted FC2 inputs and apply router
+probabilities after FC2, matching vLLM's placement.
+
+QAD restores placement from ModelOpt state; legacy checkpoints keep pre-FC2
+weighting. Changing placement requires fresh PTQ on an unquantized model and
+a fresh layerwise directory.
+
+Supports SequentialMLP and TEGroupedMLP. Models using the TE operation fuser or
+`moe_apply_probs_on_input` retain native placement. Post-FC2 weighting does not
+support zero-copy buffers.
+
 ### Vision-Language Models (VLMs)
 
 For a vision-language model (e.g. Qwen3.5-VL, Gemma3-VL), `quantize.py` automatically quantizes only the **language model** and leaves the vision tower and vision-language projector in full precision, then saves the full VLM back as a Megatron checkpoint. The calibration modality is inferred from `--calib_dataset_name`:
