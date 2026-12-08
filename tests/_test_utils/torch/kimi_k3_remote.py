@@ -187,14 +187,16 @@ def remote_module(name="kimi_k3_remote_stub"):
             self.head_dim = head_dim
             self.A_log = nn.Parameter(torch.zeros(num_heads, dtype=torch.bfloat16))  # stale shape
 
-    # fla-core 0.5's signatures: use_beta_sigmoid_in_kernel is no parameter of either kernel; it lands
-    # in **kwargs, which is why the kernels ignore it.
+    # fla-core 0.5.0's signatures, as 0.4.2's: neither kernel takes use_beta_sigmoid_in_kernel or
+    # allow_neg_eigval, which land in **kwargs, and their Triton kernels use the raw gate (0.5.1 and
+    # later take both). Each records whether either flag reached it.
     def chunk_kda(q, k, v, g, beta, scale=None, initial_state=None, **kwargs):
-        remote.calls.append(("chunk_kda", beta, kwargs.get("use_beta_sigmoid_in_kernel", False)))
+        flag = bool({"use_beta_sigmoid_in_kernel", "allow_neg_eigval"} & set(kwargs))
+        remote.calls.append(("chunk_kda", beta, flag))
         return "chunk_kda"
 
     def fused_recurrent_kda(q, k, v, g, beta, A_log=None, dt_bias=None, scale=None, **kwargs):  # noqa: N803
-        flag = kwargs.get("use_beta_sigmoid_in_kernel", False)
+        flag = bool({"use_beta_sigmoid_in_kernel", "allow_neg_eigval"} & set(kwargs))
         remote.calls.append(("fused_recurrent_kda", beta, flag))
         return "fused_recurrent_kda"
 
