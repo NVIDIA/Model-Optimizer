@@ -107,6 +107,7 @@ from modelopt.torch.utils.moe import (
     _spec_ep_plan,
     _spec_refusal,
     _spec_refuses_ep,
+    any_patched_by_prepare,
     apply_distributed_support,
     check_distributed_support,
     check_not_patched_by_prepare,
@@ -1263,9 +1264,10 @@ def load_pretrained(
                 kwargs["hf_config"] = hf_config
                 prepared = False
             model_type = built_type()
-        if route != _EXPERT_PARALLEL:
+        if route != _EXPERT_PARALLEL and any_patched_by_prepare():
             # Keyed on the model the load builds, not on the loading hook model_type selects: a
             # prepare patched that model's code, which model_type="" (no hook) builds all the same.
+            # Looked up only once a prepare patched something, as it may read the config again.
             check_not_patched_by_prepare(model_type if selected is None else built_type())
         load_kwargs = (
             {}

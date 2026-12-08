@@ -256,6 +256,11 @@ def mark_patched_every_load(model_type: str) -> None:
     _PATCHED_EVERY_LOAD.add(model_type)
 
 
+def any_patched_by_prepare() -> bool:
+    """Whether a ``prepare`` in this process patched any model type for every later load."""
+    return bool(_PATCHED_EVERY_LOAD)
+
+
 def check_not_patched_by_prepare(model_type: str) -> None:
     """Refuse a load other than an expert-parallel one of a model whose ``prepare`` patched it for good.
 

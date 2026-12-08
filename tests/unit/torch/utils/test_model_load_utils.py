@@ -1669,6 +1669,23 @@ def test_a_load_after_a_prepare_that_patched_every_load_is_refused(
     assert loaders == {}
 
 
+@pytest.mark.parametrize("hook", ["llama", ""], ids=["its-loading-hook", "no-loading-hook"])
+def test_a_load_reads_no_config_for_the_refusal_before_a_prepare_patched_anything(
+    auto_class, monkeypatch, tmp_path, hook
+):
+    """The refusal above looks up the type of the model the load builds, which with only a loading
+    hook selected takes a config read: before any prepare in the process patched every later load
+    of a model, there is nothing to refuse, and the load reads no config for it."""
+    monkeypatch.setattr(moe, "_PATCHED_EVERY_LOAD", set())
+    reads: list = []
+    monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", lambda *a, **k: reads.append(a))
+
+    load_pretrained(str(tmp_path), auto_class, model_type=hook)
+
+    assert reads == []
+    assert len(auto_class.calls) == 1
+
+
 @pytest.mark.skipif(
     Version(transformers.__version__) < Version(_ep_floor("kimi_k3")),
     reason="Kimi-K3's expert parallelism needs a later transformers",
