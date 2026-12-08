@@ -21,6 +21,7 @@ import pytest
 import torch
 from _test_utils.torch.quantization.iq_llama_cpp_vectors import expected_values, packed_blocks
 
+from modelopt.torch.quantization.ggml.gptq import raise_row_scales
 from modelopt.torch.quantization.ggml.gsq_candidates import build_candidates
 from modelopt.torch.quantization.ggml.registry import IQ_FORMAT_REGISTRY
 
@@ -78,6 +79,23 @@ def test_alternatives_can_change_native_fields_and_improve_reconstruction(
 
     assert torch.equal(actual, expected)
     assert (actual - target).square().sum() < errors[..., 0].sum()
+
+
+@pytest.mark.parametrize("name", ["iq1_s", "iq1_m", "iq2_xxs", "iq2_xs", "iq2_s"])
+def test_alternatives_use_given_scales_not_raised_payload_scales(name):
+    packed = torch.from_numpy(packed_blocks(name)[:1]).unsqueeze(0)
+    target = -torch.from_numpy(expected_values(name)[:1]).reshape(1, 256)
+    fmt = IQ_FORMAT_REGISTRY[name]
+    raised, searched = raise_row_scales(fmt, packed, torch.tensor([2.0]))
+
+    expected = build_candidates(name, target, packed)
+    actual = build_candidates(name, target, raised, scales=searched)
+
+    assert torch.equal(actual.coefficients, expected.coefficients)
+    assert torch.equal(actual.valid_mask, expected.valid_mask)
+    assert torch.equal(actual.base_scale, 2 * expected.base_scale)
+    with pytest.raises(ValueError):
+        build_candidates(name, target, raised, scales=searched[:0])
 
 
 @pytest.mark.parametrize("name", ["iq1_s", "iq1_m", "iq2_xxs", "iq2_xs", "iq2_s"])

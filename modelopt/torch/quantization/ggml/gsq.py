@@ -21,7 +21,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import torch
 import torch.nn.functional as F
@@ -157,10 +157,12 @@ def quantize_iq_gsq(
     num_alternatives: int = 4,
     seed: int = 42,
     checkpoint_dir: str | Path | None = None,
+    candidate_weights: Literal["gptq", "original"] = "gptq",
 ) -> IQGSQResult:
     """Run paired IQ GPTQ and GSQ, leaving the model at its exact GPTQ baseline.
 
-    Every GSQ budget uses the same original weights, undamped covariance and fixed candidates.
+    Every GSQ budget fits the same original weights under the undamped covariance, from fixed
+    candidates: GPTQ's bundle and alternatives encoded as ``candidate_weights`` selects.
     Like GPTQ's, each refined row then gets a gain of one under GPTQ's damped Hessian, undoing the
     shrink of the least-squares fit. Calibration propagates the GPTQ prefix; activate a GSQ budget
     only after calibration ends.
@@ -179,6 +181,9 @@ def quantize_iq_gsq(
         checkpoint_dir: A directory of per-layer results. A layer whose saved inputs match is
             reused instead of refined again, and changed inputs are refused. Only use a
             directory that untrusted users cannot write.
+        candidate_weights: What the alternatives encode. ``"gptq"`` encodes GPTQ's
+            error-compensated weights at the scales GPTQ chose its codes at, giving the codes GPTQ
+            nearly chose. ``"original"`` encodes the original weights at the payload's scales.
 
     A refusal or error during calibration leaves the model partially quantized, as with
     :func:`mtq.quantize`.
@@ -188,6 +193,8 @@ def quantize_iq_gsq(
         raise ValueError("IQ GSQ requires positive update budgets of at least two steps.")
     if isinstance(num_alternatives, bool) or not isinstance(num_alternatives, int):
         raise TypeError("IQ GSQ num_alternatives must be an integer.")
+    if candidate_weights not in ("gptq", "original"):
+        raise ValueError("IQ GSQ candidate_weights must be 'gptq' or 'original'.")
     algorithms = quant_cfg.get("algorithm")
     algorithms = algorithms if isinstance(algorithms, list) else [algorithms]
     methods = [a.get("method") if isinstance(a, dict) else a for a in algorithms]
@@ -239,13 +246,18 @@ def quantize_iq_gsq(
     result = IQGSQResult()
     directory = None if checkpoint_dir is None else Path(checkpoint_dir)
 
-    def capture(helper, teacher, covariance, payload, perc_damp):
+    def capture(helper, teacher, covariance, payload, perc_damp, compensated, search_scales):
         if helper._weight_quantizer is not None or teacher.ndim != 2:
             raise ValueError("IQ GSQ does not support per-expert GPTQ helpers.")
         name = names[id(helper.module)]
         format_name = helper.weight_quantizer.num_bits
         if format_name not in IQ_FORMAT_REGISTRY:
             raise ValueError(f"IQ GSQ cannot refine {format_name!r} at {name!r}.")
+        source, source_scales = compensated, search_scales
+        if candidate_weights == "original":
+            source, source_scales = teacher, None
+        elif compensated is None or search_scales is None:
+            raise ValueError(f"IQ GSQ needs GPTQ's compensated weights and scales at {name!r}.")
         path = (
             None
             if directory is None
@@ -259,8 +271,12 @@ def quantize_iq_gsq(
                 seed,
                 _SETTINGS,
                 perc_damp,
+                candidate_weights,
                 _fingerprint(teacher),
                 _fingerprint(covariance),
+                # The original weights are the teacher, already fingerprinted.
+                None if source_scales is None else _fingerprint(source),
+                None if source_scales is None else _fingerprint(source_scales),
             )
         if path is not None and path.exists():
             cached = torch.load(path, map_location="cpu", weights_only=True)
@@ -277,11 +293,14 @@ def quantize_iq_gsq(
                 covariance,
                 helper.h_inv,
                 payload,
+                source,
+                source_scales,
                 format_name,
                 budgets,
                 num_alternatives,
                 seed,
             )
+            metrics["candidate_weights"] = candidate_weights
             metrics["seconds"] = time.monotonic() - started
             if path is not None:
                 _save_checkpoint(
@@ -325,7 +344,18 @@ def _error(weight: torch.Tensor, teacher: torch.Tensor, covariance: torch.Tensor
     return (delta.mm(covariance) * delta).sum() / delta.shape[0]
 
 
-def _refine_linear(teacher, hessian, h_inv, payload, format_name, budgets, num_alternatives, seed):
+def _refine_linear(
+    teacher,
+    hessian,
+    h_inv,
+    payload,
+    source,
+    source_scales,
+    format_name,
+    budgets,
+    num_alternatives,
+    seed,
+):
     states: dict[int, list[torch.Tensor]] = {0: [payload.detach().cpu().clone()]}
     states.update({n: [] for n in budgets})
     errors: dict[int, float] = dict.fromkeys((0, *budgets), 0.0)
@@ -338,15 +368,18 @@ def _refine_linear(teacher, hessian, h_inv, payload, format_name, budgets, num_a
         importance = covariance.diagonal().clamp_min(0).sqrt()
         # Output rows have independent objectives, so their best native states can be combined.
         rows = _SETTINGS["rows_per_chunk"]
+        if source_scales is not None:
+            source_scales = source_scales.reshape(teacher.shape[0], -1)
         for start in range(0, teacher.shape[0], rows):
             reference = teacher[start : start + rows].detach().clone()
             native = payload[start : start + rows].detach().clone()
             candidates = build_candidates(
                 format_name,
-                reference,
+                source[start : start + rows].detach(),
                 native,
                 importance=importance,
                 max_candidates=num_alternatives + 1,
+                scales=None if source_scales is None else source_scales[start : start + rows],
             )
             for n in budgets:
                 torch.random.default_generator.manual_seed(seed + start)

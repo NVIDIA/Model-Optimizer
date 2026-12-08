@@ -63,9 +63,13 @@ def build_candidates(
     packed: torch.Tensor,
     importance: torch.Tensor | None = None,
     max_candidates: int = 5,
+    scales: torch.Tensor | None = None,
 ) -> IQCandidates:
-    """Build the incumbent and up to ``max_candidates - 1`` alternative bundles at its scale.
+    """Build the incumbent and up to ``max_candidates - 1`` alternative bundles.
 
+    The alternatives encode ``weight`` at ``scales``, one super-block scale per 256 weights, which
+    default to the payload's own. GPTQ raises its payload's scales by a row gain after choosing
+    the codes, so its alternatives pass the scales the codes were chosen at.
     ``coefficients`` has shape ``[rows, blocks, bundles, candidates, bundle_width]``
     and assumes ``d=1``. Candidate zero retains the supplied codes; ``valid_mask`` marks
     unique alternatives. ``pack(choice, d)`` rounds the common scale and preserves those codes,
@@ -90,8 +94,15 @@ def build_candidates(
         raise ValueError("IQ candidate payload does not match the weight")
     if packed.device != weight.device:
         raise ValueError("IQ candidate payload and weight must be on the same device")
+    if scales is not None and (
+        not scales.is_floating_point()
+        or scales.numel() != rows * (columns // 256)
+        or scales.device != weight.device
+    ):
+        raise ValueError("IQ candidate scales need one float per 256 weights, on their device")
     block_importance = importance_blocks(importance, weight, format_name)
     entries, auxiliary, local, d = fmt.unpack_fields(packed.reshape(-1, fmt.block_bytes))
+    search_d = d if scales is None else scales.reshape(-1)
     groups = local.shape[-1]
     vectors = 32 // groups
     entries = entries.reshape(-1, groups, 1, vectors).to(torch.int16)
@@ -108,7 +119,7 @@ def build_candidates(
             alt_entries, alt_auxiliary, alt_local, error = _alternatives(
                 format_name,
                 flat_weight[start:stop],
-                d[start:stop],
+                search_d[start:stop],
                 chunk_importance(block_importance, start, stop),
             )
             incumbent = slice(start, stop)

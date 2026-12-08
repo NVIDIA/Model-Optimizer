@@ -136,7 +136,8 @@ def test_iq_gsq_gives_each_row_a_gain_of_one_under_gptqs_hessian(num_bits, iq_gs
     torch.testing.assert_close(gain, torch.ones_like(gain), rtol=0, atol=2e-3)
 
 
-def test_iq_gsq_never_stores_a_gained_payload_worse_than_gptqs(iq_gsq_config):
+@pytest.mark.parametrize("candidate_weights", ["gptq", "original"])
+def test_iq_gsq_never_stores_a_gained_payload_worse_than_gptqs(candidate_weights, iq_gsq_config):
     # Here the best two-step fit beats GPTQ only before the row gain raises its scales.
     generator = torch.Generator().manual_seed(0)
     model = torch.nn.Linear(512, 32, bias=False)
@@ -146,7 +147,14 @@ def test_iq_gsq_never_stores_a_gained_payload_worse_than_gptqs(iq_gsq_config):
     inputs += 0.5 * torch.randn(256, 1, generator=generator)
     iq_gsq_config["quant_cfg"][1]["cfg"]["num_bits"] = "iq1_m"
     iq_gsq_config["algorithm"]["perc_damp"] = 0.01
-    result = quantize_iq_gsq(model, iq_gsq_config, lambda m: m(inputs), num_steps=(2,), seed=0)
+    result = quantize_iq_gsq(
+        model,
+        iq_gsq_config,
+        lambda m: m(inputs),
+        num_steps=(2,),
+        seed=0,
+        candidate_weights=candidate_weights,
+    )
 
     def error(payload):
         decoded = IQ_FORMAT_REGISTRY["iq1_m"].dequantize(
@@ -164,6 +172,10 @@ def test_iq_gsq_can_pick_among_every_local_scale_choice(iq_gsq_config):
     with pytest.raises(ValueError):  # IQ1_M has eight local-scale choices
         quantize_iq_gsq(
             model, iq_gsq_config, lambda _: pytest.fail("calibrated"), num_alternatives=9
+        )
+    with pytest.raises(ValueError):
+        quantize_iq_gsq(
+            model, iq_gsq_config, lambda _: pytest.fail("calibrated"), candidate_weights="teacher"
         )
     assert type(model) is torch.nn.Linear
     result = quantize_iq_gsq(
@@ -313,6 +325,8 @@ def test_iq_gsq_resume_reuses_cache_and_frees_helpers_on_input_mismatch(
             assert torch.equal(repeated.payloads[name][budget], payload)
     with pytest.raises(ValueError, match="resume inputs changed"):
         run(copy.deepcopy(original), num_alternatives=3)
+    with pytest.raises(ValueError, match="resume inputs changed"):
+        run(copy.deepcopy(original), candidate_weights="original")
 
     helpers = []
     init = GGMLGPTQHelper.__init__
