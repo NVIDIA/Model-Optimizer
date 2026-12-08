@@ -218,6 +218,8 @@ The export then adds `target_hidden_size` to `config.json` and the adapters'
 draft needs a runtime that reads `target_hidden_size`, such as SGLang with
 [sgl-project/sglang#54229](https://github.com/sgl-project/sglang/pull/54229). DSpark,
 Domino, DFlash2 and LiLiCorr drafts must keep the target's width.
+`tools/launcher/examples/Qwen/Qwen3-8B/hf_streaming_narrowspec_multi_node.yaml` trains
+a half-width Qwen3-8B draft with these settings.
 
 ### Random Anchor Sampling (`num_anchors`)
 
