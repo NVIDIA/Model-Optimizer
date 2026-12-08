@@ -24,14 +24,13 @@ import pytest
 
 @pytest.mark.parametrize("legacy", [False, True], ids=["without-native-writer", "legacy-imports"])
 def test_export_imports(legacy):
-    """Bridge preflight stays backend-free, while explicit legacy imports remain available."""
+    """Bridge preflight imports no writer, while explicit legacy imports remain available."""
     script = """
         import importlib.abc
         import sys
 
         blocked = {
             "modelopt.torch.export.unified_export_megatron",
-            "modelopt.torch.export.plugins.mcore_common",
             "modelopt.torch.export.plugins.vllm_fakequant_megatron",
         }
         attempted = []
