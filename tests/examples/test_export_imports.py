@@ -28,6 +28,7 @@ def test_export_imports(legacy):
     script = """
         import importlib.abc
         import sys
+        from inspect import isroutine
         from types import ModuleType
 
         blocked = {
@@ -61,14 +62,31 @@ def test_export_imports(legacy):
             module.__name__.startswith(export.__name__ + ".")
             for module in declared_modules.values()
         ), declared_modules
+        from modelopt.torch.export.registry import ExportHandler
+        foreign_apis = {
+            name: value
+            for name in export.__all__
+            if (isroutine(value := vars(export).get(name)) or isinstance(value, type))
+            and not getattr(value, "__module__", "").startswith("modelopt.")
+        }
+        assert not foreign_apis, foreign_apis
+        assert "ExportHandler" in export.__all__
+        assert export.ExportHandler is ExportHandler
+        from modelopt.torch.utils.plugins.hf_checkpoint_utils import copy_non_model_files
+        assert export.copy_non_model_files is copy_non_model_files
+        assert "copy_non_model_files" in export.__all__
+        assert "QUANTIZATION_IQ2_XXS" in export.__all__
+        assert export.QUANTIZATION_IQ2_XXS == "iq2_xxs"
         assert {
             "export_mcore_gpt_to_hf",
             "export_mcore_gpt_to_hf_vllm_fq",
             "import_mcore_gpt_from_hf",
         } <= set(export.__all__)
         # Incidental aliases remain available to explicit imports, outside the declared API.
-        from modelopt.torch.export import torch as exported_torch
+        from modelopt.torch.export import torch as exported_torch, save_file as exported_save_file
+        from safetensors.torch import save_file
         assert exported_torch is torch
+        assert exported_save_file is save_file
 
         model = torch.nn.Linear(2, 2, bias=False)
         model.weight_quantizer = TensorQuantizer()
