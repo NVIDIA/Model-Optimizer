@@ -218,6 +218,7 @@ Changelog
 - Fixed a KV-cache length mismatch that could interrupt layerwise GPTQ calibration of Hugging Face models such as Qwen3 in ModelOpt 0.48.0.
 - Nemotron-3.5-Super-VL exports made with Transformers 5.18 or newer now keep the config field names (such as ``llm_config``) that serving frameworks need to load them. Re-export affected checkpoints.
 - Fix ``examples/vllm_serve/vllm_serve_fakequant.py`` calibration failing on vLLM 0.34.0 and later with ``TypeError: _reserved_block_count() missing 1 required keyword-only argument: 'vllm_config'``.
+- For dense Qwen3.5 checkpoints with an LM-head size mismatch in TensorRT-LLM 1.3.0, use ``model_type/qwen3_5/auto_quantize/w4a8_awq_beta_fp8_at_6p0bits-decoder_only`` to keep the output head unquantized and outside the 6-bit decoder budget. Rerun from the original weights and omit ``--auto_quantize_checkpoint`` or give it a fresh path.
 
 *ONNX*
 
