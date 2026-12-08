@@ -23,7 +23,7 @@ import os
 import sys
 import tempfile
 import uuid
-from collections.abc import Collection, Iterator
+from collections.abc import Collection, Iterator, Mapping
 from typing import Any
 
 import numpy as np
@@ -1754,24 +1754,30 @@ def _convert_constant_values(
             break
 
 
-def _sync_value_info_elem_type(graph: onnx.GraphProto, tensor_name: str, elem_type: int) -> bool:
-    """Synchronize declarations for a tensor whose producer dtype changed."""
+def _sync_value_info_elem_types(graph: onnx.GraphProto, type_updates: Mapping[str, int]) -> bool:
+    """Synchronize declarations in a single traversal for tensors whose producer dtypes changed."""
+    if not type_updates:
+        return False
     updated = False
-    for value_info in list(graph.value_info) + list(graph.input) + list(graph.output):
-        if value_info.name == tensor_name and value_info.type.HasField("tensor_type"):
+    for value_info in (*graph.value_info, *graph.input, *graph.output):
+        elem_type = type_updates.get(value_info.name)
+        if elem_type is not None and value_info.type.HasField("tensor_type"):
             value_info.type.tensor_type.elem_type = elem_type
             updated = True
 
     for node in graph.node:
         for attr in node.attribute:
             if attr.type == onnx.AttributeProto.GRAPH:
-                updated = _sync_value_info_elem_type(attr.g, tensor_name, elem_type) or updated
+                updated = _sync_value_info_elem_types(attr.g, type_updates) or updated
             elif attr.type == onnx.AttributeProto.GRAPHS:
                 for subgraph in attr.graphs:
-                    updated = (
-                        _sync_value_info_elem_type(subgraph, tensor_name, elem_type) or updated
-                    )
+                    updated = _sync_value_info_elem_types(subgraph, type_updates) or updated
     return updated
+
+
+def _sync_value_info_elem_type(graph: onnx.GraphProto, tensor_name: str, elem_type: int) -> bool:
+    """Synchronize declarations for a tensor whose producer dtype changed."""
+    return _sync_value_info_elem_types(graph, {tensor_name: elem_type})
 
 
 def remove_redundant_casts(onnx_model: onnx.ModelProto) -> onnx.ModelProto:
@@ -2115,6 +2121,7 @@ def change_casts_to_fp16(
                 tensor_to_consumers.setdefault(inp, []).append(node)
 
     skip_set = set(skip_node_names)
+    updated_cast_outputs: dict[str, int] = {}
 
     # Find Cast nodes that feed into target ops and change FP16->FP32 to FP16->FP16
     for node in model.graph.node:
@@ -2139,8 +2146,11 @@ def change_casts_to_fp16(
         for attr in node.attribute:
             if attr.name == "to":
                 attr.i = onnx.TensorProto.FLOAT16
-                _sync_value_info_elem_type(model.graph, node.output[0], onnx.TensorProto.FLOAT16)
+                updated_cast_outputs[node.output[0]] = onnx.TensorProto.FLOAT16
                 break
+
+    if updated_cast_outputs:
+        _sync_value_info_elem_types(model.graph, updated_cast_outputs)
 
     return model
 

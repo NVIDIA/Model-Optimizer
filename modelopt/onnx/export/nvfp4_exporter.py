@@ -17,6 +17,7 @@
 
 import math
 from collections import defaultdict
+from collections.abc import Collection, Sequence
 from typing import Any
 
 import numpy as np
@@ -161,18 +162,54 @@ def _get_node_attrs(node: onnx.NodeProto) -> dict[str, Any]:
     return {attr.name: onnx.helper.get_attribute_value(attr) for attr in node.attribute}
 
 
-def _extract_constant_node_tensor(node: onnx.NodeProto) -> torch.Tensor:
+def _check_alloc_budget(shape: Sequence[int], elem_bytes: int, budget_bytes: int) -> None:
+    if any(d < 0 for d in shape):
+        raise ValueError(f"Invalid negative tensor dimension in shape {tuple(shape)}.")
+    if math.prod(shape) * elem_bytes > budget_bytes:
+        raise ValueError("Constant-folding output exceeds memory budget.")
+
+
+def _infer_matmul_shape(shape_a: Sequence[int], shape_b: Sequence[int]) -> tuple[int, ...]:
+    if not shape_a or not shape_b:
+        raise ValueError("MatMul does not support scalar operands.")
+    if len(shape_a) == 1 and len(shape_b) == 1:
+        if shape_a[0] != shape_b[0]:
+            raise ValueError(f"MatMul dimension mismatch: {shape_a} vs {shape_b}.")
+        return ()
+    if len(shape_a) == 1:
+        if shape_a[0] != shape_b[-2]:
+            raise ValueError(f"MatMul dimension mismatch: {shape_a} vs {shape_b}.")
+        return (*shape_b[:-2], shape_b[-1])
+    if len(shape_b) == 1:
+        if shape_a[-1] != shape_b[0]:
+            raise ValueError(f"MatMul dimension mismatch: {shape_a} vs {shape_b}.")
+        return tuple(shape_a[:-1])
+    if shape_a[-1] != shape_b[-2]:
+        raise ValueError(f"MatMul dimension mismatch: {shape_a} vs {shape_b}.")
+    batch_shape = tuple(torch.broadcast_shapes(tuple(shape_a[:-2]), tuple(shape_b[:-2])))
+    return (*batch_shape, shape_a[-2], shape_b[-1])
+
+
+def _extract_constant_node_tensor(node: onnx.NodeProto, budget_bytes: int) -> torch.Tensor:
     attrs = _get_node_attrs(node)
     if "value" in attrs and isinstance(attrs["value"], onnx.TensorProto):
+        if _tensor_proto_nbytes(attrs["value"]) > budget_bytes:
+            raise ValueError("Constant node tensor exceeds memory budget.")
         return _tensor_proto_to_torch(attrs["value"])
     if "value_float" in attrs:
+        _check_alloc_budget((), 4, budget_bytes)
         return torch.tensor(float(attrs["value_float"]), dtype=torch.float32)
     if "value_floats" in attrs:
-        return torch.tensor(list(attrs["value_floats"]), dtype=torch.float32)
+        vals_f = list(attrs["value_floats"])
+        _check_alloc_budget((len(vals_f),), 4, budget_bytes)
+        return torch.tensor(vals_f, dtype=torch.float32)
     if "value_int" in attrs:
+        _check_alloc_budget((), 8, budget_bytes)
         return torch.tensor(int(attrs["value_int"]), dtype=torch.int64)
     if "value_ints" in attrs:
-        return torch.tensor(list(attrs["value_ints"]), dtype=torch.int64)
+        vals_i = list(attrs["value_ints"])
+        _check_alloc_budget((len(vals_i),), 8, budget_bytes)
+        return torch.tensor(vals_i, dtype=torch.int64)
     raise NotImplementedError(f"Unsupported Constant node attributes on '{node.name}'.")
 
 
@@ -181,13 +218,19 @@ def _evaluate_constant_node(
     inputs: list[torch.Tensor | None],
     *,
     max_tensor_bytes: int = _MAX_CONSTANT_FOLD_TENSOR_BYTES,
+    remaining_budget_bytes: int | None = None,
 ) -> tuple[torch.Tensor, ...]:
     """Evaluate a single constant-foldable ONNX node on CPU under torch.no_grad."""
     op = node.op_type
     attrs = _get_node_attrs(node)
+    budget_bytes = (
+        max_tensor_bytes
+        if remaining_budget_bytes is None
+        else min(max_tensor_bytes, remaining_budget_bytes)
+    )
 
     if op == "Constant":
-        return (_extract_constant_node_tensor(node),)
+        return (_extract_constant_node_tensor(node, budget_bytes),)
     if op == "Identity":
         assert inputs[0] is not None
         return (inputs[0],)
@@ -196,39 +239,63 @@ def _evaluate_constant_node(
         to_dtype = _ONNX_TO_TORCH_DTYPE.get(int(attrs["to"]))
         if to_dtype is None:
             raise NotImplementedError(f"Unsupported Cast target dtype {attrs['to']}.")
+        if to_dtype != inputs[0].dtype:
+            _check_alloc_budget(
+                inputs[0].shape, torch.empty((), dtype=to_dtype).element_size(), budget_bytes
+            )
         return (inputs[0].to(to_dtype),)
     if op == "CastLike":
         assert inputs[0] is not None and inputs[1] is not None
+        if inputs[1].dtype != inputs[0].dtype:
+            _check_alloc_budget(inputs[0].shape, inputs[1].element_size(), budget_bytes)
         return (inputs[0].to(inputs[1].dtype),)
     if op == "Neg":
         assert inputs[0] is not None
+        _check_alloc_budget(inputs[0].shape, inputs[0].element_size(), budget_bytes)
         return (-inputs[0],)
     if op == "Sqrt":
         assert inputs[0] is not None
         x = inputs[0]
         if x.dtype in (torch.float16, torch.bfloat16):
+            _check_alloc_budget(x.shape, 4, budget_bytes)
             return (torch.sqrt(x.float()).to(x.dtype),)
+        _check_alloc_budget(x.shape, x.element_size(), budget_bytes)
         return (torch.sqrt(x),)
-    if op == "Add":
-        assert inputs[0] is not None and inputs[1] is not None
-        return (inputs[0] + inputs[1],)
-    if op == "Sub":
-        assert inputs[0] is not None and inputs[1] is not None
-        return (inputs[0] - inputs[1],)
-    if op == "Mul":
-        assert inputs[0] is not None and inputs[1] is not None
-        return (inputs[0] * inputs[1],)
-    if op == "Div":
+    if op in {"Add", "Sub", "Mul", "Div"}:
         assert inputs[0] is not None and inputs[1] is not None
         a, b = inputs[0], inputs[1]
+        out_shape = tuple(torch.broadcast_shapes(a.shape, b.shape))
+        out_dtype = (
+            torch.get_default_dtype()
+            if op == "Div"
+            and (a.is_floating_point() or b.is_floating_point())
+            and not (a.is_floating_point() and b.is_floating_point())
+            else torch.promote_types(a.dtype, b.dtype)
+        )
+        _check_alloc_budget(
+            out_shape, torch.empty((), dtype=out_dtype).element_size(), budget_bytes
+        )
+        if op == "Add":
+            return (a + b,)
+        if op == "Sub":
+            return (a - b,)
+        if op == "Mul":
+            return (a * b,)
         if not a.is_floating_point() and not b.is_floating_point():
             return (torch.div(a, b, rounding_mode="trunc"),)
         return (a / b,)
     if op == "Equal":
         assert inputs[0] is not None and inputs[1] is not None
+        out_shape = tuple(torch.broadcast_shapes(inputs[0].shape, inputs[1].shape))
+        _check_alloc_budget(out_shape, 1, budget_bytes)
         return (inputs[0] == inputs[1],)
     if op == "Where":
         assert inputs[0] is not None and inputs[1] is not None and inputs[2] is not None
+        out_shape = tuple(torch.broadcast_shapes(inputs[0].shape, inputs[1].shape, inputs[2].shape))
+        out_dtype = torch.promote_types(inputs[1].dtype, inputs[2].dtype)
+        _check_alloc_budget(
+            out_shape, torch.empty((), dtype=out_dtype).element_size(), budget_bytes
+        )
         return (torch.where(inputs[0].bool(), inputs[1], inputs[2]),)
     if op == "Reshape":
         assert inputs[0] is not None and inputs[1] is not None
@@ -250,20 +317,18 @@ def _evaluate_constant_node(
         start = int(attrs.get("start", 0))
         end = attrs.get("end")
         end_idx = None if end is None else int(end)
-        return (torch.tensor(dims[start:end_idx], dtype=torch.int64),)
+        sliced_dims = dims[start:end_idx]
+        _check_alloc_budget((len(sliced_dims),), 8, budget_bytes)
+        return (torch.tensor(sliced_dims, dtype=torch.int64),)
     if op == "ConstantOfShape":
         assert inputs[0] is not None
         shape = [int(d) for d in inputs[0].to(torch.int64).tolist()]
-        if any(d < 0 for d in shape):
-            raise ValueError(f"Invalid negative dimension in ConstantOfShape: {shape}.")
         val_attr = attrs.get("value")
         if isinstance(val_attr, onnx.TensorProto):
             fill_tensor = _tensor_proto_to_torch(val_attr).reshape(())
-            if math.prod(shape) * fill_tensor.element_size() > max_tensor_bytes:
-                raise ValueError("ConstantOfShape output exceeds constant-folding memory budget.")
+            _check_alloc_budget(shape, fill_tensor.element_size(), budget_bytes)
             return (torch.full(shape, fill_tensor.item(), dtype=fill_tensor.dtype),)
-        if math.prod(shape) * 4 > max_tensor_bytes:
-            raise ValueError("ConstantOfShape output exceeds constant-folding memory budget.")
+        _check_alloc_budget(shape, 4, budget_bytes)
         return (torch.zeros(shape, dtype=torch.float32),)
     if op == "Expand":
         assert inputs[0] is not None and inputs[1] is not None
@@ -271,8 +336,7 @@ def _evaluate_constant_node(
         if any(d < 0 for d in target_shape):
             raise ValueError(f"Invalid negative dimension in Expand: {target_shape}.")
         broadcast_shape = torch.broadcast_shapes(inputs[0].shape, target_shape)
-        if math.prod(broadcast_shape) * inputs[0].element_size() > max_tensor_bytes:
-            raise ValueError("Expand output exceeds constant-folding memory budget.")
+        _check_alloc_budget(broadcast_shape, inputs[0].element_size(), budget_bytes)
         return (inputs[0].expand(broadcast_shape),)
     if op == "Transpose":
         assert inputs[0] is not None
@@ -285,6 +349,12 @@ def _evaluate_constant_node(
     if op == "Concat":
         axis = int(attrs["axis"])
         tensors = [t for t in inputs if t is not None]
+        if not tensors:
+            raise ValueError("Concat requires at least one tensor input.")
+        axis_norm = axis + tensors[0].ndim if axis < 0 else axis
+        concat_shape = list(tensors[0].shape)
+        concat_shape[axis_norm] = sum(t.shape[axis_norm] for t in tensors)
+        _check_alloc_budget(concat_shape, tensors[0].element_size(), budget_bytes)
         return (torch.cat(tensors, dim=axis),)
     if op == "Split":
         assert inputs[0] is not None
@@ -343,10 +413,13 @@ def _evaluate_constant_node(
         return (out,)
     if op == "Gather":
         assert inputs[0] is not None and inputs[1] is not None
-        data, indices = inputs[0], inputs[1].to(torch.int64)
+        data, raw_indices = inputs[0], inputs[1]
         axis = int(attrs.get("axis", 0))
         if axis < 0:
             axis += data.ndim
+        gather_shape = (*data.shape[:axis], *raw_indices.shape, *data.shape[axis + 1 :])
+        _check_alloc_budget(gather_shape, data.element_size(), budget_bytes)
+        indices = raw_indices.to(torch.int64)
         dim_size = data.shape[axis]
         indices = torch.where(indices < 0, indices + dim_size, indices)
         sel: list[slice | torch.Tensor] = [slice(None)] * axis + [indices]
@@ -374,23 +447,39 @@ def _evaluate_constant_node(
             steps = [1] * len(starts)
         out = data
         for st_val, en_val, ax_val, step_val in zip(starts, ends, axes, steps):
+            if step_val == 0:
+                raise ValueError("Slice step cannot be zero.")
             ax = ax_val + out.ndim if ax_val < 0 else ax_val
             dim_len = out.shape[ax]
             if step_val > 0:
                 s = max(0, min(dim_len, st_val + dim_len if st_val < 0 else st_val))
                 e = max(0, min(dim_len, en_val + dim_len if en_val < 0 else en_val))
-                idx = torch.arange(s, e, step_val, dtype=torch.int64)
+                slice_len = max(0, math.ceil((e - s) / step_val))
             else:
                 s = max(-1, min(dim_len - 1, st_val + dim_len if st_val < 0 else st_val))
                 e = max(-1, min(dim_len - 1, en_val + dim_len if en_val < 0 else en_val))
-                idx = torch.arange(s, e, step_val, dtype=torch.int64)
+                slice_len = max(0, math.ceil((s - e) / (-step_val)))
+            step_shape = (*out.shape[:ax], slice_len, *out.shape[ax + 1 :])
+            _check_alloc_budget(step_shape, out.element_size(), budget_bytes)
+            idx = torch.arange(s, e, step_val, dtype=torch.int64)
             sel_slice: list[slice | torch.Tensor] = [slice(None)] * ax + [idx]
             out = out[tuple(sel_slice)]
         return (out,)
     if op == "MatMul":
         assert inputs[0] is not None and inputs[1] is not None
         a, b = inputs[0], inputs[1]
-        if a.dtype in (torch.float16, torch.bfloat16) or b.dtype in (torch.float16, torch.bfloat16):
+        matmul_shape = _infer_matmul_shape(a.shape, b.shape)
+        use_fp32 = a.dtype in (torch.float16, torch.bfloat16) or b.dtype in (
+            torch.float16,
+            torch.bfloat16,
+        )
+        _check_alloc_budget(matmul_shape, 4 if use_fp32 else a.element_size(), budget_bytes)
+        if use_fp32:
+            upcast_bytes = (a.numel() * 4 if a.dtype != torch.float32 else 0) + (
+                b.numel() * 4 if b.dtype != torch.float32 else 0
+            )
+            if math.prod(matmul_shape) * 4 + upcast_bytes > budget_bytes:
+                raise ValueError("MatMul temporary allocation exceeds memory budget.")
             return (torch.matmul(a.float(), b.float()).to(a.dtype),)
         return (torch.matmul(a, b),)
     if op == "Gemm":
@@ -402,8 +491,21 @@ def _evaluate_constant_node(
             a = a.T
         if int(attrs.get("transB", 0)):
             b = b.T
+        gemm_shape = _infer_matmul_shape(a.shape, b.shape)
+        if len(inputs) > 2 and inputs[2] is not None:
+            gemm_shape = tuple(torch.broadcast_shapes(gemm_shape, inputs[2].shape))
         out_dtype = a.dtype
-        if a.dtype in (torch.float16, torch.bfloat16) or b.dtype in (torch.float16, torch.bfloat16):
+        use_fp32 = a.dtype in (torch.float16, torch.bfloat16) or b.dtype in (
+            torch.float16,
+            torch.bfloat16,
+        )
+        _check_alloc_budget(gemm_shape, 4 if use_fp32 else a.element_size(), budget_bytes)
+        if use_fp32:
+            upcast_bytes = (a.numel() * 4 if a.dtype != torch.float32 else 0) + (
+                b.numel() * 4 if b.dtype != torch.float32 else 0
+            )
+            if math.prod(gemm_shape) * 4 + upcast_bytes > budget_bytes:
+                raise ValueError("Gemm temporary allocation exceeds memory budget.")
             out = alpha * torch.matmul(a.float(), b.float())
             if len(inputs) > 2 and inputs[2] is not None:
                 out = out + beta * inputs[2].float()
@@ -539,7 +641,11 @@ def _materialize_weight_initializer(
         producer = producer_map.get(tensor_name)
         if not isinstance(producer, onnx.NodeProto):
             return False
-        if producer.op_type not in _FOLDABLE_CONSTANT_OPS or not any(producer.output):
+        if (
+            producer.domain not in {"", "ai.onnx"}
+            or producer.op_type not in _FOLDABLE_CONSTANT_OPS
+            or not any(producer.output)
+        ):
             return False
         if any(
             attr.type in (onnx.AttributeProto.GRAPH, onnx.AttributeProto.GRAPHS)
@@ -593,8 +699,14 @@ def _materialize_weight_initializer(
                         node_inputs.append(val)
                     else:
                         return False
+                remaining_budget = max_total_bytes - retained_bytes
+                if remaining_budget < 0:
+                    return False
                 outputs = _evaluate_constant_node(
-                    node, node_inputs, max_tensor_bytes=max_tensor_bytes
+                    node,
+                    node_inputs,
+                    max_tensor_bytes=max_tensor_bytes,
+                    remaining_budget_bytes=remaining_budget,
                 )
                 if len(outputs) != len(node.output):
                     return False
@@ -607,9 +719,12 @@ def _materialize_weight_initializer(
                     if remaining_uses.get(out_name, 0) > 0:
                         if retained_bytes + out_bytes > max_total_bytes:
                             return False
+                        if out_val.untyped_storage().nbytes() > out_bytes:
+                            out_val = out_val.clone()
                         env[out_name] = out_val
                         env_bytes[out_name] = out_bytes
                         retained_bytes += out_bytes
+                del outputs
                 for inp_name in node.input:
                     if not inp_name:
                         continue
@@ -712,16 +827,26 @@ def _materialize_weight_initializer(
     return True
 
 
+def _needs_fp4_weight_materialization(
+    fp4_qdq_nodes: Sequence[onnx.NodeProto], initializer_names: Collection[str]
+) -> bool:
+    marker_inputs = [node.input[0] for node in fp4_qdq_nodes]
+    return any(name not in initializer_names for name in marker_inputs) or len(
+        set(marker_inputs)
+    ) < len(marker_inputs)
+
+
 def _materialize_fp4_weight_initializers(onnx_model: onnx.ModelProto) -> None:
-    """Materialize any Constant/subgraph weight inputs of TRT_FP4QDQ nodes into graph initializers."""
+    """Materialize static TRT_FP4QDQ weight inputs and give each marker a distinct weight name."""
     graph = onnx_model.graph
     fp4_qdq_nodes = [node for node in graph.node if node.op_type == "TRT_FP4QDQ"]
     if not fp4_qdq_nodes:
         return
     initializers = {init.name: init for init in graph.initializer}
-    if all(node.input[0] in initializers for node in fp4_qdq_nodes):
+    if not _needs_fp4_weight_materialization(fp4_qdq_nodes, initializers):
         return
     producers: dict[str, Any] = get_tensor_producer_nodes(graph, get_initializer_producers=True)
+    claimed_weights: set[str] = set()
     for node in fp4_qdq_nodes:
         weight_name = node.input[0]
         if weight_name not in initializers:
@@ -733,6 +858,19 @@ def _materialize_fp4_weight_initializers(onnx_model: onnx.ModelProto) -> None:
                 consumer_node=node,
                 consumer_input_index=0,
             )
+            weight_name = node.input[0]
+        if weight_name in initializers and weight_name in claimed_weights:
+            dup_name = _make_unique_tensor_name(graph, f"{weight_name}_fp4_init")
+            dup_proto = onnx.TensorProto()
+            dup_proto.CopyFrom(initializers[weight_name])
+            dup_proto.name = dup_name
+            graph.initializer.append(dup_proto)
+            initializers[dup_name] = dup_proto
+            producers[dup_name] = dup_proto
+            node.input[0] = dup_name
+            weight_name = dup_name
+        if weight_name in initializers:
+            claimed_weights.add(weight_name)
 
 
 def _promote_large_constants_to_initializers(
@@ -745,7 +883,11 @@ def _promote_large_constants_to_initializers(
     promoted_indices: list[int] = []
 
     for idx, node in enumerate(graph.node):
-        if node.op_type != "Constant" or len(node.output) != 1:
+        if (
+            node.domain not in {"", "ai.onnx"}
+            or node.op_type != "Constant"
+            or len(node.output) != 1
+        ):
             continue
         out_name = node.output[0]
         if not out_name or out_name in initializer_names or out_name in protected_names:
@@ -788,6 +930,8 @@ def _find_downstream_compute_nodes(
             continue
         visited_tensors.add(tensor_name)
         for consumer in tensor_consumers.get(tensor_name, []):
+            if consumer.domain not in {"", "ai.onnx"}:
+                continue
             if consumer.op_type in {"MatMul", "Gemm"}:
                 target_key = (consumer.op_type, consumer.name, tuple(consumer.output))
                 if target_key not in seen_targets:
@@ -1001,7 +1145,7 @@ class NVFP4QuantExporter(ONNXQuantExporter):
         initializer_indices = {
             initializer.name: idx for idx, initializer in enumerate(graph.initializer)
         }
-        if any(node.input[0] not in initializer_indices for node in fp4_qdq_nodes):
+        if _needs_fp4_weight_materialization(fp4_qdq_nodes, initializer_indices):
             _materialize_fp4_weight_initializers(onnx_model)
             initializer_indices = {
                 initializer.name: idx for idx, initializer in enumerate(graph.initializer)
@@ -1049,7 +1193,7 @@ class NVFP4QuantExporter(ONNXQuantExporter):
         initializer_indices = {
             initializer.name: idx for idx, initializer in enumerate(graph.initializer)
         }
-        if any(node.input[0] not in initializer_indices for node in fp4_qdq_nodes):
+        if _needs_fp4_weight_materialization(fp4_qdq_nodes, initializer_indices):
             _materialize_fp4_weight_initializers(onnx_model)
             initializer_indices = {
                 initializer.name: idx for idx, initializer in enumerate(graph.initializer)
@@ -1117,7 +1261,7 @@ class NVFP4QuantExporter(ONNXQuantExporter):
         initializer_indices = {
             initializer.name: idx for idx, initializer in enumerate(graph.initializer)
         }
-        if any(node.input[0] not in initializer_indices for node in fp4_qdq_nodes):
+        if _needs_fp4_weight_materialization(fp4_qdq_nodes, initializer_indices):
             _materialize_fp4_weight_initializers(onnx_model)
             initializer_indices = {
                 initializer.name: idx for idx, initializer in enumerate(graph.initializer)

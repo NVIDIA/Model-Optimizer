@@ -33,7 +33,7 @@ import modelopt.torch.quantization as mtq
 from modelopt.torch._deploy.utils import OnnxBytes, get_onnx_bytes_and_metadata
 from modelopt.torch.quantization import tensor_quant
 from modelopt.torch.quantization._dynamo_onnx import _get_dynamo_onnx_translation_table
-from modelopt.torch.quantization.utils import export_torch_mode
+from modelopt.torch.quantization.utils import export_torch_mode, is_torch_export_mode
 
 _NVFP4_ARGS = (4, 2, 8, 4, "Float")
 _MXFP8_ARGS = (8, 4, 9, 8, "Float")
@@ -1165,8 +1165,6 @@ def test_helper_exports_rotated_nvfp4_linear(tmp_path, block_quant_export_only, 
 def test_helper_rejects_clipped_rotated_nvfp4_amax(
     fail_dynamo_capture, block_quant_export_only, weight_scale
 ):
-    from modelopt.torch.quantization.utils import is_torch_export_mode
-
     inputs = (torch.randn(2, 32),)
     cfg = copy.deepcopy(mtq.NVFP4_DEFAULT_CFG)
     for entry in cfg["quant_cfg"]:

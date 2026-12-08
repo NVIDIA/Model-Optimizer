@@ -840,3 +840,112 @@ def test_nvfp4_exporter_split_num_outputs_and_edge_cases():
     )
     assert not _materialize_weight_initializer(bomb_graph, "huge_weight")
     assert len(bomb_graph.initializer) == 0
+
+    # 5. Pre-allocation budget check rejects oversized broadcast Add without invoking Tensor.__add__.
+    def _forbid_add(*_args, **_kwargs):
+        raise AssertionError("Oversized broadcast Add should be rejected before tensor allocation")
+
+    bcast_graph = helper.make_graph(
+        [
+            helper.make_node("Add", ["col_vec", "row_vec"], ["bcast_out"]),
+            helper.make_node("TRT_FP4QDQ", ["bcast_out"], ["bcast_dq"], block_size=16),
+        ],
+        "bcast_add_budget",
+        [],
+        [helper.make_tensor_value_info("bcast_dq", TensorProto.FLOAT, [64, 64])],
+        [
+            numpy_helper.from_array(np.ones((64, 1), dtype=np.float32), "col_vec"),  # 256 B
+            numpy_helper.from_array(np.ones((1, 64), dtype=np.float32), "row_vec"),  # 256 B
+        ],
+    )
+    orig_add = torch.Tensor.__add__
+    try:
+        torch.Tensor.__add__ = _forbid_add  # type: ignore[method-assign]
+        # Inputs are 256 B each (<= 1024 B), but broadcast Add output is 64*64*4 = 16384 B (> 1024 B).
+        assert not _materialize_weight_initializer(
+            bcast_graph, "bcast_out", max_tensor_bytes=1024, max_total_bytes=4096
+        )
+    finally:
+        torch.Tensor.__add__ = orig_add  # type: ignore[method-assign]
+
+    # 6. Split view detachment prevents retained chunks from keeping oversized parent storage alive.
+    big_src = np.ones((4, 64), dtype=np.float32)  # 1024 B
+    split_budget_graph = helper.make_graph(
+        [
+            helper.make_node(
+                "Split", ["big_src"], ["s0", "s1", "s2", "s3"], axis=-1, num_outputs=4
+            ),
+            helper.make_node("Add", ["s0", "small_add"], ["s_sum"]),
+            helper.make_node("TRT_FP4QDQ", ["s_sum"], ["s_dq"], block_size=16),
+        ],
+        "split_view_budget",
+        [],
+        [helper.make_tensor_value_info("s_dq", TensorProto.FLOAT, [4, 16])],
+        [
+            numpy_helper.from_array(big_src, "big_src"),  # 1024 B, freed after Split
+            numpy_helper.from_array(np.ones((4, 16), dtype=np.float32), "small_add"),  # 256 B
+        ],
+    )
+    # Peak during Split: big_src (1024) + cloned s0 (256) = 1280 B; then big_src is freed -> 256 B,
+    # then Add loads small_add (256) + s_sum (256) = 768 B <= 1400 B.
+    assert _materialize_weight_initializer(
+        split_budget_graph, "s_sum", max_tensor_bytes=1024, max_total_bytes=1400
+    )
+
+    # 7. Two TRT_FP4QDQ markers consuming the same unpinned Constant pack with distinct identities,
+    # and custom-domain Constant/Add nodes are neither folded nor promoted.
+    w_dual = rng.standard_normal((16, 16)).astype(np.float32)
+    large_custom = rng.standard_normal((128, 256)).astype(np.float32)  # 128 KB custom Constant
+    dual_marker_model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node(
+                    "Constant",
+                    [],
+                    ["W_dual"],
+                    value=numpy_helper.from_array(w_dual, "W_dual"),
+                ),
+                helper.make_node("TRT_FP4QDQ", ["W_dual"], ["W_dual_dq0"], block_size=16),
+                helper.make_node("TRT_FP4QDQ", ["W_dual"], ["W_dual_dq1"], block_size=16),
+                helper.make_node("MatMul", ["input", "W_dual_dq0"], ["y0"]),
+                helper.make_node("MatMul", ["input", "W_dual_dq1"], ["y1"]),
+                helper.make_node(
+                    "Constant",
+                    [],
+                    ["custom_large"],
+                    domain="com.custom",
+                    value=numpy_helper.from_array(large_custom, "custom_large"),
+                ),
+            ],
+            "dual_markers_and_custom_domain",
+            [helper.make_tensor_value_info("input", TensorProto.FLOAT, [2, 16])],
+            [
+                helper.make_tensor_value_info("y0", TensorProto.FLOAT16, [2, 16]),
+                helper.make_tensor_value_info("y1", TensorProto.FLOAT16, [2, 16]),
+                helper.make_tensor_value_info("custom_large", TensorProto.FLOAT, [128, 256]),
+            ],
+        ),
+        opset_imports=[helper.make_opsetid("", 23), helper.make_opsetid("com.custom", 1)],
+    )
+    converted_dual = NVFP4QuantExporter.process_model(dual_marker_model)
+    dual_init_names = {init.name for init in converted_dual.graph.initializer}
+    assert "custom_large" not in dual_init_names
+    assert (
+        len([init for init in converted_dual.graph.initializer if init.name.endswith("_f4")]) == 2
+    )
+    onnx.checker.check_model(converted_dual)
+
+    custom_add_graph = helper.make_graph(
+        [
+            helper.make_node("Add", ["a", "b"], ["custom_w"], domain="com.custom"),
+            helper.make_node("TRT_FP4QDQ", ["custom_w"], ["custom_dq"], block_size=16),
+        ],
+        "custom_domain_add",
+        [],
+        [helper.make_tensor_value_info("custom_dq", TensorProto.FLOAT, [4, 16])],
+        [
+            numpy_helper.from_array(np.ones((4, 16), dtype=np.float32), "a"),
+            numpy_helper.from_array(np.ones((4, 16), dtype=np.float32), "b"),
+        ],
+    )
+    assert not _materialize_weight_initializer(custom_add_graph, "custom_w")

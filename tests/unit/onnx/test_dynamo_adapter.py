@@ -957,8 +957,8 @@ def test_finalize_requires_exact_opset_imports(model_opset, trt_opset, message):
 
 
 def test_normalize_folds_nvfp4_constant_rotation_subgraph():
-    weight = _tensor("weight", np.ones((2, 4), dtype=np.float32))
-    scale = _tensor("scale", np.full((2, 4), 0.5, dtype=np.float32))
+    weight = _tensor("weight", np.ones((4, 16), dtype=np.float32))
+    scale = _tensor("scale", np.full((4, 16), 0.5, dtype=np.float32))
     model = _model(
         [
             helper.make_node("Mul", ["weight", "scale"], ["rotated"]),
@@ -967,7 +967,7 @@ def test_normalize_folds_nvfp4_constant_rotation_subgraph():
             helper.make_node("Gemm", ["input", "transposed"], ["output"]),
         ],
         initializers=[weight, scale],
-        inputs=[_value("input", shape=(1, 2))],
+        inputs=[_value("input", shape=(1, 16))],
         outputs=[_value("output", shape=(1, 4))],
         trt_opset=1,
     )
@@ -981,8 +981,12 @@ def test_normalize_folds_nvfp4_constant_rotation_subgraph():
     assert any(attr.name == "transB" and attr.i == 1 for attr in gemm.attribute)
     init_names = {init.name for init in model.graph.initializer}
     assert init_names == {"rotated"}
+    assert list(model.graph.initializer[0].dims) == [4, 16]
+    in_dims = [d.dim_value for d in model.graph.input[0].type.tensor_type.shape.dim]
+    out_dims = [d.dim_value for d in model.graph.output[0].type.tensor_type.shape.dim]
+    assert in_dims == [1, 16] and out_dims == [1, 4]
     rotated = numpy_helper.to_array(model.graph.initializer[0])
-    np.testing.assert_allclose(rotated, np.full((2, 4), 0.5, dtype=np.float32))
+    np.testing.assert_allclose(rotated, np.full((4, 16), 0.5, dtype=np.float32))
 
 
 def test_normalize_rejects_shared_weight_inside_nvfp4_constant_subgraph():
