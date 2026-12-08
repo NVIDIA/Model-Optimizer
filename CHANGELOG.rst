@@ -315,6 +315,7 @@ Changelog
 - Fix BF16-to-FP8 ONNX export with ``ml_dtypes`` 0.7.0 producing NaN FP8 weights for very small convolution weights.
 - Fix AutoCast turning FP64 initializers and ``Constant`` values that exceed the FP32 range into infinities. They are now clamped to the largest FP32 value and the affected tensor is named in a warning.
 - Fix AutoCast flipping the sign of an initializer value too small for the target precision; such values now keep their sign.
+- Fix ONNX CPU quantization failing when ``tensorrt`` Python bindings are installed without a usable CUDA device by falling back to CPU execution providers for standard ONNX/ORT-domain models.
 
 *Speculative Decoding*
 

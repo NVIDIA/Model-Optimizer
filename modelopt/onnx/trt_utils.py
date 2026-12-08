@@ -24,7 +24,6 @@ import tempfile
 import lief
 import onnx
 import onnx_graphsurgeon as gs
-from onnxruntime.capi._pybind_state import get_all_operator_schema
 
 from modelopt.onnx.logging_config import logger
 from modelopt.onnx.utils import (
@@ -46,104 +45,27 @@ except ImportError:
 MAX_IR_VERSION = 10
 
 
+_CPU_FALLBACK_ALLOWED_DOMAINS = frozenset({"", "ai.onnx", "ai.onnx.ml", "com.microsoft"})
+
+
 class _TensorRTUnavailableError(RuntimeError):
     """TensorRT bindings are installed but its builder cannot initialize."""
 
 
-def _canonical_attr_default(raw: onnx.AttributeProto | bytes | None) -> object:
-    proto = onnx.AttributeProto.FromString(raw) if isinstance(raw, bytes) else raw
-    if not proto or proto.type == onnx.AttributeProto.UNDEFINED:
-        return None
-    val = onnx.helper.get_attribute_value(proto)
-    return (
-        tuple(val)
-        if isinstance(val, list)
-        else val.SerializeToString(deterministic=True)
-        if hasattr(val, "SerializeToString")
-        else val
-    )
-
-
-def _schema_signature(schema, *, is_ort: bool) -> tuple:
-    """Build a comparable signature for an ONNX or ONNX Runtime operator schema."""
-    type_attr = "typeStr" if is_ort else "type_str"
-
-    def _params(formal_params) -> tuple:
-        return tuple(
-            (p.name, getattr(p, type_attr), getattr(p.option, "name", None)) for p in formal_params
-        )
-
-    attrs = tuple(
-        sorted(
-            (
-                name,
-                getattr(attr.type, "name", None),
-                bool(attr.required),
-                _canonical_attr_default(
-                    getattr(attr, "_default_value", b"") if is_ort else attr.default_value
-                ),
-            )
-            for name, attr in schema.attributes.items()
-        )
-    )
-    return (
-        is_ort or bool(schema.file and schema.file != "unknown"),
-        schema.since_version,
-        _params(schema.inputs),
-        _params(schema.outputs),
-        attrs,
-    )
-
-
 def _has_only_standard_onnx_ops(model: onnx.ModelProto) -> bool:
-    # Resolve each node's ONNX schema with its original domain/opset before normalizing ``ai.onnx``
-    # for ORT, rejecting caller-registered overrides and conflicting domain aliases.
-    opsets: dict[str, int] = {}
-    ort_opsets: dict[str, int] = {}
-    for imp in model.opset_import:
-        ort_domain = "" if imp.domain == "ai.onnx" else imp.domain
-        if imp.domain in opsets or (
-            ort_domain in ort_opsets and ort_opsets[ort_domain] != imp.version
-        ):
-            return False
-        opsets[imp.domain] = imp.version
-        ort_opsets[ort_domain] = imp.version
-
-    ort_schemas: dict[tuple[str, str], list] = {}
-    for schema in get_all_operator_schema():
-        if schema.domain in ("", "ai.onnx.ml"):
-            ort_schemas.setdefault((schema.domain, schema.name), []).append(schema)
-
-    seen_ops: set[tuple[str, str]] = set()
+    """Return True when every node (including subgraphs) uses a standard ONNX/ORT domain."""
     graphs = [model.graph]
     while graphs:
         for node in graphs.pop().node:
-            op_key = (node.domain, node.op_type)
-            if op_key not in seen_ops:
-                opset = opsets.get(node.domain)
-                ort_domain = "" if node.domain == "ai.onnx" else node.domain
-                candidates = [
-                    s
-                    for s in ort_schemas.get((ort_domain, node.op_type), ())
-                    if opset is not None and s.since_version <= opset
-                ]
-                if opset is None or not candidates:
-                    return False
-                try:
-                    onnx_selected = onnx.defs.get_schema(node.op_type, opset, node.domain)
-                except onnx.defs.SchemaError:
-                    return False
-                ort_selected = max(candidates, key=lambda s: s.since_version)
-                if _schema_signature(onnx_selected, is_ort=False) != _schema_signature(
-                    ort_selected, is_ort=True
-                ):
-                    return False
-                seen_ops.add(op_key)
-            graphs.extend(
-                attribute.g
-                for attribute in node.attribute
-                if attribute.type == onnx.AttributeProto.GRAPH
-            )
+            if node.domain not in _CPU_FALLBACK_ALLOWED_DOMAINS:
+                return False
+            for attr in node.attribute:
+                subgraphs = (
+                    (attr.g,)
+                    if attr.type == onnx.AttributeProto.GRAPH
+                    else (attr.graphs if attr.type == onnx.AttributeProto.GRAPHS else ())
+                )
+                graphs.extend(subgraphs)
     return True
 
 
@@ -467,13 +389,13 @@ def _load_onnx_model(
     override_shapes: str | None = None,
     use_external_data_format: bool = False,
     intermediate_generated_files: list[str] | None = None,
-    allow_cpu_fallback: bool = True,
+    allow_cpu_fallback: bool = False,
 ) -> tuple[onnx.ModelProto, bool, list[str], str, bool, bool]:
-    """Internal implementation of ``load_onnx_model()`` that also reports TensorRT unavailability.
+    """Internal implementation of ``load_onnx_model()`` with opt-in CPU fallback.
 
-    Accepts ``allow_cpu_fallback`` and returns an additional sixth boolean (``trt_unavailable``)
-    so ``quantize()`` can narrow calibration EPs and revalidate standard ONNX ops without changing
-    the public 5-tuple return signature of ``load_onnx_model()``.
+    Defaults ``allow_cpu_fallback`` to ``False`` so the public ``load_onnx_model()`` wrapper keeps
+    its existing 5-tuple return signature and error behavior unchanged, while ``quantize()`` can
+    opt into CPU fallback and receive the sixth ``trt_unavailable`` flag to narrow calibration EPs.
     """
     custom_ops = []
     has_custom_op = False
