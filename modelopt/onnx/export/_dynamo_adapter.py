@@ -366,7 +366,7 @@ def _normalize_int4_path(
     path = _remove_identity(graph, path, marker.output[0])
     reshape = next((node for node in path if node.op_type == "Reshape"), None)
 
-    block_axis = len(original_shape) - 1
+    # INT4QuantExporter.compute_scales sets the final DQ axis from these two attributes.
     marker.attribute.append(onnx.helper.make_attribute("_target_shape", original_shape))
     transpose = next((node for node in path if node.op_type == "Transpose"), None)
     if transpose is not None:
@@ -376,12 +376,6 @@ def _normalize_int4_path(
                 f"Unsupported Dynamo INT4 weight '{weight.name}': invalid transpose permutation."
             )
         marker.attribute.append(onnx.helper.make_attribute("_transpose_perm", perm))
-        block_axis = perm.index(block_axis)
-    axis = next((attr for attr in marker.attribute if attr.name == "axis"), None)
-    if axis is None:
-        marker.attribute.append(onnx.helper.make_attribute("axis", block_axis))
-    else:
-        axis.i = block_axis
 
     cast = next((node for node in path if node.op_type == "Cast"), None)
     if cast is not None:
