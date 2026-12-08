@@ -520,6 +520,18 @@ def train():
             f"data.sparse_data_path is only supported by the external draft recipe; "
             f"{type(recipe).__name__} cannot consume a sparse teacher policy."
         )
+    if recipe.data.sparse_eval_fraction:
+        # Checked before the datasets are built: without an eval schedule the held-out
+        # records would be dropped from training and never scored.
+        if training_args.eval_strategy == "no":
+            raise ValueError(
+                "data.sparse_eval_fraction holds out an eval set, but training.eval_strategy "
+                "is 'no', so it would never be evaluated. Set training.eval_strategy=steps "
+                "and training.eval_steps."
+            )
+        # The loss is the only eval output. Without this the trainer gathers the draft's
+        # full-vocabulary logits for every eval batch and holds them until the end.
+        training_args.prediction_loss_only = True
     data_module = make_speculative_data_module(
         tokenizer,
         recipe.data,

@@ -52,6 +52,7 @@ Changelog
 - Add the ``modelopt-measure-acceptance-length`` agent skill, which measures a drafter's acceptance length against a running vLLM server with AIPerf, as the mean over conversations and pooled over verification steps.
 - Add ``examples/speculative_decoding/scripts/evaluate_external_draft.py``: it measures the acceptance length of a standalone draft offline, by sampling the target once on SPEED-Bench and scoring any number of drafts against that trace. See the external draft guide.
 - Native DeepSeek-V4 Pro MTP checkpoints can now initialize offline boosting through ``create_native_mtp_boost_model``, loading BF16 MTP weights and frozen target components without the backbone.
+- External draft training on a dumped teacher policy can hold out an eval set with ``data.sparse_eval_fraction`` (with ``training.eval_strategy=steps``), which logs ``eval_loss``. Evaluation in ``examples/speculative_decoding/main.py``, which previously failed at the first eval step, now runs.
 
 *Megatron Framework (M-LM / M-Bridge)*
 

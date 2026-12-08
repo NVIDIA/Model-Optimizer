@@ -94,6 +94,7 @@ def make_speculative_data_module(
         print_rank_0(f"Loaded chat template from {template_path}")
 
     mode = getattr(data_args, "mode", "online")
+    eval_dataset = None
     if mode == "streaming":
         # ``train_len`` right-truncates during tokenization and is also the collator's
         # pad target; caller must ensure ``train_len <= vllm.max_model_len``.
@@ -186,17 +187,30 @@ def make_speculative_data_module(
         files = discover_shards(data_args.sparse_data_path)
         if not files:
             raise ValueError(f"No .jsonl.gz or .jsonl files found in {data_args.sparse_data_path}")
+        eval_fraction = getattr(data_args, "sparse_eval_fraction", 0.0)
         train_dataset = SparsePolicyDataset(
             files,
             max_length=train_len,
             limit=data_args.sample_size if data_args.sample_size > 0 else None,
             source_weights=data_args.sparse_source_weights,
             cache_dir=data_args.sparse_cache_dir,
+            eval_fraction=eval_fraction,
         )
         print_rank_0(
             f"Loaded {len(train_dataset)} records from {len(files)} shard(s), "
             f"teacher top-k={train_dataset.top_k}"
         )
+        if eval_fraction:
+            # Unweighted and unsampled: the eval loss should describe the corpus as dumped,
+            # not the mixture the training side was steered towards.
+            eval_dataset = SparsePolicyDataset(
+                files,
+                max_length=train_len,
+                cache_dir=data_args.sparse_cache_dir,
+                eval_fraction=eval_fraction,
+                split="eval",
+            )
+            print_rank_0(f"Held out {len(eval_dataset)} records for evaluation")
         if data_args.sparse_source_weights:
             print_rank_0(f"[sparse] source weights applied: {data_args.sparse_source_weights}")
         data_collator = SparsePolicyCollator(train_len=train_len)
@@ -223,10 +237,10 @@ def make_speculative_data_module(
         )
         data_collator = EagleOfflineDataCollator(train_len=train_len)
 
-    return {
-        "train_dataset": train_dataset,
-        "data_collator": data_collator,
-    }
+    module = {"train_dataset": train_dataset, "data_collator": data_collator}
+    if eval_dataset is not None:
+        module["eval_dataset"] = eval_dataset
+    return module
 
 
 class EagleTrainerWithAccLog(Trainer):
