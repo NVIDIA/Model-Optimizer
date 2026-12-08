@@ -2088,13 +2088,19 @@ def remove_node_training_mode(onnx_model: onnx.ModelProto, node_op_type: str) ->
     return onnx_model
 
 
-def change_casts_to_fp16(model: onnx.ModelProto, target_op_types: list[str]) -> onnx.ModelProto:
+def change_casts_to_fp16(
+    model: onnx.ModelProto,
+    target_op_types: list[str],
+    skip_node_names: Collection[str] = (),
+) -> onnx.ModelProto:
     """Change FP16-to-FP32 Cast nodes whose entire fanout feeds target ops to cast to FP16 instead.
 
     Args:
         model: The ONNX model to modify.
         target_op_types: List of op types to check for. Cast nodes feeding exclusively into
             these will be changed from FP32 to FP16.
+        skip_node_names: Node names that must remain in FP32 even if their op_type is in
+            ``target_op_types``. Casts feeding any skipped node are left unchanged.
 
     Returns:
         The modified ONNX model with Cast nodes updated.
@@ -2107,6 +2113,8 @@ def change_casts_to_fp16(model: onnx.ModelProto, target_op_types: list[str]) -> 
         for inp in node.input:
             if inp:
                 tensor_to_consumers.setdefault(inp, []).append(node)
+
+    skip_set = set(skip_node_names)
 
     # Find Cast nodes that feed into target ops and change FP16->FP32 to FP16->FP16
     for node in model.graph.node:
@@ -2121,14 +2129,17 @@ def change_casts_to_fp16(model: onnx.ModelProto, target_op_types: list[str]) -> 
         if source_type != onnx.TensorProto.FLOAT16:
             continue
 
-        # Only change when ALL consumers are target ops to avoid breaking non-target branches
+        # Only change when ALL consumers are non-skipped target ops
         consumers = tensor_to_consumers.get(node.output[0], [])
-        if not consumers or not all(c.op_type in target_op_types for c in consumers):
+        if not consumers or not all(
+            c.op_type in target_op_types and c.name not in skip_set for c in consumers
+        ):
             continue
 
         for attr in node.attribute:
             if attr.name == "to":
                 attr.i = onnx.TensorProto.FLOAT16
+                _sync_value_info_elem_type(model.graph, node.output[0], onnx.TensorProto.FLOAT16)
                 break
 
     return model

@@ -954,3 +954,51 @@ def test_finalize_requires_exact_opset_imports(model_opset, trt_opset, message):
 
     with pytest.raises(RuntimeError, match=message):
         finalize_dynamo_export(model, 23)
+
+
+def test_normalize_folds_nvfp4_constant_rotation_subgraph():
+    weight = _tensor("weight", np.ones((2, 4), dtype=np.float32))
+    scale = _tensor("scale", np.full((2, 4), 0.5, dtype=np.float32))
+    model = _model(
+        [
+            helper.make_node("Mul", ["weight", "scale"], ["rotated"]),
+            _nvfp4_marker("rotated", "weight_dq"),
+            helper.make_node("Transpose", ["weight_dq"], ["transposed"], perm=[1, 0]),
+            helper.make_node("Gemm", ["input", "transposed"], ["output"]),
+        ],
+        initializers=[weight, scale],
+        inputs=[_value("input", shape=(1, 2))],
+        outputs=[_value("output", shape=(1, 4))],
+        trt_opset=1,
+    )
+
+    normalize_dynamo_weight_paths(model)
+
+    assert [node.op_type for node in model.graph.node] == ["TRT_FP4QDQ", "Gemm"]
+    marker, gemm = model.graph.node
+    assert marker.input[0] == "rotated"
+    assert gemm.input[1] == marker.output[0]
+    init_names = {init.name for init in model.graph.initializer}
+    assert init_names == {"rotated"}
+    rotated = numpy_helper.to_array(model.graph.initializer[0])
+    np.testing.assert_allclose(rotated, np.full((2, 4), 0.5, dtype=np.float32))
+
+
+def test_normalize_rejects_shared_weight_inside_nvfp4_constant_subgraph():
+    weight = _tensor("weight", np.ones((2, 4), dtype=np.float32))
+    scale = _tensor("scale", np.full((2, 4), 0.5, dtype=np.float32))
+    model = _model(
+        [
+            helper.make_node("Mul", ["weight", "scale"], ["rotated"]),
+            helper.make_node("Identity", ["weight"], ["other_weight_use"]),
+            _nvfp4_marker("rotated", "weight_dq"),
+            helper.make_node("MatMul", ["input", "weight_dq"], ["output"]),
+        ],
+        initializers=[weight, scale],
+        inputs=[_value("input", shape=(1, 2))],
+        outputs=[_value("output", shape=(1, 4))],
+        trt_opset=1,
+    )
+
+    with pytest.raises(NotImplementedError, match="data input must be a static initializer"):
+        normalize_dynamo_weight_paths(model)

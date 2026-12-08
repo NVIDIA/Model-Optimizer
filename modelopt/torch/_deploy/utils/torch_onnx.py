@@ -477,31 +477,223 @@ def _disable_fp8_conv_weight_quantizers(model: nn.Module):
             module.weight_quantizer.enable()
 
 
+def _collect_fp32_hadamard_nodes(graph: onnx.GraphProto) -> list[onnx.NodeProto]:
+    """Return Hadamard butterfly subgraph nodes that should stay in FP32 during FP16 conversion."""
+    graph_nodes = list(graph.node)
+    producers = {out: node for node in graph_nodes for out in node.output if out}
+    consumers: dict[str, list[onnx.NodeProto]] = {}
+    for node in graph_nodes:
+        for inp in node.input:
+            if inp:
+                consumers.setdefault(inp, []).append(node)
+
+    butterfly_nodes: dict[tuple[str, str, tuple[str, ...]], onnx.NodeProto] = {}
+
+    def _add(node: onnx.NodeProto | None) -> None:
+        if node is not None:
+            butterfly_nodes[(node.op_type, node.name, tuple(node.output))] = node
+
+    stage_concats: list[onnx.NodeProto] = []
+    stage_splits: list[onnx.NodeProto] = []
+    for node in graph_nodes:
+        if node.op_type != "Split" or len(node.output) != 2:
+            continue
+        a_name, b_name = node.output
+        pair = {a_name, b_name}
+        add_node = next(
+            (
+                c
+                for c in consumers.get(a_name, [])
+                if c.op_type == "Add" and set(c.input[:2]) == pair
+            ),
+            None,
+        )
+        sub_node = next(
+            (
+                c
+                for c in consumers.get(a_name, [])
+                if c.op_type == "Sub" and list(c.input[:2]) == [a_name, b_name]
+            ),
+            None,
+        )
+        if add_node is None or sub_node is None:
+            continue
+        concat_node = next(
+            (
+                c
+                for c in consumers.get(add_node.output[0], [])
+                if c.op_type == "Concat"
+                and list(c.input) == [add_node.output[0], sub_node.output[0]]
+            ),
+            None,
+        )
+        if concat_node is None:
+            continue
+        for stage_node in (node, add_node, sub_node, concat_node):
+            _add(stage_node)
+        stage_splits.append(node)
+        stage_concats.append(concat_node)
+
+    if not stage_splits:
+        return []
+
+    for split_node in stage_splits:
+        cur = producers.get(split_node.input[0])
+        while cur is not None and cur.op_type in {"Reshape", "Identity"}:
+            _add(cur)
+            cur = producers.get(cur.input[0])
+
+    for concat_node in stage_concats:
+        cur_name = concat_node.output[0]
+        seen_tensors: set[str] = set()
+        while cur_name not in seen_tensors:
+            seen_tensors.add(cur_name)
+            next_nodes = consumers.get(cur_name, [])
+            if len(next_nodes) != 1:
+                break
+            next_node = next_nodes[0]
+            if next_node.op_type in {"Reshape", "Identity"}:
+                _add(next_node)
+                cur_name = next_node.output[0]
+                continue
+            if next_node.op_type == "Mul":
+                _add(next_node)
+                for mul_inp in next_node.input:
+                    inp_prod = producers.get(mul_inp)
+                    if inp_prod is not None and inp_prod.op_type == "Constant":
+                        _add(inp_prod)
+                post_name = next_node.output[0]
+                while True:
+                    post_nodes = consumers.get(post_name, [])
+                    if len(post_nodes) != 1:
+                        break
+                    post_node = post_nodes[0]
+                    if post_node.op_type in {"Reshape", "Identity"}:
+                        _add(post_node)
+                        post_name = post_node.output[0]
+                    else:
+                        break
+            break
+
+    return list(butterfly_nodes.values())
+
+
+def _collapse_blocked_fp16_roundtrip_casts(
+    graph: onnx.GraphProto, blocked_node_names: set[str]
+) -> None:
+    """Remove redundant FP32->FP16->FP32 Cast pairs between blocked FP32 nodes.
+
+    ``onnxconverter_common.float16.convert_float_to_float16`` wraps every blocked node with
+    ``Cast(FP32->FP16)`` / ``Cast(FP16->FP32)`` and only cancels 1-to-1 pairs, leaving
+    multi-consumer round-trips (such as ``Split -> Cast(FP16) -> {Cast(FP32)->Add, Sub}``)
+    and ``Constant -> Cast(FP16) -> Cast(FP32) -> Mul`` that truncate intermediates to FP16.
+    """
+    graph_nodes = list(graph.node)
+    producers = {out: node for node in graph_nodes for out in node.output if out}
+    consumers: dict[str, list[onnx.NodeProto]] = {}
+    for node in graph_nodes:
+        for inp in node.input:
+            if inp:
+                consumers.setdefault(inp, []).append(node)
+    graph_outputs = {out.name for out in graph.output}
+
+    def _cast_to_type(node: onnx.NodeProto) -> int | None:
+        if node.op_type != "Cast":
+            return None
+        for attr in node.attribute:
+            if attr.name == "to":
+                return attr.i
+        return None
+
+    node_index_by_out = {
+        node.output[0]: idx
+        for idx, node in enumerate(graph_nodes)
+        if len(node.output) == 1 and node.output[0]
+    }
+    to_remove: set[int] = set()
+    removed_tensors: set[str] = set()
+    for idx, out_cast in enumerate(graph_nodes):
+        if (
+            _cast_to_type(out_cast) != onnx.TensorProto.FLOAT16
+            or not out_cast.input
+            or not out_cast.output
+        ):
+            continue
+        src_name, mid_name = out_cast.input[0], out_cast.output[0]
+        if mid_name in graph_outputs:
+            continue
+        prod = producers.get(src_name)
+        if prod is None or prod.name not in blocked_node_names:
+            continue
+        mid_consumers = consumers.get(mid_name, [])
+        if not mid_consumers or not all(
+            _cast_to_type(c) == onnx.TensorProto.FLOAT
+            and len(c.output) == 1
+            and c.output[0]
+            and c.output[0] not in graph_outputs
+            and consumers.get(c.output[0])
+            and all(gc.name in blocked_node_names for gc in consumers[c.output[0]])
+            for c in mid_consumers
+        ):
+            continue
+        to_remove.add(idx)
+        removed_tensors.add(mid_name)
+        for in_cast in mid_consumers:
+            in_out = in_cast.output[0]
+            in_idx = node_index_by_out.get(in_out)
+            if in_idx is not None:
+                to_remove.add(in_idx)
+            removed_tensors.add(in_out)
+            for gc in consumers[in_out]:
+                for inp_idx, inp in enumerate(gc.input):
+                    if inp == in_out:
+                        gc.input[inp_idx] = src_name
+
+    if to_remove:
+        kept_nodes = [node for idx, node in enumerate(graph_nodes) if idx not in to_remove]
+        graph.ClearField("node")
+        graph.node.extend(kept_nodes)
+        kept_vi = [vi for vi in graph.value_info if vi.name not in removed_tensors]
+        graph.ClearField("value_info")
+        graph.value_info.extend(kept_vi)
+
+
 def _keep_nvfp4_in_fp32(graph: onnx.GraphProto) -> list[str]:
     """Returns the NVFP4 quantize and DQ nodes for FP16 conversion to block, and unlists their inputs.
 
     NVFP4's per-tensor scale is amax / 2688, which FP16 cannot hold for ranges below about 1.6e-4.
     FP16 conversion casts graph inputs, and the NVFP4 packer lists scale initializers as inputs.
     """
-    blocked = [node for node in graph.node if node.op_type == "TRT_FP4DynamicQuantize"]
+    graph_nodes = list(graph.node)
+    blocked = [node for node in graph_nodes if node.op_type == "TRT_FP4DynamicQuantize"]
     fp4_tensors = {node.output[0] for node in blocked} | {
         tensor.name
         for tensor in graph.initializer
         if tensor.data_type == onnx.TensorProto.FLOAT4E2M1
     }
-    producers = {output: node for node in graph.node for output in node.output}
-    for node in graph.node:
+    producers = {output: node for node in graph_nodes for output in node.output}
+    for node in graph_nodes:
         if node.op_type == "DequantizeLinear" and node.input[0] in fp4_tensors:
             blocked.append(node)
             scale_dq = producers.get(node.input[1])
             if scale_dq is not None and scale_dq.op_type == "DequantizeLinear":
                 blocked.append(scale_dq)
+
+    def _node_key(node: onnx.NodeProto) -> tuple[str, str, tuple[str, ...]]:
+        return (node.op_type, node.name, tuple(node.output))
+
+    seen_keys = {_node_key(node) for node in blocked}
+    for node in _collect_fp32_hadamard_nodes(graph):
+        key = _node_key(node)
+        if key not in seen_keys:
+            blocked.append(node)
+            seen_keys.add(key)
     initializers = {tensor.name for tensor in graph.initializer}
     blocked_initializers = {name for node in blocked for name in node.input if name in initializers}
     inputs = [value for value in graph.input if value.name not in blocked_initializers]
     graph.ClearField("input")
     graph.input.extend(inputs)
-    return [node.name for node in blocked]
+    return [node.name for node in blocked if node.name]
 
 
 def quantize_weights(
@@ -827,6 +1019,19 @@ def get_onnx_bytes_and_metadata(
     ):
         if (dynamo_export and uses_fp4) or uses_other_unsupported_quantizer or uses_fp8:
             nvfp4_nodes = _keep_nvfp4_in_fp32(onnx_opt_graph.graph) if dynamo_export else []
+            nvfp4_node_set = set(nvfp4_nodes)
+            blocked_outputs = {
+                out
+                for node in onnx_opt_graph.graph.node
+                if node.name in nvfp4_node_set
+                for out in node.output
+                if out
+            }
+            saved_elem_types = {
+                vi.name: vi.type.tensor_type.elem_type
+                for vi in onnx_opt_graph.graph.value_info
+                if vi.name in blocked_outputs and vi.type.tensor_type.elem_type != 0
+            }
             per_tensor_qdq_nodes = (
                 [
                     node.name
@@ -850,9 +1055,33 @@ def get_onnx_bytes_and_metadata(
                 op_block_list=blocked_ops,
                 node_block_list=per_tensor_qdq_nodes + nvfp4_nodes,
             )
+            if nvfp4_node_set:
+                _collapse_blocked_fp16_roundtrip_casts(onnx_opt_graph.graph, nvfp4_node_set)
+            if saved_elem_types or nvfp4_node_set:
+                cast_to_by_output = {
+                    node.output[0]: attr.i
+                    for node in onnx_opt_graph.graph.node
+                    if node.op_type == "Cast" and node.output
+                    for attr in node.attribute
+                    if attr.name == "to"
+                }
+                still_blocked_outputs = {
+                    out
+                    for node in onnx_opt_graph.graph.node
+                    if node.name in nvfp4_node_set
+                    for out in node.output
+                    if out
+                }
+                for vi in onnx_opt_graph.graph.value_info:
+                    if vi.name in cast_to_by_output:
+                        vi.type.tensor_type.elem_type = cast_to_by_output[vi.name]
+                    elif vi.name in still_blocked_outputs and vi.name in saved_elem_types:
+                        vi.type.tensor_type.elem_type = saved_elem_types[vi.name]
             # Change FP32 cast nodes feeding into Concat/Add to FP16
             op_list = ["Concat", "Add", "Sqrt", "LayerNormalization", "Clip", "Mul", "Exp"]
-            onnx_opt_graph = change_casts_to_fp16(onnx_opt_graph, op_list)
+            onnx_opt_graph = change_casts_to_fp16(
+                onnx_opt_graph, op_list, skip_node_names=nvfp4_node_set
+            )
             # Dynamo FP8 and INT8 need FP32 scales even when the surrounding graph is FP16.
             if not preserve_dynamo_qdq_precision:
                 # Remove Cast(FP32->FP16) nodes after DQ by setting DQ output to FP16 directly

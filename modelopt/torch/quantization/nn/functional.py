@@ -80,6 +80,46 @@ def _largest_pow2_divisor(n: int) -> int:
     return n & (-n)
 
 
+def _resolve_hadamard_block_size(dim: int, block_size: int | None) -> int:
+    """Resolve and validate the power-of-2 block size for normalized Hadamard transform."""
+    if block_size is None:
+        if utils.is_pow2(dim):
+            block_size = dim
+        else:
+            block_size = _largest_pow2_divisor(dim)
+            if block_size < 2:
+                raise RuntimeError(
+                    f"Block RHT: dimension {dim} has no power-of-2 divisor >= 2. "
+                    "Set rotate.block_size explicitly (e.g. 128) or use a dimension divisible by a power of 2."
+                )
+    if not utils.is_pow2(block_size):
+        raise ValueError(f"Block RHT: block_size must be power of 2, got {block_size}.")
+    if dim % block_size != 0:
+        raise RuntimeError(
+            f"Block RHT: inputs.shape[-1]={dim} is not divisible by block_size={block_size}. "
+            f"Use a block_size that divides {dim} (e.g. {_largest_pow2_divisor(dim)})."
+        )
+    return block_size
+
+
+def _hadamard_transform_export(inputs: torch.Tensor, block_size: int) -> torch.Tensor:
+    """Traceable normalized Walsh-Hadamard butterfly transform for ONNX and torch.export."""
+    orig_dtype = inputs.dtype
+    orig_shape = inputs.shape
+    # Accumulate in FP32 to match the CUDA kernel and prevent FP16/BF16 drift across log2(N) stages.
+    x = inputs.to(torch.float32) if orig_dtype != torch.float32 else inputs
+    x = x.reshape(-1, block_size)
+    h = 1
+    while h < block_size:
+        x = x.reshape(-1, 2, h)
+        a, b = x.chunk(2, dim=1)
+        x = torch.cat((a + b, a - b), dim=1)
+        h *= 2
+    x = x * (block_size**-0.5)
+    x = x.reshape(orig_shape)
+    return x.to(orig_dtype) if orig_dtype != torch.float32 else x
+
+
 def normalized_hadamard_transform(inputs, rotate_fp32=False, block_size=None):
     """Normalized fast hadamard transform.
 
@@ -98,6 +138,24 @@ def normalized_hadamard_transform(inputs, rotate_fp32=False, block_size=None):
     Returns:
         Rotated tensor with same shape as inputs.
     """
+    dim = inputs.shape[-1]
+    dtype = inputs.dtype
+
+    # fast_hadamard_transform only ships CUDA kernels; route ONNX/torch.export traces and CPU
+    # tensors (e.g. unit tests or Dynamo's pre-export reference pass) through the PyTorch path.
+    if (
+        torch.onnx.is_in_onnx_export()
+        or torch.compiler.is_exporting()
+        or utils.is_torch_export_mode()
+        or not inputs.is_cuda
+    ):
+        resolved_block_size = _resolve_hadamard_block_size(dim, block_size)
+        if rotate_fp32 and dtype != torch.float32:
+            return _hadamard_transform_export(inputs.to(torch.float32), resolved_block_size).to(
+                dtype
+            )
+        return _hadamard_transform_export(inputs, resolved_block_size)
+
     global fast_hadamard_transform
     try:
         import fast_hadamard_transform
@@ -107,33 +165,15 @@ def normalized_hadamard_transform(inputs, rotate_fp32=False, block_size=None):
             "`pip install git+https://github.com/Dao-AILab/fast-hadamard-transform.git`"
         )
 
-    dim = inputs.shape[-1]
-    dtype = inputs.dtype
     if rotate_fp32:
         inputs = inputs.to(torch.float32)
 
-    # Full-dimension FHT is just block-granular RHT with block_size == dim.
-    if block_size is None:
-        if utils.is_pow2(dim):
-            block_size = dim
-        else:
-            block_size = _largest_pow2_divisor(dim)
-            if block_size < 2:
-                raise RuntimeError(
-                    f"Block RHT: dimension {dim} has no power-of-2 divisor >= 2. "
-                    "Set rotate.block_size explicitly (e.g. 128) or use a dimension divisible by a power of 2."
-                )
-    if not utils.is_pow2(block_size):
-        raise ValueError(f"Block RHT: block_size must be power of 2, got {block_size}.")
-    if dim % block_size != 0:
-        raise RuntimeError(
-            f"Block RHT: inputs.shape[-1]={dim} is not divisible by block_size={block_size}. "
-            f"Use a block_size that divides {dim} (e.g. {_largest_pow2_divisor(dim)})."
-        )
+    resolved_block_size = _resolve_hadamard_block_size(dim, block_size)
 
     # hadamard_transform is autograd-aware and fuses the normalization scale into the kernel.
     rotated = fast_hadamard_transform.hadamard_transform(  # type: ignore[name-defined]
-        inputs.reshape(-1, dim // block_size, block_size).contiguous(), scale=block_size**-0.5
+        inputs.reshape(-1, dim // resolved_block_size, resolved_block_size).contiguous(),
+        scale=resolved_block_size**-0.5,
     )
     outputs = rotated.reshape(inputs.shape)
 

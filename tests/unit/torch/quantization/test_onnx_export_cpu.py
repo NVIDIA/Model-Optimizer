@@ -15,10 +15,12 @@
 
 """Unit tests for ONNX export for CPU quantization."""
 
+import copy
 import inspect
 import io
 
 import numpy as np
+import onnxruntime as ort
 import pytest
 import torch
 
@@ -35,8 +37,9 @@ from modelopt.onnx import utils
 from modelopt.onnx.export import NVFP4QuantExporter
 from modelopt.onnx.export.nvfp4_exporter import _encode_nvfp4_block_scale
 from modelopt.onnx.quantization.qdq_utils import fp4qdq_to_2dq
+from modelopt.torch.quantization.nn.functional import normalized_hadamard_transform
 from modelopt.torch.quantization.qtensor import NVFP4QTensor
-from modelopt.torch.quantization.utils import is_quantized_linear
+from modelopt.torch.quantization.utils import export_torch_mode, is_quantized_linear
 
 
 def _export_to_onnx(model, sample_input, **kwargs):
@@ -348,3 +351,277 @@ def test_topologically_sort_graph_nodes_accounts_for_subgraph_captures():
 
     assert [node.name for node in model.graph.node] == ["producer", "if_uses_captured"]
     onnx.checker.check_model(model)
+
+
+def _sylvester_hadamard(n: int) -> torch.Tensor:
+    h = torch.tensor([[1.0]], dtype=torch.float32)
+    while h.shape[0] < n:
+        h = torch.cat((torch.cat((h, h), dim=1), torch.cat((h, -h), dim=1)), dim=0)
+    return h * (n**-0.5)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("rotate_fp32", [False, True])
+@pytest.mark.parametrize(
+    ("shape", "block_size"),
+    [
+        ((16,), None),
+        ((3, 64), None),
+        ((2, 4, 48), None),
+        ((1, 2, 3, 96), 16),
+    ],
+)
+def test_normalized_hadamard_transform_export_matches_sylvester(
+    dtype, rotate_fp32, shape, block_size
+):
+    torch.manual_seed(0)
+    x = torch.randn(*shape, dtype=dtype)
+    dim = shape[-1]
+    resolved_bs = block_size or (dim if (dim & (dim - 1)) == 0 else (dim & -dim))
+    h = _sylvester_hadamard(resolved_bs)
+    expected = (x.float().reshape(-1, dim // resolved_bs, resolved_bs) @ h).reshape(shape).to(dtype)
+
+    with export_torch_mode():
+        actual = normalized_hadamard_transform(x, rotate_fp32=rotate_fp32, block_size=block_size)
+
+    assert actual.dtype == dtype
+    assert actual.shape == shape
+    atol = 1e-5 if dtype == torch.float32 else (1e-2 if dtype == torch.bfloat16 else 2e-3)
+    rtol = 1e-4 if dtype == torch.float32 else 2e-2
+    torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
+
+
+def test_normalized_hadamard_transform_onnx_runtime_preserves_input_flow_and_dynamic_axes():
+    class _RotateModule(torch.nn.Module):
+        def forward(self, x):
+            return normalized_hadamard_transform(x, rotate_fp32=True, block_size=16)
+
+    model = _RotateModule().eval()
+    sample_input = torch.randn(2, 48)
+    exported = _export_to_onnx(
+        model,
+        sample_input,
+        input_names=["x"],
+        output_names=["y"],
+        dynamic_axes={"x": {0: "batch"}, "y": {0: "batch"}},
+        do_constant_folding=True,
+        opset_version=20,
+    )
+    onnx.checker.check_model(exported)
+
+    sess = ort.InferenceSession(exported.SerializeToString(), providers=["CPUExecutionProvider"])
+    for test_x in (torch.randn(1, 48), torch.randn(5, 48)):
+        (ort_out,) = sess.run(None, {"x": test_x.numpy()})
+        with export_torch_mode():
+            ref = model(test_x)
+        torch.testing.assert_close(torch.from_numpy(ort_out), ref, rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.parametrize("do_constant_folding", [True, False])
+@pytest.mark.parametrize("rotate_mode", ["rotate", "rotate_back"])
+def test_nvfp4_rotate_torchscript_export_end_to_end(monkeypatch, do_constant_folding, rotate_mode):
+    def cpu_dynamic_block_quantize(inputs, *args):
+        return inputs
+
+    monkeypatch.setattr(tensor_quant, "dynamic_block_quantize_op", cpu_dynamic_block_quantize)
+
+    torch.manual_seed(42)
+    model = torch.nn.Sequential(
+        torch.nn.Linear(48, 32, bias=False),
+        torch.nn.ReLU(),
+        torch.nn.Linear(32, 16, bias=True),
+    ).eval()
+    sample_input = torch.randn(2, 48)
+
+    cfg = copy.deepcopy(mtq.NVFP4_DEFAULT_CFG)
+    for entry in cfg["quant_cfg"]:
+        if entry["quantizer_name"] in {"*input_quantizer", "*weight_quantizer"}:
+            entry["cfg"]["rotate"] = {
+                "enable": True,
+                "mode": rotate_mode,
+                "rotate_fp32": True,
+                "block_size": 16,
+            }
+
+    with export_torch_mode():
+        model = mtq.quantize(model, cfg, forward_loop=lambda m: m(sample_input))
+
+    for module in model.modules():
+        if isinstance(module, torch.nn.Linear):
+            module.input_quantizer._onnx_quantizer_type = "dynamic"
+            module.weight_quantizer._onnx_quantizer_type = "static"
+
+    exported_model = _export_to_onnx(
+        model,
+        sample_input,
+        input_names=["input"],
+        output_names=["output"],
+        do_constant_folding=do_constant_folding,
+        export_params=True,
+        opset_version=20,
+    )
+    assert any(node.op_type == "TRT_FP4QDQ" for node in exported_model.graph.node)
+    assert any(node.op_type == "TRT_FP4DynamicQuantize" for node in exported_model.graph.node)
+
+    # Confirm runtime input reaches the first TRT_FP4DynamicQuantize (not constant-baked).
+    dq_inputs = {
+        node.input[0]
+        for node in exported_model.graph.node
+        if node.op_type == "TRT_FP4DynamicQuantize"
+    }
+    producers = {out: n for n in exported_model.graph.node for out in n.output}
+    visited = set()
+    stack = list(dq_inputs)
+    reaches_graph_input = False
+    while stack:
+        cur = stack.pop()
+        if cur == "input":
+            reaches_graph_input = True
+            break
+        if cur in visited or cur not in producers:
+            continue
+        visited.add(cur)
+        stack.extend(producers[cur].input)
+    assert reaches_graph_input
+
+    converted_model = NVFP4QuantExporter.process_model(exported_model)
+    assert not any(node.op_type == "TRT_FP4QDQ" for node in converted_model.graph.node)
+    onnx.checker.check_model(converted_model)
+
+
+@pytest.mark.parametrize("weight_dtype", [np.float32, np.float16, "bfloat16"])
+def test_nvfp4_exporter_resolves_constant_node_weights(weight_dtype):
+    rng = np.random.default_rng(7)
+    raw = rng.standard_normal((16, 32)).astype(np.float32)
+    if weight_dtype == "bfloat16":
+        w_t = torch.from_numpy(raw).bfloat16()
+        const_proto = onnx.helper.make_tensor(
+            "const_weight",
+            TensorProto.BFLOAT16,
+            [16, 32],
+            w_t.view(torch.uint16).numpy().tobytes(),
+            raw=True,
+        )
+        expected_w = w_t.float().numpy()
+        input_proto_dtype = TensorProto.BFLOAT16
+    else:
+        arr = raw.astype(weight_dtype)
+        const_proto = numpy_helper.from_array(arr, "const_weight")
+        expected_w = arr.astype(np.float32)
+        input_proto_dtype = TensorProto.FLOAT16 if weight_dtype == np.float16 else TensorProto.FLOAT
+
+    model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("Constant", [], ["const_weight"], value=const_proto),
+                helper.make_node("TRT_FP4QDQ", ["const_weight"], ["w_dq"], block_size=16),
+                helper.make_node("MatMul", ["input", "w_dq"], ["output"]),
+            ],
+            "const_weight_nvfp4",
+            [helper.make_tensor_value_info("input", input_proto_dtype, [2, 16])],
+            [helper.make_tensor_value_info("output", input_proto_dtype, [2, 32])],
+            value_info=[helper.make_tensor_value_info("w_dq", input_proto_dtype, [16, 32])],
+        ),
+        opset_imports=[helper.make_opsetid("", 23)],
+    )
+
+    converted = NVFP4QuantExporter.process_model(model)
+    assert not any(node.op_type == "TRT_FP4QDQ" for node in converted.graph.node)
+    assert not any(node.op_type == "Constant" for node in converted.graph.node)
+    eager_q, _, _ = NVFP4QTensor.quantize(torch.from_numpy(expected_w), 16)
+    fp4_init = next(i for i in converted.graph.initializer if i.name == "const_weight_f4")
+    np.testing.assert_array_equal(
+        np.frombuffer(fp4_init.raw_data, dtype=np.uint8),
+        eager_q._quantized_data.cpu().numpy().reshape(-1),
+    )
+    onnx.checker.check_model(converted)
+
+
+def test_nvfp4_exporter_folds_constant_subgraph_and_promotes_large_constants(tmp_path):
+    rng = np.random.default_rng(11)
+    w0 = rng.standard_normal((16, 32)).astype(np.float32)
+    w1 = rng.standard_normal((16, 32)).astype(np.float32)
+    rot_h = _sylvester_hadamard(32).numpy()  # 32x32x4 = 4 KB (< 64 KB)
+    large_const_arr = rng.standard_normal((256, 128)).astype(np.float32)  # 128 KB (>= 64 KB)
+    small_const_arr = rng.standard_normal((4, 32)).astype(np.float32)  # 512 B (< 64 KB)
+
+    # Layer 0 uses MatMul(w0, shared_h) -> TRT_FP4QDQ -> MatMul
+    # Layer 1 uses MatMul(w1, shared_h) -> TRT_FP4QDQ -> MatMul (plus extra large/small Constant)
+    model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node(
+                    "Constant",
+                    [],
+                    ["shared_h"],
+                    value=numpy_helper.from_array(rot_h, "shared_h"),
+                ),
+                helper.make_node("MatMul", ["w0", "shared_h"], ["w0_rot"]),
+                helper.make_node("TRT_FP4QDQ", ["w0_rot"], ["w0_dq"], block_size=16),
+                helper.make_node("MatMul", ["input", "w0_dq"], ["h0"]),
+                helper.make_node("MatMul", ["w1", "shared_h"], ["w1_rot"]),
+                helper.make_node("TRT_FP4QDQ", ["w1_rot"], ["w1_dq"], block_size=16),
+                helper.make_node("MatMul", ["input", "w1_dq"], ["h1"]),
+                helper.make_node(
+                    "Constant",
+                    [],
+                    ["large_const"],
+                    value=numpy_helper.from_array(large_const_arr, "large_const"),
+                ),
+                helper.make_node(
+                    "Constant",
+                    [],
+                    ["small_const"],
+                    value=numpy_helper.from_array(small_const_arr, "small_const"),
+                ),
+                helper.make_node("MatMul", ["h0", "large_const"], ["h2"]),
+                helper.make_node("Add", ["h1", "small_const"], ["h3"]),
+                helper.make_node("Add", ["h2", "h3"], ["output"]),
+            ],
+            "subgraph_and_large_const",
+            [helper.make_tensor_value_info("input", TensorProto.FLOAT, [4, 16])],
+            [helper.make_tensor_value_info("output", TensorProto.FLOAT, [4, 128])],
+            [
+                numpy_helper.from_array(w0, "w0"),
+                numpy_helper.from_array(w1, "w1"),
+            ],
+            value_info=[
+                helper.make_tensor_value_info("w0_dq", TensorProto.FLOAT, [16, 32]),
+                helper.make_tensor_value_info("w1_dq", TensorProto.FLOAT, [16, 32]),
+            ],
+        ),
+        opset_imports=[helper.make_opsetid("", 23)],
+    )
+
+    converted = NVFP4QuantExporter.process_model(model)
+    init_names = {init.name for init in converted.graph.initializer}
+    # Large inline constant (>= 64 KB) is promoted to initializer; small constant stays inline.
+    assert "large_const" in init_names
+    assert "small_const" not in init_names
+    # Dead upstream raw weights and shared_h are pruned cleanly.
+    assert "w0" not in init_names
+    assert "w1" not in init_names
+    assert not any(
+        node.op_type == "Constant" and node.output == ["large_const"]
+        for node in converted.graph.node
+    )
+    assert any(
+        node.op_type == "Constant" and node.output == ["small_const"]
+        for node in converted.graph.node
+    )
+
+    # Verify external data serialization succeeds cleanly with convert_attribute=False.
+    out_path = tmp_path / "externalized.onnx"
+    onnx.save_model(
+        converted,
+        str(out_path),
+        save_as_external_data=True,
+        all_tensors_to_one_file=True,
+        location="externalized.onnx_data",
+        size_threshold=1024,
+        convert_attribute=False,
+    )
+    reloaded = onnx.load(str(out_path), load_external_data=False)
+    large_init = next(init for init in reloaded.graph.initializer if init.name == "large_const")
+    assert large_init.data_location == TensorProto.EXTERNAL
+    onnx.checker.check_model(str(out_path))

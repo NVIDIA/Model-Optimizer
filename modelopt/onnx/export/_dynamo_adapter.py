@@ -22,6 +22,7 @@ import onnx
 from onnx import numpy_helper
 
 from modelopt.onnx.autocast.utils import walk_subgraphs_recursive
+from modelopt.onnx.export.nvfp4_exporter import _materialize_weight_initializer
 from modelopt.onnx.quantization.graph_indexing import (
     get_tensor_consumer_nodes,
     get_tensor_producer_nodes,
@@ -394,6 +395,34 @@ def _normalize_int4_path(
     _replace_initializer(graph, numpy_helper.from_array(scale_values, scale.name))
 
 
+def _has_shared_weight_initializer(producers, consumers, target_name: str) -> bool:
+    """Return True if an upstream 2D+ float initializer feeding target_name has multiple consumers."""
+    visited: set[str] = set()
+    stack: list[str] = [target_name]
+    float_dtypes = {
+        onnx.TensorProto.FLOAT,
+        onnx.TensorProto.FLOAT16,
+        onnx.TensorProto.BFLOAT16,
+        onnx.TensorProto.DOUBLE,
+    }
+    while stack:
+        name = stack.pop()
+        if not name or name in visited:
+            continue
+        visited.add(name)
+        producer = producers.get(name)
+        if isinstance(producer, onnx.TensorProto):
+            if (
+                producer.data_type in float_dtypes
+                and len(producer.dims) >= 2
+                and len(consumers.get(name, [])) != 1
+            ):
+                return True
+        elif isinstance(producer, onnx.NodeProto):
+            stack.extend(inp for inp in producer.input if inp and inp not in visited)
+    return False
+
+
 def _normalize_nvfp4_path(
     graph: onnx.GraphProto,
     marker: onnx.NodeProto,
@@ -526,6 +555,23 @@ def normalize_dynamo_weight_paths(model: onnx.ModelProto) -> onnx.ModelProto:
                 and direct_consumers[0].input[1] == conv_weight
             ):
                 continue
+
+        if kind == "nvfp4":
+            marker_input = marker.input[0]
+            input_producer = producers.get(marker_input)
+            is_direct_or_reshaped_init = isinstance(input_producer, onnx.TensorProto) or (
+                isinstance(input_producer, onnx.NodeProto)
+                and input_producer.op_type == "Reshape"
+                and isinstance(producers.get(input_producer.input[0]), onnx.TensorProto)
+            )
+            if (
+                not is_direct_or_reshaped_init
+                and _is_static_value(producers, marker_input, static_values)
+                and not _has_shared_weight_initializer(producers, consumers, marker_input)
+                and _materialize_weight_initializer(graph, marker_input)
+            ):
+                producers = get_tensor_producer_nodes(graph, get_initializer_producers=True)
+                consumers = get_tensor_consumer_nodes(graph)
 
         weight, prefix_reshape = _weight_source(graph, producers, consumers, marker)
         path, terminal = _path_after_marker(consumers, marker_output, weight.name)

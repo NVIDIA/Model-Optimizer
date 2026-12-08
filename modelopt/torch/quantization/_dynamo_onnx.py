@@ -27,6 +27,7 @@ from torch import nn
 from .export_onnx import onnx_dtype_map
 from .nn import TensorQuantizer
 from .tensor_quant import _FP8_ZERO_AMAX_THRESHOLD
+from .utils import export_torch_mode
 
 __all__ = []
 
@@ -188,8 +189,25 @@ def _check_nvfp4_amax(quantizer, name: str, weight: torch.Tensor | None) -> None
         return
     # NVFP4 packing recomputes the per-tensor scale from the weight, so the calibrated amax must
     # match the weight's range. ``aminmax`` avoids a full-size ``abs`` temporary.
-    weight_amax = torch.stack(weight.detach().aminmax()).abs().amax().float()
-    if not torch.equal(quantizer._amax.float().reshape(-1), weight_amax.reshape(1)):
+    effective_weight = weight.detach()
+    if quantizer.rotate_is_enabled:
+        if effective_weight.is_cuda:
+            try:
+                effective_weight = quantizer._rotate_inputs(effective_weight)
+            except ModuleNotFoundError:
+                with export_torch_mode():
+                    effective_weight = quantizer._rotate_inputs(effective_weight)
+        else:
+            with export_torch_mode():
+                effective_weight = quantizer._rotate_inputs(effective_weight)
+    weight_amax = torch.stack(effective_weight.aminmax()).abs().amax().float()
+    if quantizer.rotate_is_enabled:
+        matches = torch.allclose(
+            quantizer._amax.float().reshape(-1), weight_amax.reshape(1), rtol=1e-4, atol=1e-6
+        )
+    else:
+        matches = torch.equal(quantizer._amax.float().reshape(-1), weight_amax.reshape(1))
+    if not matches:
         raise ValueError(
             f"Quantizer '{name}' has an NVFP4 amax that differs from its weight's range, which "
             "Dynamo ONNX export cannot preserve. Recalibrate it with max calibration."
