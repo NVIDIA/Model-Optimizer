@@ -53,3 +53,27 @@ def remap_dspark_nested_head_keys(state_dict, prefix, *args, **kwargs):
             )
         else:
             state_dict[flat] = nested_value
+
+
+# Positional nn.Sequential names (ModelOpt 0.47/0.48) -> the named LiLiCorr MLPs.
+_LILICORR_POSITIONAL_MLP = (
+    ("lilicorr.feature_mlp.0.", "lilicorr.feature_norm."),
+    ("lilicorr.feature_mlp.1.", "lilicorr.feature_mlp.up_proj."),
+    ("lilicorr.feature_mlp.3.", "lilicorr.feature_mlp.down_proj."),
+    (".mlp.0.", ".mlp.up_proj."),
+    (".mlp.2.", ".mlp.down_proj."),
+)
+
+
+def remap_lilicorr_positional_mlp_keys(state_dict, prefix, *args, **kwargs):
+    """Load a LiLiCorr head saved with positional ``nn.Sequential`` MLP names."""
+    head = prefix + "lilicorr."
+    for key in [k for k in state_dict if k.startswith(head)]:
+        rest = key[len(prefix) :]
+        for old, new in _LILICORR_POSITIONAL_MLP:
+            # Per-layer MLPs only under lilicorr.layers.N.; the backbone's are untouched.
+            if old.startswith(".") and not rest.startswith("lilicorr.layers."):
+                continue
+            if old in rest:
+                state_dict[prefix + rest.replace(old, new, 1)] = state_dict.pop(key)
+                break
