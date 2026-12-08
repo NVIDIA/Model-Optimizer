@@ -134,7 +134,7 @@ def balanced_spherical_kmeans(
     num_clusters: int,
     *,
     iterations: int = 8,
-    top_m: int = 64,
+    top_m: int = 128,
     batch_size: int = 2048,
     seed: int = 0,
     center: bool = True,

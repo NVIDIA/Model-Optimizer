@@ -38,7 +38,7 @@ pipeline:
       - --num-speculative-tokens 7
       - --max-tokens 2048
       - --keep-fraction 0.5
-      - --engine-args modules/Model-Optimizer/tools/launcher/examples/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/engine_args.json
+      - --engine-args examples/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/engine_args.json
     environment:
       - HF_MODEL_CKPT: <<global_vars.hf_model>>
       - OUTPUT_DIR: /scratchspace/hlm_data
@@ -87,7 +87,7 @@ pipeline:
       - --output_length 4096
       - --concurrency 32
       - --trust_remote_code
-      - --runtime_params modules/Model-Optimizer/tools/launcher/examples/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/engine_args.json
+      - --runtime_params examples/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/engine_args.json
       - --dataset speed
       - --dataset_path /hf-local/nvidia/SPEED-Bench-Internal/qualitative
       - --save_dir /scratchspace/acceptance_dense
@@ -116,7 +116,7 @@ pipeline:
       - --output_length 4096
       - --concurrency 32
       - --trust_remote_code
-      - --runtime_params modules/Model-Optimizer/tools/launcher/examples/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/engine_args.json
+      - --runtime_params examples/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/engine_args.json
       - --dataset speed
       - --dataset_path /hf-local/nvidia/SPEED-Bench-Internal/qualitative
       - --save_dir /scratchspace/acceptance_hlm
