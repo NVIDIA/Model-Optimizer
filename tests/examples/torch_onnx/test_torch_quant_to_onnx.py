@@ -86,14 +86,15 @@ def test_dynamo_fp8_export_with_unquantized_rgb_input(tmp_path, num_convs):
 
 
 @pytest.mark.parametrize(
-    ("opset", "trt_build", "message"),
+    ("opset", "dynamo_export", "trt_build", "message"),
     [
-        (22, False, "requires --onnx_opset=23 or newer"),
-        (25, True, "supports --onnx_opset up to 24"),
+        (22, True, False, "requires --onnx_opset=23 or newer"),
+        (25, True, True, "supports --onnx_opset up to 24"),
+        (25, False, True, "supports --onnx_opset up to 24"),
     ],
 )
-def test_cli_rejects_unsupported_dynamo_opset(
-    monkeypatch, capsys, tmp_path, opset, trt_build, message
+def test_cli_rejects_unsupported_opset(
+    monkeypatch, capsys, tmp_path, opset, dynamo_export, trt_build, message
 ):
     torch_quant_to_onnx = _load_example_module(
         "torch_quant_to_onnx_for_test", "examples/torch_onnx/torch_quant_to_onnx.py"
@@ -106,7 +107,7 @@ def test_cli_rejects_unsupported_dynamo_opset(
             "torch_quant_to_onnx.py",
             "--onnx_save_path",
             str(tmp_path / "model.onnx"),
-            "--dynamo_export",
+            *(["--dynamo_export"] if dynamo_export else []),
             f"--onnx_opset={opset}",
             *(["--trt_build"] if trt_build else []),
         ],
