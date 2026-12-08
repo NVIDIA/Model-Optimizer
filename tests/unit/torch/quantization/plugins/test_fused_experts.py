@@ -63,6 +63,7 @@ from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
 from modelopt.torch.quantization.ggml.common import pinned_packed_weight
 from modelopt.torch.quantization.model_calib import (
     _expert_slices,
+    _refuse_experts_pooled_with_other_experts,
     _register_weight_input_hooks,
     enable_stats_collection,
     finish_stats_collection,
@@ -81,6 +82,7 @@ from modelopt.torch.quantization.plugins.huggingface import (
 )
 from modelopt.torch.quantization.utils.calib_utils import GPTQHelper
 from modelopt.torch.quantization.utils.core_utils import module_name_maps, weight_attr_names
+from modelopt.torch.utils.distributed import ParallelState
 from modelopt.torch.utils.moe import torch_a2a_experts_forward
 
 
@@ -3244,6 +3246,38 @@ def _ep_weight_input_hooks_read_local_experts_job(rank, size):
 def test_ep_weight_input_hooks_read_this_ranks_experts_without_a_collective(cpu_dist_workers):
     """Hook registration only needs one expert's shape, so it must not gather other ranks' experts."""
     cpu_dist_workers.run(_ep_weight_input_hooks_read_local_experts_job)
+
+
+def _ep_local_hessian_group_job(rank, size):
+    config = _ep_experts_config()
+    torch.manual_seed(0)
+    whole = _experts_with_distinct_scales(config)
+    model = _ExpertsHolder(
+        _sharded_like_transformers(whole, config, init_device_mesh("cpu", (size,)), size)
+    )
+    mtq.quantize(model, _WEIGHT_ONLY_INT8_EXPERTS_CFG)
+    quantizers = list(model.experts.gate_up_proj_weight_quantizers)
+    amaxes = [q.amax.clone() for q in quantizers]
+    # Not seeded, the experts' data-parallel group is every rank, each holding other experts.
+    with pytest.raises(NotImplementedError, match="holds rank"):
+        local_hessian_calibrate(model, lambda m: None, fp8_scale_sweep=False)
+    assert all(torch.equal(q.amax, a) for q, a in zip(quantizers, amaxes))  # nothing calibrated
+
+    own = [dist.new_group([r]) for r in range(size)]  # collective over every rank, members or not
+    try:
+        model.experts.parallel_state = ParallelState(data_parallel_group=own[rank])
+        _refuse_experts_pooled_with_other_experts(module_name_maps(model))
+    finally:
+        for group in own:
+            if isinstance(group, dist.ProcessGroup):
+                dist.destroy_process_group(group)
+
+
+def test_ep_local_hessian_refuses_a_data_parallel_group_holding_other_experts(cpu_dist_workers):
+    """local_hessian sums each expert's Hessian over its data-parallel group: experts sharded over
+    the experts are refused, before anything is calibrated, while that group holds ranks with other
+    experts, and accepted once it names only this rank's replicas."""
+    cpu_dist_workers.run(_ep_local_hessian_group_job)
 
 
 def _ep_gptq_helpers_take_local_experts_job(rank, size):

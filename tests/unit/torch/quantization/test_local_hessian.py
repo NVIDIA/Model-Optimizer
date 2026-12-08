@@ -28,6 +28,7 @@ from modelopt.torch.quantization import calib
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.model_calib import (
     _FP8_SWEEP_CALIBRATOR_REGISTRY,
+    _all_reduce_through,
     _LocalHessianAccumulator,
     _make_weight_mse_calibrator,
     _register_fp8_sweep_calibrator,
@@ -337,6 +338,12 @@ def _data_parallel_local_hessian_job(rank, size):
     ref = _pooled_hessian(range(size))
     assert acc.num_samples == ref.num_samples
     assert torch.allclose(acc.hessian_per_block, ref.hessian_per_block, rtol=1e-5)
+
+    # A staging buffer smaller than one tensor: tensors span flushes and are summed in place.
+    parts = [(rank + 1.0) * torch.arange(float(n)) for n in (5, 3, 9)]
+    _all_reduce_through(parts, None, torch.device("cpu"), buffer_numel=4)
+    for part in parts:
+        assert torch.equal(part, sum(r + 1.0 for r in range(size)) * torch.arange(float(len(part))))
 
 
 def test_data_parallel_local_hessian_sums_hessians_over_ranks(cpu_dist_workers):
