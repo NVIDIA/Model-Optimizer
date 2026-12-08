@@ -46,6 +46,7 @@ from .config import QuantizeConfig, QuantizerAttributeConfig
 from .conversion import set_quantizer_by_cfg
 from .nn import TensorQuantizer
 from .utils.core_utils import _expert_module_names, _fsdp2_sharded_alone, _routed_expert_dtensors
+from .utils.moe_router import _router_weighting, _set_router_weighting, _validate_router_weighting
 
 __all__ = ["AutoQuantizeKVSearcher"]
 
@@ -730,6 +731,7 @@ class AutoQuantizeKVSearcher(BaseSearcher):
     """KV-cache AutoQuantize backend using the shared search/checkpoint lifecycle."""
 
     method_name = "kl_div"
+    moe_router_weight_after_fc2: bool | None
 
     @property
     def default_search_config(self) -> SearchConfig:
@@ -742,6 +744,7 @@ class AutoQuantizeKVSearcher(BaseSearcher):
                 "num_calib_steps": 512,
                 "num_score_steps": 128,
                 "disabled_layers": None,
+                "converted_for_search": False,
             }
         )
         return config
@@ -755,6 +758,7 @@ class AutoQuantizeKVSearcher(BaseSearcher):
             "cost_model": COST_MODEL_KV_CACHE,
             "search_signature": None,
             "calibration_complete": False,
+            "moe_router_weight_after_fc2": None,
             "num_calib_steps": 0,
             "score_reduction": "mean_per_scored_token",
             "num_score_steps": 0,
@@ -950,6 +954,13 @@ class AutoQuantizeKVSearcher(BaseSearcher):
     def before_search(self) -> None:
         """Resolve attention decisions and calibrate or restore candidate scales."""
         super().before_search()
+        if self.calibration_complete:
+            placement = bool(self.moe_router_weight_after_fc2)
+            if self.config["converted_for_search"]:
+                _set_router_weighting(self.model, placement)
+            else:
+                _validate_router_weighting(self.model, placement)
+        self.moe_router_weight_after_fc2 = _router_weighting(self.model)
         # Also guard direct searcher use, which bypasses the public API's pre-conversion check.
         _validate_parallel_state(self.model)
         self.constraints = normalize_auto_quantize_constraints(self.model, self.constraints)

@@ -51,6 +51,7 @@ Changelog
 - Megatron-Bridge's quantized export (``AutoBridge.save_hf_pretrained_modelopt``, and so ``examples/megatron_bridge/export_quantized_megatron_to_hf.py``) now writes the GGML / IQ formats (``iq1_s``, ``iq1_m``, ``iq2_xxs``, ``iq2_xs``, ``iq2_s``, ``q8_0``), including GPTQ's codes, at any tensor, expert or pipeline parallelism whose tensor-parallel shards hold whole blocks, bit-identical to ``export_mcore_gpt_to_hf``, which wrote them only at TP=1 and PP=1. ModelOpt's functional quantized-weight export packs them per weight, and ``examples/hf_ptq/convert_ggml_to_int8.py`` now also converts these exports, which keep their quantization config in ``config.json`` only.
 - Minitron pruning supports Qwen3.5-VL's hybrid language model (Megatron-Bridge 0.8+), dropping whole decoder layers when pruning depth.
 - Megatron-Bridge's quantized export (``AutoBridge.save_hf_pretrained_modelopt``, which ``examples/megatron_bridge/export_quantized_megatron_to_hf.py`` uses) now writes INT8 weight-only (``INT8_WEIGHT_ONLY_CFG``) checkpoints, with the same weights, scales and ``W8A16`` quantization config as the Hugging Face PTQ export.
+- Megatron MoE PTQ and AutoQuantize now calibrate unweighted expert FC2 activations by default where compatible; models using input-probability weighting or the TE operation fuser retain native placement. QAD restores the saved placement, including the original behavior of legacy checkpoints.
 
 *Misc*
 
@@ -76,6 +77,7 @@ Changelog
 
 - ``modelopt.torch.export.export_mcore_gpt_to_hf`` is deprecated and planned for removal in 0.51.0; it now emits a ``DeprecationWarning``. Where it supports the checkpoint, export with Megatron-Bridge's ``AutoBridge.save_hf_pretrained_modelopt`` instead, as ``examples/megatron_bridge/export_quantized_megatron_to_hf.py`` does (set up as in `examples/megatron_bridge/README.md <https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/megatron_bridge#pre-requisites>`_); the function's docstring lists what Megatron-Bridge doesn't export yet.
 - ``export_mcore_gpt_to_hf`` doesn't support Megatron-Bridge 0.8's hybrid Qwen3.5 models and now refuses them; export them with Megatron-Bridge's ``AutoBridge.save_hf_pretrained_modelopt``, which doesn't cover EAGLE modules.
+- ``modelopt.torch.opt.plugins.mcore_dist_checkpointing`` is deprecated and planned for removal in a future release; its public functions (``save_sharded_modelopt_state``, ``restore_sharded_modelopt_state``, ``save_modelopt_state``, ``restore_modelopt_state`` and ``remove_per_module_state``) now emit a ``FutureWarning``. Use Megatron-LM's ``megatron.core.post_training.modelopt.checkpointing`` instead, and ``modelopt.torch.opt.restore_from_modelopt_state`` on each model chunk in place of ``restore_modelopt_state``. Megatron-LM's ``restore_sharded_modelopt_state`` doesn't have ModelOpt's restore fixes yet (e.g. restoring at another tensor-parallel size): keep using ModelOpt's for checkpoints that need them until a Megatron-LM release does.
 
 **Bug Fixes**
 
@@ -311,6 +313,7 @@ Changelog
 - The Hugging Face export of a diffusers model now raises an error, instead of writing a checkpoint without ``input_scale``, when a component's static input quantizers (e.g. NVFP4 or FP8) were never calibrated, as with Wan 2.2's ``transformer_2`` calibrated with ``--n-steps 1``. Calibrate with enough denoising steps to run every quantized component and re-export.
 - Nemotron-3.5-Super-VL exports made with Transformers 5.18 or newer now keep the config field names (such as ``llm_config``) that serving frameworks need to load them. Re-export affected checkpoints.
 - Fix ``examples/vllm_serve/vllm_serve_fakequant.py`` calibration failing on vLLM 0.34.0 and later with ``TypeError: _reserved_block_count() missing 1 required keyword-only argument: 'vllm_config'``.
+- Weight calibration of native FP8 linears (Hugging Face ``FP8Linear``, e.g. the dense layers of GLM-5.3-Flash) now reads the weight with its FP8 scales instead of the raw FP8 values, whose FP8-range amax could zero INT4 weights or degrade FP8 and NVFP4 ones; re-quantize affected checkpoints. GPTQ and imatrix now refuse these layers with an error asking to call ``unpack_weight()`` first, which now dequantizes into the model's dtype instead of fp32, rather than crashing in the encoder.
 
 *ONNX*
 
@@ -328,6 +331,7 @@ Changelog
 - Fix AutoCast turning FP64 initializers and ``Constant`` values that exceed the FP32 range into infinities. They are now clamped to the largest FP32 value and the affected tensor is named in a warning.
 - Fix AutoCast flipping the sign of an initializer value too small for the target precision; such values now keep their sign.
 - Fix INT4 AWQ ONNX export from PyTorch writing the wrong dequantization axis for ``nn.Linear`` layers exported as ``Gemm`` with ``transB=1``, such as a ViT classifier head, which made TensorRT reject the model. Re-export affected models.
+- Fix ONNX CPU quantization failing when ``tensorrt`` Python bindings are installed without a usable CUDA device by falling back to CPU execution providers for standard ONNX/ORT-domain models.
 - Fix FP16/BF16 deployment with TensorRT 11 by encoding the requested precision in standard ONNX graphs while preserving input/output types. TensorRT 11 implicit quantization modes, calibration caches, and custom-plugin FP16/BF16 builds require offline conversion or quantization followed by ``stronglyTyped`` deployment.
 
 *Speculative Decoding*
