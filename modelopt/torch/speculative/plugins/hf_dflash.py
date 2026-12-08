@@ -71,6 +71,7 @@ Draft model components:
            off meta; ``_maybe_init_rotary_emb`` stays idempotent for the lazy pattern.
 """
 
+import contextlib
 import functools
 import logging
 from pathlib import Path
@@ -960,6 +961,10 @@ class HFDFlashModel(DFlashModel):
         bias = getattr(lm_head, "bias", None)
         return logits if bias is None else logits + bias[token_ids]
 
+    def _base_grad_context(self):
+        """No autograd graph through the base unless ``dflash_freeze_base_model=False``."""
+        return torch.no_grad() if self.dflash_freeze_base_model else contextlib.nullcontext()
+
     def _online_base_outputs(
         self,
         input_ids,
@@ -971,12 +976,12 @@ class HFDFlashModel(DFlashModel):
         cache_position=None,
         **kwargs,
     ):
-        """Run the frozen base model: the target hidden states, and its logits for KD."""
+        """Run the base model: the target hidden states, and its logits for KD."""
         # Multimodal models need the top-level conditional-generation forward so their
         # image/video features are inserted before the language model runs.  Keep the
         # long-standing narrow call for text-only models.
         base_forward_kwargs = _multimodal_forward_kwargs(kwargs)
-        with torch.no_grad():
+        with self._base_grad_context():
             if base_forward_kwargs:
                 raw_outputs = super().forward(
                     input_ids=input_ids,
