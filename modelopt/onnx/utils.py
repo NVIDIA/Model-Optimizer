@@ -1519,7 +1519,12 @@ def _build_tensor_type_map(model: onnx.ModelProto) -> dict[str, int]:
         type_map[out.name] = out.type.tensor_type.elem_type
     # Constant node outputs are often not in value_info — extract type from the attribute.
     for node in model.graph.node:
-        if node.op_type == "Constant" and node.output[0] not in type_map:
+        if (
+            node.domain in {"", "ai.onnx"}
+            and node.op_type == "Constant"
+            and node.output
+            and node.output[0] not in type_map
+        ):
             for attr in node.attribute:
                 if attr.name == "value" and attr.type == onnx.AttributeProto.TENSOR:
                     type_map[node.output[0]] = attr.t.data_type
@@ -1555,7 +1560,12 @@ def _get_tensor_type_by_name(
         if out.name == tensor_name:
             return out.type.tensor_type.elem_type
     for node in model.graph.node:
-        if node.op_type == "Constant" and node.output[0] == tensor_name:
+        if (
+            node.domain in {"", "ai.onnx"}
+            and node.op_type == "Constant"
+            and node.output
+            and node.output[0] == tensor_name
+        ):
             for attr in node.attribute:
                 if attr.name == "value" and attr.type == onnx.AttributeProto.TENSOR:
                     return attr.t.data_type

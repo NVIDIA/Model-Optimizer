@@ -1123,9 +1123,9 @@ def test_nvfp4_exporter_split_num_outputs_and_edge_cases():
             remaining_budget_bytes=900,
         )
 
-    # Non-GEMM-strided FLOAT slices (stride (1, 32, 2)) require backend per-batch matrix copies.
-    strided_f32_a = torch.ones((16, 16, 2), dtype=torch.float32).permute(2, 0, 1)
-    strided_f32_b = torch.ones((16, 16, 2), dtype=torch.float32).permute(2, 0, 1)
+    # Non-GEMM-strided FLOAT slices (stride (512, 32, 2)) pass batch-stride checks and hit matrix-stride copy checks.
+    strided_f32_a = torch.ones((2, 16, 16, 2), dtype=torch.float32)[..., 0]
+    strided_f32_b = torch.ones((2, 16, 16, 2), dtype=torch.float32)[..., 0]
     with pytest.raises(ValueError, match="MatMul temporary allocation exceeds memory budget"):
         nvfp4_mod._evaluate_constant_node(
             fp16_mm_node,
@@ -1374,7 +1374,9 @@ def test_nvfp4_exporter_split_num_outputs_and_edge_cases():
                 helper.make_node(
                     "Cast", ["sqrt_f16"], ["left_f32"], name="c_sqrt_f32", to=TensorProto.FLOAT
                 ),
-                helper.make_node("Identity", ["z_f32"], ["right_f32"], name="id_f32"),
+                helper.make_node(
+                    "Reshape", ["z_f32", "keep_shape"], ["right_f32"], name="reshape_f32"
+                ),
                 helper.make_node("Add", ["left_f32", "right_f32"], ["add_f32"], name="add_untyped"),
                 helper.make_node(
                     "Cast", ["add_f32"], ["out_f16"], name="c_add_f16", to=TensorProto.FLOAT16
@@ -1386,6 +1388,7 @@ def test_nvfp4_exporter_split_num_outputs_and_edge_cases():
                 helper.make_tensor_value_info("z_f32", TensorProto.FLOAT, [2]),
             ],
             [helper.make_tensor_value_info("out_f16", TensorProto.FLOAT16, [2])],
+            [numpy_helper.from_array(np.array([2], dtype=np.int64), "keep_shape")],
         ),
         opset_imports=[helper.make_opsetid("", 20)],
     )
@@ -1394,6 +1397,36 @@ def test_nvfp4_exporter_split_num_outputs_and_edge_cases():
     c_sqrt_f32 = next(n for n in untyped_sibling_model.graph.node if n.name == "c_sqrt_f32")
     assert utils.get_cast_to_type(c_sqrt_f32) == TensorProto.FLOAT
     onnx.checker.check_model(untyped_sibling_model, full_check=True)
+
+    custom_const_model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("Identity", ["x_f16"], ["x_id_f16"]),
+                helper.make_node(
+                    "Cast", ["x_id_f16"], ["left_c_f32"], name="c_custom_left", to=TensorProto.FLOAT
+                ),
+                helper.make_node(
+                    "Constant",
+                    [],
+                    ["custom_const_out"],
+                    domain="com.custom",
+                    value=numpy_helper.from_array(np.ones((2,), dtype=np.float16), "v_f16"),
+                ),
+                helper.make_node("Identity", ["custom_const_out"], ["right_custom_id"]),
+                helper.make_node("Add", ["left_c_f32", "right_custom_id"], ["add_custom"]),
+                helper.make_node(
+                    "Cast", ["add_custom"], ["custom_out_f16"], to=TensorProto.FLOAT16
+                ),
+            ],
+            "custom_domain_constant_guard",
+            [helper.make_tensor_value_info("x_f16", TensorProto.FLOAT16, [2])],
+            [helper.make_tensor_value_info("custom_out_f16", TensorProto.FLOAT16, [2])],
+        ),
+        opset_imports=[helper.make_opsetid("", 20), helper.make_opsetid("com.custom", 1)],
+    )
+    utils.change_casts_to_fp16(custom_const_model, ["Add"])
+    c_custom_left = next(n for n in custom_const_model.graph.node if n.name == "c_custom_left")
+    assert utils.get_cast_to_type(c_custom_left) == TensorProto.FLOAT
 
     dropout_mask_model = helper.make_model(
         helper.make_graph(
@@ -1458,12 +1491,13 @@ def test_nvfp4_exporter_split_num_outputs_and_edge_cases():
                         np.ones((128, 256), dtype=np.float32), "shared_large_name"
                     ),
                 ),
+                helper.make_node("Identity", ["shared_large_name"], ["large_public_out"]),
             ],
             "large_constant_nested_shadow",
             [helper.make_tensor_value_info("cond", TensorProto.BOOL, [])],
             [
                 helper.make_tensor_value_info("if_res", TensorProto.FLOAT, [2]),
-                helper.make_tensor_value_info("shared_large_name", TensorProto.FLOAT, [128, 256]),
+                helper.make_tensor_value_info("large_public_out", TensorProto.FLOAT, [128, 256]),
             ],
         ),
         opset_imports=[helper.make_opsetid("", 20)],
