@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Quantized HF export through Megatron-Bridge matches ModelOpt's Megatron exporter."""
+"""Quantized HF export through Megatron-Bridge matches ModelOpt's Megatron exporter, or HF PTQ export."""
 
 import fnmatch
 import json
@@ -32,10 +32,11 @@ from _test_utils.torch.transformers_models import (
     create_tiny_qwen3_5_moe_vl_dir,
     create_tiny_qwen3_dir,
 )
+from transformers import AutoModelForCausalLM
 
 import modelopt.torch.quantization as mtq
 from modelopt.recipe import load_recipe
-from modelopt.torch.export import export_mcore_gpt_to_hf
+from modelopt.torch.export import export_hf_checkpoint, export_mcore_gpt_to_hf
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
 from modelopt.torch.utils.plugins.mbridge import (
     get_language_model,
@@ -53,6 +54,7 @@ def _ggml(num_bits):
 QUANT_CFGS = {
     "nvfp4": mtq.NVFP4_DEFAULT_CFG,
     "fp8": mtq.FP8_DEFAULT_CFG,
+    "int8_wo": mtq.INT8_WEIGHT_ONLY_CFG,
     "iq2_s_mlp-q8_0_attn": {
         "quant_cfg": [
             {"quantizer_name": "*", "enable": False},
@@ -116,6 +118,13 @@ def _export_with_megatron_exporter(source, quant_cfg_name, export_dir, rank, siz
         )
 
 
+def _export_with_hf_ptq(source, quant_cfg_name, export_dir, rank, size):
+    model = AutoModelForCausalLM.from_pretrained(source, dtype=torch.bfloat16, device_map="cuda")
+    # Weight-only: its calibration reads only the weights.
+    mtq.quantize(model, QUANT_CFGS[quant_cfg_name])
+    export_hf_checkpoint(model, export_dir=export_dir)
+
+
 def _export_with_bridge(source, quant_cfg_name, export_dir, rank, size):
     bridge, model, _ = _quantize(source, quant_cfg_name, size)
     bridge.save_hf_pretrained_modelopt(model, str(export_dir), source_path=str(source))
@@ -134,6 +143,7 @@ def bridge_workers(request):
         # head_dim=64: FlashAttention-4 (used by TE on sm_120) cannot compile the default head_dim=2
         (partial(create_tiny_llama_dir, with_tokenizer=True, head_dim=64), "nvfp4"),
         (partial(create_tiny_qwen3_dir, with_tokenizer=True), "fp8"),
+        (partial(create_tiny_qwen3_dir, with_tokenizer=True), "int8_wo"),
         (partial(create_tiny_nemotron_h_dir, with_tokenizer=True, head_dim=64), "nvfp4"),
         (partial(create_tiny_qwen3_5_moe_vl_dir, with_processor=True), "nvfp4"),
         # GGML blocks span the input dimension: 256 / 512 input features per TP=2 shard.
@@ -151,6 +161,7 @@ def bridge_workers(request):
     ids=[
         "llama-nvfp4",
         "qwen3-fp8",
+        "qwen3-int8_wo",
         "nemotron_h-nvfp4",
         "qwen3_5_moe_vl-nvfp4",
         "llama-iq2_s_mlp-q8_0_attn",
@@ -161,10 +172,11 @@ def test_matches_megatron_exporter(
 ):
     source = create_source(tmp_path)
     reference_dir, export_dir = tmp_path / "megatron_exporter", tmp_path / "bridge"
-    # The Megatron exporter needs TP=1.
-    dist_workers_size_1.run(
-        partial(_export_with_megatron_exporter, source, quant_cfg_name, reference_dir)
+    # The Megatron exporter needs TP=1, and writes no quantization config for INT8 weight-only.
+    export_reference = (
+        _export_with_hf_ptq if quant_cfg_name == "int8_wo" else _export_with_megatron_exporter
     )
+    dist_workers_size_1.run(partial(export_reference, source, quant_cfg_name, reference_dir))
     bridge_workers.run(partial(_export_with_bridge, source, quant_cfg_name, export_dir))
 
     weights, config = _load(export_dir)

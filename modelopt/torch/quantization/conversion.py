@@ -16,9 +16,10 @@
 """Quantization conversion/restore utilities."""
 
 import fnmatch
+import os
 import re
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from typing import Any, cast
 
@@ -327,6 +328,9 @@ def set_quantizer_by_cfg(quant_model: nn.Module, quant_cfg: RawQuantizeQuantCfgT
     See :ref:`quant-cfg` for the full format reference and common patterns.
     """
     quant_cfg = normalize_quant_cfg_list(quant_cfg)
+    # Configs that name every quantizer exactly (a finalized AutoQuantize config, or the one a
+    # quantized checkpoint restores) would otherwise walk the whole model once per entry.
+    exact_index = None
 
     for entry in quant_cfg:
         quantizer_name: str = entry["quantizer_name"]
@@ -344,10 +348,17 @@ def set_quantizer_by_cfg(quant_model: nn.Module, quant_cfg: RawQuantizeQuantCfgT
         else:
             parent_class = None
 
+        if _WILDCARD_RE.search(quantizer_name):
+            named_modules = quant_model.named_modules()
+        else:
+            if exact_index is None:
+                exact_index = _quantizers_by_exact_name(quant_model)
+            named_modules = exact_index.get(os.path.normcase(quantizer_name), [])
+
         if cfg is None:
             # No cfg: only toggle the enable state, leave all other attributes unchanged.
-            set_quantizer_attributes_partial(
-                quant_model, quantizer_name, {"enable": enable}, parent_class
+            _set_attributes_partial(
+                quant_model, named_modules, quantizer_name, {"enable": enable}, parent_class
             )
         else:
             # Has cfg: apply full replacement with the explicit enable value.
@@ -362,7 +373,28 @@ def set_quantizer_by_cfg(quant_model: nn.Module, quant_cfg: RawQuantizeQuantCfgT
                     else QuantizerAttributeConfig(**c, enable=enable)
                     for c in cfg
                 ]
-            set_quantizer_attributes_full(quant_model, quantizer_name, attributes, parent_class)
+            if _set_attributes_full(
+                quant_model, named_modules, quantizer_name, attributes, parent_class
+            ):
+                exact_index = None  # A quantizer was replaced, so rebuild the index.
+
+
+_WILDCARD_RE = re.compile(r"[*?[]")
+
+
+def _quantizers_by_exact_name(quant_model: nn.Module) -> dict[str, list[tuple[str, nn.Module]]]:
+    """Index the quantizers by each name a wildcard-free ``quantizer_name`` matches them by.
+
+    Without wildcards, ``fnmatch`` matches only an equal name after ``os.path.normcase``: the
+    quantizer's own or its fused-experts normalized one (see :func:`_match_quantizer`). Each list
+    keeps ``named_modules()`` order, so an entry applies to its matches as a walk would.
+    """
+    index: dict[str, list[tuple[str, nn.Module]]] = {}
+    for name, module in quant_model.named_modules():
+        if isinstance(module, (TensorQuantizer, SequentialQuantizer)):
+            for key in {name, _normalize_fused_experts_quantizer_name(name)}:
+                index.setdefault(os.path.normcase(key), []).append((name, module))
+    return index
 
 
 _FUSED_EXPERTS_QUANTIZER_LIST_RE = re.compile(
@@ -466,7 +498,21 @@ def set_quantizer_attributes_full(
         raise ValueError(
             "All elements in attributes list must be of type QuantizerAttributeConfig."
         )
-    for name, module in quant_model.named_modules():
+    _set_attributes_full(
+        quant_model, quant_model.named_modules(), wildcard_or_filter_func, attributes, parent_class
+    )
+
+
+def _set_attributes_full(
+    quant_model: nn.Module,
+    named_modules: Iterable[tuple[str, nn.Module]],
+    wildcard_or_filter_func: str | Callable,
+    attributes: QuantizerAttributeConfig | list[QuantizerAttributeConfig],
+    parent_class: type[nn.Module] | None,
+) -> bool:
+    """Apply ``attributes`` to the matches in ``named_modules``; return whether one was replaced."""
+    replaced = False
+    for name, module in named_modules:
         if _match_quantizer(wildcard_or_filter_func, name, module, parent_class, quant_model):
             if isinstance(attributes, list):
                 if not isinstance(module, SequentialQuantizer):
@@ -475,6 +521,7 @@ def set_quantizer_attributes_full(
                         *(TensorQuantizer() for _ in range(len(attributes)))
                     )
                     setattr(parent_module, name.split(".")[-1], module)
+                    replaced = True
                 elif len(attributes) != len(module):
                     warnings.warn(
                         f"The number of attributes ({len(attributes)}) does not match the number of "
@@ -488,7 +535,9 @@ def set_quantizer_attributes_full(
                     parent_module = quant_model.get_submodule(name.rpartition(".")[0])
                     module = TensorQuantizer()
                     setattr(parent_module, name.split(".")[-1], module)
+                    replaced = True
                 cast("TensorQuantizer", module).set_from_attribute_config(attributes)
+    return replaced
 
 
 def set_quantizer_attributes_partial(
@@ -537,8 +586,23 @@ def set_quantizer_attributes_partial(
         isinstance(attr, dict) for attr in partial_attributes
     ):
         raise ValueError("All elements in attributes list must be of type dict.")
+    _set_attributes_partial(
+        quant_model,
+        quant_model.named_modules(),
+        wildcard_or_filter_func,
+        partial_attributes,
+        parent_class,
+    )
 
-    for name, module in quant_model.named_modules():
+
+def _set_attributes_partial(
+    quant_model: nn.Module,
+    named_modules: Iterable[tuple[str, nn.Module]],
+    wildcard_or_filter_func: str | Callable,
+    partial_attributes: dict[str, Any] | list[dict[str, Any]],
+    parent_class: type[nn.Module] | None,
+):
+    for name, module in named_modules:
         if _match_quantizer(wildcard_or_filter_func, name, module, parent_class, quant_model):
             module = cast("TensorQuantizer | SequentialQuantizer", module)  # for type checker
             if isinstance(partial_attributes, list):

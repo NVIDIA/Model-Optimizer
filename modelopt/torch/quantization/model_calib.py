@@ -87,6 +87,7 @@ from .utils.calib_utils import (
     _LOCAL_HESSIAN_ENCODER_REGISTRY,
     GPTQHelper,
     bfloat16_hessian_gemm,
+    forward_and_gemm_input,
     run_on_each_gpu,
     track_calib_forward_memory,
     update_expert_weights,
@@ -1325,6 +1326,23 @@ def _register_weight_input_hooks(model, names, capture, on_weight=None):
                 if on_weight is not None:
                     on_weight(name, weight, module.weight_quantizer)
 
+            if getattr(module, "_fused_input_norm", False):
+                # The GEMM reads the normalized input, which the forward's first call of the
+                # input quantizer receives (see ``forward_and_gemm_input``).
+                armed = [False]
+
+                def _arm(_linear, _args, armed=armed):
+                    armed[0] = True
+
+                def _gemm_input_hook(_input_quantizer, args, linear=module, armed=armed):
+                    if armed[0] and args:
+                        armed[0] = False
+                        capture(linear.weight_quantizer, linear.weight, args[0])
+
+                handles.append(module.register_forward_pre_hook(_WeightInputHook(_arm)))
+                handles.append(module.input_quantizer.register_forward_pre_hook(_gemm_input_hook))
+                continue
+
             def _dense_hook(linear, args):
                 if args:
                     capture(linear.weight_quantizer, linear.weight, args[0])
@@ -1933,7 +1951,9 @@ def awq_lite(
             delattr(self.input_quantizer, "_pre_quant_scale")
         if hasattr(self.weight_quantizer, "_pre_quant_scale"):
             delattr(self.weight_quantizer, "_pre_quant_scale")
-        out_actual = self._forward_no_awq(input, *args, **kwargs)
+        out_actual, gemm_input = forward_and_gemm_input(
+            self, self._forward_no_awq, input, *args, **kwargs
+        )
         self.weight_quantizer.enable()
 
         if input.numel() == 0 or not self.awq_lite.is_enabled:
@@ -1942,16 +1962,18 @@ def awq_lite(
 
         if AWQLiteHelper.cache_mode:
             # Get local tensor from Dtensor
-            input = input.to_local() if hasattr(input, "to_local") else input
+            gemm_input = gemm_input.to_local() if hasattr(gemm_input, "to_local") else gemm_input
 
-            self.awq_lite.act_scale += get_act_scale(self.input_quantizer(input))
+            self.awq_lite.act_scale += get_act_scale(self.input_quantizer(gemm_input))
             self.awq_lite.num_cache_steps += 1
-            self.awq_lite.num_tokens += input.numel() / input.shape[-1]
+            self.awq_lite.num_tokens += gemm_input.numel() / gemm_input.shape[-1]
             if self.awq_lite.is_input_quantized:
                 with set_quantizer_by_cfg_context(
                     self.input_quantizer, [{"quantizer_name": "*", "enable": True}]
                 ):
-                    max_calibrate(self.input_quantizer, lambda quantizer: quantizer(input), False)
+                    max_calibrate(
+                        self.input_quantizer, lambda quantizer: quantizer(gemm_input), False
+                    )
             return out_actual
 
         for alpha in self.awq_lite.loss:
@@ -2294,6 +2316,8 @@ def awq_clip(
     def forward(name, self, input, *args, **kwargs):
         # input shape : (..., cin)
         # weight shape : (cout, cin)
+        # The forward runs first: a fused-norm linear's GEMM input is known only after it.
+        out, input = forward_and_gemm_input(self, self._forward_no_awq, input, *args, **kwargs)
         if self.awq_clip.is_input_quantized:
             self.input_quantizer.enable()
             max_calibrate(self.input_quantizer, lambda input_quantizer: input_quantizer(input))
@@ -2315,7 +2339,7 @@ def awq_clip(
 
         # Disable quantization
         self.weight_quantizer.disable()
-        return self._forward_no_awq(input, *args, **kwargs)
+        return out
 
     # Pre-compute the name maps to avoid O(n^2) complexity in enable_weight_access_and_writeback
     names = module_name_maps(model)

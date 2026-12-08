@@ -27,6 +27,7 @@ import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
 from modelopt import __version__
+from modelopt.torch.quantization.extensions import get_cuda_ext
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
 from modelopt.torch.quantization.qtensor import (
     MXFP4QTensor,
@@ -46,6 +47,7 @@ from .quant_format import (
     QUANTIZATION_FP8,
     QUANTIZATION_FP8_PB_WO,
     QUANTIZATION_FP8_PC_PT,
+    QUANTIZATION_INT8_WO,
     QUANTIZATION_MXFP4,
     QUANTIZATION_MXFP8,
     QUANTIZATION_NONE,
@@ -92,6 +94,7 @@ _FUNCTIONAL_WEIGHT_EXPORT_FORMATS = (
         QUANTIZATION_FP8,
         QUANTIZATION_FP8_PC_PT,
         QUANTIZATION_FP8_PB_WO,
+        QUANTIZATION_INT8_WO,
         QUANTIZATION_MXFP8,
     }
 )
@@ -410,6 +413,21 @@ def _resolve_quantized_weight_export_inputs(
             "Functional export supports FP8 2D blockwise weight quantization only with "
             "128x128 blocks"
         )
+    if quantization_format == QUANTIZATION_INT8_WO and (
+        weight.dim() != 2
+        # Megatron TP syncs and shards only an axis=0 per-channel scale.
+        or weight_quantizer.axis != 0
+        or weight_quantizer.block_sizes
+        or weight_quantizer.unsigned
+        # The packed codes span [-128, 127] and carry no affine bias.
+        or weight_quantizer.narrow_range
+        or weight_quantizer.bias is not None
+        or weight_quantizer.bias_value is not None
+    ):
+        raise _UnsupportedQuantizedWeightExportFormatError(
+            "Functional export supports INT8 weight-only quantization of 2-D weights only with "
+            "signed, full-range, non-affine per-output-channel scales (axis=0)"
+        )
     if quantization_format not in _FUNCTIONAL_WEIGHT_EXPORT_FORMATS:
         raise _UnsupportedQuantizedWeightExportFormatError(
             f"Functional export does not support {quantization_format!r}"
@@ -427,6 +445,20 @@ def _resolve_quantized_weight_export_inputs(
             f"{quantization_format!r} requires a static input scale for {weight_name!r}"
         )
     return weight, quantized_view, weight_quantizer, input_quantizer, quantization_format
+
+
+def _int8_zeroed_channels(amax: torch.Tensor, on_cuda: bool) -> torch.Tensor:
+    """Channels whose range the live INT8 quantizer treats as zero, so it outputs zeros there.
+
+    The CUDA kernel zeroes ``amax < 2**-24`` and the torch fallback ``amax <= 2**-24``.
+    """
+    epsilon = 1.0 / (1 << 24)
+    zeroed = amax < epsilon
+    # Resolve which kernel runs only for a range of exactly 2**-24, as that can build the extension.
+    at_epsilon = amax == epsilon
+    if at_epsilon.any() and not (on_cuda and get_cuda_ext() is not None):
+        zeroed |= at_epsilon
+    return zeroed.to(torch.uint8)
 
 
 def _validate_ggml_weight(
@@ -525,6 +557,15 @@ def capture_quantized_weight_export_state(
                 cpu=cpu,
             )
         )
+    elif quantization_format == QUANTIZATION_INT8_WO:
+        if weight_quantizer.amax is None:
+            raise RuntimeError(f"Missing calibrated per-channel scale for {weight_name!r}")
+        # The live quantizer reads the range in float32, not floored to the source dtype's tiny.
+        amax, maxbound = weight_quantizer.amax.float(), weight_quantizer.maxbound
+        weight_scale = torch.where(amax > 0, amax, maxbound) / maxbound
+        zeroed = _int8_zeroed_channels(amax, weight.is_cuda)
+        for name, value in (("weight_scale", weight_scale), ("weight_zeroed_channels", zeroed)):
+            tensors.append(_axis_scale_state(name, value, packed_shape, 0, cpu=cpu))
     elif quantization_format == QUANTIZATION_FP8_PB_WO:
         weight_scale = get_scaling_factor(weight_quantizer)
         if weight_scale is None:
@@ -958,6 +999,9 @@ def export_quantized_weight_tensors(
             weight_scale_2,
             state.block_size,
         )
+    if "weight_zeroed_channels" in records:
+        zeroed = records["weight_zeroed_channels"].value.to(quantized_weight.device, torch.bool)
+        quantized_weight = quantized_weight.masked_fill(zeroed[:, None], 0)
     attrs = quantizer_attr_names(weight_name)
     output = OrderedDict(
         ((weight_name, _restore_packing_permutation(quantized_weight, state.packing_permutation)),)
@@ -1037,6 +1081,7 @@ def build_hf_quantization_config(
         if state is not None:
             requires_input = state.quantization_format not in GGML_FORMATS | {
                 QUANTIZATION_FP8_PB_WO,
+                QUANTIZATION_INT8_WO,
                 QUANTIZATION_W4A16_MXFP4,
                 QUANTIZATION_W4A16_NVFP4,
             }

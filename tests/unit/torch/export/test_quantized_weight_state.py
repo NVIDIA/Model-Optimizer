@@ -187,21 +187,45 @@ def test_functional_weight_only_mxfp4_export_packs_mxfp4_blocks():
     torch.testing.assert_close(exported["weight_scale"], scales.reshape(128, 8), rtol=0, atol=0)
 
 
-def test_functional_fp8_export_matches_the_fake_quantized_bf16_weight():
+@pytest.mark.parametrize(
+    ("quant_cfg", "dtype"),
+    [
+        (mtq.FP8_DEFAULT_CFG, torch.bfloat16),
+        (mtq.INT8_WEIGHT_ONLY_CFG, torch.bfloat16),
+        (mtq.INT8_WEIGHT_ONLY_CFG, torch.float16),
+    ],
+    ids=["fp8", "int8_wo", "int8_wo-fp16"],
+)
+def test_functional_export_matches_the_fake_quantized_weight(quant_cfg, dtype):
     torch.manual_seed(0)
-    module = nn.Linear(64, 64, bias=False).to(torch.bfloat16)
-    mtq.quantize(
-        module,
-        copy.deepcopy(mtq.FP8_DEFAULT_CFG),
-        lambda m: m(torch.randn(2, 64, dtype=torch.bfloat16)),
-    )
+    module = nn.Linear(64, 64, bias=False).to(dtype)
+    is_int8 = quant_cfg is mtq.INT8_WEIGHT_ONLY_CFG
+    if is_int8:
+        with torch.no_grad():
+            # Ranges of zero up to 2**-24, which the live quantizer zeroes, and 2**-23, an FP16
+            # subnormal it keeps.
+            module.weight[1:5] = torch.tensor([0, 2**-25, 2**-24, 2**-23]).unsqueeze(1)
+    mtq.quantize(module, copy.deepcopy(quant_cfg), lambda m: m(torch.randn(2, 64, dtype=dtype)))
+    if is_int8:
+        with torch.no_grad():
+            # Updated past the calibrated range, as training or refit can: rows 0 and 4 clip,
+            # and row 1, calibrated to zero, stays zero.
+            module.weight[0, 0] = -2 * module.weight[0].abs().max()
+            module.weight[1, 0] = module.weight[4, 0] = 2
     state = capture_quantized_weight_export_state(module)
 
-    exported = export_quantized_weight_tensors(module.weight, state, torch.bfloat16)
+    exported = export_quantized_weight_tensors(module.weight, state, dtype)
 
-    dequantized = exported["weight"].float() * exported["weight_scale"]
+    dequantized = (exported["weight"].float() * exported["weight_scale"].reshape(-1, 1)).to(dtype)
     expected = module.weight_quantizer(module.weight)
-    torch.testing.assert_close(dequantized.to(torch.bfloat16), expected, rtol=0, atol=0)
+    if is_int8:
+        assert not expected[1:4].any() and expected[4].any()
+        # Fake quant rounds w * (127 / amax) and the packer, as in HF PTQ, w / (amax / 127); they
+        # can round an exact .5 tie apart.
+        scaled = module.weight.float() * (127 / module.weight_quantizer.amax.float())
+        ties = scaled.abs().frac() == 0.5
+        dequantized, expected = dequantized[~ties], expected[~ties]
+    torch.testing.assert_close(dequantized, expected, rtol=0, atol=0)
 
 
 _CAPTURE_FORMAT_CONFIGS = {
@@ -411,7 +435,14 @@ def test_unquantized_weight_has_no_export_state_or_spec():
 @pytest.mark.parametrize(
     ("features", "quantizer_cfg", "error"),
     [
-        pytest.param(4, {"num_bits": 8}, "int8_wo", id="int8-weight-only"),
+        pytest.param(4, {"num_bits": 8}, "per-output-channel", id="int8-per-tensor"),
+        pytest.param(
+            4, {"num_bits": 8, "axis": 0, "bias": {1: None}}, "non-affine", id="int8-affine"
+        ),
+        pytest.param(
+            4, {"num_bits": 8, "axis": 0, "narrow_range": True}, "full-range", id="int8-narrow"
+        ),
+        pytest.param(4, {"num_bits": 4, "block_sizes": {-1: 4}}, "int4_awq", id="int4"),
         pytest.param(
             128,
             {"num_bits": (4, 3), "block_sizes": {-2: 64, -1: 128}},
@@ -431,9 +462,11 @@ def test_export_spec_rejects_unsupported_quantization(features, quantizer_cfg, e
     module.weight_quantizer = TensorQuantizer(QuantizerAttributeConfig(**quantizer_cfg))
     module.input_quantizer = TensorQuantizer()
     module.input_quantizer.disable()
+    max_calibrate(module, lambda m: m.weight_quantizer(m.weight))
 
-    with pytest.raises(NotImplementedError, match=error):
-        get_quantized_weight_export_spec(module)
+    for export in (get_quantized_weight_export_spec, capture_quantized_weight_export_state):
+        with pytest.raises(NotImplementedError, match=error):
+            export(module)
 
 
 @pytest.mark.parametrize(
@@ -629,6 +662,7 @@ _FUNCTIONAL_FORMAT_CASES = (
     ("w4a16_nvfp4", "W4A16_NVFP4", 16, 4, False),
     ("w4a8_nvfp4_fp8", "W4A8_NVFP4_FP8", 16, 4, True),
     ("w4a8_mxfp4_fp8", "W4A8_MXFP4_FP8", 32, 4, True),
+    ("int8_wo", "W8A16", 0, 8, False),
 )
 
 
@@ -643,8 +677,12 @@ def test_functional_format_builds_canonical_hf_config(
 
     config = build_hf_quantization_config({"model.layers.0.proj.weight": spec})
 
-    group = config["config_groups"]["group_0"]
     assert config["quant_algo"] == quant_algo
+    if quant_algo == "W8A16":
+        # HF PTQ export writes no compressed-tensors group for it either.
+        assert "config_groups" not in config
+        return
+    group = config["config_groups"]["group_0"]
     assert group["weights"]["num_bits"] == weight_bits
     assert ("input_activations" in group) is has_input
     if quant_algo == "FP8_PB_WO":

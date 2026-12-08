@@ -33,7 +33,7 @@ from tqdm import tqdm
 from modelopt.torch.opt.hparam import Hparam
 from modelopt.torch.opt.searcher import LPS, BaseSearcher, SearchConfig, SearchStateDict
 from modelopt.torch.utils import print_rank_0
-from modelopt.torch.utils.distributed import is_master, size
+from modelopt.torch.utils.distributed import all_reduce, is_master, recorded_distribution_plan, size
 
 from ._auto_quantize_cost import (
     COST_MODEL_KV_CACHE,
@@ -41,9 +41,11 @@ from ._auto_quantize_cost import (
     get_auto_quantize_cost_model,
     normalize_auto_quantize_constraints,
 )
+from .algorithms import _lockstep_batches, _save_together
 from .config import QuantizeConfig, QuantizerAttributeConfig
 from .conversion import set_quantizer_by_cfg
 from .nn import TensorQuantizer
+from .utils.core_utils import _expert_module_names, _fsdp2_sharded_alone, _routed_expert_dtensors
 from .utils.moe_router import _router_weighting, _set_router_weighting, _validate_router_weighting
 
 __all__ = ["AutoQuantizeKVSearcher"]
@@ -506,13 +508,27 @@ def _fingerprint_value(value: Any) -> Any:
         return str(value)
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
+    if isinstance(value, slice):  # the blocks a block quantizer pads, from _setup_for_blockquant
+        return {
+            "slice": [
+                _fingerprint_value(value.start),
+                _fingerprint_value(value.stop),
+                _fingerprint_value(value.step),
+            ]
+        }
     raise TypeError(f"Unsupported preceding quantizer state value: {type(value).__qualname__}.")
 
 
 def _quantizer_fingerprint(module: TensorQuantizer) -> str:
+    properties = module.get_modelopt_state(properties_only=True)
+    consumed = properties.pop("_consumed_block_sizes", None)
+    if consumed is not None:
+        # The block sizes as configured, which a forward with tokens rewrote into an axis: a rank
+        # whose quantizer saw none, e.g. of experts routing sent no tokens, still holds them.
+        properties.update(_axis=None, _block_sizes=consumed)
     payload = {
         "type": f"{type(module).__module__}.{type(module).__qualname__}",
-        "properties": module.get_modelopt_state(properties_only=True),
+        "properties": properties,
         "state_dict": module.state_dict(),
     }
     serialized = json.dumps(
@@ -568,15 +584,64 @@ def _restore_quantizer_state_dict(
 
 
 def _validate_parallel_state(model: nn.Module) -> None:
+    # The expert-parallel plan says which ranks hold the same experts (_validate_distributed_state).
+    plan = recorded_distribution_plan(model)
     for module in model.modules():
-        parallel_state = getattr(module, "parallel_state", None)
-        if parallel_state is not None and (
-            parallel_state.tensor_parallel_group.world_size() > 1
-            or parallel_state.expert_model_parallel_group.world_size() > 1
+        # Where the expert-parallel load seeds it, so a model it has not converted yet is checked too.
+        parallel_state = getattr(module, "_parallel_state", None)
+        if parallel_state is None:
+            continue
+        if parallel_state.tensor_parallel_group.world_size() > 1:
+            raise NotImplementedError(
+                "Distributed KV-cache AutoQuantize supports DP/FSDP2 and EP, not TP."
+            )
+        if parallel_state.expert_model_parallel_group.world_size() > 1 and (
+            plan is None or not plan.is_expert_parallel
         ):
             raise NotImplementedError(
-                "Distributed KV-cache AutoQuantize supports DP/FSDP2, not TP or EP."
+                "Distributed KV-cache AutoQuantize supports EP on a model whose recorded "
+                "distribution plan is expert-parallel, as load_pretrained records one; this "
+                "model's modules carry an expert-parallel group without one."
             )
+
+
+def _split_expert_quantizers(
+    signature: dict[str, Any] | None, experts: set[str]
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """``signature`` without the preceding quantizers named in ``experts``, and theirs alone."""
+    if signature is None or "preceding_quantizers" not in signature:
+        return signature, []
+    preceding = signature["preceding_quantizers"]
+    return (
+        {**signature, "preceding_quantizers": [q for q in preceding if q["name"] not in experts]},
+        [q for q in preceding if q["name"] in experts],
+    )
+
+
+def _is_under(name: str, modules: set[str]) -> bool:
+    return any(".".join(name.split(".")[:end]) in modules for end in range(1, name.count(".") + 1))
+
+
+def _expert_quantizer_names(model: nn.Module) -> set[str]:
+    """The quantizers under the routed experts an expert-parallel load shards over the ranks."""
+    experts = _expert_module_names(model)
+    if not experts:
+        return set()
+    return {
+        name
+        for name, module in model.named_modules(remove_duplicate=False)
+        if isinstance(module, TensorQuantizer) and _is_under(name, experts)
+    }
+
+
+def _has_tensor_parallel_dtensors(model: nn.Module) -> bool:
+    """Whether a DTensor is neither FSDP2's alone nor a routed expert's laid out expert-parallel."""
+    exempt = _fsdp2_sharded_alone(model)
+    exempt.update(key for key, laid_out in _routed_expert_dtensors(model).items() if laid_out)
+    return any(
+        isinstance(tensor, DTensor) and id(tensor) not in exempt
+        for tensor in (*model.parameters(), *model.buffers())
+    )
 
 
 def _validate_persistent_candidate_scales(
@@ -722,7 +787,25 @@ class AutoQuantizeKVSearcher(BaseSearcher):
 
     def load_search_checkpoint(self) -> bool:
         """Load compatible fields before validating the resolved KV search signature."""
-        return super().load_search_checkpoint(strict=False)
+        load = super().load_search_checkpoint
+        if size() == 1:
+            return load(strict=False)
+        # Every rank reads its own file in one collective: a file that fails to load, e.g. truncated
+        # by an interrupted save, makes every rank raise rather than leave the others waiting.
+        return all_reduce(
+            "KV-cache AutoQuantize checkpoint",
+            lambda: load(strict=False),
+            lambda loaded: loaded[dist.get_rank()],
+        )
+
+    def save_search_checkpoint(self, verbose=False) -> None:
+        """Save each rank's file so a write failing on one rank fails every rank, none a file ahead.
+
+        E.g. on a full disk: the other ranks would otherwise wait in the next collective.
+        """
+        if size() == 1:
+            return super().save_search_checkpoint(verbose)
+        _save_together(self, verbose, "KV-cache AutoQuantize checkpoint save")
 
     @property
     def _collective_device(self) -> torch.device:
@@ -733,52 +816,73 @@ class AutoQuantizeKVSearcher(BaseSearcher):
             else torch.device("cpu")
         )
 
-    def _validate_distributed_state(self, signature: dict[str, Any]) -> None:
+    def _validate_distributed_state(
+        self, signature: dict[str, Any], error: Exception | None = None
+    ) -> None:
+        if error is not None and size() == 1:
+            raise error
         if size() == 1:
             return
+        # A rank's file holds the K/V scales and scores every rank shares, and the quantizers before
+        # them, which each rank checks against its own model: under expert parallelism its own
+        # experts', so a resume also needs each rank the file of a rank holding the same experts.
         signature["distributed_world_size"] = size()
-        state = {
-            "signature": signature,
-            "checkpoint_signature": self.search_signature,
-            "calibration_complete": self.calibration_complete,
-            "layers": self.layers,
-            "quantizer_state": _fingerprint_value(self.quantizer_state),
-            "target_bits": self._target_bits,
-            "checkpoint_enabled": self.config["checkpoint"] is not None,
-        }
-        states = [None] * size()
-        dist.all_gather_object(states, state)
-        if any(other != states[0] for other in states):
-            raise ValueError(
-                "Distributed KV-cache AutoQuantize requires identical search configuration and "
-                "consistent per-rank checkpoint progress. Restore all rank files from the same "
-                "search, or use a new checkpoint path on every rank."
+        # Each rank of an expert-parallel model holds only its own experts' quantizers: those must
+        # match across the ranks holding the same experts, and everything else across every rank.
+        experts = _expert_quantizer_names(self.model)
+        plan = recorded_distribution_plan(self.model)
+        ep_size = plan.ep_size if plan is not None else 1
+
+        def rank_state() -> tuple:
+            if error is not None:
+                raise error
+            shared_signature, expert_signature = _split_expert_quantizers(signature, experts)
+            shared_checkpoint, expert_checkpoint = _split_expert_quantizers(
+                self.search_signature, experts
             )
+            state = {
+                "signature": shared_signature,
+                "checkpoint_signature": shared_checkpoint,
+                # Each rank's verdict on its whole checkpoint, its experts' part included, which
+                # other ranks may not compare.
+                "checkpoint_compatible": self.search_signature is None
+                or _checkpoint_state_is_compatible(self.state_dict(), signature),
+                "calibration_complete": self.calibration_complete,
+                "layers": self.layers,
+                "quantizer_state": _fingerprint_value(self.quantizer_state),
+                "target_bits": self._target_bits,
+                "checkpoint_enabled": self.config["checkpoint"] is not None,
+            }
+            return state, (expert_signature, expert_checkpoint)
+
+        def refuse_unlike(states: list) -> None:
+            # The ranks of a column of the (edp, ep) mesh hold the same experts: rank r those of
+            # r % ep.
+            if any(
+                other != states[0][0] or other_experts != states[rank % ep_size][1]
+                for rank, (other, other_experts) in enumerate(states)
+            ):
+                raise ValueError(
+                    "Distributed KV-cache AutoQuantize requires identical search configuration and "
+                    "consistent per-rank checkpoint progress. Restore all rank files from the same "
+                    "search, or use a new checkpoint path on every rank."
+                )
+
+        # Each rank reads its own file in one collective: one that loaded but does not parse, e.g.
+        # with a malformed signature, makes every rank raise rather than leave the others waiting.
+        all_reduce("KV-cache AutoQuantize search state", rank_state, refuse_unlike)
 
     def _batches(self, num_steps: int):
-        """Keep sharded-model forward schedules identical, including iterator exhaustion."""
-        iterator = iter(self.config["data_loader"])
-        sentinel = object()
-        world_size = size()
-        availability = (
-            torch.empty((), dtype=torch.int, device=self._collective_device)
-            if world_size > 1
-            else None
-        )
-        for _ in range(num_steps):
-            data = next(iterator, sentinel)
-            available = data is not sentinel
-            if availability is not None:
-                availability.fill_(available)
-                dist.all_reduce(availability)
-                if availability.item() not in (0, world_size):
-                    raise ValueError(
-                        "Distributed KV-cache AutoQuantize requires the same number of batches "
-                        "on every rank; use a distributed sampler with equal-length shards."
-                    )
-            if not available:
-                break
-            yield data
+        """Keep sharded-model forward schedules identical, including iterator exhaustion.
+
+        On several ranks, the ranks step together (``_lockstep_batches``): a loader failing on one
+        fails every rank.
+        """
+        data_loader = self.config["data_loader"]
+        if size() > 1:
+            yield from _lockstep_batches(data_loader, num_steps, "KV-cache AutoQuantize batch")
+        else:
+            yield from (batch for _, batch in zip(range(num_steps), data_loader))
 
     @property
     def _candidate_quantizer_map(
@@ -869,14 +973,21 @@ class AutoQuantizeKVSearcher(BaseSearcher):
         self._target_bits = target_bits
         layers = _eligible_layers(self.model, self.config["disabled_layers"])
         _validate_candidate_cost_geometry(self._candidates, layers)
-        signature = _search_signature(
-            self._candidates,
-            layers,
-            self.config["num_calib_steps"],
-            self.config["num_score_steps"],
-            _preceding_quantizer_signature(self.model),
-        )
-        self._validate_distributed_state(signature)
+        # A rank failing to fingerprint its own quantizers before the K/V ones raises in the
+        # cross-rank check below, with the others, rather than leave them waiting in it.
+        signature: dict[str, Any] = {}
+        error = None
+        try:
+            signature = _search_signature(
+                self._candidates,
+                layers,
+                self.config["num_calib_steps"],
+                self.config["num_score_steps"],
+                _preceding_quantizer_signature(self.model),
+            )
+        except Exception as e:
+            error = e
+        self._validate_distributed_state(signature, error)
         if self.search_signature is not None and not _checkpoint_state_is_compatible(
             self.state_dict(), signature
         ):
@@ -1017,7 +1128,7 @@ class AutoQuantizeKVSearcher(BaseSearcher):
         self.num_scored_tokens = scored_tokens
         self.save_search_checkpoint(verbose=self.config["verbose"])
 
-    def _solve(self) -> None:
+    def _solve(self) -> list[int]:
         candidate_names = [name for name, _ in self._candidates]
         candidate_kv_bits = [_candidate_kv_bits(config) for _, config in self._candidates]
         layers = cast("dict[str, dict[str, Any]]", self.layers)
@@ -1066,7 +1177,6 @@ class AutoQuantizeKVSearcher(BaseSearcher):
         )
         recipe = {}
         for hparam, selected in zip(self._hparams, selections):
-            hparam.active = selected
             selected_name = hparam.candidate_name(selected)
             self.layers[hparam.name]["selected"] = selected_name
             recipe[hparam.name] = selected_name
@@ -1086,14 +1196,19 @@ class AutoQuantizeKVSearcher(BaseSearcher):
             "is_satisfied": achieved_bits <= self._target_bits + 1e-12,
             "solver_status": status,
         }
+        return selections
 
     @torch.inference_mode()
     def run_search(self) -> None:
         """Score candidates when needed, solve the budget, and apply the selection."""
         if not self.layers:
             self._estimate_sensitivity_scores()
-        self._solve()
+        selections = self._solve()
+        # Saved before the K/V quantizers take the selection: a save failing leaves them off, so the
+        # same model can retry the search, whose entry refuses enabled K/V quantizers.
         self.save_search_checkpoint(verbose=self.config["verbose"])
+        for hparam, selected in zip(self._hparams, selections):
+            hparam.active = selected
 
 
 def _config_entry_dict(entry: Any) -> dict[str, Any]:

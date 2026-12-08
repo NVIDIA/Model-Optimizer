@@ -1,0 +1,7 @@
+# Native 12,032-question MMLU-Pro cohort, two repeats at temperature 0.6.
+config_paths:
+  - common.yaml
+  - benchmarks/mmlu_pro/config.yaml
+num_repeats: 2
+responses_create_params:
+  temperature: 0.6

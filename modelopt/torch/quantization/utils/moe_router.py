@@ -13,7 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Router weighting placement for Megatron expert calibration and training."""
+"""Router weighting placement for Megatron expert calibration and training.
+
+ModelOpt keeps this adapter for existing Megatron versions. Replace it with a native
+Megatron router-placement API when the supported versions provide one.
+"""
 
 from typing import Any
 
