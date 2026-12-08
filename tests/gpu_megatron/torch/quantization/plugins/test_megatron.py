@@ -70,6 +70,7 @@ from megatron.core.parallel_state import (
 )
 from megatron.core.tensor_parallel.layers import ColumnParallelLinear, RowParallelLinear
 from megatron.core.transformer import MegatronModule, TransformerConfig
+from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.moe.experts import SequentialMLP, TEGroupedMLP
 from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
@@ -4732,8 +4733,6 @@ def test_kv_quant_keeps_qkv_layout_consistent(distributed_setup_size_1):
     quantization replaces only K and V with new contiguous tensors, and TE attention
     misreads that mix of layouts: wrong outputs, no error.
     """
-    from megatron.core.transformer.enums import AttnMaskType
-
     initialize_for_megatron(seed=SEED)
     heads, groups, head_dim = 4, 1, 64
     model = get_mcore_gpt_model(
