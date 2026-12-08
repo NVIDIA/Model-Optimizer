@@ -4,8 +4,10 @@ reviews:
   profile: chill
   collapse_walkthrough: true
   poem: false
-  # Post comments only; do not block merges with a formal "Request changes" review
-  request_changes_workflow: false
+  # Request changes / withhold approval only for Major and Critical findings; lower ones stay advisory
+  auto_approvals:
+    enabled: true
+    min_blocking_severity: major
   path_instructions:
     - path: "modelopt/**/*.py"
       instructions: &security_instructions |
