@@ -15,6 +15,7 @@
 
 """Export package for Hugging Face and Megatron-based models."""
 
+from inspect import isroutine as _isroutine
 from types import ModuleType as _ModuleType
 
 # hf_checkpoint_utils lives under modelopt.torch.utils.plugins (general HF-checkpoint-file logic,
@@ -76,10 +77,14 @@ def __getattr__(name):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-# Recursive API documentation must not follow incidental third-party module aliases.
+# Recursive API documentation must not follow incidental third-party imports.
 __all__ = [
     name
     for name, value in globals().items()
     if not name.startswith("_")
     and (not isinstance(value, _ModuleType) or value.__name__.startswith(__name__ + "."))
+    and (
+        not (_isroutine(value) or isinstance(value, type))
+        or getattr(value, "__module__", "").startswith("modelopt.")
+    )
 ] + list(_LEGACY_MEGATRON_EXPORTS)
