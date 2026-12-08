@@ -124,7 +124,7 @@ def test_qad(tmp_path: Path, num_gpus, create_student, lora_rank, full_rank):
         # QAD below must load this checkpoint at the same TP, so size the PTQ run to tp_size.
         ["torchrun", f"--nproc_per_node={tp_size}", "quantize.py", "--skip_generate"]
         + (["--output_qdq_weight"] if full_rank else []),
-        hf_model_name_or_path=hf_model_path,
+        model_name_or_path=hf_model_path,
         recipe=None
         if is_vlm
         else "general/ptq/nvfp4_default-kv_fp8"
@@ -154,9 +154,9 @@ def test_qad(tmp_path: Path, num_gpus, create_student, lora_rank, full_rank):
         ["torchrun", f"--nproc_per_node={num_gpus}", "distill.py", "--use_mock_data"]
         + ([] if lora_rank else ["--fake_quant_weight_cache"])
         + (["--trainable_params", *trainable_patterns] if full_rank else []),
-        student_hf_path=hf_model_path,
+        student_model_name_or_path=hf_model_path,
         student_megatron_path=quantized_megatron_path,
-        teacher_hf_path=hf_model_path,
+        teacher_model_name_or_path=hf_model_path,
         output_dir=distill_output_dir,
         tp_size=tp_size,
         pp_size=1,
@@ -269,7 +269,7 @@ def test_qad(tmp_path: Path, num_gpus, create_student, lora_rank, full_rank):
             f"--nproc_per_node={num_gpus}",
             "export_quantized_megatron_to_hf.py",
         ],
-        hf_model_name_or_path=hf_model_path,
+        model_name_or_path=hf_model_path,
         megatron_path=distilled_megatron_path,
         export_unified_hf_path=hf_export_path,
         pp_size=num_gpus,
@@ -316,7 +316,7 @@ def test_qad(tmp_path: Path, num_gpus, create_student, lora_rank, full_rank):
                 "export_quantized_megatron_to_hf.py",
                 "--vllm_fakequant_export",
             ],
-            hf_model_name_or_path=hf_model_path,
+            model_name_or_path=hf_model_path,
             megatron_path=distilled_megatron_path,
             export_unified_hf_path=fakequant_path,
             tp_size=num_gpus,

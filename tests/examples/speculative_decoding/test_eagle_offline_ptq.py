@@ -120,7 +120,7 @@ def test_offline_ptq(offline_ptq_dirs):
         [
             "python",
             "hf_ptq.py",
-            "--pyt_ckpt_path",
+            "--model_name_or_path",
             str(offline_ptq_dirs["eagle_ckpt"] / "trained"),
             "--qformat",
             "fp8",

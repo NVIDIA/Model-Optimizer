@@ -18,7 +18,7 @@ pipeline:
       - LAUNCH_SCRIPT: torchrun --nproc_per_node 4
     inline: >-
       $LAUNCH_SCRIPT modules/Model-Optimizer/examples/megatron_bridge/quantize.py
-      --hf_model_name_or_path nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16
+      --model_name_or_path nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16
       --trust_remote_code
       --tp_size 4
       --quant_cfg MAMBA_MOE_FP8_CONSERVATIVE_CFG
@@ -29,7 +29,7 @@ pipeline:
       --export_megatron_path <<global_vars.output_dir>>/Nemotron-3-Nano-30B-A3B-FP8-megatron
       &&
       $LAUNCH_SCRIPT modules/Model-Optimizer/examples/megatron_bridge/export_quantized_megatron_to_hf.py
-      --hf_model_name_or_path nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16
+      --model_name_or_path nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16
       --megatron_path <<global_vars.output_dir>>/Nemotron-3-Nano-30B-A3B-FP8-megatron
       --trust_remote_code
       --pp_size 4

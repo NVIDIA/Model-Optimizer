@@ -171,8 +171,8 @@ def test_distill_uneven_pipeline_per_stage_recompute(tmp_path, num_gpus):
     distill_output_dir = tmp_path / "distill_output"
     distill_cmd_parts = extend_cmd_parts(
         ["torchrun", f"--nproc_per_node={num_gpus}", "distill.py", "--use_mock_data"],
-        student_hf_path=teacher_hf_path,
-        teacher_hf_path=teacher_hf_path,
+        student_model_name_or_path=teacher_hf_path,
+        teacher_model_name_or_path=teacher_hf_path,
         output_dir=distill_output_dir,
         pp_size=2,
         num_layers_in_first_pipeline_stage=2,
@@ -210,8 +210,8 @@ def test_distill_llm_sft(tmp_path, num_gpus):
     distill_output_dir = tmp_path / "distill_output"
     distill_cmd_parts = extend_cmd_parts(
         ["torchrun", f"--nproc_per_node={num_gpus}", "distill.py", "--sft"],
-        student_hf_path=teacher_hf_path,
-        teacher_hf_path=teacher_hf_path,
+        student_model_name_or_path=teacher_hf_path,
+        teacher_model_name_or_path=teacher_hf_path,
         sft_dataset_root=dataset_root,
         output_dir=distill_output_dir,
         tp_size=num_gpus,
@@ -268,8 +268,8 @@ def test_distill_llm_sft_hf_chat(tmp_path, num_gpus, packed):
     distill_cmd_parts = extend_cmd_parts(
         ["torchrun", f"--nproc_per_node={num_gpus}", "distill.py", "--sft"]
         + (["--sft_in_batch_packing"] if packed else []),
-        student_hf_path=teacher_hf_path,
-        teacher_hf_path=teacher_hf_path,
+        student_model_name_or_path=teacher_hf_path,
+        teacher_model_name_or_path=teacher_hf_path,
         sft_hf_dataset=data_files["train"],
         sft_hf_validation=data_files["validation"],
         output_dir=distill_output_dir,
@@ -324,8 +324,8 @@ def test_distill_validate_only(tmp_path, num_gpus):
             "--use_mock_data",
             "--validate_only",
         ],
-        student_hf_path=teacher_hf_path,
-        teacher_hf_path=teacher_hf_path,
+        student_model_name_or_path=teacher_hf_path,
+        teacher_model_name_or_path=teacher_hf_path,
         output_dir=output_dir,
         tp_size=num_gpus,
         pp_size=1,
@@ -385,8 +385,8 @@ def test_distill_vlm(tmp_path, num_gpus, fake_hub_checkpoint, pp_size):
     distilled_hf_path = tmp_path / "distilled_hf"
     distill_cmd_parts = extend_cmd_parts(
         ["torchrun", f"--nproc_per_node={num_gpus}", "distill.py", "--use_mock_data"],
-        student_hf_path=vlm_hf_path,
-        teacher_hf_path=vlm_hf_path,
+        student_model_name_or_path=vlm_hf_path,
+        teacher_model_name_or_path=vlm_hf_path,
         output_dir=distill_output_dir,
         tp_size=tp_size,
         pp_size=pp_size,
@@ -411,7 +411,7 @@ def test_distill_vlm(tmp_path, num_gpus, fake_hub_checkpoint, pp_size):
     )
     export_cmd_parts = extend_cmd_parts(
         ["torchrun", f"--nproc_per_node={num_gpus}", "export_distilled_megatron_to_hf.py"],
-        student_hf_path=student_export_arg,
+        student_model_name_or_path=student_export_arg,
         megatron_path=megatron_ckpt,
         hf_export_path=distilled_hf_path,
         tp_size=tp_size,
@@ -453,8 +453,8 @@ def test_distill_puzzletron_anymodel(tmp_path: Path, num_gpus):
     hf_export_path = tmp_path / "distilled_anymodel_hf"
     cmd_parts = extend_cmd_parts(
         ["torchrun", f"--nproc_per_node={num_gpus}", "distill.py", "--use_mock_data"],
-        student_hf_path=student_anymodel_dir,
-        teacher_hf_path=teacher_hf_dir,
+        student_model_name_or_path=student_anymodel_dir,
+        teacher_model_name_or_path=teacher_hf_dir,
         output_dir=output_dir,
         tp_size=num_gpus,
         pp_size=1,

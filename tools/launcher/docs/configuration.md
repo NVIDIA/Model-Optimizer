@@ -86,7 +86,7 @@ pipeline:
     inline: >-
       $LAUNCH_SCRIPT
       modules/Model-Optimizer/examples/megatron_bridge/prune_minitron.py
-      --hf_model_name_or_path Qwen/Qwen3-8B
+      --model_name_or_path Qwen/Qwen3-8B
       --pp_size 2
       --prune_target_params 6e9
       --output_hf_path <<global_vars.output_dir>>/Qwen3-8B-Pruned-6B

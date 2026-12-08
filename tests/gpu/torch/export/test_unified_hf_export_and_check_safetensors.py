@@ -101,7 +101,7 @@ def test_unified_hf_export_and_check_safetensors(
     # Command to generate .safetensors
     cmd_parts = extend_cmd_parts(
         ["python", "hf_ptq.py"],
-        pyt_ckpt_path=tiny_model_dir,
+        model_name_or_path=tiny_model_dir,
         qformat=qformat,
         export_path=output_dir,
         dataset=calib_jsonl,

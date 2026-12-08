@@ -109,7 +109,7 @@ def test_distributed_default_batch_size_is_limited_to_autoquant(
     """Under FSDP2 or on several ranks, AutoQuantize probes no batch size: a rank running out of
     memory while probing would leave the others in the probe's collectives."""
     monkeypatch.setenv("RANK", "0")
-    cli = ["--pyt_ckpt_path", "/local/model", "--batch_size", str(batch_size)]
+    cli = ["--model_name_or_path", "/local/model", "--batch_size", str(batch_size)]
     if launch == "use_fsdp2":
         cli.append("--use_fsdp2")
     if recipe is not None:
@@ -343,7 +343,7 @@ def test_hf_ptq_refuses_finalize_and_shards_before_searching(monkeypatch, refusa
 
 def test_auto_quantize_format_shard_flags(monkeypatch):
     cli = [
-        "--pyt_ckpt_path",
+        "--model_name_or_path",
         "/models/Qwen3-0.6B",
         "--recipe",
         "general/auto_quantize/nvfp4_fp8_at_5p4bits",
@@ -579,7 +579,7 @@ def test_fsdp2_kv_autoquant_reaches_distributed_model_load(monkeypatch, tmp_path
     monkeypatch.setenv("RANK", "0")
     hf_ptq, args = _parse_hf_ptq_args(
         monkeypatch,
-        "--pyt_ckpt_path",
+        "--model_name_or_path",
         str(tmp_path),
         "--use_fsdp2",
         "--recipe",
@@ -614,7 +614,7 @@ def test_fsdp2_load_builds_with_the_requested_experts_implementation(monkeypatch
     monkeypatch.setenv("RANK", "0")
     hf_ptq, args = _parse_hf_ptq_args(
         monkeypatch,
-        "--pyt_ckpt_path",
+        "--model_name_or_path",
         str(tmp_path),
         "--use_fsdp2",
         "--experts_implementation",
@@ -643,7 +643,9 @@ def test_fsdp2_rejects_mtp_before_distributed_loading(monkeypatch, tmp_path, has
         num_nextn_predict_layers=int(declared),
     ).save_pretrained(tmp_path)
     monkeypatch.setenv("RANK", "0")
-    hf_ptq, args = _parse_hf_ptq_args(monkeypatch, "--pyt_ckpt_path", str(tmp_path), "--use_fsdp2")
+    hf_ptq, args = _parse_hf_ptq_args(
+        monkeypatch, "--model_name_or_path", str(tmp_path), "--use_fsdp2"
+    )
     args.dist_state = SimpleNamespace(device="cpu", rank=0, world_size=1)
     args.hub_model_id, args.local_checkpoint_path = None, str(tmp_path)  # as main() sets them
     keys = ["mtp.layers.0.eh_proj.weight", "mtp.layers.1.final_layernorm.weight"] if has_mtp else []
@@ -668,7 +670,7 @@ def test_mlflow_flag_defaults_the_experiment_name(monkeypatch):
     monkeypatch.setattr(getpass, "getuser", lambda: "tester")
     hf_ptq, args = _parse_hf_ptq_args(
         monkeypatch,
-        "--pyt_ckpt_path",
+        "--model_name_or_path",
         "/models/Qwen3-0.6B",
         "--recipe",
         "general/ptq/nvfp4_default-kv_fp8_cast",
@@ -685,7 +687,7 @@ def test_mlflow_experiment_falls_back_to_qformat_without_a_recipe(monkeypatch):
     monkeypatch.setattr(getpass, "getuser", lambda: "tester")
     _, args = _parse_hf_ptq_args(
         monkeypatch,
-        "--pyt_ckpt_path",
+        "--model_name_or_path",
         "nvidia/Llama-3.3-70B-Instruct",
         "--qformat",
         "nvfp4",
@@ -697,7 +699,7 @@ def test_mlflow_experiment_falls_back_to_qformat_without_a_recipe(monkeypatch):
 
 
 def test_mlflow_is_off_by_default(monkeypatch):
-    _, args = _parse_hf_ptq_args(monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B")
+    _, args = _parse_hf_ptq_args(monkeypatch, "--model_name_or_path", "/models/Qwen3-0.6B")
 
     assert args.mlflow is None
     assert args.mlflow_experiment is None
@@ -720,7 +722,7 @@ def test_layerwise_calibration_batch_reaches_the_dataloader(
     """A layerwise recipe sizes the default calibration batch by tokens and layer memory."""
     hf_ptq, args = _parse_hf_ptq_args(
         monkeypatch,
-        "--pyt_ckpt_path",
+        "--model_name_or_path",
         "/models/Qwen3-0.6B",
         "--recipe",
         "general/ptq/iq2_xxs",
@@ -757,7 +759,7 @@ def test_a_finalizing_run_sizes_its_batch_for_the_finalize_algorithm(monkeypatch
         safe_save({"method": "gradient", "candidate_stats": {"layer": {}}}, str(checkpoint))
     hf_ptq, args = _parse_hf_ptq_args(
         monkeypatch,
-        *("--pyt_ckpt_path", "/models/Qwen3-0.6B"),
+        *("--model_name_or_path", "/models/Qwen3-0.6B"),
         *("--recipe", "general/auto_quantize/nvfp4_fp8_at_5p4bits"),
         *("--auto_quantize_checkpoint", str(checkpoint)),
     )
@@ -792,7 +794,9 @@ def test_a_finalizing_run_sizes_its_batch_for_the_finalize_algorithm(monkeypatch
 
 def test_calib_seq_must_be_positive(monkeypatch):
     with pytest.raises(SystemExit):
-        _parse_hf_ptq_args(monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B", "--calib_seq", "0")
+        _parse_hf_ptq_args(
+            monkeypatch, "--model_name_or_path", "/models/Qwen3-0.6B", "--calib_seq", "0"
+        )
 
 
 @pytest.mark.parametrize(
@@ -807,7 +811,7 @@ def test_calib_seq_must_be_positive(monkeypatch):
 )
 def test_kld_eval_rejects_unusable_flags(monkeypatch, flags):
     with pytest.raises(SystemExit):
-        _parse_hf_ptq_args(monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B", *flags)
+        _parse_hf_ptq_args(monkeypatch, "--model_name_or_path", "/models/Qwen3-0.6B", *flags)
 
 
 @pytest.mark.parametrize("world_size", ["1", "2"])
@@ -815,7 +819,7 @@ def test_kld_eval_refuses_only_a_multi_process_launch(monkeypatch, world_size):
     # Slurm sets RANK and WORLD_SIZE even for a single process.
     monkeypatch.setenv("RANK", "0")
     monkeypatch.setenv("WORLD_SIZE", world_size)
-    args = ("--pyt_ckpt_path", "/models/Qwen3-0.6B", "--kld_eval")
+    args = ("--model_name_or_path", "/models/Qwen3-0.6B", "--kld_eval")
     if world_size == "1":
         _parse_hf_ptq_args(monkeypatch, *args)
     else:
@@ -831,7 +835,7 @@ def _stubbed_kld_quantize_main(monkeypatch, capsys, qformat="int8"):
     """
     hf_ptq, args = _parse_hf_ptq_args(
         monkeypatch,
-        *("--pyt_ckpt_path", "/models/Qwen3-0.6B", "--qformat", qformat, "--batch_size", "1"),
+        *("--model_name_or_path", "/models/Qwen3-0.6B", "--qformat", qformat, "--batch_size", "1"),
         *("--kld_eval", "--kld_max_new_tokens", "4", "--kld_top_k", "8", "--kld_score_tokens", "0"),
     )
     monkeypatch.setattr(hf_ptq, "make_calib_dataloader", lambda *a, **k: (None, None))
@@ -909,7 +913,7 @@ def test_kld_eval_still_exports_when_scoring_fails(monkeypatch, capsys):
 def test_mlflow_rejects_a_bad_tracking_uri(monkeypatch):
     with pytest.raises(SystemExit):
         _parse_hf_ptq_args(
-            monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B", "--mlflow", "not-a-url"
+            monkeypatch, "--model_name_or_path", "/models/Qwen3-0.6B", "--mlflow", "not-a-url"
         )
 
 
@@ -917,14 +921,14 @@ def test_mlflow_requires_a_value(monkeypatch):
     """The bare form meant "use $MLFLOW_TRACKING_URI", which is now what happens with no flag
     at all, so it is gone and argparse asks for the value."""
     with pytest.raises(SystemExit):
-        _parse_hf_ptq_args(monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B", "--mlflow")
+        _parse_hf_ptq_args(monkeypatch, "--model_name_or_path", "/models/Qwen3-0.6B", "--mlflow")
 
 
 def test_the_environment_alone_enables_tracking(monkeypatch):
     """MLFLOW_TRACKING_URI is MLflow's own variable, so exporting it opts in on its own."""
     monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://mlflow.example.com/")
     monkeypatch.setattr(getpass, "getuser", lambda: "tester")
-    _, args = _parse_hf_ptq_args(monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B")
+    _, args = _parse_hf_ptq_args(monkeypatch, "--model_name_or_path", "/models/Qwen3-0.6B")
 
     assert args.mlflow == "https://mlflow.example.com"
     assert args.mlflow_required is False
@@ -934,7 +938,7 @@ def test_the_environment_alone_enables_tracking(monkeypatch):
 def test_an_explicit_flag_beats_the_environment(monkeypatch):
     monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://from-env.example.com/")
     _, args = _parse_hf_ptq_args(
-        monkeypatch, "--pyt_ckpt_path", "/m/x", "--mlflow", "https://from-flag.example.com"
+        monkeypatch, "--model_name_or_path", "/m/x", "--mlflow", "https://from-flag.example.com"
     )
 
     assert args.mlflow == "https://from-flag.example.com"
@@ -947,20 +951,24 @@ def test_an_unusable_environment_uri_warns_instead_of_failing(monkeypatch):
     monkeypatch.setenv("MLFLOW_TRACKING_URI", "file:///local/mlruns")
 
     with pytest.warns(UserWarning, match=r"Ignoring \$MLFLOW_TRACKING_URI"):
-        _, args = _parse_hf_ptq_args(monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B")
+        _, args = _parse_hf_ptq_args(monkeypatch, "--model_name_or_path", "/models/Qwen3-0.6B")
 
     assert args.mlflow is None
 
     with pytest.raises(SystemExit):  # the same value passed explicitly still fails
         _parse_hf_ptq_args(
-            monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B", "--mlflow", "file:///local/mlruns"
+            monkeypatch,
+            "--model_name_or_path",
+            "/models/Qwen3-0.6B",
+            "--mlflow",
+            "file:///local/mlruns",
         )
 
 
 def test_mlflow_provenance_is_not_logged_as_a_param(monkeypatch, example_utils):
     """mlflow_required describes the tracking setup, not the quantization."""
     monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://mlflow.example.com/")
-    hf_ptq, args = _parse_hf_ptq_args(monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B")
+    hf_ptq, args = _parse_hf_ptq_args(monkeypatch, "--model_name_or_path", "/models/Qwen3-0.6B")
     args.dist_state = SimpleNamespace(is_main=True, world_size=1)
 
     params = describe_run(args, example_utils.HF_PTQ, args.dist_state.world_size)["params"]
@@ -971,7 +979,7 @@ def test_mlflow_provenance_is_not_logged_as_a_param(monkeypatch, example_utils):
 def test_mlflow_run_inputs_carry_the_resolved_recipe(monkeypatch, example_utils):
     hf_ptq, args = _parse_hf_ptq_args(
         monkeypatch,
-        "--pyt_ckpt_path",
+        "--model_name_or_path",
         "/models/Qwen3-0.6B",
         "--recipe",
         "general/ptq/nvfp4_default-kv_fp8_cast",
@@ -990,7 +998,7 @@ def test_mlflow_run_inputs_carry_the_resolved_recipe(monkeypatch, example_utils)
 
 
 def test_mlflow_run_inputs_omit_the_recipe_when_unused(monkeypatch, example_utils):
-    hf_ptq, args = _parse_hf_ptq_args(monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B")
+    hf_ptq, args = _parse_hf_ptq_args(monkeypatch, "--model_name_or_path", "/models/Qwen3-0.6B")
     args.dist_state = SimpleNamespace(is_main=True, world_size=1)
 
     described = describe_run(args, example_utils.HF_PTQ, args.dist_state.world_size)
@@ -1002,7 +1010,7 @@ def test_mlflow_run_inputs_omit_the_recipe_when_unused(monkeypatch, example_util
 
 def test_mlflow_run_outputs_name_the_summaries(monkeypatch, example_utils):
     hf_ptq, args = _parse_hf_ptq_args(
-        monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B", "--export_path", "/tmp/out"
+        monkeypatch, "--model_name_or_path", "/models/Qwen3-0.6B", "--export_path", "/tmp/out"
     )
 
     files = example_utils.HF_PTQ.outputs(args)
@@ -1016,7 +1024,7 @@ def test_untracked_runs_do_not_gather_mlflow_inputs(monkeypatch, example_utils):
     and the extra load prints a second '[load_recipe] loading:' line on every default run."""
     hf_ptq, args = _parse_hf_ptq_args(
         monkeypatch,
-        "--pyt_ckpt_path",
+        "--model_name_or_path",
         "/models/Qwen3-0.6B",
         "--recipe",
         "general/ptq/nvfp4_default-kv_fp8_cast",
@@ -1036,7 +1044,7 @@ def test_non_main_ranks_do_not_open_a_run(monkeypatch, example_utils):
     """Under torchrun only rank 0 uploads, so the other ranks must not touch the server."""
     hf_ptq, args = _parse_hf_ptq_args(
         monkeypatch,
-        "--pyt_ckpt_path",
+        "--model_name_or_path",
         "/models/Qwen3-0.6B",
         "--mlflow",
         "https://mlflow.example.com",
@@ -1054,7 +1062,7 @@ def test_non_main_ranks_do_not_open_a_run(monkeypatch, example_utils):
 
 def test_mlflow_params_track_every_cli_argument(monkeypatch, example_utils):
     """Params are derived from the parsed args, so a new flag needs no bookkeeping here."""
-    hf_ptq, args = _parse_hf_ptq_args(monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B")
+    hf_ptq, args = _parse_hf_ptq_args(monkeypatch, "--model_name_or_path", "/models/Qwen3-0.6B")
     args.dist_state = SimpleNamespace(is_main=True, world_size=4)
 
     params = describe_run(args, example_utils.HF_PTQ, args.dist_state.world_size)["params"]
@@ -1078,7 +1086,7 @@ def test_mlflow_tags_identify_the_produced_checkpoint(monkeypatch, example_utils
     exported checkpoint, so tagging the input would never join the two."""
     export = tmp_path / "exports" / "Qwen3-0.6B-nvfp4"
     hf_ptq, args = _parse_hf_ptq_args(
-        monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B", "--export_path", str(export)
+        monkeypatch, "--model_name_or_path", "/models/Qwen3-0.6B", "--export_path", str(export)
     )
 
     assert run_tags(args, example_utils.HF_PTQ) == {
@@ -1091,7 +1099,7 @@ def test_mlflow_tags_identify_the_produced_checkpoint(monkeypatch, example_utils
 def test_mlflow_checkpoint_tag_is_absolute(monkeypatch, example_utils):
     """--export_path defaults to a relative path, which is useless as a join key."""
     hf_ptq, args = _parse_hf_ptq_args(
-        monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B", "--export_path", "exported_model"
+        monkeypatch, "--model_name_or_path", "/models/Qwen3-0.6B", "--export_path", "exported_model"
     )
 
     assert Path(run_tags(args, example_utils.HF_PTQ)["checkpoint_path"]).is_absolute()
@@ -1102,7 +1110,7 @@ def _tracked_run(monkeypatch, export_path, *extra):
     monkeypatch.setattr(getpass, "getuser", lambda: "tester")
     _, args = _parse_hf_ptq_args(
         monkeypatch,
-        "--pyt_ckpt_path",
+        "--model_name_or_path",
         "/models/Qwen3-0.6B",
         "--export_path",
         str(export_path),
@@ -1187,7 +1195,7 @@ def test_a_completed_export_clears_the_pointer_when_optional_tracking_fails(
 
     fake_mlflow.set_experiment = explode
     _, args = _parse_hf_ptq_args(
-        monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B", "--export_path", str(tmp_path)
+        monkeypatch, "--model_name_or_path", "/models/Qwen3-0.6B", "--export_path", str(tmp_path)
     )
     args.dist_state = SimpleNamespace(is_main=True, world_size=1)
     previous = tmp_path / ".experiment.json"
@@ -1207,7 +1215,7 @@ def test_untracked_export_drops_a_pointer_it_would_otherwise_inherit(
     """An untracked export into a reused path, or one quantized from a tracked source
     checkpoint, must not keep a pointer naming a run that did not write these weights."""
     _, args = _parse_hf_ptq_args(
-        monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B", "--export_path", str(tmp_path)
+        monkeypatch, "--model_name_or_path", "/models/Qwen3-0.6B", "--export_path", str(tmp_path)
     )
     args.dist_state = SimpleNamespace(is_main=True, world_size=1)
     inherited = tmp_path / ".experiment.json"
@@ -1222,7 +1230,7 @@ def test_untracked_export_drops_a_pointer_it_would_otherwise_inherit(
 def test_untracked_failure_leaves_an_existing_pointer_alone(monkeypatch, example_utils, tmp_path):
     """Nothing was rewritten, so the checkpoint already there keeps its provenance."""
     _, args = _parse_hf_ptq_args(
-        monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B", "--export_path", str(tmp_path)
+        monkeypatch, "--model_name_or_path", "/models/Qwen3-0.6B", "--export_path", str(tmp_path)
     )
     args.dist_state = SimpleNamespace(is_main=True, world_size=1)
     previous = tmp_path / ".experiment.json"
@@ -1238,7 +1246,7 @@ def test_only_the_main_rank_clears_an_inherited_pointer(monkeypatch, example_uti
     """Every rank runs the untracked path, so the unlink has to be rank-guarded like the
     other shared file writes."""
     _, args = _parse_hf_ptq_args(
-        monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B", "--export_path", str(tmp_path)
+        monkeypatch, "--model_name_or_path", "/models/Qwen3-0.6B", "--export_path", str(tmp_path)
     )
     args.dist_state = SimpleNamespace(is_main=False, world_size=8)
     inherited = tmp_path / ".experiment.json"
@@ -1252,7 +1260,7 @@ def test_only_the_main_rank_clears_an_inherited_pointer(monkeypatch, example_uti
 
 def test_untracked_runs_write_no_experiment_json(monkeypatch, example_utils, tmp_path):
     _, args = _parse_hf_ptq_args(
-        monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B", "--export_path", str(tmp_path)
+        monkeypatch, "--model_name_or_path", "/models/Qwen3-0.6B", "--export_path", str(tmp_path)
     )
     args.dist_state = SimpleNamespace(is_main=True, world_size=1)
 
@@ -1260,6 +1268,16 @@ def test_untracked_runs_write_no_experiment_json(monkeypatch, example_utils, tmp
         pass
 
     assert not (tmp_path / ".experiment.json").exists()
+
+
+# --- the old model flag -------------------------------------------------------------------------
+
+
+def test_pyt_ckpt_path_still_works_and_warns(monkeypatch):
+    """Command lines that pass --pyt_ckpt_path still run, with a deprecation warning."""
+    with pytest.warns(FutureWarning, match="--pyt_ckpt_path is deprecated"):
+        _, args = _parse_hf_ptq_args(monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B")
+    assert args.model_name_or_path == "/models/Qwen3-0.6B"
 
 
 # --- flags that --recipe supersedes -------------------------------------------------------------
@@ -1273,7 +1291,7 @@ def test_recipe_superseded_flag_warns_when_passed(monkeypatch, flag, value):
     """Passing one of these must say so; they are slated for removal in favour of --recipe."""
     with pytest.warns(FutureWarning, match=f"{flag} is deprecated"):
         _, args = _parse_hf_ptq_args(
-            monkeypatch, "--pyt_ckpt_path", "/models/Qwen3-0.6B", flag, value
+            monkeypatch, "--model_name_or_path", "/models/Qwen3-0.6B", flag, value
         )
     assert getattr(args, flag.lstrip("-")) == value
 
@@ -1297,7 +1315,7 @@ def test_recipe_superseded_action_is_wired_to_both_flags(monkeypatch):
     keyword arguments or reflowing the call does not fail the test while the wiring is intact.
     """
     hf_ptq = _import_hf_ptq(monkeypatch)
-    monkeypatch.setattr(sys, "argv", ["hf_ptq.py", "--pyt_ckpt_path", "/models/Qwen3-0.6B"])
+    monkeypatch.setattr(sys, "argv", ["hf_ptq.py", "--model_name_or_path", "/models/Qwen3-0.6B"])
 
     built = {}
     real_parse_args = argparse.ArgumentParser.parse_args
@@ -1390,7 +1408,7 @@ def test_post_quantize_stops_the_run_when_a_sharded_models_preview_fails(monkeyp
 @pytest.mark.usefixtures("clean_env")
 def test_main_makes_a_hub_checkpoint_local_before_loading(monkeypatch, tmp_path):
     """--model_name_or_path keeps the Hub ID; the model loads from the local copy resolved first."""
-    hf_ptq, args = _parse_hf_ptq_args(monkeypatch, "--pyt_ckpt_path", "org/model")
+    hf_ptq, args = _parse_hf_ptq_args(monkeypatch, "--model_name_or_path", "org/model")
     calls = []
 
     def ensure_local_checkpoint(model_name_or_path):
@@ -1431,7 +1449,7 @@ def test_one_rank_per_node_runs_the_gpu_memory_monitor(
 ):
     """The monitor reads every GPU on the node: one per rank would poll them all once per rank and
     print the same report once per rank, and one on rank 0 alone would report node 0 alone."""
-    hf_ptq, args = _parse_hf_ptq_args(monkeypatch, "--pyt_ckpt_path", str(tmp_path))
+    hf_ptq, args = _parse_hf_ptq_args(monkeypatch, "--model_name_or_path", str(tmp_path))
     args.dist_state = SimpleNamespace(is_main=rank == 0, rank=rank, world_size=8)
     monkeypatch.setattr(hf_ptq, "local_rank", lambda: node_rank)
     launched = []
@@ -1457,7 +1475,7 @@ def test_tensorrt_llm_export_copies_non_model_files_from_the_local_copy(monkeypa
     """The deprecated TensorRT-LLM exporter does not copy them itself; hf_ptq does, from disk."""
     hf_ptq, args = _parse_hf_ptq_args(
         monkeypatch,
-        "--pyt_ckpt_path",
+        "--model_name_or_path",
         "org/model",
         "--export_path",
         str(tmp_path / "export"),

@@ -186,7 +186,7 @@ def test_prune_minitron_vlm(tmp_path, num_gpus, create_teacher):
     pruned_model_path = tmp_path / "pruned"
     prune_command_parts = extend_cmd_parts(
         ["torchrun", f"--nproc_per_node={num_gpus}", "prune_minitron.py"],
-        hf_model_name_or_path=teacher_hf_path,
+        model_name_or_path=teacher_hf_path,
         output_hf_path=pruned_model_path,
         pp_size=num_gpus,
         calib_dataset_name="scienceqa",  # image-text calibration runs the full VLM forward

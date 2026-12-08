@@ -246,7 +246,7 @@ def test_quantize_and_export(
             "export_quantized_megatron_to_hf.py",
             "--vllm_fakequant_export",
         ],
-        hf_model_name_or_path=model_arg,
+        model_name_or_path=model_arg,
         megatron_path=megatron_path,
         export_unified_hf_path=fakequant_path,
         **{fakequant_export_parallelism: num_gpus},
@@ -278,7 +278,7 @@ def test_bridge_export_matches_modelopt_exporter(tmp_path: Path, num_gpus):
         "quantize.py",
         num_gpus,
         {
-            "hf_model_name_or_path": hf_model_path,
+            "model_name_or_path": hf_model_path,
             # No KV-cache quantizers, which the pinned Megatron-Bridge rejects.
             "quant_cfg": "nvfp4",
             "tp_size": num_gpus,
@@ -302,7 +302,7 @@ def test_bridge_export_matches_modelopt_exporter(tmp_path: Path, num_gpus):
             "export_quantized_megatron_to_hf.py",
             num_gpus,
             {
-                "hf_model_name_or_path": hf_model_path,
+                "model_name_or_path": hf_model_path,
                 "megatron_path": megatron_path,
                 "export_unified_hf_path": exports[name],
                 **options,
