@@ -2543,11 +2543,6 @@ def layerwise_calibrate(
             "forward_loop must not be None for layerwise calibration. "
             "Please provide a valid forward_loop callable."
         )
-    # What a layer's calibration would refuse (e.g. packed weights GPTQ or imatrix would update)
-    # is refused for the whole model before any layer is captured or written.
-    check = getattr(calib_func, "check_before_layerwise", None)
-    if check is not None:
-        check(model)
 
     transformer_layers = LayerActivationCollector.get_decoder_layers(model)
     if transformer_layers is None or len(transformer_layers) == 0:
@@ -2970,8 +2965,8 @@ def gptq(
     print_rank_0(f"GPTQ time: {time.time() - total_start:.2f}s")
 
 
-# Layerwise calibration runs it on the whole model before it captures or writes any layer.
-gptq.check_before_layerwise = _refuse_packed_gptq_weights
+# calibrate() runs it on the whole model before any requested stage, layerwise or not, runs.
+gptq.check_before_calibration = _refuse_packed_gptq_weights
 
 
 # Calibration rows squared at a time, bounding imatrix's float32 temporaries to this slice of an
@@ -3130,8 +3125,8 @@ def _refuse_packed_imatrix_weights(model: nn.Module) -> None:
         _refuse_packed_weights(name, module, "imatrix", lambda q: id(q) in encoders)
 
 
-# Layerwise calibration runs it on the whole model before it captures or writes any layer.
-imatrix_calibrate.check_before_layerwise = _refuse_packed_imatrix_weights
+# calibrate() runs it on the whole model before any requested stage, layerwise or not, runs.
+imatrix_calibrate.check_before_calibration = _refuse_packed_imatrix_weights
 
 
 def _encode_weights(model, names, target_modules, targets, encode) -> int:

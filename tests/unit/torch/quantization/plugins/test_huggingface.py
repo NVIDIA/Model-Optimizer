@@ -343,8 +343,10 @@ def test_fp8_linear_calibrates_and_unpacks_its_scaled_weight_in_the_model_dtype(
     [
         ({"num_bits": 4, "block_sizes": {-1: 128}}, {"method": "gptq", "block_size": 128}),
         ({"num_bits": "iq2_s", "block_sizes": {-1: 256}, "backend": "ggml"}, "imatrix"),
+        # Refused before the first stage writes its statistics.
+        ({"num_bits": 4, "block_sizes": {-1: 128}}, ["max", {"method": "gptq", "block_size": 128}]),
     ],
-    ids=["gptq", "imatrix"],
+    ids=["gptq", "imatrix", "max_then_gptq"],
 )
 def test_native_fp8_linear_rejects_packed_weight_updates(cfg, algorithm):
     # GPTQ and imatrix write the weight in place, but calibration only sees a dequantized copy of

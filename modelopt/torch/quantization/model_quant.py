@@ -72,7 +72,12 @@ from .kv_cache_auto_quant import (
 )
 from .kv_cache_auto_quant import _validate_search_inputs as _validate_kv_cache_search_inputs
 from .lora import has_quant_lora
-from .mode import QuantizeModeRegistry, _rank_local_calibrations, get_modelike_from_algo_cfg
+from .mode import (
+    CalibrateModeRegistry,
+    QuantizeModeRegistry,
+    _rank_local_calibrations,
+    get_modelike_from_algo_cfg,
+)
 from .nn import AnyQuantizer, QuantModule, SequentialQuantizer, TensorQuantizer
 from .qtensor import QTensorWrapper
 from .utils import is_quantized, weight_attr_names
@@ -308,6 +313,20 @@ def _refuse_unsupported_distributed_calibration(
         )
 
 
+def _refuse_packed_weights_in_calibration(model: nn.Module, algorithm: QuantizeAlgoCfgType) -> None:
+    """Run every requested stage's refusal of packed weights (GPTQ, imatrix) before any stage runs.
+
+    A later stage's refusal then finds the model as the caller left it: no earlier stage applied,
+    no layer captured, and no calibration-only state such as FSDP2's reshard patch installed.
+    """
+    for mode, _ in get_modelike_from_algo_cfg(algorithm):
+        # The class attribute, unbound, as wrapped_calib_func reads it.
+        calib_func = getattr(type(CalibrateModeRegistry[mode]), "_calib_func", None)
+        check = getattr(calib_func, "check_before_calibration", None)
+        if check is not None:
+            check(model)
+
+
 def _refuse_awq_on_a_sharded_fsdp2_model(
     model: nn.Module, algorithm: QuantizeAlgoCfgType, candidate: str | None = None
 ) -> None:
@@ -387,6 +406,7 @@ def calibrate(
     _refuse_awq_on_a_sharded_fsdp2_model(model, algorithm)
     _refuse_unsupported_distributed_calibration(model, algorithm)
     _refuse_a_malformed_variable()
+    _refuse_packed_weights_in_calibration(model, algorithm)
     if forward_loop is not None:
         # get the number of arguments of forward_loop
         num_args = len(inspect.signature(forward_loop).parameters)
