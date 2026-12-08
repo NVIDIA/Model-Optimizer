@@ -75,7 +75,12 @@ from .kv_cache_auto_quant import (
 )
 from .kv_cache_auto_quant import _validate_search_inputs as _validate_kv_cache_search_inputs
 from .lora import has_quant_lora
-from .mode import QuantizeModeRegistry, _rank_local_calibrations, get_modelike_from_algo_cfg
+from .mode import (
+    CalibrateModeRegistry,
+    QuantizeModeRegistry,
+    _rank_local_calibrations,
+    get_modelike_from_algo_cfg,
+)
 from .nn import AnyQuantizer, QuantModule, SequentialQuantizer, TensorQuantizer
 from .qtensor import QTensorWrapper
 from .utils import is_quantized, weight_attr_names
@@ -311,6 +316,20 @@ def _refuse_unsupported_distributed_calibration(
         )
 
 
+def _refuse_packed_weights_in_calibration(model: nn.Module, algorithm: QuantizeAlgoCfgType) -> None:
+    """Run every requested stage's refusal of packed weights (GPTQ, imatrix) before any stage runs.
+
+    A later stage's refusal then finds the model as the caller left it: no earlier stage applied,
+    no layer captured, and no calibration-only state such as FSDP2's reshard patch installed.
+    """
+    for mode, _ in get_modelike_from_algo_cfg(algorithm):
+        # The class attribute, unbound, as wrapped_calib_func reads it.
+        calib_func = getattr(type(CalibrateModeRegistry[mode]), "_calib_func", None)
+        check = getattr(calib_func, "check_before_calibration", None)
+        if check is not None:
+            check(model)
+
+
 def _refuse_awq_on_a_sharded_fsdp2_model(
     model: nn.Module, algorithm: QuantizeAlgoCfgType, candidate: str | None = None
 ) -> None:
@@ -390,6 +409,7 @@ def calibrate(
     _refuse_awq_on_a_sharded_fsdp2_model(model, algorithm)
     _refuse_unsupported_distributed_calibration(model, algorithm)
     _refuse_a_malformed_variable()
+    _refuse_packed_weights_in_calibration(model, algorithm)
     if forward_loop is not None:
         # get the number of arguments of forward_loop
         num_args = len(inspect.signature(forward_loop).parameters)
@@ -433,23 +453,24 @@ def calibrate(
         if module is model or not _holds_only_quantizers(module)
     }
     model.eval()
+    try:
+        with forward_with_reshard(model):
+            apply_mode(
+                model,
+                mode=get_modelike_from_algo_cfg(algorithm),
+                mode_kwargs={"forward_loop": forward_loop},
+            )
 
-    with forward_with_reshard(model):
-        apply_mode(
-            model,
-            mode=get_modelike_from_algo_cfg(algorithm),
-            mode_kwargs={"forward_loop": forward_loop},
-        )
+        for name, module in model.named_modules():
+            if isinstance(module, TensorQuantizer):
+                for attr_name in ["_amax", "_pre_quant_scale"]:
+                    module.validate_attr(attr_name=attr_name, warn_error=True, name=name)
 
-    for name, module in model.named_modules():
-        if isinstance(module, TensorQuantizer):
-            for attr_name in ["_amax", "_pre_quant_scale"]:
-                module.validate_attr(attr_name=attr_name, warn_error=True, name=name)
-
-    # TODO: Re-enable when the CUDA error: unspecified launch failure is fixed.
-    # clear_cuda_cache()
-
-    restore_training_modes(model, training_modes)
+        # TODO: Re-enable when the CUDA error: unspecified launch failure is fixed.
+        # clear_cuda_cache()
+    finally:
+        # Also when calibration refuses the model, so a caller that catches it keeps its modes.
+        restore_training_modes(model, training_modes)
 
     if forward_loop_ran:
         # A fused-experts module whose forward ran past both interception hooks collected
@@ -1773,12 +1794,17 @@ def fold_weight(model: nn.Module, keep_attrs: bool = False):
     Any weight-quantizer rotation is folded into the weights and disabled so subsequent
     forwards do not re-rotate the already-folded weights.
     """
-    for module in model.modules():
-        if isinstance(module, QuantModule):
-            module._validate_fold_weight()
+    _validate_fold_weights(model)
     for name, module in model.named_modules():
         if isinstance(module, QuantModule):
             module.fold_weight(keep_attrs)
+
+
+def _validate_fold_weights(model: nn.Module) -> None:
+    """Refuse a model any of whose modules cannot fold, before anything reads or changes weights."""
+    for module in model.modules():
+        if isinstance(module, QuantModule):
+            module._validate_fold_weight()
 
 
 @torch.no_grad()
@@ -1937,6 +1963,8 @@ def temporarily_fold_weights(
         snapshot_device: Device used to store parameter snapshots. ``None`` keeps each snapshot
             on the parameter's device; ``"cpu"`` avoids the additional accelerator memory.
     """
+    # Before the snapshots, which would hold a dequantized copy of every packed weight first.
+    _validate_fold_weights(model)
     fold_pairs = []
     for module in model.modules():
         if not isinstance(module, QuantModule):
