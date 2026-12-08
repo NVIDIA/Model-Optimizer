@@ -122,6 +122,13 @@ def _verify_model_quant_config(
 GGML_FORMAT_NAMES = sorted(GGML_FORMATS)
 
 
+def _new_exporter():
+    exporter = object.__new__(GPTModelExporter)
+    exporter.rules = {}
+    exporter._export_mtp = True
+    return exporter
+
+
 @pytest.mark.parametrize("qformat", GGML_FORMAT_NAMES)
 def test_megatron_name_remapping_exports_ggml_payload(qformat):
     """Megatron export writes the same self-contained GGML representation as HF export."""
@@ -136,7 +143,7 @@ def test_megatron_name_remapping_exports_ggml_payload(qformat):
             backend="ggml",
         )
     )
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter.dtype = torch.bfloat16
     exporter._state_dict = {}
     exporter.exclude_modules = []
@@ -192,7 +199,7 @@ def _make_ggml_experts(qformat, layer_type, *, bias=False):
 
 
 def _make_ggml_exporter():
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter.dtype = torch.bfloat16
     exporter._state_dict = {}
     exporter.exclude_modules = []
@@ -360,9 +367,8 @@ def test_megatron_ggml_export_rejects_tensor_parallelism(qformat):
             backend="ggml",
         )
     )
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter.model = torch.nn.Sequential(linear)
-    exporter.rules = {}
 
     with (
         patch.object(exporter, "_is_sidecar_writer_rank", return_value=False),
@@ -379,7 +385,7 @@ def test_megatron_export_rejects_packed_local_experts_at_ep():
     """Packed local-expert rules write a rank's experts as one tensor, so EP>1 export must refuse."""
     experts = torch.nn.Module()
     experts.local_experts = torch.nn.ModuleList()
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter.model = torch.nn.Sequential(experts)
     exporter.rules = {"use_packed_local_experts": True}
 
@@ -589,7 +595,7 @@ def test_retained_pre_quant_scale_refused_where_format_reads_it(weight_cfg, refu
     linear.input_quantizer.disable()
     linear.input_quantizer.pre_quant_scale = torch.ones(256)
     linear.input_quantizer._enable_pre_quant_scale = False
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     assert exporter._drops_pre_quant_scale(linear) is refused
 
 
@@ -609,7 +615,7 @@ def test_retained_pre_quant_scale_refused_behind_a_supported_layer(tmp_path):
     ggml_linear.input_quantizer.disable()
     ggml_linear.input_quantizer.pre_quant_scale = torch.ones(256)
     ggml_linear.input_quantizer._enable_pre_quant_scale = False
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter.model = torch.nn.Module()
     exporter.model.decoder = torch.nn.Sequential(fp8, ggml_linear)
     exporter.rules = {}
@@ -754,9 +760,8 @@ def test_megatron_ggml_export_rejects_pipeline_parallelism(qformat):
             backend="ggml",
         )
     )
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter.model = torch.nn.Sequential(linear)
-    exporter.rules = {}
 
     with (
         patch.object(exporter, "_is_sidecar_writer_rank", return_value=False),
@@ -1622,7 +1627,7 @@ def test_export_format_scan_follows_packing(experts, mixed):
         )
     local_experts[0].linear_fc2.weight_quantizer.disable()
 
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter.rules = {"kda": None, "use_packed_local_experts": True}
     exporter.model = torch.nn.Module()
     exporter.model.decoder = torch.nn.ModuleDict(
@@ -1695,7 +1700,7 @@ def test_qkv_per_channel_scales_are_found_by_the_scale_layout(weight_cfg, fmt, p
     linear_qkv.config = SimpleNamespace(
         hidden_size=32, num_query_groups=2, num_attention_heads=4, kv_channels=3
     )
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter.rules = {}
     exporter.model = torch.nn.Module()
     exporter.model.decoder = torch.nn.ModuleDict({"self_attention": attention})
@@ -1716,7 +1721,7 @@ def test_qkv_per_channel_scales_are_found_by_the_scale_layout(weight_cfg, fmt, p
 
 def test_qkv_slicing_records_hf_excludes_for_unquantized_fused_qkv():
     """Unquantized fused MCore linear_qkv should become HF q/k/v excludes."""
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter.dtype = torch.bfloat16
     exporter.exclude_modules = ["backbone.layers.0.mixer"]
     exporter.layer_config_dict = {}
@@ -1754,7 +1759,7 @@ def test_qkv_slicing_records_hf_excludes_for_unquantized_fused_qkv():
 
 def _make_exporter_for_mtp(model_dir: Path, arch: str | None = None) -> GPTModelExporter:
     """Create a minimal GPTModelExporter instance for testing _get_mtp_state_dict."""
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter._hf_pretrained_model_name = str(model_dir)
     exporter._state_dict = {}  # MTP keys are absent — they should be picked up
     exporter.exclude_modules = []
@@ -2045,7 +2050,7 @@ def test_verify_exported_keys_cannot_see_a_dropped_sibling_under_an_expanded_con
 
 
 def _make_exporter_for_grouped_mlp() -> GPTModelExporter:
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter.dtype = torch.bfloat16
     exporter._state_dict = {}
     exporter._get_quantized_state = lambda *a, **k: ({}, None, 0)
@@ -2156,19 +2161,12 @@ def test_grouped_mlp_slicing_scalar_scale_is_shared_by_both_shards():
         torch.testing.assert_close(exporter._state_dict[f"experts.0.{proj}.weight_scale"], scale)
 
 
-@pytest.mark.parametrize("preserve_dtype", [False, True])
-def test_grouped_mlp_slicing_records_unquantized_experts_as_excluded(preserve_dtype):
+def test_grouped_mlp_slicing_records_unquantized_experts_as_excluded():
     """exclude_modules is an explicit list: unquantized experts must be named in it, or a
     mixed-precision checkpoint leaves the runtime no signal for them.
     """
     exporter = _make_exporter_for_grouped_mlp()  # stub yields qformat None
-    exporter.rules = {"preserve_parameter_dtype": preserve_dtype}
-    exporter._get_quantization_format = lambda module: None
-    exporter._get_quantized_state = GPTModelExporter._get_quantized_state.__get__(exporter)
     module = _FakeTEGroupedMLP(num_gemms=2, local_expert_indices=[0, 1])
-    for name, weight in module._weights.items():
-        module._weights[name] = weight.float() + 0.000123
-        setattr(module, name, module._weights[name])
 
     exporter._grouped_mlp_slicing(
         module, "experts.{}", gate_proj_name="gate_proj", up_proj_name="up_proj"
@@ -2180,14 +2178,6 @@ def test_grouped_mlp_slicing_records_unquantized_experts_as_excluded(preserve_dt
         "experts.1.gate_proj",
         "experts.1.up_proj",
     }
-    for expert in range(2):
-        weight = module._weights[f"weight{expert}"]
-        if not preserve_dtype:
-            weight = weight.to(exporter.dtype)
-        for projection, reference in zip(("gate_proj", "up_proj"), weight.chunk(2)):
-            actual = exporter._state_dict[f"experts.{expert}.{projection}.weight"]
-            assert actual.dtype == reference.dtype
-            torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
 
 def test_grouped_mlp_slicing_collects_all_missing_expert_weights():
@@ -2235,7 +2225,7 @@ def _make_exporter_for_key_check(
     num_layers: int, src_num_layers: int | None = None, num_mtp: int = 0
 ) -> GPTModelExporter:
     """``num_layers`` is the exported HF decoder depth; ``num_mtp`` MTP layers follow it."""
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter._hf_text_config = SimpleNamespace(
         num_hidden_layers=num_layers, num_nextn_predict_layers=num_mtp
     )

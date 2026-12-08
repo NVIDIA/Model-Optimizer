@@ -25,6 +25,7 @@ from tqdm import tqdm
 
 from modelopt.torch.utils import import_plugin
 
+from .mcore_common import all_mcore_hf_import_mapping
 from .mcore_custom import (
     CustomModuleMapping,
     ParallelConfig,
@@ -156,8 +157,6 @@ class GPTModelImporter:
             return lambda m, *args, **kwargs: func(
                 m, prefix.format(*args), **{**func_kwargs, **kwargs}
             )
-
-        from .mcore_common import all_mcore_hf_import_mapping
 
         for arch, mappings in all_mcore_hf_import_mapping.items():
             all_rules[arch] = {
