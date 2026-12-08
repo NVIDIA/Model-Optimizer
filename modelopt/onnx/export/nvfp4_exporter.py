@@ -190,6 +190,31 @@ def _infer_matmul_shape(shape_a: Sequence[int], shape_b: Sequence[int]) -> tuple
     return (*batch_shape, shape_a[-2], shape_b[-1])
 
 
+def _needs_bmm_flatten_copy(
+    tensor: torch.Tensor,
+    batch_dims: Sequence[int],
+    mat2d: tuple[int, int],
+    *,
+    prepend_1d: bool,
+    after_upcast: bool,
+) -> bool:
+    """Return True if batched MatMul must copy ``tensor`` when expanding/flattening batch axes."""
+    meta_t = torch.empty_strided(tensor.shape, tensor.stride(), dtype=tensor.dtype, device="meta")
+    if after_upcast and tensor.dtype != torch.float32:
+        meta_t = meta_t.float()
+    if tensor.ndim == 1:
+        t_2d = meta_t.unsqueeze(0) if prepend_1d else meta_t.unsqueeze(-1)
+    else:
+        t_2d = meta_t
+    expanded_shape = (*batch_dims, *mat2d)
+    flat_shape = (math.prod(batch_dims), *mat2d)
+    try:
+        t_2d.expand(expanded_shape).view(flat_shape)
+    except RuntimeError:
+        return True
+    return False
+
+
 def _extract_constant_node_tensor(node: onnx.NodeProto, budget_bytes: int) -> torch.Tensor:
     attrs = _get_node_attrs(node)
     if "value" in attrs and isinstance(attrs["value"], onnx.TensorProto):
@@ -486,22 +511,24 @@ def _evaluate_constant_node(
         work_elem_bytes = 4 if use_fp32 else out_elem_bytes
         _check_alloc_budget(matmul_shape, work_elem_bytes, budget_bytes)
         work_out_bytes = math.prod(matmul_shape) * work_elem_bytes
-        extra_copy_bytes = 0
+        upcast_bytes = (a.numel() * 4 if use_fp32 and a.dtype != torch.float32 else 0) + (
+            b.numel() * 4 if use_fp32 and b.dtype != torch.float32 else 0
+        )
+        flatten_copy_bytes = 0
         if a.ndim > 2 or b.ndim > 2:
             batch_dims = matmul_shape[:-2] if a.ndim >= 2 and b.ndim >= 2 else matmul_shape[:-1]
             batch_count = math.prod(batch_dims)
-            a_bcast_elems = batch_count * (a.shape[0] if a.ndim == 1 else a.shape[-2] * a.shape[-1])
-            b_bcast_elems = batch_count * (b.shape[0] if b.ndim == 1 else b.shape[-2] * b.shape[-1])
-            extra_copy_bytes += (a_bcast_elems + b_bcast_elems) * work_elem_bytes
-            if use_fp32:
-                if a.dtype != torch.float32 and a_bcast_elems > a.numel():
-                    extra_copy_bytes += a.numel() * 4
-                if b.dtype != torch.float32 and b_bcast_elems > b.numel():
-                    extra_copy_bytes += b.numel() * 4
-        elif use_fp32:
-            extra_copy_bytes += (a.numel() * 4 if a.dtype != torch.float32 else 0) + (
-                b.numel() * 4 if b.dtype != torch.float32 else 0
-            )
+            a_mat2d = (1, a.shape[0]) if a.ndim == 1 else (a.shape[-2], a.shape[-1])
+            b_mat2d = (b.shape[0], 1) if b.ndim == 1 else (b.shape[-2], b.shape[-1])
+            if _needs_bmm_flatten_copy(
+                a, batch_dims, a_mat2d, prepend_1d=True, after_upcast=use_fp32
+            ):
+                flatten_copy_bytes += batch_count * math.prod(a_mat2d) * work_elem_bytes
+            if _needs_bmm_flatten_copy(
+                b, batch_dims, b_mat2d, prepend_1d=False, after_upcast=use_fp32
+            ):
+                flatten_copy_bytes += batch_count * math.prod(b_mat2d) * work_elem_bytes
+        extra_copy_bytes = upcast_bytes + flatten_copy_bytes
         convert_out_bytes = (
             math.prod(matmul_shape) * out_elem_bytes
             if use_fp32 and out_dtype != torch.float32

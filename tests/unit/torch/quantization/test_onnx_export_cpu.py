@@ -1102,6 +1102,27 @@ def test_nvfp4_exporter_split_num_outputs_and_edge_cases():
             remaining_budget_bytes=4608,
         )
 
+    # Contiguous equal-batch FP16 [2, 3, 1, 16] x [2, 3, 16, 1] needs 792 B (fits 900 B), whereas
+    # batch-transposed left operand requires an extra 384 B flattening copy (1176 B > 900 B).
+    contig_res = nvfp4_mod._evaluate_constant_node(
+        fp16_mm_node,
+        [
+            torch.ones((2, 3, 1, 16), dtype=torch.float16),
+            torch.ones((2, 3, 16, 1), dtype=torch.float16),
+        ],
+        remaining_budget_bytes=900,
+    )
+    assert contig_res[0].shape == (2, 3, 1, 1)
+    with pytest.raises(ValueError, match="MatMul temporary allocation exceeds memory budget"):
+        nvfp4_mod._evaluate_constant_node(
+            fp16_mm_node,
+            [
+                torch.ones((3, 2, 1, 16), dtype=torch.float16).permute(1, 0, 2, 3),
+                torch.ones((2, 3, 16, 1), dtype=torch.float16),
+            ],
+            remaining_budget_bytes=900,
+        )
+
     nested_then = helper.make_graph(
         [
             helper.make_node(
@@ -1222,29 +1243,91 @@ def test_nvfp4_exporter_split_num_outputs_and_edge_cases():
     )
     onnx.checker.check_model(sibling_if_model, full_check=True)
 
+    shadow_then = helper.make_graph(
+        [
+            helper.make_node(
+                "Constant",
+                [],
+                ["a_f32"],
+                value=numpy_helper.from_array(np.ones((2,), dtype=np.float32), "a_f32"),
+            )
+        ],
+        "shadow_then",
+        [],
+        [helper.make_tensor_value_info("a_f32", TensorProto.FLOAT, [2])],
+        value_info=[helper.make_tensor_value_info("a_f32", TensorProto.FLOAT, [2])],
+    )
     both_free_model = helper.make_model(
         helper.make_graph(
             [
+                helper.make_node(
+                    "If",
+                    ["cond"],
+                    ["shadow_out"],
+                    name="if_shadow",
+                    then_branch=shadow_then,
+                    else_branch=else_branch,
+                ),
                 helper.make_node("Cast", ["x_f16"], ["a_f32"], name="ca", to=TensorProto.FLOAT),
                 helper.make_node("Cast", ["y_f16"], ["b_f32"], name="cb", to=TensorProto.FLOAT),
-                helper.make_node("Add", ["a_f32", "b_f32"], ["sum_f16"], name="free_add"),
+                helper.make_node("Add", ["a_f32", "b_f32"], ["sum_internal"], name="free_add"),
+                helper.make_node(
+                    "Cast", ["sum_internal"], ["sum_f16"], name="cout", to=TensorProto.FLOAT16
+                ),
             ],
             "both_free_add_casts",
             [
                 helper.make_tensor_value_info("x_f16", TensorProto.FLOAT16, [2]),
                 helper.make_tensor_value_info("y_f16", TensorProto.FLOAT16, [2]),
+                helper.make_tensor_value_info("cond", TensorProto.BOOL, []),
             ],
-            [helper.make_tensor_value_info("sum_f16", TensorProto.FLOAT16, [2])],
+            [
+                helper.make_tensor_value_info("sum_f16", TensorProto.FLOAT16, [2]),
+                helper.make_tensor_value_info("shadow_out", TensorProto.FLOAT, [2]),
+            ],
+            value_info=[
+                helper.make_tensor_value_info("a_f32", TensorProto.FLOAT, [2]),
+                helper.make_tensor_value_info("b_f32", TensorProto.FLOAT, [2]),
+                helper.make_tensor_value_info("sum_internal", TensorProto.FLOAT, [2]),
+            ],
         ),
         opset_imports=[helper.make_opsetid("", 20)],
     )
+    onnx.checker.check_model(both_free_model, full_check=True)
     utils.change_casts_to_fp16(both_free_model, ["Add"])
     assert all(
         utils.get_cast_to_type(n) == TensorProto.FLOAT16
         for n in both_free_model.graph.node
-        if n.op_type == "Cast"
+        if n.name in {"ca", "cb"}
     )
+    if_shadow_node = next(n for n in both_free_model.graph.node if n.name == "if_shadow")
+    then_attr = next(a for a in if_shadow_node.attribute if a.name == "then_branch")
+    shadow_vi = then_attr.g.value_info[0]
+    assert shadow_vi.type.tensor_type.elem_type == TensorProto.FLOAT
     onnx.checker.check_model(both_free_model, full_check=True)
+
+    sqrt_public_out_model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node(
+                    "Cast", ["x_f32"], ["mid_f16"], name="c_to_f16", to=TensorProto.FLOAT16
+                ),
+                helper.make_node(
+                    "Cast", ["mid_f16"], ["mid_f32"], name="c_to_f32", to=TensorProto.FLOAT
+                ),
+                helper.make_node("Sqrt", ["mid_f32"], ["sqrt_pub_f32"], name="sqrt_pub"),
+            ],
+            "sqrt_public_fp32_output_guard",
+            [helper.make_tensor_value_info("x_f32", TensorProto.FLOAT, [2])],
+            [helper.make_tensor_value_info("sqrt_pub_f32", TensorProto.FLOAT, [2])],
+        ),
+        opset_imports=[helper.make_opsetid("", 20)],
+    )
+    onnx.checker.check_model(sqrt_public_out_model, full_check=True)
+    utils.change_casts_to_fp16(sqrt_public_out_model, ["Sqrt"])
+    c_to_f32 = next(n for n in sqrt_public_out_model.graph.node if n.name == "c_to_f32")
+    assert utils.get_cast_to_type(c_to_f32) == TensorProto.FLOAT
+    onnx.checker.check_model(sqrt_public_out_model, full_check=True)
 
     public_cast_model = helper.make_model(
         helper.make_graph(

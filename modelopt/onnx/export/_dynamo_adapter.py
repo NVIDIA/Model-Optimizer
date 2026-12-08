@@ -15,6 +15,7 @@
 
 """Dynamo-only normalization and validation for quantized ONNX graphs."""
 
+import itertools
 from collections.abc import Iterable
 
 import numpy as np
@@ -22,7 +23,10 @@ import onnx
 from onnx import numpy_helper
 
 from modelopt.onnx.autocast.utils import walk_subgraphs_recursive
-from modelopt.onnx.export.nvfp4_exporter import _materialize_weight_initializer
+from modelopt.onnx.export.nvfp4_exporter import (
+    _make_unique_tensor_name,
+    _materialize_weight_initializer,
+)
 from modelopt.onnx.quantization.graph_indexing import (
     get_tensor_consumer_nodes,
     get_tensor_producer_nodes,
@@ -323,10 +327,7 @@ def _remove_identity(graph, path: list[onnx.NodeProto], marker_output: str) -> l
         for index, input_name in enumerate(node.input):
             if input_name == replacement:
                 node.input[index] = marker_output
-    if replacement in {out.name for out in graph.output if out.name}:
-        identity.input[0] = marker_output
-    else:
-        _remove_nodes(graph, [identity])
+    _remove_nodes(graph, [identity])
     return path
 
 
@@ -438,10 +439,8 @@ def _normalize_nvfp4_path(
     producers,
 ) -> None:
     graph_outputs = {out.name for out in graph.output if out.name}
-    path = _remove_identity(graph, path, marker.output[0])
-    rewired_passthrough: list[onnx.NodeProto] = []
-    nodes_to_remove: list[onnx.NodeProto] = []
-    reshape = next((node for node in path if node.op_type == "Reshape"), None)
+    full_path = list(path)
+    reshape = next((node for node in full_path if node.op_type == "Reshape"), None)
     if prefix_reshape is None and reshape is not None:
         raise NotImplementedError(
             f"Unsupported Dynamo NVFP4 weight '{weight.name}': restoring Reshape requires a "
@@ -452,64 +451,147 @@ def _normalize_nvfp4_path(
             raise NotImplementedError(
                 f"Unsupported Dynamo NVFP4 weight '{weight.name}': missing restoring Reshape."
             )
-        _validate_restoring_reshape(path, weight, producers, "NVFP4")
-        marker.input[0] = weight.name
-        if prefix_reshape.output[0] not in graph_outputs:
-            nodes_to_remove.append(prefix_reshape)
-        rewired_passthrough.append(reshape)
-        path.remove(reshape)
-    cast = next((node for node in path if node.op_type == "Cast"), None)
-    if cast is not None:
-        rewired_passthrough.append(cast)
-        path.remove(cast)
+        _validate_restoring_reshape(full_path, weight, producers, "NVFP4")
 
-    transpose = (
-        path[0] if path and path[0].op_type == "Transpose" and terminal.op_type == "Gemm" else None
-    )
-    if transpose is not None and list(_attribute(transpose, "perm") or []) != [1, 0]:
+    transpose = next((node for node in full_path if node.op_type == "Transpose"), None)
+    if (
+        transpose is not None
+        and terminal.op_type == "Gemm"
+        and list(_attribute(transpose, "perm") or []) != [1, 0]
+    ):
         raise NotImplementedError(
             f"Unsupported Dynamo NVFP4 weight '{weight.name}': only a rank-2 transpose is supported."
         )
 
-    keep_cast_for_transpose_output = (
-        cast is not None and transpose is not None and transpose.output[0] in graph_outputs
+    nodes_to_remove: list[onnx.NodeProto] = []
+    helper_nodes_after_marker: list[onnx.NodeProto] = []
+    orig_marker_output = marker.output[0]
+    canonical_fp32 = orig_marker_output
+
+    if prefix_reshape is not None:
+        marker.input[0] = weight.name
+        if prefix_reshape.output[0] not in graph_outputs:
+            nodes_to_remove.append(prefix_reshape)
+        if orig_marker_output in graph_outputs:
+            canonical_fp32 = _make_unique_tensor_name(graph, f"{orig_marker_output}_canonical")
+            marker.output[0] = canonical_fp32
+            helper_nodes_after_marker.append(
+                onnx.helper.make_node(
+                    "Reshape",
+                    [canonical_fp32, prefix_reshape.input[1]],
+                    [orig_marker_output],
+                    name=f"{orig_marker_output}_blocked_reshape",
+                )
+            )
+
+    last_public_idx = max(
+        (idx for idx, node in enumerate(full_path) if node.output[0] in graph_outputs),
+        default=None,
     )
-    rewired_outputs = {node.output[0] for node in rewired_passthrough}
-    transpose_output = transpose.output[0] if transpose is not None else None
-    for candidate in graph.node:
-        cand_out = candidate.output[0] if candidate.output else ""
-        if cand_out in rewired_outputs:
-            continue
-        if keep_cast_for_transpose_output and cand_out == transpose_output:
-            continue
-        for index, input_name in enumerate(candidate.input):
-            if input_name in rewired_outputs:
-                candidate.input[index] = marker.output[0]
+    cast = next((node for node in full_path if node.op_type == "Cast"), None)
 
-    cast_output = cast.output[0] if cast is not None else None
-    for node in rewired_passthrough:
-        if node.output[0] in graph_outputs or (
-            keep_cast_for_transpose_output and node.output[0] == cast_output
-        ):
-            node.input[0] = marker.output[0]
-        else:
-            nodes_to_remove.append(node)
-
-    if transpose is not None:
+    reused_matmul_transpose = False
+    if transpose is not None and terminal.op_type == "Gemm":
         trans_b = next((item for item in terminal.attribute if item.name == "transB"), None)
         if trans_b is None:
             terminal.attribute.append(onnx.helper.make_attribute("transB", 1))
         else:
             trans_b.i = 1 - trans_b.i
-        terminal.input[1] = marker.output[0]
-        if transpose.output[0] in graph_outputs:
-            transpose.input[0] = (
-                cast.output[0]
-                if cast is not None and keep_cast_for_transpose_output
-                else marker.output[0]
+        terminal.input[1] = canonical_fp32
+    elif transpose is not None and terminal.op_type == "MatMul":
+        if transpose.output[0] in graph_outputs and cast is not None:
+            compute_trans_out = _make_unique_tensor_name(
+                graph, f"{transpose.output[0]}_nvfp4_compute"
             )
+            perm = list(_attribute(transpose, "perm") or [])
+            compute_transpose_node = (
+                onnx.helper.make_node(
+                    "Transpose",
+                    [canonical_fp32],
+                    [compute_trans_out],
+                    name=f"{compute_trans_out}_transpose",
+                    perm=perm,
+                )
+                if perm
+                else onnx.helper.make_node(
+                    "Transpose",
+                    [canonical_fp32],
+                    [compute_trans_out],
+                    name=f"{compute_trans_out}_transpose",
+                )
+            )
+            helper_nodes_after_marker.append(compute_transpose_node)
+            terminal.input[1] = compute_trans_out
         else:
-            nodes_to_remove.append(transpose)
+            reused_matmul_transpose = True
+            transpose.input[0] = canonical_fp32
+            terminal.input[1] = transpose.output[0]
+    else:
+        terminal.input[1] = canonical_fp32
+
+    kept_outputs: set[str] = set()
+    if reused_matmul_transpose and transpose is not None:
+        kept_outputs.add(transpose.output[0])
+
+    if last_public_idx is not None:
+        public_chain = full_path[: last_public_idx + 1]
+        if public_chain[0].op_type == "Identity" and public_chain[0].output[0] not in graph_outputs:
+            public_chain = public_chain[1:]
+        if (
+            reshape is not None
+            and public_chain
+            and public_chain[0].output[0] == reshape.output[0]
+            and reshape.output[0] not in graph_outputs
+        ):
+            public_chain = public_chain[1:]
+
+        if public_chain:
+            reshape_idx_in_full = (
+                next(
+                    (i for i, n in enumerate(full_path) if n.output[0] == reshape.output[0]),
+                    None,
+                )
+                if reshape is not None
+                else None
+            )
+            first_idx_in_full = next(
+                i for i, n in enumerate(full_path) if n.output[0] == public_chain[0].output[0]
+            )
+            needs_blocked_input = (
+                prefix_reshape is not None
+                and reshape_idx_in_full is not None
+                and first_idx_in_full < reshape_idx_in_full
+            )
+            if needs_blocked_input:
+                assert prefix_reshape is not None
+                if orig_marker_output in graph_outputs:
+                    blocked_fp32 = orig_marker_output
+                else:
+                    blocked_fp32 = _make_unique_tensor_name(graph, f"{canonical_fp32}_blocked")
+                    helper_nodes_after_marker.append(
+                        onnx.helper.make_node(
+                            "Reshape",
+                            [canonical_fp32, prefix_reshape.input[1]],
+                            [blocked_fp32],
+                            name=f"{blocked_fp32}_reshape",
+                        )
+                    )
+                public_chain[0].input[0] = blocked_fp32
+            else:
+                public_chain[0].input[0] = canonical_fp32
+
+            for prev_node, next_node in itertools.pairwise(public_chain):
+                next_node.input[0] = prev_node.output[0]
+            kept_outputs.update(n.output[0] for n in public_chain)
+
+    nodes_to_remove.extend(node for node in full_path if node.output[0] not in kept_outputs)
+
+    if helper_nodes_after_marker:
+        marker_index = next(
+            idx for idx, n in enumerate(graph.node) if n.output and n.output[0] == marker.output[0]
+        )
+        for offset, helper_node in enumerate(helper_nodes_after_marker, start=1):
+            graph.node.insert(marker_index + offset, helper_node)
 
     _remove_nodes(graph, nodes_to_remove)
 

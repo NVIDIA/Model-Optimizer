@@ -23,6 +23,7 @@ import os
 import sys
 import tempfile
 import uuid
+from collections import deque
 from collections.abc import Collection, Iterator, Mapping
 from typing import Any
 
@@ -1754,12 +1755,20 @@ def _convert_constant_values(
             break
 
 
-def _sync_value_info_elem_types(graph: onnx.GraphProto, type_updates: Mapping[str, int]) -> bool:
+def _sync_value_info_elem_types(
+    graph: onnx.GraphProto,
+    type_updates: Mapping[str, int],
+    *,
+    include_graph_io: bool = True,
+) -> bool:
     """Synchronize declarations in a single traversal for tensors whose producer dtypes changed."""
     if not type_updates:
         return False
     updated = False
-    for value_info in (*graph.value_info, *graph.input, *graph.output):
+    declarations = (
+        (*graph.value_info, *graph.input, *graph.output) if include_graph_io else graph.value_info
+    )
+    for value_info in declarations:
         elem_type = type_updates.get(value_info.name)
         if elem_type is not None and value_info.type.HasField("tensor_type"):
             value_info.type.tensor_type.elem_type = elem_type
@@ -1767,11 +1776,31 @@ def _sync_value_info_elem_types(graph: onnx.GraphProto, type_updates: Mapping[st
 
     for node in graph.node:
         for attr in node.attribute:
+            subgraphs: list[onnx.GraphProto] = []
             if attr.type == onnx.AttributeProto.GRAPH:
-                updated = _sync_value_info_elem_types(attr.g, type_updates) or updated
+                subgraphs.append(attr.g)
             elif attr.type == onnx.AttributeProto.GRAPHS:
-                for subgraph in attr.graphs:
-                    updated = _sync_value_info_elem_types(subgraph, type_updates) or updated
+                subgraphs.extend(attr.graphs)
+            for subgraph in subgraphs:
+                local_defs = {val.name for val in subgraph.input if val.name} | {
+                    init.name for init in subgraph.initializer if init.name
+                }
+                local_defs.update(
+                    sparse.values.name
+                    for sparse in subgraph.sparse_initializer
+                    if sparse.values.name
+                )
+                local_defs.update(
+                    out for sub_node in subgraph.node for out in sub_node.output if out
+                )
+                inherited = {
+                    name: dtype for name, dtype in type_updates.items() if name not in local_defs
+                }
+                if inherited:
+                    updated = (
+                        _sync_value_info_elem_types(subgraph, inherited, include_graph_io=False)
+                        or updated
+                    )
     return updated
 
 
@@ -2129,6 +2158,15 @@ def _collect_subgraph_captured_tensors(graph: onnx.GraphProto) -> set[str]:
     return outer_captures
 
 
+_FIRST_OUTPUT_FLOAT_OPS = {"LayerNormalization", "BatchNormalization", "MeanVarianceNormalization"}
+
+
+def _target_float_outputs(node: onnx.NodeProto) -> list[str]:
+    if node.op_type in _FIRST_OUTPUT_FLOAT_OPS:
+        return [node.output[0]] if node.output and node.output[0] else []
+    return [out for out in node.output if out]
+
+
 def change_casts_to_fp16(
     model: onnx.ModelProto,
     target_op_types: list[str],
@@ -2146,30 +2184,51 @@ def change_casts_to_fp16(
     Returns:
         The modified ONNX model with Cast nodes updated.
     """
-    type_map = _build_tensor_type_map(model)
+    declared_types = _build_tensor_type_map(model)
+    type_map = dict(declared_types)
+    target_op_set = set(target_op_types)
     for node in model.graph.node:
+        if node.domain not in {"", "ai.onnx"}:
+            continue
         if node.op_type == "Cast" and node.output and node.output[0]:
             cast_to = get_cast_to_type(node)
             if cast_to is not None:
                 type_map[node.output[0]] = cast_to
+        elif node.op_type in target_op_set and node.input:
+            in_type = next(
+                (type_map.get(inp) for inp in node.input if inp and inp in type_map), None
+            )
+            if in_type is not None:
+                for out_name in _target_float_outputs(node):
+                    type_map.setdefault(out_name, in_type)
 
-    # Build a map of tensor name -> consumer nodes
+    # Build producer and consumer indexes for O(V + E) work-queue validation.
     tensor_to_consumers: dict[str, list[onnx.NodeProto]] = {}
+    tensor_to_producer: dict[str, onnx.NodeProto] = {}
     for node in model.graph.node:
         for inp in node.input:
             if inp:
                 tensor_to_consumers.setdefault(inp, []).append(node)
+        for out_name in node.output:
+            if out_name:
+                tensor_to_producer[out_name] = node
 
-    pinned_outputs = _collect_subgraph_captured_tensors(model.graph) | {
-        out.name for out in model.graph.output if out.name
+    subgraph_captures = _collect_subgraph_captured_tensors(model.graph)
+    graph_output_types = {
+        out.name: out.type.tensor_type.elem_type for out in model.graph.output if out.name
     }
-    target_op_set = set(target_op_types)
     skip_set = set(skip_node_names)
 
-    # Collect candidate FP16->FP32 Cast nodes whose entire fanout feeds non-skipped target ops.
+    # Collect initial candidate FP16->FP32 Cast nodes whose immediate fanout feeds non-skipped target ops.
     candidate_casts: dict[str, onnx.NodeProto] = {}
     for node in model.graph.node:
-        if node.op_type != "Cast" or not node.input or not node.output or not node.output[0]:
+        if (
+            node.domain not in {"", "ai.onnx"}
+            or node.op_type != "Cast"
+            or not node.input
+            or not node.output
+            or not node.output[0]
+        ):
             continue
 
         # Only retarget FP16->FP32 casts; leave other casts (e.g. FP64->FP32) alone
@@ -2180,46 +2239,132 @@ def change_casts_to_fp16(
         if source_type != onnx.TensorProto.FLOAT16:
             continue
         out_name = node.output[0]
-        if out_name in pinned_outputs:
+        if out_name in subgraph_captures or out_name in graph_output_types:
             continue
 
         # Only change when ALL consumers are non-skipped target ops
         consumers = tensor_to_consumers.get(out_name, [])
         if not consumers or not all(
-            c.op_type in target_op_set and c.name not in skip_set for c in consumers
+            c.domain in {"", "ai.onnx"} and c.op_type in target_op_set and c.name not in skip_set
+            for c in consumers
         ):
             continue
         candidate_casts[out_name] = node
 
-    # Narrow candidates to a fixed point so homogeneous target ops (e.g. Add, Mul, Concat,
-    # Clip, LayerNormalization) never receive mixed (FLOAT, FLOAT16) inputs when a sibling
-    # input remains in FP32.
-    changed = True
-    while changed:
-        changed = False
-        for out_name in list(candidate_casts):
-            consumers = tensor_to_consumers.get(out_name, [])
+    if not candidate_casts:
+        return model
+
+    # Track all tensors whose type transitions from FLOAT to FLOAT16 if candidates are retargeted.
+    transitioning: set[str] = set(candidate_casts)
+    bfs: deque[str] = deque(candidate_casts)
+    while bfs:
+        tensor_name = bfs.popleft()
+        for consumer in tensor_to_consumers.get(tensor_name, []):
+            if consumer.domain not in {"", "ai.onnx"} or consumer.op_type == "Cast":
+                continue
+            if consumer.op_type in target_op_set and consumer.name not in skip_set:
+                for out_name in _target_float_outputs(consumer):
+                    if out_name not in transitioning:
+                        transitioning.add(out_name)
+                        bfs.append(out_name)
+
+    def _is_valid_transition(tensor_name: str) -> bool:
+        if tensor_name in subgraph_captures:
+            return False
+        if (
+            tensor_name in graph_output_types
+            and graph_output_types[tensor_name] != onnx.TensorProto.FLOAT16
+        ):
+            return False
+        if tensor_name not in candidate_casts:
+            producer = tensor_to_producer.get(tensor_name)
+            if (
+                producer is None
+                or producer.domain not in {"", "ai.onnx"}
+                or producer.op_type not in target_op_set
+                or producer.name in skip_set
+            ):
+                return False
+            if not any(inp in transitioning for inp in producer.input if inp):
+                return False
             if any(
-                inp != out_name
-                and inp not in candidate_casts
-                and type_map.get(inp) == onnx.TensorProto.FLOAT
-                for consumer in consumers
-                for inp in consumer.input
+                inp not in transitioning and type_map.get(inp) == onnx.TensorProto.FLOAT
+                for inp in producer.input
                 if inp
             ):
-                del candidate_casts[out_name]
-                changed = True
+                return False
 
-    updated_cast_outputs: dict[str, int] = {}
+        consumers = tensor_to_consumers.get(tensor_name, [])
+        if tensor_name in candidate_casts and not consumers:
+            return False
+        already_fp16 = (
+            tensor_name not in candidate_casts
+            and declared_types.get(tensor_name) == onnx.TensorProto.FLOAT16
+        )
+        for consumer in consumers:
+            if consumer.domain in {"", "ai.onnx"} and consumer.op_type == "Cast":
+                continue
+            if consumer.name in skip_set:
+                return False
+            if consumer.domain in {"", "ai.onnx"} and consumer.op_type in target_op_set:
+                if any(
+                    inp not in transitioning and type_map.get(inp) == onnx.TensorProto.FLOAT
+                    for inp in consumer.input
+                    if inp
+                ):
+                    return False
+                if any(
+                    out_name not in transitioning for out_name in _target_float_outputs(consumer)
+                ):
+                    return False
+                continue
+            if not already_fp16:
+                return False
+        return True
+
+    work: deque[str] = deque(transitioning)
+    in_work: set[str] = set(transitioning)
+
+    def _enqueue(name: str) -> None:
+        if name in transitioning and name not in in_work:
+            in_work.add(name)
+            work.append(name)
+
+    while work:
+        tensor_name = work.popleft()
+        in_work.discard(tensor_name)
+        if tensor_name not in transitioning or _is_valid_transition(tensor_name):
+            continue
+        transitioning.remove(tensor_name)
+        producer = tensor_to_producer.get(tensor_name)
+        if producer is not None and tensor_name not in candidate_casts:
+            for inp in producer.input:
+                if inp:
+                    _enqueue(inp)
+            for out_name in producer.output:
+                if out_name:
+                    _enqueue(out_name)
+        for consumer in tensor_to_consumers.get(tensor_name, []):
+            for inp in consumer.input:
+                if inp:
+                    _enqueue(inp)
+            for out_name in consumer.output:
+                if out_name:
+                    _enqueue(out_name)
+
+    updated_tensor_types: dict[str, int] = {}
     for out_name, node in candidate_casts.items():
+        if out_name not in transitioning:
+            continue
         for attr in node.attribute:
             if attr.name == "to":
                 attr.i = onnx.TensorProto.FLOAT16
-                updated_cast_outputs[out_name] = onnx.TensorProto.FLOAT16
                 break
 
-    if updated_cast_outputs:
-        _sync_value_info_elem_types(model.graph, updated_cast_outputs)
+    if transitioning:
+        for tensor_name in transitioning:
+            updated_tensor_types[tensor_name] = onnx.TensorProto.FLOAT16
+        _sync_value_info_elem_types(model.graph, updated_tensor_types, include_graph_io=False)
 
     return model
 

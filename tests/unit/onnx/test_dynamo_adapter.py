@@ -1035,3 +1035,56 @@ def test_normalize_nvfp4_preserves_graph_output_on_post_marker_cast():
     packed = NVFP4QuantExporter.process_model(model)
     finalize_dynamo_export(packed, 23)
     onnx.checker.check_model(packed, full_check=True)
+
+
+def test_normalize_nvfp4_preserves_blocked_public_identity_output():
+    weight = _tensor("weight", np.ones((4, 16), dtype=np.float32))
+    blocked_shape = _tensor("blocked_shape", [1, 4, 16], np.int64)
+    orig_shape = _tensor("orig_shape", [4, 16], np.int64)
+    model = _model(
+        [
+            helper.make_node("Reshape", ["weight", "blocked_shape"], ["blocked"]),
+            _nvfp4_marker("blocked", "weight_dq"),
+            helper.make_node("Identity", ["weight_dq"], ["public_blocked_id"]),
+            helper.make_node("Reshape", ["public_blocked_id", "orig_shape"], ["restored"]),
+            helper.make_node("Transpose", ["restored"], ["weight_t"], perm=[1, 0]),
+            helper.make_node("Gemm", ["input", "weight_t"], ["output"]),
+        ],
+        initializers=[weight, blocked_shape, orig_shape],
+        inputs=[_value("input", TensorProto.FLOAT16, shape=(1, 16))],
+        outputs=[
+            _value("output", TensorProto.FLOAT16, shape=(1, 4)),
+            _value("public_blocked_id", TensorProto.FLOAT, shape=(1, 4, 16)),
+        ],
+        value_info=[_value("weight_dq", TensorProto.FLOAT, shape=(1, 4, 16))],
+        trt_opset=1,
+    )
+
+    normalize_dynamo_weight_paths(model)
+    packed = NVFP4QuantExporter.process_model(model)
+    finalize_dynamo_export(packed, 23)
+    onnx.checker.check_model(packed, full_check=True)
+
+
+def test_normalize_nvfp4_preserves_public_cast_transposed_matmul_output():
+    weight = _tensor("weight", np.ones((4, 16), dtype=np.float32))
+    model = _model(
+        [
+            _nvfp4_marker("weight", "weight_dq"),
+            helper.make_node("Cast", ["weight_dq"], ["weight_f16"], to=TensorProto.FLOAT16),
+            helper.make_node("Transpose", ["weight_f16"], ["public_weight_t"], perm=[1, 0]),
+            helper.make_node("MatMul", ["input", "public_weight_t"], ["output"]),
+        ],
+        initializers=[weight],
+        inputs=[_value("input", TensorProto.FLOAT16, shape=(1, 16))],
+        outputs=[
+            _value("output", TensorProto.FLOAT16, shape=(1, 4)),
+            _value("public_weight_t", TensorProto.FLOAT16, shape=(16, 4)),
+        ],
+        trt_opset=1,
+    )
+
+    normalize_dynamo_weight_paths(model)
+    packed = NVFP4QuantExporter.process_model(model)
+    finalize_dynamo_export(packed, 23)
+    onnx.checker.check_model(packed, full_check=True)
