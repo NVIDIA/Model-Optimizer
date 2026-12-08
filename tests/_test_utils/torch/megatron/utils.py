@@ -37,10 +37,8 @@ from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.utils import get_attr_wrapped_model
 
 import modelopt.torch.quantization as mtq
-from modelopt.torch.opt.plugins.mcore_dist_checkpointing import (
-    restore_sharded_modelopt_state,
-    save_sharded_modelopt_state,
-)
+from modelopt.torch.opt.plugins import megatron_hooks
+from modelopt.torch.opt.plugins.mcore_dist_checkpointing import save_sharded_modelopt_state
 from modelopt.torch.utils import to_empty_if_meta_device
 
 
@@ -196,11 +194,16 @@ def sharded_state_dict_test_helper(
     save_distributed_checkpoint(tmp_path, model_ref)
     save_sharded_modelopt_state([model_ref], tmp_path)
 
-    # Restore model_test from `torch-dist`.
-    restore_sharded_modelopt_state([model_test], tmp_path)
+    # Restore model_test from `torch-dist`, as Megatron-LM does through ModelOpt's hooks.
+    chunks = [model_test]
+    megatron_hooks.restore_sharded(chunks, tmp_path)
+    (model_test,) = chunks
     if meta_device:
         to_empty_if_meta_device(model_test, device="cuda")
-    model_test = load_distributed_checkpoint(tmp_path, model_test)
+    try:
+        model_test = load_distributed_checkpoint(tmp_path, model_test)
+    finally:
+        megatron_hooks.forget_checkpoint_layout(chunks)
 
     state_dict_test = model_test.state_dict()
     assert state_dict.keys() == state_dict_test.keys(), (

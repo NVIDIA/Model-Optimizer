@@ -3454,6 +3454,11 @@ def _test_ggml_payload_tp_reshard_rejected(tmp_path, case, rank, size):
 @pytest.mark.parametrize("case", list(_REJECTED))
 def test_ggml_payload_tp_reshard_rejected(dist_workers_size_2, tmp_path, case):
     """GGML pins that can't be loaded fail at restore instead of loading misplaced blocks."""
+    if case.endswith("_mlm"):
+        from megatron.core.post_training.modelopt import checkpointing as mlm_checkpointing
+
+        if hasattr(mlm_checkpointing, "_modelopt_hooks"):
+            pytest.skip("Megatron-LM restores through megatron_hooks, as the other cases do")
     dist_workers_size_2.run(partial(_test_ggml_payload_tp_reshard_rejected, tmp_path, case))
 
 
