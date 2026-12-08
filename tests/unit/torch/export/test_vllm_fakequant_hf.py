@@ -21,6 +21,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+import modelopt.torch.quantization as mtq
 from modelopt.torch.export.plugins import vllm_fakequant_hf as vfq
 
 
@@ -104,3 +105,20 @@ def test_carry_over_unplaced_weights_is_a_true_noop_when_nothing_to_carry(tmp_pa
 
     assert not (tmp_path / "model-carried-over.safetensors").exists()
     assert not (tmp_path / "model.safetensors.index.json").exists()
+
+
+def test_resmooth_skips_layers_without_pre_quant_scale():
+    """A PRQ layer (unknown to get_quantization_format) beside a pre_quant_scale must not raise."""
+    model = torch.nn.Sequential(torch.nn.Linear(16, 16), torch.nn.Linear(16, 16))
+    prq = {"num_bits": "prq3", "block_sizes": {-1: 16}, "backend": "prq"}
+    cfg = {
+        "quant_cfg": [
+            {"quantizer_name": "*", "enable": False},
+            {"quantizer_name": "0.weight_quantizer", "cfg": prq},
+        ],
+        "algorithm": None,
+    }
+    mtq.quantize(model, cfg)
+    model[1].input_quantizer.pre_quant_scale = torch.ones(16)
+
+    assert vfq._resmooth_experts_for_export(model, model.state_dict()) == ({}, set())

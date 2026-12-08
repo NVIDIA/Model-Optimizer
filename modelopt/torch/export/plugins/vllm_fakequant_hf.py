@@ -432,8 +432,16 @@ def _resmooth_experts_for_export(
     """
     if not inplace and state_dict is None:
         raise ValueError("state_dict is required when inplace=False")
-    qfmt = get_quantization_format(model)
-    if qfmt is None or "awq" not in qfmt.lower():
+    # Detect AWQ only on the layers that hold a pre_quant_scale, so that weight-only formats
+    # get_quantization_format does not map (e.g. PRQ) elsewhere in the model stay exportable.
+    pqs_layers = [
+        m
+        for m in model.modules()
+        if any(
+            isinstance(q, TensorQuantizer) and hasattr(q, "_pre_quant_scale") for q in m.children()
+        )
+    ]
+    if not any("awq" in (get_quantization_format(m) or "").lower() for m in pqs_layers):
         return {}, set()
 
     names = module_name_maps(model) if inplace else None
