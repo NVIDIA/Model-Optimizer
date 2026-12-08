@@ -34,7 +34,7 @@ def main():
     parser.add_argument("--lm-head-key", default="lm_head.weight")
     parser.add_argument("--num-clusters", type=int, required=True)
     parser.add_argument("--iterations", type=int, default=8)
-    parser.add_argument("--top-m", type=int, default=64)
+    parser.add_argument("--top-m", type=int, default=128)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--output", required=True, help="Path for token_ordering.pt.")
