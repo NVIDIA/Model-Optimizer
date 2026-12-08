@@ -44,6 +44,7 @@ Changelog
 *Speculative Decoding*
 
 - Offline training of the plain DFlash draft now supports context parallelism (``training.cp_size > 1``); other DFlash-family setups with ``cp_size > 1`` now raise an error.
+- ``examples/speculative_decoding/main.py`` now logs the draft training accuracy, the estimated AR and the component losses averaged over all ranks, instead of rank 0's alone, and also logs the DFlash family's ``draft_metrics`` (such as LiLiCorr's loss terms) the same way.
 
 *Megatron Framework (M-LM / M-Bridge)*
 
