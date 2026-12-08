@@ -17,7 +17,7 @@
 - [Experiments and results](#experiments-and-results)
 - [Ablations](ABLATIONS.md)
   - [Cascade-KTO significantly reduces IFBench and MMMU-Pro cap hits](ablations/kto_cascade_ablation.md)
-  - [Can KTO method escape doomed reasoning loops?](ablations/kto_loop_escape_ablation.md)
+  - [QAKTO avoids doomed loops after short QAD loop prefixes, but not long ones](ablations/kto_loop_escape_ablation.md)
 - [Conclusions and Future work](#conclusions-and-future-work)
 
 ## Introduction

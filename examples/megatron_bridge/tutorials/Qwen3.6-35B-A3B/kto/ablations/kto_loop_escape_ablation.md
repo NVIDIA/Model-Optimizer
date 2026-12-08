@@ -1,4 +1,4 @@
-# Can KTO method escape doomed reasoning loops?
+# QAKTO avoids doomed loops after short QAD loop prefixes, but not long ones
 
 This ablation tests whether QAKTO reduces doomed reasoning loops when continuing a response where the QAD baseline has started looping.
 
