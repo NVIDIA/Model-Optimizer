@@ -25,7 +25,7 @@ from onnx import TensorProto, helper, numpy_helper
 from onnx.reference import ReferenceEvaluator
 from onnxscript import ir
 
-from modelopt.onnx.graph_surgery.dla_transforms.cleanup import deduplicate_initializers
+from modelopt.onnx.graph_surgery.dla_transforms import cleanup as cleanup_passes
 from modelopt.onnx.graph_surgery.dla_transforms.context import DlaGraph
 from modelopt.onnx.graph_surgery.dla_transforms.stages import cleanup
 
@@ -90,6 +90,7 @@ def test_cleanup_preserves_public_names_and_shared_reshape_consumers(shared, pre
     "kind",
     [
         "noncontiguous",
+        "mismatched_chunks",
         "strings",
         "hash_collision",
         "int4",
@@ -101,12 +102,12 @@ def test_cleanup_preserves_public_names_and_shared_reshape_consumers(shared, pre
         "int4_collision",
     ],
 )
-def test_initializer_deduplication_preserves_storage_contents(kind, monkeypatch, tmp_path):
+def test_initializer_deduplication_preserves_storage_contents(kind, monkeypatch, tmp_path_factory):
     """Reuse logical contents across storage forms without fully unpacking INT4 weights."""
     packed = kind.startswith(("int4", "uint4"))
     from_proto = kind.endswith(("_proto", "_int32"))
     measure_memory = kind in {"int4", "uint4"}
-    if kind in {"noncontiguous", "hash_collision"}:
+    if kind in {"noncontiguous", "mismatched_chunks", "hash_collision"}:
         source = np.arange(6, dtype=np.float32).reshape(2, 3).T
         tensors = [ir.tensor(source), ir.tensor(source.copy()), ir.tensor(source + 1)]
         assert not tensors[0].numpy().flags.c_contiguous
@@ -127,6 +128,7 @@ def test_initializer_deduplication_preserves_storage_contents(kind, monkeypatch,
             ir.PackedTensor(different, dtype, shape=source.shape),
         ]
         if kind.endswith("_external"):
+            tmp_path = tmp_path_factory.mktemp("initializers")
             for i in (0, 1, 3):
                 filename = f"constant_{i}.bin"
                 (tmp_path / filename).write_bytes(b"pad" + tensors[i].numpy_packed().tobytes())
@@ -184,6 +186,18 @@ def test_initializer_deduplication_preserves_storage_contents(kind, monkeypatch,
         working = ir.serde.deserialize_model(serialized)
         nodes = list(working.graph)
     with monkeypatch.context() as patch:
+        if kind == "mismatched_chunks":
+            original_chunks = cleanup_passes._tensor_chunks
+
+            def split_second_initializer(tensor):
+                for chunk in original_chunks(tensor):
+                    if tensor is tensors[1] and len(chunk) > 5:
+                        yield chunk[:5]
+                        yield chunk[5:]
+                    else:
+                        yield chunk
+
+            patch.setattr(cleanup_passes, "_tensor_chunks", split_second_initializer)
         if kind == "hash_collision" or kind.endswith("_collision"):
             patch.setattr(
                 "modelopt.onnx.graph_surgery.dla_transforms.cleanup.hashlib.sha256",
@@ -192,7 +206,7 @@ def test_initializer_deduplication_preserves_storage_contents(kind, monkeypatch,
         if measure_memory:
             tracemalloc.start()
         try:
-            assert deduplicate_initializers(working) == (2 if packed else 1)
+            assert cleanup_passes.deduplicate_initializers(working) == (2 if packed else 1)
             if measure_memory:
                 _, peak = tracemalloc.get_traced_memory()
                 assert peak < 2 * 1024 * 1024
