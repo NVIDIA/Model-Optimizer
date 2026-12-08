@@ -1,6 +1,6 @@
 # Can KTO method escape doomed reasoning loops?
 
-This ablation tests whether QAKTO reduces cap hits and doomed reasoning loops when continuing a response where the QAD baseline has started looping.
+This ablation tests whether QAKTO reduces doomed reasoning loops when continuing a response where the QAD baseline has started looping.
 
 We compared the QAD baseline and QAKTO on 11 SciCode questions held out from KTO training. We selected at most two looping QAD responses per question, before examining QAKTO results. Seven questions contributed two responses each; four had only one qualifying response among those checked. This gave 18 selected source responses. Each source response had 11 starting points and 25 matched generation seeds: 4,950 continuations per checkpoint, 9,900 total.
 
@@ -10,13 +10,13 @@ For example, subtask 32.2 asks for code to model the coupled motion of laser-tra
 
 Generation starts from either the original question alone or a prefix of its QAD response. “Before repeat” stops just before the second copy of the repeated paragraph used to mark the loop's start. “+2,048” keeps another 2,048 tokens from that response before the model continues. The 131,072-token cap includes the forced response prefix and new output, excluding the question.
 
-<img src="../figures/kto-qad-loop-validation-cap-hits.png" alt="QAD baseline and QAKTO cap-hit rates across 11 held-out SciCode questions and continuation starting points" width="600">
-
 We use the [original KTO tutorial's loop definition](../reproducibility/README.md#collect-kto-training-responses). We count a doomed reasoning loop when a continuation:
 
 - Hits the token cap.
 - Produces no final answer.
 - Repeats the same paragraph at least three times in its newly generated reasoning, ignoring whitespace.
+
+Across all starting points, 99.4% of QAD cap hits (2,738/2,755) and 100% of QAKTO cap hits (1,296/1,296) were doomed reasoning loops.
 
 <img src="../figures/kto-qad-loop-validation-doomed-loops.png" alt="QAD baseline and QAKTO doomed reasoning loop rates across 11 held-out SciCode questions and continuation starting points" width="600">
 
