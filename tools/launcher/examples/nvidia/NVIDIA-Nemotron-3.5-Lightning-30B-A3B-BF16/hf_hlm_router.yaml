@@ -76,7 +76,7 @@ pipeline:
 
   # Step 3: Dense MTP baseline on SPEED-Bench qualitative.
   task_2:
-    script: common/specdec_bench/quick_check.sh
+    script: common/specdec_bench/run.sh
     args:
       - --engine VLLM
       - --speculative_algorithm MTP
@@ -93,6 +93,7 @@ pipeline:
       - --save_dir /scratchspace/acceptance_dense
     environment:
       - HF_MODEL_CKPT: <<global_vars.hf_model>>
+      - HF_LOCAL: /hf-local
       - VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
     slurm_config:
       _factory_: "slurm_factory"
@@ -104,7 +105,7 @@ pipeline:
   # Step 4: Same benchmark with the hierarchical draft. Needs a vLLM build that
   # includes vllm-project/vllm#67300.
   task_3:
-    script: common/specdec_bench/quick_check.sh
+    script: common/specdec_bench/run.sh
     args:
       - --engine VLLM
       - --speculative_algorithm MTP
@@ -122,6 +123,7 @@ pipeline:
       - --save_dir /scratchspace/acceptance_hlm
     environment:
       - HF_MODEL_CKPT: <<global_vars.hf_model>>
+      - HF_LOCAL: /hf-local
       - VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
     slurm_config:
       _factory_: "slurm_factory"
