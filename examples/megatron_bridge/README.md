@@ -152,8 +152,9 @@ QAD restores placement from ModelOpt state; legacy checkpoints keep pre-FC2
 weighting. Changing placement requires fresh PTQ on an unquantized model and
 a fresh layerwise directory.
 
-Supports SequentialMLP and TEGroupedMLP. TE operation-fuser,
-`moe_apply_probs_on_input` and zero-copy buffers are unsupported.
+Supports SequentialMLP and TEGroupedMLP. Models using the TE operation fuser or
+`moe_apply_probs_on_input` retain native placement. Post-FC2 weighting does not
+support zero-copy buffers.
 
 ### Vision-Language Models (VLMs)
 

@@ -668,14 +668,12 @@ class QuantRecipe(CustomHPType):
         self.compression = estimate_quant_compression(self.config)
 
         self._str_repr: str = f"{name}(effective-bits: {self.compression * 16})"
-        self._config_signature = self.checkpoint_signature
+        self._config_signature = self.config.model_dump_json()
 
     @property
     def checkpoint_signature(self) -> str:
         """Return the canonical identity used for ordering and checkpoint validation."""
-        if hasattr(self, "_config_signature"):
-            return self._config_signature
-        return self.config.model_dump_json()
+        return getattr(self, "_config_signature", self.config.model_dump_json())
 
     @property
     def is_no_quant(self) -> bool:

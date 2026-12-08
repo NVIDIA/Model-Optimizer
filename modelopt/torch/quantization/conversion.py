@@ -63,18 +63,26 @@ __all__ = [
 
 
 def convert_to_quantized_model(
-    model: ModelLikeModule, config: QuantizeConfig, *, _post_fc2: bool = True
+    model: ModelLikeModule, config: QuantizeConfig, *, _post_fc2: bool | None = None
 ) -> ConvertReturnType:
     """Convert the model to a quantized one as per `config`."""
     # initialize the true module if necessary
     model = model.init_modellike() if isinstance(model, ModelLikeModule) else model
 
-    if _post_fc2:
-        # Refuse incompatible native experts before replacing them or their child linears.
-        for module in model.modules():
-            quant_cls = QuantModuleRegistry.get(type(module))
-            if quant_cls is not None and issubclass(quant_cls, _PostFC2RouterWeightingMixin):
-                _PostFC2RouterWeightingMixin._validate_post_fc2_router_weighting(module)
+    experts = []
+    for module in model.modules():
+        quant_cls = QuantModuleRegistry.get(type(module))
+        if quant_cls is not None and issubclass(quant_cls, _PostFC2RouterWeightingMixin):
+            experts.append(module)
+    if _post_fc2 is None:
+        # Keep one placement per checkpoint; incompatible experts retain native execution.
+        _post_fc2 = all(
+            _PostFC2RouterWeightingMixin._supports_post_fc2_router_weighting(m) for m in experts
+        )
+    elif _post_fc2:
+        # A restored checkpoint must keep the placement its scales were calibrated with.
+        for module in experts:
+            _PostFC2RouterWeightingMixin._validate_post_fc2_router_weighting(module)
 
     replace_quant_module(model, version=ModeloptStateManager(model).state_version)
     set_quantizer_by_cfg(model, config.get("quant_cfg", []))

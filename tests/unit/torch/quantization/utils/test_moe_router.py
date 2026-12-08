@@ -139,8 +139,6 @@ def _inputs(dtype=torch.float32):
         (True, "metadata"),
         (False, "metadata"),
         (False, "legacy"),
-        (True, "config"),
-        (False, "config"),
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -157,12 +155,10 @@ def test_fc2_calibration_and_qad_restore(tmp_path, enabled, layout, dtype):
     checkpoint = tmp_path / "ptq.pth"
     mto.save(model, checkpoint)
     saved_state = copy.deepcopy(mto.modelopt_state(model))
-    if layout != "metadata":
+    if layout == "legacy":
         for mode, state in saved_state["modelopt_state_dict"]:
             if mode in ("quantize", "auto_quantize"):
                 state["metadata"].pop("moe_router_weight_after_fc2", None)
-                if layout == "config":
-                    state["config"]["moe_router_weight_after_fc2"] = enabled
         torch.save(
             {"modelopt_state": saved_state, "model_state_dict": model.state_dict()}, checkpoint
         )
@@ -170,6 +166,12 @@ def test_fc2_calibration_and_qad_restore(tmp_path, enabled, layout, dtype):
     common = copy.deepcopy(saved_state)
     for _, state in common["modelopt_state_dict"]:
         state["metadata"].pop("quantizer_state", None)
+    if enabled:
+        incompatible = nn.Sequential(_Expert(dtype))
+        incompatible[0].config.moe_apply_probs_on_input = True
+        with pytest.raises(ValueError, match="Post-FC2 router weighting"):
+            mto.restore_from_modelopt_state(incompatible, common)
+        assert type(incompatible[0]) is _Expert
     common_restored = mto.restore_from_modelopt_state(nn.Sequential(_Expert(dtype)), common)
     assert common_restored[0]._modelopt_router_weight_after_fc2 == enabled
     restored = mto.restore(nn.Sequential(_Expert(dtype)), checkpoint)
@@ -202,14 +204,36 @@ def test_fc2_calibration_and_qad_restore(tmp_path, enabled, layout, dtype):
 
 
 @pytest.mark.parametrize("conflict", ["moe_apply_probs_on_input", "_with_fused_impl"])
-def test_post_fc2_rejects_incompatible_execution(conflict):
-    model = nn.Sequential(_Expert())
-    target = model[0].config if conflict == "moe_apply_probs_on_input" else model[0]
-    setattr(target, conflict, True)
-    with pytest.raises(ValueError, match="moe_router_weight_after_fc2"):
-        mtq.quantize(model, _config(), lambda m: m[0](*_inputs()))
-    assert type(model[0]) is _Expert
-    assert type(model[0].linear_fc2) is nn.Linear
+@pytest.mark.parametrize("expert_index", [0, 1])
+def test_post_fc2_keeps_native_incompatible_execution(tmp_path, conflict, expert_index):
+    def create_model():
+        model = nn.Sequential(_Expert(), _Expert())
+        expert = model[expert_index]
+        target = expert.config if conflict == "moe_apply_probs_on_input" else expert
+        setattr(target, conflict, True)
+        return model
+
+    model = create_model()
+    inputs = _inputs()
+    mtq.quantize(model, _config(), lambda m: [expert(*inputs) for expert in m])
+    hidden, _, probs = inputs
+    weighted = hidden.relu() * probs[:, None]
+    for expert in model:
+        assert expert._modelopt_router_weight_after_fc2 is False
+        quantizer = expert.linear_fc2.input_quantizer
+        torch.testing.assert_close(quantizer.amax, weighted.abs().max())
+        expected = (
+            F.linear(quantizer(weighted), expert.linear_fc2.weight) + expert.bias * probs[:, None]
+        )
+        torch.testing.assert_close(expert(*inputs)[0], expected, rtol=0, atol=0)
+    state = mto.modelopt_state(model)["modelopt_state_dict"][0][1]
+    assert state["metadata"]["moe_router_weight_after_fc2"] is False
+    checkpoint = tmp_path / "native.pth"
+    mto.save(model, checkpoint)
+    restored = mto.restore(create_model(), checkpoint)
+    for expert, original in zip(restored, model):
+        assert expert._modelopt_router_weight_after_fc2 is False
+        torch.testing.assert_close(expert(*inputs)[0], original(*inputs)[0], rtol=0, atol=0)
 
 
 def test_post_fc2_rejects_zero_copy_buffers():

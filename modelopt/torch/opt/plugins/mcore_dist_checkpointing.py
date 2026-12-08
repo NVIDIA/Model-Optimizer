@@ -617,10 +617,7 @@ def restore_sharded_modelopt_state(
 
                     _validate_router_weighting(
                         model[0],
-                        state["metadata"].get(
-                            "moe_router_weight_after_fc2",
-                            state["config"].get("moe_router_weight_after_fc2", False),
-                        ),
+                        state["metadata"].get("moe_router_weight_after_fc2", False),
                     )
         _read_checkpoint_layout([model[0]], checkpoint_name, prefix)
         return

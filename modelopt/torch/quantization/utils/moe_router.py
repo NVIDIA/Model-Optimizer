@@ -81,14 +81,20 @@ class _PostFC2RouterWeightingMixin:
     config: Any
     _modelopt_router_weight_after_fc2 = False
 
+    def _supports_post_fc2_router_weighting(self):
+        return not (
+            getattr(self.config, "moe_apply_probs_on_input", False)
+            or getattr(self, "_with_fused_impl", False)
+        )
+
     def _validate_post_fc2_router_weighting(self):
         if getattr(self.config, "moe_apply_probs_on_input", False):
             raise ValueError(
-                "moe_router_weight_after_fc2 is incompatible with moe_apply_probs_on_input."
+                "Post-FC2 router weighting is incompatible with moe_apply_probs_on_input."
             )
         if getattr(self, "_with_fused_impl", False):
             raise ValueError(
-                "moe_router_weight_after_fc2 requires the TE operation fuser to be disabled."
+                "Post-FC2 router weighting requires the TE operation fuser to be disabled."
             )
 
     def forward(

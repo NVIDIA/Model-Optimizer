@@ -75,9 +75,6 @@ class ModeDescriptor(ABC):
     def config_class(self) -> type[ModeloptBaseConfig]:
         """Specifies the config class for the mode."""
 
-    def migrate_state(self, state: ModeState) -> None:
-        """Migrate checkpoint state in place before validating its configuration."""
-
     @property
     def next_modes(self) -> set[str] | None:
         """Modes that must immediately follow this mode.

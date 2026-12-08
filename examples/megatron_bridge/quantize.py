@@ -309,8 +309,7 @@ def get_quant_config(args: argparse.Namespace) -> dict:
             raise TypeError(
                 f"Expected a PTQ recipe but got {type(recipe).__name__} from {args.recipe}"
             )
-        config = recipe.quantize.model_dump()
-        return config
+        return recipe.quantize.model_dump()
 
     if args.quant_cfg in QUANT_CFG_CHOICES:
         mtq_config = QUANT_CFG_CHOICES[args.quant_cfg]
