@@ -220,6 +220,7 @@ Changelog
 - Nemotron-3.5-Super-VL exports made with Transformers 5.18 or newer now keep the config field names (such as ``llm_config``) that serving frameworks need to load them. Re-export affected checkpoints.
 - Fix ``examples/vllm_serve/vllm_serve_fakequant.py`` calibration failing on vLLM 0.34.0 and later with ``TypeError: _reserved_block_count() missing 1 required keyword-only argument: 'vllm_config'``.
 - For dense Qwen3.5 checkpoints with an LM-head size mismatch in TensorRT-LLM 1.3.0, use ``model_type/qwen3_5/auto_quantize/w4a8_awq_beta_fp8_at_6p0bits-decoder_only`` to keep the output head unquantized and outside the 6-bit decoder budget. Rerun from the original weights and omit ``--auto_quantize_checkpoint`` or give it a fresh path.
+- Weight calibration of native FP8 linears (Hugging Face ``FP8Linear``, e.g. the dense layers of GLM-5.3-Flash) now reads the weight with its FP8 scales instead of the raw FP8 values, whose FP8-range amax could zero INT4 weights or degrade FP8 and NVFP4 ones; re-quantize affected checkpoints. GPTQ and imatrix now refuse these layers with an error asking to call ``unpack_weight()`` first, which now dequantizes into the model's dtype instead of fp32, rather than crashing in the encoder.
 
 *ONNX*
 
