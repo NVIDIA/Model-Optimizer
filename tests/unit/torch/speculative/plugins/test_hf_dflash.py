@@ -21,6 +21,7 @@ GPU-dependent tests (training forward, module forward) are in tests/gpu/.
 import json
 import logging
 import os
+import warnings
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -913,6 +914,8 @@ class TestDFlashDraftWidth:
         model = _converted_with_width(width)
         assert isinstance(model.dflash_module.input_adapter, torch.nn.Identity)
         assert isinstance(model.dflash_module.output_adapter, torch.nn.Identity)
+        # Empty metadata, as older ModelOpt versions require to restore the checkpoint.
+        assert mto.modelopt_state(model)["modelopt_state_dict"][-1][1]["metadata"] == {}
         model.get_exporter().export(tmp_path)
         with open(tmp_path / "config.json") as f:
             assert "target_hidden_size" not in json.load(f)
@@ -921,8 +924,14 @@ class TestDFlashDraftWidth:
     def test_export_writes_the_target_width_and_adapters(self, width, tmp_path):
         from safetensors.torch import load_file
 
+        exporter = _converted_with_width(width).get_exporter()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            with pytest.raises(UserWarning, match="target_hidden_size"):
+                exporter.export(tmp_path)
+        assert not any(tmp_path.iterdir())  # the warning comes before any file is written
         with pytest.warns(UserWarning, match="target_hidden_size"):
-            _converted_with_width(width).get_exporter().export(tmp_path)
+            exporter.export(tmp_path)
         with open(tmp_path / "config.json") as f:
             cfg = json.load(f)
         assert cfg["hidden_size"] == width
@@ -972,8 +981,7 @@ class TestDFlashDraftWidth:
         mode_state = state["modelopt_state_dict"][-1][1]
         mode_state["config"]["dflash_architecture_config"]["hidden_size"] = BASE_HIDDEN // 2
         mode_state["metadata"] = {}
-        with pytest.warns(UserWarning, match="saved before drafts could set their own width"):
-            model_test = mto.restore_from_modelopt_state(get_tiny_llama(num_hidden_layers=4), state)
+        model_test = mto.restore_from_modelopt_state(get_tiny_llama(num_hidden_layers=4), state)
         assert isinstance(model_test.dflash_module.input_adapter, torch.nn.Identity)
         model_test.dflash_module.load_state_dict(model_ref.dflash_module.state_dict())
 

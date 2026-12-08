@@ -126,9 +126,15 @@ def convert_to_dflash_model(model: nn.Module, config: DFlashConfig) -> ConvertRe
     dflash_model = registry.convert(model)
     dflash_model.modify(config)
 
-    # The width the draft was built at. Checkpoints saved before a draft could set its own
-    # width have no metadata; restore_dflash_model rebuilds those at the base width.
-    metadata = {"draft_hidden_size": dflash_model.dflash_config.hidden_size}
+    # Record a width other than the base model's, so restore_dflash_model can tell such a
+    # draft from one saved before a draft could set its own width. Equal-width drafts keep
+    # the empty metadata older ModelOpt versions expect.
+    draft_hidden_size = dflash_model.dflash_config.hidden_size
+    metadata = (
+        {"draft_hidden_size": draft_hidden_size}
+        if draft_hidden_size != dflash_model.dflash_config.target_hidden_size
+        else {}
+    )
     return dflash_model, metadata
 
 
@@ -145,16 +151,9 @@ def restore_dflash_model(
         for k, v in config.dflash_architecture_config.items()
         if k not in _DEPRECATED_ARCHITECTURE_KEYS
     }
-    if "draft_hidden_size" not in metadata and "hidden_size" in config.dflash_architecture_config:
-        # Saved before a draft could set its own width: its hidden_size was ignored and the
-        # draft built at the base model's width. Rebuild it that way so its weights load.
-        warnings.warn(
-            "This DFlash checkpoint was saved before drafts could set their own width, so its "
-            f"dflash_architecture_config.hidden_size="
-            f"{config.dflash_architecture_config['hidden_size']} was ignored and the draft was "
-            "built at the base model's width. Restoring it at that width.",
-            stacklevel=2,
-        )
+    if "draft_hidden_size" not in metadata:
+        # Built at the base model's width: saved before a draft could set its own width (its
+        # hidden_size, if any, was ignored then) or at equal widths. Rebuild it at that width.
         config.dflash_architecture_config = {
             k: v for k, v in config.dflash_architecture_config.items() if k != "hidden_size"
         }

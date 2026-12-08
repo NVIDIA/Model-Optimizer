@@ -478,6 +478,8 @@ class DFlashExporter(SpeculativeDecodingExporter):
 
     def export(self, export_dir: Path | str, dtype: torch.dtype | None = None):
         """Export the DFlash draft model to deployment format."""
+        # Build the config first, since it can warn or raise, so nothing is written then.
+        drafter_config = self._export_config()
         export_dir = Path(export_dir)
         export_dir.mkdir(parents=True, exist_ok=True)
 
@@ -503,9 +505,7 @@ class DFlashExporter(SpeculativeDecodingExporter):
             drafter_sd = {k: v.to(dtype) for k, v in drafter_sd.items()}
         save_file(drafter_sd, f"{export_dir}/model.safetensors")
 
-        # Export config
-        drafter_config = self._export_config()
-        # Update torch_dtype to match actual exported weights
+        # Export config; update torch_dtype to match actual exported weights
         if dtype is not None:
             drafter_config["torch_dtype"] = str(dtype).replace("torch.", "")
         if hf_quant_config is not None:
