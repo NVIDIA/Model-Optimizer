@@ -352,14 +352,18 @@ class EagleTrainerWithAccLog(Trainer):
             return contextlib.nullcontext, inputs
         return super()._prepare_context_parallel_inputs(model, inputs)
 
-    def compute_loss(self, *args, **kwargs):
+    def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
         """Override compute_loss to save train accs and per-component losses in trainer state."""
         if not hasattr(self.state, "training_accs"):
             self.state.training_accs = []
         if not hasattr(self.state, "component_losses"):
             self.state.component_losses = {"eagle": [], "preservation": []}
         kwargs.pop("num_items_in_batch", None)
-        loss, outputs = super().compute_loss(return_outputs=True, *args, **kwargs)
+        loss, outputs = super().compute_loss(model, inputs, return_outputs=True, **kwargs)
+        # prediction_step asks for the outputs too, and its batches are not training ones:
+        # recording them would fold eval accuracy into the logged train_acc.
+        if not model.training:
+            return (loss, outputs) if return_outputs else loss
         if hasattr(outputs, "train_acc") and any(outputs.train_acc):
             self.state.training_accs.append(outputs.train_acc)
         # Track per-component losses
