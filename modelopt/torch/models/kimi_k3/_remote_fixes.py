@@ -111,10 +111,9 @@ def _patch_kda_beta_sigmoid(kmod) -> None:
     fla-core 0.5.x silently ignores ``use_beta_sigmoid_in_kernel``, so its ``chunk_kda`` /
     ``fused_recurrent_kda`` use the raw gate, and on trained weights the delta-rule recurrence
     (``|1 - beta*||k||^2| > 1``) diverges to inf, a NaN amax in calibration. Random weights keep
-    ``beta`` small enough to hide it. Idempotent.
+    ``beta`` small enough to hide it. Idempotent: a kernel is wrapped unless it carries the wrapper's
+    mark, as executing the module again in place binds its kernels anew and keeps its other globals.
     """
-    if getattr(kmod, "_kimi_k3_beta_sigmoid_patched", False):
-        return
     kernels = [
         f for f in ("chunk_kda", "fused_recurrent_kda") if getattr(kmod, f, None) is not None
     ]
@@ -128,6 +127,7 @@ def _patch_kda_beta_sigmoid(kmod) -> None:
             "diverge to inf on trained weights; the checkpoint's remote code is not the one this "
             "adapter patches."
         )
+    wrapped = []
     for fname in kernels:
         orig = getattr(kmod, fname)
         if getattr(orig, "_kimi_k3_beta_wrapped", False):
@@ -171,11 +171,12 @@ def _patch_kda_beta_sigmoid(kmod) -> None:
             return _wrapped
 
         setattr(kmod, fname, _make(orig, fname))
-    kmod._kimi_k3_beta_sigmoid_patched = True
-    print_rank_0(
-        "[kimi_k3] patched chunk_kda/fused_recurrent_kda: apply sigmoid(beta) in torch "
-        "(fla-core use_beta_sigmoid_in_kernel is a no-op -> KDA state explodes on real weights)"
-    )
+        wrapped.append(fname)
+    if wrapped:
+        print_rank_0(
+            f"[kimi_k3] patched {'/'.join(wrapped)}: apply sigmoid(beta) in torch "
+            "(fla-core use_beta_sigmoid_in_kernel is a no-op -> KDA state explodes on real weights)"
+        )
 
 
 def _shim_create_causal_mask(kmod) -> None:

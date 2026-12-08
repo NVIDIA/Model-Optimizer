@@ -23,6 +23,7 @@ undone after each test.
 
 import copy
 import json
+import os
 import shutil
 import sys
 import types
@@ -851,6 +852,18 @@ def test_prepare_refusal_finds_a_config_naming_no_model_class(monkeypatch):
     assert unnamed.text_config.quantization_config == scheme
 
 
+# The KDA kernels the checkpoint's code imports from fla-core, with fla-core 0.5.0's signatures.
+_KDA_KERNELS = """
+
+def chunk_kda(q, k, v, g, beta, scale=None, initial_state=None, **kwargs):
+    return beta
+
+
+def fused_recurrent_kda(q, k, v, g, beta, A_log=None, dt_bias=None, scale=None, **kwargs):
+    return beta
+"""
+
+
 @pytest.mark.usefixtures(
     "private_conversion_registry", "restore_loader_hooks", "torch_a2a_unregistered"
 )
@@ -858,7 +871,9 @@ def test_prepare_s_patches_stay_on_the_code_loaded_through_another_path(monkeypa
     """transformers loads another copy of the checkpoint's code for another path to the checkpoint,
     and executes a module again when the files it hashes change. The prepared config and the
     converters assume the patched block, so ``prepare`` keeps its patches on every such module, as
-    the other Kimi adapters keep theirs: built through the other path, the code is patched too."""
+    the other Kimi adapters keep theirs: built through the other path, the code is patched too.
+    Executed again in place, a module keeps its other globals but binds its classes and its KDA
+    kernels anew, and each is patched again."""
     modules = tmp_path / "modules"
     modules.mkdir()
     monkeypatch.setattr(dmu, "HF_MODULES_CACHE", str(modules))
@@ -870,6 +885,8 @@ def test_prepare_s_patches_stay_on_the_code_loaded_through_another_path(monkeypa
     ckpt = tmp_path / "ckpt"
     ckpt.mkdir()
     shutil.copy(kimi_k3_tiny_modeling.__file__, ckpt / "modeling_kimi_k3.py")
+    with open(ckpt / "modeling_kimi_k3.py", "a") as modeling:
+        modeling.write(_KDA_KERNELS)
     text = {"model_type": "kimi_linear", "num_experts": 4, "num_hidden_layers": 2}
     auto_map = {**_AUTO_MAP, "AutoConfig": "modeling_kimi_k3.KimiK3Config"}
     stored = {"model_type": "kimi_k3", "auto_map": auto_map, "text_config": text}
@@ -887,6 +904,20 @@ def test_prepare_s_patches_stay_on_the_code_loaded_through_another_path(monkeypa
         assert ".same_ckpt." in again.__module__  # a copy of its own, under the other path
         assert sys.modules[again.__module__].KimiSparseMoeBlock._kimi_k3_ep_patched
         assert again.tie_weights._kimi_k3_kwargs_shim
+
+        module = sys.modules[type(config).__module__]
+        executed = module.__transformers_module_hash__
+        with open(module.__file__, "a") as modeling:
+            modeling.write("\n")  # a change to the copy transformers executes, which it hashes
+        dmu.get_class_in_module(
+            "KimiK3ForConditionalGeneration", os.path.relpath(module.__file__, modules)
+        )
+
+        assert module.__transformers_module_hash__ != executed  # executed again
+        assert sys.modules[module.__name__] is module  # in place
+        assert module.KimiSparseMoeBlock._kimi_k3_ep_patched
+        assert module.chunk_kda._kimi_k3_beta_wrapped
+        assert module.fused_recurrent_kda._kimi_k3_beta_wrapped
     finally:
         for name in set(sys.modules) - loaded:
             if name.startswith("transformers_modules."):
