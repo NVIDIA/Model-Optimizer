@@ -1065,6 +1065,57 @@ def test_normalize_nvfp4_preserves_blocked_public_identity_output():
     finalize_dynamo_export(packed, 23)
     onnx.checker.check_model(packed, full_check=True)
 
+    # Also verify exposing the raw blocked marker output declared as FLOAT16, and public INT4 Identity.
+    raw_marker_model = _model(
+        [
+            helper.make_node("Reshape", ["weight", "blocked_shape"], ["blocked"]),
+            _nvfp4_marker("blocked", "public_blocked_dq"),
+            helper.make_node("Reshape", ["public_blocked_dq", "orig_shape"], ["restored"]),
+            helper.make_node("Transpose", ["restored"], ["weight_t"], perm=[1, 0]),
+            helper.make_node("Gemm", ["input", "weight_t"], ["output"]),
+        ],
+        initializers=[
+            _tensor("weight", np.ones((4, 16), dtype=np.float16), np.float16),
+            blocked_shape,
+            orig_shape,
+        ],
+        inputs=[_value("input", TensorProto.FLOAT16, shape=(1, 16))],
+        outputs=[
+            _value("output", TensorProto.FLOAT16, shape=(1, 4)),
+            _value("public_blocked_dq", TensorProto.FLOAT16, shape=(1, 4, 16)),
+        ],
+        trt_opset=1,
+    )
+    normalize_dynamo_weight_paths(raw_marker_model)
+    packed_raw = NVFP4QuantExporter.process_model(raw_marker_model)
+    finalize_dynamo_export(packed_raw, 23)
+    onnx.checker.check_model(packed_raw, full_check=True)
+
+    int4_id_model = _model(
+        [
+            helper.make_node(
+                "DequantizeLinear",
+                ["int4_w", "int4_scale"],
+                ["int4_dq"],
+                axis=-1,
+                block_size=4,
+            ),
+            helper.make_node("Identity", ["int4_dq"], ["public_int4_id"]),
+            helper.make_node("MatMul", ["int4_in", "public_int4_id"], ["int4_out"]),
+        ],
+        initializers=[
+            _tensor("int4_w", np.ones((2, 4), dtype=np.float32)),
+            _tensor("int4_scale", np.ones((2, 1), dtype=np.float32)),
+        ],
+        inputs=[_value("int4_in", TensorProto.FLOAT, shape=(1, 2))],
+        outputs=[
+            _value("int4_out", TensorProto.FLOAT, shape=(1, 4)),
+            _value("public_int4_id", TensorProto.FLOAT, shape=(2, 4)),
+        ],
+    )
+    normalize_dynamo_weight_paths(int4_id_model)
+    assert "public_int4_id" in {out for n in int4_id_model.graph.node for out in n.output}
+
 
 def test_normalize_nvfp4_preserves_public_cast_transposed_matmul_output():
     weight = _tensor("weight", np.ones((4, 16), dtype=np.float32))

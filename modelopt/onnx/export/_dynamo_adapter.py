@@ -327,7 +327,10 @@ def _remove_identity(graph, path: list[onnx.NodeProto], marker_output: str) -> l
         for index, input_name in enumerate(node.input):
             if input_name == replacement:
                 node.input[index] = marker_output
-    _remove_nodes(graph, [identity])
+    if replacement in {out.name for out in graph.output if out.name}:
+        identity.input[0] = marker_output
+    else:
+        _remove_nodes(graph, [identity])
     return path
 
 
@@ -439,6 +442,11 @@ def _normalize_nvfp4_path(
     producers,
 ) -> None:
     graph_outputs = {out.name for out in graph.output if out.name}
+    graph_output_elem_types = {
+        out.name: out.type.tensor_type.elem_type
+        for out in graph.output
+        if out.name and out.type.HasField("tensor_type")
+    }
     full_path = list(path)
     reshape = next((node for node in full_path if node.op_type == "Reshape"), None)
     if prefix_reshape is None and reshape is not None:
@@ -467,6 +475,7 @@ def _normalize_nvfp4_path(
     helper_nodes_after_marker: list[onnx.NodeProto] = []
     orig_marker_output = marker.output[0]
     canonical_fp32 = orig_marker_output
+    blocked_fp32: str | None = None
 
     if prefix_reshape is not None:
         marker.input[0] = weight.name
@@ -475,14 +484,36 @@ def _normalize_nvfp4_path(
         if orig_marker_output in graph_outputs:
             canonical_fp32 = _make_unique_tensor_name(graph, f"{orig_marker_output}_canonical")
             marker.output[0] = canonical_fp32
-            helper_nodes_after_marker.append(
-                onnx.helper.make_node(
-                    "Reshape",
-                    [canonical_fp32, prefix_reshape.input[1]],
-                    [orig_marker_output],
-                    name=f"{orig_marker_output}_blocked_reshape",
+            marker_out_dtype = graph_output_elem_types.get(orig_marker_output, 0)
+            if marker_out_dtype not in (0, onnx.TensorProto.FLOAT):
+                blocked_fp32 = _make_unique_tensor_name(graph, f"{canonical_fp32}_blocked")
+                helper_nodes_after_marker.extend(
+                    [
+                        onnx.helper.make_node(
+                            "Reshape",
+                            [canonical_fp32, prefix_reshape.input[1]],
+                            [blocked_fp32],
+                            name=f"{blocked_fp32}_reshape",
+                        ),
+                        onnx.helper.make_node(
+                            "Cast",
+                            [blocked_fp32],
+                            [orig_marker_output],
+                            name=f"{orig_marker_output}_output_cast",
+                            to=marker_out_dtype,
+                        ),
+                    ]
                 )
-            )
+            else:
+                blocked_fp32 = orig_marker_output
+                helper_nodes_after_marker.append(
+                    onnx.helper.make_node(
+                        "Reshape",
+                        [canonical_fp32, prefix_reshape.input[1]],
+                        [orig_marker_output],
+                        name=f"{orig_marker_output}_blocked_reshape",
+                    )
+                )
 
     last_public_idx = max(
         (idx for idx, node in enumerate(full_path) if node.output[0] in graph_outputs),
@@ -499,7 +530,13 @@ def _normalize_nvfp4_path(
             trans_b.i = 1 - trans_b.i
         terminal.input[1] = canonical_fp32
     elif transpose is not None and terminal.op_type == "MatMul":
-        if transpose.output[0] in graph_outputs and cast is not None:
+        transpose_public_non_fp32 = transpose.output[
+            0
+        ] in graph_outputs and graph_output_elem_types.get(transpose.output[0], 0) not in (
+            0,
+            onnx.TensorProto.FLOAT,
+        )
+        if transpose.output[0] in graph_outputs and (cast is not None or transpose_public_non_fp32):
             compute_trans_out = _make_unique_tensor_name(
                 graph, f"{transpose.output[0]}_nvfp4_compute"
             )
@@ -564,9 +601,7 @@ def _normalize_nvfp4_path(
             )
             if needs_blocked_input:
                 assert prefix_reshape is not None
-                if orig_marker_output in graph_outputs:
-                    blocked_fp32 = orig_marker_output
-                else:
+                if blocked_fp32 is None:
                     blocked_fp32 = _make_unique_tensor_name(graph, f"{canonical_fp32}_blocked")
                     helper_nodes_after_marker.append(
                         onnx.helper.make_node(
@@ -576,10 +611,33 @@ def _normalize_nvfp4_path(
                             name=f"{blocked_fp32}_reshape",
                         )
                     )
-                public_chain[0].input[0] = blocked_fp32
+                chain_entry = blocked_fp32
             else:
-                public_chain[0].input[0] = canonical_fp32
+                chain_entry = canonical_fp32
 
+            pre_cast_public_dtype = next(
+                (
+                    graph_output_elem_types.get(n.output[0], 0)
+                    for n in itertools.takewhile(lambda n: n.op_type != "Cast", public_chain)
+                    if n.output[0] in graph_outputs
+                    and graph_output_elem_types.get(n.output[0], 0) != 0
+                ),
+                0,
+            )
+            if pre_cast_public_dtype not in (0, onnx.TensorProto.FLOAT):
+                cast_entry = _make_unique_tensor_name(graph, f"{chain_entry}_public_cast")
+                helper_nodes_after_marker.append(
+                    onnx.helper.make_node(
+                        "Cast",
+                        [chain_entry],
+                        [cast_entry],
+                        name=f"{cast_entry}_node",
+                        to=pre_cast_public_dtype,
+                    )
+                )
+                chain_entry = cast_entry
+
+            public_chain[0].input[0] = chain_entry
             for prev_node, next_node in itertools.pairwise(public_chain):
                 next_node.input[0] = prev_node.output[0]
             kept_outputs.update(n.output[0] for n in public_chain)

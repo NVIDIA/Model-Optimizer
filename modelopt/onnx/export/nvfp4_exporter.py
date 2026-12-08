@@ -190,7 +190,7 @@ def _infer_matmul_shape(shape_a: Sequence[int], shape_b: Sequence[int]) -> tuple
     return (*batch_shape, shape_a[-2], shape_b[-1])
 
 
-def _needs_bmm_flatten_copy(
+def _needs_matmul_operand_copy(
     tensor: torch.Tensor,
     batch_dims: Sequence[int],
     mat2d: tuple[int, int],
@@ -198,7 +198,7 @@ def _needs_bmm_flatten_copy(
     prepend_1d: bool,
     after_upcast: bool,
 ) -> bool:
-    """Return True if batched MatMul must copy ``tensor`` when expanding/flattening batch axes."""
+    """Return True if CPU MatMul must copy ``tensor`` for batch flattening or GEMM strides."""
     meta_t = torch.empty_strided(tensor.shape, tensor.stride(), dtype=tensor.dtype, device="meta")
     if after_upcast and tensor.dtype != torch.float32:
         meta_t = meta_t.float()
@@ -206,13 +206,22 @@ def _needs_bmm_flatten_copy(
         t_2d = meta_t.unsqueeze(0) if prepend_1d else meta_t.unsqueeze(-1)
     else:
         t_2d = meta_t
-    expanded_shape = (*batch_dims, *mat2d)
-    flat_shape = (math.prod(batch_dims), *mat2d)
+    batch_count = math.prod(batch_dims) if batch_dims else 1
+    expanded_shape = (*batch_dims, *mat2d) if batch_dims else mat2d
+    flat_shape = (batch_count, *mat2d)
     try:
-        t_2d.expand(expanded_shape).view(flat_shape)
+        flat_view = t_2d.expand(expanded_shape).view(flat_shape)
     except RuntimeError:
         return True
-    return False
+    rows, cols = mat2d
+    if batch_count == 0 or rows == 0 or cols == 0:
+        return False
+    s_batch, s_row, s_col = flat_view.stride()
+    if batch_count > 1 and s_batch < rows * cols:
+        return True
+    row_major_ok = (cols <= 1 or s_col == 1) and (rows <= 1 or s_row >= cols)
+    col_major_ok = (rows <= 1 or s_row == 1) and (cols <= 1 or s_col >= rows)
+    return not (row_major_ok or col_major_ok)
 
 
 def _extract_constant_node_tensor(node: onnx.NodeProto, budget_bytes: int) -> torch.Tensor:
@@ -514,21 +523,25 @@ def _evaluate_constant_node(
         upcast_bytes = (a.numel() * 4 if use_fp32 and a.dtype != torch.float32 else 0) + (
             b.numel() * 4 if use_fp32 and b.dtype != torch.float32 else 0
         )
-        flatten_copy_bytes = 0
-        if a.ndim > 2 or b.ndim > 2:
-            batch_dims = matmul_shape[:-2] if a.ndim >= 2 and b.ndim >= 2 else matmul_shape[:-1]
-            batch_count = math.prod(batch_dims)
+        backend_copy_bytes = 0
+        if a.ndim > 1 or b.ndim > 1:
+            batch_dims = (
+                matmul_shape[:-2]
+                if a.ndim >= 2 and b.ndim >= 2
+                else (matmul_shape[:-1] if (a.ndim > 2 or b.ndim > 2) else ())
+            )
+            batch_count = math.prod(batch_dims) if batch_dims else 1
             a_mat2d = (1, a.shape[0]) if a.ndim == 1 else (a.shape[-2], a.shape[-1])
             b_mat2d = (b.shape[0], 1) if b.ndim == 1 else (b.shape[-2], b.shape[-1])
-            if _needs_bmm_flatten_copy(
+            if _needs_matmul_operand_copy(
                 a, batch_dims, a_mat2d, prepend_1d=True, after_upcast=use_fp32
             ):
-                flatten_copy_bytes += batch_count * math.prod(a_mat2d) * work_elem_bytes
-            if _needs_bmm_flatten_copy(
+                backend_copy_bytes += batch_count * math.prod(a_mat2d) * work_elem_bytes
+            if _needs_matmul_operand_copy(
                 b, batch_dims, b_mat2d, prepend_1d=False, after_upcast=use_fp32
             ):
-                flatten_copy_bytes += batch_count * math.prod(b_mat2d) * work_elem_bytes
-        extra_copy_bytes = upcast_bytes + flatten_copy_bytes
+                backend_copy_bytes += batch_count * math.prod(b_mat2d) * work_elem_bytes
+        extra_copy_bytes = upcast_bytes + backend_copy_bytes
         convert_out_bytes = (
             math.prod(matmul_shape) * out_elem_bytes
             if use_fp32 and out_dtype != torch.float32
@@ -1050,7 +1063,17 @@ def _promote_large_constants_to_initializers(
 ) -> int:
     """Promote inline Constant nodes >= threshold bytes to graph initializers for external data."""
     initializer_names = {init.name for init in graph.initializer}
-    protected_names = {val.name for val in (*graph.input, *graph.output) if val.name}
+    nested_scope_names: set[str] = set()
+    for node in graph.node:
+        for attr in node.attribute:
+            if attr.type == onnx.AttributeProto.GRAPH:
+                nested_scope_names.update(_collect_used_graph_names(attr.g))
+            elif attr.type == onnx.AttributeProto.GRAPHS:
+                for subgraph in attr.graphs:
+                    nested_scope_names.update(_collect_used_graph_names(subgraph))
+    protected_names = {
+        val.name for val in (*graph.input, *graph.output) if val.name
+    } | nested_scope_names
     promoted_indices: list[int] = []
 
     for idx, node in enumerate(graph.node):

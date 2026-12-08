@@ -1123,6 +1123,16 @@ def test_nvfp4_exporter_split_num_outputs_and_edge_cases():
             remaining_budget_bytes=900,
         )
 
+    # Non-GEMM-strided FLOAT slices (stride (1, 32, 2)) require backend per-batch matrix copies.
+    strided_f32_a = torch.ones((16, 16, 2), dtype=torch.float32).permute(2, 0, 1)
+    strided_f32_b = torch.ones((16, 16, 2), dtype=torch.float32).permute(2, 0, 1)
+    with pytest.raises(ValueError, match="MatMul temporary allocation exceeds memory budget"):
+        nvfp4_mod._evaluate_constant_node(
+            fp16_mm_node,
+            [strided_f32_a, strided_f32_b],
+            remaining_budget_bytes=2500,
+        )
+
     nested_then = helper.make_graph(
         [
             helper.make_node(
@@ -1212,7 +1222,12 @@ def test_nvfp4_exporter_split_num_outputs_and_edge_cases():
                 helper.make_node(
                     "Cast", ["y_f16"], ["right_out"], name="c_right", to=TensorProto.FLOAT
                 ),
-                helper.make_node("Add", ["cast_out", "right_out"], ["sum_out"], name="pair_add"),
+                helper.make_node(
+                    "Add", ["cast_out", "right_out"], ["sum_internal"], name="pair_add"
+                ),
+                helper.make_node(
+                    "Cast", ["sum_internal"], ["sum_f16"], name="c_sum_f16", to=TensorProto.FLOAT16
+                ),
                 helper.make_node(
                     "If",
                     ["cond"],
@@ -1229,17 +1244,18 @@ def test_nvfp4_exporter_split_num_outputs_and_edge_cases():
                 helper.make_tensor_value_info("cond", TensorProto.BOOL, []),
             ],
             [
-                helper.make_tensor_value_info("sum_out", TensorProto.FLOAT, [2]),
+                helper.make_tensor_value_info("sum_f16", TensorProto.FLOAT16, [2]),
                 helper.make_tensor_value_info("if_out", TensorProto.FLOAT, [2]),
             ],
         ),
         opset_imports=[helper.make_opsetid("", 20)],
     )
+    onnx.checker.check_model(sibling_if_model, full_check=True)
     utils.change_casts_to_fp16(sibling_if_model, ["Add"], skip_node_names={"branch_add"})
     assert all(
         utils.get_cast_to_type(n) == TensorProto.FLOAT
         for n in sibling_if_model.graph.node
-        if n.op_type == "Cast"
+        if n.name in {"c_left", "c_right"}
     )
     onnx.checker.check_model(sibling_if_model, full_check=True)
 
@@ -1350,3 +1366,107 @@ def test_nvfp4_exporter_split_num_outputs_and_edge_cases():
     assert utils.get_cast_to_type(pub_cast) == TensorProto.FLOAT
     assert public_cast_model.graph.output[0].type.tensor_type.elem_type == TensorProto.FLOAT
     onnx.checker.check_model(public_cast_model, full_check=True)
+
+    untyped_sibling_model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("Sqrt", ["x_f16"], ["sqrt_f16"], name="s_f16"),
+                helper.make_node(
+                    "Cast", ["sqrt_f16"], ["left_f32"], name="c_sqrt_f32", to=TensorProto.FLOAT
+                ),
+                helper.make_node("Identity", ["z_f32"], ["right_f32"], name="id_f32"),
+                helper.make_node("Add", ["left_f32", "right_f32"], ["add_f32"], name="add_untyped"),
+                helper.make_node(
+                    "Cast", ["add_f32"], ["out_f16"], name="c_add_f16", to=TensorProto.FLOAT16
+                ),
+            ],
+            "untyped_sibling_add_guard",
+            [
+                helper.make_tensor_value_info("x_f16", TensorProto.FLOAT16, [2]),
+                helper.make_tensor_value_info("z_f32", TensorProto.FLOAT, [2]),
+            ],
+            [helper.make_tensor_value_info("out_f16", TensorProto.FLOAT16, [2])],
+        ),
+        opset_imports=[helper.make_opsetid("", 20)],
+    )
+    onnx.checker.check_model(untyped_sibling_model, full_check=True)
+    utils.change_casts_to_fp16(untyped_sibling_model, ["Add"])
+    c_sqrt_f32 = next(n for n in untyped_sibling_model.graph.node if n.name == "c_sqrt_f32")
+    assert utils.get_cast_to_type(c_sqrt_f32) == TensorProto.FLOAT
+    onnx.checker.check_model(untyped_sibling_model, full_check=True)
+
+    dropout_mask_model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("Cast", ["x_f16"], ["d_in"], name="c_drop", to=TensorProto.FLOAT),
+                helper.make_node("Dropout", ["d_in"], ["d_out", "d_mask"], name="drop0"),
+                helper.make_node(
+                    "Cast", ["d_out"], ["y_f16"], name="c_drop_out", to=TensorProto.FLOAT16
+                ),
+                helper.make_node(
+                    "Cast", ["d_mask"], ["m_f16"], name="c_mask_out", to=TensorProto.FLOAT16
+                ),
+            ],
+            "dropout_mask_guard",
+            [helper.make_tensor_value_info("x_f16", TensorProto.FLOAT16, [2])],
+            [
+                helper.make_tensor_value_info("y_f16", TensorProto.FLOAT16, [2]),
+                helper.make_tensor_value_info("m_f16", TensorProto.FLOAT16, [2]),
+            ],
+            value_info=[
+                helper.make_tensor_value_info("d_out", TensorProto.FLOAT, [2]),
+                helper.make_tensor_value_info("d_mask", TensorProto.BOOL, [2]),
+            ],
+        ),
+        opset_imports=[helper.make_opsetid("", 20)],
+    )
+    onnx.checker.check_model(dropout_mask_model, full_check=True)
+    utils.change_casts_to_fp16(dropout_mask_model, ["Dropout"])
+    mask_vi = next(vi for vi in dropout_mask_model.graph.value_info if vi.name == "d_mask")
+    assert mask_vi.type.tensor_type.elem_type == TensorProto.BOOL
+    onnx.checker.check_model(dropout_mask_model, full_check=True)
+
+    # Large Constant promotion skips hoisting when an earlier nested scope defines the same name.
+    shadow_large_then = helper.make_graph(
+        [
+            helper.make_node(
+                "Constant",
+                [],
+                ["shared_large_name"],
+                value=numpy_helper.from_array(np.ones((2,), dtype=np.float32), "shared_large_name"),
+            )
+        ],
+        "shadow_large_then",
+        [],
+        [helper.make_tensor_value_info("shared_large_name", TensorProto.FLOAT, [2])],
+    )
+    large_shadow_model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node(
+                    "If",
+                    ["cond"],
+                    ["if_res"],
+                    then_branch=shadow_large_then,
+                    else_branch=else_branch,
+                ),
+                helper.make_node(
+                    "Constant",
+                    [],
+                    ["shared_large_name"],
+                    value=numpy_helper.from_array(
+                        np.ones((128, 256), dtype=np.float32), "shared_large_name"
+                    ),
+                ),
+            ],
+            "large_constant_nested_shadow",
+            [helper.make_tensor_value_info("cond", TensorProto.BOOL, [])],
+            [
+                helper.make_tensor_value_info("if_res", TensorProto.FLOAT, [2]),
+                helper.make_tensor_value_info("shared_large_name", TensorProto.FLOAT, [128, 256]),
+            ],
+        ),
+        opset_imports=[helper.make_opsetid("", 20)],
+    )
+    assert nvfp4_mod._promote_large_constants_to_initializers(large_shadow_model.graph) == 0
+    onnx.checker.check_model(large_shadow_model, full_check=True)
