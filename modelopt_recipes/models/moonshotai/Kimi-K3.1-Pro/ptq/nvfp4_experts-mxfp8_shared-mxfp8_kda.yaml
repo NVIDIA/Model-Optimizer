@@ -14,10 +14,10 @@
 # limitations under the License.
 
 # Checkpoint-mirror recipe for nvidia/Kimi-K3.1-Pro-NVFP4. The source
-# moonshotai/Kimi-K3.1-Pro routed experts are already packed as MXFP4, so
-# examples/kimi/kimi_k3/quantize_to_nvfp4.py applies this layout as a streaming
-# checkpoint conversion (no calibration data, no GPU) rather than loading the
-# complete model through examples/hf_ptq/hf_ptq.py.
+# moonshotai/Kimi-K3.1-Pro routed experts are already packed as MXFP4, and the
+# mxfp4_cast algorithm keeps their values exactly. examples/kimi/kimi_k3/quantize_to_nvfp4.py
+# applies this layout as a streaming checkpoint conversion (no calibration data,
+# no GPU) rather than loading the complete model through examples/hf_ptq/hf_ptq.py.
 #
 # Layer map (0-indexed module names; config.json linear_attn_config is 1-indexed):
 #   MLA layers: 3, 7, 11, ..., 91 and 92 (24 layers)  -> attention stays BF16
@@ -30,6 +30,7 @@ imports:
   default_disabled_quantizers: configs/ptq/units/default_disabled_quantizers
   mxfp8: configs/numerics/mxfp8
   nvfp4: configs/numerics/nvfp4
+  nvfp4_static: configs/numerics/nvfp4_static
 
 metadata:
   description: >-
@@ -42,7 +43,7 @@ metadata:
 
 quantize:
   algorithm:
-    method: max
+    method: mxfp4_cast
     layerwise:
       enable: false
     skip_forward_without_activation_calib: true
@@ -51,7 +52,7 @@ quantize:
     # Routed experts: cast directly from the source MXFP4 representation.
     - quantizer_name: "*block_sparse_moe.experts.*weight_quantizer"
       cfg:
-        $import: nvfp4
+        $import: nvfp4_static
     - quantizer_name: "*block_sparse_moe.experts.*input_quantizer"
       cfg:
         $import: nvfp4
