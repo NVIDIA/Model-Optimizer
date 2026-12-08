@@ -923,13 +923,22 @@ def test_update_kv_cfg_for_mla_extends_kv_presets(rope_dim, expected):
     # The MLA latent keeps plain NVFP4: fp8_upcast models per-head K/V caches.
     mla_block_sizes = {k: v for k, v in base_cfg["block_sizes"].items() if k != "fp8_upcast"}
 
+    num_preset_entries = len(kv_cfg)
+
     updated = ptq_utils.update_kv_cfg_for_mla(torch.nn.Sequential(mla), kv_cfg)
 
-    assert [entry["quantizer_name"] for entry in updated[1:]] == expected
+    added, mla_query = updated[num_preset_entries:-1], updated[-1]
+    assert [entry["quantizer_name"] for entry in added] == expected
     assert all(
         entry["cfg"] == {**base_cfg, "block_sizes": mla_block_sizes} and entry["enable"]
-        for entry in updated[1:]
+        for entry in added
     )
+    # The presets cast the query to FP8; vLLM MLA keeps it in BF16.
+    assert mla_query == {
+        "quantizer_name": "*q_bmm_quantizer",
+        "parent_class": "vllm_MLAAttention",
+        "enable": False,
+    }
 
 
 @pytest.mark.skipif(VllmMLAAttention is None, reason="this vLLM has no MLAAttention")
@@ -945,7 +954,7 @@ def test_update_kv_cfg_for_mla_skips_non_mla_and_warns_on_affine():
     # The MLA latent gets the base (non-affine) format, as plain NVFP4.
     base_cfg = kv_cfg[0]["cfg"]
     block_sizes = {k: v for k, v in base_cfg["block_sizes"].items() if k != "fp8_upcast"}
-    assert updated[-1] == {
+    assert updated[-2] == {
         "quantizer_name": "*kv_c_bmm_quantizer",
         "cfg": {**base_cfg, "block_sizes": block_sizes},
         "enable": True,

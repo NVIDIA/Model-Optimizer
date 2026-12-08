@@ -18,9 +18,9 @@ recipes (under `general/` or `models/`) or presets (under `presets/`).
 |------|-------------|
 | `base_disable_all.yaml` | Deny-all entry: disables all quantizers as the first step |
 | `default_disabled_quantizers.yaml` | Standard exclusions (LM head, routers, BatchNorm, etc.) |
-| `kv_fp8.yaml` | FP8 E4M3 KV cache quantizer entry; supported on Hopper+ GPUs |
+| `kv_fp8.yaml` | FP8 E4M3 KV cache quantizer entry, plus the FP8 query cast (scale 1); supported on Hopper+ GPUs |
 | `kv_fp8_affine.yaml` | FP8 E4M3 affine KV cache quantizer entries; supported on Hopper+ GPUs |
-| `kv_fp8_cast.yaml` | FP8 E4M3 KV cache with constant amax (skips KV calibration); supported on Hopper+ GPUs |
+| `kv_fp8_cast.yaml` | FP8 E4M3 KV cache with constant amax (skips KV calibration), plus the FP8 query cast; supported on Hopper+ GPUs |
 | `kv_nvfp4.yaml` | NVFP4 KV cache quantizer entry, read as FP8 (`nvfp4_fp8_upcast`); supported on Blackwell+ GPUs |
 | `kv_nvfp4_affine.yaml` | NVFP4 affine KV cache quantizer entries; supported on Blackwell+ GPUs |
 | `kv_nvfp4_cast.yaml` | NVFP4 KV cache read as FP8 (`nvfp4_fp8_upcast`), with constant amax (skips KV calibration); supported on Blackwell+ GPUs |
@@ -42,3 +42,5 @@ recipes (under `general/` or `models/`) or presets (under `presets/`).
 
 NVFP4 KV units follow how vLLM reads the cache: the MLA latent (`kv_nvfp4_mla`) is read as BF16,
 so it uses plain NVFP4; the other NVFP4 KV units are read as FP8, so they use `nvfp4_fp8_upcast`.
+The FP8 and per-head NVFP4 KV units also cast the query to FP8 with scale 1 (no query scale is
+exported), as vLLM does for FP8 attention; the MLA query stays BF16.

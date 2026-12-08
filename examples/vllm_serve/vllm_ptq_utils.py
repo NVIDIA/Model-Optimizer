@@ -339,7 +339,12 @@ def update_kv_cfg_for_mla(model: torch.nn.Module, kv_quant_cfg: list) -> list:
     kv_quant_cfg.extend(
         {"quantizer_name": name, "cfg": kv_config, "enable": True} for name in names
     )
-    print(f"MLA detected: added {' and '.join(names)} config")
+    # The KV presets cast the query to FP8, as vLLM does for per-head attention; vLLM MLA keeps the
+    # query in BF16.
+    kv_quant_cfg.append(
+        {"quantizer_name": "*q_bmm_quantizer", "parent_class": "vllm_MLAAttention", "enable": False}
+    )
+    print(f"MLA detected: added {' and '.join(names)} config; MLA query stays BF16")
 
     return kv_quant_cfg
 

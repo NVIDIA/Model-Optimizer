@@ -21,6 +21,9 @@
 # (for imports) and a list (for entries).  The first document holds the
 # imports, the second holds the list content that references them.
 
+# vLLM casts the query to FP8 for a quantized KV cache (FP8 attention) with q_scale 1, since no Q
+# scale is exported; the constant-amax FP8 `q_bmm_quantizer` simulates that cast.
+
 # modelopt-schema: modelopt.torch.quantization.config.QuantizerCfgListConfig
 imports:
   fp8: configs/numerics/fp8
@@ -28,3 +31,7 @@ imports:
   - quantizer_name: '*[kv]_bmm_quantizer'
     cfg:
       $import: fp8
+  - quantizer_name: '*q_bmm_quantizer'
+    cfg:
+      $import: fp8
+      use_constant_amax: true
