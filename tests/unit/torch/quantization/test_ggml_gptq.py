@@ -668,6 +668,7 @@ def test_pin_is_ignored_once_the_quantizer_changes_format(restore):
 def _megatron_exporter(dtype, num_bits):
     """A GPTModelExporter to ``dtype`` whose modules are quantized to ``num_bits``."""
     exporter = object.__new__(GPTModelExporter)
+    exporter.rules = {}
     exporter.dtype = dtype
     exporter._state_dict = {}
     exporter.exclude_modules = []

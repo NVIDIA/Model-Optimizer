@@ -113,7 +113,7 @@ def _export_decoder_layer(exporter, layer, layer_id):
 
     mlp = inner.mlp
     exporter.rules["pre_mlp_layernorm"](inner.pre_mlp_layernorm, layer_id)
-    exporter.rules["router"](mlp.router, layer_id)
+    exporter.rules["router"](mlp.router, layer_id, dtype=exporter.moe_router_dtype)
     bias_key = f"layers.{layer_id}.ffn.gate.bias"
     if exporter._source_checkpoint_keys and bias_key not in exporter._source_checkpoint_keys:
         bias = exporter._state_dict.pop(bias_key, None)

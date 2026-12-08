@@ -69,7 +69,7 @@ class _FakeAttention(torch.nn.Module):
 
 
 @pytest.mark.parametrize("if_quant", [True, False])
-@pytest.mark.parametrize("container", [None, SequentialQuantizer, GroupedQuantizer])
+@pytest.mark.parametrize("container", [None, GroupedQuantizer])
 def test_weight_only_validation_uses_weight_ownership_and_checks_container_children(
     container, if_quant
 ):
@@ -83,6 +83,10 @@ def test_weight_only_validation_uses_weight_ownership_and_checks_container_child
     if not if_quant:
         for quantizer in quantizers:
             quantizer.disable_quant()
+        with pytest.raises(ValueError):
+            validate_weight_only_quantizers(model)
+        for quantizer in quantizers:
+            quantizer.enable_quant()
     model.input_quantizer = TensorQuantizer()
     model.input_quantizer.disable()
     validate_weight_only_quantizers(model, supported_formats=("iq2_xxs",), module_patterns=("",))
@@ -101,7 +105,10 @@ def test_weight_only_validation_uses_weight_ownership_and_checks_container_child
 def test_weight_only_validation_limits_quantized_owner_modules(other):
     model = torch.nn.Module()
     model.experts = torch.nn.Sequential(torch.nn.Linear(4, 4))
-    model.experts[0].weight_quantizer = SequentialQuantizer(TensorQuantizer(), TensorQuantizer())
+    model.experts[0].weight_quantizer = SequentialQuantizer(
+        TensorQuantizer(QuantizerAttributeConfig(num_bits=4, block_sizes={-1: 4})),
+        TensorQuantizer(QuantizerAttributeConfig(num_bits=(4, 3))),
+    )
     validate_weight_only_quantizers(model, module_patterns=("experts.*",))
 
     other_module = torch.nn.Sequential(torch.nn.Linear(4, 4))
@@ -126,7 +133,11 @@ def test_weight_only_validation_rejects_enabled_nonweight_quantizers(name, share
     with pytest.raises(ValueError):
         validate_weight_only_quantizers(model)
     quantizer.disable_quant()
-    validate_weight_only_quantizers(model)
+    if shared_weight:
+        with pytest.raises(ValueError):
+            validate_weight_only_quantizers(model)
+    else:
+        validate_weight_only_quantizers(model)
     quantizer.enable_quant()
     quantizer.disable()
     validate_weight_only_quantizers(model)

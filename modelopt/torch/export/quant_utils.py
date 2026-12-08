@@ -108,6 +108,21 @@ def validate_weight_only_quantizers(
     weight_owners = defaultdict(set)
     for name, module in modules:
         weight_quantizer = getattr(module, "weight_quantizer", None)
+        if isinstance(weight_quantizer, SequentialQuantizer) and any(
+            q.is_enabled and q._if_quant for q in weight_quantizer
+        ):
+            try:
+                quantization = _get_quantization_from_quantizers(
+                    module, weight_quantizer, getattr(module, "input_quantizer", None)
+                )
+            except AssertionError as error:
+                raise ValueError(
+                    f"Weight-only export cannot preserve sequential weight quantization: {name}."
+                ) from error
+            if quantization == QUANTIZATION_NONE:
+                raise ValueError(
+                    f"Weight-only export cannot preserve later-only sequential quantization: {name}."
+                )
         if isinstance(weight_quantizer, nn.Module):
             for suffix, quantizer in weight_quantizer.named_modules(remove_duplicate=False):
                 if isinstance(quantizer, TensorQuantizer):
@@ -129,6 +144,10 @@ def validate_weight_only_quantizers(
             if not quantizer._if_quant:
                 continue
             raise ValueError(f"Weight-only export cannot preserve an activation quantizer: {name}.")
+        if not quantizer._if_quant:
+            raise ValueError(
+                f"Weight-only export cannot pack a weight quantizer with quantization off: {name}."
+            )
         if module_patterns is not None and any(
             not any(fnmatch.fnmatchcase(owner, pattern) for pattern in module_patterns)
             for owner in owners

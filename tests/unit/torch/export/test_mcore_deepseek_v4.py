@@ -40,7 +40,7 @@ from modelopt.torch.quantization.ggml.common import (
     pinned_importance,
     pinned_packed_weight,
 )
-from modelopt.torch.quantization.nn import TensorQuantizer
+from modelopt.torch.quantization.nn import SequentialQuantizer, TensorQuantizer
 
 
 def _exporter():
@@ -186,8 +186,10 @@ def test_native_router_hash_table_and_hyper_connection_precision():
         assert torch.equal(actual, tensor)
 
 
-def test_native_layer_walker_exports_every_component_and_global_expert_id():
+@pytest.mark.parametrize("router_dtype", [None, torch.float64])
+def test_native_layer_walker_exports_every_component_and_global_expert_id(router_dtype):
     exporter = _exporter()
+    exporter.moe_router_dtype = router_dtype
     attention_layer = nn.Module()
     attention_layer.input_layernorm = _norm(0.25)
     attention_layer.pre_mlp_layernorm = nn.Identity()
@@ -249,7 +251,9 @@ def test_native_layer_walker_exports_every_component_and_global_expert_id():
         "layers.0.attn.indexer.wq_b.weight": core.indexer.linear_wq_b.weight,
         "layers.0.attn.indexer.weights_proj.weight": core.indexer.linear_weights_proj.weight,
         "layers.0.ffn_norm.weight": moe_layer.pre_mlp_layernorm.weight,
-        "layers.0.ffn.gate.weight": moe.router.weight,
+        "layers.0.ffn.gate.weight": moe.router.weight.to(router_dtype)
+        if router_dtype is not None
+        else moe.router.weight,
         "layers.0.ffn.gate.tid2eid": moe.router.tid2eid,
     }
     for prefix, compressor in [
@@ -514,6 +518,9 @@ def test_native_tensor_inventory_uses_exact_names_and_paired_obsolete_scales(tmp
         "wrong_format",
         "weight_rotation",
         "disabled_weight_rotation",
+        "later_only_sequential",
+        "sequential_iq2",
+        "disabled_weight_quantization",
     ],
 )
 def test_weight_only_mapping_policy_checks_routed_owners_and_quantizers(mutation):
@@ -538,6 +545,15 @@ def test_weight_only_mapping_policy_checks_routed_owners_and_quantizers(mutation
     )
     if mutation == "disabled_weight_rotation":
         expert.linear_fc1.weight_quantizer.disable()
+    if mutation in ("later_only_sequential", "sequential_iq2"):
+        first = TensorQuantizer(QuantizerAttributeConfig(num_bits="iq2_xxs", backend="ggml"))
+        if mutation == "later_only_sequential":
+            first.disable()
+        expert.linear_fc1.weight_quantizer = SequentialQuantizer(
+            first, expert.linear_fc1.weight_quantizer
+        )
+    if mutation == "disabled_weight_quantization":
+        expert.linear_fc1.weight_quantizer.disable_quant()
     expert.linear_fc1.input_quantizer = TensorQuantizer()
     expert.linear_fc1.input_quantizer.disable()
     if mutation == "activation":
