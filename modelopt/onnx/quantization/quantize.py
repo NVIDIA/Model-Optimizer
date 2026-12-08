@@ -72,7 +72,7 @@ from modelopt.onnx.quantization.qdq_utils import (
     remove_graph_input_q,
     remove_input_dq_and_output_q,
 )
-from modelopt.onnx.trt_utils import interpret_trt_plugins_precision_flag, load_onnx_model
+from modelopt.onnx.trt_utils import _load_onnx_model, interpret_trt_plugins_precision_flag
 from modelopt.onnx.utils import (
     BASE_MIN_OPSET,
     QDQ_PRECISION_MIN_OPSET,
@@ -156,19 +156,23 @@ def _preprocess_onnx(
     simplify: bool = False,
     quantize_mode: str = "int8",
     opset: int | None = None,
-) -> tuple[str, onnx.ModelProto, list[str], bool, bool, bool, dict, dict]:
+    allow_cpu_fallback: bool = False,
+) -> tuple[str, onnx.ModelProto, list[str], bool, bool, bool, dict, dict, bool]:
     logger.info(f"Preprocessing the model {onnx_path}")
     intermediate_generated_files = []
     output_dir = os.path.dirname(output_path)
     model_name = os.path.splitext(os.path.basename(onnx_path))[0]
 
     # Load the model and weights
-    onnx_model, has_custom_op, custom_ops, onnx_path, use_external_data_format = load_onnx_model(
-        onnx_path,
-        trt_plugins,
-        override_shapes,
-        use_external_data_format,
-        intermediate_generated_files,
+    onnx_model, has_custom_op, custom_ops, onnx_path, use_external_data_format, trt_unavailable = (
+        _load_onnx_model(
+            onnx_path,
+            trt_plugins,
+            override_shapes,
+            use_external_data_format,
+            intermediate_generated_files,
+            allow_cpu_fallback=allow_cpu_fallback,
+        )
     )
 
     # Clear stale type metadata to prevent type check failures in ORT
@@ -314,6 +318,7 @@ def _preprocess_onnx(
         use_external_data_format,
         custom_ops_to_cast.get("fp32", {}),
         custom_ops_to_quantize,
+        trt_unavailable,
     )
 
 
@@ -761,6 +766,12 @@ def quantize(
 
     # We need to preprocess the model with naming, weight duplication etc.
     enable_shared_constants_duplication = kwargs.get("enable_shared_constants_duplication", True)
+    allow_cpu_fallback = (
+        any("cpu" in ep for ep in calibration_eps)
+        and trt_plugins is None
+        and not trt_plugins_precision
+        and not autotune
+    )
     (
         onnx_path,
         onnx_model,
@@ -770,6 +781,7 @@ def quantize(
         use_external_data_format,
         custom_ops_to_cast_fp32,
         custom_ops_to_quantize,
+        trt_unavailable,
     ) = _preprocess_onnx(
         onnx_path,
         use_external_data_format,
@@ -781,12 +793,16 @@ def quantize(
         simplify,
         quantize_mode,
         opset,
+        allow_cpu_fallback=allow_cpu_fallback,
     )
     if autotune and _has_qdq_site(onnx_model):
         raise ValueError("Autotune requires an unquantized source model without Q/DQ nodes")
 
     original_calibration_eps = list(calibration_eps)
-    trt_plugins = update_trt_ep_support(calibration_eps, has_dds_op, has_custom_op, trt_plugins)  # type: ignore[arg-type]
+    if trt_unavailable:
+        calibration_eps = [ep for ep in calibration_eps if "cpu" in ep]
+    else:
+        trt_plugins = update_trt_ep_support(calibration_eps, has_dds_op, has_custom_op, trt_plugins)  # type: ignore[arg-type]
 
     if input_shapes_profile is not None:
         input_shapes_profile = _realign_input_shapes_profile(

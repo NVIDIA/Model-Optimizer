@@ -15,13 +15,18 @@
 
 """Private ONNXScript translations for quantized Dynamo export."""
 
+import contextlib
+
 import onnx
 import onnxscript
 import torch
 from onnxscript.function_libs.torch_lib.tensor_typing import TFloat
 from onnxscript.onnx_types import FLOAT4E2M1, FLOAT8E4M3FN
+from torch import nn
 
 from .export_onnx import onnx_dtype_map
+from .nn import TensorQuantizer
+from .tensor_quant import _FP8_ZERO_AMAX_THRESHOLD
 
 __all__ = []
 
@@ -97,6 +102,217 @@ def _static_shape(value) -> list[int]:
         raise NotImplementedError("Dynamo ONNX export does not support dynamic shapes.") from None
 
 
+def _classify_quantizer(quantizer, name: str) -> str | None:
+    if quantizer is None or not quantizer.is_enabled:
+        return None
+
+    num_bits = quantizer._num_bits
+    block_sizes = quantizer.block_sizes or {}
+    if not block_sizes and num_bits in {(4, 3), 8}:
+        quant_format = "fp8" if num_bits == (4, 3) else "int8"
+    elif (
+        num_bits == 4
+        and block_sizes.get(-1) == 128
+        and block_sizes.get("type", "static") == "static"
+        and "scale_bits" not in block_sizes
+    ):
+        quant_format = "int4"
+    elif (
+        num_bits == (2, 1)
+        and block_sizes.get(-1) == 16
+        and block_sizes.get("type") == "dynamic"
+        and block_sizes.get("scale_bits") == (4, 3)
+    ):
+        quant_format = "nvfp4"
+    elif (
+        num_bits == (4, 3)
+        and block_sizes.get(-1) == 32
+        and block_sizes.get("type") == "dynamic"
+        and block_sizes.get("scale_bits") == (8, 0)
+    ):
+        quant_format = "mxfp8"
+    else:
+        raise NotImplementedError(
+            f"Dynamo ONNX export does not support quantizer '{name}' with "
+            f"num_bits={num_bits!r} and block_sizes={block_sizes!r}."
+        )
+
+    # The INT4 packer clips to [-8, 7], so a narrow [-7, 7] range would change clipped weights.
+    if quant_format == "int4" and (quantizer._unsigned or quantizer._narrow_range):
+        raise NotImplementedError("Dynamo ONNX export supports signed full-range INT4 only.")
+    if quant_format == "int8" and not quantizer._unsigned and quantizer._narrow_range:
+        raise NotImplementedError("ONNX does not support signed narrow-range INT8.")
+    if quant_format != "mxfp8":
+        amax = getattr(quantizer, "_amax", None)
+        if amax is None:
+            raise ValueError(
+                f"Quantizer '{name}' has not been calibrated. Calibrate it before Dynamo export."
+            )
+        if not torch.isfinite(amax).all() or (amax < 0).any():
+            raise ValueError(f"Quantizer '{name}' has an invalid amax tensor.")
+        if quant_format == "fp8" and amax.numel() != 1:
+            raise NotImplementedError("Dynamo FP8 export requires per-tensor scalar amax.")
+        if quant_format == "int8" and amax.squeeze().ndim > 1:
+            raise NotImplementedError("Dynamo ONNX export does not support multi-axis INT8.")
+    if quantizer._if_calib:
+        raise ValueError(f"Quantizer '{name}' is still in calibration mode.")
+    return quant_format
+
+
+def _check_int8_scale_underflow(quantizer, name: str, tensor: torch.Tensor | None) -> None:
+    # Eager zeroes values whose INT8 scale underflows FP16 and keeps other scales in FP32. ONNX
+    # cannot, and subnormal Half scales shift clipping, so accept them only where weights are zero.
+    amax = quantizer._amax.float()
+    underflow = amax <= 2.0**-24
+    if quantizer.trt_high_precision_dtype == "Half":
+        half_scale = (amax / quantizer.maxbound).half()
+        underflow |= half_scale < torch.finfo(torch.float16).smallest_normal
+    if not underflow.any():
+        return
+    if tensor is None or tensor.detach()[torch.broadcast_to(underflow, tensor.shape)].any():
+        raise ValueError(
+            f"Quantizer '{name}' has an INT8 scale that underflows FP16, which Dynamo ONNX export "
+            "cannot match. Calibrate it with data that reaches this layer, use Float Q/DQ "
+            "precision, or disable it."
+        )
+
+
+def _check_nvfp4_amax(quantizer, name: str, weight: torch.Tensor | None) -> None:
+    if weight is None:
+        if not quantizer._amax.any():
+            # Eager falls back to unit block scales, which TRT_FP4DynamicQuantize can't use.
+            raise ValueError(
+                f"Quantizer '{name}' has a zero NVFP4 range, which Dynamo ONNX export cannot "
+                "match. Calibrate it with data that reaches this layer or disable it."
+            )
+        return
+    # NVFP4 packing recomputes the per-tensor scale from the weight, so the calibrated amax must
+    # match the weight's range. ``aminmax`` avoids a full-size ``abs`` temporary.
+    weight_amax = torch.stack(weight.detach().aminmax()).abs().amax().float()
+    if not torch.equal(quantizer._amax.float().reshape(-1), weight_amax.reshape(1)):
+        raise ValueError(
+            f"Quantizer '{name}' has an NVFP4 amax that differs from its weight's range, which "
+            "Dynamo ONNX export cannot preserve. Recalibrate it with max calibration."
+        )
+
+
+@contextlib.contextmanager
+def _validate_dynamo_quantization(model: nn.Module):
+    """Validate the helper-owned Dynamo contract and observe block-quantized ranks."""
+    formats = set()
+    conv_formats = set()
+    block_quantizers = {}
+    quantized_weights = {}
+    slot_quantizers = set()
+    block_formats = {"int4", "nvfp4", "mxfp8"}
+    qdq_formats = {"fp8", "int8", "nvfp4", "mxfp8"}
+    for module_name, module in model.named_modules():
+        input_quantizer = getattr(module, "input_quantizer", None)
+        weight_quantizer = getattr(module, "weight_quantizer", None)
+        if input_quantizer is None and weight_quantizer is None:
+            continue
+        input_format = _classify_quantizer(input_quantizer, f"{module_name}.input_quantizer")
+        weight_format = _classify_quantizer(weight_quantizer, f"{module_name}.weight_quantizer")
+        if input_format is None and weight_format is None:
+            continue
+        is_conv = isinstance(module, (nn.Conv1d, nn.Conv2d, nn.Conv3d))
+        # Activation-only modules, such as quantized pooling, have no weight quantizer to match.
+        if input_format in qdq_formats and (
+            weight_quantizer is None or weight_format == input_format
+        ):
+            module_format = input_format
+        elif input_format is None and (
+            weight_format == "int4" or (is_conv and weight_format == "fp8")
+        ):
+            module_format = weight_format
+        else:
+            raise NotImplementedError(
+                f"Dynamo ONNX export does not support the quantizer combination on '{module_name}': "
+                f"input={input_format}, weight={weight_format}."
+            )
+
+        if module_format in block_formats and is_conv:
+            raise NotImplementedError("Dynamo ONNX export does not support block-quantized Conv.")
+        weight = getattr(module, "weight", None)
+        if weight is not None:
+            previous = quantized_weights.setdefault(id(weight), module_name)
+            if previous != module_name:
+                raise NotImplementedError(
+                    "Dynamo ONNX export does not support shared quantized weights: "
+                    f"'{previous}' and '{module_name}'."
+                )
+        for suffix, quantizer, quant_format, tensor in (
+            ("input_quantizer", input_quantizer, input_format, None),
+            ("weight_quantizer", weight_quantizer, weight_format, weight),
+        ):
+            slot_quantizers.add(id(quantizer))
+            if quant_format in block_formats:
+                assert quantizer is not None
+                block_quantizers[id(quantizer)] = (quantizer, f"{module_name}.{suffix}")
+            if quant_format == "int8":
+                _check_int8_scale_underflow(quantizer, f"{module_name}.{suffix}", tensor)
+            elif quant_format == "nvfp4":
+                _check_nvfp4_amax(quantizer, f"{module_name}.{suffix}", tensor)
+        (conv_formats if is_conv else formats).add(module_format)
+
+    # Output and standalone quantizers emit Q/DQ too, so they need the same range checks.
+    for name, module in model.named_modules():
+        if not (
+            isinstance(module, TensorQuantizer)
+            and id(module) not in slot_quantizers
+            and module.is_enabled
+        ):
+            continue
+        amax = getattr(module, "_amax", None)
+        if module._num_bits == (2, 1) and module.block_sizes and amax is not None:
+            _check_nvfp4_amax(module, name, None)
+        if module._num_bits != 8:
+            continue
+        # Preflight cannot check a runtime INT8 range for the FP16 underflow that eager zeroes.
+        if amax is not None:
+            _check_int8_scale_underflow(module, name, None)
+        elif not module._use_constant_amax:
+            raise ValueError(
+                f"Quantizer '{name}' computes its INT8 range at runtime, which Dynamo ONNX export "
+                "cannot check for FP16 underflow. Calibrate a static range for it or disable it."
+            )
+
+    if len(formats) > 1 and formats != {"fp8", "nvfp4"}:
+        raise NotImplementedError(
+            "Dynamo ONNX export supports mixed AutoQuant only for FP8 with NVFP4."
+        )
+    # TensorRT quantizes Conv only in FP8 or INT8, so each format pairs with one Conv format.
+    expected_conv_format = "int8" if formats & {"int8", "int4"} else "fp8"
+    if len(conv_formats) > 1 or (formats and conv_formats - {expected_conv_format}):
+        raise NotImplementedError(
+            "Dynamo ONNX export supports one Conv format per model: FP8 with FP8, NVFP4 and MXFP8 "
+            "layers, and INT8 with INT8 and INT4 layers."
+        )
+
+    hooks = []
+    for quantizer, name in block_quantizers.values():
+        block_size = quantizer.block_sizes[-1]
+
+        def check_shape(_module, args, *, block_size=block_size, name=name):
+            inputs = args[0]
+            if inputs.ndim not in (2, 3):
+                raise NotImplementedError(
+                    f"Dynamo ONNX block quantizer '{name}' supports rank 2 or 3 only."
+                )
+            if inputs.shape[-1] % block_size:
+                raise NotImplementedError(
+                    f"Dynamo ONNX block size {block_size} must divide the last dimension "
+                    f"{inputs.shape[-1]} for '{name}'."
+                )
+
+        hooks.append(quantizer.register_forward_pre_hook(check_shape))
+    try:
+        yield
+    finally:
+        for hook in hooks:
+            hook.remove()
+
+
 def _block_activation_shape(
     inputs, block_size: int, quantizer_type: str | None
 ) -> list[int] | None:
@@ -124,6 +340,8 @@ def _translate_quantize_op(
     axis: int | None = None,
 ):
     if num_bits == 8 and exponent_bits == 4:
+        source_dtype = int(inputs.dtype)
+        inputs = _cast(inputs, onnx.TensorProto.FLOAT)
         if amax is None:
             scale = _OPSET.CastLike(1.0, inputs)
         elif any(dim != 1 for dim in _static_shape(amax)):
@@ -131,8 +349,19 @@ def _translate_quantize_op(
                 "E4M3 supports ONNX export only for per-tensor quantization with scalar amax."
             )
         else:
-            scale = _OPSET.Div(_OPSET.CastLike(amax, inputs), _OPSET.CastLike(448.0, inputs))
-        return _fp8_qdq(inputs, scale)
+            amax = _OPSET.CastLike(amax, inputs)
+            amax = _OPSET.Where(
+                _OPSET.LessOrEqual(amax, _FP8_ZERO_AMAX_THRESHOLD),
+                _OPSET.CastLike(1.0, amax),
+                amax,
+            )
+            scale = _OPSET.Div(amax, _OPSET.CastLike(448.0, amax))
+        output = _fp8_qdq(inputs, scale)
+        return (
+            output
+            if source_dtype == onnx.TensorProto.FLOAT
+            else _OPSET.Cast(output, to=source_dtype)
+        )
 
     output_dtype = _resolve_dtype(inputs, high_precision_dtype)
     if num_bits == 8 and exponent_bits == 0:
@@ -164,10 +393,15 @@ def _translate_quantize_op(
         elif len(amax_shape) == input_rank and quantized_axes[0] != axis:
             inferred_axis = quantized_axes[0]
             raise ValueError(f"INT8 axis {axis} does not match amax axis {inferred_axis}.")
-        amax = _OPSET.Cast(amax, to=output_dtype)
+        amax = _OPSET.Cast(amax, to=onnx.TensorProto.FLOAT)
         amax = _OPSET.Squeeze(amax) if axis is None else _OPSET.Reshape(amax, [-1])
+        # Divide in FP32 like eager, then round the scale once to the Q/DQ dtype.
         scale = _OPSET.Div(amax, float((1 << (7 + int(unsigned))) - 1))
-        scale = _OPSET.Where(_OPSET.Equal(scale, 0.0), _OPSET.CastLike(1.0, scale), scale)
+        if output_dtype != onnx.TensorProto.FLOAT:
+            scale = _OPSET.Cast(scale, to=output_dtype)
+        scale = _OPSET.Where(
+            _OPSET.Equal(scale, _OPSET.CastLike(0.0, scale)), _OPSET.CastLike(1.0, scale), scale
+        )
         zero_point_dtype = onnx.TensorProto.UINT8 if unsigned else onnx.TensorProto.INT8
         zero_point = _OPSET.Cast(_OPSET.Mul(amax, 0.0), to=zero_point_dtype)
         if axis is None:
@@ -188,7 +422,8 @@ def _translate_quantize_op(
         source_dtype = int(inputs.dtype)
         amax = _OPSET.Cast(amax, to=output_dtype)
         scale = _OPSET.Div(amax, _OPSET.CastLike(7.0, amax))
-        output = _int4_dq(inputs, scale, axis, block_size)
+        # INT4 carriers pass a calibration axis; ONNX blocks follow the last dimension.
+        output = _int4_dq(inputs, scale, -1, block_size)
         # The TRT carrier has no schema to infer metadata when input and scale dtypes differ.
         output.dtype = onnxscript.ir.DataType(output_dtype)
         output.shape = inputs.shape
