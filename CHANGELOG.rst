@@ -242,6 +242,7 @@ Changelog
 - Standalone ONNX AutoTune now rejects checkpoint resumes whose saved quantization type conflicts with an explicit ``--quant_type`` (or the default ``int8`` for an auto-discovered checkpoint when ``--quant_type`` is omitted), while explicit ``--state_file`` resumes without ``--quant_type`` inherit the saved type and calibrated PTQ AutoTune continues to re-profile. Pass the checkpoint's ``--quant_type`` to resume, or use a fresh output directory and omit or change ``--state_file`` to start over.
 - Fix INT4 AWQ ONNX export from PyTorch writing the wrong dequantization axis for ``nn.Linear`` layers exported as ``Gemm`` with ``transB=1``, such as a ViT classifier head, which made TensorRT reject the model. Re-export affected models.
 - Fix ONNX CPU quantization failing when ``tensorrt`` Python bindings are installed without a usable CUDA device by falling back to CPU execution providers for standard ONNX/ORT-domain models.
+- Fix FP16/BF16 deployment with TensorRT 11 by encoding the requested precision in standard ONNX graphs while preserving input/output types. TensorRT 11 implicit quantization modes, calibration caches, and custom-plugin FP16/BF16 builds require offline conversion or quantization followed by ``stronglyTyped`` deployment.
 
 *Speculative Decoding*
 
