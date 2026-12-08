@@ -137,6 +137,8 @@ Changelog
 *Speculative Decoding*
 
 - Fix Hugging Face EAGLE hidden-state mixing allowing early positions to attend to future states when predictions wrap around the sequence boundary. Predictions now shift with zero padding instead of circular rolling.
+- The VLM data collator now applies ``VLM_MIN_PIXELS``/``VLM_MAX_PIXELS`` to images, not only video, and warns once when ``answer_only_loss`` yields an empty assistant mask for a whole batch.
+- The VLM data collator retries a processor call when a media file fails to open transiently (``VLM_MEDIA_LOAD_RETRIES``, default 4; ``VLM_MEDIA_RETRY_SLEEP``, default 0.5 s), instead of failing the whole job.
 
 *Megatron Framework (M-LM / M-Bridge)*
 

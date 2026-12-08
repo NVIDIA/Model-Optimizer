@@ -320,11 +320,6 @@ class LanguageDataCollator:
 class VisionLanguageDataCollator(LanguageDataCollator):
     """VisionLanguageDataCollator is a subclass of LanguageDataCollator that is used to collate vision-language data."""
 
-    # Defaults so _processor_apply holds on an instance built without __init__ (the
-    # helper-method tests do that); __init__ overrides both from the environment.
-    _media_retries = 4
-    _media_retry_sleep = 0.5
-
     def __init__(
         self,
         processor: str,
@@ -380,9 +375,8 @@ class VisionLanguageDataCollator(LanguageDataCollator):
                 raise ValueError("VLM_MAX_ASSISTANT_TOKENS must be a positive integer.")
         self._assistant_content_truncation_warned = False
         self._empty_assistant_mask_warned = False
-        # Transient media-read retries; see _processor_apply.
-        self._media_retries = int(os.environ.get("VLM_MEDIA_LOAD_RETRIES", "4"))
-        self._media_retry_sleep = float(os.environ.get("VLM_MEDIA_RETRY_SLEEP", "0.5"))
+        self._media_retries = self._nonnegative_env("VLM_MEDIA_LOAD_RETRIES", 4, int)
+        self._media_retry_sleep = self._nonnegative_env("VLM_MEDIA_RETRY_SLEEP", 0.5, float)
         self.chat_template = chat_template
         self.local_image_path = local_image_path
         self._conversations_warned = False
@@ -399,15 +393,25 @@ class VisionLanguageDataCollator(LanguageDataCollator):
         self.processor.chat_template = self.tokenizer.chat_template
 
     @staticmethod
-    def _configure_image_processor(processor, image_pixel_bounds):
-        """Apply visual pixel bounds to the image processor's ``size``.
+    def _nonnegative_env(name, default, cast):
+        """Read a non-negative numeric environment variable, naming it on error."""
+        value = os.environ.get(name)
+        if value is None:
+            return default
+        try:
+            parsed = cast(value)
+        except ValueError as exc:
+            raise ValueError(f"{name} must be a non-negative number, got {value!r}") from exc
+        if parsed < 0:
+            raise ValueError(f"{name} must be non-negative, got {value!r}")
+        return parsed
 
-        ``min_pixels``/``max_pixels`` are accepted as ``from_pretrained`` kwargs, but the
-        Qwen3-VL image processor reads its bounds from ``size['shortest_edge']`` /
-        ``size['longest_edge']`` and ignores the kwargs. The cap therefore applied to video
-        (which is configured through ``size``) and silently did nothing for images -- the
-        measured token count per image was identical at max_pixels 3145728, 1048576 and
-        524288. Set ``size`` here so the knob binds for both modalities.
+    @staticmethod
+    def _configure_image_processor(processor, image_pixel_bounds):
+        """Apply pixel bounds to the image processor's ``size``.
+
+        Qwen3-VL's image processor ignores the ``min_pixels``/``max_pixels`` kwargs and
+        reads ``size``, so without this the cap bound video but not images.
         """
         image_processor = getattr(processor, "image_processor", None)
         if image_processor is None or not image_pixel_bounds:
@@ -419,8 +423,7 @@ class VisionLanguageDataCollator(LanguageDataCollator):
         ):
             if kwarg_name in image_pixel_bounds:
                 size[size_key] = image_pixel_bounds[kwarg_name]
-        # Only a size that carries both bounds is meaningful to the processor; a partial
-        # one would be read with whatever the checkpoint shipped for the other edge.
+        # A partial size would pair one bound with the checkpoint's other edge.
         if "shortest_edge" not in size or "longest_edge" not in size:
             return
         if size["shortest_edge"] > size["longest_edge"]:
@@ -637,28 +640,18 @@ class VisionLanguageDataCollator(LanguageDataCollator):
                     )
                     self._prompt_content_truncation_warned = True
 
-    # Messages the media loaders raise when a file does not resolve. On a shared
-    # filesystem these are usually transient, not a statement about the data.
+    # What transformers' media loaders raise when a file fails to open; on a shared
+    # filesystem under many ranks this is usually transient.
     _TRANSIENT_MEDIA_ERRORS = (
         "incorrect image source",
         "incorrect format used for video",
-        "incorrect padding",
     )
 
     def _processor_apply(self, examples, derive_masks_from_markers):
         """Run the processor, retrying media loads that fail transiently.
 
-        On a parallel filesystem under many ranks, an image or video that exists and is
-        perfectly valid can still fail to open for one call. transformers then reports
-        ``Incorrect image source ... Got <path>`` or ``Incorrect format used for video``,
-        the rank raises, and every other rank in the job dies with it. Verified on the
-        failures this hit: all six reported paths existed and `file` identified them as
-        valid PNG/JPEG. Over several epochs each file is touched repeatedly, so a
-        once-in-a-million read error becomes a recurring job killer.
-
-        Retries only the message shapes above, and only a few times, so genuinely
-        undecodable data (a BMP named .jpg, say) still fails loudly instead of being
-        retried into a silent skip.
+        Only the messages in ``_TRANSIENT_MEDIA_ERRORS`` are retried, so undecodable data
+        still fails loudly instead of being skipped.
         """
         last_exc = None
         for attempt in range(self._media_retries + 1):
@@ -674,8 +667,6 @@ class VisionLanguageDataCollator(LanguageDataCollator):
                     ),
                 )
             except (ValueError, TypeError, OSError) as exc:
-                # The try/except IS the retry; its cost is irrelevant next to a
-                # processor call that decodes images and video.
                 text = str(exc).lower()
                 if not any(m in text for m in self._TRANSIENT_MEDIA_ERRORS):
                     raise
@@ -716,10 +707,8 @@ class VisionLanguageDataCollator(LanguageDataCollator):
                     )
                 assistant_mask = tokenized_messages["assistant_masks"]
                 if not isinstance(assistant_mask, torch.Tensor) or not assistant_mask.any():
-                    # Every label in the batch becomes -100, so the step contributes no
-                    # gradient. Silently that looks like a healthy run with loss 0 and
-                    # grad_norm 0, so say it out loud once with the two things to check.
-                    if not getattr(self, "_empty_assistant_mask_warned", False):
+                    # Otherwise the batch trains on nothing while looking like loss 0.
+                    if not self._empty_assistant_mask_warned:
                         print_rank_0(
                             "answer_only_loss produced an EMPTY assistant mask for an entire "
                             "batch: these samples contribute no gradient. Check that the chat "
