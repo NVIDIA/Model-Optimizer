@@ -163,6 +163,7 @@ done
 
 # Evaluate the quantized models for each mode
 if [ "$eval_mode" = true ]; then
+    is_trt11=$(python -c 'from modelopt.torch._deploy._runtime.tensorrt.engine_builder import _is_trt11; print(int(_is_trt11()))')
     for model_path in "${model_paths[@]}"; do
         model_name=$(basename "$model_path" .onnx)
         model_dir=build/$model_name
@@ -174,6 +175,10 @@ if [ "$eval_mode" = true ]; then
                 engine_path=$model_dir/fp16/model.engine
                 precision="fp16"
             elif [ "$quant_mode" == "int8_iq" ]; then
+                if [ "$is_trt11" -eq 1 ]; then
+                    echo "Skipping legacy int8_iq (best) mode on TensorRT >= 11!"
+                    continue
+                fi
                 eval_model_path=$model_dir/fp16/model.onnx
                 engine_path=$model_dir/int8_iq/model.engine
                 precision="best"
