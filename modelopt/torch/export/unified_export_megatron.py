@@ -21,11 +21,9 @@
 import json
 import os
 import re
-import stat
 import tempfile
 import warnings
 from collections import OrderedDict
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -237,7 +235,6 @@ class GPTModelExporter:
 
         # If multimodal, extra the text_config
         self._hf_text_config = getattr(self._hf_config, "text_config", self._hf_config)
-        self.arch = self._hf_config.architectures[0]
         self._src_num_hidden_layers = self._hf_text_config.num_hidden_layers
         self.is_multimodal = isinstance(model, LLaVAModel)
         self._hf_quant_config: dict = {}
@@ -430,104 +427,28 @@ class GPTModelExporter:
                 or get_expert_tensor_parallel_world_size() != 1
             ):
                 raise NotImplementedError(f"{self.arch} export requires TP1, PP1 and expert TP1.")
-        if not self.rules.get("require_empty_output"):
-            return self._save_pretrained(save_directory, pretrained_model_name_or_path)
+        if self.rules.get("require_empty_output"):
+            self._check_output_directory(save_directory)
+        self._save_pretrained(str(save_directory), pretrained_model_name_or_path)
 
-        is_last_stage_main_rank = (
-            get_pipeline_model_parallel_rank() == get_pipeline_model_parallel_world_size() - 1
-            and get_tensor_model_parallel_rank() == 0
-        )
-        is_writer_rank = self._is_sidecar_writer_rank(is_last_stage_main_rank)
-        with self._export_directory(save_directory, is_writer_rank) as temporary_directory:
-            self._save_pretrained(temporary_directory, pretrained_model_name_or_path)
-
-    @contextmanager
-    def _export_directory(self, save_directory, is_writer_rank):
-        """Claim a new destination and publish only the collectively validated checkpoint."""
-
-        def writer_result(result):
-            return next(value for value in allgather(result) if value is not None)
-
-        directory = Path(save_directory).absolute()
-        claim = directory.with_name(f".{directory.name}.modelopt-export")
-        claimed = False
-        temporary = None
-        export_error = None
+    def _check_output_directory(self, save_directory):
+        """Reject an occupied destination on every rank before writing any output."""
+        failure = ""
         try:
-            result = None
-            if is_writer_rank:
-                try:
-                    directory.parent.mkdir(parents=True, exist_ok=True)
-                    # Keep the claim outside the output: an existing empty directory is valid.
-                    with claim.open("x"):
-                        claimed = True
-                    if directory.is_symlink() or (
-                        directory.exists() and (not directory.is_dir() or any(directory.iterdir()))
-                    ):
-                        raise FileExistsError(
-                            f"{self.arch} export requires a new or empty output directory."
-                        )
-                    temporary = tempfile.TemporaryDirectory(
-                        prefix=f".{directory.name}.", dir=directory.parent
-                    )
-                    # Keep staging private while the published directory follows normal mkdir
-                    # permissions, or preserves an existing empty destination's mode bits.
-                    staged_directory = Path(temporary.name) / "checkpoint"
-                    staged_directory.mkdir()
-                    if directory.exists():
-                        staged_directory.chmod(stat.S_IMODE(directory.stat().st_mode))
-                    result = (str(staged_directory), "")
-                except Exception as error:
-                    result = (None, f"{type(error).__name__}: {error}")
-            temporary_directory, failure = writer_result(result)
-            if failure:
-                raise FileExistsError(failure)
-            yield temporary_directory
-
-            result = None
-            if is_writer_rank:
-                try:
-                    # Same-filesystem rename publishes config, shards and index together.
-                    removed_directory_mode = None
-                    if os.name == "nt" and directory.exists():
-                        original_mode = stat.S_IMODE(directory.stat().st_mode)
-                        directory.rmdir()  # Windows cannot replace even an empty directory.
-                        removed_directory_mode = original_mode
-                    try:
-                        os.rename(temporary_directory, directory)
-                    except Exception:
-                        if removed_directory_mode is not None and not directory.exists():
-                            directory.mkdir(mode=removed_directory_mode)
-                            directory.chmod(removed_directory_mode)
-                        raise
-                    result = ""
-                except Exception as error:
-                    result = f"{type(error).__name__}: {error}"
-            if failure := writer_result(result):
-                raise RuntimeError(failure)
-        except BaseException as error:
-            export_error = error
-            raise
-        finally:
-            result = None
-            if is_writer_rank:
-                try:
-                    try:
-                        if temporary is not None:
-                            temporary.cleanup()
-                    finally:
-                        if claimed:
-                            claim.unlink()
-                    result = ""
-                except Exception as error:
-                    result = f"{type(error).__name__}: {error}"
-            if failure := writer_result(result):
-                if export_error is None:
-                    raise RuntimeError(failure)
-                export_error.add_note(f"Export cleanup failed: {failure}")
+            directory = Path(save_directory)
+            if directory.is_symlink() or (
+                directory.exists() and (not directory.is_dir() or any(directory.iterdir()))
+            ):
+                raise FileExistsError(
+                    f"{self.arch} export requires a new or empty output directory."
+                )
+        except OSError as error:
+            failure = f"{type(error).__name__}: {error}"
+        if failures := [value for value in allgather(failure) if value]:
+            raise FileExistsError(failures[0])
 
     def _save_pretrained(self, save_directory, pretrained_model_name_or_path):
-        """Write and collectively validate one checkpoint before any staged publication."""
+        """Write and collectively validate one checkpoint."""
         pp_rank = get_pipeline_model_parallel_rank()
         pp_size = get_pipeline_model_parallel_world_size()
         tp_rank = get_tensor_model_parallel_rank()
@@ -628,11 +549,6 @@ class GPTModelExporter:
 
         if is_last_stage_main_rank:
             if is_writer_rank:
-                if quantization is None:
-                    for config in (self._hf_config, self._hf_text_config):
-                        if hasattr(config, "quantization_config"):
-                            del config.quantization_config
-                    self._hf_quant_config = {}
                 self._hf_config.save_pretrained(save_directory)
                 # Everything else the source ships -- tokenizer, processor, generation config,
                 # remote code -- is carried over verbatim rather than regenerated, from local disk
@@ -756,16 +672,6 @@ class GPTModelExporter:
         if is_writer_rank:
             try:
                 self._verify_exported_keys(save_directory, pretrained_model_name_or_path)
-                # A prior monolithic checkpoint takes precedence over the new sharded index.
-                (Path(save_directory) / "model.safetensors").unlink(missing_ok=True)
-                if quantization is None:
-                    # Floating weights must not inherit packed or Bridge fake-quant recipes.
-                    for filename in (
-                        "hf_quant_config.json",
-                        "quantizer_state.pth",
-                        "quant_recipe.yaml",
-                    ):
-                        (Path(save_directory) / filename).unlink(missing_ok=True)
             except Exception as e:
                 # Any escape would strand peers in the all_gather below, which is what this
                 # block exists to prevent.
@@ -853,9 +759,7 @@ class GPTModelExporter:
                 exported_modules.add(prefix)
         missing = set()
         mtp_prefix = None
-        if not getattr(self, "_export_mtp", True) and not self.rules.get(
-            "mtp_in_decoder_layers", False
-        ):
+        if not self._export_mtp and not self.rules.get("mtp_in_decoder_layers", False):
             mtp_rule = self.all_mcore_mappings.get("mtp.eh_proj")
             mtp_prefix = mtp_rule.target_name_or_prefix.split("layers.")[0] if mtp_rule else "mtp."
         for key in source:
@@ -1214,7 +1118,7 @@ class GPTModelExporter:
 
     def _get_mtp_state_dict(self, copy_from_pretrained: bool = True) -> dict[str, torch.Tensor]:
         """Export the live MTP module, or copy it from the pretrained model if absent (and allowed)."""
-        if not getattr(self, "_export_mtp", True):
+        if not self._export_mtp:
             return {}
         model = getattr(self, "model", None)
         mtp = getattr(model, "mtp", None)
@@ -1609,7 +1513,7 @@ class GPTModelExporter:
         """
         if name_to_value is None:
             name_to_value = {}
-        if getattr(self, "rules", {}).get("preserve_parameter_dtype", False):
+        if self.rules.get("preserve_parameter_dtype", False):
             dtype = None
         # numel() > 0 intentionally excludes zero-element weight tensors (e.g. MoE routing
         # layers whose weight is a placeholder) so callers can use "weight" in name_to_value
@@ -1748,11 +1652,7 @@ class GPTModelExporter:
         holding no GGML layer would skip the raise and then block in the next collective while its
         peers exit. Agree across ranks first, mirroring ``_gather_exclude_modules``.
         """
-        roots = (
-            [self.model]
-            if getattr(self, "_export_mtp", True)
-            else self._export_roots(draft=False, mtp=False)
-        )
+        roots = [self.model] if self._export_mtp else self._export_roots(draft=False, mtp=False)
         return self._any_rank(any(uses_iq_quantization(root) for root in roots))
 
     def _has_quantized_split_mtp_projection(self) -> bool:
@@ -1760,7 +1660,7 @@ class GPTModelExporter:
 
         Any enabled quantizer counts: an input-only one has no export format but would be dropped.
         """
-        if not getattr(self, "_export_mtp", True):
+        if not self._export_mtp:
             return False
         mtp_layers = getattr(getattr(self.model, "mtp", None), "layers", None) or []
         return any(
@@ -1794,7 +1694,7 @@ class GPTModelExporter:
         """
         # Never raises, unlike format resolution (e.g. on a GGML layer that kept its scale).
         has_pre_quant_scale = self._has_pre_quant_scale(
-            self._export_roots(draft=False, mtp=getattr(self, "_export_mtp", True))
+            self._export_roots(draft=False, mtp=self._export_mtp)
         )
         try:
             formats, unpackable = self._local_quantization_formats()
@@ -1832,7 +1732,7 @@ class GPTModelExporter:
         # KDA's conv1d and mHC's mapping_proj are copied unquantized (or dropped), and an MTP eh_proj
         # is skipped unless the rules export it.
         exported = {"embedding", "decoder", "output_layer", "mtp"}
-        if not getattr(self, "_export_mtp", True):
+        if not self._export_mtp:
             exported.discard("mtp")
         if getattr(self.model, "share_embeddings_and_output_weights", False):
             exported.discard("output_layer")
@@ -2293,7 +2193,7 @@ class GPTModelExporter:
 
                 if qformat in GGML_FORMATS or (
                     qformat is QUANTIZATION_NONE
-                    and getattr(self, "rules", {}).get("preserve_parameter_dtype", False)
+                    and self.rules.get("preserve_parameter_dtype", False)
                 ):
                     weight = state_weight
                 else:
