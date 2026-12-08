@@ -933,12 +933,26 @@ def test_update_kv_cfg_for_mla_extends_kv_presets(rope_dim, expected):
         entry["cfg"] == {**base_cfg, "block_sizes": mla_block_sizes} and entry["enable"]
         for entry in added
     )
-    # The presets cast the query to FP8; vLLM MLA keeps it in BF16.
+    # The presets cast the query to FP8; vLLM's NVFP4 MLA cache reads a BF16 one.
     assert mla_query == {
         "quantizer_name": "*q_bmm_quantizer",
         "parent_class": "vllm_MLAAttention",
         "enable": False,
     }
+
+
+@pytest.mark.skipif(VllmMLAAttention is None, reason="this vLLM has no MLAAttention")
+def test_update_kv_cfg_for_mla_keeps_the_fp8_query_cast_for_fp8_mla():
+    """vLLM's dense MLA backends cast the query to FP8 for an FP8 cache, so only NVFP4 drops it."""
+    ptq_utils = _load_example_module("vllm_ptq_utils")
+    mla = _new_attention(VllmMLAAttention)
+    mla.qk_rope_head_dim = 0
+    kv_cfg = copy.deepcopy(mtq.FP8_KV_CFG["quant_cfg"])
+    updated = ptq_utils.update_kv_cfg_for_mla(torch.nn.Sequential(mla), copy.deepcopy(kv_cfg))
+    assert updated == [
+        *kv_cfg,
+        {"quantizer_name": "*kv_c_bmm_quantizer", "cfg": kv_cfg[0]["cfg"], "enable": True},
+    ]
 
 
 @pytest.mark.skipif(VllmMLAAttention is None, reason="this vLLM has no MLAAttention")

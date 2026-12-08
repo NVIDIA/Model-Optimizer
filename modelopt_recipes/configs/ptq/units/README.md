@@ -43,4 +43,4 @@ recipes (under `general/` or `models/`) or presets (under `presets/`).
 NVFP4 KV units follow how vLLM reads the cache: the MLA latent (`kv_nvfp4_mla`) is read as BF16,
 so it uses plain NVFP4; the other NVFP4 KV units are read as FP8, so they use `nvfp4_fp8_upcast`.
 The FP8 and per-head NVFP4 KV units also cast the query to FP8 with scale 1 (no query scale is
-exported), as vLLM does for FP8 attention; the MLA query stays BF16.
+exported), as vLLM does for FP8 attention; `kv_nvfp4_mla` keeps the MLA query in BF16.

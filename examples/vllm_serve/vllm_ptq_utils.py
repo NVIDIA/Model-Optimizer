@@ -297,6 +297,13 @@ def calibrate_fun(calib_dataloader: DataLoader, self: Any) -> Callable[[Any], No
     return calibrate_loop
 
 
+_MLA_QUERY_STAYS_BF16 = {
+    "quantizer_name": "*q_bmm_quantizer",
+    "parent_class": "vllm_MLAAttention",
+    "enable": False,
+}
+
+
 def update_kv_cfg_for_mla(model: torch.nn.Module, kv_quant_cfg: list) -> list:
     """Update KV cache quantization config for MLA models.
 
@@ -320,8 +327,9 @@ def update_kv_cfg_for_mla(model: torch.nn.Module, kv_quant_cfg: list) -> list:
     if not kv_entries:
         warnings.warn(
             "MLA detected, but the KV-cache config has no '*[kv]_bmm_quantizer' entry, so the MLA "
-            "KV cache stays unquantized."
+            "KV cache and query stay unquantized."
         )
+        kv_quant_cfg.append(dict(_MLA_QUERY_STAYS_BF16))
         return kv_quant_cfg
     if any(isinstance(e.get("cfg"), dict) and e["cfg"].get("bias") for e in kv_entries):
         warnings.warn("The affine KV-cache bias is not applied to the MLA KV cache.")
@@ -339,12 +347,11 @@ def update_kv_cfg_for_mla(model: torch.nn.Module, kv_quant_cfg: list) -> list:
     kv_quant_cfg.extend(
         {"quantizer_name": name, "cfg": kv_config, "enable": True} for name in names
     )
-    # The KV presets cast the query to FP8, as vLLM does for per-head attention; vLLM MLA keeps the
-    # query in BF16.
-    kv_quant_cfg.append(
-        {"quantizer_name": "*q_bmm_quantizer", "parent_class": "vllm_MLAAttention", "enable": False}
-    )
-    print(f"MLA detected: added {' and '.join(names)} config; MLA query stays BF16")
+    if isinstance(kv_config, dict) and tuple(kv_config.get("num_bits") or ()) == (2, 1):
+        # The KV presets cast the query to FP8, but vLLM's NVFP4 MLA cache (nvfp4_ds_mla, sparse
+        # FlashMLA) reads a BF16 query.
+        kv_quant_cfg.append(dict(_MLA_QUERY_STAYS_BF16))
+    print(f"MLA detected: added {' and '.join(names)} config")
 
     return kv_quant_cfg
 

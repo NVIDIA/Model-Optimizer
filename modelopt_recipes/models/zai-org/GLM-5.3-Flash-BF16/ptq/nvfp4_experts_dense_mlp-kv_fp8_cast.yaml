@@ -116,6 +116,9 @@ quantize:
       cfg:
         $import: nvfp4
     - $import: kv_fp8_cast
+    # kv_fp8_cast also casts the query to FP8; keep it BF16 like the rest of attention (vLLM's sparse
+    # FlashMLA reads a BF16 query).
+    - {quantizer_name: '*q_bmm_quantizer', enable: false}
     # MUST follow the dense-MLP patterns: keeps the vision tower BF16 after they matched it.
     - {quantizer_name: '*visual*', enable: false}
     # Megatron-Bridge builds the MTP layer (HF does not); keep it BF16 like the HF export.

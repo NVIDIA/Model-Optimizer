@@ -28,7 +28,8 @@ metadata:
     AutoQuantize for nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16 at
     4.9 effective bits over weight-MSE NVFP4, FP8, and BF16,
     with MSE-calibrated MTP routed/shared experts fixed at NVFP4 W4A4, calibrated MTP FP8 KV,
-    and base-model FP8 KV casting. Other MTP modules and vision/audio remain in BF16.
+    and base-model FP8 KV casting, plus the FP8 query cast of the KV units in all attention layers.
+    Other MTP modules and vision/audio remain in BF16.
     This search does not reproduce the released QAD-refined weights.
 
 quantize:
