@@ -21,6 +21,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 from contextlib import nullcontext
@@ -66,6 +67,7 @@ from modelopt.onnx.utils import (
     get_output_shapes,
     infer_shapes,
     is_model_too_large_for_protobuf,
+    name_onnx_nodes,
     remove_node_training_mode,
     remove_redundant_casts,
 )
@@ -494,51 +496,55 @@ def _collect_fp32_hadamard_nodes(graph: onnx.GraphProto) -> list[onnx.NodeProto]
             butterfly_nodes[(node.op_type, node.name, tuple(node.output))] = node
 
     stage_concats: list[onnx.NodeProto] = []
-    stage_splits: list[onnx.NodeProto] = []
-    for node in graph_nodes:
-        if node.op_type != "Split" or len(node.output) != 2:
+    stage_sources: list[str] = []
+    for concat_node in graph_nodes:
+        if concat_node.op_type != "Concat" or len(concat_node.input) != 2:
             continue
-        a_name, b_name = node.output
-        pair = {a_name, b_name}
-        add_node = next(
-            (
-                c
-                for c in consumers.get(a_name, [])
-                if c.op_type == "Add" and set(c.input[:2]) == pair
-            ),
-            None,
-        )
-        sub_node = next(
-            (
-                c
-                for c in consumers.get(a_name, [])
-                if c.op_type == "Sub" and list(c.input[:2]) == [a_name, b_name]
-            ),
-            None,
-        )
-        if add_node is None or sub_node is None:
+        add_node = producers.get(concat_node.input[0])
+        sub_node = producers.get(concat_node.input[1])
+        if (
+            add_node is None
+            or sub_node is None
+            or add_node.op_type != "Add"
+            or sub_node.op_type != "Sub"
+            or len(add_node.input) < 2
+            or len(sub_node.input) < 2
+        ):
             continue
-        concat_node = next(
-            (
-                c
-                for c in consumers.get(add_node.output[0], [])
-                if c.op_type == "Concat"
-                and list(c.input) == [add_node.output[0], sub_node.output[0]]
-            ),
-            None,
-        )
-        if concat_node is None:
+        a_name, b_name = sub_node.input[0], sub_node.input[1]
+        if a_name == b_name or set(add_node.input[:2]) != {a_name, b_name}:
             continue
-        for stage_node in (node, add_node, sub_node, concat_node):
+        prod_a = producers.get(a_name)
+        prod_b = producers.get(b_name)
+        if prod_a is None or prod_b is None or not prod_a.input or not prod_b.input:
+            continue
+        # Dynamo traces x.chunk(2, dim=1) as a 2-output Split; TorchScript traces two Slice ops.
+        if (
+            prod_a.op_type == "Split"
+            and list(prod_a.output) == [a_name, b_name]
+            and list(prod_b.output) == [a_name, b_name]
+        ):
+            entry_nodes: tuple[onnx.NodeProto, ...] = (prod_a,)
+            source_name = prod_a.input[0]
+        elif (
+            prod_a.op_type == "Slice"
+            and prod_b.op_type == "Slice"
+            and prod_a.input[0] == prod_b.input[0]
+        ):
+            entry_nodes = (prod_a, prod_b)
+            source_name = prod_a.input[0]
+        else:
+            continue
+        for stage_node in (*entry_nodes, add_node, sub_node, concat_node):
             _add(stage_node)
-        stage_splits.append(node)
+        stage_sources.append(source_name)
         stage_concats.append(concat_node)
 
-    if not stage_splits:
+    if not stage_concats:
         return []
 
-    for split_node in stage_splits:
-        cur = producers.get(split_node.input[0])
+    for src_name in stage_sources:
+        cur = producers.get(src_name)
         while cur is not None and cur.op_type in {"Reshape", "Identity"}:
             _add(cur)
             cur = producers.get(cur.input[0])
@@ -650,12 +656,11 @@ def _collapse_blocked_fp16_roundtrip_casts(
                         gc.input[inp_idx] = src_name
 
     if to_remove:
-        kept_nodes = [node for idx, node in enumerate(graph_nodes) if idx not in to_remove]
-        graph.ClearField("node")
-        graph.node.extend(kept_nodes)
-        kept_vi = [vi for vi in graph.value_info if vi.name not in removed_tensors]
-        graph.ClearField("value_info")
-        graph.value_info.extend(kept_vi)
+        for idx in sorted(to_remove, reverse=True):
+            del graph.node[idx]
+        for idx in reversed(range(len(graph.value_info))):
+            if graph.value_info[idx].name in removed_tensors:
+                del graph.value_info[idx]
 
 
 def _keep_nvfp4_in_fp32(graph: onnx.GraphProto) -> list[str]:
@@ -1018,7 +1023,16 @@ def get_onnx_bytes_and_metadata(
         is_bf16_fp8_noop or is_fp16_qdq_noop
     ):
         if (dynamo_export and uses_fp4) or uses_other_unsupported_quantizer or uses_fp8:
-            nvfp4_nodes = _keep_nvfp4_in_fp32(onnx_opt_graph.graph) if dynamo_export else []
+            name_onnx_nodes(onnx_opt_graph.graph)
+            nvfp4_nodes = (
+                _keep_nvfp4_in_fp32(onnx_opt_graph.graph)
+                if dynamo_export
+                else [
+                    node.name
+                    for node in _collect_fp32_hadamard_nodes(onnx_opt_graph.graph)
+                    if node.name
+                ]
+            )
             nvfp4_node_set = set(nvfp4_nodes)
             blocked_outputs = {
                 out
@@ -1092,8 +1106,22 @@ def get_onnx_bytes_and_metadata(
             if preserve_block_io_types:
                 _sync_initializer_metadata(onnx_opt_graph.graph)
         else:
+            name_onnx_nodes(onnx_opt_graph.graph)
+            fp32_nodes = (
+                _keep_nvfp4_in_fp32(onnx_opt_graph.graph)
+                if uses_fp4
+                else [
+                    node.name
+                    for node in _collect_fp32_hadamard_nodes(onnx_opt_graph.graph)
+                    if node.name
+                ]
+            )
+            fp32_exclusions = [f"^{re.escape(name)}$" for name in fp32_nodes]
             onnx_opt_graph = convert_to_f16(
-                onnx_opt_graph, low_precision_type=weights_dtype, keep_io_types=False
+                onnx_opt_graph,
+                low_precision_type=weights_dtype,
+                keep_io_types=False,
+                nodes_to_exclude=fp32_exclusions or None,
             )
 
     onnx_opt_graph = remove_redundant_casts(onnx_opt_graph)

@@ -20,12 +20,11 @@ import inspect
 import io
 
 import numpy as np
-import onnxruntime as ort
 import pytest
 import torch
 
 onnx = pytest.importorskip("onnx")
-pytest.importorskip("onnxruntime")
+ort = pytest.importorskip("onnxruntime")
 from _test_utils.torch.misc import set_seed
 from _test_utils.torch.quantization.models import SimpleLinear
 from _test_utils.torch.quantization.onnx_export import TEST_MODELS, onnx_export_tester
@@ -35,8 +34,12 @@ import modelopt.torch.quantization as mtq
 import modelopt.torch.quantization.tensor_quant as tensor_quant
 from modelopt.onnx import utils
 from modelopt.onnx.export import NVFP4QuantExporter
-from modelopt.onnx.export.nvfp4_exporter import _encode_nvfp4_block_scale
+from modelopt.onnx.export.nvfp4_exporter import (
+    _encode_nvfp4_block_scale,
+    _materialize_weight_initializer,
+)
 from modelopt.onnx.quantization.qdq_utils import fp4qdq_to_2dq
+from modelopt.torch._deploy.utils import OnnxBytes, get_onnx_bytes_and_metadata
 from modelopt.torch.quantization.nn.functional import normalized_hadamard_transform
 from modelopt.torch.quantization.qtensor import NVFP4QTensor
 from modelopt.torch.quantization.utils import export_torch_mode, is_quantized_linear
@@ -542,7 +545,7 @@ def test_nvfp4_exporter_folds_constant_subgraph_and_promotes_large_constants(tmp
     w0 = rng.standard_normal((16, 32)).astype(np.float32)
     w1 = rng.standard_normal((16, 32)).astype(np.float32)
     rot_h = _sylvester_hadamard(32).numpy()  # 32x32x4 = 4 KB (< 64 KB)
-    large_const_arr = rng.standard_normal((256, 128)).astype(np.float32)  # 128 KB (>= 64 KB)
+    large_const_arr = rng.standard_normal((32, 1024)).astype(np.float32)  # 128 KB (>= 64 KB)
     small_const_arr = rng.standard_normal((4, 32)).astype(np.float32)  # 512 B (< 64 KB)
 
     # Layer 0 uses MatMul(w0, shared_h) -> TRT_FP4QDQ -> MatMul
@@ -559,9 +562,11 @@ def test_nvfp4_exporter_folds_constant_subgraph_and_promotes_large_constants(tmp
                 helper.make_node("MatMul", ["w0", "shared_h"], ["w0_rot"]),
                 helper.make_node("TRT_FP4QDQ", ["w0_rot"], ["w0_dq"], block_size=16),
                 helper.make_node("MatMul", ["input", "w0_dq"], ["h0"]),
+                helper.make_node("Cast", ["h0"], ["h0_f32"], to=TensorProto.FLOAT),
                 helper.make_node("MatMul", ["w1", "shared_h"], ["w1_rot"]),
                 helper.make_node("TRT_FP4QDQ", ["w1_rot"], ["w1_dq"], block_size=16),
                 helper.make_node("MatMul", ["input", "w1_dq"], ["h1"]),
+                helper.make_node("Cast", ["h1"], ["h1_f32"], to=TensorProto.FLOAT),
                 helper.make_node(
                     "Constant",
                     [],
@@ -574,13 +579,15 @@ def test_nvfp4_exporter_folds_constant_subgraph_and_promotes_large_constants(tmp
                     ["small_const"],
                     value=numpy_helper.from_array(small_const_arr, "small_const"),
                 ),
-                helper.make_node("MatMul", ["h0", "large_const"], ["h2"]),
-                helper.make_node("Add", ["h1", "small_const"], ["h3"]),
-                helper.make_node("Add", ["h2", "h3"], ["output"]),
+                helper.make_node("MatMul", ["h0_f32", "large_const"], ["h2"]),
+                helper.make_node("Add", ["h1_f32", "small_const"], ["h3"]),
             ],
             "subgraph_and_large_const",
             [helper.make_tensor_value_info("input", TensorProto.FLOAT, [4, 16])],
-            [helper.make_tensor_value_info("output", TensorProto.FLOAT, [4, 128])],
+            [
+                helper.make_tensor_value_info("h2", TensorProto.FLOAT, [4, 1024]),
+                helper.make_tensor_value_info("h3", TensorProto.FLOAT, [4, 32]),
+            ],
             [
                 numpy_helper.from_array(w0, "w0"),
                 numpy_helper.from_array(w1, "w1"),
@@ -624,4 +631,212 @@ def test_nvfp4_exporter_folds_constant_subgraph_and_promotes_large_constants(tmp
     reloaded = onnx.load(str(out_path), load_external_data=False)
     large_init = next(init for init in reloaded.graph.initializer if init.name == "large_const")
     assert large_init.data_location == TensorProto.EXTERNAL
-    onnx.checker.check_model(str(out_path))
+    onnx.checker.check_model(str(out_path), full_check=True)
+
+
+def test_torchscript_fp16_export_preserves_fp32_hadamard_butterfly(tmp_path, monkeypatch):
+    monkeypatch.setattr(tensor_quant, "dynamic_block_quantize_op", lambda inputs, *args: inputs)
+
+    set_seed(0)
+    model = torch.nn.Linear(32, 16, bias=True).eval()
+    calib_input = torch.randn(2, 32)
+    cfg = copy.deepcopy(mtq.NVFP4_DEFAULT_CFG)
+    for entry in cfg["quant_cfg"]:
+        if entry["quantizer_name"] in {"*input_quantizer", "*weight_quantizer"}:
+            entry["cfg"]["rotate"] = {"enable": True, "rotate_fp32": True, "block_size": 16}
+
+    model = mtq.quantize(model, cfg, forward_loop=lambda m: m(calib_input))
+    onnx_bytes, _ = get_onnx_bytes_and_metadata(
+        model,
+        (calib_input,),
+        dynamo_export=False,
+        onnx_opset=20,
+        weights_dtype="fp16",
+    )
+
+    package = OnnxBytes.from_bytes(onnx_bytes)
+    package.write_to_disk(str(tmp_path))
+    exported = onnx.load(tmp_path / f"{package.model_name}.onnx", load_external_data=True)
+    dq_node = next(n for n in exported.graph.node if n.op_type == "TRT_FP4DynamicQuantize")
+
+    # TorchScript emits Slice pairs (or Split) feeding Add/Sub -> Concat; all stages must stay FP32.
+    branch_nodes = [n for n in exported.graph.node if n.op_type in {"Split", "Slice"}]
+    assert branch_nodes
+    branch_outputs = {out for n in branch_nodes for out in n.output}
+    branch_consumers = [
+        n for n in exported.graph.node if any(inp in branch_outputs for inp in n.input)
+    ]
+    assert {n.op_type for n in branch_consumers} == {"Add", "Sub"}
+    value_types = {
+        vi.name: vi.type.tensor_type.elem_type
+        for vi in (*exported.graph.value_info, *exported.graph.input, *exported.graph.output)
+    }
+    for out_name in branch_outputs:
+        if out_name in value_types:
+            assert value_types[out_name] == TensorProto.FLOAT
+
+    # Extract the activation butterfly subgraph feeding TRT_FP4DynamicQuantize and run ORT on a
+    # block of 8000s (intermediate sum 128000 overflows FP16, but FP32 normalizes to finite 32000).
+    producers = {out: n for n in exported.graph.node for out in n.output if out}
+    needed_outputs: set[str] = set()
+    stack = [dq_node.input[0]]
+    while stack:
+        cur = stack.pop()
+        if cur in needed_outputs or cur not in producers:
+            continue
+        needed_outputs.add(cur)
+        stack.extend(inp for inp in producers[cur].input if inp)
+
+    prefix_nodes = [
+        copy.deepcopy(n)
+        for n in exported.graph.node
+        if any(out in needed_outputs for out in n.output)
+    ]
+    used_init_names = {inp for n in prefix_nodes for inp in n.input}
+    prefix_inits = [
+        copy.deepcopy(init) for init in exported.graph.initializer if init.name in used_init_names
+    ]
+    prefix_model = helper.make_model(
+        helper.make_graph(
+            prefix_nodes,
+            "butterfly_prefix",
+            [copy.deepcopy(exported.graph.input[0])],
+            [
+                helper.make_tensor_value_info(
+                    dq_node.input[0],
+                    value_types.get(dq_node.input[0], TensorProto.FLOAT16),
+                    [2, 32],
+                )
+            ],
+            prefix_inits,
+        ),
+        opset_imports=[
+            copy.deepcopy(op) for op in exported.opset_import if op.domain in {"", "ai.onnx"}
+        ],
+    )
+    prefix_model.ir_version = exported.ir_version
+    sess = ort.InferenceSession(
+        prefix_model.SerializeToString(), providers=["CPUExecutionProvider"]
+    )
+    x_high = np.full((2, 32), 8000.0, dtype=np.float16)
+    (rot_out,) = sess.run(None, {exported.graph.input[0].name: x_high})
+    assert np.isfinite(rot_out).all()
+    expected = np.zeros((2, 32), dtype=np.float32)
+    expected[:, 0] = 32000.0
+    expected[:, 16] = 32000.0
+    np.testing.assert_allclose(rot_out.astype(np.float32), expected, rtol=0, atol=0)
+
+
+def test_nvfp4_exporter_split_num_outputs_and_edge_cases():
+    rng = np.random.default_rng(19)
+    # 1. Split with num_outputs=3 on [2, 46] -> ONNX chunk sizes [16, 16, 14]; middle chunk is 16.
+    packed_src = rng.standard_normal((2, 46)).astype(np.float32)
+    split_model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("Split", ["src"], ["c0", "c1", "c2"], axis=-1, num_outputs=3),
+                helper.make_node("TRT_FP4QDQ", ["c1"], ["w_dq"], block_size=16),
+                helper.make_node("Transpose", ["w_dq"], ["w_t"], perm=[1, 0]),
+                helper.make_node("Identity", ["w_t"], ["w_t_id"]),
+                helper.make_node("Gemm", ["input", "w_t_id", "bias"], ["output"]),
+            ],
+            "split_num_outputs_and_gemm_bias",
+            [helper.make_tensor_value_info("input", TensorProto.FLOAT, [4, 16])],
+            [helper.make_tensor_value_info("output", TensorProto.FLOAT16, [4, 2])],
+            [
+                numpy_helper.from_array(packed_src, "src"),
+                numpy_helper.from_array(np.zeros((2,), dtype=np.float32), "bias"),
+            ],
+        ),
+        opset_imports=[helper.make_opsetid("", 23)],
+    )
+    converted_split = NVFP4QuantExporter.process_model(split_model)
+    gemm_node = next(n for n in converted_split.graph.node if n.op_type == "Gemm")
+    assert all(inp.endswith("_f16") for inp in gemm_node.input)
+    onnx.checker.check_model(converted_split, full_check=True)
+
+    # 2. Overridable graph input with initializer default must NOT be folded through Identity.
+    overridable_w = numpy_helper.from_array(rng.standard_normal((4, 16)).astype(np.float32), "W")
+    overridable_graph = helper.make_graph(
+        [
+            helper.make_node("Identity", ["W"], ["W_id"]),
+            helper.make_node("TRT_FP4QDQ", ["W_id"], ["W_dq"], block_size=16),
+        ],
+        "overridable_input",
+        [helper.make_tensor_value_info("W", TensorProto.FLOAT, [4, 16])],
+        [helper.make_tensor_value_info("W_dq", TensorProto.FLOAT, [4, 16])],
+        [overridable_w],
+    )
+    assert not _materialize_weight_initializer(overridable_graph, "W_id")
+
+    # 3. Constant feeding both graph.output and TRT_FP4QDQ, tested via compute_scales directly
+    # without pre_process, and another Constant feeding both TRT_FP4QDQ and unquantized MatMul.
+    w_pinned = rng.standard_normal((16, 16)).astype(np.float32)
+    w_shared = rng.standard_normal((16, 16)).astype(np.float32)
+    shared_model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node(
+                    "Constant",
+                    [],
+                    ["W_pinned"],
+                    value=numpy_helper.from_array(w_pinned, "W_pinned"),
+                ),
+                helper.make_node("TRT_FP4QDQ", ["W_pinned"], ["W_pinned_dq"], block_size=16),
+                helper.make_node("MatMul", ["input", "W_pinned_dq"], ["y_pinned"]),
+                helper.make_node(
+                    "Constant",
+                    [],
+                    ["W_shared"],
+                    value=numpy_helper.from_array(w_shared, "W_shared"),
+                ),
+                helper.make_node("TRT_FP4QDQ", ["W_shared"], ["W_shared_dq"], block_size=16),
+                helper.make_node("MatMul", ["input", "W_shared_dq"], ["y_quant"]),
+                helper.make_node("MatMul", ["input", "W_shared"], ["y_unquant"]),
+            ],
+            "pinned_and_shared_constants",
+            [helper.make_tensor_value_info("input", TensorProto.FLOAT, [2, 16])],
+            [
+                helper.make_tensor_value_info("W_pinned", TensorProto.FLOAT, [16, 16]),
+                helper.make_tensor_value_info("y_pinned", TensorProto.FLOAT16, [2, 16]),
+                helper.make_tensor_value_info("y_quant", TensorProto.FLOAT16, [2, 16]),
+                helper.make_tensor_value_info("y_unquant", TensorProto.FLOAT, [2, 16]),
+            ],
+        ),
+        opset_imports=[helper.make_opsetid("", 23)],
+    )
+    # Run compute_scales -> compress_weights -> post_process directly without pre_process.
+    shared_model = NVFP4QuantExporter.compute_scales(shared_model)
+    shared_model = NVFP4QuantExporter.compress_weights(shared_model)
+    shared_model = NVFP4QuantExporter.post_process(shared_model)
+    final_inits = {init.name for init in shared_model.graph.initializer}
+    assert "W_pinned" not in final_inits
+    assert "W_shared" in final_inits
+    onnx.checker.check_model(shared_model, full_check=True)
+
+    # 4. Pathological Expand exceeding CPU folding memory budget returns False cleanly.
+    bomb_graph = helper.make_graph(
+        [
+            helper.make_node(
+                "Constant",
+                [],
+                ["scalar"],
+                value=numpy_helper.from_array(np.array([1.0], dtype=np.float32), "scalar"),
+            ),
+            helper.make_node(
+                "Constant",
+                [],
+                ["huge_shape"],
+                value=numpy_helper.from_array(
+                    np.array([65536, 65536], dtype=np.int64), "huge_shape"
+                ),
+            ),
+            helper.make_node("Expand", ["scalar", "huge_shape"], ["huge_weight"]),
+            helper.make_node("TRT_FP4QDQ", ["huge_weight"], ["huge_dq"], block_size=16),
+        ],
+        "expand_bomb",
+        [],
+        [helper.make_tensor_value_info("huge_dq", TensorProto.FLOAT, [65536, 65536])],
+    )
+    assert not _materialize_weight_initializer(bomb_graph, "huge_weight")
+    assert len(bomb_graph.initializer) == 0

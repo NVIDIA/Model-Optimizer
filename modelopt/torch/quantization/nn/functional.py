@@ -120,7 +120,9 @@ def _hadamard_transform_export(inputs: torch.Tensor, block_size: int) -> torch.T
     return x.to(orig_dtype) if orig_dtype != torch.float32 else x
 
 
-def normalized_hadamard_transform(inputs, rotate_fp32=False, block_size=None):
+def normalized_hadamard_transform(
+    inputs, rotate_fp32=False, block_size=None, *, force_torch: bool = False
+):
     """Normalized fast hadamard transform.
 
     Supports block-granular RHT for dimensions that are not a power of 2.
@@ -134,6 +136,7 @@ def normalized_hadamard_transform(inputs, rotate_fp32=False, block_size=None):
         block_size: Block size for block-granular RHT. Must be power of 2 and divide
             inputs.shape[-1]. If None: use full-dimension FHT when dim is power of 2;
             otherwise auto-select the largest power-of-2 divisor of the dimension.
+        force_torch: If True, use the pure-PyTorch butterfly without mutating global export state.
 
     Returns:
         Rotated tensor with same shape as inputs.
@@ -144,7 +147,8 @@ def normalized_hadamard_transform(inputs, rotate_fp32=False, block_size=None):
     # fast_hadamard_transform only ships CUDA kernels; route ONNX/torch.export traces and CPU
     # tensors (e.g. unit tests or Dynamo's pre-export reference pass) through the PyTorch path.
     if (
-        torch.onnx.is_in_onnx_export()
+        force_torch
+        or torch.onnx.is_in_onnx_export()
         or torch.compiler.is_exporting()
         or utils.is_torch_export_mode()
         or not inputs.is_cuda

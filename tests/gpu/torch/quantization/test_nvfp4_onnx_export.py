@@ -112,10 +112,14 @@ def test_simple_linear(tmp_path, dtype: str):
 
 def _require_fast_hadamard_transform():
     fht = pytest.importorskip("fast_hadamard_transform")
+    if torch.cuda.get_device_capability() < (7, 5):
+        pytest.skip("fast_hadamard_transform requires CUDA compute capability >= 7.5")
     try:
         fht.hadamard_transform(torch.randn(1, 2, device="cuda"))
-    except Exception:
-        pytest.skip("fast_hadamard_transform CUDA kernels not available for this GPU")
+    except RuntimeError as exc:
+        if "no kernel image is available" in str(exc):
+            pytest.skip(f"fast_hadamard_transform kernel image unavailable for this GPU: {exc}")
+        raise
 
 
 @pytest.mark.parametrize("dtype", ["Half", "BFloat16"])

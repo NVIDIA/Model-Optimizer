@@ -41,6 +41,8 @@ from modelopt.torch.quantization.qtensor import NVFP4QTensor
 from .base_exporter import ONNXQuantExporter
 
 _LARGE_CONSTANT_PROMOTION_THRESHOLD_BYTES = 64 * 1024
+_MAX_CONSTANT_FOLD_TENSOR_BYTES = 1 * 1024**3
+_MAX_CONSTANT_FOLD_TOTAL_BYTES = 2 * 1024**3
 
 _ONNX_TO_TORCH_DTYPE: dict[int, torch.dtype] = {
     onnx.TensorProto.FLOAT: torch.float32,
@@ -177,6 +179,8 @@ def _extract_constant_node_tensor(node: onnx.NodeProto) -> torch.Tensor:
 def _evaluate_constant_node(
     node: onnx.NodeProto,
     inputs: list[torch.Tensor | None],
+    *,
+    max_tensor_bytes: int = _MAX_CONSTANT_FOLD_TENSOR_BYTES,
 ) -> tuple[torch.Tensor, ...]:
     """Evaluate a single constant-foldable ONNX node on CPU under torch.no_grad."""
     op = node.op_type
@@ -250,15 +254,25 @@ def _evaluate_constant_node(
     if op == "ConstantOfShape":
         assert inputs[0] is not None
         shape = [int(d) for d in inputs[0].to(torch.int64).tolist()]
+        if any(d < 0 for d in shape):
+            raise ValueError(f"Invalid negative dimension in ConstantOfShape: {shape}.")
         val_attr = attrs.get("value")
         if isinstance(val_attr, onnx.TensorProto):
             fill_tensor = _tensor_proto_to_torch(val_attr).reshape(())
+            if math.prod(shape) * fill_tensor.element_size() > max_tensor_bytes:
+                raise ValueError("ConstantOfShape output exceeds constant-folding memory budget.")
             return (torch.full(shape, fill_tensor.item(), dtype=fill_tensor.dtype),)
+        if math.prod(shape) * 4 > max_tensor_bytes:
+            raise ValueError("ConstantOfShape output exceeds constant-folding memory budget.")
         return (torch.zeros(shape, dtype=torch.float32),)
     if op == "Expand":
         assert inputs[0] is not None and inputs[1] is not None
         target_shape = tuple(int(d) for d in inputs[1].to(torch.int64).tolist())
+        if any(d < 0 for d in target_shape):
+            raise ValueError(f"Invalid negative dimension in Expand: {target_shape}.")
         broadcast_shape = torch.broadcast_shapes(inputs[0].shape, target_shape)
+        if math.prod(broadcast_shape) * inputs[0].element_size() > max_tensor_bytes:
+            raise ValueError("Expand output exceeds constant-folding memory budget.")
         return (inputs[0].expand(broadcast_shape),)
     if op == "Transpose":
         assert inputs[0] is not None
@@ -283,7 +297,20 @@ def _evaluate_constant_node(
             split_sizes = [int(s) for s in attrs["split"]]
             return tuple(torch.split(data, split_sizes, dim=axis))
         num_outputs = int(attrs.get("num_outputs", len(node.output)))
-        return tuple(torch.tensor_split(data, num_outputs, dim=axis))
+        if num_outputs <= 0:
+            raise ValueError(f"Invalid Split num_outputs={num_outputs}.")
+        dim_size = data.shape[axis]
+        if dim_size == 0:
+            split_sizes = [0] * num_outputs
+        else:
+            chunk_size = math.ceil(dim_size / num_outputs)
+            last_size = dim_size - chunk_size * (num_outputs - 1)
+            if last_size <= 0:
+                raise ValueError(
+                    f"Cannot split dimension of size {dim_size} into {num_outputs} non-empty chunks."
+                )
+            split_sizes = [chunk_size] * (num_outputs - 1) + [last_size]
+        return tuple(torch.split(data, split_sizes, dim=axis))
     if op == "Unsqueeze":
         assert inputs[0] is not None
         data = inputs[0]
@@ -413,17 +440,60 @@ def _collect_outer_scope_captures(subgraph: onnx.GraphProto) -> set[str]:
     return captures
 
 
+def _collect_referenced_tensor_names(graph: onnx.GraphProto) -> set[str]:
+    """Return all tensor names still referenced by nodes, graph outputs, or nested subgraphs."""
+    referenced = {out.name for out in graph.output if out.name}
+    for node in graph.node:
+        referenced.update(inp for inp in node.input if inp)
+        for attr in node.attribute:
+            if attr.type == onnx.AttributeProto.GRAPH:
+                referenced.update(_collect_outer_scope_captures(attr.g))
+            elif attr.type == onnx.AttributeProto.GRAPHS:
+                for subgraph in attr.graphs:
+                    referenced.update(_collect_outer_scope_captures(subgraph))
+    return referenced
+
+
+def _make_unique_tensor_name(graph: onnx.GraphProto, base_name: str) -> str:
+    """Mint a tensor/initializer name that does not collide with any existing name in ``graph``."""
+    used_names = {
+        val.name for val in (*graph.input, *graph.output, *graph.value_info) if val.name
+    } | {init.name for init in graph.initializer if init.name}
+    used_names.update(
+        sparse.values.name for sparse in graph.sparse_initializer if sparse.values.name
+    )
+    for node in graph.node:
+        used_names.update(name for name in node.input if name)
+        used_names.update(name for name in node.output if name)
+    if base_name not in used_names:
+        return base_name
+    suffix = 1
+    while f"{base_name}_{suffix}" in used_names:
+        suffix += 1
+    return f"{base_name}_{suffix}"
+
+
 def _materialize_weight_initializer(
     graph: onnx.GraphProto,
     target_name: str,
     *,
     initializers: dict[str, onnx.TensorProto] | None = None,
     producers: dict[str, Any] | None = None,
+    consumer_node: onnx.NodeProto | None = None,
+    consumer_input_index: int = 0,
+    max_tensor_bytes: int = _MAX_CONSTANT_FOLD_TENSOR_BYTES,
+    max_total_bytes: int = _MAX_CONSTANT_FOLD_TOTAL_BYTES,
 ) -> bool:
     """Fold a static Constant or constant subgraph into a graph initializer with safe DCE."""
+    graph_inputs = {inp.name for inp in graph.input if inp.name}
+    if target_name in graph_inputs:
+        return False
     if initializers is None:
         initializers = {init.name: init for init in graph.initializer}
-    if target_name in initializers:
+    static_initializers = {
+        name: init for name, init in initializers.items() if name not in graph_inputs
+    }
+    if target_name in static_initializers:
         return True
     producer_map: dict[str, Any] = (
         get_tensor_producer_nodes(graph, get_initializer_producers=True)
@@ -456,7 +526,9 @@ def _materialize_weight_initializer(
                     subgraph_nodes.append(producer)
             continue
 
-        if tensor_name in initializers:
+        if tensor_name in graph_inputs:
+            return False
+        if tensor_name in static_initializers:
             continue
         cur_state = state.get(tensor_name, 0)
         if cur_state == 2:
@@ -480,11 +552,21 @@ def _materialize_weight_initializer(
         stack.extend(
             (inp_name, False)
             for inp_name in reversed(producer.input)
-            if inp_name and inp_name not in initializers and state.get(inp_name, 0) != 2
+            if inp_name and inp_name not in static_initializers and state.get(inp_name, 0) != 2
         )
 
-    # Evaluate the collected subgraph on CPU.
+    # Reference-count intermediate values so dead temporaries are evicted promptly and enforce
+    # per-tensor + cumulative retained byte budgets during CPU evaluation.
+    remaining_uses: dict[str, int] = defaultdict(int)
+    remaining_uses[target_name] += 1
+    for node in subgraph_nodes:
+        for inp_name in node.input:
+            if inp_name:
+                remaining_uses[inp_name] += 1
+
     env: dict[str, torch.Tensor] = {}
+    env_bytes: dict[str, int] = {}
+    retained_bytes = 0
     try:
         with torch.no_grad():
             for node in subgraph_nodes:
@@ -494,44 +576,62 @@ def _materialize_weight_initializer(
                         node_inputs.append(None)
                     elif inp_name in env:
                         node_inputs.append(env[inp_name])
-                    elif inp_name in initializers:
-                        val = _tensor_proto_to_torch(initializers[inp_name])
+                    elif inp_name in static_initializers:
+                        init_proto = static_initializers[inp_name]
+                        if _tensor_proto_nbytes(init_proto) > max_tensor_bytes:
+                            return False
+                        val = _tensor_proto_to_torch(init_proto)
+                        val_bytes = val.numel() * val.element_size()
+                        if (
+                            val_bytes > max_tensor_bytes
+                            or retained_bytes + val_bytes > max_total_bytes
+                        ):
+                            return False
                         env[inp_name] = val
+                        env_bytes[inp_name] = val_bytes
+                        retained_bytes += val_bytes
                         node_inputs.append(val)
                     else:
                         return False
-                outputs = _evaluate_constant_node(node, node_inputs)
+                outputs = _evaluate_constant_node(
+                    node, node_inputs, max_tensor_bytes=max_tensor_bytes
+                )
                 if len(outputs) != len(node.output):
                     return False
-                env.update(
-                    {
-                        out_name: out_val
-                        for out_name, out_val in zip(node.output, outputs)
-                        if out_name
-                    }
-                )
+                for out_name, out_val in zip(node.output, outputs):
+                    if not out_name:
+                        continue
+                    out_bytes = out_val.numel() * out_val.element_size()
+                    if out_bytes > max_tensor_bytes:
+                        return False
+                    if remaining_uses.get(out_name, 0) > 0:
+                        if retained_bytes + out_bytes > max_total_bytes:
+                            return False
+                        env[out_name] = out_val
+                        env_bytes[out_name] = out_bytes
+                        retained_bytes += out_bytes
+                for inp_name in node.input:
+                    if not inp_name:
+                        continue
+                    remaining_uses[inp_name] -= 1
+                    if remaining_uses[inp_name] == 0 and inp_name in env:
+                        retained_bytes -= env_bytes.pop(inp_name, 0)
+                        env.pop(inp_name, None)
     except (KeyError, ValueError, RuntimeError, NotImplementedError, TypeError):
         return False
 
     if target_name not in env:
         return False
 
-    materialized = _torch_to_tensor_proto(env[target_name], target_name)
-    graph.initializer.append(materialized)
-    initializers[target_name] = materialized
-    producer_map[target_name] = materialized
-
     # Safe dead-code elimination for nodes and initializers owned exclusively by the folded subgraph.
     use_counts: dict[str, int] = defaultdict(int)
-    graph_nodes = list(graph.node)
-    for node in graph_nodes:
+    for node in graph.node:
         for inp_name in node.input:
             if inp_name:
                 use_counts[inp_name] += 1
 
     pinned_tensors = {out.name for out in graph.output if out.name}
-    graph_inputs = {inp.name for inp in graph.input if inp.name}
-    for node in graph_nodes:
+    for node in graph.node:
         for attr in node.attribute:
             if attr.type == onnx.AttributeProto.GRAPH:
                 pinned_tensors.update(_collect_outer_scope_captures(attr.g))
@@ -539,10 +639,36 @@ def _materialize_weight_initializer(
                 for subgraph in attr.graphs:
                     pinned_tensors.update(_collect_outer_scope_captures(subgraph))
 
+    target_producer = producer_map[target_name]
+    assert isinstance(target_producer, onnx.NodeProto)
+    can_replace_producer = target_name not in pinned_tensors and all(
+        not out_name
+        or (
+            out_name not in pinned_tensors
+            and (out_name == target_name or use_counts[out_name] == 0)
+        )
+        for out_name in target_producer.output
+    )
+
+    if can_replace_producer:
+        init_name = target_name
+    else:
+        if consumer_node is None:
+            return False
+        init_name = _make_unique_tensor_name(graph, f"{target_name}_fp4_init")
+        consumer_node.input[consumer_input_index] = init_name
+        use_counts[target_name] -= 1
+        use_counts[init_name] += 1
+
+    materialized = _torch_to_tensor_proto(env[target_name], init_name)
+    graph.initializer.append(materialized)
+    initializers[init_name] = materialized
+    producer_map[init_name] = materialized
+
+    replaced_output = target_name if can_replace_producer else None
     dead_node_keys: set[tuple[str, ...]] = set()
     dead_initializer_names: set[str] = set()
     for node in reversed(subgraph_nodes):
-        # target_name is now an initializer, so consumers of target_name no longer depend on its producer.
         can_remove = True
         for out_name in node.output:
             if not out_name:
@@ -550,36 +676,35 @@ def _materialize_weight_initializer(
             if out_name in pinned_tensors:
                 can_remove = False
                 break
-            if out_name != target_name and use_counts[out_name] > 0:
+            if out_name != replaced_output and use_counts[out_name] > 0:
                 can_remove = False
                 break
         if not can_remove:
             continue
         dead_node_keys.add(_node_key(node))
         for out_name in node.output:
-            if out_name and out_name != target_name:
+            if out_name and out_name != replaced_output:
                 producer_map.pop(out_name, None)
         for inp_name in node.input:
             if not inp_name:
                 continue
             use_counts[inp_name] -= 1
             if (
-                inp_name in initializers
-                and inp_name != target_name
+                inp_name in static_initializers
+                and inp_name != init_name
                 and use_counts[inp_name] == 0
                 and inp_name not in pinned_tensors
-                and inp_name not in graph_inputs
             ):
                 dead_initializer_names.add(inp_name)
 
     if dead_node_keys:
-        kept_nodes = [node for node in graph_nodes if _node_key(node) not in dead_node_keys]
-        graph.ClearField("node")
-        graph.node.extend(kept_nodes)
+        for idx in reversed(range(len(graph.node))):
+            if _node_key(graph.node[idx]) in dead_node_keys:
+                del graph.node[idx]
     if dead_initializer_names:
-        kept_inits = [init for init in graph.initializer if init.name not in dead_initializer_names]
-        graph.ClearField("initializer")
-        graph.initializer.extend(kept_inits)
+        for idx in reversed(range(len(graph.initializer))):
+            if graph.initializer[idx].name in dead_initializer_names:
+                del graph.initializer[idx]
         for name in dead_initializer_names:
             initializers.pop(name, None)
             producer_map.pop(name, None)
@@ -605,6 +730,8 @@ def _materialize_fp4_weight_initializers(onnx_model: onnx.ModelProto) -> None:
                 weight_name,
                 initializers=initializers,
                 producers=producers,
+                consumer_node=node,
+                consumer_input_index=0,
             )
 
 
@@ -615,10 +742,9 @@ def _promote_large_constants_to_initializers(
     """Promote inline Constant nodes >= threshold bytes to graph initializers for external data."""
     initializer_names = {init.name for init in graph.initializer}
     protected_names = {val.name for val in (*graph.input, *graph.output) if val.name}
-    graph_nodes = list(graph.node)
-    promoted_indices: set[int] = set()
+    promoted_indices: list[int] = []
 
-    for idx, node in enumerate(graph_nodes):
+    for idx, node in enumerate(graph.node):
         if node.op_type != "Constant" or len(node.output) != 1:
             continue
         out_name = node.output[0]
@@ -639,12 +765,10 @@ def _promote_large_constants_to_initializers(
         tensor_proto.name = out_name
         graph.initializer.append(tensor_proto)
         initializer_names.add(out_name)
-        promoted_indices.add(idx)
+        promoted_indices.append(idx)
 
-    if promoted_indices:
-        kept_nodes = [node for idx, node in enumerate(graph_nodes) if idx not in promoted_indices]
-        graph.ClearField("node")
-        graph.node.extend(kept_nodes)
+    for idx in reversed(promoted_indices):
+        del graph.node[idx]
     return len(promoted_indices)
 
 
@@ -1002,6 +1126,7 @@ class NVFP4QuantExporter(ONNXQuantExporter):
         value_info_map = {vi.name: vi for vi in graph.value_info}
         graph_inputs = {inp.name for inp in graph.input}
         cast_output_cache: dict[tuple[str, str], str] = {}
+        casted_compute_nodes: set[tuple[str, str, tuple[str, ...]]] = set()
 
         def _get_precision_dtype() -> str:
             # Check initializers to determine the precision of the weights
@@ -1013,14 +1138,17 @@ class NVFP4QuantExporter(ONNXQuantExporter):
             return precision_dtype
 
         def _cast_input_dtypes(node: onnx.NodeProto, precision_dtype: str):
-            # Change the input types to match weight precision (precision_dtype)
-            if node.op_type == "Transpose":
-                maybe_matmul = tensor_consumers[node.output[0]][0]
-                assert maybe_matmul.op_type in {"MatMul", "Gemm"}
-                node = maybe_matmul
+            # Change the input types of downstream MatMul/Gemm nodes to match weight precision.
+            assert node.op_type in {"MatMul", "Gemm"}
+            compute_key = (node.op_type, node.name, tuple(node.output))
+            if compute_key in casted_compute_nodes:
+                return
+            casted_compute_nodes.add(compute_key)
 
-            # Create Cast nodes for each input of the target node except bias
-            for i, input_name in enumerate(node.input[:2]):
+            max_inputs = 3 if node.op_type == "Gemm" else 2
+            for i, input_name in enumerate(node.input[:max_inputs]):
+                if not input_name:
+                    continue
                 cast_output_name = cast_output_cache.get((input_name, precision_dtype))
                 if cast_output_name is None:
                     cast_output_suffix = "bf16" if precision_dtype == "BFloat16" else "f16"
@@ -1085,22 +1213,16 @@ class NVFP4QuantExporter(ONNXQuantExporter):
             )
 
             # Cast input dtypes for downstream compute node(s)
-            next_nodes = tensor_consumers.get(node.output[0], [])
-            if len(next_nodes) == 1 and next_nodes[0].op_type in {"MatMul", "Gemm", "Transpose"}:
-                _cast_input_dtypes(next_nodes[0], precision_dtype)
-            else:
-                for compute_node in _find_downstream_compute_nodes(
-                    node.output[0], tensor_consumers
-                ):
-                    _cast_input_dtypes(compute_node, precision_dtype)
+            for compute_node in _find_downstream_compute_nodes(node.output[0], tensor_consumers):
+                _cast_input_dtypes(compute_node, precision_dtype)
 
-        # Remove old initializers
-        new_initializers = [
-            init for init in graph.initializer if init.name not in initializers_to_delete
-        ]
-        graph.ClearField("initializer")
-        graph.initializer.extend(new_initializers)
-        logger.info(f"Removed {len(initializers_to_delete)} initializers")
+        # Remove old initializers only when no remaining node, graph output, or subgraph references them.
+        still_referenced = _collect_referenced_tensor_names(graph)
+        removable_initializers = set(initializers_to_delete) - still_referenced
+        for idx in reversed(range(len(graph.initializer))):
+            if graph.initializer[idx].name in removable_initializers:
+                del graph.initializer[idx]
+        logger.info(f"Removed {len(removable_initializers)} initializers")
 
         promoted_count = _promote_large_constants_to_initializers(graph)
         if promoted_count:

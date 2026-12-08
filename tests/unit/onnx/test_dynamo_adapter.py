@@ -978,6 +978,7 @@ def test_normalize_folds_nvfp4_constant_rotation_subgraph():
     marker, gemm = model.graph.node
     assert marker.input[0] == "rotated"
     assert gemm.input[1] == marker.output[0]
+    assert any(attr.name == "transB" and attr.i == 1 for attr in gemm.attribute)
     init_names = {init.name for init in model.graph.initializer}
     assert init_names == {"rotated"}
     rotated = numpy_helper.to_array(model.graph.initializer[0])

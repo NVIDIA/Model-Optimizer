@@ -1161,16 +1161,38 @@ def test_helper_exports_rotated_nvfp4_linear(tmp_path, block_quant_export_only, 
     assert reaches_input
 
 
-def test_helper_rejects_clipped_rotated_nvfp4_amax(fail_dynamo_capture, block_quant_export_only):
+@pytest.mark.parametrize("weight_scale", [1.0, 1e-6])
+def test_helper_rejects_clipped_rotated_nvfp4_amax(
+    fail_dynamo_capture, block_quant_export_only, weight_scale
+):
+    from modelopt.torch.quantization.utils import is_torch_export_mode
+
     inputs = (torch.randn(2, 32),)
     cfg = copy.deepcopy(mtq.NVFP4_DEFAULT_CFG)
     for entry in cfg["quant_cfg"]:
         if entry["quantizer_name"] == "*weight_quantizer":
             entry["cfg"]["rotate"] = True
 
-    with export_torch_mode():
-        model = _quantize(nn.Linear(32, 32).eval(), inputs, cfg)
+    linear = nn.Linear(32, 32).eval()
+    with torch.no_grad():
+        linear.weight.mul_(weight_scale)
+    model = _quantize(linear, inputs, cfg)
     model.weight_quantizer._amax.mul_(0.5)
 
+    assert not is_torch_export_mode()
     with pytest.raises(ValueError, match="NVFP4 amax that differs"):
+        get_onnx_bytes_and_metadata(model, inputs, dynamo_export=True)
+    assert not is_torch_export_mode()
+
+
+def test_helper_rejects_rotate_back_nvfp4_weight(fail_dynamo_capture, block_quant_export_only):
+    inputs = (torch.randn(2, 32),)
+    cfg = copy.deepcopy(mtq.NVFP4_DEFAULT_CFG)
+    for entry in cfg["quant_cfg"]:
+        if entry["quantizer_name"] == "*weight_quantizer":
+            entry["cfg"]["rotate"] = {"enable": True, "mode": "rotate_back"}
+
+    model = _quantize(nn.Linear(32, 32).eval(), inputs, cfg)
+
+    with pytest.raises(NotImplementedError, match="rotate_back"):
         get_onnx_bytes_and_metadata(model, inputs, dynamo_export=True)

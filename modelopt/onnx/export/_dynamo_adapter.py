@@ -151,7 +151,8 @@ def _path_after_marker(
     if node.op_type not in {"MatMul", "Gemm"} or len(node.input) < 2 or node.input[1] != value_name:
         raise NotImplementedError(
             f"Unsupported Dynamo quantized weight topology for '{weight_name}': "
-            "expected terminal MatMul/Gemm at input 1."
+            f"expected terminal MatMul/Gemm at input 1 (found {node.op_type}; "
+            "post-quantization transforms such as rotate_back are not supported on weights)."
         )
     return path, node
 
@@ -566,9 +567,10 @@ def normalize_dynamo_weight_paths(model: onnx.ModelProto) -> onnx.ModelProto:
             )
             if (
                 not is_direct_or_reshaped_init
+                and len(consumers.get(marker_input, [])) == 1
                 and _is_static_value(producers, marker_input, static_values)
                 and not _has_shared_weight_initializer(producers, consumers, marker_input)
-                and _materialize_weight_initializer(graph, marker_input)
+                and _materialize_weight_initializer(graph, marker_input, consumer_node=marker)
             ):
                 producers = get_tensor_producer_nodes(graph, get_initializer_producers=True)
                 consumers = get_tensor_consumer_nodes(graph)

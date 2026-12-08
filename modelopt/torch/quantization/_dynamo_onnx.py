@@ -26,8 +26,8 @@ from torch import nn
 
 from .export_onnx import onnx_dtype_map
 from .nn import TensorQuantizer
+from .nn.functional import normalized_hadamard_transform
 from .tensor_quant import _FP8_ZERO_AMAX_THRESHOLD
-from .utils import export_torch_mode
 
 __all__ = []
 
@@ -191,22 +191,25 @@ def _check_nvfp4_amax(quantizer, name: str, weight: torch.Tensor | None) -> None
     # match the weight's range. ``aminmax`` avoids a full-size ``abs`` temporary.
     effective_weight = weight.detach()
     if quantizer.rotate_is_enabled:
-        if effective_weight.is_cuda:
-            try:
-                effective_weight = quantizer._rotate_inputs(effective_weight)
-            except ModuleNotFoundError:
-                with export_torch_mode():
-                    effective_weight = quantizer._rotate_inputs(effective_weight)
-        else:
-            with export_torch_mode():
-                effective_weight = quantizer._rotate_inputs(effective_weight)
+        try:
+            effective_weight = quantizer._rotate_inputs(effective_weight)
+        except ModuleNotFoundError:
+            effective_weight = normalized_hadamard_transform(
+                effective_weight,
+                rotate_fp32=quantizer.rotate_is_fp32,
+                block_size=quantizer.rotate_block_size,
+                force_torch=True,
+            )
     weight_amax = torch.stack(effective_weight.aminmax()).abs().amax().float()
+    calib_amax = quantizer._amax.float().reshape(-1)
     if quantizer.rotate_is_enabled:
-        matches = torch.allclose(
-            quantizer._amax.float().reshape(-1), weight_amax.reshape(1), rtol=1e-4, atol=1e-6
+        matches = (
+            bool((calib_amax == 0).all())
+            if weight_amax.item() == 0.0
+            else torch.allclose(calib_amax, weight_amax.reshape(1), rtol=1e-4, atol=0.0)
         )
     else:
-        matches = torch.equal(quantizer._amax.float().reshape(-1), weight_amax.reshape(1))
+        matches = torch.equal(calib_amax, weight_amax.reshape(1))
     if not matches:
         raise ValueError(
             f"Quantizer '{name}' has an NVFP4 amax that differs from its weight's range, which "
@@ -251,6 +254,15 @@ def _validate_dynamo_quantization(model: nn.Module):
 
         if module_format in block_formats and is_conv:
             raise NotImplementedError("Dynamo ONNX export does not support block-quantized Conv.")
+        if (
+            weight_format is not None
+            and weight_quantizer is not None
+            and weight_quantizer.rotate_back_is_enabled
+        ):
+            raise NotImplementedError(
+                f"Dynamo ONNX export does not support rotate_back on weight quantizer "
+                f"'{module_name}.weight_quantizer'; use mode='rotate' instead."
+            )
         weight = getattr(module, "weight", None)
         if weight is not None:
             previous = quantized_weights.setdefault(id(weight), module_name)
