@@ -35,7 +35,8 @@ import pytest
 import torch
 from _test_utils.torch.transformers_models import get_tiny_llama, get_tiny_tokenizer
 from accelerate import Accelerator
-from transformers import TrainingArguments
+from transformers import Trainer, TrainingArguments
+from transformers.utils import ModelOutput
 
 import modelopt.torch.speculative as mtsp
 from modelopt.torch.speculative.eagle.default_config import default_eagle_config
@@ -946,3 +947,55 @@ def test_offline_dump_failure_identifies_file_without_substitution(tmp_path, fai
     with pytest.raises(error) as exc:
         dataset[0]
     assert str(bad_path) in "\n".join(exc.value.__notes__)
+
+
+def _training_plot_job(rank, world_size, rank1_accs):
+    # Rank 0 averages 0.2 over two steps, rank 1 `rank1_accs`; only rank 0 would be logged unreduced.
+    accs = [[[0.1, 0.4]], [[0.3, 0.6]]] if rank == 0 else rank1_accs
+    # A metric every rank reports, and one only rank 1 does (DSpark's, on some steps).
+    draft = {"lilicorr_loss": [1.0, 3.0]} if rank == 0 else {"lilicorr_loss": [8.0], "aux": [4.0]}
+    state = MagicMock(
+        training_accs=accs,
+        component_losses={"eagle": [1.0] * len(accs)},
+        draft_metrics=draft if accs else {},
+    )
+    state.log_history = [{}]
+    logs = {}
+    _eagle_utils.EagleTrainingPlot().on_log(MagicMock(), state, MagicMock(), logs=logs)
+    every = [[[0.1, 0.4]], [[0.3, 0.6]], *rank1_accs]
+    expected = [sum(a[0][j] for a in every) / len(every) for j in range(2)]
+    assert [logs["train_acc/parallel_0_step_0"], logs["train_acc/parallel_0_step_1"]] == (
+        pytest.approx(expected)
+    )
+    if rank1_accs:
+        assert logs["lilicorr_loss"] == pytest.approx(4.0)
+        assert logs["aux"] == pytest.approx(4.0)
+    else:
+        assert logs["lilicorr_loss"] == pytest.approx(2.0)
+        assert "aux" not in logs
+    assert state.log_history[-1]["lilicorr_loss"] == logs["lilicorr_loss"]
+    assert state.training_accs == []
+    assert state.draft_metrics == {}
+
+
+@pytest.mark.parametrize("rank1_accs", [[[[0.9, 1.0]]], []])
+def test_training_plot_logs_the_mean_over_ranks(cpu_dist_workers, rank1_accs):
+    """Every rank logs the accuracy and draft metrics over all ranks' batches, also when one rank has none."""
+    cpu_dist_workers.run(_training_plot_job, rank1_accs)
+
+
+def test_trainer_collects_draft_metrics(monkeypatch):
+    """compute_loss keeps each draft metric per step, for the callback to average."""
+    outputs = ModelOutput(
+        train_acc=[[0.5]],
+        draft_metrics={"lilicorr_loss": torch.tensor(1.5), "origin_accuracy": torch.tensor(0.25)},
+    )
+    monkeypatch.setattr(Trainer, "compute_loss", lambda self, *a, **k: (torch.tensor(0.0), outputs))
+    trainer = object.__new__(_eagle_utils.EagleTrainerWithAccLog)
+    trainer.state = types.SimpleNamespace()
+    for _ in range(2):
+        trainer.compute_loss(MagicMock(), {})
+    assert trainer.state.draft_metrics == {
+        "lilicorr_loss": [1.5, 1.5],
+        "origin_accuracy": [0.25, 0.25],
+    }

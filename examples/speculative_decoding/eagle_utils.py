@@ -37,7 +37,7 @@ from modelopt.torch.speculative.eagle.utils import (
 from modelopt.torch.speculative.plugins.master_weight_adamw import MasterWeightAdamW
 from modelopt.torch.speculative.utils import get_ttt_msk_func
 from modelopt.torch.utils import print_rank_0
-from modelopt.torch.utils.distributed import is_master
+from modelopt.torch.utils.distributed import allgather, is_master
 from modelopt.torch.utils.plugins.transformers_dataset import (
     LanguageDataCollator,
     ShardedDataset,
@@ -353,11 +353,13 @@ class EagleTrainerWithAccLog(Trainer):
         return super()._prepare_context_parallel_inputs(model, inputs)
 
     def compute_loss(self, *args, **kwargs):
-        """Override compute_loss to save train accs and per-component losses in trainer state."""
+        """Override compute_loss to save train accs, component losses and draft metrics in trainer state."""
         if not hasattr(self.state, "training_accs"):
             self.state.training_accs = []
         if not hasattr(self.state, "component_losses"):
             self.state.component_losses = {"eagle": [], "preservation": []}
+        if not hasattr(self.state, "draft_metrics"):
+            self.state.draft_metrics = {}
         kwargs.pop("num_items_in_batch", None)
         loss, outputs = super().compute_loss(return_outputs=True, *args, **kwargs)
         if hasattr(outputs, "train_acc") and any(outputs.train_acc):
@@ -370,6 +372,12 @@ class EagleTrainerWithAccLog(Trainer):
             val = getattr(outputs, attr, None)
             if val is not None:
                 self.state.component_losses[key].append(val.item())
+        # The DFlash family's per-step metrics (0-dim tensors): one device-to-host copy for all.
+        draft_metrics = getattr(outputs, "draft_metrics", None)
+        if draft_metrics:
+            values = torch.stack([v.float() for v in draft_metrics.values()]).tolist()
+            for name, value in zip(draft_metrics, values):
+                self.state.draft_metrics.setdefault(name, []).append(value)
         return loss
 
 
@@ -512,9 +520,16 @@ class EagleTrainingPlot(TrainerCallback):
 
     def on_log(self, args, state, control, **kwargs):
         """Log training acc and estimate AR during log step."""
-        if not hasattr(state, "training_accs") or len(state.training_accs) == 0:
+        # Every rank joins the gather, including one with nothing to report.
+        average_acc, means = _means_over_ranks(
+            getattr(state, "training_accs", None) or [],
+            {
+                "component": getattr(state, "component_losses", None) or {},
+                "draft": getattr(state, "draft_metrics", None) or {},
+            },
+        )
+        if average_acc is None:
             return control
-        average_acc = np.mean(state.training_accs, axis=0)
         # Always print accuracy to console
         try:
             acc_str = ", ".join(f"{a:.4f}" for a in np.array(average_acc).flatten())
@@ -530,6 +545,7 @@ class EagleTrainingPlot(TrainerCallback):
             for i, draft_acc in enumerate(average_acc)
             for j, step_acc in enumerate(draft_acc)
         }
+        acc_logs.update(means["draft"])
         logs.update(acc_logs)
         # Trainer.log() appends a *copy* of logs to state.log_history before invoking
         # callbacks, so mutating logs alone never reaches trainer_state.json -- which is
@@ -558,13 +574,12 @@ class EagleTrainingPlot(TrainerCallback):
                 wandb.log({k: v for k, v in logs.items() if v is not None}, step=state.global_step)
 
             # Log per-component losses
-            if hasattr(state, "component_losses"):
-                for key, vals in state.component_losses.items():
-                    if vals:
-                        wandb.log({f"{key}_loss": np.mean(vals)}, step=state.global_step)
+            for key, mean in means["component"].items():
+                wandb.log({f"{key}_loss": mean}, step=state.global_step)
 
-        # reset training_accs and component_losses
+        # reset training_accs, component_losses and draft_metrics
         state.training_accs = []
+        state.draft_metrics = {}
         if hasattr(state, "component_losses"):
             state.component_losses = {"eagle": [], "preservation": []}
         return control
@@ -589,6 +604,39 @@ class EagleTrainingPlot(TrainerCallback):
             except Exception:
                 print_rank_0("AR validation not available.")
         return control
+
+
+def _means_over_ranks(
+    training_accs: list, scalars: dict[str, dict[str, list[float]]]
+) -> tuple[np.ndarray | None, dict[str, dict[str, float]]]:
+    """Means of the accuracies and of each group's named scalars since the last log, over all ranks.
+
+    Only rank 0 logs, so without this the curves show its share of the global batch alone.
+    """
+    # Plain lists: allgather loads with weights_only, which refuses numpy arrays.
+    local = (
+        np.sum(training_accs, axis=0).tolist() if training_accs else None,
+        len(training_accs),
+        {
+            group: {name: (sum(vals), len(vals)) for name, vals in named.items()}
+            for group, named in scalars.items()
+        },
+    )
+    gathered = allgather(local)
+    count = sum(n for _, n, _ in gathered)
+    average_acc = sum(np.array(s) for s, n, _ in gathered if n) / count if count else None
+    totals: dict[str, dict[str, list[float]]] = {group: {} for group in scalars}
+    for _, _, groups in gathered:
+        for group, named in groups.items():
+            for name, (s, n) in named.items():
+                total = totals[group].setdefault(name, [0.0, 0])
+                total[0] += s
+                total[1] += n
+    means = {
+        group: {name: s / n for name, (s, n) in named.items() if n}
+        for group, named in totals.items()
+    }
+    return average_acc, means
 
 
 def get_patched_templated_ring_attn(orig_templated_attn: Callable):
