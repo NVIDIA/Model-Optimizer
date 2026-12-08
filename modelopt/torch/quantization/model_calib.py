@@ -32,6 +32,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.distributed.tensor import DTensor, Shard
 from tqdm import tqdm
 
 from modelopt.torch.models import list_all_possible
@@ -1455,13 +1456,92 @@ def _register_weight_input_hooks(model, names, capture, on_weight=None, owners=N
     return handles
 
 
+def _refuse_experts_pooled_with_other_experts(names: ModuleNames) -> None:
+    """Refuse fused experts whose data-parallel group holds ranks with other experts.
+
+    An expert-parallel weight is a DTensor sharded over the experts, so the same quantizer slot
+    quantizes a different expert on each rank of its mesh, and those Hessians must not be summed.
+    local_hessian sums each weight's Hessian over its module's data-parallel group, which is every
+    rank unless the experts' ``ParallelState`` was seeded, as the expert-parallel load does; such a
+    group is refused before anything is calibrated. Every rank of the group decides alike.
+    """
+    for name, module in names.name_to_module.items():
+        if not _is_quant_fused_experts(module):
+            continue
+        group = module.parallel_state.data_parallel_group
+        if not group.is_initialized() or group.world_size() == 1:
+            continue
+        members = set(_group_ranks(group))
+        for weight_name, weight, quantizers, _ in _fused_expert_projections(module):
+            # A DTensor holding every expert (FSDP2) has nothing to mix up.
+            if not isinstance(weight, DTensor) or weight.shape[0] == module.num_experts:
+                continue
+            if not any(q.is_enabled for q in quantizers):
+                continue
+            mesh, here = weight.device_mesh.mesh, weight.device_mesh.get_coordinate()
+            sharded = [
+                dim
+                for dim, placement in enumerate(weight.placements)
+                if isinstance(placement, Shard) and placement.dim == 0
+            ]
+            for rank in sorted(members.intersection(mesh.flatten().tolist())):
+                there = (mesh == rank).nonzero()[0].tolist()
+                if any(there[dim] != here[dim] for dim in sharded):
+                    raise NotImplementedError(
+                        f"local_hessian cannot sum the Hessians of {name}.{weight_name}: its experts "
+                        "are sharded over the ranks of its device mesh, and its data-parallel group, "
+                        "over which each weight's Hessian is summed, holds rank "
+                        f"{rank}, which holds other experts. Set the experts' ParallelState to name, "
+                        "as their data-parallel group, only the ranks holding the same experts, as "
+                        "the expert-parallel load does, or calibrate with distributed_sync off."
+                    )
+
+
+@torch.no_grad()
+def _all_reduce_through(
+    tensors: list[torch.Tensor], group, device: torch.device, buffer_numel: int
+) -> None:
+    """Sum each of ``tensors`` over ``group`` in place, through one staging buffer on ``device``.
+
+    The buffer holds at most ``buffer_numel`` elements, so staging never takes more memory than that,
+    however many tensors there are or however large one is: a tensor larger than the free space is
+    split across flushes. The chunks depend only on the tensors' sizes, which every rank of the
+    group agrees on, so every rank issues the same collectives wherever its tensors are stored.
+    """
+    total = sum(t.numel() for t in tensors)
+    if total == 0:
+        return
+    buffer = torch.empty(min(total, buffer_numel), dtype=tensors[0].dtype, device=device)
+    pending: list[tuple[torch.Tensor, int, int, int]] = []  # (flat tensor, start, offset, length)
+    filled = 0
+
+    def flush():
+        dist.all_reduce(buffer[:filled], group=group)
+        for flat, start, offset, length in pending:
+            flat[start : start + length].copy_(buffer[offset : offset + length])
+        pending.clear()
+
+    for tensor in tensors:
+        flat, start = tensor.view(-1), 0
+        while start < flat.numel():
+            length = min(flat.numel() - start, buffer.numel() - filled)
+            buffer[filled : filled + length].copy_(flat[start : start + length])
+            pending.append((flat, start, filled, length))
+            filled, start = filled + length, start + length
+            if filled == buffer.numel():
+                flush()
+                filled = 0
+    if filled:
+        flush()
+
+
 @torch.no_grad()
 def _sync_local_hessians(
     names: ModuleNames,
     accumulators: dict,
     owners: dict[int, nn.Module],
     input_dtype: torch.dtype,
-    bucket_numel: int = 1 << 28,
+    buffer_numel: int = 1 << 24,
 ) -> None:
     """Sum every weight quantizer's per-block Hessian and sample count over the ranks holding it.
 
@@ -1476,10 +1556,10 @@ def _sync_local_hessians(
     their ranks, so every rank issues them alike. Within a group, the ranks agree on the weights and
     their order through quantizer names gathered with tensor collectives (loaded ``weights_only``);
     a rank that never fed a weight (an expert none of its tokens reached) adds a zero Hessian, so
-    every rank issues the same collectives. Hessians are reduced in flat buckets of up to
-    ``bucket_numel`` floats, staged on the group's collective device; a rank keeps each Hessian
-    where it accumulated it, and creates a missing one where the weight quantizer's calibrated amax
-    lives, the device its weight search runs on.
+    every rank issues the same collectives. Hessians are summed through a staging buffer of at most
+    ``buffer_numel`` floats on the group's collective device (see :func:`_all_reduce_through`); a
+    rank keeps each Hessian where it accumulated it, and creates a missing one where the weight
+    quantizer's calibrated amax lives, the device its weight search runs on.
     """
     groups: dict[tuple[int, ...], DistributedProcessGroup] = {}
     owner_keys: dict[int, tuple[int, ...] | None] = {}  # id(owner) -> its group's key
@@ -1524,24 +1604,9 @@ def _sync_local_hessians(
                 )
             ordered.append(acc)
 
-        def reduce(bucket, group=group, device=device):
-            flat = torch.cat([a.hessian_per_block.reshape(-1).to(device) for a in bucket])
-            dist.all_reduce(flat, group=group.group)
-            offset = 0
-            for a in bucket:
-                n = a.hessian_per_block.numel()
-                a.hessian_per_block.copy_(flat[offset : offset + n].view_as(a.hessian_per_block))
-                offset += n
-
-        bucket, size = [], 0
-        for acc in ordered:
-            bucket.append(acc)
-            size += acc.hessian_per_block.numel()
-            if size >= bucket_numel:
-                reduce(bucket)
-                bucket, size = [], 0
-        if bucket:
-            reduce(bucket)
+        _all_reduce_through(
+            [a.hessian_per_block for a in ordered], group.group, device, buffer_numel
+        )
         counts = torch.tensor(
             [float(a.num_samples) for a in ordered], device=device, dtype=torch.float64
         )
@@ -1616,8 +1681,11 @@ def local_hessian_calibrate(
         warnings.warn("forward_loop must be provided for local_hessian; skipping local_hessian")
         return
 
+    names = module_name_maps(model)
+    if distributed_sync and dist_is_initialized() and dist_size() > 1:
+        _refuse_experts_pooled_with_other_experts(names)
     encoded_modules, encoders = _encoder_targets(
-        module_name_maps(model), _LOCAL_HESSIAN_ENCODER_REGISTRY, "local_hessian"
+        names, _LOCAL_HESSIAN_ENCODER_REGISTRY, "local_hessian"
     )
 
     # Phase 1: max-calibrate (also bootstraps dead experts + promotes/syncs NVFP4 static). The
