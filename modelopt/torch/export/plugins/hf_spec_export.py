@@ -17,6 +17,7 @@
 
 import json
 import re
+import warnings
 from abc import ABC, abstractmethod
 from copy import deepcopy
 from pathlib import Path
@@ -425,6 +426,13 @@ class DFlashExporter(SpeculativeDecodingExporter):
         target_hidden_size = getattr(draft_config, "target_hidden_size", None)
         if target_hidden_size is not None and target_hidden_size != config["hidden_size"]:
             config["target_hidden_size"] = target_hidden_size
+            warnings.warn(
+                f"This DFlash draft runs at hidden_size={config['hidden_size']}, not the target's "
+                f"{target_hidden_size}, so the export adds target_hidden_size and the "
+                "input_adapter / output_adapter weights. Serving it needs a runtime that reads "
+                "them, such as SGLang with sgl-project/sglang#54229; vLLM can't load it yet.",
+                stacklevel=2,
+            )
 
         # Add layer_types if present (Qwen3-style)
         if hasattr(draft_config, "layer_types"):
