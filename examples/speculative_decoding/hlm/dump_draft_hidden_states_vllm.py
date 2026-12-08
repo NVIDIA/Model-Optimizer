@@ -213,6 +213,18 @@ def main():
         seed=args.seed,
         **engine_args,
     )
+    # vLLM rejects a whole generate call if any prompt cannot fit with room for the
+    # reply, so drop such prompts up front.
+    tokenizer = llm.get_tokenizer()
+    budget = args.max_model_len - args.max_tokens
+
+    def num_tokens(messages):
+        text = tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
+        return len(tokenizer.encode(text, add_special_tokens=False))
+
+    kept = [p for p in prompts if num_tokens(p) <= budget]
+    print(f"kept {len(kept)}/{len(prompts)} prompts within {budget} input tokens")
+    prompts = kept
     info = llm.collective_rpc(
         _install, args=(args.keep_fraction, args.verify_calls, args.seed + args.shard_index)
     )
