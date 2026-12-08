@@ -323,7 +323,10 @@ def _remove_identity(graph, path: list[onnx.NodeProto], marker_output: str) -> l
         for index, input_name in enumerate(node.input):
             if input_name == replacement:
                 node.input[index] = marker_output
-    _remove_nodes(graph, [identity])
+    if replacement in {out.name for out in graph.output if out.name}:
+        identity.input[0] = marker_output
+    else:
+        _remove_nodes(graph, [identity])
     return path
 
 
@@ -434,9 +437,10 @@ def _normalize_nvfp4_path(
     terminal: onnx.NodeProto,
     producers,
 ) -> None:
+    graph_outputs = {out.name for out in graph.output if out.name}
     path = _remove_identity(graph, path, marker.output[0])
-    removable = []
-    prefix_nodes = []
+    rewired_passthrough: list[onnx.NodeProto] = []
+    nodes_to_remove: list[onnx.NodeProto] = []
     reshape = next((node for node in path if node.op_type == "Reshape"), None)
     if prefix_reshape is None and reshape is not None:
         raise NotImplementedError(
@@ -450,35 +454,64 @@ def _normalize_nvfp4_path(
             )
         _validate_restoring_reshape(path, weight, producers, "NVFP4")
         marker.input[0] = weight.name
-        prefix_nodes.append(prefix_reshape)
-        removable.append(reshape)
+        if prefix_reshape.output[0] not in graph_outputs:
+            nodes_to_remove.append(prefix_reshape)
+        rewired_passthrough.append(reshape)
         path.remove(reshape)
     cast = next((node for node in path if node.op_type == "Cast"), None)
     if cast is not None:
-        removable.append(cast)
+        rewired_passthrough.append(cast)
         path.remove(cast)
 
-    for node in removable:
-        output = node.output[0]
-        for candidate in graph.node:
-            for index, input_name in enumerate(candidate.input):
-                if input_name == output:
-                    candidate.input[index] = marker.output[0]
-    _remove_nodes(graph, [*prefix_nodes, *removable])
+    transpose = (
+        path[0] if path and path[0].op_type == "Transpose" and terminal.op_type == "Gemm" else None
+    )
+    if transpose is not None and list(_attribute(transpose, "perm") or []) != [1, 0]:
+        raise NotImplementedError(
+            f"Unsupported Dynamo NVFP4 weight '{weight.name}': only a rank-2 transpose is supported."
+        )
 
-    if path and path[0].op_type == "Transpose" and terminal.op_type == "Gemm":
-        transpose = path[0]
-        if list(_attribute(transpose, "perm") or []) != [1, 0]:
-            raise NotImplementedError(
-                f"Unsupported Dynamo NVFP4 weight '{weight.name}': only a rank-2 transpose is supported."
-            )
+    keep_cast_for_transpose_output = (
+        cast is not None and transpose is not None and transpose.output[0] in graph_outputs
+    )
+    rewired_outputs = {node.output[0] for node in rewired_passthrough}
+    transpose_output = transpose.output[0] if transpose is not None else None
+    for candidate in graph.node:
+        cand_out = candidate.output[0] if candidate.output else ""
+        if cand_out in rewired_outputs:
+            continue
+        if keep_cast_for_transpose_output and cand_out == transpose_output:
+            continue
+        for index, input_name in enumerate(candidate.input):
+            if input_name in rewired_outputs:
+                candidate.input[index] = marker.output[0]
+
+    cast_output = cast.output[0] if cast is not None else None
+    for node in rewired_passthrough:
+        if node.output[0] in graph_outputs or (
+            keep_cast_for_transpose_output and node.output[0] == cast_output
+        ):
+            node.input[0] = marker.output[0]
+        else:
+            nodes_to_remove.append(node)
+
+    if transpose is not None:
         trans_b = next((item for item in terminal.attribute if item.name == "transB"), None)
         if trans_b is None:
             terminal.attribute.append(onnx.helper.make_attribute("transB", 1))
         else:
             trans_b.i = 1 - trans_b.i
         terminal.input[1] = marker.output[0]
-        _remove_nodes(graph, [transpose])
+        if transpose.output[0] in graph_outputs:
+            transpose.input[0] = (
+                cast.output[0]
+                if cast is not None and keep_cast_for_transpose_output
+                else marker.output[0]
+            )
+        else:
+            nodes_to_remove.append(transpose)
+
+    _remove_nodes(graph, nodes_to_remove)
 
 
 def _validate_marker_domain(marker: onnx.NodeProto, expected_domain: str) -> None:

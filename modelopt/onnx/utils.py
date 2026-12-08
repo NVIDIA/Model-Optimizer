@@ -2147,6 +2147,11 @@ def change_casts_to_fp16(
         The modified ONNX model with Cast nodes updated.
     """
     type_map = _build_tensor_type_map(model)
+    for node in model.graph.node:
+        if node.op_type == "Cast" and node.output and node.output[0]:
+            cast_to = get_cast_to_type(node)
+            if cast_to is not None:
+                type_map[node.output[0]] = cast_to
 
     # Build a map of tensor name -> consumer nodes
     tensor_to_consumers: dict[str, list[onnx.NodeProto]] = {}
@@ -2155,13 +2160,16 @@ def change_casts_to_fp16(
             if inp:
                 tensor_to_consumers.setdefault(inp, []).append(node)
 
-    subgraph_captures = _collect_subgraph_captured_tensors(model.graph)
+    pinned_outputs = _collect_subgraph_captured_tensors(model.graph) | {
+        out.name for out in model.graph.output if out.name
+    }
+    target_op_set = set(target_op_types)
     skip_set = set(skip_node_names)
-    updated_cast_outputs: dict[str, int] = {}
 
-    # Find Cast nodes that feed into target ops and change FP16->FP32 to FP16->FP16
+    # Collect candidate FP16->FP32 Cast nodes whose entire fanout feeds non-skipped target ops.
+    candidate_casts: dict[str, onnx.NodeProto] = {}
     for node in model.graph.node:
-        if node.op_type != "Cast":
+        if node.op_type != "Cast" or not node.input or not node.output or not node.output[0]:
             continue
 
         # Only retarget FP16->FP32 casts; leave other casts (e.g. FP64->FP32) alone
@@ -2171,20 +2179,43 @@ def change_casts_to_fp16(
         source_type = type_map.get(node.input[0])
         if source_type != onnx.TensorProto.FLOAT16:
             continue
-        if node.output[0] in subgraph_captures:
+        out_name = node.output[0]
+        if out_name in pinned_outputs:
             continue
 
         # Only change when ALL consumers are non-skipped target ops
-        consumers = tensor_to_consumers.get(node.output[0], [])
+        consumers = tensor_to_consumers.get(out_name, [])
         if not consumers or not all(
-            c.op_type in target_op_types and c.name not in skip_set for c in consumers
+            c.op_type in target_op_set and c.name not in skip_set for c in consumers
         ):
             continue
+        candidate_casts[out_name] = node
 
+    # Narrow candidates to a fixed point so homogeneous target ops (e.g. Add, Mul, Concat,
+    # Clip, LayerNormalization) never receive mixed (FLOAT, FLOAT16) inputs when a sibling
+    # input remains in FP32.
+    changed = True
+    while changed:
+        changed = False
+        for out_name in list(candidate_casts):
+            consumers = tensor_to_consumers.get(out_name, [])
+            if any(
+                inp != out_name
+                and inp not in candidate_casts
+                and type_map.get(inp) == onnx.TensorProto.FLOAT
+                for consumer in consumers
+                for inp in consumer.input
+                if inp
+            ):
+                del candidate_casts[out_name]
+                changed = True
+
+    updated_cast_outputs: dict[str, int] = {}
+    for out_name, node in candidate_casts.items():
         for attr in node.attribute:
             if attr.name == "to":
                 attr.i = onnx.TensorProto.FLOAT16
-                updated_cast_outputs[node.output[0]] = onnx.TensorProto.FLOAT16
+                updated_cast_outputs[out_name] = onnx.TensorProto.FLOAT16
                 break
 
     if updated_cast_outputs:

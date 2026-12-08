@@ -25,6 +25,7 @@ from modelopt.onnx.export._dynamo_adapter import (
     normalize_dynamo_weight_paths,
 )
 from modelopt.onnx.export.int4_exporter import INT4QuantExporter
+from modelopt.onnx.export.nvfp4_exporter import NVFP4QuantExporter
 
 
 def _tensor(name, values, dtype=np.float32):
@@ -1007,3 +1008,30 @@ def test_normalize_rejects_shared_weight_inside_nvfp4_constant_subgraph():
 
     with pytest.raises(NotImplementedError, match="data input must be a static initializer"):
         normalize_dynamo_weight_paths(model)
+
+
+def test_normalize_nvfp4_preserves_graph_output_on_post_marker_cast():
+    weight = _tensor("weight", np.ones((4, 16), dtype=np.float32))
+    model = _model(
+        [
+            _nvfp4_marker("weight", "weight_dq"),
+            helper.make_node("Cast", ["weight_dq"], ["weight_f16_out"], to=TensorProto.FLOAT16),
+            helper.make_node("Transpose", ["weight_f16_out"], ["weight_t"], perm=[1, 0]),
+            helper.make_node("Gemm", ["input", "weight_t"], ["output"]),
+        ],
+        initializers=[weight],
+        inputs=[_value("input", TensorProto.FLOAT16, shape=(1, 16))],
+        outputs=[
+            _value("output", TensorProto.FLOAT16, shape=(1, 4)),
+            _value("weight_f16_out", TensorProto.FLOAT16, shape=(4, 16)),
+        ],
+        trt_opset=1,
+    )
+
+    normalize_dynamo_weight_paths(model)
+    produced_outputs = {out for node in model.graph.node for out in node.output}
+    assert "weight_f16_out" in produced_outputs
+
+    packed = NVFP4QuantExporter.process_model(model)
+    finalize_dynamo_export(packed, 23)
+    onnx.checker.check_model(packed, full_check=True)

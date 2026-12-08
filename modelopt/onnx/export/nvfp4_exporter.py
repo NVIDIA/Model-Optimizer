@@ -258,7 +258,9 @@ def _evaluate_constant_node(
         x = inputs[0]
         if x.dtype in (torch.float16, torch.bfloat16):
             _check_alloc_budget(x.shape, 4, budget_bytes)
-            return (torch.sqrt(x.float()).to(x.dtype),)
+            if math.prod(x.shape) * (4 + x.element_size()) > budget_bytes:
+                raise ValueError("Sqrt temporary allocation exceeds memory budget.")
+            return (x.float().sqrt_().to(x.dtype),)
         _check_alloc_budget(x.shape, x.element_size(), budget_bytes)
         return (torch.sqrt(x),)
     if op in {"Add", "Sub", "Mul", "Div"}:
@@ -475,12 +477,15 @@ def _evaluate_constant_node(
         assert inputs[0] is not None and inputs[1] is not None
         a, b = inputs[0], inputs[1]
         matmul_shape = _infer_matmul_shape(a.shape, b.shape)
+        out_dtype = torch.promote_types(a.dtype, b.dtype)
+        out_elem_bytes = torch.empty((), dtype=out_dtype).element_size()
         use_fp32 = a.dtype in (torch.float16, torch.bfloat16) or b.dtype in (
             torch.float16,
             torch.bfloat16,
         )
-        work_elem_bytes = 4 if use_fp32 else a.element_size()
+        work_elem_bytes = 4 if use_fp32 else out_elem_bytes
         _check_alloc_budget(matmul_shape, work_elem_bytes, budget_bytes)
+        work_out_bytes = math.prod(matmul_shape) * work_elem_bytes
         extra_copy_bytes = 0
         if a.ndim > 2 or b.ndim > 2:
             batch_dims = matmul_shape[:-2] if a.ndim >= 2 and b.ndim >= 2 else matmul_shape[:-1]
@@ -488,14 +493,27 @@ def _evaluate_constant_node(
             a_bcast_elems = batch_count * (a.shape[0] if a.ndim == 1 else a.shape[-2] * a.shape[-1])
             b_bcast_elems = batch_count * (b.shape[0] if b.ndim == 1 else b.shape[-2] * b.shape[-1])
             extra_copy_bytes += (a_bcast_elems + b_bcast_elems) * work_elem_bytes
+            if use_fp32:
+                if a.dtype != torch.float32 and a_bcast_elems > a.numel():
+                    extra_copy_bytes += a.numel() * 4
+                if b.dtype != torch.float32 and b_bcast_elems > b.numel():
+                    extra_copy_bytes += b.numel() * 4
         elif use_fp32:
             extra_copy_bytes += (a.numel() * 4 if a.dtype != torch.float32 else 0) + (
                 b.numel() * 4 if b.dtype != torch.float32 else 0
             )
-        if math.prod(matmul_shape) * work_elem_bytes + extra_copy_bytes > budget_bytes:
+        convert_out_bytes = (
+            math.prod(matmul_shape) * out_elem_bytes
+            if use_fp32 and out_dtype != torch.float32
+            else 0
+        )
+        if (
+            max(work_out_bytes + extra_copy_bytes, work_out_bytes + convert_out_bytes)
+            > budget_bytes
+        ):
             raise ValueError("MatMul temporary allocation exceeds memory budget.")
         if use_fp32:
-            return (torch.matmul(a.float(), b.float()).to(a.dtype),)
+            return (torch.matmul(a.float(), b.float()).to(out_dtype),)
         return (torch.matmul(a, b),)
     if op == "Gemm":
         assert inputs[0] is not None and inputs[1] is not None
@@ -506,24 +524,51 @@ def _evaluate_constant_node(
             a = a.T
         if int(attrs.get("transB", 0)):
             b = b.T
-        gemm_shape = _infer_matmul_shape(a.shape, b.shape)
-        if len(inputs) > 2 and inputs[2] is not None:
-            gemm_shape = tuple(torch.broadcast_shapes(gemm_shape, inputs[2].shape))
+        mm_shape = _infer_matmul_shape(a.shape, b.shape)
+        gemm_shape = (
+            tuple(torch.broadcast_shapes(mm_shape, inputs[2].shape))
+            if len(inputs) > 2 and inputs[2] is not None
+            else mm_shape
+        )
         out_dtype = a.dtype
+        out_elem_bytes = a.element_size()
         use_fp32 = a.dtype in (torch.float16, torch.bfloat16) or b.dtype in (
             torch.float16,
             torch.bfloat16,
         )
-        _check_alloc_budget(gemm_shape, 4 if use_fp32 else a.element_size(), budget_bytes)
+        _check_alloc_budget(gemm_shape, 4 if use_fp32 else out_elem_bytes, budget_bytes)
         if use_fp32:
+            fp32_out_bytes = math.prod(gemm_shape) * 4
             upcast_bytes = (a.numel() * 4 if a.dtype != torch.float32 else 0) + (
                 b.numel() * 4 if b.dtype != torch.float32 else 0
             )
-            if math.prod(gemm_shape) * 4 + upcast_bytes > budget_bytes:
+            bias_phase_bytes = fp32_out_bytes + (
+                inputs[2].numel() * 4
+                if len(inputs) > 2 and inputs[2] is not None and inputs[2].dtype != torch.float32
+                else 0
+            )
+            if mm_shape != gemm_shape:
+                bias_phase_bytes += math.prod(mm_shape) * 4
+            convert_out_bytes = (
+                math.prod(gemm_shape) * out_elem_bytes if out_dtype != torch.float32 else 0
+            )
+            if (
+                max(
+                    fp32_out_bytes + upcast_bytes,
+                    bias_phase_bytes,
+                    fp32_out_bytes + convert_out_bytes,
+                )
+                > budget_bytes
+            ):
                 raise ValueError("Gemm temporary allocation exceeds memory budget.")
-            out = alpha * torch.matmul(a.float(), b.float())
+            out = torch.matmul(a.float(), b.float())
+            if alpha != 1.0:
+                out.mul_(alpha)
             if len(inputs) > 2 and inputs[2] is not None:
-                out = out + beta * inputs[2].float()
+                if out.shape == gemm_shape:
+                    out.add_(inputs[2].float(), alpha=beta)
+                else:
+                    out = out + beta * inputs[2].float()
             return (out.to(out_dtype),)
         out = alpha * torch.matmul(a, b)
         if len(inputs) > 2 and inputs[2] is not None:
@@ -584,6 +629,12 @@ def _collect_used_graph_names(graph: onnx.GraphProto) -> set[str]:
     for node in graph.node:
         used_names.update(name for name in node.input if name)
         used_names.update(name for name in node.output if name)
+        for attr in node.attribute:
+            if attr.type == onnx.AttributeProto.GRAPH:
+                used_names.update(_collect_used_graph_names(attr.g))
+            elif attr.type == onnx.AttributeProto.GRAPHS:
+                for subgraph in attr.graphs:
+                    used_names.update(_collect_used_graph_names(subgraph))
     return used_names
 
 
@@ -713,69 +764,69 @@ def _materialize_weight_initializer(
     env: dict[str, torch.Tensor] = {}
     env_bytes: dict[str, int] = {}
     retained_bytes = 0
+
+    def _eval_step(node: onnx.NodeProto) -> bool:
+        nonlocal retained_bytes
+        node_inputs: list[torch.Tensor | None] = []
+        for inp_name in node.input:
+            if not inp_name:
+                node_inputs.append(None)
+            elif inp_name in env:
+                node_inputs.append(env[inp_name])
+            elif inp_name in static_initializers:
+                init_proto = static_initializers[inp_name]
+                proto_bytes = _tensor_proto_nbytes(init_proto)
+                if proto_bytes > max_tensor_bytes or retained_bytes + proto_bytes > max_total_bytes:
+                    return False
+                val = _tensor_proto_to_torch(init_proto)
+                val_bytes = val.numel() * val.element_size()
+                if val_bytes > max_tensor_bytes or retained_bytes + val_bytes > max_total_bytes:
+                    return False
+                env[inp_name] = val
+                env_bytes[inp_name] = val_bytes
+                retained_bytes += val_bytes
+                node_inputs.append(val)
+            else:
+                return False
+        remaining_budget = max_total_bytes - retained_bytes
+        if remaining_budget < 0:
+            return False
+        outputs = _evaluate_constant_node(
+            node,
+            node_inputs,
+            max_tensor_bytes=max_tensor_bytes,
+            remaining_budget_bytes=remaining_budget,
+        )
+        if len(outputs) != len(node.output):
+            return False
+        for out_name, out_val in zip(node.output, outputs):
+            if not out_name:
+                continue
+            out_bytes = out_val.numel() * out_val.element_size()
+            if out_bytes > max_tensor_bytes:
+                return False
+            if remaining_uses.get(out_name, 0) > 0:
+                if retained_bytes + out_bytes > max_total_bytes:
+                    return False
+                if out_val.untyped_storage().nbytes() > out_bytes:
+                    out_val = out_val.clone()
+                env[out_name] = out_val
+                env_bytes[out_name] = out_bytes
+                retained_bytes += out_bytes
+        for inp_name in node.input:
+            if not inp_name:
+                continue
+            remaining_uses[inp_name] -= 1
+            if remaining_uses[inp_name] == 0 and inp_name in env:
+                retained_bytes -= env_bytes.pop(inp_name, 0)
+                env.pop(inp_name, None)
+        return True
+
     try:
         with torch.no_grad():
             for node in subgraph_nodes:
-                node_inputs: list[torch.Tensor | None] = []
-                for inp_name in node.input:
-                    if not inp_name:
-                        node_inputs.append(None)
-                    elif inp_name in env:
-                        node_inputs.append(env[inp_name])
-                    elif inp_name in static_initializers:
-                        init_proto = static_initializers[inp_name]
-                        proto_bytes = _tensor_proto_nbytes(init_proto)
-                        if (
-                            proto_bytes > max_tensor_bytes
-                            or retained_bytes + proto_bytes > max_total_bytes
-                        ):
-                            return False
-                        val = _tensor_proto_to_torch(init_proto)
-                        val_bytes = val.numel() * val.element_size()
-                        if (
-                            val_bytes > max_tensor_bytes
-                            or retained_bytes + val_bytes > max_total_bytes
-                        ):
-                            return False
-                        env[inp_name] = val
-                        env_bytes[inp_name] = val_bytes
-                        retained_bytes += val_bytes
-                        node_inputs.append(val)
-                    else:
-                        return False
-                remaining_budget = max_total_bytes - retained_bytes
-                if remaining_budget < 0:
+                if not _eval_step(node):
                     return False
-                outputs = _evaluate_constant_node(
-                    node,
-                    node_inputs,
-                    max_tensor_bytes=max_tensor_bytes,
-                    remaining_budget_bytes=remaining_budget,
-                )
-                if len(outputs) != len(node.output):
-                    return False
-                for out_name, out_val in zip(node.output, outputs):
-                    if not out_name:
-                        continue
-                    out_bytes = out_val.numel() * out_val.element_size()
-                    if out_bytes > max_tensor_bytes:
-                        return False
-                    if remaining_uses.get(out_name, 0) > 0:
-                        if retained_bytes + out_bytes > max_total_bytes:
-                            return False
-                        if out_val.untyped_storage().nbytes() > out_bytes:
-                            out_val = out_val.clone()
-                        env[out_name] = out_val
-                        env_bytes[out_name] = out_bytes
-                        retained_bytes += out_bytes
-                del outputs
-                for inp_name in node.input:
-                    if not inp_name:
-                        continue
-                    remaining_uses[inp_name] -= 1
-                    if remaining_uses[inp_name] == 0 and inp_name in env:
-                        retained_bytes -= env_bytes.pop(inp_name, 0)
-                        env.pop(inp_name, None)
     except (KeyError, ValueError, RuntimeError, NotImplementedError, TypeError):
         return False
 
@@ -920,6 +971,7 @@ def _materialize_fp4_weight_initializers(onnx_model: onnx.ModelProto) -> None:
     producers: dict[str, Any] = get_tensor_producer_nodes(graph, get_initializer_producers=True)
     used_names = _collect_used_graph_names(graph)
     claimed_weights: set[str] = set()
+    cloned_sources: set[str] = set()
     for node in fp4_qdq_nodes:
         weight_name = node.input[0]
         if weight_name not in initializers:
@@ -936,6 +988,7 @@ def _materialize_fp4_weight_initializers(onnx_model: onnx.ModelProto) -> None:
         if weight_name in initializers and (
             weight_name in claimed_weights or _has_derived_fp4_collision(weight_name, used_names)
         ):
+            orig_weight_name = weight_name
             dup_name = _make_unique_tensor_name(
                 graph,
                 f"{weight_name}_fp4_init",
@@ -951,9 +1004,17 @@ def _materialize_fp4_weight_initializers(onnx_model: onnx.ModelProto) -> None:
             node.input[0] = dup_name
             weight_name = dup_name
             used_names.add(dup_name)
+            cloned_sources.add(orig_weight_name)
         if weight_name in initializers:
             claimed_weights.add(weight_name)
             used_names.update(f"{weight_name}{suffix}" for suffix in _DERIVED_FP4_SUFFIXES)
+    if cloned_sources:
+        graph_inputs = {inp.name for inp in graph.input if inp.name}
+        dead_cloned = cloned_sources - _collect_referenced_tensor_names(graph) - graph_inputs
+        if dead_cloned:
+            for idx in reversed(range(len(graph.initializer))):
+                if graph.initializer[idx].name in dead_cloned:
+                    del graph.initializer[idx]
 
 
 def _promote_large_constants_to_initializers(
@@ -1077,6 +1138,8 @@ def _replace_fp4qdq_with_2dq(
     sw_f32_per_tensor: np.ndarray,
     sw_f8_per_block: np.ndarray,
     block_size: int,
+    *,
+    used_names: set[str] | None = None,
 ):
     """Replaces the given node in the ONNX graph with a subgraph consisting of two DequantizeLinear nodes.
 
@@ -1191,10 +1254,14 @@ def _replace_fp4qdq_with_2dq(
     is_graph_output = any(out.name == public_out_name for out in graph.output)
     needs_output_cast = graph_output_elem_type not in (0, onnx_dtype_map["Float"])
     w32_name = (
-        _make_unique_tensor_name(graph, f"{public_out_name}_f32")
+        _make_unique_tensor_name(graph, f"{public_out_name}_f32", used_names=used_names)
         if needs_output_cast
         else public_out_name
     )
+    if used_names is not None:
+        used_names.update(
+            (w_f4_name, sw_f8_per_block_name, sw_f32_per_tensor_name, sw_f32_name, w32_name)
+        )
     dequant2 = onnx.helper.make_node(
         "DequantizeLinear",
         inputs=[w_f4_proto.name, sw_f32_name],
@@ -1398,6 +1465,7 @@ class NVFP4QuantExporter(ONNXQuantExporter):
         tensor_consumers = get_tensor_consumer_nodes(graph)
         value_info_map = {vi.name: vi for vi in graph.value_info}
         graph_inputs = {inp.name for inp in graph.input}
+        used_names = _collect_used_graph_names(graph)
         cast_output_cache: dict[tuple[str, str], str] = {}
         casted_compute_nodes: set[tuple[str, str, tuple[str, ...]]] = set()
 
@@ -1425,7 +1493,12 @@ class NVFP4QuantExporter(ONNXQuantExporter):
                 cast_output_name = cast_output_cache.get((input_name, precision_dtype))
                 if cast_output_name is None:
                     cast_output_suffix = "bf16" if precision_dtype == "BFloat16" else "f16"
-                    cast_output_name = f"{input_name}_{cast_output_suffix}"
+                    cast_output_name = _make_unique_tensor_name(
+                        graph,
+                        f"{input_name}_{cast_output_suffix}",
+                        used_names=used_names,
+                    )
+                    used_names.add(cast_output_name)
                     cast_output_cache[(input_name, precision_dtype)] = cast_output_name
 
                     # Create a Cast node to convert the input to FP16/BF16
@@ -1473,6 +1546,7 @@ class NVFP4QuantExporter(ONNXQuantExporter):
 
             logger.debug(f"Replacing FP4QDQ node for weight {node.input[0]} with 2 DQ nodes")
 
+            marker_output = node.output[0]
             _replace_fp4qdq_with_2dq(
                 graph,
                 node,
@@ -1483,10 +1557,11 @@ class NVFP4QuantExporter(ONNXQuantExporter):
                 sw_f32_per_tensor,
                 sw_f8_per_block,
                 block_size,
+                used_names=used_names,
             )
 
             # Cast input dtypes for downstream compute node(s)
-            for compute_node in _find_downstream_compute_nodes(node.output[0], tensor_consumers):
+            for compute_node in _find_downstream_compute_nodes(marker_output, tensor_consumers):
                 _cast_input_dtypes(compute_node, precision_dtype)
 
         # Remove old initializers only when no remaining node, graph output, or subgraph references them.

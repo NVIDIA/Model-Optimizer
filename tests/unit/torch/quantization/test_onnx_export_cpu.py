@@ -18,6 +18,7 @@
 import copy
 import inspect
 import io
+import weakref
 
 import numpy as np
 import pytest
@@ -888,10 +889,18 @@ def test_nvfp4_exporter_split_num_outputs_and_edge_cases():
         ],
     )
     add_chunk_storage_bytes: list[int] = []
+    parent_alive_at_add: list[bool] = []
+    parent_and_view_refs: list[weakref.ref[torch.Tensor]] = []
     orig_eval = nvfp4_mod._evaluate_constant_node
 
     def _spy_eval(node, inputs, **kwargs):
+        if node.op_type == "Split" and inputs[0] is not None:
+            parent_and_view_refs.append(weakref.ref(inputs[0]))
+            res = orig_eval(node, inputs, **kwargs)
+            parent_and_view_refs.extend(weakref.ref(t) for t in res)
+            return res
         if node.op_type == "Add" and inputs[0] is not None:
+            parent_alive_at_add.append(any(ref() is not None for ref in parent_and_view_refs))
             add_chunk_storage_bytes.append(inputs[0].untyped_storage().nbytes())
         return orig_eval(node, inputs, **kwargs)
 
@@ -902,6 +911,7 @@ def test_nvfp4_exporter_split_num_outputs_and_edge_cases():
         )
     finally:
         nvfp4_mod._evaluate_constant_node = orig_eval
+    assert parent_alive_at_add == [False]
     assert add_chunk_storage_bytes == [256]
 
     # 7. Two TRT_FP4QDQ markers consuming the same unpinned Constant pack with distinct identities,
@@ -1078,3 +1088,182 @@ def test_nvfp4_exporter_split_num_outputs_and_edge_cases():
     utils.change_casts_to_fp16(if_cast_model, ["Add"], skip_node_names={"branch_add"})
     cast_node = next(n for n in if_cast_model.graph.node if n.name == "c0")
     assert utils.get_cast_to_type(cast_node) == TensorProto.FLOAT
+
+    # 9. FP16 MatMul converted-output peak budget, nested-subgraph FP4 name reservation,
+    # unique Cast output allocation on colliding names, and change_casts_to_fp16 sibling/output guards.
+    fp16_mm_node = helper.make_node("MatMul", ["a_f16", "b_f16"], ["mm_f16_out"])
+    with pytest.raises(ValueError, match="MatMul temporary allocation exceeds memory budget"):
+        nvfp4_mod._evaluate_constant_node(
+            fp16_mm_node,
+            [
+                torch.ones((1, 32, 1), dtype=torch.float16),
+                torch.ones((1, 1, 32), dtype=torch.float16),
+            ],
+            remaining_budget_bytes=4608,
+        )
+
+    nested_then = helper.make_graph(
+        [
+            helper.make_node(
+                "Constant",
+                [],
+                ["W_f4"],
+                value=numpy_helper.from_array(np.ones((2,), dtype=np.float32), "W_f4"),
+            )
+        ],
+        "nested_then",
+        [],
+        [helper.make_tensor_value_info("W_f4", TensorProto.FLOAT, [2])],
+    )
+    nested_else = helper.make_graph(
+        [
+            helper.make_node(
+                "Constant",
+                [],
+                ["else_val"],
+                value=numpy_helper.from_array(np.zeros((2,), dtype=np.float32), "else_val"),
+            )
+        ],
+        "nested_else",
+        [],
+        [helper.make_tensor_value_info("else_val", TensorProto.FLOAT, [2])],
+    )
+    collision_model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node(
+                    "Constant",
+                    [],
+                    ["input_f16"],
+                    value=numpy_helper.from_array(np.ones((1,), dtype=np.float16), "input_f16"),
+                ),
+                helper.make_node(
+                    "Constant",
+                    [],
+                    ["bias_f16"],
+                    value=numpy_helper.from_array(np.ones((1,), dtype=np.float16), "bias_f16"),
+                ),
+                helper.make_node("TRT_FP4QDQ", ["W"], ["W_dq"], block_size=16),
+                helper.make_node("Transpose", ["W_dq"], ["W_t"], perm=[1, 0]),
+                helper.make_node("Gemm", ["input", "W_t", "bias"], ["gemm_out"]),
+                helper.make_node(
+                    "If",
+                    ["cond"],
+                    ["branch_out"],
+                    then_branch=nested_then,
+                    else_branch=nested_else,
+                ),
+            ],
+            "nested_collision_and_bias_cast",
+            [
+                helper.make_tensor_value_info("input", TensorProto.FLOAT, [2, 16]),
+                helper.make_tensor_value_info("cond", TensorProto.BOOL, []),
+            ],
+            [
+                helper.make_tensor_value_info("gemm_out", TensorProto.FLOAT16, [2, 4]),
+                helper.make_tensor_value_info("branch_out", TensorProto.FLOAT, [2]),
+                helper.make_tensor_value_info("input_f16", TensorProto.FLOAT16, [1]),
+                helper.make_tensor_value_info("bias_f16", TensorProto.FLOAT16, [1]),
+            ],
+            [
+                numpy_helper.from_array(rng.standard_normal((4, 16)).astype(np.float32), "W"),
+                numpy_helper.from_array(np.zeros((4,), dtype=np.float32), "bias"),
+            ],
+        ),
+        opset_imports=[helper.make_opsetid("", 23)],
+    )
+    converted_collision = NVFP4QuantExporter.process_model(collision_model)
+    collision_inits = {init.name for init in converted_collision.graph.initializer}
+    assert "W_f4" not in collision_inits
+    assert "W" not in collision_inits
+    assert any(name.endswith("_f4") for name in collision_inits)
+    collision_gemm = next(n for n in converted_collision.graph.node if n.op_type == "Gemm")
+    assert collision_gemm.input[0] == "input_f16_1"
+    assert collision_gemm.input[2] == "bias_f16_1"
+    onnx.checker.check_model(converted_collision, full_check=True)
+
+    sibling_if_model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node(
+                    "Cast", ["x_f16"], ["cast_out"], name="c_left", to=TensorProto.FLOAT
+                ),
+                helper.make_node(
+                    "Cast", ["y_f16"], ["right_out"], name="c_right", to=TensorProto.FLOAT
+                ),
+                helper.make_node("Add", ["cast_out", "right_out"], ["sum_out"], name="pair_add"),
+                helper.make_node(
+                    "If",
+                    ["cond"],
+                    ["if_out"],
+                    name="if_pair",
+                    then_branch=then_branch,
+                    else_branch=else_branch,
+                ),
+            ],
+            "sibling_add_cast_guard",
+            [
+                helper.make_tensor_value_info("x_f16", TensorProto.FLOAT16, [2]),
+                helper.make_tensor_value_info("y_f16", TensorProto.FLOAT16, [2]),
+                helper.make_tensor_value_info("cond", TensorProto.BOOL, []),
+            ],
+            [
+                helper.make_tensor_value_info("sum_out", TensorProto.FLOAT, [2]),
+                helper.make_tensor_value_info("if_out", TensorProto.FLOAT, [2]),
+            ],
+        ),
+        opset_imports=[helper.make_opsetid("", 20)],
+    )
+    utils.change_casts_to_fp16(sibling_if_model, ["Add"], skip_node_names={"branch_add"})
+    assert all(
+        utils.get_cast_to_type(n) == TensorProto.FLOAT
+        for n in sibling_if_model.graph.node
+        if n.op_type == "Cast"
+    )
+    onnx.checker.check_model(sibling_if_model, full_check=True)
+
+    both_free_model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("Cast", ["x_f16"], ["a_f32"], name="ca", to=TensorProto.FLOAT),
+                helper.make_node("Cast", ["y_f16"], ["b_f32"], name="cb", to=TensorProto.FLOAT),
+                helper.make_node("Add", ["a_f32", "b_f32"], ["sum_f16"], name="free_add"),
+            ],
+            "both_free_add_casts",
+            [
+                helper.make_tensor_value_info("x_f16", TensorProto.FLOAT16, [2]),
+                helper.make_tensor_value_info("y_f16", TensorProto.FLOAT16, [2]),
+            ],
+            [helper.make_tensor_value_info("sum_f16", TensorProto.FLOAT16, [2])],
+        ),
+        opset_imports=[helper.make_opsetid("", 20)],
+    )
+    utils.change_casts_to_fp16(both_free_model, ["Add"])
+    assert all(
+        utils.get_cast_to_type(n) == TensorProto.FLOAT16
+        for n in both_free_model.graph.node
+        if n.op_type == "Cast"
+    )
+    onnx.checker.check_model(both_free_model, full_check=True)
+
+    public_cast_model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("Cast", ["x_f16"], ["pub_f32"], name="cpub", to=TensorProto.FLOAT),
+                helper.make_node("Sqrt", ["pub_f32"], ["sqrt_out"], name="s0"),
+            ],
+            "public_cast_output_guard",
+            [helper.make_tensor_value_info("x_f16", TensorProto.FLOAT16, [2])],
+            [
+                helper.make_tensor_value_info("pub_f32", TensorProto.FLOAT, [2]),
+                helper.make_tensor_value_info("sqrt_out", TensorProto.FLOAT, [2]),
+            ],
+            value_info=[helper.make_tensor_value_info("pub_f32", TensorProto.FLOAT, [2])],
+        ),
+        opset_imports=[helper.make_opsetid("", 20)],
+    )
+    utils.change_casts_to_fp16(public_cast_model, ["Sqrt"])
+    pub_cast = next(n for n in public_cast_model.graph.node if n.name == "cpub")
+    assert utils.get_cast_to_type(pub_cast) == TensorProto.FLOAT
+    assert public_cast_model.graph.output[0].type.tensor_type.elem_type == TensorProto.FLOAT
+    onnx.checker.check_model(public_cast_model, full_check=True)
