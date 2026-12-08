@@ -46,7 +46,7 @@ SUPPORTED_WRAPPERS[Float16Module] = "module"
 _MLM_CHECKPOINTING = "megatron.core.post_training.modelopt.checkpointing"
 
 
-def _deprecated(replacement: str):
+def _deprecated(replacement: str, until: str = ""):
     """Warn on each call that the decorated function is deprecated in favour of ``replacement``."""
 
     def decorate(fn):
@@ -56,7 +56,7 @@ def _deprecated(replacement: str):
             # Megatron-Bridge), where Python hides DeprecationWarning by default.
             warnings.warn(
                 f"modelopt.torch.opt.plugins.mcore_dist_checkpointing.{fn.__name__} is deprecated "
-                f"and will be removed in a future release. Use {replacement} instead.",
+                f"and will be removed in a future release. Use {replacement} instead{until}.",
                 FutureWarning,
                 stacklevel=2,
             )
@@ -579,7 +579,11 @@ def _refuse_partly_restored(
         dist.all_reduce("How many model chunks to read into", lambda: len(models), combine=alike)
 
 
-@_deprecated(f"{_MLM_CHECKPOINTING}.restore_sharded_modelopt_state")
+@_deprecated(
+    f"{_MLM_CHECKPOINTING}.restore_sharded_modelopt_state",
+    until=" once your Megatron-LM version has ModelOpt's restore fixes (e.g. restoring at another "
+    "tensor-parallel size); until then, keep using this function for checkpoints that need them",
+)
 def restore_sharded_modelopt_state(
     model: list[torch.nn.Module],
     checkpoint_name: str | Path,
