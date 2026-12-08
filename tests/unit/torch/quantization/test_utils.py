@@ -724,12 +724,12 @@ def _window_leaves_what_fsdp2_does_not_own_job(rank, size, failure_stage, _cuda_
 
         def restore_once(owner, name, value):
             nonlocal armed
+            # The window restores each parameter on the module that held it, by its name there.
             if (
                 failure_stage == "rank0_restore"
                 and rank == 0
                 and armed
-                and name == target_name
-                and value is originals[name]
+                and value is originals[target_name]
             ):
                 armed = False
                 raise failure
