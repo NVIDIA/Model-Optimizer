@@ -36,10 +36,11 @@
 a remote-code VLM whose text backbone is ``kimi_linear`` (KDA/linear attention + DeepSeek-V3-style routed MoE with a
 LATENT expert space).
 
-Kimi-K3 has no transformers-native modeling (``CONFIG_MAPPING_NAMES`` has no ``kimi_linear``/``kimi_k3``),
-so -- unlike ``kimi_k25``, which swaps to native ``deepseek_v3`` -- we cannot get EP-capable fused experts
-by swapping in a native backbone. We must adapt the checkpoint's REMOTE code in place. Two structural
-obstacles and how this plugin removes them:
+Kimi-K3 has no transformers-native modeling: transformers ships no ``kimi_k3``, and its native
+``kimi_linear`` (5.17+) is the text-only Kimi Linear, whose MoE has neither Kimi-K3's latent expert
+projections and norm nor its ``situ`` activation. So -- unlike ``kimi_k25``, which swaps to native
+``deepseek_v3`` -- we cannot get EP-capable fused experts by swapping in a native backbone. We must
+adapt the checkpoint's REMOTE code in place. Two structural obstacles and how this plugin removes them:
 
 1. **Per-expert ``nn.ModuleList``.** The remote ``KimiSparseMoeBlock`` holds ``self.experts`` as an
    ``nn.ModuleList`` of ``num_experts`` ``KimiBlockSparseMLP`` (each a separate ``w1``=gate / ``w3``=up /
