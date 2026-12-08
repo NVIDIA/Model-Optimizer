@@ -1105,7 +1105,13 @@ def build_hf_quantization_config(
         layer_config[f"{layer_name}.awq_block_size"] = 0 if value is None else value[1]
     config = {
         "producer": {"name": "modelopt", "version": __version__},
-        "quantization": process_layer_quant_config(layer_config),
+        # GGML consumers select codecs from per-layer descriptors, even for one format.
+        "quantization": process_layer_quant_config(
+            layer_config,
+            force_mixed_precision=any(
+                value is not None and value[0] in GGML_FORMATS for value in layers.values()
+            ),
+        ),
     }
     if kv_cache_format_set:
         config["quantization"]["kv_cache_quant_algo"] = kv_cache_format_set.pop()

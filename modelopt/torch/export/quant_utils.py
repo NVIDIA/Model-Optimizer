@@ -910,7 +910,7 @@ def process_layer_quant_config(layer_config_dict, *, force_mixed_precision: bool
         else:
             exclude_modules.append(prefix)
 
-    # If we have more than one quantization format, infer MIXED_PRECISION
+    # Retain per-layer descriptors for mixed formats or when the caller requests them.
     if len(quantization_formats) > 1 or (force_mixed_precision and quantization_formats):
         per_layer_config["quant_algo"] = "MIXED_PRECISION"
         per_layer_config["exclude_modules"] = sorted(
