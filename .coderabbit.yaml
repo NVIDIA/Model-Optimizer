@@ -49,7 +49,7 @@ reviews:
   pre_merge_checks:
     custom_checks:
       - name: "Security anti-patterns"
-        mode: "warning"
+        mode: "error"
         instructions: *security_instructions
 knowledge_base:
   code_guidelines:
