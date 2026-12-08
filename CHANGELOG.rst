@@ -77,6 +77,7 @@ Changelog
 
 - ``modelopt.torch.export.export_mcore_gpt_to_hf`` is deprecated and planned for removal in 0.51.0; it now emits a ``DeprecationWarning``. Where it supports the checkpoint, export with Megatron-Bridge's ``AutoBridge.save_hf_pretrained_modelopt`` instead, as ``examples/megatron_bridge/export_quantized_megatron_to_hf.py`` does (set up as in `examples/megatron_bridge/README.md <https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/megatron_bridge#pre-requisites>`_); the function's docstring lists what Megatron-Bridge doesn't export yet.
 - ``export_mcore_gpt_to_hf`` doesn't support Megatron-Bridge 0.8's hybrid Qwen3.5 models and now refuses them; export them with Megatron-Bridge's ``AutoBridge.save_hf_pretrained_modelopt``, which doesn't cover EAGLE modules.
+- ``modelopt.torch.opt.plugins.mcore_dist_checkpointing`` is deprecated and planned for removal in a future release; its public functions (``save_sharded_modelopt_state``, ``restore_sharded_modelopt_state``, ``save_modelopt_state``, ``restore_modelopt_state`` and ``remove_per_module_state``) now emit a ``FutureWarning``. Use Megatron-LM's ``megatron.core.post_training.modelopt.checkpointing`` instead, and ``modelopt.torch.opt.restore_from_modelopt_state`` on each model chunk in place of ``restore_modelopt_state``. Megatron-LM's ``restore_sharded_modelopt_state`` doesn't have ModelOpt's restore fixes yet (e.g. restoring at another tensor-parallel size): keep using ModelOpt's for checkpoints that need them until a Megatron-LM release does.
 
 **Bug Fixes**
 

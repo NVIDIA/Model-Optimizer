@@ -20,8 +20,9 @@ import copy
 import hashlib
 import os
 import re
+import warnings
 from contextlib import contextmanager
-from functools import partial
+from functools import partial, wraps
 from pathlib import Path
 from typing import Any
 
@@ -42,7 +43,31 @@ from modelopt.torch.utils.network import SUPPORTED_WRAPPERS
 
 SUPPORTED_WRAPPERS[Float16Module] = "module"
 
+_MLM_CHECKPOINTING = "megatron.core.post_training.modelopt.checkpointing"
 
+
+def _deprecated(replacement: str, until: str = ""):
+    """Warn on each call that the decorated function is deprecated in favour of ``replacement``."""
+
+    def decorate(fn):
+        @wraps(fn)
+        def deprecated_fn(*args, **kwargs):
+            # FutureWarning, not DeprecationWarning: the callers are libraries (Megatron-LM,
+            # Megatron-Bridge), where Python hides DeprecationWarning by default.
+            warnings.warn(
+                f"modelopt.torch.opt.plugins.mcore_dist_checkpointing.{fn.__name__} is deprecated "
+                f"and will be removed in a future release. Use {replacement} instead{until}.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            return fn(*args, **kwargs)
+
+        return deprecated_fn
+
+    return decorate
+
+
+@_deprecated(f"{_MLM_CHECKPOINTING}.remove_per_module_state")
 def remove_per_module_state(
     modelopt_state: dict[str, Any],
 ) -> None:
@@ -70,6 +95,7 @@ def remove_per_module_state(
             config["metadata"] = {}
 
 
+@_deprecated(f"{_MLM_CHECKPOINTING}.save_modelopt_state")
 def save_modelopt_state(model: list[torch.nn.Module], state_dict: dict[str, Any]) -> None:
     """Save modelopt_state as a part of the per rank state_dict.
 
@@ -89,6 +115,7 @@ def save_modelopt_state(model: list[torch.nn.Module], state_dict: dict[str, Any]
             state_dict[f"modelopt_state_{i}"] = mto.modelopt_state(model[i])
 
 
+@_deprecated("modelopt.torch.opt.restore_from_modelopt_state on each model chunk")
 def restore_modelopt_state(model: list[torch.nn.Module], state_dict: dict[str, Any]) -> None:
     """Restore modelopt_state from the per rank state_dict.
 
@@ -115,6 +142,7 @@ def restore_modelopt_state(model: list[torch.nn.Module], state_dict: dict[str, A
                 )
 
 
+@_deprecated(f"{_MLM_CHECKPOINTING}.save_sharded_modelopt_state")
 def save_sharded_modelopt_state(
     model: list[torch.nn.Module],
     checkpoint_name: str | Path,
@@ -137,7 +165,7 @@ def save_sharded_modelopt_state(
     if dist.is_master():
         os.makedirs(modelopt_checkpoint_name, exist_ok=True)
     modelopt_state = copy.deepcopy(mto.modelopt_state(model[0]))
-    remove_per_module_state(modelopt_state)
+    remove_per_module_state.__wrapped__(modelopt_state)
     dist_checkpointing.save(modelopt_state, modelopt_checkpoint_name, sharded_strategy)
 
 
@@ -551,6 +579,11 @@ def _refuse_partly_restored(
         dist.all_reduce("How many model chunks to read into", lambda: len(models), combine=alike)
 
 
+@_deprecated(
+    f"{_MLM_CHECKPOINTING}.restore_sharded_modelopt_state",
+    until=" once your Megatron-LM version has ModelOpt's restore fixes (e.g. restoring at another "
+    "tensor-parallel size); until then, keep using this function for checkpoints that need them",
+)
 def restore_sharded_modelopt_state(
     model: list[torch.nn.Module],
     checkpoint_name: str | Path,
