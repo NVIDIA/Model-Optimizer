@@ -46,7 +46,12 @@ class _BypassRule(pattern.RewriteRuleClassBase):
 
     def rewrite(self, op, source, value, **_):
         self.source_names.setdefault(source, source.name)
-        return op.Identity(source) if value.is_graph_output() else source
+        if value.is_graph_output():
+            return op.Identity(source)
+        if source.is_graph_input():
+            # The rewriter copies the matched output's shape onto the reused input.
+            value.shape = source.shape
+        return source
 
 
 class ReshapeChain(_BypassRule):
