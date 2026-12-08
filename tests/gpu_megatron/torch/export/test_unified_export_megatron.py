@@ -30,12 +30,14 @@ from _test_utils.torch.distributed.utils import bounded_collectives
 from _test_utils.torch.export.unified_checkpoint import (
     assert_exported_checkpoint_matches,
     assert_per_expert_experts_complete,
+    assert_safetensors_index_consistent,
     load_safetensors_dir,
 )
 from _test_utils.torch.megatron.models import get_mcore_gpt_model, get_mcore_hybrid_model
 from _test_utils.torch.megatron.utils import get_forward, initialize_for_megatron
 from _test_utils.torch.transformers_models import (
     create_tiny_deepseek_v3_dir,
+    create_tiny_deepseek_v4_config_dir,
     create_tiny_glm5_next_dir,
     create_tiny_llama_dir,
     create_tiny_nemotron_dir,
@@ -45,6 +47,9 @@ from _test_utils.torch.transformers_models import (
     create_tiny_qwen3_moe_dir,
     create_tiny_qwen3vl_dir,
 )
+from megatron.bridge import AutoBridge
+from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.utils import unwrap_model
 from safetensors import safe_open
 from safetensors.torch import save_file
 from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLForConditionalGeneration
@@ -71,6 +76,7 @@ from modelopt.torch.speculative.plugins.megatron_medusa import _DynamicMedusaGPT
 from modelopt.torch.utils.plugins.mbridge import (
     get_language_model,
     load_mbridge_model_from_hf,
+    set_moe_expert_layout,
     use_moe_grouped_gemm,
 )
 from modelopt.torch.utils.plugins.megatron_generate import megatron_prefill
@@ -1865,6 +1871,150 @@ def test_mtp_state_dict_index_file(tmp_path):
     assert "mtp.0.hnorm.weight" in mtp_state_dict
     assert torch.allclose(mtp_state_dict["mtp.0.hnorm.weight"], torch.full((32,), 3.0))
     assert "mtp*" in exporter.exclude_modules
+
+
+def _test_deepseek_v4_native_packed_export(config_dir, reference_dir, export_dir, rank, size):
+    # Build the real HybridModel offline; no source weights or sparse-attention forward are needed.
+    config = transformers.AutoConfig.from_pretrained(config_dir, local_files_only=True)
+    bridge = AutoBridge.from_hf_config(config)
+    provider = bridge.to_megatron_provider(load_weights=False)
+    provider.tensor_model_parallel_size = 1
+    provider.pipeline_model_parallel_size = 1
+    provider.context_parallel_size = 1
+    provider.expert_model_parallel_size = size
+    provider.expert_tensor_parallel_size = 1
+    provider.bf16 = True
+    provider.params_dtype = torch.bfloat16
+    provider.pipeline_dtype = torch.bfloat16
+    provider.seq_length = 512
+    # Export needs the actual modules, but not optional HybridEP or fused attention kernels.
+    provider.moe_token_dispatcher_type = "alltoall"
+    provider.moe_shared_expert_overlap = False
+    provider.moe_permute_fusion = False
+    provider.dsa_kernel_backend = "none"
+    provider.use_fused_mhc = False
+    provider.apply_rope_fusion = False
+    set_moe_expert_layout(provider, moe_grouped_gemm=False)
+    provider.finalize()
+    provider.initialize_model_parallel(seed=1234)
+    models = provider.provide_distributed_model(wrap_with_ddp=False)
+    model = unwrap_model(models[0])
+    assert isinstance(model, HybridModel)
+    assert len(model.decoder.layers) == 4
+    assert model.mtp is not None
+
+    # Non-BF16-representable values catch accidental downcasts in the native writer.
+    with torch.no_grad():
+        for name, parameter in model.named_parameters():
+            if "hyper_connection" in name and parameter.dtype == torch.float32:
+                parameter.fill_(0.123456789)
+    # Stock Bridge has no sequential MTP mapping; omit only MTP from the reference save.
+    mtp = model.mtp
+    with (
+        patch.object(model, "mtp", None),
+        patch.object(model.config, "mtp_num_layers", 0),
+        patch.object(config, "num_nextn_predict_layers", 0),
+    ):
+        bridge.save_hf_pretrained(models, reference_dir, show_progress=False)
+    assert model.mtp is mtp
+    mtq.quantize(
+        model,
+        {
+            "quant_cfg": [
+                {"quantizer_name": "*", "enable": False},
+                {
+                    "quantizer_name": "*.mlp.experts.local_experts.*.weight_quantizer",
+                    "cfg": {"num_bits": "iq2_xxs", "block_sizes": {-1: 256}, "backend": "ggml"},
+                    "enable": True,
+                },
+                {"quantizer_name": "*mtp*", "enable": False},
+            ],
+            "algorithm": "max",
+        },
+    )
+    export_mcore_gpt_to_hf(
+        model,
+        str(reference_dir),
+        dtype=torch.bfloat16,
+        export_dir=str(export_dir),
+        export_mtp=False,
+    )
+    assert (export_dir / "model.safetensors.index.json").is_file()
+    assert_safetensors_index_consistent(export_dir)
+    reference = load_safetensors_dir(reference_dir)
+    exported = load_safetensors_dir(export_dir)
+    assert not any(name.startswith("mtp.") for name in reference)
+    assert not any(name.startswith("mtp.") for name in exported)
+    assert exported.keys() == reference.keys()
+    expert_keys = {
+        f"layers.{layer}.ffn.experts.{expert}.w{projection}.weight"
+        for layer in range(2)
+        for expert in range(2)
+        for projection in (1, 2, 3)
+    }
+    for name, tensor in exported.items():
+        if name in expert_keys:
+            expected, _ = ggml.GGML_FORMAT_REGISTRY["iq2_xxs"].plain_quantize(
+                reference[name].cuda()
+            )
+            assert tensor.dtype == torch.uint8
+            assert tensor.shape == (256, 1, 66)
+            torch.testing.assert_close(tensor, expected.cpu(), rtol=0, atol=0)
+        else:
+            assert tensor.dtype == reference[name].dtype
+            torch.testing.assert_close(tensor, reference[name], rtol=0, atol=0)
+    assert exported["layers.0.ffn.gate.tid2eid"].dtype == torch.int32
+    assert exported["layers.0.hc_attn_fn"].dtype == torch.float32
+    assert exported["layers.1.attn.indexer.compressor.ape"].dtype == torch.float32
+    config = json.loads((export_dir / "config.json").read_text())
+    assert config["num_hidden_layers"] == 2
+    assert config["num_nextn_predict_layers"] == 0
+    quantization = config["quantization_config"]
+    assert quantization["quant_algo"] == "MIXED_PRECISION"
+    descriptor = {
+        "quant_algo": "IQ2_XXS",
+        "group_size": 256,
+        "effective_bits": 2.0625,
+        "block_payload_bytes": 66,
+        "packing": "ggml",
+    }
+    assert quantization["quantized_layers"] == {
+        name.removesuffix(".weight"): descriptor for name in expert_keys
+    }
+
+
+@pytest.mark.timeout(300)
+def test_deepseek_v4_native_packed_export(dist_workers_size_1, tmp_path):
+    """A Bridge-built DSV4 exports exact packed experts and preserves every other main-model tensor."""
+    config_dir = create_tiny_deepseek_v4_config_dir(
+        tmp_path,
+        hidden_size=256,
+        moe_intermediate_size=256,
+        n_routed_experts=2,
+        num_attention_heads=4,
+        head_dim=64,
+        qk_rope_head_dim=32,
+        q_lora_rank=128,
+        o_groups=2,
+        o_lora_rank=128,
+        index_n_heads=4,
+        index_head_dim=64,
+        index_topk=16,
+        vocab_size=1280,
+        max_position_embeddings=512,
+        num_nextn_predict_layers=1,
+        rope_scaling={
+            "type": "yarn",
+            "factor": 16,
+            "original_max_position_embeddings": 32,
+            "beta_fast": 32,
+            "beta_slow": 1,
+        },
+    )
+    reference_dir, export_dir = tmp_path / "bridge_reference", tmp_path / "packed"
+    dist_workers_size_1.run(
+        partial(_test_deepseek_v4_native_packed_export, config_dir, reference_dir, export_dir)
+    )
 
 
 def _test_glm5_next_export(source, export_dir, rank, size):
