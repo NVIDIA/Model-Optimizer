@@ -30,7 +30,6 @@ __all__ = [
     "PRQ_FORMATS",
     "PRQFormat",
     "codebook",
-    "decode_seeds",
     "get_format",
 ]
 
@@ -61,11 +60,6 @@ class PRQFormat:
     def num_entries(self) -> int:
         """Number of codewords, one per seed."""
         return 1 << self.seed_bits
-
-    @property
-    def bits_per_element(self) -> float:
-        """Payload bits per weight, excluding block scales."""
-        return self.seed_bits / self.vector_size
 
 
 PRQ_FORMATS: dict[str, PRQFormat] = {
@@ -98,16 +92,6 @@ def _codes(fmt: PRQFormat, seeds: np.ndarray) -> np.ndarray:
     shifts = np.arange(8, dtype=np.uint32) * np.uint32(4)
     codes = np.concatenate([(w[:, None] >> shifts) & np.uint32(0xF) for w in words], axis=1)
     return codes[:, : fmt.vector_size].astype(np.int64)
-
-
-def decode_seeds(seeds: torch.Tensor, fmt: str | PRQFormat) -> torch.Tensor:
-    """Decode integer seeds of any shape to float32 codewords of shape ``[*seeds.shape, d]``."""
-    fmt = get_format(fmt)
-    flat = seeds.detach().reshape(-1).to("cpu", torch.int64).numpy()
-    if flat.size and (flat.min() < 0 or flat.max() >= fmt.num_entries):
-        raise ValueError(f"{fmt.name} seeds must lie in [0, {fmt.num_entries})")
-    codes = torch.from_numpy(_codes(fmt, flat))
-    return _E2M1_LUT[codes].reshape(*seeds.shape, fmt.vector_size).to(seeds.device)
 
 
 @cache

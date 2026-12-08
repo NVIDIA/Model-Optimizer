@@ -29,7 +29,7 @@ import torch
 
 from .codebook import PRQFormat, codebook, get_format
 
-__all__ = ["codebook_dmax", "e4m3_block_scales", "prq_fake_quant_reference", "validate_args"]
+__all__ = ["codebook_dmax", "prq_fake_quant_reference", "validate_args"]
 
 _E4M3_MAX = 448.0
 _DTYPES = (torch.float32, torch.float16, torch.bfloat16)
@@ -58,10 +58,10 @@ def codebook_dmax(name: str, device: torch.device) -> float:
 
 
 @cache
-def _e4m3_positive_grid(device: torch.device = torch.device("cpu")) -> torch.Tensor:
-    """The 126 positive finite E4M3 values, ascending, cached per device."""
+def _e4m3_positive_grid() -> torch.Tensor:
+    """The 126 positive finite E4M3 values, ascending."""
     codes = torch.arange(1, 127, dtype=torch.uint8)
-    return codes.view(torch.float8_e4m3fn).float().to(device)
+    return codes.view(torch.float8_e4m3fn).float()
 
 
 def _f32(v: float) -> float:
@@ -73,18 +73,31 @@ def _two_level(dmax: float, global_amax: float) -> float:
     return _f32(_E4M3_MAX * _f32(dmax / global_amax))
 
 
+def _div(t: torch.Tensor, v: float) -> torch.Tensor:
+    # On CUDA, dividing by a Python scalar multiplies by its rounded reciprocal; divide by a
+    # one-element tensor instead, which rounds the quotient once as the kernels do.
+    return t / torch.full((), v, dtype=t.dtype, device=t.device)
+
+
+def _pow2_shift(amax: float) -> int:
+    """``pow2_shift`` in the kernels: the exponent of ``amax``, clamped to [-126, 126]."""
+    if not (amax > 0 and math.isfinite(amax)):
+        return 0
+    return max(-126, min(126, math.frexp(amax)[1] - 1))
+
+
 def _valid(v: float) -> bool:
     return v != 0.0 and math.isfinite(v)
 
 
-def e4m3_block_scales(amax: torch.Tensor, dmax: float, global_amax: float) -> torch.Tensor:
+def _e4m3_block_scales(amax: torch.Tensor, dmax: float, global_amax: float) -> torch.Tensor:
     """Two-level E4M3 decode scale of each block: ``amax / dmax`` on the ``global_amax`` grid."""
     # A zero scale makes an all-zero block decode to zeros whichever codeword it picks.
     if not _valid(global_amax):
         return torch.where(amax == 0, 0.0, 1.0)
     two_level = _two_level(dmax, global_amax)
-    scale = (amax / dmax).double() * two_level
-    scale = scale.float().clamp(max=_E4M3_MAX).to(torch.float8_e4m3fn).double() / two_level
+    scale = _div(amax, dmax).double() * two_level
+    scale = _div(scale.float().clamp(max=_E4M3_MAX).to(torch.float8_e4m3fn).double(), two_level)
     return torch.where(amax == 0, 0.0, torch.where(amax.isfinite(), scale.float(), 1.0))
 
 
@@ -101,7 +114,7 @@ def _refit_amax(
     keep |= ~((fitted > 0) & fitted.isfinite())
     if not (_valid(global_amax) and global_amax > 0):
         return scale
-    candidates = (_e4m3_positive_grid().double() / _two_level(dmax, global_amax)).float()
+    candidates = _div(_e4m3_positive_grid().double(), _two_level(dmax, global_amax)).float()
     candidates = candidates.to(fitted.device)
     # Index of the largest candidate <= fitted, clamped to the smallest one.
     idx = (torch.searchsorted(candidates, fitted.contiguous(), right=True) - 1).clamp(min=0)
@@ -160,8 +173,14 @@ def prq_fake_quant_reference(
     gmax = float(blocks.abs().max())
     if not math.isfinite(gmax):
         raise ValueError("PRQ fake quantization requires finite inputs")
+    # Search on x scaled by the power of two that brings gmax to [1, 2), as the kernels do. The
+    # scaling is exact, so codeword choices are unchanged, but squared errors and the two-level
+    # scale cannot underflow or overflow for tiny or huge weights.
+    shift = _pow2_shift(gmax)
+    blocks = blocks * 2.0**-shift
+    gmax *= 2.0**-shift
     amax = blocks.abs().amax(dim=1)
-    scales = e4m3_block_scales(amax, dmax, gmax)
+    scales = _e4m3_block_scales(amax, dmax, gmax)
     vectors = blocks.reshape(-1, vs)
     vec_scales = scales.repeat_interleave(block_size // vs)
     # Bound the [vectors, entries, vector_size] candidate tensors whatever the codebook size.
@@ -186,4 +205,4 @@ def prq_fake_quant_reference(
         out_scale = torch.where(use_neg, -scales, scales)
 
     out_scale = _refit_amax(amax, q.abs().amax(dim=1), out_scale, dmax, gmax)
-    return (q * out_scale.abs()[:, None]).to(x.dtype).reshape(x.shape)
+    return ((q * out_scale.abs()[:, None]) * 2.0**shift).to(x.dtype).reshape(x.shape)

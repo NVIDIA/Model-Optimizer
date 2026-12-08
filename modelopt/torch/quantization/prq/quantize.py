@@ -63,7 +63,7 @@ def prq_fake_quant(
     ext = get_cuda_ext_prq(raise_if_failed=True)
     flat = x.detach().contiguous().reshape(-1)
     # A float32 device scalar read by the kernel on the device, so no host sync is needed.
-    gmax = flat.abs().amax().float()
+    gmax = torch.linalg.vector_norm(flat, float("inf")).float()
     # A non-finite amax would give every block a unit scale; fail on the device, without a sync.
     torch._assert_async(gmax.isfinite(), "PRQ fake quantization requires finite inputs")
     out = ext.fake_quant_exhaustive(

@@ -526,6 +526,12 @@ def _get_quantization_from_quantizers(
         ), "Invalid block_sizes for SequentialQuantizer"
         return QUANTIZATION_W4A8_AWQ
 
+    if getattr(weight_quantizer, "backend", None) == "prq":
+        raise NotImplementedError(
+            f"Packed {weight_quantizer.num_bits} checkpoint export is not supported yet; export a "
+            "fake-quant checkpoint instead (hf_ptq.py --vllm_fakequant_export)."
+        )
+
     if weight_quantizer.num_bits in GGML_FORMATS:
         if weight_quantizer.backend != "ggml":
             raise ValueError("GGML formats require the built-in 'ggml' quantization backend")

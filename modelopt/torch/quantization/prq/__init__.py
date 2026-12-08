@@ -18,7 +18,7 @@
 
 # Importing the backend installs the TensorQuantizer dispatch entry.
 from . import backend as _backend
-from .codebook import PRQ_FORMATS, PRQFormat, codebook, decode_seeds
+from .codebook import PRQ_FORMATS, PRQFormat, codebook
 from .quantize import prq_fake_quant
 
-__all__ = ["PRQ_FORMATS", "PRQFormat", "codebook", "decode_seeds", "prq_fake_quant"]
+__all__ = ["PRQ_FORMATS", "PRQFormat", "codebook", "prq_fake_quant"]

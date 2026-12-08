@@ -58,3 +58,21 @@ def test_prq_cuda_needs_no_host_sync():
         prq_fake_quant(weight, **kwargs)
     finally:
         torch.cuda.set_sync_debug_mode("default")
+
+
+@pytest.mark.parametrize("scale", [2.0**-100, 1.0, 2.0**100])
+def test_prq_cuda_matches_reference_at_any_magnitude(scale):
+    # At scale 1 the reference picks another codeword if it divides by a rounded reciprocal.
+    v = [0.6785714030265808, -0.5169087052345276, 0.0034142390359193087, 0.016045110300183296]
+    kwargs = {"block_size": 16, "sign_scale": False}
+    x = torch.tensor([1.0] * 16 + v * 4, device="cuda") * scale
+    assert torch.equal(
+        prq_fake_quant(x, "prq3", **kwargs), prq_fake_quant_reference(x, "prq3", **kwargs)
+    )
+
+
+def test_prq_cuda_tiny_global_amax_gives_finite_scales():
+    x = torch.tensor([1e-38] * 16 + [1.4e-45] * 16, device="cuda")
+    out = prq_fake_quant(x, "prq3", block_size=16)
+    assert out.isfinite().all()
+    assert torch.equal(out, prq_fake_quant_reference(x, "prq3", block_size=16))

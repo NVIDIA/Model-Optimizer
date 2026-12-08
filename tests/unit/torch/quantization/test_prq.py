@@ -92,3 +92,18 @@ def test_backend_rejects_unknown_options():
     with pytest.raises(ValueError):
         prq_fake_quant(x.double(), "prq3", block_size=16)
     assert prq_fake_quant(torch.empty(0, 16), "prq3", block_size=16).shape == (0, 16)
+
+
+@pytest.mark.parametrize("fmt", ["prq1", "prq3"])
+def test_prq_is_invariant_to_power_of_two_scaling(fmt):
+    # Unnormalized squared errors of tiny weights underflow and pick the wrong codewords.
+    x = torch.randn(4, 64, generator=torch.Generator().manual_seed(0))
+    expected = prq_fake_quant(x, fmt, block_size=16)
+    for k in (-100, 100):
+        assert torch.equal(prq_fake_quant(x * 2.0**k, fmt, block_size=16), expected * 2.0**k)
+
+
+def test_prq_tiny_global_amax_gives_finite_scales():
+    # A float32 two-level scale 448 * dmax / 1e-38 overflows, and 0 * inf gives NaN.
+    x = torch.cat([torch.full((16,), 1e-38), torch.full((16,), 1.4e-45)])
+    assert prq_fake_quant(x, "prq3", block_size=16).isfinite().all()

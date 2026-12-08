@@ -130,6 +130,13 @@ __device__ __forceinline__ float refit_amax_scale(const float x_amax, const floa
   return copysignf(static_cast<float>(e4m3_grid(lower) / two_level), previous_scale);
 }
 
+// Exponent of a positive finite amax, clamped so that 2^-shift stays a normal float; 0 otherwise.
+__device__ __forceinline__ int pow2_shift(const float amax) {
+  if (!(amax > 0.0f) || !isfinite(amax))
+    return 0;
+  return max(-126, min(126, ilogbf(amax)));
+}
+
 template <int VS> __device__ __forceinline__ float lane_sum(float v) {
 #pragma unroll
   for (int off = VS / 2; off > 0; off >>= 1)
@@ -144,15 +151,20 @@ __global__ void prq_exhaustive_kernel(T *dst, const T *src, const int64_t num_el
                                       const float *__restrict__ values,
                                       const float *__restrict__ global_amax_ptr, const float dmax,
                                       const int tile_size) {
-  // Read on the device so that callers need no device-to-host copy of the amax.
-  const float global_amax = *global_amax_ptr;
+  // Read on the device so that callers need no device-to-host copy of the amax. Search on x
+  // scaled by the power of two that brings the global amax to [1, 2): the scaling is exact, so
+  // codeword choices are unchanged, but squared errors and the two-level scale cannot underflow
+  // or overflow for tiny or huge weights.
+  const float raw_global_amax = *global_amax_ptr;
+  const int shift = pow2_shift(raw_global_amax);
+  const float global_amax = ldexpf(raw_global_amax, -shift);
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   extern __shared__ float smem[];
   float *smem_tile = smem + blockDim.x;
 
   const bool active = idx < num_elements;
   const int lane = threadIdx.x & (VS - 1);
-  const float x = active ? tofloat(src[idx]) : 0.0f;
+  const float x = active ? ldexpf(tofloat(src[idx]), -shift) : 0.0f;
 
   const float amax = block_amax(x, block_size, smem);
   const float ds_pos = e4m3_scale(global_amax, amax, dmax);
@@ -200,7 +212,7 @@ __global__ void prq_exhaustive_kernel(T *dst, const T *src, const int64_t num_el
   selected =
       refit_amax_scale(amax, block_amax(xbest, block_size, smem), selected, global_amax, dmax);
   if (active)
-    fromfloat(&dst[idx], xbest * fabsf(selected));
+    fromfloat(&dst[idx], ldexpf(xbest * fabsf(selected), shift));
 }
 
 struct Launch {
