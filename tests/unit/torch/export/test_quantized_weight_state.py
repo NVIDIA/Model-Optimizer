@@ -740,11 +740,26 @@ def test_functional_ggml_export_matches_hf_export(num_bits, pinned):
     assert list(exported) == ["weight"]
     assert torch.equal(exported["weight"], module.weight)
     assert spec == weight_export._QuantizedWeightExportSpec(num_bits, ggml_format.block_size, False)
-    config = build_hf_quantization_config({"model.layers.0.mlp.down_proj.weight": spec})
-    assert config["quant_algo"] == num_bits.upper()
-    assert config["packing"] == "ggml"
-    assert config["group_size"] == ggml_format.block_size
-    assert config["block_payload_bytes"] == ggml_format.block_bytes
+    config = build_hf_quantization_config(
+        {
+            "model.layers.0.mlp.experts.0.down_proj.weight": spec,
+            "model.layers.0.mlp.experts.1.down_proj.weight": spec,
+            "lm_head.weight": None,
+        }
+    )
+    assert config["quant_algo"] == "MIXED_PRECISION"
+    layer_name = "model.layers.0.mlp.experts.down_proj"
+    assert config["quantized_layers"] == {
+        layer_name: {
+            "quant_algo": num_bits.upper(),
+            "packing": "ggml",
+            "group_size": ggml_format.block_size,
+            "block_payload_bytes": ggml_format.block_bytes,
+            "effective_bits": ggml_format.effective_bits,
+        }
+    }
+    assert config["config_groups"]["group_0"]["targets"] == [layer_name]
+    assert "lm_head" in config["ignore"]
 
 
 @pytest.mark.parametrize("num_bits", ["iq2_s", "q8_0"])
