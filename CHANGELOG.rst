@@ -241,6 +241,7 @@ Changelog
 - Fix ONNX AutoCast failing or crashing without ``--calibration_data`` on LLM exports that use ``GroupQueryAttention`` or ``RotaryEmbedding``. The random reference inputs now keep integer ``attention_mask`` inputs at all ones, so the derived ``seqlens_k`` stays valid, and integer ``position_ids`` inputs at 0.
 - Standalone ONNX AutoTune now rejects checkpoint resumes whose saved quantization type conflicts with an explicit ``--quant_type`` (or the default ``int8`` for an auto-discovered checkpoint when ``--quant_type`` is omitted), while explicit ``--state_file`` resumes without ``--quant_type`` inherit the saved type and calibrated PTQ AutoTune continues to re-profile. Pass the checkpoint's ``--quant_type`` to resume, or use a fresh output directory and omit or change ``--state_file`` to start over.
 - Fix INT4 AWQ ONNX export from PyTorch writing the wrong dequantization axis for ``nn.Linear`` layers exported as ``Gemm`` with ``transB=1``, such as a ViT classifier head, which made TensorRT reject the model. Re-export affected models.
+- Fix ONNX CPU quantization failing when ``tensorrt`` Python bindings are installed without a usable CUDA device by falling back to CPU execution providers for standard ONNX/ORT-domain models.
 
 *Speculative Decoding*
 

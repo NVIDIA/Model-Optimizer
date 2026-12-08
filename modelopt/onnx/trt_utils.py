@@ -45,6 +45,38 @@ except ImportError:
 MAX_IR_VERSION = 10
 
 
+_CPU_FALLBACK_ALLOWED_DOMAINS = frozenset({"", "ai.onnx", "ai.onnx.ml", "com.microsoft"})
+
+
+class _TensorRTUnavailableError(RuntimeError):
+    """TensorRT bindings are installed but its builder cannot initialize."""
+
+
+def _has_only_standard_onnx_ops(model: onnx.ModelProto) -> bool:
+    """Return True when every node (including subgraphs) uses a standard ONNX/ORT domain."""
+    graphs = [model.graph]
+    while graphs:
+        for node in graphs.pop().node:
+            if node.domain not in _CPU_FALLBACK_ALLOWED_DOMAINS:
+                return False
+            for attr in node.attribute:
+                subgraphs = (
+                    (attr.g,)
+                    if attr.type == onnx.AttributeProto.GRAPH
+                    else (attr.graphs if attr.type == onnx.AttributeProto.GRAPHS else ())
+                )
+                graphs.extend(subgraphs)
+    return True
+
+
+def _ensure_standard_onnx_ops(model: onnx.ModelProto, cause: Exception | None = None) -> None:
+    if not _has_only_standard_onnx_ops(model):
+        raise _TensorRTUnavailableError(
+            "Cannot inspect custom ONNX operators without a usable TensorRT runtime "
+            "and CUDA device for plugin discovery."
+        ) from cause
+
+
 def _is_static_plugin(plugin_path: str) -> bool:
     """Check if a plugin is statically linked against 'libnvinfer'.
 
@@ -145,7 +177,12 @@ def get_custom_layers(
             _load_trt_plugin(plugin, registry)
 
         logger.debug(f"Total registered plugin creators: {len(registry.all_creators)}")
-    builder = trt.Builder(trt_logger)
+    try:
+        builder = trt.Builder(trt_logger)
+    except (TypeError, RuntimeError) as e:
+        raise _TensorRTUnavailableError(
+            "TensorRT custom-layer inspection requires a usable CUDA device and TensorRT runtime."
+        ) from e
     network = (
         builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
         if strongly_typed
@@ -343,31 +380,23 @@ def infer_types_shapes_tensorrt(
     return infer_types_shapes(model, all_tensor_info)
 
 
-def load_onnx_model(
+def _load_onnx_model(
     onnx_path: str,
     trt_plugins: list[str] | None = None,
     override_shapes: str | None = None,
     use_external_data_format: bool = False,
     intermediate_generated_files: list[str] | None = None,
-) -> tuple[onnx.ModelProto, bool, list[str], str, bool]:
-    """Load ONNX model. If 'tensorrt' is installed, check if the model has custom ops and ensure it's supported by ORT.
+    allow_cpu_fallback: bool = False,
+) -> tuple[onnx.ModelProto, bool, list[str], str, bool, bool]:
+    """Internal implementation of ``load_onnx_model()`` with opt-in CPU fallback.
 
-    Args:
-        onnx_path: Path to the input ONNX model.
-        trt_plugins: List with paths to custom TensorRT plugins.
-        override_shapes: Override model input shapes with static shapes.
-        use_external_data_format: If True, separate data path will be used to store the weights of the quantized model.
-        intermediate_generated_files: List of paths of intermediate ONNX files, generated during quantization.
-
-    Returns:
-        Loaded ONNX model supported by ORT.
-        Boolean indicating whether the model has custom ops or not.
-        List of custom ops in the ONNX model.
-        Path to new intermediary ONNX model.
-        Boolean indicating whether we should use external data format for the intermediate and quantized models.
+    Defaults ``allow_cpu_fallback`` to ``False`` so the public ``load_onnx_model()`` wrapper keeps
+    its existing 5-tuple return signature and error behavior unchanged, while ``quantize()`` can
+    opt into CPU fallback and receive the sixth ``trt_unavailable`` flag to narrow calibration EPs.
     """
     custom_ops = []
     has_custom_op = False
+    trt_unavailable = False
 
     # Before shape inference, so ONNX can infer and check this ONNX Runtime op.
     register_simplified_layer_norm_schema()
@@ -422,9 +451,17 @@ def load_onnx_model(
     if TRT_PYTHON_AVAILABLE and platform.system() != "Windows":
         # Check if there's a custom TensorRT op in the ONNX model. If so, make it ORT compatible by adding
         # `trt.plugins to the ONNX graph.
-        custom_layers, all_tensor_info = get_custom_layers(
-            static_shaped_onnx_path or onnx_path, trt_plugins
-        )
+        try:
+            custom_layers, all_tensor_info = get_custom_layers(
+                static_shaped_onnx_path or onnx_path, trt_plugins
+            )
+        except _TensorRTUnavailableError as e:
+            if not allow_cpu_fallback or trt_plugins is not None:
+                raise
+            _ensure_standard_onnx_ops(onnx_model, e)
+            trt_unavailable = True
+            logger.warning("%s Continuing with standard ONNX operators.", e)
+            custom_layers, all_tensor_info = [], {}
         has_custom_op = bool(custom_layers)
 
         if has_custom_op:
@@ -472,7 +509,43 @@ def load_onnx_model(
         custom_ops,
         ir_version_onnx_path or static_shaped_onnx_path or onnx_path,
         use_external_data_format,
+        trt_unavailable,
     )
+
+
+def load_onnx_model(
+    onnx_path: str,
+    trt_plugins: list[str] | None = None,
+    override_shapes: str | None = None,
+    use_external_data_format: bool = False,
+    intermediate_generated_files: list[str] | None = None,
+) -> tuple[onnx.ModelProto, bool, list[str], str, bool]:
+    """Load ONNX model. If 'tensorrt' is installed, check if the model has custom ops and ensure it's supported by ORT.
+
+    Args:
+        onnx_path: Path to the input ONNX model.
+        trt_plugins: List with paths to custom TensorRT plugins.
+        override_shapes: Override model input shapes with static shapes.
+        use_external_data_format: If True, separate data path will be used to store the weights of the quantized model.
+        intermediate_generated_files: List of paths of intermediate ONNX files, generated during quantization.
+
+    Returns:
+        Loaded ONNX model supported by ORT.
+        Boolean indicating whether the model has custom ops or not.
+        List of custom ops in the ONNX model.
+        Path to new intermediary ONNX model.
+        Boolean indicating whether we should use external data format for the intermediate and quantized models.
+    """
+    onnx_model, has_custom_op, custom_ops, loaded_path, use_external_data_format, _ = (
+        _load_onnx_model(
+            onnx_path,
+            trt_plugins,
+            override_shapes,
+            use_external_data_format,
+            intermediate_generated_files,
+        )
+    )
+    return onnx_model, has_custom_op, custom_ops, loaded_path, use_external_data_format
 
 
 def interpret_trt_plugins_precision_flag(
