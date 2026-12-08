@@ -16,74 +16,67 @@ whose name varies by launch mode (Slurm: `sbatch_*.out`, local Docker: `*.log`).
 
 ## Step 1 — Check task outcomes
 
-Match the log files generally and read the tail of each:
+Every task in the YAML must have run, succeeded and left its output. Decide from the
+scheduler's final state (on Slurm, `sacct`: only `COMPLETED` with exit `0:0` passes;
+locally, `nemo experiment status <id>`), not from the log; the log, read as in
+`review-logs.md`, explains a failure. A task still `PENDING` with reason
+`DependencyNeverSatisfied` never ran because an earlier task failed: do not wait for it.
 
-```bash
-find experiments/<exp_id>/ -type f \( -name '*.out' -o -name '*.log' \) | sort | while read -r f; do
-  echo "=== $f ==="; tail -50 "$f"; echo
-done
-```
+A clean exit is not always a pass, and a failed task's own result says why:
 
-Every task must complete without error. Look for:
+- `common/specdec/vllm_smoke_test.sh` writes `pass` and `stage` to `SMOKE_JSON` when set
+  (otherwise read its log). Before concluding vLLM cannot serve the target, rule out a
+  `SERVER_TIMEOUT` too short for its size, serve flags it needs that the training example
+  sets (`SERVE_EXTRA_ARGS` such as `--trust-remote-code`, `SERVE_MAX_MODEL_LEN`,
+  `SERVE_BLOCK_SIZE`; the script takes the same `SERVE_*` variables) and, with
+  `DRAFT_MODEL` set, a missing export.
+- `common/vllm/query.sh` exits 0 even when `query.py` fails: its data is complete only
+  when every shard has a non-empty `.jsonl` and its `.done` marker, and the shard count and
+  rows match what the task was set to produce. `query.py` lowers the shard count for small
+  datasets, so count from the output, not the arguments.
 
-- `exit code: 0` or no error — success
-- `DUE TO TIME LIMIT` — timeout
-- `FAILED` / `signal` / exception traceback — failure
+Check each task's expected output (*Success markers* in `../algorithms/<algorithm>.md`)
+on the filesystem, not in the log: a missing or empty artifact fails validation whatever
+the log says. If the cluster is unreachable, fall back to log evidence and say so in the
+report.
 
 If any task failed, go to `triage.md` instead.
 
-## Step 2 — Verify artifacts exist
+## Step 2 — Check training
 
-Check each task produced its expected output. The per-task log evidence and artifact
-paths are in *Success markers* in `../algorithms/<algorithm>.md`.
+In the training log, the loss should fall and never be NaN, and the run should reach its
+planned number of steps. Where the run has a regression gate (`check_regression.py`),
+confirm its `=== Regression Check (` block is in the log, since it runs with
+`|| true`. Never report the training pipeline's own acceptance rate for Domino or DSpark:
+it runs the backbone without their head.
 
-A success line in a log is not proof the artifact survived — the next task reads it
-from a shared `/scratchspace`, where it may be missing, empty, or unreadable. **When
-you can reach the cluster, check the filesystem directly** and treat a missing or
-zero-byte artifact as a validation failure:
+For a streaming run, also check `EAGLE_CAPTURE_IDS`: a wrong id caps acceptance length
+without any error. It must equal the recipe's layer ids (`target_layer_ids`, or EAGLE3's
+`eagle_aux_hidden_state_layer_ids`; if unset, the defaults from `build_target_layer_ids`
+in `modeling_dflash.py` or `default_eagle_aux_layer_ids` in `hf_eagle.py`), each plus 1,
+then the target's `num_hidden_layers`. That last id may be omitted only when
+`data.final_aux_is_base_hidden` is `true` and the run trains on hard targets: the last
+plane is also the distillation teacher, so self-logit distillation needs the final layer.
 
-```bash
-test -s <artifact_path> && echo "ok: $(du -sh <artifact_path>)" || echo "MISSING/EMPTY"
-ls -la <artifact_dir>/ | head
-```
+## Step 3 — Check acceptance length
 
-Fall back to log evidence only when the cluster isn't reachable, and say so in the
-report rather than implying the artifacts were verified.
+Read *Quality gate* in `../algorithms/<algorithm>.md` first: it names the metric and
+threshold, if any. Benchmark tasks exit 0 whatever the acceptance length: read it from
+the output and compare it with the threshold yourself. A DSpark drafter's acceptance
+length comes from serving the export on vLLM. From `tools/launcher`, run
+`HF_MODEL_CKPT=<target> common/specdec_bench/quick_check.sh --engine VLLM
+--speculative_algorithm DSPARK --draft_model_dir <export> --block_size <the drafter's>`,
+plus a dataset flag (`--mtbench`, `--random_isl` or `--specbench`).
+Domino has no acceptance evaluation yet, so its gate is Step 2's regression check.
 
-## Step 3 — Check the quality gate
+When comparing two drafters, their acceptance lengths are comparable only if their
+benchmark tasks differ in no setting but the drafter: path, algorithm and its block size
+or draft length, and output directory. Diff the benchmark tasks only (`job_name` and the
+quantization task may differ), with `<<global_vars.*>>` and CLI overrides resolved, since
+the target model often comes from `global_vars`. Quote the `diff` in the report; any other
+setting difference voids the comparison, so fix it and re-run.
 
-Read *Quality gate* in `../algorithms/<algorithm>.md` first — **not every algorithm
-produces an in-pipeline metric**, so what you check depends on the sheet:
-
-- **Sheet defines a benchmark metric** (e.g. EAGLE3's MT-Bench AR, DFlash's
-  `Average_AL`) — extract it from the benchmark task's log and compare against the
-  threshold **yourself**. No benchmark step in this repo enforces one:
-  `common/specdec_bench/quick_check.sh` and `run.sh` pass straight through to
-  `specdec_bench/run.py`, which reads no threshold and never exits non-zero on a low
-  metric, and no launcher example sets one. A green benchmark task therefore says the
-  run finished, not that the metric passed. Reporting PASS without having read the
-  number off the log is a false PASS on the run's headline metric.
-- **Sheet defines no inference metric** (currently Domino and DSpark — their eval path
-  runs the DFlash backbone with the new head bypassed, and Domino ships no benchmark
-  task at all) — do **not** go looking for a benchmark log. Report the training
-  regression gate instead, and state plainly that acceptance quality requires a
-  separate evaluation of the exported checkpoint. Never report a backbone-only
-  acceptance rate as the model's result.
-
-Where the gate is the training regression check (`check_regression.py` against
-`trainer_state.json`), confirm the `=== Regression Check ===` block is actually
-present in the log — it is invoked with `|| true` and only warns when no
-`trainer_state.json` exists, so a green exit does not prove it ran.
-
-## Step 4 — Check training quality
-
-In the training task's log look for:
-
-- **Final training loss** — should be decreasing, not NaN
-- **Metric validation during training** — if the recipe enabled periodic validation
-- **Number of training steps** — confirms full training duration
-
-## Step 5 — Produce validation report
+## Step 4 — Produce validation report
 
 ```markdown
 ## Speculative Decoding Pipeline Validation Report
@@ -95,29 +88,26 @@ In the training task's log look for:
 **Pipeline config:** <yaml_path>
 
 ### Task Status
-| Task | Name | Status | Notes |
-|------|------|--------|-------|
-| 0 | Data synthesis | PASS/FAIL/TIMEOUT | N samples generated |
-| 1 | Hidden state dump | PASS/FAIL | N .pt files |
-| 2 | Training + export | PASS/FAIL | Final loss: X.XX |
-| 3 | Benchmark | PASS/FAIL | AR: X.XX |
+| Task | Name | Status | Evidence |
+|------|------|--------|----------|
+| <n> | <task name> | PASS/FAIL/TIMEOUT | <artifact checked on disk, or log only> |
 
-### Quality Gate
-- <metric>: X.XX (threshold: <threshold>) — PASS/FAIL
+### Training
+- Final loss: X.XX; steps: N of N planned
+- Regression check: PASS/FAIL/not set
+- Capture ids: match/mismatch (streaming)
 
-### Training Summary
-- Final loss: X.XX
-- Training steps: N
-- Metric during training: X.XX (if validated)
+### Acceptance Length
+- <benchmark>: X.XX (threshold: <threshold>) — PASS/FAIL
+- Matched settings: <diff> (when comparing two drafters)
 
 ### Overall: PASS / FAIL
 <one-line summary>
 ```
 
-Adjust the task rows to the tasks this config actually ran — task count varies by
-algorithm and variant.
+Add one row per task the config ran.
 
-## Step 6 — Suggest next steps
+## Step 5 — Suggest next steps
 
 **If PASS:**
 
@@ -125,11 +115,6 @@ algorithm and variant.
   tracker
 - This model is now a candidate to add as a launcher example in a dedicated PR
 
-**If FAIL:**
-
-- Identify which task or metric failed
-- Go to `triage.md` for diagnosis
-- For a low acceptance rate, diagnose the specific cause from the run (training loss
-  curve, data volume/quality, draft capacity, hyperparameters) and suggest fixes
-  targeted to that scenario — a low rate can have many causes, so avoid a generic
-  checklist.
+**If FAIL:** for a failed training or acceptance-length check, diagnose the run-specific
+cause (loss curve, data volume and quality, capture ids, draft capacity,
+hyperparameters) and suggest a fix for it, not a generic checklist.
