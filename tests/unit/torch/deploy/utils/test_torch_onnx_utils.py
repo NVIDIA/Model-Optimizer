@@ -161,6 +161,26 @@ def test_onnx_dynamo_export(skip_on_windows, model: BaseDeployModel):
         assert next(item.version for item in exported.opset_import if item.domain == "") == 23
 
 
+@pytest.mark.parametrize("dynamo_export", [False, True])
+def test_export_runs_in_eval_mode_and_restores_modes(dynamo_export):
+    # Dynamo captures the current mode, and the reference forward would update BatchNorm statistics.
+    model = nn.Sequential(nn.Linear(4, 4), nn.BatchNorm1d(4), nn.Dropout(0.5)).train()
+    model[0].eval()
+    x = torch.randn(8, 4)
+    with torch.no_grad():
+        expected = copy.deepcopy(model).eval()(x)
+
+    payload, _ = get_onnx_bytes_and_metadata(
+        model, (x,), dynamo_export=dynamo_export, onnx_opset=23 if dynamo_export else None
+    )
+    exported = onnx.load_model_from_string(
+        OnnxBytes.from_bytes(payload).get_onnx_model_file_bytes()
+    )
+    (actual,) = ReferenceEvaluator(exported).run(None, {exported.graph.input[0].name: x.numpy()})
+    torch.testing.assert_close(torch.from_numpy(actual), expected)
+    assert [module.training for module in model.modules()] == [True, False, True, True]
+
+
 @pytest.mark.parametrize(
     ("model", "args", "input_names"),
     [

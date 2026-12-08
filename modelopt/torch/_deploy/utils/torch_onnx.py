@@ -71,7 +71,7 @@ from modelopt.onnx.utils import (
 )
 from modelopt.torch.quantization.export_onnx import configure_linear_module_onnx_quantizers
 from modelopt.torch.quantization.nn import TensorQuantizer
-from modelopt.torch.utils import flatten_tree, standardize_named_model_args
+from modelopt.torch.utils import flatten_tree, restore_training_modes, standardize_named_model_args
 from modelopt.torch.utils._pytree import TreeSpec
 
 from ..utils.onnx_optimizer import Optimizer
@@ -477,6 +477,21 @@ def _disable_fp8_conv_weight_quantizers(model: nn.Module):
             module.weight_quantizer.enable()
 
 
+@contextlib.contextmanager
+def _eval_mode(model: nn.Module):
+    """Run the model in eval mode and give each module back its own mode afterwards.
+
+    TorchScript exports in eval mode, but Dynamo captures the current mode, so a training-mode model
+    would export active dropout. A training-mode forward also updates BatchNorm running statistics.
+    """
+    training_modes = {module: module.training for module in model.modules()}
+    model.eval()
+    try:
+        yield
+    finally:
+        restore_training_modes(model, training_modes)
+
+
 def _keep_nvfp4_in_fp32(graph: onnx.GraphProto) -> list[str]:
     """Returns the NVFP4 quantize and DQ nodes for FP16 conversion to block, and unlists their inputs.
 
@@ -701,7 +716,7 @@ def get_onnx_bytes_and_metadata(
     else:
         dynamo_validation = nullcontext()
     # Get output once (we export in inference mode - so also using inference mode here!)
-    with torch.inference_mode(), autocast, dynamo_validation:
+    with _eval_mode(model), torch.inference_mode(), autocast, dynamo_validation:
         output = model(*named_args.values())
 
     # Get output tree spec
@@ -755,7 +770,7 @@ def get_onnx_bytes_and_metadata(
         if uses_fp8 and not dynamo_export
         else nullcontext()
     )
-    with torch.inference_mode(), autocast, quantizer_context, conv_wq_context:
+    with _eval_mode(model), torch.inference_mode(), autocast, quantizer_context, conv_wq_context:
         additional_kwargs = {}
         if dynamo_export:
             additional_kwargs["custom_translation_table"] = _get_dynamo_onnx_translation_table()
