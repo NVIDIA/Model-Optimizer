@@ -1636,15 +1636,18 @@ def test_a_remote_moe_whose_prepare_attaches_its_plan_left_whole_is_an_error(
     ],
     ids=["whole", "fsdp2", "its-backbone-whole"],
 )
+@pytest.mark.parametrize("hook", [None, ""], ids=["its-loading-hook", "no-loading-hook"])
 def test_a_load_after_a_prepare_that_patched_every_load_is_refused(
-    run_as, serve, loaders, monkeypatch, tmp_path, model_type, distribution, auto_class
+    run_as, serve, loaders, monkeypatch, tmp_path, model_type, distribution, auto_class, hook
 ):
     """Kimi-K3's ``prepare`` patches its remote MoE block for every later load in the process, and
     registers its fused-expert converters under its backbone's type, kimi_linear, and its spec says
     so. Once it ran, as it does for an expert-parallel load, a whole-model or FSDP2-sharded load of
     Kimi-K3 in the process is refused before anything is built: it would build the patched block and
     load the checkpoint's experts into it wrong. So is one of a text-only kimi_linear checkpoint,
-    whose own unpatched block the converters would load newly initialized experts into."""
+    whose own unpatched block the converters would load newly initialized experts into. The refusal
+    follows the model the load builds: ``model_type`` selects only its loading hook, and
+    ``model_type=""``, which selects none, builds the patched model all the same."""
     monkeypatch.setattr(moe, "_PATCHED_EVERY_LOAD", set())
     monkeypatch.setattr(
         get_spec("kimi_k3").ep_spec, "prepare", _prepares_as_its_spec_states("kimi_k3")
@@ -1657,7 +1660,11 @@ def test_a_load_after_a_prepare_that_patched_every_load_is_refused(
 
     with pytest.raises(NotImplementedError, match=r"patched its modeling code.*a new process"):
         load_pretrained(
-            str(tmp_path), auto_class, distribution=distribution, trust_remote_code=True
+            str(tmp_path),
+            auto_class,
+            model_type=hook,
+            distribution=distribution,
+            trust_remote_code=True,
         )
     assert loaders == {}
 
