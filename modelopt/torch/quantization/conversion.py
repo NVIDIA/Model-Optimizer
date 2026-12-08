@@ -46,6 +46,7 @@ from .nn import (
     TensorQuantizer,
 )
 from .utils import is_quantized, is_quantized_linear
+from .utils.moe_router import _PostFC2RouterWeightingMixin, _router_weighting, _set_router_weighting
 from .utils.shared_input import DOWN_PROJ_PATTERNS, SharedWeightGlobalAmaxState
 
 __all__ = [
@@ -61,13 +62,31 @@ __all__ = [
 ]
 
 
-def convert_to_quantized_model(model: ModelLikeModule, config: QuantizeConfig) -> ConvertReturnType:
+def convert_to_quantized_model(
+    model: ModelLikeModule, config: QuantizeConfig, *, _post_fc2: bool | None = None
+) -> ConvertReturnType:
     """Convert the model to a quantized one as per `config`."""
     # initialize the true module if necessary
     model = model.init_modellike() if isinstance(model, ModelLikeModule) else model
 
+    experts = []
+    for module in model.modules():
+        quant_cls = QuantModuleRegistry.get(type(module))
+        if quant_cls is not None and issubclass(quant_cls, _PostFC2RouterWeightingMixin):
+            experts.append(module)
+    if _post_fc2 is None:
+        # Keep one placement per checkpoint; incompatible experts retain native execution.
+        _post_fc2 = all(
+            _PostFC2RouterWeightingMixin._supports_post_fc2_router_weighting(m) for m in experts
+        )
+    elif _post_fc2:
+        # A restored checkpoint must keep the placement its scales were calibrated with.
+        for module in experts:
+            _PostFC2RouterWeightingMixin._validate_post_fc2_router_weighting(module)
+
     replace_quant_module(model, version=ModeloptStateManager(model).state_version)
     set_quantizer_by_cfg(model, config.get("quant_cfg", []))
+    _set_router_weighting(model, _post_fc2)
     _validate_linear_attention_quantizers(model)
 
     metadata = {}
@@ -97,7 +116,11 @@ def restore_quantized_model(
 ) -> nn.Module:
     """Insert quantizers to the model and restore the quantizer states from the given state dict."""
     # initialize the true module if necessary
-    convert_to_quantized_model(model, config)
+    convert_to_quantized_model(
+        model, config, _post_fc2=metadata.get("moe_router_weight_after_fc2", False)
+    )
+    if (placement := _router_weighting(model)) is not None:
+        metadata["moe_router_weight_after_fc2"] = placement
 
     return restore_quantizer_state(model, config, metadata)
 
@@ -211,6 +234,8 @@ def update_quantize_metadata(
 ) -> None:
     """Update the quantizer state in the metadata dict."""
     metadata["quantizer_state"] = quantizer_state(model)
+    if (placement := _router_weighting(model)) is not None:
+        metadata["moe_router_weight_after_fc2"] = placement
     if shared_state_metadata := SharedWeightGlobalAmaxState.metadata(model):
         metadata["shared_quant_states"] = shared_state_metadata
         # Record the patterns calibration grouped with, so restore ties the same groups; ``config``

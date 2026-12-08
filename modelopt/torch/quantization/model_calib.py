@@ -92,6 +92,7 @@ from .utils.calib_utils import (
     track_calib_forward_memory,
     update_expert_weights,
 )
+from .utils.moe_router import _router_weighting
 
 __all__ = [
     "CalibratorFactory",
@@ -2589,6 +2590,7 @@ def layerwise_calibrate(
         save_every=save_every,
         calib_mutates_weights=calib_mutates_weights,
         save_layer_state=exporter is None,
+        moe_router_weight_after_fc2=bool(_router_weighting(model)),
     )
     start_layer = ckpt.start_layer if ckpt else 0
 

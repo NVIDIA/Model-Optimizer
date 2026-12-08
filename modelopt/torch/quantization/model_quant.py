@@ -90,6 +90,7 @@ from .utils.core_utils import (
     _group_ranks,
     _routed_expert_dtensors,
 )
+from .utils.moe_router import _router_weighting, _validate_router_weighting
 from .utils.weight_cache import _suspend_weight_cache
 
 __all__ = [
@@ -771,6 +772,8 @@ def quantize(
     if not is_quantized(model):
         model = apply_mode(model, mode=[("quantize", dict(config))], registry=QuantizeModeRegistry)
     else:
+        with dist.fail_together("ModelOpt router weighting placement"):
+            _validate_router_weighting(model, bool(_router_weighting(model)))
         # Already quantized, so lets apply the quant_cfg from the config
         set_quantizer_by_cfg(model, quantize_config.quant_cfg)
         _validate_linear_attention_quantizers(model)
@@ -1082,6 +1085,7 @@ def _auto_quantize_kv_cache(
             "disabled_layers": disabled_layers,
             "verbose": verbose,
             "checkpoint": checkpoint,
+            "converted_for_search": converted_for_search,
         },
     )
     return model, searcher.state_dict()
@@ -1642,6 +1646,11 @@ def auto_quantize(
             model,
             mode="auto_quantize",
             registry=QuantizeModeRegistry,
+            mode_kwargs=(
+                {"_post_fc2": bool(searcher._preloaded_state.get("moe_router_weight_after_fc2"))}
+                if searcher._preloaded_state
+                else None
+            ),
         )
         # Quantizer insertion dropped the routed experts' all-to-all forwards, which the search's
         # calibration and scoring forwards need.
