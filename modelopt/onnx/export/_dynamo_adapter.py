@@ -159,13 +159,14 @@ def _path_after_marker(
 
 def _weight_source(graph, producers, consumers, marker: onnx.NodeProto):
     initializers = {item.name: item for item in graph.initializer}
+    graph_inputs = {item.name for item in graph.input if item.name}
     marker_input = marker.input[0]
     producer = producers.get(marker_input)
     reshape = (
         producer if isinstance(producer, onnx.NodeProto) and producer.op_type == "Reshape" else None
     )
     weight_name = reshape.input[0] if reshape is not None else marker_input
-    if weight_name not in initializers:
+    if weight_name not in initializers or weight_name in graph_inputs:
         raise NotImplementedError(
             f"Unsupported Dynamo quantized weight '{marker_input}': "
             "data input must be a static initializer."

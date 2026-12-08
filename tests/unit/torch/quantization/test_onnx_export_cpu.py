@@ -30,6 +30,7 @@ from _test_utils.torch.quantization.models import SimpleLinear
 from _test_utils.torch.quantization.onnx_export import TEST_MODELS, onnx_export_tester
 from onnx import TensorProto, helper, numpy_helper
 
+import modelopt.onnx.export.nvfp4_exporter as nvfp4_mod
 import modelopt.torch.quantization as mtq
 import modelopt.torch.quantization.tensor_quant as tensor_quant
 from modelopt.onnx import utils
@@ -886,14 +887,25 @@ def test_nvfp4_exporter_split_num_outputs_and_edge_cases():
             numpy_helper.from_array(np.ones((4, 16), dtype=np.float32), "small_add"),  # 256 B
         ],
     )
-    # Peak during Split: big_src (1024) + cloned s0 (256) = 1280 B; then big_src is freed -> 256 B,
-    # then Add loads small_add (256) + s_sum (256) = 768 B <= 1400 B.
-    assert _materialize_weight_initializer(
-        split_budget_graph, "s_sum", max_tensor_bytes=1024, max_total_bytes=1400
-    )
+    add_chunk_storage_bytes: list[int] = []
+    orig_eval = nvfp4_mod._evaluate_constant_node
+
+    def _spy_eval(node, inputs, **kwargs):
+        if node.op_type == "Add" and inputs[0] is not None:
+            add_chunk_storage_bytes.append(inputs[0].untyped_storage().nbytes())
+        return orig_eval(node, inputs, **kwargs)
+
+    try:
+        nvfp4_mod._evaluate_constant_node = _spy_eval
+        assert _materialize_weight_initializer(
+            split_budget_graph, "s_sum", max_tensor_bytes=1024, max_total_bytes=1400
+        )
+    finally:
+        nvfp4_mod._evaluate_constant_node = orig_eval
+    assert add_chunk_storage_bytes == [256]
 
     # 7. Two TRT_FP4QDQ markers consuming the same unpinned Constant pack with distinct identities,
-    # and custom-domain Constant/Add nodes are neither folded nor promoted.
+    # pre-existing derived names are avoided, and custom-domain Constant/Add nodes are untouched.
     w_dual = rng.standard_normal((16, 16)).astype(np.float32)
     large_custom = rng.standard_normal((128, 256)).astype(np.float32)  # 128 KB custom Constant
     dual_marker_model = helper.make_model(
@@ -909,6 +921,14 @@ def test_nvfp4_exporter_split_num_outputs_and_edge_cases():
                 helper.make_node("TRT_FP4QDQ", ["W_dual"], ["W_dual_dq1"], block_size=16),
                 helper.make_node("MatMul", ["input", "W_dual_dq0"], ["y0"]),
                 helper.make_node("MatMul", ["input", "W_dual_dq1"], ["y1"]),
+                helper.make_node(
+                    "Constant",
+                    [],
+                    ["W_dual_fp4_init_f32_scale"],
+                    value=numpy_helper.from_array(
+                        np.array([1.0], dtype=np.float32), "W_dual_fp4_init_f32_scale"
+                    ),
+                ),
                 helper.make_node(
                     "Constant",
                     [],
@@ -949,3 +969,112 @@ def test_nvfp4_exporter_split_num_outputs_and_edge_cases():
         ],
     )
     assert not _materialize_weight_initializer(custom_add_graph, "custom_w")
+
+    # 8. Direct overridable graph.input on TRT_FP4QDQ is rejected, negative-step Slice clamps
+    # start to [0, dim-1], batched MatMul copy budget is enforced, FP16 graph.output on TRT_FP4QDQ
+    # emits an output Cast, and change_casts_to_fp16 skips casts captured by nested subgraphs.
+    direct_overridable = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("TRT_FP4QDQ", ["W_override"], ["W_out"], block_size=16)],
+            "direct_overridable",
+            [helper.make_tensor_value_info("W_override", TensorProto.FLOAT, [2, 16])],
+            [helper.make_tensor_value_info("W_out", TensorProto.FLOAT, [2, 16])],
+            [numpy_helper.from_array(np.ones((2, 16), dtype=np.float32), "W_override")],
+        ),
+        opset_imports=[helper.make_opsetid("", 23)],
+    )
+    with pytest.raises(ValueError, match="overridable graph input"):
+        NVFP4QuantExporter.process_model(direct_overridable)
+
+    neg_slice_src = np.vstack(
+        [np.ones((1, 16), dtype=np.float32), np.full((1, 16), 2.0, dtype=np.float32)]
+    )
+    neg_slice_model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node(
+                    "Slice",
+                    ["slice_src", "starts", "ends", "axes", "steps"],
+                    ["row0"],
+                ),
+                helper.make_node("Concat", ["row0", "extra_row"], ["w_cat"], axis=0),
+                helper.make_node("TRT_FP4QDQ", ["w_cat"], ["w_fp16_out"], block_size=16),
+            ],
+            "neg_slice_and_fp16_graph_output",
+            [],
+            [helper.make_tensor_value_info("w_fp16_out", TensorProto.FLOAT16, [2, 16])],
+            [
+                numpy_helper.from_array(neg_slice_src, "slice_src"),
+                numpy_helper.from_array(np.array([-3], dtype=np.int64), "starts"),
+                numpy_helper.from_array(np.array([-3], dtype=np.int64), "ends"),
+                numpy_helper.from_array(np.array([0], dtype=np.int64), "axes"),
+                numpy_helper.from_array(np.array([-1], dtype=np.int64), "steps"),
+                numpy_helper.from_array(np.ones((1, 16), dtype=np.float32), "extra_row"),
+            ],
+        ),
+        opset_imports=[helper.make_opsetid("", 23)],
+    )
+    converted_neg_slice = NVFP4QuantExporter.process_model(neg_slice_model)
+    onnx.checker.check_model(converted_neg_slice, full_check=True)
+
+    batched_mm_graph = helper.make_graph(
+        [
+            helper.make_node("MatMul", ["mm_a", "mm_b"], ["mm_out"]),
+            helper.make_node("TRT_FP4QDQ", ["mm_out"], ["mm_dq"], block_size=16),
+        ],
+        "batched_mm_budget",
+        [],
+        [helper.make_tensor_value_info("mm_dq", TensorProto.FLOAT, [16, 16, 1, 1])],
+        [
+            numpy_helper.from_array(np.ones((16, 1, 1, 64), dtype=np.float32), "mm_a"),  # 4 KB
+            numpy_helper.from_array(np.ones((1, 16, 64, 1), dtype=np.float32), "mm_b"),  # 4 KB
+        ],
+    )
+    # Output is only 16*16*4 = 1 KB, while expanded 4D copies are 2 * 16*16*64*4 = 128 KB (> 32 KB).
+    assert not _materialize_weight_initializer(
+        batched_mm_graph, "mm_out", max_tensor_bytes=32768, max_total_bytes=32768
+    )
+
+    then_branch = helper.make_graph(
+        [helper.make_node("Add", ["cast_out", "branch_fp32"], ["then_out"], name="branch_add")],
+        "then_branch",
+        [],
+        [helper.make_tensor_value_info("then_out", TensorProto.FLOAT, [2])],
+        [numpy_helper.from_array(np.ones((2,), dtype=np.float32), "branch_fp32")],
+    )
+    else_branch = helper.make_graph(
+        [helper.make_node("Identity", ["else_fp32"], ["else_out"])],
+        "else_branch",
+        [],
+        [helper.make_tensor_value_info("else_out", TensorProto.FLOAT, [2])],
+        [numpy_helper.from_array(np.ones((2,), dtype=np.float32), "else_fp32")],
+    )
+    if_cast_model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("Cast", ["x_f16"], ["cast_out"], name="c0", to=TensorProto.FLOAT),
+                helper.make_node("Add", ["cast_out", "cast_out"], ["top_sum"], name="top_add"),
+                helper.make_node(
+                    "If",
+                    ["cond"],
+                    ["if_out"],
+                    name="if0",
+                    then_branch=then_branch,
+                    else_branch=else_branch,
+                ),
+            ],
+            "if_capture_cast",
+            [
+                helper.make_tensor_value_info("x_f16", TensorProto.FLOAT16, [2]),
+                helper.make_tensor_value_info("cond", TensorProto.BOOL, []),
+            ],
+            [
+                helper.make_tensor_value_info("top_sum", TensorProto.FLOAT, [2]),
+                helper.make_tensor_value_info("if_out", TensorProto.FLOAT, [2]),
+            ],
+        ),
+        opset_imports=[helper.make_opsetid("", 20)],
+    )
+    utils.change_casts_to_fp16(if_cast_model, ["Add"], skip_node_names={"branch_add"})
+    cast_node = next(n for n in if_cast_model.graph.node if n.name == "c0")
+    assert utils.get_cast_to_type(cast_node) == TensorProto.FLOAT

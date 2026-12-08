@@ -451,17 +451,23 @@ def _evaluate_constant_node(
                 raise ValueError("Slice step cannot be zero.")
             ax = ax_val + out.ndim if ax_val < 0 else ax_val
             dim_len = out.shape[ax]
-            if step_val > 0:
+            if dim_len == 0:
+                s, e, slice_len = 0, 0, 0
+            elif step_val > 0:
                 s = max(0, min(dim_len, st_val + dim_len if st_val < 0 else st_val))
                 e = max(0, min(dim_len, en_val + dim_len if en_val < 0 else en_val))
                 slice_len = max(0, math.ceil((e - s) / step_val))
             else:
-                s = max(-1, min(dim_len - 1, st_val + dim_len if st_val < 0 else st_val))
+                s = max(0, min(dim_len - 1, st_val + dim_len if st_val < 0 else st_val))
                 e = max(-1, min(dim_len - 1, en_val + dim_len if en_val < 0 else en_val))
                 slice_len = max(0, math.ceil((s - e) / (-step_val)))
             step_shape = (*out.shape[:ax], slice_len, *out.shape[ax + 1 :])
             _check_alloc_budget(step_shape, out.element_size(), budget_bytes)
-            idx = torch.arange(s, e, step_val, dtype=torch.int64)
+            idx = (
+                torch.arange(s, e, step_val, dtype=torch.int64)
+                if slice_len > 0
+                else torch.empty(0, dtype=torch.int64)
+            )
             sel_slice: list[slice | torch.Tensor] = [slice(None)] * ax + [idx]
             out = out[tuple(sel_slice)]
         return (out,)
@@ -473,13 +479,22 @@ def _evaluate_constant_node(
             torch.float16,
             torch.bfloat16,
         )
-        _check_alloc_budget(matmul_shape, 4 if use_fp32 else a.element_size(), budget_bytes)
-        if use_fp32:
-            upcast_bytes = (a.numel() * 4 if a.dtype != torch.float32 else 0) + (
+        work_elem_bytes = 4 if use_fp32 else a.element_size()
+        _check_alloc_budget(matmul_shape, work_elem_bytes, budget_bytes)
+        extra_copy_bytes = 0
+        if a.ndim > 2 or b.ndim > 2:
+            batch_dims = matmul_shape[:-2] if a.ndim >= 2 and b.ndim >= 2 else matmul_shape[:-1]
+            batch_count = math.prod(batch_dims)
+            a_bcast_elems = batch_count * (a.shape[0] if a.ndim == 1 else a.shape[-2] * a.shape[-1])
+            b_bcast_elems = batch_count * (b.shape[0] if b.ndim == 1 else b.shape[-2] * b.shape[-1])
+            extra_copy_bytes += (a_bcast_elems + b_bcast_elems) * work_elem_bytes
+        elif use_fp32:
+            extra_copy_bytes += (a.numel() * 4 if a.dtype != torch.float32 else 0) + (
                 b.numel() * 4 if b.dtype != torch.float32 else 0
             )
-            if math.prod(matmul_shape) * 4 + upcast_bytes > budget_bytes:
-                raise ValueError("MatMul temporary allocation exceeds memory budget.")
+        if math.prod(matmul_shape) * work_elem_bytes + extra_copy_bytes > budget_bytes:
+            raise ValueError("MatMul temporary allocation exceeds memory budget.")
+        if use_fp32:
             return (torch.matmul(a.float(), b.float()).to(a.dtype),)
         return (torch.matmul(a, b),)
     if op == "Gemm":
@@ -556,8 +571,10 @@ def _collect_referenced_tensor_names(graph: onnx.GraphProto) -> set[str]:
     return referenced
 
 
-def _make_unique_tensor_name(graph: onnx.GraphProto, base_name: str) -> str:
-    """Mint a tensor/initializer name that does not collide with any existing name in ``graph``."""
+_DERIVED_FP4_SUFFIXES = ("_f4", "_f8_scale", "_f8_scale_f32_scale", "_f32_scale")
+
+
+def _collect_used_graph_names(graph: onnx.GraphProto) -> set[str]:
     used_names = {
         val.name for val in (*graph.input, *graph.output, *graph.value_info) if val.name
     } | {init.name for init in graph.initializer if init.name}
@@ -567,10 +584,33 @@ def _make_unique_tensor_name(graph: onnx.GraphProto, base_name: str) -> str:
     for node in graph.node:
         used_names.update(name for name in node.input if name)
         used_names.update(name for name in node.output if name)
-    if base_name not in used_names:
+    return used_names
+
+
+def _has_derived_fp4_collision(base_name: str, used_names: Collection[str]) -> bool:
+    return any(f"{base_name}{suffix}" in used_names for suffix in _DERIVED_FP4_SUFFIXES)
+
+
+def _make_unique_tensor_name(
+    graph: onnx.GraphProto,
+    base_name: str,
+    *,
+    reserve_fp4_derived: bool = False,
+    used_names: set[str] | None = None,
+) -> str:
+    """Mint a tensor/initializer name that does not collide with any existing name in ``graph``."""
+    if used_names is None:
+        used_names = _collect_used_graph_names(graph)
+
+    def _is_available(candidate: str) -> bool:
+        if candidate in used_names:
+            return False
+        return not (reserve_fp4_derived and _has_derived_fp4_collision(candidate, used_names))
+
+    if _is_available(base_name):
         return base_name
     suffix = 1
-    while f"{base_name}_{suffix}" in used_names:
+    while not _is_available(f"{base_name}_{suffix}"):
         suffix += 1
     return f"{base_name}_{suffix}"
 
@@ -684,7 +724,11 @@ def _materialize_weight_initializer(
                         node_inputs.append(env[inp_name])
                     elif inp_name in static_initializers:
                         init_proto = static_initializers[inp_name]
-                        if _tensor_proto_nbytes(init_proto) > max_tensor_bytes:
+                        proto_bytes = _tensor_proto_nbytes(init_proto)
+                        if (
+                            proto_bytes > max_tensor_bytes
+                            or retained_bytes + proto_bytes > max_total_bytes
+                        ):
                             return False
                         val = _tensor_proto_to_torch(init_proto)
                         val_bytes = val.numel() * val.element_size()
@@ -754,15 +798,20 @@ def _materialize_weight_initializer(
                 for subgraph in attr.graphs:
                     pinned_tensors.update(_collect_outer_scope_captures(subgraph))
 
+    used_names = _collect_used_graph_names(graph)
     target_producer = producer_map[target_name]
     assert isinstance(target_producer, onnx.NodeProto)
-    can_replace_producer = target_name not in pinned_tensors and all(
-        not out_name
-        or (
-            out_name not in pinned_tensors
-            and (out_name == target_name or use_counts[out_name] == 0)
+    can_replace_producer = (
+        target_name not in pinned_tensors
+        and not _has_derived_fp4_collision(target_name, used_names)
+        and all(
+            not out_name
+            or (
+                out_name not in pinned_tensors
+                and (out_name == target_name or use_counts[out_name] == 0)
+            )
+            for out_name in target_producer.output
         )
-        for out_name in target_producer.output
     )
 
     if can_replace_producer:
@@ -770,7 +819,12 @@ def _materialize_weight_initializer(
     else:
         if consumer_node is None:
             return False
-        init_name = _make_unique_tensor_name(graph, f"{target_name}_fp4_init")
+        init_name = _make_unique_tensor_name(
+            graph,
+            f"{target_name}_fp4_init",
+            reserve_fp4_derived=True,
+            used_names=used_names,
+        )
         consumer_node.input[consumer_input_index] = init_name
         use_counts[target_name] -= 1
         use_counts[init_name] += 1
@@ -827,13 +881,30 @@ def _materialize_weight_initializer(
     return True
 
 
+def _reject_overridable_fp4_weight_inputs(
+    graph: onnx.GraphProto, fp4_qdq_nodes: Sequence[onnx.NodeProto]
+) -> None:
+    graph_input_names = {inp.name for inp in graph.input if inp.name}
+    for node in fp4_qdq_nodes:
+        if node.input and node.input[0] in graph_input_names:
+            raise ValueError(
+                f"TRT_FP4QDQ weight '{node.input[0]}' is an overridable graph input and cannot be "
+                "statically packed."
+            )
+
+
 def _needs_fp4_weight_materialization(
-    fp4_qdq_nodes: Sequence[onnx.NodeProto], initializer_names: Collection[str]
+    graph: onnx.GraphProto,
+    fp4_qdq_nodes: Sequence[onnx.NodeProto],
+    initializer_names: Collection[str],
 ) -> bool:
     marker_inputs = [node.input[0] for node in fp4_qdq_nodes]
-    return any(name not in initializer_names for name in marker_inputs) or len(
+    if any(name not in initializer_names for name in marker_inputs) or len(
         set(marker_inputs)
-    ) < len(marker_inputs)
+    ) < len(marker_inputs):
+        return True
+    used_names = _collect_used_graph_names(graph)
+    return any(_has_derived_fp4_collision(name, used_names) for name in marker_inputs)
 
 
 def _materialize_fp4_weight_initializers(onnx_model: onnx.ModelProto) -> None:
@@ -842,25 +913,35 @@ def _materialize_fp4_weight_initializers(onnx_model: onnx.ModelProto) -> None:
     fp4_qdq_nodes = [node for node in graph.node if node.op_type == "TRT_FP4QDQ"]
     if not fp4_qdq_nodes:
         return
+    _reject_overridable_fp4_weight_inputs(graph, fp4_qdq_nodes)
     initializers = {init.name: init for init in graph.initializer}
-    if not _needs_fp4_weight_materialization(fp4_qdq_nodes, initializers):
+    if not _needs_fp4_weight_materialization(graph, fp4_qdq_nodes, initializers):
         return
     producers: dict[str, Any] = get_tensor_producer_nodes(graph, get_initializer_producers=True)
+    used_names = _collect_used_graph_names(graph)
     claimed_weights: set[str] = set()
     for node in fp4_qdq_nodes:
         weight_name = node.input[0]
         if weight_name not in initializers:
-            _materialize_weight_initializer(
+            if _materialize_weight_initializer(
                 graph,
                 weight_name,
                 initializers=initializers,
                 producers=producers,
                 consumer_node=node,
                 consumer_input_index=0,
+            ):
+                weight_name = node.input[0]
+                used_names = _collect_used_graph_names(graph)
+        if weight_name in initializers and (
+            weight_name in claimed_weights or _has_derived_fp4_collision(weight_name, used_names)
+        ):
+            dup_name = _make_unique_tensor_name(
+                graph,
+                f"{weight_name}_fp4_init",
+                reserve_fp4_derived=True,
+                used_names=used_names,
             )
-            weight_name = node.input[0]
-        if weight_name in initializers and weight_name in claimed_weights:
-            dup_name = _make_unique_tensor_name(graph, f"{weight_name}_fp4_init")
             dup_proto = onnx.TensorProto()
             dup_proto.CopyFrom(initializers[weight_name])
             dup_proto.name = dup_name
@@ -869,8 +950,10 @@ def _materialize_fp4_weight_initializers(onnx_model: onnx.ModelProto) -> None:
             producers[dup_name] = dup_proto
             node.input[0] = dup_name
             weight_name = dup_name
+            used_names.add(dup_name)
         if weight_name in initializers:
             claimed_weights.add(weight_name)
+            used_names.update(f"{weight_name}{suffix}" for suffix in _DERIVED_FP4_SUFFIXES)
 
 
 def _promote_large_constants_to_initializers(
@@ -1014,8 +1097,11 @@ def _replace_fp4qdq_with_2dq(
     """
 
     def _add_initializer(initializer):
-        if initializer.name not in initializer_indices:
-            graph.initializer.append(initializer)
+        assert initializer.name not in initializer_indices, (
+            f"{initializer.name} already in graph initializers."
+        )
+        initializer_indices[initializer.name] = len(graph.initializer)
+        graph.initializer.append(initializer)
 
     def _add_input_value_info(graph, tensor_proto):
         assert tensor_proto.name not in graph_inputs, (
@@ -1029,15 +1115,28 @@ def _replace_fp4qdq_with_2dq(
             tensor_proto.name, tensor_proto.data_type, tensor_proto.dims
         )
         graph.input.append(value_info)
+        graph_inputs.add(tensor_proto.name)
 
-    # Remove the original node from the graph
-    graph.node.remove(node)
     weight_name = node.input[0]
 
-    # Generate unique names for the initializers
+    # Generate unique names for the initializers and verify namespace before removing the marker.
     w_f4_name = weight_name + "_f4"
     sw_f8_per_block_name = weight_name + "_f8_scale"
     sw_f32_per_tensor_name = sw_f8_per_block_name + "_f32_scale"
+    sw_f32_name = weight_name + "_f32_scale"
+    for derived_init_name in (w_f4_name, sw_f8_per_block_name, sw_f32_per_tensor_name):
+        assert derived_init_name not in initializer_indices, (
+            f"{derived_init_name} already in graph initializers."
+        )
+        assert derived_init_name not in graph_inputs, (
+            f"{derived_init_name} already in graph inputs."
+        )
+        assert derived_init_name not in value_info_map, (
+            f"{derived_init_name} already in value info."
+        )
+
+    # Remove the original node from the graph
+    graph.node.remove(node)
 
     # Create TensorProto for initializers
     w_f4_proto = onnx.helper.make_tensor(
@@ -1070,7 +1169,6 @@ def _replace_fp4qdq_with_2dq(
     _add_initializer(sw_f8_per_block_proto)
 
     # Create DequantizeLinear_1 node: (sw_f8_per_block, sw_f32_per_tensor) -> sw_f32
-    sw_f32_name = weight_name + "_f32_scale"
     dequant1 = onnx.helper.make_node(
         "DequantizeLinear",
         inputs=[sw_f8_per_block_proto.name, sw_f32_per_tensor_proto.name],
@@ -1078,8 +1176,25 @@ def _replace_fp4qdq_with_2dq(
         name=weight_name + "_DequantizeLinear",
     )
 
-    # Create DequantizeLinear_2 node: (w_f4, sw_f32) -> w_32
-    w32_name = node.output[0]
+    # Create DequantizeLinear_2 node: (w_f4, sw_f32) -> w_32.
+    # If the marker output is a graph output declared with a non-FLOAT dtype (e.g. FP16/BF16),
+    # emit an internal FLOAT DQ output and cast it to the declared public graph output dtype.
+    public_out_name = node.output[0]
+    graph_output_elem_type = next(
+        (
+            out.type.tensor_type.elem_type
+            for out in graph.output
+            if out.name == public_out_name and out.type.HasField("tensor_type")
+        ),
+        0,
+    )
+    is_graph_output = any(out.name == public_out_name for out in graph.output)
+    needs_output_cast = graph_output_elem_type not in (0, onnx_dtype_map["Float"])
+    w32_name = (
+        _make_unique_tensor_name(graph, f"{public_out_name}_f32")
+        if needs_output_cast
+        else public_out_name
+    )
     dequant2 = onnx.helper.make_node(
         "DequantizeLinear",
         inputs=[w_f4_proto.name, sw_f32_name],
@@ -1090,17 +1205,16 @@ def _replace_fp4qdq_with_2dq(
     )
 
     # Add value_info for sw_f32
-    # Assuming sw_f16 has the same shape as sw_f8_per_block
     sw_f32_type_proto = onnx.helper.make_tensor_type_proto(
         elem_type=onnx_dtype_map["Float"], shape=sw_f8_per_block.shape
     )
     sw_f16_value_info = onnx.helper.make_value_info(name=sw_f32_name, type_proto=sw_f32_type_proto)
     graph.value_info.append(sw_f16_value_info)
+    value_info_map[sw_f32_name] = sw_f16_value_info
 
-    # Change the data type of w16 (output of 2nd DQ) to model weight precision type
     if w32_name in value_info_map:
         value_info_map[w32_name].type.tensor_type.elem_type = onnx_dtype_map["Float"]
-    else:
+    elif not is_graph_output or needs_output_cast:
         w32_type_proto = onnx.helper.make_tensor_type_proto(
             elem_type=onnx_dtype_map["Float"],
             shape=graph.initializer[initializer_indices[weight_name]].dims,
@@ -1109,8 +1223,20 @@ def _replace_fp4qdq_with_2dq(
         graph.value_info.append(w32_value_info)
         value_info_map[w32_name] = w32_value_info
 
+    new_nodes = [dequant1, dequant2]
+    if needs_output_cast:
+        new_nodes.append(
+            onnx.helper.make_node(
+                "Cast",
+                inputs=[w32_name],
+                outputs=[public_out_name],
+                name=f"{w32_name}_output_cast",
+                to=graph_output_elem_type,
+            )
+        )
+
     # Add the new nodes to the graph
-    graph.node.extend([dequant1, dequant2])
+    graph.node.extend(new_nodes)
 
 
 class NVFP4QuantExporter(ONNXQuantExporter):
@@ -1142,10 +1268,11 @@ class NVFP4QuantExporter(ONNXQuantExporter):
         fp4_qdq_nodes = [node for node in graph.node if node.op_type == "TRT_FP4QDQ"]
         logger.debug(f"Found {len(fp4_qdq_nodes)} FP4QDQ nodes to process")
 
+        _reject_overridable_fp4_weight_inputs(graph, fp4_qdq_nodes)
         initializer_indices = {
             initializer.name: idx for idx, initializer in enumerate(graph.initializer)
         }
-        if _needs_fp4_weight_materialization(fp4_qdq_nodes, initializer_indices):
+        if _needs_fp4_weight_materialization(graph, fp4_qdq_nodes, initializer_indices):
             _materialize_fp4_weight_initializers(onnx_model)
             initializer_indices = {
                 initializer.name: idx for idx, initializer in enumerate(graph.initializer)
@@ -1190,10 +1317,11 @@ class NVFP4QuantExporter(ONNXQuantExporter):
         logger.info("Compressing weights for NVFP4 quantization")
         graph = onnx_model.graph
         fp4_qdq_nodes = [node for node in graph.node if node.op_type == "TRT_FP4QDQ"]
+        _reject_overridable_fp4_weight_inputs(graph, fp4_qdq_nodes)
         initializer_indices = {
             initializer.name: idx for idx, initializer in enumerate(graph.initializer)
         }
-        if _needs_fp4_weight_materialization(fp4_qdq_nodes, initializer_indices):
+        if _needs_fp4_weight_materialization(graph, fp4_qdq_nodes, initializer_indices):
             _materialize_fp4_weight_initializers(onnx_model)
             initializer_indices = {
                 initializer.name: idx for idx, initializer in enumerate(graph.initializer)
@@ -1258,10 +1386,11 @@ class NVFP4QuantExporter(ONNXQuantExporter):
         graph = onnx_model.graph
         initializers_to_delete = []
         fp4_qdq_nodes = [node for node in graph.node if node.op_type == "TRT_FP4QDQ"]
+        _reject_overridable_fp4_weight_inputs(graph, fp4_qdq_nodes)
         initializer_indices = {
             initializer.name: idx for idx, initializer in enumerate(graph.initializer)
         }
-        if _needs_fp4_weight_materialization(fp4_qdq_nodes, initializer_indices):
+        if _needs_fp4_weight_materialization(graph, fp4_qdq_nodes, initializer_indices):
             _materialize_fp4_weight_initializers(onnx_model)
             initializer_indices = {
                 initializer.name: idx for idx, initializer in enumerate(graph.initializer)

@@ -2094,6 +2094,41 @@ def remove_node_training_mode(onnx_model: onnx.ModelProto, node_op_type: str) ->
     return onnx_model
 
 
+def _collect_subgraph_captured_tensors(graph: onnx.GraphProto) -> set[str]:
+    """Return tensor names from ``graph`` that are captured as free variables by nested subgraphs."""
+
+    def _captures_in_subgraph(subgraph: onnx.GraphProto) -> set[str]:
+        local_names = {val.name for val in subgraph.input if val.name} | {
+            init.name for init in subgraph.initializer if init.name
+        }
+        local_names.update(
+            sparse.values.name for sparse in subgraph.sparse_initializer if sparse.values.name
+        )
+        local_names.update(out for node in subgraph.node for out in node.output if out)
+        captured: set[str] = {
+            out.name for out in subgraph.output if out.name and out.name not in local_names
+        }
+        for sub_node in subgraph.node:
+            captured.update(inp for inp in sub_node.input if inp and inp not in local_names)
+            for attr in sub_node.attribute:
+                if attr.type == onnx.AttributeProto.GRAPH:
+                    captured.update(_captures_in_subgraph(attr.g) - local_names)
+                elif attr.type == onnx.AttributeProto.GRAPHS:
+                    for nested in attr.graphs:
+                        captured.update(_captures_in_subgraph(nested) - local_names)
+        return captured
+
+    outer_captures: set[str] = set()
+    for node in graph.node:
+        for attr in node.attribute:
+            if attr.type == onnx.AttributeProto.GRAPH:
+                outer_captures.update(_captures_in_subgraph(attr.g))
+            elif attr.type == onnx.AttributeProto.GRAPHS:
+                for subgraph in attr.graphs:
+                    outer_captures.update(_captures_in_subgraph(subgraph))
+    return outer_captures
+
+
 def change_casts_to_fp16(
     model: onnx.ModelProto,
     target_op_types: list[str],
@@ -2120,6 +2155,7 @@ def change_casts_to_fp16(
             if inp:
                 tensor_to_consumers.setdefault(inp, []).append(node)
 
+    subgraph_captures = _collect_subgraph_captured_tensors(model.graph)
     skip_set = set(skip_node_names)
     updated_cast_outputs: dict[str, int] = {}
 
@@ -2134,6 +2170,8 @@ def change_casts_to_fp16(
             continue
         source_type = type_map.get(node.input[0])
         if source_type != onnx.TensorProto.FLOAT16:
+            continue
+        if node.output[0] in subgraph_captures:
             continue
 
         # Only change when ALL consumers are non-skipped target ops
