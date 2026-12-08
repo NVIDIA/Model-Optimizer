@@ -28,7 +28,7 @@ supported combinations.
 ### The shipped recipes
 
 <details>
-<summary>All 37 <code>general/ptq/</code> recipes (click to expand)</summary>
+<summary>All 40 <code>general/ptq/</code> recipes (click to expand)</summary>
 
 | Recipe | Model body | KV cache | Calibration |
 |--------|-----------|----------|-------------|
@@ -69,6 +69,9 @@ supported combinations.
 | `iq2_s` | IQ2_S W2A16 (2.56 bpw), MLP + MoE weights only | none | GPTQ (layerwise), then imatrix for weights GPTQ left |
 | `iq2_s_experts_only` | IQ2_S W2A16 (2.56 bpw), MoE routed experts only | none | local Hessian |
 | `q8_0` | Q8_0 W8A16 (8.5 bpw), eligible linears | none | none (no calibration) |
+| `prq1_experts_only` | PRQ1 W1A16 (1.06 bpw), MoE routed experts only | none | none (no calibration) |
+| `prq2_experts_only` | PRQ2 W2A16 (2.06 bpw), MoE routed experts only | none | none (no calibration) |
+| `prq3_experts_only` | PRQ3 W3A16 (3.06 bpw), MoE routed experts only | none | none (no calibration) |
 
 </details>
 
@@ -173,6 +176,12 @@ activations and tensor-core math are what deliver the throughput.
   weights must have a final dimension divisible by 32. Unified HF and Megatron
   export write packed GGML blocks; Megatron requires tensor and pipeline parallel
   sizes of 1 and does not support fused-MoE experts.
+- **`prq1_experts_only` / `prq2_experts_only` / `prq3_experts_only`** — PRQ weight-only
+  quantization on the MoE routed experts only (`*.experts.*`, `*block_sparse_moe*`); shared
+  experts, dense layers and attention stay in BF16. Each vector of 16, 8 or 4 weights is a
+  12- or 16-bit seed whose LCG expansion is a vector of E2M1 values, with a signed E4M3 scale
+  per 128-weight block. The seed search needs no calibration data. Use
+  `--vllm_fakequant_export` to evaluate in vLLM; packed checkpoint export is not supported yet.
 
 ---
 
