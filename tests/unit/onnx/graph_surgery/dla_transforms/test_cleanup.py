@@ -86,6 +86,32 @@ def test_cleanup_preserves_public_names_and_shared_reshape_consumers(shared, pre
         np.testing.assert_array_equal(original, transformed)
 
 
+def test_cleanup_preserves_symbolic_input_shape_when_bypassing_identity():
+    model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("Identity", ["x"], ["alias"]),
+                helper.make_node("Relu", ["alias"], ["y"]),
+            ],
+            "symbolic_input_shape",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, ["N", 3])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 3])],
+            value_info=[helper.make_tensor_value_info("alias", TensorProto.FLOAT, [1, 3])],
+        ),
+        opset_imports=[helper.make_opsetid("", 19)],
+        ir_version=9,
+    )
+    working = ir.serde.deserialize_model(model)
+
+    assert cleanup(DlaGraph(working)) == 1
+
+    result = ir.serde.serialize_model(working)
+    onnx.checker.check_model(result, full_check=True)
+    assert result.graph.input[0] == model.graph.input[0]
+    assert [node.op_type for node in result.graph.node] == ["Relu"]
+    assert list(result.graph.node[0].input) == ["x"]
+
+
 @pytest.mark.parametrize(
     "kind",
     [
