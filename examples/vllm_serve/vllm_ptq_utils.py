@@ -329,8 +329,8 @@ def update_kv_cfg_for_mla(model: torch.nn.Module, kv_quant_cfg: list) -> list:
     kv_config = kv_entries[0].get("cfg", {})
     block_sizes = kv_config.get("block_sizes") if isinstance(kv_config, dict) else None
     if isinstance(block_sizes, dict) and "fp8_upcast" in block_sizes:
-        # fp8_upcast models the per-head K/V caches of vLLM and TRT-LLM; the MLA latent cache keeps
-        # plain NVFP4 (see configs/ptq/units/kv_nvfp4_mla).
+        # vLLM reads the per-head K/V cache as FP8 (fp8_upcast) but the MLA latent cache as BF16,
+        # which is plain NVFP4 (see configs/ptq/units/kv_nvfp4_mla).
         block_sizes = {k: v for k, v in block_sizes.items() if k != "fp8_upcast"}
         kv_config = {**kv_config, "block_sizes": block_sizes}
     names = ["*kv_c_bmm_quantizer"]
