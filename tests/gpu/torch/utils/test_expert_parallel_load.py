@@ -866,7 +866,7 @@ def _whole_kimi_k3(ckpt_dir, config, device):
     )
     for module in whole.modules():  # the experts forward reads it at forward time
         if hasattr(getattr(module, "config", None), "_experts_implementation"):
-            module.config._experts_implementation = "eager"
+            module.config._experts_implementation = "grouped_mm"
     return whole.to(device).eval()
 
 
@@ -949,7 +949,7 @@ def _kimi_k3_expert_parallel_job(rank, size, ckpt_dir):
                     continue
                 # An amax is a max, and both models take it over the same bf16 activations: all that
                 # precedes the experts is dense and replicated here. Allow one bf16 step (2**-7 of
-                # the value) for the experts' down_proj input, which their grouped and eager GEMMs
+                # the value) for the experts' down_proj input, which the two models' grouped GEMMs
                 # may round apart.
                 if not torch.allclose(amax, expected_amax, rtol=2**-7, atol=0):
                     problems.append(

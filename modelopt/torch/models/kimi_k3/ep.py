@@ -1,21 +1,3 @@
-# Adapted from https://github.com/huggingface/transformers/blob/a906d3c4b65095f2308b6a6a193e934d03b8eb5d/src/transformers/models/minimax_m3_vl/modeling_minimax_m3_vl.py
-# (``MiniMaxM3VLExperts``: the fused expert parameters and the eager ``forward`` loop of ``KimiK3Experts``),
-# modified for Kimi-K3's ``situ`` gate and latent expert width, and to sum a token's results in the routing
-# weights' dtype.
-# Copyright 2026 the MiniMax AI Team and HuggingFace Team. All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
@@ -155,7 +137,7 @@ def _build_fused_experts_class(kmod):
             self.down_proj = nn.Parameter(
                 torch.empty(self.num_experts, self.hidden_dim, self.intermediate_dim)
             )
-            # explicit attrs the torch_a2a experts forward reads (also set by use_experts_implementation).
+            # explicit attrs the experts forwards read (also set by use_experts_implementation).
             self.has_gate = True
             self.has_bias = False
             self.is_transposed = False
@@ -173,40 +155,9 @@ def _build_fused_experts_class(kmod):
             gate, up = gate_up.chunk(2, dim=-1)
             return nn.functional.silu(gate) * up
 
-        def forward(self, hidden_states, top_k_index, top_k_weights):
-            # Fallback (non-EP / eager) dense per-expert loop; the EP-PTQ path replaces this with the
-            # torch_a2a experts forward via config._experts_implementation. Adapted from transformers'
-            # MiniMaxM3VLExperts.forward (see the header), with situ gating.
-            # A token's weighted results are summed in the routing weights' dtype and cast once, as the
-            # checkpoint's own moe_infer, transformers' grouped forwards and the torch_a2a combine sum
-            # them: in fp32 under Kimi-K3's fp32 gate. Summed into hidden_states' bf16, every result
-            # would be rounded on the way.
-            final = torch.zeros(
-                hidden_states.shape,
-                dtype=torch.promote_types(hidden_states.dtype, top_k_weights.dtype),
-                device=hidden_states.device,
-            )
-            with torch.no_grad():
-                # One class past the experts: the id a router gives a token routed to no local expert.
-                mask = nn.functional.one_hot(top_k_index, num_classes=self.num_experts + 1).permute(
-                    2, 1, 0
-                )
-                hit = torch.greater(mask.sum(dim=(-1, -2)), 0).nonzero()
-            for expert_idx in hit:
-                expert_idx = expert_idx[0]
-                if expert_idx == self.num_experts:
-                    continue
-                top_k_pos, token_idx = torch.where(mask[expert_idx])
-                cur = self._apply_gate(
-                    nn.functional.linear(hidden_states[token_idx], self.gate_up_proj[expert_idx])
-                )
-                cur = nn.functional.linear(cur, self.down_proj[expert_idx])
-                cur = cur * top_k_weights[token_idx, top_k_pos, None]
-                final.index_add_(0, token_idx, cur.to(final.dtype))
-            return final.to(hidden_states.dtype)
-
-    # is_transposed=False: [E, out, in] (like deepseek/qwen). has_gate=True: gate_up is FUSED (2*I) and
-    # split by _apply_gate. has_bias=False: bias-free experts.
+    # No forward of its own: transformers' grouped_mm / batched_mm or torch_a2a run it, and an "eager"
+    # experts implementation raises (nn.Module has no forward). is_transposed=False: [E, out, in];
+    # has_gate=True: gate_up is fused (2*I) and split by _apply_gate; has_bias=False.
     use_experts_implementation(KimiK3Experts, is_transposed=False, has_bias=False, has_gate=True)
     return KimiK3Experts
 
