@@ -164,7 +164,11 @@ def test_a_bridge_that_post_processes_exported_weights_falls_back_to_modelopt():
 
     bridge = _Bridge()
     bridge._model_bridge = _PostProcessing()
-    with patch.object(export, "unexportable_weight", return_value=None):
+    with (
+        patch.object(export, "unexportable_weight", return_value=None),
+        # The fallback exporter goes away in 0.51.0: users are told why it was picked.
+        pytest.warns(FutureWarning, match=r"_PostProcessing.*removal in ModelOpt 0\.51\.0"),
+    ):
         assert not export.use_bridge_export(bridge, [torch.nn.Linear(4, 4)], _args())
 
 
