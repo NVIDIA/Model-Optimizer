@@ -42,8 +42,9 @@ def restore_sharded(
 
     Collective: call it on every rank with the same checkpoint. An unconverted model is converted
     (``model_chunks[0]`` is replaced in place) and loads its modules' extra state; a converted one
-    only reads how the checkpoint laid out that state. Raises on every rank, or on none. After the
-    weight load, call :func:`forget_checkpoint_layout`.
+    only reads how the checkpoint laid out that state. Raises on every rank, or on none; after it
+    raises, build the model again before retrying. After the weight load, call
+    :func:`forget_checkpoint_layout`.
 
     Args:
         model_chunks: the model, as exactly one chunk (virtual pipeline parallel isn't supported).
