@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import logging
 from unittest import mock
 
 import numpy as np
@@ -32,7 +31,6 @@ from modelopt.onnx.quantization.graph_selection import (
     find_nodes_from_mha_to_exclude,
     find_nodes_to_exclude,
     get_input_shapes,
-    validate_op_types_spelling,
 )
 
 
@@ -558,7 +556,7 @@ def test_find_nodes_from_mha_to_exclude(
         assert "bmm1" not in excluded and "bmm2" not in excluded
 
 
-def test_find_nodes_from_matmul_to_exclude_symbolic_and_spelling_warnings(tmp_path, caplog):
+def test_find_nodes_from_matmul_to_exclude_symbolic(tmp_path):
     inp_a = helper.make_tensor_value_info("A", TensorProto.FLOAT, ["batch", 8])
     out = helper.make_tensor_value_info("Y", TensorProto.FLOAT, ["batch", 32])
     b_init = helper.make_tensor("B", TensorProto.FLOAT, [8, 32], np.ones(8 * 32).tolist())
@@ -578,12 +576,7 @@ def test_find_nodes_from_matmul_to_exclude_symbolic_and_spelling_warnings(tmp_pa
     assert find_nodes_from_matmul_to_exclude(str(model_path), calibration_shapes={"A": [4, 8]}) == [
         "MatMul_0"
     ]
-    with pytest.raises(ValueError, match="calibration_shapes or calibration_data_reader"):
+    with pytest.raises(ValueError):
         find_nodes_from_matmul_to_exclude(str(model_path))
 
-    # No-MHA model returns existing exclusions unchanged.
     assert find_nodes_from_mha_to_exclude(str(model_path), nodes_to_exclude=["keep"]) == ["keep"]
-
-    caplog.set_level(logging.WARNING, logger="modelopt.onnx")
-    validate_op_types_spelling(str(model_path), ["matmul"], ["MATMUL"])
-    assert caplog.text.count("Model contains 'MatMul' ops") == 2

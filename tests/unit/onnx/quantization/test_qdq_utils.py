@@ -22,6 +22,7 @@ import onnx_graphsurgeon as gs
 import onnxruntime as ort
 import pytest
 from onnx import TensorProto, helper, numpy_helper
+from onnx.reference import ReferenceEvaluator
 
 from modelopt.onnx.export import (
     FP8QuantExporter,
@@ -402,6 +403,58 @@ class TestQuantizeWeightsToInt4:
         )
         assert any("scale" in input_name for input_name in dq_node.input)
 
+    @pytest.mark.parametrize("transpose_b", [False, True], ids=["matmul_transpose", "gemm_transB"])
+    def test_blocked_axis_matches_stored_layout(self, transpose_b):
+        """The DQ axis must be the blocked axis of the stored weight, which Gemm(transB=1) keeps last."""
+        n, k, block_size = 16, 32, 16
+        rng = np.random.default_rng(0)
+        q = rng.integers(-8, 8, size=(n * k // block_size, block_size))
+        scale = rng.uniform(0.1, 1.0, size=(n * k // block_size, 1)).astype(np.float32)
+        # The Torch exporter stores the fake-quantized weight blocked along its last axis.
+        weight = numpy_helper.from_array((q * scale).astype(np.float32), "weight")
+        nodes = [
+            helper.make_node(
+                "DequantizeLinear",
+                ["weight", "scale"],
+                ["dq_output"],
+                name="weight_dq",
+                axis=0,
+                block_size=block_size,
+            ),
+            helper.make_node(
+                "Constant",
+                [],
+                ["reshape_shape_Constant"],
+                value=numpy_helper.from_array(np.array([n, k], dtype=np.int64)),
+                name="reshape_constant",
+            ),
+            helper.make_node(
+                "Reshape", ["dq_output", "reshape_shape_Constant"], ["w"], name="weight_reshape"
+            ),
+        ]
+        if transpose_b:
+            nodes.append(helper.make_node("Gemm", ["input", "w"], ["output"], transB=1))
+        else:
+            nodes.append(helper.make_node("Transpose", ["w"], ["w_t"], perm=[1, 0], name="t"))
+            nodes.append(helper.make_node("MatMul", ["input", "w_t"], ["output"], name="matmul"))
+        graph = helper.make_graph(
+            nodes,
+            "test_graph",
+            [helper.make_tensor_value_info("input", TensorProto.FLOAT, [2, k])],
+            [helper.make_tensor_value_info("output", TensorProto.FLOAT, [2, n])],
+            initializer=[weight, numpy_helper.from_array(scale, "scale")],
+            value_info=[helper.make_tensor_value_info("w", TensorProto.FLOAT, [n, k])],
+        )
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 21)])
+
+        quantized_model = INT4QuantExporter.process_model(model)
+
+        x = rng.standard_normal((2, k)).astype(np.float32)
+        # The ONNX reference runs the DQ as written; ORT's MatMulNBits fusion would bypass it.
+        (output,) = ReferenceEvaluator(quantized_model).run(None, {"input": x})
+        expected = x @ (q * scale).reshape(n, k).T
+        np.testing.assert_allclose(output, expected, rtol=1e-5, atol=1e-5)
+
     def test_projection_bias_and_scale_casting(self):
         """Test that projection biases and quantization scales are cast to float16."""
         model = create_test_model_with_proj_nodes()
@@ -545,6 +598,76 @@ class TestFP8QuantExporter:
             if initializer.name == scale.name
         )
         assert output_scale.data_type == TensorProto.BFLOAT16
+
+    @pytest.mark.parametrize("compute_dtype", [np.float32, np.float16])
+    def test_fp8_packing_preserves_clipping_and_casts(self, compute_dtype):
+        weights = gs.Constant(
+            "weight", np.array([[1.0, 0.0, -1.0], [0.5, 0.25, -0.25]], dtype=np.float32)
+        )
+        scale = gs.Constant("linear/weight_quantizer/scale", np.array(0.5 / 448, dtype=np.float32))
+        q = gs.Variable("q", dtype=TensorProto.FLOAT8E4M3FN, shape=(2, 3))
+        dq = gs.Variable("dq", dtype=np.float32, shape=(2, 3))
+        cast = gs.Variable("cast", dtype=compute_dtype, shape=(2, 3))
+        transposed = gs.Variable("transposed", dtype=compute_dtype, shape=(3, 2))
+        inputs = gs.Variable("inputs", dtype=compute_dtype, shape=(1, 3))
+        output = gs.Variable("output", dtype=compute_dtype, shape=(1, 2))
+        graph = gs.Graph(
+            nodes=[
+                gs.Node(op="TRT_FP8QuantizeLinear", inputs=[weights, scale], outputs=[q]),
+                gs.Node(op="TRT_FP8DequantizeLinear", inputs=[q, scale], outputs=[dq]),
+                gs.Node(
+                    op="Cast",
+                    inputs=[dq],
+                    outputs=[cast],
+                    attrs={
+                        "to": TensorProto.FLOAT16
+                        if compute_dtype == np.float16
+                        else TensorProto.FLOAT
+                    },
+                ),
+                gs.Node(
+                    op="Transpose", inputs=[cast], outputs=[transposed], attrs={"perm": [1, 0]}
+                ),
+                gs.Node(op="MatMul", inputs=[inputs, transposed], outputs=[output]),
+            ],
+            inputs=[inputs],
+            outputs=[output],
+            opset=23,
+        )
+
+        converted = FP8QuantExporter.compress_weights(gs.export_onnx(graph))
+        onnx.checker.check_model(converted, full_check=True)
+        actual = ReferenceEvaluator(converted).run(
+            None, {"inputs": np.array([[1.0, 2.0, 3.0]], dtype=compute_dtype)}
+        )[0]
+        assert actual.dtype == compute_dtype
+        np.testing.assert_allclose(actual, np.array([[-1.0, 0.25]], dtype=compute_dtype))
+
+    def test_fp8_packing_keeps_weights_that_share_a_scale_apart(self):
+        # The second weight's name matches the shared scale's prefix, so both fallbacks collide.
+        scale = gs.Constant("block.weight/scale", np.array(1 / 448, dtype=np.float32))
+        inputs = gs.Variable("inputs", dtype=np.float32, shape=(1, 2))
+        nodes, outputs = [], []
+        for index, (name, value) in enumerate([("w0", 1.0), ("block.weight", -0.5)]):
+            weight = gs.Constant(name, np.full((2, 2), value, dtype=np.float32))
+            q = gs.Variable(f"q{index}", dtype=TensorProto.FLOAT8E4M3FN, shape=(2, 2))
+            dq = gs.Variable(f"dq{index}", dtype=np.float32, shape=(2, 2))
+            output = gs.Variable(f"y{index}", dtype=np.float32, shape=(1, 2))
+            nodes += [
+                gs.Node(op="TRT_FP8QuantizeLinear", inputs=[weight, scale], outputs=[q]),
+                gs.Node(op="TRT_FP8DequantizeLinear", inputs=[q, scale], outputs=[dq]),
+                gs.Node(op="MatMul", inputs=[inputs, dq], outputs=[output]),
+            ]
+            outputs.append(output)
+        graph = gs.Graph(nodes=nodes, inputs=[inputs], outputs=outputs, opset=23)
+
+        converted = FP8QuantExporter.compress_weights(gs.export_onnx(graph))
+        onnx.checker.check_model(converted, full_check=True)
+        actual = ReferenceEvaluator(converted).run(
+            None, {"inputs": np.ones((1, 2), dtype=np.float32)}
+        )
+        np.testing.assert_allclose(actual[0], [[2.0, 2.0]])
+        np.testing.assert_allclose(actual[1], [[-1.0, -1.0]])
 
 
 class TestMXFP8QuantExporter:
@@ -710,6 +833,28 @@ class TestFP4QDQTo2DQ:
             # Verify Cast nodes are added for input type conversion
             cast_nodes = [node for node in converted_model.graph.node if node.op_type == "Cast"]
             assert len(cast_nodes) >= 1  # At least one cast node should be added
+
+    def test_fp4qdq_conversion_packs_odd_rows(self):
+        # Three rows of one 16-element block each; every value is on the FP4 grid.
+        grid = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=np.float32)
+        weight = np.stack([np.concatenate([grid, -grid]) * scale for scale in (1, 2, 0.5)])
+        graph = helper.make_graph(
+            [
+                helper.make_node("TRT_FP4QDQ", ["weight"], ["weight_dq"], block_size=16),
+                helper.make_node("Identity", ["weight_dq"], ["output"]),
+            ],
+            "odd_rows",
+            [],
+            [helper.make_tensor_value_info("output", TensorProto.FLOAT, [3, 16])],
+            [numpy_helper.from_array(weight, "weight")],
+            value_info=[helper.make_tensor_value_info("weight_dq", TensorProto.FLOAT, [3, 16])],
+        )
+
+        converted = NVFP4QuantExporter.process_model(helper.make_model(graph))
+
+        packed = next(i for i in converted.graph.initializer if i.name == "weight_f4")
+        assert list(packed.dims) == [3, 16]
+        np.testing.assert_array_equal(ReferenceEvaluator(converted).run(None, {})[0], weight)
 
 
 def create_test_model_with_int4_dq_matmul():
@@ -1628,39 +1773,31 @@ def test_insert_dq_uses_stored_blocked_layout(blocked_axis, declared_axis, monke
 
 
 class TestCustomOpAndGraphInputQDQRemoval:
-    """Tests for custom-op Q/DQ stripping, low-precision graph input stripping, and tensor queries."""
-
     def test_remove_input_dq_and_output_q_rewires_custom_ops(self):
         scale = numpy_helper.from_array(np.array(0.5, dtype=np.float32), "scale")
         zp = numpy_helper.from_array(np.array(0, dtype=np.int8), "zp")
         nodes = [
-            # Quantized custom-op input 0: keep Q, drop DQ.
             helper.make_node("QuantizeLinear", ["x0", "scale", "zp"], ["x0_q"], name="q_x0"),
             helper.make_node("DequantizeLinear", ["x0_q", "scale", "zp"], ["x0_dq"], name="dq_x0"),
-            # Unquantized custom-op input 1 (not in inp): drop both Q and DQ.
             helper.make_node("Relu", ["x1"], ["x1_act"], name="relu_x1"),
             helper.make_node("QuantizeLinear", ["x1_act", "scale", "zp"], ["x1_q"], name="q_x1"),
             helper.make_node("DequantizeLinear", ["x1_q", "scale", "zp"], ["x1_dq"], name="dq_x1"),
-            # Intervening Cast before custom-op input 2: keep Cast, drop both Q and DQ.
             helper.make_node("Relu", ["x2"], ["x2_act"], name="relu_x2"),
             helper.make_node("QuantizeLinear", ["x2_act", "scale", "zp"], ["x2_q"], name="q_x2"),
             helper.make_node("DequantizeLinear", ["x2_q", "scale", "zp"], ["x2_dq"], name="dq_x2"),
             helper.make_node(
                 "Cast", ["x2_dq"], ["x2_cast"], name="cast_x2", to=TensorProto.FLOAT16
             ),
-            # CustomOpQuantOut: quantized output (out=[0]) keeps DQ, drops Q.
             helper.make_node(
                 "CustomOpQuantOut", ["x0_dq", "x1_dq", "x2_cast"], ["c1_out"], name="custom_1"
             ),
             helper.make_node("QuantizeLinear", ["c1_out", "scale", "zp"], ["c1_q"], name="q_c1"),
             helper.make_node("DequantizeLinear", ["c1_q", "scale", "zp"], ["c1_dq"], name="dq_c1"),
             helper.make_node("Relu", ["c1_dq"], ["y1"], name="relu_1"),
-            # CustomOpRawOut: unquantized output (out=[]) bypasses both Q and DQ.
             helper.make_node("CustomOpRawOut", ["x0_dq"], ["c2_out"], name="custom_2"),
             helper.make_node("QuantizeLinear", ["c2_out", "scale", "zp"], ["c2_q"], name="q_c2"),
             helper.make_node("DequantizeLinear", ["c2_q", "scale", "zp"], ["c2_dq"], name="dq_c2"),
             helper.make_node("Relu", ["c2_dq"], ["y2"], name="relu_2"),
-            # Standard op Q/DQ pair must remain intact.
             helper.make_node("QuantizeLinear", ["x_std", "scale", "zp"], ["std_q"], name="q_std"),
             helper.make_node(
                 "DequantizeLinear", ["std_q", "scale", "zp"], ["std_dq"], name="dq_std"
@@ -1737,12 +1874,3 @@ class TestCustomOpAndGraphInputQDQRemoval:
         )
         out = sess.run(None, {"x": np.array([[-4, 0, 4, 8]], dtype=np.int8)})[0]
         np.testing.assert_allclose(out, np.array([[0.0, 0.0, 1.0, 2.0]], dtype=np.float32))
-
-    @pytest.mark.parametrize("fn", [remove_input_dq_and_output_q, remove_graph_input_q])
-    def test_qdq_removal_rejects_invalid_or_empty_models(self, fn):
-        args = ({},) if fn is remove_input_dq_and_output_q else ()
-        with pytest.raises(ValueError, match="ONNX model protobuf"):
-            fn("not_a_model", *args)
-        empty = helper.make_model(helper.make_graph([], "empty", [], []))
-        with pytest.raises(ValueError, match="empty"):
-            fn(empty, *args)

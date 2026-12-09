@@ -20,8 +20,9 @@ import copy
 import hashlib
 import os
 import re
+import warnings
 from contextlib import contextmanager
-from functools import partial
+from functools import partial, wraps
 from pathlib import Path
 from typing import Any
 
@@ -42,7 +43,31 @@ from modelopt.torch.utils.network import SUPPORTED_WRAPPERS
 
 SUPPORTED_WRAPPERS[Float16Module] = "module"
 
+_MLM_CHECKPOINTING = "megatron.core.post_training.modelopt.checkpointing"
 
+
+def _deprecated(replacement: str, until: str = ""):
+    """Warn on each call that the decorated function is deprecated in favour of ``replacement``."""
+
+    def decorate(fn):
+        @wraps(fn)
+        def deprecated_fn(*args, **kwargs):
+            # FutureWarning, not DeprecationWarning: the callers are libraries (Megatron-LM,
+            # Megatron-Bridge), where Python hides DeprecationWarning by default.
+            warnings.warn(
+                f"modelopt.torch.opt.plugins.mcore_dist_checkpointing.{fn.__name__} is deprecated "
+                f"and will be removed in a future release. Use {replacement} instead{until}.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            return fn(*args, **kwargs)
+
+        return deprecated_fn
+
+    return decorate
+
+
+@_deprecated(f"{_MLM_CHECKPOINTING}.remove_per_module_state")
 def remove_per_module_state(
     modelopt_state: dict[str, Any],
 ) -> None:
@@ -70,6 +95,7 @@ def remove_per_module_state(
             config["metadata"] = {}
 
 
+@_deprecated(f"{_MLM_CHECKPOINTING}.save_modelopt_state")
 def save_modelopt_state(model: list[torch.nn.Module], state_dict: dict[str, Any]) -> None:
     """Save modelopt_state as a part of the per rank state_dict.
 
@@ -89,6 +115,7 @@ def save_modelopt_state(model: list[torch.nn.Module], state_dict: dict[str, Any]
             state_dict[f"modelopt_state_{i}"] = mto.modelopt_state(model[i])
 
 
+@_deprecated("modelopt.torch.opt.restore_from_modelopt_state on each model chunk")
 def restore_modelopt_state(model: list[torch.nn.Module], state_dict: dict[str, Any]) -> None:
     """Restore modelopt_state from the per rank state_dict.
 
@@ -115,6 +142,7 @@ def restore_modelopt_state(model: list[torch.nn.Module], state_dict: dict[str, A
                 )
 
 
+@_deprecated(f"{_MLM_CHECKPOINTING}.save_sharded_modelopt_state")
 def save_sharded_modelopt_state(
     model: list[torch.nn.Module],
     checkpoint_name: str | Path,
@@ -137,7 +165,7 @@ def save_sharded_modelopt_state(
     if dist.is_master():
         os.makedirs(modelopt_checkpoint_name, exist_ok=True)
     modelopt_state = copy.deepcopy(mto.modelopt_state(model[0]))
-    remove_per_module_state(modelopt_state)
+    remove_per_module_state.__wrapped__(modelopt_state)
     dist_checkpointing.save(modelopt_state, modelopt_checkpoint_name, sharded_strategy)
 
 
@@ -225,6 +253,7 @@ def _load_extra_state_from_sharded_checkpoint(
                 if isinstance(apply_layout, Exception):
                     raise apply_layout
             read = {id(module): layout for _, module, layout in deferred}
+            checked = set()
             saved = _saved_quantizer_tensors(checkpoint_name)
             # The checks a converted model's layout read makes too (e.g. a recorded shape for each
             # tensor saved under a module, whose state could rebuild that buffer from another's).
@@ -237,7 +266,8 @@ def _load_extra_state_from_sharded_checkpoint(
                     )
                     if state is not None:
                         start = shard.key[: -len("_extra_state")]
-                        check(state, check_only=True, saved=saved.get(start, {}))
+                        read[id(module)] = check(state, check_only=True, saved=saved.get(start, {}))
+                        checked.add(id(module))
             _check_saved_tensors(model, shards, saved, layouts=read)
             # What each module rebuilt from its saved metadata (its buffers, and how each per-row
             # one is shaped and sharded) and the layout it read, for _agree_layouts; also a module
@@ -261,8 +291,11 @@ def _load_extra_state_from_sharded_checkpoint(
     finally:
         for module in modules:
             module._modelopt_sharded_extra_state_restore = False
-    for apply_layout, _, _ in deferred:
-        apply_layout()
+    for apply_layout, module, _ in deferred:
+        if id(module) in checked:
+            module.modelopt_apply_checkpoint_layout(read[id(module)])
+        else:
+            apply_layout()
 
 
 def _checkpoint_object(shard) -> str:
@@ -546,6 +579,11 @@ def _refuse_partly_restored(
         dist.all_reduce("How many model chunks to read into", lambda: len(models), combine=alike)
 
 
+@_deprecated(
+    f"{_MLM_CHECKPOINTING}.restore_sharded_modelopt_state",
+    until=" once your Megatron-LM version has ModelOpt's restore fixes (e.g. restoring at another "
+    "tensor-parallel size); until then, keep using this function for checkpoints that need them",
+)
 def restore_sharded_modelopt_state(
     model: list[torch.nn.Module],
     checkpoint_name: str | Path,
@@ -569,12 +607,7 @@ def restore_sharded_modelopt_state(
 
     modelopt_checkpoint_name = f"{checkpoint_name}/modelopt_state"
 
-    if _converted_alike(model[0]):
-        # Already restored (e.g. loaded before): its modules only read how this checkpoint laid out
-        # their state, which the keys their sharded_state_dict() requests follow. That state is in
-        # the checkpoint itself, so this also replaces an earlier layout for a weights-only one.
-        _read_checkpoint_layout([model[0]], checkpoint_name, prefix)
-        return
+    converted = _converted_alike(model[0])
 
     def alike(found: list[bool]) -> bool:
         if len(set(found)) > 1:
@@ -587,6 +620,8 @@ def restore_sharded_modelopt_state(
         lambda: os.path.exists(modelopt_checkpoint_name),
         combine=alike,
     ):
+        if converted:
+            _read_checkpoint_layout([model[0]], checkpoint_name, prefix)
         return
 
     # Loading the common modelopt_state (replicated on all ranks).
@@ -603,6 +638,22 @@ def restore_sharded_modelopt_state(
             )
         _validate_modelopt_state(common_modelopt_state)
         modelopt_load_version = common_modelopt_state["modelopt_version"]
+
+    if converted:
+        with dist.fail_together("ModelOpt router weighting placement"):
+            for mode, state in common_modelopt_state["modelopt_state_dict"]:
+                if mode in ("quantize", "auto_quantize"):
+                    # Quantization is optional for this checkpointing plugin.
+                    from modelopt.torch.quantization.utils.moe_router import (
+                        _validate_router_weighting,
+                    )
+
+                    _validate_router_weighting(
+                        model[0],
+                        state["metadata"].get("moe_router_weight_after_fc2", False),
+                    )
+        _read_checkpoint_layout([model[0]], checkpoint_name, prefix)
+        return
 
     print(f"nvidia-modelopt ckpt/inst version: {modelopt_load_version}/{modelopt.__version__}")
 

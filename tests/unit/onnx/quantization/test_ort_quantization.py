@@ -278,7 +278,6 @@ class _TwoBatchReader(CalibrationDataReader):
 def test_single_node_calibration_end_to_end(
     tmp_path, monkeypatch, calibrate_method, calib_extra, num_batches
 ):
-    """Real CPU per-node calibration exercises constant + input-dependent nodes cleanly."""
     # Avoid repeated full-process GC pauses inside per-node calibration loops on tiny test graphs.
     monkeypatch.setattr(ort_calibration_per_node.gc, "collect", lambda: 0)
     const_bias = numpy_helper.from_array(np.array([[0.5, -0.5, 0.25, -0.25]], dtype=np.float32))

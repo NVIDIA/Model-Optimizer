@@ -123,6 +123,9 @@ def test_language_model_preparation_fails_closed_on_competing_roots():
         (torch.bfloat16, None, torch.bfloat16, 0),
         (torch.bfloat16, torch.bfloat16, torch.bfloat16, 0),
         (torch.bfloat16, torch.float16, torch.float16, 1),
+        # As transformers' save_pretrained leaves it.
+        ("bfloat16", None, torch.bfloat16, 0),
+        ("bfloat16", torch.float16, torch.float16, 1),
     ],
 )
 def test_resolve_export_dtype(configured_dtype, dtype, expected_dtype, warning_count, recwarn):

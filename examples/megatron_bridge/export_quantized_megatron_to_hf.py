@@ -21,10 +21,10 @@ The process is as follows:
   3. Export the model to a HuggingFace (unified) checkpoint. Megatron-Bridge writes it at any
      TP / EP / PP when it provides ``AutoBridge.save_hf_pretrained_modelopt`` and can export every
      enabled quantizer (e.g. the KV-cache ones only since Megatron-Bridge #7057). Otherwise, and for
-     what it doesn't cover (GGML / IQ formats, --export_extra_modules), ModelOpt's Megatron
-     exporter writes it at tensor_model_parallel_size=1: use --pp_size and/or --ep_size to shard a
-     large model, except GGML / IQ formats (TP=1 and PP=1). A VLM's language-model-only (QAD)
-     checkpoint is loaded over the HF weights, so its export carries the HF vision tower.
+     what it doesn't cover (--export_extra_modules), ModelOpt's Megatron exporter writes it at
+     tensor_model_parallel_size=1: use --pp_size and/or --ep_size to shard a large model, except
+     GGML / IQ formats (TP=1 and PP=1). A VLM's language-model-only (QAD) checkpoint is loaded
+     over the HF weights, so its export carries the HF vision tower.
 
 Example usage to export an FP8 checkpoint produced by quantize.py:
 
@@ -83,7 +83,7 @@ from modelopt.torch.export.plugins.vllm_fakequant_megatron import (
 from modelopt.torch.export.quant_utils import uses_iq_quantization
 from modelopt.torch.export.quantized_weight_export import get_quantized_weight_export_spec
 from modelopt.torch.export.unified_export_megatron import has_hybrid_export_rules
-from modelopt.torch.utils import print_args, print_rank_0
+from modelopt.torch.utils import print_args, print_rank_0, warn_rank_0
 from modelopt.torch.utils.mlflow import Tool, masked_args
 from modelopt.torch.utils.plugins.mbridge import (
     get_language_model,
@@ -161,8 +161,9 @@ def get_args() -> argparse.Namespace:
         "--modelopt_megatron_exporter",
         action="store_true",
         help=(
-            "Export with ModelOpt's Megatron exporter (--tp_size 1 only) even where "
-            "Megatron-Bridge's quantized export applies, e.g. to compare the two."
+            "Deprecated, planned for removal in ModelOpt 0.51.0 with the exporter. Export with "
+            "ModelOpt's Megatron exporter (--tp_size 1 only) even where Megatron-Bridge's "
+            "quantized export applies, e.g. to compare the two."
         ),
     )
 
@@ -172,7 +173,7 @@ def get_args() -> argparse.Namespace:
         default=1,
         help=(
             "Tensor parallel size. Megatron-Bridge's exports support any; ModelOpt's Megatron "
-            "exporter (GGML / IQ formats, --export_extra_modules) needs 1."
+            "exporter (e.g. --export_extra_modules) needs 1."
         ),
     )
     parser.add_argument("--pp_size", type=int, default=1, help="Pipeline parallel size")
@@ -238,7 +239,7 @@ def unexportable_weight(model: list) -> str | None:
     """A quantized weight on this rank whose format Megatron-Bridge's writer can't pack, if any.
 
     Megatron-Bridge packs each weight with ModelOpt's functional export, which supports fewer
-    formats (e.g. not INT4 AWQ or INT8 weight-only) than ModelOpt's Megatron exporter; this runs
+    formats (e.g. not INT4 AWQ or INT8 W8A8) than ModelOpt's Megatron exporter; this runs
     its metadata-only check over every weight parameter, named as Megatron-Bridge names them (e.g.
     grouped experts' ``weight0``, ``weight1``, ...), before anything is written. Any error counts
     as unexportable, so no rank raises before the ranks agree.
@@ -283,10 +284,11 @@ def bridge_export_unsupported(
 
     Returns the reason (None if it can) and whether the checkpoint has GGML / IQ formats, which
     ModelOpt's Megatron exporter writes at TP=1 and PP=1 only. Megatron-Bridge's export needs
-    ``AutoBridge.save_hf_pretrained_modelopt`` and doesn't cover GGML / IQ formats, extra modules
-    (EAGLE), or models whose bridge it rejects (see :func:`bridge_rejected_by_quantized_export`),
-    and packs fewer weight formats (see :func:`unexportable_weight`). Older Megatron-Bridge
-    versions also reject some quantizers (e.g. KV-cache ones).
+    ``AutoBridge.save_hf_pretrained_modelopt`` and doesn't cover extra modules (EAGLE) or models
+    whose bridge it rejects (see :func:`bridge_rejected_by_quantized_export`), and packs fewer
+    weight formats (see :func:`unexportable_weight`), e.g. not a GGML / IQ weight whose TP shards
+    would split its blocks. Older Megatron-Bridge versions also reject some quantizers (e.g.
+    KV-cache ones).
     """
     try:
         from megatron.bridge.models.conversion.modelopt_utils import check_exportable_quantizers
@@ -325,17 +327,15 @@ def bridge_export_unsupported(
     # The same model bridge on every rank.
     if (rejected := bridge_rejected_by_quantized_export(bridge)) is not None:
         return f"Megatron-Bridge's quantized export rejects {rejected}", ggml
-    if ggml:
-        return "the checkpoint has GGML / IQ formats", True
     if unexportable:
         detail = f": {weight}" if weight is not None else " on another rank"
-        return f"Megatron-Bridge can't pack some quantized weights{detail}", False
+        return f"Megatron-Bridge can't pack some quantized weights{detail}", ggml
     try:
         # Collective: raises on every rank if any rank holds a quantizer it can't export.
         check_exportable_quantizers(model)
     except RuntimeError as e:
-        return f"Megatron-Bridge can't export some quantizers ({e})", False
-    return None, False
+        return f"Megatron-Bridge can't export some quantizers ({e})", ggml
+    return None, ggml
 
 
 def use_bridge_export(bridge, model: list, args: argparse.Namespace) -> bool:
@@ -378,7 +378,12 @@ def use_bridge_export(bridge, model: list, args: argparse.Namespace) -> bool:
             "Megatron exporter needs --tp_size 1: export with --tp_size 1 (and --pp_size / "
             "--ep_size to shard the model)."
         )
-    print_rank_0(f"Exporting with ModelOpt's Megatron exporter: {unsupported}.")
+    warn_rank_0(
+        f"Exporting with ModelOpt's Megatron exporter ({unsupported}). It is deprecated and "
+        "planned for removal in ModelOpt 0.51.0, with this script's fallback to it: this "
+        "checkpoint then needs a Megatron-Bridge export path, or an earlier ModelOpt.",
+        FutureWarning,
+    )
     return False
 
 
@@ -437,8 +442,7 @@ def export_unified_hf(unwrapped_model, args: argparse.Namespace, trust_remote_co
         f"Exporting to HuggingFace (unified) checkpoint at {args.export_unified_hf_path}..."
     )
     # TODO: Gemma3-VL is not in export_mcore_gpt_to_hf's per-arch mappings yet.
-    # This script falls back to this exporter only where Megatron-Bridge's can't export (or when
-    # --modelopt_megatron_exporter asks for it), so it doesn't pass the deprecation warning on.
+    # use_bridge_export warned already, with the reason this script falls back to it.
     with warnings.catch_warnings():
         warnings.filterwarnings(
             "ignore", "export_mcore_gpt_to_hf is deprecated", DeprecationWarning

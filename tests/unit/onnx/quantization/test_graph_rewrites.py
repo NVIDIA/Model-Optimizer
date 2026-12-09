@@ -122,7 +122,7 @@ def _make_fp8_mha_model(*, with_fp8_qdq: bool) -> onnx.ModelProto:
     out = helper.make_tensor_value_info("out", TensorProto.FLOAT16, [1, 2, 4, 4])
     inits = [
         numpy_helper.from_array(np.array(1.0, dtype=np.float16), name="scale"),
-        numpy_helper.from_array(np.array(0, dtype=np.uint8), name="zp"),
+        helper.make_tensor("zp", TensorProto.FLOAT8E4M3FN, [], [0]),
         numpy_helper.from_array(np.array(0.5, dtype=np.float16), name="mul_c"),
     ]
     if with_fp8_qdq:
@@ -179,26 +179,23 @@ def test_remove_redundant_cast_nodes_folds_and_preserves_required_casts():
 
     bias_f32 = numpy_helper.from_array(np.array([1.5, -2.5], dtype=np.float32), name="bias")
     nodes = [
-        # Pattern 1: identity cast (FLOAT16 -> FLOAT16) should be removed.
         helper.make_node(
             "Cast", ["x_f16"], ["id_cast_out"], name="id_cast", to=TensorProto.FLOAT16
         ),
-        # Pattern 2: initializer cast (FP32 init -> FP16) should be folded into initializer.
         helper.make_node("Cast", ["bias"], ["bias_f16"], name="init_cast", to=TensorProto.FLOAT16),
-        # Necessary dynamic cast (FP32 -> FP16) must be preserved.
         helper.make_node(
             "Cast", ["x_f32"], ["dyn_cast_out"], name="dyn_cast", to=TensorProto.FLOAT16
         ),
         helper.make_node("Add", ["id_cast_out", "bias_f16"], ["sum1"], name="add1"),
         helper.make_node("Add", ["sum1", "dyn_cast_out"], ["y_main"], name="add2"),
-        # Graph-output cast must be preserved even when input/output types match.
         helper.make_node(
             "Cast", ["x_f16"], ["y_graph_cast"], name="out_cast", to=TensorProto.FLOAT16
         ),
-        # Cast whose input type is absent from value_info/initializer must be preserved.
+        # Route through Identity so graph-output preservation does not mask the unknown-type check.
         helper.make_node(
-            "Cast", ["x_unknown"], ["y_unknown"], name="unknown_cast", to=TensorProto.FLOAT16
+            "Cast", ["x_unknown"], ["cast_out"], name="unknown_cast", to=TensorProto.FLOAT16
         ),
+        helper.make_node("Identity", ["cast_out"], ["y_unknown"], name="unknown_identity"),
     ]
     graph = helper.make_graph(
         nodes,

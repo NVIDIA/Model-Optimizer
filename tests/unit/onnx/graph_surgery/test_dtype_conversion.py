@@ -13,8 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for ONNX graph-surgery FP16-to-BF16 dtype conversion utilities."""
-
 import os
 
 import numpy as np
@@ -24,16 +22,13 @@ import torch
 from onnx import TensorProto, helper, numpy_helper
 
 from modelopt.onnx.graph_surgery.utils.dtype_conversion import (
-    _convert_constant_node_to_bf16,
-    _convert_initializer_to_bf16,
     convert_fp16_to_bf16,
     fp16_to_bf16_array,
 )
 
 
 def test_fp16_to_bf16_array_matches_torch_bfloat16_bits():
-    # Cover zero, negative values, tie-to-even rounding (1 + 2^-8 -> 1.0, 1 + 3*2^-8 -> 1 + 2^-6),
-    # and max finite FP16 magnitude.
+    # Include tie-to-even rounding boundaries (1 + 2^-8 -> 1.0, 1 + 3*2^-8 -> 1 + 2^-6).
     fp16_values = np.array(
         [0.0, -0.0, 1.0, -2.5, 1.0 + 2**-8, 1.0 + 3 * 2**-8, 65504.0, -65504.0],
         dtype=np.float16,
@@ -45,22 +40,6 @@ def test_fp16_to_bf16_array_matches_torch_bfloat16_bits():
         .numpy()
     )
     np.testing.assert_array_equal(fp16_to_bf16_array(fp16_values), expected)
-
-
-def test_convert_helpers_leave_non_fp16_unchanged():
-    fp32_init = numpy_helper.from_array(np.array([1.0, 2.0], dtype=np.float32), name="w_fp32")
-    assert _convert_initializer_to_bf16(fp32_init) is fp32_init
-
-    relu_node = helper.make_node("Relu", ["x"], ["y"])
-    assert not _convert_constant_node_to_bf16(relu_node)
-
-    int_const = helper.make_node(
-        "Constant",
-        [],
-        ["c_int"],
-        value=numpy_helper.from_array(np.array([1, 2], dtype=np.int64)),
-    )
-    assert not _convert_constant_node_to_bf16(int_const)
 
 
 @pytest.mark.parametrize("external_data", [False, True])

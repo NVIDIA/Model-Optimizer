@@ -317,7 +317,6 @@ def _make_int4_tensor(name: str, values: np.ndarray, data_type: int) -> onnx.Ten
 @pytest.mark.parametrize("data_type", [TensorProto.INT4, TensorProto.UINT4])
 @pytest.mark.parametrize("use_external_data", [False, True])
 def test_transpose_int4_blocked_dq_with_2d_scale_and_zp(tmp_path, data_type, use_external_data):
-    """INT4/UINT4 blocked DQ weights, 2D scales, and 2D zero points transpose with ORT parity."""
     rng = np.random.RandomState(7)
     # 64x64 INT4 weight = 2048 bytes (>1024 byte external-data threshold).
     in_features, out_features, block_size = 64, 64, 16
