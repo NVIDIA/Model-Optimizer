@@ -6235,6 +6235,33 @@ def test_get_model_checks_final_placement_before_loading(monkeypatch, tmp_path, 
             torch.testing.assert_close(model.state_dict()[name], value, rtol=0, atol=0)
 
 
+def _rank_local_placement_job(rank, size, ckpt, spill):
+    budget = 1 if spill and rank == 1 else 64 * 1024**2
+    placement = importlib.import_module(modeling_utils._get_device_map.__module__)
+
+    def local_memory(max_memory=None):
+        return dict(max_memory or {"cpu": budget})
+
+    with (
+        bounded_collectives(),
+        mock.patch.object(placement, "get_max_memory", local_memory),
+        mock.patch("accelerate.utils.get_max_memory", local_memory),
+    ):
+        if spill:
+            error_type = ValueError if rank == 1 else RuntimeError
+            with pytest.raises(error_type, match="offload_folder"):
+                model_load_utils.get_model(ckpt, device="cuda")
+        else:
+            model = model_load_utils.get_model(ckpt, device="cuda")
+            assert next(model.parameters()).device.type == "cpu"
+
+
+@pytest.mark.parametrize("spill", [False, True], ids=["both_fit", "one_rank_spills"])
+def test_get_model_coordinates_rank_local_placement(cpu_dist_workers, tmp_path, spill):
+    LlamaForCausalLM(LlamaConfig(**_TINY)).save_pretrained(tmp_path)
+    cpu_dist_workers.run(_rank_local_placement_job, ckpt=str(tmp_path), spill=spill)
+
+
 @pytest.mark.parametrize("failure_at", [1, 2])
 def test_get_model_preserves_preparation_error(monkeypatch, tmp_path, failure_at):
     config = LlamaConfig(architectures=["LlamaForCausalLM"], **_TINY)

@@ -1733,61 +1733,69 @@ def get_model(
             model_kwargs2.pop("max_memory", None)
             model = from_config(config_for_init, **model_kwargs2)
 
-        max_memory = get_max_memory()
+        # Ranks without a multi-rank plan infer placement independently, but load_pretrained
+        # can enter a collective. Agree on preflight failures before any rank starts loading.
+        placement_check = (
+            dist.fail_together("model placement")
+            if plan.world_size == 1
+            else contextlib.nullcontext()
+        )
+        with placement_check:
+            max_memory = get_max_memory()
 
-        if _disk_offload:
-            for _k in max_memory:
-                if isinstance(_k, int):
-                    if max_gpu_memory_gb is not None:
-                        max_memory[_k] = int(max_gpu_memory_gb * 1024**3)
-                    else:
-                        max_memory[_k] = int(max_memory[_k] * gpu_mem_percentage)
-            if max_cpu_memory_gb is not None:
-                max_memory["cpu"] = int(max_cpu_memory_gb * 1024**3)
-            model_kwargs["max_memory"] = max_memory
-            print_rank_0(
-                "Disk-offload mode enabled. "
-                f"Memory budgets: {_fmt_max_memory(max_memory)}\n"
-                f"Offload folder: {offload_folder}\n"
-                "Weights exceeding GPU+CPU budgets will be streamed from disk."
-            )
-        elif (
-            not pinned
-            and device_map not in (None, "cpu")
-            and _ckpt_quant_method(hf_config, ckpt_path) != "bitsandbytes"
-        ):
-            # Native bitsandbytes loading sizes converted weights; a dense meta map is not valid.
-            # A pinned copy goes onto its rank's GPU whole, by a map that ignores max_memory: sizing
-            # it over the node's GPUs would print a limit the load does not apply.
-            # Use the loader's reserve and no-split policy, then keep its decision: a second
-            # automatic placement can change as memory availability changes between the calls.
-            inferred_device_map = hf_modeling_utils._get_device_map(
-                model, device_map, model_kwargs.get("max_memory"), None
-            )
-            if "cpu" in inferred_device_map.values() and "max_memory" not in model_kwargs:
-                for _device in max_memory:
-                    if isinstance(_device, int):
-                        max_memory[_device] *= gpu_mem_percentage
-
-                print_rank_0(
-                    "Model does not fit to the GPU mem. "
-                    f"We apply the following memory limit for calibration: \n{max_memory}\n"
-                    "If you hit GPU OOM issue, please adjust `gpu_mem_percentage` or "
-                    "reduce the calibration `batch_size` manually."
-                )
+            if _disk_offload:
+                for _k in max_memory:
+                    if isinstance(_k, int):
+                        if max_gpu_memory_gb is not None:
+                            max_memory[_k] = int(max_gpu_memory_gb * 1024**3)
+                        else:
+                            max_memory[_k] = int(max_memory[_k] * gpu_mem_percentage)
+                if max_cpu_memory_gb is not None:
+                    max_memory["cpu"] = int(max_cpu_memory_gb * 1024**3)
                 model_kwargs["max_memory"] = max_memory
+                print_rank_0(
+                    "Disk-offload mode enabled. "
+                    f"Memory budgets: {_fmt_max_memory(max_memory)}\n"
+                    f"Offload folder: {offload_folder}\n"
+                    "Weights exceeding GPU+CPU budgets will be streamed from disk."
+                )
+            elif (
+                not pinned
+                and device_map not in (None, "cpu")
+                and _ckpt_quant_method(hf_config, ckpt_path) != "bitsandbytes"
+            ):
+                # Native bitsandbytes loading sizes converted weights; a dense meta map is not valid.
+                # A pinned copy goes onto its rank's GPU whole, by a map that ignores max_memory: sizing
+                # it over the node's GPUs would print a limit the load does not apply.
+                # Use the loader's reserve and no-split policy, then keep its decision: a second
+                # automatic placement can change as memory availability changes between the calls.
                 inferred_device_map = hf_modeling_utils._get_device_map(
-                    model, device_map, max_memory, None
+                    model, device_map, model_kwargs.get("max_memory"), None
                 )
+                if "cpu" in inferred_device_map.values() and "max_memory" not in model_kwargs:
+                    for _device in max_memory:
+                        if isinstance(_device, int):
+                            max_memory[_device] *= gpu_mem_percentage
 
-            if "disk" in inferred_device_map.values():
-                raise ValueError(
-                    "Automatic model placement requires disk offload, but offload_folder was "
-                    "not provided. Free device memory or configure offload_folder and explicit "
-                    "memory budgets before loading. "
-                    f"Available memory before placement: {_fmt_max_memory(max_memory)}."
-                )
-            device_map = inferred_device_map
+                    print_rank_0(
+                        "Model does not fit to the GPU mem. "
+                        f"We apply the following memory limit for calibration: \n{max_memory}\n"
+                        "If you hit GPU OOM issue, please adjust `gpu_mem_percentage` or "
+                        "reduce the calibration `batch_size` manually."
+                    )
+                    model_kwargs["max_memory"] = max_memory
+                    inferred_device_map = hf_modeling_utils._get_device_map(
+                        model, device_map, max_memory, None
+                    )
+
+                if "disk" in inferred_device_map.values():
+                    raise ValueError(
+                        "Automatic model placement requires disk offload, but offload_folder was "
+                        "not provided. Free device memory or configure offload_folder and explicit "
+                        "memory budgets before loading. "
+                        f"Available memory before placement: {_fmt_max_memory(max_memory)}."
+                    )
+                device_map = inferred_device_map
 
         model_kwargs2 = _apply_dtype_to_config(model_kwargs, config_dtype, ptq.dtype_kwarg)
         if _disk_offload:
