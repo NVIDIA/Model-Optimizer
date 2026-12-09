@@ -74,7 +74,7 @@ from modelopt.onnx.quantization.qdq_utils import (
     remove_graph_input_q,
     remove_input_dq_and_output_q,
 )
-from modelopt.onnx.trt_utils import interpret_trt_plugins_precision_flag, load_onnx_model
+from modelopt.onnx.trt_utils import _load_onnx_model, interpret_trt_plugins_precision_flag
 from modelopt.onnx.utils import (
     BASE_MIN_OPSET,
     QDQ_PRECISION_MIN_OPSET,
@@ -163,23 +163,27 @@ def _preprocess_onnx(
     simplify: bool = False,
     quantize_mode: str = "int8",
     opset: int | None = None,
+    allow_cpu_fallback: bool = False,
     *,
     autotune: bool = False,
     ir_repair_cleanup: ExitStack | None = None,
-) -> tuple[str, onnx.ModelProto, list[str], bool, bool, bool, dict, dict]:
+) -> tuple[str, onnx.ModelProto, list[str], bool, bool, bool, dict, dict, bool]:
     logger.info(f"Preprocessing the model {onnx_path}")
     intermediate_generated_files = []
     output_dir = os.path.dirname(output_path)
     model_name = os.path.splitext(os.path.basename(onnx_path))[0]
 
     # Load the model and weights
-    onnx_model, has_custom_op, custom_ops, onnx_path, use_external_data_format = load_onnx_model(
-        onnx_path,
-        trt_plugins,
-        override_shapes,
-        use_external_data_format,
-        intermediate_generated_files,
-        _ir_repair_cleanup=ir_repair_cleanup,
+    onnx_model, has_custom_op, custom_ops, onnx_path, use_external_data_format, trt_unavailable = (
+        _load_onnx_model(
+            onnx_path,
+            trt_plugins,
+            override_shapes,
+            use_external_data_format,
+            intermediate_generated_files,
+            allow_cpu_fallback=allow_cpu_fallback,
+            _ir_repair_cleanup=ir_repair_cleanup,
+        )
     )
     if autotune:
         _validate_autotune_source(onnx_model)
@@ -327,6 +331,7 @@ def _preprocess_onnx(
         use_external_data_format,
         custom_ops_to_cast.get("fp32", {}),
         custom_ops_to_quantize,
+        trt_unavailable,
     )
 
 
@@ -789,6 +794,12 @@ def quantize(
         enable_shared_constants_duplication = kwargs.get(
             "enable_shared_constants_duplication", True
         )
+        allow_cpu_fallback = (
+            any("cpu" in ep for ep in calibration_eps)
+            and trt_plugins is None
+            and not trt_plugins_precision
+            and not autotune
+        )
         (
             onnx_path,
             onnx_model,
@@ -798,6 +809,7 @@ def quantize(
             use_external_data_format,
             custom_ops_to_cast_fp32,
             custom_ops_to_quantize,
+            trt_unavailable,
         ) = _preprocess_onnx(
             onnx_path,
             use_external_data_format,
@@ -809,6 +821,7 @@ def quantize(
             simplify,
             quantize_mode,
             opset,
+            allow_cpu_fallback=allow_cpu_fallback,
             autotune=autotune,
             ir_repair_cleanup=None if keep_intermediate_files else ir_repair_cleanup,
         )
@@ -817,7 +830,15 @@ def quantize(
             _validate_autotune_source(onnx_model)
 
         original_calibration_eps = list(calibration_eps)
-        trt_plugins = update_trt_ep_support(calibration_eps, has_dds_op, has_custom_op, trt_plugins)  # type: ignore[arg-type]
+        if trt_unavailable:
+            calibration_eps = [ep for ep in calibration_eps if "cpu" in ep]
+        else:
+            trt_plugins = update_trt_ep_support(
+                calibration_eps,
+                has_dds_op,
+                has_custom_op,
+                trt_plugins,  # type: ignore[arg-type]
+            )
 
         if input_shapes_profile is not None:
             input_shapes_profile = _realign_input_shapes_profile(

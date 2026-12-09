@@ -26,6 +26,7 @@ import torch
 import torch.nn as nn
 
 import modelopt.torch.quantization as mtq
+import modelopt.torch.quantization.utils.layerwise_calib as layerwise_calib_utils
 from modelopt.torch.opt.config import ModeloptBaseConfig
 from modelopt.torch.quantization.model_calib import layerwise_calibrate
 from modelopt.torch.quantization.nn import TensorQuantizer
@@ -1439,6 +1440,24 @@ def test_layerwise_checkpoint_mismatch_save_every_raises(monkeypatch, tmp_path):
     fresh_model = _SimpleTransformerModel(n_layers=4, dim=16)
     with pytest.raises(ValueError, match="save_every mismatch"):
         mtq.quantize(fresh_model, cfg_mismatched, forward_loop=lambda m: [m(b) for b in calib_data])
+
+
+def test_layerwise_resume_validates_the_selected_manifest(tmp_path, monkeypatch):
+    manifest_path = tmp_path / "manifest.json"
+    manifest = {"last_completed_layer": 0, "num_layers": 2, "moe_router_weight_after_fc2": True}
+    manifest_path.write_text(json.dumps(manifest))
+    read_manifest = layerwise_calib_utils._read_manifest
+
+    def read_then_replace(checkpoint_dir):
+        snapshot = read_manifest(checkpoint_dir)
+        replacement = tmp_path / "replacement.json"
+        replacement.write_text(json.dumps({**manifest, "moe_router_weight_after_fc2": False}))
+        replacement.replace(manifest_path)
+        return snapshot
+
+    monkeypatch.setattr(layerwise_calib_utils, "_read_manifest", read_then_replace)
+    with pytest.raises(ValueError, match="moe_router_weight_after_fc2"):
+        layerwise_calib_utils._CheckpointState.from_folder(str(tmp_path), num_layers=2)
 
 
 def _layerwise(**kwargs):

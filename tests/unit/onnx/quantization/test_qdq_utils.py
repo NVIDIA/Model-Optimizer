@@ -401,6 +401,58 @@ class TestQuantizeWeightsToInt4:
         )
         assert any("scale" in input_name for input_name in dq_node.input)
 
+    @pytest.mark.parametrize("transpose_b", [False, True], ids=["matmul_transpose", "gemm_transB"])
+    def test_blocked_axis_matches_stored_layout(self, transpose_b):
+        """The DQ axis must be the blocked axis of the stored weight, which Gemm(transB=1) keeps last."""
+        n, k, block_size = 16, 32, 16
+        rng = np.random.default_rng(0)
+        q = rng.integers(-8, 8, size=(n * k // block_size, block_size))
+        scale = rng.uniform(0.1, 1.0, size=(n * k // block_size, 1)).astype(np.float32)
+        # The Torch exporter stores the fake-quantized weight blocked along its last axis.
+        weight = numpy_helper.from_array((q * scale).astype(np.float32), "weight")
+        nodes = [
+            helper.make_node(
+                "DequantizeLinear",
+                ["weight", "scale"],
+                ["dq_output"],
+                name="weight_dq",
+                axis=0,
+                block_size=block_size,
+            ),
+            helper.make_node(
+                "Constant",
+                [],
+                ["reshape_shape_Constant"],
+                value=numpy_helper.from_array(np.array([n, k], dtype=np.int64)),
+                name="reshape_constant",
+            ),
+            helper.make_node(
+                "Reshape", ["dq_output", "reshape_shape_Constant"], ["w"], name="weight_reshape"
+            ),
+        ]
+        if transpose_b:
+            nodes.append(helper.make_node("Gemm", ["input", "w"], ["output"], transB=1))
+        else:
+            nodes.append(helper.make_node("Transpose", ["w"], ["w_t"], perm=[1, 0], name="t"))
+            nodes.append(helper.make_node("MatMul", ["input", "w_t"], ["output"], name="matmul"))
+        graph = helper.make_graph(
+            nodes,
+            "test_graph",
+            [helper.make_tensor_value_info("input", TensorProto.FLOAT, [2, k])],
+            [helper.make_tensor_value_info("output", TensorProto.FLOAT, [2, n])],
+            initializer=[weight, numpy_helper.from_array(scale, "scale")],
+            value_info=[helper.make_tensor_value_info("w", TensorProto.FLOAT, [n, k])],
+        )
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 21)])
+
+        quantized_model = INT4QuantExporter.process_model(model)
+
+        x = rng.standard_normal((2, k)).astype(np.float32)
+        # The ONNX reference runs the DQ as written; ORT's MatMulNBits fusion would bypass it.
+        (output,) = ReferenceEvaluator(quantized_model).run(None, {"input": x})
+        expected = x @ (q * scale).reshape(n, k).T
+        np.testing.assert_allclose(output, expected, rtol=1e-5, atol=1e-5)
+
     def test_projection_bias_and_scale_casting(self):
         """Test that projection biases and quantization scales are cast to float16."""
         model = create_test_model_with_proj_nodes()

@@ -22,6 +22,7 @@ collect responses, and optionally save them to disk for downstream pipelines
 
 # ruff: noqa: D101, D102, D103, D107, PLR1722
 import argparse
+import json
 import os
 import re
 
@@ -46,7 +47,9 @@ class LLM:
         self.args = args
         self._pid = os.getpid()
         self.client = OpenAI(base_url=args.base_url)
-        self.generate(messages=[{"role": "user", "content": "Hello! /no_think"}], verbose=True)
+        # The suffix is Qwen3's soft switch; the template switch needs none.
+        warmup = "Hello!" + (" /no_think" if args.thinking_switch == "suffix" else "")
+        self.generate(messages=[{"role": "user", "content": warmup}], verbose=True)
 
     def _ensure_client(self):
         """Reinitialize the HTTP client if we've been forked into a new process.
@@ -62,12 +65,14 @@ class LLM:
     def generate(self, messages, verbose=False, **chat_template_kwargs):
         global early_termination
         self._ensure_client()
+        extra = {"extra_body": {"chat_template_kwargs": chat_template_kwargs}}
         try:
             completion = self.client.chat.completions.create(
                 model=self.args.model,
                 messages=messages,
                 temperature=self.args.temperature,
                 max_tokens=self.args.max_tokens,
+                **(extra if chat_template_kwargs else {}),
             )
             new_message = completion.choices[0].message.content
             if verbose:
@@ -108,6 +113,25 @@ parser.add_argument(
     "--max-tokens", type=int, default=None, help="maximum tokens to generate per response."
 )
 parser.add_argument(
+    "--thinking",
+    choices=["mixed", "on", "off"],
+    default="mixed",
+    help="thinking of the generated responses. 'mixed' (default) turns it off on even-numbered "
+    "shards only; 'on' and 'off' apply to every shard. A row's own enable_thinking column "
+    "still turns it off for that row.",
+)
+parser.add_argument(
+    "--thinking-switch",
+    choices=["suffix", "template"],
+    default="suffix",
+    help="how thinking is turned off. 'suffix' (default) appends ' /no_think', Qwen3's soft "
+    "switch, to each user turn and keeps it in the saved prompt, so it is wrong for other "
+    "targets. 'template' passes chat_template_kwargs enable_thinking=false to the server and "
+    "saves it as the row's chat_template_kwargs. Only streaming training (hf_streaming_dataset.py) "
+    "renders with that field, so it sees the same prompt; online and offline training ignore it "
+    "and render the template's default.",
+)
+parser.add_argument(
     "--max-total-length",
     type=int,
     default=8192,
@@ -136,6 +160,11 @@ def synthesize(data):
 
     # Handle generation specific kwargs.
     enable_thinking = data.get("enable_thinking", True)
+    template_kwargs = (
+        {"enable_thinking": False}
+        if not enable_thinking and args.thinking_switch == "template"
+        else {}
+    )
 
     current_messages = []
     last_full_message = None  # tracks the most recent generated response (unstripped)
@@ -146,7 +175,7 @@ def synthesize(data):
         if role == "system":
             current_messages.append(msg)
         elif role == "user":
-            if not enable_thinking:
+            if not enable_thinking and args.thinking_switch == "suffix":
                 # Copy to avoid mutating the original dataset row.
                 msg = dict(msg)
                 msg["content"] = msg["content"] + " /no_think"
@@ -162,7 +191,7 @@ def synthesize(data):
                     current_messages.pop()
                     break
 
-            new_message = llm.generate(current_messages, verbose=False)
+            new_message = llm.generate(current_messages, verbose=False, **template_kwargs)
             if new_message is None:
                 break
 
@@ -200,7 +229,11 @@ def synthesize(data):
                 current_messages[i] = last_full_message
                 break
 
-    return {"messages": current_messages}
+    result = {"messages": current_messages}
+    if args.thinking_switch == "template":
+        # A JSON string, so rows with and without kwargs share one schema; "" means none.
+        result["chat_template_kwargs"] = json.dumps(template_kwargs) if template_kwargs else ""
+    return result
 
 
 # Support both HF Hub repo IDs and local file paths (.jsonl, .json, .parquet, etc.)
@@ -250,7 +283,7 @@ for shard_id in shard_ids:
     print(len(shard), file_path)
 
     num_proc = min(args.num_proc, len(shard))
-    if shard_id % 2 == 0:
+    if args.thinking == "off" or (args.thinking == "mixed" and shard_id % 2 == 0):
         shard = shard.map(disable_thinking_column, num_proc=num_proc)
     updated_shard = shard.map(synthesize, num_proc=num_proc)
     updated_shard.to_json(file_path)

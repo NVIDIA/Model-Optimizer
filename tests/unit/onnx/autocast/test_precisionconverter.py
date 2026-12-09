@@ -365,6 +365,36 @@ def test_convert_no_disabled_nodes(
 
 @pytest.mark.parametrize("keep_io_types", [True, False])
 @pytest.mark.parametrize("low_precision_type", ["fp16", "bf16"])
+def test_convert_preserves_overridable_initializer_input(
+    simple_model, keep_io_types, low_precision_type
+):
+    model, value_info_map, initializer_map, node_to_init_map = simple_model
+    model.graph.input.append(helper.make_tensor_value_info("gemm_init", TensorProto.FLOAT, [5, 3]))
+    converter = PrecisionConverter(
+        model,
+        value_info_map,
+        initializer_map,
+        node_to_init_map,
+        keep_io_types=keep_io_types,
+        low_precision_type=low_precision_type,
+    )
+    converted = converter.convert(
+        high_precision_nodes=[], low_precision_nodes=["gemm", "add", "relu"]
+    )
+    expected_io_type = (
+        TensorProto.FLOAT if keep_io_types else low_precision_onnx_type(low_precision_type)
+    )
+    assert converted.graph.input[1].name == "gemm_init"
+    assert converted.graph.input[1].type.tensor_type.elem_type == expected_io_type
+    assert (
+        next(t for t in converted.graph.initializer if t.name == "gemm_init").data_type
+        == expected_io_type
+    )
+    onnx.checker.check_model(converted)
+
+
+@pytest.mark.parametrize("keep_io_types", [True, False])
+@pytest.mark.parametrize("low_precision_type", ["fp16", "bf16"])
 @pytest.mark.parametrize("use_standalone_type_inference", [True, False])
 def test_get_tensors_to_cast(
     simple_model, keep_io_types, low_precision_type, use_standalone_type_inference
