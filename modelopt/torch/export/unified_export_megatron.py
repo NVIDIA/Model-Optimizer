@@ -42,7 +42,7 @@ from modelopt.torch.quantization.nn.modules.tensor_quantizer import (
 )
 from modelopt.torch.quantization.utils import representative_weight_quantizer, weight_attr_names
 from modelopt.torch.utils import import_plugin, warn_rank_0
-from modelopt.torch.utils.distributed import allgather, gather_state_dicts
+from modelopt.torch.utils.distributed import allgather, fail_together, gather_state_dicts
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
     copy_non_model_files,
     load_multimodal_components,
@@ -577,19 +577,23 @@ class GPTModelExporter:
         # Add multimodal components to state_dict. Since only support decoder model quantization,
         # no changes will be made to the multimodal components. We copy the multimodal components
         # from the pretrained model directly to the state_dict to avoid implementing the export logic.
-        if is_first_stage_main_rank and is_stage_layer_writer:
-            # layer_state_dicts is keyed by layer_number (1-indexed), so the first
-            # decoder layer on this (first) PP stage is the smallest key, not 0.
-            # Merge the multimodal components into that shard so they land in a file
-            # the index builder picks up (it scans shards 1..num_layers).
-            first_layer_key = next(iter(layer_state_dicts))
-            if self.vision_passthrough_prefixes is not None:
-                layer_state_dicts[first_layer_key].update(
-                    load_multimodal_components(
-                        pretrained_model_name_or_path,
-                        prefixes=self.vision_passthrough_prefixes,
+        # Only one rank reads them, and it can refuse (e.g. a shard outside the checkpoint), so every
+        # rank enters fail_together: a lone raise would strand the others in the next barrier. The
+        # prefixes come from the HF config, so every rank takes the same branch.
+        if self.vision_passthrough_prefixes is not None:
+            with fail_together("Loading the multimodal components"):
+                if is_first_stage_main_rank and is_stage_layer_writer:
+                    # layer_state_dicts is keyed by layer_number (1-indexed), so the first
+                    # decoder layer on this (first) PP stage is the smallest key, not 0.
+                    # Merge the multimodal components into that shard so they land in a file
+                    # the index builder picks up (it scans shards 1..num_layers).
+                    first_layer_key = next(iter(layer_state_dicts))
+                    layer_state_dicts[first_layer_key].update(
+                        load_multimodal_components(
+                            pretrained_model_name_or_path,
+                            prefixes=self.vision_passthrough_prefixes,
+                        )
                     )
-                )
 
         # Bracket the writer's config.json read-modify-write with barriers so peers
         # never observe a truncated file (also ensures export_dir exists).

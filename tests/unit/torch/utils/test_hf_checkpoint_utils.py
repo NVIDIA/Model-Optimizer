@@ -112,18 +112,23 @@ def test_copy_non_safetensor_files_from_ckpt_continues_after_copy_failure(tmp_pa
 
 @pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX symlink support")
 def test_copy_non_safetensor_files_from_ckpt_follows_links_only_within_the_checkpoint(tmp_path):
-    src_dir = tmp_path / "src"
+    src_dir, dst = tmp_path / "src", tmp_path / "dst"
     src_dir.mkdir()
+    (dst / "LICENSE").mkdir(parents=True)  # a directory where a sidecar would go
     (tmp_path / "secret.txt").write_text("host file")
     (src_dir / "README.md").write_text("readme")
     (src_dir / "LICENSE").symlink_to(src_dir / "README.md")
     (src_dir / "notes.txt").symlink_to(tmp_path / "secret.txt")
+    (src_dir / "loop.txt").symlink_to(src_dir / "loop.txt")
 
-    with pytest.deprecated_call(), pytest.warns(UserWarning, match="notes.txt"):
-        copied = copy_non_safetensor_files_from_ckpt(src_dir, tmp_path / "dst")
+    with pytest.deprecated_call(), pytest.warns(UserWarning) as record:
+        copied = copy_non_safetensor_files_from_ckpt(src_dir, dst)
 
-    assert copied == ["LICENSE", "README.md"]
-    assert not (tmp_path / "dst" / "notes.txt").exists()
+    assert copied == ["README.md"]
+    assert not (dst / "notes.txt").exists()
+    assert not any((dst / "LICENSE").iterdir())
+    warned = " ".join(str(w.message) for w in record)
+    assert all(name in warned for name in ("LICENSE", "loop.txt", "notes.txt"))
 
 
 @pytest.mark.parametrize("escape", ["relative", "absolute"])

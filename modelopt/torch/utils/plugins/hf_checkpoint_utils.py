@@ -505,7 +505,11 @@ def _snapshot_blob_root(source_root: Path) -> Path | None:
     if source_root.parent.name != "snapshots":
         return None
     blob_root = source_root.parent.parent / "blobs"
-    return blob_root.resolve(strict=True) if blob_root.is_dir() else None
+    if not blob_root.is_dir():
+        return None
+    # A ``blobs`` that links out of its repository would make wherever it points a checkpoint root.
+    resolved = blob_root.resolve(strict=True)
+    return resolved if _is_relative_to(resolved, source_root.parent.parent) else None
 
 
 def _allowed_source_roots(src_dir: Path) -> list[Path]:
@@ -535,7 +539,7 @@ def resolve_checkpoint_file(
     src = src_dir / relative_path
     try:
         resolved_src = src.resolve(strict=True)
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:  # RuntimeError: a symlink loop on Python < 3.13
         raise ValueError(f"checkpoint source is not a readable regular file: {src}") from exc
     if not resolved_src.is_file():
         raise ValueError(f"checkpoint source must resolve to a regular file: {src}")
@@ -881,8 +885,12 @@ def copy_non_safetensor_files_from_ckpt(
         except ValueError as error:
             warnings.warn(f"Skipping checkpoint sidecar {entry}: {error}")
             continue
+        target = os.path.join(dst, entry)
+        if os.path.isdir(target):  # copy2 would write into it under the source's name
+            warnings.warn(f"Failed to copy checkpoint sidecar {entry}: {target} is a directory")
+            continue
         try:
-            shutil.copy2(str(source), os.path.join(dst, entry))
+            shutil.copy2(str(source), target)
         except OSError as error:
             warnings.warn(f"Failed to copy checkpoint sidecar {entry}: {error}")
             continue

@@ -560,6 +560,32 @@ def test_export_pp2_rejects_pre_quant_scale_on_one_stage(dist_workers_size_2, tm
     )
 
 
+def _test_export_pp2_refuses_vision_weights_outside_checkpoint(model_dir, tmp_path, rank, size):
+    model = _get_tiny_llama_gpt(model_dir, pipeline_model_parallel_size=size)
+    # Only the first stage reads the vision tower; the other stage must refuse too, not hang.
+    error = (ValueError, "outside the checkpoint") if rank == 0 else (RuntimeError, "multimodal")
+    with (
+        patch.dict(
+            uem.all_mcore_hf_vision_passthrough_mapping, {"LlamaForCausalLM": ("model.norm",)}
+        ),
+        bounded_collectives(seconds=60),
+        pytest.raises(error[0], match=error[1]),
+    ):
+        export_mcore_gpt_to_hf(
+            model, model_dir, dtype=torch.bfloat16, export_dir=str(tmp_path / "export")
+        )
+
+
+def test_export_pp2_refuses_vision_weights_outside_checkpoint(dist_workers_size_2, tmp_path):
+    model_dir = create_tiny_llama_dir(tmp_path, hidden_size=128, intermediate_size=256)
+    outside = tmp_path / "outside.safetensors"
+    (model_dir / "model.safetensors").rename(outside)
+    (model_dir / "model.safetensors").symlink_to(outside)
+    dist_workers_size_2.run(
+        partial(_test_export_pp2_refuses_vision_weights_outside_checkpoint, model_dir, tmp_path)
+    )
+
+
 _GGML_QFORMAT = GGML_FORMAT_NAMES[0]
 
 
