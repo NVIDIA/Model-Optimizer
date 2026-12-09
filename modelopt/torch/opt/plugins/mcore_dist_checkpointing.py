@@ -666,6 +666,14 @@ def restore_sharded_modelopt_state(
     #    Modes are restored in order. Modes with per-module state stored as
     #    extra_state are partially restored (stop at DynamicModule replacement)
     #
-    model[0] = mto.restore_from_modelopt_state(model[0], common_modelopt_state)
+    # A mode's check may refuse on one rank alone (e.g. MoE router weighting on one pipeline stage):
+    # every rank then raises, and a retry refuses the model this may have converted partway.
+    try:
+        with dist.fail_together("Restoring the modelopt_state's modes"):
+            model[0] = mto.restore_from_modelopt_state(model[0], common_modelopt_state)
+    except BaseException:
+        for module in model[0].modules():
+            module._modelopt_partly_restored = True
+        raise
 
     _load_extra_state_from_sharded_checkpoint(model[0], checkpoint_name, prefix, metadata=metadata)

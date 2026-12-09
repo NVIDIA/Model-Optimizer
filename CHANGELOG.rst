@@ -56,6 +56,7 @@ Changelog
 - Megatron-Bridge's quantized export (``AutoBridge.save_hf_pretrained_modelopt``, which ``examples/megatron_bridge/export_quantized_megatron_to_hf.py`` uses) now writes INT8 weight-only (``INT8_WEIGHT_ONLY_CFG``) checkpoints, with the same weights, scales and ``W8A16`` quantization config as the Hugging Face PTQ export.
 - Megatron MoE PTQ and AutoQuantize now calibrate unweighted expert FC2 activations by default where compatible; models using input-probability weighting or the TE operation fuser retain native placement. QAD restores the saved placement, including the original behavior of legacy checkpoints.
 - ``export_mcore_gpt_to_hf(..., export_mtp=False)`` now omits auxiliary MTP layers and clears their Hugging Face configuration metadata. The default continues to include MTP.
+- New ``modelopt.torch.opt.plugins.megatron_hooks``: a small, stable API (``restore_sharded``, ``forget_checkpoint_layout``, ``strip_per_module_state``) for Megatron-LM to restore and save ModelOpt state in its distributed checkpoints with ModelOpt's own logic, e.g. restoring quantizer state at another tensor-parallel size.
 
 *Misc*
 
