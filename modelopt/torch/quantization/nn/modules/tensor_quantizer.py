@@ -76,11 +76,17 @@ __all__ = [
 
 
 QuantBackendEntrypoint = Callable[[torch.Tensor, "TensorQuantizer"], torch.Tensor]
+QuantBackendExportConverter = Callable[[nn.Module], None]
 
 _QUANT_FUNCTIONAL_BACKENDS: dict[str, QuantBackendEntrypoint] = {}
+_QUANT_BACKEND_EXPORT_CONVERTERS: dict[str, QuantBackendExportConverter] = {}
 
 
-def register_quant_backend(name: str, entrypoint: QuantBackendEntrypoint) -> None:
+def register_quant_backend(
+    name: str,
+    entrypoint: QuantBackendEntrypoint,
+    export_converter: QuantBackendExportConverter | None = None,
+) -> None:
     """Register a custom quantization backend.
 
     Args:
@@ -90,14 +96,49 @@ def register_quant_backend(name: str, entrypoint: QuantBackendEntrypoint) -> Non
             See :class:`modelopt.torch.quantization.config.QuantizerAttributeConfig`
             for details on choosing from the registered backends via the ``backend`` and
             ``backend_extra_args`` fields.
+        export_converter: Optional. A callable that takes a module and, in place, converts every
+            enabled quantizer of this backend in it into a built-in one that the export writes
+            (such as a static NVFP4 weight quantizer holding the backend's scales) or disables it,
+            since the export does not know the backend's format. The Hugging Face checkpoint
+            exports of a transformers model call it as they prepare a model with an enabled
+            quantizer of this backend, before they build the quantization config and pack the
+            weights: ``export_hf_checkpoint``, ``examples/llm_qat/export.py`` and
+            ``export_speculative_decoding``, which exports the whole model before it keeps the draft
+            model's weights. They call it with the model. Under FSDP2 they first call it, on every
+            rank, with each module that holds such a quantizer and a weight that FSDP2 shards, its
+            weights gathered whole, and then with the model only if such a quantizer is left: the
+            converter must change a weight in place (as ``weight.copy_`` does), which is then
+            written back to the shards, and convert alike on every rank. On an expert-parallel
+            model, each rank with an enabled quantizer of this backend calls it with its own part
+            of the model: a fused-experts module holds only the rank's experts, and its per-expert
+            weight quantizers are indexed by local expert, as the module's ``get_expert_weight``
+            takes them, and the converter must convert or disable all the experts of a
+            fused-experts projection alike, since the export writes them as one tensor. Under
+            FSDP2 or expert parallelism the converter must start no collective, since the ranks
+            raise one rank's error together only after it returns. An offloaded or layerwise
+            export refuses such a model instead, before any
+            converter runs, and the export raises if an enabled quantizer of a backend with a
+            converter is left after the converters run. Like the rest of the export, the converter
+            changes the model in place, and it returns nothing, since the caller of the export
+            keeps the same model. The converted quantizers are then exported as any built-in ones:
+            for example, NVFP4 layers that take the same input, such as q/k/v or gate/up, get the
+            largest of their global scales so that serving can fuse them, and the block scales of
+            the others are requantized to it, so a converter that needs exact scales should give
+            those layers one global amax.
     """
     if not isinstance(name, str) or not name:
         raise ValueError("Backend name must be a non-empty string.")
     if not callable(entrypoint):
         raise TypeError("Entrypoint must be callable.")
+    if export_converter is not None and not callable(export_converter):
+        raise TypeError("Export converter must be callable.")
     if name in _QUANT_FUNCTIONAL_BACKENDS:
         warnings.warn(f"Overwriting existing backend: {name}")
     _QUANT_FUNCTIONAL_BACKENDS[name] = entrypoint
+    if export_converter is None:
+        _QUANT_BACKEND_EXPORT_CONVERTERS.pop(name, None)
+    else:
+        _QUANT_BACKEND_EXPORT_CONVERTERS[name] = export_converter
 
 
 def unregister_quant_backend(name: str) -> None:
@@ -109,6 +150,7 @@ def unregister_quant_backend(name: str) -> None:
     if not isinstance(name, str) or not name:
         raise ValueError("Backend name must be a non-empty string.")
     _QUANT_FUNCTIONAL_BACKENDS.pop(name, None)
+    _QUANT_BACKEND_EXPORT_CONVERTERS.pop(name, None)
 
 
 def is_registered_quant_backend(name: str) -> bool:
@@ -157,8 +199,6 @@ class TensorQuantizer(nn.Module):
         "_original_shape",
         "_block_reshape_size",
         "_padding",
-        # Not saved: ranks restore one shared state, so they agree on the layout without it.
-        "_consumed_block_sizes",
         # Extra flags added by huggingface
         "_is_hf_initialized",
         # Extra flags added by accelerate
@@ -176,6 +216,11 @@ class TensorQuantizer(nn.Module):
         "pre_bwd_fn",
         # quantizer cache for custom backends, like luts
         "_quantizer_cache",
+        # Repair execution state belongs to the active policy, not model checkpoints.
+        "_local_repair_state",
+        "_local_repair_active",
+        "_local_repair_open",
+        "_fake_quantize",
         # Runtime-only set of storage attributes tied to shared state. The tied
         # aliases are rebuilt from calibration config and tensor state during restore.
         "_shared_quant_tied_attrs",
@@ -439,6 +484,9 @@ class TensorQuantizer(nn.Module):
     def axis(self, value):
         self._axis = value
         self._calibrator._axis = value
+        # A new axis replaces the layout of the block sizes a forward turned into one, which
+        # _block_sizes_to_axis keeps aside after setting its axis.
+        self._consumed_block_sizes = None
 
     @property
     def block_sizes(self):
@@ -1114,7 +1162,8 @@ class TensorQuantizer(nn.Module):
             # remove block_sizes, keeping them for the tensor-parallel amax sync and for a later
             # configuration, so that both treat this quantizer as on a rank that never ran this
             # forward and still holds them: the axis can read per-tensor (block sizes spanning
-            # every dimension)
+            # every dimension). They are saved with the quantizer's state, so a restored
+            # quantizer keeps them too.
             self._block_sizes = None
             self._consumed_block_sizes = block_sizes
 
@@ -1401,6 +1450,8 @@ class TensorQuantizer(nn.Module):
         If `properties_only` is True, only the quantizer properties such as `num_bits`, `axis` etc are included.
         For restoring the quantizer fully including the parameters and buffers, use `properties_only=False`.
         """
+        if not properties_only and "_local_repair_open" in self.__dict__:
+            raise RuntimeError("Close the active IQ repair policy before saving quantizer state")
         modelopt_state = {}
         for k in self._get_properties_for_modelopt_state():
             modelopt_state[k] = getattr(self, k)

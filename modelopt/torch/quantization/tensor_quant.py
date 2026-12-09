@@ -42,6 +42,9 @@ mx_format_map = {
 
 DISABLE_TRITON_KERNEL = False
 
+# An amax at or below this overflows the FP8 scale 448 / amax, so FP8 quantization treats it as zero.
+_FP8_ZERO_AMAX_THRESHOLD = 448.0 / torch.finfo(torch.float32).max
+
 
 def _nvfp4_triton_kernel_enabled() -> bool:
     """Whether dynamic NVFP4 fake quant runs on the Triton kernel (compute >= 8.9, not disabled)."""
@@ -57,7 +60,7 @@ def _fp8_eager(x, amax=None):
     if amax is not None:
         amax = amax.to(torch.float32)
         # Like the CUDA extension, only an amax whose FP8 scale overflows is treated as zero.
-        zero_amax_mask = amax <= 448.0 / torch.finfo(torch.float32).max
+        zero_amax_mask = amax <= _FP8_ZERO_AMAX_THRESHOLD
         safe_amax = torch.where(zero_amax_mask, torch.ones_like(amax), amax)
         scale = 448.0 / safe_amax
         scale_inv = 1 / scale
@@ -390,21 +393,26 @@ class FakeTensorQuantFunction(Function):
             # The LegacyFakeTensorQuantFunction support cpu and amax with any shape that can be broadcasted to inputs.
             return _tensor_quant(inputs, amax, num_bits, unsigned, narrow_range)
 
-        if not inputs.is_cuda:
+        def quantize_op_func():
+            return quantize_op(
+                inputs,
+                amax,
+                num_bits=num_bits,
+                exponent_bits=0,
+                unsigned=unsigned,
+                narrow_range=narrow_range,
+                trt_high_precision_dtype=trt_high_precision_dtype,
+                block_size=block_size,
+                axis=axis,
+            )
+
+        if torch.compiler.is_exporting():
+            outputs = quantize_op_func()
+        elif not inputs.is_cuda:
             outputs = legacy_quant_func()
         else:
             try:
-                outputs = quantize_op(
-                    inputs,
-                    amax,
-                    num_bits=num_bits,
-                    exponent_bits=0,
-                    unsigned=unsigned,
-                    narrow_range=narrow_range,
-                    trt_high_precision_dtype=trt_high_precision_dtype,
-                    block_size=block_size,
-                    axis=axis,
-                )
+                outputs = quantize_op_func()
             except (AttributeError, ValueError):
                 # AttributeError: cuda_ext is not imported, possibly due to CPU only installation
                 # ValueError: cuda_ext is installed, but trying to perform multidimensional quantization (amax dim > 1)

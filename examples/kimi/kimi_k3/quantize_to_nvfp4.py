@@ -33,7 +33,7 @@ This script rewrites the 96-shard release in place-for-place fashion:
    equals the source MXFP4 nibble verbatim -- bit-exact for every block whose
    ``k_j`` lands in E4M3's window (``k_max - k_j <= 17``). Blocks outside the
    window fall back to a data-derived per-block amax. The numerics are shared
-   with the GPT-OSS cast (``examples/hf_ptq/cast_mxfp4_to_nvfp4.py``, PR #1372)
+   with the GPT-OSS cast (``modelopt.torch.quantization.utils.cast_mxfp4_to_nvfp4``, PR #1372)
    via ``modelopt.torch.quantization.utils.numeric_utils``.
 
    As in DeepSeek-V4, ``w1``/``w3`` feed one fused GEMM1 and therefore must
@@ -110,8 +110,8 @@ from modelopt.torch.export.convert_hf_config import convert_hf_quant_config_form
 from modelopt.torch.export.shard_cast_utils import (
     build_w13_amax_overrides,
     build_w13_kmax_overrides,
+    copy_aux_files,
     dequantize_mxfp4_to_bf16,
-    link_aux_files,
     mxfp4_kmax,
     prepare_output_dir,
     quantize_mxfp4_to_nvfp4,
@@ -1399,8 +1399,8 @@ def main():
         f"(MIXED_PRECISION: NVFP4 experts + {attention_algo} attention)"
     )
     _rewrite_config_json(src_config_path, args.output_ckpt, hf_quant_config)
-    _log(f"[aux] linking ancillary files from {args.source_ckpt}")
-    link_aux_files(
+    _log(f"[aux] copying ancillary files from {args.source_ckpt}")
+    copy_aux_files(
         args.source_ckpt,
         args.output_ckpt,
         skip_top_level=_SKIP_TOP_LEVEL,
