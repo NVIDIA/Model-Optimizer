@@ -58,8 +58,6 @@ from .unified_export_hf import *
 _LEGACY_MEGATRON_EXPORTS = {
     # Deprecated since 0.50.0; removal planned for 0.51.0.
     "export_mcore_gpt_to_hf": ".unified_export_megatron",
-    # Deprecated since 0.49.0; still available for compatibility.
-    "import_mcore_gpt_from_hf": ".unified_export_megatron",
     # No explicit deprecation notice; uses the older native writer.
     "export_mcore_gpt_to_hf_vllm_fq": ".plugins.vllm_fakequant_megatron",
 }
