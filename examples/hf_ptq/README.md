@@ -173,7 +173,7 @@ scripts/huggingface_example.sh --model $HF_PATH --quant <QFORMAT> --tp [1|2|4|8]
 
 > *If the Huggingface model calibration fails on a multi-GPU system due to mismatched tensor placement, please try setting CUDA_VISIBLE_DEVICES to a smaller number.*
 
-> *FP8 calibration over a large model with limited GPU memory is not recommended but possible with the [accelerate](https://huggingface.co/docs/accelerate/en/usage_guides/big_modeling) package. Please tune the device_map setting in [`example_utils.py`](./example_utils.py) if needed for model loading and the calibration process can be slow.*
+> *FP8 calibration over a large model with limited GPU memory is not recommended but possible with the [accelerate](https://huggingface.co/docs/accelerate/en/usage_guides/big_modeling) package. Please tune the device_map setting in [`get_model`](../../modelopt/torch/utils/plugins/model_load_utils.py) if needed for model loading and the calibration process can be slow.*
 
 > *Models with linear-attention layers (Qwen3-Next, Qwen3.5, Qwen3.8, GLM-5.x Flash, Kimi Linear, OLMo Hybrid) run those layers through Transformers' slow PyTorch reference kernels unless the [flash-linear-attention](https://github.com/fla-org/flash-linear-attention) kernels are installed: `pip install "fla-core>=0.5.2"` (earlier versions compute packed Gated DeltaNet sequences wrongly). Install it only where these models run on GPU, since Transformers then uses the kernels for CPU tensors too, and they fail there. On GLM-5.3-Flash over 4x GB300 they more than halved layerwise GPTQ calibration, mostly because the fused kernels need far less memory per sample, so a larger calibration batch fits.*
 
@@ -438,7 +438,8 @@ the head stays in its original dtype and does not count toward that target.
 When switching from the general recipe, start from the original weights and omit
 `--auto_quantize_checkpoint` or give it a fresh path: the two searches have different layer choices.
 
-For non-FSDP2 runs with `--batch_size 0`, automatic sizing probes the recipe's scoring workload.
+For single-process runs without `--use_fsdp2`, automatic sizing with `--batch_size 0` probes the
+recipe's scoring workload.
 Gradient recipes retain gradient activations; KL recipes instead retain reference logits and
 FP32 log-probabilities across candidate forwards and KL computation. Composed recipes probe both
 stages. KL batch sizes can therefore differ from the previous gradient-enabled probe, changing
@@ -638,6 +639,16 @@ Changing only `effective_bits` finalizes the same scores at another budget; the 
 cost model come from the checkpoint, so change those with a new one. From Python,
 `mtq.get_auto_quantize_config(search_state, constraints, algorithm=...)` returns the finalized config.
 
+A search that resumes on the model solves with its candidates' costs recomputed from the model
+(keeping the scores); the cost refresh itself does not write the checkpoint, though a search may still
+save it (to finish calibration or scoring, or after solving with `aumann_shapley` or the `kv_cache` cost
+model). A checkpoint saved before ModelOpt 0.50 may
+count non-gated fused experts at half size, and the finalize rerun, which re-solves it without the
+model, warns about it; to finalize with corrected costs, rerun the search with a new
+`--auto_quantize_checkpoint` (format shards included: rescore each shard, then merge). Counting the experts in full shifts the smallest `constraints.effective_bits` the search can meet
+(up or down, depending on how cheap the experts' cheapest format is); if a value that fit before is now
+refused as infeasible, raise it to a feasible value.
+
 Gradient and `kl_div` searches can also score their formats in parallel processes, at most one
 *format shard* per searched format. Give every shard the same explicit `--batch_size` and its own
 checkpoint, then merge them into a new checkpoint. The merge run solves and exports like the
@@ -661,18 +672,23 @@ a KV-cache search, in a single `hf_ptq.py` process: not under `torchrun` or with
 
 Below 4 bits (IQ2 and similar GGML formats), the default search does no better than uniform
 quantization. The
-[Qwen3.6-35B-A3B](../../modelopt_recipes/models/Qwen/Qwen3.6-35B-A3B/auto_quantize/README.md)
-recipe uses this setup:
+[Qwen3.6-35B-A3B](../../modelopt_recipes/models/Qwen/Qwen3.6-35B-A3B/auto_quantize/README.md) and
+[Nemotron 3.5 Bolt](../../modelopt_recipes/models/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16/auto_quantize/README.md)
+recipes use this setup:
 
 - **Score KL in a low-bit context:** `auto_quantize_method: kl_div` with
   `method_options: {context_quant_level: lowest}`. Default scoring prices each layer with every
   other layer in BF16. At 2 bits, that rates early layers ~30× more sensitive than late ones and
   starves the late layers. A context scores every candidate with the other searched layers at their
-  lowest-bit format, or at the `k`-th from the lowest with `context_quant_level: k`. At NVFP4/FP8
-  budgets, context scoring did not beat the default gradient scoring in our tests.
+  lowest-bit format, or at the `k`-th from the lowest with `context_quant_level: k`. The Bolt
+  recipe uses `1` (IQ2_XXS), since its lowest candidate is IQ1_M. At NVFP4/FP8 budgets, context
+  scoring did not beat the default gradient scoring in our tests.
 - **Finalize with sequential GPTQ:** calibrate the IQ candidates with local GPTQ + imatrix and set
   `finalize_algorithm` to sequential GPTQ + imatrix. That gives ~20% lower KL than imatrix alone.
-- **Search the MoE experts only**, and keep the other layers at fixed formats.
+- **Search the MoE experts, and keep the other layers fixed**, as single-candidate search spaces
+  with `allow_no_quant: false` (the Bolt recipe holds them at its release's formats). On Nemotron
+  3.5 Bolt, also searching the non-expert layers in the same context measured 6–17% worse. Their
+  single-layer scores vary more than the gaps between their formats.
 - **Score the formats in parallel** with format shards, as above.
 
 ## Real Quant
@@ -738,7 +754,7 @@ torchrun \
 
 See [Recipe-based Quantization](#recipe-based-quantization) for the recipe format and built-in recipe names. The exported checkpoint can be deployed using TensorRT-LLM/ vLLM/ SGLang. For more details refer to the [deployment section](#deployment) of this document.
 
-[AutoQuantize recipes](#autoquantize) use the same `torchrun` launch. With FSDP2, `--batch_size` is per rank and defaults to 1; recipe `score_size` is global. Use shared checkpoint directories and restore all `rank<N>.pth` files together, with the same world size, model, recipe, and data.
+[AutoQuantize recipes](#autoquantize) use the same `torchrun` launch. With FSDP2 or on more than one rank, `--batch_size` is per rank and defaults to 1; recipe `score_size` is global. Use shared checkpoint directories and restore all `rank<N>.pth` files together, with the same world size, model, recipe, and data.
 
 Vision-language checkpoints keep their conditional-generation architecture and vision tower on this path. They calibrate on text by default; `--calib_with_images` calibrates the full model on image-text samples split across ranks, and is required for a model whose forward needs images. The vision tower is quantized only if the recipe enables it. For Qwen3.5 (`qwen3_5`, `qwen3_5_moe`) mixed-format export, linear-attention QKV/Z and B/A projections retain their separate runtime-fusion groups. Weight AutoQuantize with FSDP2 remains experimental.
 
@@ -778,9 +794,41 @@ Two environment variables override the automatic distribution plan:
 
 On more than one rank, `max` and `mse` calibration have run on GPUs; `gptq`, `smoothquant`, `awq_clip` and `nvfp4_act_headroom` are supported but not yet run on GPUs; `awq_lite`, `awq_full`, `svdquant`, `local_hessian` and `imatrix`, and `max` or `mse` with `distributed_sync` off, are refused before quantizing; and an LSQ recipe runs with a warning, since nothing has checked its learnable scales across ranks yet.
 
+[AutoQuantize recipes](#autoquantize), KV-cache searches included, run expert-parallel too, and on a model replicated on every rank: each rank scores its own share of the calibration data, the scores are summed over the ranks, and every rank picks the same format per layer. A candidate that rewrites the weights (GPTQ or imatrix calibration) cannot search the routed experts an expert-parallel load shards over the ranks. Before loading the model, hf_ptq cannot tell which weights a candidate rewrites, so it refuses any such candidate there, also one confined to dense layers: run GPTQ with `MODELOPT_EP_DEGREE=1 MODELOPT_FSDP_SIZE=1` if the whole model fits on each GPU, as FSDP2 shards the weights into DTensors too, and imatrix, or a model that does not fit, in a single process. A weight search on several ranks also refuses the calibrations refused above, such as `awq_lite`, which keep their calibration on each rank, and an activation quantizer using a static bias; on an expert-parallel load, both searches refuse routed experts' inputs with a static bias, or with scales kept per token or in static blocks, whose shape routing changes. [Finalizing saved scores and format shards](#scoring-and-finalizing-autoquantize-in-separate-runs) need a single process, and a launch of several ranks refuses them before loading the model. With `--auto_quantize_checkpoint`, each rank saves and restores a file of its own, named with its rank: resume with the same world size, `MODELOPT_EP_DEGREE`, `MODELOPT_FSDP_SIZE` and transformers release. The KV-cache search's files hold the K/V scales and scores every rank shares, and each rank checks the quantizers before them against its own model, so `--kv_auto_quantize_checkpoint` needs the same world size, and the same `MODELOPT_EP_DEGREE` once a weight search or quantization before it has quantized the experts.
+
+A recipe that quantizes with a custom backend registered with an export converter (`register_quant_backend(..., export_converter=...)`) exports under expert parallelism and FSDP2 alike. The Hugging Face checkpoint export refuses it on a model that accelerate offloads to the CPU or disk (such as with `--offload_folder`), and hf_ptq refuses that before calibrating, apart from an AutoQuantize search. `--vllm_fakequant_export` and the TensorRT-LLM checkpoint export run no converter, so hf_ptq does not refuse them.
+
 A run that cannot shard the model the way the plan asks fails before loading, rather than loading the whole model on every rank. `--use_fsdp2` skips expert parallelism and uses the [FSDP2 path](#multi-node-post-training-quantization-with-fsdp2) instead. Expert parallelism refuses GPT-OSS and Llama-4: their experts are stored transposed, which the expert-parallel export cannot write yet. `--use_fsdp2` refuses their released checkpoints too (GPT-OSS's carry an MXFP4 `quantization_config`, and Llama-4's are multimodal), so quantize those in a single process (without `torchrun`), which spreads the model over the node's GPUs.
 
 ## Evaluate Accuracy
+
+### Conditional top-k KL in vLLM
+
+`kld_eval_vllm.py` measures how far a checkpoint that `hf_ptq.py` exported drifts from the checkpoint it was quantized from, with both run in vLLM 0.32 or later, and prints one number:
+
+```bash
+python kld_eval_vllm.py --base_ckpt_path <model> --quantized_ckpt_path <export>
+# ... Conditional top-k KL: <score> nats
+```
+
+The base checkpoint writes greedy continuations of the first `--kld_num_examples` (300) chat prompts from `--kld_dataset` ([nvidia/balanced-benchmark-prompts-short-1000](https://huggingface.co/datasets/nvidia/balanced-benchmark-prompts-short-1000)), up to `--kld_max_new_tokens` (1024) tokens each, stopping at the EOS tokens of its generation config. Both checkpoints then read each prompt and its continuation back without generating. At `--kld_score_tokens` (512) evenly spaced positions per continuation, the score is the conditional top-k KL(base ‖ quantized): both distributions are renormalized over the base checkpoint's `--kld_top_k` (2048) most likely tokens, and the KL is averaged within each prompt and then across prompts. A lower score means the quantized checkpoint stays closer to the base checkpoint. Because of the renormalization, probability the quantized checkpoint moves to tokens outside the top-k set does not raise the score. The score covers the kernels and KV cache vLLM serves the quantized checkpoint with.
+
+Each checkpoint runs in its own process, one after the other, on `--tensor_parallel_size` GPUs. `--kld_generation_batch_size` (64) caps how many sequences vLLM runs at once, and `--trust_remote_code` runs checkpoints that ship their own model code. The script prints the KV-cache quantization the quantized checkpoint declares and the KV-cache dtype and scale range vLLM uses, and warns when vLLM leaves that quantization out. It refuses a quantized checkpoint whose tokenizer reads the prompts differently from the base checkpoint's, and writes no file of its own, though Hugging Face may cache the dataset. It needs `datasets` but not ModelOpt.
+
+The default dataset is private to the NVIDIA organization on Hugging Face. Without access, pass `--kld_dataset` with any dataset whose `test` split has a chat `messages` column.
+
+### Conditional top-k KL before export
+
+`--kld_eval` computes the same score inside `hf_ptq.py`, on the calibrated model before export, with the same `--kld_*` options:
+
+```bash
+python hf_ptq.py --pyt_ckpt_path <model> --recipe general/ptq/nvfp4_default-kv_fp8_cast --kld_eval
+# ... Conditional top-k KL: <score> nats
+```
+
+Before calibration, the original model writes its greedy continuations in batches of `--kld_generation_batch_size` (64) and keeps its top-k log-probabilities in host memory, up to 2.5 GB at the defaults; after calibration, the quantized model is scored against them. The score measures the quantization as `hf_ptq.py` simulates it, not the kernels a serving engine runs. The evaluation writes no artifact of its own, though Hugging Face may cache the dataset, and the flag does not change the exported checkpoint. If scoring fails, the run exports without a score and then warns.
+
+The evaluation runs in a single process (the model may span several GPUs) on text-only, decoder-only models. It refuses `torchrun` launches, layerwise calibration (from `--recipe` or a `--qformat` preset such as `iq2_s`), `--low_memory_mode`, `--offload_folder`, sparsity and offline speculative decoding.
 
 ### TensorRT-LLM Validation
 
@@ -885,10 +933,13 @@ diffusion models — lives in the documentation so there is a single copy to kee
 
 **[Unified HF Checkpoint → Model Support Matrix](https://nvidia.github.io/Model-Optimizer/deployment/3_unified_hf.html#model-support-matrix)**
 
-Each entry there is drawn from [`tests/examples/hf_ptq/test_deploy.py`](../../tests/examples/hf_ptq/test_deploy.py),
-which loads the exported checkpoint in each framework and generates from short text prompts. That
-file is also the place to look for the exact checkpoint, tensor-parallel size, and minimum SM
-version behind each entry.
+Each entry there is drawn from the per-checkpoint configurations in
+[`tests/examples/hf_ptq/deploy_cases/`](../../tests/examples/hf_ptq/deploy_cases), which list the
+checkpoint, default tensor-parallel size, hardware requirements and backend settings.
+[`test_deploy.py`](../../tests/examples/hf_ptq/test_deploy.py) consumes those configurations to load
+the checkpoint in each framework and generate from short text prompts. See the
+[test configuration guide](../../tests/examples/README.md#hugging-face-checkpoint-deployment) for
+run overrides.
 
 > *Note: those cases are marked `release` and run out-of-band — no workflow currently passes
 > `--run-release` — and each is a load-and-generate smoke check on the text path. Read the legend in

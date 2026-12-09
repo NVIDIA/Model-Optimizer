@@ -177,7 +177,7 @@ Name README test modules `test_<example>_readme.py` so different examples can be
 collected together without module-name collisions.
 
 Run inside the example CI environment: `nvcr.io/nvidia/pytorch:26.09-py3`
-with the QAT requirements, or `nvcr.io/nvidia/nemo:26.10.00` for Megatron
+with the QAT requirements, or `nvcr.io/nvidia/nemo:26.10.01` for Megatron
 Bridge. Apply the NeMo setup actions in `.github/workflows/_example_tests_runner.yml`
 before installing dependencies, as the CI lane does.
 Keep the container's matching Torch/FlashAttention binaries when installing test

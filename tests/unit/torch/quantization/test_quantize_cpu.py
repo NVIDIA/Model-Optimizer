@@ -39,12 +39,14 @@ import modelopt.torch.quantization as mtq
 from modelopt.torch.quantization.calib import MaxCalibrator
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.conversion import set_quantizer_attributes_full
+from modelopt.torch.quantization.nn import QuantModuleRegistry
 from modelopt.torch.quantization.nn.modules.tensor_quantizer import (
     SequentialQuantizer,
     TensorQuantizer,
     register_quant_backend,
     unregister_quant_backend,
 )
+from modelopt.torch.quantization.plugins.custom import _ParallelLinear
 from modelopt.torch.quantization.utils import is_quantized
 from modelopt.torch.utils.distributed import ParallelState
 
@@ -1021,3 +1023,54 @@ def test_calibrate_gives_quantizer_containers_the_mode_of_their_module():
     assert model[1][0].quantizers.training
     mtq.calibrate(model, "max", lambda m: m(torch.randn(2, 8)))
     assert not any(module.training for module in model.modules())
+
+
+class _RMSNormLinear(torch.nn.Linear):
+    """A linear with a fused input RMSNorm, like TE's ``LayerNormLinear``: its GEMM reads the
+    normalized forward argument."""
+
+    def forward(self, x):
+        x = x / x.pow(2).mean(-1, keepdim=True).sqrt()
+        return torch.nn.functional.linear(x, self.weight, self.bias)
+
+
+class _QuantRMSNormLinear(_ParallelLinear):
+    _functionals_to_replace = [(torch.nn.functional, "linear")]
+    _fused_input_norm = True
+
+
+_W8 = {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8, "axis": 0}}
+_W4 = {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 4, "block_sizes": {-1: 16}}}
+_A8 = {"quantizer_name": "*input_quantizer", "cfg": {"num_bits": 8, "axis": None}}
+
+
+@pytest.mark.parametrize(
+    ("quant_cfg", "algorithm"),
+    [
+        ([_W8, _A8], {"method": "gptq", "block_size": 16}),
+        ([_W8], {"method": "local_hessian", "fp8_scale_sweep": False}),
+        ([_W4, _A8], "awq_lite"),
+        ([_W4, _A8], "awq_clip"),
+    ],
+)
+def test_fused_input_norm_linear_calibrates_on_its_gemm_input(quant_cfg, algorithm):
+    """Rescaling tokens before the norm leaves the GEMM input, and so the calibration, unchanged."""
+    torch.manual_seed(0)
+    base = _RMSNormLinear(32, 16)
+    batches = [torch.randn(8, 32) for _ in range(2)]
+    # Powers of two keep the normalized input bit-identical.
+    token_scales = 2.0 ** torch.randint(-4, 8, (8, 1))
+    config = {"quant_cfg": [{"quantizer_name": "*", "enable": False}, *quant_cfg]}
+    config["algorithm"] = algorithm
+    QuantModuleRegistry.register({_RMSNormLinear: "test_rmsnorm_linear"})(_QuantRMSNormLinear)
+    try:
+        states = []
+        for scales in (1.0, token_scales):
+            model = copy.deepcopy(base)
+            mtq.quantize(model, config, lambda m: [m(x * scales) for x in batches])
+            states.append(model.state_dict())
+    finally:
+        QuantModuleRegistry.unregister(_RMSNormLinear)
+    for name, value in states[0].items():
+        if torch.is_tensor(value):
+            assert torch.equal(value, states[1][name]), name

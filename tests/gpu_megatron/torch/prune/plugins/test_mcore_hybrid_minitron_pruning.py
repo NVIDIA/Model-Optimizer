@@ -16,6 +16,7 @@
 import contextlib
 import io
 import re
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -41,6 +42,7 @@ from modelopt.torch.nas.plugins.megatron_model_stats import (
 from modelopt.torch.prune.plugins.mcore_minitron import (
     ImportanceEstimatorRegistry,
     _convert_model_to_dynamic_space,
+    _slice_per_layer_pattern,
     get_mcore_minitron_config,
 )
 
@@ -232,6 +234,55 @@ def _test_mcore_hybrid_pruning(rank, size, ckpt_dir):
 
 def test_mcore_hybrid_pruning(dist_workers, tmp_path):
     dist_workers.run(_test_mcore_hybrid_pruning, tmp_path / "minitron_scores")
+
+
+def _test_mcore_grouped_hybrid_depth_pruning(rank, size):
+    # Megatron-Bridge's Qwen3.5: each HF layer is a (G|*, E) pair of pattern positions, so with
+    # layer_group_size=2 depth pruning drops whole pairs ranked by their summed scores. These scores
+    # would keep positions {1, 3, 4, 8} if ranked alone, and drop both GatedDeltaNet pairs as pairs.
+    pattern = "GE*EGE*E"
+    scores = {1: 0.7, 2: 0.01, 3: 0.5, 4: 0.6, 5: 0.15, 6: 0.05, 7: 0.4, 8: 0.45}
+    model = get_mcore_hybrid_model(
+        pipeline_model_parallel_size=size,
+        initialize_megatron=True,
+        num_layers=len(pattern),
+        hybrid_layer_pattern=pattern,
+        hidden_size=32,
+        num_attention_heads=4,
+        num_moe_experts=4,
+        moe_ffn_hidden_size=16,
+        moe_shared_expert_intermediate_size=None,
+        linear_num_key_heads=2,
+        linear_key_head_dim=16,
+        linear_num_value_heads=4,
+        linear_value_head_dim=16,
+        transformer_impl="transformer_engine",
+        bf16=False,
+    ).cuda()
+    layers = {layer.layer_number: layer for layer in model.decoder.layers}
+
+    with patch.object(
+        ImportanceEstimatorRegistry,
+        "get_local_activations_and_layer_scores",
+        return_value=({}, scores),
+    ):
+        prune_minitron(
+            model,
+            {"export_config": {"num_layers": 4}},
+            {"forward_loop": lambda m: None, "layer_group_size": 2},
+        )
+
+    assert list(model.decoder.layers) == [layers[n] for n in (3, 4, 7, 8) if n in layers]
+    assert _get_hybrid_layer_pattern(model) == "*E*E"
+
+
+def test_mcore_grouped_hybrid_depth_pruning(dist_workers):
+    dist_workers.run(_test_mcore_grouped_hybrid_depth_pruning)
+
+
+def test_slice_hybrid_pattern_keeps_pp_and_mtp_separators():
+    # Megatron-Bridge puts ``|`` PP boundaries in Qwen3.5 patterns; they are not layers
+    assert _slice_per_layer_pattern("GEGE|*EGE/*E", {5, 6}) == "GEGE|GE/*E"
 
 
 # Shared parameters for the "ME*-" hybrid NAS tests

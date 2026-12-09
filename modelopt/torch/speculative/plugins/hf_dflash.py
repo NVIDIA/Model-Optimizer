@@ -77,6 +77,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import torch
+import torch.distributed as dist
 from transformers import PreTrainedModel
 from transformers.models.qwen3.configuration_qwen3 import Qwen3Config as _Qwen3Config
 from transformers.trainer_pt_utils import LabelSmoother
@@ -92,6 +93,9 @@ from .dflash_losses import (
     _block_targets,
     _first_predicted_position,
     _masked_top1,
+    _tvd_chunk,
+    objective_loss,
+    objective_term,
 )
 from .modeling_dflash import (  # noqa: F401
     DFlashAttention,
@@ -202,6 +206,9 @@ class HFDFlashModel(DFlashModel):
     # the anchor's own position onward, so slot 0 (the given anchor) is never supervised.
     _label_shift = 0
 
+    # The process group the context is sharded over; set by enable_context_parallel.
+    _context_group = None
+
     @property
     def _base_model(self):
         return self.get_submodule(self.base_model_path)
@@ -227,7 +234,7 @@ class HFDFlashModel(DFlashModel):
     @property
     def _needs_base_logits(self) -> bool:
         """Whether the loss reads the target's logits; offline training then reconstructs them."""
-        return bool(self.dflash_self_logit_distillation)
+        return any(term.needs_teacher for _, _, term in self._objective)
 
     @property
     def _base_llm_config(self):
@@ -266,6 +273,7 @@ class HFDFlashModel(DFlashModel):
         super().modify(config)
 
         self.dflash_fp32_master_weights = config.dflash_fp32_master_weights
+        self._projector_type = config.dflash_architecture_config.get("projector_type")
 
         base_config = self._base_llm_config
         # Use Qwen3Config (not generic PretrainedConfig) so rope_parameters is
@@ -448,9 +456,41 @@ class HFDFlashModel(DFlashModel):
         if self.dflash_use_torch_compile:
             self.dflash_module.compile_body()
 
+        self._objective = self._build_objective(config)
+        # Here, not in DFlashModel.modify: only here is it known whether the variant
+        # pins the scheme, and a pin the loss cannot see afterwards is what made the
+        # D-PACE notice below name the wrong field for DSpark and Domino.
+        pinned = self._position_weighting
+        if pinned != self.dflash_loss_objective:
+            logger.warning(
+                "dflash_loss_objective=%r is not wired for %s: block positions are always "
+                "weighted by %r, with dflash_loss_decay_factor=%s (0 weights them all "
+                "equally).",
+                self.dflash_loss_objective,
+                type(self).__name__,
+                pinned,
+                self.dflash_loss_decay_factor,
+            )
+        elif pinned == "dpace" and self.dflash_loss_decay_factor > 0:
+            logger.warning(
+                "dflash_loss_decay_factor=%s is ignored when dflash_loss_objective='dpace'; "
+                "D-PACE derives per-position weights dynamically from draft confidence.",
+                self.dflash_loss_decay_factor,
+            )
+        # Compiling fuses the TVD chunk's six vocab-wide elementwise passes.
+        self._tvd_chunk_fn = (
+            torch.compile(_tvd_chunk, dynamic=False, fullgraph=True)
+            if self.dflash_use_torch_compile
+            else _tvd_chunk
+        )
+
     def _build_draft_module(self, dflash_config):
         """Build the draft module. Subclasses override to use an augmented module."""
         return DFlashModule(dflash_config)
+
+    def _build_objective(self, config):
+        """The block objective, ``[(name, weight, term)]``: KD from the base model, or CE."""
+        return [objective_term("kd" if config.dflash_self_logit_distillation else "ce", 1.0)]
 
     def _base_device(self):
         """Device the frozen base model sits on. ``meta`` during a from_pretrained restore."""
@@ -471,6 +511,47 @@ class HFDFlashModel(DFlashModel):
         self.dflash_module.to(device=base_device, dtype=self._base_model.dtype)
         self.dflash_module._maybe_init_rotary_emb(device=base_device)
         self._draft_placed = True
+
+    @property
+    def context_parallel_enabled(self):
+        """Whether the training forward expects one rank's slice of the context."""
+        return self._context_group is not None
+
+    def check_context_parallel_support(self):
+        """Raise ``ValueError`` if this draft cannot train with context parallelism."""
+        unsupported = []
+        if self._projector_type not in (None, "dflash"):
+            unsupported.append(f"projector_type={self._projector_type!r}")
+        if not self.dflash_offline:
+            unsupported.append("online training")
+        if self.dflash_use_torch_compile:
+            unsupported.append("dflash_use_torch_compile=true")
+        if self.dflash_config.attention_dropout:
+            unsupported.append("attention_dropout > 0")
+        if unsupported:
+            raise ValueError(
+                "DFlash context parallelism (cp_size > 1) supports only the plain DFlash draft, "
+                "trained offline without torch.compile or attention dropout. Unsupported here: "
+                f"{', '.join(unsupported)}. Change these or set cp_size=1."
+            )
+
+    def enable_context_parallel(self, group):
+        """Shard the training context over ``group``, whose ranks must train on the same batch.
+
+        Each rank then passes only its slice of ``aux_hidden_states`` (see
+        :meth:`shard_context`), and gradients must be averaged over the ranks, as DDP and
+        FSDP2 do.
+        """
+        self.check_context_parallel_support()
+        self._context_group = group
+        self.dflash_module.set_context_group(group)
+
+    def shard_context(self, base_model_outputs: dict):
+        """Replace a batch's ``aux_hidden_states`` with this rank's slice of the sequence."""
+        group = self._context_group
+        slices = base_model_outputs["aux_hidden_states"].chunk(dist.get_world_size(group), dim=1)
+        # clone() so that nothing keeps the full-length tensor alive.
+        base_model_outputs["aux_hidden_states"] = slices[dist.get_rank(group)].clone()
 
     # Draft-module entries that legitimately come from the base model rather than the
     # exported draft checkpoint, so their absence (or presence) is not an error.
@@ -621,6 +702,9 @@ class HFDFlashModel(DFlashModel):
 
         keep = cols < torch.minimum(valid_counts, cap).unsqueeze(1)
         anchors = torch.where(keep, anchors, torch.tensor(0, dtype=torch.long, device=device))
+        if self._context_group is not None:
+            # Every rank of the group has to draft the same blocks, whatever its RNG state.
+            dist.broadcast(anchors, group=self._context_group, group_src=0)
         return anchors, keep
 
     def _build_noise_embedding(self, input_ids, anchor_positions, block_keep_mask, n_blocks):
@@ -883,7 +967,13 @@ class HFDFlashModel(DFlashModel):
         )
 
     def _draft_logits(self, batch: DraftBatch) -> DraftLogits:
-        """The draft's logits per block position; a variant with a head applies it here."""
+        """The draft's logits per block position; a variant with a head applies it here.
+
+        Overriding this puts a head between the backbone and the served distribution, so
+        the logits have to exist: a loss that reaches them by projecting ``batch.hidden``
+        itself, as a fused lm_head would, reproduces the backbone's and silently drops the
+        head. Whoever adds such a path keys its refusal on who overrides this method.
+        """
         logits = self._base_model_lm_head(batch.hidden)
         logits = logits.view(*batch.anchors.shape, self.dflash_block_size, -1)
         return DraftLogits(final=logits, backbone=logits)
@@ -916,38 +1006,35 @@ class HFDFlashModel(DFlashModel):
             teacher=functools.partial(
                 self._teacher_logits, batch.base_outputs, label_positions=targets.positions
             ),
-            # The KD path optimizes the soft target; its D-PACE confidences need no gradient.
-            # This reads only this class's objective, but ctx.ce is shared: DFlash2's tv and
-            # lambda blends backpropagate through it too. They are safe because
-            # HFDFlash2Model.modify refuses to combine them with distillation -- were that
-            # check gone, the blend would train on a no-grad cross-entropy, and the selector
-            # term would keep the total differentiable enough for backward to say nothing.
-            ce_grad=not self.dflash_self_logit_distillation,
+            ce_grad=any(term.needs_ce_grad for _, _, term in self._objective),
+            tvd_chunk=self._tvd_chunk_fn,
         )
 
     def _compute_loss(self, ctx: LossContext) -> LossOutput:
-        """The weighted cross-entropy (or KD) loss on the served logits, and its accuracy.
+        """The objective on the served logits and its accuracy.
 
-        A step whose position weights leave nothing to train returns a zero loss and
-        accuracy 0.0.
+        Metrics: each objective term, and the backbone's accuracy when a head sits on it.
+        A step whose position weights leave nothing to train gets ``_zero_output``.
         """
-        final = ctx.logits.final
+        final, backbone = ctx.logits
         if not ctx.trainable:
-            zero = self._draft_zero_loss(final.device, through=(final,))
-            return LossOutput(zero, torch.zeros((), device=final.device), {})
-
-        if self.dflash_self_logit_distillation:
-            flat_logits = ctx.flat_logits("final")
-            target_soft = torch.softmax(ctx.teacher().reshape(flat_logits.shape), dim=-1)
-            draft_logsoft = torch.log_softmax(flat_logits, dim=-1)
-            per_token = -(target_soft * draft_logsoft).sum(dim=-1)
-        else:
-            per_token = ctx.ce("final")
-        loss = (per_token * ctx.weights.view(-1)).sum() / ctx.weight_sum
-
+            return self._zero_output(ctx, self._draft_zero_loss(final.device, through=(final,)))
+        loss, metrics = objective_loss(self._objective, ctx, "final")
         with torch.no_grad():
             accuracy = _masked_top1(final, ctx.targets.token_ids, ctx.targets.mask)
-        return LossOutput(loss, accuracy, {})
+            if backbone is not final:
+                metrics["backbone_accuracy"] = _masked_top1(
+                    backbone, ctx.targets.token_ids, ctx.targets.mask
+                )
+        return LossOutput(loss, accuracy, metrics)
+
+    def _zero_output(self, ctx, loss):
+        """``loss``, a zero, for a step with nothing to train; accuracy and metrics read 0."""
+        zero = torch.zeros((), device=loss.device)
+        names = [f"loss_{name}" for name, _, _ in self._objective]
+        if ctx.logits.backbone is not ctx.logits.final:
+            names.append("backbone_accuracy")
+        return LossOutput(loss, zero, dict.fromkeys(names, zero))
 
     def forward(
         self,
@@ -1029,6 +1116,14 @@ class HFDFlashModel(DFlashModel):
                 **kwargs,
             )
         target_hidden = base_outputs.target_hidden
+        if self._context_group is not None:
+            cp_size = dist.get_world_size(self._context_group)
+            if target_hidden.shape[1] * cp_size != seq_len:
+                raise ValueError(
+                    f"Under context parallelism each rank passes seq_len / cp_size = "
+                    f"{seq_len}/{cp_size} positions of aux_hidden_states, got "
+                    f"{target_hidden.shape[1]}. Use shard_context() on the batch."
+                )
 
         # 2. Build loss mask.
         loss_mask = self._build_loss_mask(
