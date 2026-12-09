@@ -15,15 +15,14 @@
 
 from functools import partial
 
-import pytest
 import torch
 import transformers
 from _test_utils.torch.megatron.models import get_mcore_hybrid_model
 from _test_utils.torch.transformers_models import create_tiny_nemotron_h_dir
 from safetensors import safe_open
 
-from modelopt.torch.export import export_mcore_gpt_to_hf, import_mcore_gpt_from_hf
-from modelopt.torch.export.plugins.megatron_importer import _get_mamba_conv1d
+from modelopt.torch.export import export_mcore_gpt_to_hf
+from modelopt.torch.export.unified_export_megatron import _get_mamba_conv1d
 
 
 class _Mixer:
@@ -47,15 +46,15 @@ def test_get_mamba_conv1d_wraps_direct_params():
     torch.testing.assert_close(mixer.conv1d_bias, new_bias)
 
 
-# NemotronH-style MoE + Mamba hybrid: exercise import/export of a model with Mamba
+# NemotronH-style MoE + Mamba hybrid: exercise export of a model with Mamba
 # (conv1d/in_proj/out_proj), attention, MLP, and MoE expert layers.
 
 
-def _build_mcore_nemotron_h(config, size, initialize=True):
+def _build_mcore_nemotron_h(config, size):
     return get_mcore_hybrid_model(
         tensor_model_parallel_size=size,
         pipeline_model_parallel_size=1,
-        initialize_megatron=initialize,
+        initialize_megatron=True,
         num_layers=config.num_hidden_layers,
         hybrid_layer_pattern=config.hybrid_override_pattern,
         hidden_size=config.hidden_size,
@@ -74,7 +73,7 @@ def _build_mcore_nemotron_h(config, size, initialize=True):
     ).cuda()
 
 
-def _test_nemotron_h_export_import(tmp_path, model_dir, rank, size):
+def _test_nemotron_h_export(tmp_path, model_dir, rank, size):
     config = transformers.AutoConfig.from_pretrained(model_dir)
 
     # Export a Mamba + MoE hybrid mcore model to HF safetensors.
@@ -92,13 +91,7 @@ def _test_nemotron_h_export_import(tmp_path, model_dir, rank, size):
         assert any("mixer.in_proj" in k for k in keys), "mamba in_proj weights missing from export"
         assert any("mixer.experts" in k for k in keys), "moe expert weights missing from export"
 
-    # Import the exported checkpoint back into a fresh mcore model
-    # (megatron is already initialized from the first build).
-    imported = _build_mcore_nemotron_h(config, size, initialize=False)
-    with pytest.warns(DeprecationWarning):
-        import_mcore_gpt_from_hf(imported, str(export_dir))
 
-
-def test_nemotron_h_export_import(dist_workers_size_1, tmp_path):
+def test_nemotron_h_export(dist_workers_size_1, tmp_path):
     model_dir = create_tiny_nemotron_h_dir(tmp_path)
-    dist_workers_size_1.run(partial(_test_nemotron_h_export_import, tmp_path, model_dir))
+    dist_workers_size_1.run(partial(_test_nemotron_h_export, tmp_path, model_dir))

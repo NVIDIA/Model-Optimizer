@@ -54,7 +54,7 @@ import modelopt.torch.quantization as mtq
 import modelopt.torch.quantization.ggml as ggml
 import modelopt.torch.speculative as mtsp
 from modelopt.recipe import load_recipe
-from modelopt.torch.export import KV_CACHE_FP8, export_mcore_gpt_to_hf, import_mcore_gpt_from_hf
+from modelopt.torch.export import KV_CACHE_FP8, export_mcore_gpt_to_hf
 from modelopt.torch.export.plugins.mcore_common import all_mcore_hf_export_mapping
 from modelopt.torch.export.quant_format import GGML_FORMATS
 from modelopt.torch.export.quantized_weight_export import (
@@ -1146,56 +1146,6 @@ def test_unified_export_megatron(
             model_dir=model_dir,
         ),
     )
-
-
-def _test_unified_import_megatron(model_dir, rank, size, model_type="llama"):
-    config = transformers.AutoConfig.from_pretrained(model_dir)
-
-    if model_type == "qwen3vl":
-        cfg = config.text_config
-        extra_kwargs = {
-            "kv_channels": cfg.head_dim,
-            "transformer_impl": "modelopt",
-            "qk_layernorm": True,
-        }
-    else:
-        cfg = config
-        extra_kwargs = {}
-
-    model = get_mcore_gpt_model(
-        tensor_model_parallel_size=size,
-        pipeline_model_parallel_size=1,
-        initialize_megatron=True,
-        num_layers=cfg.num_hidden_layers,
-        hidden_size=cfg.hidden_size,
-        num_attention_heads=cfg.num_attention_heads,
-        num_query_groups=cfg.num_key_value_heads,
-        ffn_hidden_size=cfg.intermediate_size,
-        max_sequence_length=cfg.max_position_embeddings,
-        vocab_size=cfg.vocab_size,
-        activation_func="swiglu",
-        normalization="RMSNorm",
-        **extra_kwargs,
-    ).cuda()
-
-    import_mcore_gpt_from_hf(model, model_dir)
-
-
-@pytest.mark.parametrize("model_type", ["llama", "qwen3vl"])
-def test_unified_import_megatron(dist_workers, tmp_path, model_type):
-    num_gpus = torch.cuda.device_count()
-    if model_type == "llama":
-        model_dir = create_tiny_llama_dir(tmp_path, num_key_value_heads=num_gpus)
-    elif model_type == "qwen3vl":
-        model_dir = create_tiny_qwen3vl_dir(
-            tmp_path,
-            num_attention_heads=num_gpus,
-            num_key_value_heads=num_gpus,
-            hidden_size=num_gpus * 8,  # head_dim=8
-        )
-    else:
-        raise ValueError(f"Unsupported model_type: {model_type}")
-    dist_workers.run(partial(_test_unified_import_megatron, model_dir, model_type=model_type))
 
 
 def _test_qkv_slicing_gqa_tp2(tmp_path, rank, size):
