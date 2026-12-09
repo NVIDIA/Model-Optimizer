@@ -579,3 +579,72 @@ def test_custom_ops_trt_does_not_leak_into_provider_lists(
     convert_to_mixed_precision(onnx_path=custom_op_model_path, providers=mine)
     assert seen_providers[-1] == ["trt", "cpu"]
     assert mine == ["cpu"]
+
+
+@pytest.mark.parametrize(
+    ("trt_plugins_precision", "op_types_to_exclude", "plugin_input_types"),
+    [
+        ("MyPlugin:fp32", [], [onnx.TensorProto.FLOAT]),
+        ("MyPlugin:[fp32]:[fp16]", [], [onnx.TensorProto.FLOAT]),
+        ("MyPlugin:[fp32]:[fp16]", ["MyPlugin"], [onnx.TensorProto.FLOAT]),
+        ("MyPlugin:[fp16,fp32]:[fp16]", [], [onnx.TensorProto.FLOAT16, onnx.TensorProto.FLOAT]),
+    ],
+    ids=["fp32", "fp16-output-only", "fp16-output-only-excluded", "mixed-inputs"],
+)
+def test_trt_plugins_precision_keeps_fp32_plugin_inputs(
+    tmp_path, monkeypatch, trt_plugins_precision, op_types_to_exclude, plugin_input_types
+):
+    """Plugin inputs that trt_plugins_precision sets to fp32 must not be cast to fp16."""
+    monkeypatch.setattr(graphsanitizer, "TRT_PYTHON_AVAILABLE", False)
+
+    class EmptyReferenceRunner:
+        def __init__(self, model, providers, trt_plugins):
+            pass
+
+        def run(self, calibration_data, *, calibrate_per_node=False):
+            return {}
+
+    monkeypatch.setattr(convert, "ReferenceRunner", EmptyReferenceRunner)
+
+    # Each plugin input comes from a Relu, which AutoCast converts to fp16.
+    plugin_inputs = [f"relu_{i}_out" for i in range(len(plugin_input_types))]
+    nodes = [
+        *(
+            onnx.helper.make_node("Relu", ["X"], [name], name=f"relu_{i}")
+            for i, name in enumerate(plugin_inputs)
+        ),
+        onnx.helper.make_node("MyPlugin", plugin_inputs, ["t"], name="plugin", domain="custom.ops"),
+        onnx.helper.make_node("Relu", ["t"], ["Y"], name="relu"),
+    ]
+    graph = onnx.helper.make_graph(
+        nodes,
+        "plugin_graph",
+        [onnx.helper.make_tensor_value_info("X", onnx.TensorProto.FLOAT, [1, 4])],
+        [onnx.helper.make_tensor_value_info("Y", onnx.TensorProto.FLOAT, [1, 4])],
+        value_info=[
+            onnx.helper.make_tensor_value_info(name, onnx.TensorProto.FLOAT, [1, 4])
+            for name in [*plugin_inputs, "t"]
+        ],
+    )
+    model = onnx.helper.make_model(
+        graph,
+        opset_imports=[
+            onnx.helper.make_opsetid("", 19),
+            onnx.helper.make_opsetid("custom.ops", 1),
+        ],
+    )
+    onnx_path = tmp_path / "plugin.onnx"
+    onnx.save(model, onnx_path)
+
+    converted = convert_to_mixed_precision(
+        onnx_path=str(onnx_path),
+        trt_plugins_precision=[trt_plugins_precision],
+        op_types_to_exclude=op_types_to_exclude,
+    )
+
+    types = {
+        value.name: value.type.tensor_type.elem_type
+        for value in (*converted.graph.input, *converted.graph.value_info)
+    }
+    plugin = next(node for node in converted.graph.node if node.op_type == "MyPlugin")
+    assert [types[name] for name in plugin.input] == plugin_input_types

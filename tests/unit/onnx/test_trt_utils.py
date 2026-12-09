@@ -294,3 +294,47 @@ def test_get_custom_layers_without_tensorrt_says_how_to_remediate(monkeypatch):
 
     with pytest.raises(ImportError, match="Install or repair"):
         trt_utils.get_custom_layers("model.onnx", [])
+
+
+def _two_plugin_model():
+    graph = helper.make_graph(
+        [
+            helper.make_node("PluginA", ["x"], ["a"], name="plugin_a", domain="custom"),
+            helper.make_node("PluginB", ["a"], ["y"], name="plugin_b", domain="custom"),
+        ],
+        "two_plugins",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+    )
+    return helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("custom", 1)]
+    )
+
+
+@pytest.mark.parametrize(
+    ("trt_plugins_precision", "expected"),
+    [
+        (
+            ["PluginA:fp16", "PluginB:fp16"],
+            {"fp16": {"PluginA": {"inp": [0], "out": [0]}, "PluginB": {"inp": [0], "out": [0]}}},
+        ),
+        (
+            ["PluginA:[fp32]:[fp32]", "PluginB:[fp32]:[fp32]"],
+            {"fp32": {"PluginA": {"inp": [0], "out": [0]}, "PluginB": {"inp": [0], "out": [0]}}},
+        ),
+        (
+            ["PluginA:[fp32]:[fp16]"],
+            {
+                "fp32": {"PluginA": {"inp": [0], "out": []}},
+                "fp16": {"PluginA": {"inp": [], "out": [0]}},
+            },
+        ),
+    ],
+)
+def test_interpret_trt_plugins_precision_flag_keeps_every_cast(trt_plugins_precision, expected):
+    custom_ops_to_cast, custom_ops_to_quantize = trt_utils.interpret_trt_plugins_precision_flag(
+        _two_plugin_model(), trt_plugins_precision
+    )
+
+    assert custom_ops_to_cast == expected
+    assert custom_ops_to_quantize == {}
