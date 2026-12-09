@@ -17,6 +17,7 @@
 
 import fnmatch
 import logging
+import re
 from collections import defaultdict
 from collections.abc import Generator
 from itertools import chain
@@ -715,6 +716,30 @@ def _prefix_wildcard_summarize_exclude_modules(unquantized_layers, quantized_lay
     return res_summary
 
 
+def _check_routed_experts_quantized_alike(quantized_layers, unquantized_layers):
+    """Raise if a MoE layer's routed experts aren't all quantized in one format.
+
+    vLLM, TensorRT-LLM and SGLang apply one format to a layer's whole experts module (the first
+    entry they find), so experts quantized otherwise would load in the wrong format. Experts with a
+    GGML format are deployed through llama.cpp-style conversion instead, which takes each
+    projection's own (e.g. IQ2_S gate/up with NVFP4 down).
+    """
+    formats: dict[str, dict[str, Any]] = defaultdict(dict)
+    for name, config in chain(
+        quantized_layers.items(), ((name, None) for name in unquantized_layers)
+    ):
+        if match := re.fullmatch(r"(.*\.experts)(?:\.\d+)?\.[^.]+", name):
+            formats[match[1]][name] = config and (config["quant_algo"], config.get("group_size"))
+    ggml = {fmt.upper() for fmt in GGML_FORMATS}
+    for experts, layers in formats.items():
+        found = set(layers.values())
+        if len(found) > 1 and not any(f and f[0] in ggml for f in found):
+            raise ValueError(
+                f"Deployment frameworks quantize a MoE layer's routed experts in one format, but "
+                f"{experts}'s are quantized as {sorted(map(str, found))}: quantize them alike."
+            )
+
+
 def process_layer_quant_config(layer_config_dict):
     """Processes per layer quantization information for TRTLLM export to quant_cfg.json."""
     per_layer_config: dict[str, Any] = {
@@ -838,6 +863,8 @@ def process_layer_quant_config(layer_config_dict):
             per_layer_config["quantized_layers"].update({prefix: layer_config})
         else:
             exclude_modules.append(prefix)
+
+    _check_routed_experts_quantized_alike(per_layer_config["quantized_layers"], exclude_modules)
 
     # If we have more than one quantization format, infer MIXED_PRECISION
     if len(quantization_formats) > 1:

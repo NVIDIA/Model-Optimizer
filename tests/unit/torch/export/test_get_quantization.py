@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import fnmatch
+from contextlib import nullcontext
 from typing import cast
 
 import pytest
@@ -35,6 +36,7 @@ from modelopt.torch.export.quant_format import (
     QUANTIZATION_FP8,
     QUANTIZATION_IQ1_S,
     QUANTIZATION_IQ2_XS,
+    QUANTIZATION_NONE,
     QUANTIZATION_NVFP4,
     QUANTIZATION_Q8_0,
     QUANTIZATION_W4A8_AWQ,
@@ -270,6 +272,29 @@ def test_iq_quantization_config_rejects_mismatched_block_size():
                 "model.layers.0.mlp.down_proj.awq_block_size": 128,
             }
         )
+
+
+@pytest.mark.parametrize(
+    ("experts", "error"),
+    [
+        ({"gate_proj": "nvfp4", "up_proj": "nvfp4", "down_proj": "nvfp4"}, None),
+        ({"gate_proj": None, "up_proj": None, "down_proj": None}, None),
+        ({"gate_proj": "iq2_xs", "up_proj": "iq2_xs", "down_proj": "w4a16_nvfp4"}, None),
+        ({"gate_proj": "nvfp4", "up_proj": "nvfp4", "down_proj": "fp8"}, "experts's are quantized"),
+        ({"gate_proj": "nvfp4", "up_proj": "nvfp4", "down_proj": None}, "experts's are quantized"),
+    ],
+)
+@pytest.mark.parametrize("expert_index", [".0", ""], ids=["per_expert", "fused"])
+def test_routed_experts_quantized_alike(experts, error, expert_index):
+    """Deployment frameworks quantize a MoE layer's experts in one format; GGML is per projection."""
+    block = {"nvfp4": 16, "w4a16_nvfp4": 16, "fp8": 0, "iq2_xs": 256, None: 0}
+    config = {"model.layers.0.self_attn.q_proj.quantization": "fp8"}
+    for proj, fmt in experts.items():
+        name = f"model.layers.0.mlp.experts{expert_index}.{proj}"
+        config[f"{name}.quantization"] = fmt or QUANTIZATION_NONE
+        config[f"{name}.awq_block_size"] = block[fmt]
+    with pytest.raises(ValueError, match=error) if error else nullcontext():
+        process_layer_quant_config(config)
 
 
 class _FakeKVCacheQuantizer(torch.nn.Module):
