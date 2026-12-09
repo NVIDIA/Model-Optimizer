@@ -843,6 +843,56 @@ def test_allocate_calibration_blocks_rejects_insufficient_capacity(monkeypatch):
         )
 
 
+@pytest.mark.parametrize(
+    ("block_counts", "committable_blocks", "expected_commit"),
+    [
+        pytest.param([1, 2, 2, 1], 7, 7, id="commit"),
+        pytest.param([0, 0, 0, 0], 7, None, id="zero-blocks"),
+        pytest.param([1, 2, 2, 1], 6, RuntimeError, id="exceeds-committable"),
+    ],
+)
+def test_allocate_calibration_blocks_extensible_kv_cache(
+    monkeypatch, block_counts, committable_blocks, expected_commit
+):
+    """Extensible KV caches must commit allocated scratch blocks within warmup capacity."""
+    module = _load_example_module("vllm_ptq_utils")
+    ensure_kv_cache_blocks = Mock()
+    num_committable_kv_blocks = Mock(return_value=committable_blocks)
+    _patch_vllm_imports(
+        monkeypatch,
+        {
+            "vllm.v1.worker.extensible_kv_cache": SimpleNamespace(
+                ensure_kv_cache_blocks=ensure_kv_cache_blocks,
+                num_committable_kv_blocks=num_committable_kv_blocks,
+            )
+        },
+    )
+    monkeypatch.setattr(
+        module,
+        "_get_calibration_block_count",
+        Mock(return_value=Mock(side_effect=block_counts)),
+    )
+    worker = _calibration_worker(num_blocks=16)
+
+    if expected_commit is RuntimeError:
+        with pytest.raises(
+            RuntimeError,
+            match=(
+                r"Calibration batch requires 6 KV cache blocks, "
+                r"but only 5 non-null blocks are available\."
+            ),
+        ):
+            module._allocate_calibration_blocks(worker, sequence_lengths=[8, 16])
+        ensure_kv_cache_blocks.assert_not_called()
+    else:
+        module._allocate_calibration_blocks(worker, sequence_lengths=[8, 16])
+        if expected_commit is None:
+            ensure_kv_cache_blocks.assert_not_called()
+        else:
+            ensure_kv_cache_blocks.assert_called_once_with(worker.model_runner, expected_commit)
+    num_committable_kv_blocks.assert_called_once_with(worker.model_runner)
+
+
 @pytest.mark.parametrize("has_calibration_error", [False, True])
 def test_cleanup_failure_preserves_calibration_error(has_calibration_error):
     """Cleanup must fail closed without replacing an active calibration error."""
