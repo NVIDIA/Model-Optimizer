@@ -1758,6 +1758,25 @@ def _mamba_hybrid_forward_step(model, batch):
     )
 
 
+def _test_uncheckpointed_quantizer_state_rejected(rank, size):
+    initialize_for_megatron(seed=SEED)
+    for disable in (False, True):
+        model = get_mcore_gpt_model(num_layers=1, hidden_size=64, num_attention_heads=4).cuda()
+        # A plain module no parent saves ModelOpt's extra state for, as Megatron's GatedDeltaNet
+        # conv1d was until GatedDeltaNet became a QuantModule.
+        model.decoder.layers[0].extra = torch.nn.Linear(8, 8).cuda()
+        config = copy.deepcopy(mtq.FP8_DEFAULT_CFG)
+        if disable:
+            config["quant_cfg"].append({"quantizer_name": "*extra*", "enable": False})
+        with nullcontext() if disable else pytest.raises(NotImplementedError, match=r"extra\."):
+            mtq.quantize(model, config, get_forward(model))
+
+
+def test_uncheckpointed_quantizer_state_rejected(dist_workers_size_1):
+    """Calibration refuses state a Megatron distributed checkpoint wouldn't save."""
+    dist_workers_size_1.run(_test_uncheckpointed_quantizer_state_rejected)
+
+
 @pytest.mark.skipif(not HAS_MAMBA, reason="Mamba not installed")
 def test_gptq_mamba_hybrid(dist_workers_size_1):
     """End-to-end GPTQ (NVFP4) on a tiny Megatron-Core NemotronH-style hybrid model."""
