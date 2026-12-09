@@ -1894,17 +1894,16 @@ def _has_pre_quant_scale(module: nn.Module, weight_names: list[str]) -> bool:
     )
 
 
-def _fused_experts_formats(name: str, module: nn.Module) -> dict[str, tuple[str, int] | None]:
-    """Each expert projection's ``(format, block size)`` in a fused-experts ``module``."""
-    formats: dict[str, tuple[str, int] | None] = {}
+def _fused_experts_formats(module: nn.Module) -> dict[str, list[tuple[str, int] | None]]:
+    """Each fused-experts projection's per-expert ``(format, block size)``, None if unquantized."""
+    formats: dict[str, list[tuple[str, int] | None]] = {}
     for weight_name in weight_attr_names(module):
         quantizers = _weight_quantizer_container(module, weight_name)
         input_quantizer = getattr(module, quantizer_attr_names(weight_name).input_quantizer, None)
-        for i, quantizer in enumerate(
-            quantizers if isinstance(quantizers, nn.ModuleList) else [quantizers]
-        ):
+        formats[weight_name] = []
+        for quantizer in quantizers if isinstance(quantizers, nn.ModuleList) else [quantizers]:
             fmt = _get_quantization_from_quantizers(module, quantizer, input_quantizer)
-            formats[f"{name}.{i}.{weight_name}"] = fmt and (fmt, _quantizer_block_size(quantizer))
+            formats[weight_name].append((fmt and (fmt, _quantizer_block_size(quantizer))) or None)
     return formats
 
 
@@ -1977,7 +1976,13 @@ def get_quant_config(
         if has_quantizers and not skip_layer:
             if name.endswith(".experts"):
                 # A fused-experts container gets one entry below, so check each expert's own.
-                _check_routed_experts_quantized_alike(_fused_experts_formats(name, module))
+                _check_routed_experts_quantized_alike(
+                    {
+                        f"{name}.{i}.{proj}": fmt
+                        for proj, fmts in _fused_experts_formats(module).items()
+                        for i, fmt in enumerate(fmts)
+                    }
+                )
             quantization_format = get_quantization_format(module)
 
             # For MoE expert modules, we need to extract block size from the correct weight quantizer

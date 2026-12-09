@@ -1336,9 +1336,19 @@ class _FusedExpertsQuantizers(torch.nn.Module):
     def __init__(self, enabled, down_enabled=None):
         super().__init__()
         down_enabled = enabled if down_enabled is None else down_enabled
-        self.gate_up_proj_weight_quantizers = [SimpleNamespace(is_enabled=e) for e in enabled]
+        projections = {"gate_up_proj": enabled}
         if down_enabled != "absent":  # a layout may register only the first projection's
-            self.down_proj_weight_quantizers = [SimpleNamespace(is_enabled=e) for e in down_enabled]
+            projections["down_proj"] = down_enabled
+        for proj in ("gate_up_proj", "down_proj"):
+            self.register_parameter(proj, torch.nn.Parameter(torch.zeros(len(enabled), 2, 2)))
+        for proj, flags in projections.items():
+            quantizers = torch.nn.ModuleList(TensorQuantizer() for _ in flags)  # INT8 by default
+            for quantizer, enable in zip(quantizers, flags):
+                if not enable:
+                    quantizer.disable()
+                elif enable == "fp8":
+                    quantizer.num_bits = (4, 3)
+            setattr(self, f"{proj}_weight_quantizers", quantizers)
 
 
 def _expert_quantization_job(rank, size, tmp_dir, enabled_per_rank, down_enabled_per_rank, refused):
@@ -1376,6 +1386,8 @@ def _expert_quantization_job(rank, size, tmp_dir, enabled_per_rank, down_enabled
         (((False, False), (True, True)), None, "experts.gate_up_proj"),
         (((True, False), (False, True)), None, "experts.gate_up_proj"),
         (((True, True), (True, True)), ((False, False), (True, True)), "experts.down_proj"),
+        # Quantized on every rank, but in another format on one: get_quant_config would refuse there.
+        (((True, True), (True, True)), ((True, True), ("fp8", "fp8")), "experts.down_proj"),
         (((True, True), (True, True)), ("absent", "absent"), None),
         (((True, True), (True, True)), None, None),
         (((False, False), (False, False)), None, None),
@@ -1384,6 +1396,7 @@ def _expert_quantization_job(rank, size, tmp_dir, enabled_per_rank, down_enabled
         "ranks-disagree",
         "every-rank-mixed",
         "down-proj-disagrees",
+        "down-proj-format-disagrees",
         "no-down-proj-quantizers",
         "all-quantized",
         "all-unquantized",
