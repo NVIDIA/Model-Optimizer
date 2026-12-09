@@ -957,13 +957,9 @@ def test_get_quant_config_casts_the_mla_query_only_for_an_fp8_mla_cache(
 
     cfg = ptq_utils.get_quant_config({**quant_config, "quant_cfg": None}, torch.nn.Sequential(mla))
 
-    mla_query_off = {
-        "quantizer_name": "*q_bmm_quantizer",
-        "parent_class": "vllm_MLAAttention",
-        "enable": False,
-    }
     last = cfg["quant_cfg"][-1]
     last = last.model_dump(exclude_none=True) if hasattr(last, "model_dump") else last
+    mla_query_off = {"quantizer_name": "0.q_bmm_quantizer", "enable": False}
     assert (last == mla_query_off) != mla_query_cast
 
 

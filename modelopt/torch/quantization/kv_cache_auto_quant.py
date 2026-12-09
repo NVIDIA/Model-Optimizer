@@ -219,6 +219,8 @@ def _without_query_cast(config: QuantizeConfig) -> QuantizeConfig:
 
     The search scores K/V formats only, and no query scale is exported, so a constant-amax FP8
     ``q_bmm_quantizer`` entry does not change the result. Any other query entry is still rejected.
+    The searched config therefore leaves the query unquantized; add the query cast separately
+    before QAT/QAD that should see it.
     """
     query = f"{_KV_CANDIDATE_HOLDER_NAME}.q_bmm_quantizer"
 
