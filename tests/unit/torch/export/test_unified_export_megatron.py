@@ -315,9 +315,10 @@ def _agree_on_source_inventory(rank, size, save_directory):
 
 
 @pytest.mark.parametrize("worker", [_agree_on_an_unquantized_writer, _agree_on_source_inventory])
-def test_preflight_agrees_over_gloo_without_cuda(cpu_dist_workers, tmp_path, worker):
+def test_preflight_agrees_over_gloo_without_cuda(tmp_path, worker, request):
     """Source inventory and a new/empty destination agree before native export writes."""
     directory = tmp_path / "export"
     if worker is _agree_on_source_inventory:
+        pytest.importorskip("transformers")
         directory.mkdir()
-    cpu_dist_workers.run(worker, str(directory))
+    request.getfixturevalue("cpu_dist_workers").run(worker, str(directory))
