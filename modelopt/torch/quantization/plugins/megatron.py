@@ -168,7 +168,8 @@ def _check_quantizer_state_checkpointed(model: torch.nn.Module) -> None:
 
     A quantized module inside a Megatron module needs its own or a parent's ``_extra_state`` to
     carry its quantizers' state; without it, a restore rebuilds them without buffers such as
-    ``_amax``, and a strict load of the checkpoint fails on them.
+    ``_amax``, and a strict load of the checkpoint fails on them. Disabled quantizers count too:
+    disabling one keeps its buffers.
     """
     # Whether a module, or a parent, saves its quantizers' state / is in a Megatron module (see
     # megatron_replace_quant_module_hook), by name; named_modules visits parents first.
@@ -183,7 +184,6 @@ def _check_quantizer_state_checkpointed(model: torch.nn.Module) -> None:
         )
         if (
             isinstance(module, TensorQuantizer)
-            and module.is_enabled
             and registered[name]
             and not saved[name]
             and next(module.buffers(), None) is not None
@@ -193,7 +193,8 @@ def _check_quantizer_state_checkpointed(model: torch.nn.Module) -> None:
         raise NotImplementedError(
             "A Megatron distributed checkpoint can't save the state of these quantizers: no module "
             "holding them saves ModelOpt's extra state, so a restore would leave out their buffers "
-            f"(e.g. _amax). Disable them. Offending quantizers (first 5 of {len(offending)}): "
+            "(e.g. _amax). Disable them in the quantization config and quantize the unquantized "
+            f"model again. Offending quantizers (first 5 of {len(offending)}): "
             f"{offending[:5]}"
         )
 

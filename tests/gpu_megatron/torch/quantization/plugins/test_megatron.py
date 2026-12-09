@@ -1768,8 +1768,14 @@ def _test_uncheckpointed_quantizer_state_rejected(rank, size):
         config = copy.deepcopy(mtq.FP8_DEFAULT_CFG)
         if disable:
             config["quant_cfg"].append({"quantizer_name": "*extra*", "enable": False})
-        with nullcontext() if disable else pytest.raises(NotImplementedError, match=r"extra\."):
             mtq.quantize(model, config, get_forward(model))
+            continue
+        with pytest.raises(NotImplementedError, match=r"extra\."):
+            mtq.quantize(model, config, get_forward(model))
+        # Disabling them afterwards keeps their unsaved buffers.
+        mtq.disable_quantizer(model, "*extra*")
+        with pytest.raises(NotImplementedError, match=r"extra\."):
+            mtq.calibrate(model, forward_loop=get_forward(model))
 
 
 def test_uncheckpointed_quantizer_state_rejected(dist_workers_size_1):

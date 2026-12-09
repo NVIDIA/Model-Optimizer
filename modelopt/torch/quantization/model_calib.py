@@ -525,18 +525,13 @@ def max_calibrate(
         if hasattr(module, "layer_sync_moe_local_experts_amax"):
             module.layer_sync_moe_local_experts_amax(sync_weight_amax=sync_expert_weight_amax)
 
-    # Fail fast on NVFP4 static-block with TP>1 (sharded_state_dict treats _amax as replicated), and
-    # on calibrated state a Megatron distributed checkpoint wouldn't save.
+    # Fail fast on NVFP4 static-block with TP>1 (sharded_state_dict treats _amax as replicated).
     try:
-        from .plugins.megatron import (
-            _check_nvfp4_static_tp_supported,
-            _check_quantizer_state_checkpointed,
-        )
+        from .plugins.megatron import _check_nvfp4_static_tp_supported
     except ImportError:
         pass
     else:
         _check_nvfp4_static_tp_supported(model)
-        _check_quantizer_state_checkpointed(model)
 
     if not distributed_sync:
         # Single-process: _amax is final.

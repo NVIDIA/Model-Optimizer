@@ -649,7 +649,7 @@ def test_quantize_then_lora(dist_workers, lora_config, tmp_path):
     dist_workers.run(partial(_test_quantize_then_lora, lora_config, str(tmp_path)))
 
 
-def _test_lora_then_quantize(lora_config, tmp_path, rank, size):
+def _test_lora_then_quantize(lora_config, quant_config, tmp_path, rank, size):
     hidden_size = 512
     initialize_for_megatron(tensor_model_parallel_size=size, pipeline_model_parallel_size=1)
     model = _gpt_model_provider(tp_size=size, hidden_size=hidden_size)
@@ -661,7 +661,7 @@ def _test_lora_then_quantize(lora_config, tmp_path, rank, size):
     def forward_func(mod):
         _ = megatron_prefill(model, prompt_tokens)
 
-    mtq.quantize(model, NVFP4_DEFAULT_CONFIG, forward_func)
+    mtq.quantize(model, quant_config, forward_func)
     quantized_output = megatron_prefill(model, prompt_tokens)
     # Bypass the output layer
     for name, module in model.named_modules():
@@ -702,8 +702,10 @@ def _test_lora_then_quantize(lora_config, tmp_path, rank, size):
         LARGE_LORA_CFG_RANDOM_INIT_TEST,  # Use random init so gradients flow to both lora_a and lora_b
     ],
 )
-def test_lora_then_quantize(dist_workers, lora_config, tmp_path):
-    dist_workers.run(partial(_test_lora_then_quantize, lora_config, str(tmp_path)))
+# SmoothQuant re-calibrates each adapter linear alone, whose quantizer state its LoRA parent holds.
+@pytest.mark.parametrize("quant_config", [NVFP4_DEFAULT_CONFIG, mtq.INT8_SMOOTHQUANT_CFG])
+def test_lora_then_quantize(dist_workers, lora_config, quant_config, tmp_path):
+    dist_workers.run(partial(_test_lora_then_quantize, lora_config, quant_config, str(tmp_path)))
 
 
 def _test_mcore_quantize_then_lora_save_restore(lora_config, tmp_path, rank, size):
