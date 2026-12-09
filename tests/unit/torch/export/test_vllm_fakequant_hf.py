@@ -32,6 +32,7 @@ from modelopt.torch.export.quant_utils import (
     uses_prq_quantization,
 )
 from modelopt.torch.export.unified_export_hf import (
+    HAS_DIFFUSERS,
     _export_diffusers_checkpoint,
     _prepare_model_for_export,
 )
@@ -136,17 +137,21 @@ def test_prq_is_fakequant_exportable_but_not_packed(tmp_path):
     assert get_quantization_format(model) == QUANTIZATION_NONE
     assert vfq._resmooth_experts_for_export(model, model.state_dict()) == ({}, set())
     assert uses_prq_quantization(model)
-    for packed_export in (
+    packed_exports = [
         lambda: _prepare_model_for_export(model, None, False),
         lambda: assert_layerwise_export_supported(model),
+    ]
+    if HAS_DIFFUSERS:
         # Diffusers export, through the duck-typed LTX-2 pipeline it also accepts.
-        lambda: _export_diffusers_checkpoint(
-            SimpleNamespace(stage_1_model_ledger=SimpleNamespace(transformer=lambda: model)),
-            None,
-            tmp_path,
-            None,
-        ),
-    ):
+        packed_exports.append(
+            lambda: _export_diffusers_checkpoint(
+                SimpleNamespace(stage_1_model_ledger=SimpleNamespace(transformer=lambda: model)),
+                None,
+                tmp_path,
+                None,
+            )
+        )
+    for packed_export in packed_exports:
         with pytest.raises(NotImplementedError, match="fake-quant checkpoint"):
             packed_export()
     assert not any(tmp_path.iterdir())
