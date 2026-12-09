@@ -95,6 +95,29 @@ def test_extra_state_restore_applies_agreed_layout(monkeypatch, read_saved_layou
     assert not model.layer._modelopt_sharded_extra_state_restore
 
 
+def test_failed_mode_restore_refuses_a_retry(monkeypatch, tmp_path):
+    """A restore that fails while replaying modes leaves the model refusing a retry."""
+    (tmp_path / "modelopt_state").mkdir()
+    monkeypatch.setattr(
+        checkpoint.dist_checkpointing,
+        "load_common_state_dict",
+        lambda _: {"modelopt_version": "0", "modelopt_state_dict": []},
+    )
+    monkeypatch.setattr(checkpoint, "_validate_modelopt_state", lambda _: None)
+
+    def convert_then_fail(model, state):
+        model[0] = torch.nn.Linear(2, 2)  # Converted partway.
+        raise ValueError("mode check failed")
+
+    monkeypatch.setattr(checkpoint.mto, "restore_from_modelopt_state", convert_then_fail)
+    model = torch.nn.Sequential(torch.nn.Linear(2, 2))
+    restore = checkpoint.restore_sharded_modelopt_state.__wrapped__
+    with pytest.raises(ValueError, match="mode check failed"):
+        restore([model], tmp_path)
+    with pytest.raises(RuntimeError, match="partly restored"):
+        restore([model], tmp_path)
+
+
 @pytest.mark.parametrize(
     "name",
     [
