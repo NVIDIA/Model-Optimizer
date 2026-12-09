@@ -693,8 +693,23 @@ class _QuantSparseMoe(QuantModule):
             persistent=False,
         )
         self._count_expert_tokens = False
-        if hasattr(self, "gate"):
+        if not hasattr(self.experts, "__iter__"):
+            # Fused experts take the routing as an argument, after whatever the block does to the
+            # gate's output (DeepSeek-V3's correction bias and group limit): count what they get.
+            self.experts.register_forward_pre_hook(self._experts_forward_pre_hook, with_kwargs=True)
+        elif hasattr(self, "gate"):
             self.gate.register_forward_hook(self._gate_forward_hook)
+
+    def _count_tokens(self, indices: torch.Tensor):
+        with torch.no_grad():
+            num_experts = self.expert_token_count.shape[0]
+            # minlength only pads: an index past the last expert (a masked slot) is dropped.
+            counts = torch.bincount(indices.reshape(-1), minlength=num_experts)[:num_experts]
+            self.expert_token_count += counts.to(self.expert_token_count.device)
+
+    def _experts_forward_pre_hook(self, module, args, kwargs):
+        if self._count_expert_tokens:
+            self._count_tokens(args[1] if len(args) > 1 else kwargs["top_k_index"])
 
     def _gate_forward_hook(self, module, input, output):
         if not self._count_expert_tokens:
@@ -708,8 +723,7 @@ class _QuantSparseMoe(QuantModule):
                 logits = output if not isinstance(output, tuple) else output[0]
                 top_k = self.gate.top_k if hasattr(self.gate, "top_k") else self.top_k
                 _, indices = torch.topk(logits.float(), top_k, dim=-1)
-            counts = torch.bincount(indices.reshape(-1), minlength=self.expert_token_count.shape[0])
-            self.expert_token_count += counts.to(self.expert_token_count.device)
+            self._count_tokens(indices)
 
     def forward(self, *args, **kwargs):
         if self._moe_calib_experts_ratio is None:
