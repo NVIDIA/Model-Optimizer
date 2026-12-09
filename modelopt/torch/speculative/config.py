@@ -337,7 +337,8 @@ class DFlashConfig(ModeloptBaseConfig):
             "LiLiCorr only: absolute weight of the cross-entropy term on the reranker's "
             "per-slot conditional. The objective is "
             "loss = dflash_loss + w_ce*CE + w_margin*hinge + w_pen*penalty "
-            "(+ w_cal*calibration, see dflash_lilicorr_w_cal). The weights are "
+            "(+ w_cal*calibration + w_tv*acceptance, see dflash_lilicorr_w_cal and "
+            "dflash_lilicorr_w_tv). The weights are "
             "absolute — there is no outer multiplier scaling the three terms as a group — so "
             "each is the coefficient with which its term enters the total, and "
             "`loss == origin_loss + lilicorr_loss` holds exactly. Both halves and all three "
@@ -402,6 +403,19 @@ class DFlashConfig(ModeloptBaseConfig):
             "target's logit gap. Requires the target's logits, like w_pen. 0.0 (default) is a "
             "no-op, and it is not part of the three weights' all-or-nothing validation. "
             "Ignored unless dflash_architecture_config.projector_type == 'lilicorr'."
+        ),
+    )
+
+    dflash_lilicorr_w_tv: float = ModeloptField(
+        default=0.0,
+        ge=0.0,
+        allow_inf_nan=False,
+        description=(
+            "LiLiCorr only: weight of the acceptance term, minus the expected number of accepted "
+            "draft tokens, sum_s prod_{j <= s} (1 - TV(p_j, q_j)) per block, with q_j the "
+            "reranker's distribution over slot j's candidates and p_j the target's; summed over "
+            "blocks and divided by the supervised-slot count, like the other terms. 0.0 "
+            "(default) disables it."
         ),
     )
 
