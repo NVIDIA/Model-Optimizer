@@ -277,7 +277,7 @@ def validate_export_request(
             ):
                 raise ValueError(
                     "--vllm_fakequant_export requires a matching floating-point HF reference "
-                    "in --hf_model_name_or_path, not a reference declaring encoded weights. "
+                    "in --model_name_or_path, not a reference declaring encoded weights. "
                     "The reference supplies HF layout, not GPTQ parent state; trained weights "
                     "and ModelOpt state still come from --megatron_path."
                 )
