@@ -43,6 +43,7 @@ from modelopt.torch.speculative.plugins import hf_streaming_dataset
 from modelopt.torch.speculative.plugins.hf_streaming_dataset import (
     EagleVllmStreamingConfig,
     EagleVllmStreamingDataset,
+    MegatronEagleVllmStreamingDataset,
     StreamingConfig,
     StreamingDataset,
 )
@@ -387,6 +388,178 @@ def test_eagle_vllm_dataset_end_to_end(monkeypatch):
         # labels are input_ids shifted by 1, last position is IGNORE
         assert torch.equal(b["labels"][:-1], b["input_ids"][1:])
         assert b["labels"][-1].item() == hf_streaming_dataset.IGNORE_TOKEN_ID
+
+
+@pytest.mark.parametrize("seq", [3, 5])
+def test_megatron_streaming_preserves_label_and_feature_alignment(seq):
+    tokenizer = _tokenizer_returning(seq)
+    tokenizer.eos_token_id = 99
+    dataset = MegatronEagleVllmStreamingDataset(
+        _entries(1),
+        tokenizer,
+        EagleVllmStreamingConfig(server_urls="http://mock", model="mock", max_seq_len=5),
+    )
+    planes = torch.arange(seq * 4 * 8, dtype=torch.float32).view(seq, 4, 8).bfloat16()
+    token_mask = torch.tensor([0] + [1] * (seq - 1))
+    sample = dataset._format(
+        {
+            "token_ids": torch.arange(seq, dtype=torch.int32),
+            "hidden_states": planes,
+            "loss_mask": token_mask,
+        }
+    )
+
+    assert sample["input_ids"].dtype == torch.int64
+    assert sample["input_ids"].tolist() == list(range(seq)) + [99] * (6 - seq)
+    assert sample["loss_mask"][1:].tolist() == [1] * (seq - 1) + [0] * (6 - seq)
+    assert sample["hidden_states"].shape == (5, 8)
+    assert sample["hidden_states"].is_contiguous()
+    assert (
+        sample["hidden_states"].untyped_storage().nbytes()
+        == sample["hidden_states"].numel() * sample["hidden_states"].element_size()
+    )
+    assert sample["aux_hidden_states"].shape == (5, 24)
+    torch.testing.assert_close(sample["hidden_states"][:seq], planes[:, -1])
+    torch.testing.assert_close(sample["aux_hidden_states"][:seq], planes[:, :-1].reshape(seq, -1))
+    assert not sample["hidden_states"][seq:].any()
+    assert not sample["aux_hidden_states"][seq:].any()
+
+
+@pytest.mark.parametrize("mask", [[1], [1, 0, 0]])
+def test_megatron_streaming_skips_entries_without_supervised_next_tokens(mask):
+    tokenizer = _fast_tokenizer_with_template(
+        "{{ bos }}{% generation %}{{ c }}{% endgeneration %}", seq=len(mask)
+    )
+    tokenizer.apply_chat_template.return_value["assistant_masks"] = torch.tensor(
+        [mask], dtype=torch.long
+    )
+    entry = {"conversation_id": "c-0", "messages": _CONV}
+    dataset = MegatronEagleVllmStreamingDataset(
+        [entry],
+        tokenizer,
+        EagleVllmStreamingConfig(
+            server_urls="http://mock", model="mock", max_seq_len=5, answer_only_loss=True
+        ),
+    )
+    assert dataset._tokenize_entry(entry) is None
+
+
+@pytest.mark.parametrize(
+    ("token_len", "planes_shape", "dtype", "eos_token_id", "error"),
+    [
+        (4, (3, 4, 8), torch.bfloat16, 99, "not aligned"),
+        (3, (3, 4, 8), torch.float16, 99, "BF16 base and auxiliary features"),
+        (3, (3, 1, 8), torch.bfloat16, 99, "BF16 base and auxiliary features"),
+        (3, (3, 4, 8), torch.bfloat16, None, "eos_token_id"),
+    ],
+)
+def test_megatron_streaming_format_rejects_invalid_inputs(
+    token_len, planes_shape, dtype, eos_token_id, error
+):
+    tokenizer = _tokenizer_returning(token_len)
+    tokenizer.eos_token_id = eos_token_id
+    dataset = MegatronEagleVllmStreamingDataset(
+        _entries(1),
+        tokenizer,
+        EagleVllmStreamingConfig(server_urls="http://mock", model="mock", max_seq_len=5),
+    )
+    payload = {
+        "token_ids": torch.arange(token_len),
+        "hidden_states": torch.zeros(planes_shape, dtype=dtype),
+        "loss_mask": torch.ones(token_len, dtype=torch.long),
+    }
+    with pytest.raises(ValueError, match=error):
+        dataset._format(payload)
+
+
+def test_remote_agents_are_keyed_by_host_and_port(monkeypatch):
+    seq, n_layers, hidden = 8, 3, 16
+    base = _rdma_sidecar_handler(seq, n_layers, hidden)
+    sidecar_by_server_port = {8001: 19001, 8002: 19002}
+    meta_ports: list[int] = []
+    registered_meta: list[bytes] = []
+
+    class _TrackingNixlAgent(_FakeNixlAgent):
+        def add_remote_agent(self, meta):
+            registered_meta.append(meta)
+            return f"remote-{meta.decode()}"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/completions":
+            return httpx.Response(
+                200,
+                json={
+                    "kv_transfer_params": {
+                        "hs_req_id": f"req-{request.url.port}",
+                        "hs_sidecar_port": sidecar_by_server_port[request.url.port],
+                    }
+                },
+            )
+        if request.url.path == "/meta":
+            meta_ports.append(request.url.port)
+            return httpx.Response(
+                200,
+                json={
+                    "agent_metadata": base64.b64encode(f"port-{request.url.port}".encode()).decode()
+                },
+            )
+        return base(request)
+
+    _mock_rdma(monkeypatch, handler)
+    sys.modules["nixl._api"].nixl_agent = lambda *a, **k: _TrackingNixlAgent()
+
+    ds = EagleVllmStreamingDataset(
+        entries=[
+            {"conversation_id": f"c-{i}", "messages": [{"role": "user", "content": "x"}]}
+            for i in range(4)
+        ],
+        tokenizer=_tokenizer_returning(seq),
+        config=EagleVllmStreamingConfig(
+            server_urls=["http://127.0.0.1:8001", "http://127.0.0.1:8002"],
+            model="mock-model",
+            max_seq_len=seq,
+        ),
+    )
+    for i in range(4):
+        ds[i]
+
+    assert meta_ports == [19001, 19002]
+    assert registered_meta == [b"port-19001", b"port-19002"]
+
+
+@pytest.mark.parametrize("failing_path", ["/meta", "/done"])
+def test_sidecar_http_failure_resamples(monkeypatch, failing_path):
+    seq, n_layers, hidden = 8, 3, 16
+    base = _rdma_sidecar_handler(seq, n_layers, hidden)
+    failed_once = False
+    completions = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal failed_once, completions
+        if request.url.path == "/v1/completions":
+            completions += 1
+        if request.url.path == failing_path and not failed_once:
+            failed_once = True
+            return httpx.Response(503, text="sidecar unavailable")
+        return base(request)
+
+    _mock_rdma(monkeypatch, handler)
+
+    ds = EagleVllmStreamingDataset(
+        entries=[
+            {"conversation_id": f"c-{i}", "messages": [{"role": "user", "content": "x"}]}
+            for i in range(2)
+        ],
+        tokenizer=_tokenizer_returning(seq),
+        config=EagleVllmStreamingConfig(
+            server_urls="http://mock:8000",
+            model="mock-model",
+            max_seq_len=seq,
+        ),
+    )
+    sample = ds[0]
+    assert sample["input_ids"].shape == (seq,)
+    assert completions == 2
 
 
 def test_fetch_round_robins_across_server_urls(monkeypatch):
