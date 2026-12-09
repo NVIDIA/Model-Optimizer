@@ -42,12 +42,10 @@ from modelopt.torch.models.kimi_k3 import _remote_fixes
 @pytest.mark.parametrize("neg_eigval", [False, True], ids=["sigmoid", "2-sigmoid"])
 @pytest.mark.parametrize("by", ["keyword", "position"])
 def test_kda_beta_is_squashed_in_torch_only_when_the_kernel_flag_asks_for_it(by, neg_eigval):
-    """fla-core 0.5.0's kernels take neither ``use_beta_sigmoid_in_kernel`` nor ``allow_neg_eigval``
-    and use the raw gate, so both KDA entry points apply ``sigmoid(beta)``, or ``2 * sigmoid(beta)``
-    under ``allow_neg_eigval``, as fla-core 0.5.1 and later do (in beta's dtype here), and drop both
-    flags, whether the remote code passes beta by name or by position; calls without the flag pass
-    beta through untouched, and ``allow_neg_eigval`` without it is refused, as 0.5.1 and later
-    refuse it. Each entry point is wrapped once, and keeps its kernel's name and signature."""
+    """fla-core 0.5.0's kernels take neither flag, so the wrapper applies ``sigmoid(beta)``, or
+    ``2 * sigmoid(beta)`` under ``allow_neg_eigval``, as 0.5.1 does, drops both flags, and refuses
+    ``allow_neg_eigval`` alone as 0.5.1 does. Each kernel is wrapped once, keeping its signature.
+    """
     remote = remote_module()
     kernels = (remote.chunk_kda, remote.fused_recurrent_kda)
     _remote_fixes._patch_kda_beta_sigmoid(remote)

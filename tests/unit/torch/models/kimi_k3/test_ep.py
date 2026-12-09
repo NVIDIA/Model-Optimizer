@@ -13,13 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Expert-parallel adapter for Kimi-K3 (``kimi_k3``), whose kimi_linear backbone is remote code.
-
-The checkpoint's modeling is not available here, so the tests build a stand-in remote module -- the
-classes and functions the adapter patches, with the per-expert ``nn.ModuleList`` MoE the remote code
-ships -- and check what the adapter does to it on tiny CPU tensors. Every process-wide patch is
-undone after each test.
-"""
+"""Kimi-K3's expert-parallel adapter on a stand-in of its remote code, on tiny CPU tensors."""
 
 import copy
 import sys
@@ -125,13 +119,9 @@ _MOE_VARIANTS = {
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
 @pytest.mark.parametrize("overrides", list(_MOE_VARIANTS.values()), ids=list(_MOE_VARIANTS))
 def test_the_patched_block_reproduces_the_remote_per_expert_forward(overrides, dtype):
-    """Swapping the per-expert ModuleList for the fused module keeps the output of a block that
-    computes what the checkpoint's computes: the latent projections, the latent RMSNorm and the
-    shared experts stay around the fused call, w1 / w3 / w2 are the gate rows, the up rows and the
-    down of the fused params, the router's picks and scaled weights reach the fused experts as they
-    are, and a ``situ`` model hands the full [gate; up] row to the remote ``SituAndMul``. A block
-    built before the patch, as a model loaded earlier in the process holds, keeps its per-expert
-    experts and its own forward."""
+    """The fused block computes what the checkpoint's per-expert block computes, in each config variant;
+    a block built before the patch keeps its own forward.
+    """
     remote = remote_module()
     config = _config(
         **{
@@ -208,10 +198,9 @@ def test_registered_conversions_fuse_w1_w3_into_gate_up_and_stack_w2():
 
 @pytest.mark.usefixtures("private_conversion_registry")
 def test_packed_experts_export_under_the_checkpoints_names():
-    """The decompressor rewrites the registered converters to read the packed experts, and the model
-    keeps the rewritten ones as the conversions its load ran. The export names the experts back
-    through them, so they reverse as the fusion they rewrote: to the checkpoint's ``w1``/``w3``/``w2``,
-    not to ModelOpt's ``gate_proj``/``up_proj``/``down_proj``."""
+    """The export names the packed experts back through the decompressor's rewritten converters, to the
+    checkpoint's ``w1``/``w3``/``w2``.
+    """
     kimi_k3._register_kimi_k3_conversions()
     packed = [
         _onfly_decompress._compressedify(conv, None, None, ("weight_packed", "weight_scale"))
@@ -273,11 +262,9 @@ def _prepare(config):
 def test_prepare_sets_the_plan_and_a2a_experts_and_hands_the_quant_config_to_the_decompressor(
     monkeypatch,
 ):
-    """The plan goes on the text config (its globs are written against the language model) and is
-    the one the spec states for a run that skips prepare, the experts forward is ``torch_a2a``, the
-    kimi_linear fusion is registered, and the decompressor sees the compressed-tensors config before
-    it is dropped at every level the decompressor reads one (so transformers builds no competing
-    quantizer)."""
+    """``prepare`` puts the spec's plan and ``torch_a2a`` on the text config, registers the fusion, hands
+    the decompressor the scheme and then drops ``quantization_config`` at every level.
+    """
     seen = []
     monkeypatch.setattr(
         _onfly_decompress,

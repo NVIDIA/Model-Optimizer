@@ -13,11 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""kimi_k3 specs (HF model type ``kimi_k3``).
-
-Kimi-K3: a remote-code VLM on the kimi_linear backbone, with packed mxfp4 experts that are
-decompressed at load.
-"""
+"""Kimi-K3's spec: a remote-code VLM on kimi_linear, whose packed MXFP4 experts decompress as they load."""
 
 from ..specs import EPSpec, ModelSpec, register
 from .ep import BASE_MODEL_EP_PLAN, MODEL_TYPE, make_buildable, prepare, prepare_refusal

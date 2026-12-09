@@ -13,15 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""A tiny Kimi-K3-shaped model, as remote code: tests copy it into a checkpoint as ``modeling_kimi_k3.py``.
+"""A tiny Kimi-K3-shaped model as remote code: tests copy it into a checkpoint as ``modeling_kimi_k3.py``.
 
-It has the module tree, the names and the MoE the Kimi-K3 adapter patches, as the checkpoint's own
-code builds them: a VLM-shaped ``KimiK3ForConditionalGeneration`` whose ``language_model`` is a
-``KimiLinearForCausalLM`` (model type ``kimi_linear``), a dense first layer, and then
-``block_sparse_moe`` blocks of per-expert ``w1``/``w3``/``w2`` in a latent space, with the latent norm,
-shared experts and the ``situ`` gate. The adapter's patched MoE forward runs, so the per-expert blocks
-have none of their own. A per-token linear stands in for the attention, which the expert-parallel
-path leaves alone.
+It has the module tree and names the adapter patches. Its MoE blocks have no forward of their own:
+the adapter's patched one runs.
 """
 
 import torch

@@ -106,19 +106,10 @@ def _patch_kda_a_log(kmod) -> None:
 
 
 def _patch_kda_beta_sigmoid(kmod) -> None:
-    """Apply the KDA gate's sigmoid in torch for the kernels that ignore the flag asking for it.
+    """Apply KDA's ``sigmoid(beta)`` in torch for kernels that take no ``use_beta_sigmoid_in_kernel``.
 
-    fla-core 0.5.0 and older take neither ``use_beta_sigmoid_in_kernel`` nor ``allow_neg_eigval``:
-    both land in their ``chunk_kda`` / ``fused_recurrent_kda``'s ``**kwargs``, their Triton kernels
-    use the raw gate, and on trained weights the delta-rule recurrence (``|1 - beta*||k||^2| > 1``)
-    diverges to inf, a NaN amax in calibration. Random weights keep ``beta`` small enough to hide
-    it. Such a kernel is wrapped: asked for the sigmoid, it gets ``sigmoid(beta)``, or
-    ``2 * sigmoid(beta)`` under ``allow_neg_eigval``, as fla-core 0.5.1 and later compute them
-    (here in float32, cast back to beta's dtype), and neither flag. fla-core 0.5.1 and later take
-    both flags and apply them themselves, so their kernels are left as they are, and the FlashKDA
-    backend, which requires the flag, still runs. Idempotent: a kernel is wrapped unless it carries
-    the wrapper's mark, as executing the module again in place binds its kernels anew and keeps its
-    other globals.
+    fla-core 0.5.0 and older ignore the flag (their Triton kernels use the raw gate, which diverges on
+    trained weights); 0.5.1 and later apply it themselves and are left alone. Idempotent per kernel.
     """
     kernels = [
         f for f in ("chunk_kda", "fused_recurrent_kda") if getattr(kmod, f, None) is not None
@@ -171,6 +162,7 @@ def _patch_kda_beta_sigmoid(kmod) -> None:
                             f"itself (signature: {params or 'unavailable'}); on the raw gate the KDA "
                             "recurrence diverges to inf on trained weights."
                         )
+                    # As 0.5.1 and later: 2 * sigmoid(beta) under allow_neg_eigval.
                     scale = 2.0 if neg_eigval else 1.0
                     squashed = (scale * torch.sigmoid(beta.float())).to(beta.dtype)
                     if pos is None:

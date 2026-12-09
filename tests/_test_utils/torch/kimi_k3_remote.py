@@ -27,11 +27,8 @@ from torch import nn
 def remote_module(name="kimi_k3_remote_stub"):
     """A stand-in for the remote modeling namespace: everything the adapter patches, as shipped.
 
-    Its MoE block computes what the checkpoint's ``modeling_kimi_linear.py`` computes: the ``situ``
-    activation in fp32, the sigmoid router with its correction bias, grouped routing,
-    renormalization and scaling factor, RMSNorm, and ``moe_infer``'s sum in the routing weights'
-    dtype. The adapter keeps the gate, the activation and the norm and swaps the experts, so the
-    tests compare its fused block against this one.
+    Its MoE block computes what the checkpoint's ``modeling_kimi_linear.py`` computes, so the tests
+    compare the adapter's fused block against it.
     """
     remote = types.ModuleType(name)
     remote.calls = []

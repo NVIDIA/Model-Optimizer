@@ -13,59 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""DP=EP all-to-all support for Kimi-K3 (``kimi_k3``).
+"""Expert parallelism for Kimi-K3 (``kimi_k3``), by patching the checkpoint's own remote code.
 
-a remote-code VLM whose text backbone is ``kimi_linear`` (KDA/linear attention + DeepSeek-V3-style routed MoE with a
-LATENT expert space).
-
-Kimi-K3 has no transformers-native modeling: transformers ships no ``kimi_k3``, and its native
-``kimi_linear`` (5.17+) is the text-only Kimi Linear, whose MoE has neither Kimi-K3's latent expert
-projections and norm nor its ``situ`` activation. So -- unlike ``kimi_k25``, which swaps to native
-``deepseek_v3`` -- we cannot get EP-capable fused experts by swapping in a native backbone. We must
-adapt the checkpoint's REMOTE code in place. Two structural obstacles and how this plugin removes them:
-
-1. **Per-expert ``nn.ModuleList``.** The remote ``KimiSparseMoeBlock`` holds ``self.experts`` as an
-   ``nn.ModuleList`` of ``num_experts`` ``KimiBlockSparseMLP`` (each a separate ``w1``=gate / ``w3``=up /
-   ``w2``=down Linear), and its ``forward`` runs a hardcoded per-expert Python loop (``moe_infer``). The
-   transformers EP framework (and ModelOpt's ``torch_a2a`` transport) instead needs the FUSED 3-D grouped
-   params ``gate_up_proj [E, 2*I, H]`` / ``down_proj [E, H, I]`` behind ``ExpertsInterface``. This plugin
-   replaces ``self.experts`` with a fused ``KimiK3Experts`` module (decorated with
-   ``use_experts_implementation``) and rewrites ``KimiSparseMoeBlock.forward`` to dispatch through it -- so
-   the generic ``torch_a2a`` experts forward (NCCL all-to-all -> quantizable ``_grouped_linear``) takes over.
-
-2. **No expert fusion for the checkpoint's names.** The checkpoint stores per-expert ``w1``/``w3``/``w2``
-   (gate/up/down), and transformers registers no expert fusion for custom-code models. This plugin
-   registers ``kimi_linear`` WeightConverters that fuse ``...experts.<i>.w1|w3`` into ``gate_up_proj`` and
-   stack ``w2`` into ``down_proj``, which the ``grouped_gemm`` plan entries then EP-shard.
-
-3. **Compressed (mxfp4) experts.** In this checkpoint the 896 routed experts are compressed-tensors
-   ``mxfp4-pack-quantized`` (4-bit, group 32; stored as ``w1/w3/w2.weight_packed`` + ``.weight_scale``) --
-   everything else (attention, shared experts, latent projections, dense layer, embeddings, lm_head,
-   vision) is plain bf16. This plugin installs the format-agnostic on-the-fly decompressor
-   (``_onfly_decompress``) so from_pretrained dequantizes each per-expert packed weight -> bf16 INSIDE
-   the fused-expert conversion (EP-shard-aware -- only this rank's local experts), then drops the
-   ``quantization_config`` so transformers does not build a compressed-tensors HF quantizer. ModelOpt PTQ
-   then inserts fp8/nvfp4 quantizers on the resulting bf16 fused params. (Re-quantizing an already-4-bit
-   model to fp8/nvfp4 is lossy-on-lossy; that is the meaning of PTQ-ing this checkpoint.)
-
-Kimi-K3 specifics preserved as DENSE / replicated (NOT quantized through the EP experts path):
-  * the LATENT MoE wrapper -- ``routed_expert_down_proj`` (H->H_latent) / ``routed_expert_up_proj``
-    (H_latent->H) and the optional ``routed_expert_norm`` -- the experts run in the H_latent
-    (``routed_expert_hidden_size``) space between them; the block forward keeps these around the fused call.
-  * the always-on ``shared_experts`` (a dense ``KimiMLP``) and the inline ``gate`` (``KimiMoEGate``,
-    sigmoid noaux_tc). The gate runs over the REPLICATED router weight and emits GLOBAL top-k ids, so it
-    stays a plain replicated module (no ``ep_router`` plan entry -- as for deepseek_v3's global-id
-    gate). The custom ``situ`` SwiGLU (``SituAndMul``) is preserved via the fused module's
-    ``_apply_gate``.
-
-VLM: the plan is set on ``text_config`` and bubbles up under ``language_model.model.*`` (the VLM builds
-``self.language_model = KimiLinearForCausalLM(config.text_config)``); vision tower + mm projector stay bf16.
-
-Also shims ``OutputRecorder`` back into ``transformers.utils.generic`` (the remote code imports it there,
-but it moved to ``transformers.modeling_utils``) so the modeling imports at all.
-
-Version floor: transformers >= 5.13, which it was developed and validated against (the spec declares it),
-with flash-linear-attention (FLA) 0.5.0, which the remote code's KDA layers need at runtime.
+transformers ships no model that builds Kimi-K3 (its ``kimi_linear``, 5.17+, is the text-only Kimi
+Linear, without K3's latent experts or ``situ``), so ``prepare`` fuses the remote MoE block's experts
+behind transformers' experts interface. Needs transformers 5.13+, and fla-core for the KDA layers.
 """
 
 import torch
@@ -90,10 +42,8 @@ MODEL_TYPE = "kimi_k3"
 # Its kimi_linear backbone's model type, which the fused-expert converters register under.
 BACKBONE_MODEL_TYPE = "kimi_linear"
 
-# base-relative EP plan (bubbles to `language_model.model.<key>` in the VLM). MoE lives at
-# `layers.*.block_sparse_moe` (NOT `.mlp`; layer 0 is dense `.mlp`). Fused expert params shard dim-0 via
-# grouped_gemm; the experts container gets the EP group via moe_tp_experts (-> torch_a2a_experts for a2a).
-# No `ep_router` entry: KimiMoEGate runs inline over the replicated router weight and emits GLOBAL ids.
+# The EP plan, relative to the language model. No router entry: KimiMoEGate picks global expert ids
+# over the replicated router weight.
 BASE_MODEL_EP_PLAN = {
     "layers.*.block_sparse_moe.experts.gate_up_proj": "grouped_gemm",
     "layers.*.block_sparse_moe.experts.down_proj": "grouped_gemm",
@@ -102,23 +52,12 @@ BASE_MODEL_EP_PLAN = {
 
 
 def _find_remote_module(package: str):
-    """Return the loaded remote backbone module.
-
-    the one in ``package`` that DEFINES ``KimiSparseMoeBlock`` (the Kimi MoE block this plugin patches) -- or
-    None. Name-independent; see ``_find_module_defining``.
-    """
+    """The loaded module in ``package`` that defines ``KimiSparseMoeBlock``, or ``None``."""
     return _find_module_defining("KimiSparseMoeBlock", package)
 
 
 def _build_fused_experts_class(kmod):
-    """Build the fused experts class the expert-parallel path needs.
-
-    Build the fused ``KimiK3Experts`` class (bound to the remote module's ``SituAndMul``), decorated
-    with ``use_experts_implementation`` so its forward dispatches through transformers' ``ExpertsInterface``
-    and honors ``config._experts_implementation`` (``torch_a2a`` at EP-PTQ time). Stores the standard fused
-    grouped params ``gate_up_proj [E, 2*I, H_latent]`` / ``down_proj [E, H_latent, I]`` (``is_transposed=
-    False``, ``[E, out, in]``). ``_apply_gate`` preserves Kimi's ``situ`` SwiGLU.
-    """
+    """Fused ``[E, out, in]`` experts behind transformers' experts interface, with the remote gate."""
     from transformers.integrations.moe import use_experts_implementation
 
     SituAndMul = kmod.SituAndMul  # noqa: N806 (a class, keeping its own name)
@@ -128,7 +67,7 @@ def _build_fused_experts_class(kmod):
         def __init__(self, config, hidden_dim):
             super().__init__()
             self.num_experts = config.num_experts
-            # The width the MoE block runs its experts at: the latent one under latent MoE, else hidden.
+            # The latent width under latent MoE, else the hidden one.
             self.hidden_dim = hidden_dim
             self.intermediate_dim = config.moe_intermediate_size
             self.gate_up_proj = nn.Parameter(
@@ -137,7 +76,7 @@ def _build_fused_experts_class(kmod):
             self.down_proj = nn.Parameter(
                 torch.empty(self.num_experts, self.hidden_dim, self.intermediate_dim)
             )
-            # explicit attrs the experts forwards read (also set by use_experts_implementation).
+            # What the experts forwards read (use_experts_implementation sets them too).
             self.has_gate = True
             self.has_bias = False
             self.is_transposed = False
@@ -148,28 +87,19 @@ def _build_fused_experts_class(kmod):
                 self._situ = None
 
         def _apply_gate(self, gate_up: torch.Tensor) -> torch.Tensor:
-            # SituAndMul takes the FULL concat [gate; up] and splits internally -- matches the fused
-            # gate_up_proj row layout (rows [0:I]=gate from w1, [I:2I]=up from w3).
+            # SituAndMul takes the whole [gate; up] row, which is gate_up_proj's [w1; w3].
             if self._situ is not None:
                 return self._situ(gate_up)
             gate, up = gate_up.chunk(2, dim=-1)
             return nn.functional.silu(gate) * up
 
-    # No forward of its own: transformers' grouped_mm / batched_mm or torch_a2a run it, and an "eager"
-    # experts implementation raises (nn.Module has no forward). is_transposed=False: [E, out, in];
-    # has_gate=True: gate_up is fused (2*I) and split by _apply_gate; has_bias=False.
+    # No forward of its own: grouped_mm, batched_mm or torch_a2a runs it, and "eager" raises.
     use_experts_implementation(KimiK3Experts, is_transposed=False, has_bias=False, has_gate=True)
     return KimiK3Experts
 
 
 def _patch_kimi_moe_block(kmod) -> None:
-    """Replace the per-expert ModuleList with the fused experts module.
-
-    Swap ``KimiSparseMoeBlock.experts`` (per-expert ModuleList) for the fused experts module and rewrite
-    its ``forward`` to dispatch through it (keeping the latent down/up projections, optional norm, and
-    shared experts around the fused call). A block built before the patch keeps its per-expert experts,
-    and so its own forward. Idempotent.
-    """
+    """Swap ``KimiSparseMoeBlock``'s per-expert experts for the fused module. Idempotent."""
     Block = kmod.KimiSparseMoeBlock  # noqa: N806 (a class, keeping its own name)
     if getattr(Block, "_kimi_k3_ep_patched", False):
         return
@@ -180,16 +110,14 @@ def _patch_kimi_moe_block(kmod) -> None:
 
     def _init(self, config, *args, **kwargs):
         _orig_init(self, config, *args, **kwargs)
-        # Replace the ModuleList of per-expert MLPs with the fused grouped-param module (EP-capable), as
-        # wide as the space the block runs its experts in. The block decides latent MoE itself (Kimi-K3's
-        # config has no use_latent_moe field) and the forward below follows it, so read it off the block.
+        # Kimi-K3's config has no use_latent_moe field: the block decides it, so read it off that.
         del self.experts
         width = config.routed_expert_hidden_size if self.use_latent_moe else config.hidden_size
         self.experts = FusedExperts(config, width)
 
     def _forward(self, hidden_states):
         if isinstance(self.experts, nn.ModuleList):
-            # Built before the patch: the per-expert experts only the block's own forward runs.
+            # Built before the patch: keep its own forward.
             return _orig_forward(self, hidden_states)
         identity = hidden_states
         orig_shape = hidden_states.shape
@@ -197,7 +125,6 @@ def _patch_kimi_moe_block(kmod) -> None:
         hidden_states = hidden_states.reshape(-1, hidden_states.shape[-1])
         if self.use_latent_moe:
             hidden_states = self.routed_expert_down_proj(hidden_states)
-        # Fused / a2a experts: returns the top-k-combined output in the latent space.
         y = self.experts(hidden_states, topk_idx, topk_weight)
         if self.use_latent_moe:
             if self.latent_moe_use_norm:
@@ -215,12 +142,7 @@ def _patch_kimi_moe_block(kmod) -> None:
 
 
 def _patch_remote_module(module) -> bool:
-    """Apply ``prepare``'s patches to one remote module of Kimi-K3's code: whether it changed it.
-
-    The fused-expert MoE block and the fixes go on the module defining ``KimiSparseMoeBlock``, the
-    ``tie_weights`` shim on the one defining ``KimiK3ForConditionalGeneration``; any other module is
-    left as it is. Idempotent.
-    """
+    """Apply ``prepare``'s patches to one module of Kimi-K3's code; whether it changed it."""
     changed = False
     block = getattr(module, "KimiSparseMoeBlock", None)
     if block is not None and block.__module__ == module.__name__:
@@ -241,11 +163,7 @@ def _patch_remote_module(module) -> bool:
 
 
 def _make_importable() -> None:
-    """Make Kimi-K3's code import: the ``OutputRecorder`` it imports, and its imports staged.
-
-    transformers no longer keeps ``OutputRecorder`` where the code imports it from, and stages only
-    the direct relative imports.
-    """
+    """Make Kimi-K3's code import: transformers moved ``OutputRecorder`` and stages only some imports."""
     _install_output_recorder_shim()
     stage_full_remote_closure()
 
@@ -253,29 +171,18 @@ def _make_importable() -> None:
 def make_buildable(
     hf_config, *, ckpt_path: str | None = None, trust_remote_code: bool = False, **_
 ) -> None:
-    """What Kimi-K3's own code needs to import and build on this transformers, and nothing more.
+    """What Kimi-K3's code needs to import and build here. Idempotent.
 
-    Its imports (:func:`_make_importable`), and its VLM class's ``tie_weights`` taking the keyword
-    arguments transformers' ``post_init`` passes it. None of it changes what the model computes or
-    loads, so the plan decision runs it before ``prepare``, whatever plan comes out. With no
-    checkpoint, or code this load may not run, there is nothing to build, and it installs nothing.
-    Idempotent.
+    It changes nothing the model computes, so the plan decision runs it before ``prepare``.
     """
     if ckpt_path is None or not trust_remote_code:
         return
-    # Makes the code importable first.
     package = _force_load_remote_modeling(hf_config, ckpt_path, trust_remote_code).__module__
     _shim_tie_weights_kwargs(package.rpartition(".")[0])
 
 
 def _force_load_remote_modeling(hf_config, ckpt_path: str, trust_remote_code: bool) -> type:
-    """Import the remote modeling now, so its classes can be patched before the model is built.
-
-    Force the remote modeling into ``sys.modules`` (so we can monkey-patch its classes BEFORE
-    ``from_pretrained`` instantiates the model) by resolving the model class the checkpoint's config
-    declares in its ``auto_map`` -- no hardcoded remote file/module name. Makes the code importable
-    first. Returns that class, whose package holds this checkpoint's remote code.
-    """
+    """Import the class the ``auto_map`` names, so its module can be patched before a build."""
     class_ref = _model_class_ref(hf_config)
     if not class_ref:
         raise RuntimeError(_NO_MODEL_CLASS)
@@ -298,12 +205,9 @@ def _model_class_ref(hf_config) -> str | None:
 
 
 def _checkpoint_quantized(ckpt_path: str) -> bool:
-    """Whether the checkpoint's own ``config.json`` has a ``quantization_config``, at any level.
+    """Whether the checkpoint's ``config.json`` has a ``quantization_config``.
 
-    The config ``prepare`` is handed cannot always say: ``prepare`` drops its quantization_config,
-    and the decompressor clears its mark at the load, so a config prepared and loaded before has
-    neither. ``prepare`` is handed no hub options, so a hub id is read at its default revision; a
-    local checkpoint, the usual case, is read as it is.
+    A config prepared and loaded before has lost its own.
     """
     from transformers import PretrainedConfig
 
@@ -318,24 +222,11 @@ def _checkpoint_quantized(ckpt_path: str) -> bool:
 
 
 def _register_kimi_k3_conversions() -> None:
-    """Register the per-expert to fused-expert weight converters.
+    """Fuse the checkpoint's ``w1``/``w3``/``w2`` into ``gate_up_proj``/``down_proj``. Idempotent.
 
-    Register the per-expert ``w1/w3/w2 -> gate_up_proj/down_proj`` fusion WeightConverters for Kimi-K3's
-    ``kimi_linear`` backbone.
-
-    transformers 5.13's ``get_model_conversion_mapping`` SKIPS building any weight conversions for
-    custom-code (remote) models unless their class/model_type is in ``USER_REGISTERED_MAPPINGS``
-    (``if submodule.is_custom_code() and class_name/model_type not in USER_REGISTERED_MAPPINGS: continue``).
-    Kimi-K3 is remote code, so the per-expert -> fused-expert fusion is NEVER built: the checkpoint's
-    ``experts.<i>.w1/w3/w2.weight_packed`` land as UNEXPECTED and the model's fused ``gate_up_proj`` /
-    ``down_proj`` as MISSING (newly-initialized garbage, and allocated at FULL 896-expert size on every
-    rank -> OOM at scale). Register the fusion converters ourselves (mirrors transformers' own native
-    ``mlp.experts.*.w1/w3/w2.weight`` fusion, adapted to K3's ``block_sparse_moe.experts``): w1=gate,
-    w3=up (Concatenate gate-then-up on dim 1), w2=down. The on-the-fly decompressor then rewrites these
-    ``.weight`` sources to the checkpoint's ``.weight_packed`` + scales (mxfp4 -> bf16). Idempotent.
+    transformers builds no conversions for remote code unless they are registered.
     """
-    # transformers is optional. Its conversion API is in every version prepare() accepts, and a
-    # load without it would leave the experts MISSING, so an ImportError here must stop the load.
+    # Without these the experts would load missing, so an ImportError must stop the load.
     from transformers.conversion_mapping import register_checkpoint_conversion_mapping
     from transformers.core_model_loading import Concatenate, MergeModulelist, WeightConverter
 
@@ -356,12 +247,8 @@ def _register_kimi_k3_conversions() -> None:
             ),
         ]
 
-    # Register for the backbone MODEL_TYPE "kimi_linear" ONLY (not the class names). The VLM nests
-    # KimiLinearForCausalLM (`language_model`) -> KimiLinearModel (`language_model.model`), both model_type
-    # kimi_linear; registering by model_type applies the fusion ONCE (at the outer `language_model.` scope)
-    # and the inner submodule is de-duplicated (ancestor already claimed the model_type). Registering the
-    # CLASS names too would apply it a second time at `language_model.model.` scope -> the same expert keys
-    # converted twice -> conflict at load.
+    # By model type only: the VLM nests two kimi_linear modules, and class names too would fuse the
+    # same keys twice.
     register_checkpoint_conversion_mapping(BACKBONE_MODEL_TYPE, _mapping(), overwrite=True)
     print_rank_0(
         "[kimi_k3] registered per-expert w1/w3/w2 -> gate_up_proj/down_proj fusion for kimi_linear "
@@ -381,12 +268,7 @@ _UNTRUSTED = (
 
 
 def _quantized(hf_config, ckpt_path: str) -> bool:
-    """Whether the checkpoint's experts need the decompressor.
-
-    By the config, or by the checkpoint's own ``config.json`` for a config prepared and loaded
-    before.
-    """
-    # At any level the decompressor reads one, llm_config's included.
+    """Whether the experts need the decompressor, by the config or the checkpoint's own."""
     found = _onfly_decompress._find_quantization_config(hf_config) is not None
     return found or _checkpoint_quantized(ckpt_path)
 
@@ -394,11 +276,7 @@ def _quantized(hf_config, ckpt_path: str) -> bool:
 def prepare_refusal(
     hf_config, *, ckpt_path: str | None = None, trust_remote_code: bool = False, **_
 ) -> str | None:
-    """Why :func:`prepare` would refuse this checkpoint, or ``None``, found changing nothing.
-
-    Its own refusals, a config naming no class to load the checkpoint's code by, and the
-    decompressor's for a quantized checkpoint, without installing the decompressor.
-    """
+    """Why :func:`prepare` would refuse this checkpoint, or ``None``, without changing anything."""
     if ckpt_path is None:
         return _NO_CHECKPOINT
     if not trust_remote_code:
@@ -417,21 +295,10 @@ def prepare(
     trust_remote_code: bool = False,
     **_,
 ):
-    """Adapt Kimi-K3's remote MoE to the EP/a2a framework and set its EP plan.
+    """Patch Kimi-K3's remote code for an expert-parallel load, and set the plan on ``text_config``.
 
-    Steps: install the decompressor -> shim OutputRecorder -> force-load + monkey-patch the remote
-    KimiSparseMoeBlock (fused experts + ExpertsInterface forward) -> set base_model_ep_plan on
-    text_config -> register the w1/w3/w2 fusion converters. Returns the same config object, mutated in
-    place.
-
-    The 896 ``mxfp4-pack-quantized`` routed experts are DECOMPRESSED at load: ``_onfly_decompress``
-    dequantizes each local expert's packed weight -> bf16 INSIDE the fused-expert conversion, stored as
-    bf16 fused params, and the compressed-tensors ``quantization_config`` is dropped. ModelOpt then
-    inserts/calibrates/folds the fp8/nvfp4 quantizers on those bf16 params. That is ~4x the packed HBM
-    (the memory bottleneck), but PTQ needs the bf16 weights.
-
-    Only an expert-parallel plan runs it. Its patches are process-wide (the remote MoE block class,
-    the kimi_linear converters), so load another model of that type in a new process.
+    Its patches are process-wide (the remote MoE block class, the kimi_linear converters), so load
+    another model of that type in a new process.
     """
     # Not at module scope: the model registry imports this module, and modelopt.torch.utils.moe
     # imports the registry.
@@ -440,29 +307,19 @@ def prepare(
     if ckpt_path is None:
         raise ValueError(_NO_CHECKPOINT)
     if not trust_remote_code:
-        # Patching below imports the checkpoint's own modeling code, and transformers'
-        # get_class_from_dynamic_module runs it without checking trust_remote_code itself.
+        # get_class_from_dynamic_module runs the checkpoint's code without checking trust.
         raise ValueError(_UNTRUSTED)
     if _model_class_ref(hf_config) is None:
-        # Checked before the decompressor or a shim is installed, so the refusal leaves the process
-        # as it was.
+        # Before anything is installed, so the refusal leaves the process as it was.
         raise RuntimeError(_NO_MODEL_CLASS)
 
     text_cfg = getattr(hf_config, "text_config", None) or hf_config
 
-    # The 896 routed experts are compressed-tensors `mxfp4-pack-quantized` (4-bit, group 32); everything
-    # else (attention, shared experts, latent projections, dense layer, embeddings, lm_head, vision) is
-    # plain bf16. The decompressor is the step that can still refuse the checkpoint, so it comes before
-    # anything below patches the process: a refusal leaves it unchanged. Its hooks rewrite only the
-    # converters of a config it marked. Plain bf16 experts come without a quantization_config. The
-    # checkpoint's own config counts too: a config prepared and loaded before has lost both its
-    # quantization_config and the mark, and the install refuses it rather than let the experts load
-    # newly initialized.
+    # The decompressor can still refuse the checkpoint, so it comes before any patch.
     if _quantized(hf_config, ckpt_path):
         _onfly_decompress.install_onfly_decompress(hf_config)
 
-    # This checkpoint's remote code, not whichever revision this process imported first. Every patch
-    # is idempotent, so a repeat prepare for the same checkpoint changes nothing.
+    # This checkpoint's revision of the code; every patch is idempotent.
     package = _force_load_remote_modeling(hf_config, ckpt_path, trust_remote_code).__module__
     package = package.rpartition(".")[0]
     kmod = _find_remote_module(package)
@@ -471,27 +328,20 @@ def prepare(
             "kimi_k3: could not locate the loaded remote module defining KimiSparseMoeBlock to patch"
         )
     _patch_kimi_moe_block(kmod)
-    # Kept on every module of this code transformers loads, as the other Kimi adapters keep theirs:
-    # it executes a module again when the files it hashes change, and loads another copy for another
-    # path to the checkpoint, and the prepared config and the converters assume the patched block.
+    # Kept on every copy of this code transformers loads: another path, or files that changed.
     vlm_module = _find_module_defining("KimiK3ForConditionalGeneration", package)
     for module in {kmod, vlm_module} - {None}:
         _patch_remote_module(module)
         keep_patched(f".{module.__name__.rpartition('.')[2]}", _patch_remote_module)
 
     if not getattr(text_cfg, "base_model_ep_plan", None):
-        # grouped_gemm shards the bf16 fused params; the experts container goes through moe_tp_experts
-        # (-> torch_a2a_experts).
         text_cfg.base_model_ep_plan = dict(BASE_MODEL_EP_PLAN)
-    # transformers refuses to build a model whose experts implementation it has not registered: on the
-    # expert-parallel route, the only one that runs prepare, before anything builds this config.
+    # transformers builds a model only with a registered experts implementation.
     register_torch_a2a()
     text_cfg._experts_implementation = "torch_a2a"
 
-    # The per-expert w1/w3/w2 -> gate_up_proj/down_proj fusion converters (tf 5.13 skips these for
-    # custom-code models). The decompressor rewrites them into compressed-aware (weight_packed -> bf16)
-    # ones at the load, so both need only come before it. Drop quantization_config afterwards, at
-    # every level the decompressor reads one, so transformers builds no competing HF quantizer.
+    # The decompressor rewrites these converters at the load. Without quantization_config, transformers
+    # builds no quantizer of its own.
     _register_kimi_k3_conversions()
     for cfg in config_levels(hf_config):
         if getattr(cfg, "quantization_config", None) is not None:

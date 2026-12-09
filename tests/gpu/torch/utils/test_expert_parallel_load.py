@@ -966,10 +966,9 @@ def _kimi_k3_expert_parallel_job(rank, size, ckpt_dir):
 def test_kimi_k3_packed_experts_load_and_calibrate_expert_parallel(
     need_2_gpus, dist_workers, tmp_path
 ):
-    """A Kimi-K3-shaped remote checkpoint with packed MXFP4 experts, loaded expert-parallel through
-    its model spec: each rank decompresses only its own experts, and the sharded model's logits and
-    calibration match the whole model's on a single GPU. Each rank's checks are gathered before any
-    rank fails, so a regression fails instead of hanging."""
+    """Kimi-K3 with packed MXFP4 experts, loaded expert-parallel: each rank decompresses only its own
+    experts, and the logits and calibration match the whole model's on one GPU.
+    """
     pytest.importorskip(
         "compressed_tensors",
         minversion="0.16",
