@@ -927,32 +927,44 @@ def test_update_kv_cfg_for_mla_extends_kv_presets(rope_dim, expected):
 
     updated = ptq_utils.update_kv_cfg_for_mla(torch.nn.Sequential(mla), kv_cfg)
 
-    added, mla_query = updated[num_preset_entries:-1], updated[-1]
+    added = updated[num_preset_entries:]
     assert [entry["quantizer_name"] for entry in added] == expected
     assert all(
         entry["cfg"] == {**base_cfg, "block_sizes": mla_block_sizes} and entry["enable"]
         for entry in added
     )
-    # The presets cast the query to FP8; vLLM's NVFP4 MLA cache reads a BF16 one.
-    assert mla_query == {
+
+
+@pytest.mark.skipif(VllmMLAAttention is None, reason="this vLLM has no MLAAttention")
+@pytest.mark.parametrize(
+    ("quant_config", "mla_query_cast"),
+    [
+        # A per-head KV unit leaves the MLA cache unquantized, so the MLA query stays BF16.
+        ({"recipe_path": "general/ptq/nvfp4_default-kv_fp8_cast", "kv_quant_cfg": None}, False),
+        # vLLM casts the MLA query to FP8 for an FP8 latent cache ...
+        ({"recipe_path": None, "kv_quant_cfg": "FP8_KV_CFG"}, True),
+        # ... but its NVFP4 MLA cache (nvfp4_ds_mla) reads a BF16 query.
+        ({"recipe_path": None, "kv_quant_cfg": "NVFP4_KV_CFG"}, False),
+    ],
+    ids=("recipe", "fp8-preset", "nvfp4-preset"),
+)
+def test_get_quant_config_casts_the_mla_query_only_for_an_fp8_mla_cache(
+    quant_config, mla_query_cast
+):
+    ptq_utils = _load_example_module("vllm_ptq_utils")
+    mla = _new_attention(VllmMLAAttention)
+    mla.qk_rope_head_dim = 0
+
+    cfg = ptq_utils.get_quant_config({**quant_config, "quant_cfg": None}, torch.nn.Sequential(mla))
+
+    mla_query_off = {
         "quantizer_name": "*q_bmm_quantizer",
         "parent_class": "vllm_MLAAttention",
         "enable": False,
     }
-
-
-@pytest.mark.skipif(VllmMLAAttention is None, reason="this vLLM has no MLAAttention")
-def test_update_kv_cfg_for_mla_keeps_the_fp8_query_cast_for_fp8_mla():
-    """vLLM's dense MLA backends cast the query to FP8 for an FP8 cache, so only NVFP4 drops it."""
-    ptq_utils = _load_example_module("vllm_ptq_utils")
-    mla = _new_attention(VllmMLAAttention)
-    mla.qk_rope_head_dim = 0
-    kv_cfg = copy.deepcopy(mtq.FP8_KV_CFG["quant_cfg"])
-    updated = ptq_utils.update_kv_cfg_for_mla(torch.nn.Sequential(mla), copy.deepcopy(kv_cfg))
-    assert updated == [
-        *kv_cfg,
-        {"quantizer_name": "*kv_c_bmm_quantizer", "cfg": kv_cfg[0]["cfg"], "enable": True},
-    ]
+    last = cfg["quant_cfg"][-1]
+    last = last.model_dump(exclude_none=True) if hasattr(last, "model_dump") else last
+    assert (last == mla_query_off) != mla_query_cast
 
 
 @pytest.mark.skipif(VllmMLAAttention is None, reason="this vLLM has no MLAAttention")
@@ -968,7 +980,7 @@ def test_update_kv_cfg_for_mla_skips_non_mla_and_warns_on_affine():
     # The MLA latent gets the base (non-affine) format, as plain NVFP4.
     base_cfg = kv_cfg[0]["cfg"]
     block_sizes = {k: v for k, v in base_cfg["block_sizes"].items() if k != "fp8_upcast"}
-    assert updated[-2] == {
+    assert updated[-1] == {
         "quantizer_name": "*kv_c_bmm_quantizer",
         "cfg": {**base_cfg, "block_sizes": block_sizes},
         "enable": True,

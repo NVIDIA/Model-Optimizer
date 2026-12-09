@@ -35,6 +35,7 @@ from modelopt.torch.quantization.kv_cache_auto_quant import (
     _quantizer_fingerprint,
     _solve_additive_recipe,
     _validate_kv_only_config,
+    _validate_search_inputs,
 )
 from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.utils.distributed import ParallelState
@@ -115,6 +116,23 @@ def test_kv_candidate_requires_exact_bits_and_both_sides():
                 ],
                 effective_bits=8.0,
             )
+        )
+
+
+@pytest.mark.parametrize(("preset", "bits"), [("FP8_KV_CFG", 8.0), ("NVFP4_KV_CFG", 4.5)])
+def test_kv_candidate_drops_the_query_cast_of_kv_presets(preset, bits):
+    """The KV presets also cast the query to FP8 (scale 1, never exported); the search drops it."""
+    raw = {**getattr(mtq, preset), "effective_bits": bits, "algorithm": "max"}
+    _, [(_, config)] = _validate_search_inputs(
+        {"cost_model": "kv_cache", "effective_bits": 8.0}, [(raw, "preset")], 1, 1
+    )
+    assert [entry.quantizer_name for entry in config.quant_cfg] == ["*[kv]_bmm_quantizer"]
+
+    calibrated_query = {"quantizer_name": "*q_bmm_quantizer", "cfg": {"num_bits": (4, 3)}}
+    raw = {**raw, "quant_cfg": [*raw["quant_cfg"], calibrated_query]}
+    with pytest.raises(ValueError, match="may configure only k_bmm_quantizer"):
+        _validate_search_inputs(
+            {"cost_model": "kv_cache", "effective_bits": 8.0}, [(raw, "preset")], 1, 1
         )
 
 

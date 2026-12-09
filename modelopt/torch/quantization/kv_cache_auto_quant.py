@@ -214,6 +214,31 @@ def _validate_kv_only_config(config: QuantizeConfig) -> None:
     _validate_deployable_candidate(config)
 
 
+def _without_query_cast(config: QuantizeConfig) -> QuantizeConfig:
+    """Drop the FP8 query cast that the KV-cache presets carry (``FP8_KV_CFG``, ``NVFP4_KV_CFG``).
+
+    The search scores K/V formats only, and no query scale is exported, so a constant-amax FP8
+    ``q_bmm_quantizer`` entry does not change the result. Any other query entry is still rejected.
+    """
+    query = f"{_KV_CANDIDATE_HOLDER_NAME}.q_bmm_quantizer"
+
+    def is_query_cast(entry) -> bool:
+        cfg = entry.cfg
+        return (
+            fnmatch.fnmatch(query, entry.quantizer_name)
+            and not any(fnmatch.fnmatch(name, entry.quantizer_name) for name in _KV_CANDIDATE_NAMES)
+            and entry.parent_class is None
+            and isinstance(cfg, QuantizerAttributeConfig)
+            and cfg.num_bits == (4, 3)
+            and cfg.use_constant_amax
+        )
+
+    kept = [entry for entry in config.quant_cfg if not is_query_cast(entry)]
+    if len(kept) == len(config.quant_cfg):
+        return config
+    return config.model_copy(update={"quant_cfg": kept})
+
+
 def _validate_search_inputs(
     constraints: dict[str, Any],
     quantization_formats: list[tuple[dict[str, Any], str | None]],
@@ -242,7 +267,7 @@ def _validate_search_inputs(
     candidates = []
     seen_names = set()
     for index, (raw_config, name) in enumerate(quantization_formats):
-        config = QuantizeConfig(**raw_config)
+        config = _without_query_cast(QuantizeConfig(**raw_config))
         _validate_kv_only_config(config)
         if name is None:
             k_bits, v_bits = _candidate_kv_bits(config)

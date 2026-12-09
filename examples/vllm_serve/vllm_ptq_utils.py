@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import dataclasses
+import fnmatch
 import inspect
 import warnings
 from collections.abc import Callable
@@ -297,13 +298,6 @@ def calibrate_fun(calib_dataloader: DataLoader, self: Any) -> Callable[[Any], No
     return calibrate_loop
 
 
-_MLA_QUERY_STAYS_BF16 = {
-    "quantizer_name": "*q_bmm_quantizer",
-    "parent_class": "vllm_MLAAttention",
-    "enable": False,
-}
-
-
 def update_kv_cfg_for_mla(model: torch.nn.Module, kv_quant_cfg: list) -> list:
     """Update KV cache quantization config for MLA models.
 
@@ -327,9 +321,8 @@ def update_kv_cfg_for_mla(model: torch.nn.Module, kv_quant_cfg: list) -> list:
     if not kv_entries:
         warnings.warn(
             "MLA detected, but the KV-cache config has no '*[kv]_bmm_quantizer' entry, so the MLA "
-            "KV cache and query stay unquantized."
+            "KV cache stays unquantized."
         )
-        kv_quant_cfg.append(dict(_MLA_QUERY_STAYS_BF16))
         return kv_quant_cfg
     if any(isinstance(e.get("cfg"), dict) and e["cfg"].get("bias") for e in kv_entries):
         warnings.warn("The affine KV-cache bias is not applied to the MLA KV cache.")
@@ -347,13 +340,54 @@ def update_kv_cfg_for_mla(model: torch.nn.Module, kv_quant_cfg: list) -> list:
     kv_quant_cfg.extend(
         {"quantizer_name": name, "cfg": kv_config, "enable": True} for name in names
     )
-    if isinstance(kv_config, dict) and tuple(kv_config.get("num_bits") or ()) == (2, 1):
-        # The KV presets cast the query to FP8, but vLLM's NVFP4 MLA cache (nvfp4_ds_mla, sparse
-        # FlashMLA) reads a BF16 query.
-        kv_quant_cfg.append(dict(_MLA_QUERY_STAYS_BF16))
     print(f"MLA detected: added {' and '.join(names)} config")
 
     return kv_quant_cfg
+
+
+def _matching_entry(quant_cfg: list, quantizer_name: str):
+    """Return the last entry that sets ``quantizer_name`` on an MLA layer, or None."""
+    for entry in reversed(quant_cfg):
+        if entry.get("parent_class") not in (None, "vllm_MLAAttention"):
+            continue
+        if fnmatch.fnmatch(f"mla.{quantizer_name}", entry["quantizer_name"]):
+            return entry
+    return None
+
+
+def _is_enabled(entry) -> bool:
+    if entry is None:
+        return False
+    enable = entry.get("enable")
+    return enable if enable is not None else entry.get("cfg") is not None
+
+
+def keep_mla_query_bf16(model: torch.nn.Module, quant_cfg):
+    """Disable the KV units' FP8 query cast on MLA layers unless the MLA latent is FP8.
+
+    vLLM casts the MLA query to FP8 for an FP8 latent cache but reads a BF16 query for its NVFP4 MLA
+    cache (``nvfp4_ds_mla``, sparse FlashMLA) and for an unquantized one, which is what a
+    per-head KV unit leaves on MLA layers. ``quant_cfg`` is a config dict or a ``QuantizeConfig``.
+    """
+    if VllmMLAAttention is None or not any(
+        isinstance(m, VllmMLAAttention) for m in model.modules()
+    ):
+        return quant_cfg
+    entries = list(quant_cfg["quant_cfg"] or [])
+    if not _is_enabled(_matching_entry(entries, "q_bmm_quantizer")):
+        return quant_cfg
+    latent = _matching_entry(entries, "kv_c_bmm_quantizer")
+    latent_cfg = latent.get("cfg") if _is_enabled(latent) else None
+    if latent_cfg is not None and not isinstance(latent_cfg, list):
+        if tuple(latent_cfg.get("num_bits") or ()) == (4, 3):
+            return quant_cfg
+    entries.append(
+        {"quantizer_name": "*q_bmm_quantizer", "parent_class": "vllm_MLAAttention", "enable": False}
+    )
+    print("MLA detected: the MLA query stays BF16 (the MLA KV cache is not FP8)")
+    if isinstance(quant_cfg, dict):
+        return {**quant_cfg, "quant_cfg": entries}
+    return type(quant_cfg).model_validate({**quant_cfg.model_dump(), "quant_cfg": entries})
 
 
 def get_quant_config(quant_config: dict[str, Any], model: Any) -> dict[str, Any]:
@@ -399,7 +433,7 @@ def get_quant_config(quant_config: dict[str, Any], model: Any) -> dict[str, Any]
             assert isinstance(recipe, ModelOptPTQRecipe), (
                 f"Expected PTQ recipe, but got {type(recipe).__name__} from {quant_config['recipe_path']}"
             )
-            quant_cfg = recipe.quantize
+            quant_cfg = keep_mla_query_bf16(model, recipe.quantize)
     else:
         quant_cfg = (
             copy.deepcopy(getattr(mtq, quant_config["quant_cfg"]))
@@ -420,5 +454,6 @@ def get_quant_config(quant_config: dict[str, Any], model: Any) -> dict[str, Any]
             quant_cfg = mtq.utils.update_quant_cfg_with_kv_cache_quant(
                 quant_cfg, quant_kv_cfg["quant_cfg"]
             )
+            quant_cfg = keep_mla_query_bf16(model, quant_cfg)
 
     return quant_cfg
