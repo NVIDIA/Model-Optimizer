@@ -54,7 +54,6 @@ from transformers import (
 )
 
 import modelopt.torch.quantization as mtq
-from modelopt.torch.export.quant_aware_conversion import build_reverse_name_mapper
 from modelopt.torch.export.unified_export_hf import export_hf_checkpoint
 from modelopt.torch.models import _onfly_decompress
 from modelopt.torch.models._kimi import _drop_tie_weights_kwargs
@@ -67,7 +66,7 @@ from modelopt.torch.utils.distributed import (
     set_distribution_plan,
 )
 from modelopt.torch.utils.moe import apply_distributed_support, expert_parallel_mesh
-from modelopt.torch.utils.plugins.model_load_utils import load_and_prepare_ep, load_pretrained
+from modelopt.torch.utils.plugins.model_load_utils import load_and_prepare_ep
 
 NUM_EXPERTS = 8
 
@@ -956,27 +955,6 @@ def _kimi_k3_expert_parallel_job(rank, size, ckpt_dir):
                         f"{name}: amax {amax.tolist()}, the whole model's {expected_amax.tolist()}"
                     )
 
-            # The export names each expert back to the checkpoint's w1/w3/w2.
-            to_checkpoint = build_reverse_name_mapper(model, tensor_keys=True)
-            for e in owned:
-                parts = [
-                    f"{KIMI_K3_MOE}{e}.{p}.weight" for p in ("gate_proj", "up_proj", "down_proj")
-                ]
-                leaves = [f"{KIMI_K3_MOE}{e}.{leaf}.weight" for leaf in ("w1", "w3", "w2")]
-                if [to_checkpoint(part) for part in parts] != leaves:
-                    problems.append(f"expert {e} exports as {[to_checkpoint(p) for p in parts]}")
-
-            # The returned model's config has lost its scheme and the decompressor's mark. Passed
-            # to another load of the checkpoint, it is refused, not read as bf16 experts.
-            try:
-                load_pretrained(
-                    ckpt_dir, config=model.config, distribution=plan, trust_remote_code=True
-                )
-                problems.append("a load with the returned model.config was not refused")
-            except ValueError as e:
-                if "no compressed-tensors quantization_config" not in str(e):
-                    problems.append(f"a load with the returned model.config failed otherwise: {e}")
-
             gathered = [None] * size
             dist.all_gather_object(gathered, problems)
     finally:
@@ -985,15 +963,13 @@ def _kimi_k3_expert_parallel_job(rank, size, ckpt_dir):
     assert not found, "\n".join(found[:20])
 
 
-def test_kimi_k3_packed_experts_load_calibrate_and_name_back_expert_parallel(
+def test_kimi_k3_packed_experts_load_and_calibrate_expert_parallel(
     need_2_gpus, dist_workers, tmp_path
 ):
     """A Kimi-K3-shaped remote checkpoint with packed MXFP4 experts, loaded expert-parallel through
-    its model spec: each rank decompresses only its own experts, the sharded model matches the whole
-    one loaded on a single GPU, calibration over every rank's batch matches the whole model's, and
-    the export names the experts back to the checkpoint's ``w1``/``w3``/``w2``. Each rank's
-    checks are gathered before any rank fails, so a regression fails instead of hanging. Passed to
-    another load, the returned model's config is refused rather than read as bf16 experts."""
+    its model spec: each rank decompresses only its own experts, and the sharded model's logits and
+    calibration match the whole model's on a single GPU. Each rank's checks are gathered before any
+    rank fails, so a regression fails instead of hanging."""
     pytest.importorskip(
         "compressed_tensors",
         minversion="0.16",

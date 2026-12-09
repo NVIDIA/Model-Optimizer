@@ -54,6 +54,10 @@ def test_kda_beta_is_squashed_in_torch_only_when_the_kernel_flag_asks_for_it(by,
     wrapped = (remote.chunk_kda, remote.fused_recurrent_kda)
     _remote_fixes._patch_kda_beta_sigmoid(remote)
     assert (remote.chunk_kda, remote.fused_recurrent_kda) == wrapped
+    # Executed again in place, the module binds its kernels anew: each is wrapped again.
+    remote.chunk_kda, remote.fused_recurrent_kda = kernels
+    _remote_fixes._patch_kda_beta_sigmoid(remote)
+    assert all(k._kimi_k3_beta_wrapped for k in (remote.chunk_kda, remote.fused_recurrent_kda))
     for kernel, entry in zip(kernels, wrapped):
         assert entry is not kernel
         assert entry.__name__ == kernel.__name__

@@ -19,8 +19,9 @@ It has the module tree, the names and the MoE the Kimi-K3 adapter patches, as th
 code builds them: a VLM-shaped ``KimiK3ForConditionalGeneration`` whose ``language_model`` is a
 ``KimiLinearForCausalLM`` (model type ``kimi_linear``), a dense first layer, and then
 ``block_sparse_moe`` blocks of per-expert ``w1``/``w3``/``w2`` in a latent space, with the latent norm,
-shared experts and the ``situ`` gate. A per-token linear stands in for the attention, which the
-expert-parallel path leaves alone.
+shared experts and the ``situ`` gate. The adapter's patched MoE forward runs, so the per-expert blocks
+have none of their own. A per-token linear stands in for the attention, which the expert-parallel
+path leaves alone.
 """
 
 import torch
@@ -138,13 +139,6 @@ class KimiBlockSparseMLP(nn.Module):
         situ = config.hidden_act == "situ"
         self.act = SituAndMul(*_get_situ_activation_params(config)) if situ else None
 
-    def forward(self, x):
-        gate_up = torch.cat([self.w1(x), self.w3(x)], dim=-1)
-        if self.act is not None:
-            return self.w2(self.act(gate_up))
-        gate, up = gate_up.chunk(2, dim=-1)
-        return self.w2(F.silu(gate) * up)
-
 
 class KimiMoEGate(nn.Module):
     """Sigmoid scores over the replicated router weight, normalized over each token's top k."""
@@ -183,25 +177,6 @@ class KimiSparseMoeBlock(nn.Module):
         if config.num_shared_experts is not None:
             inter = config.moe_intermediate_size * config.num_shared_experts
             self.shared_experts = KimiMLP(hidden, inter)
-
-    def forward(self, hidden_states):
-        idx, weights = self.gate(hidden_states)
-        x = hidden_states.reshape(-1, hidden_states.shape[-1])
-        if self.use_latent_moe:
-            x = self.routed_expert_down_proj(x)
-        y = torch.zeros_like(x)
-        for e, expert in enumerate(self.experts):
-            token, slot = torch.where(idx == e)
-            if token.numel():
-                y.index_add_(0, token, expert(x[token]) * weights[token, slot, None])
-        if self.use_latent_moe:
-            if self.latent_moe_use_norm:
-                y = self.routed_expert_norm(y)
-            y = self.routed_expert_up_proj(y)
-        y = y.reshape(hidden_states.shape)
-        if self.config.num_shared_experts is not None:
-            y = y + self.shared_experts(hidden_states)
-        return y
 
 
 class KimiDecoderLayer(nn.Module):
