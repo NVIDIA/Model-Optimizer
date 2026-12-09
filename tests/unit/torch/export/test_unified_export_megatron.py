@@ -25,6 +25,7 @@ from safetensors.torch import load_file, save_file
 
 import modelopt.torch.export.unified_export_megatron as uem
 from modelopt.torch.export.plugins.mcore_custom import NameRemapping
+from modelopt.torch.export.quant_utils import process_layer_quant_config
 from modelopt.torch.export.unified_export_megatron import GPTModelExporter
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.nn import TensorQuantizer
@@ -344,9 +345,67 @@ def _agree_on_source_inventory(rank, size, save_directory):
         assert all(expected in value for value in outcomes)
 
 
-@pytest.mark.parametrize("worker", [_agree_on_an_unquantized_writer, _agree_on_source_inventory])
+def _agree_on_ggml_block_layout(rank, size, save_directory):
+    for blocks, valid in (
+        (None, True),
+        ({}, True),
+        ({-1: 256}, True),
+        ({1: 256}, True),
+        ({0: None, -1: 256}, True),
+        ({-1: 256, "type": "dynamic"}, True),
+        ({-1: 128}, False),
+        ({0: 256}, False),
+        ({-1: 256, 1: 256}, False),
+    ):
+        linear = torch.nn.Linear(256, 2, bias=False, dtype=torch.bfloat16)
+        linear.weight_quantizer = TensorQuantizer(
+            QuantizerAttributeConfig(
+                num_bits="iq2_xxs", backend="ggml", block_sizes=blocks if valid or rank else None
+            )
+        )
+        exporter = object.__new__(GPTModelExporter)
+        exporter.model = torch.nn.Module()
+        exporter.model.decoder = torch.nn.Sequential(linear)
+        exporter.rules = {}
+        exporter._export_mtp = False
+        exporter.dtype = torch.bfloat16
+        exporter.exclude_modules = []
+        exporter.layer_config_dict = {}
+        exporter._state_dict = {}
+
+        outcome = None
+        try:
+            exporter._gather_quantization_formats(is_writer_rank=rank == size - 1)
+        except RuntimeError as error:
+            outcome = str(error)
+        outcomes = [None] * size
+        torch.distributed.all_gather_object(outcomes, outcome)
+        if not valid:
+            assert all(outcomes), outcomes
+            assert len(set(outcomes)) == 1
+            assert not exporter._state_dict and not exporter.layer_config_dict
+            continue
+        assert outcomes == [None] * size
+
+        # Build real payloads and metadata on both ranks, so a writer-only error fails fast.
+        exporter._name_remapping(linear, "layers.0.proj.")
+        packed = exporter._state_dict["layers.0.proj.weight"]
+        assert packed.dtype == torch.uint8
+        assert packed.shape == (2, 1, 66)
+        config = process_layer_quant_config(exporter.layer_config_dict, force_mixed_precision=True)[
+            "quantized_layers"
+        ]["layers.0.proj"]
+        assert config["group_size"] == 256
+        assert config["block_payload_bytes"] == 66
+    assert not Path(save_directory).exists()
+
+
+@pytest.mark.parametrize(
+    "worker",
+    [_agree_on_an_unquantized_writer, _agree_on_source_inventory, _agree_on_ggml_block_layout],
+)
 def test_preflight_agrees_over_gloo_without_cuda(tmp_path, worker, request):
-    """Source inventory and exclusive new-directory creation agree before native export writes."""
+    """Native preflight and GGML metadata agree across ranks before config/shard writes."""
     directory = tmp_path / "export"
     if worker is _agree_on_source_inventory:
         pytest.importorskip("transformers")

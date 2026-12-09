@@ -39,6 +39,7 @@ from modelopt import __version__
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
 from modelopt.torch.quantization.nn.modules.tensor_quantizer import (
     GroupedQuantizer,
+    SequentialQuantizer,
     TensorQuantizer,
 )
 from modelopt.torch.quantization.utils import representative_weight_quantizer, weight_attr_names
@@ -1565,7 +1566,7 @@ class GPTModelExporter:
         qformat: str = self._get_quantization_format(module)
         if qformat is None and "norm" not in prefix:
             self._record_excluded_module(prefix)
-        block_size = get_weight_block_size(module)
+        block_size = self._get_weight_block_size(module, qformat)
 
         is_iq = qformat in GGML_FORMATS
         name_to_value = self._get_weight_bias(
@@ -1816,6 +1817,32 @@ class GPTModelExporter:
                         unpackable.append(f"{fmt!r} {proj} weights with per-channel scales")
         return formats, unpackable
 
+    @staticmethod
+    def _get_weight_block_size(module: torch.nn.Module, qformat: str | None) -> int:
+        """Resolve GGML's registered layout before collective preflight and packing."""
+        if qformat not in GGML_FORMATS:
+            return get_weight_block_size(module)
+        block_size = GGML_FORMAT_REGISTRY[qformat].block_size
+        quantizer = representative_weight_quantizer(module)
+        if isinstance(quantizer, SequentialQuantizer):
+            quantizer = quantizer[0]
+        block_sizes = getattr(quantizer, "block_sizes", None) or {}
+        blocked_axes = [
+            (axis, size)
+            for axis, size in block_sizes.items()
+            if isinstance(axis, int) and size is not None
+        ]
+        if blocked_axes and (
+            len(blocked_axes) != 1
+            or blocked_axes[0][0] not in (-1, module.weight.ndim - 1)
+            or blocked_axes[0][1] != block_size
+        ):
+            raise NotImplementedError(
+                f"{qformat.upper()} native export requires one {block_size}-value block "
+                f"on the last weight axis, got {block_sizes}."
+            )
+        return block_size
+
     def _weight_layouts(self, module: torch.nn.Module) -> list[tuple[str | None, int, Any]]:
         """Return the (format, block size, quantizer) each of ``module``'s weights is packed with.
 
@@ -1825,7 +1852,7 @@ class GPTModelExporter:
         """
 
         def block_size(fmt):
-            return 0 if fmt == QUANTIZATION_NONE else get_weight_block_size(module)
+            return 0 if fmt == QUANTIZATION_NONE else self._get_weight_block_size(module, fmt)
 
         grouped = getattr(module, "weight_quantizer", None)
         if not isinstance(grouped, GroupedQuantizer):
