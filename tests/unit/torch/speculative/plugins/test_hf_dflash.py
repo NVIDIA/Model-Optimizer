@@ -348,6 +348,11 @@ class TestFlexAttentionConflicts:
         with pytest.raises(ValueError, match="attention_dropout"):
             mtsp.convert(get_tiny_llama(num_hidden_layers=4), [("dflash", config)])
 
+    def test_flex_backend_without_flex_attention_is_rejected_at_convert(self):
+        config = self._config(dflash_flex_attention_backend="flash")
+        with pytest.raises(ValueError, match="dflash_flex_attention_backend"):
+            mtsp.convert(get_tiny_llama(num_hidden_layers=4), [("dflash", config)])
+
     def test_flex_and_compile_survive_a_from_pretrained_resume(self, tmp_path):
         """Resume re-runs modify() with the base on meta; the checks and the compile hold."""
         mto.enable_huggingface_checkpointing()

@@ -204,6 +204,7 @@ class DFlashAttention(nn.Module):
         self.num_key_value_groups = self.num_heads // self.num_kv_heads
         self.scaling = self.head_dim**-0.5
         self.attention_dropout = getattr(config, "attention_dropout", 0.0)
+        self.flex_attention_backend = getattr(config, "flex_attention_backend", "triton")
         self.is_causal = False
         # Set under context parallelism, where ``target_hidden`` is one rank's slice.
         self.context_group = None
@@ -294,7 +295,9 @@ class DFlashAttention(nn.Module):
 
         if is_block_mask(attention_mask):
             # Its conflicts with the sink and with dropout are rejected at convert time.
-            attn_output = flex_attention_forward(q, k, v, attention_mask, self.scaling)
+            attn_output = flex_attention_forward(
+                q, k, v, attention_mask, self.scaling, self.flex_attention_backend
+            )
         elif self.attention_sink_bias is not None:
             if self.sliding_window is not None:
                 # The eager sink path applies only the caller-supplied mask; a per-layer

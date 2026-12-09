@@ -163,6 +163,15 @@ class DFlashConfig(ModeloptBaseConfig):
         ),
     )
 
+    dflash_flex_attention_backend: Literal["triton", "flash"] = ModeloptField(
+        default="triton",
+        description=(
+            "Kernel behind dflash_use_flex_attention: 'triton' is FlexAttention's Inductor "
+            "template; 'flash' is FlashAttention-4 through FlexAttention's FLASH backend, "
+            "faster on Blackwell GPUs and needs the flash-attn-4 package."
+        ),
+    )
+
     dflash_swa_window_size: int | None = ModeloptField(
         default=None,
         description=(

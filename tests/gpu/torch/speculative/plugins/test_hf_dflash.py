@@ -18,6 +18,8 @@
 These tests require a CUDA GPU. CPU-only tests are in tests/unit/.
 """
 
+import importlib.util
+
 import pytest
 import torch
 from _test_utils.torch.speculative.dflash import get_dflash_config
@@ -29,6 +31,12 @@ from modelopt.torch.speculative.plugins.dflash_flex_attention import is_block_ma
 BLOCK_SIZE = 4
 NUM_DRAFT_LAYERS = 2
 SEQ_LEN = 16  # must be multiple of BLOCK_SIZE
+
+requires_flash_attention_4 = pytest.mark.skipif(
+    importlib.util.find_spec("flash_attn") is None
+    or importlib.util.find_spec("flash_attn.cute") is None,
+    reason="needs FlashAttention-4 (pip install flash-attn-4)",
+)
 
 
 @pytest.fixture
@@ -323,11 +331,15 @@ class TestDFlashFlexAttentionGPU:
         return model.cuda().train()
 
     @classmethod
-    def _pair(cls, **cfg_overrides):
+    def _pair(cls, backend="triton", **cfg_overrides):
         """A dense model and a flex model with identical draft weights."""
         dense = cls._model(**cfg_overrides)
-        flex = cls._model(dflash_use_flex_attention=True, **cfg_overrides)
+        flex = cls._model(
+            dflash_use_flex_attention=True, dflash_flex_attention_backend=backend, **cfg_overrides
+        )
         flex.dflash_module.load_state_dict(dense.dflash_module.state_dict())
+        if backend == "flash":  # FlashAttention-4 takes bf16 or fp16 only
+            dense, flex = dense.bfloat16(), flex.bfloat16()
         return dense, flex
 
     @classmethod
@@ -366,9 +378,12 @@ class TestDFlashFlexAttentionGPU:
 
         torch.testing.assert_close(out_flex.loss, out_dense.loss, rtol=2e-2, atol=2e-2)
 
-    def test_matches_dense_mask_path_with_invalid_blocks(self):
+    @pytest.mark.parametrize(
+        "backend", ["triton", pytest.param("flash", marks=requires_flash_attention_4)]
+    )
+    def test_matches_dense_mask_path_with_invalid_blocks(self, backend):
         """Fully-masked query rows (invalid blocks), a softmax over nothing, match too."""
-        dense, flex = self._pair()
+        dense, flex = self._pair(backend)
         input_ids, attention_mask = self._inputs()
         # Row 1 has few supervised positions, so its trailing blocks are invalid.
         labels = input_ids.clone()
@@ -395,6 +410,34 @@ class TestDFlashFlexAttentionGPU:
         ]
         assert grads, "no draft gradients were produced"
         assert all(torch.isfinite(g).all() for g in grads)
+
+    @requires_flash_attention_4
+    @pytest.mark.parametrize("window", [None, 8])
+    def test_flash_backend_trains_what_triton_trains(self, window):
+        """FlashAttention-4 gives the Triton kernel's loss and draft gradients, to bf16 noise."""
+        overrides = {} if window is None else {"dflash_swa_window_size": window}
+        triton, flash = (
+            self._model(
+                dflash_use_flex_attention=True, dflash_flex_attention_backend=backend, **overrides
+            ).bfloat16()
+            for backend in ("triton", "flash")
+        )
+        flash.dflash_module.load_state_dict(triton.dflash_module.state_dict())
+        input_ids, attention_mask = self._inputs()
+
+        losses, grads = [], []
+        for model in (triton, flash):
+            torch.manual_seed(1234)
+            loss = model(input_ids=input_ids, attention_mask=attention_mask).loss
+            loss.backward()
+            losses.append(loss)
+            params = model.dflash_module.named_parameters()
+            grads.append({n: p.grad.float() for n, p in params if p.grad is not None})
+
+        torch.testing.assert_close(losses[1], losses[0], rtol=2e-2, atol=2e-2)
+        for name, grad in grads[0].items():
+            error = (grads[1][name] - grad).norm() / grad.norm().clamp(min=1e-12)
+            assert error < 2e-2, (name, error.item())
 
     def test_compiled_flex_matches_eager_flex(self):
         """The DFlash2 recipe's compile + flex pair trains: eager flex's loss, finite grads."""

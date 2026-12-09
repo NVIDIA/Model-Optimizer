@@ -359,11 +359,17 @@ class HFDFlashModel(DFlashModel):
         self.dflash_config.block_size = self.dflash_block_size
         # On the draft config so _build_draft_module stays a pure function of it.
         self.dflash_config.attention_sink_bias = self.dflash_attention_sink
+        self.dflash_config.flex_attention_backend = self.dflash_flex_attention_backend
         if self.dflash_use_flex_attention and self.dflash_attention_sink:
             raise ValueError(
                 "dflash_use_flex_attention does not support dflash_attention_sink: the flex "
                 "kernel has no sink column, so the draft would train without the sink it is "
                 "exported with. Unset one of them."
+            )
+        if self.dflash_flex_attention_backend != "triton" and not self.dflash_use_flex_attention:
+            raise ValueError(
+                "dflash_flex_attention_backend picks the kernel of dflash_use_flex_attention, "
+                "which is off, so the draft would silently train on SDPA. Set both."
             )
         if self.dflash_use_flex_attention and self.dflash_config.attention_dropout:
             raise ValueError(
@@ -777,6 +783,7 @@ class HFDFlashModel(DFlashModel):
                 kv_len,
                 device,
                 head_dims={layer.self_attn.head_dim for layer in self.dflash_module.layers},
+                backend=self.dflash_flex_attention_backend,
             )
 
         return _dense_additive_mask(mask_mod, bsz, q_len, kv_len, dtype, device)
