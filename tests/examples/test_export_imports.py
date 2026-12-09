@@ -68,14 +68,12 @@ def test_export_imports(legacy):
             from modelopt.torch.export import (
                 export_mcore_gpt_to_hf,
                 export_mcore_gpt_to_hf_vllm_fq,
-                import_mcore_gpt_from_hf,
             )
             from modelopt.torch.export.plugins import (
                 export_mcore_gpt_to_hf_vllm_fq as plugin_fake_export,
             )
 
             assert callable(export_mcore_gpt_to_hf)
-            assert callable(import_mcore_gpt_from_hf)
             assert callable(export_mcore_gpt_to_hf_vllm_fq)
             assert plugin_fake_export is export_mcore_gpt_to_hf_vllm_fq
         """

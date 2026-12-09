@@ -1758,6 +1758,40 @@ def _mamba_hybrid_forward_step(model, batch):
     )
 
 
+def _feed_extra(layer, args, output):
+    layer.extra(torch.ones(8, device="cuda"))
+
+
+def _test_uncheckpointed_quantizer_state_rejected(rank, size):
+    initialize_for_megatron(seed=SEED)
+    for disable in (False, True):
+        model = get_mcore_gpt_model(num_layers=1, hidden_size=64, num_attention_heads=4).cuda()
+        layer = model.decoder.layers[0]
+        # A plain module no parent saves ModelOpt's extra state for, as Megatron's GatedDeltaNet
+        # conv1d was until GatedDeltaNet became a QuantModule.
+        layer.extra = torch.nn.Linear(8, 8).cuda()
+        # Only rank 0 calibrates its input quantizer: every rank must refuse, after the amax sync.
+        if rank == 0:
+            layer.register_forward_hook(_feed_extra)
+        config = copy.deepcopy(mtq.FP8_DEFAULT_CFG)
+        config["quant_cfg"].append({"quantizer_name": "*extra.weight_quantizer", "enable": False})
+        if disable:
+            config["quant_cfg"].append({"quantizer_name": "*extra*", "enable": False})
+            mtq.quantize(model, config, get_forward(model))
+            continue
+        with pytest.raises(NotImplementedError, match=r"extra\.input_quantizer"):
+            mtq.quantize(model, config, get_forward(model))
+        # Disabling them afterwards keeps their unsaved buffers.
+        mtq.disable_quantizer(model, "*extra*")
+        with pytest.raises(NotImplementedError, match=r"extra\.input_quantizer"):
+            mtq.calibrate(model, forward_loop=get_forward(model))
+
+
+def test_uncheckpointed_quantizer_state_rejected(dist_workers):
+    """Calibration refuses state a Megatron distributed checkpoint wouldn't save."""
+    dist_workers.run(_test_uncheckpointed_quantizer_state_rejected)
+
+
 @pytest.mark.skipif(not HAS_MAMBA, reason="Mamba not installed")
 def test_gptq_mamba_hybrid(dist_workers_size_1):
     """End-to-end GPTQ (NVFP4) on a tiny Megatron-Core NemotronH-style hybrid model."""

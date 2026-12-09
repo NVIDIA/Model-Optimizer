@@ -59,7 +59,6 @@ from .plugins.mcore_custom import (
     get_safetensor,
     save_safetensors_by_layer_index,
 )
-from .plugins.megatron_importer import GPTModelImporter, _get_mamba_conv1d
 from .quant_format import (
     GGML_FORMATS,
     KV_CACHE_FP8,
@@ -129,8 +128,35 @@ with import_plugin("megatron"):
 
 __all__ = [
     "export_mcore_gpt_to_hf",
-    "import_mcore_gpt_from_hf",
 ]
+
+
+class _MambaConv1dCompat(torch.nn.Module):
+    """Expose the mixer's raw ``conv1d_weight`` / ``conv1d_bias`` as legacy Conv1d state_dict keys."""
+
+    def __init__(self, mixer):
+        super().__init__()
+        self.weight = mixer.conv1d_weight
+        self.bias = mixer.conv1d_bias
+
+
+def _get_mamba_conv1d(mixer):
+    """Return the mixer's conv as a module.
+
+    nemo:26.06 and earlier keep a ``conv1d`` module; Megatron-LM PR #4899 replaced it with raw
+    ``conv1d_weight`` / ``conv1d_bias`` parameters, which are wrapped to keep the same keys.
+    """
+    conv1d = getattr(mixer, "conv1d", None)
+    if conv1d is not None:
+        return conv1d
+
+    if hasattr(mixer, "conv1d_weight") and hasattr(mixer, "conv1d_bias"):
+        return _MambaConv1dCompat(mixer)
+
+    raise AttributeError(
+        "MambaMixer does not have `conv1d` or `conv1d_weight`/`conv1d_bias` fields."
+    )
+
 
 # TODO: OMNIML-5980 - decide whether to export pre_quant_scale from Megatron; until then refuse it.
 _PRE_QUANT_SCALE_UNSUPPORTED = (
@@ -992,7 +1018,7 @@ class GPTModelExporter:
                 elif "experts.linear_fc1" in self.rules:
                     # TEGroupedMLP: experts use fused grouped GEMM with a single
                     # linear_fc1/linear_fc2 for all experts (no local_experts attribute).
-                    # Uses "experts.linear_fc1" rule (GroupedMLPMerging) instead of
+                    # Uses "experts.linear_fc1" rule (GroupedMLPSlicing) instead of
                     # "local_experts.linear_fc1" which expects per-expert iteration.
                     self.rules["experts.linear_fc1"](
                         layer.mlp.experts.linear_fc1, layer_id, is_mtp=is_mtp
@@ -2852,43 +2878,3 @@ def export_mcore_gpt_to_hf(
         exporter.save_pretrained_extra_modules(export_dir)
     else:
         exporter.save_pretrained(export_dir, pretrained_model_name_or_path)
-
-
-def import_mcore_gpt_from_hf(
-    model: torch.nn.Module,
-    pretrained_model_path: str,
-    workspace_dir: str | None = None,
-    dtype: torch.dtype = torch.bfloat16,
-    trust_remote_code: bool = False,
-    moe_router_dtype: torch.dtype | None = None,
-):
-    """Import GPTModel state_dict from supported HuggingFace pretrained model path.
-
-    Args:
-        model: The Megatron Core GPTModel instance.
-        pretrained_model_path: A path to a *directory* containing model weights saved using
-            [`~PreTrainedModel.save_pretrained`], e.g., `./my_model_directory/`.
-        workspace_dir: The directory to save the workspace.
-        dtype: The weights data type to import.
-        trust_remote_code: If True, this allows importing from a wider range of sources.
-        moe_router_dtype: The data type to import the moe router weights.
-
-    .. deprecated:: 0.49.0
-        Use Megatron-Bridge's ``AutoBridge`` to load Hugging Face checkpoints instead.
-    """
-    warnings.warn(
-        "import_mcore_gpt_from_hf is deprecated as of 0.49.0 and will be removed in 0.50.0. Load "
-        "Hugging Face checkpoints with Megatron-Bridge instead, e.g. "
-        "AutoBridge.from_hf_pretrained(path).to_megatron_provider(load_weights=True).",
-        DeprecationWarning,
-        stacklevel=2,
-    )
-    importer = GPTModelImporter(
-        model,
-        pretrained_model_path,
-        workspace_dir=workspace_dir,
-        dtype=dtype,
-        trust_remote_code=trust_remote_code,
-        moe_router_dtype=moe_router_dtype,
-    )
-    importer._import_state_dict()
