@@ -49,6 +49,7 @@ from ...tensor_quant import (
     fake_tensor_quant,
     fp4_cast_ste,
     int_cast_ste,
+    nvfp4_fp8_upcast_fake_quant,
     scaled_e4m3,
     static_blockwise_fp4_fake_quant,
 )
@@ -96,24 +97,35 @@ def register_quant_backend(
             See :class:`modelopt.torch.quantization.config.QuantizerAttributeConfig`
             for details on choosing from the registered backends via the ``backend`` and
             ``backend_extra_args`` fields.
-        export_converter: Optional. A callable that takes a model and, in place, converts every
-            enabled quantizer of this backend into a built-in one that the export writes (such as
-            a static NVFP4 weight quantizer holding the backend's scales) or disables it, since the
-            export does not know the backend's format. The Hugging Face checkpoint exports of a
-            transformers model call it as they prepare a model with an enabled quantizer of this
-            backend, before they build the quantization config and pack the weights:
-            ``export_hf_checkpoint``, ``examples/llm_qat/export.py`` and
-            ``export_speculative_decoding``, which exports the whole model before it keeps the
-            draft model's weights. A sharded (FSDP2 or expert-parallel), offloaded or layerwise
-            export refuses such a model instead, before any converter runs, and the export raises
-            if an enabled quantizer of a backend with a converter is left after the converters
-            run. Like the rest of the export, the converter changes the model in place, and it
-            returns nothing, since the caller of the export keeps the same model. The
-            converted quantizers are then exported as any built-in ones: for example, NVFP4 layers
-            that take the same input, such as q/k/v or gate/up, get the largest of their global
-            scales so that serving can fuse them, and the block scales of the others are
-            requantized to it, so a converter that needs exact scales should give those layers
-            one global amax.
+        export_converter: Optional. A callable that takes a module and, in place, converts every
+            enabled quantizer of this backend in it into a built-in one that the export writes
+            (such as a static NVFP4 weight quantizer holding the backend's scales) or disables it,
+            since the export does not know the backend's format. The Hugging Face checkpoint
+            exports of a transformers model call it as they prepare a model with an enabled
+            quantizer of this backend, before they build the quantization config and pack the
+            weights: ``export_hf_checkpoint``, ``examples/llm_qat/export.py`` and
+            ``export_speculative_decoding``, which exports the whole model before it keeps the draft
+            model's weights. They call it with the model. Under FSDP2 they first call it, on every
+            rank, with each module that holds such a quantizer and a weight that FSDP2 shards, its
+            weights gathered whole, and then with the model only if such a quantizer is left: the
+            converter must change a weight in place (as ``weight.copy_`` does), which is then
+            written back to the shards, and convert alike on every rank. On an expert-parallel
+            model, each rank with an enabled quantizer of this backend calls it with its own part
+            of the model: a fused-experts module holds only the rank's experts, and its per-expert
+            weight quantizers are indexed by local expert, as the module's ``get_expert_weight``
+            takes them, and the converter must convert or disable all the experts of a
+            fused-experts projection alike, since the export writes them as one tensor. Under
+            FSDP2 or expert parallelism the converter must start no collective, since the ranks
+            raise one rank's error together only after it returns. An offloaded or layerwise
+            export refuses such a model instead, before any
+            converter runs, and the export raises if an enabled quantizer of a backend with a
+            converter is left after the converters run. Like the rest of the export, the converter
+            changes the model in place, and it returns nothing, since the caller of the export
+            keeps the same model. The converted quantizers are then exported as any built-in ones:
+            for example, NVFP4 layers that take the same input, such as q/k/v or gate/up, get the
+            largest of their global scales so that serving can fuse them, and the block scales of
+            the others are requantized to it, so a converter that needs exact scales should give
+            those layers one global amax.
     """
     if not isinstance(name, str) or not name:
         raise ValueError("Backend name must be a non-empty string.")
@@ -188,8 +200,6 @@ class TensorQuantizer(nn.Module):
         "_original_shape",
         "_block_reshape_size",
         "_padding",
-        # Not saved: ranks restore one shared state, so they agree on the layout without it.
-        "_consumed_block_sizes",
         # Extra flags added by huggingface
         "_is_hf_initialized",
         # Extra flags added by accelerate
@@ -207,6 +217,11 @@ class TensorQuantizer(nn.Module):
         "pre_bwd_fn",
         # quantizer cache for custom backends, like luts
         "_quantizer_cache",
+        # Repair execution state belongs to the active policy, not model checkpoints.
+        "_local_repair_state",
+        "_local_repair_active",
+        "_local_repair_open",
+        "_fake_quantize",
         # Runtime-only set of storage attributes tied to shared state. The tied
         # aliases are rebuilt from calibration config and tensor state during restore.
         "_shared_quant_tied_attrs",
@@ -327,6 +342,25 @@ class TensorQuantizer(nn.Module):
 
         if self.is_mx_format:
             self._pass_through_bwd = True
+
+    def _check_fp8_upcast(self):
+        """Reject an effective ``fp8_upcast`` configuration the config validator would reject.
+
+        Partial updates, attribute setters and state restores bypass ``QuantizerAttributeConfig``
+        validation, so ``forward`` checks before quantizing, ahead of any subclass's
+        ``_fake_quantize``; checking on update would leave a refused update applied.
+        """
+        if self.is_nvfp4_fp8_upcast and not (
+            self.is_nvfp4_dynamic
+            and self._block_sizes.get(-1) == 16
+            and not self._block_sizes.get("four_over_six", False)
+            and getattr(self, "backend", None) is None
+            and self.bias is None
+        ):
+            raise ValueError(
+                "fp8_upcast requires symmetric dynamic block-16 NVFP4 (E2M1, E4M3 block scales)"
+                " without four_over_six."
+            )
 
     @staticmethod
     def attribute_config_from_modelopt_state(state: dict[str, Any]) -> dict[str, Any]:
@@ -470,6 +504,9 @@ class TensorQuantizer(nn.Module):
     def axis(self, value):
         self._axis = value
         self._calibrator._axis = value
+        # A new axis replaces the layout of the block sizes a forward turned into one, which
+        # _block_sizes_to_axis keeps aside after setting its axis.
+        self._consumed_block_sizes = None
 
     @property
     def block_sizes(self):
@@ -627,6 +664,11 @@ class TensorQuantizer(nn.Module):
             and self._num_bits == (2, 1)
             and self._block_sizes.get("scale_bits", None) == (4, 3)
         )
+
+    @property
+    def is_nvfp4_fp8_upcast(self):
+        """Check if ``block_sizes`` requests the NVFP4 ``fp8_upcast`` (FP8-read KV cache) simulation."""
+        return bool(self._block_sizes and self._block_sizes.get("fp8_upcast", False))
 
     @property
     def is_nvfp4_static(self):
@@ -919,6 +961,10 @@ class TensorQuantizer(nn.Module):
         elif self._block_sizes.get("scale_bits") == (4, 3):
             # NVFP4 default quantization
             # Return real quantized tensor and store scales inside TensorQuantizer
+            if self.is_nvfp4_fp8_upcast:
+                raise NotImplementedError(
+                    "fp8_upcast is a KV-cache fake-quant mode and is not supported via mtq.compress."
+                )
             if self._block_sizes.get("four_over_six", False):
                 raise NotImplementedError(
                     "NVFP4 Four-Over-Six (4/6) is not supported via mtq.compress: the per-block "
@@ -968,6 +1014,9 @@ class TensorQuantizer(nn.Module):
             if block_size is None:
                 raise ValueError("block size for dynamic quantization not found.")
 
+            # fp8_upcast has no ONNX form; ONNX export writes plain NVFP4 (see _check_onnx_readiness).
+            if self.is_nvfp4_fp8_upcast and not torch.onnx.is_in_onnx_export():
+                return nvfp4_fp8_upcast_fake_quant(inputs, amax, block_size, self._pass_through_bwd)
             outputs = dynamic_block_quant(
                 inputs,
                 block_size,
@@ -1015,6 +1064,12 @@ class TensorQuantizer(nn.Module):
             assert hasattr(self, "_amax"), (
                 "Quantizer has not been calibrated. ONNX export requires the quantizer to be"
                 " calibrated. Calibrate and load amax before exporting to ONNX."
+            )
+
+        if self.is_nvfp4_fp8_upcast:
+            warnings.warn(
+                "fp8_upcast has no ONNX form; this quantizer is exported as plain NVFP4, with the"
+                " global scale amax / (6 * 448) and no FP8 rounding."
             )
 
         if self._if_calib:
@@ -1145,7 +1200,8 @@ class TensorQuantizer(nn.Module):
             # remove block_sizes, keeping them for the tensor-parallel amax sync and for a later
             # configuration, so that both treat this quantizer as on a rank that never ran this
             # forward and still holds them: the axis can read per-tensor (block sizes spanning
-            # every dimension)
+            # every dimension). They are saved with the quantizer's state, so a restored
+            # quantizer keeps them too.
             self._block_sizes = None
             self._consumed_block_sizes = block_sizes
 
@@ -1261,6 +1317,9 @@ class TensorQuantizer(nn.Module):
             and torch.onnx.is_in_onnx_export()
         ):
             self._check_onnx_readiness(inputs)
+
+        # Before _block_sizes_to_axis, which can drop block_sizes and the flag with it.
+        self._check_fp8_upcast()
 
         if self.block_sizes is not None and self._fake_quant:
             # To support the new block_sizes representation for per-channel quantization,
@@ -1432,6 +1491,8 @@ class TensorQuantizer(nn.Module):
         If `properties_only` is True, only the quantizer properties such as `num_bits`, `axis` etc are included.
         For restoring the quantizer fully including the parameters and buffers, use `properties_only=False`.
         """
+        if not properties_only and "_local_repair_open" in self.__dict__:
+            raise RuntimeError("Close the active IQ repair policy before saving quantizer state")
         modelopt_state = {}
         for k in self._get_properties_for_modelopt_state():
             modelopt_state[k] = getattr(self, k)
@@ -2169,7 +2230,8 @@ def _try_stacked_fake_quant(weight: torch.Tensor, quantizers: nn.ModuleList) -> 
         return None
 
     if tensor_quant._nvfp4_triton_kernel_enabled() and all(
-        q.is_nvfp4_dynamic and q.block_sizes.get(-1) == 16 for q in plain
+        q.is_nvfp4_dynamic and q.block_sizes.get(-1) == 16 and not q.is_nvfp4_fp8_upcast
+        for q in plain
     ):
         amaxes = []
         for q in plain:

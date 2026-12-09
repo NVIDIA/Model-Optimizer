@@ -1,0 +1,273 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Independent mathematical checks for Bypass updates."""
+
+import copy
+import math
+from contextlib import nullcontext
+
+import pytest
+import torch
+
+from modelopt.torch.distill import BypassConfig
+from modelopt.torch.distill._bypass_capture import (
+    _MSE_CHUNK_ELEMENTS,
+    BypassUnit,
+    ModuleBypassAdapter,
+    mse_statistics,
+    validate_unit_ownership,
+)
+from modelopt.torch.distill._bypass_optimizer import Lion, learning_rate
+from modelopt.torch.quantization.nn import TensorQuantizer
+
+
+@pytest.mark.parametrize("invalid_kind", ["missing", "scalar", "scalar_tuple"])
+@pytest.mark.parametrize("input_name", ["inputs_embeds", "hidden_states"])
+def test_optional_unset_inputs_preserve_batch_size_and_sequence_budget(input_name, invalid_kind):
+    batch = {"input_ids": None, "inputs_embeds": None, "cache_position": torch.arange(3)}
+    batch[input_name] = torch.randn(2, 3, 4)
+    adapter = ModuleBypassAdapter()
+    assert adapter.batch_size(batch) == 2
+    for budget in (3, 4):
+        adapter.validate_batch(batch, BypassConfig(sequence_length=budget))
+    with pytest.raises(ValueError, match="sequence_length"):
+        adapter.validate_batch(batch, BypassConfig(sequence_length=2))
+    # Custom keyword inputs use the same primary input as batch_size.
+    with pytest.raises(ValueError, match="sequence_length"):
+        adapter.validate_batch({"x": batch[input_name]}, BypassConfig(sequence_length=2))
+    assert all(item[input_name].shape == (1, 3, 4) for item in adapter.microbatches(batch, 1))
+    # A custom one-dimensional primary input is sliced; unrelated 1D metadata stays shared.
+    custom = {"x": torch.arange(4.0), "meta": torch.arange(4.0)}
+    assert adapter.batch_size(custom) == 4
+    adapter.validate_batch(custom, BypassConfig(sequence_length=1))
+    items = list(adapter.microbatches(custom, 2))
+    assert [item["x"].tolist() for item in items] == [[0.0, 1.0], [2.0, 3.0]]
+    assert all(item["meta"] is custom["meta"] for item in items)
+    del batch["cache_position"]
+    batch[input_name] = None if invalid_kind == "missing" else torch.tensor(0)
+    invalid = (torch.tensor(0),) if invalid_kind == "scalar_tuple" else batch
+    with pytest.raises(ValueError):
+        adapter.validate_batch(invalid, BypassConfig(sequence_length=3))
+    with pytest.raises(ValueError):
+        adapter.batch_size(invalid)
+
+
+def test_replay_snapshot_keeps_repeated_tensor_arguments_coupled():
+    class Coupled(torch.nn.Module):
+        def forward(self, left, *, right, projection):
+            left.add_(1)
+            return projection(right) * 3
+
+    inputs = torch.ones(2, 3)
+    projection = torch.nn.Linear(3, 3, bias=False)
+    args, kwargs = ModuleBypassAdapter().snapshot_inputs(
+        (inputs,), {"right": inputs, "projection": projection}
+    )
+    model = Coupled()
+    expected = model(inputs, right=inputs, projection=projection)
+    actual = model(*args, **kwargs)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    actual.sum().backward()
+    torch.testing.assert_close(projection.weight.grad, torch.full_like(projection.weight, 12))
+
+
+def test_bypass_config_rejects_unreproducible_seed():
+    assert BypassConfig(seed=2**64 - 1).seed == 2**64 - 1
+    with pytest.raises(ValueError):
+        BypassConfig(seed=2**64)
+
+
+@pytest.mark.parametrize("chunk_elements", [1 << 16, 1 << 24])
+def test_masked_mse_keeps_narrow_saved_activations_and_fp32_vjp(monkeypatch, chunk_elements):
+    monkeypatch.setitem(_MSE_CHUNK_ELEMENTS, "cpu", chunk_elements)
+    torch.manual_seed(18)
+    prediction = torch.randn(2, 513, 257, dtype=torch.bfloat16, requires_grad=True)
+    target = torch.randn_like(prediction, requires_grad=True)
+    mask = torch.arange(513).expand(2, -1) % 3 != 0
+    saved = []
+    with torch.autograd.graph.saved_tensors_hooks(
+        lambda value: saved.append((value.numel(), value.dtype)) or value, lambda value: value
+    ):
+        actual, count = mse_statistics(prediction, target, mask)
+    expected = torch.where(mask[..., None], prediction.float() - target.float(), 0).square().sum()
+    torch.testing.assert_close(actual, expected)
+    assert count == mask.sum() * 257
+    actual_gradients = torch.autograd.grad(actual, (prediction, target))
+    expected_gradients = torch.autograd.grad(expected, (prediction, target))
+    for actual_gradient, expected_gradient in zip(actual_gradients, expected_gradients):
+        torch.testing.assert_close(actual_gradient, expected_gradient, rtol=0, atol=0)
+    assert (prediction.numel(), torch.float32) not in saved
+
+
+@pytest.mark.parametrize(("training", "fail"), [(True, False), (False, False), (True, True)])
+def test_teacher_stream_leaves_replay_grad_mode_to_consumer(training, fail):
+    teacher = torch.nn.Sequential(torch.nn.Linear(3, 2, bias=False))
+    student = copy.deepcopy(teacher)
+    with torch.no_grad():
+        teacher[0].weight.fill_(0.25)
+        student[0].weight.fill_(0.5)
+    adapter = ModuleBypassAdapter()
+    inputs = torch.arange(6.0).reshape(2, 3).requires_grad_()
+    seen = []
+
+    def consume(unit, record):
+        assert not torch.is_grad_enabled()
+        assert not record.target.requires_grad and not record.args[0].requires_grad
+        with torch.set_grad_enabled(training):
+            prediction = adapter.replay(student[0], record)
+            loss = (prediction - record.target).square().sum()
+            assert loss.requires_grad == training
+            if training:
+                loss.backward()
+        seen.append(unit.name)
+        if fail:
+            raise RuntimeError("consumer failed")
+
+    with pytest.raises(RuntimeError, match="consumer failed") if fail else nullcontext():
+        adapter.teacher_microbatch(teacher, [BypassUnit("0", "0", "0")], inputs, consume)
+    assert seen == ["0"]
+    assert teacher[0].weight.grad is None and inputs.grad is None
+    assert (student[0].weight.grad is not None) == training
+    assert not teacher[0]._forward_hooks and not teacher[0]._forward_pre_hooks
+
+
+@pytest.mark.parametrize("supplied", [{}, {"use_cache": True}])
+@pytest.mark.parametrize("declared", [True, False])
+def test_teacher_forward_disables_cache(declared, supplied):
+    class Teacher(torch.nn.Module):
+        def forward(self, x, use_cache=None, **kwargs):
+            return use_cache
+
+    class CatchAll(torch.nn.Module):
+        def forward(self, x, **kwargs):
+            return kwargs.get("use_cache", "unset")
+
+    teacher = Teacher() if declared else CatchAll()
+    expected = False if declared or supplied else "unset"
+    actual = ModuleBypassAdapter().forward_teacher(teacher, (torch.ones(1),), dict(supplied))
+    assert actual is expected
+
+
+@pytest.mark.parametrize(
+    "sharing",
+    [
+        "valid",
+        "empty",
+        "missing",
+        "overlap",
+        "tensor",
+        "storage",
+        "buffer",
+        "quantizer",
+        "teacher_tied",
+        "teacher_module",
+        "teacher_storage",
+        "router",
+    ],
+)
+def test_capture_boundary_ownership_is_checked_before_replay(sharing):
+    student = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
+    teacher = copy.deepcopy(student)
+    units = [BypassUnit("0", "0", "0")]
+    if sharing == "empty":
+        units = []
+    elif sharing == "missing":
+        units = [BypassUnit("missing", "missing", "0")]
+    elif sharing == "overlap":
+        units += [BypassUnit("root", "", "")]
+    elif sharing == "tensor":
+        student[1].weight = student[0].weight
+    elif sharing == "storage":
+        student[1].weight = torch.nn.Parameter(student[0].weight.detach())
+    elif sharing == "buffer":
+        state = torch.ones(4)
+        student[0].register_buffer("state", state)
+        student[1].register_buffer("state", state.view(4))
+    elif sharing == "quantizer":
+        quantizer = TensorQuantizer()
+        student[0].add_module("input_quantizer", quantizer)
+        student[1].add_module("input_quantizer", quantizer)
+    elif sharing == "teacher_tied":
+        # The frozen teacher may tie weights between boundaries.
+        teacher[1].weight = teacher[0].weight
+        units += [BypassUnit("1", "1", "1")]
+    elif sharing == "teacher_module":
+        teacher[1] = teacher[0] = torch.nn.Identity()
+        units += [BypassUnit("1", "1", "1")]
+    elif sharing == "teacher_storage":
+        student[0].weight = torch.nn.Parameter(teacher[0].weight.detach())
+    elif sharing == "router":
+        student = torch.nn.ModuleDict(
+            {"experts": torch.nn.ModuleList([torch.nn.Linear(4, 4)]), "gate": torch.nn.Linear(4, 4)}
+        )
+        teacher = copy.deepcopy(student)
+        units = [BypassUnit("gate", "gate", "gate")]
+    before = tuple(
+        (name, id(value)) for name, value in student.named_parameters(remove_duplicate=False)
+    )
+    with nullcontext() if sharing in ("valid", "teacher_tied") else pytest.raises(ValueError):
+        validate_unit_ownership(student, teacher, units)
+    assert (
+        tuple((name, id(value)) for name, value in student.named_parameters(remove_duplicate=False))
+        == before
+    )
+
+
+def test_lion_conflicting_gradients_and_effective_schedule():
+    parameter = torch.nn.Parameter(torch.tensor([1.0, -1.0]))
+    optimizer = Lion([parameter], lr=0.001)
+    parameter.grad = torch.tensor([2.0, -4.0])
+    optimizer.step()
+    torch.testing.assert_close(parameter, torch.tensor([0.999, -0.999]))
+    torch.testing.assert_close(optimizer.state[parameter]["exp_avg"], torch.tensor([0.02, -0.04]))
+    parameter.grad = torch.tensor([-0.1, 0.1])
+    optimizer.step()
+    torch.testing.assert_close(parameter, torch.tensor([0.998, -0.998]))
+    torch.testing.assert_close(
+        optimizer.state[parameter]["exp_avg"], torch.tensor([0.0188, -0.0386])
+    )
+    # The FP32 moment is allocated once, not rebuilt as a discarded default every update.
+    calls = []
+    zeros_like = torch.zeros_like
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(torch, "zeros_like", lambda *a, **k: calls.append(1) or zeros_like(*a, **k))
+        optimizer.step()
+    assert not calls
+    config = BypassConfig(num_steps=23, max_lr=0.001, warmup_fraction=0.1)
+    last = 0.001 * (1 + math.cos(math.pi * 0.95)) / 2
+    for step, expected in {1: 0.001 / 3, 3: 0.001, 4: 0.001, 14: 0.0005, 23: last}.items():
+        assert learning_rate(config, step) == pytest.approx(expected, abs=1e-12)
+    # Every update, including the only one, trains with a nonzero learning rate.
+    assert learning_rate(BypassConfig(num_steps=1, warmup_fraction=0), 1) == 0.001
+
+
+def test_rng_devices_follow_nested_offload_hook_chains():
+    from modelopt.torch.distill._bypass_runner import _rng_devices
+
+    # Accelerate-shaped stand-ins: an AlignDevicesHook-like hook and a SequentialHook-like chain.
+    class Offload:
+        def __init__(self, device):
+            self.execution_device = device
+
+    class Chain:
+        def __init__(self, *hooks):
+            self.hooks = hooks
+
+    student, teacher = torch.nn.Linear(2, 2), torch.nn.Linear(2, 2)
+    # The only reference to cuda:3 sits two SequentialHook levels deep.
+    student._hf_hook = Chain(object(), Chain(Offload("cuda:3")))
+    teacher._hf_hook = Offload(torch.device("cpu"))
+    assert _rng_devices((student, teacher)) == [3]

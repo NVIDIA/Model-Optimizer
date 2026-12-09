@@ -122,6 +122,13 @@ def _verify_model_quant_config(
 GGML_FORMAT_NAMES = sorted(GGML_FORMATS)
 
 
+def _new_exporter():
+    exporter = object.__new__(GPTModelExporter)
+    exporter.rules = {}
+    exporter._export_mtp = True
+    return exporter
+
+
 @pytest.mark.parametrize("qformat", GGML_FORMAT_NAMES)
 def test_megatron_name_remapping_exports_ggml_payload(qformat):
     """Megatron export writes the same self-contained GGML representation as HF export."""
@@ -136,7 +143,7 @@ def test_megatron_name_remapping_exports_ggml_payload(qformat):
             backend="ggml",
         )
     )
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter.dtype = torch.bfloat16
     exporter._state_dict = {}
     exporter.exclude_modules = []
@@ -192,7 +199,7 @@ def _make_ggml_experts(qformat, layer_type, *, bias=False):
 
 
 def _make_ggml_exporter():
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter.dtype = torch.bfloat16
     exporter._state_dict = {}
     exporter.exclude_modules = []
@@ -360,7 +367,7 @@ def test_megatron_ggml_export_rejects_tensor_parallelism(qformat):
             backend="ggml",
         )
     )
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter.model = torch.nn.Sequential(linear)
 
     with (
@@ -398,7 +405,7 @@ def test_megatron_export_rejects_packed_local_experts_at_ep():
     """Packed local-expert rules write a rank's experts as one tensor, so EP>1 export must refuse."""
     experts = torch.nn.Module()
     experts.local_experts = torch.nn.ModuleList()
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter.model = torch.nn.Sequential(experts)
     exporter.rules = {"use_packed_local_experts": True}
 
@@ -530,11 +537,9 @@ def _test_export_rejects_weight_only_awq(model_dir, tmp_path, rank, size):
         with pytest.raises(NotImplementedError, match="pre_quant_scale"):
             exporter.layer_state_dicts
 
-    # A draft-only export writes none of the base's scaled weights, so a BF16 draft passes. Only
-    # the check runs: the EAGLE draft export itself currently fails (EagleModule has no ``fc``).
-    model = mtsp.convert(
-        model, [("eagle", {"eagle_architecture_config": deepcopy(default_eagle_config)})]
-    )
+    # A draft-only export writes none of the base's scaled weights, so a BF16 draft passes.
+    eagle_config = {**deepcopy(default_eagle_config), "use_aux_hidden_state": True}
+    model = mtsp.convert(model, [("eagle", {"eagle_architecture_config": eagle_config})])
     exporter = GPTModelExporter(model, model_dir, export_extra_modules=True)
     assert not exporter._has_pre_quant_scale(exporter._export_roots(draft=True))
     assert exporter._has_pre_quant_scale(exporter._export_roots(draft=False))
@@ -610,7 +615,7 @@ def test_retained_pre_quant_scale_refused_where_format_reads_it(weight_cfg, refu
     linear.input_quantizer.disable()
     linear.input_quantizer.pre_quant_scale = torch.ones(256)
     linear.input_quantizer._enable_pre_quant_scale = False
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     assert exporter._drops_pre_quant_scale(linear) is refused
 
 
@@ -630,7 +635,7 @@ def test_retained_pre_quant_scale_refused_behind_a_supported_layer(tmp_path):
     ggml_linear.input_quantizer.disable()
     ggml_linear.input_quantizer.pre_quant_scale = torch.ones(256)
     ggml_linear.input_quantizer._enable_pre_quant_scale = False
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter.model = torch.nn.Module()
     exporter.model.decoder = torch.nn.Sequential(fp8, ggml_linear)
     exporter.rules = {}
@@ -775,7 +780,7 @@ def test_megatron_ggml_export_rejects_pipeline_parallelism(qformat):
             backend="ggml",
         )
     )
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter.model = torch.nn.Sequential(linear)
 
     with (
@@ -829,6 +834,36 @@ def _verify_functional_kv_cache_export(model, export_dir: Path):
         "quantization_config"
     ]
     assert config["kv_cache_scheme"] == quantization_config["kv_cache_scheme"]
+
+
+def _verify_eagle3_draft(model, draft_dir: Path):
+    config = json.loads((draft_dir / "config.json").read_text())
+    assert config["architectures"] == ["LlamaForCausalLMEagle3"]
+    assert config["hidden_size"] == model.config.hidden_size
+    assert config["eagle_config"]["use_aux_hidden_state"]
+    draft = load_safetensors_dir(draft_dir)
+    hidden = model.config.hidden_size
+    # fc maps the base model's concatenated auxiliary hidden states to one.
+    aux_layers = len(config["eagle_config"]["eagle_aux_hidden_state_layer_ids"])
+    assert draft["fc.weight"].shape == (hidden, aux_layers * hidden)
+    # The draft layer attends over the input embeddings concatenated with the hidden states.
+    assert draft["midlayer.self_attn.q_proj.weight"].shape[1] == 2 * hidden
+    expected = {
+        "fc.weight",
+        "midlayer.input_layernorm.weight",
+        "midlayer.hidden_norm.weight",
+        "midlayer.post_attention_layernorm.weight",
+        *(f"midlayer.self_attn.{p}_proj.weight" for p in "qkvo"),
+        *(f"midlayer.mlp.{p}_proj.weight" for p in ("gate", "up", "down")),
+        "lm_head.weight",
+        "d2t",
+    }
+    assert set(draft) == expected, set(draft) ^ expected
+    draft_vocab_size = config["draft_vocab_size"]
+    assert draft_vocab_size < config["vocab_size"]
+    assert draft["lm_head.weight"].shape == (draft_vocab_size, hidden)
+    # As set in _test_unified_export_megatron: each draft token's offset to its target token.
+    torch.testing.assert_close(draft["d2t"], torch.arange(draft_vocab_size))
 
 
 def _test_unified_export_megatron(
@@ -978,10 +1013,18 @@ def _test_unified_export_megatron(
             # Quantize only the draft heads, which the base export neither writes nor describes.
             mtq.quantize(model, mtq.MXFP8_DEFAULT_CFG)
             mtq.disable_quantizer(model, lambda name: "medusa_heads" not in name)
-    elif extra_module == "eagle":
-        config = {"eagle_architecture_config": deepcopy(default_eagle_config)}
-        model = mtsp.convert(model, [("eagle", config)])
+    elif extra_module in ("eagle", "eagle3"):
+        eagle_config = deepcopy(default_eagle_config)
+        eagle_config["use_aux_hidden_state"] = extra_module == "eagle3"
+        if extra_module == "eagle3":
+            # A draft vocabulary smaller than the target's, mapped back to it by d2t.
+            eagle_config["draft_vocab_size"] = vocab_size // 2
+        model = mtsp.convert(model, [("eagle", {"eagle_architecture_config": eagle_config})])
         assert isinstance(model, _DynamicEagleGPTModel)
+        if extra_module == "eagle3":
+            # Draft token i is target token i + d2t[i] = 2i.
+            d2t = model.eagle_module.d2t
+            d2t.copy_(torch.arange(d2t.numel(), device=d2t.device))
 
     hf_config_dir = model_dir
 
@@ -998,6 +1041,18 @@ def _test_unified_export_megatron(
         dtype=torch.bfloat16,
         export_dir=str(tmp_export_dir),
     )
+    if extra_module == "eagle":
+        with pytest.raises(NotImplementedError, match="EAGLE-1"):
+            export_mcore_gpt_to_hf(
+                model, hf_config_dir, export_extra_modules=True, export_dir=str(tmp_path / "draft")
+            )
+    elif extra_module == "eagle3":
+        draft_dir = tmp_path / "draft"
+        export_mcore_gpt_to_hf(
+            model, hf_config_dir, export_extra_modules=True, export_dir=str(draft_dir)
+        )
+        if rank == 0:
+            _verify_eagle3_draft(model, draft_dir)
 
     if quant_config:
         _verify_model_quant_config(tmp_export_dir, quant_config, kv_cache_quant_cfg)
@@ -1064,6 +1119,7 @@ def _test_unified_export_megatron(
         ("llama", None, "MXFP4_MLP_WEIGHT_ONLY_CFG", None),
         ("llama", None, "MXFP8_DEFAULT_CFG", None),
         ("llama", "eagle", None, None),
+        ("llama", "eagle3", None, None),
         ("llama", "medusa", None, None),
         ("qwen3vl", None, None, None),
         ("qwen3vl", None, "FP8_DEFAULT_CFG", None),
@@ -1591,7 +1647,7 @@ def test_export_format_scan_follows_packing(experts, mixed):
         )
     local_experts[0].linear_fc2.weight_quantizer.disable()
 
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter.rules = {"kda": None, "use_packed_local_experts": True}
     exporter.model = torch.nn.Module()
     exporter.model.decoder = torch.nn.ModuleDict(
@@ -1664,7 +1720,7 @@ def test_qkv_per_channel_scales_are_found_by_the_scale_layout(weight_cfg, fmt, p
     linear_qkv.config = SimpleNamespace(
         hidden_size=32, num_query_groups=2, num_attention_heads=4, kv_channels=3
     )
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter.rules = {}
     exporter.model = torch.nn.Module()
     exporter.model.decoder = torch.nn.ModuleDict({"self_attention": attention})
@@ -1685,7 +1741,7 @@ def test_qkv_per_channel_scales_are_found_by_the_scale_layout(weight_cfg, fmt, p
 
 def test_qkv_slicing_records_hf_excludes_for_unquantized_fused_qkv():
     """Unquantized fused MCore linear_qkv should become HF q/k/v excludes."""
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter.dtype = torch.bfloat16
     exporter.exclude_modules = ["backbone.layers.0.mixer"]
     exporter.layer_config_dict = {}
@@ -1723,7 +1779,7 @@ def test_qkv_slicing_records_hf_excludes_for_unquantized_fused_qkv():
 
 def _make_exporter_for_mtp(model_dir: Path, arch: str | None = None) -> GPTModelExporter:
     """Create a minimal GPTModelExporter instance for testing _get_mtp_state_dict."""
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter._hf_pretrained_model_name = str(model_dir)
     exporter._state_dict = {}  # MTP keys are absent — they should be picked up
     exporter.exclude_modules = []
@@ -2014,7 +2070,7 @@ def test_verify_exported_keys_cannot_see_a_dropped_sibling_under_an_expanded_con
 
 
 def _make_exporter_for_grouped_mlp() -> GPTModelExporter:
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter.dtype = torch.bfloat16
     exporter._state_dict = {}
     exporter._get_quantized_state = lambda *a, **k: ({}, None, 0)
@@ -2189,7 +2245,7 @@ def _make_exporter_for_key_check(
     num_layers: int, src_num_layers: int | None = None, num_mtp: int = 0
 ) -> GPTModelExporter:
     """``num_layers`` is the exported HF decoder depth; ``num_mtp`` MTP layers follow it."""
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter._hf_text_config = SimpleNamespace(
         num_hidden_layers=num_layers, num_nextn_predict_layers=num_mtp
     )

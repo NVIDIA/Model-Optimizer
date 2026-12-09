@@ -80,7 +80,14 @@ from .ggml import GGML_FORMAT_REGISTRY
 from .ggml.common import PIN_OVERRIDES_WEIGHT, drop_search_scales
 from .nn import QuantLinearConvBase, QuantModule, SequentialQuantizer, TensorQuantizer
 from .utils import enable_weight_access_and_writeback, is_quantized_linear, module_name_maps
-from .utils.core_utils import _expert_module_names, _fsdp2_sharded_alone, _group_ranks
+from .utils.core_utils import (
+    _expert_module_names,
+    _fsdp2_sharded_alone,
+    _group_ranks,
+    _storage_byte_span,
+    _storage_overlap,
+)
+from .utils.moe_router import _router_weighting, _set_router_weighting
 
 
 def _is_hf_quant_fused_experts_module(module: nn.Module) -> bool:
@@ -358,13 +365,8 @@ def _refuse_layerwise_dirs(recipe: "QuantRecipe", search_rewrites_weights: bool)
 
 
 def _storage_span(tensor: torch.Tensor):
-    """``tensor``'s storage and the bytes of it ``tensor`` spans; None if it holds no data here."""
-    if tensor.is_meta or isinstance(tensor, DTensor) or tensor.numel() == 0:
-        return None
-    start = tensor.storage_offset() * tensor.element_size()
-    last = sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride()))
-    storage = (tensor.device, tensor.untyped_storage().data_ptr())
-    return storage, start, start + (last + 1) * tensor.element_size()
+    """The absolute bytes ``tensor`` spans on its device; None if it holds no data here."""
+    return None if isinstance(tensor, DTensor) else _storage_byte_span(tensor)
 
 
 def _iter_tensor_quantizers(module: nn.Module):
@@ -434,11 +436,8 @@ def _check_restorable(model: nn.Module, params: dict) -> None:
     rewriting each rank's share of them has been validated.
     """
     uses = defaultdict(int)
-    spans = defaultdict(list)  # storage -> (parameter, first byte, end byte) of each parameter
     for _, param in model.named_parameters(remove_duplicate=False):
         uses[param] += 1
-        if uses[param] == 1 and (span := _storage_span(param)) is not None:
-            spans[span[0]].append((param, *span[1:]))
     # Each rank's share of the routed experts an expert-parallel load shards: DTensors from
     # transformers 5.16, plain tensors before. Megatron's experts, under no recorded plan, are each
     # whole on its rank.
@@ -472,14 +471,14 @@ def _check_restorable(model: nn.Module, params: dict) -> None:
                 f"16-bit or wider float; {name}'s are {param.dtype}. Dequantize the model "
                 "first, or search it with a calibration that leaves weights unchanged."
             )
-        span = _storage_span(param)
-        if uses[param] > 1 or (
-            span is not None
-            and any(
-                other is not param and first < span[2] and span[1] < end
-                for other, first, end in spans[span[0]]
-            )
-        ):
+    # device -> (first byte, end byte, selected, parameter) of each parameter's absolute storage
+    spans = defaultdict(list)
+    for param in uses:
+        if (span := _storage_span(param)) is not None:
+            spans[span[0]].append((*span[1:], param in params, param))
+    overlap = _storage_overlap(spans)
+    for param, name in params.items():
+        if uses[param] > 1 or (overlap is not None and overlap[3] is param):
             raise NotImplementedError(
                 f"{name}'s weight shares its storage with another parameter (tied weights, or "
                 "a view of them), which a weight-rewriting AutoQuantize candidate would change "
@@ -1342,6 +1341,7 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
     candidate_stats: dict[str, dict[str, Any]]
     best: dict[str, Any]
     quantizer_states: dict
+    moe_router_weight_after_fc2: bool | None
     method_name: str | None = None
     method_config_keys: frozenset[str] = frozenset()
     # Hands back the unconverted model for a failure before calibration; ``auto_quantize`` sets it
@@ -1407,6 +1407,7 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
             "disabled_layers": None,
             "candidate_stats": defaultdict(dict),
             "quantizer_states": {},
+            "moe_router_weight_after_fc2": None,
             "format_shard": None,
             "num_calib_steps": None,
             "num_score_steps": None,
@@ -2187,6 +2188,10 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         from .utils import get_quantizer_state_dict, set_quantizer_state_dict
 
         super().before_search()
+        if self.quantizer_states or self.candidate_stats:
+            # Legacy search ranges and scores were collected with pre-FC2 weighting.
+            _set_router_weighting(self.model, bool(self.moe_router_weight_after_fc2))
+        self.moe_router_weight_after_fc2 = _router_weighting(self.model)
         self.constraints = normalize_auto_quantize_constraints(self.model, self.constraints)
         self.config["cost_model"] = self.constraints["cost_model"]
         self.config["cost"] = self.constraints.get("cost", {})
@@ -2700,6 +2705,7 @@ def _monotone_scores(raw_scores):
 
 
 _SHARD_INVARIANT_STATE = (
+    "moe_router_weight_after_fc2",
     "method",
     "scoring_config",
     "cost_model",
@@ -2771,7 +2777,10 @@ def merge_auto_quantize_shards(shard_states: Sequence[dict]) -> dict:
     }
     for state in shards[1:]:
         for key in _SHARD_INVARIANT_STATE:
-            if state.get(key) != merged.get(key):
+            actual, expected = state.get(key), merged.get(key)
+            if key == "moe_router_weight_after_fc2":
+                actual, expected = bool(actual), bool(expected)
+            if actual != expected:
                 raise ValueError(f"Format shards were run with different search setups ({key}).")
         if state["candidate_stats"].keys() != merged["candidate_stats"].keys():
             raise ValueError("Format shards were run with different quantization groups.")

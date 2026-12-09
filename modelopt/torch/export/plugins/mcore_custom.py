@@ -406,25 +406,40 @@ def save_safetensors_by_layer_index(
     # [TODO]: this global barrier needs to be replaced with something safer
     torch.distributed.barrier()
 
+    failure = ""
     if torch.distributed.get_rank() == 0:
         safetensor_index = {
             "metadata": {"total_size": 0},
             "weight_map": {},
         }
-        for layer_index in range(total_layers):
-            meta_filename = name_template.format(layer_index + 1, total_layers) + ".json"
-            # Plus the expert shards that EP ranks other than 0 write beside the layer's own.
-            ep_shards = sorted(
-                Path(save_directory).glob(meta_filename[: -len(".json")] + "-ep*.json")
-            )
-            for shard_file in [Path(save_directory) / meta_filename, *ep_shards]:
-                with open(shard_file) as f:
-                    shard = json.load(f)
-                safetensor_index["metadata"]["total_size"] += shard["metadata"]["total_size"]
-                safetensor_index["weight_map"].update(shard["weight_map"])
+        try:
+            for layer_index in range(total_layers):
+                meta_filename = name_template.format(layer_index + 1, total_layers) + ".json"
+                ep_shards = sorted(
+                    Path(save_directory).glob(meta_filename[: -len(".json")] + "-ep*.json")
+                )
+                for shard_file in [Path(save_directory) / meta_filename, *ep_shards]:
+                    with open(shard_file) as f:
+                        shard = json.load(f)
+                    duplicate = safetensor_index["weight_map"].keys() & shard["weight_map"].keys()
+                    if duplicate:
+                        raise ValueError(f"Duplicate exported tensor keys: {sorted(duplicate)[:8]}")
+                    safetensor_index["metadata"]["total_size"] += shard["metadata"]["total_size"]
+                    safetensor_index["weight_map"].update(shard["weight_map"])
 
-        with open(save_directory + "/model.safetensors.index.json", "w") as f:
-            json.dump(safetensor_index, f, indent=4)
+            index_file = Path(save_directory) / "model.safetensors.index.json"
+            temporary = index_file.with_suffix(".json.tmp")
+            with temporary.open("w", encoding="utf-8") as f:
+                json.dump(safetensor_index, f, indent=4)
+            temporary.replace(index_file)
+        except Exception as error:
+            failure = f"{type(error).__name__}: {error}"
+    if torch.distributed.is_initialized():
+        failures = [None] * torch.distributed.get_world_size()
+        torch.distributed.all_gather_object(failures, failure)
+        failure = next((message for message in failures if message), "")
+    if failure:
+        raise RuntimeError(f"Cannot build exported checkpoint index: {failure}")
 
 
 def _get_safetensors_file(pretrained_model_path: str | Path, key: str) -> Path | None:

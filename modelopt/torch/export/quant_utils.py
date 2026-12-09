@@ -531,6 +531,17 @@ def _get_quantization_from_quantizers(
     if weight_quantizer is None or not weight_quantizer.is_enabled:
         return QUANTIZATION_NONE
 
+    # Every weight export resolves its format here. fp8_upcast simulates an engine reading an
+    # NVFP4 KV cache as FP8; no weight or activation scale stores that. Containers hold the flag
+    # on their children.
+    for parent in (weight_quantizer, input_quantizer):
+        children = parent if isinstance(parent, SequentialQuantizer) else [parent]
+        if any(
+            q is not None and getattr(q, "is_nvfp4_fp8_upcast", False) and q.is_enabled
+            for q in children
+        ):
+            raise NotImplementedError("fp8_upcast quantizers export only as KV-cache scales.")
+
     if isinstance(weight_quantizer, SequentialQuantizer):
         assert (
             len(weight_quantizer) == 2
