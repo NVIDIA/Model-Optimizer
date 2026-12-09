@@ -82,7 +82,7 @@ from modelopt.torch.export.plugins.vllm_fakequant_megatron_checks import (
 )
 from modelopt.torch.export.quant_utils import uses_iq_quantization
 from modelopt.torch.export.quantized_weight_export import get_quantized_weight_export_spec
-from modelopt.torch.utils import print_args, print_rank_0
+from modelopt.torch.utils import print_args, print_rank_0, warn_rank_0
 from modelopt.torch.utils.mlflow import Tool, masked_args
 
 
@@ -193,8 +193,9 @@ def get_args() -> argparse.Namespace:
         "--modelopt_megatron_exporter",
         action="store_true",
         help=(
-            "Force ModelOpt's deprecated compatibility exporter (--tp_size 1 only) instead of "
-            "Megatron-Bridge's supported packed export."
+            "Deprecated, planned for removal in ModelOpt 0.51.0 with the exporter. Export with "
+            "ModelOpt's Megatron exporter (--tp_size 1 only) even where Megatron-Bridge's "
+            "quantized export applies, e.g. to compare the two."
         ),
     )
 
@@ -545,7 +546,12 @@ def use_bridge_export(bridge, model: list, args: argparse.Namespace) -> bool:
             "Megatron exporter needs --tp_size 1: export with --tp_size 1 (and --pp_size / "
             "--ep_size to shard the model)."
         )
-    print_rank_0(f"Exporting with ModelOpt's Megatron exporter: {unsupported}.")
+    warn_rank_0(
+        f"Exporting with ModelOpt's Megatron exporter ({unsupported}). It is deprecated and "
+        "planned for removal in ModelOpt 0.51.0, with this script's fallback to it: this "
+        "checkpoint then needs a Megatron-Bridge export path, or an earlier ModelOpt.",
+        FutureWarning,
+    )
     return False
 
 
@@ -604,8 +610,7 @@ def export_unified_hf(unwrapped_model, args: argparse.Namespace, trust_remote_co
         f"Exporting to HuggingFace (unified) checkpoint at {args.export_unified_hf_path}..."
     )
     # TODO: Gemma3-VL is not in export_mcore_gpt_to_hf's per-arch mappings yet.
-    # This script falls back to this exporter only where Megatron-Bridge's can't export (or when
-    # --modelopt_megatron_exporter asks for it), so it doesn't pass the deprecation warning on.
+    # use_bridge_export warned already, with the reason this script falls back to it.
     with warnings.catch_warnings():
         warnings.filterwarnings(
             "ignore", "export_mcore_gpt_to_hf is deprecated", DeprecationWarning

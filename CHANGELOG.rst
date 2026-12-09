@@ -27,6 +27,7 @@ Changelog
 
 - Add a `QAKTO tutorial <https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/megatron_bridge/tutorials/Qwen3.6-35B-A3B/kto/>`_
   for reducing doomed reasoning loops in NVFP4 Qwen3.6-35B-A3B, with benchmark results and NeMo RL training examples.
+- NVFP4 KV-cache fake quant now matches vLLM and TRT-LLM, which write the cache with the global scale ``1 / k_scale`` (``k_scale = amax / 448``, the exported KV-cache scale) and read it as FP8. The new NVFP4 ``block_sizes`` key ``fp8_upcast`` (preset ``configs/numerics/nvfp4_fp8_upcast``) simulates this, and the ``kv_nvfp4``, ``kv_nvfp4_cast`` and ``kv_nvfp4_rotate`` units (so ``NVFP4_KV_CFG`` and ``NVFP4_KV_ROTATE_CFG``) now use it, as do the NVFP4-cast candidates of the KV-cache AutoQuantize recipes; affine and MLA NVFP4 KV caches keep the previous numerics. Exported KV-cache scales are unchanged. Uncalibrated NVFP4 K/V quantizers set up by the vLLM sparse-attention runtime now default to amax 448, as FP8 KV does, instead of 2688.
 
 *Quantization - Export & Deployment*
 
@@ -79,6 +80,7 @@ Changelog
 
 - ``modelopt.torch.export.export_mcore_gpt_to_hf`` is deprecated and planned for removal in 0.51.0; it now emits a ``DeprecationWarning``. Where it supports the checkpoint, export with Megatron-Bridge's ``AutoBridge.save_hf_pretrained_modelopt`` instead, as ``examples/megatron_bridge/export_quantized_megatron_to_hf.py`` does (set up as in `examples/megatron_bridge/README.md <https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/megatron_bridge#pre-requisites>`_); the function's docstring lists what Megatron-Bridge doesn't export yet.
 - ``export_mcore_gpt_to_hf`` doesn't support Megatron-Bridge 0.8's hybrid Qwen3.5 models and now refuses them; export them with Megatron-Bridge's ``AutoBridge.save_hf_pretrained_modelopt``, which doesn't cover EAGLE modules.
+- ``examples/megatron_bridge/export_quantized_megatron_to_hf.py`` now warns when it falls back to the deprecated ``export_mcore_gpt_to_hf`` (e.g. for EAGLE modules or formats Megatron-Bridge can't pack), and its ``--modelopt_megatron_exporter`` flag is deprecated; both are planned for removal in 0.51.0.
 - ``modelopt.torch.opt.plugins.mcore_dist_checkpointing`` is deprecated and planned for removal in a future release; its public functions (``save_sharded_modelopt_state``, ``restore_sharded_modelopt_state``, ``save_modelopt_state``, ``restore_modelopt_state`` and ``remove_per_module_state``) now emit a ``FutureWarning``. Use Megatron-LM's ``megatron.core.post_training.modelopt.checkpointing`` instead, and ``modelopt.torch.opt.restore_from_modelopt_state`` on each model chunk in place of ``restore_modelopt_state``. Megatron-LM's ``restore_sharded_modelopt_state`` doesn't have ModelOpt's restore fixes yet (e.g. restoring at another tensor-parallel size): keep using ModelOpt's for checkpoints that need them until a Megatron-LM release does.
 
 **Bug Fixes**
@@ -104,6 +106,7 @@ Changelog
 - Applying a config that names many quantizers exactly, such as a finalized AutoQuantize config or the one a quantized checkpoint restores, no longer walks the whole model for each name, which took hours on large MoE models.
 - A KV-cache AutoQuantize search after a weight search no longer fails when a selected weight format pads its blocks, i.e. its block size does not divide a weight's width.
 - A distributed KV-cache AutoQuantize search no longer refuses a valid run in which a quantizer of the stage before it, with per-token or per-channel scales set by block sizes such as ``FP8_PER_CHANNEL_PER_TOKEN_CFG``'s inputs, saw no tokens on one rank, e.g. on experts that routing sent none.
+- Fix ``examples/vllm_serve/vllm_serve_fakequant.py`` calibration failing with a CUDA illegal memory access on vLLM 0.34.0 and later by committing extensible KV-cache blocks before executing calibration steps.
 
 
 *ONNX*
