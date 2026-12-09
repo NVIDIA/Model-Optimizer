@@ -1103,26 +1103,15 @@ def build_hf_quantization_config(
             QUANTIZATION_NONE if value is None else value[0]
         )
         layer_config[f"{layer_name}.awq_block_size"] = 0 if value is None else value[1]
-    quantization = process_layer_quant_config(layer_config)
-    if quantization.get("packing") == "ggml":
-        # Packed GGML loaders resolve codecs from layer descriptors, even for uniform exports.
-        layer_format = {
-            key: quantization.pop(key)
-            for key in (
-                "quant_algo",
-                "group_size",
-                "effective_bits",
-                "block_payload_bytes",
-                "packing",
-            )
-        }
-        quantization["quant_algo"] = "MIXED_PRECISION"
-        quantization["quantized_layers"] = {
-            name: dict(layer_format) for name, value in layers.items() if value is not None
-        }
     config = {
         "producer": {"name": "modelopt", "version": __version__},
-        "quantization": quantization,
+        # Packed GGML loaders resolve codecs from layer descriptors, even for uniform exports.
+        "quantization": process_layer_quant_config(
+            layer_config,
+            force_mixed_precision=any(
+                value is not None and value[0] in GGML_FORMATS for value in layers.values()
+            ),
+        ),
     }
     if kv_cache_format_set:
         config["quantization"]["kv_cache_quant_algo"] = kv_cache_format_set.pop()
