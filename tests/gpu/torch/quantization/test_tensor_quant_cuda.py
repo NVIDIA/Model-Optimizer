@@ -25,7 +25,9 @@ from _test_utils.torch.quantization.tensor_quant_common import FakeTensorQuantTe
 import modelopt.torch.kernels.quantization.gemm as triton_kernel
 import modelopt.torch.quantization.utils as quant_utils
 from modelopt.torch.quantization import tensor_quant
+from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.extensions import get_cuda_ext, get_cuda_ext_fp8, get_cuda_ext_mx
+from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.quantization.qtensor import NVFP4QTensor
 from modelopt.torch.quantization.tensor_quant import mx_format_map
 
@@ -272,6 +274,67 @@ def test_extension_runs_on_the_inputs_gpu(need_2_gpus, launch, amax_gpu):
 
 
 class Testfp4:
+    @pytest.mark.skipif(
+        not hasattr(triton_kernel, "fp4_fake_quant_block"),
+        reason="Per-token NVFP4 requires compute >= 8.9",
+    )
+    def test_nvfp4_per_token_uses_independent_live_scales(self):
+        row = torch.tensor(
+            [1, 0.5, -0.25, 0.125, 0, 0, 0, 0], dtype=torch.bfloat16, device="cuda"
+        ).repeat(2)
+        row_factors = row.new_tensor([1, 2**-16, 0]).unsqueeze(-1)
+        inputs = torch.cat((row, row * 0.5, row * 0.125)) * row_factors
+        quantizer = TensorQuantizer(
+            QuantizerAttributeConfig(
+                type="dynamic",
+                backend="nvfp4_per_token",
+                num_bits=(2, 1),
+                block_sizes={-1: 16, "type": "dynamic", "scale_bits": (4, 3)},
+            )
+        ).cuda()
+        expected_row = row.new_tensor([1, 0.5, -0.25, 1 / 6, 0, 0, 0, 0]).repeat(2)
+        expected = torch.cat((expected_row, expected_row * 0.5, expected_row * 0.125))
+        torch.testing.assert_close(quantizer(inputs), expected * row_factors, rtol=0, atol=0)
+        assert quantizer.amax is None
+
+    @pytest.mark.skipif(
+        not hasattr(triton_kernel, "fp4_fake_quant_block"),
+        reason="Per-token NVFP4 requires compute >= 8.9",
+    )
+    @pytest.mark.parametrize("pass_through_bwd", [True, False])
+    def test_nvfp4_per_token_replays_scales_bits_and_router_factor(self, pass_through_bwd):
+        inputs = torch.full((1, 3, 80), 0.875, dtype=torch.bfloat16, device="cuda")
+        inputs[0, 0] *= 2
+        inputs[0, 0, -1] = 8192
+        inputs.requires_grad_()
+        token_scales = torch.tensor([[2.0, 8.0, 0.0]], device="cuda", requires_grad=True)
+        block_scales = (
+            inputs.new_tensor([[[1.0] * 5, [0.5] * 5, [0.0] * 5]])
+            .to(torch.float8_e4m3fn)
+            .view(torch.uint8)
+        )
+        rounding_bits = torch.full((1, 3, 10), 255, dtype=torch.uint8, device="cuda")
+        valid_rows = torch.tensor([[True, True, False]], device="cuda")
+        multiplier = torch.tensor([[1.0, 0.25, 0.0]], device="cuda")
+        y = tensor_quant.nvfp4_fake_quant_per_token(
+            inputs,
+            token_scales=token_scales,
+            block_scales=block_scales,
+            rounding_bits=rounding_bits,
+            valid_rows=valid_rows,
+            row_scale_multiplier=multiplier,
+            pass_through_bwd=pass_through_bwd,
+        )
+        expected = inputs.new_tensor([1.0, 0.5, 0.875])[None, :, None].expand_as(inputs).clone()
+        expected[0, 0, -1] = 12
+        torch.testing.assert_close(y, expected, rtol=0, atol=0)
+        y.sum().backward()
+        expected_grad = torch.ones_like(inputs)
+        if not pass_through_bwd:
+            expected_grad[0, 0, -1] = 0
+        torch.testing.assert_close(inputs.grad, expected_grad)
+        assert token_scales.grad is None
+
     @pytest.mark.skipif(
         not hasattr(triton_kernel, "fp4_fake_quant_block"),
         reason="NVFP4 replay requires compute >= 8.9",

@@ -49,6 +49,7 @@ from ...tensor_quant import (
     fake_tensor_quant,
     fp4_cast_ste,
     int_cast_ste,
+    nvfp4_fake_quant_per_token,
     nvfp4_fp8_upcast_fake_quant,
     scaled_e4m3,
     static_blockwise_fp4_fake_quant,
@@ -79,7 +80,24 @@ __all__ = [
 QuantBackendEntrypoint = Callable[[torch.Tensor, "TensorQuantizer"], torch.Tensor]
 QuantBackendExportConverter = Callable[[nn.Module], None]
 
-_QUANT_FUNCTIONAL_BACKENDS: dict[str, QuantBackendEntrypoint] = {}
+
+def _nvfp4_per_token_backend(inputs: torch.Tensor, quantizer: "TensorQuantizer") -> torch.Tensor:
+    if (
+        not quantizer._dynamic
+        or not quantizer.is_nvfp4_dynamic
+        or quantizer.block_sizes.get(-1) != 16
+        or quantizer.is_nvfp4_fp8_upcast
+        or quantizer.bias is not None
+    ):
+        raise ValueError(
+            "nvfp4_per_token requires dynamic block-16 NVFP4 without affine bias or FP8 upcast."
+        )
+    return nvfp4_fake_quant_per_token(inputs, pass_through_bwd=quantizer._pass_through_bwd)
+
+
+_QUANT_FUNCTIONAL_BACKENDS: dict[str, QuantBackendEntrypoint] = {
+    "nvfp4_per_token": _nvfp4_per_token_backend
+}
 _QUANT_BACKEND_EXPORT_CONVERTERS: dict[str, QuantBackendExportConverter] = {}
 
 

@@ -605,7 +605,7 @@ class DynamicBlockQuantizationFunction(Function):
         return _fake_quant_backward_function(ctx, grad_outputs, num_args=9)
 
 
-class _NVFP4ReplayFakeQuantFunction(Function):
+class _NVFP4ActivationFakeQuantFunction(Function):
     @staticmethod
     def forward(
         ctx,
@@ -615,6 +615,7 @@ class _NVFP4ReplayFakeQuantFunction(Function):
         rounding_bits,
         valid_rows,
         row_scale_multiplier,
+        token_scales,
         pass_through_bwd,
     ):
         outputs = triton_kernel.fp4_fake_quant_block(
@@ -624,13 +625,31 @@ class _NVFP4ReplayFakeQuantFunction(Function):
             rounding_bits=rounding_bits,
             valid_rows=valid_rows,
             row_scale_multiplier=row_scale_multiplier,
+            token_scales=token_scales,
         )
-        _save_for_backward_if_needed(ctx, pass_through_bwd, inputs, global_amax.reshape(()))
+        if not pass_through_bwd:
+            amax = global_amax.reshape(()) if global_amax is not None else None
+            if token_scales is not None:
+                decode_scale = token_scales
+                if row_scale_multiplier is not None:
+                    decode_scale = decode_scale * row_scale_multiplier
+                amax = torch.where(valid_rows, decode_scale * (6.0 * 448.0), torch.inf)
+                amax = amax.unsqueeze(-1)
+            _save_for_backward_if_needed(ctx, pass_through_bwd, inputs, amax)
         return outputs
 
     @staticmethod
     def backward(ctx, grad_outputs):
-        return _fake_quant_backward_function(ctx, grad_outputs, num_args=7)
+        return _fake_quant_backward_function(ctx, grad_outputs, num_args=8)
+
+
+def _require_nvfp4_activation_kernel(inputs: torch.Tensor) -> None:
+    if (
+        not inputs.is_cuda
+        or not _nvfp4_triton_kernel_enabled()
+        or torch.cuda.get_device_capability(inputs.device) < (8, 9)
+    ):
+        raise RuntimeError("NVFP4 activation quantization requires Triton and CUDA compute >= 8.9.")
 
 
 def nvfp4_fake_quant_with_replay(
@@ -671,20 +690,63 @@ def nvfp4_fake_quant_with_replay(
         Fake-quantized activations in the input shape and dtype. Scales and replay
         metadata are constants for autograd. All tensors must be on the same device.
     """
-    if (
-        not inputs.is_cuda
-        or not _nvfp4_triton_kernel_enabled()
-        or torch.cuda.get_device_capability(inputs.device) < (8, 9)
-    ):
-        raise RuntimeError("NVFP4 replay requires Triton and a CUDA device with compute >= 8.9.")
-
-    return _NVFP4ReplayFakeQuantFunction.apply(
+    _require_nvfp4_activation_kernel(inputs)
+    return _NVFP4ActivationFakeQuantFunction.apply(
         inputs,
         global_amax,
         block_scales,
         rounding_bits,
         valid_rows,
         row_scale_multiplier,
+        None,
+        pass_through_bwd,
+    )
+
+
+def nvfp4_fake_quant_per_token(
+    inputs: torch.Tensor,
+    *,
+    token_scales: torch.Tensor | None = None,
+    block_scales: torch.Tensor | None = None,
+    rounding_bits: torch.Tensor | None = None,
+    valid_rows: torch.Tensor | None = None,
+    row_scale_multiplier: torch.Tensor | None = None,
+    pass_through_bwd: bool = True,
+) -> torch.Tensor:
+    """Fake-quantize each row of an activation tensor to NVFP4.
+
+    Derive a global scale from each row's live absolute maximum. Each 16-value
+    block has its own E4M3 scale. When replay metadata is supplied, guided
+    rows use the recorded scales and E2M1 low bits to choose between their
+    bracketing codes. The remaining rows use round-to-nearest-even.
+
+    Args:
+        inputs: FP32, FP16, or BF16 CUDA tensor of shape ``(..., K)``. Requires
+            Triton, compute capability >= 8.9, and a positive multiple of 16 for K.
+        token_scales: Recorded FP32 row decode scales with shape ``(...,)``.
+        block_scales: Recorded E4M3 scale bytes with shape ``(..., K // 16)``.
+        rounding_bits: Recorded E2M1 low bits packed into uint8, least significant
+            bit first, with shape ``(..., K // 8)``.
+        valid_rows: Boolean mask with shape ``(...,)``. Provide all four replay
+            tensors together. The data for false rows is ignored.
+        row_scale_multiplier: Optional per-row factor for guided inputs scaled
+            before fake quantization, such as a MoE router probability.
+        pass_through_bwd: Use a straight-through gradient. When false, clip the
+            gradient outside the replayed range of each guided row.
+
+    Returns:
+        Fake-quantized activations in the same shape and dtype. Replay metadata
+        is constant for autograd. All tensors must be on the input device.
+    """
+    _require_nvfp4_activation_kernel(inputs)
+    return _NVFP4ActivationFakeQuantFunction.apply(
+        inputs,
+        None,
+        block_scales,
+        rounding_bits,
+        valid_rows,
+        row_scale_multiplier,
+        token_scales,
         pass_through_bwd,
     )
 
