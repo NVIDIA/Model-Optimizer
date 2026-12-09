@@ -112,11 +112,16 @@ def _new_attention(cls):
     return attention
 
 
-def _nvfp4_quantizer(*, block_size=16, enabled=True):
+def _nvfp4_quantizer(*, block_size=16, enabled=True, fp8_upcast=False):
     quantizer = TensorQuantizer(
         QuantizerAttributeConfig(
             num_bits=(2, 1),
-            block_sizes={-1: block_size, "type": "dynamic", "scale_bits": (4, 3)},
+            block_sizes={
+                -1: block_size,
+                "type": "dynamic",
+                "scale_bits": (4, 3),
+                "fp8_upcast": fp8_upcast,
+            },
             enable=enabled,
         )
     )
@@ -177,8 +182,8 @@ def test_configure_vllm_nvfp4_attention_quantizers_is_attention_scoped(monkeypat
         assert quantizer.block_sizes[-1] == 16
     assert not hasattr(converted.q_bmm_quantizer, "_amax")
     assert not hasattr(converted.p_bmm_quantizer, "_amax")
-    assert converted.k_bmm_quantizer._amax == 6.0 * 448.0
-    assert converted.v_bmm_quantizer._amax == 6.0 * 448.0
+    assert converted.k_bmm_quantizer._amax == 448.0
+    assert converted.v_bmm_quantizer._amax == 448.0
     assert not hasattr(converted, "_query_quant_in_kernel")
     assert not hasattr(converted, "_value_quant_in_kernel")
 
@@ -282,8 +287,12 @@ def test_attention_kv_defaults_set_only_uncalibrated_dynamic_block16_quantizers(
 
     vllm_plugin._set_vllm_attention_kv_default_amax(layer, torch.device("cpu"))
 
-    assert layer.k_bmm_quantizer._amax.item() == 6.0 * 448.0
+    # The FP8 KV default, so the exported KV-cache scale amax / 448 is one.
+    assert layer.k_bmm_quantizer._amax.item() == 448.0
     assert layer.v_bmm_quantizer._amax.item() == calibrated_amax
+    layer.k_bmm_quantizer = _nvfp4_quantizer(fp8_upcast=True)
+    vllm_plugin._set_vllm_attention_kv_default_amax(layer, torch.device("cpu"))
+    assert layer.k_bmm_quantizer._amax.item() == 448.0
     assert not hasattr(layer.q_bmm_quantizer, "_amax")
     assert not hasattr(layer.p_bmm_quantizer, "_amax")
 
@@ -2130,7 +2139,7 @@ def test_configure_vllm_attention_quantizers_fp8_bmm2(monkeypatch):
         quantizer = getattr(converted, f"{name}_bmm_quantizer")
         assert quantizer.is_enabled and quantizer.is_nvfp4_dynamic
         assert quantizer.block_sizes[-1] == 16
-    assert converted.k_bmm_quantizer._amax == 6.0 * 448.0
+    assert converted.k_bmm_quantizer._amax == 448.0
     # BMM2: P/V per-tensor FP8 E4M3 with fixed amax (P=1.0, V=448) (F3)
     for name, amax in (("p", 1.0), ("v", 448.0)):
         quantizer = getattr(converted, f"{name}_bmm_quantizer")

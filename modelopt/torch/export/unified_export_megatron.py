@@ -48,7 +48,7 @@ from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
     load_multimodal_components,
 )
 
-from .convert_hf_config import convert_hf_quant_config_format
+from .convert_hf_config import convert_hf_quant_config_format, exclude_mtp_from_hf_config
 from .plugins.mcore_common import (
     all_mcore_hf_export_mapping,
     all_mcore_hf_vision_passthrough_mapping,
@@ -191,6 +191,7 @@ class GPTModelExporter:
             This is not Megatron's ``moe_router_dtype``, which is a routing *compute* dtype;
             HF checkpoints conventionally store the router at the model dtype.
         clamp_kv_cache_scales: Whether to clamp FP8 KV cache scaling factors to at least 1.0.
+        export_mtp: Include MTP predictors, or clear their HF config counts when False.
     """
 
     def __init__(
@@ -202,6 +203,7 @@ class GPTModelExporter:
         trust_remote_code: bool = False,
         moe_router_dtype: str | None = None,
         clamp_kv_cache_scales: bool = True,
+        export_mtp: bool = True,
     ):
         """Create a GPTModel exporter instance."""
         # VLM wrappers keep the decoder under ``.language_model``; only that is exported, the
@@ -234,6 +236,8 @@ class GPTModelExporter:
 
         # Update hf_config
         self._src_num_hidden_layers = self._hf_text_config.num_hidden_layers
+        if not export_mtp:
+            exclude_mtp_from_hf_config(self._hf_config)
         self._hf_text_config.num_hidden_layers = language_model.config.num_layers
         self._hf_text_config.hidden_size = language_model.config.hidden_size
         # MLA's kv_channels is the V head dim, not HF's head_dim (e.g. glm5_next derives it from RoPE).
@@ -247,6 +251,7 @@ class GPTModelExporter:
         self._hf_quant_config: dict = {}
         self._hf_extra_config = None
         self.export_extra_modules = export_extra_modules
+        self._export_mtp = export_mtp
         self.model = language_model
         self.dtype = dtype
         self.trust_remote_code = trust_remote_code
@@ -273,6 +278,15 @@ class GPTModelExporter:
         if self.rules.get("fold_attn_mlp_layer_pairs", False):
             # Each HF decoder layer is an attention and an MLP physical layer in Megatron.
             self._hf_text_config.num_hidden_layers = language_model.config.num_layers // 2
+        if not export_mtp:
+            layer_types = getattr(self._hf_text_config, "layer_types", None)
+            if (
+                isinstance(layer_types, list)
+                and len(layer_types) != self._hf_text_config.num_hidden_layers
+            ):
+                raise ValueError(
+                    "HF layer_types must match the exported decoder depth after MTP exclusion."
+                )
         # The vision tower is copied through unquantized, so deployments must not treat it as such.
         self.exclude_modules = [
             prefix.removesuffix(".") + "*" for prefix in self.vision_passthrough_prefixes or ()
@@ -667,7 +681,13 @@ class GPTModelExporter:
                     break
                 exported_modules.add(prefix)
         missing = set()
+        mtp_prefix = None
+        if not self._export_mtp and not self.rules.get("mtp_in_decoder_layers", False):
+            mtp_rule = self.all_mcore_mappings.get("mtp.eh_proj")
+            mtp_prefix = mtp_rule.target_name_or_prefix.split("layers.")[0] if mtp_rule else "mtp."
         for key in source:
+            if mtp_prefix and key.startswith(mtp_prefix):
+                continue
             layer = re.search(r"\.layers\.(\d+)\.", key)
             if layer is None:
                 continue  # see the note above: decoder layers only
@@ -983,6 +1003,8 @@ class GPTModelExporter:
 
     def _get_mtp_state_dict(self, copy_from_pretrained: bool = True) -> dict[str, torch.Tensor]:
         """Export the live MTP module, or copy it from the pretrained model if absent (and allowed)."""
+        if not self._export_mtp:
+            return {}
         model = getattr(self, "model", None)
         mtp = getattr(model, "mtp", None)
         if mtp is None or not hasattr(mtp, "layers") or len(mtp.layers) == 0:
@@ -1513,13 +1535,16 @@ class GPTModelExporter:
         holding no GGML layer would skip the raise and then block in the next collective while its
         peers exit. Agree across ranks first, mirroring ``_gather_exclude_modules``.
         """
-        return self._any_rank(uses_iq_quantization(self.model))
+        roots = [self.model] if self._export_mtp else self._export_roots(draft=False, mtp=False)
+        return self._any_rank(any(uses_iq_quantization(root) for root in roots))
 
     def _has_quantized_split_mtp_projection(self) -> bool:
         """Whether this rank's MTP has a quantized split e_proj / h_proj (GLM-5.3-Flash).
 
         Any enabled quantizer counts: an input-only one has no export format but would be dropped.
         """
+        if not self._export_mtp:
+            return False
         mtp_layers = getattr(getattr(self.model, "mtp", None), "layers", None) or []
         return any(
             isinstance(m, TensorQuantizer) and m.is_enabled
@@ -1551,7 +1576,9 @@ class GPTModelExporter:
         holds no quantized layer while another stage does. Refuses a pre_quant_scale on any rank.
         """
         # Never raises, unlike format resolution (e.g. on a GGML layer that kept its scale).
-        has_pre_quant_scale = self._has_pre_quant_scale(self._export_roots(draft=False))
+        has_pre_quant_scale = self._has_pre_quant_scale(
+            self._export_roots(draft=False, mtp=self._export_mtp)
+        )
         try:
             formats, unpackable = self._local_quantization_formats()
             error = ""
@@ -1588,6 +1615,8 @@ class GPTModelExporter:
         # KDA's conv1d and mHC's mapping_proj are copied unquantized (or dropped), and an MTP eh_proj
         # is skipped unless the rules export it.
         exported = {"embedding", "decoder", "output_layer", "mtp"}
+        if not self._export_mtp:
+            exported.discard("mtp")
         if getattr(self.model, "share_embeddings_and_output_weights", False):
             exported.discard("output_layer")
         if not getattr(self.model, "pre_process", True):
@@ -2725,6 +2754,7 @@ def export_mcore_gpt_to_hf(
     trust_remote_code: bool = False,
     moe_router_dtype: torch.dtype | None = None,
     clamp_kv_cache_scales: bool = True,
+    export_mtp: bool = True,
 ):
     """Export Megatron Core GPTModel to unified checkpoint and save to export_dir.
 
@@ -2743,6 +2773,7 @@ def export_mcore_gpt_to_hf(
         dtype: The weights data type to export the unquantized layers.
         export_dir: The target export path.
         clamp_kv_cache_scales: Whether to clamp FP8 KV cache scaling factors to at least 1.0.
+        export_mtp: Include MTP predictors, or clear their HF config counts when False.
 
     .. deprecated:: 0.50.0
         Planned for removal in 0.51.0. Where it supports the checkpoint, export with
@@ -2804,6 +2835,7 @@ def export_mcore_gpt_to_hf(
         trust_remote_code=trust_remote_code,
         moe_router_dtype=moe_router_dtype,
         clamp_kv_cache_scales=clamp_kv_cache_scales,
+        export_mtp=export_mtp,
     )
     if exporter.export_extra_modules:
         exporter.save_pretrained_extra_modules(export_dir)

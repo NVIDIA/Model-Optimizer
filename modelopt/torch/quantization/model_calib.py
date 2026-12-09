@@ -87,10 +87,12 @@ from .utils.calib_utils import (
     _LOCAL_HESSIAN_ENCODER_REGISTRY,
     GPTQHelper,
     bfloat16_hessian_gemm,
+    forward_and_gemm_input,
     run_on_each_gpu,
     track_calib_forward_memory,
     update_expert_weights,
 )
+from .utils.moe_router import _router_weighting
 
 __all__ = [
     "CalibratorFactory",
@@ -1220,20 +1222,32 @@ def _warn_if_fused_experts_skipped(model: nn.Module, algorithm: str) -> None:
                         return
 
 
-def _refuse_packed_fused_expert_weights(name, module, method, updates):
-    """Refuse fused experts that store a projection ``method`` updates in 8 bits.
+def _refuse_packed_weights(name, module, method, updates):
+    """Refuse a linear or fused experts that store a weight ``method`` updates in 8 bits.
 
-    Such experts (native FP8 experts) hand calibration dequantized copies of their weights, so an
-    in-place update would land in a temporary and be lost. ``updates(quantizer)`` says whether
-    ``method`` writes the weight that quantizer belongs to.
+    Such modules (native FP8 linears and experts) hand calibration dequantized copies of their
+    weights, so an in-place update would land in a temporary and be lost. ``updates(quantizer)``
+    says whether ``method`` writes the weight that quantizer belongs to.
     """
-    for weight_name, weight, quantizers, _ in _fused_expert_projections(module):
-        if weight.element_size() == 1 and any(updates(q) for q in quantizers):
+    if _is_quant_fused_experts(module):
+        stored = [(n, w, qs) for n, w, qs, _ in _fused_expert_projections(module)]
+    else:
+        quantizer = getattr(module, "weight_quantizer", None)
+        stored = [("weight", getattr(module, "weight", None), [quantizer])]
+    for weight_name, weight, quantizers in stored:
+        if weight is not None and weight.element_size() == 1 and any(map(updates, quantizers)):
             raise ValueError(
                 f"{method} updates {name}.{weight_name} in place, but it is stored in 8 bits "
-                "(native FP8 experts), so the update would be lost. Call unpack_weight() on the "
-                "module before calibrating."
+                f"({weight.dtype}), so the update would be lost. Call unpack_weight() on the "
+                "module, or load the checkpoint dequantized, before calibrating."
             )
+
+
+def _refuse_packed_gptq_weights(model: nn.Module) -> None:
+    """Refuse the packed weights GPTQ would update, before any calibration state changes."""
+    for name, module in model.named_modules():
+        if _is_quant_fused_experts(module) or is_quantized_linear(module):
+            _refuse_packed_weights(name, module, "GPTQ", lambda q: q.is_enabled)
 
 
 def _expert_slices(offs: torch.Tensor, num_experts: int, rows: int):
@@ -1324,6 +1338,23 @@ def _register_weight_input_hooks(model, names, capture, on_weight=None):
                     continue
                 if on_weight is not None:
                     on_weight(name, weight, module.weight_quantizer)
+
+            if getattr(module, "_fused_input_norm", False):
+                # The GEMM reads the normalized input, which the forward's first call of the
+                # input quantizer receives (see ``forward_and_gemm_input``).
+                armed = [False]
+
+                def _arm(_linear, _args, armed=armed):
+                    armed[0] = True
+
+                def _gemm_input_hook(_input_quantizer, args, linear=module, armed=armed):
+                    if armed[0] and args:
+                        armed[0] = False
+                        capture(linear.weight_quantizer, linear.weight, args[0])
+
+                handles.append(module.register_forward_pre_hook(_WeightInputHook(_arm)))
+                handles.append(module.input_quantizer.register_forward_pre_hook(_gemm_input_hook))
+                continue
 
             def _dense_hook(linear, args):
                 if args:
@@ -1933,7 +1964,9 @@ def awq_lite(
             delattr(self.input_quantizer, "_pre_quant_scale")
         if hasattr(self.weight_quantizer, "_pre_quant_scale"):
             delattr(self.weight_quantizer, "_pre_quant_scale")
-        out_actual = self._forward_no_awq(input, *args, **kwargs)
+        out_actual, gemm_input = forward_and_gemm_input(
+            self, self._forward_no_awq, input, *args, **kwargs
+        )
         self.weight_quantizer.enable()
 
         if input.numel() == 0 or not self.awq_lite.is_enabled:
@@ -1942,16 +1975,18 @@ def awq_lite(
 
         if AWQLiteHelper.cache_mode:
             # Get local tensor from Dtensor
-            input = input.to_local() if hasattr(input, "to_local") else input
+            gemm_input = gemm_input.to_local() if hasattr(gemm_input, "to_local") else gemm_input
 
-            self.awq_lite.act_scale += get_act_scale(self.input_quantizer(input))
+            self.awq_lite.act_scale += get_act_scale(self.input_quantizer(gemm_input))
             self.awq_lite.num_cache_steps += 1
-            self.awq_lite.num_tokens += input.numel() / input.shape[-1]
+            self.awq_lite.num_tokens += gemm_input.numel() / gemm_input.shape[-1]
             if self.awq_lite.is_input_quantized:
                 with set_quantizer_by_cfg_context(
                     self.input_quantizer, [{"quantizer_name": "*", "enable": True}]
                 ):
-                    max_calibrate(self.input_quantizer, lambda quantizer: quantizer(input), False)
+                    max_calibrate(
+                        self.input_quantizer, lambda quantizer: quantizer(gemm_input), False
+                    )
             return out_actual
 
         for alpha in self.awq_lite.loss:
@@ -2294,6 +2329,8 @@ def awq_clip(
     def forward(name, self, input, *args, **kwargs):
         # input shape : (..., cin)
         # weight shape : (cout, cin)
+        # The forward runs first: a fused-norm linear's GEMM input is known only after it.
+        out, input = forward_and_gemm_input(self, self._forward_no_awq, input, *args, **kwargs)
         if self.awq_clip.is_input_quantized:
             self.input_quantizer.enable()
             max_calibrate(self.input_quantizer, lambda input_quantizer: input_quantizer(input))
@@ -2315,7 +2352,7 @@ def awq_clip(
 
         # Disable quantization
         self.weight_quantizer.disable()
-        return self._forward_no_awq(input, *args, **kwargs)
+        return out
 
     # Pre-compute the name maps to avoid O(n^2) complexity in enable_weight_access_and_writeback
     names = module_name_maps(model)
@@ -2553,6 +2590,7 @@ def layerwise_calibrate(
         save_every=save_every,
         calib_mutates_weights=calib_mutates_weights,
         save_layer_state=exporter is None,
+        moe_router_weight_after_fc2=bool(_router_weighting(model)),
     )
     start_layer = ckpt.start_layer if ckpt else 0
 
@@ -2731,8 +2769,7 @@ def gptq(
     total_start = time.time()
 
     fused_experts = [(n, m) for n, m in model.named_modules() if _is_quant_fused_experts(m)]
-    for name, module in fused_experts:
-        _refuse_packed_fused_expert_weights(name, module, "GPTQ", lambda q: q.is_enabled)
+    _refuse_packed_gptq_weights(model)
 
     # TODO: Add support for other scale setting strateiges like weight-mse or local-hessian
     # The Hessian pass below is GPTQ's own forward; max only runs one if activations need amax.
@@ -2930,6 +2967,10 @@ def gptq(
     print_rank_0(f"GPTQ time: {time.time() - total_start:.2f}s")
 
 
+# calibrate() runs it on the whole model before any requested stage, layerwise or not, runs.
+gptq.check_before_calibration = _refuse_packed_gptq_weights
+
+
 # Calibration rows squared at a time, bounding imatrix's float32 temporaries to this slice of an
 # input rather than twice the whole of it.
 _IMATRIX_ROW_CHUNK = 1024
@@ -3040,13 +3081,8 @@ def imatrix_calibrate(model: nn.Module, forward_loop: ForwardLoop | None = None)
     print_rank_0(f"imatrix: encoded {encoded} weights")
 
 
-def _encoder_targets(names, registry, algorithm: str):
-    """The modules holding weights a registered encoder accepts, and ``{id(quantizer): encoder}``.
-
-    Taken before a forward disables every weight quantizer. A weight an encoder cannot take is
-    refused here, before any forward or calibration state changes; otherwise it would fail only
-    after calibration, with the earlier weights already encoded.
-    """
+def _encoder_target_modules(names, registry):
+    """The modules holding weights a registered encoder accepts, and ``{id(quantizer): encoder}``."""
     encoders: dict[int, Any] = {}
     target_modules = []
     for name, module in names.name_to_module.items():
@@ -3060,12 +3096,19 @@ def _encoder_targets(names, registry, algorithm: str):
         if accepted:
             target_modules.append((name, module))
             encoders.update(accepted)
+    return target_modules, encoders
 
+
+def _encoder_targets(names, registry, algorithm: str):
+    """The modules holding weights a registered encoder accepts, and ``{id(quantizer): encoder}``.
+
+    Taken before a forward disables every weight quantizer. A weight an encoder cannot take is
+    refused here, before any forward or calibration state changes; otherwise it would fail only
+    after calibration, with the earlier weights already encoded.
+    """
+    target_modules, encoders = _encoder_target_modules(names, registry)
     for name, module in target_modules:
-        if _is_quant_fused_experts(module):
-            _refuse_packed_fused_expert_weights(
-                name, module, algorithm, lambda q: id(q) in encoders
-            )
+        _refuse_packed_weights(name, module, algorithm, lambda q: id(q) in encoders)
         for weight, quantizer in module.iter_weights_for_calibration():
             if id(quantizer) in encoders:
                 try:
@@ -3073,6 +3116,19 @@ def _encoder_targets(names, registry, algorithm: str):
                 except (ValueError, TypeError) as e:
                     raise type(e)(f"{algorithm} cannot encode a weight of {name}: {e}") from e
     return target_modules, encoders
+
+
+def _refuse_packed_imatrix_weights(model: nn.Module) -> None:
+    """Refuse the packed weights imatrix would encode, before any calibration state changes."""
+    target_modules, encoders = _encoder_target_modules(
+        module_name_maps(model), _IMATRIX_ENCODER_REGISTRY
+    )
+    for name, module in target_modules:
+        _refuse_packed_weights(name, module, "imatrix", lambda q: id(q) in encoders)
+
+
+# calibrate() runs it on the whole model before any requested stage, layerwise or not, runs.
+imatrix_calibrate.check_before_calibration = _refuse_packed_imatrix_weights
 
 
 def _encode_weights(model, names, target_modules, targets, encode) -> int:
