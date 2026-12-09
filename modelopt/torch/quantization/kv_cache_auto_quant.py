@@ -218,21 +218,26 @@ def _without_query_cast(config: QuantizeConfig) -> QuantizeConfig:
     """Drop the FP8 query cast that the KV-cache presets carry (``FP8_KV_CFG``, ``NVFP4_KV_CFG``).
 
     The search scores K/V formats only, and no query scale is exported, so a constant-amax FP8
-    ``q_bmm_quantizer`` entry does not change the result. Any other query entry is still rejected.
+    ``q_bmm_quantizer`` entry does not change the result. Any other query entry, including a
+    rotated query (``NVFP4_KV_ROTATE_CFG``) whose rotation must pair with K, is still rejected.
     The searched config therefore leaves the query unquantized; add the query cast separately
     before QAT/QAD that should see it.
     """
     query = f"{_KV_CANDIDATE_HOLDER_NAME}.q_bmm_quantizer"
+    other_names = _KV_CANDIDATE_NAMES | (_NON_KV_PROBE_NAMES - {query})
 
     def is_query_cast(entry) -> bool:
         cfg = entry.cfg
+        if not isinstance(cfg, QuantizerAttributeConfig):
+            return False
+        rotate = cfg.rotate if isinstance(cfg.rotate, bool) else cfg.rotate.enable
         return (
             fnmatch.fnmatch(query, entry.quantizer_name)
-            and not any(fnmatch.fnmatch(name, entry.quantizer_name) for name in _KV_CANDIDATE_NAMES)
+            and not any(fnmatch.fnmatch(name, entry.quantizer_name) for name in other_names)
             and entry.parent_class is None
-            and isinstance(cfg, QuantizerAttributeConfig)
             and cfg.num_bits == (4, 3)
             and cfg.use_constant_amax
+            and not rotate
         )
 
     kept = [entry for entry in config.quant_cfg if not is_query_cast(entry)]

@@ -17,7 +17,7 @@ import dataclasses
 import fnmatch
 import inspect
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -345,26 +345,37 @@ def update_kv_cfg_for_mla(model: torch.nn.Module, kv_quant_cfg: list) -> list:
     return kv_quant_cfg
 
 
-def _replay_quantizer_state(entries: list, name: str) -> tuple[bool, tuple | None]:
-    """Return (enabled, num_bits) that ``entries``, applied in order, leave on quantizer ``name``.
+def _replay_quantizer_cfg(entries: list, name: str) -> Mapping | list | None:
+    """Return the ``cfg`` that ``entries``, applied in order, leave enabled on quantizer ``name``.
 
     Mirrors ``set_quantizer_by_cfg``: a ``cfg`` sets the format and enables unless ``enable`` says
     otherwise; an enable-only entry flips the state and keeps the format. ``name`` lives on a vLLM
-    ``MLAAttention``, so entries scoped to another ``parent_class`` are skipped.
+    ``MLAAttention``, so entries scoped to another ``parent_class`` are skipped. Returns ``None``
+    when the quantizer ends disabled.
     """
-    enabled, num_bits = False, None
+    enabled, cfg = False, {}
     for entry in entries:
         if entry.get("parent_class") not in (None, "vllm_MLAAttention"):
             continue
         if not fnmatch.fnmatch(name, entry["quantizer_name"]):
             continue
-        cfg, enable = entry.get("cfg"), entry.get("enable")
-        if cfg is not None:
-            num_bits = None if isinstance(cfg, list) else tuple(cfg.get("num_bits") or ())
+        enable = entry.get("enable")
+        if entry.get("cfg") is not None:
+            cfg = entry["cfg"]
             enabled = True if enable is None else enable
         elif enable is not None:
             enabled = enable
-    return enabled, num_bits
+    return cfg if enabled else None
+
+
+def _is_fp8(cfg, constant_amax: bool = False) -> bool:
+    """Whether a single-format quantizer ``cfg`` is FP8 E4M3 (and, optionally, constant-amax)."""
+    if not isinstance(cfg, Mapping):
+        return False
+    num_bits = cfg.get("num_bits", 8)
+    if isinstance(num_bits, (list, tuple)) and tuple(num_bits) == (4, 3):
+        return bool(cfg.get("use_constant_amax")) or not constant_amax
+    return False
 
 
 def keep_mla_query_bf16(model: torch.nn.Module, quant_cfg):
@@ -372,7 +383,9 @@ def keep_mla_query_bf16(model: torch.nn.Module, quant_cfg):
 
     vLLM casts the MLA query to FP8 for an FP8 latent cache but reads a BF16 query for its NVFP4 MLA
     cache (``nvfp4_ds_mla``, sparse FlashMLA) and for an unquantized one, which is what a
-    per-head KV unit leaves on MLA layers. ``quant_cfg`` is a config dict or a ``QuantizeConfig``.
+    per-head KV unit leaves on MLA layers. Only the KV units' constant-amax FP8 cast is removed;
+    any other query format a recipe sets is kept. ``quant_cfg`` is a config dict or a
+    ``QuantizeConfig``.
     """
     if VllmMLAAttention is None:
         return quant_cfg
@@ -381,9 +394,9 @@ def keep_mla_query_bf16(model: torch.nn.Module, quant_cfg):
     for name, module in model.named_modules():
         if not isinstance(module, VllmMLAAttention):
             continue
-        query_enabled, _ = _replay_quantizer_state(entries, f"{name}.q_bmm_quantizer")
-        latent_enabled, latent_bits = _replay_quantizer_state(entries, f"{name}.kv_c_bmm_quantizer")
-        if query_enabled and not (latent_enabled and latent_bits == (4, 3)):
+        query = _replay_quantizer_cfg(entries, f"{name}.q_bmm_quantizer")
+        latent = _replay_quantizer_cfg(entries, f"{name}.kv_c_bmm_quantizer")
+        if _is_fp8(query, constant_amax=True) and not _is_fp8(latent):
             disable.append({"quantizer_name": f"{name}.q_bmm_quantizer", "enable": False})
     if not disable:
         return quant_cfg

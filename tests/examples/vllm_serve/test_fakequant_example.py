@@ -984,6 +984,50 @@ def test_keep_mla_query_bf16_finds_an_fp8_latent_by_real_name(latent_entries):
 
 
 @pytest.mark.skipif(VllmMLAAttention is None, reason="this vLLM has no MLAAttention")
+@pytest.mark.parametrize("as_config", [False, True], ids=("dict", "QuantizeConfig"))
+@pytest.mark.parametrize(
+    ("entries", "query_cast_dropped"),
+    [
+        # The KV units' cast on an unquantized latent is dropped ...
+        (
+            [
+                {
+                    "quantizer_name": "*q_bmm_quantizer",
+                    "cfg": {"num_bits": (4, 3), "use_constant_amax": True},
+                }
+            ],
+            True,
+        ),
+        # ... also when the latent has an integer format.
+        (
+            [
+                {
+                    "quantizer_name": "*q_bmm_quantizer",
+                    "cfg": {"num_bits": (4, 3), "use_constant_amax": True},
+                },
+                {"quantizer_name": "*kv_c_bmm_quantizer", "cfg": {"num_bits": 8}},
+            ],
+            True,
+        ),
+        # A query format the recipe chose itself is kept.
+        ([{"quantizer_name": "*q_bmm_quantizer", "cfg": {"num_bits": 8}}], False),
+        ([{"quantizer_name": "*q_bmm_quantizer", "cfg": {"num_bits": (4, 3)}}], False),
+    ],
+    ids=("kv-unit-cast", "int8-latent", "int8-query", "calibrated-fp8-query"),
+)
+def test_keep_mla_query_bf16_drops_only_the_kv_unit_cast(entries, query_cast_dropped, as_config):
+    ptq_utils = _load_example_module("vllm_ptq_utils")
+    model = torch.nn.Sequential(_new_attention(VllmMLAAttention))
+    cfg = {"quant_cfg": entries}
+    if as_config:
+        cfg = mtq.config.QuantizeConfig.model_validate(cfg)
+    names = [
+        entry["quantizer_name"] for entry in ptq_utils.keep_mla_query_bf16(model, cfg)["quant_cfg"]
+    ]
+    assert (names[-1] == "0.q_bmm_quantizer") == query_cast_dropped
+
+
+@pytest.mark.skipif(VllmMLAAttention is None, reason="this vLLM has no MLAAttention")
 def test_update_kv_cfg_for_mla_skips_non_mla_and_warns_on_affine():
     ptq_utils = _load_example_module("vllm_ptq_utils")
     kv_cfg = copy.deepcopy(mtq.NVFP4_AFFINE_KV_CFG["quant_cfg"])
