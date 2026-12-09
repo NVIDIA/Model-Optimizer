@@ -167,7 +167,7 @@ class DeepSeekV4MTPModule(MTPModule):
         cached = past_key_values.get_seq_length() if past_key_values is not None else 0
         backend = self.config._attn_implementation if tokens.is_cuda else "eager"
         mask = self._prepare_attention_mask(tokens, attention_mask, cached, backend)
-        _, kernel_options = _tiles(self.config.head_dim)
+        _, kernel_options = _tiles(self.config.head_dim, tokens.device)
         self._maybe_init_rope(tokens.device)
         assert self.rotary_emb is not None
         # Restore the requested backend after CPU execution so later CUDA placement uses it.
