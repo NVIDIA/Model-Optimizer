@@ -332,10 +332,8 @@ def validate_export_request(
         raise ValueError("The selected mapping requires explicit --no_moe_grouped_gemm.")
     if capabilities.get("require_empty_output"):
         output = Path(args.export_unified_hf_path)
-        if output.is_symlink() or (
-            output.exists() and (not output.is_dir() or any(output.iterdir()))
-        ):
-            raise ValueError("The selected mapping needs a fresh, empty output directory.")
+        if output.exists() or output.is_symlink():
+            raise ValueError("The selected mapping needs a new output directory.")
     return capabilities
 
 

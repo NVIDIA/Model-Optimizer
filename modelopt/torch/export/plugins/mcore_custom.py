@@ -20,6 +20,7 @@ import copy
 import json
 import math
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -367,6 +368,8 @@ def save_safetensors_by_layer_index(
     total_layers: int,
     save_directory: str | os.PathLike,
     name_template: str = "model-{:05d}-of-{:05d}",
+    *,
+    validate_keys: Callable[[set[str]], None] | None = None,
 ):
     """Save safetensors by layer index.
 
@@ -375,6 +378,7 @@ def save_safetensors_by_layer_index(
         total_layers: Total number of layers.
         save_directory: Path to the save directory.
         name_template: Template for the filename.
+        validate_keys: Optional validation of all exported tensor keys before index publication.
     """
     for layer_index, layer_state_dict in layer_state_dicts.items():
         filename = name_template.format(layer_index, total_layers)
@@ -427,6 +431,8 @@ def save_safetensors_by_layer_index(
                     safetensor_index["metadata"]["total_size"] += shard["metadata"]["total_size"]
                     safetensor_index["weight_map"].update(shard["weight_map"])
 
+            if validate_keys is not None:
+                validate_keys(set(safetensor_index["weight_map"]))
             index_file = Path(save_directory) / "model.safetensors.index.json"
             temporary = index_file.with_suffix(".json.tmp")
             with temporary.open("w", encoding="utf-8") as f:

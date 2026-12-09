@@ -55,7 +55,7 @@ Changelog
 - Megatron MoE PTQ and AutoQuantize now calibrate unweighted expert FC2 activations by default where compatible; models using input-probability weighting or the TE operation fuser retain native placement. QAD restores the saved placement, including the original behavior of legacy checkpoints.
 - ``export_mcore_gpt_to_hf(..., export_mtp=False)`` now omits auxiliary MTP layers and clears their Hugging Face configuration metadata. The default continues to include MTP.
 - Add ``--exclude_mtp`` for main-model HF export while preferring Megatron-Bridge's packed deployment writer. Fake-quantized evaluation uses stock Megatron-Bridge with a matching floating-point HF reference; explicitly encoded reference formats are rejected before loading weights. The native writer remains a packed-export fallback only.
-- Add an optional native packed-HF fallback mapping for DeepSeek-V4 main-model QAD checkpoints with routed-expert IQ2_XXS weights. This fallback requires TP1/PP1, sequential experts and ``--exclude_mtp``.
+- Add an optional native packed-HF fallback mapping for DeepSeek-V4 main-model QAD checkpoints with routed-expert IQ2_XXS weights. This fallback requires TP1/PP1, sequential experts, ``--exclude_mtp`` and a new output directory.
 
 *Misc*
 

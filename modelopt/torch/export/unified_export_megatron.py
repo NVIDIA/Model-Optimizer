@@ -24,6 +24,7 @@ import re
 import tempfile
 import warnings
 from collections import OrderedDict
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -432,20 +433,17 @@ class GPTModelExporter:
         self._save_pretrained(str(save_directory), pretrained_model_name_or_path)
 
     def _check_output_directory(self, save_directory):
-        """Reject an occupied destination on every rank before writing any output."""
-        failure = ""
-        try:
-            directory = Path(save_directory)
-            if directory.is_symlink() or (
-                directory.exists() and (not directory.is_dir() or any(directory.iterdir()))
-            ):
-                raise FileExistsError(
-                    f"{self.arch} export requires a new or empty output directory."
-                )
-        except OSError as error:
-            failure = f"{type(error).__name__}: {error}"
-        if failures := [value for value in allgather(failure) if value]:
-            raise FileExistsError(failures[0])
+        """Create a fresh destination once, or refuse it on every rank."""
+
+        def create_directory():
+            try:
+                Path(save_directory).mkdir(parents=True)
+            except OSError as error:
+                return f"{type(error).__name__}: {error}"
+            return ""
+
+        if failure := broadcast_from("HF export output directory", create_directory):
+            raise FileExistsError(f"{self.arch} export requires a new output directory: {failure}")
 
     def _save_pretrained(self, save_directory, pretrained_model_name_or_path):
         """Write and collectively validate one checkpoint."""
@@ -655,6 +653,11 @@ class GPTModelExporter:
                 if (experts := {k: v for k, v in sd.items() if k in self._local_expert_keys})
             }
             name_template += f"-ep{ep_rank:03d}"
+        validate_keys = (
+            partial(self._verify_exported_keys, save_directory, pretrained_model_name_or_path)
+            if self.rules.get("required_source_keys")
+            else None
+        )
         save_safetensors_by_layer_index(
             layer_state_dicts=layer_state_dicts
             if is_stage_layer_writer or writes_own_experts
@@ -662,6 +665,7 @@ class GPTModelExporter:
             total_layers=self.model.config.num_layers,
             save_directory=save_directory,
             name_template=name_template,
+            validate_keys=validate_keys,
         )
 
         # Every rank has written its shards; one rank now checks nothing was dropped. The result is
@@ -685,8 +689,10 @@ class GPTModelExporter:
         if failure:
             raise RuntimeError(failure)
 
-    def _verify_exported_keys(self, save_directory, pretrained_model_name_or_path) -> None:
-        """Raise if the export dropped tensors the source has: a missing rule emits nothing."""
+    def _verify_exported_keys(
+        self, save_directory, pretrained_model_name_or_path, exported_keys: set[str] | None = None
+    ) -> None:
+        """Validate assembled index keys, or the written checkpoint, against the source."""
         if pretrained_model_name_or_path is None:
             return
         source_dir = str(pretrained_model_name_or_path)
@@ -708,19 +714,21 @@ class GPTModelExporter:
                     f"Export self-check skipped: cannot read {pretrained_model_name_or_path}."
                 )
                 return
-        index_file = Path(save_directory) / "model.safetensors.index.json"
-        if not index_file.exists():
-            single = Path(save_directory) / "model.safetensors"
-            if not single.exists():
-                if self.rules.get("required_source_keys"):
-                    raise RuntimeError(f"{self.arch} export has no safetensors checkpoint.")
-                warn_rank_0("Export self-check skipped: no safetensors written.")
-                return
-            with safe_open(str(single), framework="pt", device="cpu") as f:
-                exported = set(f.keys())
-        else:
-            with open(index_file) as f:
-                exported = set(json.load(f)["weight_map"])
+        exported = exported_keys
+        if exported is None:
+            index_file = Path(save_directory) / "model.safetensors.index.json"
+            if not index_file.exists():
+                single = Path(save_directory) / "model.safetensors"
+                if not single.exists():
+                    if self.rules.get("required_source_keys"):
+                        raise RuntimeError(f"{self.arch} export has no safetensors checkpoint.")
+                    warn_rank_0("Export self-check skipped: no safetensors written.")
+                    return
+                with safe_open(str(single), framework="pt", device="cpu") as f:
+                    exported = set(f.keys())
+            else:
+                with open(index_file) as f:
+                    exported = set(json.load(f)["weight_map"])
         if not source:
             if self.rules.get("required_source_keys"):
                 raise RuntimeError(f"{self.arch} export requires a nonempty source tensor index.")

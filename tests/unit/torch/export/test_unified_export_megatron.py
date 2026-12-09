@@ -209,8 +209,9 @@ def _exporter_with_source_inventory(monkeypatch, source):
 
 @pytest.mark.parametrize("missing_key", [False, True])
 @pytest.mark.parametrize("existing_empty_directory", [False, True])
+@pytest.mark.parametrize("fresh_only", [False, True])
 def test_required_inventory_matches_written_checkpoint(
-    monkeypatch, tmp_path, missing_key, existing_empty_directory
+    monkeypatch, tmp_path, missing_key, existing_empty_directory, fresh_only
 ):
     source = tmp_path / "source"
     source.mkdir()
@@ -219,13 +220,19 @@ def test_required_inventory_matches_written_checkpoint(
         tensors["layers.0.missing.weight"] = torch.ones(1)
     save_file(tensors, source / "model.safetensors")
     exporter = _exporter_with_source_inventory(monkeypatch, source)
+    exporter.rules["require_empty_output"] = fresh_only
     destination = tmp_path / "export"
     if existing_empty_directory:
         destination.mkdir()
 
-    if missing_key:
+    if existing_empty_directory and fresh_only:
+        with pytest.raises(FileExistsError):
+            exporter.save_pretrained(destination, source)
+        assert list(destination.iterdir()) == []
+    elif missing_key:
         with pytest.raises(RuntimeError, match="inventory mismatch"):
             exporter.save_pretrained(destination, source)
+        assert not (destination / "model.safetensors.index.json").exists()
     else:
         exporter.save_pretrained(destination, source)
         index = json.loads((destination / "model.safetensors.index.json").read_text())
@@ -252,30 +259,53 @@ def _agree_on_an_unquantized_writer(rank, size, save_directory):
         True,
     )
     directory = Path(save_directory)
-    exporter._check_output_directory(directory)
-    assert not directory.exists()
+    competing = directory.with_name("competing-export")
+    # Each real worker acts as an independent single-rank job for this filesystem race.
+    # Normal shared-job broadcast consensus is exercised below.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(uem, "broadcast_from", lambda _label, reserve: reserve())
+        torch.distributed.barrier()
+        won = True
+        try:
+            exporter._check_output_directory(competing)
+        except FileExistsError:
+            won = False
+    winners = [None] * size
+    torch.distributed.all_gather_object(winners, won)
+    assert winners.count(True) == 1, winners
+    if won:
+        (competing / "writer").write_text(str(rank))
     torch.distributed.barrier()
-    if rank == 0:
-        directory.mkdir()
-    torch.distributed.barrier()
+    assert (competing / "writer").read_text() == str(winners.index(True))
+    assert {path.name for path in competing.iterdir()} == {"writer"}
+
     exporter._check_output_directory(directory)
+    assert directory.is_dir()
     assert list(directory.iterdir()) == []
+    file_path = directory.with_name("existing-file")
+    link_path = directory.with_name("existing-link")
+    dangling_path = directory.with_name("dangling-link")
+    if rank == 0:
+        file_path.write_text("keep")
+        link_path.symlink_to(directory, target_is_directory=True)
+        dangling_path.symlink_to(directory / "missing")
     torch.distributed.barrier()
 
-    if rank == 0:
-        (directory / "existing-checkpoint").write_text("keep")
-    torch.distributed.barrier()
-    outcome = None
-    try:
-        exporter._check_output_directory(directory)
-    except FileExistsError as error:
-        outcome = str(error)
-    outcomes = [None] * size
-    torch.distributed.all_gather_object(outcomes, outcome)
-    assert all(outcomes), outcomes
-    assert outcomes[0] == outcomes[1]
-    assert (directory / "existing-checkpoint").read_text() == "keep"
-    assert {path.name for path in directory.iterdir()} == {"existing-checkpoint"}
+    for occupied in (directory, competing, file_path, link_path, dangling_path):
+        outcome = None
+        try:
+            exporter._check_output_directory(occupied)
+        except FileExistsError as error:
+            outcome = str(error)
+        outcomes = [None] * size
+        torch.distributed.all_gather_object(outcomes, outcome)
+        assert all(outcomes), outcomes
+        assert outcomes[0] == outcomes[1]
+    assert list(directory.iterdir()) == []
+    assert (competing / "writer").read_text() == str(winners.index(True))
+    assert file_path.read_text() == "keep"
+    assert link_path.is_symlink()
+    assert dangling_path.is_symlink()
 
 
 def _agree_on_source_inventory(rank, size, save_directory):
@@ -316,7 +346,7 @@ def _agree_on_source_inventory(rank, size, save_directory):
 
 @pytest.mark.parametrize("worker", [_agree_on_an_unquantized_writer, _agree_on_source_inventory])
 def test_preflight_agrees_over_gloo_without_cuda(tmp_path, worker, request):
-    """Source inventory and a new/empty destination agree before native export writes."""
+    """Source inventory and exclusive new-directory creation agree before native export writes."""
     directory = tmp_path / "export"
     if worker is _agree_on_source_inventory:
         pytest.importorskip("transformers")

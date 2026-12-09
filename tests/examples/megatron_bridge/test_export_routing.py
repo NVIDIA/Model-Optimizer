@@ -427,17 +427,29 @@ def test_preflight_rejects_pipeline_layer_placement_disagreement(tmp_path, overr
         {"exclude_mtp": False},
         {"no_moe_grouped_gemm": False},
         {"nonempty_output": True},
+        {"nonempty_output": False},
     ],
-    ids=["tp", "native-tp", "pp", "ep", "ep-divisor", "mtp", "grouped", "nonempty-output"],
+    ids=[
+        "tp",
+        "native-tp",
+        "pp",
+        "ep",
+        "ep-divisor",
+        "mtp",
+        "grouped",
+        "nonempty-output",
+        "empty-output",
+    ],
 )
 def test_native_mapping_rejects_invalid_request_before_model_load(tmp_path, invalid, native_policy):
     export = _export_script()
     overrides = {key: value for key, value in invalid.items() if key != "nonempty_output"}
     args = _export_args(tmp_path, modelopt_megatron_exporter=True, **overrides)
-    if invalid.get("nonempty_output"):
+    if "nonempty_output" in invalid:
         output = tmp_path / "export"
         output.mkdir()
-        (output / "existing.safetensors").write_bytes(b"existing checkpoint")
+        if invalid["nonempty_output"]:
+            (output / "existing.safetensors").write_bytes(b"existing checkpoint")
 
     with (
         patch.object(
