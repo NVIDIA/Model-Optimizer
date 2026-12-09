@@ -153,6 +153,8 @@ Changelog
 
 *Misc*
 
+- ``load_multimodal_components`` (used by Megatron export of vision-language models) now refuses a shard name in ``model.safetensors.index.json``, or a link, that resolves outside the checkpoint, and the deprecated ``copy_non_safetensor_files_from_ckpt`` skips such links with a warning, so a crafted checkpoint can no longer read host files into an export.
+
 0.49.0 (2026-12-xx)
 ^^^^^^^^^^^^^^^^^^^
 

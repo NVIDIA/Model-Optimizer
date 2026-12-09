@@ -409,8 +409,13 @@ def load_multimodal_components(
 
     multimodal_state_dict = {}
 
+    # The checkpoint's publisher controls its index and links, so read only files that resolve
+    # inside it: a shard name like "../x" or a link out of it would read any file on the host.
     if safetensors_file.is_file():
         print(f"Loading multimodal components from single file: {safetensors_file}")
+        safetensors_file = resolve_checkpoint_file(
+            hf_checkpoint_path, "model.safetensors", max_bytes=None
+        )
         with safe_open(safetensors_file, framework="pt") as f:
             multimodal_keys = [
                 key
@@ -422,8 +427,8 @@ def load_multimodal_components(
 
     elif safetensors_index_file.is_file():
         print(f"Loading multimodal components from sharded model: {hf_checkpoint_path}")
-        with open(safetensors_index_file) as f:
-            safetensors_index = json.load(f)
+        index_path = resolve_checkpoint_file(hf_checkpoint_path, "model.safetensors.index.json")
+        safetensors_index = json.loads(index_path.read_text())
 
         all_shard_files = sorted(
             {
@@ -433,7 +438,9 @@ def load_multimodal_components(
             }
         )
         for shard_file in all_shard_files:
-            safetensors_filepath = Path(hf_checkpoint_path) / shard_file
+            safetensors_filepath = resolve_checkpoint_file(
+                hf_checkpoint_path, shard_file, max_bytes=None
+            )
             with safe_open(safetensors_filepath, framework="pt") as f:
                 for key in f.keys():  # noqa: SIM118
                     if key.startswith(prefixes):
@@ -863,12 +870,19 @@ def copy_non_safetensor_files_from_ckpt(
         if entry in exclude_files or _matches_any_pattern(entry, exclude_patterns):
             continue
         sp = os.path.join(src, entry)
-        if not os.path.isfile(sp):
+        if os.path.isdir(sp):
             continue
         if entry.endswith(".safetensors") or entry == "model.safetensors.index.json":
             continue
+        # Copying follows links, so follow one only to where a checkpoint file may live, or a
+        # link such as ``README.md -> /etc/passwd`` would copy that host file into the export.
         try:
-            shutil.copy2(sp, dst)
+            source = resolve_checkpoint_file(Path(src), entry, max_bytes=None)
+        except ValueError as error:
+            warnings.warn(f"Skipping checkpoint sidecar {entry}: {error}")
+            continue
+        try:
+            shutil.copy2(str(source), os.path.join(dst, entry))
         except OSError as error:
             warnings.warn(f"Failed to copy checkpoint sidecar {entry}: {error}")
             continue
