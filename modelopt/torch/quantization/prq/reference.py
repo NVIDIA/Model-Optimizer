@@ -52,9 +52,9 @@ def validate_args(x: torch.Tensor, fmt: str | PRQFormat, block_size: int) -> PRQ
 
 
 @cache
-def codebook_dmax(name: str, device: torch.device) -> float:
-    """Largest magnitude in the codebook, computed once per device."""
-    return float(codebook(name, device).abs().max())
+def codebook_dmax(name: str) -> float:
+    """Largest magnitude in the codebook, read from the CPU copy so no device sync is needed."""
+    return float(codebook(name).abs().max())
 
 
 @cache
@@ -169,7 +169,7 @@ def prq_fake_quant_reference(
     blocks = x.detach().reshape(-1, block_size).float()
     nblocks = blocks.shape[0]
     values = codebook(fmt, x.device)
-    dmax = codebook_dmax(fmt.name, x.device)
+    dmax = codebook_dmax(fmt.name)
     gmax = float(blocks.abs().max())
     if not math.isfinite(gmax):
         raise ValueError("PRQ fake quantization requires finite inputs")

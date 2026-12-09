@@ -52,7 +52,7 @@ def test_prq_cuda_matches_reference(dtype, fmt, block_size, sign_scale):
 def test_prq_cuda_needs_no_host_sync():
     kwargs = {"fmt": "prq2", "block_size": 128}
     weight = _weight(torch.bfloat16, kwargs["block_size"])
-    prq_fake_quant(weight, **kwargs)  # warm the per-device codebook caches
+    prq_fake_quant(weight, **kwargs)  # the one-time codebook upload to the device syncs
     torch.cuda.set_sync_debug_mode("error")
     try:
         prq_fake_quant(weight, **kwargs)

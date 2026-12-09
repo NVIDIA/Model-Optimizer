@@ -374,6 +374,26 @@ def test_megatron_ggml_export_rejects_tensor_parallelism(qformat):
         exporter.save_pretrained("unused", "unused")
 
 
+def test_megatron_export_rejects_prq():
+    """PRQ has no packed checkpoint format, so packed export must refuse rather than write BF16."""
+    linear = torch.nn.Linear(128, 2, bias=False, dtype=torch.bfloat16)
+    linear.weight_quantizer = TensorQuantizer(
+        QuantizerAttributeConfig(num_bits="prq3", block_sizes={-1: 128}, backend="prq")
+    )
+    exporter = object.__new__(GPTModelExporter)
+    exporter.model = torch.nn.Sequential(linear)
+
+    with (
+        patch.object(exporter, "_is_sidecar_writer_rank", return_value=False),
+        patch.object(uem, "get_pipeline_model_parallel_rank", return_value=0),
+        patch.object(uem, "get_pipeline_model_parallel_world_size", return_value=1),
+        patch.object(uem, "get_tensor_model_parallel_rank", return_value=0),
+        patch.object(uem, "get_tensor_model_parallel_world_size", return_value=1),
+        pytest.raises(NotImplementedError, match="fake-quant checkpoint"),
+    ):
+        exporter.save_pretrained("unused", "unused")
+
+
 def test_megatron_export_rejects_packed_local_experts_at_ep():
     """Packed local-expert rules write a rank's experts as one tensor, so EP>1 export must refuse."""
     experts = torch.nn.Module()

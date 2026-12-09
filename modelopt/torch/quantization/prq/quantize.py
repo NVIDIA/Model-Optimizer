@@ -35,8 +35,9 @@ def prq_fake_quant(
     """Quantize ``x`` to PRQ codewords and dequantize, over blocks of its flattened elements.
 
     Each block gets a signed E4M3 scale from its amax, on the grid anchored at ``x``'s amax, and
-    every codeword is searched. CUDA tensors run the CUDA kernel without host syncs; others run
-    the much slower PyTorch reference, which implements the same algorithm. The result is
+    every codeword is searched. CUDA tensors run the CUDA kernel without host syncs, apart from
+    the one-time codebook upload on each device; others run the much slower PyTorch reference,
+    which implements the same algorithm. The result is
     detached: this function is not differentiable, and the ``prq`` TensorQuantizer backend adds a
     straight-through gradient.
 
@@ -70,7 +71,7 @@ def prq_fake_quant(
         flat,
         block_size,
         codebook(fmt, x.device),
-        codebook_dmax(fmt.name, x.device),
+        codebook_dmax(fmt.name),
         gmax,
         sign_scale,
     )
