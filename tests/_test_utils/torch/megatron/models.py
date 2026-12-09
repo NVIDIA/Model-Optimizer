@@ -308,6 +308,7 @@ def get_mcore_qwen3_600m(
 
     Model parallelism must be initialized already, with the same sizes.
     """
+    # Imported here: only this model needs Megatron-Bridge, the other fixtures Megatron-Core.
     from modelopt.torch.utils.plugins.mbridge import load_mbridge_model_from_hf
 
     _, _, _, model, _ = load_mbridge_model_from_hf(
