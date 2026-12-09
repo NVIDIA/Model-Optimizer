@@ -23,6 +23,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 import modelopt.torch.quantization as mtq
+from modelopt.torch.export.layerwise_export import assert_layerwise_export_supported
 from modelopt.torch.export.plugins import vllm_fakequant_hf as vfq
 from modelopt.torch.export.quant_utils import (
     QUANTIZATION_NONE,
@@ -131,5 +132,9 @@ def test_prq_is_fakequant_exportable_but_not_packed():
     assert get_quantization_format(model) == QUANTIZATION_NONE
     assert vfq._resmooth_experts_for_export(model, model.state_dict()) == ({}, set())
     assert uses_prq_quantization(model)
-    with pytest.raises(NotImplementedError, match="fake-quant checkpoint"):
-        _prepare_model_for_export(model, None, False)
+    for packed_export in (
+        lambda: _prepare_model_for_export(model, None, False),
+        lambda: assert_layerwise_export_supported(model),
+    ):
+        with pytest.raises(NotImplementedError, match="fake-quant checkpoint"):
+            packed_export()

@@ -195,6 +195,10 @@ class GPTModelExporter:
         clamp_kv_cache_scales: Whether to clamp FP8 KV cache scaling factors to at least 1.0.
     """
 
+    # False for subclasses that write fake-quantized BF16 weights rather than packed ones, so a
+    # format with no packed export (PRQ) is not refused there.
+    _packs_weights = True
+
     def __init__(
         self,
         model: torch.nn.Module,
@@ -349,6 +353,7 @@ class GPTModelExporter:
         save_directory: str | os.PathLike,
     ):
         """Save a EAGLE or Medusa checkpoints which can be deployed by vLLM and TensorRT-LLM."""
+        self._refuse_prq(self._export_roots(draft=True))
         if self._any_rank(self._has_pre_quant_scale(self._export_roots(draft=True))):
             raise NotImplementedError(_PRE_QUANT_SCALE_UNSUPPORTED)
         # We use the last PP rank to write the config because
@@ -396,9 +401,7 @@ class GPTModelExporter:
         is_last_stage_main_rank = pp_rank == pp_size - 1 and tp_rank == 0
         is_writer_rank = self._is_sidecar_writer_rank(is_last_stage_main_rank)
 
-        # Agreed across ranks, like the GGML flag below, so every rank raises or none does.
-        if self._any_rank(uses_prq_quantization(self.model)):
-            raise NotImplementedError(PRQ_EXPORT_UNSUPPORTED)
+        self._refuse_prq(self._export_roots(draft=False))
         if self._any_rank_uses_iq_quantization():
             # Both sizes below are identical on every rank, and the GGML flag is agreed across
             # ranks, so these raise everywhere or nowhere. Raising on only a subset would strand
@@ -1501,6 +1504,11 @@ class GPTModelExporter:
             for name, module in self.model.named_children()
             if (name in ("eagle_module", "medusa_heads")) == draft and (mtp or name != "mtp")
         ]
+
+    def _refuse_prq(self, roots: list[torch.nn.Module]) -> None:
+        """Refuse a packed export of PRQ layers; agreed across ranks so all raise or none do."""
+        if self._packs_weights and self._any_rank(any(uses_prq_quantization(m) for m in roots)):
+            raise NotImplementedError(PRQ_EXPORT_UNSUPPORTED)
 
     def _has_pre_quant_scale(self, roots: list[torch.nn.Module]) -> bool:
         return any(self._drops_pre_quant_scale(module) for module in roots)
