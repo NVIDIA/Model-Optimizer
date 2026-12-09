@@ -485,6 +485,44 @@ def test_source_aware_guard_applies_through_the_export_paths(tmp_path):
     assert config["exclude_modules"] == ["backbone.embeddings"]
 
 
+def test_export_restores_a_checkpoint_stored_without_the_base_prefix(tmp_path):
+    """DeepSeek-V4's release stores ``layers.0...``, ``embed.weight`` and ``hc_head_fn``, without
+    the base model's ``model.`` prefix, which loading adds after the renames: the export strips it,
+    so the anchored renames reverse too and every name is the release's again."""
+    pytest.importorskip("transformers.models.deepseek_v4")
+    import re
+    import shutil
+
+    from _test_utils.torch.transformers_models import get_tiny_deepseek_v4
+    from transformers import AutoModelForCausalLM
+
+    from modelopt.recipe import load_recipe
+
+    saved, release, export = tmp_path / "saved", tmp_path / "release", tmp_path / "export"
+    get_tiny_deepseek_v4(dtype=torch.float32).save_pretrained(saved)
+    release.mkdir()
+
+    def release_name(key):
+        key = re.sub(r"^embed_tokens\.", "embed.", key.removeprefix("model."))
+        return re.sub(r"^hc_head\.hc_", "hc_head_", key)
+
+    source = {release_name(k): v for k, v in load_file(str(saved / "model.safetensors")).items()}
+    assert {"embed.weight", "hc_head_fn", "layers.0.attn.wq_a.weight"} <= set(source)
+    save_file(source, str(release / "model.safetensors"))
+    shutil.copy(saved / "config.json", release / "config.json")
+    model = AutoModelForCausalLM.from_pretrained(release, dtype=torch.float32)
+    recipe = load_recipe("general/ptq/nvfp4_experts_only-kv_fp8_cast").quantize.model_dump()
+    mtq.quantize(model, recipe, lambda m: m(torch.randint(0, 512, (1, 16))))
+
+    export_hf_checkpoint(model, export_dir=export)
+
+    exported = set(load_file(str(export / "model.safetensors")))
+    added = (".weight_scale", ".weight_scale_2", ".input_scale")
+    assert {k for k in exported if not k.endswith(added)} == set(source)
+    excluded = json.loads((export / "hf_quant_config.json").read_text())["quantization"]
+    assert not [name for name in excluded["exclude_modules"] if name.startswith("model.")]
+
+
 def test_rename_carries_scale_siblings():
     """A module rename rewrites weight + all scale siblings with identical values."""
     sd = _nvfp4_linear("model.language_model.layers.10.mlp.experts.40.gate_proj", 8, 16)

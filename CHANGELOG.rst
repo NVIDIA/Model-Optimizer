@@ -103,6 +103,7 @@ Changelog
 - A KV-cache AutoQuantize search after a weight search no longer fails when a selected weight format pads its blocks, i.e. its block size does not divide a weight's width.
 - A distributed KV-cache AutoQuantize search no longer refuses a valid run in which a quantizer of the stage before it, with per-token or per-channel scales set by block sizes such as ``FP8_PER_CHANNEL_PER_TOKEN_CFG``'s inputs, saw no tokens on one rank, e.g. on experts that routing sent none.
 
+- Unified HF export now writes the tensor names of a source checkpoint stored without the model's base-model prefix, as DeepSeek-V4's release is (``layers.0...``, ``embed.weight``, ``hc_head_fn``), and names the config's modules to match. It kept the ``model.`` prefix transformers adds on load, so names such as ``model.hc_head.hc_fn`` did not load in vLLM. Re-export affected checkpoints.
 
 *ONNX*
 

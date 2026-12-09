@@ -648,6 +648,37 @@ def get_tiny_deepseek_v3(**config_kwargs) -> PreTrainedModel:
     return AutoModelForCausalLM.from_config(cfg)
 
 
+##### DeepSeek V4 #####
+def get_tiny_deepseek_v4(**config_kwargs) -> PreTrainedModel:
+    """Two hash-routed MoE layers of 4 experts, small enough for CPU (transformers 5.8+)."""
+    from transformers import DeepseekV4Config
+
+    set_seed(SEED)
+    kwargs = {
+        "dtype": torch.bfloat16,
+        "vocab_size": 512,
+        "hidden_size": 256,
+        "moe_intermediate_size": 128,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 1,
+        "head_dim": 128,
+        "q_lora_rank": 128,
+        "num_experts_per_tok": 2,
+        "n_routed_experts": 4,
+        "o_groups": 2,
+        "o_lora_rank": 128,
+        "index_n_heads": 4,
+        "index_head_dim": 64,
+        "index_topk": 8,
+        "sliding_window": 16,
+        "num_nextn_predict_layers": 0,
+        "max_position_embeddings": 256,
+    }
+    kwargs.update(config_kwargs)
+    return AutoModelForCausalLM.from_config(DeepseekV4Config(**kwargs))
+
+
 def create_tiny_deepseek_v3_dir(
     tmp_path: Path | str, with_tokenizer: bool = False, **config_kwargs
 ) -> Path:
