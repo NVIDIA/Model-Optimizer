@@ -6235,7 +6235,7 @@ def test_get_model_checks_final_placement_before_loading(monkeypatch, tmp_path, 
             torch.testing.assert_close(model.state_dict()[name], value, rtol=0, atol=0)
 
 
-def _rank_local_placement_job(rank, size, ckpt, spill):
+def _rank_local_placement_job(rank, size, ckpt, spill, rank0_plan):
     budget = 1 if spill and rank == 1 else 64 * 1024**2
     placement = importlib.import_module(modeling_utils._get_device_map.__module__)
 
@@ -6252,14 +6252,23 @@ def _rank_local_placement_job(rank, size, ckpt, spill):
             with pytest.raises(error_type, match="offload_folder"):
                 model_load_utils.get_model(ckpt, device="cuda")
         else:
-            model = model_load_utils.get_model(ckpt, device="cuda")
+            plan = DistributionPlan(size) if rank0_plan and rank == 0 else None
+            model = model_load_utils.get_model(
+                ckpt, device="cpu" if rank0_plan else "cuda", distribution=plan
+            )
             assert next(model.parameters()).device.type == "cpu"
 
 
-@pytest.mark.parametrize("spill", [False, True], ids=["both_fit", "one_rank_spills"])
-def test_get_model_coordinates_rank_local_placement(cpu_dist_workers, tmp_path, spill):
+@pytest.mark.parametrize(
+    ("spill", "rank0_plan"),
+    [(False, False), (True, False), (False, True)],
+    ids=["both_fit", "one_rank_spills", "rank0_plan"],
+)
+def test_get_model_coordinates_rank_local_placement(cpu_dist_workers, tmp_path, spill, rank0_plan):
     LlamaForCausalLM(LlamaConfig(**_TINY)).save_pretrained(tmp_path)
-    cpu_dist_workers.run(_rank_local_placement_job, ckpt=str(tmp_path), spill=spill)
+    cpu_dist_workers.run(
+        _rank_local_placement_job, ckpt=str(tmp_path), spill=spill, rank0_plan=rank0_plan
+    )
 
 
 @pytest.mark.parametrize("failure_at", [1, 2])

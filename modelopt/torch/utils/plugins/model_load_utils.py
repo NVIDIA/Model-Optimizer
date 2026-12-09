@@ -1733,14 +1733,9 @@ def get_model(
             model_kwargs2.pop("max_memory", None)
             model = from_config(config_for_init, **model_kwargs2)
 
-        # Ranks without a multi-rank plan infer placement independently, but load_pretrained
-        # can enter a collective. Agree on preflight failures before any rank starts loading.
-        placement_check = (
-            dist.fail_together("model placement")
-            if plan.world_size == 1
-            else contextlib.nullcontext()
-        )
-        with placement_check:
+        # The loader can broadcast a rank-0 plan its peers were not passed as input.
+        # Every rank must join the placement guard before entering that broadcast.
+        with dist.fail_together("model placement"):
             max_memory = get_max_memory()
 
             if _disk_offload:
