@@ -91,7 +91,10 @@ def get_rope_caches(
     rope = _get_rope_parameters(config)
     rope_type = rope.get("rope_type", rope.get("type", "default"))
     head_dim = config.hidden_size // config.num_attention_heads
-    partial_factor = getattr(config, "partial_rotary_factor", 1.0)
+    # transformers 5.23 keeps partial_rotary_factor only in rope_parameters.
+    partial_factor = rope.get(
+        "partial_rotary_factor", getattr(config, "partial_rotary_factor", 1.0)
+    )
     dim = int(head_dim * partial_factor)
 
     attention_scaling = 1.0

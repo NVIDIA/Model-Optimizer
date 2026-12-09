@@ -718,4 +718,4 @@ class TestGQAGraphSurgery:
             print(f"  Mean abs diff:  {finite.mean():.6f}")
 
         assert len(finite) > 0, "All values are non-finite"
-        assert finite.max() < 1.0, f"Max abs diff {finite.max():.4f} exceeds tolerance"
+        assert finite.max() < 1e-3, f"Max abs diff {finite.max():.4f} exceeds tolerance"

@@ -28,6 +28,7 @@ transformers = pytest.importorskip(
 
 from transformers import AutoConfig
 from transformers.models.llama.modeling_llama import LlamaRotaryEmbedding
+from transformers.models.phi.modeling_phi import PhiRotaryEmbedding
 
 from modelopt.onnx.graph_surgery.utils.rope_cache import get_rope_caches
 
@@ -49,6 +50,8 @@ LONGROPE_SCALING = {
     "long_factor": [2.0] * (HEAD_DIM // 2),
 }
 TRANSFORMERS_4 = Version(transformers.__version__) < Version("5")
+# Llama's default RoPE ignores partial_rotary_factor; Phi's (e.g. phi-2) applies it.
+ROTARY_EMBEDDINGS = {"llama": LlamaRotaryEmbedding, "phi": PhiRotaryEmbedding}
 
 
 def _llama_config(rope_scaling, max_position_embeddings=4096, **top_level):
@@ -77,6 +80,10 @@ def _write_config(path, config):
     "config",
     [
         pytest.param(_llama_config(None), id="default"),
+        pytest.param(
+            _llama_config(None, model_type="phi", partial_rotary_factor=0.5),
+            id="default-partial-rotary",
+        ),
         pytest.param(_llama_config(LLAMA3_SCALING), id="llama3"),
         pytest.param(_llama_config(DYNAMIC_SCALING), id="dynamic"),
         pytest.param(_llama_config(YARN_SCALING), id="yarn"),
@@ -96,7 +103,7 @@ def test_rope_caches_match_hf_rotary_embedding(tmp_path, config):
 
     cos, sin, _ = get_rope_caches(model_dir, MAX_SEQ_LEN, io_dtype="float32")
 
-    rotary = LlamaRotaryEmbedding(config=AutoConfig.from_pretrained(model_dir))
+    rotary = ROTARY_EMBEDDINGS[config["model_type"]](config=AutoConfig.from_pretrained(model_dir))
     ref_cos, ref_sin = rotary(
         torch.zeros(1, MAX_SEQ_LEN, HEAD_DIM), torch.arange(MAX_SEQ_LEN)[None]
     )
