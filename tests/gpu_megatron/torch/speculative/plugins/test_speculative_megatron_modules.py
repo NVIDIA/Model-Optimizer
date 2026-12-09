@@ -327,6 +327,10 @@ def _test_eagle_offline_prenorm(rank, size):
     assert not torch.equal(actual, raw)
     torch.testing.assert_close(actual_loss, expected_loss, rtol=0, atol=0)
 
+    model.decoder.final_layernorm = None
+    with pytest.raises(ValueError, match="final norm"):
+        model(tokens, aux_hidden_states=aux, hidden_states=hidden, base_hidden_prenorm=True)
+
 
 def test_eagle_offline_prenorm(dist_workers_size_1):
     dist_workers_size_1.run(_test_eagle_offline_prenorm)

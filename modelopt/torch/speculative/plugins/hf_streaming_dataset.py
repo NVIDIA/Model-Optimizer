@@ -554,7 +554,9 @@ class EagleVllmStreamingDataset(StreamingDataset):
     def _remote(self, host, port):
         endpoint = (host, port)
         if endpoint not in self._remote_agents:
-            m = self._http_rdma.get(f"http://{host}:{port}/meta").json()["agent_metadata"]
+            meta = self._http_rdma.get(f"http://{host}:{port}/meta")
+            meta.raise_for_status()
+            m = meta.json()["agent_metadata"]
             self._remote_agents[endpoint] = self._nixl.add_remote_agent(base64.b64decode(m))
         return self._remote_agents[endpoint]
 
@@ -735,18 +737,23 @@ class MegatronEagleVllmStreamingDataset(EagleVllmStreamingDataset):
 
     def _format(self, fetched: EagleFetchPayload) -> dict[str, torch.Tensor]:
         seq_length = self.config.max_seq_len
-        token_ids = fetched["token_ids"][: seq_length + 1]
+        token_ids = fetched["token_ids"][: seq_length + 1].to(torch.int64)
         hidden_states, aux_planes = self._split_hidden_states(fetched["hidden_states"][:seq_length])
         if hidden_states.shape[0] != min(token_ids.numel(), seq_length):
             raise ValueError("Streamed hidden states and token IDs are not aligned")
         if hidden_states.dtype != torch.bfloat16 or not aux_planes.shape[1]:
             raise ValueError("Megatron EAGLE streaming requires BF16 base and auxiliary features")
+        if self.tokenizer.eos_token_id is None:
+            raise ValueError("Megatron EAGLE streaming requires a tokenizer with eos_token_id")
 
         token_padding = seq_length + 1 - token_ids.numel()
         feature_padding = seq_length - hidden_states.shape[0]
         if feature_padding:
             aux_planes = torch.nn.functional.pad(aux_planes, (0, 0, 0, 0, 0, feature_padding))
             hidden_states = torch.nn.functional.pad(hidden_states, (0, 0, 0, feature_padding))
+        else:
+            # Detach from the multi-plane capture tensor so queued batches release its storage.
+            hidden_states = hidden_states.clone()
         return {
             "input_ids": torch.nn.functional.pad(
                 token_ids, (0, token_padding), value=self.tokenizer.eos_token_id
