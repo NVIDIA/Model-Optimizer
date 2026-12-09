@@ -1467,6 +1467,8 @@ def _export_diffusers_checkpoint(
     }
 
     # Refuse before any component is fused, packed or written.
+    if any(uses_prq_quantization(comp) for comp in module_components.values()):
+        raise NotImplementedError(PRQ_EXPORT_UNSUPPORTED)
     uncalibrated = {
         name: module_names
         for name, comp in module_components.items()

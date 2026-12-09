@@ -16,6 +16,7 @@
 """Tests for the vLLM fake-quant exporter's checkpoint-weight carry-over."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -30,7 +31,10 @@ from modelopt.torch.export.quant_utils import (
     get_quantization_format,
     uses_prq_quantization,
 )
-from modelopt.torch.export.unified_export_hf import _prepare_model_for_export
+from modelopt.torch.export.unified_export_hf import (
+    _export_diffusers_checkpoint,
+    _prepare_model_for_export,
+)
 
 
 def test_carry_over_unplaced_weights_writes_extra_shard_and_reindexes(tmp_path, monkeypatch):
@@ -115,7 +119,7 @@ def test_carry_over_unplaced_weights_is_a_true_noop_when_nothing_to_carry(tmp_pa
     assert not (tmp_path / "model.safetensors.index.json").exists()
 
 
-def test_prq_is_fakequant_exportable_but_not_packed():
+def test_prq_is_fakequant_exportable_but_not_packed(tmp_path):
     """PRQ maps to no packed format, so the fake-quant path works and the packed exporters refuse."""
     model = torch.nn.Sequential(torch.nn.Linear(16, 16), torch.nn.Linear(16, 16))
     prq = {"num_bits": "prq3", "block_sizes": {-1: 16}, "backend": "prq"}
@@ -135,6 +139,14 @@ def test_prq_is_fakequant_exportable_but_not_packed():
     for packed_export in (
         lambda: _prepare_model_for_export(model, None, False),
         lambda: assert_layerwise_export_supported(model),
+        # Diffusers export, through the duck-typed LTX-2 pipeline it also accepts.
+        lambda: _export_diffusers_checkpoint(
+            SimpleNamespace(stage_1_model_ledger=SimpleNamespace(transformer=lambda: model)),
+            None,
+            tmp_path,
+            None,
+        ),
     ):
         with pytest.raises(NotImplementedError, match="fake-quant checkpoint"):
             packed_export()
+    assert not any(tmp_path.iterdir())
