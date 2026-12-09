@@ -843,6 +843,56 @@ def test_allocate_calibration_blocks_rejects_insufficient_capacity(monkeypatch):
         )
 
 
+@pytest.mark.parametrize(
+    ("block_counts", "committable_blocks", "expected_commit"),
+    [
+        pytest.param([1, 2, 2, 1], 7, 7, id="commit"),
+        pytest.param([0, 0, 0, 0], 7, None, id="zero-blocks"),
+        pytest.param([1, 2, 2, 1], 6, RuntimeError, id="exceeds-committable"),
+    ],
+)
+def test_allocate_calibration_blocks_extensible_kv_cache(
+    monkeypatch, block_counts, committable_blocks, expected_commit
+):
+    """Extensible KV caches must commit allocated scratch blocks within warmup capacity."""
+    module = _load_example_module("vllm_ptq_utils")
+    ensure_kv_cache_blocks = Mock()
+    num_committable_kv_blocks = Mock(return_value=committable_blocks)
+    _patch_vllm_imports(
+        monkeypatch,
+        {
+            "vllm.v1.worker.extensible_kv_cache": SimpleNamespace(
+                ensure_kv_cache_blocks=ensure_kv_cache_blocks,
+                num_committable_kv_blocks=num_committable_kv_blocks,
+            )
+        },
+    )
+    monkeypatch.setattr(
+        module,
+        "_get_calibration_block_count",
+        Mock(return_value=Mock(side_effect=block_counts)),
+    )
+    worker = _calibration_worker(num_blocks=16)
+
+    if expected_commit is RuntimeError:
+        with pytest.raises(
+            RuntimeError,
+            match=(
+                r"Calibration batch requires 6 KV cache blocks, "
+                r"but only 5 non-null blocks are available\."
+            ),
+        ):
+            module._allocate_calibration_blocks(worker, sequence_lengths=[8, 16])
+        ensure_kv_cache_blocks.assert_not_called()
+    else:
+        module._allocate_calibration_blocks(worker, sequence_lengths=[8, 16])
+        if expected_commit is None:
+            ensure_kv_cache_blocks.assert_not_called()
+        else:
+            ensure_kv_cache_blocks.assert_called_once_with(worker.model_runner, expected_commit)
+    num_committable_kv_blocks.assert_called_once_with(worker.model_runner)
+
+
 @pytest.mark.parametrize("has_calibration_error", [False, True])
 def test_cleanup_failure_preserves_calibration_error(has_calibration_error):
     """Cleanup must fail closed without replacing an active calibration error."""
@@ -919,11 +969,17 @@ def test_update_kv_cfg_for_mla_extends_kv_presets(rope_dim, expected):
     mla.qk_rope_head_dim = rope_dim
     kv_cfg = copy.deepcopy(mtq.NVFP4_KV_CFG["quant_cfg"])
     base_cfg = kv_cfg[0]["cfg"]
+    assert base_cfg["block_sizes"]["fp8_upcast"]
+    # The MLA latent keeps plain NVFP4: fp8_upcast models per-head K/V caches.
+    mla_block_sizes = {k: v for k, v in base_cfg["block_sizes"].items() if k != "fp8_upcast"}
 
     updated = ptq_utils.update_kv_cfg_for_mla(torch.nn.Sequential(mla), kv_cfg)
 
     assert [entry["quantizer_name"] for entry in updated[1:]] == expected
-    assert all(entry["cfg"] == base_cfg and entry["enable"] for entry in updated[1:])
+    assert all(
+        entry["cfg"] == {**base_cfg, "block_sizes": mla_block_sizes} and entry["enable"]
+        for entry in updated[1:]
+    )
 
 
 @pytest.mark.skipif(VllmMLAAttention is None, reason="this vLLM has no MLAAttention")
@@ -936,10 +992,12 @@ def test_update_kv_cfg_for_mla_skips_non_mla_and_warns_on_affine():
     mla.qk_rope_head_dim = 0
     with pytest.warns(UserWarning, match="affine"):
         updated = ptq_utils.update_kv_cfg_for_mla(torch.nn.Sequential(mla), copy.deepcopy(kv_cfg))
-    # The MLA latent gets the base (non-affine) format.
+    # The MLA latent gets the base (non-affine) format, as plain NVFP4.
+    base_cfg = kv_cfg[0]["cfg"]
+    block_sizes = {k: v for k, v in base_cfg["block_sizes"].items() if k != "fp8_upcast"}
     assert updated[-1] == {
         "quantizer_name": "*kv_c_bmm_quantizer",
-        "cfg": kv_cfg[0]["cfg"],
+        "cfg": {**base_cfg, "block_sizes": block_sizes},
         "enable": True,
     }
 
