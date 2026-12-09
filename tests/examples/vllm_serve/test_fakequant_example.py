@@ -964,6 +964,26 @@ def test_get_quant_config_casts_the_mla_query_only_for_an_fp8_mla_cache(
 
 
 @pytest.mark.skipif(VllmMLAAttention is None, reason="this vLLM has no MLAAttention")
+@pytest.mark.parametrize(
+    "latent_entries",
+    [
+        [{"quantizer_name": "*mla.kv_c_bmm_quantizer", "cfg": {"num_bits": (4, 3)}}],
+        [
+            {"quantizer_name": "*kv_c_bmm_quantizer", "cfg": {"num_bits": (4, 3)}},
+            {"quantizer_name": "*kv_c_bmm_quantizer", "enable": True},
+        ],
+    ],
+    ids=("path-scoped", "enable-only-after-fp8"),
+)
+def test_keep_mla_query_bf16_finds_an_fp8_latent_by_real_name(latent_entries):
+    ptq_utils = _load_example_module("vllm_ptq_utils")
+    model = torch.nn.Module()
+    model.mla = _new_attention(VllmMLAAttention)
+    cfg = {"quant_cfg": [*copy.deepcopy(mtq.FP8_KV_CFG["quant_cfg"]), *latent_entries]}
+    assert ptq_utils.keep_mla_query_bf16(model, copy.deepcopy(cfg)) == cfg
+
+
+@pytest.mark.skipif(VllmMLAAttention is None, reason="this vLLM has no MLAAttention")
 def test_update_kv_cfg_for_mla_skips_non_mla_and_warns_on_affine():
     ptq_utils = _load_example_module("vllm_ptq_utils")
     kv_cfg = copy.deepcopy(mtq.NVFP4_AFFINE_KV_CFG["quant_cfg"])
