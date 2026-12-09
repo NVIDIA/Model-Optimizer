@@ -919,11 +919,17 @@ def test_update_kv_cfg_for_mla_extends_kv_presets(rope_dim, expected):
     mla.qk_rope_head_dim = rope_dim
     kv_cfg = copy.deepcopy(mtq.NVFP4_KV_CFG["quant_cfg"])
     base_cfg = kv_cfg[0]["cfg"]
+    assert base_cfg["block_sizes"]["fp8_upcast"]
+    # The MLA latent keeps plain NVFP4: fp8_upcast models per-head K/V caches.
+    mla_block_sizes = {k: v for k, v in base_cfg["block_sizes"].items() if k != "fp8_upcast"}
 
     updated = ptq_utils.update_kv_cfg_for_mla(torch.nn.Sequential(mla), kv_cfg)
 
     assert [entry["quantizer_name"] for entry in updated[1:]] == expected
-    assert all(entry["cfg"] == base_cfg and entry["enable"] for entry in updated[1:])
+    assert all(
+        entry["cfg"] == {**base_cfg, "block_sizes": mla_block_sizes} and entry["enable"]
+        for entry in updated[1:]
+    )
 
 
 @pytest.mark.skipif(VllmMLAAttention is None, reason="this vLLM has no MLAAttention")
@@ -936,10 +942,12 @@ def test_update_kv_cfg_for_mla_skips_non_mla_and_warns_on_affine():
     mla.qk_rope_head_dim = 0
     with pytest.warns(UserWarning, match="affine"):
         updated = ptq_utils.update_kv_cfg_for_mla(torch.nn.Sequential(mla), copy.deepcopy(kv_cfg))
-    # The MLA latent gets the base (non-affine) format.
+    # The MLA latent gets the base (non-affine) format, as plain NVFP4.
+    base_cfg = kv_cfg[0]["cfg"]
+    block_sizes = {k: v for k, v in base_cfg["block_sizes"].items() if k != "fp8_upcast"}
     assert updated[-1] == {
         "quantizer_name": "*kv_c_bmm_quantizer",
-        "cfg": kv_cfg[0]["cfg"],
+        "cfg": {**base_cfg, "block_sizes": block_sizes},
         "enable": True,
     }
 
