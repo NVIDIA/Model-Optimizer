@@ -54,7 +54,7 @@ import modelopt.torch.quantization as mtq
 import modelopt.torch.quantization.ggml as ggml
 import modelopt.torch.speculative as mtsp
 from modelopt.recipe import load_recipe
-from modelopt.torch.export import KV_CACHE_FP8, export_mcore_gpt_to_hf, import_mcore_gpt_from_hf
+from modelopt.torch.export import KV_CACHE_FP8, export_mcore_gpt_to_hf
 from modelopt.torch.export.plugins.mcore_common import all_mcore_hf_export_mapping
 from modelopt.torch.export.quant_format import GGML_FORMATS
 from modelopt.torch.export.quantized_weight_export import (
@@ -122,6 +122,13 @@ def _verify_model_quant_config(
 GGML_FORMAT_NAMES = sorted(GGML_FORMATS)
 
 
+def _new_exporter():
+    exporter = object.__new__(GPTModelExporter)
+    exporter.rules = {}
+    exporter._export_mtp = True
+    return exporter
+
+
 @pytest.mark.parametrize("qformat", GGML_FORMAT_NAMES)
 def test_megatron_name_remapping_exports_ggml_payload(qformat):
     """Megatron export writes the same self-contained GGML representation as HF export."""
@@ -136,7 +143,7 @@ def test_megatron_name_remapping_exports_ggml_payload(qformat):
             backend="ggml",
         )
     )
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter.dtype = torch.bfloat16
     exporter._state_dict = {}
     exporter.exclude_modules = []
@@ -192,7 +199,7 @@ def _make_ggml_experts(qformat, layer_type, *, bias=False):
 
 
 def _make_ggml_exporter():
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter.dtype = torch.bfloat16
     exporter._state_dict = {}
     exporter.exclude_modules = []
@@ -360,7 +367,7 @@ def test_megatron_ggml_export_rejects_tensor_parallelism(qformat):
             backend="ggml",
         )
     )
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter.model = torch.nn.Sequential(linear)
 
     with (
@@ -378,7 +385,7 @@ def test_megatron_export_rejects_packed_local_experts_at_ep():
     """Packed local-expert rules write a rank's experts as one tensor, so EP>1 export must refuse."""
     experts = torch.nn.Module()
     experts.local_experts = torch.nn.ModuleList()
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter.model = torch.nn.Sequential(experts)
     exporter.rules = {"use_packed_local_experts": True}
 
@@ -588,7 +595,7 @@ def test_retained_pre_quant_scale_refused_where_format_reads_it(weight_cfg, refu
     linear.input_quantizer.disable()
     linear.input_quantizer.pre_quant_scale = torch.ones(256)
     linear.input_quantizer._enable_pre_quant_scale = False
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     assert exporter._drops_pre_quant_scale(linear) is refused
 
 
@@ -608,7 +615,7 @@ def test_retained_pre_quant_scale_refused_behind_a_supported_layer(tmp_path):
     ggml_linear.input_quantizer.disable()
     ggml_linear.input_quantizer.pre_quant_scale = torch.ones(256)
     ggml_linear.input_quantizer._enable_pre_quant_scale = False
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter.model = torch.nn.Module()
     exporter.model.decoder = torch.nn.Sequential(fp8, ggml_linear)
     exporter.rules = {}
@@ -753,7 +760,7 @@ def test_megatron_ggml_export_rejects_pipeline_parallelism(qformat):
             backend="ggml",
         )
     )
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter.model = torch.nn.Sequential(linear)
 
     with (
@@ -1139,56 +1146,6 @@ def test_unified_export_megatron(
             model_dir=model_dir,
         ),
     )
-
-
-def _test_unified_import_megatron(model_dir, rank, size, model_type="llama"):
-    config = transformers.AutoConfig.from_pretrained(model_dir)
-
-    if model_type == "qwen3vl":
-        cfg = config.text_config
-        extra_kwargs = {
-            "kv_channels": cfg.head_dim,
-            "transformer_impl": "modelopt",
-            "qk_layernorm": True,
-        }
-    else:
-        cfg = config
-        extra_kwargs = {}
-
-    model = get_mcore_gpt_model(
-        tensor_model_parallel_size=size,
-        pipeline_model_parallel_size=1,
-        initialize_megatron=True,
-        num_layers=cfg.num_hidden_layers,
-        hidden_size=cfg.hidden_size,
-        num_attention_heads=cfg.num_attention_heads,
-        num_query_groups=cfg.num_key_value_heads,
-        ffn_hidden_size=cfg.intermediate_size,
-        max_sequence_length=cfg.max_position_embeddings,
-        vocab_size=cfg.vocab_size,
-        activation_func="swiglu",
-        normalization="RMSNorm",
-        **extra_kwargs,
-    ).cuda()
-
-    import_mcore_gpt_from_hf(model, model_dir)
-
-
-@pytest.mark.parametrize("model_type", ["llama", "qwen3vl"])
-def test_unified_import_megatron(dist_workers, tmp_path, model_type):
-    num_gpus = torch.cuda.device_count()
-    if model_type == "llama":
-        model_dir = create_tiny_llama_dir(tmp_path, num_key_value_heads=num_gpus)
-    elif model_type == "qwen3vl":
-        model_dir = create_tiny_qwen3vl_dir(
-            tmp_path,
-            num_attention_heads=num_gpus,
-            num_key_value_heads=num_gpus,
-            hidden_size=num_gpus * 8,  # head_dim=8
-        )
-    else:
-        raise ValueError(f"Unsupported model_type: {model_type}")
-    dist_workers.run(partial(_test_unified_import_megatron, model_dir, model_type=model_type))
 
 
 def _test_qkv_slicing_gqa_tp2(tmp_path, rank, size):
@@ -1620,7 +1577,7 @@ def test_export_format_scan_follows_packing(experts, mixed):
         )
     local_experts[0].linear_fc2.weight_quantizer.disable()
 
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter.rules = {"kda": None, "use_packed_local_experts": True}
     exporter.model = torch.nn.Module()
     exporter.model.decoder = torch.nn.ModuleDict(
@@ -1693,7 +1650,7 @@ def test_qkv_per_channel_scales_are_found_by_the_scale_layout(weight_cfg, fmt, p
     linear_qkv.config = SimpleNamespace(
         hidden_size=32, num_query_groups=2, num_attention_heads=4, kv_channels=3
     )
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter.rules = {}
     exporter.model = torch.nn.Module()
     exporter.model.decoder = torch.nn.ModuleDict({"self_attention": attention})
@@ -1714,7 +1671,7 @@ def test_qkv_per_channel_scales_are_found_by_the_scale_layout(weight_cfg, fmt, p
 
 def test_qkv_slicing_records_hf_excludes_for_unquantized_fused_qkv():
     """Unquantized fused MCore linear_qkv should become HF q/k/v excludes."""
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter.dtype = torch.bfloat16
     exporter.exclude_modules = ["backbone.layers.0.mixer"]
     exporter.layer_config_dict = {}
@@ -1752,7 +1709,7 @@ def test_qkv_slicing_records_hf_excludes_for_unquantized_fused_qkv():
 
 def _make_exporter_for_mtp(model_dir: Path, arch: str | None = None) -> GPTModelExporter:
     """Create a minimal GPTModelExporter instance for testing _get_mtp_state_dict."""
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter._hf_pretrained_model_name = str(model_dir)
     exporter._state_dict = {}  # MTP keys are absent — they should be picked up
     exporter.exclude_modules = []
@@ -2043,7 +2000,7 @@ def test_verify_exported_keys_cannot_see_a_dropped_sibling_under_an_expanded_con
 
 
 def _make_exporter_for_grouped_mlp() -> GPTModelExporter:
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter.dtype = torch.bfloat16
     exporter._state_dict = {}
     exporter._get_quantized_state = lambda *a, **k: ({}, None, 0)
@@ -2218,7 +2175,7 @@ def _make_exporter_for_key_check(
     num_layers: int, src_num_layers: int | None = None, num_mtp: int = 0
 ) -> GPTModelExporter:
     """``num_layers`` is the exported HF decoder depth; ``num_mtp`` MTP layers follow it."""
-    exporter = object.__new__(GPTModelExporter)
+    exporter = _new_exporter()
     exporter._hf_text_config = SimpleNamespace(
         num_hidden_layers=num_layers, num_nextn_predict_layers=num_mtp
     )

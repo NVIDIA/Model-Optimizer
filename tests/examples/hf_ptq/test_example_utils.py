@@ -14,12 +14,16 @@
 # limitations under the License.
 """Unit tests for ``examples/hf_ptq/example_utils`` helpers."""
 
+import importlib
 from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 import torch
 from _test_utils.examples.hf_ptq_example_utils import example_utils
+
+import modelopt.torch.quantization as mtq
+from modelopt.torch.quantization.nn import register_quant_backend, unregister_quant_backend
 
 
 @pytest.mark.parametrize(
@@ -151,3 +155,139 @@ def test_fsdp2_refuses_awq_on_several_ranks_before_loading(
 def test_build_quant_cfg_sets_moe_calib_experts_ratio_on_every_algorithm(algorithm, expected):
     quant_cfg = example_utils.build_quant_cfg({"quant_cfg": [], "algorithm": algorithm}, None, 0.5)
     assert quant_cfg["algorithm"] == expected
+
+
+_TOY_BACKEND = {"num_bits": 8, "axis": None, "backend": "toy_backend"}
+_INT8 = {"num_bits": 8, "axis": None}
+_TOY_WEIGHTS = {"quantizer_name": "*weight_quantizer", "cfg": _TOY_BACKEND}
+_EXPORT_ARGS = {"vllm_fakequant_export": False, "sparsity_fmt": "dense", "qformat": "fp8"}
+
+
+@pytest.mark.parametrize(
+    ("entries", "offloaded", "export_converter", "refused"),
+    [
+        pytest.param([_TOY_WEIGHTS], True, True, True, id="offloaded"),
+        pytest.param([_TOY_WEIGHTS], False, True, False, id="not-offloaded"),
+        pytest.param([_TOY_WEIGHTS], True, False, False, id="backend-without-converter"),
+        pytest.param(
+            # A list of quantizer attributes, as W4A8's, the backend's the second.
+            [{**_TOY_WEIGHTS, "cfg": [{"num_bits": 4, "block_sizes": {-1: 8}}, _TOY_BACKEND]}],
+            True,
+            True,
+            True,
+            id="sequential",
+        ),
+        pytest.param(
+            [_TOY_WEIGHTS, {"quantizer_name": "*weight_quantizer", "cfg": _INT8}],
+            True,
+            True,
+            False,
+            id="backend-replaced",
+        ),
+        pytest.param(
+            [_TOY_WEIGHTS, {"quantizer_name": "*weight_quantizer", "enable": False}],
+            True,
+            True,
+            False,
+            id="later-disabled",
+        ),
+        pytest.param(
+            [
+                {**_TOY_WEIGHTS, "enable": False},
+                {"quantizer_name": "*weight_quantizer", "enable": True},
+            ],
+            True,
+            True,
+            True,
+            id="disabled-then-enabled",
+        ),
+        pytest.param(
+            [
+                {"quantizer_name": "*weight_quantizer", "cfg": _INT8},
+                {"quantizer_name": "*no_such_layer*weight_quantizer", "cfg": _TOY_BACKEND},
+            ],
+            True,
+            True,
+            False,
+            id="unmatched-pattern",
+        ),
+    ],
+)
+def test_an_offloaded_model_is_refused_if_an_enabled_quantizer_has_a_converter_backend(
+    monkeypatch, entries, offloaded, export_converter, refused
+):
+    """The export runs no export converter on an offloaded model. hf_ptq refuses one from the final
+    state of the configured quantizers, which the entries set in order."""
+    monkeypatch.setattr(example_utils, "has_accelerate_offload", lambda model: offloaded)
+    converter = (lambda model: None) if export_converter else None
+    register_quant_backend("toy_backend", lambda inputs, q: inputs, export_converter=converter)
+    quant_cfg = {
+        "quant_cfg": [{"quantizer_name": "*", "enable": False}, *entries],
+        "algorithm": None,
+    }
+    try:
+        model = mtq.quantize(torch.nn.Sequential(torch.nn.Linear(16, 16)), quant_cfg)
+        with pytest.raises(NotImplementedError, match="offloaded") if refused else nullcontext():
+            example_utils.refuse_offloaded_export_converters(
+                SimpleNamespace(**_EXPORT_ARGS), None, model, model
+            )
+    finally:
+        unregister_quant_backend("toy_backend")
+
+
+@pytest.mark.parametrize(
+    ("offloaded", "export", "calibration_only", "refused"),
+    [
+        pytest.param(True, {}, False, True, id="offloaded"),
+        pytest.param(True, {}, True, True, id="offloaded-calibration-only"),
+        pytest.param(True, {"vllm_fakequant_export": True}, False, False, id="vllm-fakequant"),
+        pytest.param(True, {"sparsity_fmt": "sparsegpt"}, False, False, id="tensorrt-llm"),
+        pytest.param(False, {}, False, False, id="not-offloaded"),
+    ],
+)
+def test_hf_ptq_refuses_an_offloaded_converter_backend_before_calibrating(
+    monkeypatch, offloaded, export, calibration_only, refused
+):
+    """On an offloaded model, hf_ptq configures the quantizers before calibrating, so it refuses a
+    backend whose export converter the export would not run before the calibration data runs."""
+    hf_ptq = importlib.import_module("hf_ptq")
+    for module in (hf_ptq, example_utils):
+        monkeypatch.setattr(module, "has_accelerate_offload", lambda model: offloaded)
+    batches = []
+    monkeypatch.setattr(
+        hf_ptq,
+        "create_forward_loop",
+        lambda **kwargs: lambda model: batches.append(model(torch.randn(2, 16))),
+    )
+    register_quant_backend("toy_backend", lambda inputs, q: inputs, export_converter=lambda m: None)
+    entries = [
+        {"quantizer_name": "*", "enable": False},
+        _TOY_WEIGHTS,
+        {"quantizer_name": "*input_quantizer", "cfg": _INT8},
+    ]
+    quant_cfg = {"quant_cfg": entries, "algorithm": "max"}
+    args = SimpleNamespace(
+        **{**_EXPORT_ARGS, **export},
+        calib_with_images=False,
+        use_fsdp2=False,
+        specdec_offline_dataset=None,
+        layerwise_export=False,
+    )
+    try:
+        model = torch.nn.Sequential(torch.nn.Linear(16, 16))
+        if calibration_only:  # as low_memory_mode, which inserts the quantizers at load
+            model = mtq.quantize(model, {**quant_cfg, "algorithm": None})
+        with pytest.raises(NotImplementedError, match="offloaded") if refused else nullcontext():
+            hf_ptq.mono_quantize(
+                args,
+                quant_cfg,
+                model,
+                model,
+                model_type=None,
+                calibration_only=calibration_only,
+                calib_dataloader=None,
+                vlm_wrapper=False,
+            )
+        assert len(batches) == (0 if refused else 1)
+    finally:
+        unregister_quant_backend("toy_backend")
