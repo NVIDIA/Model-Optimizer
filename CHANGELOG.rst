@@ -36,6 +36,7 @@ Changelog
 - Add ``examples/hf_ptq/kld_eval_vllm.py``: it prints the conditional top-k KL divergence between a checkpoint that ``hf_ptq.py`` exported and the checkpoint it was quantized from, with both run in vLLM 0.32 or later.
 - Add ``--kld_eval`` to ``examples/hf_ptq/hf_ptq.py``: before export, it prints the conditional top-k KL divergence between the original and the quantized model on greedy continuations of chat prompts, and writes no evaluation artifact (Hugging Face may cache the dataset).
 - Added shared checkpoint utilities for converting native DeepSeek-V4 FP8 weights with UE8M0 block scales to BF16 and back. The DeepSeek-V4 PTQ example now uses the shared decoder.
+- ``examples/hf_ptq/hf_ptq.py`` now quantizes Kimi-K3 expert-parallel: each rank decompresses only its own share of the packed MXFP4 routed experts to bf16 as they load, and the model is calibrated with the chosen recipe. It needs ``--trust_remote_code``, transformers 5.13 or newer and compressed-tensors 0.16 or newer; the calibration-free streaming converter in ``examples/kimi`` remains the way to reproduce ``nvidia/Kimi-K3-NVFP4``.
 
 *Quantization - Recipes*
 
@@ -45,6 +46,7 @@ Changelog
 
 *Speculative Decoding*
 
+- The plain DFlash draft may now set ``dflash_architecture_config.hidden_size`` to a width other than the base model's (previously ignored); it then trains bias-free ``input_adapter``/``output_adapter`` layers, and the export adds ``target_hidden_size`` for SGLang (`sgl-project/sglang#54229 <https://github.com/sgl-project/sglang/pull/54229>`_). See ``examples/speculative_decoding/doc/dflash.md``.
 - Offline training of the plain DFlash draft now supports context parallelism (``training.cp_size > 1``); other DFlash-family setups with ``cp_size > 1`` now raise an error.
 - Add the ``modelopt-measure-acceptance-length`` agent skill, which measures a drafter's acceptance length against a running vLLM server with AIPerf, as the mean over conversations and pooled over verification steps.
 
@@ -154,7 +156,7 @@ Changelog
 
 - Restoring PEFT LoRA layers from a ModelOpt state now refuses a ``lora_a_init`` / ``lora_b_init`` initializer name outside ``torch.nn.init`` before importing it, so a crafted checkpoint can no longer make ModelOpt import arbitrary modules.
 
-0.49.0 (2026-12-xx)
+0.49.0 (2026-12-09)
 ^^^^^^^^^^^^^^^^^^^
 
 **New Features**
