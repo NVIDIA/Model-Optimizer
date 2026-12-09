@@ -346,7 +346,6 @@ def _quant_cfg_from_recipe(recipe_path: str) -> dict:
     block scales unconditionally. A recipe that enables anything else, or asks
     for a different numeric format, would silently drop quantizers and describe
     the result with a manifest that does not match the amax it ships beside.
-    Mirrors the guard in ``examples/kimi/kimi_k3/quantize_to_nvfp4.py``.
     """
     recipe = load_recipe(recipe_path)
     quantize = getattr(recipe, "quantize", None)

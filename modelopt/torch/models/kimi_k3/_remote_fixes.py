@@ -16,11 +16,11 @@
 """What Kimi-K3's own remote modeling needs to run on current transformers and fla-core.
 
 Each patch applies in place and is idempotent: the KDA (linear-attention) layers' ``A_log``
-allocation and their ``sigmoid(beta)``, which fla-core 0.5 skips; the causal-mask and cache
-signatures transformers 5.13 and 5.15 changed; the ``tie_weights`` keyword arguments and the
-``OutputRecorder`` import newer transformers dropped. Most take the module the checkpoint's remote
-code was imported as. An adapter that loads the checkpoint's own code applies them before it builds
-the model.
+allocation and their ``sigmoid(beta)``, which fla-core 0.5 skips; the tensors the checkpoint stores
+in fp32, which the code would load in bf16; the causal-mask and cache signatures transformers 5.13
+and 5.15 changed; the ``tie_weights`` keyword arguments and the ``OutputRecorder`` import newer
+transformers dropped. Most take the module the checkpoint's remote code was imported as. An adapter
+that loads the checkpoint's own code applies them before it builds the model.
 """
 
 import functools
@@ -103,6 +103,44 @@ def _patch_kda_a_log(kmod) -> None:
     print_rank_0(
         "[kimi_k3] patched KimiDeltaAttention.A_log alloc: [num_heads] -> [head_dim] (checkpoint shape)"
     )
+
+
+# The tensors Kimi-K3's checkpoint stores in fp32. Its code allocates only A_log and dt_bias in fp32,
+# so a bf16 load would round the rest, and an export would write them rounded.
+_FP32_TENSORS = (
+    "A_log",
+    "dt_bias",
+    "q_conv1d",
+    "k_conv1d",
+    "v_conv1d",
+    "o_norm",
+    "e_score_correction_bias",
+)
+
+
+def _keep_fp32_tensors(kmod) -> None:
+    """Keep the tensors Kimi-K3's checkpoint stores in fp32 in fp32 when the model loads in bf16.
+
+    Declares them ``_keep_in_fp32_modules_strict`` on the module's model classes, which both
+    ``from_pretrained`` and the expert-parallel build honor. fla-core's short convolution and gated
+    norm read their weight in fp32 whatever its dtype, so only the precision changes. Idempotent.
+    """
+    # transformers is optional: only an adapter that loads remote code reaches this.
+    from transformers import PreTrainedModel
+
+    changed = False
+    for cls in list(vars(kmod).values()):
+        if (
+            isinstance(cls, type)
+            and issubclass(cls, PreTrainedModel)
+            and cls.__module__ == kmod.__name__
+        ):
+            kept = set(cls.__dict__.get("_keep_in_fp32_modules_strict") or ())
+            if not kept.issuperset(_FP32_TENSORS):
+                setattr(cls, "_keep_in_fp32_modules_strict", sorted(kept.union(_FP32_TENSORS)))
+                changed = True
+    if changed:
+        print_rank_0(f"[kimi_k3] keeping the checkpoint's fp32 tensors in fp32: {_FP32_TENSORS}")
 
 
 def _patch_kda_beta_sigmoid(kmod) -> None:

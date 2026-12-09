@@ -30,6 +30,7 @@ from .._remote_code import keep_patched, stage_full_remote_closure
 from ._remote_fixes import (
     _find_module_defining,
     _install_output_recorder_shim,
+    _keep_fp32_tensors,
     _patch_kda_a_log,
     _patch_kda_beta_sigmoid,
     _patch_kimi_cache_get_mask_sizes,
@@ -149,6 +150,7 @@ def _patch_remote_module(module) -> bool:
         changed = not getattr(block, "_kimi_k3_ep_patched", False)
         _patch_kimi_moe_block(module)
         _patch_kda_a_log(module)
+        _keep_fp32_tensors(module)
         _patch_kda_beta_sigmoid(module)
         _shim_create_causal_mask(module)
         _patch_kimi_cache_get_mask_sizes(module)

@@ -15,9 +15,8 @@
 
 # Checkpoint-mirror recipe for nvidia/Kimi-K3-NVFP4. The source Kimi-K3 routed
 # experts are already packed as MXFP4, and the mxfp4_cast algorithm keeps their
-# values exactly. examples/kimi/kimi_k3/quantize_to_nvfp4.py applies this layout as a
-# streaming checkpoint conversion rather than loading the complete model through
-# examples/hf_ptq/hf_ptq.py.
+# values exactly. Apply it with examples/hf_ptq/hf_ptq.py, which loads Kimi-K3
+# expert-parallel under torchrun (see the Kimi K3 section of its README).
 
 # modelopt-schema: modelopt.recipe.config.ModelOptPTQRecipe
 imports:

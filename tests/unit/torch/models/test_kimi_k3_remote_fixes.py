@@ -157,6 +157,35 @@ def test_kda_a_log_is_allocated_in_the_shape_the_checkpoint_stores():
     assert other.KimiDeltaAttention(num_heads=3, head_dim=5).A_log.shape == (3, 5)
 
 
+def test_a_bf16_load_keeps_the_tensors_the_checkpoint_stores_in_fp32(monkeypatch):
+    """Kimi-K3's checkpoint stores its router bias, KDA convolutions and output norm in fp32, which
+    its code would load in bf16. Patched, a bf16 load, as ``from_pretrained`` and the expert-parallel
+    build plan it, keeps those in fp32 through the multimodal wrapper, and nothing else."""
+    from _test_utils.torch import kimi_k3_tiny_modeling as tiny
+    from transformers.core_model_loading import build_glob_alternation
+
+    from modelopt.torch.models._kimi import _drop_tie_weights_kwargs
+
+    for cls in (
+        tiny.KimiLinearPreTrainedModel,
+        tiny.KimiLinearModel,
+        tiny.KimiLinearForCausalLM,
+        tiny.KimiK3PreTrainedModel,
+        tiny.KimiK3ForConditionalGeneration,
+    ):
+        monkeypatch.setattr(cls, "_keep_in_fp32_modules_strict", None)
+    _remote_fixes._keep_fp32_tensors(tiny)
+    vlm = tiny.KimiK3ForConditionalGeneration
+    monkeypatch.setattr(vlm, "tie_weights", _drop_tie_weights_kwargs(vlm.tie_weights))
+    with torch.device("meta"):
+        model = vlm(tiny.KimiK3Config(text_config={"num_hidden_layers": 2}))
+
+    plan = model._get_dtype_plan(torch.bfloat16)
+    pattern, _, _ = build_glob_alternation(list(plan))
+    kept = [name for name, _ in model.named_parameters() if plan and pattern.search(name)]
+    assert kept == ["language_model.model.layers.1.block_sparse_moe.gate.e_score_correction_bias"]
+
+
 # ------------------------------------------------------------- transformers-version compatibility
 
 

@@ -489,20 +489,17 @@ checkpoint's** quant config verbatim:
   exactly (`mxfp4_cast`), with activation `input_scale=1.0`, while KDA and MLA
   projection weights use 128x128 block FP8. Attention activations are dynamic;
   shared and latent experts, routers, convolutions, norms, the vision tower,
-  `lm_head`, and KV cache remain BF16. Because the 2.8T source uses packed MXFP4
-  expert tensors, the calibration-free streaming converter in `examples/kimi/`
-  applies this recipe shard by shard, casting the experts without loading the
-  model. For calibrated PTQ instead, `hf_ptq.py` loads Kimi-K3 expert-parallel
-  under `torchrun`, each rank decompressing its own experts to bf16; its
-  prerequisites are in the Kimi K3 section of `examples/hf_ptq/README.md`.
+  `lm_head`, and KV cache remain BF16. It runs no calibration forward.
+  `hf_ptq.py` applies it to Kimi-K3 loaded expert-parallel under `torchrun`,
+  each rank decompressing its own packed experts; the prerequisites are in the
+  Kimi K3 section of `examples/hf_ptq/README.md`.
 - **`models/moonshotai/Kimi-K3.1-Pro/ptq/nvfp4_experts-mxfp8_shared-mxfp8_kda`**
   mirrors `nvidia/Kimi-K3.1-Pro-NVFP4`: the source MXFP4 routed experts are cast
   to NVFP4 exactly (`mxfp4_cast`) with activation `input_scale=1.0`, and the KDA
   attention projections and shared experts use MXFP8 (W8A8, dynamic
   activations). The MLA attention
   layers, latent experts, routers, the DSA indexer, the vision tower, `lm_head`,
-  and KV cache remain BF16. Like Kimi-K3, it is applied with the
-  calibration-free streaming converter in `examples/kimi/`.
+  and KV cache remain BF16. Like Kimi-K3, it is applied with `hf_ptq.py`.
 - **`models/deepseek-ai/DeepSeek-V4-Pro-0813/ptq/nvfp4_experts_only`** mirrors
   `nvidia/DeepSeek-V4-Pro-0813-NVFP4`: the source MXFP4 routed experts are cast to
   NVFP4 (weights and activations, block 16), while shared experts, attention,
