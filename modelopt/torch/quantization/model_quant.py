@@ -15,11 +15,14 @@
 
 """User-facing quantization API."""
 
+import copy
 import fnmatch
+import hashlib
 import inspect
 import os
 import sys
 import warnings
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import contextmanager
 from typing import Any, cast
@@ -27,9 +30,11 @@ from typing import Any, cast
 import torch
 import torch.nn as nn
 from torch.distributed.fsdp import FSDPModule
+from torch.distributed.tensor import DTensor, Shard
 
 import modelopt.torch.quantization as mtq
 import modelopt.torch.utils.distributed as dist
+from modelopt import env
 from modelopt.torch.opt import apply_mode
 from modelopt.torch.opt.searcher import ConstraintsDict, ForwardLoop
 from modelopt.torch.opt.utils import forward_with_reshard
@@ -40,23 +45,53 @@ from modelopt.torch.quantization.conversion import (
     set_quantizer_attributes_partial,
     set_quantizer_by_cfg,
 )
-from modelopt.torch.utils import atomic_print
+from modelopt.torch.utils import atomic_print, restore_training_modes, safe_load, safe_save
+from modelopt.torch.utils.moe import expert_parallel_mesh
 
+from . import model_calib
 from ._auto_quantize_cost import COST_MODEL_KV_CACHE
-from .algorithms import AUTO_QUANTIZE_SEARCHERS, QuantRecipe
+from .algorithms import (
+    AUTO_QUANTIZE_SEARCHERS,
+    QuantRecipe,
+    _algorithm_methods,
+    _configures_static_bias,
+    _group_name,
+    _parallel_groups,
+    _plan_signature,
+    _quantizes_weight,
+    _refuse_layerwise_dirs,
+    _rewrites_weights,
+    _shaped_by_routed_tokens,
+    merge_auto_quantize_shards,
+)
 from .algorithms import get_auto_quantize_config as _get_auto_quantize_config
 from .config import QuantizeAlgoCfgType
 from .kv_cache_auto_quant import (
     _KV_QUANTIZER_ATTRS,
     AutoQuantizeKVSearcher,
+    _has_tensor_parallel_dtensors,
     _validate_parallel_state,
     get_kv_cache_auto_quantize_config,
 )
 from .kv_cache_auto_quant import _validate_search_inputs as _validate_kv_cache_search_inputs
-from .mode import QuantizeModeRegistry, _rank_local_calibrations, get_modelike_from_algo_cfg
+from .lora import has_quant_lora
+from .mode import (
+    CalibrateModeRegistry,
+    QuantizeModeRegistry,
+    _rank_local_calibrations,
+    get_modelike_from_algo_cfg,
+)
 from .nn import AnyQuantizer, QuantModule, SequentialQuantizer, TensorQuantizer
-from .utils import is_quantized
-from .utils.core_utils import _get_fsdp2_mesh
+from .qtensor import QTensorWrapper
+from .utils import is_quantized, weight_attr_names
+from .utils.core_utils import (
+    _expert_module_names,
+    _get_fsdp2_mesh,
+    _group_ranks,
+    _routed_expert_dtensors,
+)
+from .utils.moe_router import _router_weighting, _validate_router_weighting
+from .utils.weight_cache import _suspend_weight_cache
 
 __all__ = [
     "auto_quantize",
@@ -66,6 +101,8 @@ __all__ = [
     "enable_quantizer",
     "fold_weight",
     "get_auto_quantize_config",
+    "initialize_qdq_weights",
+    "merge_auto_quantize_checkpoints",
     "postprocess_amax",
     "print_quant_summary",
     "quantize",
@@ -73,11 +110,138 @@ __all__ = [
 ]
 
 
-def _group_ranks(group: dist.DistributedProcessGroup) -> list[int]:
-    """The ranks ``group`` spans, in its rank order; just this rank for a group not set."""
-    if not group.is_initialized():
-        return [dist.rank()]
-    return torch.distributed.get_process_group_ranks(group.group or torch.distributed.group.WORLD)
+# A rank's expert-parallel mesh: its ranks, its communicator's name, a digest of the order the model
+# walks its modules in, each routed-expert weight's communicator, by name, each process group the
+# modules sync their scales over, by its communicator's name: its ranks and a digest of its modules,
+# and how many experts each routed experts module counts on the rank, by name.
+_ExpertMesh = tuple[
+    list[int], str, str, dict[str, str], dict[str, tuple[list[int], str]], dict[str, int]
+]
+
+
+def _expert_parallel_mesh_of(model: nn.Module, ep_mesh) -> _ExpertMesh:
+    """The mesh's ranks and communicator, the model's module order, and its experts' weights'.
+
+    The all-to-all forwards re-planted over ``ep_mesh`` pair this rank's experts with its ranks, in
+    its order: a mesh over other ranks or in another order than the routed experts' expert-parallel
+    group would pair them with other ranks' experts, so it is refused. Every module of the
+    expert-parallel load carries a parallel state that calibration syncs its scales over, walking
+    the modules in the model's order, dense and routed experts alike, and checking the experts over
+    each one's sharded weight's communicator, which DTensor can take from another mesh of the same
+    ranks, such as a former load's in this process: the ranks compare the order with every rank's,
+    and each weight's communicator with their row's, not with the mesh's. Each experts module's
+    projections must hold as many experts on this rank as it counts, which its quantizers index by.
+    """
+    ranks = ep_mesh.mesh.flatten().tolist()
+    names = _expert_module_names(model)
+    modules = [name for name, _ in model.named_modules()]
+    order = hashlib.sha256("\n".join(modules).encode()).hexdigest()
+    usage: dict[str, tuple[list[int], list[str]]] = {}
+    for name, module in model.named_modules():
+        state = getattr(module, "_parallel_state", None)
+        for kind, group in _parallel_groups(state).items() if state is not None else ():
+            if group.is_initialized() and group.world_size() > 1:
+                usage.setdefault(_group_name(group), (_group_ranks(group), []))[1].append(
+                    f"{name} {kind}"
+                )
+    groups = {
+        communicator: (members, hashlib.sha256("\n".join(uses).encode()).hexdigest())
+        for communicator, (members, uses) in usage.items()
+    }
+    weights = {}
+    counts = {}
+    for name in (name for name in modules if name in names):
+        experts = model.get_submodule(name)
+        group = experts._parallel_state.expert_model_parallel_group
+        if _group_ranks(group) != ranks:
+            raise ValueError(
+                f"The model's expert-parallel mesh spans ranks {ranks}, not its routed experts' "
+                f"expert-parallel group {_group_ranks(group)} ({name}). Pass the model "
+                "load_pretrained returned, with its mesh."
+            )
+        # Their quantizers index this rank's experts, as many as they count: a projection holding
+        # another number on this rank would be indexed by global expert instead (_local_experts).
+        # One sharded on another dim is refused as such.
+        count = getattr(experts, "num_experts", None)
+        if count is not None:
+            counts[name] = count
+        for attr in ("gate_up_proj", "up_proj", "down_proj"):
+            weight = getattr(experts, attr, None)
+            if count is None or not isinstance(weight, torch.Tensor):
+                continue
+            if isinstance(weight, DTensor) and weight.placements != (Shard(0),):
+                continue
+            held = (weight.to_local() if isinstance(weight, DTensor) else weight).shape[0]
+            if held != count:
+                raise ValueError(
+                    f"{name} counts {count} experts on this rank, but its {attr} holds {held}. "
+                    "Pass the model load_pretrained returned, whose experts count this rank's own."
+                )
+        weights.update(
+            (f"{name}.{attr}", tensor.device_mesh.get_group().group_name)
+            for attr, tensor in (*experts.named_parameters(), *experts.named_buffers())
+            if isinstance(tensor, DTensor) and tensor.device_mesh.ndim == 1
+        )
+    return ranks, ep_mesh.get_group().group_name, order, weights, groups, counts
+
+
+def _refuse_unlike_meshes(setups: list) -> None:
+    """Refuse ranks whose models record other plans, or one expert-parallel mesh over others.
+
+    ``setups`` is every rank's plan (:func:`_plan_signature`) and :func:`_expert_parallel_mesh_of`,
+    or ``None``. Every rank must step its batches as one plan has them, and walk the model's modules
+    in one order: calibration syncs their scales in that order, dense and routed experts alike,
+    within each expert-parallel row and across the rows. The ranks a mesh spans run its all-to-alls
+    and calibration's checks on their experts together, so they must all hold the mesh, and each
+    expert weight they all shard, over the same communicator. Which weights are DTensors is the
+    load's, the same on every rank, so it is not compared. Calibration also syncs each module's
+    scales over its own process groups, so every member of a group must sync the same modules over
+    it, in the same order. And every rank must hold as many of each routed experts module's experts,
+    by which the all-to-all forwards route its tokens.
+    """
+    if len({plan for plan, _ in setups}) > 1:
+        raise ValueError(
+            "Ranks hold models of different distribution plans (world size, expert-parallel "
+            f"degree, dense layout): {sorted({repr(plan) for plan, _ in setups})}. Pass every rank "
+            "the model load_pretrained returned."
+        )
+    meshes = [mesh for _, mesh in setups]
+    if len({mesh[2] for mesh in meshes if mesh is not None}) > 1:
+        raise ValueError(
+            "Ranks walk their modules in different orders, in which calibration syncs the scales "
+            "of dense and routed-expert modules alike, within and across the expert-parallel "
+            "rows. Pass every rank the model load_pretrained returned."
+        )
+    if len({tuple(sorted(mesh[5].items())) for mesh in meshes if mesh is not None}) > 1:
+        raise ValueError(
+            "Ranks hold different numbers of their routed experts, by which the all-to-all forwards "
+            "route each rank's tokens. Pass every rank the model load_pretrained returned."
+        )
+    for mesh in filter(None, meshes):
+        for communicator, used in mesh[4].items():
+            if any(
+                meshes[other] is None or meshes[other][4].get(communicator) != used
+                for other in used[0]
+            ):
+                raise ValueError(
+                    f"Ranks {used[0]} sync different modules over communicator {communicator}, or "
+                    "the same modules over different communicators. Pass every rank the model "
+                    "load_pretrained returned."
+                )
+    for ranks, communicator, _, weights, *_ in filter(None, meshes):
+        for theirs in (meshes[other] for other in ranks):
+            if (
+                theirs is None
+                or theirs[:2] != (ranks, communicator)
+                or any(
+                    key in theirs[3] and theirs[3][key] != group for key, group in weights.items()
+                )
+            ):
+                raise ValueError(
+                    f"Ranks {ranks} hold their expert-parallel mesh, or one of their experts' "
+                    "sharded weights, over different communicators. Pass every rank the model "
+                    "load_pretrained returned, with its mesh."
+                )
 
 
 def _names_the_experts_groups(
@@ -153,6 +317,20 @@ def _refuse_unsupported_distributed_calibration(
         )
 
 
+def _refuse_packed_weights_in_calibration(model: nn.Module, algorithm: QuantizeAlgoCfgType) -> None:
+    """Run every requested stage's refusal of packed weights (GPTQ, imatrix) before any stage runs.
+
+    A later stage's refusal then finds the model as the caller left it: no earlier stage applied,
+    no layer captured, and no calibration-only state such as FSDP2's reshard patch installed.
+    """
+    for mode, _ in get_modelike_from_algo_cfg(algorithm):
+        # The class attribute, unbound, as wrapped_calib_func reads it.
+        calib_func = getattr(type(CalibrateModeRegistry[mode]), "_calib_func", None)
+        check = getattr(calib_func, "check_before_calibration", None)
+        if check is not None:
+            check(model)
+
+
 def _refuse_awq_on_a_sharded_fsdp2_model(
     model: nn.Module, algorithm: QuantizeAlgoCfgType, candidate: str | None = None
 ) -> None:
@@ -176,6 +354,28 @@ def _refuse_awq_on_a_sharded_fsdp2_model(
             "picks into its own weight shard, so the shards would not match. Calibrate in a single "
             "process, or with an algorithm other than AWQ."
         )
+
+
+def _refuse_a_malformed_variable() -> None:
+    """Parse the ``MODELOPT_*`` variables quantizing reads, which raises on a malformed one.
+
+    Their readers (the weight check, module conversion, calibration) run once the model has begun
+    to change, so the entry points call this before they change it. In a distributed run each rank
+    parses its own environment, and every rank raises if one fails: a rank raising alone would
+    leave the others waiting for it in calibration.
+    """
+
+    def parse() -> None:
+        env.skip_weight_quant_check()
+        env.tegrouped_compile_weight_loop()
+        env.nvfp4_triton_sweep()
+
+    # all_reduce refuses a distributed launch with no process group, where each rank quantizes on
+    # its own.
+    if dist.is_distributed_run():
+        dist.all_reduce("its MODELOPT_* variables", parse, combine=lambda _: None)
+    else:
+        parse()
 
 
 # TODO: Descriptors for the supported algorithms
@@ -209,6 +409,8 @@ def calibrate(
     """
     _refuse_awq_on_a_sharded_fsdp2_model(model, algorithm)
     _refuse_unsupported_distributed_calibration(model, algorithm)
+    _refuse_a_malformed_variable()
+    _refuse_packed_weights_in_calibration(model, algorithm)
     if forward_loop is not None:
         # get the number of arguments of forward_loop
         num_args = len(inspect.signature(forward_loop).parameters)
@@ -252,23 +454,24 @@ def calibrate(
         if module is model or not _holds_only_quantizers(module)
     }
     model.eval()
+    try:
+        with forward_with_reshard(model):
+            apply_mode(
+                model,
+                mode=get_modelike_from_algo_cfg(algorithm),
+                mode_kwargs={"forward_loop": forward_loop},
+            )
 
-    with forward_with_reshard(model):
-        apply_mode(
-            model,
-            mode=get_modelike_from_algo_cfg(algorithm),
-            mode_kwargs={"forward_loop": forward_loop},
-        )
+        for name, module in model.named_modules():
+            if isinstance(module, TensorQuantizer):
+                for attr_name in ["_amax", "_pre_quant_scale"]:
+                    module.validate_attr(attr_name=attr_name, warn_error=True, name=name)
 
-    for name, module in model.named_modules():
-        if isinstance(module, TensorQuantizer):
-            for attr_name in ["_amax", "_pre_quant_scale"]:
-                module.validate_attr(attr_name=attr_name, warn_error=True, name=name)
-
-    # TODO: Re-enable when the CUDA error: unspecified launch failure is fixed.
-    # clear_cuda_cache()
-
-    _restore_training_modes(model, training_modes)
+        # TODO: Re-enable when the CUDA error: unspecified launch failure is fixed.
+        # clear_cuda_cache()
+    finally:
+        # Also when calibration refuses the model, so a caller that catches it keeps its modes.
+        restore_training_modes(model, training_modes)
 
     if forward_loop_ran:
         # A fused-experts module whose forward ran past both interception hooks collected
@@ -299,22 +502,6 @@ def _holds_only_quantizers(module: nn.Module) -> bool:
     )
 
 
-def _restore_training_modes(model: nn.Module, training_modes: dict[nn.Module, bool]) -> None:
-    """Give each module back its mode from ``training_modes``; one not in it takes its parent's mode.
-
-    ``model.train()`` runs first, as it always did, so every module's ``train()`` is called; then the modules
-    whose own mode differs get it back, parents first, because ``train()`` also sets every module below.
-    """
-    model.train(training_modes[model])
-    stack = [(child, model.training) for child in model.children()]
-    while stack:
-        module, parent_mode = stack.pop()
-        mode = training_modes.get(module, parent_mode)
-        if module.training != mode:
-            module.train(mode)
-        stack.extend((child, mode) for child in module.children())
-
-
 def postprocess_amax(model: nn.Module, key: str, post_process_fn) -> nn.Module:
     """Experimental API to postprocess the amax values after calibration."""
     assert isinstance(key, str), "key should be a string"
@@ -328,9 +515,6 @@ def postprocess_amax(model: nn.Module, key: str, post_process_fn) -> nn.Module:
         module.amax = post_process_fn(module.amax)
 
     return model
-
-
-_SKIP_WEIGHT_QUANT_CHECK_ENV = "MODELOPT_SKIP_WEIGHT_QUANT_CHECK"
 
 
 def _check_weight_quantization_took_effect(model: nn.Module, config: QuantizeConfig) -> None:
@@ -357,7 +541,7 @@ def _check_weight_quantization_took_effect(model: nn.Module, config: QuantizeCon
     pattern's *final* entry, since entries apply in order and the last one for a pattern
     wins — before looking at the model at all.
     """
-    if os.environ.get(_SKIP_WEIGHT_QUANT_CHECK_ENV) == "1":
+    if env.skip_weight_quant_check():
         return
 
     # Later entries override earlier ones, so only each pattern's final state states intent.
@@ -403,7 +587,7 @@ def _check_weight_quantization_took_effect(model: nn.Module, config: QuantizeCon
         "Under pipeline parallelism, a rank whose local stage genuinely has none of the "
         "targeted modules (e.g. a pure-attention stage under an experts-only recipe) hits "
         "this too, while other ranks proceed into calibration -- a collective hang, not "
-        f"just a wrong per-rank verdict. Set {_SKIP_WEIGHT_QUANT_CHECK_ENV}=1 to bypass this "
+        "just a wrong per-rank verdict. Set MODELOPT_SKIP_WEIGHT_QUANT_CHECK=1 to bypass this "
         "check in that situation -- note this is process-global, so it silences the check "
         "on every rank, not only the one with the legitimately empty stage."
     )
@@ -584,9 +768,12 @@ def quantize(
     quantize_config = QuantizeConfig(**dict(config))
     _refuse_awq_on_a_sharded_fsdp2_model(model, config.get("algorithm"))
     _refuse_unsupported_distributed_calibration(model, config.get("algorithm"))
+    _refuse_a_malformed_variable()
     if not is_quantized(model):
         model = apply_mode(model, mode=[("quantize", dict(config))], registry=QuantizeModeRegistry)
     else:
+        with dist.fail_together("ModelOpt router weighting placement"):
+            _validate_router_weighting(model, bool(_router_weighting(model)))
         # Already quantized, so lets apply the quant_cfg from the config
         set_quantizer_by_cfg(model, quantize_config.quant_cfg)
         _validate_linear_attention_quantizers(model)
@@ -612,6 +799,9 @@ _AUTO_QUANTIZE_SUPPORTED_ALGORITHMS = {
     "awq_lite",
     "awq_full",
     "awq_clip",
+    # Rewrite weights; AutoQuantize keeps each candidate's codes in its GGML quantizers.
+    "gptq",
+    "imatrix",
 }
 
 
@@ -638,6 +828,90 @@ def _process_quantization_formats(formats, custom_name_prefix):
                 )
         processed.append((quant_cfg, name))
     return processed
+
+
+def _process_search_space(quantization_formats, module_search_spaces, fixed_quantization_config):
+    """Validate and name ``auto_quantize``'s candidates as its searcher receives them.
+
+    Returns the global formats, the module search spaces and the fixed config, processed.
+    """
+    if fixed_quantization_config is None and quantization_formats is None:
+        quantization_formats = [mtq.NVFP4_AWQ_LITE_CFG, mtq.FP8_DEFAULT_CFG]
+    elif fixed_quantization_config is not None and quantization_formats is None:
+        quantization_formats = []
+
+    if fixed_quantization_config is not None and quantization_formats:
+        raise ValueError(
+            "`fixed_quantization_config` cannot be combined with global "
+            "`quantization_formats`; put every searched module in `module_search_spaces`."
+        )
+    if fixed_quantization_config is None and not quantization_formats:
+        raise ValueError("`quantization_formats` must be a non-empty list.")
+    processed_quantization_formats = _process_quantization_formats(quantization_formats, "CUSTOM")
+    if quantization_formats and not processed_quantization_formats:
+        raise ValueError("`quantization_formats` must contain at least one non-None format.")
+
+    processed_module_search_spaces = []
+    for idx, search_space in enumerate(module_search_spaces or []):
+        if not isinstance(search_space, dict):
+            raise TypeError("Each module_search_spaces entry must be a dict.")
+        unknown_keys = set(search_space) - {
+            "module_name_patterns",
+            "quantization_formats",
+            "allow_no_quant",
+        }
+        if unknown_keys:
+            raise ValueError(f"Unsupported module_search_spaces keys: {sorted(unknown_keys)}")
+        patterns = search_space.get("module_name_patterns")
+        if isinstance(patterns, str):
+            patterns = [patterns]
+        if (
+            not isinstance(patterns, list)
+            or not patterns
+            or not all(isinstance(pattern, str) for pattern in patterns)
+        ):
+            raise ValueError(
+                "module_search_spaces.module_name_patterns must be a non-empty string list."
+            )
+        raw_formats = search_space.get("quantization_formats")
+        if not isinstance(raw_formats, list):
+            raise TypeError("module_search_spaces.quantization_formats must be a list.")
+        if not raw_formats:
+            raise ValueError("module_search_spaces.quantization_formats must be a non-empty list.")
+        formats = _process_quantization_formats(raw_formats, f"CUSTOM_MODULE_{idx}")
+        if not formats:
+            raise ValueError(
+                "module_search_spaces.quantization_formats must contain at least one non-None format."
+            )
+        allow_no_quant = search_space.get("allow_no_quant", True)
+        if not isinstance(allow_no_quant, bool):
+            raise TypeError("module_search_spaces.allow_no_quant must be a bool.")
+        processed_module_search_spaces.append(
+            {
+                "module_name_patterns": patterns,
+                "quantization_formats": formats,
+                "allow_no_quant": allow_no_quant,
+            }
+        )
+
+    if fixed_quantization_config is not None and not processed_module_search_spaces:
+        raise ValueError(
+            "`fixed_quantization_config` requires at least one explicit "
+            "`module_search_spaces` entry."
+        )
+    processed_fixed_quantization_configs = _process_quantization_formats(
+        [fixed_quantization_config] if fixed_quantization_config is not None else [],
+        "FIXED",
+    )
+    assert len(processed_fixed_quantization_configs) <= 1
+    processed_fixed_quantization_config = (
+        processed_fixed_quantization_configs[0] if processed_fixed_quantization_configs else None
+    )
+    return (
+        processed_quantization_formats,
+        processed_module_search_spaces,
+        processed_fixed_quantization_config,
+    )
 
 
 def _parse_auto_quantize_method(
@@ -677,9 +951,62 @@ def _auto_quantize_kv_cache(
     fixed_quantization_config: dict[str, Any] | str | None,
 ):
     """Run the KV-cache-specific AutoQuantize validation and search lifecycle."""
-    if dist.size() > 1 and dist.is_dtensor_sharded(model) and not dist.is_fsdp2_model(model):
-        raise NotImplementedError("Distributed KV-cache AutoQuantize supports DP/FSDP2, not TP.")
-    _validate_parallel_state(model)
+    plan = dist.recorded_distribution_plan(model)
+    ep_mesh = None
+
+    def check_layout() -> tuple[tuple | None, _ExpertMesh | None]:
+        nonlocal ep_mesh
+        # Before anything converts the model: an expert-parallel plan without its mesh raises here.
+        ep_mesh = (
+            expert_parallel_mesh(model) if plan is not None and plan.is_expert_parallel else None
+        )
+        mesh = _expert_parallel_mesh_of(model, ep_mesh) if ep_mesh is not None else None
+        # The routed experts' DTensors on the expert-parallel load's layout and FSDP2's own are
+        # not tensor parallelism; without expert parallelism an FSDP2 model is exempt whole.
+        if (
+            dist.size() > 1
+            and (ep_mesh is not None or not dist.is_fsdp2_model(model))
+            and _has_tensor_parallel_dtensors(model)
+        ):
+            raise NotImplementedError(
+                "Distributed KV-cache AutoQuantize supports DP/FSDP2 and EP, not TP."
+            )
+        _validate_parallel_state(model)
+        # The search's forwards run the routed experts' quantizers a weight search or quantization
+        # left before it: one the number of tokens routing sends them shapes, or a static bias, which
+        # a constant amax, or quantization without calibration, leaves unloaded, would raise on the
+        # ranks routing sends tokens alone.
+        for name in _expert_module_names(model) if ep_mesh is not None else ():
+            for child, quantizer in model.get_submodule(name).named_modules():
+                if not isinstance(quantizer, TensorQuantizer) or _quantizes_weight(child):
+                    continue
+                if (
+                    quantizer.is_enabled
+                    and quantizer.bias is not None
+                    and quantizer.bias_type == "static"
+                ):
+                    raise NotImplementedError(
+                        f"{name}.{child} quantizes the routed experts' inputs with a static bias, "
+                        "which each rank calibrated from the tokens routing sent its experts, or "
+                        "not at all, and the KV-cache search's forwards read it. Use a dynamic bias "
+                        "for the routed experts' inputs."
+                    )
+                if _shaped_by_routed_tokens(quantizer):
+                    raise NotImplementedError(
+                        f"{name}.{child} quantizes the routed experts' inputs with a static scale "
+                        "or block layout shaped by the tokens routing sends them, which changes "
+                        "with each batch and rank on an expert-parallel model, and the KV-cache "
+                        "search's forwards run it. Quantize the routed experts' inputs per tensor "
+                        "or in dynamic blocks of a fixed size."
+                    )
+        return _plan_signature(model), mesh
+
+    if dist.is_distributed_run():
+        # Each rank checks its own mesh, shards and experts' quantizers in one collective: one
+        # refusing alone would leave the others waiting in the search's first collective.
+        dist.all_reduce("KV-cache AutoQuantize layout", check_layout, _refuse_unlike_meshes)
+    else:
+        check_layout()
     if method not in (None, "kl_div"):
         raise ValueError("cost_model='kv_cache' requires method='kl_div'.")
     if fixed_quantization_config is not None or module_search_spaces:
@@ -742,6 +1069,9 @@ def _auto_quantize_kv_cache(
     if converted_for_search:
         model = apply_mode(model, mode="auto_quantize", registry=QuantizeModeRegistry)
         set_quantizer_by_cfg(model, [{"quantizer_name": "*", "enable": False}])
+    # Quantizer insertion, this search's or an earlier one without a forward loop, dropped the
+    # routed experts' all-to-all forwards, which the search's forwards need.
+    dist.reinstall_a2a_forwards(model, ep_mesh)
     searcher = AutoQuantizeKVSearcher()
     searcher.search(
         model,
@@ -755,9 +1085,66 @@ def _auto_quantize_kv_cache(
             "disabled_layers": disabled_layers,
             "verbose": verbose,
             "checkpoint": checkpoint,
+            "converted_for_search": converted_for_search,
         },
     )
     return model, searcher.state_dict()
+
+
+# Module attributes that conversion changes in place, such as hook and submodule dicts and the
+# ModelOpt state list. Their contents are saved, so a rollback keeps each object's identity.
+_CONTAINERS = (dict, OrderedDict, list, set)
+
+
+def _save_module_attributes(model: nn.Module) -> Callable[[], None]:
+    """Return a callable that hands back the modules of ``model`` as they are now.
+
+    Conversion and the AutoQuantize search change module classes and add quantizers, hparams,
+    hooks and ModelOpt state through module attributes; restoring each module's class and
+    attributes undoes them. Conversion also sets attributes of the configs modules hold, e.g. the
+    HF plugin moves fused experts' ``_experts_implementation`` on the root, nested and experts'
+    own configs, so those configs' attributes are restored too. Parameter values are not covered.
+    """
+    saved = [
+        (
+            module,
+            type(module),
+            dict(vars(module)),
+            {k: copy.copy(v) for k, v in vars(module).items() if type(v) in _CONTAINERS},
+        )
+        for module in model.modules()
+    ]
+    configs: dict[int, tuple[Any, dict]] = {}
+    pending = [getattr(module, "config", None) for module in model.modules()]
+    while pending:
+        config = pending.pop()
+        if (
+            isinstance(config, nn.Module)
+            or not hasattr(config, "__dict__")
+            or id(config) in configs
+        ):
+            continue
+        configs[id(config)] = (config, dict(vars(config)))
+        # An HF composite config holds its sub-configs, e.g. ``text_config``.
+        pending.extend(v for k, v in vars(config).items() if k.endswith("_config"))
+
+    def restore():
+        for module, cls, attrs, contents in saved:
+            module.__class__ = cls
+            vars(module).clear()
+            vars(module).update(attrs)
+            for key, content in contents.items():
+                container = attrs[key]
+                container.clear()
+                if isinstance(container, list):
+                    container.extend(content)
+                else:
+                    container.update(content)
+        for config, attrs in configs.values():
+            vars(config).clear()
+            vars(config).update(attrs)
+
+    return restore
 
 
 def auto_quantize(
@@ -776,6 +1163,7 @@ def auto_quantize(
     checkpoint: str | None = None,
     module_search_spaces: list[dict[str, Any]] | None = None,
     fixed_quantization_config: dict[str, Any] | str | None = None,
+    format_shard: tuple[int, int] | None = None,
 ):
     r"""Perform optimal per-layer quantization by searching for the best quantization formats per-layer.
 
@@ -800,8 +1188,9 @@ def auto_quantize(
             used for the effective-bits constraint and supports ``"weight"`` (default),
             ``"active_moe"``, and ``"kv_cache"``. The KV-cache cost model dispatches to isolated
             forward-KL scoring over paired K/V formats; BF16/no-quant is its scoring reference but
-            is never solver-selectable. Distributed KV search supports data parallelism and FSDP2:
-            all ranks must use the same candidates and forward-pass count. KL is reduced over all
+            is never solver-selectable. Distributed KV search supports data parallelism, FSDP2 and
+            expert parallelism, not tensor parallelism: all ranks must use the same candidates and
+            forward-pass count. KL is reduced over all
             scored tokens, and rank 0 selects the shared recipe. Additional cost-model parameters
             are provided through the nested ``cost`` dict.
 
@@ -945,7 +1334,14 @@ def auto_quantize(
             (default; uses gradient-based loss estimation, linear programming search, and requires
             ``loss_func`` or ``forward_backward_step``), ``"kl_div"`` (uses KL divergence between
             unquantized and quantized outputs, relies on threshold-based binary search, and only
-            requires ``forward_step`` returning logits), and ``"aumann_shapley"`` (path-integral
+            requires ``forward_step`` returning logits. Its ``"context_quant_level"`` option sets
+            the format the other searched groups take while one group's candidates are scored:
+            ``None`` (default) leaves them unquantized, ``"lowest"`` puts each at its lowest-bit
+            format, and an int ``k`` at its ``k``-th quantized format from the lowest, counting
+            from 0 (so ``0`` is ``"lowest"``), not counting BF16 and capped at the highest. With
+            such a context, every candidate, BF16 included, is measured in it and the search uses
+            linear programming, e.g. ``{"method": "kl_div", "context_quant_level": "lowest"}``),
+            and ``"aumann_shapley"`` (path-integral
             damage attributions, calibrated against a directly measured reference point; label-free
             like ``"kl_div"``, and additionally reports a ``predicted_damage`` estimate for the
             selected recipe). For example, use
@@ -956,7 +1352,32 @@ def auto_quantize(
             :mod:`modelopt.torch.quantization._auto_quantize_shapley`.
         checkpoint: (Optional) Path to checkpoint file for saving/restoring auto_quantize search state.
             If the checkpoint file exists, the search state will be restored from it, skipping the
-            expensive score estimation step.
+            expensive score estimation step. On several ranks each rank saves and restores a file
+            of its own, which a resume needs at the same world size (for the weight search also
+            from the same rank, distribution plan, parallel groups and DTensor weight placements,
+            and for the KV-cache search after a weight search or quantization quantized routed
+            experts sharded expert-parallel, from a rank holding the same experts), or every rank
+            refuses it.
+            The ranks must search the same layers, with the same arguments, as data, FSDP2 and
+            expert parallelism shard them; pipeline-parallel stages, which do not, start over from
+            a new path, as the search records no pipeline groups to compare a stage's ranks by. One
+            process refuses a weight search's file that a run of several ranks wrote: pass its
+            search state and the constraints to :func:`get_auto_quantize_config` to re-solve its
+            scores, which a pipeline stage's file holds for its own layers only. So is a file that
+            records no layout of a tensor- or expert-parallel DTensor weight's shards, as one written
+            before this release, or under a transformers release that loads such weights as plain
+            shards, does, refused: start over from a new path, or re-solve its scores as above, with
+            the costs it stored, which, in a file written before this release, count a
+            tensor-parallel DTensor weight once per rank.
+            Weight costs are recomputed from the model on restore (scores are kept), so a
+            checkpoint saved before a cost fix solves against the current budget. The cost refresh
+            itself does not write the checkpoint; a search may still save it, e.g. to finish
+            calibration or scoring, or after solving (``aumann_shapley``, ``cost_model="kv_cache"``).
+            The returned search state carries the recomputed costs, so Python callers can finalize
+            from it directly. Re-solving a checkpoint saved before the fix without the model
+            (:func:`get_auto_quantize_config` with ``constraints``, as HF PTQ's finalize rerun does)
+            warns that its costs may be stale; such file-only workflows should rescore into a new
+            checkpoint to finalize with corrected costs.
         module_search_spaces: Optional module-specific candidate overrides. Each entry contains
             ``module_name_patterns`` (one or more glob patterns), ``quantization_formats``, and
             optional ``allow_no_quant`` (default True). A matching entry replaces the global
@@ -971,6 +1392,14 @@ def auto_quantize(
             active while searched modules are scored, is calibrated only with its own algorithm,
             and remains part of the effective-bits numerator and denominator. This is one
             integrated AutoQuantize operation, not staged PTQ followed by AutoQuantize.
+        format_shard: Optional ``(index, count)`` to calibrate and score only every ``count``-th
+            searched format starting at ``index`` (in canonical compression order), so the
+            formats can run in ``count`` parallel processes on the same model, data and
+            arguments; formats a group holds fixed are calibrated by every shard. Each shard
+            saves its scores to ``checkpoint`` without solving; combine the shard checkpoints
+            with :func:`merge_auto_quantize_checkpoints` and pass the result as ``checkpoint``
+            to solve. Scores are per (group, format), so the merged search is the unsharded
+            one. Gradient and KL-divergence methods only.
 
     Returns: A tuple (model, state_dict) where ``model`` is the searched and quantized model and
         ``state_dict`` contains the history and detailed stats of the search procedure.
@@ -1014,6 +1443,38 @@ def auto_quantize(
 
     .. note::
 
+        On a model distributed over several ranks -- data-parallel, FSDP2-sharded, or with its
+        routed experts sharded expert-parallel as
+        :func:`~modelopt.torch.utils.plugins.model_load_utils.load_pretrained` loads one -- every
+        rank calls ``auto_quantize`` on its own share of the data, and must run the same number of
+        calibration and scoring batches. On a model ``load_pretrained`` distributed, pass
+        ``quantization_formats``: the default's NVFP4 AWQ-Lite candidate keeps its calibration on
+        each rank, which such a model refuses, as it refuses imatrix candidates and a format whose
+        activation quantizers use a static bias; routed experts sharded expert-parallel refuse GPTQ
+        candidates too, which rewrite weights, and static input scales shaped by the tokens routing
+        sends them (per token, or in static blocks). A per-channel scale of their inputs needs every
+        rank's experts to receive calibration tokens. A search over several processes
+        refuses a layerwise ``checkpoint_dir``, which layerwise calibration keeps only in one
+        process: ``checkpoint`` resumes the search. The scores are summed over the ranks, so every
+        rank picks the same formats. In our tests, where each candidate's calibration synced its
+        statistics over the ranks, those matched what one process picks scoring every rank's
+        batches as they are, with the same loss, except where the order of floating-point sums
+        tipped a near tie, but that is not guaranteed: under expert parallelism a dynamic
+        activation scale covers the tokens the all-to-all pools from several ranks, and a process
+        that batches the data otherwise, or averages its loss over each batch's tokens, can pick
+        other formats. Every rank must pass the same arguments, rules and checkpoint files of one
+        run, and a model built alike, its modules registered in the same order, as
+        ``load_pretrained`` builds it. On an FSDP2 or expert-parallel model the ranks fetch each
+        batch together, so a data loader that fails to start or to give a batch, or runs out first,
+        on one rank fails every rank. One rank's non-finite gradients fail every rank, on an FSDP2
+        or expert-parallel model at the next step and otherwise once all have scored. Several of the
+        search's checks, e.g. of a pipeline stage's budget, also refuse it on every rank when one
+        rank fails them. Other failures on one rank, e.g. out of memory in a forward or backward,
+        leave the others waiting, in that step's collectives or the search's next one, for the
+        launcher (torchrun) to tear the job down.
+
+    .. note::
+
         The ``auto_quantize`` API and algorithm is experimental and subject to change. ``auto_quantize`` searched models
         might not be readily deployable to TensorRT-LLM yet.
 
@@ -1023,16 +1484,12 @@ def auto_quantize(
             raise TypeError("`quantization_formats` must be a sequence of formats.")
         quantization_formats = list(quantization_formats)
     plan = dist.recorded_distribution_plan(model)
-    if plan is not None and plan.is_expert_parallel:  # before anything converts the model
-        raise NotImplementedError(
-            f"auto_quantize does not support a model whose experts are sharded over {plan.ep_size} "
-            "ranks yet: its forwards would run the experts without the expert-parallel forwards "
-            "that quantization replaces and distributed_forward_loop restores. Quantize it with "
-            "mtq.quantize through distributed_forward_loop, or AutoQuantize in a single process."
-        )
+    _refuse_a_malformed_variable()
 
     method_name, method_config = _parse_auto_quantize_method(method)
     is_kv_search = constraints is not None and constraints.get("cost_model") == COST_MODEL_KV_CACHE
+    if is_kv_search and format_shard is not None:
+        raise ValueError("format_shard is not supported for KV-cache AutoQuantize.")
     if is_kv_search:
         assert constraints is not None
         assert quantization_formats is not None
@@ -1058,92 +1515,32 @@ def auto_quantize(
 
     method_name = method_name or "gradient"
 
-    if fixed_quantization_config is None and quantization_formats is None:
-        quantization_formats = [mtq.NVFP4_AWQ_LITE_CFG, mtq.FP8_DEFAULT_CFG]
-    elif fixed_quantization_config is not None and quantization_formats is None:
-        quantization_formats = []
-
-    if fixed_quantization_config is not None and quantization_formats:
-        raise ValueError(
-            "`fixed_quantization_config` cannot be combined with global "
-            "`quantization_formats`; put every searched module in `module_search_spaces`."
-        )
-    if fixed_quantization_config is None and not quantization_formats:
-        raise ValueError("`quantization_formats` must be a non-empty list.")
-    processed_quantization_formats = _process_quantization_formats(quantization_formats, "CUSTOM")
-    if quantization_formats and not processed_quantization_formats:
-        raise ValueError("`quantization_formats` must contain at least one non-None format.")
-
-    processed_module_search_spaces = []
-    for idx, search_space in enumerate(module_search_spaces or []):
-        if not isinstance(search_space, dict):
-            raise TypeError("Each module_search_spaces entry must be a dict.")
-        unknown_keys = set(search_space) - {
-            "module_name_patterns",
-            "quantization_formats",
-            "allow_no_quant",
-        }
-        if unknown_keys:
-            raise ValueError(f"Unsupported module_search_spaces keys: {sorted(unknown_keys)}")
-        patterns = search_space.get("module_name_patterns")
-        if isinstance(patterns, str):
-            patterns = [patterns]
-        if (
-            not isinstance(patterns, list)
-            or not patterns
-            or not all(isinstance(pattern, str) for pattern in patterns)
-        ):
-            raise ValueError(
-                "module_search_spaces.module_name_patterns must be a non-empty string list."
-            )
-        raw_formats = search_space.get("quantization_formats")
-        if not isinstance(raw_formats, list):
-            raise TypeError("module_search_spaces.quantization_formats must be a list.")
-        if not raw_formats:
-            raise ValueError("module_search_spaces.quantization_formats must be a non-empty list.")
-        formats = _process_quantization_formats(raw_formats, f"CUSTOM_MODULE_{idx}")
-        if not formats:
-            raise ValueError(
-                "module_search_spaces.quantization_formats must contain at least one non-None format."
-            )
-        allow_no_quant = search_space.get("allow_no_quant", True)
-        if not isinstance(allow_no_quant, bool):
-            raise TypeError("module_search_spaces.allow_no_quant must be a bool.")
-        processed_module_search_spaces.append(
-            {
-                "module_name_patterns": patterns,
-                "quantization_formats": formats,
-                "allow_no_quant": allow_no_quant,
-            }
-        )
-
-    if fixed_quantization_config is not None and not processed_module_search_spaces:
-        raise ValueError(
-            "`fixed_quantization_config` requires at least one explicit "
-            "`module_search_spaces` entry."
-        )
-    processed_fixed_quantization_configs = _process_quantization_formats(
-        [fixed_quantization_config] if fixed_quantization_config is not None else [],
-        "FIXED",
-    )
-    assert len(processed_fixed_quantization_configs) <= 1
-    processed_fixed_quantization_config = (
-        processed_fixed_quantization_configs[0] if processed_fixed_quantization_configs else None
-    )
+    (
+        processed_quantization_formats,
+        processed_module_search_spaces,
+        processed_fixed_quantization_config,
+    ) = _process_search_space(quantization_formats, module_search_spaces, fixed_quantization_config)
 
     all_processed_formats = [
         *processed_quantization_formats,
-        *processed_fixed_quantization_configs,
+        *([processed_fixed_quantization_config] if processed_fixed_quantization_config else []),
         *(
             quant_format
             for search_space in processed_module_search_spaces
             for quant_format in search_space["quantization_formats"]
         ),
     ]
+    rewrites_weights = any(
+        _rewrites_weights(QuantRecipe(cfg, name=name)) for cfg, name in all_processed_formats
+    )
+    configures_static_bias = any(
+        _configures_static_bias(QuantRecipe(cfg, name=name)) for cfg, name in all_processed_formats
+    )
     for quant_cfg, name in all_processed_formats:
-        algo = QuantRecipe(quant_cfg, name=name).config.algorithm
-        algo_method = algo["method"] if isinstance(algo, dict) else algo
-        if algo_method not in _AUTO_QUANTIZE_SUPPORTED_ALGORITHMS:
+        recipe = QuantRecipe(quant_cfg, name=name)
+        algo = recipe.config.algorithm
+        if unsupported := _algorithm_methods(algo) - _AUTO_QUANTIZE_SUPPORTED_ALGORITHMS:
+            algo_method = ", ".join(sorted(map(str, unsupported)))
             raise ValueError(
                 f"Algorithm '{algo_method}' in '{name}' is not supported by auto_quantize yet. "
                 "Please run auto_quantize with 'max' or 'mse' calibration and use "
@@ -1151,7 +1548,7 @@ def auto_quantize(
             )
         # Every candidate, before the search calibrates any: calibrate() would refuse mid-search.
         _refuse_awq_on_a_sharded_fsdp2_model(model, algo, candidate=name)
-        _refuse_unsupported_distributed_calibration(model, algo)
+        _refuse_layerwise_dirs(recipe, rewrites_weights)
 
     # Select the appropriate searcher based on method
     if method_name not in AUTO_QUANTIZE_SEARCHERS:
@@ -1173,6 +1570,7 @@ def auto_quantize(
         "disabled_layers": disabled_layers,
         "verbose": verbose,
         "checkpoint": checkpoint,
+        "format_shard": format_shard,
     }
     if method_config:
         # Only the selected method's declared options are accepted; core inputs (loaders,
@@ -1189,35 +1587,148 @@ def auto_quantize(
     # configuration leaves the model untouched. The searcher re-sanitizes the
     # already-sanitized config inside search(), which is a no-op.
     search_config = searcher.sanitize_search_config(search_config)
+
+    ep_mesh = None
+
+    def check_setup() -> tuple[tuple | None, _ExpertMesh | None]:
+        nonlocal ep_mesh
+        # Every candidate, before the search calibrates any: the groups each rank's routed experts
+        # name are that rank's own.
+        for quant_cfg, name in all_processed_formats:
+            _refuse_unsupported_distributed_calibration(
+                model, QuantRecipe(quant_cfg, name=name).config.algorithm
+            )
+        # Before anything converts the model: an expert-parallel plan without its mesh raises here.
+        ep_mesh = (
+            expert_parallel_mesh(model) if plan is not None and plan.is_expert_parallel else None
+        )
+        mesh = _expert_parallel_mesh_of(model, ep_mesh) if ep_mesh is not None else None
+        # The all-to-all forward reads each rank's experts along their first dim.
+        if ep_mesh is not None and not all(_routed_expert_dtensors(model).values()):
+            raise NotImplementedError(
+                "Expert-parallel AutoQuantize supports routed experts sharded on their first dim, "
+                "the experts', over their expert-parallel group, as load_pretrained loads them; "
+                "this rank holds one sharded otherwise."
+            )
+        return _plan_signature(model), mesh
+
+    # Each rank checks its candidates' calibrations, its plan and its experts' mesh in one
+    # collective: a rank refusing alone, e.g. one missing the mesh or whose experts name other
+    # groups, would leave the others waiting in the search.
+    if dist.is_distributed_run():
+        dist.all_reduce("AutoQuantize setup", check_setup, _refuse_unlike_meshes)
+    else:
+        check_setup()
     search_constraints = cast("ConstraintsDict", constraints or {})
-    searcher.validate_search_input(search_constraints, search_config)
+    searcher.validate_search_input(search_constraints, search_config, model)
 
-    model = apply_mode(
-        model,
-        mode="auto_quantize",
-        registry=QuantizeModeRegistry,
+    # A weight-rewriting candidate's refusals need the converted quantizers to tell which weights it
+    # rewrites, as do a format shard's check of its count against the searched formats, a static
+    # bias's refusal on several ranks, of whether an enabled quantizer uses it, an
+    # expert-parallel search's refusal of the experts' input scales the routed tokens shape, and a
+    # resumed file's checks against the search groups. A failure in those checks then hands back the
+    # unconverted modules, so the caller can retry on the same model, which a converted model would
+    # refuse. The saved modules hold every weight conversion replaces (HF Conv1D's), so other
+    # searches save none and the searcher drops them once those checks pass.
+    if (
+        rewrites_weights
+        or format_shard is not None
+        or configures_static_bias
+        or searcher._preloaded_state
+        or (plan is not None and plan.is_expert_parallel)
+    ):
+        searcher.restore_unconverted = _save_module_attributes(model)
+    # Calibration turns pre-quant-scale folding off for the whole process. Hand back the policy
+    # found here on every exit, also after a failure while scoring, so later calibrations fold.
+    folding_pqs_to_weights = model_calib._ENABLE_FOLDING_PQS_TO_WEIGHTS
+    try:
+        model = apply_mode(
+            model,
+            mode="auto_quantize",
+            registry=QuantizeModeRegistry,
+            mode_kwargs=(
+                {"_post_fc2": bool(searcher._preloaded_state.get("moe_router_weight_after_fc2"))}
+                if searcher._preloaded_state
+                else None
+            ),
+        )
+        # Quantizer insertion dropped the routed experts' all-to-all forwards, which the search's
+        # calibration and scoring forwards need.
+        dist.reinstall_a2a_forwards(model, ep_mesh)
+        # Disable all quantizers; AutoQuantize will enable the needed ones
+        set_quantizer_by_cfg(model, [{"quantizer_name": "*", "enable": False}])
+        if processed_fixed_quantization_config is not None:
+            fixed_cfg, fixed_name = processed_fixed_quantization_config
+            fixed_recipe = QuantRecipe(fixed_cfg, name=fixed_name)
+            set_quantizer_by_cfg(model, fixed_recipe.config.quant_cfg)
+        # Every rank joined the setup collective above, and calibrates the same formats in step.
+        with model_calib._every_rank_calibrating():
+            searcher.search(model, search_constraints, config=search_config)
+    except BaseException:
+        if searcher.restore_unconverted is not None:
+            searcher.restore_unconverted()
+        raise
+    finally:
+        model_calib._ENABLE_FOLDING_PQS_TO_WEIGHTS = folding_pqs_to_weights
+
+    # The rank that wrote a checkpoint, its parallel layout and the search's ID mark its files, not
+    # the search's result, which every rank returns alike but for its own calibrations.
+    search_state = searcher.state_dict()
+    for key in ("checkpoint_rank", "parallel_layout", "search_id"):
+        search_state.pop(key, None)
+    return model, search_state
+
+
+def merge_auto_quantize_checkpoints(shard_checkpoints: Sequence[str], checkpoint: str) -> None:
+    """Combine the checkpoints of every ``format_shard`` of one search into one checkpoint.
+
+    Pass ``checkpoint`` to :func:`auto_quantize` with the shards' other arguments (and no
+    ``format_shard``) to restore every format's calibration and scores and solve. The shard files
+    are memory-mapped on the CPU, so any host can merge them, and the restore moves each
+    calibration onto the model's devices. Under distributed scoring, merge each rank's files
+    separately. Shards that recorded different search setups (formats, groups, method, scoring
+    options such as the KL context, cost, or calibration and scoring step counts) are refused;
+    running every shard on the same weights
+    and batches is up to the caller.
+
+    Args:
+        shard_checkpoints: The checkpoint file of each shard ``0..count-1``, in any order.
+        checkpoint: Output file; must not exist.
+    """
+    if os.path.exists(checkpoint):
+        raise FileExistsError(f"{checkpoint} exists; merge into a new checkpoint file.")
+    merged = merge_auto_quantize_shards(
+        [safe_load(path, map_location="cpu", mmap=True) for path in shard_checkpoints]
     )
-    # Disable all quantizers; AutoQuantize will enable the needed ones
-    set_quantizer_by_cfg(model, [{"quantizer_name": "*", "enable": False}])
-    if processed_fixed_quantization_config is not None:
-        fixed_cfg, fixed_name = processed_fixed_quantization_config
-        fixed_recipe = QuantRecipe(fixed_cfg, name=fixed_name)
-        set_quantizer_by_cfg(model, fixed_recipe.config.quant_cfg)
-    searcher.search(model, search_constraints, config=search_config)
+    os.makedirs(os.path.dirname(checkpoint) or ".", exist_ok=True)
+    # Created exclusively: a file that appeared since the check is refused, not overwritten.
+    f = open(checkpoint, "xb")
+    try:
+        with f:
+            safe_save(merged, f)
+    except BaseException:
+        os.unlink(checkpoint)  # only this call's partial file, so the merge can be retried
+        raise
 
-    return model, searcher.state_dict()
 
-
-def get_auto_quantize_config(search_state, constraints=None, verbose=False):
+def get_auto_quantize_config(search_state, constraints=None, verbose=False, algorithm=None):
     """Build a flat quant config from auto_quantize search_state.
 
     Re-solves for ``constraints`` if provided, otherwise uses the stored best recipe.
 
     Args:
-        search_state: The state dict returned by :func:`auto_quantize`.
+        search_state: The state dict returned by :func:`auto_quantize`. Its scores pick formats
+            for the layers it scored alone, a pipeline-parallel rank's its own stage's; the config
+            also carries the fixed configuration's patterns and the picked formats' own, such as
+            K/V-cache ones, which can match modules outside them.
         constraints: Optional dict, e.g. ``{"effective_bits": 5.5}``, to re-solve for a
             different target without re-running calibration or scoring.
         verbose: If True, prints the per-layer recipe assignments.
+        algorithm: Calibration algorithm of the returned config (default ``"max"``). A layerwise
+            algorithm such as sequential GPTQ belongs here rather than in the search: the search
+            scores each layer on its own, while sequential GPTQ makes each layer depend on the
+            formats chosen before it, so it runs once the per-layer formats are frozen, on a
+            fresh model with the source weights.
 
     Returns:
         A config dict suitable for :func:`quantize`.
@@ -1240,10 +1751,20 @@ def get_auto_quantize_config(search_state, constraints=None, verbose=False):
             # Or apply the same/customized config on a fresh model instance
             # fresh_model = load_model(...)
             # fresh_model = mtq.quantize(fresh_model, config, forward_loop=calibrate_loop)
+
+            # Freeze the formats, then run sequential GPTQ on the source weights
+            config = mtq.get_auto_quantize_config(
+                search_state, algorithm={"method": "gptq", "layerwise": {"enable": True}}
+            )
+            fresh_model = mtq.quantize(load_model(...), config, forward_loop=calibrate_loop)
     """
     if search_state.get("cost_model") == COST_MODEL_KV_CACHE:
+        if algorithm is not None:
+            raise ValueError("KV-cache AutoQuantize configs carry no calibration algorithm.")
         return get_kv_cache_auto_quantize_config(search_state, constraints, verbose=verbose)
-    return _get_auto_quantize_config(search_state, constraints, verbose=verbose)
+    return _get_auto_quantize_config(
+        search_state, constraints, verbose=verbose, algorithm=algorithm
+    )
 
 
 def disable_quantizer(model: nn.Module, wildcard_or_filter_func: str | Callable):
@@ -1282,12 +1803,144 @@ def fold_weight(model: nn.Module, keep_attrs: bool = False):
     Any weight-quantizer rotation is folded into the weights and disabled so subsequent
     forwards do not re-rotate the already-folded weights.
     """
-    for module in model.modules():
-        if isinstance(module, QuantModule):
-            module._validate_fold_weight()
+    _validate_fold_weights(model)
     for name, module in model.named_modules():
         if isinstance(module, QuantModule):
             module.fold_weight(keep_attrs)
+
+
+def _validate_fold_weights(model: nn.Module) -> None:
+    """Refuse a model any of whose modules cannot fold, before anything reads or changes weights."""
+    for module in model.modules():
+        if isinstance(module, QuantModule):
+            module._validate_fold_weight()
+
+
+@torch.no_grad()
+def initialize_qdq_weights(model: nn.Module) -> nn.Module:
+    """Initialize floating latent weights from their configured fake-quantized values.
+
+    Call once in the PTQ pipeline after calibration/restoration and before saving an
+    uncompressed checkpoint for QAD. Quantizers, calibration buffers, parameter objects
+    and dtypes are retained.
+    Pre-scales and rotations are inverted before storing values, so subsequent forwards
+    continue to apply those transforms exactly once. This is initialization, not folding:
+    quantizers remain enabled. Uses already-restored calibration state without rerunning
+    calibration or GPTQ. Never call on a resumed training checkpoint. GGML IQ PTQ pins its
+    initial super-block scales for QAD; local scale indices, codes and signs can still change.
+    Existing GPTQ/imatrix scales and importance buffers are preserved.
+    Other dynamic quantizers and low-precision inverse transforms can change the effective weight;
+    this API does not guarantee bitwise-identical forwards.
+
+    Args:
+        model: Calibrated fake-quantized model with uncompressed floating weights.
+    """
+    if not is_quantized(model):
+        raise ValueError("Weight initialization requires a calibrated fake-quantized model.")
+    if has_quant_lora(model):
+        raise ValueError("Weight initialization requires an adapter-free model.")
+    if any(isinstance(module, FSDPModule) for module in model.modules()):
+        raise ValueError("Initialize quantized weights before FSDP wrapping.")
+    # Deferred: GGML backend registration imports the quantization API.
+    from .ggml.common import pinned_packed_weight
+
+    seen = {}
+    storage_ranges = {}
+    initialization_owners = {}
+    for module in model.modules():
+        uses = (
+            list(module.iter_weights_for_calibration()) if isinstance(module, QuantModule) else []
+        )
+        parameters = list(module.named_parameters(recurse=False, remove_duplicate=False))
+        parameter_uses = Counter(id(parameter) for _, parameter in parameters)
+        weight_names = set(weight_attr_names(module)) if isinstance(module, QuantModule) else set()
+        weight_ids = {id(weight) for weight, _ in uses}
+        # Fused views are represented by their weight attributes; grouped weights by identity.
+        uses.extend(
+            (parameter, None)
+            for name, parameter in parameters
+            if name not in weight_names
+            and (id(parameter) not in weight_ids or parameter_uses[id(parameter)] > 1)
+        )
+        validated = False
+        for weight, quantizer in uses:
+            members = (
+                module._initialization_members(quantizer) if isinstance(module, QuantModule) else ()
+            )
+            selected = isinstance(module, QuantModule) and module._is_selected_for_initialization(
+                weight, quantizer
+            )
+            if selected and not validated:
+                module._validate_fold_weight()
+                validated = True
+            if (
+                isinstance(weight, QTensorWrapper)
+                or not weight.is_floating_point()
+                or weight.is_meta
+            ):
+                if selected:
+                    raise ValueError(
+                        "Weight initialization requires materialized floating weights."
+                    )
+                continue
+            for member in members if selected else []:
+                if (
+                    member.backend == "ggml"
+                    and pinned_packed_weight(member, member.num_bits) is None
+                ):
+                    if len(members) != 1:
+                        raise ValueError(
+                            "GGML PTQ initialization needs a single quantizer per weight."
+                        )
+                    owner = QuantModule._weight_initialization_key(weight)
+                    if member in initialization_owners and initialization_owners[member] != owner:
+                        raise ValueError(
+                            "GGML PTQ initialization needs a separate quantizer for each weight."
+                        )
+                    initialization_owners[member] = owner
+                if not member.fake_quant or member._if_calib:
+                    raise ValueError(
+                        "Restore calibrated fake quantizers before weight initialization."
+                    )
+                scale = member.pre_quant_scale
+                if scale is not None and (
+                    scale.is_meta or not bool((torch.isfinite(scale) & (scale != 0)).all())
+                ):
+                    raise ValueError("Weight pre-quantization scales must be finite and nonzero.")
+                if scale is not None:
+                    local = weight.to_local() if hasattr(weight, "to_local") else weight
+                    try:
+                        if torch.broadcast_shapes(local.shape, scale.shape) != local.shape:
+                            raise ValueError("Pre-scale broadcasting changes the weight shape.")
+                    except RuntimeError as error:
+                        raise ValueError("Pre-scale must broadcast to the weight shape.") from error
+            if weight.numel():
+                key = QuantModule._weight_initialization_key(weight)
+                quantizer = quantizer if selected else None
+                if key in seen and seen[key] is not quantizer:
+                    raise ValueError("A shared weight has incompatible initialization uses.")
+                if key not in seen:
+                    device, pointer, offset, shape, stride, _ = key
+                    start = offset * weight.element_size()
+                    end = (
+                        offset + sum((size - 1) * step for size, step in zip(shape, stride)) + 1
+                    ) * weight.element_size()
+                    spans = storage_ranges.setdefault((device, pointer), [])
+                    if any(
+                        start < high and low < end and (selected or other is not None)
+                        for low, high, other in spans
+                    ):
+                        raise ValueError(
+                            "Overlapping weight views cannot be initialized separately."
+                        )
+                    spans.append((start, end, quantizer))
+                seen[key] = quantizer
+    with _suspend_weight_cache(model), preserve_quantizer_attributes_context(model):
+        initialized = set()
+        for module in model.modules():
+            if isinstance(module, QuantModule):
+                module._initialize_qdq_weights(initialized)
+    return model
 
 
 @contextmanager
@@ -1319,6 +1972,8 @@ def temporarily_fold_weights(
         snapshot_device: Device used to store parameter snapshots. ``None`` keeps each snapshot
             on the parameter's device; ``"cpu"`` avoids the additional accelerator memory.
     """
+    # Before the snapshots, which would hold a dequantized copy of every packed weight first.
+    _validate_fold_weights(model)
     fold_pairs = []
     for module in model.modules():
         if not isinstance(module, QuantModule):

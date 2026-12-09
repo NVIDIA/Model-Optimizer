@@ -18,7 +18,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from _test_utils.torch.megatron.utils import initialize_for_megatron
-from huggingface_hub import constants as hf_constants
 from megatron.core.models.gpt import GPTModel
 from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_layer_local_spec,
@@ -37,7 +36,6 @@ from megatron.core.tensor_parallel.layers import ColumnParallelLinear, RowParall
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import MLATransformerConfig, TransformerConfig
 
-from modelopt.torch.export.unified_export_megatron import import_mcore_gpt_from_hf
 from modelopt.torch.utils.plugins.megatron_layer_specs import te_hybrid_stack_spec_sequential_mlp
 
 try:
@@ -146,6 +144,7 @@ def get_mcore_gpt_model(
     transformer_impl: str = "modelopt" if HAS_TE else "local",
     use_cpu_initialization: bool = False,
     bf16: bool = True,
+    sequence_parallel: bool = False,
     use_te: bool = False,
     # MoE-specific parameters
     moe_grouped_gemm: bool = False,
@@ -215,7 +214,7 @@ def get_mcore_gpt_model(
         pipeline_model_parallel_size=pipeline_model_parallel_size,
         expert_model_parallel_size=expert_model_parallel_size,
         expert_tensor_parallel_size=expert_tensor_parallel_size,
-        sequence_parallel=False,
+        sequence_parallel=sequence_parallel,
         num_layers=num_layers,
         num_layers_in_first_pipeline_stage=num_layers_in_first_pipeline_stage,
         num_layers_in_last_pipeline_stage=num_layers_in_last_pipeline_stage,
@@ -304,52 +303,23 @@ def get_mcore_qwen3_600m(
     tensor_model_parallel_size: int = 1,
     pipeline_model_parallel_size: int = 1,
     context_parallel_size: int = 1,
-    workspace_dir: str | None = None,
-) -> GPTModel:
-    config = TransformerConfig(
-        tensor_model_parallel_size=tensor_model_parallel_size,
-        pipeline_model_parallel_size=pipeline_model_parallel_size,
-        context_parallel_size=context_parallel_size,
-        sequence_parallel=False,
-        num_layers=28,
-        hidden_size=1024,
-        num_attention_heads=16,
-        num_query_groups=8,
-        kv_channels=128,
-        ffn_hidden_size=3072,
-        activation_func=F.silu,
-        normalization="RMSNorm",
-        qk_layernorm=True,
-        gated_linear_unit=True,
-        add_bias_linear=False,
-        use_cpu_initialization=False,
-        pipeline_dtype=torch.bfloat16,
-        bf16=True,
+) -> MegatronModule:
+    """Qwen3-0.6B with its Hugging Face weights, loaded through Megatron-Bridge.
+
+    Model parallelism must be initialized already, with the same sizes.
+    """
+    # Imported here: only this model needs Megatron-Bridge, the other fixtures Megatron-Core.
+    from modelopt.torch.utils.plugins.mbridge import load_mbridge_model_from_hf
+
+    _, _, _, model, _ = load_mbridge_model_from_hf(
+        hf_model_name_or_path="Qwen/Qwen3-0.6B",
+        provider_overrides={
+            "tensor_model_parallel_size": tensor_model_parallel_size,
+            "pipeline_model_parallel_size": pipeline_model_parallel_size,
+            "context_parallel_size": context_parallel_size,
+        },
+        init_model_parallel=False,
     )
-
-    transformer_layer_spec = get_gpt_modelopt_spec(config, remap_te_layernorm=True)
-
-    model = GPTModel(
-        config=config,
-        transformer_layer_spec=transformer_layer_spec,
-        vocab_size=151936,
-        max_sequence_length=2048,
-        pre_process=is_pipeline_first_stage(),
-        post_process=is_pipeline_last_stage(),
-        share_embeddings_and_output_weights=True,
-        position_embedding_type="rope",
-    )
-
-    model = model.to(torch.bfloat16)
-
-    # Use HF hub cache directory as default workspace_dir
-    if workspace_dir is None:
-        workspace_dir = hf_constants.HF_HUB_CACHE
-
-    import_mcore_gpt_from_hf(
-        model, pretrained_model_path="Qwen/Qwen3-0.6B", workspace_dir=workspace_dir
-    )
-
     return model
 
 

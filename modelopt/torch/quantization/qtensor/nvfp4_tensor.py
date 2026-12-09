@@ -65,6 +65,12 @@ def cutlass_fp4_scale_to_modelopt_fp4_scale(
     return padded[:m, :n].contiguous().view(torch.float8_e4m3fn)
 
 
+def _reject_fp8_upcast(quantizer) -> None:
+    # The NVFP4 scales exported here use the global scale amax / (6 * 448); fp8_upcast simulates amax / 448.
+    if getattr(quantizer, "is_nvfp4_fp8_upcast", False):
+        raise NotImplementedError("fp8_upcast quantizers export only as KV-cache scales.")
+
+
 class NVFP4QTensor(BaseQuantizedTensor):
     """Implements the NVFP4 quantization on tensors for more efficient storage or computation.
 
@@ -117,6 +123,7 @@ class NVFP4QTensor(BaseQuantizedTensor):
         Returns:
             The global scaling factor as a float tensor.
         """
+        _reject_fp8_upcast(weight_quantizer)
         m_fp8 = fp8_max_for_normalization(weight_quantizer)
         global_amax = cls._get_static_global_amax(weight_quantizer)
         if global_amax is not None:
@@ -235,6 +242,7 @@ class NVFP4QTensor(BaseQuantizedTensor):
         if not quantizer.is_enabled:
             return None
 
+        _reject_fp8_upcast(quantizer)
         amax = quantizer.export_amax()
 
         if amax is None:
@@ -365,10 +373,15 @@ class NVFP4QTensor(BaseQuantizedTensor):
         original_shape = input.shape
         input = input.view((*tuple(input.shape[:-1]), -1, block_size))
 
-        # Scale weights
-        scaled_weight = input / (
-            (weights_scaling_factor.to(torch.float32) * weights_scaling_factor_2).unsqueeze(-1)
+        # Multiply by the correctly rounded reciprocal, as the NVFP4 fake quant kernels do: division
+        # can pick a different E2M1 code at a rounding boundary. The clamp keeps the reciprocal of a
+        # tiny scale finite, so zeros stay zero.
+        inv_scale = (
+            (weights_scaling_factor.to(torch.float32) * weights_scaling_factor_2)
+            .reciprocal_()
+            .clamp_(max=torch.finfo(torch.float32).max)
         )
+        scaled_weight = input * inv_scale.unsqueeze(-1)
 
         # Reshape weights to original
         scaled_weight = scaled_weight.view(original_shape)

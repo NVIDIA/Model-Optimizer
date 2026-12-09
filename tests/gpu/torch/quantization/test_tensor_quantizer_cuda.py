@@ -22,12 +22,14 @@ import torch
 from _test_utils.torch.quantization.tensor_quantizer_common import (
     BlockQuantTester,
     TensorQuantizerTester,
+    fp8_upcast_engine_reference,
 )
 from pydantic import ValidationError
 
 from modelopt.torch.quantization import tensor_quant
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.extensions import get_cuda_ext_mx
+from modelopt.torch.quantization.model_calib import enable_stats_collection, finish_stats_collection
 from modelopt.torch.quantization.nn.modules import tensor_quantizer
 
 
@@ -64,6 +66,12 @@ class TestTensorQuantizerE4M3:
         assert torch.allclose(xq_ref, xq_test.to("cuda:0"))
 
 
+requires_nvfp4_triton = pytest.mark.skipif(
+    not tensor_quant._nvfp4_triton_kernel_enabled(),
+    reason="fp8_upcast needs the NVFP4 Triton kernel",
+)
+
+
 @pytest.mark.skipif(get_cuda_ext_mx() is None, reason="cuda_ext_mx is not available")
 class TestTensorQuantizerfp4:
     def test_fp4(self):
@@ -81,12 +89,18 @@ class TestTensorQuantizerfp4:
 
         assert fp4_quantizer._get_amax(x) == x.abs().amax()
 
+    @pytest.mark.parametrize("fp8_upcast", [False, pytest.param(True, marks=requires_nvfp4_triton)])
     @pytest.mark.parametrize("pass_through_bwd", [True, False])
-    def test_fp4_backward(self, pass_through_bwd):
+    def test_fp4_backward(self, pass_through_bwd, fp8_upcast):
         fp4_quantizer = tensor_quantizer.TensorQuantizer(
             QuantizerAttributeConfig(
                 num_bits=(2, 1),
-                block_sizes={-1: 16, "type": "dynamic", "scale_bits": (4, 3)},
+                block_sizes={
+                    -1: 16,
+                    "type": "dynamic",
+                    "scale_bits": (4, 3),
+                    "fp8_upcast": fp8_upcast,
+                },
                 pass_through_bwd=pass_through_bwd,
             )
         ).cuda()
@@ -126,6 +140,82 @@ class TestTensorQuantizerfp4:
         output_contiguous = quantizer(contiguous_tensor)
         output_non_contiguous = quantizer(non_contiguous_tensor)
         assert torch.equal(output_contiguous, output_non_contiguous)
+
+    def test_fp4_affine_bias(self):
+        quantizer = tensor_quantizer.TensorQuantizer(
+            QuantizerAttributeConfig(
+                num_bits=(2, 1),
+                block_sizes={-1: 16, "type": "dynamic", "scale_bits": (4, 3)},
+                bias={-2: None, -4: None, "type": "static"},
+            )
+        ).cuda()
+        # Centered on the calibrated bias of 128, the values are +-6, exact NVFP4 endpoints.
+        x = torch.full((1, 1, 2, 16), 122.0, device="cuda", dtype=torch.bfloat16)
+        x[:, :, 1] = 134.0
+
+        enable_stats_collection(quantizer)
+        quantizer(x)
+        finish_stats_collection(quantizer)
+
+        torch.testing.assert_close(quantizer(x), x, rtol=0, atol=0)
+
+    @requires_nvfp4_triton
+    @pytest.mark.parametrize("use_constant_amax", [False, True])
+    def test_fp4_fp8_upcast_matches_fp8_engine(self, use_constant_amax):
+        """``fp8_upcast`` reproduces engines that upcast NVFP4 to FP8: global amax / 448, then E4M3."""
+        block_sizes = {-1: 16, "type": "dynamic", "scale_bits": (4, 3)}
+        x = torch.randn(4, 8, 64, 128, device="cuda", dtype=torch.bfloat16) * 0.05
+        x[..., :4] *= 40  # outlier channels, as in K
+        quantizers = [
+            tensor_quantizer.TensorQuantizer(
+                QuantizerAttributeConfig(
+                    num_bits=(2, 1),
+                    block_sizes={**block_sizes, "fp8_upcast": upcast},
+                    use_constant_amax=use_constant_amax,
+                )
+            ).cuda()
+            for upcast in (True, False)
+        ]
+        if not use_constant_amax:
+            for quantizer in quantizers:
+                quantizer.amax = x.float().abs().amax()
+        amax = 448.0 if use_constant_amax else x.float().abs().amax()
+        ref = fp8_upcast_engine_reference(x, amax)
+
+        # The kernel, like vLLM's writer, normalizes with approximate reciprocals, which can break
+        # an E2M1 tie the other way than this exactly-rounded reference.
+        assert (quantizers[0](x) != ref).float().mean() < 1e-4
+        assert (quantizers[1](x) != ref).float().mean() > 0.1
+
+    def test_fp4_fp8_upcast_exports_plain_nvfp4_to_onnx(self, monkeypatch):
+        """fp8_upcast has no ONNX form, so ONNX export traces plain NVFP4 and warns."""
+        block_sizes = {-1: 16, "type": "dynamic", "scale_bits": (4, 3)}
+        upcast, plain = (
+            tensor_quantizer.TensorQuantizer(
+                QuantizerAttributeConfig(num_bits=(2, 1), block_sizes={**block_sizes, **extra}),
+                amax=torch.tensor(3.0),
+            ).cuda()
+            for extra in ({"fp8_upcast": True}, {})
+        )
+        x = torch.randn(2, 64, device="cuda", dtype=torch.bfloat16)
+        monkeypatch.setattr(torch.onnx, "is_in_onnx_export", lambda: True)
+        with pytest.warns(UserWarning, match="fp8_upcast has no ONNX form"):
+            out = upcast(x)
+        torch.testing.assert_close(out, plain(x), rtol=0, atol=0)
+
+    @requires_nvfp4_triton
+    def test_fp4_fp8_upcast_rounds_ties_like_vllm(self):
+        """vLLM's writer normalizes 1.40625 to 1.74999988 in this block, FP4 1.5, not 2."""
+        x = torch.zeros(1, 16, device="cuda", dtype=torch.bfloat16)
+        x[0, 0], x[0, 1] = 5.0, 1.40625
+        quantizer = tensor_quantizer.TensorQuantizer(
+            QuantizerAttributeConfig(
+                num_bits=(2, 1),
+                block_sizes={-1: 16, "type": "dynamic", "scale_bits": (4, 3), "fp8_upcast": True},
+            )
+        ).cuda()
+        quantizer.amax = torch.tensor(5.0, device="cuda")
+        assert quantizer(x)[0, 1].item() == 1.25
 
 
 def test_use_constant_amax_captures_in_cuda_graph():

@@ -14,7 +14,8 @@
 # limitations under the License.
 """Sanity-check generation for a unified HF checkpoint, using vLLM.
 
-vLLM auto-detects the ModelOpt quantization from the `hf_quant_config.json`, so no extra quant flags are needed.
+vLLM auto-detects the ModelOpt quantization from the `quantization_config` in `config.json` (ModelOpt's Megatron
+exporter also writes `hf_quant_config.json`), so no extra quant flags are needed.
 
 Usage:
     python generate_vllm.py --model nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-FP8 --trust_remote_code

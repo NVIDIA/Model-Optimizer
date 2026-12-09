@@ -13,14 +13,89 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import SimpleNamespace
+
 import pytest
 
 import modelopt.torch.export.quant_format as quant_format
 import modelopt.torch.quantization.ggml as ggml
-from modelopt.torch.export.convert_hf_config import convert_hf_quant_config_format
+from modelopt.torch.export.convert_hf_config import (
+    convert_hf_quant_config_format,
+    exclude_mtp_from_hf_config,
+)
 from modelopt.torch.export.quant_format import IQ_FORMATS
 from modelopt.torch.export.unified_export_hf import _revert_hf_quant_config_names
 from modelopt.torch.quantization.ggml import IQ_FORMAT_REGISTRY
+
+
+@pytest.mark.parametrize("config_type", [dict, SimpleNamespace, "transformers"])
+def test_exclude_mtp_clears_existing_root_and_text_fields_only(config_type):
+    if config_type == "transformers":
+        # Transformers is optional in the torch-only installation.
+        config_type = pytest.importorskip("transformers").PretrainedConfig
+    text = config_type(
+        mtp_num_hidden_layers=2,
+        mtp_num_layers=1,
+        num_hidden_layers=4,
+        compress_ratios=[128] * 4 + [0] * 2,
+    )
+    config = config_type(
+        num_nextn_predict_layers=3,
+        text_config=text,
+        num_hidden_layers=8,
+        compress_ratios=[4] * 8 + [0] * 3,
+    )
+    exclude_mtp_from_hf_config(config)
+    root_fields = config if isinstance(config, dict) else vars(config)
+    text_fields = text if isinstance(text, dict) else vars(text)
+    assert root_fields["num_nextn_predict_layers"] == 0
+    assert root_fields["num_hidden_layers"] == 8
+    assert root_fields["compress_ratios"] == [4] * 8
+    assert "mtp_num_hidden_layers" not in root_fields and "mtp_num_layers" not in root_fields
+    assert text_fields["mtp_num_hidden_layers"] == text_fields["mtp_num_layers"] == 0
+    assert text_fields["num_hidden_layers"] == 4
+    assert text_fields["compress_ratios"] == [128] * 4
+    assert "num_nextn_predict_layers" not in text_fields
+
+
+def test_exclude_mtp_leaves_a_config_without_mtp_unchanged():
+    config = SimpleNamespace(
+        num_hidden_layers=4, layer_types=["attention"] * 4, compress_ratios=[0, 4, 128, 0]
+    )
+    before = vars(config).copy()
+    exclude_mtp_from_hf_config(config)
+    assert vars(config) == before
+
+
+@pytest.mark.parametrize("config_type", [dict, SimpleNamespace])
+@pytest.mark.parametrize("unexplained_tail", [False, True])
+def test_exclude_mtp_trims_only_a_tail_explained_by_each_configs_original_count(
+    config_type, unexplained_tail
+):
+    extra = int(unexplained_tail)
+    text = config_type(
+        num_hidden_layers=2,
+        mtp_num_hidden_layers=1,
+        layer_types=["attention"] * 2 + ["nextn_predict"] * (1 + extra),
+        compress_ratios=[128] * 2 + [0] * (1 + extra),
+    )
+    config = config_type(
+        num_hidden_layers=45,
+        num_nextn_predict_layers=3,
+        layer_types=["attention"] * 45 + ["nextn_predict"] * (3 + extra),
+        compress_ratios=[4] * 45 + [0] * (3 + extra),
+        text_config=text,
+    )
+    exclude_mtp_from_hf_config(config)
+    root_fields = config if isinstance(config, dict) else vars(config)
+    text_fields = text if isinstance(text, dict) else vars(text)
+    assert root_fields["num_nextn_predict_layers"] == text_fields["mtp_num_hidden_layers"] == 0
+    assert root_fields["num_hidden_layers"] == 45
+    assert text_fields["num_hidden_layers"] == 2
+    assert len(root_fields["layer_types"]) == (49 if unexplained_tail else 45)
+    assert len(text_fields["layer_types"]) == (4 if unexplained_tail else 2)
+    assert root_fields["compress_ratios"] == [4] * 45 + ([0] * 4 if unexplained_tail else [])
+    assert text_fields["compress_ratios"] == [128] * 2 + ([0] * 2 if unexplained_tail else [])
 
 
 def _geometry(fmt):
@@ -222,4 +297,36 @@ def test_iq_mixed_precision_rejects_bad_per_layer_group_size(fmt):
                     },
                 },
             }
+        )
+
+
+def test_int8_pb_wo_config_carries_its_group_size():
+    """INT8_PB_WO's group scales need their group size, uniform or per layer."""
+    producer = {"name": "modelopt", "version": "test"}
+    uniform = convert_hf_quant_config_format(
+        {"producer": producer, "quantization": {"quant_algo": "INT8_PB_WO", "group_size": 32}}
+    )
+    assert (uniform["quant_algo"], uniform["group_size"]) == ("INT8_PB_WO", 32)
+    assert uniform["config_groups"]["group_0"]["weights"]["group_size"] == 32
+
+    mixed = convert_hf_quant_config_format(
+        {
+            "producer": producer,
+            "quantization": {
+                "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": {
+                    "model.layers.0.mlp.gate_proj": {"quant_algo": "INT8_PB_WO", "group_size": 16},
+                    "model.layers.0.mlp.down_proj": {"quant_algo": "INT8_PB_WO", "group_size": 32},
+                },
+            },
+        }
+    )
+    assert sorted(
+        (group["weights"]["group_size"], group["targets"])
+        for group in mixed["config_groups"].values()
+    ) == [(16, ["model.layers.0.mlp.gate_proj"]), (32, ["model.layers.0.mlp.down_proj"])]
+
+    with pytest.raises(ValueError):
+        convert_hf_quant_config_format(
+            {"producer": producer, "quantization": {"quant_algo": "INT8_PB_WO"}}
         )

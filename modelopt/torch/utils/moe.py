@@ -64,6 +64,12 @@ def require_transformers(min_version: str, feature: str) -> None:
 _SUB_CONFIG_ATTRS = ("text_config", "llm_config")
 
 
+def config_levels(hf_config) -> list:
+    """``hf_config`` and its nested language-model configs, those it has, which may carry its settings."""
+    nested = (getattr(hf_config, attr, None) for attr in _SUB_CONFIG_ATTRS)
+    return [c for c in (hf_config, *nested) if c is not None]
+
+
 def _ep_config(hf_config):
     """Return the config that carries the EP plan / expert count.
 
@@ -117,7 +123,7 @@ def _choose_ep_degree(world_size: int, num_experts: int) -> int:
 # The styles a base_model_ep_plan gives a layer's routed-experts container. A plan that styles the
 # experts' grouped-GEMM parameters names the containers through their parents too, so a plan that
 # styles some containers one way and others the other names them all.
-_EXPERTS_STYLES = ("moe_tp_experts", "nemotron_experts_ep")
+_EXPERTS_STYLES = ("moe_tp_experts", "nemotron_experts_ep", "ep_dispatch_experts")
 
 
 def _routed_expert_keys(ep_plan: dict[str, str]) -> set[str]:
@@ -135,16 +141,26 @@ def _routed_expert_modules(model: "nn.Module", ep_plan: dict[str, str]) -> "dict
     ``language_model.model.`` a causal LM or a VLM puts in front. Deciding a model's distribution and
     loading it expert-parallel both find the experts this way, so the two cannot disagree.
     """
+    return _modules_named_by(model, _routed_expert_keys(ep_plan))
+
+
+def _modules_named_by(model: "nn.Module", keys: "set[str]") -> "dict[str, nn.Module]":
+    """``model``'s modules ``{name: module}`` that ``keys``, relative to the base model, name."""
     # Local: transformers is the optional [hf] extra, and this module must import without it.
     from transformers.integrations.tensor_parallel import replace_layer_number_by_wildcard
 
-    keys = _routed_expert_keys(ep_plan)
     found = {}
     for name, module in model.named_modules():
         generic = replace_layer_number_by_wildcard(name)
         if any(generic == key or generic.endswith("." + key) for key in keys):
             found[name] = module
     return found
+
+
+# Where the expert-parallel load records, on each module it replicated whole under the routed
+# experts, its tensors at their definition's full shape as ``{name: shape}``: the export writes a
+# plain tensor under the experts from a single rank only with that record.
+EP_REPLICAS_ATTR = "_modelopt_ep_replicas"
 
 
 def _ep_spec(model_type: str):
@@ -156,48 +172,75 @@ def _ep_spec(model_type: str):
     return getattr(get_spec(model_type), "ep_spec", None)
 
 
+def _ep_floor(model_type: str) -> str:
+    """The transformers release ``model_type``'s expert parallelism needs.
+
+    The expert-parallel load's own, or its spec's when that is later. A model whose spec states no
+    release, or that has no spec, still needs the load's: auto must pick no EP degree below it,
+    rather than reach the load and fail there.
+    """
+    ep = _ep_spec(model_type)
+    stated = ep.requires_transformers if ep is not None else None
+    return max(_EP_MIN_TRANSFORMERS, stated or _EP_MIN_TRANSFORMERS, key=parse)
+
+
+# What the FSDP2 load takes, as a refusal offering it says. It builds a causal LM and reads its
+# tensors as stored, so a quantized or multimodal checkpoint (GPT-OSS's MXFP4, Llama-4's) needs a
+# single process, as does one with an MTP head the load cannot build (--use_fsdp2 refuses
+# Nemotron-H's).
+_FSDP2_TAKES = "an unquantized causal LM with no MTP head it cannot build (such as Nemotron-H's)"
+
+
+def _fsdp2_way_out(fsdp: str = "MODELOPT_FSDP_SIZE=world") -> str:
+    """How a refusal asks for FSDP2, the way around expert parallelism ``fsdp`` spells."""
+    return f"(--use_fsdp2 in examples/hf_ptq/hf_ptq.py, or {fsdp})"
+
+
+def _spec_refusal(model_type: str) -> RuntimeError | None:
+    """Why ``model_type``'s expert parallelism is refused here, or ``None``.
+
+    A ``NotImplementedError`` where its spec rules it out, a ``RuntimeError`` below its transformers
+    floor: the expert-parallel load's own, or its spec's release when that is later; a model with
+    no spec or no EP section still needs the load's. The reason alone, which a plan loading the
+    model without expert parallelism warns with: :func:`check_distributed_support` refuses with it
+    and the way around expert parallelism.
+    """
+    ep = _ep_spec(model_type)
+    if ep is not None and ep.unsupported:
+        return NotImplementedError(
+            f"{model_type} cannot be quantized expert-parallel yet: {ep.unsupported}"
+        )
+    try:
+        require_transformers(_ep_floor(model_type), f"{model_type} expert-parallel PTQ")
+    except RuntimeError as e:
+        return e
+    return None
+
+
 def check_distributed_support(model_type: str) -> None:
     """Refuse ``model_type``'s expert parallelism if its spec does, or below its transformers floor.
 
-    The floor is the expert-parallel load's own, or its spec's release when that is later; a model
-    with no spec or no EP section still needs the load's.
+    With :func:`_spec_refusal`'s reason, and the way around expert parallelism.
     :func:`apply_distributed_support` checks this before it prepares a config; a config already
     prepared with its plan needs only the check. An EP degree left to ``auto`` picks none for a
     model this refuses (:func:`_spec_refuses_ep`), so only an EP degree asked for explicitly, or an
-    expert-parallel plan handed in, meets these errors; both name the way around expert parallelism.
+    expert-parallel plan handed in, meets these errors.
     """
-    ep = _ep_spec(model_type)
-    # The FSDP2 load builds a causal LM and reads its tensors as stored, so a quantized or
-    # multimodal checkpoint (GPT-OSS's MXFP4, Llama-4's) needs a single process, as does one with
-    # an MTP head the load cannot build (--use_fsdp2 refuses Nemotron-H's).
+    refusal = _spec_refusal(model_type)
+    if refusal is None:
+        return
     without_ep = (
-        "without expert parallelism: in a single process, or FSDP2-sharded (--use_fsdp2 in "
-        "examples/hf_ptq/hf_ptq.py, or MODELOPT_FSDP_SIZE=world) if the FSDP2 load supports the "
-        "checkpoint, which takes an unquantized causal LM with no MTP head it cannot build (such "
-        "as Nemotron-H's)"
+        f"without expert parallelism: in a single process, or FSDP2-sharded {_fsdp2_way_out()} if "
+        f"the FSDP2 load supports the checkpoint, which takes {_FSDP2_TAKES}"
     )
-    if ep is not None and ep.unsupported:
-        raise NotImplementedError(
-            f"{model_type} cannot be quantized expert-parallel yet: {ep.unsupported} Quantize it "
-            f"{without_ep}."
-        )
-    # A model whose spec states no release, or that has no spec, still needs the load's floor: auto
-    # must pick no EP degree below it, rather than reach the load and fail there.
-    stated = ep.requires_transformers if ep is not None else None
-    floor = max(_EP_MIN_TRANSFORMERS, stated or _EP_MIN_TRANSFORMERS, key=parse)
-    try:
-        require_transformers(floor, f"{model_type} expert-parallel PTQ")
-    except RuntimeError as e:
-        raise RuntimeError(f"{e} Or quantize it {without_ep}.") from None
+    if isinstance(refusal, NotImplementedError):
+        raise NotImplementedError(f"{refusal} Quantize it {without_ep}.")
+    raise RuntimeError(f"{refusal} Or quantize it {without_ep}.")
 
 
 def _spec_refuses_ep(model_type: str) -> bool:
     """Whether :func:`check_distributed_support` refuses ``model_type``'s expert parallelism here."""
-    try:
-        check_distributed_support(model_type)
-    except RuntimeError:  # NotImplementedError is one too
-        return True
-    return False
+    return _spec_refusal(model_type) is not None
 
 
 def apply_distributed_support(
@@ -206,6 +249,7 @@ def apply_distributed_support(
     *,
     ckpt_path: "str | None" = None,
     trust_remote_code: bool = False,
+    prepare: bool = True,
 ):
     """Prepare ``hf_config`` so ``model_type`` can be loaded expert-parallel, from its model spec.
 
@@ -220,6 +264,11 @@ def apply_distributed_support(
     would substitute our idea of the layout for the model's own. It wins wherever the load reads
     one (:func:`_ep_config`), not only on the config the spec would take: on the root, or on
     another nested config.
+
+    With ``prepare=False``, the spec's ``prepare`` does not run: the plan it would attach
+    (``prepared_ep_plan``) goes on the config instead, and only what makes the checkpoint's own code
+    import and build runs (``make_buildable``). That is what a plan decision reads, and it changes
+    nothing the model computes or loads, as a load that is not expert-parallel must find the process.
 
     Returns the config to load, unchanged for a model type with no spec or no EP section. The plan
     is written into the config it is given, so a caller that keeps its own config passes a copy, as
@@ -257,10 +306,11 @@ def apply_distributed_support(
                 f"config.{' or config.'.join(attrs)}, which this config does not have, nor a plan "
                 "of its own."
             )
-    if ep.base_model_ep_plan and not existing:
-        target.base_model_ep_plan = dict(ep.base_model_ep_plan)
+    plan = ep.base_model_ep_plan or (None if prepare else ep.prepared_ep_plan)
+    if plan and not existing:
+        target.base_model_ep_plan = dict(plan)
 
-    if ep.prepare is not None:
+    if prepare and ep.prepare is not None:
         hf_config = ep.prepare(hf_config, ckpt_path=ckpt_path, trust_remote_code=trust_remote_code)
         # The load builds from the config prepare returns: a bad one would fail only there, far
         # from the spec at fault.
@@ -274,6 +324,8 @@ def apply_distributed_support(
                 f"the expert-parallel load reads one: on the config, or its "
                 f"{' or '.join(_SUB_CONFIG_ATTRS)}."
             )
+    elif not prepare and ep.make_buildable is not None:
+        ep.make_buildable(hf_config, ckpt_path=ckpt_path, trust_remote_code=trust_remote_code)
     return hf_config
 
 
@@ -285,9 +337,9 @@ def _spec_ep_plan(model_type: str) -> dict[str, str]:
     (``unsupported``). Empty, too, where the plan ships with transformers rather than the spec
     (``qwen3_moe``, ``minimax_m3_vl``): the config carries it, and
     :func:`apply_distributed_support` keeps it as it is. A model below its spec's transformers floor
-    keeps its plan: its experts are routed all the same, so a run holding them whole on every rank
-    is refused rather than replicated. Only reads the spec: nothing is applied, checked or patched,
-    and ``prepare`` does not run.
+    keeps its plan: its experts are routed all the same, and the plan decision finds them by it to
+    warn that the model loads without expert parallelism, and why. Only reads the spec: nothing is
+    applied, checked or patched, and ``prepare`` does not run.
     """
     ep = _ep_spec(model_type)
     if ep is None or ep.unsupported:
@@ -532,9 +584,11 @@ def torch_a2a_experts_forward(self, hidden_states, top_k_index, top_k_weights, p
         proj = _grouped_linear(sorted_tok, w1, offsets, bias=b1, is_transposed=self.is_transposed)
         proj = self._apply_gate(proj) if self.has_gate else self.act_fn(proj)
         b2 = self.down_proj_bias[row_eid] if has_bias else None
-        return _grouped_linear(
+        out = _grouped_linear(
             proj, self.down_proj, offsets, bias=b2, is_transposed=self.is_transposed
         )
+        # transformers 5.20+ experts may normalize each expert's output (e.g. Muse Spark).
+        return self.post_expert_norm(out) if getattr(self, "has_post_expert_norm", False) else out
 
     return a2a_moe(process_group, hidden_states, top_k_index, top_k_weights, num_local, expert_fn)
 
@@ -572,8 +626,12 @@ def register_torch_a2a():
     try:
         from transformers.integrations.tensor_parallel import RouterParallel
     except ImportError:
-        # transformers 5.16.0 exports it only as EpRouterParallel; 5.16.1 restored the alias.
-        from transformers.integrations.tensor_parallel import EpRouterParallel as RouterParallel
+        try:
+            # transformers 5.16.0 exports it only as EpRouterParallel; 5.16.1 restored the alias.
+            from transformers.integrations.tensor_parallel import EpRouterParallel as RouterParallel
+        except ImportError:
+            # transformers 5.23 dropped the router style: its plans route through the experts.
+            RouterParallel = TensorParallelLayer  # noqa: N806
 
     ALL_EXPERTS_FUNCTIONS.register("torch_a2a", torch_a2a_experts_forward)
 

@@ -22,8 +22,13 @@ import pytest
 import torch
 
 import modelopt.torch.quantization as mtq
+from modelopt.torch.quantization import model_calib
 from modelopt.torch.quantization.utils import calib_utils
-from modelopt.torch.quantization.utils.calib_utils import GPTQHelper, update_hessian
+from modelopt.torch.quantization.utils.calib_utils import (
+    GPTQHelper,
+    compute_hessian_inverse,
+    update_hessian,
+)
 from modelopt.torch.utils.distributed import ParallelState
 
 
@@ -126,6 +131,68 @@ def test_update_hessian_zero_token_input_noops():
     torch.testing.assert_close(hessian, expected_hessian)
 
 
+def test_hessian_inverse_is_the_upper_cholesky_factor_of_the_damped_inverse():
+    inputs = torch.randn(64, 16, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    hessian = inputs.T @ inputs
+    weight = torch.randn(4, 16, dtype=torch.float64)
+    weight[:, 3] = 0  # a dead column decouples from the others
+    damped = hessian.clone()
+    damped[3, :] = damped[:, 3] = 0
+    damped[3, 3] = 1
+    damped += 0.1 * damped.diagonal().mean() * torch.eye(16, dtype=torch.float64)
+
+    upper = compute_hessian_inverse(hessian, weight, perc_damp=0.1)
+
+    assert torch.equal(upper, upper.triu())
+    torch.testing.assert_close(upper.T @ upper, torch.linalg.inv(damped))
+
+
+@pytest.mark.parametrize(
+    ("lowest_eigenvalue", "damping"), [(-0.05, 0.1), (-0.5, 1.0), (-2.0, None)]
+)
+def test_a_hessian_that_does_not_factor_is_retried_with_more_damping(lowest_eigenvalue, damping):
+    # Against a mean diagonal near 1.4, 1% damping leaves each Hessian indefinite. The lowest
+    # eigenvalue -0.05 factors at 10x the damping, -0.5 at 100x, and -2 never does, so it falls
+    # back to the identity, which would leave the weight to plain rounding.
+    generator = torch.Generator().manual_seed(0)
+    basis, _ = torch.linalg.qr(torch.randn(16, 16, dtype=torch.float64, generator=generator))
+    eigenvalues = torch.linspace(1.0, 2.0, 16, dtype=torch.float64)
+    eigenvalues[0] = lowest_eigenvalue
+    hessian = basis @ torch.diag(eigenvalues) @ basis.T
+    eye = torch.eye(16, dtype=torch.float64)
+
+    upper = compute_hessian_inverse(hessian, torch.ones(4, 16, dtype=torch.float64), 0.01)
+
+    if damping is None:
+        assert torch.equal(upper, eye)
+    else:
+        assert torch.equal(upper, upper.triu())
+        damped = hessian + damping * hessian.diagonal().mean() * eye
+        torch.testing.assert_close(upper.T @ upper, torch.linalg.inv(damped))
+
+
+@pytest.mark.parametrize(
+    ("hessian", "perc_damp"),
+    [
+        (torch.zeros(16, 16), 0.01),  # a never-routed expert's
+        (torch.diag(torch.tensor([1.0] * 15 + [-1.0])), 0.0),  # undamped, as gptq() accepts
+    ],
+)
+def test_a_hessian_damping_cannot_change_is_not_retried(monkeypatch, hessian, perc_damp):
+    # Damping scales perc_damp by the diagonal's mean; with either zero, a retry would factor the
+    # same matrix again.
+    factorizations = []
+    cholesky_ex = torch.linalg.cholesky_ex
+    monkeypatch.setattr(
+        torch.linalg, "cholesky_ex", lambda h: factorizations.append(h) or cholesky_ex(h)
+    )
+
+    upper = compute_hessian_inverse(hessian, torch.ones(4, 16), perc_damp)
+
+    assert torch.equal(upper, torch.eye(16))
+    assert len(factorizations) == 1
+
+
 @pytest.mark.parametrize(("input_quantized", "forwards"), [(False, 1), (True, 2)])
 def test_gptq_runs_a_max_calibration_forward_only_for_activation_amax(input_quantized, forwards):
     """Weight amax comes from the weights; only an input quantizer needs a forward before GPTQ's."""
@@ -181,6 +248,87 @@ def test_bf16_hessian_input_on_cpu_gives_the_float32_result_and_warns_once():
         assert len(fallbacks) == (hessian_input_dtype == "bfloat16")
         weights[hessian_input_dtype] = quantized.weight
     assert torch.equal(weights["float32"], weights["bfloat16"])
+
+
+@pytest.mark.parametrize("phase", ["setup", "calibration", "update"])
+def test_a_failed_gptq_run_restores_forwards_and_frees_every_hessian(monkeypatch, phase):
+    """Whichever phase raises, no linear keeps accumulating into a helper the run abandoned, and
+    no helper the traceback reaches holds its Hessian, including those whose update never ran."""
+    helpers = []
+    init = GPTQHelper.__init__
+
+    def record_init(helper, *args, **kwargs):
+        init(helper, *args, **kwargs)
+        helpers.append(helper)
+
+    monkeypatch.setattr(GPTQHelper, "__init__", record_init)
+    bind = calib_utils.bind_forward_method
+    bound = []
+
+    def bind_then_fail(module, forward, cache_name):
+        if bound:
+            # As when Ctrl-C, or running out of memory for a later helper's Hessian, lands after
+            # the first linear's forward was patched, here midway through the second's bind.
+            setattr(module, cache_name, module.forward)
+            raise RuntimeError
+        bind(module, forward, cache_name)
+        bound.append(module)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError
+
+    if phase == "setup":
+        monkeypatch.setattr(calib_utils, "bind_forward_method", bind_then_fail)
+    if phase == "update":
+        monkeypatch.setattr(GPTQHelper, "_update_weights", fail)
+    model = torch.nn.Sequential(*(torch.nn.Linear(128, 128, bias=False) for _ in range(2)))
+    inputs = torch.randn(4, 128)
+
+    def forward_loop(m):
+        m(inputs)
+        if phase == "calibration":
+            raise RuntimeError
+
+    config = {
+        "quant_cfg": [
+            {"quantizer_name": "*", "enable": False},
+            {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 4, "axis": 0}},
+        ],
+        "algorithm": {"method": "gptq", "block_size": 128},
+    }
+    with pytest.raises(RuntimeError):
+        mtq.quantize(model, config, forward_loop)
+
+    assert len(helpers) == 2
+    if phase == "setup":
+        assert bound == [model[0]]  # the failure came after the first linear was patched
+    assert all(helper.hessian is None for helper in helpers)
+    assert not any(hasattr(layer, GPTQHelper.CACHE_NAME) for layer in model)
+    model(inputs)  # a restored forward reaches no freed helper
+
+
+def test_a_windowed_linear_updates_before_a_later_one_sharing_its_weight(monkeypatch):
+    """Each update of a shared weight reads the last one's result, so a tensor-parallel linear tied
+    to a later plain one updates first, as it does when every linear is tensor-parallel."""
+    torch.manual_seed(0)
+    inputs = torch.randn(16, 32)
+    config = {
+        "quant_cfg": [
+            {"quantizer_name": "*", "enable": False},
+            {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 4, "axis": 0}},
+        ],
+        "algorithm": {"method": "gptq", "block_size": 16},
+    }
+    weights = []
+    for parallel in (2, 1):  # every linear, then only the first
+        torch.manual_seed(0)
+        model = torch.nn.Sequential(*(torch.nn.Linear(32, 32, bias=False) for _ in range(2)))
+        model[1].weight = model[0].weight  # the second sees the first's output
+        windowed = set(model[:parallel])
+        monkeypatch.setattr(model_calib, "is_quantized_parallel_linear", lambda m: m in windowed)
+        mtq.quantize(model, config, lambda m: m(inputs))
+        weights.append(model[0].weight)
+    assert torch.equal(*weights)
 
 
 def _gptq_hessian_dp_sync_helper(rank, size, token_counts):

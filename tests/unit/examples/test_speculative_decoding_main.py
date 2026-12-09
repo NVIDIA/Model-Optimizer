@@ -224,6 +224,14 @@ def test_context_parallelism_is_rejected(main_mod, stub_tokenizers):
         )
 
 
+@pytest.mark.parametrize(("mode", "seq_len"), [("streaming", 128), ("offline", 129)])
+def test_dflash_context_parallel_needs_divisible_offline_data(main_mod, mode, seq_len):
+    recipe = types.SimpleNamespace(data=types.SimpleNamespace(mode=mode))
+    args = types.SimpleNamespace(cp_size=2, training_seq_len=seq_len)
+    with pytest.raises(ValueError, match="cp_size"):
+        main_mod.check_dflash_context_parallel(None, recipe, args)
+
+
 def test_caller_supplied_base_tokenizer_is_used(main_mod, monkeypatch):
     """The fresh path already holds the base tokenizer; it must not be re-fetched."""
     calls = []
@@ -318,3 +326,22 @@ def test_sparse_path_skips_the_base_head_attach(main_mod, stub_tokenizers):
     assert getattr(draft, "_base_lm_head", None) is None, (
         "the sparse path attached the base head it does not use"
     )
+
+
+@pytest.mark.parametrize(
+    ("cp_size", "full_determinism", "in_order"),
+    [(1, False, False), (2, False, True), (1, True, True)],
+)
+def test_context_parallelism_and_full_determinism_keep_batches_in_order(
+    main_mod, monkeypatch, cp_size, full_determinism, in_order
+):
+    """CP ranks load the same batches, and a deterministic run must not follow worker timing."""
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    args = types.SimpleNamespace(
+        cp_size=cp_size,
+        dp_shard_size=None,
+        dataloader_in_order=False,
+        full_determinism=full_determinism,
+    )
+    main_mod.init_distributed_env(args)
+    assert args.dataloader_in_order == in_order

@@ -18,48 +18,41 @@ import os
 import random
 import time
 import warnings
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+import kld_eval
 import numpy as np
 import torch
 from accelerate.hooks import remove_hook_from_module
 from autoquant_utils import (
+    _auto_quantize_finalize_config,
+    _auto_quantize_finalizes,
+    _check_auto_quantize_shard_args,
     _get_autoquant_memory_probe,
     _quantize_config_explicitly_enables_kv,
     _recipe_is_auto_quantize,
     auto_quantize,
 )
-from cast_mxfp4_to_nvfp4 import apply_to_model as apply_cast_mxfp4_to_nvfp4
 from example_utils import (
     HF_PTQ,
     _prepare_quant_cfg,
     build_quant_cfg,
-    cleanup_distributed,
-    create_vlm_calibration_loop,
-    generate_excludes_prompt,
-    get_model,
-    get_processor,
-    get_tokenizer,
-    is_nemotron_vl,
-    is_trtllm_enc_dec_export,
+    exports_tensorrt_llm_checkpoint,
     mlflow_run,
-    recipe_layerwise_blocks,
-    run_nemotron_vl_preview,
+    refuse_offloaded_export_converters,
+    resolve_distribution,
     save_source_config,
-    setup_distributed_args,
-    validate_fsdp2_supported,
 )
 from torch.utils.data import DataLoader
 from transformers import (
-    AutoConfig,
     AutoModelForCausalLM,
     AutoProcessor,
     PreTrainedTokenizer,
     PreTrainedTokenizerBase,
     PreTrainedTokenizerFast,
     ProcessorMixin,
-    WhisperProcessor,
 )
 
 import modelopt.torch.opt as mto
@@ -80,41 +73,82 @@ from modelopt.torch.export import (
     save_expert_token_count_table,
 )
 from modelopt.torch.export.layerwise_export import LayerwiseExporter
-from modelopt.torch.export.model_utils import get_language_model_from_vl, is_multimodal_model
+from modelopt.torch.export.model_utils import (
+    extract_and_prepare_language_model_from_vl,
+    get_language_model_from_vl,
+    is_multimodal_model,
+)
 from modelopt.torch.export.trtllm import export_tensorrt_llm_checkpoint
-from modelopt.torch.models import hf_model_type
-from modelopt.torch.models.hf import prepare_model_for_calibration
+from modelopt.torch.models import get_ptq_spec, hf_model_type
+from modelopt.torch.models.hf import (
+    calibration_sample_input,
+    load_calibration_processor,
+    make_calibration_dataloader,
+    prepare_model_for_calibration,
+)
 from modelopt.torch.quantization.config import need_calibration
 from modelopt.torch.quantization.plugins.accelerate import init_quantized_weights
 from modelopt.torch.quantization.utils import is_quantized
-from modelopt.torch.quantization.utils.layerwise_calib import get_max_layerwise_batch_size
+from modelopt.torch.quantization.utils.cast_mxfp4_to_nvfp4 import (
+    apply_to_model as apply_cast_mxfp4_to_nvfp4,
+)
+from modelopt.torch.quantization.utils.core_utils import has_accelerate_offload
+from modelopt.torch.quantization.utils.layerwise_calib import (
+    get_max_layerwise_batch_size,
+    layerwise_blocks,
+    layerwise_export_requested,
+    recipe_layerwise_blocks,
+)
 from modelopt.torch.speculative.eagle.utils import (
     EagleOfflineDataCollator,
     OfflineSupervisedDataset,
 )
-from modelopt.torch.utils import print_rank_0
+from modelopt.torch.utils import clear_cuda_cache, print_rank_0
 from modelopt.torch.utils.dataset_utils import (
+    DeviceDataLoader,
     create_forward_loop,
     get_dataset_dataloader,
     get_max_batch_size,
     get_supported_datasets,
+    shard_calib_dataloader,
 )
+from modelopt.torch.utils.distributed import (
+    distributed_forward_loop,
+    distributed_run,
+    distribution_plan,
+    local_rank,
+    reinstall_a2a_forwards,
+)
+from modelopt.torch.utils.fsdp2_utils import fsdp2_call_context
 from modelopt.torch.utils.memory_monitor import launch_memory_monitor
 from modelopt.torch.utils.mlflow import add_mlflow_args, resolve_mlflow_args
+from modelopt.torch.utils.moe import expert_parallel_mesh
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
     copy_non_model_files,
     ensure_local_checkpoint,
 )
-from modelopt.torch.utils.plugins.model_load_utils import (
-    load_pretrained,
-    parallel_load_and_prepare_fsdp2,
+from modelopt.torch.utils.plugins.hf_generate import (
+    generate_excludes_prompt,
+    keep_the_experts_implementation,
+    preview_generate_kwargs,
+    run_vlm_preview,
 )
-from modelopt.torch.utils.speech_dataset_utils import get_speech_dataset_dataloader
-from modelopt.torch.utils.vlm_dataset_utils import get_vlm_dataset_dataloader
+from modelopt.torch.utils.plugins.model_load_utils import get_model, get_tokenizer, load_pretrained
+from modelopt.torch.utils.vlm_dataset_utils import (
+    create_vlm_calibration_forward,
+    create_vlm_calibration_loop,
+    get_vlm_dataset_dataloader,
+)
 
 RAND_SEED = 1234
+# Sample images for the VL previews: the example ships none, a checkout may add them here.
+_VL_PREVIEW_IMAGES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "images")
 # Most tokens per calibration batch when layerwise calibration picks the batch size (64 x 512).
 LAYERWISE_CALIB_TOKENS = 32768
+_PREVIEW_STOPS_THE_RUN = (
+    "The preview after quantization failed, which stops the run before the export, so no "
+    "checkpoint is written; --skip_generate exports without the preview."
+)
 
 
 def _layerwise_calib_batch_size(calib_seq: int, num_samples: int) -> int:
@@ -125,68 +159,6 @@ def _layerwise_calib_batch_size(calib_seq: int, num_samples: int) -> int:
 mto.enable_huggingface_checkpointing()
 
 
-def extract_and_prepare_language_model_from_vl(
-    full_model: torch.nn.Module,
-) -> torch.nn.Module | None:
-    """Extract language model from VL model and disable quantization for non-language components.
-
-    Args:
-        full_model: The full VLM model
-
-    Returns:
-        The language model, or None if not a VLM
-    """
-    language_model_lineage = get_language_model_from_vl(full_model, strict=True)
-    if language_model_lineage is not None:
-        language_model = language_model_lineage.pop(-1)
-        ancestors = language_model_lineage
-        # Apply disabled quant to all modules that are not part of language_model
-        # This excludes them during HF export
-        disabled_quant_cfg = {
-            "quant_cfg": [{"quantizer_name": "*", "enable": False}],
-            "algorithm": "max",
-        }
-
-        memo = set(ancestors) | {language_model}
-        for ancestor in ancestors:
-            for _, module in ancestor.named_children():
-                if module not in memo:
-                    mtq.quantize(module, disabled_quant_cfg, forward_loop=None)
-                    memo.add(module)
-
-        return language_model
-
-    return None
-
-
-class _DeviceDataLoader:
-    """Wrapper around a DataLoader that moves each batch to a target device."""
-
-    def __init__(self, dataloader: DataLoader, device: torch.device):
-        self.dataloader = dataloader
-        self.device = device
-
-    def __iter__(self):
-        for batch in self.dataloader:
-            yield _move_batch_to_device(batch, self.device)
-
-    def __len__(self):
-        return len(self.dataloader)
-
-
-def _move_batch_to_device(batch: dict, device: torch.device) -> dict:
-    """Recursively move all tensors in a batch dict to the given device."""
-
-    def _to_device(value):
-        if isinstance(value, torch.Tensor):
-            return value.to(device)
-        if isinstance(value, dict):
-            return {k: _to_device(v) for k, v in value.items()}
-        return value
-
-    return {k: _to_device(v) for k, v in batch.items()}
-
-
 def make_calib_dataloader(
     args: argparse.Namespace,
     language_model: torch.nn.Module,
@@ -195,9 +167,12 @@ def make_calib_dataloader(
     device: torch.device,
     model_type: str | None,
     autoquant_gradient_recipe: bool = False,
-) -> tuple[DataLoader | _DeviceDataLoader, str | None]:
+) -> tuple[DataLoader | DeviceDataLoader, str | None]:
+    # Every distributed plan is data-parallel over the world: each rank calibrates on its own shard,
+    # and the quantizers' amax is synced across the ranks.
+    world_size = distribution_plan(language_model).world_size
     calib_dataloader = None
-    first_text_speech_dataset = None
+    preview_input_text = None
     if args.specdec_offline_dataset is not None:
         offline_data_path = Path(args.specdec_offline_dataset)
         dumped_files = sorted(str(p) for p in offline_data_path.glob("*.pt"))
@@ -215,7 +190,7 @@ def make_calib_dataloader(
         )
         # Wrap to move batches to the target device; device-transfer logic is kept
         # out of the data collator to avoid interference with dataloader prefetching.
-        calib_dataloader = _DeviceDataLoader(raw_loader, device)
+        calib_dataloader = DeviceDataLoader(raw_loader, device)
     elif args.calib_with_images:
         # VLM image-text calibration path: assume Nemotron VLM dataset by default.
         assert processor is not None, (
@@ -237,22 +212,24 @@ def make_calib_dataloader(
             seed=42,
             use_media_shards=True,
             max_shards=1,
+            # Sharded here, so each rank drops its own undecodable images and pads to the others'
+            # batch count: an empty batch on one rank would leave the others in a collective.
+            dp_size=world_size,
+            dp_rank=args.dist_state.rank,
         )
-    elif model_type == "whisper":
-        assert processor is not None and isinstance(processor, WhisperProcessor), (
-            "The AutoProcessor must be set."
+    elif (
+        provided := make_calibration_dataloader(
+            model_type,
+            language_model,
+            processor,
+            args.dataset,
+            args.calib_size,
+            args.batch_size,
+            device,
         )
-        assert len(args.calib_size) == 1, (
-            "whisper only supports one dataset for calibration, can extend this in the future"
-        )
-        calib_dataloader, first_text_speech_dataset = get_speech_dataset_dataloader(
-            dataset_name=args.dataset[0] if args.dataset else "peoples_speech",
-            processor=processor,
-            batch_size=args.batch_size,
-            num_samples=args.calib_size[0],
-            device=device,
-            dtype=language_model.dtype,
-        )
+    ) is not None:
+        # The model type brings its own calibration data (speech features, not token ids).
+        calib_dataloader, preview_input_text = provided
     else:
         assert tokenizer is not None and isinstance(
             tokenizer, PreTrainedTokenizer | PreTrainedTokenizerFast
@@ -268,14 +245,12 @@ def make_calib_dataloader(
             max_sample_length=args.calib_seq,
             device=device,
             include_labels=include_labels,
-            distributed=args.use_fsdp2,
-            sampler_kwargs=(
-                {"num_replicas": args.dist_state.world_size, "rank": args.dist_state.rank}
-                if args.use_fsdp2
-                else None
-            ),
         )
-    return calib_dataloader, first_text_speech_dataset
+    if world_size > 1 and calib_dataloader is not None and not args.calib_with_images:
+        calib_dataloader = shard_calib_dataloader(
+            calib_dataloader, args.dist_state.rank, world_size
+        )
+    return calib_dataloader, preview_input_text
 
 
 def _resolve_kv_auto_quantize_checkpoint(args: argparse.Namespace) -> str | None:
@@ -319,30 +294,34 @@ def _validate_recipe_calibration(args: argparse.Namespace, recipe) -> None:
 def load_model(args: argparse.Namespace):
     # If low memory mode is enabled, we compress the model while loading the HF checkpoint.
     calibration_only = False
-    if args.use_fsdp2:
-        hf_config = AutoConfig.from_pretrained(
-            args.local_checkpoint_path, trust_remote_code=args.trust_remote_code
+    plan, hf_config = resolve_distribution(args)
+    if plan.is_expert_parallel:
+        full_model = load_pretrained(
+            args.local_checkpoint_path,
+            distribution=plan,
+            hf_config=hf_config,
+            trust_remote_code=args.trust_remote_code,
+            attn_implementation=args.attn_implementation,
         )
+    elif plan.is_fsdp_dense:
         if args.experts_implementation is not None:
             # Set on the config, as build_meta_causal_lm sets a pre-fetched config's
             # attn_implementation: the meta model is built from it, with no kwarg of its own. The
             # setter carries it to the sub-configs, such as the text config a VLM's experts read.
             hf_config._experts_implementation = args.experts_implementation
-        validate_fsdp2_supported(args, hf_config)
-        full_model = parallel_load_and_prepare_fsdp2(
+        full_model = load_pretrained(
             args.local_checkpoint_path,
-            args.dist_state.device,
-            args.dist_state.rank,
-            args.dist_state.world_size,
+            distribution=plan,
+            hf_config=hf_config,
             trust_remote_code=args.trust_remote_code,
             cpu_offload=args.cpu_offload,
             attn_implementation=args.attn_implementation,
-            hf_config=hf_config,
         )
     elif args.specdec_offline_dataset is not None or not args.low_memory_mode:
         full_model = get_model(
             args.local_checkpoint_path,
             args.dist_state.device,
+            distribution=plan,
             gpu_mem_percentage=args.gpu_max_mem_percentage,
             trust_remote_code=args.trust_remote_code,
             use_seq_device_map=args.use_seq_device_map,
@@ -367,9 +346,6 @@ def load_model(args: argparse.Namespace):
         with init_quantized_weights(
             quant_cfg, gpu_mem_percentage=args.gpu_max_mem_percentage, quant_gemm=False
         ):
-            hf_config = AutoConfig.from_pretrained(
-                args.local_checkpoint_path, trust_remote_code=args.trust_remote_code
-            )
             model_kwargs = {"trust_remote_code": args.trust_remote_code}
             if args.attn_implementation is not None:
                 model_kwargs["attn_implementation"] = args.attn_implementation
@@ -379,6 +355,7 @@ def load_model(args: argparse.Namespace):
                 args.local_checkpoint_path,
                 AutoModelForCausalLM,
                 model_type=hf_config.model_type,
+                distribution=plan,
                 **model_kwargs,
             )
         calibration_only = True
@@ -390,7 +367,7 @@ def load_model(args: argparse.Namespace):
     # model reports its own sub-config's type, which varies across transformers versions.
     model_type = hf_model_type(full_model)
 
-    if args.use_fsdp2:
+    if plan.is_fsdp_dense:
         device = args.dist_state.device
     else:
         device = full_model.device
@@ -400,26 +377,26 @@ def load_model(args: argparse.Namespace):
     tokenizer = None
     language_model = full_model
 
-    is_nemotron_vl_model = is_nemotron_vl(full_model)
+    vlm_wrapper = get_ptq_spec(model_type).vlm_wrapper
 
-    # Default to image-text calibration for VLM models. Skip for the AutoQuantize recipe path, whose
+    # Default to image-text calibration for VLM wrappers. Skip for the AutoQuantize recipe path, whose
     # text-only path does not support image-text calibration yet (auto_quantize() would raise);
-    # auto-enabling it here would make Nemotron-VL AutoQuantize fail unconditionally.
+    # auto-enabling it here would make a VLM wrapper's AutoQuantize fail unconditionally. Nor for
+    # FSDP2, where image-text calibration is opt-in via --calib_with_images.
     if (
-        is_nemotron_vl_model
+        vlm_wrapper
         and not args.calib_with_images
+        and not args.use_fsdp2
         and not _recipe_is_auto_quantize(args.recipe)
     ):
-        print("Nemotron VL model detected. Enabling image-text calibration by default.")
+        print("VLM wrapper detected. Enabling image-text calibration by default.")
         args.calib_with_images = True
 
-    if model_type == "whisper":
-        processor = get_processor(
-            args.local_checkpoint_path,
-            model_type,
-            trust_remote_code=args.trust_remote_code,
-        )
-    elif args.calib_with_images:
+    # A model type that brings its own calibration data needs only its processor.
+    processor = load_calibration_processor(
+        model_type, args.local_checkpoint_path, args.trust_remote_code
+    )
+    if processor is None and args.calib_with_images:
         # For VLM image calibration, we need an AutoProcessor to build multimodal inputs.
         processor = AutoProcessor.from_pretrained(
             args.local_checkpoint_path,
@@ -434,7 +411,7 @@ def load_model(args: argparse.Namespace):
                 args.local_checkpoint_path, trust_remote_code=args.trust_remote_code
             )
 
-        # Some Nemotron tokenizers may not define pad_token by default; but we use padding=True during calibration.
+        # Some tokenizers may not define pad_token by default; but we use padding=True during calibration.
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
         assert tokenizer.pad_token is not None, (
@@ -449,7 +426,7 @@ def load_model(args: argparse.Namespace):
             extracted_lm = extract_and_prepare_language_model_from_vl(full_model)
             if extracted_lm is not None:
                 language_model = extracted_lm
-    else:
+    elif processor is None:
         if args.specdec_offline_dataset is not None:
             language_model = full_model
         else:
@@ -533,7 +510,7 @@ def mono_quantize(
     model_type: str | None,
     calibration_only: bool,
     calib_dataloader: DataLoader,
-    is_nemotron_vl_model: bool,
+    vlm_wrapper: bool,
 ):
     """Plain quantization of the selected model target to one quantization configuration."""
 
@@ -557,7 +534,21 @@ def mono_quantize(
             # Image calibration batches contain multimodal kwargs (for example pixel_values).
             # They must be consumed by the complete VLM even when only a nested component is the
             # quantization target; the full forward still exercises that component's quantizers.
-            if args.calib_with_images:
+            if distribution_plan(full_model).is_expert_parallel:
+                # The distributed loop first re-plants the torch_a2a forwards that quantizer
+                # insertion clobbers on transformers >= 5.16. It is handed the full model, whose
+                # expert-parallel plan names the experts; text batches still run through the
+                # language model.
+                calibrate_loop = distributed_forward_loop(
+                    full_model,
+                    calib_dataloader,
+                    device=args.dist_state.device,
+                    ep_mesh=expert_parallel_mesh(full_model),
+                    forward=create_vlm_calibration_forward(full_model)
+                    if args.calib_with_images
+                    else lambda batch: language_model(**batch),
+                )
+            elif args.calib_with_images:
                 calibrate_loop = create_vlm_calibration_loop(full_model, calib_dataloader)
             else:
                 calibrate_loop = create_forward_loop(
@@ -566,19 +557,38 @@ def mono_quantize(
                     if args.specdec_offline_dataset is not None
                     else None,
                 )
+                if args.use_fsdp2:
+                    text_loop = calibrate_loop
+
+                    def calibrate_loop(model):
+                        with fsdp2_call_context(full_model, model):
+                            text_loop(model)
 
         if args.layerwise_export:
             LayerwiseExporter(full_model, args.export_path)
 
         if calibration_only:
+            refuse_offloaded_export_converters(args, model_type, full_model, language_model)
             language_model = mtq.calibrate(
                 language_model, quant_cfg["algorithm"], forward_loop=calibrate_loop
             )
+        elif has_accelerate_offload(full_model):
+            # Configure the quantizers first, so that a backend the export would refuse after the
+            # calibration is refused before it.
+            language_model = mtq.quantize(language_model, {**quant_cfg, "algorithm": None})
+            refuse_offloaded_export_converters(args, model_type, full_model, language_model)
+            language_model = mtq.calibrate(
+                language_model, quant_cfg.get("algorithm"), forward_loop=calibrate_loop
+            )
         else:
             language_model = mtq.quantize(language_model, quant_cfg, forward_loop=calibrate_loop)
+        if distribution_plan(full_model).is_expert_parallel:
+            # A config that runs no calibration loop never re-planted the a2a forwards, which the
+            # preview and the export need.
+            reinstall_a2a_forwards(full_model, expert_parallel_mesh(full_model))
 
         # For VL models, update full_model to use the quantized language model
-        if is_nemotron_vl_model and language_model is not full_model:
+        if vlm_wrapper and language_model is not full_model:
             language_model_lineage = get_language_model_from_vl(full_model)
             if language_model_lineage is not None:
                 print("Updating full_model with quantized language_model...")
@@ -596,13 +606,33 @@ def _run_auto_quantize_recipe(
     model_type: str | None,
     calibration_only: bool,
     calib_dataloader: DataLoader,
-    is_nemotron_vl_model: bool,
-) -> None:
-    """Run the recipe's fixed PTQ, weight search, and KV search in order."""
+    vlm_wrapper: bool,
+) -> bool:
+    """Run the recipe's fixed PTQ, weight search, and KV search in order.
+
+    Returns whether the model is quantized and ready to export: a format shard, and a search
+    whose recipe defers calibration to ``finalize_algorithm``, only save their checkpoint.
+    """
     primary = recipe.auto_quantize
     followup_kv = recipe.kv_auto_quantize
     primary_is_kv = primary.constraints.cost_model == "kv_cache"
     fixed_quantize_config = recipe.quantize
+    # Off unless given, like the shard flags autoquant_utils reads, for args built without them.
+    format_shard = getattr(args, "auto_quantize_format_shard", None)
+    finalized_quant_cfg = _auto_quantize_finalize_config(recipe, args)
+    if finalized_quant_cfg is not None:
+        # The search's scores are saved: calibrate the source weights with the frozen formats.
+        mono_quantize(
+            args,
+            _prepare_quant_cfg(args, finalized_quant_cfg, full_model),
+            full_model,
+            language_model,
+            model_type,
+            calibration_only,
+            calib_dataloader,
+            vlm_wrapper,
+        )
+        return True
 
     if fixed_quantize_config is not None and (primary_is_kv or followup_kv is not None):
         if _quantize_config_explicitly_enables_kv(fixed_quantize_config.model_dump()):
@@ -621,7 +651,7 @@ def _run_auto_quantize_recipe(
             model_type,
             calibration_only,
             calib_dataloader,
-            is_nemotron_vl_model,
+            vlm_wrapper,
         )
         fixed_quantize_config = None
 
@@ -652,6 +682,13 @@ def _run_auto_quantize_recipe(
             # never use the KV-primary legacy fallback and collide with the weight state.
             checkpoint=args.kv_auto_quantize_checkpoint,
         )
+    if format_shard is not None:
+        print(f"Saved format shard {format_shard}; merge every shard to solve.")
+        return False
+    if primary.finalize_algorithm is not None:
+        print("Saved the AutoQuantize scores; rerun the same command to finalize and export.")
+        return False
+    return True
 
 
 def export_quantized(
@@ -660,6 +697,11 @@ def export_quantized(
     language_model: torch.nn.Module,
     model_type: str | None,
 ):
+    plan = distribution_plan(full_model)
+    if not (args.dist_state.is_main or plan.is_fsdp_dense or plan.is_expert_parallel):
+        # Replicated over the ranks, the model is whole on each: rank 0 writes it, and the rest
+        # would race it into the same directory. A sharded model needs every rank for its part.
+        return
     # Not inference_mode: the FSDP2 path gathers full params in this context and
     # inference tensors break the subsequent state_dict() -> param.detach().
     with torch.no_grad():
@@ -668,6 +710,13 @@ def export_quantized(
         # Early exit for speculative decoding checkpoints
         # No tokenizer saving needed for spec ckpts
         if has_spec_opt(full_model):
+            if plan.is_fsdp_dense or plan.is_expert_parallel:
+                # export_speculative_decoding writes the whole checkpoint from one process and
+                # knows no plan: each rank of a sharded model would write it over the others.
+                raise NotImplementedError(
+                    f"Exporting a speculative-decoding model sharded as {plan!r} is not "
+                    "supported; quantize it in a single process."
+                )
             export_speculative_decoding(full_model, export_dir=export_path)
             args.checkpoint_exported = True
             print(f"Quantized speculative decoding checkpoint exported to: {export_path}")
@@ -675,17 +724,13 @@ def export_quantized(
 
         if is_multimodal_model(full_model):
             # Per-layer export writes its own config.json with quantization_config, which
-            # the source config would replace; it never writes a processor config.
-            if not args.layerwise_export:
+            # the source config would replace; it never writes a processor config. Rank 0's
+            # export writes config.json, so no other rank may write the source config after it.
+            if not args.layerwise_export and args.dist_state.is_main:
                 save_source_config(args, export_path)
 
         start_time = time.time()
-        is_tensorrt_llm_export = (
-            is_trtllm_enc_dec_export(model_type)
-            or args.sparsity_fmt != "dense"
-            or "int8_smoothquant" in args.qformat
-        )
-        if is_tensorrt_llm_export:
+        if exports_tensorrt_llm_checkpoint(args, model_type):
             if (
                 args.inference_tensor_parallel != 1 or args.inference_pipeline_parallel != 1
             ) and args.qformat == "nvfp4_svdquant":
@@ -757,7 +802,7 @@ def pre_quantize(
     model_type: str | None,
     tokenizer: PreTrainedTokenizerBase | None,
     calib_dataloader: DataLoader | None,
-    is_nemotron_vl_model: bool,
+    vlm_wrapper: bool,
 ):
     """
     Processing before the quantization.
@@ -773,7 +818,8 @@ def pre_quantize(
     # Only run single sample for preview
     assert calib_dataloader is not None, "calib_dataloader is required for pre-quantize preview"
     batch = next(iter(calib_dataloader))
-    input_key = "input_features" if model_type == "whisper" else "input_ids"
+    # A speech batch carries ``input_features`` and no ``input_ids``.
+    input_key = "input_ids" if "input_ids" in batch else "input_features"
     preview_input_ids = batch[input_key][0:1]
     # Pass attention_mask to generate(): HF cannot infer it when pad_token == eos_token.
     preview_attention_mask = batch["attention_mask"][0:1] if "attention_mask" in batch else None
@@ -784,17 +830,11 @@ def pre_quantize(
     # Generate preview before quantization
     if args.skip_generate:
         generated_ids_before_ptq = None
-    elif model_type is not None and model_type.startswith(("deepseek", "kimi_k2")):
-        # DeepSeek generation may go OOM, so we skip it. Kimi-K2 (kimi_k2) and Kimi-K2.5
-        # (kimi_k25) are DeepSeek-V3 architectures under their own model_type.
+    elif (reason := get_ptq_spec(model_type).generation_unsupported) is not None:
+        print(f"Skipping the generation preview: {reason}")
         generated_ids_before_ptq = None
-    elif model_type == "nemotron_h":
-        # NemotronH (SSM/Mamba hybrid) modeling code does not work with accelerate's big model inference
-        # when multiple GPUs are used. So we skip generation for NemotronH models. The issue presents in
-        # the remote code and also in transformers library integration code from v5.3
-        generated_ids_before_ptq = None
-    elif is_nemotron_vl_model and tokenizer is not None:
-        generated_ids_before_ptq = run_nemotron_vl_preview(
+    elif vlm_wrapper and tokenizer is not None:
+        generated_ids_before_ptq = run_vlm_preview(
             full_model,
             tokenizer,
             preview_input_ids,
@@ -802,13 +842,16 @@ def pre_quantize(
             "before quantization",
             allow_fallback=False,
             trust_remote_code=args.trust_remote_code,
+            images_dir=_VL_PREVIEW_IMAGES_DIR,
         )
     else:
-        generated_ids_before_ptq = full_model.generate(
-            preview_input_ids,
-            attention_mask=preview_attention_mask,
-            max_new_tokens=100,
-        )
+        with keep_the_experts_implementation(full_model):
+            generated_ids_before_ptq = full_model.generate(
+                preview_input_ids,
+                attention_mask=preview_attention_mask,
+                max_new_tokens=100,
+                **preview_generate_kwargs(full_model),
+            )
 
     return preview_input_ids, preview_attention_mask, generated_ids_before_ptq
 
@@ -823,8 +866,8 @@ def post_quantize(
     preview_input_ids: torch.Tensor | None,
     preview_attention_mask: torch.Tensor | None,
     generated_ids_before_ptq: Any,
-    is_nemotron_vl_model: bool,
-    first_text_speech_dataset: str | None,
+    vlm_wrapper: bool,
+    preview_input_text: str | None,
     calib_dataloader: DataLoader,
 ):
     """
@@ -851,42 +894,54 @@ def post_quantize(
             print("Continuing with generation...")
 
     # Run some samples
-    torch.cuda.empty_cache()
+    clear_cuda_cache()
     generated_ids_after_ptq = None
+    post_ptq_unsupported = get_ptq_spec(model_type).post_ptq_generation_unsupported
     if generated_ids_before_ptq is None:
         pass
-    elif model_type not in ("llama4", "llama4_text") and not is_nemotron_vl_model:
+    elif post_ptq_unsupported is None and not vlm_wrapper:
         # Our fake quantizer may not be fully compatible with torch.compile.
         # This is a best-effort sanity check: e.g. a `device_map="auto"` load that offloads
         # part of the model to CPU (seen on unified-memory single-GPU hosts) can make a
         # quantized layer run on CPU, which some kernels (e.g. NVFP4 dynamic block
         # quantization) don't support. Don't let that discard the completed calibration.
+        lockstep = preview_generate_kwargs(full_model)
         try:
-            generated_ids_after_ptq = full_model.generate(
+            with keep_the_experts_implementation(full_model):
+                generated_ids_after_ptq = full_model.generate(
+                    preview_input_ids,
+                    attention_mask=preview_attention_mask,
+                    max_new_tokens=100,
+                    **lockstep,
+                )
+        except Exception as e:
+            if lockstep:
+                # The ranks decode in lockstep: a rank that skipped the preview would go on to the
+                # export's collectives while the others still wait in generate's, so the run stops.
+                raise RuntimeError(_PREVIEW_STOPS_THE_RUN) from e
+            warnings.warn(f"Post-quantization generation sanity check failed, skipping it: {e}")
+    elif vlm_wrapper and tokenizer is not None:
+        try:
+            generated_ids_after_ptq = run_vlm_preview(
+                full_model,
+                tokenizer,
                 preview_input_ids,
-                attention_mask=preview_attention_mask,
-                max_new_tokens=100,
+                args.local_checkpoint_path,
+                "after quantization",
+                allow_fallback=False,
+                trust_remote_code=args.trust_remote_code,
+                images_dir=_VL_PREVIEW_IMAGES_DIR,
             )
         except Exception as e:
-            warnings.warn(f"Post-quantization generation sanity check failed, skipping it: {e}")
-    elif is_nemotron_vl_model and tokenizer is not None:
-        generated_ids_after_ptq = run_nemotron_vl_preview(
-            full_model,
-            tokenizer,
-            preview_input_ids,
-            args.local_checkpoint_path,
-            "after quantization",
-            allow_fallback=False,
-            trust_remote_code=args.trust_remote_code,
-        )
+            raise RuntimeError(_PREVIEW_STOPS_THE_RUN) from e
     else:
         warnings.warn(
-            "Llama4 Maverick generation after quantization has a bug. Skipping generation sample."
+            f"{post_ptq_unsupported or 'The preview needs a tokenizer'}. Skipping generation sample."
         )
 
     def input_decode(input_ids):
-        if processor is not None and isinstance(processor, WhisperProcessor):
-            return first_text_speech_dataset
+        if preview_input_text is not None:
+            return preview_input_text
         elif tokenizer is not None:
             return tokenizer.batch_decode(input_ids)
         else:
@@ -899,7 +954,7 @@ def post_quantize(
             generated_ids = generated_ids.sequences
 
         if generate_excludes_prompt(full_model):
-            if processor is not None and isinstance(processor, WhisperProcessor):
+            if tokenizer is None and processor is not None:
                 return processor.tokenizer.batch_decode(generated_ids, skip_special_tokens=True)[0]
             elif tokenizer is not None:
                 return tokenizer.batch_decode(generated_ids, skip_special_tokens=True)
@@ -910,9 +965,9 @@ def post_quantize(
 
     if generated_ids_after_ptq is not None:
         print("--------")
-        if is_nemotron_vl_model:
-            # For Nemotron VL models, generated_ids are text strings from model.chat()
-            print("Nemotron VL model text-only generation results:")
+        if vlm_wrapper:
+            # For VLM wrappers, generated_ids are text strings from model.chat()
+            print("VLM wrapper text-only generation results:")
             print(f"Text response before quantization: {generated_ids_before_ptq}")
             print("--------")
             print(f"Text response after quantization: {generated_ids_after_ptq}")
@@ -963,11 +1018,15 @@ def quantize_main(
 
     layerwise_cfgs = recipe_layerwise_blocks(recipe)
     is_layerwise = any(cfg.get("enable", False) for cfg in layerwise_cfgs)
+    if aq_config is not None and _auto_quantize_finalizes(recipe, args):
+        # This run only calibrates the frozen formats with finalize_algorithm, so its batch is
+        # sized for that algorithm (one layer at a time, if layerwise) rather than for the search.
+        is_layerwise = any(
+            block.get("enable", False) for block in layerwise_blocks(aq_config.finalize_algorithm)
+        )
 
     # The value is a placeholder, replaced with --export_path below; presence is the switch.
-    args.layerwise_export = any(
-        cfg.get("export_dir") is not None and cfg.get("enable", False) for cfg in layerwise_cfgs
-    )
+    args.layerwise_export = layerwise_export_requested(layerwise_cfgs)
     if not args.layerwise_export and any(
         cfg.get("export_dir") is not None for cfg in layerwise_cfgs
     ):
@@ -988,12 +1047,42 @@ def quantize_main(
             print("Layerwise export: forcing --skip_generate, the model is left in export form.")
         args.skip_generate = True
 
+    if args.kld_eval:
+        # Refuse before calibrating, so a run that cannot be scored costs nothing.
+        spec = get_ptq_spec(model_type)
+        # is_layerwise reads only --recipe; a --qformat preset can calibrate layerwise too.
+        preset_layerwise = recipe is None and any(
+            block.get("enable", False)
+            for name in args.qformat.split(",")
+            for block in layerwise_blocks(QUANT_CFG_CHOICES.get(name, {}).get("algorithm"))
+        )
+        refusals = {
+            "layerwise calibration": is_layerwise or args.layerwise_export or preset_layerwise,
+            "multimodal models": is_multimodal_model(full_model) or spec.vlm_wrapper,
+            "models that cannot generate": spec.generation_unsupported
+            or not full_model.can_generate(),
+            # Scoring feeds prompt and continuation as one decoder-only sequence.
+            "encoder-decoder models": getattr(full_model.config, "is_encoder_decoder", False),
+            "a tokenizer without a pad or EOS token": tokenizer is None
+            or (tokenizer.pad_token_id is None and tokenizer.eos_token_id is None),
+            # These runs save AutoQuantize scores and leave no quantized model to score.
+            "an AutoQuantize format shard": getattr(args, "auto_quantize_format_shard", None),
+            "an AutoQuantize search that defers calibration": aq_config is not None
+            and aq_config.finalize_algorithm is not None
+            and not _auto_quantize_finalizes(recipe, args),
+        }
+        for what, refused in refusals.items():
+            if refused:
+                raise ValueError(f"--kld_eval does not support {what}.")
+
     if args.batch_size == 0:
         # For VL models with image-text calibration, skip automatic batch size detection
         # since get_max_batch_size can't handle multimodal inputs
-        if args.use_fsdp2 and aq_config is not None:
+        # Under FSDP2 or on several ranks: a rank running out of memory while probing a batch
+        # size would leave the others in the probe's collectives.
+        if aq_config is not None and (args.use_fsdp2 or args.dist_state.world_size > 1):
             print_rank_0(
-                "FSDP2 AutoQuant uses batch_size=1 by default; set --batch_size to override."
+                "Distributed AutoQuant uses batch_size=1 by default; set --batch_size to override."
             )
             args.batch_size = 1
         elif args.calib_with_images:
@@ -1027,40 +1116,31 @@ def quantize_main(
             sample_memory_usage_ratio = (
                 2 if "awq" in args.qformat or "smoothquant" in args.qformat else 1.1
             )
-            # Whisper model expects mel-spectrogram input features of length 3000
-            # Whisper model needs input of shape (batch_size, num_mel_bins, 3000)
-            # As the encoder of Whisper doesn't have embedding layer, input dtype has to be float
-            # For non-Whisper models (language models), sample_input will be set up inside get_max_batch_size()
-            if model_type == "whisper":
-                max_sample_length = 3000
-                num_mel_bins = language_model.config.num_mel_bins
-                sample_input_single_batch = (
-                    torch.ones([1, num_mel_bins, max_sample_length], dtype=language_model.dtype).to(
-                        language_model.device
-                    )
-                    * 100
-                )
-            else:
-                sample_input_single_batch = None
+            # A model type that takes something other than token ids supplies its own sample; for
+            # the rest the sample input is set up inside get_max_batch_size().
+            sample_input_single_batch = calibration_sample_input(model_type, language_model)
 
             run_auto_quant = aq_config is not None
 
-            args.batch_size = get_max_batch_size(
-                language_model,
-                max_sample_length=args.calib_seq,
-                sample_memory_usage_ratio=sample_memory_usage_ratio if not run_auto_quant else 1.0,
-                sample_input_single_batch=sample_input_single_batch,
-                enable_grad=(
-                    aq_config is not None
-                    and aq_config.auto_quantize_method in ("gradient", "aumann_shapley")
-                ),
-                forward_step=(_get_autoquant_memory_probe(recipe) if run_auto_quant else None),
-            )
+            with fsdp2_call_context(full_model, language_model):
+                args.batch_size = get_max_batch_size(
+                    language_model,
+                    max_sample_length=args.calib_seq,
+                    sample_memory_usage_ratio=sample_memory_usage_ratio
+                    if not run_auto_quant
+                    else 1.0,
+                    sample_input_single_batch=sample_input_single_batch,
+                    enable_grad=(
+                        aq_config is not None
+                        and aq_config.auto_quantize_method in ("gradient", "aumann_shapley")
+                    ),
+                    forward_step=(_get_autoquant_memory_probe(recipe) if run_auto_quant else None),
+                )
             args.batch_size = min(args.batch_size, sum(args.calib_size))
 
     print(f"Use calib batch_size {args.batch_size}")
 
-    calib_dataloader, first_text_speech_dataset = make_calib_dataloader(
+    calib_dataloader, preview_input_text = make_calib_dataloader(
         args,
         language_model,
         processor,
@@ -1072,16 +1152,38 @@ def quantize_main(
         ),
     )
 
-    # Detect if this is a Nemotron VL model using architecture-based detection
-    is_nemotron_vl_model = is_nemotron_vl(full_model)
+    vlm_wrapper = get_ptq_spec(model_type).vlm_wrapper
 
     preview_input_ids, preview_attention_mask, generated_ids_before_ptq = pre_quantize(
-        args, full_model, model_type, tokenizer, calib_dataloader, is_nemotron_vl_model
+        args, full_model, model_type, tokenizer, calib_dataloader, vlm_wrapper
     )
+
+    kld_reference = None
+    if args.kld_eval:
+        assert tokenizer is not None  # refused above; narrows the type
+        prompts = kld_eval.load_prompts(
+            tokenizer,
+            args.kld_dataset,
+            args.kld_num_examples,
+            args.kld_max_new_tokens,
+            kld_eval.max_context(full_model.config),
+        )
+        kld_reference = kld_eval.collect_reference(
+            full_model,
+            prompts,
+            pad_token_id=tokenizer.eos_token_id
+            if tokenizer.pad_token_id is None
+            else tokenizer.pad_token_id,
+            max_new_tokens=args.kld_max_new_tokens,
+            generation_batch_size=args.kld_generation_batch_size,
+            top_k=args.kld_top_k,
+            score_tokens=args.kld_score_tokens,
+            seed=args.kld_seed,
+        )
 
     if aq_config is not None:
         assert isinstance(recipe, ModelOptAutoQuantizeRecipe)
-        _run_auto_quantize_recipe(
+        if not _run_auto_quantize_recipe(
             args,
             recipe,
             full_model,
@@ -1089,8 +1191,9 @@ def quantize_main(
             model_type,
             calibration_only,
             calib_dataloader,
-            is_nemotron_vl_model,
-        )
+            vlm_wrapper,
+        ):
+            return
 
     else:
         # mono quantization
@@ -1135,7 +1238,7 @@ def quantize_main(
                 model_type,
                 calibration_only,
                 calib_dataloader,
-                is_nemotron_vl_model,
+                vlm_wrapper,
             )
         else:
             print(f"qformat: {args.qformat}. No quantization applied, export {device} model")
@@ -1150,6 +1253,18 @@ def quantize_main(
         # checkpoint directory main() downloaded.
         apply_cast_mxfp4_to_nvfp4(language_model, args.local_checkpoint_path)
 
+    kld_failure = None
+    if kld_reference is not None:
+        # Like the post-PTQ preview, a failed optional score must not discard the calibration.
+        # --kld_eval runs in one process, so no other rank waits on this one.
+        try:
+            kl = kld_eval.score(full_model, kld_reference)
+            print(f"Conditional top-k KL: {kl:.6f} nats")
+        except Exception as e:
+            # Only the message, so the traceback does not keep the reference alive during export.
+            kld_failure = str(e)
+        del kld_reference
+
     post_quantize(
         args,
         full_model,
@@ -1160,10 +1275,13 @@ def quantize_main(
         preview_input_ids,
         preview_attention_mask,
         generated_ids_before_ptq,
-        is_nemotron_vl_model,
-        first_text_speech_dataset,
+        vlm_wrapper,
+        preview_input_text,
         calib_dataloader,
     )
+    if kld_failure is not None:
+        # Warned after export, so a warnings-as-errors policy cannot cost the checkpoint.
+        warnings.warn(f"--kld_eval scoring failed, exported without a score: {kld_failure}")
 
 
 def parse_args() -> argparse.Namespace:
@@ -1312,7 +1430,9 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Run calibration under PyTorch FSDP2 (requires torchrun); takes precedence over "
             "--use_seq_device_map. Includes experimental weight and KV-cache AutoQuantize. "
-            "v1: standard causal-LM only (no VILA / pack-quantized / speculative / sparsity / VLM / MTP)."
+            "Supports causal LMs and VLMs, calibrated on text or, with --calib_with_images, on "
+            "image-text samples (required for a VLM whose forward needs images). Not supported: "
+            "VILA / encoder-decoder / pack-quantized / speculative / sparsity / MTP."
         ),
     )
     parser.add_argument(
@@ -1371,7 +1491,31 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help=(
             "Path to checkpoint file for saving/restoring weight AutoQuantize search state "
-            "(sensitivity scores, costs, etc.). Used with an AutoQuantize --recipe."
+            "(sensitivity scores, costs, etc.). Used with an AutoQuantize --recipe. A run that "
+            "finalizes saved scores (auto_quantize.finalize_algorithm) refuses scores from "
+            "another method, scoring options or candidate formats, but takes the other search "
+            "settings (disabled layers, cost model) from the checkpoint: change those with a new "
+            "checkpoint."
+        ),
+    )
+    parser.add_argument(
+        "--auto_quantize_format_shard",
+        type=str,
+        default=None,
+        help=(
+            "INDEX/COUNT: calibrate and score only this shard of the searched formats and save "
+            "it to --auto_quantize_checkpoint, without solving or exporting. Run every shard "
+            "0..COUNT-1 (e.g. one per GPU), then merge with --auto_quantize_merge_shards."
+        ),
+    )
+    parser.add_argument(
+        "--auto_quantize_merge_shards",
+        type=str,
+        default=None,
+        help=(
+            "Comma-separated format-shard checkpoints to merge into --auto_quantize_checkpoint "
+            "(if it does not exist yet) before the search, which then restores every format's "
+            "calibration and scores instead of computing them."
         ),
     )
     parser.add_argument(
@@ -1447,6 +1591,17 @@ def parse_args() -> argparse.Namespace:
         ),
     )
 
+    kld = parser.add_argument_group(
+        "KLD evaluation",
+        "Before export, score the quantized model against the original one: conditional top-k "
+        "KL(original || quantized) in nats, with both distributions renormalized over the "
+        "original's top-k tokens, on its greedy continuations of chat prompts. Probability moved "
+        "outside the top-k set does not count. Prints one number and writes no evaluation "
+        "artifact, though Hugging Face may cache the dataset.",
+    )
+    kld.add_argument("--kld_eval", action="store_true", help="Run the KLD evaluation.")
+    kld_eval.add_options(kld)
+
     add_mlflow_args(parser, HF_PTQ)
 
     args = parser.parse_args()
@@ -1455,6 +1610,7 @@ def parse_args() -> argparse.Namespace:
     args.checkpoint_exported = False
     resolve_mlflow_args(args, parser, HF_PTQ)
 
+    _check_auto_quantize_shard_args(args, parser)
     if args.moe_calib_experts_ratio is not None and not (0.0 < args.moe_calib_experts_ratio <= 1.0):
         parser.error("--moe_calib_experts_ratio must be in the range (0.0, 1.0].")
 
@@ -1515,7 +1671,30 @@ def parse_args() -> argparse.Namespace:
             "pass --offload_folder to enable it."
         )
 
+    _check_kld_args(args, parser)
     return args
+
+
+def _check_kld_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    options = [name for name in vars(args) if name.startswith("kld_") and name != "kld_eval"]
+    if not args.kld_eval:
+        changed = [f"--{n}" for n in options if getattr(args, n) != parser.get_default(n)]
+        if changed:
+            parser.error(f"{', '.join(changed)} only apply with --kld_eval.")
+        return
+    kld_eval.check_options(args, parser)
+    # The reference stays in this process's memory and is scored by the same process.
+    refusals = {
+        # As distributed_run decides: Slurm sets RANK=0 and WORLD_SIZE=1 for one process too.
+        "a multi-process launch": int(os.environ.get("WORLD_SIZE", "1")) > 1 or args.use_fsdp2,
+        "--sparsity_fmt": args.sparsity_fmt != "dense",
+        "--specdec_offline_dataset": args.specdec_offline_dataset is not None,
+        "--low_memory_mode": args.low_memory_mode,
+        "--offload_folder": args.offload_folder is not None,
+    }
+    for what, refused in refusals.items():
+        if refused:
+            parser.error(f"--kld_eval does not support {what}.")
 
 
 # Derived state and the tracking settings themselves; everything else argparse parsed is a
@@ -1527,27 +1706,44 @@ def main(args: argparse.Namespace):
     random.seed(RAND_SEED)
     np.random.seed(RAND_SEED)
 
-    setup_distributed_args(args)
+    # The run owns a distributed launch's process group, and ends it even if loading raises.
+    with distributed_run(timeout=timedelta(hours=3), device=args.device) as dist_state:
+        args.dist_state = dist_state
+        _main_inner(args)
 
-    try:
-        # Entered inside the try: opening the run is fatal by design, and skipping
-        # cleanup_distributed would leave the other ranks blocked on the first collective
-        # until the NCCL timeout.
-        with mlflow_run(args):
-            # --pyt_ckpt_path stays as given. Every later step reads the local copy of the whole
-            # checkpoint in local_checkpoint_path; hub_model_id is the Hub ID, or None for a local
-            # path.
-            args.hub_model_id, args.local_checkpoint_path = ensure_local_checkpoint(
-                args.pyt_ckpt_path
-            )
 
-            # launch a memory monitor to read the currently used GPU memory.
+def _main_inner(args: argparse.Namespace):
+    with mlflow_run(args):
+        # --pyt_ckpt_path stays as given. Every later step reads the local copy of the whole
+        # checkpoint in local_checkpoint_path; hub_model_id is the Hub ID, or None for a local
+        # path.
+        args.hub_model_id, args.local_checkpoint_path = ensure_local_checkpoint(args.pyt_ckpt_path)
+
+        # launch a memory monitor to read the currently used GPU memory, one per node: it reads all
+        # of the node's GPUs.
+        if args.dist_state.world_size == 1 or local_rank() == 0:
             launch_memory_monitor()
 
-            # Force eager execution for all model types.
-            torch.compiler.set_stance("force_eager")
+        # Force eager execution for all model types.
+        torch.compiler.set_stance("force_eager")
 
-            (
+        (
+            full_model,
+            language_model,
+            model_type,
+            calibration_only,
+            processor,
+            tokenizer,
+            device,
+        ) = load_model(args)
+
+        if args.sparsity_fmt != "dense":
+            # Sparse
+            sparsity_main(args, full_model, tokenizer, device)
+        else:
+            # Quantize
+            quantize_main(
+                args,
                 full_model,
                 language_model,
                 model_type,
@@ -1555,25 +1751,7 @@ def main(args: argparse.Namespace):
                 processor,
                 tokenizer,
                 device,
-            ) = load_model(args)
-
-            if args.sparsity_fmt != "dense":
-                # Sparse
-                sparsity_main(args, full_model, tokenizer, device)
-            else:
-                # Quantize
-                quantize_main(
-                    args,
-                    full_model,
-                    language_model,
-                    model_type,
-                    calibration_only,
-                    processor,
-                    tokenizer,
-                    device,
-                )
-    finally:
-        cleanup_distributed(args)
+            )
 
 
 if __name__ == "__main__":

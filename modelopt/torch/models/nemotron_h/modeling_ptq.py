@@ -68,13 +68,17 @@ def get_nemotron_h_decoder_layers(model: nn.Module) -> nn.ModuleList | None:
             if layers and hasattr(layers[0], "block_type"):
                 return layers
 
+    # An Omni VLM, which a recipe quantizes whole, holds them in its language model.
+    language_model = getattr(model, "language_model", None)
+    if isinstance(language_model, nn.Module) and language_model is not model:
+        return get_nemotron_h_decoder_layers(language_model)
     return None
 
 
 # Order matters: more specific predicates must be registered first because
 # the first matching entry wins.  Nemotron-H must precede the generic
-# homogeneous HF discoverer (which explicitly rejects Nemotron-H); the HF plugin
-# imports this module before registering that discoverer.
+# homogeneous HF discoverer; the HF plugin imports this module before
+# registering that discoverer.
 LayerActivationCollector.register_decoder_layer_support(
     is_nemotron_h_model, get_nemotron_h_decoder_layers
 )

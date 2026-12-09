@@ -16,9 +16,10 @@
 """Quantization conversion/restore utilities."""
 
 import fnmatch
+import os
 import re
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from typing import Any, cast
 
@@ -45,7 +46,8 @@ from .nn import (
     TensorQuantizer,
 )
 from .utils import is_quantized, is_quantized_linear
-from .utils.shared_input import MLA_DOWN_PROJ_PATTERN, SharedWeightGlobalAmaxState
+from .utils.moe_router import _PostFC2RouterWeightingMixin, _router_weighting, _set_router_weighting
+from .utils.shared_input import DOWN_PROJ_PATTERNS, SharedWeightGlobalAmaxState
 
 __all__ = [
     "preserve_quantizer_attributes_context",
@@ -60,13 +62,31 @@ __all__ = [
 ]
 
 
-def convert_to_quantized_model(model: ModelLikeModule, config: QuantizeConfig) -> ConvertReturnType:
+def convert_to_quantized_model(
+    model: ModelLikeModule, config: QuantizeConfig, *, _post_fc2: bool | None = None
+) -> ConvertReturnType:
     """Convert the model to a quantized one as per `config`."""
     # initialize the true module if necessary
     model = model.init_modellike() if isinstance(model, ModelLikeModule) else model
 
+    experts = []
+    for module in model.modules():
+        quant_cls = QuantModuleRegistry.get(type(module))
+        if quant_cls is not None and issubclass(quant_cls, _PostFC2RouterWeightingMixin):
+            experts.append(module)
+    if _post_fc2 is None:
+        # Keep one placement per checkpoint; incompatible experts retain native execution.
+        _post_fc2 = all(
+            _PostFC2RouterWeightingMixin._supports_post_fc2_router_weighting(m) for m in experts
+        )
+    elif _post_fc2:
+        # A restored checkpoint must keep the placement its scales were calibrated with.
+        for module in experts:
+            _PostFC2RouterWeightingMixin._validate_post_fc2_router_weighting(module)
+
     replace_quant_module(model, version=ModeloptStateManager(model).state_version)
     set_quantizer_by_cfg(model, config.get("quant_cfg", []))
+    _set_router_weighting(model, _post_fc2)
     _validate_linear_attention_quantizers(model)
 
     metadata = {}
@@ -96,7 +116,11 @@ def restore_quantized_model(
 ) -> nn.Module:
     """Insert quantizers to the model and restore the quantizer states from the given state dict."""
     # initialize the true module if necessary
-    convert_to_quantized_model(model, config)
+    convert_to_quantized_model(
+        model, config, _post_fc2=metadata.get("moe_router_weight_after_fc2", False)
+    )
+    if (placement := _router_weighting(model)) is not None:
+        metadata["moe_router_weight_after_fc2"] = placement
 
     return restore_quantizer_state(model, config, metadata)
 
@@ -124,7 +148,7 @@ def _restore_shared_quant_state_aliases(
             for pattern in SharedWeightGlobalAmaxState.resolve_patterns(
                 shared_states=getattr(config, "shared_states", None)
             )
-            if pattern != MLA_DOWN_PROJ_PATTERN
+            if pattern not in DOWN_PROJ_PATTERNS
         ]
     SharedWeightGlobalAmaxState.restore(model, patterns=patterns)
 
@@ -210,6 +234,8 @@ def update_quantize_metadata(
 ) -> None:
     """Update the quantizer state in the metadata dict."""
     metadata["quantizer_state"] = quantizer_state(model)
+    if (placement := _router_weighting(model)) is not None:
+        metadata["moe_router_weight_after_fc2"] = placement
     if shared_state_metadata := SharedWeightGlobalAmaxState.metadata(model):
         metadata["shared_quant_states"] = shared_state_metadata
         # Record the patterns calibration grouped with, so restore ties the same groups; ``config``
@@ -310,6 +336,9 @@ def set_quantizer_by_cfg(quant_model: nn.Module, quant_cfg: RawQuantizeQuantCfgT
     See :ref:`quant-cfg` for the full format reference and common patterns.
     """
     quant_cfg = normalize_quant_cfg_list(quant_cfg)
+    # Configs that name every quantizer exactly (a finalized AutoQuantize config, or the one a
+    # quantized checkpoint restores) would otherwise walk the whole model once per entry.
+    exact_index = None
 
     for entry in quant_cfg:
         quantizer_name: str = entry["quantizer_name"]
@@ -327,10 +356,17 @@ def set_quantizer_by_cfg(quant_model: nn.Module, quant_cfg: RawQuantizeQuantCfgT
         else:
             parent_class = None
 
+        if _WILDCARD_RE.search(quantizer_name):
+            named_modules = quant_model.named_modules()
+        else:
+            if exact_index is None:
+                exact_index = _quantizers_by_exact_name(quant_model)
+            named_modules = exact_index.get(os.path.normcase(quantizer_name), [])
+
         if cfg is None:
             # No cfg: only toggle the enable state, leave all other attributes unchanged.
-            set_quantizer_attributes_partial(
-                quant_model, quantizer_name, {"enable": enable}, parent_class
+            _set_attributes_partial(
+                quant_model, named_modules, quantizer_name, {"enable": enable}, parent_class
             )
         else:
             # Has cfg: apply full replacement with the explicit enable value.
@@ -345,7 +381,28 @@ def set_quantizer_by_cfg(quant_model: nn.Module, quant_cfg: RawQuantizeQuantCfgT
                     else QuantizerAttributeConfig(**c, enable=enable)
                     for c in cfg
                 ]
-            set_quantizer_attributes_full(quant_model, quantizer_name, attributes, parent_class)
+            if _set_attributes_full(
+                quant_model, named_modules, quantizer_name, attributes, parent_class
+            ):
+                exact_index = None  # A quantizer was replaced, so rebuild the index.
+
+
+_WILDCARD_RE = re.compile(r"[*?[]")
+
+
+def _quantizers_by_exact_name(quant_model: nn.Module) -> dict[str, list[tuple[str, nn.Module]]]:
+    """Index the quantizers by each name a wildcard-free ``quantizer_name`` matches them by.
+
+    Without wildcards, ``fnmatch`` matches only an equal name after ``os.path.normcase``: the
+    quantizer's own or its fused-experts normalized one (see :func:`_match_quantizer`). Each list
+    keeps ``named_modules()`` order, so an entry applies to its matches as a walk would.
+    """
+    index: dict[str, list[tuple[str, nn.Module]]] = {}
+    for name, module in quant_model.named_modules():
+        if isinstance(module, (TensorQuantizer, SequentialQuantizer)):
+            for key in {name, _normalize_fused_experts_quantizer_name(name)}:
+                index.setdefault(os.path.normcase(key), []).append((name, module))
+    return index
 
 
 _FUSED_EXPERTS_QUANTIZER_LIST_RE = re.compile(
@@ -449,7 +506,21 @@ def set_quantizer_attributes_full(
         raise ValueError(
             "All elements in attributes list must be of type QuantizerAttributeConfig."
         )
-    for name, module in quant_model.named_modules():
+    _set_attributes_full(
+        quant_model, quant_model.named_modules(), wildcard_or_filter_func, attributes, parent_class
+    )
+
+
+def _set_attributes_full(
+    quant_model: nn.Module,
+    named_modules: Iterable[tuple[str, nn.Module]],
+    wildcard_or_filter_func: str | Callable,
+    attributes: QuantizerAttributeConfig | list[QuantizerAttributeConfig],
+    parent_class: type[nn.Module] | None,
+) -> bool:
+    """Apply ``attributes`` to the matches in ``named_modules``; return whether one was replaced."""
+    replaced = False
+    for name, module in named_modules:
         if _match_quantizer(wildcard_or_filter_func, name, module, parent_class, quant_model):
             if isinstance(attributes, list):
                 if not isinstance(module, SequentialQuantizer):
@@ -458,6 +529,7 @@ def set_quantizer_attributes_full(
                         *(TensorQuantizer() for _ in range(len(attributes)))
                     )
                     setattr(parent_module, name.split(".")[-1], module)
+                    replaced = True
                 elif len(attributes) != len(module):
                     warnings.warn(
                         f"The number of attributes ({len(attributes)}) does not match the number of "
@@ -471,7 +543,9 @@ def set_quantizer_attributes_full(
                     parent_module = quant_model.get_submodule(name.rpartition(".")[0])
                     module = TensorQuantizer()
                     setattr(parent_module, name.split(".")[-1], module)
+                    replaced = True
                 cast("TensorQuantizer", module).set_from_attribute_config(attributes)
+    return replaced
 
 
 def set_quantizer_attributes_partial(
@@ -520,8 +594,23 @@ def set_quantizer_attributes_partial(
         isinstance(attr, dict) for attr in partial_attributes
     ):
         raise ValueError("All elements in attributes list must be of type dict.")
+    _set_attributes_partial(
+        quant_model,
+        quant_model.named_modules(),
+        wildcard_or_filter_func,
+        partial_attributes,
+        parent_class,
+    )
 
-    for name, module in quant_model.named_modules():
+
+def _set_attributes_partial(
+    quant_model: nn.Module,
+    named_modules: Iterable[tuple[str, nn.Module]],
+    wildcard_or_filter_func: str | Callable,
+    partial_attributes: dict[str, Any] | list[dict[str, Any]],
+    parent_class: type[nn.Module] | None,
+):
+    for name, module in named_modules:
         if _match_quantizer(wildcard_or_filter_func, name, module, parent_class, quant_model):
             module = cast("TensorQuantizer | SequentialQuantizer", module)  # for type checker
             if isinstance(partial_attributes, list):

@@ -21,7 +21,7 @@ import os
 import random
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -30,8 +30,9 @@ from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 from tqdm import tqdm
 
-from .distributed import all_reduce, recorded_distribution_plan
+from .distributed import all_reduce, recorded_distribution_plan, shard_dataloader
 from .logging import print_rank_0, warn_rank_0
+from .perf import clear_cuda_cache
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
@@ -338,6 +339,7 @@ _validate_dataset_combos()
 
 __all__ = [
     "REASONING_CONTENT_MODES",
+    "DeviceDataLoader",
     "ReasoningContentMode",
     "create_forward_loop",
     "download_hf_dataset_as_jsonl",
@@ -347,6 +349,7 @@ __all__ = [
     "get_max_batch_size",
     "get_supported_datasets",
     "prepare_messages_for_chat_template",
+    "shard_calib_dataloader",
 ]
 
 
@@ -963,36 +966,43 @@ def _iter_use_cache_configs(model: torch.nn.Module) -> Iterator[Any]:
 
 
 @contextmanager
-def _disable_use_cache(model: torch.nn.Module) -> Iterator[None]:
+def _disable_use_cache(
+    model: torch.nn.Module, *, for_layerwise_capture: bool = False
+) -> Iterator[None]:
     """Set model config ``use_cache`` flags to ``False`` for the duration of the block.
 
     KV caching is unwanted during calibration / memory-probe forward passes:
     it wastes memory, and for hybrid Mamba/attention models (e.g., NemotronH)
-    the cache state is mutated in-place and breaks correctness. Setting
-    ``use_cache`` unconditionally (rather than only when it was already
-    present) also sidesteps configs that never assign the attribute at all
-    — e.g., ``Step3p5Config`` from stepfun-ai/Step-3.5-Flash — where forward
-    code that reads ``self.config.use_cache`` would otherwise raise
-    ``AttributeError``. Step3.7 keeps the relevant language config nested
-    under ``text_config``; that config object is handled the same way. The
-    prior value is restored on exit if one existed.
+    the cache state is mutated in-place and breaks correctness. Step-3.5-Flash
+    and Step3.7 read ``use_cache`` directly even when their configs omit it.
+    Dataset loops and batch-size probes provide this temporary flag on custom
+    configs too. Layerwise capture may see unrelated decoder metadata, so it
+    creates a missing flag only on those Step configs.
     """
-    states = []
-    for config in _iter_use_cache_configs(model):
-        had_attr = hasattr(config, "use_cache")
-        prev = config.use_cache if had_attr else None
-        config.use_cache = False
-        states.append((config, had_attr, prev))
+    missing = object()
 
-    try:
+    def restore(config, prev):
+        if getattr(config, "use_cache", missing) is prev:
+            return
+        if prev is missing:
+            delattr(config, "use_cache")
+        else:
+            config.use_cache = prev
+
+    with ExitStack() as stack:
+        for config in _iter_use_cache_configs(model):
+            prev = getattr(config, "use_cache", missing)
+            if (
+                for_layerwise_capture
+                and prev is missing
+                and getattr(config, "model_type", None) not in ("step3p5", "step3p7")
+            ):
+                continue
+            # An assignment validator may store the new value before raising.
+            stack.callback(restore, config, prev)
+            if prev is not False:
+                config.use_cache = False
         yield
-    finally:
-        for config, had_attr, prev in reversed(states):
-            if had_attr:
-                config.use_cache = prev
-            else:
-                with suppress(AttributeError):
-                    delattr(config, "use_cache")
 
 
 def get_max_batch_size(
@@ -1059,7 +1069,7 @@ def _max_batch_size(
                 max_allocated_mem = torch.cuda.max_memory_allocated(gpu)
         return min_gpu_free_mem, max_allocated_mem
 
-    torch.cuda.empty_cache()
+    clear_cuda_cache()
 
     free_mem_before, max_allocated_before = _get_free_gpu_mem()
     is_enc_dec = model_type_is_enc_dec(model)
@@ -1119,7 +1129,7 @@ def _max_batch_size(
                         break
                     except torch.cuda.OutOfMemoryError:  # pragma: no cover - GPU OOM retry path
                         target_data_batch = target_data_batch // 2  # pragma: no cover
-                        torch.cuda.empty_cache()  # pragma: no cover
+                        clear_cuda_cache()  # pragma: no cover
 
     # Regulate the data batch target to be 1, 2, 4, 8, 12, ..., capped at 64
     if target_data_batch < 2:
@@ -1159,7 +1169,11 @@ def _slice_batch(batch_data, start, end):
 
 
 def _process_batch(
-    batch_data, infer_method, max_working_batch_size=None, allowed_non_tensor_keys=None
+    batch_data,
+    infer_method,
+    max_working_batch_size=None,
+    allowed_non_tensor_keys=None,
+    split_on_oom=True,
 ):
     """Process a batch of data through the model's inference method.
 
@@ -1168,6 +1182,8 @@ def _process_batch(
         infer_method: Model's inference method (either forward or generate)
         max_working_batch_size: Maximum batch size known to work without OOM
         allowed_non_tensor_keys: Set of key names whose values may be non-tensor types
+        split_on_oom: Whether a batch that runs out of GPU memory is retried as two halves;
+            otherwise the error is raised
 
     Returns:
         The maximum batch size that worked successfully
@@ -1190,7 +1206,11 @@ def _process_batch(
             width = min(max_working_batch_size, batch_size - offset)
             split_data = _slice_batch(batch_data, offset, offset + width)
             max_working_batch_size = _process_batch(
-                split_data, infer_method, max_working_batch_size, allowed_non_tensor_keys
+                split_data,
+                infer_method,
+                max_working_batch_size,
+                allowed_non_tensor_keys,
+                split_on_oom,
             )
             offset += width
 
@@ -1205,6 +1225,8 @@ def _process_batch(
             else max(batch_size, max_working_batch_size)
         )  # This batch size worked successfully
     except torch.cuda.OutOfMemoryError:
+        if not split_on_oom:
+            raise
         assert batch_size > 1, (
             "CUDA out of memory error occurred while processing a single sample. "
             "This indicates the model is too large for the available GPU memory. "
@@ -1242,6 +1264,11 @@ def _forward_loop(
         dataloader: DataLoader containing the batched input data
         allowed_non_tensor_keys: Set of key names whose values may be non-tensor types
     """
+    # A batch that runs out of GPU memory is retried in halves, except for a model whose recorded plan
+    # spans several ranks: its forward can hold collectives, and a rank that retried would run more
+    # forwards than its peers, which would wait in them.
+    plan = recorded_distribution_plan(model)
+    split_on_oom = plan is None or plan.world_size == 1
     with _disable_use_cache(model), torch.no_grad():
         is_enc_dec = model_type_is_enc_dec(model)
         # Call the module (not .forward) so nn.Module.__call__ runs pre/post-forward hooks — this is
@@ -1252,7 +1279,7 @@ def _forward_loop(
         for _, data in enumerate(tqdm(dataloader)):
             # Process batch and update max working batch size
             max_working_batch_size = _process_batch(
-                data, infer_method, max_working_batch_size, allowed_non_tensor_keys
+                data, infer_method, max_working_batch_size, allowed_non_tensor_keys, split_on_oom
             )
 
 
@@ -1335,8 +1362,8 @@ def model_type_is_enc_dec(model):
     # the lowercased class-name form (no underscores). Calibration then uses
     # `model.generate` to run the full denoising loop.
     #
-    # Note: this list intentionally diverges from ``is_enc_dec`` in
-    # ``examples/hf_ptq/example_utils.py`` (which keys by ``model_type``
+    # Note: this list intentionally diverges from ``generate_excludes_prompt`` in
+    # ``modelopt.torch.utils.plugins.hf_generate`` (which keys by ``model_type``
     # string and is used for preview-decode slicing). DiffusionGemma is
     # included here so calibration uses ``.generate()`` end-to-end, but
     # deliberately excluded there so the preview decode treats its
@@ -1443,3 +1470,46 @@ def download_hf_dataset_as_jsonl(
         jsonl_paths.append(jsonl_file_path)
 
     return jsonl_paths
+
+
+class DeviceDataLoader:
+    """Wrapper around a DataLoader that moves each batch to a target device."""
+
+    def __init__(self, dataloader: DataLoader, device: torch.device):
+        """Wrap ``dataloader``, moving each batch it yields to ``device``."""
+        self.dataloader = dataloader
+        self.device = device
+
+    def __iter__(self):
+        for batch in self.dataloader:
+            yield _move_batch_to_device(batch, self.device)
+
+    def __len__(self):
+        return len(self.dataloader)
+
+
+def _move_batch_to_device(batch: dict, device: torch.device) -> dict:
+    """Recursively move all tensors in a batch dict to the given device."""
+
+    def _to_device(value):
+        if isinstance(value, torch.Tensor):
+            return value.to(device)
+        if isinstance(value, dict):
+            return {k: _to_device(v) for k, v in value.items()}
+        return value
+
+    return {k: _to_device(v) for k, v in batch.items()}
+
+
+def shard_calib_dataloader(calib_dataloader, rank: int, world_size: int):
+    """This rank's share of the calibration data, in the loader type it came in."""
+    if isinstance(calib_dataloader, DeviceDataLoader):
+        return DeviceDataLoader(
+            shard_dataloader(calib_dataloader.dataloader, rank, world_size), calib_dataloader.device
+        )
+    if isinstance(calib_dataloader, DataLoader):
+        return shard_dataloader(calib_dataloader, rank, world_size)
+    raise NotImplementedError(
+        f"A {type(calib_dataloader).__name__} calibration loader cannot be split across this "
+        f"run's {world_size} ranks."
+    )

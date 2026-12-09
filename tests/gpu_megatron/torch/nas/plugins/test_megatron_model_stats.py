@@ -124,7 +124,7 @@ _MAMBA = (
 #   in_proj:  H * (2*key_dim + 2*val_dim + 2*LNV)  +  input_layernorm: H
 #   conv1d (depthwise, no bias):  (2*key_dim + val_dim) * conv_kernel
 #   scalars:  A_log + dt_bias  -> 2 * LNV
-#   gated RMSNorm over value head dim: LVD  +  out_proj: val_dim * H
+#   gated out_norm (RMSNorm here) over value head dim: LVD  +  out_proj: val_dim * H
 _LNK, _LKD = 2, 2  # linear_num_key_heads, linear_key_head_dim
 _LNV, _LVD = 2, 2  # linear_num_value_heads, linear_value_head_dim
 _LCK = 4  # linear_conv_kernel_dim
@@ -135,7 +135,7 @@ _GDN = (
     + _LN  # input_layernorm
     + (2 * _KEY_DIM + _VAL_DIM) * _LCK  # conv1d: 12 * 4 = 48
     + 2 * _LNV  # A_log + dt_bias
-    + _LVD  # gated RMSNorm (value head dim)
+    + _LVD  # gated out_norm (value head dim)
     + _VAL_DIM * _H  # out_proj: 4 * 4 = 16
 )  # 80 + 4 + 48 + 4 + 2 + 16 = 154
 
@@ -223,6 +223,15 @@ class TestMcoreParamCountFormulas:
         total, active = mcore_param_count(_BASE_CFG, _V, hybrid_layer_pattern=pattern, num_layers=5)
         assert total == _BASE_UNTIED + 2 * _MAMBA + 2 * _MOE_TOTAL + _ATTN
         assert active == _BASE_UNTIED + 2 * _MAMBA + 2 * _MOE_ACTIVE + _ATTN
+
+    def test_gated_delta_net_hybrid_pattern(self):
+        # Qwen3.5 hybrid (Megatron-Bridge): G = GatedDeltaNet-only layer, independent of the
+        # per-layer ``linear_attention_freq`` (which counts pattern positions there).
+        total, active = mcore_param_count(
+            _BASE_CFG, _V, hybrid_layer_pattern="GE*E", num_layers=4, **_GDN_OVERRIDES
+        )
+        assert total == _BASE_UNTIED + _GDN + _ATTN + 2 * _MOE_TOTAL
+        assert active == _BASE_UNTIED + _GDN + _ATTN + 2 * _MOE_ACTIVE
 
     def test_pipe_char_ignored(self):
         base = mcore_param_count(_BASE_CFG, _V, hybrid_layer_pattern="ME", num_layers=2)
@@ -412,6 +421,13 @@ class TestMcoreMemoryFootprint:
         _, _, mamba_state_mb, _ = self._mem("M")
         assert mamba_state_mb == pytest.approx(_MAMBA_STATE_BYTES / _MB)
 
+    def test_gated_delta_net_state_mb_exact(self):
+        # conv window over q/k/v (2*key_dim + val_dim) x kernel + delta-rule state LNV x LKD x LVD
+        expected_bytes = ((2 * _KEY_DIM + _VAL_DIM) * _LCK + _LNV * _LKD * _LVD) * 2
+        _, kv_cache_mb, state_mb, _ = self._mem("G", **_GDN_OVERRIDES)
+        assert kv_cache_mb == 0.0
+        assert state_mb == pytest.approx(expected_bytes / _MB)
+
     def test_mamba_state_scales_with_num_mamba_layers(self):
         _, _, mamba_state1, _ = self._mem("M")
         _, _, mamba_state2, _ = self._mem("MM", num_layers=2)
@@ -506,24 +522,30 @@ def _test_formula_matches_hybrid_model(rank, size, parallelism):
     hidden_size = 64
     mamba_head_dim = 16
     mamba_num_heads = hidden_size // mamba_head_dim  # 4
-    pattern = "ME*-"  # 4-layer hybrid
+    pattern = "ME*-GE"  # 6-layer hybrid
 
     model = get_mcore_hybrid_model(
         tensor_model_parallel_size=1 if parallelism != "tp" else size,
         pipeline_model_parallel_size=1 if parallelism != "pp" else size,
         expert_model_parallel_size=1 if parallelism != "ep" else size,
         initialize_megatron=True,
-        num_layers=4,
+        num_layers=len(pattern),
         hidden_size=hidden_size,
         num_attention_heads=8,
         mamba_head_dim=mamba_head_dim,
         mamba_num_heads=mamba_num_heads,
+        mamba_num_groups=max(size, 2) if parallelism == "tp" else 2,  # divisible by tp_size
         vocab_size=128,
         hybrid_layer_pattern=pattern,
         moe_grouped_gemm=False,
         num_moe_experts=4,
         moe_ffn_hidden_size=64,
         moe_shared_expert_intermediate_size=None,
+        linear_num_key_heads=4,
+        linear_key_head_dim=16,
+        linear_num_value_heads=8,
+        linear_value_head_dim=16,
+        linear_conv_kernel_dim=4,
         bf16=True,
     ).cuda()
 
@@ -543,7 +565,7 @@ def _test_formula_matches_hybrid_model(rank, size, parallelism):
 
 @pytest.mark.parametrize("parallelism", ["tp", "pp", "ep"])
 def test_formula_matches_hybrid_model(dist_workers, parallelism, num_gpus):
-    """Builds a Mamba/MoE/attention/MLP HybridModel; formula must match the live param count."""
+    """Builds a Mamba/MoE/attention/MLP/GDN HybridModel; formula must match the live param count."""
     if num_gpus == 1 and parallelism != "tp":
         pytest.skip("Skipping as redundant test on 1 GPU")
     if not HAS_MAMBA:

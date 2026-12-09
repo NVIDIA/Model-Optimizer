@@ -20,7 +20,7 @@ import torch
 from conftest import make_varlen_meta
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-import modelopt.torch.sparsity.attention_sparsity as mtsa
+import modelopt.torch.sparsity as mts
 from modelopt.torch.kernels.common.attention import IS_AVAILABLE as TRITON_KERNEL_AVAILABLE
 from modelopt.torch.sparsity.attention_sparsity.methods.flash_skip_softmax import FlashSkipSoftmax
 
@@ -161,6 +161,42 @@ class TestSkipSoftmax:
         )
         torch.testing.assert_close(out_skip, out_dense, rtol=5e-2, atol=5e-2)
 
+    def test_new_threshold_reuses_compiled_kernels(self):
+        """Calibrated thresholds (scale_factor / seq_k) change every call; none may recompile."""
+        import modelopt.torch.kernels.common.attention.triton_fa as tfa
+
+        jit_fns = (tfa._attn_fwd.fn, tfa._attn_bwd_dq, tfa._attn_bwd_dkdv)
+
+        def num_binaries():
+            return sum(len(c[0]) for fn in jit_fns for c in fn.device_caches.values())
+
+        q, k, v, locs, lens = self._make_inputs(batch=1)
+        q.requires_grad_(True)
+        one = torch.ones(1, device="cuda", dtype=torch.int32)
+
+        def run(threshold):
+            for measure in (False, True):  # serving and calibration-counter launches
+                attention(
+                    q[:1].detach(),
+                    k,
+                    v,
+                    locs,
+                    one,
+                    1,
+                    b_start_loc_k=locs,
+                    b_seq_len_k=lens,
+                    max_input_len_k=256,
+                    skip_softmax_threshold=threshold,
+                    measure_sparsity=measure,
+                )
+            attention(q, k, v, locs, lens, 256, skip_softmax_threshold=threshold).sum().backward()
+
+        run(0.1 / 256)
+        compiled = num_binaries()
+        for threshold in (0.1 / 257, 0.2 / 300):
+            run(threshold)
+        assert num_binaries() == compiled
+
 
 @pytest.mark.skipif(not TRITON_KERNEL_AVAILABLE, reason="Need CUDA + triton")
 class TestSkipSoftmaxVsPytorchRef:
@@ -246,10 +282,10 @@ class TestSkipSoftmaxVsPytorchRef:
 
 @pytest.mark.skipif(not TRITON_KERNEL_AVAILABLE, reason="Need CUDA + triton")
 class TestSkipSoftmaxHFIntegration:
-    """HF integration for skip-softmax via mtsa.sparsify()."""
+    """HF integration for skip-softmax via mts.sparsify()."""
 
     def test_skip_softmax_via_sparsify(self, tiny_llama_dir):
-        """mtsa.sparsify() with triton_skip_softmax produces finite logits."""
+        """mts.sparsify() with triton_skip_softmax produces finite logits."""
         tok = AutoTokenizer.from_pretrained(tiny_llama_dir)
         if tok.pad_token_id is None:
             tok.pad_token_id = tok.eos_token_id
@@ -267,13 +303,13 @@ class TestSkipSoftmaxHFIntegration:
             logits_dense = model_dense(input_ids=ids).logits
         del model_dense
 
-        # Skip-softmax via mtsa.sparsify()
+        # Skip-softmax via mts.sparsify()
         model_skip = AutoModelForCausalLM.from_pretrained(
             tiny_llama_dir,
             torch_dtype=torch.bfloat16,
             device_map="cuda",
         )
-        mtsa.sparsify(model_skip, mtsa.SKIP_SOFTMAX_TRITON_DEFAULT)
+        mts.sparsify(model_skip, mts.SKIP_SOFTMAX_TRITON_DEFAULT)
         model_skip.eval()
         with torch.no_grad():
             logits_skip = model_skip(input_ids=ids).logits

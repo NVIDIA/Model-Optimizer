@@ -23,13 +23,86 @@ Note: Full integration tests with TensorRT benchmarking should be in separate in
 import os
 import tempfile
 
+import numpy as np
 import onnx
 import onnx_graphsurgeon as gs
 import pytest
+import yaml
 from _test_utils.onnx.quantization.autotune.models import _create_simple_conv_onnx_model
+from google.protobuf.message import EncodeError
+from onnx import numpy_helper
 
 from modelopt.onnx.quantization.autotune import Config, QDQAutotuner, RegionPattern
+from modelopt.onnx.quantization.autotune.autotuner_base import QDQAutotunerBase
 from modelopt.onnx.quantization.autotune.common import PatternCache, RegionType
+
+
+@pytest.mark.parametrize(
+    "mode", ["file", "relative_file", "cwd_file", "small_bytes", "large_bytes"]
+)
+def test_export_external_data_without_serializing_weights(monkeypatch, tmp_path, mode):
+    weight = np.arange(16 if mode == "small_bytes" else 2048, dtype=np.float16)
+    model = onnx.helper.make_model(
+        onnx.helper.make_graph(
+            [onnx.helper.make_node("Identity", ["weight"], ["output"])],
+            "external_export",
+            [],
+            [
+                onnx.helper.make_tensor_value_info(
+                    "output", onnx.TensorProto.FLOAT16, list(weight.shape)
+                )
+            ],
+            [onnx.numpy_helper.from_array(weight, "weight")],
+        ),
+        opset_imports=[onnx.helper.make_opsetid("", 21)],
+    )
+    model.ir_version = 10
+    serialize = onnx.ModelProto.SerializeToString
+
+    def bounded_serialize(model, *args, **kwargs):
+        # Exercise the real file path with a small stand-in for protobuf's 2 GiB limit.
+        if model.ByteSize() > 1024:
+            raise EncodeError("model exceeds test serialization limit")
+        return serialize(model, *args, **kwargs)
+
+    monkeypatch.setattr(onnx.ModelProto, "SerializeToString", bounded_serialize)
+    monkeypatch.setattr(onnx.checker, "MAXIMUM_PROTOBUF", 1024)
+    autotuner = QDQAutotunerBase(model)
+    autotuner.initialize()
+    if mode == "large_bytes":
+        with pytest.raises(EncodeError):
+            autotuner.export_onnx(insert_qdq=False)
+        return
+    if mode in ("file", "relative_file", "cwd_file"):
+        working = tmp_path / "working"
+        working.mkdir()
+        output_dir = working if mode == "cwd_file" else tmp_path / "exports"
+        output_dir.mkdir(exist_ok=True)
+        monkeypatch.chdir(working)
+        unrelated = working / ("other.onnx_data" if mode == "cwd_file" else "model.onnx_data")
+        unrelated.write_bytes(b"unrelated model weights")
+        sidecar = output_dir / "model.onnx_data"
+        sidecar.write_bytes(b"stale output weights")
+        path = str(output_dir / "model.onnx")
+        if mode == "relative_file":
+            path = os.path.relpath(path, working)
+        assert autotuner.export_onnx(path, insert_qdq=False) is None
+        assert unrelated.read_bytes() == b"unrelated model weights"
+        assert sidecar.stat().st_size == weight.nbytes
+        external = onnx.load(path, load_external_data=False)
+        assert external.graph.initializer[0].data_location == onnx.TensorProto.EXTERNAL
+        onnx.checker.check_model(path)
+        model = onnx.load(path)
+        np.testing.assert_array_equal(
+            onnx.numpy_helper.to_array(model.graph.initializer[0]), weight
+        )
+    else:
+        result = autotuner.export_onnx(insert_qdq=False)
+        assert isinstance(result, bytes)
+        np.testing.assert_array_equal(
+            onnx.numpy_helper.to_array(onnx.load_model_from_string(result).graph.initializer[0]),
+            weight,
+        )
 
 
 @pytest.fixture
@@ -273,6 +346,48 @@ class TestQDQAutotuner:
         finally:
             if os.path.exists(state_path):
                 os.unlink(state_path)
+
+    @pytest.mark.parametrize("legacy", [True, False])
+    def test_resume_keeps_the_activation_scales_the_state_was_measured_with(
+        self, simple_conv_model, tmp_path, legacy
+    ):
+        """A state written before varied activation scales resumes with the uniform scale."""
+        autotuner = QDQAutotuner(simple_conv_model)
+        autotuner.initialize(_create_test_config())
+        autotuner.submit(10.0)
+        state_path = tmp_path / "autotuner_state.yaml"
+        autotuner.save_state(str(state_path))
+        if legacy:  # What a release without varied activation scales wrote
+            state = yaml.safe_load(state_path.read_text())
+            for key in ("use_varied_activation_scales", "concat_elimination"):
+                del state["config"][key]
+            state_path.write_text(yaml.safe_dump(state))
+
+        resumed = QDQAutotuner(simple_conv_model)
+        resumed.initialize(_create_test_config())
+        resumed.load_state(str(state_path))
+        assert resumed.config.use_varied_activation_scales is not legacy
+
+        if not resumed.regions:
+            pytest.skip("No regions discovered")
+        resumed.set_profile_region(resumed.regions[0])
+        scales = []
+        for _ in range(10):
+            resumed.generate()
+            exported = onnx.load_from_string(resumed.export_onnx(None, insert_qdq=True))
+            weights = {init.name: init for init in exported.graph.initializer}
+            scales = [
+                float(numpy_helper.to_array(weights[node.input[1]]).flatten()[0])
+                for node in exported.graph.node
+                if node.op_type == "QuantizeLinear" and node.input[0] not in weights
+            ]
+            if scales:
+                break
+            resumed.submit(10.0)
+        assert scales, "no candidate quantized an activation"
+        uniform = np.float32(resumed.config.default_q_scale)
+        assert all(scale == uniform for scale in scales) is legacy
+        assert any(scale == uniform for scale in scales) is legacy
 
     def test_regions_prioritization(self, simple_conv_model):
         """Test that LEAF regions are prioritized."""

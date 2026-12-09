@@ -25,6 +25,7 @@ import torch
 from onnx_graphsurgeon.ir.tensor import LazyValues
 
 from modelopt.onnx.logging_config import logger
+from modelopt.onnx.utils import export_onnx
 
 from .base_exporter import ONNXQuantExporter
 
@@ -77,6 +78,7 @@ class FP8QuantExporter(ONNXQuantExporter):
         graph.cleanup().toposort().fold_constants().cleanup()
 
         n_t_folded = 0
+        taken_names = set(graph.tensors())
 
         for node in graph.nodes:
             if node.op == "TRT_FP8QuantizeLinear":
@@ -103,6 +105,9 @@ class FP8QuantExporter(ONNXQuantExporter):
                 cast_to_remove = None
                 for candidate in list(dq_op.outputs[0].outputs):
                     if candidate.op == "Cast":
+                        # Removing a dtype-changing Cast would retype the weight its consumer sees.
+                        if candidate.outputs[0].dtype != dq_op.outputs[0].dtype:
+                            continue
                         cast_to_remove = candidate
                         candidate = next(
                             (c for c in candidate.outputs[0].outputs if c.op == "Transpose"),
@@ -131,14 +136,27 @@ class FP8QuantExporter(ONNXQuantExporter):
 
                 # Replace it with Dequantize with FP8 weights. This is a WAR because numpy does not support fp8.
                 numpy_weights = (
-                    (torch_weights / torch_scale).to(torch.float8_e4m3fn).view(torch.uint8).numpy()
+                    (torch_weights / torch_scale)
+                    .clamp_(-_FP8_E4M3_MAX, _FP8_E4M3_MAX)
+                    .to(torch.float8_e4m3fn)
+                    .view(torch.uint8)
+                    .numpy()
                 )
                 tensor = onnx.TensorProto()
                 tensor.data_type = onnx.TensorProto.FLOAT8E4M3FN
                 tensor.dims.extend(numpy_weights.shape)
                 tensor.raw_data = numpy_weights.tobytes()
                 values = LazyValues(tensor)
-                onnx_weights_fp8 = gs.Constant(quantizer_name + "/fp8_weights", values)
+                # Distinct weights can share one deduplicated scale, and a weight's own name can
+                # match another scale's prefix, so check every name the graph already uses.
+                packed_name = quantizer_name + "/fp8_weights"
+                if packed_name in taken_names:
+                    packed_name = weights.name + "/fp8_weights"
+                base_name, suffix = packed_name, 1
+                while packed_name in taken_names:
+                    packed_name, suffix = f"{base_name}_{suffix}", suffix + 1
+                taken_names.add(packed_name)
+                onnx_weights_fp8 = gs.Constant(packed_name, values)
 
                 node.outputs.clear()
                 # Convert TRT DQ to native ONNX DequantizeLinear with FP8 weights
@@ -164,7 +182,7 @@ class FP8QuantExporter(ONNXQuantExporter):
             logger.info(f"Folded {n_t_folded} weight Transpose nodes during weight compression")
         print(f"fp8 qdq replaced with only dq completed in {end_time - start_time}s.")
 
-        return gs.export_onnx(graph)
+        return export_onnx(graph)
 
     @staticmethod
     def _quantize_conv_weights_to_fp8(graph: gs.Graph) -> int:
@@ -209,7 +227,7 @@ class FP8QuantExporter(ONNXQuantExporter):
             scale_val = (amax / _FP8_E4M3_MAX).item()
             scale_data = np.array(scale_val, dtype=weight_input.values.dtype)
             # Round up so normalizing by the serialized scale stays within the FP8 range.
-            if scale_data < scale_val:
+            if float(scale_data) < scale_val:
                 np.nextafter(
                     scale_data,
                     np.array(np.inf, dtype=scale_data.dtype),
@@ -458,23 +476,8 @@ class FP8QuantExporter(ONNXQuantExporter):
         return count
 
     @staticmethod
-    def post_process(onnx_model: onnx.ModelProto) -> onnx.ModelProto:
-        """Post-processes the ONNX model for FP8 quantization.
-
-        Converts TRT_FP8 QDQ ops to native ONNX QuantizeLinear/DequantizeLinear,
-        adds FP8 weight DQ for Conv layers whose weight quantizers were disabled during
-        TorchScript export, and rewrites attention scaling / K-transpose / softmax-output
-        patterns so TRT can fuse DQ into the attention MatMul kernels.
-
-        Args:
-            onnx_model: The ONNX model containing TRT_FP8 quantization nodes.
-
-        Returns:
-            The post-processed ONNX model with native ONNX quantization ops.
-        """
-        logger.info("Post-processing FP8 quantized model")
-        graph = gs.import_onnx(onnx_model)
-
+    def _convert_trt_qdq_ops(graph: gs.Graph) -> None:
+        """Convert TRT_FP8 Q/DQ ops to native ONNX QuantizeLinear/DequantizeLinear."""
         # Convert TRT_FP8QuantizeLinear to native QuantizeLinear
         for node in graph.nodes:
             if node.op == "TRT_FP8QuantizeLinear":
@@ -501,6 +504,25 @@ class FP8QuantExporter(ONNXQuantExporter):
                     f"Converted {node.name} from TRT_FP8DequantizeLinear to DequantizeLinear"
                 )
 
+    @staticmethod
+    def post_process(onnx_model: onnx.ModelProto) -> onnx.ModelProto:
+        """Post-processes the ONNX model for FP8 quantization.
+
+        Converts TRT_FP8 QDQ ops to native ONNX QuantizeLinear/DequantizeLinear,
+        adds FP8 weight DQ for Conv layers whose weight quantizers were disabled during
+        TorchScript export, and rewrites attention scaling / K-transpose / softmax-output
+        patterns so TRT can fuse DQ into the attention MatMul kernels.
+
+        Args:
+            onnx_model: The ONNX model containing TRT_FP8 quantization nodes.
+
+        Returns:
+            The post-processed ONNX model with native ONNX quantization ops.
+        """
+        logger.info("Post-processing FP8 quantized model")
+        graph = gs.import_onnx(onnx_model)
+        FP8QuantExporter._convert_trt_qdq_ops(graph)
+
         # Add FP8 weight DQ for Conv layers that had weight quantizers disabled during export
         count = FP8QuantExporter._quantize_conv_weights_to_fp8(graph)
         if count > 0:
@@ -517,4 +539,17 @@ class FP8QuantExporter(ONNXQuantExporter):
             )
 
         graph.cleanup().toposort()
-        return gs.export_onnx(graph)
+        return export_onnx(graph)
+
+
+class _DynamoFP8QuantExporter(FP8QuantExporter):
+    """Pack captured FP8 weights and keep every other Q/DQ where Dynamo captured it."""
+
+    @staticmethod
+    def post_process(onnx_model: onnx.ModelProto) -> onnx.ModelProto:
+        # Dynamo captures Conv weight and attention quantizers as eager runs them, so the legacy
+        # Conv reconstruction and attention fusion rewrites would only add or move quantization.
+        graph = gs.import_onnx(onnx_model)
+        FP8QuantExporter._convert_trt_qdq_ops(graph)
+        graph.cleanup().toposort()
+        return export_onnx(graph)

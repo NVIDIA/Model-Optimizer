@@ -195,7 +195,7 @@ def test_autotune_rejects_prequantized_source(monkeypatch, tmp_path):
     onnx_path = tmp_path / "model.onnx"
     onnx_path.write_bytes(b"")
     _, qdq_model = _make_guard_models()
-    preprocessed = (str(onnx_path), qdq_model, [], False, False, False, {}, {})
+    preprocessed = (str(onnx_path), qdq_model, [], False, False, False, {}, {}, False)
     monkeypatch.setattr(quantize_module, "_preprocess_onnx", lambda *args, **kwargs: preprocessed)
 
     with pytest.raises(ValueError, match="unquantized source model"):
@@ -276,6 +276,82 @@ def test_fp8_autotune_subthreshold_result_uses_precision_matched_fallback(monkey
     assert selected.graph.output[0].type.tensor_type.elem_type == TensorProto.FLOAT
 
 
+@pytest.mark.parametrize(
+    ("passes", "calibrate_per_node", "concat_elimination"),
+    [
+        (["concat_elimination"], False, True),
+        ([], False, False),
+        (["concat_elimination"], True, False),  # per-node calibration ignores the pass
+    ],
+)
+def test_autotune_follows_concat_elimination_pass(
+    monkeypatch, tmp_path, passes, calibrate_per_node, concat_elimination
+):
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    quantize_module = importlib.import_module("modelopt.onnx.quantization.quantize")
+    onnx_path = tmp_path / "model.onnx"
+    export_as_onnx(SimpleMLP(), torch.randn(2, 16, 16), onnx_filename=str(onnx_path), opset=19)
+    captured = {}
+
+    class _StopAfterAutotuneError(Exception):
+        pass
+
+    def fake_find_nodes(*args, **kwargs):
+        captured.update(kwargs)
+        raise _StopAfterAutotuneError
+
+    monkeypatch.setattr(quantize_module, "_find_nodes_to_quantize_autotune", fake_find_nodes)
+
+    with pytest.raises(_StopAfterAutotuneError):
+        moq.quantize(
+            str(onnx_path),
+            output_path=str(tmp_path / "out.onnx"),
+            quantize_mode="int8",
+            calibration_eps=["cpu"],
+            autotune=True,
+            passes=passes,
+            calibrate_per_node=calibrate_per_node,
+        )
+    assert captured["concat_elimination"] is concat_elimination
+
+
+def test_autotune_gets_the_final_node_selection(monkeypatch, tmp_path):
+    """Autotune gets the nodes the quantizer is given, with exclusion patterns expanded."""
+    monkeypatch.setattr(trt_utils, "TRT_PYTHON_AVAILABLE", False)
+    workflows = importlib.import_module("modelopt.onnx.quantization.autotune.workflows")
+    onnx_path = tmp_path / "model.onnx"
+    export_as_onnx(SimpleMLP(), torch.randn(2, 16, 16), onnx_filename=str(onnx_path), opset=19)
+    captured = {}
+
+    class _StopAfterAutotuneError(Exception):
+        pass
+
+    def fake_workflow(*args, **kwargs):
+        captured.update(kwargs)
+        raise _StopAfterAutotuneError
+
+    monkeypatch.setattr(workflows, "init_benchmark_instance", lambda **kwargs: object())
+    monkeypatch.setattr(workflows, "region_pattern_autotuning_workflow", fake_workflow)
+
+    with pytest.raises(_StopAfterAutotuneError):
+        moq.quantize(
+            str(onnx_path),
+            output_path=str(tmp_path / "out.onnx"),
+            quantize_mode="int8",
+            calibration_eps=["cpu"],
+            autotune=True,
+            nodes_to_quantize=["/net.0/MatMul"],
+            nodes_to_exclude=["/net.2/.*"],
+            op_types_to_exclude=["Relu"],
+        )
+    assert captured["final_nodes_to_quantize"] == ["/net.0/MatMul"]
+    assert sorted(captured["final_nodes_to_exclude"]) == [
+        "/net.1/Relu",
+        "/net.2/MatMul",
+        "/net.3/Relu",
+    ]
+
+
 def test_quantize_infers_input_profiles_after_ep_support_update(monkeypatch, tmp_path):
     quantize_module = importlib.import_module("modelopt.onnx.quantization.quantize")
     onnx_path = tmp_path / "model.onnx"
@@ -293,8 +369,9 @@ def test_quantize_infers_input_profiles_after_ep_support_update(monkeypatch, tmp
         simplify,
         quantize_mode,
         opset,
+        allow_cpu_fallback=False,
     ):
-        return onnx_path, object(), [], True, False, False, {}, {}
+        return onnx_path, object(), [], True, False, False, {}, {}, False
 
     def fake_update_trt_ep_support(calibration_eps, has_dds_op, has_custom_op, trt_plugins):
         assert has_custom_op is True
@@ -398,6 +475,54 @@ def test_quantize_opset_handling(
     assert output_opset == expected_opset, (
         f"[{scenario_name}] Expected opset {expected_opset} for {quant_mode}, got {output_opset}"
     )
+
+
+@pytest.mark.parametrize(
+    ("autotune_verbose", "log_level", "expected_log_level"),
+    [(False, "WARNING", "WARNING"), (True, "ERROR", "DEBUG")],
+)
+def test_autotune_verbose_sets_quantizer_log_level(
+    monkeypatch, tmp_path, autotune_verbose, log_level, expected_log_level
+):
+    quantize_module = importlib.import_module("modelopt.onnx.quantization.quantize")
+    onnx_path = tmp_path / "model.onnx"
+    onnx_path.write_bytes(b"")
+    captured = {}
+
+    monkeypatch.setattr(
+        quantize_module,
+        "_preprocess_onnx",
+        lambda *args, **kwargs: (str(onnx_path), object(), [], False, False, False, {}, {}, False),
+    )
+    monkeypatch.setattr(quantize_module, "_has_qdq_site", lambda *args: False)
+    monkeypatch.setattr(quantize_module, "validate_op_types_spelling", lambda *args: None)
+    monkeypatch.setattr(quantize_module, "find_nodes_from_mha_to_exclude", lambda *args: [])
+    monkeypatch.setattr(
+        quantize_module,
+        "_find_nodes_to_quantize_autotune",
+        lambda *args, **kwargs: quantize_module._AutotuneContext(
+            ort_config=([], [], [], []),
+            baseline_model=object(),
+            performance_threshold=1.02,
+            output_dir=tmp_path,
+        ),
+    )
+    monkeypatch.setattr(
+        quantize_module,
+        "quantize_int8",
+        lambda **kwargs: captured.update(log_level=kwargs["log_level"]),
+    )
+    monkeypatch.setattr(quantize_module.onnx.checker, "check_model", lambda *args: None)
+
+    moq.quantize(
+        str(onnx_path),
+        calibration_data_reader=object(),
+        autotune=True,
+        autotune_verbose=autotune_verbose,
+        log_level=log_level,
+    )
+
+    assert captured["log_level"] == expected_log_level
 
 
 @pytest.mark.parametrize(

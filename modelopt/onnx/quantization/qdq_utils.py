@@ -16,7 +16,7 @@
 """Various utils to support inserting Q/DQ nodes."""
 
 import warnings
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import Any
 
 import numpy as np
@@ -41,7 +41,7 @@ from modelopt.onnx.quantization.quant_utils import (
     pack_weights_to_int4,
     quantize,
 )
-from modelopt.onnx.utils import get_attribute, has_attribute, read_f16_tensor_as_fp32
+from modelopt.onnx.utils import export_onnx, get_attribute, has_attribute, read_f16_tensor_as_fp32
 
 QUANTIZE_NODE_NAME = "QuantizeLinear"
 DEQUANTIZE_NODE_NAME = "DequantizeLinear"
@@ -59,6 +59,13 @@ onnx_dtype_map = {
 }
 onnx_bit_dtype_signed_map = {4: "INT4", 8: "INT8"}
 onnx_bit_dtype_unsigned_map = {4: "UINT4", 8: "UINT8"}
+
+# Integer weight types qdq_to_dq can emit, keyed by the zero point's ONNX type. The
+# DequantizeLinear left in the graph keeps its zero point, so the weight must match it.
+qdq_weight_np_dtype_map = {
+    onnx.TensorProto.INT8: np.int8,
+    onnx.TensorProto.UINT8: np.uint8,
+}
 
 np_dtype_map = {
     "Float": np.float32,
@@ -164,7 +171,10 @@ def make_gs_quantize_output(
 
 
 def make_gs_quantize_node(
-    name: str, inputs: Sequence[gs.Tensor], outputs: Sequence[gs.Tensor]
+    name: str,
+    inputs: Sequence[gs.Tensor],
+    outputs: Sequence[gs.Tensor],
+    attributes: dict[str, Any] | None = None,
 ) -> gs.Node:
     """Create a GraphSurgeon Quantize node.
 
@@ -175,6 +185,7 @@ def make_gs_quantize_node(
         name=_q_name(name),
         inputs=inputs,
         outputs=outputs,
+        attrs=attributes,
     )
 
 
@@ -352,6 +363,8 @@ def insert_dq_nodes(
     attributes: dict[str, Any] | None = None,
     zero_points: dict[str, np.ndarray] | None = None,
     layer_info: dict[str, dict] | None = None,
+    transposed_weights: set[str] | None = None,
+    column_major: bool = False,
 ):
     """Insert new initializers and DQ nodes into graph.
 
@@ -362,6 +375,10 @@ def insert_dq_nodes(
         dq_only: Whether to only insert dq nodes.
         layer_info: Optional dictionary mapping tensor names to precision (old format) or
             to layer configuration dict (new format with precision, block_size, axis).
+        transposed_weights: Weights of a ``Gemm`` with ``transB=1``, stored as ``[N, K]`` (or as
+            ``[K, N]`` after the column-major transpose). Other weights are stored as ``[K, N]``
+            (or ``[N, K]``). The per-channel DQ axis follows the stored layout.
+        column_major: Whether ``apply_column_major_transformation`` was applied to the weights.
     """
     logger.debug(f"Inserting DQ nodes for {len(scales)} weights")
 
@@ -400,9 +417,26 @@ def insert_dq_nodes(
 
         num_bits = get_num_bits(layer_info, name)
         # Updating the attributes for per-channel nodes.
-        attrs = attributes.copy() if attributes is not None else None
-        attrs = update_attributes_for_per_channel_nodes(attrs, num_bits)
+        attrs = update_attributes_for_per_channel_nodes(attributes, num_bits)
+        if attrs is not None and attrs.get("block_size", 0) > 0:
+            # Gemm and column-major paths can transpose the stored weights and scales.
+            blocked_axes = [
+                axis
+                for axis, (weight_dim, scale_dim) in enumerate(
+                    zip(quantized_weights[name].shape, scale.shape, strict=True)
+                )
+                if weight_dim != scale_dim
+            ]
+            if len(blocked_axes) == 1:
+                attrs["axis"] = blocked_axes[0]
         validate_scale_shape_for_per_channel_nodes(scale, attrs, num_bits)
+        is_transposed = bool(transposed_weights) and name in transposed_weights
+        if attrs is not None and "block_size" not in attrs and (is_transposed or column_major):
+            # One scale per output channel (N). The stored weight is [K, N] (MatMul,
+            # Gemm transB=0) or [N, K] (Gemm transB=1), and the column-major transpose swaps
+            # it, so N is axis 1 when both or neither apply and axis 0 otherwise. Blocked
+            # weights get their axis from the shapes above.
+            attrs["axis"] = 1 if is_transposed == column_major else 0
         _insert_helper(
             name,
             quantized_weights[name],
@@ -425,6 +459,7 @@ def insert_qdq_nodes(
     scales: dict[str, np.ndarray],
     weight_map: dict[str, gs.Tensor],
     layer_info: dict[str, dict] | None = None,
+    attributes: dict[str, Any] | None = None,
 ):
     """Insert scales and QDQ nodes into graph.
 
@@ -434,6 +469,7 @@ def insert_qdq_nodes(
         weight_map: A map from ONNX initializer name to graphsurgeon tensor.
         layer_info: Optional dictionary mapping tensor names to precision (old format) or
             to layer configuration dict (new format with precision, block_size, axis).
+        attributes: Quantization axis and block size for the Q/DQ nodes.
     """
     logger.debug(f"Inserting QDQ nodes for {len(scales)} weights")
 
@@ -443,6 +479,7 @@ def insert_qdq_nodes(
         scale: np.ndarray,
         q_nodes: dict[str, gs.Node],
         dq_nodes: dict[str, gs.Node],
+        attrs: dict[str, Any] | None = None,
         num_bits: int = 4,
     ):
         tensor_dtype = get_tensor_dtype(num_bits)
@@ -451,24 +488,30 @@ def insert_qdq_nodes(
         zp_tensor = make_gs_zp(name, scale.shape, tensor_dtype)
         q_out = make_gs_quantize_output(name, weight_to_quantize.shape, tensor_dtype)
         q_node = make_gs_quantize_node(
-            name, inputs=[weight_to_quantize, scale_tensor, zp_tensor], outputs=[q_out]
+            name,
+            inputs=[weight_to_quantize, scale_tensor, zp_tensor],
+            outputs=[q_out],
+            attributes=attrs,
         )
         dq_out = make_gs_dequantize_output(name, shape=weight_to_quantize.shape, dtype=scale.dtype)
         dq_node = make_gs_dequantize_node(
-            name, inputs=[q_out, scale_tensor, zp_tensor], outputs=[dq_out]
+            name, inputs=[q_out, scale_tensor, zp_tensor], outputs=[dq_out], attributes=attrs
         )
         q_nodes[name] = q_node
         dq_nodes[name] = dq_node
 
     q_nodes, dq_nodes = {}, {}
     for name, scale in scales.items():
+        num_bits = get_num_bits(layer_info, name)
+        attrs = update_attributes_for_per_channel_nodes(attributes, num_bits)
         _insert_helper(
             name,
             weight_map[name],
             scale,
             q_nodes,
             dq_nodes,
-            num_bits=get_num_bits(layer_info, name),
+            attrs=attrs,
+            num_bits=num_bits,
         )
 
     _postprocess_qdq(
@@ -657,7 +700,7 @@ def _convert_weight(
         ValueError: If scale shape doesn't match weight shape for the operation
 
     Note:
-        - INT8 weights are clipped to [-128, 127]
+        - Integer weights are clipped to the range of the zero point's type
         - FP8 weights use float8e4m3fn format
     """
     weight_shape = weight_array.shape
@@ -690,14 +733,27 @@ def _convert_weight(
     scale_array = scale_array.reshape(*reshape_dims)
     zp_array = zp_array.reshape(*reshape_dims)
 
-    # Convert to INT8/FP8
+    # Convert to integer/FP8
     if zp.data_type == onnx_dtype_map["Float8"]:
         scaled = np.asarray(weight_array / scale_array) + zp_array
     else:
+        weight_dtype = _qdq_weight_dtype(zp)
+        bounds = np.iinfo(weight_dtype)
         scaled = np.asarray((weight_array / scale_array).round())
-        np.clip(scaled + zp_array, -128, 127, out=scaled)
+        np.clip(scaled + zp_array, bounds.min, bounds.max, out=scaled)
 
     return scaled
+
+
+def _qdq_weight_dtype(zp: onnx.TensorProto) -> type[np.signedinteger | np.unsignedinteger]:
+    """Returns the numpy type a converted weight must use for this zero point."""
+    weight_dtype = qdq_weight_np_dtype_map.get(zp.data_type)
+    if weight_dtype is None:
+        raise ValueError(
+            f"Unsupported zero point type for real weight quantization: "
+            f"{onnx.TensorProto.DataType.Name(zp.data_type)}"
+        )
+    return weight_dtype
 
 
 def _cast_fp8(array: np.ndarray) -> np.ndarray:
@@ -791,8 +847,9 @@ def qdq_to_dq(onnx_model: onnx.ModelProto) -> onnx.ModelProto:
                 new_weight = _create_fp8_tensor(scaled, weight_name)
                 logger.debug(f"Converted {weight_name} to FP8")
             else:
-                new_weight = onnx.numpy_helper.from_array(scaled.astype("int8"), weight_name)
-                logger.debug(f"Converted {weight_name} to INT8")
+                weight_dtype = _qdq_weight_dtype(zp)
+                new_weight = onnx.numpy_helper.from_array(scaled.astype(weight_dtype), weight_name)
+                logger.debug(f"Converted {weight_name} to {weight_dtype.__name__.upper()}")
             if len(tensor_consumers[weight_name]) > 1 or weight_name in graph_outputs:
                 # Keep the float value for other consumers and reuse the removed Q output name.
                 new_weight.name = node.output[0]
@@ -971,7 +1028,7 @@ def remove_input_dq_and_output_q(
     # Cleanup graph to remove any dangling Q/DQ nodes
     graph = gs.import_onnx(onnx_model)
     graph.cleanup()
-    onnx_model = gs.export_onnx(graph)
+    onnx_model = export_onnx(graph)
 
     # TODO: remove manual ir_version change once ORT supports ir_version 11
     onnx_model.ir_version = 10
@@ -1109,7 +1166,21 @@ def _apply_transpose_perm_to_shape(shape, perm):
     return [shape[i] for i in perm]
 
 
-def insert_transpose_nodes_for_column_major(graph: gs.Graph):
+def _graph_names(graph: gs.Graph) -> set[str]:
+    """Return the tensor and node names used in ``graph`` and in all of its nested subgraphs."""
+    names = set(graph.tensors().keys()) | {node.name for node in graph.nodes if node.name}
+    for node in graph.nodes:
+        for attr in node.attrs.values():
+            subgraphs = attr if isinstance(attr, (list, tuple)) else [attr]
+            for subgraph in subgraphs:
+                if isinstance(subgraph, gs.Graph):
+                    names |= _graph_names(subgraph)
+    return names
+
+
+def insert_transpose_nodes_for_column_major(
+    graph: gs.Graph, weight_names: Iterable[str] | None = None
+):
     """Add a single Transpose node after each DequantizeLinear for column-major weights.
 
     This implements the simple transformation: A @ B = A @ ((B^T)^T)
@@ -1122,9 +1193,24 @@ def insert_transpose_nodes_for_column_major(graph: gs.Graph):
 
     Args:
         graph: ONNX GraphSurgeon graph to modify in-place
+        weight_names: Weights that were stored transposed (see ``apply_column_major_transformation``).
+            Only their DQ outputs are rewritten; other DQ nodes in the graph are left alone. If
+            None, every DQ output feeding a MatMul/Gemm is rewritten.
     """
     nodes_to_add = []
-    dq_nodes_processed = set()
+    dq_outputs = None if weight_names is None else {_dq_out_name(w) for w in weight_names}
+    # One Transpose per DQ output tensor, shared by every MatMul/Gemm(transB=0) that reads it.
+    transposed_outputs: dict[str, gs.Variable] = {}
+    # New tensor and node names must not shadow anything already in the graph, including the
+    # subgraphs of If/Loop/Scan nodes, which may not redefine a name from an enclosing graph.
+    used_names = _graph_names(graph)
+
+    def _unique_name(base: str) -> str:
+        name, i = base, 1
+        while name in used_names:
+            name, i = f"{base}_{i}", i + 1
+        used_names.add(name)
+        return name
 
     for node in graph.nodes:
         if node.op in ["MatMul", "Gemm"]:
@@ -1141,15 +1227,13 @@ def insert_transpose_nodes_for_column_major(graph: gs.Graph):
             producer_node = producer_nodes[0]
             if producer_node.op != DEQUANTIZE_NODE_NAME:
                 continue
-
-            # Skip if we already processed this DQ node
-            if producer_node.name in dq_nodes_processed:
+            if dq_outputs is not None and weight_input.name not in dq_outputs:
                 continue
-            dq_nodes_processed.add(producer_node.name)
 
             # For Gemm nodes with transB=1, flip to transB=0 since weights are already transposed
             # Original: Gemm expects W and internally computes A @ W^T
             # After column-major: weight is W^T, so set transB=0 to use W^T directly -> A @ W^T
+            # This is done for every such consumer, since a weight can feed several Gemm nodes.
             if node.op == "Gemm":
                 if hasattr(node, "attrs") and "transB" in node.attrs and node.attrs["transB"] > 0:
                     logger.debug(
@@ -1158,40 +1242,40 @@ def insert_transpose_nodes_for_column_major(graph: gs.Graph):
                     node.attrs["transB"] = 0
                     continue
 
-            # Get weight shape and dtype from DQ output
-            # DQ outputs W^T (transposed), shape is [N, K] instead of [K, N]
-            weight_shape = weight_input.shape if hasattr(weight_input, "shape") else None
-            weight_dtype = weight_input.dtype if hasattr(weight_input, "dtype") else None
+            if weight_input.name not in transposed_outputs:
+                # Get weight shape and dtype from DQ output
+                # DQ outputs W^T (transposed), shape is [N, K] instead of [K, N]
+                weight_shape = weight_input.shape if hasattr(weight_input, "shape") else None
+                weight_dtype = weight_input.dtype if hasattr(weight_input, "dtype") else None
 
-            # Permutation for 2D weights: [1, 0] to transpose back
-            # The stored weight is B^T (transposed), we need to get B back
-            # For 2D [N, K] (stored as transposed): perm [1, 0] -> [K, N] (original)
-            perm = [1, 0]
+                # Permutation for 2D weights: [1, 0] to transpose back
+                # The stored weight is B^T (transposed), we need to get B back
+                # For 2D [N, K] (stored as transposed): perm [1, 0] -> [K, N] (original)
+                perm = [1, 0]
 
-            # Compute the transposed shape (original weight shape)
-            transposed_weight_shape = _apply_transpose_perm_to_shape(weight_shape, perm)
+                # Compute the transposed shape (original weight shape)
+                transposed_weight_shape = _apply_transpose_perm_to_shape(weight_shape, perm)
 
-            # Create output variable for the transpose node
-            transpose_out = gs.Variable(
-                f"{producer_node.name}_transposed_back",
-                dtype=weight_dtype,
-                shape=transposed_weight_shape,
-            )
+                # Create output variable for the transpose node
+                transpose_out = gs.Variable(
+                    _unique_name(f"{weight_input.name}_transposed_back"),
+                    dtype=weight_dtype,
+                    shape=transposed_weight_shape,
+                )
 
-            # Create transpose node: (B^T)^T = B
-            transpose_node = gs.Node(
-                op="Transpose",
-                name=f"{producer_node.name}_transpose_back",
-                inputs=[weight_input],
-                outputs=[transpose_out],
-                attrs={"perm": perm},
-            )
+                # Create transpose node: (B^T)^T = B
+                transpose_node = gs.Node(
+                    op="Transpose",
+                    name=_unique_name(f"{weight_input.name}_transpose_back"),
+                    inputs=[weight_input],
+                    outputs=[transpose_out],
+                    attrs={"perm": perm},
+                )
+                nodes_to_add.append(transpose_node)
+                transposed_outputs[weight_input.name] = transpose_out
 
             # Update MatMul/Gemm to use the transposed weight
-            node.inputs[1] = transpose_out
-
-            # Add transpose node to list
-            nodes_to_add.append(transpose_node)
+            node.inputs[1] = transposed_outputs[weight_input.name]
 
     # Add all new nodes to graph
     if nodes_to_add:
@@ -1205,6 +1289,7 @@ def insert_transpose_nodes_for_column_major(graph: gs.Graph):
 def apply_column_major_transformation(
     gemm_weights_quantized: dict,
     scales: dict,
+    zero_points: dict | None = None,
 ) -> None:
     """Transpose quantized weights and scales in-place for column-major storage.
 
@@ -1214,6 +1299,8 @@ def apply_column_major_transformation(
     Args:
         gemm_weights_quantized: Dictionary mapping weight names to quantized weight arrays
         scales: Dictionary mapping weight names to scale arrays
+        zero_points: Optional dictionary mapping weight names to zero-point arrays, which keep
+            the same layout as the scales
     """
     logger.info("Applying column-major storage optimization")
 
@@ -1223,6 +1310,10 @@ def apply_column_major_transformation(
 
     for name in list(scales.keys()):
         scales[name] = scales[name].T
+
+    if zero_points:
+        for name in list(zero_points.keys()):
+            zero_points[name] = zero_points[name].T
 
 
 def cast_initializer_to_dtype(

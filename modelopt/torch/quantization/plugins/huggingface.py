@@ -15,7 +15,6 @@
 
 """Support quantization for huggingface layers."""
 
-import importlib
 import inspect
 import logging
 import warnings
@@ -31,7 +30,6 @@ from torch import Tensor
 from torch.distributed.tensor import DTensor, Shard
 from torch.nn.functional import linear
 from transformers.integrations.finegrained_fp8 import FP8Experts, FP8Linear
-from transformers.models.t5.modeling_t5 import T5Attention
 
 from modelopt.torch.kernels.common.attention import IS_AVAILABLE as TRITON_FA_AVAILABLE
 from modelopt.torch.kernels.common.attention import (
@@ -39,13 +37,14 @@ from modelopt.torch.kernels.common.attention import (
     validate_triton_attention_envelope,
 )
 from modelopt.torch.kernels.quantization.gemm import IS_AVAILABLE as IS_TRITON_AVAILABLE
+from modelopt.torch.models import import_model_modules
 from modelopt.torch.opt.dynamic import DynamicModule
 from modelopt.torch.utils import warn_rank_0
 from modelopt.torch.utils.distributed import ParallelState, recorded_distribution_plan
 
 from ..algorithms import AutoQuantizeGradientSearcher
 from ..conversion import register
-from ..nn import QuantInputBase, QuantModule, QuantModuleRegistry, TensorQuantizer
+from ..nn import QuantModule, QuantModuleRegistry, TensorQuantizer
 from ..nn.modules.quant_linear import _QuantLinear
 from ..nn.modules.tensor_quantizer import _try_stacked_fake_quant
 from ..utils import replace_function, sync_moe_expert_amax
@@ -164,6 +163,12 @@ class _QuantAttention(QuantModule):
         :func:`validate_triton_attention_envelope
         <modelopt.torch.kernels.common.attention.hf_triton_attention.validate_triton_attention_envelope>`.
         """
+        if (
+            self.p_bmm_quantizer.is_nvfp4_fp8_upcast
+        ):  # a KV-cache format; the kernel's is plain NVFP4
+            raise NotImplementedError(
+                "p_bmm_quantizer with fp8_upcast is not supported in the kernel"
+            )
         if not TRITON_FA_AVAILABLE:
             raise RuntimeError(
                 f"p_bmm_quantizer ({p_qdq}) requires the Triton attention kernel. "
@@ -376,38 +381,12 @@ class _QuantAttention(QuantModule):
         )
 
 
-class _T5QuantAttention(QuantModule):
-    """Attention class for KV Cache quantization compatible with T5 Model."""
-
-    def _quantized_matmul(self, batch1, batch2):
-        # T5Attention has two matmul operations, one for the query and key and one for the attention and value.
-        # The first matmul is quantized with the q_bmm_quantizer and k_bmm_quantizer. The second matmul is
-        # quantized with the v_bmm_quantizer.
-        if self.qk_quant_matmul:
-            self.qk_quant_matmul = False
-            q, k = batch1, batch2
-            return torch._matmul(
-                self.q_bmm_quantizer(q), self.k_bmm_quantizer(k.transpose(3, 2)).transpose(3, 2)
-            )
-        else:
-            self.qk_quant_matmul = True
-            attn, v = batch1, batch2
-            return torch._matmul(attn, self.v_bmm_quantizer(v))
-
-    def _setup(self):
-        self.q_bmm_quantizer = TensorQuantizer(QuantInputBase.default_quant_desc_input)
-        self.k_bmm_quantizer = TensorQuantizer(QuantInputBase.default_quant_desc_input)
-        self.v_bmm_quantizer = TensorQuantizer(QuantInputBase.default_quant_desc_input)
-
-    @staticmethod
-    def is_compatible_attention(attn):
-        return issubclass(attn, T5Attention)
-
-    def forward(self, *args, **kwargs):
-        # self.qk_quant_matmul is used to alternate between the two matmul operations for T5Attention
-        self.qk_quant_matmul = True
-        with replace_function(torch, "matmul", self._quantized_matmul):
-            return super().forward(*args, **kwargs)
+# The KV-cache wrappers register_hf_attentions_on_the_fly tries on each attention class, in order:
+# the first whose is_compatible_attention accepts the class gets it, and a class none accepts falls
+# back to the AST-based quantized class. A model whose attention needs a wrapper of its own (T5's)
+# appends it from its modeling_ptq. Each entry must define the staticmethod
+# is_compatible_attention(attention_type) -> bool, which QuantModule does not declare.
+_QUANT_ATTENTION_WRAPPERS: list[type[QuantModule]] = [_QuantAttention]
 
 
 def _wraps_nested_attention(module):
@@ -450,19 +429,15 @@ def register_hf_attentions_on_the_fly(model):
                 QuantModuleRegistry.get(attention_type) is None
                 and attention_type not in attention_cls
             ):
-                if _QuantAttention.is_compatible_attention(attention_type):
-                    # Lets register the attention class for KV Cache quantization
-                    register(attention_type, _QuantAttention)
-                    registered_attn_module = True
-                    print(
-                        f"Registered {attention_type} to {_QuantAttention.__name__} for KV Cache quantization"
-                    )
-                elif _T5QuantAttention.is_compatible_attention(attention_type):
-                    register(attention_type, _T5QuantAttention)
-                    registered_attn_module = True
-                    print(
-                        f"Registered {attention_type} to {_T5QuantAttention.__name__} for KV Cache quantization"
-                    )
+                for wrapper in _QUANT_ATTENTION_WRAPPERS:
+                    if wrapper.is_compatible_attention(attention_type):
+                        # Lets register the attention class for KV Cache quantization
+                        register(attention_type, wrapper)
+                        registered_attn_module = True
+                        print(
+                            f"Registered {attention_type} to {wrapper.__name__} for KV Cache quantization"
+                        )
+                        break
                 else:
                     attention_cls.add(attention_type)
                     print(
@@ -549,6 +524,14 @@ class _QuantHFParallelLinear(_ParallelLinear):
         with self.enable_weight_access_and_writeback():
             super().fold_weight(keep_attrs)
 
+    def _initialize_qdq_weights(self, initialized):
+        requires_grad = self.weight.requires_grad
+        if not self._is_selected_for_initialization(self.weight, self.weight_quantizer):
+            return
+        with self.enable_weight_access_and_writeback():
+            self.weight.requires_grad_(requires_grad)
+            super()._initialize_qdq_weights(initialized)
+
     @contextmanager
     def enable_weight_access_and_writeback(self):
         if isinstance(self.weight, torch.distributed.tensor.DTensor):  # transformers>=5.16
@@ -583,11 +566,15 @@ def convert_hf_parallel_linears_on_the_fly(model):
     This method converts them to `HFColumnParallelLinear` and `HFRowParallelLinear` so that they
     can be treated as TP sharded layers and not like regular nn.Linear layers.
     """
-    # transformers>=5.16 keeps the TP mesh on the PreTrainedModel, which may sit inside a wrapper.
-    tp_mesh = next(
-        (m._device_mesh for m in model.modules() if getattr(m, "_device_mesh", None) is not None),
-        None,
+    # transformers>=5.16 keeps the TP mesh on the PreTrainedModel, which may sit inside a wrapper;
+    # 5.19+ keeps a (pp, fsdp, tp) mesh there and the tp one in its mesh manager.
+    holder = next(
+        (m for m in model.modules() if getattr(m, "_device_mesh", None) is not None), None
     )
+    tp_mesh = None
+    if holder is not None:
+        manager = getattr(holder, "_mesh_manager", None)
+        tp_mesh = manager.get_mesh("tp") if manager is not None else holder._device_mesh
     converted = False
     for module in model.modules():
         if HFColumnParallelLinear.is_compatible(module, tp_mesh):
@@ -638,7 +625,11 @@ class _TransposedQuantization(torch.autograd.Function):
         return grad_output, None
 
 
-_transposed_quantize = _TransposedQuantization.apply
+def _transposed_quantize(inputs, quantizer):
+    # The custom Function cannot track repair masters carried inside the quantizer object.
+    if any(getattr(module, "_local_repair_active", False) for module in quantizer.modules()):
+        return quantizer(inputs.transpose(-1, -2).contiguous()).transpose(-1, -2)
+    return _TransposedQuantization.apply(inputs, quantizer)
 
 
 class _TransposedExpertsCalibMixin:
@@ -863,7 +854,18 @@ class _QuantFusedExperts(_QuantFunctionalMixin):
 
     @property
     def _first_proj_weight_quantizers_attr(self) -> str:
-        return f"{self._first_proj_attr}_weight_quantizers"
+        name = f"{self._first_proj_attr}_weight_quantizers"
+        # Older non-gated checkpoints retained the gated container name.
+        if not hasattr(self, name) and hasattr(self, "gate_up_proj_weight_quantizers"):
+            return "gate_up_proj_weight_quantizers"
+        return name
+
+    def _modelopt_unconverted_submodules(self) -> tuple[str, ...]:
+        """The quantizers: ModelOpt's ``save_pretrained`` keeps their state out of weight conversion.
+
+        They are named after the fused weights, which transformers before 5.21 mistakes them for.
+        """
+        return _get_fused_experts_quantizer_attr_names(self)
 
     def _get_expert_idx_from_first_proj(self, weight: torch.Tensor) -> int:
         """Recover expert index from the first-projection weight slice's storage offset.
@@ -1219,6 +1221,16 @@ class _QuantFusedExperts(_QuantFunctionalMixin):
                 self._fold_weight_quantizer(q, (weight_slice,), keep_attrs)
 
 
+def _floating_config_dtype(config) -> torch.dtype | None:
+    """``config.dtype`` if it is a floating dtype wider than 8 bits, else ``None``."""
+    dtype = getattr(config, "dtype", None)
+    if isinstance(dtype, str):  # save_pretrained rewrites config.dtype in place as a string
+        dtype = getattr(torch, dtype.removeprefix("torch."), None)
+    if isinstance(dtype, torch.dtype) and dtype.is_floating_point and dtype.itemsize > 1:
+        return dtype
+    return None
+
+
 class _QuantFP8Experts(_QuantFusedExperts):
     """Scale-aware PTQ for native Transformers FP8 experts, dequantized per expert."""
 
@@ -1241,11 +1253,19 @@ class _QuantFP8Experts(_QuantFusedExperts):
             raise NotImplementedError("Only FP8 E4M3 native expert weights are supported")
         super()._setup()
 
+    def _materialized_dtype(self) -> torch.dtype:
+        """The dtype of the checkpoint's other weights, which the forward casts each expert to.
+
+        Experts unpacked, or dequantized with no dtype asked for, take it, so calibration encodes
+        the weights the fake-quantized forward runs on. The default dtype without a config dtype.
+        """
+        return _floating_config_dtype(self.config) or torch.get_default_dtype()
+
     def get_expert_weight(self, name, idx, dtype=None):
         weight = self._local_experts(getattr(self, name))[idx]
         if weight.element_size() > 1:
             return weight if dtype is None else weight.to(dtype)
-        dtype = dtype or torch.get_default_dtype()
+        dtype = dtype or self._materialized_dtype()
         scales = self._local_experts(getattr(self, f"{name}_scale_inv"))[idx].float()
         rows, cols = self.block_size or (weight.shape[0] // scales.shape[0], weight.shape[1])
         scales = scales.repeat_interleave(rows, 0).repeat_interleave(cols, 1)
@@ -1278,11 +1298,12 @@ class _QuantFP8Experts(_QuantFusedExperts):
                 f"{type(self).__name__} cannot unpack native FP8 expert weights sharded over the "
                 "experts. Quantize the model without expert parallelism."
             )
+        dtype = self._materialized_dtype()
         for name in names:
             weight = getattr(self, name)
-            unpacked = torch.empty_like(weight, dtype=torch.get_default_dtype())
+            unpacked = torch.empty_like(weight, dtype=dtype)
             for idx in range(self.num_experts):
-                unpacked[idx].copy_(self.get_expert_weight(name, idx))
+                unpacked[idx].copy_(self.get_expert_weight(name, idx, dtype))
             setattr(self, name, nn.Parameter(unpacked, requires_grad=False))
 
 
@@ -1291,7 +1312,9 @@ def _get_fused_experts_quantizer_attr_names(module):
     first_proj_attr = getattr(module, "_first_proj_attr", "gate_up_proj")
     return (
         f"{first_proj_attr}_input_quantizer",
-        f"{first_proj_attr}_weight_quantizers",
+        getattr(
+            module, "_first_proj_weight_quantizers_attr", f"{first_proj_attr}_weight_quantizers"
+        ),
         "down_proj_input_quantizer",
         "down_proj_weight_quantizers",
     )
@@ -1499,17 +1522,37 @@ class _QuantFP8Linear(QuantModule):
             scale_inv = self.weight_scale_inv.contiguous()
         return weight, scale_inv
 
-    def _dequantize_weight(self, dtype: torch.dtype) -> Tensor:
+    def _dequantize_weight(self, dtype: torch.dtype, forward: bool = False) -> Tensor:
+        """Dequantize into ``dtype``, scaling in float32 and rounding once, as the Triton kernel does.
+
+        ``forward`` scales a per-tensor weight in ``dtype`` instead, as transformers' FP8Linear does,
+        to keep a float32 copy of the weight off the forward; a weight unpacked, calibrated or
+        exported scales in float32, as a narrow dtype can flush a small scale to zero (fp16).
+        """
         weight, scale_inv = self._get_weight_and_scale_inv()
         if self.block_size is None:
-            return weight.to(dtype) * scale_inv.to(dtype)
-        assert weight_dequant is not None, "Triton is not available"
-        return weight_dequant(weight, scale_inv, self.block_size, dtype=dtype)
+            if forward:
+                return weight.to(dtype) * scale_inv.to(dtype)
+            return weight.float().mul_(scale_inv.float()).to(dtype)
+        if weight.is_cuda and weight_dequant is not None:
+            with torch.cuda.device(weight.device):
+                return weight_dequant(weight, scale_inv, self.block_size, dtype=dtype)
+        # Off the GPU, or without Triton: the kernel's math, each block scaled in float32.
+        rows, cols = weight.shape
+        scales = scale_inv.float().repeat_interleave(self.block_size, 0)[:rows]
+        scales = scales.repeat_interleave(self.block_size, 1)[:, :cols]
+        return (weight.float() * scales).to(dtype)
+
+    def _materialized_dtype(self) -> torch.dtype:
+        """The model's dtype, which the forward runs in (see record_fp8_linear_dtype_on_the_fly).
+
+        The default dtype for a linear outside a model with a config dtype.
+        """
+        return getattr(self, "_model_dtype", None) or torch.get_default_dtype()
 
     def forward(self, input: Tensor) -> Tensor:
         if self.weight.element_size() == 1:
-            with torch.cuda.device(self.weight.device):
-                weight = self._dequantize_weight(input.dtype)
+            weight = self._dequantize_weight(input.dtype, forward=True)
         else:
             weight = self.weight
         return linear(
@@ -1518,12 +1561,43 @@ class _QuantFP8Linear(QuantModule):
             self.bias,
         )
 
-    def unpack_weight(self):
-        with torch.cuda.device(self.weight.device):
-            self.weight = nn.Parameter(
-                self._dequantize_weight(torch.get_default_dtype()),
-                requires_grad=False,
+    def iter_weights_for_calibration(self):
+        """Yield the weight dequantized as ``unpack_weight()`` would, for export encodes those values.
+
+        The stored FP8 values lack their scales, so calibrating on them would put the weight amax
+        in the FP8 range. A weight quantizer with every stage disabled, which reads no values, and
+        a meta weight (offloaded) get the weight as stored.
+        """
+        weight = self.weight
+        stages = self._initialization_members(self.weight_quantizer)
+        if weight.element_size() == 1 and not weight.is_meta and any(q.is_enabled for q in stages):
+            weight = self._dequantize_weight(self._materialized_dtype())
+        yield weight, self.weight_quantizer
+
+    def iter_weight_quantizers_for_calibration(self):
+        """Yield the weight quantizer without dequantizing the weight."""
+        yield self.weight_quantizer
+
+    def _validate_fold_weight(self):
+        # Calibration sees a dequantized copy, but folding writes the stored FP8 values.
+        if self.weight.element_size() == 1:
+            raise ValueError("Call unpack_weight() before folding native FP8 linear weights.")
+        super()._validate_fold_weight()
+
+    def unpack_weight(self, dtype: torch.dtype | None = None):
+        """Dequantize the weight into ``dtype``, the model's by default, so the forward can run it.
+
+        An offloaded (meta) weight is refused before anything changes: unpacking its placeholder
+        would drop the scales without dequantizing the values held in the offload store.
+        """
+        if self.weight.is_meta or self.weight_scale_inv.is_meta:
+            raise ValueError(
+                f"{type(self).__name__} cannot unpack an offloaded (meta) FP8 weight. Load the "
+                "checkpoint dequantized instead, e.g. with FineGrainedFP8Config(dequantize=True)."
             )
+        self.weight = nn.Parameter(
+            self._dequantize_weight(dtype or self._materialized_dtype()), requires_grad=False
+        )
         if hasattr(self, "weight_scale_inv"):
             del self.weight_scale_inv
 
@@ -1543,6 +1617,21 @@ if FP8Experts not in QuantModuleRegistry:
 
 if FP8Linear not in QuantModuleRegistry:
     QuantModuleRegistry.register({FP8Linear: "hf.FP8Linear"})(_QuantFP8Linear)
+
+
+def record_fp8_linear_dtype_on_the_fly(model):
+    """Record on each native FP8 linear its model's dtype, to unpack and calibrate its weight in.
+
+    An FP8 linear holds no config, and unpacked into torch's default dtype (fp32) its weight would
+    not run in a bf16 model's forward. The innermost module config with a floating dtype applies,
+    such as a VLM language model's.
+    """
+    for module in model.modules():
+        dtype = _floating_config_dtype(getattr(module, "config", None))
+        if dtype is not None:
+            for linear in module.modules():
+                if isinstance(linear, FP8Linear):
+                    linear._model_dtype = dtype
 
 
 def _has_num_experts(obj):
@@ -1674,13 +1763,7 @@ def register_fused_experts_on_the_fly(model):
         visited_types.add(mod_type)
 
         wrapper = _fused_experts_wrapper(module)
-        if wrapper is not None and (
-            getattr(module, "is_transposed", False)
-            # Stored `(num_experts, out_dim, in_dim)`, the first projection takes the dim down_proj
-            # puts out. A gated container's first projection is `2 * intermediate`, so its shapes
-            # give a transposed layout away whether it says so or not.
-            or getattr(module, wrapper._first_proj_attr).shape[-1] != module.down_proj.shape[1]
-        ):
+        if wrapper is not None and _transposed_experts([module]):
             # `_fused_experts_wrapper` matches on parameter SHAPE only, so it also claims a
             # transposed `(num_experts, in_dim, out_dim)` container. The fused-experts export
             # (export/moe_utils.py) then splits gate/up by slicing dim 1 at `intermediate_dim`, the
@@ -1700,6 +1783,48 @@ def register_fused_experts_on_the_fly(model):
                 f"registering with {wrapper.__name__}.\033[0m"
             )
             QuantModuleRegistry.register({mod_type: f"hf.{mod_type.__name__}"})(wrapper)
+
+
+def _transposed_experts(modules) -> list[str]:
+    """Names of the expert classes in ``modules`` stored ``(num_experts, in_dim, out_dim)``.
+
+    A container may say so (``is_transposed``), and a gated fused-experts one shows it either way:
+    stored ``(num_experts, out_dim, in_dim)``, its first projection takes the dim ``down_proj`` puts
+    out, which stored transposed it never does. A non-gated container (``up_proj``, as Nemotron-H's)
+    matches no :func:`_fused_experts_wrapper`, so only its ``is_transposed`` is read, and its own
+    wrapper is responsible for the layout.
+    """
+    return sorted(
+        {
+            type(module).__name__
+            for module in modules
+            if getattr(module, "is_transposed", False)
+            or (
+                (wrapper := _fused_experts_wrapper(module)) is not None
+                and getattr(module, wrapper._first_proj_attr).shape[-1] != module.down_proj.shape[1]
+            )
+        }
+    )
+
+
+def _eager_only_experts(modules) -> list[str]:
+    """Names of the expert classes in ``modules`` ModelOpt quantizes on the eager forward only.
+
+    A class with its own quantized wrapper -- GPT-OSS's quantizes down_proj's input by intercepting
+    the eager forward's bmm/matmul -- only works on the eager forward, and so does a fused-experts
+    wrapper that says so (FP8's). The registry lookup caches the dynamic class it generates, as
+    quantizing the module would. Those wrappers register when their module is imported;
+    register_fused_experts_on_the_fly, which may run after this, registers only the generic
+    wrapper, which is not eager-only.
+    """
+    return sorted(
+        {
+            type(module).__name__
+            for module in modules
+            if (wrapper := QuantModuleRegistry.get(type(module))) is not None
+            and (not issubclass(wrapper, _QuantFusedExperts) or wrapper._eager_only)
+        }
+    )
 
 
 def normalize_experts_impl_on_the_fly(model):
@@ -1741,19 +1866,8 @@ def normalize_experts_impl_on_the_fly(model):
         ("grouped_mm",) if _HAS_GROUPED_LINEAR else ()
     )
     fallback_impl = "grouped_mm" if _HAS_GROUPED_LINEAR else "eager"
-    # A class with its own quantized wrapper -- GPT-OSS's quantizes down_proj's input by intercepting
-    # the eager forward's bmm/matmul -- only works on the eager forward, and so does a fused-experts
-    # wrapper that says so (FP8's), so keep main's forced eager for such a model. Those register
-    # when their module is imported; register_fused_experts_on_the_fly, which may run after this,
-    # registers only the generic wrapper, which is not eager-only.
-    eager_only = sorted(
-        {
-            type(module).__name__
-            for module in fused_experts
-            if (wrapper := QuantModuleRegistry.get(type(module))) is not None
-            and (not issubclass(wrapper, _QuantFusedExperts) or wrapper._eager_only)
-        }
-    )
+    # Experts that quantize on the eager forward only keep main's forced eager.
+    eager_only = _eager_only_experts(fused_experts)
 
     def _configs(cfg):
         if cfg is not None:
@@ -1808,7 +1922,11 @@ def _bypassed_both_hooks(module) -> bool:
     quantizers = [getattr(module, f"{first}_input_quantizer", None)]
     quantizers.append(getattr(module, "down_proj_input_quantizer", None))
     if getattr(module, "_weight_input_capture", False):
-        for attr in (f"{first}_weight_quantizers", "down_proj_weight_quantizers"):
+        # Legacy non-gated wrappers keep their first-projection quantizers under another name.
+        first_weight = getattr(
+            module, "_first_proj_weight_quantizers_attr", f"{first}_weight_quantizers"
+        )
+        for attr in (first_weight, "down_proj_weight_quantizers"):
             quantizers.extend(getattr(module, attr, None) or [])
     return any(getattr(q, "is_enabled", False) for q in quantizers)
 
@@ -1918,10 +2036,6 @@ def _is_supported_hf_model(model):
 
 
 def is_homogeneous_hf_model(model: nn.Module) -> bool:
-    from modelopt.torch.models.nemotron_h.modeling_ptq import is_nemotron_h_model
-
-    if is_nemotron_h_model(model):
-        return False
     decoder_layers = get_homogeneous_hf_decoder_layers(model)
     if decoder_layers is None or len(decoder_layers) == 0:
         return False
@@ -1998,19 +2112,11 @@ AutoQuantizeGradientSearcher.register_custom_support(
 )
 
 # Model-specific PTQ support lives with its model in
-# ``modelopt/torch/models/<model_type>/modeling_ptq.py`` and registers itself on import. It is
-# imported here: after the generic wrappers it builds on are defined, and before the
-# homogeneous decoder discoverer below, since the first matching discoverer wins and
-# Nemotron-H's is the more specific one.
-for _model_type in (
-    "falcon",
-    "gpt_oss",
-    "llama4",
-    "nemotron_h",
-    "step3p5",
-    "step3p7",
-):
-    importlib.import_module(f"modelopt.torch.models.{_model_type}.modeling_ptq")
+# ``modelopt/torch/models/<model_type>/modeling_ptq.py`` and registers itself on import. Every
+# model's is imported here: after the generic wrappers and wrapper lists it builds on are
+# defined, and before the homogeneous decoder discoverer below, since the first matching
+# discoverer wins and a model's own is the more specific one.
+import_model_modules("modeling_ptq")
 
 LayerActivationCollector.register_decoder_layer_support(
     is_homogeneous_hf_model, get_homogeneous_hf_decoder_layers
@@ -2024,5 +2130,6 @@ CUSTOM_MODEL_PLUGINS.update(
         register_sparse_moe_on_the_fly,
         register_hf_attentions_on_the_fly,
         convert_hf_parallel_linears_on_the_fly,
+        record_fp8_linear_dtype_on_the_fly,
     ]
 )

@@ -25,12 +25,14 @@ import modelopt.torch.quantization as mtq
 from modelopt.torch.export.quant_utils import get_kv_cache_dtype, get_quant_config
 from modelopt.torch.quantization import model_quant, tensor_quant
 from modelopt.torch.quantization.calib import MaxCalibrator
-from modelopt.torch.quantization.config import QuantizeConfig
+from modelopt.torch.quantization.config import QuantizeConfig, QuantizerAttributeConfig
 from modelopt.torch.quantization.kv_cache_auto_quant import (
+    AutoQuantizeKVSearcher,
     QuantKVRecipeHparam,
     _candidate_quantizers,
     _eligible_layers,
     _kv_scalar_weight,
+    _quantizer_fingerprint,
     _solve_additive_recipe,
     _validate_kv_only_config,
 )
@@ -379,6 +381,8 @@ def test_kv_autoquant_scores_and_applies_one_format_per_layer(tmp_path, nvfp4_fa
 
     resolved_config = mtq.get_auto_quantize_config(state, {"effective_bits": 4.5})
     assert resolved_config["algorithm"] is None
+    with pytest.raises(ValueError, match="carry no calibration algorithm"):
+        mtq.get_auto_quantize_config(state, algorithm="max")
     assert resolved_config["quant_cfg"][0] == {"quantizer_name": "*", "enable": False}
     assert {entry["quantizer_name"] for entry in resolved_config["quant_cfg"]} == {
         "*",
@@ -517,6 +521,28 @@ def test_kv_autoquant_runtime_failure_leaves_converted_model():
         )
 
     assert hasattr(model, "_modelopt_state")
+
+
+def test_kv_autoquant_failed_final_save_leaves_the_model_to_retry(monkeypatch):
+    model = _ToyKVModel()
+    args = (
+        {"effective_bits": 8.0, "cost_model": "kv_cache"},
+        [(_kv_config((4, 3), 8.0).model_dump(), "fp8")],
+        [torch.randn(1, 2, 8)],
+        lambda search_model, batch: search_model(batch),
+    )
+
+    def save_search_checkpoint(searcher, verbose=False):
+        if searcher.best.get("recipe"):  # the save after the solver picked
+            raise OSError("No space left on device")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AutoQuantizeKVSearcher, "save_search_checkpoint", save_search_checkpoint)
+        with pytest.raises(OSError, match="No space left on device"):
+            mtq.auto_quantize(model, *args, num_calib_steps=1, num_score_steps=1)
+
+    _, state = mtq.auto_quantize(model, *args, num_calib_steps=1, num_score_steps=1)
+    assert state["best"]["recipe"] == {"attn0": "fp8", "attn1": "fp8"}
 
 
 def test_public_kv_autoquant_converts_hf_attention_and_searches(tmp_path, nvfp4_fake_quant_stub):
@@ -750,11 +776,13 @@ def test_public_kv_autoquant_rejects_invalid_inputs_before_mutation(
     original_types = {name: type(module) for name, module in model.named_modules()}
     if unsupported_sharding:
         monkeypatch.setattr(model_quant.dist, "size", lambda: 2)
-        monkeypatch.setattr(model_quant.dist, "is_dtensor_sharded", lambda _: True)
+        monkeypatch.setattr(model_quant, "_has_tensor_parallel_dtensors", lambda _: True)
         monkeypatch.setattr(model_quant.dist, "is_fsdp2_model", lambda _: False)
     error = NotImplementedError if unsupported_sharding else ValueError
     message = (
-        "supports DP/FSDP2, not TP" if unsupported_sharding else "non-empty quantization_formats"
+        "supports DP/FSDP2 and EP, not TP"
+        if unsupported_sharding
+        else "non-empty quantization_formats"
     )
     with pytest.raises(error, match=message):
         mtq.auto_quantize(
@@ -769,13 +797,20 @@ def test_public_kv_autoquant_rejects_invalid_inputs_before_mutation(
     assert {name: type(module) for name, module in model.named_modules()} == original_types
 
 
-@pytest.mark.parametrize("group", ["tensor_parallel_group", "expert_model_parallel_group"])
-def test_public_kv_autoquant_rejects_tp_ep_before_forward(monkeypatch, group):
+@pytest.mark.parametrize(
+    ("group", "message"),
+    [
+        ("tensor_parallel_group", "supports DP/FSDP2 and EP, not TP"),
+        # Expert parallelism without the expert-parallel plan that says which ranks hold which experts.
+        ("expert_model_parallel_group", "recorded distribution plan is expert-parallel"),
+    ],
+)
+def test_public_kv_autoquant_rejects_tp_ep_before_forward(monkeypatch, group, message):
     model = get_tiny_llama(num_hidden_layers=1)
     original_types = {name: type(module) for name, module in model.named_modules()}
-    model.parallel_state = ParallelState()
-    monkeypatch.setattr(getattr(model.parallel_state, group), "world_size", lambda: 2)
-    with pytest.raises(NotImplementedError, match="supports DP/FSDP2, not TP or EP"):
+    model._parallel_state = ParallelState()  # as the expert-parallel load seeds it
+    monkeypatch.setattr(getattr(model._parallel_state, group), "world_size", lambda: 2)
+    with pytest.raises(NotImplementedError, match=message):
         mtq.auto_quantize(
             model,
             {"effective_bits": 8.0, "cost_model": "kv_cache"},
@@ -789,7 +824,8 @@ def test_public_kv_autoquant_rejects_tp_ep_before_forward(monkeypatch, group):
     assert {name: type(module) for name, module in model.named_modules()} == original_types
 
 
-def test_gradient_then_kv_autoquant_resumes_without_forward(tmp_path, monkeypatch):
+@pytest.mark.parametrize("weight_format", ["FP8_DEFAULT_CFG", "FP8_PER_CHANNEL_PER_TOKEN_CFG"])
+def test_gradient_then_kv_autoquant_resumes_without_forward(tmp_path, monkeypatch, weight_format):
     batches = [torch.arange(16).reshape(1, 16)]
     states = []
     for resume in (False, True):
@@ -801,7 +837,7 @@ def test_gradient_then_kv_autoquant_resumes_without_forward(tmp_path, monkeypatc
         mtq.auto_quantize(
             model,
             constraints={"effective_bits": 8.0},
-            quantization_formats=["FP8_DEFAULT_CFG"],
+            quantization_formats=[weight_format],
             data_loader=batches,
             forward_step=lambda m, x: m(input_ids=x, labels=x, use_cache=False),
             loss_func=lambda output, _: output.loss,
@@ -988,3 +1024,20 @@ def test_kv_autoquant_checkpoint_rejects_changed_preceding_state(
             num_score_steps=1,
             checkpoint=checkpoint,
         )
+
+
+def test_kv_autoquant_fingerprints_a_preceding_quantizer_as_configured():
+    """A forward with tokens rewrites per-token block sizes into an axis, which a quantizer that saw
+    none, e.g. of experts routing sent no tokens on one rank, never does: the ranks compare the
+    configured layout, until an axis set afterwards replaces it."""
+    quantizer = TensorQuantizer(
+        QuantizerAttributeConfig(num_bits=8, type="dynamic", block_sizes={-1: None})
+    )
+    configured = _quantizer_fingerprint(quantizer)
+    quantizer(torch.empty(0, 8))
+    assert quantizer.block_sizes == {-1: None}
+    quantizer(torch.randn(4, 8))
+    assert quantizer.block_sizes is None and quantizer.axis == (0,)
+    assert _quantizer_fingerprint(quantizer) == configured
+    quantizer.axis = -1
+    assert _quantizer_fingerprint(quantizer) != configured

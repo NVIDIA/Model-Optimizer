@@ -17,6 +17,7 @@
 
 import functools
 import gc
+import importlib
 import io
 import itertools
 import os
@@ -24,7 +25,7 @@ import sys
 import time
 import traceback
 import types
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import timedelta
@@ -57,6 +58,8 @@ __all__ = [
     "distributed_forward_loop",
     "distributed_run",
     "distribution_plan",
+    "expert_parallel_state",
+    "fail_together",
     "fsdp2_wrap",
     "gather_bytes",
     "gather_state_dicts",
@@ -68,6 +71,7 @@ __all__ = [
     "is_master",
     "rank",
     "recorded_distribution_plan",
+    "reinstall_a2a_forwards",
     "set_distribution_plan",
     "shard_dataloader",
     "size",
@@ -254,20 +258,26 @@ def allgather(obj: Any, group=None) -> list[Any]:
     if size(group) == 1:
         return [obj]
 
+    # CPU tensors where the group has a CPU backend (e.g. "cpu:gloo", "cpu:gloo,cuda:nccl"), else
+    # CUDA ones ("cuda:nccl"). The configuration, not get_backend(): that is "undefined" for a
+    # group initialized without a backend.
+    device = "cpu" if "cpu:" in torch.distributed.get_backend_config(group) else "cuda"
+
     # serialize
-    tensor = _serialize(obj).cuda()
+    tensor = _serialize(obj).to(device)
 
     # gather the tensor size
-    tensor_size = torch.LongTensor([tensor.numel()]).cuda()
-    tensor_sizes = [torch.LongTensor([0]).cuda() for _ in range(size(group))]
+    tensor_size = torch.LongTensor([tensor.numel()]).to(device)
+    tensor_sizes = [torch.LongTensor([0]).to(device) for _ in range(size(group))]
     _allgather(tensor_sizes, tensor_size, group)
     tensor_sizes = [int(tensor_size.item()) for tensor_size in tensor_sizes]
     max_size = max(tensor_sizes)
 
     # gather the tensor
-    tensors = [torch.ByteTensor(size=(max_size,)).cuda() for _ in tensor_sizes]
+    tensors = [torch.ByteTensor(size=(max_size,)).to(device) for _ in tensor_sizes]
     if tensor_size != max_size:
-        padding = torch.ByteTensor(size=(max_size - tensor_size,)).cuda()
+        # Zeros, as gather_bytes pads: an uninitialized buffer would send stray memory to peers.
+        padding = torch.zeros(max_size - tensor_size, dtype=torch.uint8, device=device)
         tensor = torch.cat((tensor, padding), dim=0)
     _allgather(tensors, tensor, group)
 
@@ -366,6 +376,22 @@ torch.serialization.add_safe_globals([DistributionPlan])
 _PLAN_ATTR = "_modelopt_distribution_plan"
 
 
+def _plan_holders(model: torch.nn.Module) -> Iterator[tuple[str, torch.nn.Module]]:
+    """``model`` and those of its submodules that hold a parameter or buffer: the ones a plan goes on.
+
+    A submodule without any distributes nothing, and may be shared by every model in the process: a
+    Hub kernel Transformers attaches to each attention layer (5.5 with ``kernels``, ``rotary_fn``)
+    is a single module, so a plan recorded on it would read as already recorded on the next model.
+    """
+    for name, module in model.named_modules():
+        if (
+            module is model
+            or next(module.parameters(), None) is not None
+            or next(module.buffers(), None) is not None
+        ):
+            yield name, module
+
+
 def _recorded_plan(model: torch.nn.Module) -> tuple[str, DistributionPlan] | None:
     """Which of ``model`` and its submodules records a plan, named, and that plan; else ``None``."""
     for name, module in model.named_modules():
@@ -380,10 +406,11 @@ def set_distribution_plan(model: torch.nn.Module, plan: DistributionPlan) -> Non
     """Record that ``model`` is distributed as ``plan``, on it and on every submodule it has now.
 
     Code handed a submodule, such as a VLM's language model, then reads the same plan as code handed
-    the whole model; a module added afterwards records none. Code that distributes a model records
-    its plan here before calibrating or exporting the model. The plan says how the model is placed
-    over the run; the :class:`ParallelState` a quantized module holds names the process groups its
-    collectives run on.
+    the whole model; a module added afterwards records none, and neither does a submodule without
+    parameters or buffers, which distributes nothing and may be shared by other models (see
+    :func:`_plan_holders`). Code that distributes a model records its plan here before calibrating
+    or exporting the model. The plan says how the model is placed over the run; the
+    :class:`ParallelState` a quantized module holds names the process groups its collectives run on.
 
     A model is distributed once, and its plan recorded once: recording a plan on a model that, or
     any of whose submodules, already records one raises, the same plan included, and leaves the
@@ -405,7 +432,7 @@ def set_distribution_plan(model: torch.nn.Module, plan: DistributionPlan) -> Non
             f"{where} is already recorded as distributed by {recorded!r}; a model is distributed "
             f"and its plan recorded once, so {plan!r} cannot be recorded over it."
         )
-    for module in model.modules():
+    for _, module in _plan_holders(model):
         setattr(module, _PLAN_ATTR, plan)
 
 
@@ -605,6 +632,42 @@ def all_reduce(label: str, fn: Callable[[], _V], combine: Callable[[list[_V]], _
     return combine([_decoded(rank_payload) for _, rank_payload, _ in gathered])
 
 
+@contextmanager
+def fail_together(label: str) -> Generator[None, None, None]:
+    """Run the block on every rank, and raise on every rank as it ends if it raised on any.
+
+    For a step each rank runs on its own between collectives, such as a check that can refuse on one
+    rank alone: that rank leaving would leave the others waiting in the next collective. As the block
+    ends, every rank joins one :func:`all_reduce` of whether its block raised, which then raises on
+    every rank as :func:`all_reduce` does. If a block raised an error other than ``SystemExit``,
+    the rank with that error raises it and the others a RuntimeError naming the first such rank, a
+    rank whose block exited included. If every failing block raised ``SystemExit``, every rank
+    exits, with its own code or the first one's. A process that dies in the block, rather than
+    raising, never joins, and its peers wait in the gather.
+
+    Collective over the default process group: every rank must enter it, with the same ``label``,
+    in the same order among its collectives. Entered on some ranks only, e.g. by one expert-parallel
+    group, its gather waits for the others. The block must start no collective that a rank raising
+    before it would skip. Off a multi-rank run (:func:`is_distributed_run`), the block runs as it
+    is: in a launch whose process group is not set up, each rank runs alone with no collective to
+    wait in, where :func:`all_reduce`, whose value would be this rank's alone, refuses.
+    """
+    if not is_distributed_run():
+        yield
+        return
+    error: BaseException | None = None
+    try:
+        yield
+    except BaseException as e:  # a SystemExit or KeyboardInterrupt too, which all_reduce sends on
+        error = e
+
+    def outcome() -> None:
+        if error is not None:
+            raise error
+
+    all_reduce(label, outcome, lambda _: None)
+
+
 @dataclass(frozen=True)
 class DistributedState:
     """This process's place in a run: its rank, the run's size, and the device it computes on.
@@ -697,6 +760,19 @@ def distributed_run(
                 abort()
         if owns_group:
             _destroy_group(exc)
+
+
+def expert_parallel_state(model: torch.nn.Module) -> "ParallelState | None":
+    """Return the ``ParallelState`` of the model's routed experts, or ``None`` if none has one.
+
+    An expert-parallel load seeds every routed-expert module with a ``ParallelState`` that carries the
+    expert-model-parallel group; no other module of a HuggingFace model has one.
+    """
+    for module in model.modules():
+        state = getattr(module, "_parallel_state", None)
+        if state is not None and state.expert_model_parallel_group.is_initialized():
+            return state
+    return None
 
 
 class _StridedIterableShard(IterableDataset):
@@ -829,15 +905,18 @@ def shard_dataloader(loader: DataLoader, rank: int, world_size: int) -> DataLoad
     )
 
 
-def _reinstall_a2a_forwards(model, ep_mesh) -> int:
-    """Re-plant the torch_a2a TP forward wrappers that quantizer insertion clobbered.
+def reinstall_a2a_forwards(model, ep_mesh) -> int:
+    """Re-plant the routed experts' all-to-all forwards that quantizer insertion dropped.
 
     transformers installs its TP transforms by replacing ``module.forward`` on the instance
     (``install_forward``); for torch_a2a_experts that wrapper passes the EP ``process_group`` to the
     experts forward. Quantizer insertion rebinds ``module.forward``, dropping it, and the experts
-    forward then raises. Called after conversion, before the first forward. Only a forward quantizer
-    insertion rebound is planted again: a wrapper still in place is kept, since wrapping it again
-    would run its transforms twice. Without an ``ep_mesh`` there is nothing to re-plant.
+    forward then raises. Call this after conversion, before the first forward:
+    :func:`distributed_forward_loop` does, and so must a caller that quantizes an expert-parallel
+    model without that loop (a recipe that runs no calibration runs no loop). Only a forward
+    quantizer insertion rebound is planted again: a wrapper still in place is kept, since wrapping
+    it again would run its transforms twice. ``ep_mesh`` is the mesh the experts are sharded over;
+    without one there is nothing to re-plant. Returns how many forwards it planted again.
     """
     if ep_mesh is None:
         return 0
@@ -845,18 +924,16 @@ def _reinstall_a2a_forwards(model, ep_mesh) -> int:
         from transformers.distributed.tensor_parallel import ALL_PARALLEL_STYLES
     except ImportError:  # older transformers
         from transformers.integrations.tensor_parallel import ALL_PARALLEL_STYLES
-    try:
-        from transformers.distributed.tensor_parallel import _get_parameter_tp_plan
-    except ImportError:
-        from transformers.integrations.tensor_parallel import _get_parameter_tp_plan
+    get_parameter_plan = _hf_parameter_plan_lookup()
 
-    plan = getattr(model, "tp_plan", None) or {}
+    # transformers 5.19+ keeps the expert plan apart from the tensor-parallel one.
+    plan = getattr(model, "ep_plan", None) or getattr(model, "tp_plan", None) or {}
     if not plan:
         return 0
 
     n = 0
     for name, mod in model.named_modules():
-        style_name = _get_parameter_tp_plan(parameter_name=name, tp_plan=plan, is_weight=False)
+        style_name = get_parameter_plan(name, plan, False)
         if style_name not in ("torch_a2a_experts", "torch_a2a_router"):
             continue
         # Before transformers 5.16 a style installs its transforms as forward pre-hooks, which
@@ -878,6 +955,24 @@ def _reinstall_a2a_forwards(model, ep_mesh) -> int:
     return n
 
 
+def _hf_parameter_plan_lookup():
+    """Transformers' ``(name, plan, is_weight) -> style`` lookup in a tensor- or expert-parallel plan."""
+    for module, name in (
+        ("transformers.distributed.parallel_utils", "_get_parameter_plan"),  # 5.23+
+        ("transformers.distributed.tensor_parallel", "_get_parameter_plan"),  # 5.19-5.22
+        ("transformers.distributed.tensor_parallel", "_get_parameter_tp_plan"),
+        ("transformers.integrations.tensor_parallel", "_get_parameter_tp_plan"),
+    ):
+        try:
+            lookup = getattr(importlib.import_module(module), name)
+            break
+        except (ImportError, AttributeError):
+            continue
+    else:
+        raise ImportError("transformers has no tensor-parallel plan lookup")
+    return lambda name, plan, is_weight=True: lookup(name, plan, is_weight=is_weight)
+
+
 def _release_cached_cuda_memory():
     """Hand the caching allocator's reserved-but-unused pool back to the driver.
 
@@ -885,8 +980,11 @@ def _release_cached_cuda_memory():
     about a second.
     """
     if torch.cuda.is_initialized():
+        # perf imports this module, so its cache helper is imported here.
+        from .perf import clear_cuda_cache
+
         gc.collect()
-        torch.cuda.empty_cache()
+        clear_cuda_cache()
 
 
 def distributed_forward_loop(
@@ -894,14 +992,16 @@ def distributed_forward_loop(
     dataloader: DataLoader,
     device: torch.device | str | None = None,
     ep_mesh: "torch.distributed.device_mesh.DeviceMesh | None" = None,
+    forward: Callable[[Mapping], object] | None = None,
 ) -> Callable[[torch.nn.Module], None]:
     """Build an ``mtq.quantize`` ``forward_loop`` for a distributed (e.g. expert-parallel) model.
 
     Moves each batch onto ``device``, when given, and runs the captured ``model`` forward (the EP
-    all-reduce / all-to-all collectives fire inside that forward). A model whose plan
-    (:func:`distribution_plan`) is expert-parallel passes the ``ep_mesh`` its experts are sharded
-    over, for the all-to-all forwards that quantizer insertion drops to be re-installed before the
-    first forward; any other model passes none. ``mtq.quantize`` hands the
+    all-reduce / all-to-all collectives fire inside that forward), or ``forward(batch)`` when given,
+    for batches that need their own call into ``model``, such as a VLM's image-text batches. A
+    model whose plan (:func:`distribution_plan`) is expert-parallel passes the ``ep_mesh`` its
+    experts are sharded over, for the all-to-all forwards that quantizer insertion drops to be
+    re-installed before the first forward; any other model passes none. ``mtq.quantize`` hands the
     ``forward_loop`` callback an inner module that this closure ignores, calling the captured
     top-level ``model`` instead so the full distributed forward (and its collectives) runs.
 
@@ -909,7 +1009,8 @@ def distributed_forward_loop(
     the single-node ``_forward_loop`` runs them: a hybrid Mamba/attention model mutates its cache in
     place. Each batch is a mapping of the forward's keyword arguments, as ``model(**batch)`` takes;
     only its tensor values move to ``device``, so tensors nested in a value (a list of images, say)
-    must already be there.
+    must already be there. ``forward`` gets a new dict when ``device`` is given, and the loader's own
+    mapping otherwise: copy that before changing it.
     """
     # Local import to avoid any import cycle within modelopt.torch.utils.
     from modelopt.torch.utils.dataset_utils import _disable_use_cache
@@ -924,7 +1025,7 @@ def distributed_forward_loop(
         raise ValueError(f"{plan!r}: the ep_mesh spans {ep_mesh.size()} ranks, not {plan.ep_size}.")
 
     def calibrate(_inner_model):
-        _reinstall_a2a_forwards(model, ep_mesh)
+        reinstall_a2a_forwards(model, ep_mesh)
         with _disable_use_cache(model), torch.no_grad():
             # Hand the caching allocator's unused pool back: NCCL allocates its buffers outside it.
             _release_cached_cuda_memory()
@@ -939,7 +1040,10 @@ def distributed_forward_loop(
                         k: (v.to(device) if isinstance(v, torch.Tensor) else v)
                         for k, v in batch.items()
                     }
-                model(**batch)
+                if forward is None:
+                    model(**batch)
+                else:
+                    forward(batch)
             # Again for what runs next (amax sync, export collectives), past the forwards' pool.
             _release_cached_cuda_memory()
 
