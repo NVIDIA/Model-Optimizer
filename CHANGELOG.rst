@@ -44,6 +44,7 @@ Changelog
 *Speculative Decoding*
 
 - Offline training of the plain DFlash draft now supports context parallelism (``training.cp_size > 1``); other DFlash-family setups with ``cp_size > 1`` now raise an error.
+- Add ``training.dataloader_prefetch_to_device`` to ``examples/speculative_decoding/main.py``: it copies the next batch to the GPU on a side stream while the current step computes, instead of on the compute stream between steps. Streaming DFlash training steps were 6-8% faster in our tests, for one extra batch of GPU memory.
 
 *Megatron Framework (M-LM / M-Bridge)*
 
