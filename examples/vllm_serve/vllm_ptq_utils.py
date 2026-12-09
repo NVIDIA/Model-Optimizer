@@ -156,12 +156,27 @@ def _allocate_calibration_blocks(
             request_block_ids.append(block_ids)
         block_ids_batch.append(tuple(request_block_ids))
 
-    if next_block_id > kv_cache_config.num_blocks:
+    try:
+        # Optional vLLM >= 0.34 helpers; older releases back all KV-cache blocks up front.
+        from vllm.v1.worker.extensible_kv_cache import (
+            ensure_kv_cache_blocks,
+            num_committable_kv_blocks,
+        )
+    except ImportError:
+        available_blocks = kv_cache_config.num_blocks
+        ensure_kv_cache_blocks = None
+    else:
+        available_blocks = num_committable_kv_blocks(self.model_runner)
+
+    if next_block_id > available_blocks:
         raise RuntimeError(
             "Calibration batch requires "
             f"{next_block_id - 1} KV cache blocks, but only "
-            f"{kv_cache_config.num_blocks - 1} non-null blocks are available."
+            f"{max(available_blocks - 1, 0)} non-null blocks are available."
         )
+
+    if ensure_kv_cache_blocks is not None and allocated_block_ids:
+        ensure_kv_cache_blocks(self.model_runner, next_block_id)
 
     scheduler_fields = {field.name for field in dataclasses.fields(SchedulerOutput)}
     if "new_block_ids_to_zero" in scheduler_fields:
