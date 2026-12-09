@@ -154,6 +154,8 @@ Changelog
 
 *Misc*
 
+- Restoring PEFT LoRA layers from a ModelOpt state now refuses a ``lora_a_init`` / ``lora_b_init`` initializer name outside ``torch.nn.init`` before importing it, so a crafted checkpoint can no longer make ModelOpt import arbitrary modules.
+
 0.49.0 (2026-12-09)
 ^^^^^^^^^^^^^^^^^^^
 
