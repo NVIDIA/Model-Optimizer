@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 import numpy as np
 import torch
 import transformers
+from accelerate.utils import DistributedType
 from datasets import load_dataset
 from scripts.ar_validate import validate_ar
 from transformers import Trainer, TrainerCallback
@@ -243,6 +244,17 @@ class EagleTrainerWithAccLog(Trainer):
         # compute_loss drops num_items_in_batch, so Trainer must average the mean loss.
         self.model_accepts_loss_kwargs = False
 
+    def _clip_grad_norm(self, model):
+        """Let ``MasterWeightAdamW`` apply the clip as its update reads the gradients."""
+        optimizer = getattr(self.optimizer, "optimizer", self.optimizer)  # accelerate's wrapper
+        if (
+            isinstance(optimizer, MasterWeightAdamW)
+            and self.accelerator.distributed_type in (DistributedType.NO, DistributedType.MULTI_GPU)
+            and self.accelerator.scaler is None
+        ):
+            return optimizer.clip_grad_norm_(model.parameters(), self.args.max_grad_norm)
+        return super()._clip_grad_norm(model)
+
     def get_train_dataloader(self):
         """Apply ``dataloader_in_order``, which ``Trainer`` forwards only from transformers 5.15."""
         dataloader = super().get_train_dataloader()
@@ -280,16 +292,6 @@ class EagleTrainerWithAccLog(Trainer):
                     f"dflash_fp32_master_weights=false to train the draft without an fp32 "
                     f"master -- which costs acceptance length, but is the only option if the "
                     f"optimizer is the point (adamw_8bit and adafactor both land here)."
-                )
-            # `optim` defaults to adamw_torch_fused, and the fused kernel writes the update
-            # straight into the parameter it was handed -- which for us is the bf16 model
-            # weight, not the fp32 master, so the master would never advance. foreach is the
-            # multi-tensor path and is equivalent here.
-            if kwargs.pop("fused", False):
-                kwargs.setdefault("foreach", True)
-                print_rank_0(
-                    "dflash_fp32_master_weights: using the foreach AdamW path instead of "
-                    "the fused one, which cannot hold master weights."
                 )
             decay = self.get_decay_parameter_names(model)
             named = [(n, p) for n, p in model.named_parameters() if p.requires_grad]

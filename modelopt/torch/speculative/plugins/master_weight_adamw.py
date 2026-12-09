@@ -30,13 +30,96 @@ dtypes at forward time, because the model never holds a dtype the rest of it doe
 """
 
 import torch
+from torch.distributed.tensor import DTensor
 from torch.optim.adamw import adamw
 from transformers import TrainerCallback
+
+try:  # ships with torch's CUDA builds; without it the update runs on torch's kernels
+    import triton
+    import triton.language as tl
+except ImportError:
+    triton = None
 
 __all__ = ["MasterWeightAdamW", "VerifyMasterWeightsCallback"]
 
 # State keys this optimizer adds or owns, all of which must stay fp32 across a resume.
 _FP32_STATE_KEYS = ("master", "exp_avg", "exp_avg_sq", "max_exp_avg_sq")
+
+_UPDATE_BLOCK = 2048
+
+if triton is not None:
+
+    @triton.jit
+    def _master_adamw_kernel(
+        param_ptr,
+        grad_ptr,
+        master_ptr,
+        exp_avg_ptr,
+        exp_avg_sq_ptr,
+        bias_correction1_ptr,
+        bias_correction2_sqrt_ptr,
+        grad_scale_ptr,
+        numel,
+        lr,
+        beta1,
+        beta2,
+        eps,
+        weight_decay,
+        has_master: tl.constexpr,
+        has_grad_scale: tl.constexpr,
+        has_weight_decay: tl.constexpr,
+        block: tl.constexpr,
+    ):
+        # torch's fused AdamW math (ATen/native/cuda/fused_adam_utils.cuh) op for op, so the
+        # update is bit-identical, reading the gradient and writing the parameter in their own
+        # dtype rather than through fp32 copies of both.
+        offs = tl.program_id(0).to(tl.int64) * block + tl.arange(0, block)
+        mask = offs < numel
+        # torch rounds the group's float hyperparameters to fp32 before any arithmetic.
+        lr, beta1, beta2 = lr.to(tl.float32), beta1.to(tl.float32), beta2.to(tl.float32)
+        eps, weight_decay = eps.to(tl.float32), weight_decay.to(tl.float32)
+        bias_correction1 = tl.load(bias_correction1_ptr)
+        bias_correction2_sqrt = tl.load(bias_correction2_sqrt_ptr)
+        grad = tl.load(grad_ptr + offs, mask=mask)
+        if has_grad_scale:  # clipping's in-place `grad.mul_(scale)`, which casts the scale too
+            scale = tl.load(grad_scale_ptr).to(grad.dtype).to(tl.float32)
+            grad = (grad.to(tl.float32) * scale).to(grad.dtype)
+        grad = grad.to(tl.float32)
+        state_ptr = master_ptr if has_master else param_ptr
+        param = tl.load(state_ptr + offs, mask=mask)
+        exp_avg = tl.load(exp_avg_ptr + offs, mask=mask)
+        exp_avg_sq = tl.load(exp_avg_sq_ptr + offs, mask=mask)
+        if has_weight_decay:
+            param = tl.fma(-(lr * weight_decay), param, param)
+        exp_avg = tl.fma(beta1, exp_avg, tl.fma(-beta1, grad, grad))
+        grad_sq = grad * grad
+        exp_avg_sq = tl.fma(beta2, exp_avg_sq, tl.fma(-beta2, grad_sq, grad_sq))
+        denom = tl.div_rn(tl.sqrt_rn(exp_avg_sq), bias_correction2_sqrt) + eps
+        param = param - tl.div_rn(tl.div_rn(lr, bias_correction1) * exp_avg, denom)
+        tl.store(state_ptr + offs, param, mask=mask)
+        tl.store(exp_avg_ptr + offs, exp_avg, mask=mask)
+        tl.store(exp_avg_sq_ptr + offs, exp_avg_sq, mask=mask)
+        if has_master:
+            tl.store(param_ptr + offs, param.to(param_ptr.dtype.element_ty), mask=mask)
+
+
+def _triton_update_supported(group, params) -> bool:
+    """Whether ``_master_adamw_kernel`` can run this group's update in place of torch's."""
+    return (
+        triton is not None
+        and bool(group.get("fused"))
+        and not group.get("amsgrad", False)
+        and not group.get("maximize", False)
+        and not isinstance(group["lr"], torch.Tensor)
+        and all(
+            p.is_cuda
+            and not isinstance(p, DTensor)
+            and p.is_contiguous()
+            and p.grad.is_contiguous()
+            and p.grad.dtype == p.dtype
+            for p in params
+        )
+    )
 
 
 class MasterWeightAdamW(torch.optim.AdamW):
@@ -50,6 +133,27 @@ class MasterWeightAdamW(torch.optim.AdamW):
     serialises, so HF ``Trainer``'s ``optimizer.pt`` carries them across a resume.
     """
 
+    _grad_scale = None  # set by `clip_grad_norm_` for the next step to apply
+
+    def clip_grad_norm_(self, parameters, max_norm):
+        """``torch.nn.utils.clip_grad_norm_``, applied by the next ``step`` as it reads the grads.
+
+        Clipping multiplies every gradient in place, and the update then reads them all again.
+        When every group runs the fused update, the update applies the scale instead, with the
+        same result to the bit. Returns the gradients' total norm before clipping.
+        """
+        parameters = list(parameters)
+        if not all(
+            _triton_update_supported(group, [p for p in group["params"] if p.grad is not None])
+            for group in self.param_groups
+        ):
+            return torch.nn.utils.clip_grad_norm_(parameters, max_norm)
+        total_norm = torch.nn.utils.get_total_norm(
+            [p.grad for p in parameters if p.grad is not None]
+        )
+        self._grad_scale = torch.clamp(float(max_norm) / (total_norm + 1e-6), max=1.0)
+        return total_norm
+
     @torch.no_grad()
     def step(self, closure=None):
         """Run one AdamW step in fp32 and write the result back at the parameter's dtype.
@@ -62,6 +166,9 @@ class MasterWeightAdamW(torch.optim.AdamW):
         but it is silently wrong under FSDP2: for a ``DTensor`` parameter the assignment
         updates the wrapper's reported dtype while the local shard stays in the model's, so
         ``zeros_like(p)`` allocates the moments in bf16 after all.
+
+        On CUDA with ``fused=True``, the update runs as one Triton kernel per parameter that
+        reads the gradient and writes the parameter directly, bit-identical to torch's.
         """
         loss = None
         if closure is not None:
@@ -71,11 +178,6 @@ class MasterWeightAdamW(torch.optim.AdamW):
                 loss = closure()
 
         for group in self.param_groups:
-            if group.get("fused"):
-                raise ValueError(
-                    "fused AdamW writes through to the parameters it is given, which is not "
-                    "compatible with fp32 master weights. Use foreach instead."
-                )
             if group.get("differentiable"):
                 raise ValueError(
                     "differentiable AdamW builds a graph through the update, but this "
@@ -85,8 +187,10 @@ class MasterWeightAdamW(torch.optim.AdamW):
                 )
             amsgrad = group.get("amsgrad", False)
             capturable = group.get("capturable", False)
-            downcast, targets, grads, exp_avgs, exp_avg_sqs, max_exp_avg_sqs, steps = (
-                [],
+            # The fused kernel updates the tensors it is handed -- the fp32 masters -- in one
+            # pass, and like `capturable` it keeps the step count on the parameter's device.
+            fused = bool(group.get("fused"))
+            params, targets, exp_avgs, exp_avg_sqs, max_exp_avg_sqs, steps = (
                 [],
                 [],
                 [],
@@ -119,20 +223,16 @@ class MasterWeightAdamW(torch.optim.AdamW):
                 for key in ("exp_avg", "exp_avg_sq", *(("max_exp_avg_sq",) if amsgrad else ())):
                     if key not in state:
                         state[key] = torch.zeros_like(reference)
+                # torch keeps this on the parameter's device under `capturable` and `fused`,
+                # and those updates assert on it; everywhere else a CPU scalar is the
+                # documented fast path. Moved when a resume switches between the two.
+                step_device = p.device if capturable or fused else torch.device("cpu")
                 if "step" not in state:
-                    # torch keeps this on the parameter's device under `capturable`, and the
-                    # multi-tensor update asserts on it; everywhere else a CPU scalar is the
-                    # documented fast path.
-                    state["step"] = torch.zeros(
-                        (), dtype=torch.float32, device=p.device if capturable else "cpu"
-                    )
-                elif capturable and state["step"].device != p.device:
-                    state["step"] = state["step"].to(p.device)
-                target = state["master"] if needs_master else p
-                if needs_master:
-                    downcast.append((p, target))
-                targets.append(target)
-                grads.append(p.grad if p.grad.dtype == torch.float32 else p.grad.float())
+                    state["step"] = torch.zeros((), dtype=torch.float32, device=step_device)
+                elif state["step"].device != step_device:
+                    state["step"] = state["step"].to(step_device)
+                params.append(p)
+                targets.append(state["master"] if needs_master else p)
                 exp_avgs.append(state["exp_avg"])
                 exp_avg_sqs.append(state["exp_avg_sq"])
                 if amsgrad:
@@ -143,6 +243,47 @@ class MasterWeightAdamW(torch.optim.AdamW):
                 continue
 
             beta1, beta2 = group["betas"]
+            if _triton_update_supported(group, params):
+                torch._foreach_add_(steps, 1)  # what torch's fused update does first
+                # torch's pow, not Triton's: libdevice's differs from CUDA's in the last bit,
+                # and 1 - beta2**step magnifies that into the update.
+                bias_corrections = []
+                for beta in (beta1, beta2):
+                    correction = torch._foreach_pow(beta, steps)
+                    torch._foreach_neg_(correction)
+                    torch._foreach_add_(correction, 1)
+                    bias_corrections.append(correction)
+                torch._foreach_sqrt_(bias_corrections[1])
+                for p, target, exp_avg, exp_avg_sq, bias_correction1, bias_correction2_sqrt in zip(
+                    params, targets, exp_avgs, exp_avg_sqs, *bias_corrections
+                ):
+                    _master_adamw_kernel[(triton.cdiv(p.numel(), _UPDATE_BLOCK),)](
+                        p,
+                        p.grad,
+                        target,
+                        exp_avg,
+                        exp_avg_sq,
+                        bias_correction1,
+                        bias_correction2_sqrt,
+                        bias_correction1 if self._grad_scale is None else self._grad_scale,
+                        p.numel(),
+                        group["lr"],
+                        beta1,
+                        beta2,
+                        group["eps"],
+                        group["weight_decay"],
+                        has_master=target is not p,
+                        has_grad_scale=self._grad_scale is not None,
+                        has_weight_decay=group["weight_decay"] != 0,
+                        block=_UPDATE_BLOCK,
+                        num_warps=8,
+                        enable_fp_fusion=False,
+                    )
+                continue
+
+            if self._grad_scale is not None:
+                torch._foreach_mul_([p.grad for p in params], self._grad_scale)
+            grads = [p.grad if p.grad.dtype == torch.float32 else p.grad.float() for p in params]
             adamw(
                 targets,
                 grads,
@@ -159,10 +300,13 @@ class MasterWeightAdamW(torch.optim.AdamW):
                 maximize=group.get("maximize", False),
                 foreach=group.get("foreach"),
                 capturable=capturable,
+                fused=fused,
             )
-            for param, master in downcast:
-                param.copy_(master)
+            for param, target in zip(params, targets):
+                if target is not param:
+                    param.copy_(target)
 
+        self._grad_scale = None
         return loss
 
     def load_state_dict(self, state_dict):
@@ -176,7 +320,12 @@ class MasterWeightAdamW(torch.optim.AdamW):
         fp32: a checkpoint written by plain ``AdamW`` saved bf16 moments, and restoring those
         verbatim would leave the feature inert for the whole resumed run.
         """
+        # Which kernel runs the update is this run's choice, not state to restore: a
+        # checkpoint from a foreach run must not switch a fused run back, nor the reverse.
+        kernels = [(group.get("fused"), group.get("foreach")) for group in self.param_groups]
         super().load_state_dict(state_dict)
+        for group, (fused, foreach) in zip(self.param_groups, kernels):
+            group["fused"], group["foreach"] = fused, foreach
         # The positional id -> parameter map the base class builds, rather than an integer
         # index into a flattened parameter list: FSDP2 restores through torch's distributed
         # checkpoint, which keys the state by module FQN and deliberately does not convert
@@ -198,12 +347,6 @@ class MasterWeightAdamW(torch.optim.AdamW):
                         device=param.device, dtype=torch.float32, copy=True
                     )
         for group in self.param_groups:
-            if group.get("fused"):
-                # Every hyperparameter comes from the checkpoint, not from this run, so a
-                # checkpoint saved under the default `adamw_torch_fused` restores `fused` here
-                # and undoes what built this optimizer in the first place -- and `step()`
-                # refuses fused before it ever reaches the master.
-                group["fused"], group["foreach"] = False, True
             for param in group["params"]:
                 state = self.state.get(param)
                 if state is not None and param.dtype == torch.float32 and "master" in state:
