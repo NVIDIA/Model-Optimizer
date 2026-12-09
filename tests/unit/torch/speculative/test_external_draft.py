@@ -105,8 +105,15 @@ def test_tvd_ce_accepts_either_term_on_its_own(weights):
     )
 
 
-def test_unused_tvd_ce_weights_are_not_checked_for_other_objectives():
-    _convert(_tiny_causal_lm(), external_loss="tvd", external_tvd_alpha=0.0, external_ce_alpha=0.0)
+@pytest.mark.parametrize(
+    "weights",
+    [
+        {"external_tvd_alpha": 0.0, "external_ce_alpha": 0.0},
+        {"external_tvd_alpha": float("inf"), "external_ce_alpha": float("inf")},
+    ],
+)
+def test_unused_tvd_ce_weights_are_not_checked_for_other_objectives(weights):
+    _convert(_tiny_causal_lm(), external_loss="tvd", **weights)
 
 
 def test_switching_to_tvd_ce_with_zero_weights_is_rejected():

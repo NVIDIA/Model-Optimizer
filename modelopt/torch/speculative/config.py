@@ -15,6 +15,7 @@
 
 """Configurations for speculative decoding modes."""
 
+import math
 from copy import deepcopy
 from typing import Literal, Self
 
@@ -580,20 +581,18 @@ class ExternalDraftConfig(ModeloptBaseConfig):
     external_tvd_alpha: float = ModeloptField(
         default=0.9,
         ge=0.0,
-        allow_inf_nan=False,
         description=(
             "Weight on the TVD term when ``external_loss='tvd_ce'``. The two weights "
             "are not normalised: they scale the loss as given, so 0.9/0.1 is a "
             "convention rather than a constraint, and setting only one of them moves "
-            "the overall gradient magnitude as well as the ratio. Both must be finite, and "
-            "at least one must be positive."
+            "the overall gradient magnitude as well as the ratio. With 'tvd_ce', both "
+            "must be finite and at least one must be positive."
         ),
     )
 
     external_ce_alpha: float = ModeloptField(
         default=0.1,
         ge=0.0,
-        allow_inf_nan=False,
         description=(
             "Weight on the cross-entropy term when ``external_loss='tvd_ce'``. CE is "
             "added because TVD is bounded and so discriminates weakly between tokens "
@@ -627,12 +626,14 @@ class ExternalDraftConfig(ModeloptBaseConfig):
 
     @model_validator(mode="after")
     def _check_tvd_ce_weights(self) -> Self:
+        # Only tvd_ce reads the weights, so other objectives keep accepting any value.
+        if self.external_loss != "tvd_ce":
+            return self
+        for name in ("external_tvd_alpha", "external_ce_alpha"):
+            if not math.isfinite(getattr(self, name)):
+                raise ValueError(f"external_loss='tvd_ce' needs a finite {name}.")
         # With both weights at zero, tvd_ce trains on a loss that is identically zero.
-        if (
-            self.external_loss == "tvd_ce"
-            and self.external_tvd_alpha == 0.0
-            and self.external_ce_alpha == 0.0
-        ):
+        if self.external_tvd_alpha == 0.0 and self.external_ce_alpha == 0.0:
             raise ValueError(
                 "external_loss='tvd_ce' needs a positive external_tvd_alpha or "
                 "external_ce_alpha; with both at 0 the loss is always 0."
