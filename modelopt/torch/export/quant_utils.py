@@ -715,8 +715,8 @@ def _prefix_wildcard_summarize_exclude_modules(unquantized_layers, quantized_lay
     return res_summary
 
 
-def process_layer_quant_config(layer_config_dict):
-    """Processes per layer quantization information for TRTLLM export to quant_cfg.json."""
+def process_layer_quant_config(layer_config_dict, *, force_mixed_precision: bool = False):
+    """Build deployment metadata, retaining a per-layer map when explicitly requested."""
     per_layer_config: dict[str, Any] = {
         "quant_algo": None,
         "kv_cache_quant_algo": None,
@@ -839,8 +839,8 @@ def process_layer_quant_config(layer_config_dict):
         else:
             exclude_modules.append(prefix)
 
-    # If we have more than one quantization format, infer MIXED_PRECISION
-    if len(quantization_formats) > 1:
+    # Keep the canonical layer descriptors for mixed formats or an explicit opt-in.
+    if len(quantization_formats) > 1 or (force_mixed_precision and quantization_formats):
         per_layer_config["quant_algo"] = "MIXED_PRECISION"
         per_layer_config["exclude_modules"] = sorted(
             _prefix_wildcard_summarize_exclude_modules(
