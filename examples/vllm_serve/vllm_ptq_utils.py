@@ -383,8 +383,8 @@ def keep_mla_query_bf16(model: torch.nn.Module, quant_cfg):
 
     vLLM casts the MLA query to FP8 for an FP8 latent cache but reads a BF16 query for its NVFP4 MLA
     cache (``nvfp4_ds_mla``, sparse FlashMLA) and for an unquantized one, which is what a
-    per-head KV unit leaves on MLA layers. Only the KV units' constant-amax FP8 cast is removed;
-    any other query format a recipe sets is kept. ``quant_cfg`` is a config dict or a
+    per-head KV unit leaves on MLA layers. Only the KV units' constant-amax FP8 cast is removed; a
+    query rotation stays, and any other query format a recipe sets is kept. ``quant_cfg`` is a config dict or a
     ``QuantizeConfig``.
     """
     if VllmMLAAttention is None:
@@ -396,8 +396,16 @@ def keep_mla_query_bf16(model: torch.nn.Module, quant_cfg):
             continue
         query = _replay_quantizer_cfg(entries, f"{name}.q_bmm_quantizer")
         latent = _replay_quantizer_cfg(entries, f"{name}.kv_c_bmm_quantizer")
-        if _is_fp8(query, constant_amax=True) and not _is_fp8(latent):
-            disable.append({"quantizer_name": f"{name}.q_bmm_quantizer", "enable": False})
+        if (
+            isinstance(query, Mapping)
+            and _is_fp8(query, constant_amax=True)
+            and not _is_fp8(latent)
+        ):
+            entry = {"quantizer_name": f"{name}.q_bmm_quantizer", "enable": False}
+            if query.get("rotate"):
+                # A bare disable also drops the rotation, which must stay paired with K's.
+                entry["cfg"] = {"rotate": query["rotate"]}
+            disable.append(entry)
     if not disable:
         return quant_cfg
     print(f"MLA detected: {len(disable)} MLA queries stay BF16 (their KV cache is not FP8)")
@@ -471,6 +479,8 @@ def get_quant_config(quant_config: dict[str, Any], model: Any) -> dict[str, Any]
             quant_cfg = mtq.utils.update_quant_cfg_with_kv_cache_quant(
                 quant_cfg, quant_kv_cfg["quant_cfg"]
             )
+        if quant_cfg:
+            # Also for a KV preset passed as quant_cfg, which reaches MLA layers unextended.
             quant_cfg = keep_mla_query_bf16(model, quant_cfg)
 
     return quant_cfg

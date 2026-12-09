@@ -945,8 +945,10 @@ def test_update_kv_cfg_for_mla_extends_kv_presets(rope_dim, expected):
         ({"recipe_path": None, "kv_quant_cfg": "FP8_KV_CFG"}, True),
         # ... but its NVFP4 MLA cache (nvfp4_ds_mla) reads a BF16 query.
         ({"recipe_path": None, "kv_quant_cfg": "NVFP4_KV_CFG"}, False),
+        # A KV preset given as quant_cfg leaves the MLA latent unquantized.
+        ({"recipe_path": None, "kv_quant_cfg": None, "quant_cfg": "FP8_KV_CFG"}, False),
     ],
-    ids=("recipe", "fp8-preset", "nvfp4-preset"),
+    ids=("recipe", "fp8-preset", "nvfp4-preset", "kv-preset-as-quant-cfg"),
 )
 def test_get_quant_config_casts_the_mla_query_only_for_an_fp8_mla_cache(
     quant_config, mla_query_cast
@@ -955,7 +957,7 @@ def test_get_quant_config_casts_the_mla_query_only_for_an_fp8_mla_cache(
     mla = _new_attention(VllmMLAAttention)
     mla.qk_rope_head_dim = 0
 
-    cfg = ptq_utils.get_quant_config({**quant_config, "quant_cfg": None}, torch.nn.Sequential(mla))
+    cfg = ptq_utils.get_quant_config({"quant_cfg": None, **quant_config}, torch.nn.Sequential(mla))
 
     last = cfg["quant_cfg"][-1]
     last = last.model_dump(exclude_none=True) if hasattr(last, "model_dump") else last
@@ -1025,6 +1027,21 @@ def test_keep_mla_query_bf16_drops_only_the_kv_unit_cast(entries, query_cast_dro
         entry["quantizer_name"] for entry in ptq_utils.keep_mla_query_bf16(model, cfg)["quant_cfg"]
     ]
     assert (names[-1] == "0.q_bmm_quantizer") == query_cast_dropped
+
+
+@pytest.mark.skipif(VllmMLAAttention is None, reason="this vLLM has no MLAAttention")
+def test_keep_mla_query_bf16_keeps_the_query_rotation():
+    ptq_utils = _load_example_module("vllm_ptq_utils")
+    cfg = ptq_utils.keep_mla_query_bf16(
+        torch.nn.Sequential(_new_attention(VllmMLAAttention)),
+        {"quant_cfg": load_config("configs/ptq/units/kv_nvfp4_rotate")},
+    )
+    holder = torch.nn.Module()
+    holder.add_module("0", torch.nn.Module())
+    holder.get_submodule("0").q_bmm_quantizer = TensorQuantizer()
+    set_quantizer_by_cfg(holder, cfg["quant_cfg"])
+    query = holder.get_submodule("0.q_bmm_quantizer")
+    assert not query.is_enabled and query.rotate_is_enabled
 
 
 @pytest.mark.skipif(VllmMLAAttention is None, reason="this vLLM has no MLAAttention")
