@@ -36,6 +36,7 @@ Changelog
 - Add ``examples/hf_ptq/kld_eval_vllm.py``: it prints the conditional top-k KL divergence between a checkpoint that ``hf_ptq.py`` exported and the checkpoint it was quantized from, with both run in vLLM 0.32 or later.
 - Add ``--kld_eval`` to ``examples/hf_ptq/hf_ptq.py``: before export, it prints the conditional top-k KL divergence between the original and the quantized model on greedy continuations of chat prompts, and writes no evaluation artifact (Hugging Face may cache the dataset).
 - Added shared checkpoint utilities for converting native DeepSeek-V4 FP8 weights with UE8M0 block scales to BF16 and back. The DeepSeek-V4 PTQ example now uses the shared decoder.
+- ``examples/hf_ptq/hf_ptq.py`` now quantizes Kimi-K3 expert-parallel: each rank decompresses only its own share of the packed MXFP4 routed experts to bf16 as they load, and the model is calibrated with the chosen recipe. It needs ``--trust_remote_code``, transformers 5.13 or newer and compressed-tensors 0.16 or newer; the calibration-free streaming converter in ``examples/kimi`` remains the way to reproduce ``nvidia/Kimi-K3-NVFP4``.
 
 *Quantization - Recipes*
 
