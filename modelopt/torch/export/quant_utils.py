@@ -754,8 +754,10 @@ def _warn_routed_experts_in_mixed_formats(layer_formats: dict[str, tuple[str, in
         )
 
 
-def process_layer_quant_config(layer_config_dict, expert_formats=None):
-    """Processes per layer quantization information for TRTLLM export to quant_cfg.json.
+def process_layer_quant_config(
+    layer_config_dict, expert_formats=None, *, force_mixed_precision: bool = False
+):
+    """Build deployment metadata, retaining a per-layer map when explicitly requested.
 
     ``expert_formats`` adds the per-expert formats of fused-experts containers, which
     ``layer_config_dict`` records as one entry, to the mixed-format experts warning.
@@ -891,8 +893,8 @@ def process_layer_quant_config(layer_config_dict, expert_formats=None):
         | (expert_formats or {})
     )
 
-    # If we have more than one quantization format, infer MIXED_PRECISION
-    if len(quantization_formats) > 1:
+    # Keep the canonical layer descriptors for mixed formats or an explicit opt-in.
+    if len(quantization_formats) > 1 or (force_mixed_precision and quantization_formats):
         per_layer_config["quant_algo"] = "MIXED_PRECISION"
         per_layer_config["exclude_modules"] = sorted(
             _prefix_wildcard_summarize_exclude_modules(
