@@ -2827,9 +2827,11 @@ def export_mcore_gpt_to_hf(
         them, as the example does; unlike this function, Megatron-Bridge doesn't copy the vision
         tower from ``source_path``.
 
+        Export an EAGLE-3 draft (``export_extra_modules=True``) at any parallelism with
+        :func:`~modelopt.torch.export.export_megatron_speculative_draft` instead.
+
         Megatron-Bridge doesn't export these yet:
 
-        * EAGLE modules (``export_extra_modules=True``);
         * models whose Megatron-Bridge bridge post-processes the exported weights (e.g.
           Nemotron 3.5 Super VL);
         * KV-cache quantizers, with a Megatron-Bridge older than NVIDIA-NeMo/Megatron-Bridge#7057
@@ -2849,7 +2851,8 @@ def export_mcore_gpt_to_hf(
         "export_mcore_gpt_to_hf is deprecated as of 0.50.0 and planned for removal in 0.51.0. "
         "Where it supports the checkpoint, export with Megatron-Bridge's "
         "AutoBridge.save_hf_pretrained_modelopt instead; see this function's docstring for what "
-        "it doesn't export (e.g. EAGLE and Medusa modules).",
+        "it doesn't export (e.g. Medusa modules); export EAGLE-3 drafts with "
+        "export_megatron_speculative_draft.",
         DeprecationWarning,
         stacklevel=2,
     )
