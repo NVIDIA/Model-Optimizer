@@ -148,6 +148,7 @@ from .quant_format import (
     QUANTIZATION_W4A16_NVFP4,
 )
 from .quant_utils import (
+    PRQ_EXPORT_UNSUPPORTED,
     _get_kv_cache_postprocess_config,
     _get_uncalibrated_static_input_module_names,
     fuse_prequant_layernorm,
@@ -164,6 +165,7 @@ from .quant_utils import (
     preprocess_linear_fusion,
     sync_tied_input_amax,
     to_quantized_weight,
+    uses_prq_quantization,
 )
 from .registry import ExportContext, ExportModuleRegistry, PrepareMoEInputsRegistry
 
@@ -1111,6 +1113,8 @@ def _prepare_model_for_export(model, dtype, is_modelopt_qlora):
     the quant config.
     """
     _check_export_offload(model, whole_state=True)
+    if uses_prq_quantization(model):
+        raise NotImplementedError(PRQ_EXPORT_UNSUPPORTED)
 
     _convert_custom_backends(model)
     dtype = _resolve_export_dtype(model, dtype)

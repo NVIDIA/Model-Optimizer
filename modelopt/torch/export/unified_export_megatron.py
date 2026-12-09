@@ -80,6 +80,7 @@ from .quant_format import (
     QUANTIZATION_W4A16_NVFP4,
 )
 from .quant_utils import (
+    PRQ_EXPORT_UNSUPPORTED,
     get_activation_scaling_factor,
     get_kv_cache_dtype,
     get_kv_cache_scaling_factor,
@@ -90,6 +91,7 @@ from .quant_utils import (
     process_layer_quant_config,
     to_quantized_weight,
     uses_iq_quantization,
+    uses_prq_quantization,
 )
 
 with import_plugin("transformers", verbose=False):
@@ -394,6 +396,9 @@ class GPTModelExporter:
         is_last_stage_main_rank = pp_rank == pp_size - 1 and tp_rank == 0
         is_writer_rank = self._is_sidecar_writer_rank(is_last_stage_main_rank)
 
+        # Agreed across ranks, like the GGML flag below, so every rank raises or none does.
+        if self._any_rank(uses_prq_quantization(self.model)):
+            raise NotImplementedError(PRQ_EXPORT_UNSUPPORTED)
         if self._any_rank_uses_iq_quantization():
             # Both sizes below are identical on every rank, and the GGML flag is agreed across
             # ranks, so these raise everywhere or nowhere. Raising on only a subset would strand
