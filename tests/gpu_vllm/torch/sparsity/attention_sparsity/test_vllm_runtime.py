@@ -312,15 +312,15 @@ def test_nvfp4_install_composes_real_quantizers_with_optional_sparsity(
     assert type(attention.impl) is expected_impl_cls
     for name in ("q", "k", "p", "v"):
         assert getattr(attention, f"{name}_bmm_quantizer").is_nvfp4_dynamic
-    assert attention.k_bmm_quantizer._amax == 6.0 * 448.0
-    assert attention.v_bmm_quantizer._amax == 6.0 * 448.0
+    assert attention.k_bmm_quantizer._amax == 448.0
+    assert attention.v_bmm_quantizer._amax == 448.0
     assert attention._query_quant_in_kernel is True
     assert attention._value_quant_in_kernel is True
     assert attention.impl.quant_kw == {
         "p_qdq": "nvfp4",
         "p_qdq_amax": 1.0,
         "v_qdq": "nvfp4",
-        "v_qdq_amax": 6.0 * 448.0,
+        "v_qdq_amax": 448.0,
     }
     assert bool(attention.impl.sparse_kw) is with_sparse
     assert report.installed_layers == ("attn",)

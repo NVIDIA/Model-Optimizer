@@ -41,7 +41,11 @@ from modelopt.torch.quantization import tensor_quant
 from modelopt.torch.quantization.config import QuantizeConfig
 from modelopt.torch.utils import mlflow as mlflow_lib
 from modelopt.torch.utils import safe_load, safe_save
-from modelopt.torch.utils.distributed import DistributionPlan, set_distribution_plan
+from modelopt.torch.utils.distributed import (
+    DistributedState,
+    DistributionPlan,
+    set_distribution_plan,
+)
 from modelopt.torch.utils.mlflow import describe_run, run_tags
 
 _EXAMPLES_DIR = Path(__file__).resolve().parents[3] / "examples" / "hf_ptq"
@@ -69,6 +73,8 @@ def _parse_hf_ptq_args(monkeypatch, *args):
         else parsed_args.dataset
     )
     parsed_args.calib_size = [int(num_sample) for num_sample in parsed_args.calib_size.split(",")]
+    # As main() leaves a single-process run's args.
+    parsed_args.dist_state = DistributedState(rank=0, world_size=1, device=torch.device("cpu"))
     return hf_ptq, parsed_args
 
 
@@ -273,14 +279,21 @@ def test_recipe_help_distinguishes_weight_and_kv_autoquant(monkeypatch, capsys):
         ("general/auto_quantize/kv_fp8_nvfp4_cast_kl_div_at_5p4bits", 2, 2),
     ],
 )
-def test_fsdp2_default_batch_size_is_limited_to_autoquant(
-    monkeypatch, recipe, batch_size, expected
+@pytest.mark.parametrize("launch", ["use_fsdp2", "several_ranks"])
+def test_distributed_default_batch_size_is_limited_to_autoquant(
+    monkeypatch, launch, recipe, batch_size, expected
 ):
+    """Under FSDP2 or on several ranks, AutoQuantize probes no batch size: a rank running out of
+    memory while probing would leave the others in the probe's collectives."""
     monkeypatch.setenv("RANK", "0")
-    cli = ["--pyt_ckpt_path", "/local/model", "--use_fsdp2", "--batch_size", str(batch_size)]
+    cli = ["--pyt_ckpt_path", "/local/model", "--batch_size", str(batch_size)]
+    if launch == "use_fsdp2":
+        cli.append("--use_fsdp2")
     if recipe is not None:
         cli += ["--recipe", recipe]
     hf_ptq, args = _parse_hf_ptq_args(monkeypatch, *cli)
+    if launch == "several_ranks":  # torchrun without FSDP2
+        args.dist_state = DistributedState(rank=0, world_size=2, device=torch.device("cpu"))
     # GPU memory probing and dataset loading are unavailable in this offline argument test.
     monkeypatch.setattr(hf_ptq, "get_max_batch_size", lambda *_args, **_kwargs: 4)
 
