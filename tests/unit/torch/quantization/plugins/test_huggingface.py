@@ -36,17 +36,24 @@ from _test_utils.torch.transformers_models import (
 import modelopt.torch.quantization as mtq
 from modelopt.recipe.loader import load_recipe
 from modelopt.torch.quantization.algorithms import _AutoQuantizeBaseSearcher
-from modelopt.torch.quantization.config import LayerwiseConfig
+from modelopt.torch.quantization.config import LayerwiseConfig, QuantizerAttributeConfig
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
-from modelopt.torch.quantization.ggml.common import pinned_importance, pinned_packed_weight
+from modelopt.torch.quantization.ggml.common import (
+    pin_packed_weight,
+    pinned_importance,
+    pinned_packed_weight,
+)
 from modelopt.torch.quantization.nn import QuantLinear, QuantModuleRegistry, TensorQuantizer
 from modelopt.torch.quantization.plugins.huggingface import (
     _QuantHFParallelLinear,
+    _transposed_quantize,
     _TransposedExpertsCalibMixin,
     convert_hf_parallel_linears_on_the_fly,
     get_homogeneous_hf_decoder_layers,
     is_homogeneous_hf_model,
 )
+from modelopt.torch.quantization.repair import IQRepairPolicy, plan_iq_repair
+from modelopt.torch.quantization.repair_formats import IQScaleState
 from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCollector
 from modelopt.torch.utils.distributed import DistributionPlan, set_distribution_plan
 
@@ -55,6 +62,10 @@ pytest.importorskip("transformers")
 import transformers
 from transformers import AutoModelForCausalLM, LlamaForCausalLM
 from transformers.integrations.finegrained_fp8 import FP8Linear
+from transformers.models.gpt_oss.configuration_gpt_oss import GptOssConfig
+from transformers.models.gpt_oss.modeling_gpt_oss import GptOssExperts
+from transformers.models.llama4.configuration_llama4 import Llama4TextConfig
+from transformers.models.llama4.modeling_llama4 import Llama4TextExperts
 
 
 class HFModel(nn.Module):
@@ -286,6 +297,143 @@ def test_fp8_linear_per_tensor_dequant(monkeypatch):
     )
 
 
+@pytest.mark.parametrize("block_scaled", [False, True], ids=["per_tensor", "block_scaled"])
+def test_fp8_linear_calibrates_and_unpacks_its_scaled_weight_in_the_model_dtype(block_scaled):
+    # The stored FP8 values lack the weight's scale: calibrated on them, the amax landed in the FP8
+    # range, and unpacked into fp32 the weight could not run in a bf16 model's forward. Off the GPU,
+    # block-scaled weights dequantize without Triton.
+    model = nn.Sequential(FP8Linear(256, 256, block_size=(128, 128)))
+    model.config = transformers.PretrainedConfig(dtype=torch.bfloat16)
+    fp8 = torch.randn(256, 256).to(torch.float8_e4m3fn)
+    with torch.no_grad():
+        model[0].weight.copy_(fp8)
+    if block_scaled:
+        scale = torch.tensor([[0.01, 0.02], [0.03, 0.04]])
+        with torch.no_grad():
+            model[0].weight_scale_inv.copy_(scale)
+        scaled = fp8.float() * scale.repeat_interleave(128, 0).repeat_interleave(128, 1)
+        scaled = scaled.bfloat16()
+    else:
+        # Scaled in float32, then rounded once: 0.01 itself does not survive bf16.
+        model[0].weight_scale_inv = nn.Parameter(torch.tensor(0.01))
+        scaled = (fp8.float() * 0.01).bfloat16()
+    quant_cfg = [
+        {"quantizer_name": "*", "enable": False},
+        {"quantizer_name": "*weight_quantizer", "cfg": {"num_bits": 8, "axis": None}},
+    ]
+    mtq.quantize(model, {"quant_cfg": quant_cfg, "algorithm": "max"}, forward_loop=None)
+    torch.testing.assert_close(model[0].weight_quantizer.amax.float(), scaled.abs().amax().float())
+    # Folding would write the quantized scaled weight into the unscaled FP8 storage.
+    with pytest.raises(ValueError, match=r"Call unpack_weight\(\)"):
+        mtq.fold_weight(model)
+    # Offloaded, the weight is a placeholder: unpacking it would drop the scales and keep no values.
+    offloaded = copy.deepcopy(model[0]).to("meta")
+    with pytest.raises(ValueError, match="dequantized"):
+        offloaded.unpack_weight()
+    assert offloaded.weight.dtype == torch.float8_e4m3fn and hasattr(offloaded, "weight_scale_inv")
+
+    model[0].unpack_weight()
+    assert model[0].weight.dtype == torch.bfloat16
+    assert torch.equal(model[0].weight, scaled)
+    model(torch.randn(4, 256, dtype=torch.bfloat16))
+
+
+@pytest.mark.parametrize(
+    ("cfg", "algorithm"),
+    [
+        ({"num_bits": 4, "block_sizes": {-1: 128}}, {"method": "gptq", "block_size": 128}),
+        ({"num_bits": "iq2_s", "block_sizes": {-1: 256}, "backend": "ggml"}, "imatrix"),
+        # Refused before the first stage writes its statistics.
+        ({"num_bits": 4, "block_sizes": {-1: 128}}, ["max", {"method": "gptq", "block_size": 128}]),
+    ],
+    ids=["gptq", "imatrix", "max_then_gptq"],
+)
+def test_native_fp8_linear_rejects_packed_weight_updates(cfg, algorithm):
+    # GPTQ and imatrix write the weight in place, but calibration only sees a dequantized copy of
+    # the FP8 weight: they must refuse it before calibrating rather than lose the update.
+    model = nn.Sequential(FP8Linear(256, 256, block_size=(128, 128)))
+    with torch.no_grad():
+        model[0].weight.copy_(torch.randn(256, 256).to(torch.float8_e4m3fn))
+    weight = model[0].weight.float()
+    model.train()
+    model[0].eval()
+    quant_cfg = [
+        {"quantizer_name": "*", "enable": False},
+        {"quantizer_name": "*weight_quantizer", "cfg": cfg},
+    ]
+
+    with pytest.raises(ValueError, match=r"Call unpack_weight\(\)"):
+        mtq.quantize(
+            model,
+            {"quant_cfg": quant_cfg, "algorithm": algorithm},
+            forward_loop=lambda m: m(torch.randn(4, 256)),
+        )
+    assert torch.equal(model[0].weight.float(), weight)
+    assert not hasattr(model[0].weight_quantizer, "_amax")
+    # A caller that catches the refusal gets its modules' modes back.
+    assert model.training and not model[0].training
+
+
+def test_fp8_linear_calibrates_every_enabled_stage_of_a_sequential_weight_quantizer():
+    # A sequential quantizer's is_enabled reports its first stage: with that one disabled, the
+    # enabled second stage must still calibrate on the scaled weight.
+    model = nn.Sequential(FP8Linear(256, 256, block_size=(128, 128)))
+    model[0].weight_scale_inv = nn.Parameter(torch.tensor(0.01))
+    with torch.no_grad():
+        model[0].weight.copy_(torch.randn(256, 256).to(torch.float8_e4m3fn))
+    int8 = {"num_bits": 8, "axis": None}
+    quant_cfg = [
+        {"quantizer_name": "*", "enable": False},
+        {"quantizer_name": "*weight_quantizer", "cfg": [int8, int8]},
+        {"quantizer_name": "*weight_quantizer.0", "enable": False},
+    ]
+    mtq.quantize(model, {"quant_cfg": quant_cfg, "algorithm": "max"}, forward_loop=None)
+    torch.testing.assert_close(
+        model[0].weight_quantizer[1].amax, model[0].weight.float().abs().amax() * 0.01
+    )
+
+
+@pytest.mark.parametrize(
+    ("cfg", "method"),
+    [
+        ({"num_bits": 4, "block_sizes": {-1: 128}}, {"method": "gptq", "block_size": 128}),
+        ({"num_bits": "iq2_s", "block_sizes": {-1: 256}, "backend": "ggml"}, {"method": "imatrix"}),
+    ],
+    ids=["gptq", "imatrix"],
+)
+def test_layerwise_calibration_refuses_a_later_packed_fp8_linear_before_any_layer(cfg, method):
+    # Layerwise GPTQ and imatrix calibrate one layer at a time: a packed FP8 linear in the second
+    # layer must be refused before the first layer's inputs are captured or its weights rewritten.
+    model = get_tiny_llama(hidden_size=256, intermediate_size=256)
+    packed = FP8Linear(256, 256, block_size=(128, 128))
+    with torch.no_grad():
+        packed.weight.copy_(torch.randn(256, 256).to(torch.float8_e4m3fn))
+    model.model.layers[1].mlp.down_proj = packed
+    first = {n: p.detach().clone() for n, p in model.model.layers[0].named_parameters()}
+    model.train()
+    model.model.layers[0].eval()
+    calls = []
+
+    def forward_loop(m):
+        calls.append(1)
+        m(torch.randint(0, 32, (1, 8)))
+
+    quant_cfg = [
+        {"quantizer_name": "*", "enable": False},
+        {"quantizer_name": "*mlp*weight_quantizer", "cfg": cfg},
+    ]
+    algorithm = {**method, "layerwise": {"enable": True}}
+    with pytest.raises(ValueError, match=r"Call unpack_weight\(\)"):
+        mtq.quantize(model, {"quant_cfg": quant_cfg, "algorithm": algorithm}, forward_loop)
+    assert not calls
+    for name, param in model.model.layers[0].named_parameters():
+        assert torch.equal(param, first[name]), name
+    quantizers = [m for m in model.model.layers[0].modules() if isinstance(m, TensorQuantizer)]
+    assert quantizers and not any(hasattr(q, "_amax") for q in quantizers)
+    assert model.training and model.model.layers[1].training
+    assert not model.model.layers[0].training
+
+
 @pytest.mark.skipif(
     not hasattr(transformers, "NemotronHConfig"),
     reason="NemotronH is not supported by this Transformers version",
@@ -414,22 +562,63 @@ def test_is_homogeneous_hf_model_gpt_oss():
     assert is_homogeneous_hf_model(model)
 
 
-def test_gpt_oss_experts_iter_weights_for_calibration_transposed():
-    """``_QuantGptOssExperts`` quantizes its expert weights *transposed* in the forward
-    (``_transposed_quantize`` puts the contraction ``in_dim`` last). Weight-only
-    calibration must yield the same transposed view; otherwise the unconditional
-    ``weight_only_quantize`` locks a non-transposed block-quant ``_original_shape`` and the
-    calibration forward then raises "Input shape has changed" for static-block NVFP4.
-    """
-    # Use intermediate_size != hidden_size so both expert weights are non-square and the
-    # transpose is observable in the shape.
-    model = get_tiny_gpt_oss(num_hidden_layers=1, hidden_size=32, intermediate_size=48)
-    mtq.replace_quant_module(model)
-    experts = model.model.layers[0].mlp.experts
-    assert hasattr(experts, "gate_up_proj_weight_quantizer")
+@pytest.mark.parametrize("sequential", [False, True])
+@pytest.mark.parametrize("expert_cls", [Llama4TextExperts, GptOssExperts])
+def test_transposed_experts_calibration_and_repair_gradients(expert_cls, sequential):
+    """Expert forwards use the calibrated layout and train native IQ masters while weights freeze."""
+    set_seed(17)
+    config_cls = Llama4TextConfig if expert_cls is Llama4TextExperts else GptOssConfig
+    experts = expert_cls(
+        config_cls(
+            hidden_size=256,
+            intermediate_size=512,
+            num_local_experts=2,
+            num_experts_per_tok=1,
+        )
+    )
+    weight_config = {"num_bits": "iq2_s", "backend": "ggml", "block_sizes": {-1: 256}}
+    mtq.quantize(
+        experts,
+        {
+            "quant_cfg": [
+                {"quantizer_name": "*", "enable": False},
+                {
+                    "quantizer_name": "*weight_quantizer",
+                    "cfg": [{"num_bits": 8}, weight_config] if sequential else weight_config,
+                },
+            ],
+            "algorithm": None,
+        },
+    )
+    fmt = GGML_FORMAT_REGISTRY["iq2_s"]
+    with torch.no_grad():
+        for parameter in experts.parameters():
+            parameter.zero_()
+        for name in ("gate_up_proj", "down_proj"):
+            weight = experts._parameters[name]
+            container = getattr(experts, name + "_weight_quantizer")
+            if sequential:
+                container[0].disable()
+            quantizer = container[1] if sequential else container
+            shape = weight.transpose(-1, -2).shape
+            packed = torch.randint(
+                0,
+                256,
+                (*shape[:-1], shape[-1] // fmt.block_size, fmt.block_bytes),
+                dtype=torch.uint8,
+            )
+            packed = fmt.replace_payload_scales(
+                packed.reshape(-1, fmt.block_bytes),
+                torch.full((weight.numel() // fmt.block_size,), 2**-6, dtype=torch.float16),
+            ).reshape_as(packed)
+            weight.copy_(
+                fmt.dequantize(packed, torch.tensor(shape), dtype=weight.dtype).transpose(-1, -2)
+            )
+            quantizer._setup_for_blockquant(weight.transpose(-1, -2))
+            processed = quantizer._process_for_blockquant(weight.transpose(-1, -2))
+            pin_packed_weight(quantizer, fmt.name, packed, source=processed)
 
     yielded = {q: w for w, q in experts.iter_weights_for_calibration()}
-    # Stored weights are (num_experts, in_dim, out_dim); calibration must see (…, out_dim, in_dim).
     assert (
         yielded[experts.gate_up_proj_weight_quantizer].shape
         == experts.gate_up_proj.transpose(-1, -2).shape
@@ -438,6 +627,51 @@ def test_gpt_oss_experts_iter_weights_for_calibration_transposed():
         yielded[experts.down_proj_weight_quantizer].shape
         == experts.down_proj.transpose(-1, -2).shape
     )
+    inputs = (torch.randn(4, 256) * 0.05).requires_grad_()
+    routing = (
+        {"router_indices": torch.tensor([[0], [1], [0], [1]]), "routing_weights": torch.ones(4, 1)}
+        if expert_cls is GptOssExperts
+        else {}
+    )
+    policy = IQRepairPolicy()
+    try:
+        fields = policy.prepare_plan(plan_iq_repair([experts]), 0)
+        before = experts(inputs, **routing)
+        before.square().sum().backward()
+        assert all(field.grad is not None and field.grad.abs().sum() > 0 for field in fields)
+        assert all(parameter.grad is None for parameter in experts.parameters())
+        if expert_cls is GptOssExperts and sequential:
+            with pytest.raises(RuntimeError):
+                experts(inputs[:, :-1], **routing)
+            for name, (weight, _) in zip(
+                ("gate_up_proj", "down_proj"), experts.iter_weights_for_calibration(), strict=True
+            ):
+                assert (
+                    weight.untyped_storage().data_ptr()
+                    == experts._parameters[name].untyped_storage().data_ptr()
+                )
+        with torch.no_grad():
+            for field in fields:
+                field.add_(field.grad, alpha=-0.01)
+        policy.project_()
+        updated = experts(inputs, **routing).detach()
+        assert not torch.equal(before, updated)
+        native = {
+            binding.quantizer: state.native_payload().clone()
+            for binding, state, _, _ in policy.adapters
+        }
+        policy.finalize_()
+        ordinary = experts(inputs, **routing)
+        torch.testing.assert_close(ordinary, updated, rtol=1e-5, atol=1e-6)
+        gradients = torch.autograd.grad(
+            ordinary.sum(),
+            tuple(experts._parameters[name] for name in ("gate_up_proj", "down_proj")),
+        )
+        assert all(gradient.abs().sum() > 0 for gradient in gradients)
+        for quantizer, expected in native.items():
+            assert torch.equal(pinned_packed_weight(quantizer, fmt.name), expected)
+    finally:
+        policy.close()
 
 
 def test_transposed_experts_calib_mixin_yields_transposed_views():
@@ -560,3 +794,81 @@ def test_initialize_qdq_weights_hf_roundtrip(tmp_path, num_bits, gptq):
         parameter.grad = torch.ones_like(parameter)
     optimizer.step()
     torch.testing.assert_close(restored(inputs).logits, before, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("sequential", [False, True])
+def test_gpt_oss_experts_reconfiguration_and_failed_forward_cleanup(sequential):
+    model = get_tiny_gpt_oss(num_hidden_layers=1, hidden_size=32, intermediate_size=48)
+    experts = model.model.layers[0].mlp.experts
+    cfg = {"num_bits": 8}
+    mtq.quantize(
+        experts,
+        {
+            "quant_cfg": [
+                {"quantizer_name": "*", "enable": False},
+                {
+                    "quantizer_name": "*weight_quantizer",
+                    "cfg": [cfg, cfg] if sequential else cfg,
+                    "enable": True,
+                },
+            ],
+            "algorithm": None,
+        },
+    )
+    quantizers = [experts.gate_up_proj_weight_quantizer, experts.down_proj_weight_quantizer]
+    seen = []
+    hooks = [
+        q.register_forward_hook(lambda module, _args, _output: seen.append(id(module)))
+        for q in quantizers
+    ]
+    inputs = torch.randn(4, 32, dtype=experts.gate_up_proj.dtype)
+    routing = {
+        "router_indices": torch.tensor([[0], [1], [0], [1]]),
+        "routing_weights": torch.ones(4, 1, dtype=inputs.dtype),
+    }
+    try:
+        expected = experts(inputs, **routing).detach()
+        assert set(seen) == {id(q) for q in quantizers}
+        with pytest.raises(RuntimeError):
+            experts(inputs[:, :-1], **routing)
+        assert not experts._enable_weight_quantization and not experts._down_proj_mul
+        assert all(not hasattr(q, "_cached_quant_val") for q in experts.modules())
+        yielded = list(experts.iter_weights_for_calibration())
+        for name, (weight, _) in zip(("gate_up_proj", "down_proj"), yielded, strict=True):
+            assert (
+                weight.untyped_storage().data_ptr()
+                == experts._parameters[name].untyped_storage().data_ptr()
+            )
+        seen.clear()
+        torch.testing.assert_close(experts(inputs, **routing), expected, rtol=0, atol=0)
+        assert set(seen) == {id(q) for q in quantizers}
+    finally:
+        for hook in hooks:
+            hook.remove()
+
+
+def test_transposed_native_fields_keep_master_gradients_and_ordinary_ste():
+    torch.manual_seed(17)
+    weight = torch.randn(256, 2)
+    quantizer = TensorQuantizer(
+        QuantizerAttributeConfig(num_bits="iq1_m", backend="ggml", block_sizes={-1: 256})
+    )
+    quantizer(weight.T.contiguous())
+    state = IQScaleState(quantizer, weight.T.contiguous(), weight.T.shape)
+    object.__setattr__(quantizer, "_fake_quantize", state)
+    quantizer._local_repair_active = True
+    try:
+        output = _transposed_quantize(weight, quantizer)
+        torch.testing.assert_close(output, state(weight.T.contiguous()).T, rtol=0, atol=0)
+        output.square().sum().backward()
+        assert all(p.grad is not None and p.grad.abs().sum() > 0 for p in state.parameters())
+        assert not weight.requires_grad and weight.grad is None
+    finally:
+        del quantizer._fake_quantize
+        del quantizer._local_repair_active
+    source = weight.clone().requires_grad_()
+    ordinary = _transposed_quantize(source, quantizer)
+    torch.testing.assert_close(ordinary, quantizer(source.T.contiguous()).T, rtol=0, atol=0)
+    torch.testing.assert_close(
+        torch.autograd.grad(ordinary.sum(), source)[0], torch.ones_like(source)
+    )

@@ -35,6 +35,7 @@ import modelopt.torch.quantization as mtq
 from modelopt.torch.export import distributed_writer, unified_export_hf
 from modelopt.torch.export.model_utils import (
     TiedWeightMap,
+    extract_and_prepare_language_model_from_vl,
     get_language_model_from_vl,
     is_multimodal_model,
 )
@@ -104,6 +105,16 @@ def test_language_model_extraction_rejects_competing_roots_when_strict():
         get_language_model_from_vl(model, strict=True)
 
 
+def test_language_model_preparation_fails_closed_on_competing_roots():
+    full_model = torch.nn.Module()
+    full_model.model = torch.nn.Module()
+    full_model.model.language_model = torch.nn.Module()
+    full_model.language_model = torch.nn.Module()
+
+    with pytest.raises(ValueError, match="multiple language-model roots"):
+        extract_and_prepare_language_model_from_vl(full_model)
+
+
 @pytest.mark.parametrize(
     ("configured_dtype", "dtype", "expected_dtype", "warning_count"),
     [
@@ -112,6 +123,9 @@ def test_language_model_extraction_rejects_competing_roots_when_strict():
         (torch.bfloat16, None, torch.bfloat16, 0),
         (torch.bfloat16, torch.bfloat16, torch.bfloat16, 0),
         (torch.bfloat16, torch.float16, torch.float16, 1),
+        # As transformers' save_pretrained leaves it.
+        ("bfloat16", None, torch.bfloat16, 0),
+        ("bfloat16", torch.float16, torch.float16, 1),
     ],
 )
 def test_resolve_export_dtype(configured_dtype, dtype, expected_dtype, warning_count, recwarn):
@@ -1460,7 +1474,9 @@ def test_an_expert_parallel_export_it_cannot_write_is_refused_before_folding(
     mtq.quantize(model, mtq.FP8_DEFAULT_CFG, lambda m: m(torch.randn(2, 16)))
     set_distribution_plan(model, plan)
     if offloaded:
-        monkeypatch.setattr(unified_export_hf, "has_accelerate_offload", lambda model: True)
+        monkeypatch.setattr(
+            unified_export_hf, "has_accelerate_offload", lambda model, **kwargs: True
+        )
     before = {k: v.clone() for k, v in model.state_dict().items()}
 
     with pytest.raises(NotImplementedError, match=refusal):

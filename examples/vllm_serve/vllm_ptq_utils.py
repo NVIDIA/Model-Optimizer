@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import dataclasses
+import inspect
 import warnings
 from collections.abc import Callable
 from pathlib import Path
@@ -78,6 +79,20 @@ def _get_calibration_block_count(
             kpool_tail_spec_types = (KpoolTailSpec,)
             uniform_kv_cache_spec_types = (UniformTypeKVCacheSpecs,)
 
+        try:
+            reserved_params = inspect.signature(_reserved_block_count).parameters
+        except (TypeError, ValueError):
+            reserved_params = {}
+
+        extra_kwargs: dict[str, Any] = {}
+        if "vllm_config" in reserved_params:
+            extra_kwargs["vllm_config"] = vllm_config
+        if "dcp_world_size" in reserved_params:
+            parallel_config = getattr(vllm_config, "parallel_config", None)
+            dcp_world_size = getattr(parallel_config, "decode_context_parallel_size", None)
+            if dcp_world_size is not None:
+                extra_kwargs["dcp_world_size"] = dcp_world_size
+
         def block_count(num_tokens: int, kv_cache_spec: Any) -> int:
             """Calculate the current vLLM warmup block reservation."""
             # KpoolTailSpec is a one-block circular scratch cache. The generic
@@ -99,6 +114,7 @@ def _get_calibration_block_count(
                 num_lookahead_tokens=vllm_config.num_lookahead_tokens,
                 max_model_len=model_runner.max_model_len,
                 max_encoder_len=0,
+                **extra_kwargs,
             )
 
     return block_count
@@ -133,7 +149,7 @@ def _allocate_calibration_blocks(
     for sequence_length in sequence_lengths:
         request_block_ids = []
         for group in kv_cache_groups:
-            num_blocks = block_count(sequence_length, group.kv_cache_spec)
+            num_blocks = block_count(sequence_length, getattr(group, "kv_cache_spec", group))
             block_ids = list(range(next_block_id, next_block_id + num_blocks))
             next_block_id += num_blocks
             allocated_block_ids.extend(block_ids)
