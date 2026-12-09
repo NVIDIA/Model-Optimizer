@@ -377,10 +377,8 @@ _CHECKPOINT_QUANTIZED = kimi_k3._checkpoint_quantized
 
 @pytest.fixture(autouse=True)
 def no_load_patched_for_good(monkeypatch):
-    """Each test starts in a process no expert-parallel Kimi-K3 load has patched, and leaves none:
-    neither the record of the model types patched for every later load, nor the patches ``prepare``
-    keeps on the checkpoint's code transformers loads later (``_remote_code.keep_patched``)."""
-    monkeypatch.setattr(moe, "_PATCHED_EVERY_LOAD", set())
+    """Each test leaves none of the patches ``prepare`` keeps on the checkpoint's code transformers
+    loads later (``_remote_code.keep_patched``)."""
     monkeypatch.setattr(dmu, "get_class_in_module", dmu.get_class_in_module)
     monkeypatch.setattr(_remote_code, "_KEPT_PATCHES", {})
 
@@ -675,22 +673,6 @@ def test_the_remote_modeling_is_imported_through_the_class_the_auto_map_declares
     config_only = SimpleNamespace(auto_map={"AutoConfig": "remote.Config"})
     with pytest.raises(RuntimeError, match="auto_map"):
         kimi_k3._force_load_remote_modeling(config_only, "/ckpt", False)
-
-
-@pytest.mark.usefixtures("private_conversion_registry", "remote_checkpoint")
-def test_a_prepare_that_raises_after_patching_still_records_it(monkeypatch):
-    """Kimi-K3's prepare records its lasting patch where it makes it, so a step after it that raises
-    still leaves the process refusing a load other than an expert-parallel one."""
-
-    def fails(kmod):
-        raise RuntimeError("no kernels to wrap")
-
-    monkeypatch.setattr(kimi_k3, "_patch_kda_beta_sigmoid", fails)
-
-    with pytest.raises(RuntimeError, match="no kernels to wrap"):
-        _prepare(SimpleNamespace(text_config=SimpleNamespace(), auto_map=_AUTO_MAP))
-    # Its backbone's too: the fused-expert converters apply to any kimi_linear load.
-    assert {get_spec("kimi_k3").model_type, "kimi_linear"} <= moe._PATCHED_EVERY_LOAD
 
 
 def test_the_patched_block_takes_what_else_the_remote_one_takes():
@@ -1027,7 +1009,6 @@ def test_only_an_expert_parallel_plan_patches_kimi_k3s_code(
     assert hasattr(hf_generic, "OutputRecorder")  # importable on every plan
     tie = vars(remote_checkpoint.KimiK3ForConditionalGeneration)["tie_weights"]
     assert getattr(tie, "_kimi_k3_kwargs_shim", False)  # and buildable on every plan
-    assert ("kimi_k3" in moe._PATCHED_EVERY_LOAD) == expert_parallel
     fused = not isinstance(remote_checkpoint.KimiSparseMoeBlock(_config()).experts, nn.ModuleList)
     assert fused == expert_parallel
     registered = cm.get_checkpoint_conversion_mapping("kimi_linear") or []

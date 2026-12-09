@@ -107,10 +107,8 @@ from modelopt.torch.utils.moe import (
     _spec_ep_plan,
     _spec_refusal,
     _spec_refuses_ep,
-    any_patched_by_prepare,
     apply_distributed_support,
     check_distributed_support,
-    check_not_patched_by_prepare,
     config_levels,
     register_torch_a2a,
 )
@@ -1244,16 +1242,6 @@ def load_pretrained(
             if "hf_config" not in kwargs:
                 kwargs["hf_config"] = copy.deepcopy(config)
                 prepared = False
-
-        def built_type() -> str:
-            # The type of the model the load builds: the config's passed for it, else the
-            # checkpoint's.
-            chosen = hf_config if hf_config is not None else config
-            return getattr(chosen, "model_type", None) or (
-                _read_config(ckpt_path, auto_class, trust_remote_code, **hub_options).model_type
-            )
-
-        selected = model_type
         if model_type is None:
             # The load uses the config passed for it, if any, so the loading hook follows that one.
             if route is not None and hf_config is None and config is None:
@@ -1263,12 +1251,10 @@ def load_pretrained(
                 )
                 kwargs["hf_config"] = hf_config
                 prepared = False
-            model_type = built_type()
-        if route != _EXPERT_PARALLEL and any_patched_by_prepare():
-            # Keyed on the model the load builds, not on the loading hook model_type selects: a
-            # prepare patched that model's code, which model_type="" (no hook) builds all the same.
-            # Looked up only once a prepare patched something, as it may read the config again.
-            check_not_patched_by_prepare(model_type if selected is None else built_type())
+            chosen = hf_config if hf_config is not None else config
+            model_type = getattr(chosen, "model_type", None) or (
+                _read_config(ckpt_path, auto_class, trust_remote_code, **hub_options).model_type
+            )
         load_kwargs = (
             {}
             if route is None

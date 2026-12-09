@@ -103,13 +103,10 @@ from ._remote_fixes import (
     _shim_tie_weights_kwargs,
 )
 
-# The model type the spec registers, and the early record of prepare's lasting patch keys on.
+# The model type the spec registers.
 MODEL_TYPE = "kimi_k3"
 # Its kimi_linear backbone's model type, which the fused-expert converters register under.
 BACKBONE_MODEL_TYPE = "kimi_linear"
-# The model types every later load of which prepare spoils: the converters apply to any
-# kimi_linear checkpoint, a text-only one too, whose own MoE block was never patched.
-PATCHED_EVERY_LOAD = (MODEL_TYPE, BACKBONE_MODEL_TYPE)
 
 # base-relative EP plan (bubbles to `language_model.model.<key>` in the VLM). MoE lives at
 # `layers.*.block_sparse_moe` (NOT `.mlp`; layer 0 is dense `.mlp`). Fused expert params shard dim-0 via
@@ -482,14 +479,12 @@ def prepare(
     inserts/calibrates/folds the fp8/nvfp4 quantizers on those bf16 params. That is ~4x the packed HBM
     (the memory bottleneck), but PTQ needs the bf16 weights.
 
-    Only an expert-parallel plan runs it, but its patches are process-wide and stay after that load,
-    which the spec states (``prepare_patches_every_load``): a later whole-model or FSDP2-sharded load
-    of Kimi-K3, or of any kimi_linear checkpoint, in the same process is refused before it builds or
-    loads the model.
+    Only an expert-parallel plan runs it. Its patches are process-wide (the remote MoE block class,
+    the kimi_linear converters), so load another model of that type in a new process.
     """
     # Not at module scope: the model registry imports this module, and modelopt.torch.utils.moe
     # imports the registry.
-    from modelopt.torch.utils.moe import config_levels, mark_patched_every_load, register_torch_a2a
+    from modelopt.torch.utils.moe import config_levels, register_torch_a2a
 
     if ckpt_path is None:
         raise ValueError(_NO_CHECKPOINT)
@@ -525,9 +520,6 @@ def prepare(
             "kimi_k3: could not locate the loaded remote module defining KimiSparseMoeBlock to patch"
         )
     _patch_kimi_moe_block(kmod)
-    # Recorded at the first patch that lasts, so a step below that raises still leaves the record.
-    for patched in PATCHED_EVERY_LOAD:
-        mark_patched_every_load(patched)
     # Kept on every module of this code transformers loads, as the other Kimi adapters keep theirs:
     # it executes a module again when the files it hashes change, and loads another copy for another
     # path to the checkpoint, and the prepared config and the converters assume the patched block.
