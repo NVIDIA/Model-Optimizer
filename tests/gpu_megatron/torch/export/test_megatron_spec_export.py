@@ -19,6 +19,7 @@ import re
 import warnings
 from copy import deepcopy
 from functools import partial
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -37,6 +38,7 @@ from transformers.models.llama.modeling_llama import LlamaDecoderLayer
 import modelopt.torch.quantization as mtq
 import modelopt.torch.speculative as mtsp
 from modelopt.torch.export import export_mcore_gpt_to_hf, export_megatron_speculative_draft
+from modelopt.torch.export.plugins.megatron_spec_export import _Eagle3Draft
 from modelopt.torch.speculative.config import eagle3_default_config
 from modelopt.torch.speculative.plugins.modeling_eagle import EagleModule
 
@@ -99,7 +101,8 @@ def _old_export_name(key):
 
 
 def _export_both(model_dir, tmp_path, draft, quant_cfg, rank, size):
-    model = _eagle_model(draft)
+    # Set from the base model's HF config at conversion, as the HF path does.
+    model = _eagle_model(draft, max_position_embeddings=64)
     if quant_cfg:
         config = getattr(mtq, quant_cfg)
         if quant_cfg == "FP8_DEFAULT_CFG":
@@ -134,6 +137,8 @@ def test_matches_megatron_exporter(dist_workers_size_1, tmp_path, draft, quant_c
         num_attention_heads=8,
         num_key_value_heads=2,
         vocab_size=VOCAB,
+        # Unlike the Megatron model's max_sequence_length, which the export falls back to.
+        max_position_embeddings=64,
     )
     dist_workers_size_1.run(partial(_export_both, model_dir, tmp_path, draft, quant_cfg))
 
@@ -227,6 +232,9 @@ def _refuse(tmp_path, case, rank, size):
         model = mtsp.convert(_gpt_model(pp=size), [("medusa", medusa_config)])
     elif case == "eagle1":
         model = _eagle_model("eagle3", pp=size, use_aux_hidden_state=False)
+    elif case == "write_error":
+        model = _eagle_model("eagle3", pp=size)
+        error = RuntimeError if model.eagle_module is None else ValueError
     else:
         model = _eagle_model("eagle3", pp=size)
         mtq.quantize(model, mtq.W4A16_NVFP4_CFG)
@@ -235,13 +243,22 @@ def _refuse(tmp_path, case, rank, size):
             fc1 = model.eagle_module.decoder.layers[0].mlp.linear_fc1
             fc1.input_quantizer.pre_quant_scale = torch.ones(fc1.weight.shape[1], device="cuda")
         error = RuntimeError if model.eagle_module is None else NotImplementedError
-    match = {"medusa": r"supports \['eagle'\]", "eagle1": "EAGLE-1"}.get(case, "pre_quant_scale")
-    with bounded_collectives(seconds=60), pytest.raises(error, match=match):
+    match = {
+        "medusa": r"supports \['eagle'\]",
+        "eagle1": "EAGLE-1",
+        "write_error": "no d2t",
+    }.get(case, "pre_quant_scale")
+    with (
+        bounded_collectives(seconds=60),
+        # The writing rank fails after the gathers, which the other stage doesn't join.
+        patch.object(_Eagle3Draft, "extra_tensors", side_effect=ValueError("no d2t")),
+        pytest.raises(error, match=match),
+    ):
         export_megatron_speculative_draft(model, tmp_path / "draft")
     assert not (tmp_path / "draft").exists()
 
 
-@pytest.mark.parametrize("case", ["medusa", "eagle1", "pre_quant_scale"])
+@pytest.mark.parametrize("case", ["medusa", "eagle1", "pre_quant_scale", "write_error"])
 def test_refuses_on_every_rank(dist_workers_size_2, tmp_path, case):
-    """Every pipeline stage refuses another mode, EAGLE-1 or AWQ, also one holding no draft."""
+    """Every pipeline stage raises, also one holding no draft, and nothing is written."""
     dist_workers_size_2.run(partial(_refuse, tmp_path, case))

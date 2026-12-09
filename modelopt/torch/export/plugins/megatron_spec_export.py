@@ -50,6 +50,8 @@ def export_megatron_speculative_draft(
     Writes ``model.safetensors`` and ``config.json`` (with ``hf_quant_config.json`` when the draft
     is quantized) in the format ``hf_spec_export`` writes for drafts trained in Hugging Face. Only
     EAGLE-3 drafts are supported. Export the base model separately, e.g. with Megatron-Bridge.
+    ``max_position_embeddings`` is the one in the EAGLE architecture config, which the HF path sets
+    to the base model's at conversion; without it, the Megatron model's ``max_sequence_length``.
 
     Collective: call it on every rank, at any tensor, pipeline, expert and data parallelism. The
     draft's tensor-parallel shards are gathered on the last pipeline stage, where one rank writes.
@@ -109,10 +111,13 @@ def export_megatron_speculative_draft(
                         named_states.update(out_states)
                 except Exception as e:  # raised on every rank below, after the gathers
                     error = e
-        kv_formats = _export_kv_scales(
-            tensors, [name for name, _ in attentions], [s[len(entries) :] for s in rank_states]
-        )
-        tensors.update(draft_format.extra_tensors(model))
+        if writer and error is None:
+            try:
+                kv_states = [s[len(entries) :] for s in rank_states]
+                kv_formats = _export_kv_scales(tensors, [n for n, _ in attentions], kv_states)
+                tensors.update(draft_format.extra_tensors(model))
+            except Exception as e:
+                error = e
 
     with dist.fail_together("Speculative draft export"):
         if error is not None:
@@ -308,13 +313,14 @@ class _Eagle3Draft:
             if mode == "eagle"
         )
         rope_scaling = architecture.get("rope_scaling") or {}
+        max_positions = architecture.get("max_position_embeddings") or model.max_sequence_length
         config: dict[str, Any] = deepcopy(llama_eagle_template_config)
         config.update(
             hidden_act="silu",
             hidden_size=draft_config.hidden_size,
             initializer_range=draft_config.init_method_std,
             intermediate_size=draft_config.ffn_hidden_size,
-            max_position_embeddings=model.max_sequence_length,
+            max_position_embeddings=max_positions,
             num_attention_heads=draft_config.num_attention_heads,
             num_key_value_heads=draft_config.num_query_groups,
             num_hidden_layers=draft_config.num_layers,
