@@ -49,6 +49,7 @@ from modelopt.torch.quantization.utils import (
     representative_weight_quantizer,
     weight_attr_names,
 )
+from modelopt.torch.quantization.utils.core_utils import _weight_quantizer_container
 from modelopt.torch.utils import clear_cuda_cache
 
 from ..quantization.nn import NVFP4StaticQuantizer, SequentialQuantizer, TensorQuantizer
@@ -465,8 +466,10 @@ def _compute_kv_cache_dtype(
 
 def get_weight_block_size(module: nn.Module, weight_name: str = "weight") -> int:
     """Returns the weight block size."""
-    weight_quantizer = representative_weight_quantizer(module, weight_name)
+    return _quantizer_block_size(representative_weight_quantizer(module, weight_name))
 
+
+def _quantizer_block_size(weight_quantizer) -> int:
     if weight_quantizer is None:
         return 0
 
@@ -716,24 +719,21 @@ def _prefix_wildcard_summarize_exclude_modules(unquantized_layers, quantized_lay
     return res_summary
 
 
-def _check_routed_experts_quantized_alike(quantized_layers, unquantized_layers):
+def _check_routed_experts_quantized_alike(layer_formats: dict[str, tuple[str, int] | None]):
     """Raise if a MoE layer's routed experts aren't all quantized in one format.
 
+    ``layer_formats`` maps layer names to their ``(format, group size)``, None if unquantized.
     vLLM, TensorRT-LLM and SGLang apply one format to a layer's whole experts module (the first
     entry they find), so experts quantized otherwise would load in the wrong format. Experts with a
     GGML format are deployed through llama.cpp-style conversion instead, which takes each
     projection's own (e.g. IQ2_S gate/up with NVFP4 down).
     """
-    formats: dict[str, dict[str, Any]] = defaultdict(dict)
-    for name, config in chain(
-        quantized_layers.items(), ((name, None) for name in unquantized_layers)
-    ):
+    formats: dict[str, set[tuple[str, int] | None]] = defaultdict(set)
+    for name, fmt in layer_formats.items():
         if match := re.fullmatch(r"(.*\.experts)(?:\.\d+)?\.[^.]+", name):
-            formats[match[1]][name] = config and (config["quant_algo"], config.get("group_size"))
-    ggml = {fmt.upper() for fmt in GGML_FORMATS}
-    for experts, layers in formats.items():
-        found = set(layers.values())
-        if len(found) > 1 and not any(f and f[0] in ggml for f in found):
+            formats[match[1]].add(fmt)
+    for experts, found in formats.items():
+        if len(found) > 1 and not any(f and f[0].lower() in GGML_FORMATS for f in found):
             raise ValueError(
                 f"Deployment frameworks quantize a MoE layer's routed experts in one format, but "
                 f"{experts}'s are quantized as {sorted(map(str, found))}: quantize them alike."
@@ -864,7 +864,13 @@ def process_layer_quant_config(layer_config_dict):
         else:
             exclude_modules.append(prefix)
 
-    _check_routed_experts_quantized_alike(per_layer_config["quantized_layers"], exclude_modules)
+    _check_routed_experts_quantized_alike(
+        {
+            name: (config["quant_algo"], config.get("group_size"))
+            for name, config in per_layer_config["quantized_layers"].items()
+        }
+        | dict.fromkeys(exclude_modules)
+    )
 
     # If we have more than one quantization format, infer MIXED_PRECISION
     if len(quantization_formats) > 1:
@@ -1888,6 +1894,20 @@ def _has_pre_quant_scale(module: nn.Module, weight_names: list[str]) -> bool:
     )
 
 
+def _fused_experts_formats(name: str, module: nn.Module) -> dict[str, tuple[str, int] | None]:
+    """Each expert projection's ``(format, block size)`` in a fused-experts ``module``."""
+    formats: dict[str, tuple[str, int] | None] = {}
+    for weight_name in weight_attr_names(module):
+        quantizers = _weight_quantizer_container(module, weight_name)
+        input_quantizer = getattr(module, quantizer_attr_names(weight_name).input_quantizer, None)
+        for i, quantizer in enumerate(
+            quantizers if isinstance(quantizers, nn.ModuleList) else [quantizers]
+        ):
+            fmt = _get_quantization_from_quantizers(module, quantizer, input_quantizer)
+            formats[f"{name}.{i}.{weight_name}"] = fmt and (fmt, _quantizer_block_size(quantizer))
+    return formats
+
+
 def get_quant_config(
     model: nn.Module,
     is_modelopt_qlora: bool = False,
@@ -1955,6 +1975,9 @@ def get_quant_config(
         )
 
         if has_quantizers and not skip_layer:
+            if name.endswith(".experts"):
+                # A fused-experts container gets one entry below, so check each expert's own.
+                _check_routed_experts_quantized_alike(_fused_experts_formats(name, module))
             quantization_format = get_quantization_format(module)
 
             # For MoE expert modules, we need to extract block size from the correct weight quantizer

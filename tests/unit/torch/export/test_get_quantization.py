@@ -25,6 +25,7 @@ from _test_utils.torch.export.utils import (
     partial_nvfp4_config,
     partial_w4a8_config,
 )
+from _test_utils.torch.quantization.models import TOY_MOE_HIDDEN, ToyFusedExperts, ToyMoE
 
 import modelopt.torch.export.unified_export_megatron as unified_export_megatron
 import modelopt.torch.quantization as mtq
@@ -58,6 +59,7 @@ from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.nn import (
     GroupedQuantizer,
     NVFP4StaticQuantizer,
+    QuantModuleRegistry,
     SequentialQuantizer,
     TensorQuantizer,
 )
@@ -284,7 +286,7 @@ def test_iq_quantization_config_rejects_mismatched_block_size():
         ({"gate_proj": "nvfp4", "up_proj": "nvfp4", "down_proj": None}, "experts's are quantized"),
     ],
 )
-@pytest.mark.parametrize("expert_index", [".0", ""], ids=["per_expert", "fused"])
+@pytest.mark.parametrize("expert_index", [".0", ""], ids=["per_expert", "collapsed"])
 def test_routed_experts_quantized_alike(experts, error, expert_index):
     """Deployment frameworks quantize a MoE layer's experts in one format; GGML is per projection."""
     block = {"nvfp4": 16, "w4a16_nvfp4": 16, "fp8": 0, "iq2_xs": 256, None: 0}
@@ -295,6 +297,22 @@ def test_routed_experts_quantized_alike(experts, error, expert_index):
         config[f"{name}.awq_block_size"] = block[fmt]
     with pytest.raises(ValueError, match=error) if error else nullcontext():
         process_layer_quant_config(config)
+
+
+@pytest.mark.parametrize("disabled_experts", [(), (1,), (0, 1, 2, 3)])
+def test_fused_routed_experts_quantized_alike(disabled_experts):
+    """A fused-experts container gets one config entry, so its experts' own formats are checked."""
+    pytest.importorskip("transformers")
+    model = ToyMoE()
+    try:
+        mtq.quantize(model, mtq.FP8_DEFAULT_CFG, lambda m: m(torch.randn(8, TOY_MOE_HIDDEN)))
+        for expert in disabled_experts:
+            model.mlp.experts.down_proj_weight_quantizers[expert].disable()
+        with pytest.raises(ValueError, match="experts's") if disabled_experts else nullcontext():
+            get_quant_config(model)
+    finally:
+        if QuantModuleRegistry.get(ToyFusedExperts) is not None:
+            QuantModuleRegistry.unregister(ToyFusedExperts)
 
 
 class _FakeKVCacheQuantizer(torch.nn.Module):
