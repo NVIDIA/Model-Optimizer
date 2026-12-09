@@ -6235,6 +6235,36 @@ def test_get_model_checks_final_placement_before_loading(monkeypatch, tmp_path, 
             torch.testing.assert_close(model.state_dict()[name], value, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    ("max_gpu_memory_gb", "gpu_mem_percentage"),
+    [(None, 0.0), (0.0, 0.8)],
+    ids=["fractional", "explicit"],
+)
+def test_get_model_offloads_dense_weights_under_memory_budget(
+    monkeypatch, tmp_path, max_gpu_memory_gb, gpu_mem_percentage
+):
+    source = LlamaForCausalLM(LlamaConfig(**(_TINY | {"num_hidden_layers": 3}))).eval()
+    checkpoint = tmp_path / "checkpoint"
+    source.save_pretrained(checkpoint)
+    model_bytes = sum(p.numel() * p.element_size() for p in source.parameters())
+    available_memory = {0: model_bytes, "cpu": 4 * model_bytes}
+    monkeypatch.setattr("accelerate.utils.get_max_memory", available_memory.copy)
+
+    loaded = model_load_utils.get_model(
+        str(checkpoint),
+        device="cuda",
+        offload_folder=str(tmp_path / "offload"),
+        max_cpu_memory_gb=(model_bytes // 2) / 1024**3,
+        max_gpu_memory_gb=max_gpu_memory_gb,
+        gpu_mem_percentage=gpu_mem_percentage,
+    )
+
+    assert set(loaded.hf_device_map.values()) == {"cpu", "disk"}
+    input_ids = torch.tensor([[1, 2, 3]])
+    with torch.inference_mode():
+        torch.testing.assert_close(loaded(input_ids).logits, source(input_ids).logits)
+
+
 def _rank_local_placement_job(rank, size, ckpt, spill, rank0_plan):
     budget = 1 if spill and rank == 1 else 64 * 1024**2
     placement = importlib.import_module(modeling_utils._get_device_map.__module__)
