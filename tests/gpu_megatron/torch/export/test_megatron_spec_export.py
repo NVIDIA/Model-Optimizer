@@ -225,6 +225,30 @@ def test_tensor_and_pipeline_parallel_export_matches(dist_workers_size_2, tmp_pa
         assert (tmp_path / name / "config.json").read_text() == reference_config
 
 
+def _export_twice(tmp_path, rank, size):
+    export_dir = tmp_path / "draft"
+    model = _eagle_model("deep")
+    # The draft only: the base model's LM head, which the draft exports, stays unconverted.
+    mtq.quantize(model.eagle_module, mtq.W4A16_NVFP4_CFG)
+    export_megatron_speculative_draft(model, export_dir)
+    config = json.loads((export_dir / "config.json").read_text())
+    assert "lm_head" in config["quantization_config"]["ignore"]  # described as written
+    assert (export_dir / "hf_quant_config.json").exists()
+    # As if a sharded checkpoint were there before.
+    (export_dir / "model-00001-of-00002.safetensors").write_bytes(b"")
+    (export_dir / "model.safetensors.index.json").write_text("{}")
+    mtq.disable_quantizer(model, "*")
+    export_megatron_speculative_draft(model, export_dir)
+
+
+def test_export_replaces_an_earlier_one(dist_workers_size_1, tmp_path):
+    """A draft-only quantized export describes the base LM head; a BF16 one replaces it."""
+    dist_workers_size_1.run(partial(_export_twice, tmp_path))
+    export_dir = tmp_path / "draft"
+    assert sorted(p.name for p in export_dir.iterdir()) == ["config.json", "model.safetensors"]
+    assert "quantization_config" not in json.loads((export_dir / "config.json").read_text())
+
+
 def _refuse(tmp_path, case, rank, size):
     error = NotImplementedError
     if case == "medusa":
@@ -232,6 +256,13 @@ def _refuse(tmp_path, case, rank, size):
         model = mtsp.convert(_gpt_model(pp=size), [("medusa", medusa_config)])
     elif case == "eagle1":
         model = _eagle_model("eagle3", pp=size, use_aux_hidden_state=False)
+    elif case == "rotated_kv":
+        model = _eagle_model("eagle3", pp=size)
+        kv_cfg = mtq.NVFP4_KV_ROTATE_CFG["quant_cfg"]
+        mtq.quantize(
+            model, mtq.utils.update_quant_cfg_with_kv_cache_quant(mtq.W4A16_NVFP4_CFG, kv_cfg)
+        )
+        error = RuntimeError if model.eagle_module is None else NotImplementedError
     elif case == "write_error":
         model = _eagle_model("eagle3", pp=size)
         error = RuntimeError if model.eagle_module is None else ValueError
@@ -247,6 +278,7 @@ def _refuse(tmp_path, case, rank, size):
         "medusa": r"supports \['eagle'\]",
         "eagle1": "EAGLE-1",
         "write_error": "no d2t",
+        "rotated_kv": "rotated",
     }.get(case, "pre_quant_scale")
     with (
         bounded_collectives(seconds=60),
@@ -258,7 +290,9 @@ def _refuse(tmp_path, case, rank, size):
     assert not (tmp_path / "draft").exists()
 
 
-@pytest.mark.parametrize("case", ["medusa", "eagle1", "pre_quant_scale", "write_error"])
+@pytest.mark.parametrize(
+    "case", ["medusa", "eagle1", "pre_quant_scale", "rotated_kv", "write_error"]
+)
 def test_refuses_on_every_rank(dist_workers_size_2, tmp_path, case):
     """Every pipeline stage raises, also one holding no draft, and nothing is written."""
     dist_workers_size_2.run(partial(_refuse, tmp_path, case))

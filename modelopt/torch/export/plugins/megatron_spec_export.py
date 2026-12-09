@@ -48,8 +48,9 @@ def export_megatron_speculative_draft(
     """Export the speculative-decoding draft of a Megatron model as a Hugging Face checkpoint.
 
     Writes ``model.safetensors`` and ``config.json`` (with ``hf_quant_config.json`` when the draft
-    is quantized) in the format ``hf_spec_export`` writes for drafts trained in Hugging Face. Only
-    EAGLE-3 drafts are supported. Export the base model separately, e.g. with Megatron-Bridge.
+    is quantized), replacing an earlier export there, in the format ``hf_spec_export`` writes for
+    drafts trained in Hugging Face. Only EAGLE-3 drafts are supported. Export the base model
+    separately, e.g. with Megatron-Bridge.
     ``max_position_embeddings`` is the one in the EAGLE architecture config, which the HF path sets
     to the base model's at conversion; without it, the Megatron model's ``max_sequence_length``.
 
@@ -79,6 +80,16 @@ def export_megatron_speculative_draft(
             if missed := [n for n, p in draft.named_parameters() if id(p) not in exported]:
                 raise NotImplementedError(f"The draft's export format has no place for {missed}.")
             attentions = draft_format.attentions(model)
+            # E.g. NVFP4_KV_ROTATE_CFG rotates Q / K, which the KV-cache config can't describe; a
+            # disabled quantizer still rotates.
+            if any(
+                getattr(
+                    getattr(attention, f"{name}_bmm_quantizer", None), "rotate_is_enabled", False
+                )
+                for _, attention in attentions
+                for name in "qkv"
+            ):
+                raise NotImplementedError("Drafts with rotated Q / K / V are not supported.")
             states = [_capture(module, weight) for _, module, weight, _ in entries]
             states += [capture_kv_cache_export_state(attention) for _, attention in attentions]
 
@@ -107,7 +118,7 @@ def export_megatron_speculative_draft(
                         outputs, weight, bias, shard_states, tp_dim, dtype
                     )
                     tensors.update(out)
-                    if hasattr(module, "weight_quantizer"):
+                    if weight.dim() == 2:  # a linear's, quantized or not; not a norm's
                         named_states.update(out_states)
                 except Exception as e:  # raised on every rank below, after the gathers
                     error = e
@@ -201,6 +212,13 @@ def _write(export_dir: Path, config: dict, tensors: dict, named_states: dict, kv
     if quantized:
         config["quantization_config"] = build_hf_quantization_config(named_states, kv_formats)
     export_dir.mkdir(parents=True, exist_ok=True)
+    # As Megatron-Bridge does, drop what an earlier export there wrote that this one won't replace.
+    for stale in (
+        *export_dir.glob("model-*-of-*.safetensors"),
+        export_dir / "model.safetensors.index.json",
+        export_dir / "hf_quant_config.json",
+    ):
+        stale.unlink(missing_ok=True)
     save_file(tensors, str(export_dir / "model.safetensors"), metadata={"format": "pt"})
     (export_dir / "config.json").write_text(json.dumps(config, indent=4))
     if quantized:
