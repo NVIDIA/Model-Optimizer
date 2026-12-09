@@ -14,7 +14,7 @@
 # limitations under the License.
 
 import fnmatch
-from contextlib import nullcontext
+import warnings
 from typing import cast
 
 import pytest
@@ -276,27 +276,43 @@ def test_iq_quantization_config_rejects_mismatched_block_size():
         )
 
 
+def _mixed_experts_warnings(fn):
+    """The mixed-format experts warnings ``fn()`` emits."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        fn()
+    return [str(w.message) for w in caught if "will not load correctly" in str(w.message)]
+
+
 @pytest.mark.parametrize(
-    ("experts", "error"),
+    ("experts", "mixed"),
     [
-        ({"gate_proj": "nvfp4", "up_proj": "nvfp4", "down_proj": "nvfp4"}, None),
-        ({"gate_proj": None, "up_proj": None, "down_proj": None}, None),
-        ({"gate_proj": "iq2_xs", "up_proj": "iq2_xs", "down_proj": "w4a16_nvfp4"}, None),
-        ({"gate_proj": "nvfp4", "up_proj": "nvfp4", "down_proj": "fp8"}, "experts's are quantized"),
-        ({"gate_proj": "nvfp4", "up_proj": "nvfp4", "down_proj": None}, "experts's are quantized"),
+        ({"gate_proj": "nvfp4", "up_proj": "nvfp4", "down_proj": "nvfp4"}, False),
+        ({"gate_proj": None, "up_proj": None, "down_proj": None}, False),
+        ({"gate_proj": "iq2_xs", "up_proj": "iq2_xs", "down_proj": "w4a16_nvfp4"}, False),
+        ({"gate_proj": "nvfp4", "up_proj": "nvfp4", "down_proj": "fp8"}, True),
+        ({"gate_proj": "nvfp4", "up_proj": "nvfp4", "down_proj": None}, True),
     ],
 )
 @pytest.mark.parametrize("expert_index", [".0", ""], ids=["per_expert", "collapsed"])
-def test_routed_experts_quantized_alike(experts, error, expert_index):
-    """Deployment frameworks quantize a MoE layer's experts in one format; GGML is per projection."""
+def test_routed_experts_quantized_alike(experts, mixed, expert_index):
+    """Deployment frameworks quantize a MoE layer's experts in one format; GGML is per projection.
+
+    Experts mixing formats in four layers get one warning, naming three and counting the rest.
+    """
     block = {"nvfp4": 16, "w4a16_nvfp4": 16, "fp8": 0, "iq2_xs": 256, None: 0}
     config = {"model.layers.0.self_attn.q_proj.quantization": "fp8"}
-    for proj, fmt in experts.items():
-        name = f"model.layers.0.mlp.experts{expert_index}.{proj}"
-        config[f"{name}.quantization"] = fmt or QUANTIZATION_NONE
-        config[f"{name}.awq_block_size"] = block[fmt]
-    with pytest.raises(ValueError, match=error) if error else nullcontext():
-        process_layer_quant_config(config)
+    for layer in range(4):
+        for proj, fmt in experts.items():
+            name = f"model.layers.{layer}.mlp.experts{expert_index}.{proj}"
+            config[f"{name}.quantization"] = fmt or QUANTIZATION_NONE
+            config[f"{name}.awq_block_size"] = block[fmt]
+
+    caught = _mixed_experts_warnings(lambda: process_layer_quant_config(config))
+
+    assert len(caught) == (1 if mixed else 0), caught
+    if mixed:
+        assert "model.layers.0.mlp.experts as" in caught[0] and "and 1 more" in caught[0]
 
 
 @pytest.mark.parametrize("disabled_experts", [(), (1,), (0, 1, 2, 3)])
@@ -308,8 +324,9 @@ def test_fused_routed_experts_quantized_alike(disabled_experts):
         mtq.quantize(model, mtq.FP8_DEFAULT_CFG, lambda m: m(torch.randn(8, TOY_MOE_HIDDEN)))
         for expert in disabled_experts:
             model.mlp.experts.down_proj_weight_quantizers[expert].disable()
-        with pytest.raises(ValueError, match="experts's") if disabled_experts else nullcontext():
-            get_quant_config(model)
+        caught = _mixed_experts_warnings(lambda: get_quant_config(model))
+        assert len(caught) == (1 if disabled_experts else 0), caught
+        assert all("mlp.experts as" in message for message in caught)
     finally:
         if QuantModuleRegistry.get(ToyFusedExperts) is not None:
             QuantModuleRegistry.unregister(ToyFusedExperts)

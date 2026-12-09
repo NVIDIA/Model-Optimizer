@@ -2746,11 +2746,11 @@ def _agree_on_fused_expert_quantization(model: nn.Module) -> None:
     """Refuse, on every rank, a fused-experts projection whose experts aren't quantized alike.
 
     The no-gather export writes each projection's experts as one fused tensor, so they must share
-    one format, or all be unquantized. Under expert parallelism a rank holds only its own experts'
-    quantizers and sees only its share: ranks that disagree would fold differently, only the
-    quantized ones would join the writer's input-scale all-reduce, and only some would refuse the
-    export's quant config. So every rank's view is gathered, and every rank raises, before any of
-    them folds. Collective.
+    one format (the fold cannot stack experts packed differently), or all be unquantized. Under
+    expert parallelism a rank holds only its own experts' quantizers and sees only its share: ranks
+    that disagree would fold differently, or fail to fold alone, and only the quantized ones would
+    join the writer's input-scale all-reduce. So every rank's view is gathered, and every rank
+    raises, before any of them folds. Collective.
     """
 
     def states() -> dict[str, str]:

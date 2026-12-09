@@ -495,6 +495,22 @@ class GPTModelExporter:
         layer_state_dicts = self.layer_state_dicts
 
         if is_last_stage_main_rank:
+            if is_writer_rank:
+                self._hf_config.save_pretrained(save_directory)
+                # Everything else the source ships -- tokenizer, processor, generation config,
+                # remote code -- is carried over verbatim rather than regenerated, from local disk
+                # only: a Hub ID's cache holds just what loading needed.
+                if self._hf_pretrained_model_name is not None:
+                    if os.path.isdir(self._hf_pretrained_model_name):
+                        copy_non_model_files(self._hf_pretrained_model_name, save_directory)
+                    else:
+                        warn_rank_0(
+                            f"{self._hf_pretrained_model_name!r} is not a local directory, so its "
+                            "non-model files (tokenizer, processor, remote code, ...) were not "
+                            "copied into the export. Get a local copy first with "
+                            "modelopt.torch.export.ensure_local_checkpoint and pass that directory."
+                        )
+
             # The live MTP export runs EP collectives, so every last-stage main rank joins it; the
             # collective-free copy from the source checkpoint only runs on the writer.
             mtp_state_dict = self._get_mtp_state_dict(copy_from_pretrained=is_stage_layer_writer)
@@ -508,8 +524,8 @@ class GPTModelExporter:
         gathered_kv_cache_dtype = self._gather_kv_cache_dtype()
 
         if quantization is not None and combined_layer_config_dict:
-            # On every rank and before anything is written, so a refusal (e.g. of routed experts
-            # quantized in mixed formats, where exclusions count as one) leaves no rank waiting.
+            # On every rank, so its warnings (e.g. of routed experts quantized in mixed formats,
+            # where exclusions count as one) reach rank 0, which may not be the writer.
             layer_quant_config = process_layer_quant_config(
                 dict.fromkeys(
                     (f"{module}.quantization" for module in combined_exclude_modules),
@@ -517,22 +533,6 @@ class GPTModelExporter:
                 )
                 | combined_layer_config_dict
             )
-
-        if is_writer_rank:
-            self._hf_config.save_pretrained(save_directory)
-            # Everything else the source ships -- tokenizer, processor, generation config, remote
-            # code -- is carried over verbatim rather than regenerated, from local disk only: a
-            # Hub ID's cache holds just what loading needed.
-            if self._hf_pretrained_model_name is not None:
-                if os.path.isdir(self._hf_pretrained_model_name):
-                    copy_non_model_files(self._hf_pretrained_model_name, save_directory)
-                else:
-                    warn_rank_0(
-                        f"{self._hf_pretrained_model_name!r} is not a local directory, so its "
-                        "non-model files (tokenizer, processor, remote code, ...) were not "
-                        "copied into the export. Get a local copy first with "
-                        "modelopt.torch.export.ensure_local_checkpoint and pass that directory."
-                    )
 
         if is_writer_rank and quantization is not None:
             if combined_layer_config_dict:

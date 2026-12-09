@@ -952,18 +952,16 @@ def test_mixed_config_groups_moe_experts_by_projection_family():
     )
     config = build_hf_quantization_config(
         {
-            "model.layers.0.self_attn.o_proj.weight": w4a16,
             "model.layers.0.mlp.experts.0.gate_proj.weight": fp8,
             "model.layers.0.mlp.experts.1.gate_proj.weight": fp8,
-            "model.layers.0.mlp.experts.0.down_proj.weight": fp8,
-            "model.layers.0.mlp.experts.1.down_proj.weight": fp8,
+            "model.layers.0.mlp.experts.0.down_proj.weight": w4a16,
+            "model.layers.0.mlp.experts.1.down_proj.weight": w4a16,
             "lm_head.weight": None,
         }
     )
 
     assert config["quant_algo"] == "MIXED_PRECISION"
     assert set(config["quantized_layers"]) == {
-        "model.layers.0.self_attn.o_proj",
         "model.layers.0.mlp.experts.gate_proj",
         "model.layers.0.mlp.experts.down_proj",
     }

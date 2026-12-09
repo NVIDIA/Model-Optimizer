@@ -17,6 +17,7 @@ import fnmatch
 import json
 import os
 import re
+import warnings
 from copy import deepcopy
 from functools import partial
 from pathlib import Path
@@ -463,15 +464,18 @@ def test_sequential_experts_export_at_ep(dist_workers_size_2, tmp_path):
     dist_workers_size_2.run(partial(_test_sequential_experts_export_at_ep, model_dir, tmp_path))
 
 
-def _test_ep2_refuses_experts_in_mixed_formats(model_dir, export_dir, fc2_cfg, rank, size):
+def _test_ep2_warns_of_experts_in_mixed_formats(model_dir, export_dir, fc2_cfg, rank, size):
     model = _get_tiny_qwen3_moe_sequential_ep(model_dir, size)
     cfg = deepcopy(mtq.W4A16_NVFP4_CFG)
     cfg["quant_cfg"].append({"quantizer_name": "*linear_fc2*", **fc2_cfg})
     mtq.quantize(model, cfg)
-    # The config writer is rank 0 alone, so rank 1 must raise too rather than wait for it.
-    with bounded_collectives(), pytest.raises(ValueError, match="experts's are quantized"):
+    with warnings.catch_warnings(record=True) as caught, bounded_collectives(seconds=120):
+        warnings.simplefilter("always")
         export_mcore_gpt_to_hf(model, model_dir, dtype=torch.bfloat16, export_dir=str(export_dir))
-    assert not export_dir.exists()
+    mixed = [w for w in caught if "will not load correctly" in str(w.message)]
+    # Once, from rank 0.
+    assert len(mixed) == (1 if rank == 0 else 0), [str(w.message) for w in mixed]
+    assert (export_dir / "hf_quant_config.json").exists()
 
 
 @pytest.mark.parametrize(
@@ -487,11 +491,13 @@ def _test_ep2_refuses_experts_in_mixed_formats(model_dir, export_dir, fc2_cfg, r
     ],
     ids=["mxfp8", "unquantized"],
 )
-def test_ep2_refuses_experts_in_mixed_formats(dist_workers_size_2, tmp_path, fc2_cfg):
-    """W4A16 NVFP4 gate/up with another down_proj format loads wrongly, so every rank refuses."""
+def test_ep2_warns_of_experts_in_mixed_formats(dist_workers_size_2, tmp_path, fc2_cfg):
+    """W4A16 NVFP4 gate/up with another down_proj format still exports, with a warning."""
     model_dir = create_tiny_qwen3_moe_dir(tmp_path)
     dist_workers_size_2.run(
-        partial(_test_ep2_refuses_experts_in_mixed_formats, model_dir, tmp_path / "export", fc2_cfg)
+        partial(
+            _test_ep2_warns_of_experts_in_mixed_formats, model_dir, tmp_path / "export", fc2_cfg
+        )
     )
 
 
