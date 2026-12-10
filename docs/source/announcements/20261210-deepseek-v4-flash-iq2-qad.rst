@@ -27,25 +27,26 @@ reference line.** Green shows routed experts; blue and grey show the unchanged
 Recipe comparison
 *****************
 
-We compare three IQ2_XXS recipes against the official MXFP4 checkpoint:
+We compare three recipes against the official MXFP4 checkpoint. All three use
+IQ2_XXS for routed-expert weights:
 
-* **IQ2_XXS (PTQ):** direct quantization of routed-expert weights, without GPTQ,
+* **PTQ:** direct quantization of routed-expert weights, without GPTQ,
   calibration, or training.
-* **GPTQ (PTQ):** GPTQ with Nemotron Cascade 2 calibration data.
+* **GPTQ:** GPTQ with Nemotron Cascade 2 calibration data.
 * **GPTQ + QAD, step 500:** the same GPTQ student after 500 full-rank QAD updates
   to routed-expert weights, using the frozen official model as teacher.
 
 All IQ2_XXS results use fake-quantized HF exports.
 
 .. image:: assets/deepseek-v4-flash-iq2-recovery-highlights.png
-   :alt: Mean accuracy recovery: direct IQ2_XXS PTQ 78.36 percent, GPTQ PTQ 90.45 percent, GPTQ plus QAD at step 500 91.47 percent, and official MXFP4 100 percent
+   :alt: Mean accuracy recovery: PTQ 78.36 percent, GPTQ 90.45 percent, GPTQ plus QAD at step 500 91.47 percent, and official MXFP4 100 percent
    :width: 100%
 
 **Figure 2. Mean accuracy recovery:** GPTQ adds **12.09 percentage points** over
 direct PTQ; 500 QAD steps add another **1.02 points**.
 
 .. image:: assets/deepseek-v4-flash-iq2-recipe-comparison.png
-   :alt: Score differences from official MXFP4 for direct IQ2_XXS PTQ, GPTQ PTQ, and GPTQ plus QAD at step 500 across five accuracy benchmarks and their mean
+   :alt: Score differences from official MXFP4 for PTQ, GPTQ, and GPTQ plus QAD at step 500 across five accuracy benchmarks and their mean
    :width: 100%
 
 **Figure 3. Benchmark score differences from official MXFP4 (percentage points).**
@@ -58,8 +59,8 @@ Scores are percentages; ± denotes the reported standard error across repeats.
 
    * - Benchmark
      - Official MXFP4
-     - IQ2_XXS (PTQ)
-     - GPTQ (PTQ)
+     - PTQ
+     - GPTQ
      - GPTQ + QAD, step 500
    * - GPQA
      - 90.28 ± 0.27
