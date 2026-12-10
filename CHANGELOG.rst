@@ -138,6 +138,7 @@ Changelog
 *Speculative Decoding*
 
 - Fix Hugging Face EAGLE hidden-state mixing allowing early positions to attend to future states when predictions wrap around the sequence boundary. Predictions now shift with zero padding instead of circular rolling.
+- LiLiCorr drafters exported by ModelOpt 0.47 and 0.48 failed to load in vLLM and SGLang, because the reranker MLPs were saved under positional ``nn.Sequential`` names. They are now exported as ``feature_norm`` and ``up_proj``/``down_proj``, the names both loaders use, and checkpoints with the old names still load for training. Re-export affected drafters.
 
 *Megatron Framework (M-LM / M-Bridge)*
 
