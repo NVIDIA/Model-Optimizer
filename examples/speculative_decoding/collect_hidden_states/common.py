@@ -275,6 +275,21 @@ class PolicyShardWriter:
         # failed rotation must not delete the other export's file.
         self.tmp = tmp
 
+    def _publish(self):
+        assert self.tmp is not None
+        final = self.tmp.with_suffix("")
+        # A hard link fails if the target exists, where os.replace would silently
+        # overwrite a shard another export for this rank published after our check.
+        try:
+            os.link(self.tmp, final)
+        except FileExistsError:
+            self.tmp.unlink()
+            raise FileExistsError(
+                f"{final} was published by another export for DP rank {self.dp_rank} "
+                f"while this one ran. Use a fresh --output-dir."
+            ) from None
+        self.tmp.unlink()
+
     def __enter__(self):
         self._open()
         return self
@@ -288,7 +303,7 @@ class PolicyShardWriter:
         if self.written_in_shard >= self.shard_size:
             self.file.close()
             assert self.tmp is not None  # set by _open, which raises if it fails
-            os.replace(self.tmp, self.tmp.with_suffix(""))
+            self._publish()
             self.tmp = None  # published: the path may now belong to another writer
             self.shard_idx += 1
             self.written_in_shard = 0
@@ -301,7 +316,7 @@ class PolicyShardWriter:
         # self.tmp is None when the next shard failed to open: nothing of ours to touch.
         if self.tmp is not None:
             if self.written_in_shard and exc_type is None:
-                os.replace(self.tmp, self.tmp.with_suffix(""))
+                self._publish()
             else:
                 self.tmp.unlink(missing_ok=True)
         if exc_type is not None:
