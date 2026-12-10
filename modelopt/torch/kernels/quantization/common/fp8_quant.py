@@ -22,6 +22,7 @@ flash-attention kernel's softmax-P qdq (``common/attention/triton_fa.py``).
 import triton
 import triton.language as tl
 from packaging.version import Version
+from triton.language.target_info import cuda_capability_geq
 
 # Before Triton 3.9 (triton-lang/triton#11924), an FP32 -> E4M3 cast on sm_89 truncates to fp16
 # precision first, so values just above a rounding midpoint round down (e.g. 100.04 -> 96, not 104).
@@ -30,8 +31,9 @@ _NATIVE_E4M3_RN = tl.constexpr(Version(triton.__version__).release >= (3, 9))
 
 @triton.jit
 def fp8_e4m3_round(x):
-    """Round float32 ``x`` to the nearest E4M3 value, saturating to +-448, and return it as float32."""
-    if _NATIVE_E4M3_RN:
+    """Round ``x`` to the nearest E4M3 value, saturating to +-448, and return it as float32."""
+    x = x.to(tl.float32)
+    if _NATIVE_E4M3_RN or cuda_capability_geq(9, 0):
         e4m3 = x.to(tl.float8e4nv)
     else:
         bits = tl.inline_asm_elementwise(
