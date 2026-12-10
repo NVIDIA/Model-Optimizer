@@ -923,125 +923,13 @@ def test_update_kv_cfg_for_mla_extends_kv_presets(rope_dim, expected):
     # The MLA latent keeps plain NVFP4: fp8_upcast models per-head K/V caches.
     mla_block_sizes = {k: v for k, v in base_cfg["block_sizes"].items() if k != "fp8_upcast"}
 
-    num_preset_entries = len(kv_cfg)
-
     updated = ptq_utils.update_kv_cfg_for_mla(torch.nn.Sequential(mla), kv_cfg)
 
-    added = updated[num_preset_entries:]
-    assert [entry["quantizer_name"] for entry in added] == expected
+    assert [entry["quantizer_name"] for entry in updated[1:]] == expected
     assert all(
         entry["cfg"] == {**base_cfg, "block_sizes": mla_block_sizes} and entry["enable"]
-        for entry in added
+        for entry in updated[1:]
     )
-
-
-@pytest.mark.skipif(VllmMLAAttention is None, reason="this vLLM has no MLAAttention")
-@pytest.mark.parametrize(
-    ("quant_config", "mla_query_cast"),
-    [
-        # A per-head KV unit leaves the MLA cache unquantized, so the MLA query stays BF16.
-        ({"recipe_path": "general/ptq/nvfp4_default-kv_fp8_cast", "kv_quant_cfg": None}, False),
-        # vLLM casts the MLA query to FP8 for an FP8 latent cache ...
-        ({"recipe_path": None, "kv_quant_cfg": "FP8_KV_CFG"}, True),
-        # ... but its NVFP4 MLA cache (nvfp4_ds_mla) reads a BF16 query.
-        ({"recipe_path": None, "kv_quant_cfg": "NVFP4_KV_CFG"}, False),
-        # A KV preset given as quant_cfg leaves the MLA latent unquantized.
-        ({"recipe_path": None, "kv_quant_cfg": None, "quant_cfg": "FP8_KV_CFG"}, False),
-    ],
-    ids=("recipe", "fp8-preset", "nvfp4-preset", "kv-preset-as-quant-cfg"),
-)
-def test_get_quant_config_casts_the_mla_query_only_for_an_fp8_mla_cache(
-    quant_config, mla_query_cast
-):
-    ptq_utils = _load_example_module("vllm_ptq_utils")
-    mla = _new_attention(VllmMLAAttention)
-    mla.qk_rope_head_dim = 0
-
-    cfg = ptq_utils.get_quant_config({"quant_cfg": None, **quant_config}, torch.nn.Sequential(mla))
-
-    last = cfg["quant_cfg"][-1]
-    last = last.model_dump(exclude_none=True) if hasattr(last, "model_dump") else last
-    mla_query_off = {"quantizer_name": "0.q_bmm_quantizer", "enable": False}
-    assert (last == mla_query_off) != mla_query_cast
-
-
-@pytest.mark.skipif(VllmMLAAttention is None, reason="this vLLM has no MLAAttention")
-@pytest.mark.parametrize(
-    "latent_entries",
-    [
-        [{"quantizer_name": "*layers.*kv_c_bmm_quantizer", "cfg": {"num_bits": (4, 3)}}],
-        [
-            {"quantizer_name": "*kv_c_bmm_quantizer", "cfg": {"num_bits": (4, 3)}},
-            {"quantizer_name": "*kv_c_bmm_quantizer", "enable": True},
-        ],
-    ],
-    ids=("path-scoped", "enable-only-after-fp8"),
-)
-def test_keep_mla_query_bf16_finds_an_fp8_latent_by_real_name(latent_entries):
-    ptq_utils = _load_example_module("vllm_ptq_utils")
-    model = torch.nn.Module()
-    model.layers = torch.nn.Sequential(_new_attention(VllmMLAAttention))
-    cfg = {"quant_cfg": [*copy.deepcopy(mtq.FP8_KV_CFG["quant_cfg"]), *latent_entries]}
-    assert ptq_utils.keep_mla_query_bf16(model, copy.deepcopy(cfg)) == cfg
-
-
-@pytest.mark.skipif(VllmMLAAttention is None, reason="this vLLM has no MLAAttention")
-@pytest.mark.parametrize("as_config", [False, True], ids=("dict", "QuantizeConfig"))
-@pytest.mark.parametrize(
-    ("entries", "query_cast_dropped"),
-    [
-        # The KV units' cast on an unquantized latent is dropped ...
-        (
-            [
-                {
-                    "quantizer_name": "*q_bmm_quantizer",
-                    "cfg": {"num_bits": (4, 3), "use_constant_amax": True},
-                }
-            ],
-            True,
-        ),
-        # ... also when the latent has an integer format.
-        (
-            [
-                {
-                    "quantizer_name": "*q_bmm_quantizer",
-                    "cfg": {"num_bits": (4, 3), "use_constant_amax": True},
-                },
-                {"quantizer_name": "*kv_c_bmm_quantizer", "cfg": {"num_bits": 8}},
-            ],
-            True,
-        ),
-        # A query format the recipe chose itself is kept.
-        ([{"quantizer_name": "*q_bmm_quantizer", "cfg": {"num_bits": 8}}], False),
-        ([{"quantizer_name": "*q_bmm_quantizer", "cfg": {"num_bits": (4, 3)}}], False),
-    ],
-    ids=("kv-unit-cast", "int8-latent", "int8-query", "calibrated-fp8-query"),
-)
-def test_keep_mla_query_bf16_drops_only_the_kv_unit_cast(entries, query_cast_dropped, as_config):
-    ptq_utils = _load_example_module("vllm_ptq_utils")
-    model = torch.nn.Sequential(_new_attention(VllmMLAAttention))
-    cfg = {"quant_cfg": entries}
-    if as_config:
-        cfg = mtq.config.QuantizeConfig.model_validate(cfg)
-    names = [
-        entry["quantizer_name"] for entry in ptq_utils.keep_mla_query_bf16(model, cfg)["quant_cfg"]
-    ]
-    assert (names[-1] == "0.q_bmm_quantizer") == query_cast_dropped
-
-
-@pytest.mark.skipif(VllmMLAAttention is None, reason="this vLLM has no MLAAttention")
-def test_keep_mla_query_bf16_keeps_the_query_rotation():
-    ptq_utils = _load_example_module("vllm_ptq_utils")
-    cfg = ptq_utils.keep_mla_query_bf16(
-        torch.nn.Sequential(_new_attention(VllmMLAAttention)),
-        {"quant_cfg": load_config("configs/ptq/units/kv_nvfp4_rotate")},
-    )
-    holder = torch.nn.Module()
-    holder.add_module("0", torch.nn.Module())
-    holder.get_submodule("0").q_bmm_quantizer = TensorQuantizer()
-    set_quantizer_by_cfg(holder, cfg["quant_cfg"])
-    query = holder.get_submodule("0.q_bmm_quantizer")
-    assert not query.is_enabled and query.rotate_is_enabled
 
 
 @pytest.mark.skipif(VllmMLAAttention is None, reason="this vLLM has no MLAAttention")

@@ -191,21 +191,13 @@ def test_4p9_mse_recipe_resolves_search_and_fixed_mtp(wrapped, decoder_name, wit
                     )
                 ) and ("weight_quantizer" in name or "input_quantizer" in name)
                 mtp_kv = name.endswith(("k_bmm_quantizer", "v_bmm_quantizer"))
-                # kv_fp8_cast also casts the query to FP8, as vLLM does for an FP8 KV cache.
-                mtp_q = stage == "post-search" and name.endswith("q_bmm_quantizer")
-                assert quantizer.is_enabled == (expert_io or mtp_kv or mtp_q)
+                assert quantizer.is_enabled == (expert_io or mtp_kv)
         kv = {
             name: q
             for name, q in model.named_modules()
             if name.endswith(("k_bmm_quantizer", "v_bmm_quantizer"))
         }
         assert len(kv) == 2 + 2 * with_mtp
-        queries = [q for name, q in model.named_modules() if name.endswith("q_bmm_quantizer")]
-        assert queries
-        for quantizer in queries:
-            assert quantizer.is_enabled == (stage == "post-search")
-            if quantizer.is_enabled:
-                assert quantizer.num_bits == (4, 3) and quantizer._use_constant_amax
         for name, quantizer in kv.items():
             is_mtp = "mtp." in name
             enabled = stage == "post-search" or is_mtp

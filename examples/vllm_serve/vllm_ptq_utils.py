@@ -14,10 +14,9 @@
 # limitations under the License.
 
 import dataclasses
-import fnmatch
 import inspect
 import warnings
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -345,76 +344,6 @@ def update_kv_cfg_for_mla(model: torch.nn.Module, kv_quant_cfg: list) -> list:
     return kv_quant_cfg
 
 
-def _replay_quantizer_cfg(entries: list, name: str) -> Mapping | list | None:
-    """Return the ``cfg`` that ``entries``, applied in order, leave enabled on quantizer ``name``.
-
-    Mirrors ``set_quantizer_by_cfg``: a ``cfg`` sets the format and enables unless ``enable`` says
-    otherwise; an enable-only entry flips the state and keeps the format. ``name`` lives on a vLLM
-    ``MLAAttention``, so entries scoped to another ``parent_class`` are skipped. Returns ``None``
-    when the quantizer ends disabled.
-    """
-    enabled, cfg = False, {}
-    for entry in entries:
-        if entry.get("parent_class") not in (None, "vllm_MLAAttention"):
-            continue
-        if not fnmatch.fnmatch(name, entry["quantizer_name"]):
-            continue
-        enable = entry.get("enable")
-        if entry.get("cfg") is not None:
-            cfg = entry["cfg"]
-            enabled = True if enable is None else enable
-        elif enable is not None:
-            enabled = enable
-    return cfg if enabled else None
-
-
-def _is_fp8(cfg, constant_amax: bool = False) -> bool:
-    """Whether a single-format quantizer ``cfg`` is FP8 E4M3 (and, optionally, constant-amax)."""
-    if not isinstance(cfg, Mapping):
-        return False
-    num_bits = cfg.get("num_bits", 8)
-    if isinstance(num_bits, (list, tuple)) and tuple(num_bits) == (4, 3):
-        return bool(cfg.get("use_constant_amax")) or not constant_amax
-    return False
-
-
-def keep_mla_query_bf16(model: torch.nn.Module, quant_cfg):
-    """Disable the KV units' FP8 query cast on MLA layers whose latent cache is not FP8.
-
-    vLLM casts the MLA query to FP8 for an FP8 latent cache but reads a BF16 query for its NVFP4 MLA
-    cache (``nvfp4_ds_mla``, sparse FlashMLA) and for an unquantized one, which is what a
-    per-head KV unit leaves on MLA layers. Only the KV units' constant-amax FP8 cast is removed; a
-    query rotation stays, and any other query format a recipe sets is kept. ``quant_cfg`` is a config dict or a
-    ``QuantizeConfig``.
-    """
-    if VllmMLAAttention is None:
-        return quant_cfg
-    entries = list(quant_cfg["quant_cfg"] or [])
-    disable = []
-    for name, module in model.named_modules():
-        if not isinstance(module, VllmMLAAttention):
-            continue
-        query = _replay_quantizer_cfg(entries, f"{name}.q_bmm_quantizer")
-        latent = _replay_quantizer_cfg(entries, f"{name}.kv_c_bmm_quantizer")
-        if (
-            isinstance(query, Mapping)
-            and _is_fp8(query, constant_amax=True)
-            and not _is_fp8(latent)
-        ):
-            entry = {"quantizer_name": f"{name}.q_bmm_quantizer", "enable": False}
-            if query.get("rotate"):
-                # A bare disable also drops the rotation, which must stay paired with K's.
-                entry["cfg"] = {"rotate": query["rotate"]}
-            disable.append(entry)
-    if not disable:
-        return quant_cfg
-    print(f"MLA detected: {len(disable)} MLA queries stay BF16 (their KV cache is not FP8)")
-    entries += disable
-    if isinstance(quant_cfg, dict):
-        return {**quant_cfg, "quant_cfg": entries}
-    return type(quant_cfg).model_validate({**quant_cfg.model_dump(), "quant_cfg": entries})
-
-
 def get_quant_config(quant_config: dict[str, Any], model: Any) -> dict[str, Any]:
     """Resolve and merge model and KV-cache quantization configuration."""
     import copy
@@ -458,7 +387,7 @@ def get_quant_config(quant_config: dict[str, Any], model: Any) -> dict[str, Any]
             assert isinstance(recipe, ModelOptPTQRecipe), (
                 f"Expected PTQ recipe, but got {type(recipe).__name__} from {quant_config['recipe_path']}"
             )
-            quant_cfg = keep_mla_query_bf16(model, recipe.quantize)
+            quant_cfg = recipe.quantize
     else:
         quant_cfg = (
             copy.deepcopy(getattr(mtq, quant_config["quant_cfg"]))
@@ -479,8 +408,5 @@ def get_quant_config(quant_config: dict[str, Any], model: Any) -> dict[str, Any]
             quant_cfg = mtq.utils.update_quant_cfg_with_kv_cache_quant(
                 quant_cfg, quant_kv_cfg["quant_cfg"]
             )
-        if quant_cfg:
-            # Also for a KV preset passed as quant_cfg, which reaches MLA layers unextended.
-            quant_cfg = keep_mla_query_bf16(model, quant_cfg)
 
     return quant_cfg

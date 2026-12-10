@@ -15,18 +15,11 @@
 
 # QuantizerCfgList snippet that enables FP8 E4M3 KV-cache quantizers with constant amax.
 
-# vLLM casts the query to FP8 for a quantized KV cache (FP8 attention) with q_scale 1, since no Q
-# scale is exported; the constant-amax FP8 `q_bmm_quantizer` simulates that cast.
-
 # modelopt-schema: modelopt.torch.quantization.config.QuantizerCfgListConfig
 imports:
   fp8: configs/numerics/fp8
 ---
   - quantizer_name: '*[kv]_bmm_quantizer'
-    cfg:
-      $import: fp8
-      use_constant_amax: true
-  - quantizer_name: '*q_bmm_quantizer'
     cfg:
       $import: fp8
       use_constant_amax: true

@@ -17,19 +17,11 @@
 # exported k_scale / v_scale is 1) instead of calibrating it. K/V use the same `nvfp4_fp8_upcast`
 # numerics as `kv_nvfp4`: the engine reads the NVFP4 cache as FP8.
 
-# vLLM casts the query to FP8 for a quantized KV cache (FP8 attention) with q_scale 1, since no Q
-# scale is exported; the constant-amax FP8 `q_bmm_quantizer` simulates that cast.
-
 # modelopt-schema: modelopt.torch.quantization.config.QuantizerCfgListConfig
 imports:
-  fp8: configs/numerics/fp8
   nvfp4_fp8_upcast: configs/numerics/nvfp4_fp8_upcast
 ---
   - quantizer_name: '*[kv]_bmm_quantizer'
     cfg:
       $import: nvfp4_fp8_upcast
-      use_constant_amax: true
-  - quantizer_name: '*q_bmm_quantizer'
-    cfg:
-      $import: fp8
       use_constant_amax: true

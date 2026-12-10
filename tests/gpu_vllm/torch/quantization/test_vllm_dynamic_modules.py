@@ -1180,9 +1180,9 @@ def test_kv_nvfp4_mla_unit_quantizes_the_mla_kv_cache(monkeypatch, rope_dim):
 
 
 @pytest.mark.skipif(VllmMLAAttention is None, reason="this vLLM has no MLAAttention")
-def test_kv_units_cast_the_query_to_fp8_except_for_mla(monkeypatch):
-    """vLLM casts the query to FP8 (scale 1) for per-head attention over a quantized KV cache but
-    keeps the MLA query in BF16, also when a recipe composes a per-head KV unit with the MLA one."""
+def test_q_fp8_cast_unit_casts_the_query_except_for_nvfp4_mla(monkeypatch):
+    """``q_fp8_cast`` casts the per-head query to FP8 with scale 1; ``kv_nvfp4_mla`` imported after
+    it keeps the MLA query in BF16, as vLLM's sparse FlashMLA reads it."""
     monkeypatch.setattr(
         vllm_plugin,
         "create_parallel_state",
@@ -1198,6 +1198,7 @@ def test_kv_units_cast_the_query_to_fp8_except_for_mla(monkeypatch):
         [
             {"quantizer_name": "*", "enable": False},
             *load_config("configs/ptq/units/kv_nvfp4"),
+            *load_config("configs/ptq/units/q_fp8_cast"),
             *load_config("configs/ptq/units/kv_nvfp4_mla"),
         ],
     )

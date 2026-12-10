@@ -35,7 +35,6 @@ from modelopt.torch.quantization.kv_cache_auto_quant import (
     _quantizer_fingerprint,
     _solve_additive_recipe,
     _validate_kv_only_config,
-    _validate_search_inputs,
 )
 from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.utils.distributed import ParallelState
@@ -116,40 +115,6 @@ def test_kv_candidate_requires_exact_bits_and_both_sides():
                 ],
                 effective_bits=8.0,
             )
-        )
-
-
-@pytest.mark.parametrize(("preset", "bits"), [("FP8_KV_CFG", 8.0), ("NVFP4_KV_CFG", 4.5)])
-def test_kv_candidate_drops_the_query_cast_of_kv_presets(preset, bits):
-    """The KV presets also cast the query to FP8 (scale 1, never exported); the search drops it."""
-    raw = {**getattr(mtq, preset), "effective_bits": bits, "algorithm": "max"}
-    _, [(_, config)] = _validate_search_inputs(
-        {"cost_model": "kv_cache", "effective_bits": 8.0}, [(raw, "preset")], 1, 1
-    )
-    assert [entry.quantizer_name for entry in config.quant_cfg] == ["*[kv]_bmm_quantizer"]
-
-
-_FP8_CAST = {"num_bits": (4, 3), "use_constant_amax": True}
-
-
-@pytest.mark.parametrize(
-    "extra_entries",
-    [
-        # A calibrated query is not the presets' cast.
-        [{"quantizer_name": "*q_bmm_quantizer", "cfg": {"num_bits": (4, 3)}}],
-        # A rotated query must rotate with K, which the K/V-only search cannot keep.
-        [{"quantizer_name": "*q_bmm_quantizer", "cfg": {**_FP8_CAST, "rotate": True}}],
-        # A pattern that also covers P configures more than the query.
-        [{"quantizer_name": "*[qp]_bmm_quantizer", "cfg": _FP8_CAST}],
-    ],
-    ids=("calibrated", "rotated", "query-and-p"),
-)
-def test_kv_candidate_rejects_other_query_entries(extra_entries):
-    raw = {**mtq.FP8_KV_CFG, "effective_bits": 8.0, "algorithm": "max"}
-    raw = {**raw, "quant_cfg": [*raw["quant_cfg"], *extra_entries]}
-    with pytest.raises(ValueError, match="may configure only k_bmm_quantizer"):
-        _validate_search_inputs(
-            {"cost_model": "kv_cache", "effective_bits": 8.0}, [(raw, "preset")], 1, 1
         )
 
 
