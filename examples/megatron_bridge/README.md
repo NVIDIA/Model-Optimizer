@@ -479,14 +479,19 @@ the folded weights and each tensor's BF16, FP32 or integer dtype without
 re-encoding them into the HF reference's original format. Bridge writes matching
 floating-point metadata directly; no temporary reference directory is created.
 
-Encoded references require a compatible Bridge version exposing the API proposed
-in [Megatron-LM #10249](https://github.com/NVIDIA/Megatron-LM/pull/10249), plus
-conversion support for the model and source format. The standalone Bridge pin in
-[Pre-Requisites](#pre-requisites) predates this API and needs its compatible
-standalone port; installing consolidated Megatron-LM alone does not migrate this
-example's model builder and checkpoint loader. Older Bridge versions with
-quantizer-sidecar support continue to accept matching floating-point references;
-encoded inputs are rejected before model loading.
+Encoded references require consolidated Bridge with the API proposed in
+[Megatron-LM #10249](https://github.com/NVIDIA/Megatron-LM/pull/10249), plus
+conversion support for the model and source format. Use its
+[conversion environment](https://github.com/NVIDIA/Megatron-LM/tree/main/examples/bridge#environment)
+with the `bridge` extra, keeping it separate from the standalone Bridge environment
+used by the training examples above.
+
+The exporter selects `AutoBridge.get_model_config()` / `get_model()` when available
+and restores the native checkpoint's ModelOpt state and checked tensor layout
+before its weights. This migrates the export path only; it does not reconstruct
+optimizer state or resume training. Older standalone Bridge versions retain the
+floating-reference export path; encoded inputs are rejected before model loading
+when the dtype-preserving API is absent.
 This evaluation path does not call the deprecated native writer, which remains
 available only as a packed-export fallback.
 `--modelopt_megatron_exporter` selects the packed compatibility writer and cannot

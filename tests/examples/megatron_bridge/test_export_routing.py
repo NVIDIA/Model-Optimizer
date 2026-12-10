@@ -50,6 +50,38 @@ def _args(**kwargs):
     return argparse.Namespace(**{**defaults, "tp_size": 1, "pp_size": 1, **kwargs})
 
 
+@pytest.mark.parametrize(
+    ("bridge_module", "backend", "utility_root"),
+    [
+        ("megatron.bridge.models.conversion.auto_bridge", "mbridge", "megatron.bridge.models"),
+        ("megatron.bridge.conversion.auto_bridge", "mbridge_export", "megatron.bridge"),
+    ],
+)
+def test_builder_capable_bridge_uses_its_namespace_for_export(bridge_module, backend, utility_root):
+    bridge_package = pytest.importorskip("megatron.bridge")
+    export = _export_script()
+    auto_bridge = type(
+        "AutoBridge",
+        (),
+        {
+            "__module__": bridge_module,
+            "get_model_config": lambda self: None,
+            "get_model": lambda self: None,
+        },
+    )
+    metadata = SimpleNamespace(is_vlm_config=lambda source: source == "vlm-reference")
+    with (
+        patch.object(bridge_package, "AutoBridge", auto_bridge),
+        patch.object(export, "import_module", return_value=metadata) as load_backend,
+    ):
+        assert export.is_vlm_config("vlm-reference")
+        load_backend.assert_called_once_with(f"modelopt.torch.utils.plugins.{backend}")
+        assert (
+            export._bridge_module_name("hf_pretrained.utils")
+            == f"{utility_root}.hf_pretrained.utils"
+        )
+
+
 class _Bridge:
     def __init__(self):
         self.hf_pretrained = SimpleNamespace(
@@ -76,7 +108,7 @@ def _int8_weight_only_linear():
 def _rank_1_only(case, rank, size):
     export = _export_script()
     # Imported in the worker, so the pytest process never loads Megatron-Bridge.
-    import megatron.bridge.models.conversion.modelopt_utils as modelopt_utils
+    modelopt_utils = import_module(export._bridge_module_name("conversion.modelopt_utils"))
 
     bridge, model = _Bridge(), torch.nn.Linear(4, 4)
     if rank == 1 and case == "no_writer":
@@ -106,7 +138,7 @@ def test_one_rank_without_bridge_support_sends_every_rank_to_modelopt(case):
 def _int8_weight_only_to_bridge(rank, size):
     export = _export_script()
     # Imported in the worker, so the pytest process never loads Megatron-Bridge.
-    import megatron.bridge.models.conversion.modelopt_utils as modelopt_utils
+    modelopt_utils = import_module(export._bridge_module_name("conversion.modelopt_utils"))
 
     linear = torch.nn.Linear(16, 16)
     mtq.quantize(linear, mtq.INT8_WEIGHT_ONLY_CFG, lambda m: m(torch.randn(2, 16)))
@@ -141,7 +173,7 @@ def test_an_iq_checkpoint_exports_with_bridge_unless_its_shards_split_blocks(
     """Megatron-Bridge packs GGML / IQ weights at any TP / PP whose shards hold whole blocks."""
     export = _export_script()
     # Imported here, so the pytest process loads Megatron-Bridge only for the tests that need it.
-    import megatron.bridge.models.conversion.modelopt_utils as modelopt_utils
+    modelopt_utils = import_module(export._bridge_module_name("conversion.modelopt_utils"))
 
     linear = torch.nn.Linear(in_features, 4)  # e.g. a row-parallel shard
     linear.weight_quantizer = TensorQuantizer(
@@ -176,7 +208,8 @@ def test_a_bridge_that_post_processes_exported_weights_falls_back_to_modelopt():
 
 def _hybrid_qwen3_5(source, export_dir, rank, size):
     # Imported in the worker, so the pytest process never loads Megatron-Core or Megatron-Bridge.
-    import megatron.bridge.models.conversion.modelopt_utils as modelopt_utils
+    export = _export_script()
+    modelopt_utils = import_module(export._bridge_module_name("conversion.modelopt_utils"))
     from _test_utils.torch.megatron.models import get_mcore_hybrid_model
 
     from modelopt.torch.export import export_mcore_gpt_to_hf
@@ -226,16 +259,14 @@ def _load_checkpoint(iterations, language_model_only, **arg_overrides):
     whether the HF weights were loaded first.
     """
     export = _export_script()
-    # Imported here, so the pytest process loads Megatron-Bridge only for these tests.
-    import modelopt.torch.utils.plugins.mbridge as mbridge
-
     root, latest, loaded, preloaded = "ckpt", iter(iterations), [], []
 
     def resolve(path, ckpt_step=None):
         return next(latest) if path == root else path
 
-    def keys(path):
-        return ["decoder.weight"] if path in language_model_only else ["language_model.weight"]
+    def resolve_checkpoint(model, path):
+        checkpoint = resolve(path)
+        return checkpoint, checkpoint in language_model_only
 
     bridge = _Bridge()
     bridge.load_hf_weights = lambda model, hf_path: preloaded.append(hf_path)
@@ -243,8 +274,7 @@ def _load_checkpoint(iterations, language_model_only, **arg_overrides):
         megatron_path=root, local_checkpoint_path="hf", vllm_fakequant_export=False, **arg_overrides
     )
     with (
-        patch.object(mbridge, "_get_modelopt_checkpoint_path", resolve),
-        patch.object(mbridge, "_checkpoint_keys", keys),
+        patch.object(export, "resolve_modelopt_megatron_checkpoint", resolve_checkpoint),
         # The real load resolves the path it gets, as here.
         patch.object(
             export, "load_modelopt_megatron_checkpoint", lambda m, p: loaded.append(resolve(p))

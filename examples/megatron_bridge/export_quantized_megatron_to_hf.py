@@ -88,11 +88,24 @@ from modelopt.torch.utils import print_args, print_rank_0, warn_rank_0
 from modelopt.torch.utils.mlflow import Tool, masked_args
 
 
-def _mbridge_call(name, *args, **kwargs):
-    # Keep --help and metadata preflight usable without importing Megatron or initializing CUDA.
-    from modelopt.torch.utils.plugins import mbridge
+def _consolidated_bridge() -> bool:
+    # Optional native dependencies are needed only after an export is selected.
+    from megatron.bridge import AutoBridge
 
-    return getattr(mbridge, name)(*args, **kwargs)
+    # Standalone Bridge also exposes builder methods; its module layout differs.
+    return AutoBridge.__module__.startswith("megatron.bridge.conversion.")
+
+
+def _bridge_module_name(name: str) -> str:
+    root = "megatron.bridge" if _consolidated_bridge() else "megatron.bridge.models"
+    return f"{root}.{name}"
+
+
+def _mbridge_call(name, *args, **kwargs):
+    # Training keeps the standalone plugin; this CLI also accepts consolidated Bridge.
+    module = "mbridge_export" if _consolidated_bridge() else "mbridge"
+    backend = import_module(f"modelopt.torch.utils.plugins.{module}")
+    return getattr(backend, name)(*args, **kwargs)
 
 
 get_language_model = partial(_mbridge_call, "get_language_model")
@@ -107,9 +120,7 @@ use_moe_grouped_gemm = partial(_mbridge_call, "use_moe_grouped_gemm")
 
 def is_safe_repo(*args, **kwargs):
     # Optional native dependencies are needed only after metadata preflight.
-    from megatron.bridge.models.hf_pretrained.utils import is_safe_repo as check
-
-    return check(*args, **kwargs)
+    return import_module(_bridge_module_name("hf_pretrained.utils")).is_safe_repo(*args, **kwargs)
 
 
 def unwrap_model(model):
@@ -476,13 +487,15 @@ def bridge_rejected_by_quantized_export(bridge) -> str | None:
     # TODO: drop the post-processing check once Megatron-Bridge supports quantization-safe export
     # post-processing (OMNIML-6311).
     # Native Bridge is optional until this export path is selected.
-    from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
+    model_bridge_class = import_module(
+        _bridge_module_name("conversion.model_bridge")
+    ).MegatronModelBridge
 
     try:
         model_bridge_type = type(bridge._model_bridge)
     except (AttributeError, ValueError, NotImplementedError):  # no resolvable model bridge
         return None
-    base = MegatronModelBridge.postprocess_hf_export_weights
+    base = model_bridge_class.postprocess_hf_export_weights
     if (
         not getattr(model_bridge_type, "SUPPORTS_HF_PRETRAINED_EXPORT", True)
         or getattr(model_bridge_type, "postprocess_hf_export_weights", base) is not base
@@ -504,10 +517,15 @@ def bridge_export_unsupported(
     would split its blocks. Older Megatron-Bridge versions also reject some quantizers (e.g.
     KV-cache ones).
     """
+    module_name = _bridge_module_name("conversion.modelopt_utils")
     try:
-        from megatron.bridge.models.conversion.modelopt_utils import check_exportable_quantizers
-    except ImportError:  # a Megatron-Bridge without the quantized export
+        utilities = import_module(module_name)
+    except ModuleNotFoundError as error:
+        if error.name != module_name:
+            raise
         check_exportable_quantizers = None
+    else:
+        check_exportable_quantizers = getattr(utilities, "check_exportable_quantizers", None)
     # Every rank's facts, agreed in one collective before any rank decides (pipeline stages hold
     # different layers, and ranks may differ in what they import).
     flags = torch.tensor(
