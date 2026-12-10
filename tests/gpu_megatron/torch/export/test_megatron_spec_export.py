@@ -263,6 +263,11 @@ def _refuse(tmp_path, case, rank, size):
             model, mtq.utils.update_quant_cfg_with_kv_cache_quant(mtq.W4A16_NVFP4_CFG, kv_cfg)
         )
         error = RuntimeError if model.eagle_module is None else NotImplementedError
+    elif case == "activation_only":
+        model = _eagle_model("eagle3", pp=size)
+        mtq.quantize(model, mtq.FP8_DEFAULT_CFG)
+        mtq.disable_quantizer(model, "*weight_quantizer")
+        error = RuntimeError if model.eagle_module is None else NotImplementedError
     elif case == "write_error":
         model = _eagle_model("eagle3", pp=size)
         error = RuntimeError if model.eagle_module is None else ValueError
@@ -279,6 +284,7 @@ def _refuse(tmp_path, case, rank, size):
         "eagle1": "EAGLE-1",
         "write_error": "no d2t",
         "rotated_kv": "rotated",
+        "activation_only": "without weight quantization",
     }.get(case, "pre_quant_scale")
     with (
         bounded_collectives(seconds=60),
@@ -291,7 +297,7 @@ def _refuse(tmp_path, case, rank, size):
 
 
 @pytest.mark.parametrize(
-    "case", ["medusa", "eagle1", "pre_quant_scale", "rotated_kv", "write_error"]
+    "case", ["medusa", "eagle1", "pre_quant_scale", "rotated_kv", "activation_only", "write_error"]
 )
 def test_refuses_on_every_rank(dist_workers_size_2, tmp_path, case):
     """Every pipeline stage raises, also one holding no draft, and nothing is written."""

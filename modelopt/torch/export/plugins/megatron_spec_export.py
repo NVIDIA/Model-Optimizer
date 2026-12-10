@@ -91,6 +91,18 @@ def export_megatron_speculative_draft(
             ):
                 raise NotImplementedError("Drafts with rotated Q / K / V are not supported.")
             states = [_capture(module, weight) for _, module, weight, _ in entries]
+            # Activation quantization is exported only with its weight's (e.g. not FP8 activations
+            # of a BF16 weight); dropping it would describe a different draft.
+            if activation_only := [
+                name
+                for (outputs, module, weight, _), state in zip(entries, states)
+                if state is None and weight.dim() == 2 and _quantizes_activations(module)
+                for name in outputs
+            ]:
+                raise NotImplementedError(
+                    f"Activation quantization without weight quantization is not supported: "
+                    f"{activation_only}."
+                )
             states += [capture_kv_cache_export_state(attention) for _, attention in attentions]
 
     tensors, named_states, kv_formats, error = {}, {}, [], None
@@ -156,6 +168,15 @@ def _capture(module: torch.nn.Module, weight: torch.Tensor):
     return capture_quantized_weight_export_state(module)
 
 
+def _quantizes_activations(module: torch.nn.Module) -> bool:
+    return any(
+        isinstance(q, TensorQuantizer) and q.is_enabled
+        for name in ("input_quantizer", "output_quantizer")
+        if isinstance(quantizer := getattr(module, name, None), torch.nn.Module)
+        for q in quantizer.modules()
+    )
+
+
 def _gather(tensor, tp_dim: int | None, group, tp_size: int):
     if tensor is None or tensor.numel() == 0:
         return None
@@ -212,18 +233,21 @@ def _write(export_dir: Path, config: dict, tensors: dict, named_states: dict, kv
     if quantized:
         config["quantization_config"] = build_hf_quantization_config(named_states, kv_formats)
     export_dir.mkdir(parents=True, exist_ok=True)
-    # As Megatron-Bridge does, drop what an earlier export there wrote that this one won't replace.
-    for stale in (
-        *export_dir.glob("model-*-of-*.safetensors"),
-        export_dir / "model.safetensors.index.json",
-        export_dir / "hf_quant_config.json",
-    ):
-        stale.unlink(missing_ok=True)
     save_file(tensors, str(export_dir / "model.safetensors"), metadata={"format": "pt"})
     (export_dir / "config.json").write_text(json.dumps(config, indent=4))
     if quantized:
         hf_quant_config = _build_modelopt_quantization_config(named_states, kv_formats)
         (export_dir / "hf_quant_config.json").write_text(json.dumps(hf_quant_config, indent=4))
+    # As Megatron-Bridge does, drop what an earlier export there wrote that this one didn't
+    # replace; only after writing, so a failed write doesn't also delete an earlier sharded one.
+    stale = [
+        *export_dir.glob("model-*-of-*.safetensors"),
+        export_dir / "model.safetensors.index.json",
+    ]
+    if not quantized:
+        stale.append(export_dir / "hf_quant_config.json")
+    for path in stale:
+        path.unlink(missing_ok=True)
 
 
 class _Eagle3Draft:
