@@ -557,9 +557,20 @@ class GPTModelExporter:
         # kv_cache_dtype is only set on attention-owning ranks; writer rank may not be one.
         gathered_kv_cache_dtype = self._gather_kv_cache_dtype()
 
+        if quantization is not None and combined_layer_config_dict:
+            # On every rank, so its warnings (e.g. of routed experts quantized in mixed formats,
+            # where exclusions count as one) reach rank 0, which may not be the writer.
+            layer_quant_config = process_layer_quant_config(
+                dict.fromkeys(
+                    (f"{module}.quantization" for module in combined_exclude_modules),
+                    QUANTIZATION_NONE,
+                )
+                | combined_layer_config_dict
+            )
+
         if is_writer_rank and quantization is not None:
             if combined_layer_config_dict:
-                quantization_config = process_layer_quant_config(combined_layer_config_dict)
+                quantization_config = layer_quant_config
                 quantization_config["exclude_modules"] = combined_exclude_modules
             else:
                 quantization_config = {
