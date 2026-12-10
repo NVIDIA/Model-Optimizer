@@ -421,15 +421,19 @@ def _fewer_experts_counted(experts):
     experts.num_experts = NUM_EXPERTS - 1
 
 
-def _ggml(experts):
-    for i in range(len(experts.down_proj_weight_quantizers)):
-        experts.down_proj_weight_quantizers[i] = TensorQuantizer(
-            QuantizerAttributeConfig(
-                num_bits="q8_0",
-                block_sizes={-1: GGML_FORMAT_REGISTRY["q8_0"].block_size},
-                backend="ggml",
+def _packed_format(num_bits, block_size, backend):
+    def change(experts):
+        for i in range(len(experts.down_proj_weight_quantizers)):
+            experts.down_proj_weight_quantizers[i] = TensorQuantizer(
+                QuantizerAttributeConfig(
+                    num_bits=num_bits, block_sizes={-1: block_size}, backend=backend
+                )
             )
-        )
+
+    return change
+
+
+_ggml = _packed_format("q8_0", GGML_FORMAT_REGISTRY["q8_0"].block_size, "ggml")
 
 
 @LAYOUTS
@@ -441,8 +445,9 @@ def _ggml(experts):
         (_native_fp8_unquantized, "native FP8"),
         (_fewer_experts_counted, "num_experts is 3, but the unsharded weight holds 4 experts"),
         (_ggml, "GGML formats"),
+        (_packed_format("prq3", 16, "prq"), "PRQ formats"),
     ],
-    ids=["mixed", "native-fp8", "native-fp8-unquantized", "num-experts-short", "ggml"],
+    ids=["mixed", "native-fp8", "native-fp8-unquantized", "num-experts-short", "ggml", "prq"],
 )
 def test_a_projection_the_fold_cannot_write_is_refused_untouched(experts_cls, change, match):
     """One fused tensor cannot mix quantized and unquantized experts, and native FP8 weights need the

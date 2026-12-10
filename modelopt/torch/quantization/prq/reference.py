@@ -29,7 +29,12 @@ import torch
 
 from .codebook import PRQFormat, codebook, get_format
 
-__all__ = ["codebook_dmax", "prq_fake_quant_reference", "validate_args"]
+__all__ = [
+    "codebook_dmax",
+    "prq_encode_reference",
+    "prq_fake_quant_reference",
+    "validate_args",
+]
 
 _E4M3_MAX = 448.0
 _DTYPES = (torch.float32, torch.float16, torch.bfloat16)
@@ -165,12 +170,44 @@ def prq_fake_quant_reference(
     fmt = validate_args(x, fmt, block_size)
     if x.numel() == 0:
         return x.detach().clone()
+    return _quantize(x, fmt, block_size, sign_scale)[0]
+
+
+def prq_encode_reference(
+    x: torch.Tensor,
+    fmt: str | PRQFormat,
+    *,
+    block_size: int,
+    sign_scale: bool = True,
+    global_amax: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """PRQ quantization of ``x`` as values, seeds and signed block scales.
+
+    Returns :func:`prq_fake_quant_reference`'s output, the int32 seed chosen for each vector, and
+    each block's float32 signed decode scale, so that the output is ``codebook[seed] * scale``.
+    The scale grid is anchored at ``global_amax``, by default ``x``'s amax.
+    """
+    fmt = validate_args(x, fmt, block_size)
+    if x.numel() == 0:
+        empty = torch.empty(0, device=x.device)
+        return x.detach().clone(), empty.int(), empty
+    return _quantize(x, fmt, block_size, sign_scale, global_amax)
+
+
+def _quantize(
+    x: torch.Tensor,
+    fmt: PRQFormat,
+    block_size: int,
+    sign_scale: bool,
+    global_amax: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The values, chosen codebook rows and signed block scales of validated arguments."""
     vs = fmt.vector_size
     blocks = x.detach().reshape(-1, block_size).float()
     nblocks = blocks.shape[0]
     values = codebook(fmt, x.device)
     dmax = codebook_dmax(fmt.name)
-    gmax = float(blocks.abs().max())
+    gmax = float(blocks.abs().max()) if global_amax is None else _f32(global_amax)
     if not math.isfinite(gmax):
         raise ValueError("PRQ fake quantization requires finite inputs")
     # Search on x scaled by the power of two that brings gmax to [1, 2), as the kernels do. The
@@ -193,16 +230,20 @@ def prq_fake_quant_reference(
         best_pos.append(pos)
         best_neg.append(neg)
 
-    q_pos = values[torch.cat(best_pos)].reshape(nblocks, block_size)
+    rows = torch.cat(best_pos)
+    q_pos = values[rows].reshape(nblocks, block_size)
     q = q_pos
     out_scale = scales
     if sign_scale:
-        q_neg = -values[torch.cat(best_neg)].reshape(nblocks, block_size)
+        rows_neg = torch.cat(best_neg)
+        q_neg = -values[rows_neg].reshape(nblocks, block_size)
         err_pos = _block_sum((q_pos * scales[:, None] - blocks) ** 2)
         err_neg = _block_sum((q_neg * scales[:, None] - blocks) ** 2)
         use_neg = err_neg < err_pos
         q = torch.where(use_neg[:, None], q_neg, q_pos)
         out_scale = torch.where(use_neg, -scales, scales)
+        rows = torch.where(use_neg.repeat_interleave(block_size // vs), rows_neg, rows)
 
     out_scale = _refit_amax(amax, q.abs().amax(dim=1), out_scale, dmax, gmax)
-    return ((q * out_scale.abs()[:, None]) * 2.0**shift).to(x.dtype).reshape(x.shape)
+    out = ((q * out_scale.abs()[:, None]) * 2.0**shift).to(x.dtype).reshape(x.shape)
+    return out, rows.int(), (out_scale.double() * 2.0**shift).float()

@@ -112,6 +112,25 @@ def test_iq_quantization_config(
     assert hf_config["block_payload_bytes"] == payload_bytes
 
 
+def test_prq_quantization_config_keeps_each_layers_block_size():
+    prq = {"num_bits": "prq3", "backend": "prq"}
+    model = _quantize_sequential(
+        [
+            {"quantizer_name": "0.weight_quantizer", "cfg": {**prq, "block_sizes": {-1: 128}}},
+            {"quantizer_name": "1.weight_quantizer", "cfg": {**prq, "block_sizes": {-1: 16}}},
+        ]
+    )
+
+    hf_config = convert_hf_quant_config_format(get_quant_config(model))
+    groups = sorted(hf_config["config_groups"].values(), key=lambda g: g["group_size"])
+    assert [(g["quant_algo"], g["group_size"], g["targets"]) for g in groups] == [
+        ("PRQ3", 16, ["1"]),
+        ("PRQ3", 128, ["0"]),
+    ]
+    assert groups[0]["packing"] == "prq"
+    assert groups[0]["k_padding"] == "zero_to_block"
+
+
 def _quantize_sequential(layer_cfgs):
     """Quantize a two-Linear model, one quantizer config per layer."""
     model = torch.nn.Sequential(

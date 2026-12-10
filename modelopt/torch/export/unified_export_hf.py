@@ -135,6 +135,7 @@ from .convert_hf_config import convert_hf_quant_config_format
 from .layer_utils import get_experts_list, is_layernorm, is_quantlinear, sync_moe_gate_up_amax
 from .model_utils import TiedWeightMap, get_language_model_from_vl, is_multimodal_model
 from .plugins import SpeculativeDecodingExporter, has_spec_opt
+from .prq_utils import assert_prq_exportable, export_prq_weight, set_prq_weight_amax
 from .quant_aware_conversion import (
     build_reverse_name_mapper,
     revert_quant_config_names,
@@ -143,6 +144,7 @@ from .quant_aware_conversion import (
 from .quant_format import (
     FUSION_FREE_FORMATS,
     GGML_FORMATS,
+    PRQ_FORMATS,
     QUANTIZATION_FP8,
     QUANTIZATION_FP8_PB_REAL,
     QUANTIZATION_FP8_PC_PT,
@@ -708,6 +710,11 @@ def _export_quantized_weight(
         maybe_clear_cuda_cache()
         return
 
+    if quantization_format in PRQ_FORMATS:
+        export_prq_weight(sub_module, weight_name, quantization_format, block_size)
+        maybe_clear_cuda_cache()
+        return
+
     weight_quantizer: TensorQuantizer | SequentialQuantizer = getattr(
         sub_module, quantizer_attrs.weight_quantizer
     )
@@ -1261,8 +1268,7 @@ def _prepare_model_for_export(model, dtype, is_modelopt_qlora):
     the quant config.
     """
     _check_export_offload(model, whole_state=True)
-    if uses_prq_quantization(model):
-        raise NotImplementedError(PRQ_EXPORT_UNSUPPORTED)
+    assert_prq_exportable(model)
 
     _convert_custom_backends(model)
     dtype = _resolve_export_dtype(model, dtype)
@@ -1271,6 +1277,8 @@ def _prepare_model_for_export(model, dtype, is_modelopt_qlora):
     tied_map = TiedWeightMap(model)
     _prepare_moe_inputs(model, dtype, is_modelopt_qlora)
 
+    # Before the fusion below unifies them across q/k/v and gate/up.
+    set_prq_weight_amax(model)
     # Resmooth and requantize fused layers
     # TODO: Handle mixed precision
     requantize_resmooth_fused_llm_layers(model)
@@ -1343,6 +1351,9 @@ def _process_hf_model_for_export(
     there the fused MoE experts stay fused, since each rank folds only its local shard, and the
     writer then splits each rank's experts into per-expert tensors.
     """
+    # Each rank folds only its shard here, and PRQ encodes and anchors whole weights.
+    if uses_prq_quantization(model):
+        raise NotImplementedError(PRQ_EXPORT_UNSUPPORTED)
     dtype, _, quant_config = _prepare_model_for_export(model, dtype, is_modelopt_qlora)
     # Only the no-gather writer calls this, and only for a sharded model, so the experts stay fused
     # without reading the plan a second time.

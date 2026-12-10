@@ -145,6 +145,60 @@ def test_export_iq_payload_as_weight(num_bits, block_size, payload_bytes):
     assert "weight_shape" not in state_dict
 
 
+def test_prq_export_shares_weight_scale_2_across_fused_weights():
+    """q/k/v and gate/up encode on their group's amax, as serving engines fuse them."""
+    pytest.importorskip("transformers")
+    from _test_utils.torch.transformers_models import get_tiny_llama
+
+    from modelopt.torch.export.unified_export_hf import _export_transformers_checkpoint
+    from modelopt.torch.quantization.prq import decode_weight, prq_encode
+
+    model = get_tiny_llama(num_hidden_layers=1)
+    prq = {"num_bits": "prq3", "block_sizes": {-1: 16}, "backend": "prq"}
+    mtq.quantize(
+        model,
+        {
+            "quant_cfg": [
+                {"quantizer_name": "*", "enable": False},
+                {"quantizer_name": "*layers*weight_quantizer", "cfg": prq},
+            ],
+            "algorithm": None,
+        },
+    )
+    layer = model.model.layers[0]
+    groups = {
+        "self_attn": ["q_proj", "k_proj", "v_proj"],
+        "mlp": ["gate_proj", "up_proj"],
+    }
+    weights = {
+        f"model.layers.0.{block}.{name}": getattr(getattr(layer, block), name)
+        .weight.detach()
+        .clone()
+        for block, names in groups.items()
+        for name in names
+    }
+
+    state_dict, quant_config = _export_transformers_checkpoint(model)
+
+    assert quant_config["quantization"]["quant_algo"] == "MIXED_PRECISION"
+    for block, names in groups.items():
+        prefixes = [f"model.layers.0.{block}.{name}" for name in names]
+        anchor = max(float(weights[p].abs().max()) for p in prefixes)
+        scale_2 = {float(state_dict[f"{p}.weight_scale_2"]) for p in prefixes}
+        assert len(scale_2) == 1, block
+        for p in prefixes:
+            assert state_dict[f"{p}.weight"].dtype == torch.uint8
+            expected = prq_encode(weights[p], "prq3", block_size=16, global_amax=anchor)[0]
+            decoded = decode_weight(
+                state_dict[f"{p}.weight"],
+                state_dict[f"{p}.weight_scale"],
+                state_dict[f"{p}.weight_scale_2"],
+                fmt="prq3",
+                in_features=32,
+            )
+            assert torch.equal(decoded.bfloat16(), expected), p
+
+
 def _without_search(monkeypatch, num_bits):
     """Make the format's encoder fail, so any call proves export ran the search again."""
 

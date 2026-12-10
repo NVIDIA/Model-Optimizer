@@ -26,11 +26,8 @@ from safetensors.torch import save_file
 import modelopt.torch.quantization as mtq
 from modelopt.torch.export.layerwise_export import assert_layerwise_export_supported
 from modelopt.torch.export.plugins import vllm_fakequant_hf as vfq
-from modelopt.torch.export.quant_utils import (
-    QUANTIZATION_NONE,
-    get_quantization_format,
-    uses_prq_quantization,
-)
+from modelopt.torch.export.prq_utils import assert_prq_exportable
+from modelopt.torch.export.quant_utils import get_quantization_format, uses_prq_quantization
 from modelopt.torch.export.unified_export_hf import (
     HAS_DIFFUSERS,
     _export_diffusers_checkpoint,
@@ -120,8 +117,8 @@ def test_carry_over_unplaced_weights_is_a_true_noop_when_nothing_to_carry(tmp_pa
     assert not (tmp_path / "model.safetensors.index.json").exists()
 
 
-def test_prq_is_fakequant_exportable_but_not_packed(tmp_path):
-    """PRQ maps to no packed format, so the fake-quant path works and the packed exporters refuse."""
+def test_prq_is_fakequant_exportable_and_unpacking_exporters_refuse_it(tmp_path):
+    """The fake-quant path takes PRQ; exporters that cannot pack PRQ weights refuse it."""
     model = torch.nn.Sequential(torch.nn.Linear(16, 16), torch.nn.Linear(16, 16))
     prq = {"num_bits": "prq3", "block_sizes": {-1: 16}, "backend": "prq"}
     cfg = {
@@ -132,15 +129,13 @@ def test_prq_is_fakequant_exportable_but_not_packed(tmp_path):
         "algorithm": None,
     }
     mtq.quantize(model, cfg)
-    model[1].input_quantizer.pre_quant_scale = torch.ones(16)
+    # The fake-quant path folds a pre_quant_scale; the packed export cannot record one.
+    model[0].input_quantizer.pre_quant_scale = torch.ones(16)
 
-    assert get_quantization_format(model) == QUANTIZATION_NONE
+    assert get_quantization_format(model) == "prq3"
     assert vfq._resmooth_experts_for_export(model, model.state_dict()) == ({}, set())
     assert uses_prq_quantization(model)
-    packed_exports = [
-        lambda: _prepare_model_for_export(model, None, False),
-        lambda: assert_layerwise_export_supported(model),
-    ]
+    packed_exports = [lambda: assert_layerwise_export_supported(model)]
     if HAS_DIFFUSERS:
         # Diffusers export, through the duck-typed LTX-2 pipeline it also accepts.
         packed_exports.append(
@@ -152,6 +147,40 @@ def test_prq_is_fakequant_exportable_but_not_packed(tmp_path):
             )
         )
     for packed_export in packed_exports:
-        with pytest.raises(NotImplementedError, match="fake-quant checkpoint"):
+        with pytest.raises(NotImplementedError, match="does not pack PRQ weights"):
             packed_export()
+    with pytest.raises(NotImplementedError, match="pre-scaled or rotated"):
+        assert_prq_exportable(model)
     assert not any(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("in_features", "block_size", "input_entry", "match"),
+    [
+        (16, 16, {"cfg": [{"num_bits": 8, "axis": None}] * 2}, "weight-only"),
+        (12, 4, {"enable": False}, "two per three bytes"),
+    ],
+    ids=["sequential-input-quantizer", "odd-12-bit-seed-count"],
+)
+def test_packed_prq_export_refuses_before_changing_the_model(
+    in_features, block_size, input_entry, match
+):
+    model = torch.nn.Sequential(torch.nn.Linear(in_features, 16))
+    prq = {"num_bits": "prq3", "block_sizes": {-1: block_size}, "backend": "prq"}
+    mtq.quantize(
+        model,
+        {
+            "quant_cfg": [
+                {"quantizer_name": "*", "enable": False},
+                {"quantizer_name": "*weight_quantizer", "cfg": prq},
+                {"quantizer_name": "*input_quantizer", **input_entry},
+            ],
+            "algorithm": None,
+        },
+    )
+    weight = model[0].weight.detach().clone()
+
+    with pytest.raises(NotImplementedError, match=match):
+        _prepare_model_for_export(model, None, False)
+    assert torch.equal(model[0].weight, weight)
+    assert model[0].weight_quantizer.amax is None

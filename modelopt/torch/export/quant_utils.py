@@ -35,6 +35,7 @@ from modelopt.torch.quantization.model_calib import (
     svd,
 )
 from modelopt.torch.quantization.nn.modules.quant_linear import RealQuantLinear
+from modelopt.torch.quantization.prq import checkpoint_metadata as prq_checkpoint_metadata
 from modelopt.torch.quantization.qtensor import (
     FP8QTensor,
     MXFP4QTensor,
@@ -59,6 +60,7 @@ from .quant_format import (
     KV_CACHE_INT8,
     KV_CACHE_NVFP4,
     KV_CACHE_NVFP4_AFFINE,
+    PRQ_FORMATS,
     QUANTIZATION_FP8,
     QUANTIZATION_FP8_PB_REAL,
     QUANTIZATION_FP8_PB_WO,
@@ -506,7 +508,8 @@ def uses_iq_quantization(module) -> bool:
 
 
 PRQ_EXPORT_UNSUPPORTED = (
-    "Packed PRQ checkpoint export is not supported yet; export a fake-quant checkpoint instead "
+    "This exporter does not pack PRQ weights; only export_hf_checkpoint of a transformers model "
+    "that is neither offloaded nor sharded does. Export a fake-quant checkpoint instead "
     "(hf_ptq.py --vllm_fakequant_export)."
 )
 
@@ -514,8 +517,8 @@ PRQ_EXPORT_UNSUPPORTED = (
 def uses_prq_quantization(module: nn.Module) -> bool:
     """Whether any enabled quantizer in ``module`` uses the PRQ backend.
 
-    ``get_quantization_format`` maps PRQ layers to ``QUANTIZATION_NONE``, so the packed exporters
-    check this to refuse a PRQ model instead of exporting its layers unquantized.
+    Only the in-memory Hugging Face export packs PRQ weights; the other exporters check this to
+    refuse a PRQ model.
     """
     return any(
         isinstance(m, TensorQuantizer) and m.is_enabled and getattr(m, "backend", None) == "prq"
@@ -555,10 +558,6 @@ def _get_quantization_from_quantizers(
         ), "Invalid block_sizes for SequentialQuantizer"
         return QUANTIZATION_W4A8_AWQ
 
-    if getattr(weight_quantizer, "backend", None) == "prq":
-        # No packed PRQ format yet: the packed exporters refuse PRQ via uses_prq_quantization.
-        return QUANTIZATION_NONE
-
     if weight_quantizer.num_bits in GGML_FORMATS:
         if weight_quantizer.backend != "ggml":
             raise ValueError("GGML formats require the built-in 'ggml' quantization backend")
@@ -573,6 +572,12 @@ def _get_quantization_from_quantizers(
             )
         if input_quantizer is not None and hasattr(input_quantizer, "_pre_quant_scale"):
             raise NotImplementedError("GGML export does not support an AWQ-style pre_quant_scale.")
+        return weight_quantizer.num_bits
+
+    if weight_quantizer.num_bits in PRQ_FORMATS:
+        if weight_quantizer.backend != "prq":
+            raise ValueError("PRQ formats require the built-in 'prq' quantization backend")
+        # The packed export refuses what it cannot write in assert_prq_exportable.
         return weight_quantizer.num_bits
 
     if weight_quantizer.num_bits == 4:
@@ -851,6 +856,8 @@ def process_layer_quant_config(layer_config_dict, *, force_mixed_precision: bool
                 "block_payload_bytes": payload_bytes,
                 "packing": "ggml",
             }
+        elif v in PRQ_FORMATS:
+            layer_config = prq_checkpoint_metadata(v, block_size_value)
         else:
             layer_config = {"quant_algo": v}
 
@@ -2043,7 +2050,15 @@ def get_quant_config(
         layer_config_dict.setdefault(router_name + ".quantization", QUANTIZATION_NONE)
 
     # Process per layer quantization config dict
-    quant_config["quantization"].update(process_layer_quant_config(layer_config_dict))
+    quant_config["quantization"].update(
+        process_layer_quant_config(
+            layer_config_dict,
+            # Serving engines read PRQ recipes from layer descriptors, even for uniform exports.
+            force_mixed_precision=any(
+                isinstance(v, str) and v in PRQ_FORMATS for v in layer_config_dict.values()
+            ),
+        )
+    )
 
     # Carried weights are seeded AFTER the per-layer pass, through the same helper the layerwise
     # exporter calls. Seeding them into layer_config_dict instead would route them through

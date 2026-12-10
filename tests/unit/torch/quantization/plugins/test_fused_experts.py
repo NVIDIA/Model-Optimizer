@@ -48,6 +48,7 @@ import modelopt.torch.quantization as mtq
 import modelopt.torch.quantization.nn.modules.tensor_quantizer as tensor_quantizer_module
 from modelopt.torch.export.model_utils import _release_exported_tensors
 from modelopt.torch.export.moe_utils import _export_fused_experts, _fallback_amax
+from modelopt.torch.export.prq_utils import assert_prq_exportable, set_prq_weight_amax
 from modelopt.torch.export.quant_utils import (
     _has_pre_quant_scale,
     get_quant_config,
@@ -830,6 +831,68 @@ class TestExportFusedExperts:
         for idx in range(NUM_EXPERTS):
             assert not hasattr(converted, str(idx)), f"Expert submodule {idx} survived release"
 
+        self._cleanup_registry(expert_type)
+
+    @staticmethod
+    def _prq_experts(down_block_size=16):
+        model = _TinyMoEModel()
+        prq = {"num_bits": "prq3", "block_sizes": {-1: 16}, "backend": "prq"}
+        down = {**prq, "block_sizes": {-1: down_block_size}}
+        quant_cfg = {
+            "quant_cfg": [
+                {"quantizer_name": "*", "enable": False},
+                {"quantizer_name": "*gate_up_proj_weight_quantizer", "cfg": prq},
+                {"quantizer_name": "*down_proj_weight_quantizer", "cfg": down},
+            ],
+            "algorithm": None,
+        }
+        return model, quant_cfg
+
+    def test_prq_export_anchors_gate_and_up_on_the_fused_weight(self):
+        """PRQ scales are anchored on the whole gate_up, so gate and up decode to its fake quant."""
+        from modelopt.torch.quantization.prq import decode_weight
+
+        model, quant_cfg = self._prq_experts()
+        expert_type = type(model.moe.experts)
+        self._cleanup_registry(expert_type)
+        mtq.quantize(model, quant_cfg)
+        converted = model.moe.experts
+        expected = [
+            q(w) for q, w in zip(converted.gate_up_proj_weight_quantizers, converted.gate_up_proj)
+        ]
+
+        set_prq_weight_amax(model)
+        with _release_exported_tensors(converted):
+            _export_fused_experts(converted, torch.float32)
+            for idx in range(NUM_EXPERTS):
+                expert = getattr(converted, str(idx))
+                gate, up = expert.gate_proj, expert.up_proj
+                assert torch.equal(gate.weight_scale_2, up.weight_scale_2)
+                # Shared storage would be dropped from the saved checkpoint as a tied alias.
+                assert gate.weight_scale_2.data_ptr() != up.weight_scale_2.data_ptr()
+                decoded = [
+                    decode_weight(
+                        p.weight,
+                        p.weight_scale,
+                        p.weight_scale_2,
+                        fmt="prq3",
+                        in_features=HIDDEN_DIM,
+                    )
+                    for p in (gate, up)
+                ]
+                # float32 decodes within an ulp; any other codeword or scale is far off.
+                torch.testing.assert_close(torch.cat(decoded), expected[idx], rtol=1e-6, atol=0)
+        self._cleanup_registry(expert_type)
+
+    def test_prq_export_refuses_experts_with_different_recipes(self):
+        """The quant config lists one recipe per experts module, so it cannot describe both."""
+        model, quant_cfg = self._prq_experts(down_block_size=8)
+        expert_type = type(model.moe.experts)
+        self._cleanup_registry(expert_type)
+        mtq.quantize(model, quant_cfg)
+
+        with pytest.raises(NotImplementedError, match="one format and block size"):
+            assert_prq_exportable(model)
         self._cleanup_registry(expert_type)
 
     def test_uncalibrated_expert_gate_up_share_amax(self, monkeypatch):
