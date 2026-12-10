@@ -64,6 +64,7 @@ from modelopt.torch.opt.config_loader import load_config
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.conversion import set_quantizer_by_cfg
 from modelopt.torch.quantization.nn import (
+    QuantModuleRegistry,
     SequentialQuantizer,
     TensorQuantizer,
     register_quant_backend,
@@ -1176,6 +1177,37 @@ def test_kv_nvfp4_mla_unit_quantizes_the_mla_kv_cache(monkeypatch, rope_dim):
         assert torch.equal(out_k_pe, k_pe.to(torch.float8_e4m3fn).to(torch.bfloat16))
     else:
         assert out_k_pe is k_pe
+
+
+@pytest.mark.skipif(VllmMLAAttention is None, reason="this vLLM has no MLAAttention")
+def test_q_fp8_cast_unit_casts_the_query_except_for_nvfp4_mla(monkeypatch):
+    """``q_fp8_cast`` casts the per-head query to FP8 with scale 1; ``kv_nvfp4_mla`` imported after
+    it keeps the MLA query in BF16, as vLLM's sparse FlashMLA reads it."""
+    monkeypatch.setattr(
+        vllm_plugin,
+        "create_parallel_state",
+        lambda: vllm_plugin.ParallelState(data_parallel_group=None),
+    )
+    model = torch.nn.Module()
+    for name, key in (("attn", "vllm_Attention"), ("mla", "vllm_MLAAttention")):
+        module = _new_attention(QuantModuleRegistry[key])
+        module._setup()
+        model.add_module(name, module)
+    set_quantizer_by_cfg(
+        model,
+        [
+            {"quantizer_name": "*", "enable": False},
+            *load_config("configs/ptq/units/kv_nvfp4"),
+            *load_config("configs/ptq/units/q_fp8_cast"),
+            *load_config("configs/ptq/units/kv_nvfp4_mla"),
+        ],
+    )
+
+    assert not model.mla.q_bmm_quantizer.is_enabled
+    q_quantizer = model.attn.q_bmm_quantizer.to("cuda")
+    query = 300 * torch.randn(8, 128, device="cuda", dtype=torch.bfloat16)
+    expected = query.clamp(-448, 448).to(torch.float8_e4m3fn).to(torch.bfloat16)
+    assert torch.equal(q_quantizer(query), expected)
 
 
 @pytest.mark.parametrize(

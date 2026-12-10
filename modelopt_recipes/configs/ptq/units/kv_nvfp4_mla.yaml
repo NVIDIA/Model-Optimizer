@@ -21,6 +21,9 @@
 #   per-block E4M3 scales carry the whole range.
 # - `k_pe_bmm_quantizer`, the RoPE key: FP8 E4M3 with scale 1 (amax = 448). NoPE MLA models such as
 #   GLM-5.3-Flash have an empty k_pe, which passes through unchanged.
+# vLLM serves `nvfp4_ds_mla` with sparse FlashMLA, which reads a BF16 query, so the MLA `q_bmm_quantizer`
+# stays disabled even when a recipe also imports `q_fp8_cast`; import this unit after it. vLLM only:
+# the `parent_class` needs the vLLM quantization plugin.
 # No scale is calibrated or exported. The NVFP4 fake-quant kernel needs compute capability 8.9+
 # (Ada, Hopper or newer).
 
@@ -37,3 +40,6 @@ imports:
     cfg:
       $import: fp8
       use_constant_amax: true
+  - quantizer_name: '*q_bmm_quantizer'
+    parent_class: vllm_MLAAttention
+    enable: false
