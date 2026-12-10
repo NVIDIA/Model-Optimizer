@@ -1075,7 +1075,9 @@ def test_bridge_dtype_api_streams_trained_values_from_encoded_reference(
         def mapping_registry(self):
             return mapping_registry.MegatronMappingRegistry()
 
-        def build_conversion_tasks(self, hf_pretrained, models, weight_dtype=None):
+        def build_conversion_tasks(
+            self, hf_pretrained, models, weight_dtype=None, *, preserve_parameter_dtype=False
+        ):
             self.hf_pretrained = hf_pretrained
             self.hf_config = hf_pretrained.config
             group = SimpleNamespace(size=lambda: 1, rank=lambda: 0)
@@ -1093,6 +1095,7 @@ def test_bridge_dtype_api_streams_trained_values_from_encoded_reference(
                         megatron_module=model,
                         param_weight=tensor,
                         weight_dtype=weight_dtype,
+                        **({"preserve_parameter_dtype": True} if preserve_parameter_dtype else {}),
                     )
                 )
             return tasks
