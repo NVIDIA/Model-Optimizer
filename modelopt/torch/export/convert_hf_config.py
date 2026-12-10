@@ -21,7 +21,6 @@ from collections.abc import Collection
 from typing import Any
 
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
-from modelopt.torch.quantization.prq import checkpoint_metadata as prq_checkpoint_metadata
 
 from .quant_format import GGML_FORMATS, PRQ_FORMATS
 
@@ -229,9 +228,7 @@ def _quant_algo_to_group_config(quant_algo: str, group_size: int | None = None) 
             "block_payload_bytes": payload_bytes,
         }
     elif quant_algo.lower() in PRQ_FORMATS:
-        if group_size is None:
-            raise ValueError(f"{quant_algo} needs its group size")
-        return prq_checkpoint_metadata(quant_algo.lower(), group_size)
+        return {"quant_algo": quant_algo, "group_size": group_size}
     else:
         warnings.warn(
             f"Unsupported quantization algorithm '{quant_algo}' in "

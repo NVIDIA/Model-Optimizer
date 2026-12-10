@@ -35,7 +35,6 @@ from modelopt.torch.quantization.model_calib import (
     svd,
 )
 from modelopt.torch.quantization.nn.modules.quant_linear import RealQuantLinear
-from modelopt.torch.quantization.prq import checkpoint_metadata as prq_checkpoint_metadata
 from modelopt.torch.quantization.prq import is_prq_quantizer, iter_prq_weights
 from modelopt.torch.quantization.qtensor import (
     FP8QTensor,
@@ -887,7 +886,7 @@ def process_layer_quant_config(layer_config_dict, *, force_mixed_precision: bool
                 "quant_algo": "MXFP8",
                 "group_size": block_size_value,
             }
-        elif v in ["mxfp4", "w4a16_mxfp4"]:
+        elif v in ["mxfp4", "w4a16_mxfp4"] or v in PRQ_FORMATS:
             layer_config = {
                 "quant_algo": v.upper(),
                 "group_size": block_size_value,
@@ -907,8 +906,6 @@ def process_layer_quant_config(layer_config_dict, *, force_mixed_precision: bool
                 "block_payload_bytes": payload_bytes,
                 "packing": "ggml",
             }
-        elif v in PRQ_FORMATS:
-            layer_config = prq_checkpoint_metadata(v, block_size_value)
         else:
             layer_config = {"quant_algo": v}
 

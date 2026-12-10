@@ -48,7 +48,6 @@ from .reference import _pow2_shift, _two_level, codebook_dmax
 
 __all__ = [
     "check_packable",
-    "checkpoint_metadata",
     "decode_weight",
     "encode_weight",
     "iter_prq_weights",
@@ -100,22 +99,6 @@ def unpack_seeds(packed: torch.Tensor, fmt: str | PRQFormat) -> torch.Tensor:
     a = p[..., 0] | ((p[..., 1] & 0xF) << 8)
     b = (p[..., 1] >> 4) | (p[..., 2] << 4)
     return torch.stack([a, b], dim=-1).flatten(-2)
-
-
-def checkpoint_metadata(fmt: str | PRQFormat, block_size: int) -> dict:
-    """The quantization config entry describing a layer packed by :func:`encode_weight`."""
-    fmt = get_format(fmt)
-    _check_seed_bits(fmt)
-    return {
-        "quant_algo": fmt.name.upper(),
-        "group_size": block_size,
-        "vector_size": fmt.vector_size,
-        "seed_bits": fmt.seed_bits,
-        "generator": fmt.generator,
-        "effective_bits": fmt.seed_bits / fmt.vector_size + 8 / block_size,
-        "packing": "prq",
-        "k_padding": "zero_to_block",
-    }
 
 
 def encode_weight(

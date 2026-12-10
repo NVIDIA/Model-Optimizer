@@ -140,7 +140,7 @@ def test_prq_quantization_config_is_uniform_only_when_every_layer_matches(
     assert quant_config["quantization"]["quant_algo"] == hf_config["quant_algo"] == quant_algo
     converted = sorted(hf_config["config_groups"].values(), key=lambda g: g["group_size"])
     assert [(g["quant_algo"], g["group_size"], g["targets"]) for g in converted] == groups
-    assert all(g["packing"] == "prq" and g["k_padding"] == "zero_to_block" for g in converted)
+    assert all(set(g) == {"quant_algo", "group_size", "targets"} for g in converted)
 
 
 def _quantize_sequential(layer_cfgs):
