@@ -360,6 +360,32 @@ def compute_hessian_inverse(hessian, weight, perc_damp):
     return torch.linalg.solve_triangular(factor, eye, upper=True)
 
 
+def forward_and_gemm_input(module, forward, input, *args, **kwargs):
+    """Run ``forward(input, *args, **kwargs)``; return its output and the input ``module``'s GEMM read.
+
+    A quantized linear's GEMM reads its forward argument, except in linears with a fused input
+    normalization (``_fused_input_norm``, such as Transformer Engine's ``LayerNormLinear``), whose
+    GEMM reads the normalized argument. Calibration statistics of those must come from that
+    tensor, which is what their input quantizer receives first in the forward.
+    """
+    if not getattr(module, "_fused_input_norm", False):
+        return forward(input, *args, **kwargs), input
+    gemm_inputs = []
+    handle = module.input_quantizer.register_forward_pre_hook(
+        lambda _quantizer, quantizer_args: gemm_inputs.append(quantizer_args[0])
+    )
+    try:
+        out = forward(input, *args, **kwargs)
+    finally:
+        handle.remove()
+    if not gemm_inputs:
+        raise RuntimeError(
+            f"{type(module).__name__} has a fused input normalization, but its forward never "
+            "called its input quantizer, so its GEMM input is unknown."
+        )
+    return out, gemm_inputs[0]
+
+
 class GPTQHelper:
     """Encapsulates per-module GPTQ state and operations.
 
@@ -433,14 +459,15 @@ class GPTQHelper:
         gptq_helper = self
 
         def hessian_forward(self, input, *args, **kwargs):
-            inp = input.to_local() if hasattr(input, "to_local") else input
+            out, inp = forward_and_gemm_input(
+                self, self._forward_no_gptq_hessian, input, *args, **kwargs
+            )
+            inp = inp.to_local() if hasattr(inp, "to_local") else inp
             if self.input_quantizer is not None and self.input_quantizer.is_enabled:
                 hessian_input = self.input_quantizer(inp)
             else:
                 hessian_input = inp
             gptq_helper.accumulate(hessian_input)
-
-            out = self._forward_no_gptq_hessian(input, *args, **kwargs)
 
             return out
 

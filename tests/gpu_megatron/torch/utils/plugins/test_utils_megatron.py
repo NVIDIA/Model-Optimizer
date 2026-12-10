@@ -64,7 +64,8 @@ def _test_megatron_generate_and_mmlu(rank, size, parallelism):
         output_text = tokenizer.batch_decode(output_ids)
         print(rank, output_text)
 
-    assert 0.36 < megatron_mmlu(model, tokenizer, fraction=0.1, batch_size=16) < 0.39
+    # Megatron-Bridge's Qwen3-0.6B scores 0.390-0.392 here (0.373 with the removed importer).
+    assert 0.37 < megatron_mmlu(model, tokenizer, fraction=0.1, batch_size=16) < 0.41
 
 
 @pytest.mark.manual(
