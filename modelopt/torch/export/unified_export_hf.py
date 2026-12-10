@@ -2791,7 +2791,10 @@ def _agree_on_fused_expert_quantization(model: nn.Module) -> None:
         refused: dict[str, str] = {}
         for key in sorted(set().union(*per_rank)):
             seen = [found.get(key, "absent") for found in per_rank]
-            if len(set(seen)) > 1:
+            # A rank whose converter is pending has no format yet: its fully quantized projection
+            # agrees with any other rank's, and the check after converting compares the formats.
+            pending = "quantized" in seen
+            if len({state.split(" as ")[0] if pending else state for state in seen}) > 1:
                 refused[key] = ", ".join(f"rank {r}: {state}" for r, state in enumerate(seen))
             elif seen[0] == "mixed":
                 refused[key] = seen[0]

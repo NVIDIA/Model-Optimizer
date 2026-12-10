@@ -37,6 +37,7 @@ import modelopt.torch.quantization as mtq
 from modelopt.torch.export import export_hf_checkpoint
 from modelopt.torch.export.layerwise_export import assert_layerwise_export_supported
 from modelopt.torch.export.unified_export_hf import (
+    _agree_on_fused_expert_quantization,
     _convert_custom_backends,
     _export_transformers_checkpoint,
 )
@@ -743,6 +744,36 @@ def test_experts_a_converter_leaves_mixed_on_one_rank_are_refused_on_every_rank(
     on other ranks, every rank refuses the export, which writes the projection as one tensor and
     describes it with one format."""
     cpu_dist_workers.run(partial(_disagree_after_converting_job, change))
+
+
+def _converted_on_one_rank_only_job(rank, size):
+    faulthandler.dump_traceback_later(45, exit=True)
+
+    def convert(model):
+        # Each quantizer of the backend becomes a built-in INT8 one.
+        for quantizer in model.modules():
+            if isinstance(quantizer, TensorQuantizer) and quantizer.backend == BACKEND:
+                quantizer.backend = None
+
+    register_quant_backend(BACKEND, _toy_fake_quant, export_converter=convert)
+    try:
+        model, _ = _ep_model(size)
+        _quantize_ep_model(model, "*experts*weight_quantizer", DistributionPlan(size, ep_size=size))
+        if rank == 1:
+            convert(model)
+        with bounded_collectives():
+            # As export_hf_checkpoint does: the ranks agree before converting, then after.
+            _agree_on_fused_expert_quantization(model)
+            _convert_custom_backends(model)
+    finally:
+        unregister_quant_backend(BACKEND)
+        faulthandler.cancel_dump_traceback_later()
+
+
+def test_experts_still_to_convert_agree_with_ones_already_in_that_format(cpu_dist_workers):
+    """Before the converters run, experts a converter will make INT8 on one rank agree with experts
+    already INT8 on another; the ranks compare formats once converted."""
+    cpu_dist_workers.run(_converted_on_one_rank_only_job)
 
 
 def test_an_offloaded_model_is_refused_before_any_converter_runs(converter, monkeypatch, tmp_path):
