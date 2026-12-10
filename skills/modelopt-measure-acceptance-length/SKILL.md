@@ -78,7 +78,7 @@ commands; its categories are the three entropy tiers.
 ```bash
 vllm serve <target> --host 127.0.0.1 \
   --speculative-config '{"method": "eagle3", "model": "<drafter>", "num_speculative_tokens": 7}' \
-  --per-request-spec-decode-metrics detailed \
+  --per-request-spec-decode-metrics detailed --generation-config vllm \
   --max-model-len 16384 --max-num-seqs 224 --max-num-batched-tokens 2048 \
   --no-enable-prefix-caching --seed 0
 ```
@@ -86,6 +86,10 @@ vllm serve <target> --host 127.0.0.1 \
 - Set `method` to the drafter's type (`eagle3`, `dflash`, `mtp`, ...); an MTP head that ships
   in the target checkpoint needs no `model`.
 - `detailed` adds the per-step arrays needed for per-position acceptance curves.
+- `--generation-config vllm` keeps the sampling defaults in the target's
+  `generation_config.json` out of requests that leave them unset: Qwen2.5's
+  `repetition_penalty` of 1.05, for one, changes tokens even at temperature 0. Its EOS
+  tokens still apply.
 - If the run will be published, write the command in the form Step 5 requires.
 - No reasoning parser, so the streamed `content` that AIPerf replays as the next turn's
   history carries the whole reply.
@@ -114,8 +118,8 @@ aiperf profile --model <served-model-name> --tokenizer <target> \
   multi-turn ones short; `--num-conversations` alone keeps sessions whole but gives the
   run no request budget, which the publisher rejects.
 - Keep `ignore_eos` false and set no `min_tokens`: forcing the output length lowers AL.
-- Send `temperature`, `top_p` and `top_k` explicitly; `vllm serve` fills unset fields
-  from the model's `generation_config.json`.
+- Send `temperature`, `top_p` and `top_k` explicitly; with `--generation-config vllm` an
+  unset `temperature` samples at 1.0.
 - Always set the reasoning mode explicitly in `chat_template_kwargs`, even to the
   model's default: template defaults differ by model, and the mode moves AL a lot
   (turning off Qwen3's thinking raised it by 20% on SPEED-Bench qualitative). Use the keys
