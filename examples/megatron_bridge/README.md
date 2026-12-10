@@ -452,7 +452,7 @@ The distilled checkpoint retains the ModelOpt quantization state, so it can be c
 
 #### Evaluating a QAD checkpoint in vLLM with fake quantization
 
-For **fake-quantized evaluation** of a format vLLM has no kernels for (e.g. NVFP4 on Hopper, GGML IQ2, or a custom research format), export with `--vllm_fakequant_export`. Weight quantizers are folded into floating-point weights and saved with stock Megatron-Bridge. Use a matching floating-point HF reference for `--hf_model_name_or_path`, with the same tensor names, per-tensor dtypes and shard layout. Trained weights and ModelOpt state still come from `--megatron_path`; the reference is not a GPTQ parent checkpoint. This supports TP / EP / PP and VLMs. Enabled activation and KV-cache quantizers go to `quantizer_state.pth` (ranges) and `quant_recipe.yaml` (settings), both under HF names:
+For **fake-quantized evaluation** of a format vLLM has no kernels for (e.g. NVFP4 on Hopper, GGML IQ2, or a custom research format), export with `--vllm_fakequant_export`. Weight quantizers are folded into floating-point weights and saved with stock Megatron-Bridge. Use a matching HF reference for `--hf_model_name_or_path`; DeepSeek-V4 can use its official encoded checkpoint, while other architectures require a floating-point reference. Trained weights and ModelOpt state still come from `--megatron_path`; the reference is not a GPTQ parent checkpoint. This supports TP / EP / PP and VLMs. Enabled activation and KV-cache quantizers go to `quantizer_state.pth` (ranges) and `quant_recipe.yaml` (settings), both under HF names:
 
 ```bash
 torchrun --nproc_per_node 8 export_quantized_megatron_to_hf.py \
@@ -475,9 +475,13 @@ reference keeps BF16, FP32 and integer tensors in their respective formats.
 
 Evaluation export uses the existing `AutoBridge.save_hf_pretrained()` API and
 requires quantizer-sidecar support; see [Pre-Requisites](#pre-requisites). For a
-model originally stored in FP8, FP4 or packed IQ, supply an existing matching
-floating-point HF export as the reference. The metadata preflight rejects declared
-encoded formats before loading or folding weights; it does not audit tensor headers.
+DeepSeek-V4 encoded reference, ModelOpt creates temporary configuration and index
+metadata on the shared export filesystem, without copying source weight shards.
+This prevents Bridge from re-encoding folded weights into the source FP8/MXFP4
+formats and preserves native BF16, FP32 and integer tensors. The input checkpoint
+is unchanged, and the temporary reference is removed after a successful save. Other encoded
+reference formats are rejected before loading or folding weights; supply a matching
+floating-point HF reference for those models.
 This evaluation path does not call the deprecated native writer, which remains
 available only as a packed-export fallback.
 `--modelopt_megatron_exporter` selects the packed compatibility writer and cannot

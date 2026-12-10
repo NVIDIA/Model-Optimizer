@@ -35,7 +35,8 @@ Example usage to export an FP8 checkpoint produced by quantize.py:
         --export_unified_hf_path /tmp/Qwen3-8B-FP8-hf
 
 With --vllm_fakequant_export, weight quantizers are folded into floating-point weights and
-Megatron-Bridge saves through a matching floating-point HF reference (any TP / EP / PP, LLMs and VLMs).
+Megatron-Bridge saves them for evaluation (any TP / EP / PP, LLMs and VLMs).
+DeepSeek-V4's encoded HF reference is adapted internally without copying its tensor payloads.
 The enabled activation and KV-cache quantizers go to quantizer_state.pth and quant_recipe.yaml sidecars, which
 examples/vllm_serve/vllm_serve_fakequant.py loads to evaluate the checkpoint with vLLM. Formats
 without them (e.g. weight-only GGML IQ2) need no sidecars and serve with stock vLLM:
@@ -84,6 +85,10 @@ from modelopt.torch.export.quant_utils import uses_iq_quantization
 from modelopt.torch.export.quantized_weight_export import get_quantized_weight_export_spec
 from modelopt.torch.utils import print_args, print_rank_0, warn_rank_0
 from modelopt.torch.utils.mlflow import Tool, masked_args
+from modelopt.torch.utils.plugins.mbridge_fakequant import (
+    floating_hf_reference,
+    validate_fakequant_reference,
+)
 
 
 def _mbridge_call(name, *args, **kwargs):
@@ -140,7 +145,7 @@ def get_args() -> argparse.Namespace:
         required=True,
         help=(
             "HuggingFace reference for model structure, tokenizer, config and export layout. "
-            "Fake-quantized export requires a matching floating-point HF reference."
+            "Fake-quantized export also accepts DeepSeek-V4's encoded HF reference."
         ),
     )
     parser.add_argument(
@@ -174,7 +179,7 @@ def get_args() -> argparse.Namespace:
         "--vllm_fakequant_export",
         action="store_true",
         help=(
-            "Fold weight quantizers and save through Megatron-Bridge with a floating-point HF reference, for "
+            "Fold weight quantizers and save floating-point weights through Megatron-Bridge, for "
             "accuracy evaluation in vLLM of formats it has no kernels for (e.g. NVFP4 QAD on "
             "Hopper, GGML IQ2). Enabled activation and KV-cache quantizers go to "
             "quantizer_state.pth and quant_recipe.yaml sidecars for vllm_serve_fakequant.py. "
@@ -268,20 +273,7 @@ def validate_export_request(
         raise ValueError("--ep_size must be positive.")
     text_config = source_config.get("text_config") or source_config
     if args.vllm_fakequant_export:
-        encoded_dtypes = ("fp4", "fp8", "float8", "nvfp4", "mxfp4", "int", "uint", "iq", "q4", "q8")
-        for config in (source_config, text_config):
-            quantization = config.get("quantization_config") or {}
-            weight_format = quantization.get("quant_algo", quantization.get("quant_method"))
-            if (weight_format and str(weight_format).lower() != "none") or any(
-                str(config.get(name, "")).lower().removeprefix("torch.").startswith(encoded_dtypes)
-                for name in ("dtype", "torch_dtype", "expert_dtype")
-            ):
-                raise ValueError(
-                    "--vllm_fakequant_export requires a matching floating-point HF reference "
-                    "in --hf_model_name_or_path, not a reference declaring encoded weights. "
-                    "The reference supplies HF layout, not GPTQ parent state; trained weights "
-                    "and ModelOpt state still come from --megatron_path."
-                )
+        validate_fakequant_reference(source_config)
     num_experts = next(
         (
             text_config[key]
@@ -371,7 +363,7 @@ def preflight_export(args: argparse.Namespace, *, native: bool = False) -> dict:
 
 
 def export_vllm_fakequant(bridge, model: list, export_dir: str) -> None:
-    """Fold weight quantizers and save through Bridge with a floating-point HF reference.
+    """Fold weight quantizers and save floating-point values through stock Bridge.
 
     Megatron-Bridge writes the enabled quantizers' ranges and settings under HF names to
     ``quantizer_state.pth`` and ``quant_recipe.yaml``, the sidecars ``vllm_serve_fakequant.py``
@@ -383,18 +375,24 @@ def export_vllm_fakequant(bridge, model: list, export_dir: str) -> None:
             "(quantizer_state.pth and quant_recipe.yaml); see the Pre-Requisites in "
             "examples/megatron_bridge/README.md."
         )
-    for chunk in model:
-        check_mcore_vllm_fakequant_quantizers(unwrap_model(chunk))
-        mtq.fold_weight(unwrap_model(chunk))
-    bridge.save_hf_pretrained(model, export_dir)
-    if dist.is_master():
+    with dist.fail_together("Fake-quantized export quantizers"):
+        for chunk in model:
+            check_mcore_vllm_fakequant_quantizers(unwrap_model(chunk))
+    with floating_hf_reference(bridge, export_dir) as export_bridge:
+        with dist.fail_together("Fold fake-quantized export weights"):
+            for chunk in model:
+                mtq.fold_weight(unwrap_model(chunk))
+        export_bridge.save_hf_pretrained(model, export_dir)
+
+    def clean_config():
         # Folded weights must not retain the source checkpoint's packed quantization config.
         config_path = Path(export_dir) / "config.json"
         config = json.loads(config_path.read_text())
         if config.pop("quantization_config", None) is not None:
             config_path.write_text(json.dumps(config, indent=2))
         (Path(export_dir) / "hf_quant_config.json").unlink(missing_ok=True)
-    dist.barrier()
+
+    dist.broadcast_from("Fake-quantized export configuration", clean_config)
 
 
 def unexportable_weight(model: list) -> str | None:
