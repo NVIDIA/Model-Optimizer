@@ -4,7 +4,7 @@ DeepSeek-V4-Flash at 2 Bits: IQ2_XXS PTQ Recipes and QAD
 ########################################################
 
 :Author: Model Optimizer Team
-:Date: December 9, 2026
+:Date: December 10, 2026
 :Tags: quantization, ggml, iq2, gptq, qad, megatron-bridge
 
 This post introduces the IQ2_XXS post-training quantization (PTQ) recipe and
@@ -144,7 +144,7 @@ explicitly during preparation. The CLI does not accept a Cascade 2 subset flag.
 2. Quantize routed experts and save QDQ weights
 ===============================================
 
-Use the bundled `routed-expert IQ2_XXS GPTQ recipe <https://github.com/NVIDIA/Model-Optimizer/blob/a86a74fe4099632302a68b045434f753b190496a/modelopt_recipes/models/deepseek-ai/DeepSeek-V4-Flash-0731/ptq/iq2_xxs_experts_only-gptq.yaml>`__.
+Use the bundled `routed-expert IQ2_XXS GPTQ recipe <https://github.com/NVIDIA/Model-Optimizer/blob/main/modelopt_recipes/models/deepseek-ai/DeepSeek-V4-Flash-0731/ptq/iq2_xxs_experts_only-gptq.yaml>`__.
 Run on two nodes with four GPUs each:
 
 .. code-block:: bash
@@ -228,25 +228,8 @@ See the public `QDQ preparation documentation`_.
       * - Seed
         - 1234
 
-   Some optimizer settings are not exposed as CLI flags. Add these assignments
-   after ``distributed_fused_adam_with_cosine_annealing(...)`` in ``distill.py``:
-
-   .. code-block:: python
-
-      optimizer_config.optimizer = "adam"
-      optimizer_config.use_precision_aware_optimizer = False
-      optimizer_config.adam_beta1 = 0.9
-      optimizer_config.adam_beta2 = 0.95
-      optimizer_config.adam_eps = 1e-8
-      optimizer_config.weight_decay = 0.033
-      optimizer_config.clip_grad = 1.0
-      scheduler_config.lr_decay_style = "cosine"
-      scheduler_config.lr_decay_iters = args.train_iters
-      scheduler_config.start_weight_decay = 0.033
-      scheduler_config.end_weight_decay = 0.033
-      scheduler_config.weight_decay_incr_style = "constant"
-
-Apply the optimizer configuration above, then run on 32 nodes with four GPUs each:
+The stock ``distill.py`` optimizer and scheduler match these settings.
+Run on 32 nodes with four GPUs each:
 
 .. code-block:: bash
 
@@ -343,16 +326,14 @@ References
 * :download:`Measured checkpoint scores and output lengths <assets/deepseek-v4-flash-iq2-qad-production-results.csv>`
 * `GLM-5.3-Flash IQ2 PTQ and QAD case study <20261028-glm53-flash-iq2.html>`__
 
-.. _Megatron-Bridge examples: https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/megatron_bridge
 .. _Megatron-Bridge prerequisites: https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/megatron_bridge#pre-requisites
 .. _GGML metadata fix PR #3805: https://github.com/NVIDIA/Model-Optimizer/pull/3805
 .. _ModelOpt PR #3812: https://github.com/NVIDIA/Model-Optimizer/pull/3812
 .. _Megatron-LM PR #10249: https://github.com/NVIDIA/Megatron-LM/pull/10249
-.. _ModelOpt export revision: https://github.com/NVIDIA/Model-Optimizer/tree/f41ca2cf90c48808104b575f1dce8f5a6ca0f698
-.. _consolidated Bridge revision: https://github.com/NVIDIA/Megatron-LM/tree/0228b012333312af04687ee2351386ad956d1a36
-.. _Bridge conversion environment: https://github.com/NVIDIA/Megatron-LM/blob/0228b012333312af04687ee2351386ad956d1a36/examples/bridge/README.md#environment
+.. _ModelOpt export revision: https://github.com/NVIDIA/Model-Optimizer/tree/4e64889336b716065b8c94492eb41451a6800443
+.. _consolidated Bridge revision: https://github.com/NVIDIA/Megatron-LM/tree/c9b17502af59f07300bc93c600937b95376a861d
+.. _Bridge conversion environment: https://github.com/NVIDIA/Megatron-LM/blob/c9b17502af59f07300bc93c600937b95376a861d/examples/bridge/README.md#environment
 .. _dataset preparation guide: https://github.com/NVIDIA/Model-Optimizer/blob/main/examples/dataset/MEGATRON_DATA_PREP.md#chat-jsonl-blends-for-assistant-only-loss
 .. _Nemotron-Cascade-2-SFT-Data: https://huggingface.co/datasets/nvidia/Nemotron-Cascade-2-SFT-Data
 .. _QDQ preparation documentation: https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/megatron_bridge#qdq-weights-from-ptq
-.. _GGML implementation: https://github.com/NVIDIA/Model-Optimizer/blob/main/modelopt/torch/quantization/ggml/common.py
-.. _fake-quantized evaluation instructions: https://github.com/NVIDIA/Model-Optimizer/blob/f41ca2cf90c48808104b575f1dce8f5a6ca0f698/examples/megatron_bridge/README.md#evaluating-a-qad-checkpoint-in-vllm-with-fake-quantization
+.. _fake-quantized evaluation instructions: https://github.com/NVIDIA/Model-Optimizer/blob/4e64889336b716065b8c94492eb41451a6800443/examples/megatron_bridge/README.md#evaluating-a-qad-checkpoint-in-vllm-with-fake-quantization

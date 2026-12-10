@@ -37,9 +37,9 @@ Release notes, technical updates, examples, and deployment stories from the Mode
      </div>
 
    <div class="announcement-grid" id="announcement-grid">
-     <article class="announcement-card" data-date="2026-12-09" data-title="DeepSeek-V4-Flash at 2 Bits: IQ2_XXS PTQ Recipes and QAD" data-summary="IQ2_XXS routed experts reduce checkpoint tensor storage by 45.4%, from 166.88 GB to 91.13 GB. Explore GPTQ initialization and a 32-node QAD case study." data-tags="quantization ggml iq2 gptq qad megatron-bridge">
-       <div class="announcement-card-meta">December 9, 2026 &middot; Model Optimizer Team</div>
-       <h2><a href="announcements/20261203-deepseek-v4-flash-iq2-qad.html">DeepSeek-V4-Flash at 2 Bits: IQ2_XXS PTQ Recipes and QAD</a></h2>
+     <article class="announcement-card" data-date="2026-12-10" data-title="DeepSeek-V4-Flash at 2 Bits: IQ2_XXS PTQ Recipes and QAD" data-summary="IQ2_XXS routed experts reduce checkpoint tensor storage by 45.4%, from 166.88 GB to 91.13 GB. Explore GPTQ initialization and a 32-node QAD case study." data-tags="quantization ggml iq2 gptq qad megatron-bridge">
+       <div class="announcement-card-meta">December 10, 2026 &middot; Model Optimizer Team</div>
+       <h2><a href="announcements/20261210-deepseek-v4-flash-iq2-qad.html">DeepSeek-V4-Flash at 2 Bits: IQ2_XXS PTQ Recipes and QAD</a></h2>
        <p>IQ2_XXS routed experts reduce checkpoint tensor storage by 45.4%, from 166.88 GB to 91.13 GB. Explore GPTQ initialization and a 32-node QAD case study.</p>
        <div class="announcement-card-tags"><span>quantization</span><span>ggml</span><span>iq2</span><span>gptq</span><span>qad</span><span>megatron-bridge</span></div>
      </article>
