@@ -483,8 +483,12 @@ def bridge_api(request, monkeypatch, tmp_path):
         ),
     )
     path = Path(__file__).parents[4] / "modelopt/torch/utils/plugins/mbridge.py"
-    spec = util.spec_from_file_location("_modelopt_test_bridge_api", path)
+    name = "modelopt.torch.utils.plugins.mbridge"
+    spec = util.spec_from_file_location(name, path)
     adapter = util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, adapter)
+    parent = import_module("modelopt.torch.utils.plugins")
+    monkeypatch.setattr(parent, "mbridge", adapter, raising=False)
     spec.loader.exec_module(adapter)
     tokenizer = SimpleNamespace(pad_token=None, eos_token="</s>", padding_side="right")
     monkeypatch.setattr(adapter.AutoTokenizer, "from_pretrained", lambda *args, **kwargs: tokenizer)
