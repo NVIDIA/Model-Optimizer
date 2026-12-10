@@ -505,6 +505,24 @@ def uses_iq_quantization(module) -> bool:
     return any(uses_iq_quantization(child) for _, child in module.named_children())
 
 
+PRQ_EXPORT_UNSUPPORTED = (
+    "Packed PRQ checkpoint export is not supported yet; export a fake-quant checkpoint instead "
+    "(hf_ptq.py --vllm_fakequant_export)."
+)
+
+
+def uses_prq_quantization(module: nn.Module) -> bool:
+    """Whether any enabled quantizer in ``module`` uses the PRQ backend.
+
+    ``get_quantization_format`` maps PRQ layers to ``QUANTIZATION_NONE``, so the packed exporters
+    check this to refuse a PRQ model instead of exporting its layers unquantized.
+    """
+    return any(
+        isinstance(m, TensorQuantizer) and m.is_enabled and getattr(m, "backend", None) == "prq"
+        for m in module.modules()
+    )
+
+
 def _get_quantization_from_quantizers(
     layer: nn.Module,
     weight_quantizer: TensorQuantizer | SequentialQuantizer | None,
@@ -512,6 +530,17 @@ def _get_quantization_from_quantizers(
 ) -> str | None:
     if weight_quantizer is None or not weight_quantizer.is_enabled:
         return QUANTIZATION_NONE
+
+    # Every weight export resolves its format here. fp8_upcast simulates an engine reading an
+    # NVFP4 KV cache as FP8; no weight or activation scale stores that. Containers hold the flag
+    # on their children.
+    for parent in (weight_quantizer, input_quantizer):
+        children = parent if isinstance(parent, SequentialQuantizer) else [parent]
+        if any(
+            q is not None and getattr(q, "is_nvfp4_fp8_upcast", False) and q.is_enabled
+            for q in children
+        ):
+            raise NotImplementedError("fp8_upcast quantizers export only as KV-cache scales.")
 
     if isinstance(weight_quantizer, SequentialQuantizer):
         assert (
@@ -525,6 +554,10 @@ def _get_quantization_from_quantizers(
             and weight_quantizer[0].block_sizes[-1] > 0
         ), "Invalid block_sizes for SequentialQuantizer"
         return QUANTIZATION_W4A8_AWQ
+
+    if getattr(weight_quantizer, "backend", None) == "prq":
+        # No packed PRQ format yet: the packed exporters refuse PRQ via uses_prq_quantization.
+        return QUANTIZATION_NONE
 
     if weight_quantizer.num_bits in GGML_FORMATS:
         if weight_quantizer.backend != "ggml":
@@ -704,8 +737,8 @@ def _prefix_wildcard_summarize_exclude_modules(unquantized_layers, quantized_lay
     return res_summary
 
 
-def process_layer_quant_config(layer_config_dict):
-    """Processes per layer quantization information for TRTLLM export to quant_cfg.json."""
+def process_layer_quant_config(layer_config_dict, *, force_mixed_precision: bool = False):
+    """Build deployment metadata, retaining a per-layer map when explicitly requested."""
     per_layer_config: dict[str, Any] = {
         "quant_algo": None,
         "kv_cache_quant_algo": None,
@@ -828,8 +861,8 @@ def process_layer_quant_config(layer_config_dict):
         else:
             exclude_modules.append(prefix)
 
-    # If we have more than one quantization format, infer MIXED_PRECISION
-    if len(quantization_formats) > 1:
+    # Keep the canonical layer descriptors for mixed formats or an explicit opt-in.
+    if len(quantization_formats) > 1 or (force_mixed_precision and quantization_formats):
         per_layer_config["quant_algo"] = "MIXED_PRECISION"
         per_layer_config["exclude_modules"] = sorted(
             _prefix_wildcard_summarize_exclude_modules(

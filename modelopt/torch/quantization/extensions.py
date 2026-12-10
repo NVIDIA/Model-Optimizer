@@ -24,12 +24,14 @@ __all__ = [
     "get_cuda_ext_fp8",
     "get_cuda_ext_ggml",
     "get_cuda_ext_mx",
+    "get_cuda_ext_prq",
     "precompile",
 ]
 
 path = Path(__file__).parent
 kernels_gemm = path.parent / "kernels" / "quantization" / "gemm"
 kernels_ggml = path.parent / "kernels" / "quantization" / "ggml"
+kernels_prq = path.parent / "kernels" / "quantization" / "prq"
 
 
 def get_cuda_ext(raise_if_failed: bool = False):
@@ -77,6 +79,28 @@ def get_cuda_ext_mx(raise_if_failed: bool = False):
             raise_if_failed=raise_if_failed,
         )
     return get_cuda_ext_mx.extension  # type:ignore[attr-defined]
+
+
+def get_cuda_ext_prq(raise_if_failed: bool = False):
+    """Return the PRQ fake-quantization extension.
+
+    It exposes ``fake_quant_exhaustive(x, block_size, values, dmax, global_amax, sign_scale)``,
+    which rounds exactly as :mod:`modelopt.torch.quantization.prq.reference` does, so their
+    outputs are bit-identical.
+    """
+    if not hasattr(get_cuda_ext_prq, "extension") or (
+        raise_if_failed and get_cuda_ext_prq.extension is None
+    ):
+        get_cuda_ext_prq.extension = load_cpp_extension(  # type:ignore[attr-defined]
+            name="modelopt_cuda_ext_prq",
+            sources=[kernels_prq / "prq.cpp", kernels_prq / "prq.cu"],
+            cuda_version_specifiers=">=11.8",
+            fail_msg="PRQ CUDA extension is unavailable; PRQ fake quantization needs it on CUDA.",
+            # No fast math or FMA contraction: every rounding then matches the reference.
+            extra_cuda_cflags=["-O3", "--fmad=false"],
+            raise_if_failed=raise_if_failed,
+        )
+    return get_cuda_ext_prq.extension  # type:ignore[attr-defined]
 
 
 def get_cuda_ext_ggml(raise_if_failed: bool = False):
@@ -138,3 +162,4 @@ def precompile():
     print(get_cuda_ext_fp8())
     print(get_cuda_ext_mx())
     print(get_cuda_ext_ggml())
+    print(get_cuda_ext_prq())

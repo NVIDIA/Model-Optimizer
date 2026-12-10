@@ -17,6 +17,7 @@
 
 import json
 import re
+import warnings
 from abc import ABC, abstractmethod
 from copy import deepcopy
 from pathlib import Path
@@ -419,6 +420,20 @@ class DFlashExporter(SpeculativeDecodingExporter):
             "num_target_layers": base_config.num_hidden_layers,
         }
 
+        # A draft whose width differs from the target's carries input_adapter and
+        # output_adapter; SGLang sizes them and fc from target_hidden_size. Written only
+        # then, so equal-width exports are unchanged.
+        target_hidden_size = getattr(draft_config, "target_hidden_size", None)
+        if target_hidden_size is not None and target_hidden_size != config["hidden_size"]:
+            config["target_hidden_size"] = target_hidden_size
+            warnings.warn(
+                f"This DFlash draft runs at hidden_size={config['hidden_size']}, not the target's "
+                f"{target_hidden_size}, so the export adds target_hidden_size and the "
+                "input_adapter / output_adapter weights. Serving it needs a runtime that reads "
+                "them, such as SGLang with sgl-project/sglang#54229; vLLM can't load it yet.",
+                stacklevel=2,
+            )
+
         # Add layer_types if present (Qwen3-style)
         if hasattr(draft_config, "layer_types"):
             config["layer_types"] = draft_config.layer_types
@@ -463,6 +478,8 @@ class DFlashExporter(SpeculativeDecodingExporter):
 
     def export(self, export_dir: Path | str, dtype: torch.dtype | None = None):
         """Export the DFlash draft model to deployment format."""
+        # Build the config first, since it can warn or raise, so nothing is written then.
+        drafter_config = self._export_config()
         export_dir = Path(export_dir)
         export_dir.mkdir(parents=True, exist_ok=True)
 
@@ -488,9 +505,7 @@ class DFlashExporter(SpeculativeDecodingExporter):
             drafter_sd = {k: v.to(dtype) for k, v in drafter_sd.items()}
         save_file(drafter_sd, f"{export_dir}/model.safetensors")
 
-        # Export config
-        drafter_config = self._export_config()
-        # Update torch_dtype to match actual exported weights
+        # Export config; update torch_dtype to match actual exported weights
         if dtype is not None:
             drafter_config["torch_dtype"] = str(dtype).replace("torch.", "")
         if hf_quant_config is not None:

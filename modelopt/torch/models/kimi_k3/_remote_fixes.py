@@ -106,15 +106,11 @@ def _patch_kda_a_log(kmod) -> None:
 
 
 def _patch_kda_beta_sigmoid(kmod) -> None:
-    """Apply the KDA gate's sigmoid in torch, and clear the kernel flag that asks for it.
+    """Apply KDA's ``sigmoid(beta)`` in torch for kernels that take no ``use_beta_sigmoid_in_kernel``.
 
-    fla-core 0.5.x silently ignores ``use_beta_sigmoid_in_kernel``, so its ``chunk_kda`` /
-    ``fused_recurrent_kda`` use the raw gate, and on trained weights the delta-rule recurrence
-    (``|1 - beta*||k||^2| > 1``) diverges to inf, a NaN amax in calibration. Random weights keep
-    ``beta`` small enough to hide it. Idempotent.
+    fla-core 0.5.0 and older ignore the flag (their Triton kernels use the raw gate, which diverges on
+    trained weights); 0.5.1 and later apply it themselves and are left alone. Idempotent per kernel.
     """
-    if getattr(kmod, "_kimi_k3_beta_sigmoid_patched", False):
-        return
     kernels = [
         f for f in ("chunk_kda", "fused_recurrent_kda") if getattr(kmod, f, None) is not None
     ]
@@ -128,54 +124,63 @@ def _patch_kda_beta_sigmoid(kmod) -> None:
             "diverge to inf on trained weights; the checkpoint's remote code is not the one this "
             "adapter patches."
         )
+    wrapped = []
     for fname in kernels:
         orig = getattr(kmod, fname)
-        if getattr(orig, "_kimi_k3_beta_wrapped", False):
+        try:
+            params = list(inspect.signature(orig).parameters)
+        except (TypeError, ValueError):
+            params = []
+        if getattr(orig, "_kimi_k3_beta_wrapped", False) or "use_beta_sigmoid_in_kernel" in params:
             continue
 
-        def _make(orig_fn, name):
-            # Where beta sits when passed by position. The flag only ever arrives by name: fla-core
-            # takes it through **kwargs -- which is exactly why it ignores it -- so it is read off the
-            # call's keywords, never off the kernel's signature.
-            try:
-                params = list(inspect.signature(orig_fn).parameters)
-            except (TypeError, ValueError):
-                params = []
+        def _make(orig_fn, name, params):
+            # Where beta sits when passed by position. The flags only ever arrive by name, through
+            # the **kwargs of a kernel that takes neither.
             beta_pos = params.index("beta") if "beta" in params else None
 
             # Keeps the kernel's name and signature, which code calling it may inspect.
             @functools.wraps(orig_fn)
             def _wrapped(*args, **kwargs):
-                if kwargs.get("use_beta_sigmoid_in_kernel"):
+                in_kernel = kwargs.pop("use_beta_sigmoid_in_kernel", False)
+                neg_eigval = kwargs.pop("allow_neg_eigval", False)
+                if neg_eigval and not in_kernel:
+                    # As fla-core 0.5.1 and later refuse it.
+                    raise ValueError(
+                        "`allow_neg_eigval=True` requires `use_beta_sigmoid_in_kernel=True`."
+                    )
+                if in_kernel:
                     pos = None if "beta" in kwargs else beta_pos
                     if pos is not None and pos >= len(args):
                         pos = None
                     beta = args[pos] if pos is not None else kwargs.get("beta")
                     if not isinstance(beta, torch.Tensor):
-                        # Passed on, the flag fla-core ignores leaves the raw gate in.
+                        # The kernel ignores the flag, so it would run on the raw gate.
                         raise RuntimeError(
                             f"kimi_k3: {name} was asked to apply sigmoid(beta) in the kernel, which "
-                            "fla-core ignores, but this adapter cannot find the beta gate to apply it "
+                            "it ignores, but this adapter cannot find the beta gate to apply it "
                             f"itself (signature: {params or 'unavailable'}); on the raw gate the KDA "
                             "recurrence diverges to inf on trained weights."
                         )
-                    squashed = torch.sigmoid(beta.float()).to(beta.dtype)
+                    # As 0.5.1 and later: 2 * sigmoid(beta) under allow_neg_eigval.
+                    scale = 2.0 if neg_eigval else 1.0
+                    squashed = (scale * torch.sigmoid(beta.float())).to(beta.dtype)
                     if pos is None:
                         kwargs["beta"] = squashed
                     else:
                         args = (*args[:pos], squashed, *args[pos + 1 :])
-                    kwargs["use_beta_sigmoid_in_kernel"] = False
                 return orig_fn(*args, **kwargs)
 
             setattr(_wrapped, "_kimi_k3_beta_wrapped", True)
             return _wrapped
 
-        setattr(kmod, fname, _make(orig, fname))
-    kmod._kimi_k3_beta_sigmoid_patched = True
-    print_rank_0(
-        "[kimi_k3] patched chunk_kda/fused_recurrent_kda: apply sigmoid(beta) in torch "
-        "(fla-core use_beta_sigmoid_in_kernel is a no-op -> KDA state explodes on real weights)"
-    )
+        setattr(kmod, fname, _make(orig, fname, params))
+        wrapped.append(fname)
+    if wrapped:
+        print_rank_0(
+            f"[kimi_k3] patched {'/'.join(wrapped)}: apply sigmoid(beta) in torch (fla-core 0.5.0 "
+            "and older ignore use_beta_sigmoid_in_kernel -> KDA state explodes on real weights)"
+        )
 
 
 def _shim_create_causal_mask(kmod) -> None:

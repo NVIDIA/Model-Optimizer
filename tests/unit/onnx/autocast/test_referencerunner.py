@@ -134,6 +134,120 @@ def test_run_with_random_inputs(reference_runner, calibrate_per_node):
     assert results["Y2"].shape == (1, 3)
 
 
+@pytest.mark.parametrize("calibrate_per_node", [False, True])
+def test_run_with_random_inputs_gqa_attention_mask(calibrate_per_node):
+    """Random inputs keep GroupQueryAttention's seqlens_k, derived from attention_mask, valid."""
+    rng = np.random.default_rng(0)
+    hidden, num_heads, head_size, max_positions = 16, 2, 16, 8
+
+    def weight(name, *shape):
+        return numpy_helper.from_array(rng.standard_normal(shape).astype(np.float32), name)
+
+    kv_shape = ["batch_size", 1, "past_sequence_length", head_size]
+    graph = helper.make_graph(
+        [
+            helper.make_node("Gather", ["embed", "input_ids"], ["x"], name="embed"),
+            *(
+                helper.make_node("MatMul", ["x", f"w_{p}"], [p], name=f"{p}_proj")
+                for p in ("q", "k", "v")
+            ),
+            # seqlens_k and total_sequence_length as onnxruntime-genai builder LLM exports compute them.
+            helper.make_node("ReduceSum", ["attention_mask", "one_1d"], ["mask_sum"], name="sum"),
+            helper.make_node("Sub", ["mask_sum", "one_1d"], ["seqlens_i64"], name="sub"),
+            helper.make_node("Cast", ["seqlens_i64"], ["seqlens_k"], name="cast_s", to=6),
+            helper.make_node("Shape", ["attention_mask"], ["mask_shape"], name="shape"),
+            helper.make_node("Gather", ["mask_shape", "one"], ["total_i64"], name="total"),
+            helper.make_node("Cast", ["total_i64"], ["total_seq"], name="cast_t", to=6),
+            helper.make_node(
+                "GroupQueryAttention",
+                ["q", "k", "v", "past_key", "past_value", "seqlens_k", "total_seq", "cos", "sin"],
+                ["Y", "present_key", "present_value"],
+                name="gqa",
+                domain="com.microsoft",
+                num_heads=num_heads,
+                kv_num_heads=1,
+                do_rotary=1,
+            ),
+        ],
+        "gqa_llm",
+        [
+            helper.make_tensor_value_info("input_ids", TensorProto.INT64, ["batch_size", "seq"]),
+            helper.make_tensor_value_info(
+                "attention_mask", TensorProto.INT64, ["batch_size", "total"]
+            ),
+            helper.make_tensor_value_info("past_key", TensorProto.FLOAT, kv_shape),
+            helper.make_tensor_value_info("past_value", TensorProto.FLOAT, kv_shape),
+        ],
+        [
+            helper.make_tensor_value_info(name, TensorProto.FLOAT, None)
+            for name in ("Y", "present_key", "present_value")
+        ],
+        [
+            weight("embed", 4, hidden),
+            weight("w_q", hidden, num_heads * head_size),
+            weight("w_k", hidden, head_size),
+            weight("w_v", hidden, head_size),
+            weight("cos", max_positions, head_size // 2),
+            weight("sin", max_positions, head_size // 2),
+            numpy_helper.from_array(np.array([1], np.int64), "one_1d"),
+            numpy_helper.from_array(np.array(1, np.int64), "one"),
+        ],
+    )
+    model = helper.make_model(
+        graph,
+        opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)],
+        ir_version=10,
+    )
+
+    results = ReferenceRunner(onnx_utils.infer_shapes(model)).run(
+        calibrate_per_node=calibrate_per_node
+    )
+    assert np.isfinite(results["Y"].absmax if calibrate_per_node else results["Y"]).all()
+
+
+@pytest.mark.parametrize("calibrate_per_node", [False, True])
+def test_run_with_random_inputs_rotary_position_ids(calibrate_per_node):
+    """Random inputs keep RotaryEmbedding's integer position_ids at a valid position."""
+    seq, hidden, num_heads, max_positions = 4, 16, 2, 8
+    half_head = hidden // num_heads // 2
+    graph = helper.make_graph(
+        [
+            helper.make_node(
+                "RotaryEmbedding",
+                ["X", "position_ids", "cos", "sin"],
+                ["Y"],
+                name="rope",
+                domain="com.microsoft",
+                num_heads=num_heads,
+            ),
+            helper.make_node("Cast", ["position_ids"], ["positions"], name="cast", to=1),
+        ],
+        "rotary",
+        [
+            helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, seq, hidden]),
+            helper.make_tensor_value_info("position_ids", TensorProto.INT64, [1, seq]),
+        ],
+        [
+            helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, seq, hidden]),
+            helper.make_tensor_value_info("positions", TensorProto.FLOAT, [1, seq]),
+        ],
+        [
+            numpy_helper.from_array(np.ones((max_positions, half_head), np.float32), "cos"),
+            numpy_helper.from_array(np.zeros((max_positions, half_head), np.float32), "sin"),
+        ],
+    )
+    model = helper.make_model(
+        graph,
+        opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)],
+        ir_version=10,
+    )
+
+    results = ReferenceRunner(model).run(calibrate_per_node=calibrate_per_node)
+    positions = results["positions"]
+    assert (positions.absmax if calibrate_per_node else np.abs(positions).max()) == 0
+    assert np.isfinite(results["Y"].absmax if calibrate_per_node else results["Y"]).all()
+
+
 def test_run_with_json_inputs(reference_runner):
     """Test running inference with JSON inputs."""
     # Create test inputs

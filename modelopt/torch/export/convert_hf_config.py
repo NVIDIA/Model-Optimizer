@@ -25,6 +25,45 @@ from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
 from .quant_format import GGML_FORMATS
 
 
+def exclude_mtp_from_hf_config(config) -> None:
+    """Omit MTP metadata from owned HF/text configs for Bridge or native export in place."""
+    fields = ("num_nextn_predict_layers", "mtp_num_hidden_layers", "mtp_num_layers")
+    text_config = (
+        config.get("text_config")
+        if isinstance(config, dict)
+        else getattr(config, "text_config", None)
+    )
+    for target in (config, text_config):
+        if target is None:
+            continue
+        read = (
+            target.get if isinstance(target, dict) else lambda field: getattr(target, field, None)
+        )
+        count = next(
+            (value for field in fields if isinstance(value := read(field), int) and value > 0),
+            0,
+        )
+        depth = read("num_hidden_layers")
+        for field in ("layer_types", "compress_ratios"):
+            values = read(field)
+            if (
+                count > 0
+                and isinstance(depth, int)
+                and isinstance(values, list)
+                and len(values) == depth + count
+            ):
+                if isinstance(target, dict):
+                    target[field] = values[:depth]
+                else:
+                    setattr(target, field, values[:depth])
+        for field in fields:
+            if isinstance(target, dict):
+                if field in target:
+                    target[field] = 0
+            elif hasattr(target, field):
+                setattr(target, field, 0)
+
+
 def _quant_algo_to_group_config(quant_algo: str, group_size: int | None = None) -> dict[str, Any]:
     """Map a per-layer quant_algo string to compressed-tensors config group details.
 

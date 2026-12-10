@@ -15,10 +15,7 @@
 
 import argparse
 import copy
-import hashlib
 import inspect
-import json
-import os
 import warnings
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -26,16 +23,28 @@ from pathlib import Path
 from typing import Any
 
 import torch
-from cast_mxfp4_to_nvfp4 import force_weight_quantizers_static
+from autoquant_utils import _auto_quantize_hands_scores_between_runs
 from transformers import AutoConfig
 
-from modelopt.recipe import ModelOptAutoQuantizeRecipe, load_recipe
+from modelopt.recipe import load_recipe
 from modelopt.recipe.presets import QUANT_CFG_CHOICES
 from modelopt.torch.export import has_spec_opt
 from modelopt.torch.export.trtllm.enc_dec import is_trtllm_enc_dec_export
+from modelopt.torch.export.unified_export_hf import _backends_to_convert
 from modelopt.torch.models import get_ptq_spec, hf_model_type
 from modelopt.torch.models.hf import checkpoint_has_mtp
 from modelopt.torch.quantization.mode import get_modelike_from_algo_cfg
+from modelopt.torch.quantization.utils.cast_mxfp4_to_nvfp4 import force_weight_quantizers_static
+from modelopt.torch.quantization.utils.core_utils import has_accelerate_offload
+from modelopt.torch.quantization.utils.layerwise_calib import (
+    default_layerwise_resume_dir,
+    layerwise_export_block,
+    layerwise_export_requested,
+    needs_checkpoint_path_update,
+    recipe_layerwise_blocks,
+    resolve_checkpoint_dir,
+    set_layerwise_export_dir,
+)
 from modelopt.torch.utils import distributed as dist_utils
 from modelopt.torch.utils.distributed import DistributionPlan
 from modelopt.torch.utils.logging import warn_rank_0
@@ -123,6 +132,28 @@ def exports_tensorrt_llm_checkpoint(args, model_type: str | None) -> bool:
     )
 
 
+def refuse_offloaded_export_converters(
+    args, model_type: str | None, full_model: torch.nn.Module, quantized_model: torch.nn.Module
+) -> None:
+    """Refuse the backends with an export converter that the run's export would refuse.
+
+    The Hugging Face export runs no export converter on a model that accelerate offloads, and it
+    refuses one only after the calibration; the vLLM fake-quant and TensorRT-LLM exports run none.
+    Called once the quantizers are configured, this reads their final state, as the export does.
+    """
+    if (
+        has_accelerate_offload(full_model)
+        and not (args.vllm_fakequant_export or exports_tensorrt_llm_checkpoint(args, model_type))
+        and (backends := _backends_to_convert(quantized_model))
+    ):
+        raise NotImplementedError(
+            f"Enabled quantizers use the backends {sorted(backends)}, whose export converters the "
+            "export does not run on an offloaded model, and accelerate offloads this model to the "
+            "CPU or disk. Load it onto GPUs that hold it whole, or launch hf_ptq with torchrun to "
+            "shard it over several."
+        )
+
+
 def resolve_distribution(args) -> tuple[DistributionPlan, Any]:
     """Decide how hf_ptq distributes the model, refusing what that run cannot do: ``(plan, config)``.
 
@@ -172,17 +203,34 @@ def resolve_distribution(args) -> tuple[DistributionPlan, Any]:
             "names. Drop it, or quantize without expert parallelism: with --use_fsdp2, or in a "
             "single process."
         )
+    if plan.world_size > 1 and _auto_quantize_hands_scores_between_runs(args):
+        # Before the load, rather than where the AutoQuantize stage refuses them after it.
+        raise ValueError(
+            f"{plan!r}: auto_quantize.finalize_algorithm, --auto_quantize_format_shard and "
+            "--auto_quantize_merge_shards run in one process; launch hf_ptq without torchrun "
+            "and without --use_fsdp2."
+        )
+    search = (
+        getattr(load_recipe(args.recipe), "auto_quantize", None)
+        if getattr(args, "recipe", None) is not None
+        else None
+    )
     if (
-        plan.world_size > 1
-        and not args.use_fsdp2
-        and args.recipe is not None
-        and isinstance(load_recipe(args.recipe), ModelOptAutoQuantizeRecipe)
+        plan.is_expert_parallel
+        # A weight search calibrates the recipe's fixed stage with its candidates. Before a KV-cache
+        # search, whose candidates use max, that stage runs as PTQ, like a PTQ recipe.
+        and search is not None
+        and search.constraints.cost_model != "kv_cache"
+        and _calibration_methods(args) & {"gptq", "imatrix"}
     ):
-        # Each rank would score its own data, and could pick other formats per layer.
+        # Before the load, rather than where the search refuses the experts' shards after it.
         raise NotImplementedError(
-            f"{plan!r}: AutoQuantize scores each rank's own calibration data and reduces no score "
-            "across ranks, so ranks could choose different formats per layer; launch hf_ptq "
-            "without torchrun for an AutoQuantize recipe."
+            f"{plan!r}: GPTQ or imatrix calibration in the weight search rewrites the weights it "
+            "searches, and an expert-parallel load shards the routed experts' weights over the "
+            "ranks, which the search does not rewrite. Before the load, hf_ptq cannot tell which "
+            "weights a candidate rewrites, so it refuses any. Run GPTQ with MODELOPT_EP_DEGREE=1 "
+            "MODELOPT_FSDP_SIZE=1 if the whole model fits on each GPU, and imatrix, or a model that "
+            "does not fit, in a single process."
         )
     if plan.world_size > 1 and not args.use_fsdp2 and "lsq" in _calibration_methods(args):
         # Its scale calibration is the algorithm it runs first, synced or refused as that one is,
@@ -377,159 +425,6 @@ def assert_layerwise_export_compatible(
                 "second checkpoint over the same --export_path that layerwise calibration "
                 "already populated."
             )
-
-
-def _layerwise_blocks(algorithm) -> list[dict]:
-    """Every ``layerwise`` block in the algorithm, which may be one entry or a list."""
-    entries = algorithm if isinstance(algorithm, list) else [algorithm]
-    return [
-        e["layerwise"]
-        for e in entries
-        if isinstance(e, dict) and isinstance(e.get("layerwise"), dict)
-    ]
-
-
-def recipe_layerwise_blocks(recipe) -> list[dict]:
-    """Every ``layerwise`` block in a recipe's algorithm(s), in order, normalized to dicts.
-
-    Reads the parsed *recipe*, where YAML gives plain dicts and the deprecated
-    ``--auto_quantize_*`` path gives config objects; :func:`_layerwise_blocks` reads the
-    resolved ``quant_cfg``, which is always dicts.
-    """
-    quantize = getattr(recipe, "quantize", None)
-    algorithm = getattr(quantize, "algorithm", None)
-    entries = algorithm if isinstance(algorithm, list) else [algorithm]
-    blocks = []
-    for entry in entries:
-        block = (
-            entry.get("layerwise") if isinstance(entry, dict) else getattr(entry, "layerwise", None)
-        )
-        if block is not None:
-            blocks.append(block if isinstance(block, dict) else block.model_dump())
-    return blocks
-
-
-def layerwise_export_requested(blocks) -> bool:
-    """Whether a recipe's ``layerwise`` blocks (:func:`recipe_layerwise_blocks`) export layerwise."""
-    return any(
-        block.get("export_dir") is not None and block.get("enable", False) for block in blocks
-    )
-
-
-def _layerwise_checkpoint_dir(algorithm) -> str | None:
-    """First ``layerwise.checkpoint_dir`` across the algorithm entries, or None."""
-    return next(
-        (b["checkpoint_dir"] for b in _layerwise_blocks(algorithm) if b.get("checkpoint_dir")),
-        None,
-    )
-
-
-def layerwise_export_block(algorithm) -> dict | None:
-    """The one ``layerwise`` block that owns per-layer export, or None.
-
-    Export finalizes each layer's shard during calibration, so a later pass would change
-    the model after its checkpoint was written: exactly one entry may set ``export_dir``,
-    and it must be the last.
-    """
-    entries = algorithm if isinstance(algorithm, list) else [algorithm]
-    exporting = [
-        (i, e["layerwise"])
-        for i, e in enumerate(entries)
-        if isinstance(e, dict)
-        and isinstance(e.get("layerwise"), dict)
-        and e["layerwise"].get("export_dir") is not None
-    ]
-    if not exporting:
-        return None
-    if len(exporting) > 1:
-        raise ValueError(
-            f"{len(exporting)} algorithm entries set layerwise.export_dir; only one "
-            "calibration pass can own the exported checkpoint."
-        )
-    index, block = exporting[0]
-    if index != len(entries) - 1:
-        raise ValueError(
-            f"layerwise.export_dir is set on algorithm entry {index} of {len(entries)}; it "
-            "must be the last, since a later pass would change the model after its shards "
-            "were written."
-        )
-    return block
-
-
-def default_layerwise_resume_dir(quant_cfg: dict, export_path: str) -> tuple[dict, bool]:
-    """Derive ``layerwise.checkpoint_dir`` from ``export_path`` when unset.
-
-    A sibling, not a child: nothing deletes the resume state, so inside ``export_path`` it
-    would ship in the checkpoint. An explicit path is left alone.
-    """
-    quant_cfg = copy.deepcopy(quant_cfg)
-    # The exporting block specifically: another pass's explicit checkpoint_dir says nothing
-    # about where this one resumes from.
-    block = layerwise_export_block(quant_cfg.get("algorithm"))
-    if block is None or block.get("checkpoint_dir") is not None:
-        return quant_cfg, False
-    block["checkpoint_dir"] = export_path.rstrip("/") + ".layerwise_resume"
-    return quant_cfg, True
-
-
-def needs_checkpoint_path_update(quant_cfg: dict) -> bool:
-    """Check if quant_cfg has a layerwise checkpoint_dir that should be auto-resolved to a unique subpath."""
-    return _layerwise_checkpoint_dir(quant_cfg.get("algorithm")) is not None
-
-
-def resolve_checkpoint_dir(quant_cfg: dict, model_path: str) -> tuple[dict, str]:
-    """Append a unique ``<model_name>_<config_hash>`` subdirectory to the layerwise checkpoint_dir.
-
-    Allows a single recipe to be reused across models without checkpoint collisions.
-    Must only be called when :func:`needs_checkpoint_path_update` returns True.
-
-    Returns ``(updated_quant_cfg, resolved_path)`` so the caller can log or
-    reference the resolved path without re-deriving the dict shape.
-    """
-    assert needs_checkpoint_path_update(quant_cfg), "no layerwise.checkpoint_dir to resolve"
-
-    name = model_path.rstrip("/")
-    if "/" in name and not os.path.isabs(name):
-        name = name.replace("/", "--")
-    else:
-        name = Path(name).name
-
-    config_hash = hashlib.sha256(json.dumps(quant_cfg, default=str).encode()).hexdigest()[:8]
-    suffix = f"{name}_{config_hash}"
-
-    quant_cfg = copy.deepcopy(quant_cfg)
-    # Each pass keeps its own base, so two layerwise passes cannot resolve onto one manifest.
-    exporting = layerwise_export_block(quant_cfg.get("algorithm"))
-    resolved = None
-    for block in _layerwise_blocks(quant_cfg.get("algorithm")):
-        if block.get("checkpoint_dir") is None:
-            continue
-        block["checkpoint_dir"] = os.path.join(block["checkpoint_dir"], suffix)
-        if resolved is None or block is exporting:
-            resolved = block["checkpoint_dir"]
-    assert resolved is not None  # needs_checkpoint_path_update found one above
-    return quant_cfg, resolved
-
-
-def set_layerwise_export_dir(quant_cfg: dict, export_path: str) -> dict:
-    """Retarget layerwise per-layer export at ``export_path``.
-
-    The recipe opts in via ``layerwise.export_dir``; its value is a placeholder, since the
-    destination is per-run. Raises when nothing was retargeted: the caller decides to skip
-    the real export from a separately parsed recipe, so a silent no-op would leave
-    ``--export_path`` empty on a run reporting success.
-    """
-    quant_cfg = copy.deepcopy(quant_cfg)
-    algorithm = quant_cfg.get("algorithm")
-    block = layerwise_export_block(algorithm)
-    if block is None:
-        raise ValueError(
-            "layerwise export is enabled but no layerwise.export_dir was found to retarget "
-            f"in algorithm={algorithm!r}. The exported shards would go to the recipe's "
-            "placeholder path instead of --export_path."
-        )
-    block["export_dir"] = export_path
-    return quant_cfg
 
 
 HF_PTQ = Tool(

@@ -27,6 +27,8 @@ import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
 from modelopt import __version__
+from modelopt.torch.quantization.extensions import get_cuda_ext
+from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
 from modelopt.torch.quantization.qtensor import (
     MXFP4QTensor,
     MXFP8QTensor,
@@ -38,12 +40,14 @@ from modelopt.torch.quantization.utils import quantizer_attr_names, representati
 from ..quantization.nn import SequentialQuantizer, TensorQuantizer
 from .convert_hf_config import convert_hf_quant_config_format
 from .quant_format import (
+    GGML_FORMATS,
     KV_CACHE_FP8,
     KV_CACHE_FP8_K_NVFP4_V,
     KV_CACHE_NVFP4,
     QUANTIZATION_FP8,
     QUANTIZATION_FP8_PB_WO,
     QUANTIZATION_FP8_PC_PT,
+    QUANTIZATION_INT8_WO,
     QUANTIZATION_MXFP4,
     QUANTIZATION_MXFP8,
     QUANTIZATION_NONE,
@@ -85,10 +89,12 @@ _MXFP4_EXPORT_FORMATS = {QUANTIZATION_MXFP4, QUANTIZATION_W4A16_MXFP4, QUANTIZAT
 _FUNCTIONAL_WEIGHT_EXPORT_FORMATS = (
     _NVFP4_EXPORT_FORMATS
     | _MXFP4_EXPORT_FORMATS
+    | GGML_FORMATS
     | {
         QUANTIZATION_FP8,
         QUANTIZATION_FP8_PC_PT,
         QUANTIZATION_FP8_PB_WO,
+        QUANTIZATION_INT8_WO,
         QUANTIZATION_MXFP8,
     }
 )
@@ -375,6 +381,17 @@ def _resolve_quantized_weight_export_inputs(
         )
     if not weight_quantizer.is_enabled:
         return None
+    # Before format resolution: a custom backend's format may not resolve (PRQ maps to none).
+    # GGML is checked against its resolved format below; a SequentialQuantizer has no backend.
+    if any(
+        quantizer is not None
+        and quantizer.is_enabled
+        and getattr(quantizer, "backend", None) not in (None, "ggml")
+        for quantizer in (weight_quantizer, input_quantizer)
+    ):
+        raise _UnsupportedQuantizedWeightExportFormatError(
+            f"Functional export does not support custom quantization backends for {weight_name!r}"
+        )
     quantization_format = _get_quantization_from_quantizers(
         module, weight_quantizer, input_quantizer
     )
@@ -388,8 +405,12 @@ def _resolve_quantized_weight_export_inputs(
         raise _UnsupportedQuantizedWeightExportFormatError(
             f"Functional export does not support sequential input quantizers for {weight_name!r}"
         )
+    # GGML formats dispatch through the built-in "ggml" backend, which format resolution checks.
     if any(
-        quantizer is not None and quantizer.is_enabled and quantizer.backend is not None
+        quantizer is not None
+        and quantizer.is_enabled
+        and quantizer.backend is not None
+        and not (quantizer is weight_quantizer and quantization_format in GGML_FORMATS)
         for quantizer in (weight_quantizer, input_quantizer)
     ):
         raise _UnsupportedQuantizedWeightExportFormatError(
@@ -403,10 +424,27 @@ def _resolve_quantized_weight_export_inputs(
             "Functional export supports FP8 2D blockwise weight quantization only with "
             "128x128 blocks"
         )
+    if quantization_format == QUANTIZATION_INT8_WO and (
+        weight.dim() != 2
+        # Megatron TP syncs and shards only an axis=0 per-channel scale.
+        or weight_quantizer.axis != 0
+        or weight_quantizer.block_sizes
+        or weight_quantizer.unsigned
+        # The packed codes span [-128, 127] and carry no affine bias.
+        or weight_quantizer.narrow_range
+        or weight_quantizer.bias is not None
+        or weight_quantizer.bias_value is not None
+    ):
+        raise _UnsupportedQuantizedWeightExportFormatError(
+            "Functional export supports INT8 weight-only quantization of 2-D weights only with "
+            "signed, full-range, non-affine per-output-channel scales (axis=0)"
+        )
     if quantization_format not in _FUNCTIONAL_WEIGHT_EXPORT_FORMATS:
         raise _UnsupportedQuantizedWeightExportFormatError(
             f"Functional export does not support {quantization_format!r}"
         )
+    if quantization_format in GGML_FORMATS:
+        _validate_ggml_weight(weight, quantized_view, quantization_format, weight_name)
     # NVFP4 dynamic block scales still require a fixed global input scale.
     if (
         quantization_format in STATIC_INPUT_SCALE_FORMATS
@@ -420,13 +458,58 @@ def _resolve_quantized_weight_export_inputs(
     return weight, quantized_view, weight_quantizer, input_quantizer, quantization_format
 
 
+def _int8_zeroed_channels(amax: torch.Tensor, on_cuda: bool) -> torch.Tensor:
+    """Channels whose range the live INT8 quantizer treats as zero, so it outputs zeros there.
+
+    The CUDA kernel zeroes ``amax < 2**-24`` and the torch fallback ``amax <= 2**-24``.
+    """
+    epsilon = 1.0 / (1 << 24)
+    zeroed = amax < epsilon
+    # Resolve which kernel runs only for a range of exactly 2**-24, as that can build the extension.
+    at_epsilon = amax == epsilon
+    if at_epsilon.any() and not (on_cuda and get_cuda_ext() is not None):
+        zeroed |= at_epsilon
+    return zeroed.to(torch.uint8)
+
+
+def _validate_ggml_weight(
+    weight: torch.Tensor, quantized_view: torch.Tensor, quantization_format: str, weight_name: str
+) -> None:
+    """Refuse GGML weights whose blocks don't run along the weight's own (local) last dimension."""
+    if quantized_view.shape != weight.shape or quantized_view.stride() != weight.stride():
+        raise _UnsupportedQuantizedWeightExportFormatError(
+            f"Functional export packs GGML blocks of {weight_name!r} itself only, not of a "
+            "transposed or per-expert view"
+        )
+    block_size = GGML_FORMAT_REGISTRY[quantization_format].block_size
+    if weight.shape[-1] % block_size:
+        # A row-parallel TP shard of a block-aligned weight would split blocks across ranks.
+        raise _UnsupportedQuantizedWeightExportFormatError(
+            f"{quantization_format.upper()} packs {block_size}-value blocks along the input "
+            f"dimension, but {weight_name!r} has {weight.shape[-1]} input features here; under "
+            "tensor parallelism, use a size that keeps each shard's input features a multiple of "
+            f"{block_size}"
+        )
+
+
+def _weight_block_size(weight_quantizer: TensorQuantizer, quantization_format: str) -> int:
+    if quantization_format in GGML_FORMATS:
+        return GGML_FORMAT_REGISTRY[quantization_format].block_size
+    block_config = getattr(weight_quantizer, "block_sizes", None) or {}
+    return int(block_config.get(-1, 0)) if isinstance(block_config, dict) else 0
+
+
 def capture_quantized_weight_export_state(
     module: nn.Module,
     weight_name: str = "weight",
     *,
     cpu: bool = True,
 ) -> _QuantizedWeightExportState | None:
-    """Capture detached state for one weight, or ``None`` when it is not quantized."""
+    """Capture detached state for one weight, or ``None`` when it is not quantized.
+
+    GGML / IQ payloads are packed here, from the module's own weight: they can depend on quantizer
+    state (codes GPTQ pinned, the payload fake quant decoded) that the logical weight lacks.
+    """
     resolved = _resolve_quantized_weight_export_inputs(module, weight_name)
     if resolved is None:
         return None
@@ -435,7 +518,7 @@ def capture_quantized_weight_export_state(
     permutation = _packing_permutation(weight, quantized_view)
     packed_shape = tuple(weight.shape[axis] for axis in permutation)
     block_config = getattr(weight_quantizer, "block_sizes", None) or {}
-    block_size = int(block_config.get(-1, 0)) if isinstance(block_config, dict) else 0
+    block_size = _weight_block_size(weight_quantizer, quantization_format)
     tensors = []
     static_nvfp4 = (
         quantization_format in _NVFP4_EXPORT_FORMATS
@@ -485,6 +568,15 @@ def capture_quantized_weight_export_state(
                 cpu=cpu,
             )
         )
+    elif quantization_format == QUANTIZATION_INT8_WO:
+        if weight_quantizer.amax is None:
+            raise RuntimeError(f"Missing calibrated per-channel scale for {weight_name!r}")
+        # The live quantizer reads the range in float32, not floored to the source dtype's tiny.
+        amax, maxbound = weight_quantizer.amax.float(), weight_quantizer.maxbound
+        weight_scale = torch.where(amax > 0, amax, maxbound) / maxbound
+        zeroed = _int8_zeroed_channels(amax, weight.is_cuda)
+        for name, value in (("weight_scale", weight_scale), ("weight_zeroed_channels", zeroed)):
+            tensors.append(_axis_scale_state(name, value, packed_shape, 0, cpu=cpu))
     elif quantization_format == QUANTIZATION_FP8_PB_WO:
         weight_scale = get_scaling_factor(weight_quantizer)
         if weight_scale is None:
@@ -500,6 +592,19 @@ def capture_quantized_weight_export_state(
                     "weight_scale", cached_scale, packed_shape, block_config, cpu=cpu
                 )
             )
+    elif quantization_format in GGML_FORMATS:
+        payload = GGML_FORMAT_REGISTRY[quantization_format].pack(quantized_view, weight_quantizer)
+        # [*rows, blocks, block_bytes]: the payload's last two dimensions span the weight's last.
+        ndim = len(packed_shape)
+        tensors.append(
+            _state_tensor(
+                "weight_payload",
+                payload,
+                axes=(*range(ndim), ndim - 1),
+                block_sizes=(1,) * (ndim - 1) + (block_size, 1),
+                cpu=cpu,
+            )
+        )
     elif quantization_format not in _MXFP4_EXPORT_FORMATS:
         raise AssertionError(f"Unexpected functional export format {quantization_format!r}")
 
@@ -536,11 +641,9 @@ def get_quantized_weight_export_spec(
     if resolved is None:
         return None
     _, _, weight_quantizer, input_quantizer, quantization_format = resolved
-    block_config = getattr(weight_quantizer, "block_sizes", None) or {}
-    block_size = int(block_config.get(-1, 0)) if isinstance(block_config, dict) else 0
     return _QuantizedWeightExportSpec(
         quantization_format,
-        block_size,
+        _weight_block_size(weight_quantizer, quantization_format),
         input_quantizer is not None and input_quantizer.is_enabled,
     )
 
@@ -789,7 +892,13 @@ def select_quantized_weight_export_state(
     shape[weight_dim] = indices.numel()
     packed_dim = state.packing_permutation.index(weight_dim)
     if state.block_size > 1 and packed_dim == ndim - 1:
-        _selected_block_indices(indices, state.block_size)
+        selected = _selected_block_indices(indices, state.block_size)
+        # A GGML payload holds each block's codes in order, so only whole blocks can move.
+        in_order = selected[:, None] * state.block_size + torch.arange(state.block_size)
+        if state.quantization_format in GGML_FORMATS and not torch.equal(
+            indices.reshape(-1, state.block_size), in_order
+        ):
+            raise ValueError("GGML weight selection must keep each block's values in order")
     return _QuantizedWeightExportState(
         state.quantization_format,
         state.block_size,
@@ -827,11 +936,26 @@ def export_quantized_weight_tensors(
     dtype: torch.dtype,
     weight_name: str = "weight",
 ) -> OrderedDict[str, torch.Tensor]:
-    """Pack a logical weight into canonical ModelOpt checkpoint tensors."""
+    """Pack a logical weight into canonical ModelOpt checkpoint tensors.
+
+    A GGML / IQ state already holds the packed payload (see
+    :func:`capture_quantized_weight_export_state`), so only ``weight``'s shape is used.
+    """
     if tuple(weight.shape) != state.weight_shape:
         raise ValueError(
             f"Weight shape {tuple(weight.shape)} does not match export state {state.weight_shape}"
         )
+    if state.quantization_format in GGML_FORMATS:
+        payload = next(record.value for record in state.tensors if record.name == "weight_payload")
+        ggml_format = GGML_FORMAT_REGISTRY[state.quantization_format]
+        expected = (
+            *state.weight_shape[:-1],
+            state.weight_shape[-1] // ggml_format.block_size,
+            ggml_format.block_bytes,
+        )
+        if tuple(payload.shape) != expected:
+            raise ValueError(f"GGML payload shape {tuple(payload.shape)} is not {expected}")
+        return OrderedDict(((weight_name, payload.to(weight.device)),))
     packed_weight = weight.permute(state.packing_permutation)
     records = {record.name: record for record in state.tensors}
 
@@ -886,6 +1010,9 @@ def export_quantized_weight_tensors(
             weight_scale_2,
             state.block_size,
         )
+    if "weight_zeroed_channels" in records:
+        zeroed = records["weight_zeroed_channels"].value.to(quantized_weight.device, torch.bool)
+        quantized_weight = quantized_weight.masked_fill(zeroed[:, None], 0)
     attrs = quantizer_attr_names(weight_name)
     output = OrderedDict(
         ((weight_name, _restore_packing_permutation(quantized_weight, state.packing_permutation)),)
@@ -963,8 +1090,9 @@ def build_hf_quantization_config(
     layers: dict[str, tuple[str, int] | None] = {}
     for weight_name, state in dict(named_states).items():
         if state is not None:
-            requires_input = state.quantization_format not in {
+            requires_input = state.quantization_format not in GGML_FORMATS | {
                 QUANTIZATION_FP8_PB_WO,
+                QUANTIZATION_INT8_WO,
                 QUANTIZATION_W4A16_MXFP4,
                 QUANTIZATION_W4A16_NVFP4,
             }
@@ -988,7 +1116,13 @@ def build_hf_quantization_config(
         layer_config[f"{layer_name}.awq_block_size"] = 0 if value is None else value[1]
     config = {
         "producer": {"name": "modelopt", "version": __version__},
-        "quantization": process_layer_quant_config(layer_config),
+        # Packed GGML loaders resolve codecs from layer descriptors, even for uniform exports.
+        "quantization": process_layer_quant_config(
+            layer_config,
+            force_mixed_precision=any(
+                value is not None and value[0] in GGML_FORMATS for value in layers.values()
+            ),
+        ),
     }
     if kv_cache_format_set:
         config["quantization"]["kv_cache_quant_algo"] = kv_cache_format_set.pop()
