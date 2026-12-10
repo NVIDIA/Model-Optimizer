@@ -27,9 +27,9 @@ from _test_utils.torch.speculative.mtp import write_dsv4_mtp_checkpoint
 from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
 from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4PreTrainedModel
 
+from modelopt.torch.models.deepseek_v4.modeling_specdec import DeepSeekV4MTPModule
 from modelopt.torch.speculative.config import MTPConfig
 from modelopt.torch.speculative.mtp import create_native_mtp_boost_model
-from modelopt.torch.speculative.plugins.modeling_dsv4_mtp import DeepSeekV4MTPModule
 from modelopt.torch.speculative.plugins.modeling_fakebase import FakeBaseConfig, FakeBaseModel
 from modelopt.torch.speculative.plugins.modeling_mtp import create_mtp_model
 

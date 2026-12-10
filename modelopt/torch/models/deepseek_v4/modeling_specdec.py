@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""DeepSeek-V4 Pro native MTP construction and streaming checkpoint loading."""
+"""DeepSeek-V4 Pro native MTP drafter: construction and streaming checkpoint loading."""
 
 import json
 import math
@@ -37,15 +37,26 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
 from modelopt.torch.export.shard_cast_utils import dequantize_fp8_ue8m0_to_bf16
 from modelopt.torch.quantization.qtensor import MXFP4QTensor
 from modelopt.torch.quantization.utils import replace_function
+from modelopt.torch.speculative.mtp.adapter import (
+    NativeMTPAdapter,
+    NativeMTPCheckpointError,
+    register_native_mtp_adapter,
+)
+from modelopt.torch.speculative.plugins.dflash_flex_attention import (
+    _tiles,
+    build_draft_block_mask,
+    is_block_mask,
+)
+from modelopt.torch.speculative.plugins.modeling_fakebase import FakeBaseConfig, FakeBaseModel
+from modelopt.torch.speculative.plugins.modeling_mtp import (
+    MTPModule,
+    MTPModuleOutput,
+    create_mtp_model,
+)
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
     indexed_weight_map,
     resolve_checkpoint_file,
 )
-
-from ..mtp.adapter import NativeMTPAdapter, NativeMTPCheckpointError, register_native_mtp_adapter
-from .dflash_flex_attention import _tiles, build_draft_block_mask, is_block_mask
-from .modeling_fakebase import FakeBaseConfig, FakeBaseModel
-from .modeling_mtp import MTPModule, MTPModuleOutput, create_mtp_model
 
 __all__ = ["DeepSeekV4MTPAdapter", "DeepSeekV4MTPModule"]
 

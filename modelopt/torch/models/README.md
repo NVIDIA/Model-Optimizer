@@ -82,6 +82,15 @@ on top of the generic ones in the vLLM plugin modules
 `modeling_ptq_vllm` the same way, after those. A package that only holds vLLM modeling
 (`glm5_next`) has no `specs.py`.
 
+## Speculative decoding modeling
+
+Model-specific speculative-decoding code lives in `<model_type>/modeling_specdec.py`. A checkpoint
+that ships native MTP layers trains them as a drafter there: a subclass of the generic `MTPModule`
+(`modelopt/torch/speculative/plugins/modeling_mtp.py`), which trains through the shared EAGLE
+forward, plus a `NativeMTPAdapter` registered on import for `create_native_mtp_boost_model` to
+find. The speculative plugins import every package's `modeling_specdec` with
+`import_model_modules`, as the quantization plugins do for `modeling_ptq`.
+
 ## Sections
 
 A `ModelSpec` holds one attribute per section, each `None` unless the model fills it:
