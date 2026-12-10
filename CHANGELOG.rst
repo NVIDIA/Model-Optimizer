@@ -43,6 +43,7 @@ Changelog
 - Add a sub-4-bit AutoQuantize recipe for Qwen3.6-35B-A3B at 2.75 bits, which searches the routed experts over GGML IQ2 formats with GPTQ and imatrix, weight-only NVFP4 and FP8, and BF16. Select it under ``models/Qwen/Qwen3.6-35B-A3B/auto_quantize/``.
 - The streaming Kimi-K3 converter (``examples/kimi/kimi_k3/quantize_to_nvfp4.py``) now resolves each module's format from the recipe's ``quant_cfg`` and rejects layouts it cannot write. Add the checkpoint-mirror recipe for ``nvidia/Kimi-K3.1-Pro-NVFP4`` under ``models/moonshotai/Kimi-K3.1-Pro/ptq/``.
 - Add a sub-4-bit AutoQuantize recipe for NVIDIA Nemotron 3.5 Bolt 74B-A9B at 2.0625 expert bits, under ``models/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16/auto_quantize/``. ``examples/hf_ptq/hf_ptq.py`` now loads, searches and finalizes this checkpoint, with ``--trust_remote_code``.
+- Add PRQ weight fake quantization (``backend: prq`` with ``num_bits`` ``prq1``, ``prq2`` or ``prq3``, about 1, 2 or 3 bits per weight). Use ``general/ptq/prq{1,2,3}_experts_only`` for PTQ of routed MoE experts. The vLLM fake-quant export (``--vllm_fakequant_export``) supports PRQ; packed Hugging Face checkpoint export does not yet.
 
 *Speculative Decoding*
 
@@ -156,6 +157,7 @@ Changelog
 *Misc*
 
 - Restoring PEFT LoRA layers from a ModelOpt state now refuses a ``lora_a_init`` / ``lora_b_init`` initializer name outside ``torch.nn.init`` before importing it, so a crafted checkpoint can no longer make ModelOpt import arbitrary modules.
+- ``load_multimodal_components`` (used by Megatron export of vision-language models) now refuses a shard name in ``model.safetensors.index.json``, or a link, that resolves outside the checkpoint, and the deprecated ``copy_non_safetensor_files_from_ckpt`` skips such links with a warning, so a crafted checkpoint can no longer read host files into an export.
 
 0.49.0 (2026-12-09)
 ^^^^^^^^^^^^^^^^^^^

@@ -509,6 +509,24 @@ def uses_iq_quantization(module) -> bool:
     return any(uses_iq_quantization(child) for _, child in module.named_children())
 
 
+PRQ_EXPORT_UNSUPPORTED = (
+    "Packed PRQ checkpoint export is not supported yet; export a fake-quant checkpoint instead "
+    "(hf_ptq.py --vllm_fakequant_export)."
+)
+
+
+def uses_prq_quantization(module: nn.Module) -> bool:
+    """Whether any enabled quantizer in ``module`` uses the PRQ backend.
+
+    ``get_quantization_format`` maps PRQ layers to ``QUANTIZATION_NONE``, so the packed exporters
+    check this to refuse a PRQ model instead of exporting its layers unquantized.
+    """
+    return any(
+        isinstance(m, TensorQuantizer) and m.is_enabled and getattr(m, "backend", None) == "prq"
+        for m in module.modules()
+    )
+
+
 def _get_quantization_from_quantizers(
     layer: nn.Module,
     weight_quantizer: TensorQuantizer | SequentialQuantizer | None,
@@ -540,6 +558,10 @@ def _get_quantization_from_quantizers(
             and weight_quantizer[0].block_sizes[-1] > 0
         ), "Invalid block_sizes for SequentialQuantizer"
         return QUANTIZATION_W4A8_AWQ
+
+    if getattr(weight_quantizer, "backend", None) == "prq":
+        # No packed PRQ format yet: the packed exporters refuse PRQ via uses_prq_quantization.
+        return QUANTIZATION_NONE
 
     if weight_quantizer.num_bits in GGML_FORMATS:
         if weight_quantizer.backend != "ggml":

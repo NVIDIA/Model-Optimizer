@@ -381,6 +381,17 @@ def _resolve_quantized_weight_export_inputs(
         )
     if not weight_quantizer.is_enabled:
         return None
+    # Before format resolution: a custom backend's format may not resolve (PRQ maps to none).
+    # GGML is checked against its resolved format below; a SequentialQuantizer has no backend.
+    if any(
+        quantizer is not None
+        and quantizer.is_enabled
+        and getattr(quantizer, "backend", None) not in (None, "ggml")
+        for quantizer in (weight_quantizer, input_quantizer)
+    ):
+        raise _UnsupportedQuantizedWeightExportFormatError(
+            f"Functional export does not support custom quantization backends for {weight_name!r}"
+        )
     quantization_format = _get_quantization_from_quantizers(
         module, weight_quantizer, input_quantizer
     )
