@@ -33,7 +33,7 @@ from modelopt.torch.quantization.utils import export_torch_mode
 
 def _placement_keys(onnx_model, placement, aliases):
     # Both ONNX models are translated from the same FX graph, so their nodes are compared by the FX
-    # node each one was translated from.
+    # node each one was translated from, and by the input of it that reads the quantized tensor.
     def fx_name(node):
         metadata = {prop.key: prop.value for prop in node.metadata_props}
         name = ast.literal_eval(metadata["pkg.torch.onnx.name_scopes"])[-1]
@@ -41,7 +41,10 @@ def _placement_keys(onnx_model, placement, aliases):
 
     nodes = {node.name: node for node in onnx_model.graph.node}
     return Counter(
-        (tensor.is_constant, frozenset(fx_name(nodes[name]) for name, _ in tensor.consumers))
+        (
+            tensor.is_constant,
+            frozenset((fx_name(nodes[name]), index) for name, index in tensor.consumers),
+        )
         for tensor in placement.tensors.values()
     )
 

@@ -25,16 +25,18 @@ into the exported graph at the same places, one quantizer per quantized tensor.
 from __future__ import annotations
 
 import ast
+import itertools
 import math
 import operator
 import types
+import warnings
 from collections import Counter
 from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from torch import fx
+from torch import Tensor, fx
 from torch._export.serde.dynamic_shapes import _dump_dynamic_shapes, _load_dynamic_shapes
 from torch.export.dynamic_shapes import _DimHint
 from torch.fx.graph_module import _USER_PRESERVED_ATTRIBUTES_KEY
@@ -106,8 +108,8 @@ def quantize_graph(
     switch between the two graphs, so train-only code such as stochastic depth or auxiliary heads
     runs as in ``model``. The train graph shares the quantizers of the tensors both graphs read;
     ops that run only in train mode are not quantized. A model that cannot be exported in train
-    mode can be quantized, and its ``train()`` raises. Save and restore it with
-    :meth:`mto.save<modelopt.torch.opt.conversion.save>` and
+    mode can be quantized; it is returned in eval mode with a warning, and its ``train()`` raises.
+    Save and restore it with :meth:`mto.save<modelopt.torch.opt.conversion.save>` and
     :meth:`mto.restore<modelopt.torch.opt.conversion.restore>` on the original model; restore
     exports the model again.
 
@@ -287,7 +289,7 @@ def _convert(
 def _restore(
     model: torch.nn.Module, config: GraphPlacementConfig, metadata: dict[str, Any]
 ) -> fx.GraphModule:
-    device = next(model.parameters(), torch.empty(0)).device
+    device = next(itertools.chain(model.parameters(), model.buffers()), torch.empty(0)).device
     args = tuple(
         torch.zeros(shape, dtype=getattr(torch, dtype), device=device)
         for shape, dtype in metadata["inputs"]
@@ -343,13 +345,22 @@ def _export(
 
 
 def _sdpa_math(
-    query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    attn_mask=None,
+    dropout_p=0.0,
+    is_causal=False,
+    scale=None,
+    enable_gqa=False,
 ):
     # The reference implementation of F.scaled_dot_product_attention from its documentation.
     if enable_gqa:
         key = key.repeat_interleave(query.size(-3) // key.size(-3), -3)
         value = value.repeat_interleave(query.size(-3) // value.size(-3), -3)
     scale = 1 / math.sqrt(query.size(-1)) if scale is None else scale
+    # Runs in the model's dtype, with no upcast to fp32: Casts around the matmul would change where
+    # the ONNX path places Q/DQ, and only fp16 with extreme activations can overflow the logits.
     scores = query @ key.transpose(-2, -1) * scale
     if is_causal:
         attn_mask = torch.ones(
@@ -359,6 +370,8 @@ def _sdpa_math(
         scores = scores.masked_fill(~attn_mask, float("-inf"))
     elif attn_mask is not None:
         scores = scores + attn_mask
+    # A row masked entirely (possible only with a user attn_mask) is left to the softmax kernel, as
+    # in the reference implementation; guarding it here would add ops the ONNX path must place.
     weights = torch.softmax(scores, dim=-1)
     if dropout_p > 0:
         weights = torch.dropout(weights, dropout_p, train=True)
@@ -400,8 +413,9 @@ def _get_attr(module: torch.nn.Module, target: str) -> Any:
 def _node_keys(graph: fx.Graph) -> dict[fx.Node, tuple]:
     """Key the nodes of an export so that the nodes of another export of the model match them.
 
-    An op is keyed by its module and its order among the same ops of the module, so ops that only
-    one export traces, e.g. stochastic depth or an auxiliary head, leave the keys of others as is.
+    An op is keyed by its module, its source location and its order among the same ops there, so
+    ops that only one export traces, e.g. stochastic depth, an auxiliary head or an
+    ``if self.training:`` branch, leave the keys of others as is.
     """
     keys: dict[fx.Node, tuple] = {}
     counts: Counter = Counter()
@@ -412,7 +426,8 @@ def _node_keys(graph: fx.Graph) -> dict[fx.Node, tuple]:
             keys[node] = (node.op,)
         else:
             stack = node.meta.get("nn_module_stack") or {}
-            scope = (node.op, next(reversed(stack.values()))[0] if stack else "", str(node.target))
+            owner = next(reversed(stack.values()))[0] if stack else ""
+            scope = (node.op, owner, str(node.target), node.meta.get("stack_trace"))
             keys[node] = (*scope, counts[scope])
             counts[scope] += 1
     return keys
@@ -495,7 +510,13 @@ def _replace_model(
     vars(graph_module).update(attributes)
     # GraphModule's deepcopy keeps only these of the instance attributes, bound to the copy.
     graph_module.meta.setdefault(_USER_PRESERVED_ATTRIBUTES_KEY, {}).update(attributes)
-    graph_module.train(model.training)
+    # The eval graph still serves deployment when the train graph could not be captured.
+    if model.training and train_graph is None:
+        warnings.warn(
+            "The model could not be exported in train mode, so its graph module is returned in "
+            f"eval mode: {train_error}"
+        )
+    graph_module.train(model.training and train_graph is not None)
     return graph_module
 
 
@@ -534,8 +555,9 @@ def _map_placement(
             )
         return node
 
-    # Nodes the decomposition dropped as identities in eval mode, e.g. dropout.
-    kept = {original(node) for node in decomposed.nodes}
+    # Nodes the decomposition dropped as identities in eval mode, e.g. dropout, which torch < 2.14
+    # decomposes to a clone instead.
+    kept = {original(node) for node in decomposed.nodes if node.target != aten.clone.default}
     elided = {node for node in graph_module.graph.nodes if node.op == "call_function"} - kept
 
     params = {node.target: node for node in graph_module.graph.nodes if node.op == "get_attr"}
@@ -593,6 +615,16 @@ def _map_placement(
         insertions.append(
             {"name": name, "source": source.name, "consumers": [c.name for c in consumers]}
         )
+
+    # Tensors that must share a scale (e.g. around a Concat, so TensorRT can drop the Q/DQ pairs it
+    # moves across it) share one quantizer, which then calibrates on all of them.
+    by_tensor = dict(zip(placement.tensors, insertions))
+    for group in placement.scale_groups:
+        members = [name for name in placement.tensors if name in group]
+        if any(placement.tensors[name].axis is not None for name in members):
+            raise ValueError(f"Cannot share one per-tensor scale among {members}.")
+        for name in members[1:]:
+            by_tensor[name]["name"] = by_tensor[members[0]]["name"]
     return insertions
 
 
