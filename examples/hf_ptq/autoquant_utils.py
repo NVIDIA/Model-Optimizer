@@ -40,7 +40,7 @@ from modelopt.torch.utils.distributed import distribution_plan
 __all__ = ["auto_quantize"]
 
 _FSDP2_AUTOQUANT_WARNING = (
-    "AutoQuantize with --use_fsdp2 is experimental. "
+    "AutoQuantize with FSDP2 sharding is experimental. "
     "Resume with the same world size, model, recipe, and calibration data."
 )
 
@@ -139,7 +139,8 @@ def auto_quantize(
         fixed_quantize_config=fixed_quantize_config,
         allow_uniform_kv=allow_uniform_kv,
     )
-    if args.use_fsdp2:
+    plan = distribution_plan(language_model)
+    if plan.is_fsdp_dense:
         warnings.warn(_FSDP2_AUTOQUANT_WARNING)
     # base-model lm_head handling (mirrors the CLI helper)
     is_base_model = (
@@ -201,7 +202,7 @@ def auto_quantize(
         )
 
     # Every rank of a distributed plan scores a batch of its own shard of the data per step.
-    score_batch_size = args.batch_size * distribution_plan(language_model).world_size
+    score_batch_size = args.batch_size * plan.world_size
     auto_quantize_kwargs: dict[str, Any] = {
         "constraints": inputs["constraints"],
         "data_loader": calib_dataloader,
@@ -495,8 +496,8 @@ def _auto_quantize_finalize_config(
         # do not read.
         raise ValueError(
             "auto_quantize.finalize_algorithm, --auto_quantize_format_shard and "
-            "--auto_quantize_merge_shards run in one process; launch hf_ptq without torchrun "
-            "and without --use_fsdp2."
+            "--auto_quantize_merge_shards run in one process with a whole model. "
+            "Launch hf_ptq without torchrun."
         )
     checkpoint = _search_checkpoint_file(args.auto_quantize_checkpoint)
     if merge_shards and not os.path.exists(checkpoint):

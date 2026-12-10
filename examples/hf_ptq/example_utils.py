@@ -45,7 +45,6 @@ from modelopt.torch.quantization.utils.layerwise_calib import (
     resolve_checkpoint_dir,
     set_layerwise_export_dir,
 )
-from modelopt.torch.utils import distributed as dist_utils
 from modelopt.torch.utils.distributed import DistributionPlan
 from modelopt.torch.utils.logging import warn_rank_0
 from modelopt.torch.utils.mlflow import Tool, resolved_recipe_texts, tracked_run
@@ -80,46 +79,46 @@ def _awq_calibrations(args) -> set[str]:
     return _calibration_methods(args) & {"awq_lite", "awq_full"}
 
 
-def validate_fsdp2_supported(args, config):
-    """Raise ``NotImplementedError`` for model/CLI combos the FSDP2 path doesn't support yet."""
+def validate_fsdp2_supported(args, config, plan: DistributionPlan):
+    """Check PTQ options for a plan that FSDP2-shards the dense part."""
     issues = []
-    if (unsupported := get_ptq_spec(hf_model_type(config)).fsdp2_unsupported) is not None:
-        issues.append(unsupported)
-    # A layout whose decoder layers cannot be found fails in fsdp2_wrap. Encoder-decoder models
-    # have no single decoder stack. Without --calib_with_images a VLM calibrates on text, which a
-    # forward that requires images cannot run.
-    if getattr(config, "is_encoder_decoder", False):
-        issues.append("encoder-decoder models")
-    elif _is_multimodal_config(config) and not getattr(args, "calib_with_images", False):
-        model_class = resolve_model_class(config, getattr(args, "trust_remote_code", False))
-        if model_class is not None and forward_requires_images(model_class):
-            issues.append(
-                f"{model_class.__name__} without --calib_with_images "
-                "(its forward requires image inputs)"
-            )
-    if any(
-        getattr(cfg, "quantization_config", None) is not None
-        for cfg in (config, getattr(config, "text_config", None))
-    ):
-        issues.append("pack-quantized / compressed-tensors checkpoints")
+    if not plan.is_expert_parallel:
+        if (unsupported := get_ptq_spec(hf_model_type(config)).fsdp2_unsupported) is not None:
+            issues.append(unsupported)
+        # The whole-model FSDP2 loader needs one decoder stack and defaults to text calibration.
+        if getattr(config, "is_encoder_decoder", False):
+            issues.append("encoder-decoder models")
+        elif _is_multimodal_config(config) and not getattr(args, "calib_with_images", False):
+            model_class = resolve_model_class(config, getattr(args, "trust_remote_code", False))
+            if model_class is not None and forward_requires_images(model_class):
+                issues.append(
+                    f"{model_class.__name__} without --calib_with_images "
+                    "(its forward requires image inputs)"
+                )
+        if any(
+            getattr(cfg, "quantization_config", None) is not None
+            for cfg in (config, getattr(config, "text_config", None))
+        ):
+            issues.append("pack-quantized / compressed-tensors checkpoints")
+        if not issues and checkpoint_has_mtp(config.model_type, args.local_checkpoint_path):
+            issues.append("MTP weights (auxiliary modules are not constructed by the FSDP2 loader)")
     if getattr(args, "specdec_offline_dataset", None) is not None:
         issues.append("speculative decoding (--specdec_offline_dataset)")
-    if getattr(args, "low_memory_mode", False):
-        issues.append("--low_memory_mode (redundant with FSDP2)")
-    if dist_utils.size() > 1 and (awq := _awq_calibrations(args)):
+    if getattr(args, "cast_mxfp4_to_nvfp4", False):
+        issues.append("--cast_mxfp4_to_nvfp4")
+    if getattr(args, "kld_eval", False):
+        issues.append("--kld_eval (requires a whole model in one process)")
+    if plan.world_size > 1 and (awq := _awq_calibrations(args)):
         issues.append(
             f"AWQ calibration ({', '.join(sorted(awq))}) on more than one rank: each rank would fold "
-            "its own smoothing scale into its weight shard (drop --use_fsdp2, run on one rank, or "
-            "use a non-AWQ format)"
+            "its own smoothing scale into its weight shard (run on one rank or use a non-AWQ format)"
         )
-    if not issues and checkpoint_has_mtp(config.model_type, args.local_checkpoint_path):
-        issues.append("MTP weights (auxiliary modules are not constructed by the FSDP2 loader)")
 
     if issues:
         raise NotImplementedError(
-            "--use_fsdp2 does not support:\n  - "
+            f"{plan!r}: FSDP2 sharding does not support:\n  - "
             + "\n  - ".join(issues)
-            + "\nRemove --use_fsdp2 or use a standard causal-LM checkpoint."
+            + "\nFor single-process calibration, run hf_ptq.py directly and omit --use_fsdp2."
         )
 
 
@@ -155,40 +154,30 @@ def refuse_offloaded_export_converters(
 
 
 def resolve_distribution(args) -> tuple[DistributionPlan, Any]:
-    """Decide how hf_ptq distributes the model, refusing what that run cannot do: ``(plan, config)``.
-
-    :func:`resolve_distribution_plan` decides; ``--use_fsdp2`` asks it for FSDP2 without expert
-    parallelism.
-    """
-    if args.use_fsdp2:
-        # Before the decision, which builds the model on the meta device: some checkpoints these
-        # checks refuse (VILA, multimodal, pack-quantized) cannot be built there.
-        validate_fsdp2_supported(
-            args,
-            AutoConfig.from_pretrained(
-                args.local_checkpoint_path, trust_remote_code=args.trust_remote_code
-            ),
-        )
+    """Resolve the shared distribution plan and check the PTQ options against it."""
     plan, hf_config = resolve_distribution_plan(
         args.local_checkpoint_path,
         trust_remote_code=args.trust_remote_code,
         ep_size=1 if args.use_fsdp2 else None,
         dense="fsdp" if args.use_fsdp2 else None,
     )
-    if plan.is_fsdp_dense and not plan.is_expert_parallel and not args.use_fsdp2:
-        raise RuntimeError(
-            f"{plan!r} FSDP2-shards the model, which this script does under --use_fsdp2. Pass it, "
-            "or set MODELOPT_FSDP_SIZE=1 if the model does fit one GPU; an MoE can instead shard its "
-            "experts (MODELOPT_EP_DEGREE above 1)."
+    sharded = plan.is_expert_parallel or plan.is_fsdp_dense
+    distributed = plan.world_size > 1 or sharded
+    if getattr(args, "cpu_offload", False) and (not plan.is_fsdp_dense or plan.is_expert_parallel):
+        raise NotImplementedError(
+            f"{plan!r}: --cpu_offload requires whole-model FSDP2. Use --use_fsdp2 or set "
+            "MODELOPT_EP_DEGREE=1 and MODELOPT_FSDP_SIZE=world."
         )
-    if plan.world_size > 1 and exports_tensorrt_llm_checkpoint(args, hf_model_type(hf_config)):
+    if plan.is_fsdp_dense:
+        validate_fsdp2_supported(args, hf_config, plan)
+    if distributed and exports_tensorrt_llm_checkpoint(args, hf_model_type(hf_config)):
         # That exporter takes the process count for tensor parallelism.
         raise NotImplementedError(
             f"{plan!r}: the TensorRT-LLM checkpoint export (encoder-decoder models, "
             "--sparsity_fmt, int8_smoothquant) runs in a single process; launch hf_ptq without "
             "torchrun for it."
         )
-    if (plan.is_expert_parallel or plan.is_fsdp_dense) and args.vllm_fakequant_export:
+    if sharded and args.vllm_fakequant_export:
         # It writes the whole model from every rank that exports, and every rank of a sharded
         # model exports.
         raise NotImplementedError(
@@ -200,15 +189,14 @@ def resolve_distribution(args) -> tuple[DistributionPlan, Any]:
         raise NotImplementedError(
             f"{plan!r}: --experts_implementation picks the experts backend a model is loaded with, "
             "but the expert-parallel load runs the routed experts through torch_a2a whatever it "
-            "names. Drop it, or quantize without expert parallelism: with --use_fsdp2, or in a "
-            "single process."
+            "names. Set MODELOPT_EP_DEGREE=1 to disable expert parallelism in a distributed run."
         )
-    if plan.world_size > 1 and _auto_quantize_hands_scores_between_runs(args):
+    if distributed and _auto_quantize_hands_scores_between_runs(args):
         # Before the load, rather than where the AutoQuantize stage refuses them after it.
         raise ValueError(
             f"{plan!r}: auto_quantize.finalize_algorithm, --auto_quantize_format_shard and "
-            "--auto_quantize_merge_shards run in one process; launch hf_ptq without torchrun "
-            "and without --use_fsdp2."
+            "--auto_quantize_merge_shards run in one process with a whole model. "
+            "Launch hf_ptq without torchrun."
         )
     search = (
         getattr(load_recipe(args.recipe), "auto_quantize", None)
@@ -232,7 +220,11 @@ def resolve_distribution(args) -> tuple[DistributionPlan, Any]:
             "MODELOPT_FSDP_SIZE=1 if the whole model fits on each GPU, and imatrix, or a model that "
             "does not fit, in a single process."
         )
-    if plan.world_size > 1 and not args.use_fsdp2 and "lsq" in _calibration_methods(args):
+    if (
+        plan.world_size > 1
+        and (plan.is_expert_parallel or not plan.is_fsdp_dense)
+        and "lsq" in _calibration_methods(args)
+    ):
         # Its scale calibration is the algorithm it runs first, synced or refused as that one is,
         # but nothing has checked its learnable scales across ranks yet.
         warn_rank_0(
@@ -249,13 +241,13 @@ def resolve_distribution(args) -> tuple[DistributionPlan, Any]:
             f"{plan!r}: the recipe's layerwise export writes its checkpoint shards from one "
             "process; launch hf_ptq without torchrun for it."
         )
-    if plan.world_size > 1 and not args.use_fsdp2:
+    if distributed:
         # Options for loading one model in a single process, refused rather than ignored.
         # --max_cpu_memory_gb and --max_gpu_memory_gb come only with --offload_folder.
         for flag, given in (
             ("--low_memory_mode", args.low_memory_mode),
             ("--use_seq_device_map", args.use_seq_device_map),
-            ("--offload_folder", args.offload_folder is not None),
+            ("--offload_folder", getattr(args, "offload_folder", None) is not None),
         ):
             if given:
                 raise NotImplementedError(
@@ -269,10 +261,11 @@ def resolve_distribution(args) -> tuple[DistributionPlan, Any]:
 def _is_multimodal_config(config):
     """Check if a config indicates a multimodal model (config-only version of is_multimodal_model)."""
     return (
-        hasattr(config, "vision_config")  # Standard vision config (e.g., Qwen2.5-VL)
+        getattr(config, "vision_config", None) is not None
         or getattr(config, "is_encoder_decoder", False)  # Encoder-decoder VL models
         or any(  # Architecture-based detection for custom VL models (e.g., Nemotron-Parse)
-            "conditionalgeneration" in arch.lower() for arch in getattr(config, "architectures", [])
+            "conditionalgeneration" in arch.lower()
+            for arch in (getattr(config, "architectures", None) or ())
         )
     )
 

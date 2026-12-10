@@ -111,12 +111,17 @@ def test_distributed_default_batch_size_is_limited_to_autoquant(
     monkeypatch.setenv("RANK", "0")
     cli = ["--pyt_ckpt_path", "/local/model", "--batch_size", str(batch_size)]
     if launch == "use_fsdp2":
-        cli.append("--use_fsdp2")
+        cli.append("--use-fsdp2")
     if recipe is not None:
         cli += ["--recipe", recipe]
     hf_ptq, args = _parse_hf_ptq_args(monkeypatch, *cli)
+    model = torch.nn.Module()
     if launch == "several_ranks":  # torchrun without FSDP2
         args.dist_state = DistributedState(rank=0, world_size=2, device=torch.device("cpu"))
+        set_distribution_plan(model, DistributionPlan(2))
+    else:
+        assert args.use_fsdp2
+        set_distribution_plan(model, DistributionPlan(dense="fsdp"))
     # GPU memory probing and dataset loading are unavailable in this offline argument test.
     monkeypatch.setattr(hf_ptq, "get_max_batch_size", lambda *_args, **_kwargs: 4)
 
@@ -125,7 +130,7 @@ def test_distributed_default_batch_size_is_limited_to_autoquant(
 
     monkeypatch.setattr(hf_ptq, "make_calib_dataloader", stop_before_dataset_loading)
     with pytest.raises(RuntimeError, match="batch size selected"):
-        hf_ptq.quantize_main(args, None, None, None, False, None, None, torch.device("cpu"))
+        hf_ptq.quantize_main(args, model, model, None, False, None, None, torch.device("cpu"))
     assert args.batch_size == expected
 
 
@@ -786,7 +791,8 @@ def test_a_finalizing_run_sizes_its_batch_for_the_finalize_algorithm(monkeypatch
 
     monkeypatch.setattr(hf_ptq, "make_calib_dataloader", make_calib_dataloader)
     with pytest.raises(_DataloaderReachedError):
-        hf_ptq.quantize_main(args, None, None, None, False, None, None, torch.device("cpu"))
+        model = torch.nn.Module()
+        hf_ptq.quantize_main(args, model, model, None, False, None, None, torch.device("cpu"))
     assert batch_sizes == [7 if scored else 3]
 
 

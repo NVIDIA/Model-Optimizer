@@ -184,16 +184,8 @@ def _ep_floor(model_type: str) -> str:
     return max(_EP_MIN_TRANSFORMERS, stated or _EP_MIN_TRANSFORMERS, key=parse)
 
 
-# What the FSDP2 load takes, as a refusal offering it says. It builds a causal LM and reads its
-# tensors as stored, so a quantized or multimodal checkpoint (GPT-OSS's MXFP4, Llama-4's) needs a
-# single process, as does one with an MTP head the load cannot build (--use_fsdp2 refuses
-# Nemotron-H's).
+# The whole-model FSDP2 loader reads weights as stored and cannot build auxiliary MTP modules.
 _FSDP2_TAKES = "an unquantized causal LM with no MTP head it cannot build (such as Nemotron-H's)"
-
-
-def _fsdp2_way_out(fsdp: str = "MODELOPT_FSDP_SIZE=world") -> str:
-    """How a refusal asks for FSDP2, the way around expert parallelism ``fsdp`` spells."""
-    return f"(--use_fsdp2 in examples/hf_ptq/hf_ptq.py, or {fsdp})"
 
 
 def _spec_refusal(model_type: str) -> RuntimeError | None:
@@ -230,7 +222,8 @@ def check_distributed_support(model_type: str) -> None:
     if refusal is None:
         return
     without_ep = (
-        f"without expert parallelism: in a single process, or FSDP2-sharded {_fsdp2_way_out()} if "
+        "without expert parallelism: in a single process, or FSDP2-sharded "
+        "(MODELOPT_EP_DEGREE=1 with MODELOPT_FSDP_SIZE=world) if "
         f"the FSDP2 load supports the checkpoint, which takes {_FSDP2_TAKES}"
     )
     if isinstance(refusal, NotImplementedError):
