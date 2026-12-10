@@ -56,6 +56,16 @@ Each row is `hidden_size` bf16 values (5.4 KB for Lightning). Use `--max-rows` a
 `--keep-fraction` to fit a storage budget while spreading rows over many
 prompts, and `--num-shards`/`--shard-index` to run several jobs in parallel.
 
+The prompts decide which tokens the router learns to keep, so cover every
+language and domain you serve. `--prompts` takes several files or globs, each
+optionally ending in `:N` to sample N records per file. On Nemotron-3.5-Lightning,
+adding about 400 prompts per language to 10K mostly English prompts cut the
+multilingual acceptance-length loss from 5.0% to 3.0%:
+
+```bash
+--prompts general.jsonl "multilingual/*.jsonl:120"
+```
+
 ### 3. Train the router
 
 Each cluster vector starts at the mean of its tokens' LM-head rows. Training

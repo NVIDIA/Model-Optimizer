@@ -32,6 +32,8 @@ jobs with ``--num-shards``/``--shard-index``.
 """
 
 import argparse
+import glob
+import itertools
 import json
 import os
 import random
@@ -138,33 +140,63 @@ def _stats(worker):
     return {key: state[key] for key in ("max_abs_err", "max_logit", "argmax_agree", "argmax_total")}
 
 
-def load_prompts(path):
-    """Read chat prompts: up to and including the first user turn of each record."""
+def _chat_turns(record):
+    """Return the turns up to and including the first user turn, or None."""
+    messages = record.get("conversations") or record.get("messages")
+    if messages is None:
+        text = record.get("prompt") or record.get("text")
+        messages = [{"role": "user", "content": text}]
+    turns = []
+    for message in messages:
+        role = message.get("role") or message.get("from")
+        role = {"human": "user", "gpt": "assistant"}.get(role, role)
+        content = message.get("content", message.get("value"))
+        turns.append({"role": role, "content": content})
+        if role == "user":
+            break
+    if turns and turns[-1]["role"] == "user" and turns[-1]["content"]:
+        return turns
+    return None
+
+
+def load_prompts(sources, seed=0):
+    """Read chat prompts from ``PATTERN[:N]`` sources.
+
+    Each pattern is a JSONL path or glob. With ``:N``, N records are sampled from
+    each matching file (from its first 50 * N lines, so large files stay cheap);
+    without it every record is used. This mixes a general prompt set with, say,
+    a few hundred prompts per language.
+    """
+    rng = random.Random(seed)
     prompts = []
-    with open(path) as handle:
-        for line in handle:
-            record = json.loads(line)
-            messages = record.get("conversations") or record.get("messages")
-            if messages is None:
-                text = record.get("prompt") or record.get("text")
-                messages = [{"role": "user", "content": text}]
-            turns = []
-            for message in messages:
-                role = message.get("role") or message.get("from")
-                role = {"human": "user", "gpt": "assistant"}.get(role, role)
-                content = message.get("content", message.get("value"))
-                turns.append({"role": role, "content": content})
-                if role == "user":
-                    break
-            if turns and turns[-1]["role"] == "user" and turns[-1]["content"]:
-                prompts.append(turns)
+    for source in sources:
+        pattern, _, count = source.rpartition(":")
+        if not count.isdigit():
+            pattern, count = source, ""
+        paths = sorted(glob.glob(pattern)) or [pattern]
+        for path in paths:
+            with open(path) as handle:
+                lines = handle if not count else itertools.islice(handle, 50 * int(count))
+                records = [
+                    turns for turns in (_chat_turns(json.loads(line)) for line in lines) if turns
+                ]
+            if count:
+                records = rng.sample(records, min(int(count), len(records)))
+            print(f"{path}: {len(records)} prompts")
+            prompts.extend(records)
     return prompts
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, help="Target checkpoint with its MTP head.")
-    parser.add_argument("--prompts", required=True, help="JSONL of chat records.")
+    parser.add_argument(
+        "--prompts",
+        required=True,
+        nargs="+",
+        help="JSONL files of chat records. Each may be a glob and may end in ':N' to "
+        "sample N records per matching file.",
+    )
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--num-speculative-tokens", type=int, default=7)
     parser.add_argument("--max-tokens", type=int, default=2048)
@@ -196,7 +228,7 @@ def main():
     if args.engine_args:
         engine_args = json.loads(Path(args.engine_args).read_text())
         engine_args = engine_args.get("engine_args", engine_args)
-    prompts = load_prompts(args.prompts)
+    prompts = load_prompts(args.prompts, args.seed)
     random.Random(args.seed).shuffle(prompts)
     prompts = prompts[args.shard_index :: args.num_shards]
     output_dir = Path(args.output_dir)

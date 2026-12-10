@@ -29,15 +29,21 @@ pipeline:
   global_vars:
     hf_model: /hf-local/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
 
-  # Step 1: ~10K prompts, up to 2048 generated tokens each, 7 draft steps. Half of
-  # the rows are kept to spread a ~75 GB budget (5.4 KB per row) over every prompt.
+  # Step 1: ~10K general prompts plus 120 per file from the multilingual SFT sets
+  # (~3.6K prompts over 9 languages), up to 2048 generated tokens each, 7 draft
+  # steps. Without the multilingual prompts, multilingual acceptance drops 5% instead
+  # of 3%. 40% of the rows are kept to spread a ~85 GB budget (5.4 KB per row)
+  # over every prompt.
   task_0:
     script: common/specdec/hlm_dump.sh
     args:
-      - --prompts /hf-local/modelopt/Speculative-Decoding-Prompts-v1_prompts/sample-10K.jsonl
+      - >-
+        --prompts /hf-local/modelopt/Speculative-Decoding-Prompts-v1_prompts/sample-10K.jsonl
+        /hf-local/nvidia/Nemotron-SFT-Multilingual-v1/data/*.jsonl:120
+        /hf-local/nvidia/Nemotron-SFT-Multilingual-v2/*.jsonl:120
       - --num-speculative-tokens 7
       - --max-tokens 2048
-      - --keep-fraction 0.5
+      - --keep-fraction 0.4
       - --engine-args examples/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/engine_args.json
     environment:
       - HF_MODEL_CKPT: <<global_vars.hf_model>>
