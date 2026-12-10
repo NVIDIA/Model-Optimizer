@@ -514,7 +514,7 @@ def uses_iq_quantization(module) -> bool:
 
 PRQ_EXPORT_UNSUPPORTED = (
     "This exporter does not pack PRQ weights; only export_hf_checkpoint of a transformers model "
-    "that is not offloaded does. Export a fake-quant checkpoint instead "
+    "that is neither offloaded nor FSDP2-streamed does. Export a fake-quant checkpoint instead "
     "(hf_ptq.py --vllm_fakequant_export)."
 )
 

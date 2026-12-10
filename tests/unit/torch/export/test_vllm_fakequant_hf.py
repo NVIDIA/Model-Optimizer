@@ -181,6 +181,25 @@ _PRQ = {"num_bits": "prq3", "backend": "prq"}
         ),
         (
             16,
+            {-1: 16, "type": "dynamic"},
+            "max",
+            [*_WEIGHT_ONLY, {"quantizer_name": "*output_quantizer", "cfg": [{"num_bits": 8}] * 2}],
+            NotImplementedError,
+            "weight-only",
+        ),
+        (
+            16,
+            {-1: 16, "type": "dynamic"},
+            "max",
+            [
+                *_WEIGHT_ONLY,
+                {"quantizer_name": "*output_quantizer", "cfg": {"rotate": True}, "enable": False},
+            ],
+            NotImplementedError,
+            "pre-scaled or rotated",
+        ),
+        (
+            16,
             None,
             "max",
             [{"quantizer_name": "*input_quantizer", "cfg": {**_PRQ, "block_sizes": {-1: 16}}}],
@@ -195,6 +214,8 @@ _PRQ = {"num_bits": "prq3", "backend": "prq"}
         "per-block-amax",
         "sequential-input-quantizer",
         "output-quantizer",
+        "sequential-output-quantizer",
+        "rotated-output",
         "prq-input-quantizer",
         "odd-12-bit-seed-count",
         "block-size-not-dividing-256",
@@ -216,12 +237,12 @@ def test_packed_prq_export_refuses_unpackable_layers_before_changing_the_model(
                 weight_entry
                 if block_size
                 else {"quantizer_name": "*weight_quantizer", "enable": False},
-                *entries,
             ],
             "algorithm": algorithm,
         },
-        forward_loop=lambda m: m(torch.randn(2, in_features)),
     )
+    # After calibration: no forward needs to run through the activation quantizers.
+    mtq.set_quantizer_by_cfg(model, entries)
     weight = model[0].weight.detach().clone()
 
     with pytest.raises(error, match=match):

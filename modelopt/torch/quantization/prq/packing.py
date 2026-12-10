@@ -181,17 +181,17 @@ def check_weight_packable(
     k: int, quantizer: TensorQuantizer, input_quantizer=None, output_quantizer=None
 ) -> None:
     """Raise unless :func:`pack_weight` can write a weight with rows of ``k`` for these quantizers."""
-    inputs = (
-        list(input_quantizer)
-        if isinstance(input_quantizer, SequentialQuantizer)
-        else [input_quantizer]
-    )
-    if any(isinstance(q, TensorQuantizer) and q.is_enabled for q in [*inputs, output_quantizer]):
+    activations = [
+        leaf
+        for q in (input_quantizer, output_quantizer)
+        for leaf in (q if isinstance(q, SequentialQuantizer) else [q])
+    ]
+    if any(isinstance(q, TensorQuantizer) and q.is_enabled for q in activations):
         raise NotImplementedError("PRQ export is weight-only.")
     # Even a disabled quantizer applies these, and the checkpoint does not record them.
     if any(
         getattr(q, "pre_quant_scale", None) is not None or getattr(q, "rotate_is_enabled", False)
-        for q in [quantizer, *inputs]
+        for q in [quantizer, *activations]
     ):
         raise NotImplementedError("PRQ export does not support pre-scaled or rotated tensors.")
     check_block_size(quantizer.num_bits, quantizer.block_sizes[-1])
