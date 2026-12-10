@@ -562,6 +562,7 @@ def bridge_export_unsupported(
     if unexportable:
         detail = f": {weight}" if weight is not None else " on another rank"
         return f"Megatron-Bridge can't pack some quantized weights{detail}", ggml
+    assert check_exportable_quantizers is not None
     try:
         # Collective: raises on every rank if any rank holds a quantizer it can't export.
         check_exportable_quantizers(model)
