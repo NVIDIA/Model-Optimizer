@@ -30,6 +30,8 @@ Routes
 * A plan with ``dense="fsdp"`` takes the FSDP2 load (``parallel_load_and_prepare_fsdp2``): a causal
   LM, or a text-only VLM it supports (Qwen3.5), is FSDP2-sharded over the process group, each rank
   reading its own layers and loading their weights through Transformers' conversion engine.
+  Checkpoints whose model spec supports on-the-fly decompression can load their packed experts
+  directly. For these checkpoints, each owner stages and broadcasts one unpacked layer at a time.
 * Any other plan gives every rank the whole model, through ``auto_class.from_pretrained``
   (``auto_class`` defaults to ``AutoModelForCausalLM``).
 

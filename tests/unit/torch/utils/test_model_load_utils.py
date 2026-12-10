@@ -335,7 +335,7 @@ def test_published_layout_vlm_loads_every_weight(tmp_path, gloo_group, monkeypat
         weights.unlink()
         save_file(state, str(weights), metadata={"format": "pt"})
 
-        original_mapping = model_load_utils.get_model_conversion_mapping
+        original_mapping = modeling_utils.get_model_conversion_mapping
 
         def mapping(model, *args, **kwargs):
             return [
@@ -347,7 +347,7 @@ def test_published_layout_vlm_loads_every_weight(tmp_path, gloo_group, monkeypat
                 ),
             ]
 
-        monkeypatch.setattr(model_load_utils, "get_model_conversion_mapping", mapping)
+        monkeypatch.setattr(modeling_utils, "get_model_conversion_mapping", mapping)
     model = _fsdp2_load(tmp_path)
 
     ref_params = dict(ref.named_parameters())
@@ -500,13 +500,13 @@ def test_vlm_keys_its_text_submodel_renames_away_load_as_named(
     index = {"metadata": {}, "weight_map": {k: shard for k in state if k not in off_index}}
     (tmp_path / "model.safetensors.index.json").write_text(json.dumps(index))
     (tmp_path / "config.json").write_text(json.dumps(ref.config.to_dict()))
-    get_mapping = model_load_utils.get_model_conversion_mapping
+    get_mapping = modeling_utils.get_model_conversion_mapping
     rule = core_model_loading.WeightRenaming(r"^model.language_model.", r"model.")
 
     def with_text_submodel_rule(model, *args, **kwargs):
         return [*get_mapping(model, *args, **kwargs), rule]
 
-    monkeypatch.setattr(model_load_utils, "get_model_conversion_mapping", with_text_submodel_rule)
+    monkeypatch.setattr(modeling_utils, "get_model_conversion_mapping", with_text_submodel_rule)
     if off_index:
         with pytest.raises(RuntimeError, match=off_index[0]):
             _fsdp2_load(tmp_path)

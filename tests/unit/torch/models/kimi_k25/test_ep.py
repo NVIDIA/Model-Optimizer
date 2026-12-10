@@ -134,7 +134,7 @@ def test_prepare_rebuilds_the_language_model_config_as_native_deepseek_v3(
     assert _routed_expert_keys(text.base_model_ep_plan) == _routed_expert_keys(
         get_spec("kimi_k25").ep_spec.prepared_ep_plan
     )
-    decompressed = get_spec("kimi_k25").ep_spec.decompressed_formats
+    decompressed = get_spec("kimi_k25").decompressed_formats
     expected = (quantization_config or {}).get("quant_method") in decompressed
     assert installs == ([QUANT] if expected else [])
     assert dmu.get_cached_module_file is not staging

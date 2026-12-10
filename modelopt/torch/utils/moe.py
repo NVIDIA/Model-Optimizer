@@ -184,8 +184,8 @@ def _ep_floor(model_type: str) -> str:
     return max(_EP_MIN_TRANSFORMERS, stated or _EP_MIN_TRANSFORMERS, key=parse)
 
 
-# The whole-model FSDP2 loader reads weights as stored and cannot build auxiliary MTP modules.
-_FSDP2_TAKES = "an unquantized causal LM with no MTP head it cannot build (such as Nemotron-H's)"
+# Whole-model FSDP2 uses model-specific decompression and cannot build auxiliary MTP modules.
+_FSDP2_TAKES = "a supported LM or VLM checkpoint without an auxiliary MTP head"
 
 
 def _spec_refusal(model_type: str) -> RuntimeError | None:

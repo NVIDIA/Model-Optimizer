@@ -24,13 +24,13 @@ register(
     ModelSpec(
         model_type=MODEL_TYPE,
         modeling_source="remote_code",
+        decompressed_formats=("compressed-tensors",),
         ep_spec=EPSpec(
             prepare=prepare,
             prepare_refusal=prepare_refusal,
             prepared_ep_plan=BASE_MODEL_EP_PLAN,
             plan_config_attr="text_config",
             make_buildable=make_buildable,
-            decompressed_formats=("compressed-tensors",),
             # prepare's patches to the checkpoint's remote code were validated on this release.
             requires_transformers="5.13",
         ),

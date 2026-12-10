@@ -51,6 +51,7 @@ from modelopt.torch.utils.mlflow import Tool, resolved_recipe_texts, tracked_run
 from modelopt.torch.utils.plugins.model_load_utils import (
     resolve_distribution_plan,
     resolve_model_class,
+    supports_fsdp2_checkpoint,
 )
 
 
@@ -95,10 +96,7 @@ def validate_fsdp2_supported(args, config, plan: DistributionPlan):
                     f"{model_class.__name__} without --calib_with_images "
                     "(its forward requires image inputs)"
                 )
-        if any(
-            getattr(cfg, "quantization_config", None) is not None
-            for cfg in (config, getattr(config, "text_config", None))
-        ):
+        if not supports_fsdp2_checkpoint(config):
             issues.append("pack-quantized / compressed-tensors checkpoints")
         if not issues and checkpoint_has_mtp(config.model_type, args.local_checkpoint_path):
             issues.append("MTP weights (auxiliary modules are not constructed by the FSDP2 loader)")

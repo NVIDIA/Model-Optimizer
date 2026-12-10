@@ -120,8 +120,8 @@ def test_a_spec_decompresses_only_in_a_prepare(model_type):
     """The decision counts a format in decompressed_formats as one the expert-parallel load takes,
     on the strength of prepare installing the decompressor: a spec stating formats and no prepare
     would have it plan a checkpoint expert-parallel that nothing decompresses."""
-    ep = get_spec(model_type).ep_spec
-    assert not ep.decompressed_formats or ep.prepare, (
+    spec = get_spec(model_type)
+    assert not spec.decompressed_formats or spec.ep_spec.prepare, (
         f"{model_type} states decompressed_formats and no prepare, so nothing decompresses its "
         "experts: install the decompressor in a prepare"
     )

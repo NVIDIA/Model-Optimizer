@@ -43,6 +43,7 @@ register(
         # MoE or export section added here must name the native deepseek_v3 language model's
         # modules, which both build.
         min_transformers_version="5.13",
+        decompressed_formats=DECOMPRESSED_FORMATS,
         # prepare swaps a native deepseek_v3 in as the language model, with deepseek_v3's plan,
         # and decompresses the experts as they load, which needs transformers 5.8.
         ep_spec=EPSpec(
@@ -51,7 +52,6 @@ register(
             prepared_ep_plan=BASE_MODEL_EP_PLAN,
             plan_config_attr="text_config",
             make_buildable=make_buildable,
-            decompressed_formats=DECOMPRESSED_FORMATS,
             requires_transformers="5.8",
         ),
         # The language model is a kimi_k2, a DeepSeek-V3 architecture: the same generation limit.

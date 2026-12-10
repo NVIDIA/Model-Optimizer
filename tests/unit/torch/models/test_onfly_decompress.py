@@ -65,7 +65,9 @@ from transformers.core_model_loading import (
 )
 
 from modelopt.torch.export.quant_aware_conversion import build_reverse_name_mapper
+from modelopt.torch.models import ModelSpec, specs
 from modelopt.torch.models import _onfly_decompress as onfly
+from modelopt.torch.utils.plugins.model_load_utils import parallel_load_and_prepare_fsdp2
 
 PACKED = ("weight_packed", "weight_scale", "weight_shape")  # what pack-quantized stores per weight
 
@@ -999,7 +1001,7 @@ _FORMATS = {
 }
 
 
-def _compressed_mixtral(path, fmt, sharded=False):
+def _compressed_mixtral(path, fmt, sharded=False, num_hidden_layers=1):
     """Save a tiny Mixtral whose experts ``fmt`` compresses; return its config and dense experts.
 
     Mixtral's checkpoint names its experts ``w1``/``w3``/``w2``, which the model fuses and the export
@@ -1012,7 +1014,7 @@ def _compressed_mixtral(path, fmt, sharded=False):
         vocab_size=64,
         hidden_size=64,
         intermediate_size=64,
-        num_hidden_layers=1,
+        num_hidden_layers=num_hidden_layers,
         num_attention_heads=4,
         num_key_value_heads=2,
         num_local_experts=2,
@@ -1061,6 +1063,51 @@ def _compressed_mixtral(path, fmt, sharded=False):
     config_json["quantization_config"] = quantization_config
     (path / "config.json").write_text(json.dumps(config_json))
     return AutoConfig.from_pretrained(path), dense
+
+
+def _compare_compressed_fsdp2_job(rank, size, path):
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(
+            specs._SPECS,
+            "mixtral",
+            ModelSpec(model_type="mixtral", decompressed_formats=("compressed-tensors",)),
+        )
+        patch.setattr(cml, "spawn_materialize", cml.spawn_materialize)
+        patch.setattr(mu, "get_model_conversion_mapping", mu.get_model_conversion_mapping)
+        patch.setattr(onfly, "_LOAD", {"decompressing": False})
+        config = AutoConfig.from_pretrained(path)
+        model = parallel_load_and_prepare_fsdp2(
+            path, torch.device("cpu"), rank, size, hf_config=config
+        )
+        assert not onfly.is_marked(model.config)
+        assert getattr(model.config, "quantization_config", None) is None
+
+        onfly.install_onfly_decompress(config)
+        onfly.clear_quantization_config(config)
+        reference = AutoModelForCausalLM.from_pretrained(path, config=config, dtype=torch.bfloat16)
+        for name, param in model.named_parameters():
+            torch.testing.assert_close(
+                param.full_tensor() if hasattr(param, "full_tensor") else param,
+                reference.get_parameter(name),
+                rtol=0,
+                atol=0,
+            )
+        tokens = torch.tensor([[1, 3, 6]])
+        with torch.no_grad():
+            torch.testing.assert_close(
+                model(tokens).logits, reference(tokens).logits, rtol=0, atol=0
+            )
+        export_name = build_reverse_name_mapper(model, tensor_keys=True)
+        assert export_name("model.layers.0.mlp.experts.1.gate_proj.weight") == (
+            "model.layers.0.block_sparse_moe.experts.1.w1.weight"
+        )
+
+
+@pytest.mark.parametrize("fmt", sorted(_FORMATS))
+def test_compressed_fsdp2_matches_transformers(tmp_path, cpu_dist_workers, fmt):
+    pytest.importorskip("compressed_tensors", minversion="0.16")
+    _compressed_mixtral(tmp_path, fmt, sharded=True, num_hidden_layers=3)
+    cpu_dist_workers.run(_compare_compressed_fsdp2_job, path=str(tmp_path))
 
 
 @pytest.mark.usefixtures("restore_loader_hooks")

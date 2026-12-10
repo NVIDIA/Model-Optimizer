@@ -245,12 +245,6 @@ class EPSpec(SpecSection):
     expert parallelism ``prepare`` then refuses on every rank; one asked for meets the refusal from
     ``prepare``."""
 
-    decompressed_formats: tuple[str, ...] = ()
-    """The checkpoint formats (a ``quantization_config``'s ``quant_method``) whose experts
-    ``prepare`` has decompress as they load, which the expert-parallel load then takes beside
-    unquantized checkpoints. The plan decision runs before ``prepare``, and reads this to count such
-    a checkpoint as one the expert-parallel load takes."""
-
     prepared_ep_plan: dict[str, str] | None = None
     """The ``base_model_ep_plan`` ``prepare`` attaches, for a model whose plan only ``prepare``
     supplies.
@@ -416,6 +410,9 @@ class ModelSpec:
 
     moe_spec: MoESpec | None = None
     """The model's MoE architecture facts, or ``None`` for a dense model."""
+
+    decompressed_formats: tuple[str, ...] = ()
+    """Checkpoint quantization methods whose expert weights can be decompressed during sharded loading."""
 
     export_spec: ExportSpec | None = None
     """Per-model data of the unified HF export path, or ``None`` when export needs
