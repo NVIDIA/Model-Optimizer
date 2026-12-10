@@ -88,24 +88,14 @@ from modelopt.torch.utils import print_args, print_rank_0, warn_rank_0
 from modelopt.torch.utils.mlflow import Tool, masked_args
 
 
-def _consolidated_bridge() -> bool:
-    # Optional native dependencies are needed only after an export is selected.
-    from megatron.bridge import AutoBridge
-
-    # Standalone Bridge also exposes builder methods; its module layout differs.
-    return AutoBridge.__module__.startswith("megatron.bridge.conversion.")
+def _mbridge_call(name, *args, **kwargs):
+    # Native dependencies are optional until an export path is selected.
+    backend = import_module("modelopt.torch.utils.plugins.mbridge")
+    return getattr(backend, name)(*args, **kwargs)
 
 
 def _bridge_module_name(name: str) -> str:
-    root = "megatron.bridge" if _consolidated_bridge() else "megatron.bridge.models"
-    return f"{root}.{name}"
-
-
-def _mbridge_call(name, *args, **kwargs):
-    # Training keeps the standalone plugin; this CLI also accepts consolidated Bridge.
-    module = "mbridge_export" if _consolidated_bridge() else "mbridge"
-    backend = import_module(f"modelopt.torch.utils.plugins.{module}")
-    return getattr(backend, name)(*args, **kwargs)
+    return _mbridge_call("bridge_module_name", name)
 
 
 get_language_model = partial(_mbridge_call, "get_language_model")
@@ -281,8 +271,8 @@ def validate_export_request(
         raise ValueError("--ep_size must be positive.")
     text_config = source_config.get("text_config") or source_config
     if args.vllm_fakequant_export:
-        source = getattr(args, "local_checkpoint_path", None)
-        destination = getattr(args, "export_unified_hf_path", None)
+        source = args.local_checkpoint_path
+        destination = args.export_unified_hf_path
         if source is not None and destination is not None:
             if Path(source).resolve() == Path(destination).resolve():
                 raise ValueError("Fake export destination must differ from its HF reference.")
@@ -415,15 +405,15 @@ def export_vllm_fakequant(bridge, model: list, export_dir: str) -> None:
     loads; it writes none when no quantizer is left enabled (e.g. weight-only formats).
     """
 
-    def inspect():
-        if not callable(getattr(bridge._model_bridge, "build_modelopt_quantizer_recipe", None)):
-            raise RuntimeError(
-                "--vllm_fakequant_export needs a Megatron-Bridge that writes the quantizer sidecars "
-                "(quantizer_state.pth and quant_recipe.yaml); see the Pre-Requisites in "
-                "examples/megatron_bridge/README.md."
-            )
-        if _bridge_preserves_parameter_dtype(bridge):
-            return {"preserve_parameter_dtype": True}
+    if not callable(getattr(bridge._model_bridge, "build_modelopt_quantizer_recipe", None)):
+        raise RuntimeError(
+            "--vllm_fakequant_export needs a Megatron-Bridge that writes the quantizer sidecars "
+            "(quantizer_state.pth and quant_recipe.yaml); see the Pre-Requisites in "
+            "examples/megatron_bridge/README.md."
+        )
+    if _bridge_preserves_parameter_dtype(bridge):
+        save_options = {"preserve_parameter_dtype": True}
+    else:
         config = bridge.hf_pretrained.config
         config = config if isinstance(config, dict) else config.to_dict()
         if _encoded_hf_reference(config):
@@ -431,19 +421,11 @@ def export_vllm_fakequant(bridge, model: list, export_dir: str) -> None:
                 "Encoded HF references need Bridge's preserve_parameter_dtype API "
                 "(Megatron-LM #10249); upgrade Bridge or use a floating-point HF reference."
             )
-        return {}
-
-    def agree(options):
-        if any(option != options[0] for option in options[1:]):
-            raise RuntimeError("Bridge fake-export capabilities differ across ranks.")
-        return options[0]
-
-    save_options = dist.all_reduce("Bridge fake-export capabilities", inspect, combine=agree)
+        save_options = {}
     for chunk in model:
         check_mcore_vllm_fakequant_quantizers(unwrap_model(chunk))
-    with dist.fail_together("Fold fake-quantized export weights"):
-        for chunk in model:
-            mtq.fold_weight(unwrap_model(chunk))
+    for chunk in model:
+        mtq.fold_weight(unwrap_model(chunk))
     bridge.save_hf_pretrained(model, export_dir, **save_options)
 
     def clean_config():

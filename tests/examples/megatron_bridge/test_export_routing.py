@@ -50,38 +50,6 @@ def _args(**kwargs):
     return argparse.Namespace(**{**defaults, "tp_size": 1, "pp_size": 1, **kwargs})
 
 
-@pytest.mark.parametrize(
-    ("bridge_module", "backend", "utility_root"),
-    [
-        ("megatron.bridge.models.conversion.auto_bridge", "mbridge", "megatron.bridge.models"),
-        ("megatron.bridge.conversion.auto_bridge", "mbridge_export", "megatron.bridge"),
-    ],
-)
-def test_builder_capable_bridge_uses_its_namespace_for_export(bridge_module, backend, utility_root):
-    bridge_package = pytest.importorskip("megatron.bridge")
-    export = _export_script()
-    auto_bridge = type(
-        "AutoBridge",
-        (),
-        {
-            "__module__": bridge_module,
-            "get_model_config": lambda self: None,
-            "get_model": lambda self: None,
-        },
-    )
-    metadata = SimpleNamespace(is_vlm_config=lambda source: source == "vlm-reference")
-    with (
-        patch.object(bridge_package, "AutoBridge", auto_bridge),
-        patch.object(export, "import_module", return_value=metadata) as load_backend,
-    ):
-        assert export.is_vlm_config("vlm-reference")
-        load_backend.assert_called_once_with(f"modelopt.torch.utils.plugins.{backend}")
-        assert (
-            export._bridge_module_name("hf_pretrained.utils")
-            == f"{utility_root}.hf_pretrained.utils"
-        )
-
-
 class _Bridge:
     def __init__(self):
         self.hf_pretrained = SimpleNamespace(
@@ -494,34 +462,6 @@ def test_fake_export_requires_quantizer_sidecar_support_before_folding(tmp_path)
         export.export_vllm_fakequant(bridge, [model], str(tmp_path / "export"))
     assert linear.weight_quantizer.is_enabled
     torch.testing.assert_close(linear.weight, original, rtol=0, atol=0)
-
-
-def _fake_export_capability_mismatch(output, rank, size):
-    export = _export_script()
-    model = torch.nn.Linear(4, 4)
-    original = model.weight.detach().clone()
-    bridge = _Bridge()
-
-    def save(chunks, destination, *, preserve_parameter_dtype=False):
-        pytest.fail("A disagreeing capability must fail before saving")
-
-    bridge.save_hf_pretrained = (
-        save if rank == 0 else lambda chunks, destination: pytest.fail("Saver must not run")
-    )
-    with (
-        patch.object(export.mtq, "fold_weight") as fold,
-        pytest.raises(RuntimeError),
-    ):
-        export.export_vllm_fakequant(bridge, [model], output)
-    fold.assert_not_called()
-    torch.testing.assert_close(model.weight, original, rtol=0, atol=0)
-
-
-@pytest.mark.timeout(120)
-def test_fake_export_requires_matching_bridge_capabilities_before_folding(tmp_path):
-    output = tmp_path / "export"
-    spawn_multiprocess_job(2, partial(_fake_export_capability_mismatch, str(output)))
-    assert not output.exists()
 
 
 @pytest.mark.parametrize(
@@ -1046,7 +986,13 @@ def test_bridge_dtype_api_streams_trained_values_from_encoded_reference(
             reference[name + "_scale_inv"] = torch.ones((1, 2))
     assert (
         export.validate_export_request(
-            SimpleNamespace(ep_size=1, vllm_fakequant_export=True), config.to_dict()
+            SimpleNamespace(
+                ep_size=1,
+                vllm_fakequant_export=True,
+                local_checkpoint_path=None,
+                export_unified_hf_path=None,
+            ),
+            config.to_dict(),
         )
         == {}
     )

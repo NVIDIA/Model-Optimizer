@@ -14,33 +14,21 @@
 # limitations under the License.
 """Megatron-Bridge plugins for using with Model-Optimizer."""
 
+from __future__ import annotations
+
 import re
 from functools import cache, partial
-from typing import Any
+from importlib import import_module
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-import torch
 from megatron.bridge import AutoBridge
-from megatron.bridge.models.gpt_provider import GPTModelProvider
-from megatron.bridge.models.hf_pretrained.utils import is_safe_repo
-from megatron.bridge.models.hybrid.hybrid_provider import (
-    HybridModelProvider,
-    transformer_engine_hybrid_stack_spec,
-)
-from megatron.bridge.training.checkpointing import _load_model_weights_from_checkpoint
-from megatron.bridge.training.post_training.checkpointing import (
-    _get_modelopt_checkpoint_path,
-    has_modelopt_state,
-    load_modelopt_state,
-)
-from megatron.bridge.training.utils.checkpoint_utils import (
-    get_checkpoint_name,
-    is_checkpoint_iteration_directory,
-)
-from megatron.bridge.utils.instantiate_utils import register_allowed_target_prefix
+from megatron.core import dist_checkpointing, parallel_state
+from megatron.core.dist_checkpointing.strategies.common import COMMON_STATE_FNAME
+from megatron.core.dist_checkpointing.validation import StrictHandling
 from megatron.core.models.gpt import GPTModel
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
-from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.utils import unwrap_model
 from torch.distributed.checkpoint import FileSystemReader
@@ -53,13 +41,54 @@ from modelopt.torch.opt.plugins.mcore_dist_checkpointing import (
     _read_checkpoint_layout,
     _refuse_partly_restored,
     forget_megatron_checkpoint_layout,
+    restore_sharded_modelopt_state,
 )
-from modelopt.torch.utils import print_rank_0, warn_rank_0
+from modelopt.torch.utils import print_rank_0, safe_load, warn_rank_0
 from modelopt.torch.utils.plugins.megatron_layer_specs import (
     hybrid_stack_spec_grouped_mlp,
     hybrid_stack_spec_sequential_mlp,
     te_hybrid_stack_spec_sequential_mlp,
 )
+
+if TYPE_CHECKING:
+    from megatron.bridge.models.gpt_provider import GPTModelProvider
+    from megatron.core.transformer.module import MegatronModule
+
+# Some standalone releases also expose builders. Keep their existing provider route.
+_BUILDER_BRIDGE = not callable(getattr(AutoBridge, "to_megatron_provider", None))
+_BRIDGE_NAMESPACE = "megatron.bridge" if _BUILDER_BRIDGE else "megatron.bridge.models"
+
+if _BUILDER_BRIDGE:
+    from megatron.bridge.conversion.checkpoint import resolve_checkpoint_path
+    from megatron.bridge.models.common.hybrid.hybrid_builder import (
+        get_default_hybrid_stack_spec,
+        transformer_engine_hybrid_stack_spec,
+    )
+    from megatron.training.config.instantiate_utils import target_allowlist
+
+    register_allowed_target_prefix = target_allowlist.add_prefix
+else:
+    from megatron.bridge.models.hybrid.hybrid_provider import (
+        HybridModelProvider,
+        transformer_engine_hybrid_stack_spec,
+    )
+    from megatron.bridge.training.checkpointing import _load_model_weights_from_checkpoint
+    from megatron.bridge.training.post_training.checkpointing import (
+        _get_modelopt_checkpoint_path,
+        has_modelopt_state,
+        load_modelopt_state,
+    )
+    from megatron.bridge.training.utils.checkpoint_utils import (
+        get_checkpoint_name,
+        is_checkpoint_iteration_directory,
+    )
+    from megatron.bridge.utils.instantiate_utils import (
+        register_allowed_target_prefix as _standalone_register_allowed_target_prefix,
+    )
+
+    register_allowed_target_prefix = _standalone_register_allowed_target_prefix
+
+is_safe_repo = import_module(f"{_BRIDGE_NAMESPACE}.hf_pretrained.utils").is_safe_repo
 
 # ``set_moe_expert_layout`` records ModelOpt factories in hybrid checkpoints' ``run_config.yaml``,
 # and rebuilding that config resolves these targets against this allowlist. Only a process that
@@ -70,6 +99,7 @@ from modelopt.torch.utils.plugins.megatron_layer_specs import (
 register_allowed_target_prefix("modelopt.")
 
 __all__ = [
+    "bridge_module_name",
     "forget_megatron_checkpoint_layout",
     "get_language_model",
     "is_vlm_config",
@@ -80,6 +110,11 @@ __all__ = [
     "set_moe_expert_layout",
     "use_moe_grouped_gemm",
 ]
+
+
+def bridge_module_name(name: str) -> str:
+    """Return a conversion/HF utility module in the installed Bridge namespace."""
+    return f"{_BRIDGE_NAMESPACE}.{name}"
 
 
 def get_language_model(model: MegatronModule) -> tuple[MegatronModule, bool]:
@@ -159,18 +194,29 @@ def set_moe_expert_layout(provider, moe_grouped_gemm: bool) -> None:
     ``MLPSubmodules`` / ``MoESubmodules``. Such a checkpoint cannot be reloaded or exported. The
     provider calls the factory at build time, so behavior is unchanged.
     """
-    if isinstance(provider, HybridModelProvider):
+    is_hybrid = (
+        hasattr(provider, "hybrid_stack_spec")
+        if _BUILDER_BRIDGE
+        else isinstance(provider, HybridModelProvider)
+    )
+    if is_hybrid:
         factory = provider.hybrid_stack_spec
+        if _BUILDER_BRIDGE and factory is None:
+            factory = get_default_hybrid_stack_spec
         if isinstance(factory, partial) and factory.func in (
             hybrid_stack_spec_grouped_mlp,
             hybrid_stack_spec_sequential_mlp,
         ):
             factory = factory.args[0] if factory.args else factory.keywords["stack_spec_factory"]
-        if factory is hybrid_stack_spec:
+        if not _BUILDER_BRIDGE and factory is hybrid_stack_spec:
             factory = None
-        if factory is not None and factory not in (
-            transformer_engine_hybrid_stack_spec,
-            te_hybrid_stack_spec_sequential_mlp,
+        if factory is not None and (
+            _BUILDER_BRIDGE
+            or factory
+            not in (
+                transformer_engine_hybrid_stack_spec,
+                te_hybrid_stack_spec_sequential_mlp,
+            )
         ):
             if isinstance(factory, ModuleSpec) or not callable(factory):
                 raise ValueError("A custom hybrid stack must be a serializable factory function")
@@ -234,24 +280,43 @@ def load_mbridge_model_from_hf(
         hf_model_name_or_path, trust_remote_code=trust_remote_code
     )
 
-    provider = bridge.to_megatron_provider(load_weights=load_weights)
+    provider = (
+        bridge.get_model_config()
+        if _BUILDER_BRIDGE
+        else bridge.to_megatron_provider(load_weights=load_weights)
+    )
     if provider_overrides:
         for key, value in provider_overrides.items():
-            assert hasattr(provider, key), f"{type(provider)} does not have attribute {key}"
+            if _BUILDER_BRIDGE:
+                if not hasattr(provider, key):
+                    raise ValueError(f"{type(provider).__name__} has no model override {key!r}.")
+            else:
+                assert hasattr(provider, key), f"{type(provider)} does not have attribute {key}"
             setattr(provider, key, value)
 
     set_moe_expert_layout(provider, moe_grouped_gemm)
-    provider.finalize()
-    if init_model_parallel:
-        provider.initialize_model_parallel(seed=0)
-
-    model = provider.provide_distributed_model(wrap_with_ddp=False)
+    if _BUILDER_BRIDGE:
+        if getattr(provider, "virtual_pipeline_model_parallel_size", None) not in (None, 1):
+            raise ValueError("ModelOpt does not support virtual pipeline chunks.")
+        if not init_model_parallel and not parallel_state.is_initialized():
+            raise ValueError(
+                "Model-parallel groups must already exist when initialization is disabled."
+            )
+        provider.transformer.perform_initialization = False
+        model = bridge.get_model(provider, load_weights=load_weights, wrap_with_ddp=False)
+    else:
+        provider.finalize()
+        if init_model_parallel:
+            provider.initialize_model_parallel(seed=0)
+        model = provider.provide_distributed_model(wrap_with_ddp=False)
     assert len(model) == 1
     unwrapped_model = unwrap_model(model[0])
     # The optimization target is the inner GPTModel/HybridModel, but callers get the full
     # wrapper back so they can save the whole VLM.
     language_model, _ = get_language_model(unwrapped_model)
-    assert isinstance(language_model, GPTModel | HybridModel), (
+    assert isinstance(language_model, GPTModel | HybridModel) or (
+        _BUILDER_BRIDGE and callable(getattr(language_model, "sharded_state_dict", None))
+    ), (
         f"Expected a GPTModel/HybridModel (optionally wrapped as `.language_model`), "
         f"got {type(unwrapped_model)}"
     )
@@ -292,7 +357,11 @@ def _checkpoint_holds(model, megatron_path: str) -> tuple[str, tuple[bool, bool,
     # E.g. one rank resolving a newer iteration as it's published.
     checkpoint_path = dist.all_reduce(
         f"Which checkpoint {megatron_path} is",
-        lambda: _get_modelopt_checkpoint_path(megatron_path),
+        lambda: (
+            str(resolve_checkpoint_path(megatron_path).resolve())
+            if _BUILDER_BRIDGE
+            else _get_modelopt_checkpoint_path(megatron_path)
+        ),
         combine=alike,
     )
 
@@ -347,10 +416,20 @@ def read_megatron_checkpoint_layout(
     on every rank after the load; otherwise later saves keep the checkpoint's layout.
     """
     _refuse_partly_restored(unwrap_model(model), equal_chunk_count=True)
-    path = megatron_path if ckpt_step is None else get_checkpoint_name(megatron_path, ckpt_step)
+    path = megatron_path
+    if ckpt_step is not None:
+        path = (
+            str(Path(megatron_path) / f"iter_{ckpt_step:07d}")
+            if _BUILDER_BRIDGE
+            else get_checkpoint_name(megatron_path, ckpt_step)
+        )
 
     def is_checkpoint() -> list[bool]:
-        return [is_checkpoint_iteration_directory(path)]
+        return [
+            dist_checkpointing.check_is_distributed_checkpoint(path)
+            if _BUILDER_BRIDGE
+            else is_checkpoint_iteration_directory(path)
+        ]
 
     def alike(found: list[list[bool]]) -> list[bool]:
         if len({f[0] for f in found}) > 1:
@@ -364,7 +443,27 @@ def read_megatron_checkpoint_layout(
         )
     if _checkpoint_holds(model, path)[1][0]:
         model = [get_language_model(m)[0] for m in unwrap_model(model)]
-    _read_checkpoint_layout(unwrap_model(model), path, prefix="")
+    metadata = None
+    if _BUILDER_BRIDGE:
+        with dist.fail_together("Read native checkpoint content metadata"):
+            common = dist_checkpointing.load_common_state_dict(path)
+            metadata = dist_checkpointing.load_content_metadata(preloaded_state_dict=common)
+    _read_checkpoint_layout(unwrap_model(model), path, prefix="", metadata=metadata)
+
+
+def _restorable_modelopt_state(checkpoint_path: str) -> bool:
+    if not _BUILDER_BRIDGE:
+        return has_modelopt_state(checkpoint_path)
+    path = Path(checkpoint_path) / "modelopt_state"
+    if not path.is_dir():
+        return False
+    legacy = path / COMMON_STATE_FNAME
+    state = (
+        safe_load(legacy)
+        if legacy.is_file()
+        else dist_checkpointing.load_common_state_dict(str(path))
+    )
+    return any(mode != "kd_loss" for mode, _ in state.get("modelopt_state_dict", []))
 
 
 def load_modelopt_megatron_checkpoint(
@@ -399,16 +498,11 @@ def load_modelopt_megatron_checkpoint(
     param_names = [name for m in unwrap_model(model) for name, _ in m.named_parameters()]
     model_has_experts = any(".experts." in name for name in param_names)
     model_grouped = any(_GROUPED_EXPERTS.search(name) for name in param_names)
-    if torch.distributed.is_initialized():
-        # checkpoint_keys is global but named_parameters() is this PP stage only, so a stage
-        # holding no MoE layer would otherwise raise on its own and hang the ranks that do not.
-        flags = torch.tensor(
-            [int(model_has_experts), int(model_grouped)],
-            dtype=torch.int,
-            device=torch.cuda.current_device(),
-        )
-        torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.MAX)
-        model_has_experts, model_grouped = bool(flags[0].item()), bool(flags[1].item())
+    model_has_experts, model_grouped = dist.all_reduce(
+        "Built model expert layout",
+        lambda: (model_has_experts, model_grouped),
+        combine=lambda values: tuple(map(any, zip(*values))),
+    )
     if model_has_experts and (
         (ckpt_grouped and not model_grouped) or (ckpt_sequential and model_grouped)
     ):
@@ -424,6 +518,11 @@ def load_modelopt_megatron_checkpoint(
     # From the iter_* directory resolved above, whose weights load.
     chunks = unwrap_model(model)
     converted = _converted_alike(chunks[0])
+    metadata = None
+    if _BUILDER_BRIDGE:
+        with dist.fail_together("Read native checkpoint content metadata"):
+            common = dist_checkpointing.load_common_state_dict(checkpoint_path)
+            metadata = dist_checkpointing.load_content_metadata(preloaded_state_dict=common)
     if restore_modelopt_state:
 
         def alike(found: list[bool]) -> bool:
@@ -436,10 +535,13 @@ def load_modelopt_megatron_checkpoint(
         # Agreed on, in the iteration whose weights load, so no rank restores while another raises.
         if dist.all_reduce(
             f"Whether {checkpoint_path} has ModelOpt state",
-            lambda: has_modelopt_state(checkpoint_path),
+            lambda: _restorable_modelopt_state(checkpoint_path),
             combine=alike,
         ):
-            load_modelopt_state(model, checkpoint_path)
+            if _BUILDER_BRIDGE:
+                restore_sharded_modelopt_state(chunks, checkpoint_path, metadata=metadata)
+            else:
+                load_modelopt_state(model, checkpoint_path)
         elif ckpt_quantized:
             # The quantizers cannot be rebuilt without the state, and the loader ignores the
             # leftover amax tensors, so the model would silently load unquantized.
@@ -448,14 +550,38 @@ def load_modelopt_megatron_checkpoint(
                 "The state was dropped when the checkpoint was written -- re-run the step that "
                 "produced it."
             )
+    elif _BUILDER_BRIDGE and ckpt_quantized and not converted:
+        raise RuntimeError("Restore ModelOpt state before loading quantizer tensors.")
     if converted:
         # Megatron-Bridge's restore skips an already converted model: its modules only read how this
         # checkpoint laid out their state (e.g. a gated linear_fc1's per-row state at another TP),
         # once the checks above passed, so a rejected load leaves the layout read before.
-        _read_checkpoint_layout(chunks, checkpoint_path, prefix="")
+        _read_checkpoint_layout(chunks, checkpoint_path, prefix="", metadata=metadata)
     # Every rank then forgets the layout it read, whatever failed: a save writes the model's own.
     try:
-        _load_model_weights_from_checkpoint(checkpoint_path, model)
+        if _BUILDER_BRIDGE:
+            # The standard model/modelN envelope, using the same checkpoint metadata.
+            with dist.fail_together("Plan native model tensors"):
+                metadata = dict(metadata or {})
+                metadata["dp_cp_group"] = parallel_state.get_data_parallel_group(
+                    with_context_parallel=True
+                )
+                template = {
+                    "model" if len(chunks) == 1 else f"model{index}": chunk.sharded_state_dict(
+                        metadata=metadata
+                    )
+                    for index, chunk in enumerate(chunks)
+                }
+            loaded = dist_checkpointing.load(
+                template, checkpoint_path, strict=StrictHandling.RAISE_UNEXPECTED
+            )
+            with dist.fail_together("Apply native model tensors"):
+                for index, chunk in enumerate(chunks):
+                    chunk.load_state_dict(
+                        loaded["model" if len(chunks) == 1 else f"model{index}"], strict=True
+                    )
+        else:
+            _load_model_weights_from_checkpoint(checkpoint_path, model)
     finally:
         for chunk in chunks:
             _forget_checkpoint_layout(chunk)

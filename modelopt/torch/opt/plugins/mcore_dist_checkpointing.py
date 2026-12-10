@@ -179,9 +179,7 @@ def _load_extra_state(
     """``model``'s extra state from the checkpoint, and its sharded objects, by state-dict name."""
     # Planning is local: a rank whose plan fails must not leave its peers in the load.
     with dist.fail_together("ModelOpt's extra-state plan"):
-        sharded_state_dict = model.sharded_state_dict(
-            prefix=prefix, **({"metadata": metadata} if metadata is not None else {})
-        )
+        sharded_state_dict = model.sharded_state_dict(prefix=prefix, metadata=metadata)
         # Tell each module that asks whether Megatron shards its weight through a factory (e.g.
         # by component), which its own sharded_state_dict() can't see.
         for name, module in model.named_modules():
@@ -234,7 +232,7 @@ def _load_extra_state_from_sharded_checkpoint(
             model,
             checkpoint_name,
             prefix,
-            **({"metadata": metadata} if metadata is not None else {}),
+            metadata=metadata,
         )
 
         # Tells the modules whose plan differs (grouped experts' _extra_state<i>) it's this pass.
@@ -486,7 +484,7 @@ def _read_checkpoint_layout(
             model,
             checkpoint_name,
             prefix,
-            **({"metadata": metadata} if metadata is not None else {}),
+            metadata=metadata,
         )
         for model in models
     ]
@@ -650,7 +648,7 @@ def restore_sharded_modelopt_state(
                 [model[0]],
                 checkpoint_name,
                 prefix,
-                **({"metadata": metadata} if metadata is not None else {}),
+                metadata=metadata,
             )
         return
 
@@ -686,7 +684,7 @@ def restore_sharded_modelopt_state(
             [model[0]],
             checkpoint_name,
             prefix,
-            **({"metadata": metadata} if metadata is not None else {}),
+            metadata=metadata,
         )
         return
 
