@@ -22,6 +22,7 @@ import torch
 from _test_utils.torch.distributed.utils import bounded_collectives
 from _test_utils.torch.transformers_models import get_tiny_tokenizer
 from pydantic import ValidationError, model_validator
+from tokenizers import AddedToken
 from torch.utils.data import DataLoader
 
 from modelopt.torch.opt.config import ModeloptBaseConfig
@@ -952,8 +953,6 @@ class TestGetDatasetDataloaderBlending:
     def test_chat_template_bos_rstrip_tokenization_kept(self, tmp_path, tiny_tokenizer):
         """With an ``rstrip`` BOS, the rendered text after the BOS tokenizes as the template did."""
         pytest.importorskip("datasets")
-        from tokenizers import AddedToken
-
         bos = tiny_tokenizer.bos_token
         tiny_tokenizer.add_special_tokens(
             {"bos_token": AddedToken(bos, rstrip=True, special=True, normalized=False)}
