@@ -27,8 +27,8 @@ from modelopt.onnx.graph_surgery.dla_transforms.context import DlaGraph
 from modelopt.onnx.graph_surgery.dla_transforms.layout.rules import SHAPE_RULES
 
 
-def _apply_rules(model, *, native_shapes, planned_shapes, group, force_fp16_activations=False):
-    graph = DlaGraph(model, force_fp16_activations=force_fp16_activations)
+def _apply_rules(model, *, native_shapes, planned_shapes, group):
+    graph = DlaGraph(model)
     graph.native_shapes = native_shapes
     graph.planned_shapes = planned_shapes
     if group is SHAPE_RULES:
