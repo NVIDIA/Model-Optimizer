@@ -141,19 +141,6 @@ explicitly during preparation. The CLI does not accept a Cascade 2 subset flag.
    export TRAIN_CHAT_JSONL=/data/cascade2-train.jsonl
    export VALID_CHAT_JSONL=/data/cascade2-validation.jsonl
 
-Prepare an HF layout reference from the original model using the bundled
-:download:`reference-preparation helper <../../../examples/megatron_bridge/tutorials/DeepSeek-V4-Flash-0731/prepare_export_reference.py>`:
-
-.. code-block:: bash
-
-   export HF_EXPORT_REFERENCE="$OUTPUT_ROOT/hf-export-reference"
-   python examples/megatron_bridge/tutorials/DeepSeek-V4-Flash-0731/prepare_export_reference.py \
-     --source "<deepseek-v4-flash>" --output "$HF_EXPORT_REFERENCE"
-
-This copies configuration, tokenizer, and tensor-index metadata, without copying
-model weights. Both export steps use this reference for the model layout and the
-native QAD checkpoint for the actual weights.
-
 2. Quantize routed experts and save QDQ weights
 ===============================================
 
@@ -291,14 +278,15 @@ checkpoint.
 ========================
 
 Use current ModelOpt ``main`` with the `Megatron-Bridge prerequisites`_ for stock
-Bridge export. Use the HF layout reference prepared in step 1 and the native
-step-500 checkpoint, including its saved quantization state. Export to a new directory:
+Bridge export. Use the official model path as the HF reference and the native
+step-500 checkpoint for trained weights and saved quantization state. Export to a
+new directory:
 
 .. code-block:: bash
 
    torchrun --nnodes 2 --nproc_per_node 4 \
      examples/megatron_bridge/export_quantized_megatron_to_hf.py \
-     --hf_model_name_or_path "$HF_EXPORT_REFERENCE" \
+     --hf_model_name_or_path "<deepseek-v4-flash>" \
      --trust_remote_code \
      --megatron_path "$OUTPUT_ROOT/qad/checkpoints/iter_0000500" \
      --tp_size 1 --pp_size 1 --ep_size 8 --no_moe_grouped_gemm \
@@ -316,24 +304,9 @@ vLLM/b12x runtime.
 5. Export for evaluation
 ========================
 
-``--vllm_fakequant_export`` folds IQ2 values into floating-point weights for
-evaluation, preserving non-expert tensor dtypes. Use the same HF layout reference
-and native checkpoint:
-
-.. code-block:: bash
-
-   torchrun --nnodes 2 --nproc_per_node 4 \
-     examples/megatron_bridge/export_quantized_megatron_to_hf.py \
-     --hf_model_name_or_path "$HF_EXPORT_REFERENCE" \
-     --trust_remote_code \
-     --megatron_path "$OUTPUT_ROOT/qad/checkpoints/iter_0000500" \
-     --tp_size 1 --pp_size 1 --ep_size 8 --no_moe_grouped_gemm \
-     --exclude_mtp --vllm_fakequant_export \
-     --export_unified_hf_path "$OUTPUT_ROOT/qad-step500-fakequant"
-
 A fake-quantized HF export carries quantized weight values in floating-point
 tensors for evaluation. Follow the `fake-quantized evaluation instructions`_ for
-serving.
+export and serving, including the floating-point HF reference prerequisite.
 
 Evaluation settings: FP8 KV cache, temperature 1.0, and top-p 1.0. Repeats:
 eight for GPQA/SciCode, sixteen for AA-LCR, one for HLE, and ten for
