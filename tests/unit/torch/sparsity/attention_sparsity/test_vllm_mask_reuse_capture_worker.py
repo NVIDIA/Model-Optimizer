@@ -111,7 +111,8 @@ def test_worker_rpc_methods_forward_only_to_capture_api(monkeypatch, vllm_mask_r
         ("reference", 4160, 4160, True),
         ("reference", 4160, 16, False),
         ("reference", True, True, False),
-        ("reference", 32, 32, False),
+        ("reference", 2096, 2096, True),
+        ("reference", 0, 0, False),
     ],
 )
 def test_actual_page_rpc_preserves_fa4_contract(

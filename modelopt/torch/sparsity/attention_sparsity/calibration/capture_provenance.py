@@ -57,8 +57,8 @@ def validate_capture_source(raw: Mapping[str, object], *, reference: bool) -> No
     extended_page = raw.get("capture_manifest_schema_version") in (8, 9, 10, 11)
     if extended_page:
         page = raw.get("observed_kv_page_tokens")
-        if not reference or type(page) is not int or page not in (16, 4160):
-            raise ValueError("reference capture observed_kv_page_tokens must be 16 or 4160")
+        if not reference or type(page) is not int or page <= 0:
+            raise ValueError("reference capture observed_kv_page_tokens must be a positive integer")
     elif "observed_kv_page_tokens" in raw:
         raise ValueError("observed KV pages require reference capture schema 8 or 9")
     for suffix, length in {
@@ -113,7 +113,7 @@ def capture_deployment_geometry(
         provider.get("provider_kind") != "triton-reference"
         or provider.get("evidence_level") != "accuracy-reference-only"
         or type(page) is not int
-        or page not in (16, 4160)
+        or page <= 0
     ):
         raise ValueError("nondefault KV pages require explicit reference capture provenance")
     contract = geometry["contract"]
