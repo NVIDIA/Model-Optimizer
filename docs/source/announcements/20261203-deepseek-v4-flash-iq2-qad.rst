@@ -1,20 +1,20 @@
 :orphan:
 
-DeepSeek-V4-Flash at 2 Bits per Routed Expert Weight: IQ2_XXS PTQ Recipes and QAD
-#################################################################################
+DeepSeek-V4-Flash at 2 Bits: IQ2_XXS PTQ Recipes and QAD
+########################################################
 
 :Author: Model Optimizer Team
 :Date: December 9, 2026
 :Tags: quantization, ggml, iq2, gptq, qad, megatron-bridge
 
 This post introduces the IQ2_XXS post-training quantization (PTQ) recipe and
-quantization-aware distillation (QAD) results for DeepSeek-V4-Flash-0731. Applying
-IQ2_XXS to the main routed experts reduces checkpoint tensor storage by
-**45.4%, from 166.88 GB to 91.13 GB**, while all other tensors retain their source
-formats. The packed PTQ checkpoint can run on a single
-`128 GB NVIDIA DGX Spark <https://www.nvidia.com/en-us/products/workstations/dgx-spark/>`__
-using the tested vLLM ``0.32.0rc1.dev59+g6849ca696`` build with b12x ``1.5.1`` and
-compatibility patches.
+quantization-aware distillation (QAD) results for
+`DeepSeek-V4-Flash-0731 <https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-0731>`__.
+Applying IQ2_XXS to the main routed experts reduces reference checkpoint tensor
+storage by **45.4%, from 166.88 GB to 91.13 GB**, while all other tensors retain their source
+formats. This tensor footprint is below the 128 GB memory capacity of a single
+`NVIDIA DGX Spark <https://www.nvidia.com/en-us/products/workstations/dgx-spark/>`__;
+serving also needs memory for the KV cache and runtime buffers.
 
 .. image:: assets/deepseek-v4-flash-iq2-checkpoint-storage.png
    :alt: Reference checkpoint tensor storage on the same scale with a dashed line at 128 GB: official MXFP4 totals 166.88 GB with 147.17 GB of routed experts; packed IQ2_XXS totals 91.13 GB with 71.42 GB of routed experts
@@ -31,8 +31,7 @@ We compare three IQ2_XXS recipes against the official MXFP4 checkpoint:
 
 * **IQ2_XXS (PTQ):** direct quantization of routed-expert weights, without GPTQ,
   calibration, or training.
-* **GPTQ (PTQ):** GPTQ with Nemotron Cascade 2 calibration data, followed by
-  QDQ student initialization.
+* **GPTQ (PTQ):** GPTQ with Nemotron Cascade 2 calibration data.
 * **GPTQ + QAD, step 500:** the same GPTQ student after 500 full-rank QAD updates
   to routed-expert weights, using the frozen official model as teacher.
 
@@ -103,8 +102,9 @@ Scores are percentages; ± denotes the reported standard error across repeats.
      - **+3.69%**
      - **+2.25%**
 
-Means use five equally weighted benchmarks relative to official MXFP4 unless
-noted; AA-Omniscience is counted once, and verbosity includes reasoning tokens.
+Means equally weight GPQA, SciCode (subtasks), HLE, AA-LCR, and AA-Omniscience
+accuracy relative to official MXFP4, unless noted. Non-hallucination is excluded;
+verbosity includes reasoning tokens.
 
 † PTQ's AA-Omniscience evaluation missed 13 of 6,000 responses due to timeouts.
 Reported scores give those missing responses zero credit.
@@ -120,6 +120,10 @@ PTQ with ``examples/megatron_bridge/quantize.py``, QAD with ``distill.py``, expo
 with ``export_quantized_megatron_to_hf.py``, and evaluation with NeMo Evaluator.
 Only the differences for DeepSeek-V4-Flash-0731 are listed here. Cluster-specific
 ``torchrun`` rendezvous options are omitted below.
+
+The commands below are workflow examples using reader-prepared data. The measured
+GPTQ run used 256 separate calibration windows totaling 1,383,583 tokens; the PTQ
+CLI instead packs text into 32K rows.
 
 1. Prepare the inputs
 =====================
@@ -137,10 +141,23 @@ explicitly during preparation. The CLI does not accept a Cascade 2 subset flag.
    export TRAIN_CHAT_JSONL=/data/cascade2-train.jsonl
    export VALID_CHAT_JSONL=/data/cascade2-validation.jsonl
 
+Prepare an HF layout reference from the original model using the bundled
+:download:`reference-preparation helper <../../../examples/megatron_bridge/tutorials/DeepSeek-V4-Flash-0731/prepare_export_reference.py>`:
+
+.. code-block:: bash
+
+   export HF_EXPORT_REFERENCE="$OUTPUT_ROOT/hf-export-reference"
+   python examples/megatron_bridge/tutorials/DeepSeek-V4-Flash-0731/prepare_export_reference.py \
+     --source "<deepseek-v4-flash>" --output "$HF_EXPORT_REFERENCE"
+
+This copies configuration, tokenizer, and tensor-index metadata, without copying
+model weights. Both export steps use this reference for the model layout and the
+native QAD checkpoint for the actual weights.
+
 2. Quantize routed experts and save QDQ weights
 ===============================================
 
-Use the bundled :download:`routed-expert IQ2_XXS GPTQ recipe <../../../modelopt_recipes/models/deepseek-ai/DeepSeek-V4-Flash-0731/ptq/iq2_xxs_experts_only-gptq.yaml>`.
+Use the bundled `routed-expert IQ2_XXS GPTQ recipe <https://github.com/NVIDIA/Model-Optimizer/blob/a86a74fe4099632302a68b045434f753b190496a/modelopt_recipes/models/deepseek-ai/DeepSeek-V4-Flash-0731/ptq/iq2_xxs_experts_only-gptq.yaml>`__.
 Run on two nodes with four GPUs each:
 
 .. code-block:: bash
@@ -265,69 +282,49 @@ Apply the optimizer configuration above, then run on 32 nodes with four GPUs eac
      --eval_interval 50 --eval_iters 1 --save_interval 100 --no_async_save \
      --output_dir "$OUTPUT_ROOT/qad"
 
-Each trainable pattern must match every local model chunk. Retain the saved
-tensor-parallel layout for GGML state. On resume, restore the trained weights,
+This recipe trains only the IQ2_XXS routed-expert projection weights. Retain the
+saved tensor-parallel layout for GGML state. On resume, restore the trained weights,
 FP32 optimizer masters, optimizer state, RNG, and counters from the native QAD
 checkpoint; do not recreate the student from its PTQ export.
 
 4. Export for deployment
 ========================
 
-We verified the step-500 packed IQ2_XXS HF export against the evaluated checkpoint,
-excluding MTP/DSpark blocks.
-
-Packed export uses stock Megatron-Bridge's ``AutoBridge.save_hf_pretrained_modelopt()``
-with ModelOpt's `GGML metadata fix PR #3805`_. After completing the
-`Megatron-Bridge prerequisites`_, install the revision below for both export steps.
-The PTQ recipe is bundled with this announcement, not this exporter-only revision.
-Install the revision after completing the PTQ and QAD steps above.
-
-.. code-block:: bash
-
-   git fetch https://github.com/NVIDIA/Model-Optimizer.git \
-     9953b98a72ee29a88090870ec33460963af1f36f
-   git switch --detach FETCH_HEAD
-   python -m pip install --no-deps -e .
-
-Validation reused the earlier full-size stock Bridge export and checked codec and
-metadata equivalence for this fix; the public revision was not rerun on GPUs.
-
-Use a matching floating-point HF reference for the model layout and retained tensor
-dtypes. Restore the step-500 native checkpoint, including its saved ModelOpt
-quantization state, and export to a new directory:
+Use current ModelOpt ``main`` with the `Megatron-Bridge prerequisites`_ for stock
+Bridge export. Use the HF layout reference prepared in step 1 and the native
+step-500 checkpoint, including its saved quantization state. Export to a new directory:
 
 .. code-block:: bash
 
    torchrun --nnodes 2 --nproc_per_node 4 \
      examples/megatron_bridge/export_quantized_megatron_to_hf.py \
-     --hf_model_name_or_path "<deepseek-v4-flash-floating-point-hf-reference>" \
+     --hf_model_name_or_path "$HF_EXPORT_REFERENCE" \
      --trust_remote_code \
      --megatron_path "$OUTPUT_ROOT/qad/checkpoints/iter_0000500" \
      --tp_size 1 --pp_size 1 --ep_size 8 --no_moe_grouped_gemm \
      --exclude_mtp \
      --export_unified_hf_path "$OUTPUT_ROOT/qad-step500-packed-iq2"
 
+* ``--exclude_mtp`` omits MTP/DSpark blocks to match the main-model evaluation scope.
+
 Export refreshes IQ2 codes using the checkpoint's saved super-block scales and
 importance, preserving non-expert dtypes.
 
-* ``--exclude_mtp`` omits MTP/DSpark blocks.
-
 The HF config includes per-layer ModelOpt IQ2 descriptors for a compatible
-vLLM/b12x runtime. **DGX Spark serving, accuracy, and performance have not been
-validated for this step-500 packed checkpoint.**
+vLLM/b12x runtime.
 
 5. Export for evaluation
 ========================
 
 ``--vllm_fakequant_export`` folds IQ2 values into floating-point weights for
-evaluation, preserving non-expert tensor dtypes. Use the same exporter revision,
-floating-point HF reference, and native checkpoint:
+evaluation, preserving non-expert tensor dtypes. Use the same HF layout reference
+and native checkpoint:
 
 .. code-block:: bash
 
    torchrun --nnodes 2 --nproc_per_node 4 \
      examples/megatron_bridge/export_quantized_megatron_to_hf.py \
-     --hf_model_name_or_path "<deepseek-v4-flash-floating-point-hf-reference>" \
+     --hf_model_name_or_path "$HF_EXPORT_REFERENCE" \
      --trust_remote_code \
      --megatron_path "$OUTPUT_ROOT/qad/checkpoints/iter_0000500" \
      --tp_size 1 --pp_size 1 --ep_size 8 --no_moe_grouped_gemm \
