@@ -68,6 +68,8 @@ class DataArguments(BaseModel):
     # which fails when the dump lives on a read-only mount -- the normal case for a shared
     # corpus -- and leaves concurrent runs over the same shards fighting over one cache.
     sparse_cache_dir: str | None = None
+    # Share of the sparse-policy records held out as the trainer's eval set. 0 disables it.
+    sparse_eval_fraction: float = 0.0
     lazy_preprocess: bool = True
     draft_vocab_cache: str | None = None
     chat_template: str | None = None
@@ -111,6 +113,10 @@ class DataArguments(BaseModel):
             if has_streaming
             else "online"
         )
+        if not 0.0 <= self.sparse_eval_fraction < 1.0:
+            raise ValueError("data.sparse_eval_fraction must be in [0, 1)")
+        if self.sparse_eval_fraction and self.mode != "sparse":
+            raise ValueError("data.sparse_eval_fraction needs data.sparse_data_path")
         if self.mode == "streaming" and not self.streaming_model_name:
             raise ValueError(
                 "data.mode='streaming' requires data.streaming_server_url and "
