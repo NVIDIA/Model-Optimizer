@@ -473,6 +473,8 @@ def test_fake_export_requires_quantizer_sidecar_support_before_folding(tmp_path)
         {"expert_dtype": "fp4"},
         {"torch_dtype": "torch.float8_e4m3fn"},
         {"text_config": {"dtype": "int8"}},
+        {"dtype": "bfloat16", "expert_dtype": "nvfp4"},
+        {"dtype": "bfloat16", "quantization_config": {"quant_method": "awq"}},
     ],
 )
 def test_fake_export_rejects_unsupported_encoded_reference_before_loading(tmp_path, declaration):
@@ -858,7 +860,7 @@ def test_fake_export_works_without_native_export_modules(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("source_format", ["floating", "mxfp4"])
+@pytest.mark.parametrize("source_format", ["floating", "mxfp4", "deepseek-v3-fp8"])
 @pytest.mark.parametrize("omit_hc", [False, True], ids=["exact-live-tensors", "strict-missing-hc"])
 def test_stock_bridge_fake_export_streams_trained_values_with_float_reference(
     tmp_path, monkeypatch, omit_hc, source_format
@@ -872,6 +874,7 @@ def test_stock_bridge_fake_export_streams_trained_values_with_float_reference(
     from megatron.bridge.models.conversion.model_bridge import WeightConversionTask
     from megatron.bridge.models.conversion.param_mapping import DirectMapping
     from megatron.bridge.models.deepseek import deepseek_v4_bridge
+    from megatron.bridge.models.deepseek.deepseek_v3_bridge import DeepSeekV3Bridge
     from megatron.bridge.models.deepseek.deepseek_v4_bridge import DeepSeekV4Bridge
     from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource
     from safetensors.torch import save_file
@@ -909,22 +912,30 @@ def test_stock_bridge_fake_export_streams_trained_values_with_float_reference(
         "hc": "layers.0.hc_ffn_scale",
         "routing": "layers.0.ffn.gate.tid2eid",
     }
+    v3 = source_format == "deepseek-v3-fp8"
+    if v3:
+        names = {
+            "linear.weight": "model.layers.0.mlp.experts.0.down_proj.weight",
+            "dense.weight": "model.layers.0.self_attn.q_a_proj.weight",
+            "hc": "model.layers.0.post_attention_layernorm.weight",
+        }
     values = {
         "linear.weight": model.linear.weight,
         "dense.weight": model.dense.weight,
         "hc": model.hc,
         "routing": model.routing,
     }
+    values = {name: tensor for name, tensor in values.items() if name in names}
     expected = {names[name]: tensor.detach().clone() for name, tensor in values.items()}
     expected[names["linear.weight"]] = (
         model.linear.weight_quantizer(model.linear.weight).detach().clone()
     )
     reference = {name: torch.full_like(tensor, 3) for name, tensor in expected.items()}
     config = AutoConfig.for_model(
-        "deepseek_v4",
+        "deepseek_v3" if v3 else "deepseek_v4",
         num_hidden_layers=1,
         num_nextn_predict_layers=0,
-        architectures=["DeepseekV4ForCausalLM"],
+        architectures=["DeepseekV3ForCausalLM" if v3 else "DeepseekV4ForCausalLM"],
         dtype="bfloat16",
         expert_dtype="bf16",
     )
@@ -935,13 +946,19 @@ def test_stock_bridge_fake_export_streams_trained_values_with_float_reference(
         reference["layers.0.ffn.experts.0.w2.scale"] = torch.ones((2, 8))
         reference[names["dense.weight"]] = torch.full((2, 256), 0.5, dtype=torch.float8_e4m3fn)
         reference["layers.0.attn.wq_a.scale"] = torch.ones((1, 2))
+    elif v3:
+        config.quantization_config = {"quant_method": "fp8"}
+        for name in (names["linear.weight"], names["dense.weight"]):
+            reference[name] = torch.full((2, 256), 0.5, dtype=torch.float8_e4m3fn)
+            reference[name + "_scale_inv"] = torch.ones((1, 2))
     assert (
         export.validate_export_request(
             SimpleNamespace(ep_size=1, vllm_fakequant_export=True), config.to_dict()
         )
         == {}
     )
-    reference["mtp.0.e_proj.weight"] = torch.ones((2, 256), dtype=torch.bfloat16)
+    if not v3:
+        reference["mtp.0.e_proj.weight"] = torch.ones((2, 256), dtype=torch.bfloat16)
     source_dir, output = tmp_path / "floating-reference", tmp_path / "new-export"
     source_dir.mkdir()
     (source_dir / "config.json").write_text(json.dumps(config.to_dict()))
@@ -958,7 +975,7 @@ def test_stock_bridge_fake_export_streams_trained_values_with_float_reference(
     config = hf_pretrained.config
     original_config = config.to_dict()
 
-    class TinyNativeDiscovery(DeepSeekV4Bridge):
+    class TinyNativeDiscovery(DeepSeekV3Bridge if v3 else DeepSeekV4Bridge):
         # Native GPU module discovery is the only conversion boundary replaced on CPU.
         def mapping_registry(self):
             return MegatronMappingRegistry()

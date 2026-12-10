@@ -36,7 +36,7 @@ Example usage to export an FP8 checkpoint produced by quantize.py:
 
 With --vllm_fakequant_export, weight quantizers are folded into floating-point weights and
 Megatron-Bridge saves them for evaluation (any TP / EP / PP, LLMs and VLMs).
-DeepSeek-V4's encoded HF reference is adapted internally without copying its tensor payloads.
+Supported paired-scale HF references are adapted internally without copying their tensor payloads.
 The enabled activation and KV-cache quantizers go to quantizer_state.pth and quant_recipe.yaml sidecars, which
 examples/vllm_serve/vllm_serve_fakequant.py loads to evaluate the checkpoint with vLLM. Formats
 without them (e.g. weight-only GGML IQ2) need no sidecars and serve with stock vLLM:
@@ -145,7 +145,7 @@ def get_args() -> argparse.Namespace:
         required=True,
         help=(
             "HuggingFace reference for model structure, tokenizer, config and export layout. "
-            "Fake-quantized export also accepts DeepSeek-V4's encoded HF reference."
+            "Fake-quantized export also accepts supported paired-scale encoded HF references."
         ),
     )
     parser.add_argument(

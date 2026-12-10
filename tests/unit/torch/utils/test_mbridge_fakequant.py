@@ -23,7 +23,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import torch
 import torch.distributed as torch_dist
+from safetensors.torch import save_file
 
 from modelopt.torch.utils.plugins import mbridge_fakequant
 
@@ -75,6 +77,8 @@ def _reference_lifetime(source, output, case, rank, size):
                 ]
                 assert set(keys) == {
                     "layers.0.ffn.experts.0.w2.weight",
+                    "layers.0.attn.weight",
+                    "layers.0.attn.scale",
                     "layers.0.hc_ffn_scale",
                     "layers.0.ffn.gate.tid2eid",
                     "mtp.0.e_proj.weight",
@@ -99,7 +103,9 @@ def _reference_lifetime(source, output, case, rank, size):
     assert not output.exists()
 
 
-@pytest.mark.parametrize("case", ["success", "unsafe-shard", "peer-error", "body-error"])
+@pytest.mark.parametrize(
+    "case", ["success", "unsafe-shard", "packed-index", "peer-error", "body-error"]
+)
 def test_floating_reference_is_shared_and_preserves_sources(cpu_dist_workers, tmp_path, case):
     source = tmp_path / "source"
     source.mkdir()
@@ -118,6 +124,8 @@ def test_floating_reference_is_shared_and_preserves_sources(cpu_dist_workers, tm
         (
             "layers.0.ffn.experts.0.w2.weight",
             "layers.0.ffn.experts.0.w2.scale",
+            "layers.0.attn.weight",
+            "layers.0.attn.scale",
             "layers.0.hc_ffn_scale",
             "layers.0.ffn.gate.tid2eid",
             "mtp.0.e_proj.weight",
@@ -126,7 +134,11 @@ def test_floating_reference_is_shared_and_preserves_sources(cpu_dist_workers, tm
     )
     if case == "unsafe-shard":
         keys["layers.0.ffn.experts.0.w2.weight"] = "../outside.safetensors"
+    if case == "packed-index":
+        keys["layers.0.ffn.experts.0.qweight"] = "model.safetensors"
     (source / "model.safetensors.index.json").write_text(json.dumps({"weight_map": keys}))
-    (source / "model.safetensors").write_bytes(b"Source tensor payload must not be opened")
+    tensors = {name: torch.ones(1) for name in keys}
+    tensors["layers.0.ffn.experts.0.w2.weight"] = torch.zeros((2, 128), dtype=torch.uint8)
+    save_file(tensors, source / "model.safetensors")
     (source / "pytorch_model.bin").write_bytes(b"Legacy tensor payload must not be copied")
     cpu_dist_workers.run(partial(_reference_lifetime, source, tmp_path / "export", case))
