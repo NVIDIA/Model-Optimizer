@@ -539,6 +539,9 @@ def setup_native_mtp(recipe, training_args, *, checkpoint=None, dry_run=False):
         raise ValueError("Multi-process native MTP training requires FSDP2 settings in the recipe.")
     if fsdp_args and fsdp_args.get("fsdp_version") != 2:
         raise ValueError("Native MTP distributed sharding requires FSDP2.")
+    # Transformers 5.5 omits the recipe's state_dict_type from Trainer's FSDP plugin arguments.
+    if fsdp_args and "state_dict_type" in training_args.fsdp_config:
+        fsdp_args.setdefault("state_dict_type", training_args.fsdp_config["state_dict_type"])
     plugin = FullyShardedDataParallelPlugin(**fsdp_args) if fsdp_args else None
     _validate_native_mtp_fsdp(plugin)
     if checkpoint and not dry_run:
