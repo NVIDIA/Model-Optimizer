@@ -15,7 +15,11 @@
 
 """Validate the intentionally small input contract before constructing the IR."""
 
+from collections.abc import Iterable
+
 import onnx
+
+from ..utils.graph_utils import get_onnx_dtype
 
 __all__ = []
 
@@ -38,3 +42,20 @@ def validate(model: onnx.ModelProto) -> None:
         for attr in node.attribute
     ):
         raise ValueError("DLA transforms do not support nested graphs")
+
+
+def quantized_types(values: Iterable[int | str] | None) -> set[int] | None:
+    """Resolve explicit storage types once at the API boundary."""
+    if values is None:
+        return None
+    if isinstance(values, (str, bytes)):
+        raise TypeError("qdq_quantized_dtypes must be an iterable of dtype IDs or names")
+    dtype_ids = set(onnx.TensorProto.DataType.values())
+    result = set()
+    for value in values:
+        if isinstance(value, str):
+            value = get_onnx_dtype(value, strict=True)
+        if not isinstance(value, int) or value not in dtype_ids:
+            raise ValueError(f"Invalid ONNX storage dtype: {value}")
+        result.add(value)
+    return result
