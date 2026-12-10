@@ -120,8 +120,6 @@ from modelopt.torch.utils.plugins.model_load_utils import (
     _auto_class,
     _ckpt_is_pack_quantized,
     _ckpt_quant_method,
-    _conversion_plan,
-    _convert_keys,
     _ep_aware_caching_allocator_warmup,
     _ep_dense_meta_load,
     _ep_kept_plan,
@@ -134,7 +132,6 @@ from modelopt.torch.utils.plugins.model_load_utils import (
     _meta_model_factory,
     _one_ep_load_at_a_time,
     _refuse_unquantizable_experts,
-    _resolve_target,
     _seed_parallel_states,
     _transformers_mesh_builder,
     build_meta_causal_lm,
@@ -179,74 +176,25 @@ def test_resolve_model_class():
     assert resolve_model_class(remote) is None  # remote code needs trust_remote_code
 
 
-def _build_tiny_qwen3_moe():
-    """A tiny meta-init Qwen3-MoE (fused ``gate_up_proj`` + ``down_proj`` experts) for converter tests."""
-    pytest.importorskip("transformers")
-    from accelerate import init_empty_weights
-    from transformers import AutoConfig, AutoModelForCausalLM
+def test_fsdp2_load_fuses_experts(tmp_path, gloo_group):
+    """Separate gate, up, and down expert tensors load as the two fused parameters."""
+    ref = get_tiny_qwen3_moe(num_hidden_layers=1, dtype=torch.float32)
+    state = dict(ref.state_dict())
+    prefix = "model.layers.0.mlp.experts"
+    gate_up = state.pop(f"{prefix}.gate_up_proj")
+    down = state.pop(f"{prefix}.down_proj")
+    for i, expert in enumerate(gate_up):
+        gate, up = expert.chunk(2)
+        state[f"{prefix}.{i}.gate_proj.weight"] = gate.clone()
+        state[f"{prefix}.{i}.up_proj.weight"] = up.clone()
+        state[f"{prefix}.{i}.down_proj.weight"] = down[i].clone()
 
-    cfg = AutoConfig.for_model(
-        "qwen3_moe",
-        hidden_size=8,
-        intermediate_size=16,
-        moe_intermediate_size=6,
-        num_hidden_layers=1,
-        num_attention_heads=2,
-        num_key_value_heads=2,
-        head_dim=4,
-        num_experts=4,
-        num_experts_per_tok=2,
-        vocab_size=32,
-        max_position_embeddings=16,
-    )
-    try:
-        with init_empty_weights():
-            model = AutoModelForCausalLM.from_config(cfg)
-    except Exception as e:  # modeling class unavailable in this transformers build
-        pytest.skip(f"qwen3_moe modeling unavailable: {e}")
-    return model, cfg
-
-
-def test_checkpoint_key_converter_multisource_expert_fusion():
-    """A multi-source fused MoE (Qwen3: gate_proj+up_proj -> gate_up_proj) converts correctly.
-
-    Exercises the multi-source path (gate/up concatenated after expert stacking) AND the
-    single-source path (down_proj is a plain expert stack) in one model.
-    """
-    model, cfg = _build_tiny_qwen3_moe()
-    plan = _conversion_plan(model)
-    assert plan is not None
-
-    names = dict(model.named_parameters())
-    gname = next(n for n in names if n.endswith("mlp.experts.gate_up_proj"))
-    prefix = gname[: -len("mlp.experts.gate_up_proj")]
-    n_exp, inter, hidden = cfg.num_experts, cfg.moe_intermediate_size, cfg.hidden_size
-
-    gate = [torch.randn(inter, hidden) for _ in range(n_exp)]
-    up = [torch.randn(inter, hidden) for _ in range(n_exp)]
-    down = [torch.randn(hidden, inter) for _ in range(n_exp)]
-    state = {}
-    for e in range(n_exp):
-        state[f"{prefix}mlp.experts.{e}.gate_proj.weight"] = gate[e]
-        state[f"{prefix}mlp.experts.{e}.up_proj.weight"] = up[e]
-        state[f"{prefix}mlp.experts.{e}.down_proj.weight"] = down[e]
-
-    out = _convert_keys(plan, state)
-
-    # Multi-source: experts stacked (dim 0) then gate|up concatenated (dim 1), gate first.
-    gate_up = out[f"{prefix}mlp.experts.gate_up_proj"]
-    assert gate_up.shape == (n_exp, 2 * inter, hidden) == tuple(names[gname].shape)
-    assert torch.equal(gate_up, torch.cat([torch.stack(gate), torch.stack(up)], dim=1))
-
-    # Single-source (regression): down_proj is a plain expert stack.
-    down_proj = out[f"{prefix}mlp.experts.down_proj"]
-    assert down_proj.shape == (n_exp, hidden, inter)
-    assert torch.equal(down_proj, torch.stack(down))
-
-    # Name-only mapping routes every source key to the fused target.
-    for e in range(n_exp):
-        assert _resolve_target(plan, f"{prefix}mlp.experts.{e}.gate_proj.weight")[0] == gname
-        assert _resolve_target(plan, f"{prefix}mlp.experts.{e}.up_proj.weight")[0] == gname
+    ref.config.save_pretrained(tmp_path)
+    save_file(state, str(tmp_path / "model.safetensors"), metadata={"format": "pt"})
+    model = _fsdp2_load(tmp_path)
+    experts = model.model.layers[0].mlp.experts
+    torch.testing.assert_close(experts.gate_up_proj.full_tensor(), gate_up)
+    torch.testing.assert_close(experts.down_proj.full_tensor(), down)
 
 
 @pytest.mark.parametrize("factory", [get_tiny_qwen3_5_vl, get_tiny_qwen3_5_moe_vl])
@@ -368,8 +316,38 @@ def _fsdp2_load(path):
     )
 
 
-def test_published_layout_vlm_loads_every_weight(tmp_path, gloo_group):
+@pytest.mark.parametrize("fused_qkv", [False, True])
+def test_published_layout_vlm_loads_every_weight(tmp_path, gloo_group, monkeypatch, fused_qkv):
     ref = _tiny_llava_checkpoint(tmp_path)
+    if fused_qkv:
+        # Exercise a one-to-many vision conversion, as used by Kimi-K2.7.
+        weights = tmp_path / "model.safetensors"
+        state = load_file(weights)
+        prefix = next(
+            name.removesuffix("q_proj.weight")
+            for name in state
+            if name.startswith("vision_tower.") and name.endswith("q_proj.weight")
+        )
+        for suffix in ("weight", "bias"):
+            state[f"{prefix}qkv.{suffix}"] = torch.cat(
+                [state.pop(f"{prefix}{proj}.{suffix}") for proj in ("q_proj", "k_proj", "v_proj")]
+            )
+        weights.unlink()
+        save_file(state, str(weights), metadata={"format": "pt"})
+
+        original_mapping = model_load_utils.get_model_conversion_mapping
+
+        def mapping(model, *args, **kwargs):
+            return [
+                *original_mapping(model, *args, **kwargs),
+                WeightConverter(
+                    source_patterns="qkv.",
+                    target_patterns=["q_proj.", "k_proj.", "v_proj."],
+                    operations=[core_model_loading.Chunk(dim=0)],
+                ),
+            ]
+
+        monkeypatch.setattr(model_load_utils, "get_model_conversion_mapping", mapping)
     model = _fsdp2_load(tmp_path)
 
     ref_params = dict(ref.named_parameters())

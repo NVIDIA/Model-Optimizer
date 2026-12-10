@@ -43,7 +43,7 @@ from huggingface_hub import snapshot_download
 from packaging.version import parse
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Container, Iterable
+    from collections.abc import Callable, Iterable
 from safetensors.torch import safe_open
 from torch.distributed import device_mesh
 from torch.distributed.checkpoint import HuggingFaceStorageReader
@@ -69,7 +69,6 @@ from transformers.core_model_loading import (
     WeightConverter,
     WeightTransform,
     build_glob_alternation,
-    dot_natural_key,
     rename_source_key,
 )
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
@@ -355,35 +354,6 @@ def _target_param(plans: list[dict], key: str, model_param_names: set[str]) -> s
     return None
 
 
-def _convert_keys(plan: dict, state: dict) -> dict:
-    """Rename 1:1 keys and fuse per-expert keys by driving transformers' own conversion ops."""
-    result: dict = {}
-    collected: dict = {}  # target -> (converter, {source_pattern: [(sort_key, tensor)]})
-    for key in sorted(state, key=dot_natural_key):
-        renamed, source_pattern, _ = _resolve_target(plan, key)
-        if source_pattern is None:  # plain rename, no fusion
-            result[renamed] = state[key]
-            continue
-        conv = next(c for c in plan["converters"] if source_pattern in c.source_patterns)
-        collected.setdefault(renamed, (conv, {}))[1].setdefault(source_pattern, []).append(
-            (dot_natural_key(key), state[key])
-        )
-    for target, (conv, by_src) in collected.items():
-        tensors = {
-            sp: [t for _, t in sorted(lst, key=lambda kt: kt[0])] for sp, lst in by_src.items()
-        }
-        for op in conv.operations:  # transformers runs the fusion math (any op, no whitelist)
-            tensors = op.convert(
-                tensors, source_patterns=conv.source_patterns, target_patterns=conv.target_patterns
-            )
-        if len(tensors) != 1:
-            raise NotImplementedError(
-                f"Only many-to-one conversions supported; got {list(tensors)}"
-            )
-        result[target] = next(iter(tensors.values()))
-    return result
-
-
 def resolve_model_class(config, trust_remote_code: bool = False) -> type | None:
     """The class :func:`build_meta_causal_lm` builds for ``config``, found without building it.
 
@@ -472,38 +442,40 @@ def _layers_for_rank(n_layers: int, world_size: int, r: int) -> list[int]:
     return [i for i in range(n_layers) if i % world_size == r]
 
 
-def _read_and_convert(
-    resolved_path: str, weight_map: dict, keyset: set[str], plan: dict | None
-) -> dict:
-    raw = read_safetensors_subset(resolved_path, weight_map, lambda k: k in keyset)
-    return _convert_keys(plan, raw) if plan else raw
+def _read_fsdp2_weights(model, resolved_path, files, meta_state, load_config, prefix=""):
+    """Run Transformers' weight loader on the owned keys, then restore the meta template."""
+    if not files:
+        return {}
+    loading_info, _ = model._load_pretrained_model(
+        model,
+        state_dict=read_safetensors_subset(resolved_path, files, lambda _: True),
+        checkpoint_files=None,
+        load_config=load_config,
+        expected_keys=list(meta_state),
+    )
+    if loading_info.mismatched_keys or loading_info.conversion_errors or loading_info.error_msgs:
+        raise RuntimeError(
+            f"Transformers could not load FSDP2 weights. Shape mismatches: "
+            f"{sorted(loading_info.mismatched_keys)[:5]}; conversion errors: "
+            f"{loading_info.conversion_errors}; errors: {loading_info.error_msgs}"
+        )
 
-
-# One decoder layer's converted weights (param-name suffix -> tensor); the outer dict is keyed
-# by decoder-layer index.
-LayerStateDict = dict[str, torch.Tensor]
-OwnedLayerStateDicts = dict[int, LayerStateDict]
-
-
-def _read_owned_layers(
-    resolved_path: str,
-    weight_map: dict,
-    layer_sources: dict,
-    owned_layer_indices: list[int],
-    plan: dict | None,
-) -> OwnedLayerStateDicts:
-    """Read + convert this rank's owned decoder layers from disk (ranks read in parallel)."""
-    return {
-        layer_idx: _read_and_convert(resolved_path, weight_map, set(layer_sources[layer_idx]), plan)
-        for layer_idx in owned_layer_indices
-    }
+    loaded = {}
+    for name in meta_state.keys() - set(loading_info.missing_keys):
+        if not name.startswith(prefix):
+            raise RuntimeError(f"FSDP2 load converted a weight for {prefix!r} into {name!r}.")
+        module_name, _, attr = name.rpartition(".")
+        module = model.get_submodule(module_name)
+        loaded[name] = getattr(module, attr).detach()
+        setattr(module, attr, meta_state[name])
+    return loaded
 
 
 def _broadcast_load_group(
     layer_indices: list[int],
     source_rank: int,
     current_rank: int,
-    owned_layer_state_dicts: OwnedLayerStateDicts,
+    owned_layer_state_dicts: dict[int, dict[str, torch.Tensor]],
     decoder_layers: list[nn.Module],
     layer_prefixes: list[str],
     device: torch.device,
@@ -539,48 +511,47 @@ def _broadcast_load_group(
             del owned_layer_state_dicts[layer_idx]
 
 
-def _group_sources_by_layer(
+def _fsdp2_source_groups(
+    model: nn.Module,
     ckpt_keys: "Iterable[str]",
-    indexed: "Container[str]",
-    plans: list[dict],
-    model_param_names: set[str],
+    weight_map: dict[str, str],
+    conversions: list,
+    meta_state: dict[str, torch.Tensor],
     layer_prefixes: list[str],
-) -> tuple[dict[int, list[str]], list[str], list[str], set[str]]:
-    """Bucket checkpoint keys by the decoder layer their converted target lives in.
-
-    Returns ``(layer_sources, non_layer_sources, unplaced, targets)``: ``layer_sources[i]`` holds
-    the keys targeting decoder layer ``i``, ``non_layer_sources`` holds root (embed/lm_head/norm)
-    keys, and ``unplaced`` NAMES the keys whose target isn't in the model -- weights the built model
-    has no home for (an MTP head, an auxiliary tower). The names are kept, not just counted, so the
-    export can copy them through: PTQ never touches them, but the exported checkpoint is still
-    expected to contain them. ``targets`` holds the parameter names some key loads into.
-
-    Only keys the index lists (``indexed``) are bucketed, as only those are read. One only a shard's
-    header has is unplaced if its target isn't in the model, and otherwise left out: it supplies no
-    parameter, so one no indexed key supplies is reported as unsourced rather than left unloaded.
-    """
-    layer_sources: dict[int, list[str]] = {i: [] for i in range(len(layer_prefixes))}
-    non_layer_sources: list[str] = []
+) -> tuple[list[dict[str, str]], dict[str, str], list[str], list]:
+    """Assign source keys to readers by the first target that Transformers resolves."""
+    renamings = [entry for entry in conversions if not isinstance(entry, WeightConverter)]
+    converters = [entry for entry in conversions if isinstance(entry, WeightConverter)]
+    layer_sources: list[dict[str, str]] = [{} for _ in layer_prefixes]
+    non_layer_sources: dict[str, str] = {}
     unplaced: list[str] = []
-    targets: set[str] = set()
-    for ckpt_key in ckpt_keys:
-        target = _target_param(plans, ckpt_key, model_param_names)
-        if target is None:
-            unplaced.append(ckpt_key)
-            continue
-        if ckpt_key not in indexed:
-            continue
-        targets.add(target)
-        for i, prefix in enumerate(layer_prefixes):
-            if target.startswith(prefix):
-                layer_sources[i].append(ckpt_key)
-                break
-        else:
-            non_layer_sources.append(ckpt_key)
-    return layer_sources, non_layer_sources, unplaced, targets
+    used: set[int] = set()
+    with _flagging_used_conversions(defer_to_was_used=False) as matched:
+        for key in ckpt_keys:
+            matched.clear()
+            target, _ = rename_source_key(
+                key, renamings, converters, model.base_model_prefix, meta_state
+            )
+            if target not in meta_state and key in meta_state:
+                # Match Transformers' fallback for a source key already in model layout.
+                target, _ = rename_source_key(key, [], [], model.base_model_prefix, meta_state)
+                matched.clear()
+            if target not in meta_state:
+                unplaced.append(key)
+            elif key in weight_map:
+                used.update(matched)
+                for i, prefix in enumerate(layer_prefixes):
+                    if target.startswith(prefix):
+                        layer_sources[i][key] = weight_map[key]
+                        break
+                else:
+                    non_layer_sources[key] = weight_map[key]
+    return layer_sources, non_layer_sources, unplaced, [c for c in conversions if id(c) in used]
 
 
-def _check_every_param_sourced(model: nn.Module, sourced_targets: set[str]) -> None:
+def _check_every_param_sourced(
+    model: nn.Module, sourced_targets: set[str], prefixes: tuple[str, ...] = ()
+) -> None:
     """Raise if a parameter (or meta buffer) of ``model`` gets no tensor from the checkpoint.
 
     The FSDP2 loader materializes the model with uninitialized storage, so a parameter no checkpoint
@@ -598,7 +569,9 @@ def _check_every_param_sourced(model: nn.Module, sourced_targets: set[str]) -> N
         (n for n, _ in model.named_parameters()),
         (n for n, b in model.named_buffers() if b.is_meta),
     )
-    missing = sorted(n for n in required if n not in sourced)
+    missing = sorted(
+        n for n in required if n not in sourced and (not prefixes or n.startswith(prefixes))
+    )
     if missing:
         raise RuntimeError(
             f"FSDP2 load: {len(missing)} parameter(s) of the built model get no tensor from the "
@@ -2194,8 +2167,9 @@ def parallel_load_and_prepare_fsdp2(
     """Load and FSDP2-shard a HuggingFace causal LM via parallel safetensors reads.
 
     Round-robin assigns decoder layers to ranks; each rank reads only its owned
-    layers' weights from disk in parallel, then broadcasts to the others. Non-decoder
-    weights (embed, lm_head, norm) are read on rank 0 and broadcast.
+    layers' weights from disk in parallel and loads them through Transformers'
+    weight conversion engine before broadcasting to the others. Rank 0 reads
+    and converts the non-decoder weights.
 
     Requires an initialized ``torch.distributed`` process group (FSDP2's ``fully_shard``
     and the per-layer broadcasts both need it). A 1-rank PG (e.g. ``torchrun
@@ -2218,68 +2192,59 @@ def parallel_load_and_prepare_fsdp2(
             "(expected model.safetensors or model.safetensors.index.json)."
         )
 
-    model = build_meta_causal_lm(resolved_path, trust_remote_code, attn_implementation, hf_config)
-
-    # transformers fuses/renames checkpoint keys so they no longer match param names 1:1
-    # (None => nothing to convert). Taken before the wrap: fully_shard swaps in an ``FSDP<cls>``
-    # class that transformers treats as custom code, dropping that class's renamings (a VLM's
-    # ``model.layers`` -> ``model.language_model.layers``). Parameter names are unchanged by it.
-    plan = _conversion_plan(model)
-
-    # fsdp2_wrap shards each decoder layer + the root (embed/lm_head/norm sharded, not replicated).
-    decoder_layers = fsdp2_wrap(model, mp_policy=mp_policy, cpu_offload=cpu_offload)
-    module_to_name = {m: n for n, m in model.named_modules()}
-    layer_prefixes = [module_to_name[layer] + "." for layer in decoder_layers]
-
-    # Valid targets; keys converting to anything else are aux weights (e.g. an MTP head) we skip.
-    model_param_names = {n for n, _ in chain(model.named_parameters(), model.named_buffers())}
-
-    # Bucket each checkpoint tensor by its target's decoder layer (root params go to
-    # non_layer_sources). Every tensor in the files the index names, not only the ones it lists, so
-    # the unplaced ones fall out of this same pass. A model built from its config ran no
-    # conversions of its own, so the stock plan is the only one.
-    layer_sources, non_layer_sources, unplaced, sourced_targets = _group_sources_by_layer(
-        checkpoint_tensor_files(resolved_path),
-        weight_map,
-        [plan] if plan else [],
-        model_param_names,
-        layer_prefixes,
-    )
-    if unplaced:
-        logger.debug(
-            "%d checkpoint keys have no parameter in the built model (e.g. an MTP head); "
-            "recorded for the export to copy through verbatim",
-            len(unplaced),
+    with dist.fail_together("FSDP2 checkpoint setup"):
+        model = build_meta_causal_lm(
+            resolved_path, trust_remote_code, attn_implementation, hf_config
         )
-    # Recorded on the model so export can read them back from the source without being told where
-    # it came from. Not a state dict: holding these tensors from load to export would waste the
-    # memory this loader exists to save.
-    record_unplaced_source_keys(model, resolved_path, unplaced)
-    # What from_pretrained records: the conversions some checkpoint key used. The export reverts
-    # these and would otherwise query the wrapped class, which has lost them. They are matched over
-    # exactly the keys the reads below convert -- the bucketed ones, all in weight_map, which is what
-    # read_safetensors_subset selects from -- so a rename only an unread key matches, such as one
-    # with no parameter that is only carried over, doesn't rename the export. Transformers'
-    # was_used isn't used even where it exists: the placement pass above set it for every key. Nor
-    # is a hook on each rule's matching: a key that already names a parameter keeps that name even
-    # where a rule matched it (a VLM's text sub-model rule), so only the rules that named the target
-    # count.
-    model._weight_conversions = []
-    if plan:
-        used = {
-            id(conversion)
-            for key in chain(non_layer_sources, *layer_sources.values())
-            for conversion in _resolve_target(plan, key)[2]
-        }
-        model._weight_conversions = [c for c in plan["conversions"] if id(c) in used]
-    _check_every_param_sourced(model, sourced_targets)
-
-    _materialize_meta_model(model, torch.device("cpu") if cpu_offload else device)
+        decoder_layers = LayerActivationCollector.get_decoder_layers(model)
+        if decoder_layers is None:
+            raise RuntimeError("FSDP2 load could not detect the model's decoder layers.")
+        module_to_name = {m: n for n, m in model.named_modules()}
+        layer_prefixes = [module_to_name[layer] + "." for layer in decoder_layers]
+        meta_state = model.state_dict(keep_vars=True)
+        legacy = getattr(model, "_checkpoint_conversion_mapping", None)
+        conversions = get_model_conversion_mapping(model, key_mapping=legacy or None)
+        layer_sources, non_layer_sources, unplaced, used = _fsdp2_source_groups(
+            model,
+            checkpoint_tensor_files(resolved_path),
+            weight_map,
+            conversions,
+            meta_state,
+            layer_prefixes,
+        )
+        dtype = getattr(model.config, "dtype", None) or torch.bfloat16
+        load_config = hf_modeling_utils.LoadStateDictConfig(
+            dtype=dtype,
+            dtype_plan=model._get_dtype_plan(dtype),
+            weight_mapping=conversions,
+        )
 
     owned_layer_indices = _layers_for_rank(len(decoder_layers), world_size, rank)
-    owned_layer_state_dicts = _read_owned_layers(
-        resolved_path, weight_map, layer_sources, owned_layer_indices, plan
+    with dist.fail_together("FSDP2 weight reads"):
+        owned_layer_state_dicts = {
+            i: _read_fsdp2_weights(
+                model, resolved_path, layer_sources[i], meta_state, load_config, layer_prefixes[i]
+            )
+            for i in owned_layer_indices
+        }
+
+    # Validate the actual conversion outputs, including every target of a split conversion.
+    sourced = set(
+        dist.all_reduce(
+            "FSDP2 loaded decoder weights",
+            lambda: list(chain.from_iterable(owned_layer_state_dicts.values())),
+            lambda keys: list(chain.from_iterable(keys)),
+        )
     )
+    decoder_prefixes = tuple(layer_prefixes)
+    with dist.fail_together("FSDP2 decoder coverage"):
+        _check_every_param_sourced(model, sourced, decoder_prefixes)
+    model._weight_conversions = used
+    record_unplaced_source_keys(model, resolved_path, unplaced)
+    del meta_state
+
+    decoder_layers = fsdp2_wrap(model, mp_policy=mp_policy, cpu_offload=cpu_offload)
+    _materialize_meta_model(model, torch.device("cpu") if cpu_offload else device)
 
     # Smaller broadcast_chunk_size lowers the transient GPU peak (more, smaller collectives).
     for source_rank in range(world_size):
@@ -2299,11 +2264,26 @@ def parallel_load_and_prepare_fsdp2(
                 cpu_offload,
             )
 
-    # Non-decoder params: rank 0 reads + broadcasts; resharded into the root below.
-    # TODO: layerwise support.
     non_layer = None
-    if rank == 0:
-        non_layer = _read_and_convert(resolved_path, weight_map, set(non_layer_sources), plan)
+    with dist.fail_together("FSDP2 root weights"):
+        if rank == 0:
+            # Read the root after releasing the decoder copies. Transformers needs unsharded
+            # parameters as its conversion targets, so use a fresh meta template.
+            root_template = build_meta_causal_lm(
+                resolved_path, trust_remote_code, attn_implementation, copy.deepcopy(model.config)
+            )
+            non_layer = _read_fsdp2_weights(
+                root_template,
+                resolved_path,
+                non_layer_sources,
+                root_template.state_dict(keep_vars=True),
+                load_config,
+            )
+            if any(name.startswith(decoder_prefixes) for name in non_layer):
+                raise RuntimeError("FSDP2 load converted a root weight into a decoder layer.")
+            _check_every_param_sourced(root_template, sourced | non_layer.keys())
+            del root_template
+
     non_layer = broadcast_state_dict(non_layer, src=0, device=device)
     if cpu_offload:
         non_layer = {k: v.cpu() for k, v in non_layer.items()}
