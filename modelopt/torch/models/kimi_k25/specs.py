@@ -28,7 +28,7 @@ export's MoE-block handling skips them. Sharing the sections is left to a follow
 from ..deepseek.specs import GENERATION_UNSUPPORTED
 from ..deepseek_v3.specs import BASE_MODEL_EP_PLAN
 from ..specs import EPSpec, ModelSpec, PTQSpec, register
-from .ep import DECOMPRESSED_FORMATS, make_buildable, prepare, prepare_refusal
+from .ep import DECOMPRESSED_FORMATS, make_buildable, prepare_refusal, prepare_sharded
 
 __all__: list[str] = []
 
@@ -44,12 +44,10 @@ register(
         # modules, which both build.
         min_transformers_version="5.13",
         decompressed_formats=DECOMPRESSED_FORMATS,
-        # prepare swaps a native deepseek_v3 in as the language model, with deepseek_v3's plan,
-        # and decompresses the experts as they load, which needs transformers 5.8.
+        prepare_sharded=prepare_sharded,
         ep_spec=EPSpec(
-            prepare=prepare,
             prepare_refusal=prepare_refusal,
-            prepared_ep_plan=BASE_MODEL_EP_PLAN,
+            base_model_ep_plan=BASE_MODEL_EP_PLAN,
             plan_config_attr="text_config",
             make_buildable=make_buildable,
             requires_transformers="5.8",

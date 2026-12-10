@@ -32,6 +32,7 @@ Routes
   reading its own layers and loading their weights through Transformers' conversion engine.
   Checkpoints whose model spec supports on-the-fly decompression can load their packed experts
   directly. For these checkpoints, each owner stages and broadcasts one unpacked layer at a time.
+  The Kimi model specs share their backbone and fused-expert preparation with expert parallelism.
 * Any other plan gives every rank the whole model, through ``auto_class.from_pretrained``
   (``auto_class`` defaults to ``AutoModelForCausalLM``).
 

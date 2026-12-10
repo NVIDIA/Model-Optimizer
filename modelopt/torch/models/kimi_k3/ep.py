@@ -142,7 +142,9 @@ def _patch_kimi_moe_block(kmod) -> None:
 
 
 def _patch_remote_module(module) -> bool:
-    """Apply ``prepare``'s patches to one module of Kimi-K3's code; whether it changed it."""
+    """Patch Kimi-K3's remote classes and advertise their dynamically installed experts."""
+    from transformers import PreTrainedModel
+
     changed = False
     block = getattr(module, "KimiSparseMoeBlock", None)
     if block is not None and block.__module__ == module.__name__:
@@ -159,6 +161,14 @@ def _patch_remote_module(module) -> bool:
             tie_weights, "_kimi_k3_kwargs_shim", False
         )
         _shim_tie_weights_kwargs(module.__name__.rpartition(".")[0])
+    # Transformers detects @use_experts_implementation in the source, which our runtime patch adds.
+    for cls in vars(module).values():
+        if (
+            isinstance(cls, type)
+            and cls.__module__ == module.__name__
+            and issubclass(cls, PreTrainedModel)
+        ):
+            cls._can_set_experts_implementation_cached_value = True  # type: ignore[attr-defined]
     return changed
 
 
@@ -257,12 +267,9 @@ def _register_kimi_k3_conversions() -> None:
 
 
 # What prepare refuses before it reads anything.
-_NO_CHECKPOINT = (
-    "kimi_k3: expert parallelism patches the checkpoint's own modeling code, so it needs "
-    "the checkpoint's path (apply_distributed_support's ckpt_path)."
-)
+_NO_CHECKPOINT = "kimi_k3: sharded loading needs the checkpoint's path to patch its modeling code."
 _UNTRUSTED = (
-    "kimi_k3: expert parallelism imports the checkpoint's own modeling code; "
+    "kimi_k3: sharded loading imports the checkpoint's own modeling code; "
     "load it with trust_remote_code=True."
 )
 
@@ -288,21 +295,15 @@ def prepare_refusal(
     return _onfly_decompress.decompression_refusal(hf_config)
 
 
-def prepare(
+def prepare_sharded(
     hf_config,
     *,
     ckpt_path: str | None = None,
     trust_remote_code: bool = False,
     **_,
 ):
-    """Patch Kimi-K3's remote code for an expert-parallel load, and set the plan on ``text_config``.
-
-    Its patches are process-wide (the remote MoE block class, the kimi_linear converters), so load
-    another model of that type in a new process.
-    """
-    # Not at module scope: the model registry imports this module, and modelopt.torch.utils.moe
-    # imports the registry.
-    from modelopt.torch.utils.moe import config_levels, register_torch_a2a
+    """Patch Kimi-K3's remote code and register conversions for its fused experts."""
+    from modelopt.torch.utils.moe import require_transformers
 
     if ckpt_path is None:
         raise ValueError(_NO_CHECKPOINT)
@@ -310,14 +311,10 @@ def prepare(
         # get_class_from_dynamic_module runs the checkpoint's code without checking trust.
         raise ValueError(_UNTRUSTED)
     if _model_class_ref(hf_config) is None:
-        # Before anything is installed, so the refusal leaves the process as it was.
         raise RuntimeError(_NO_MODEL_CLASS)
-
-    text_cfg = getattr(hf_config, "text_config", None) or hf_config
-
-    # The decompressor can still refuse the checkpoint, so it comes before any patch.
-    if _quantized(hf_config, ckpt_path):
-        _onfly_decompress.install_onfly_decompress(hf_config)
+    require_transformers("5.13", "Kimi-K3 sharded loading")
+    if _quantized(hf_config, ckpt_path) and not _onfly_decompress.is_marked(hf_config):
+        raise ValueError("kimi_k3: a quantized checkpoint needs its compressed-tensors config.")
 
     # This checkpoint's revision of the code; every patch is idempotent.
     package = _force_load_remote_modeling(hf_config, ckpt_path, trust_remote_code).__module__
@@ -334,16 +331,19 @@ def prepare(
         _patch_remote_module(module)
         keep_patched(f".{module.__name__.rpartition('.')[2]}", _patch_remote_module)
 
+    _register_kimi_k3_conversions()
+    text_cfg = getattr(hf_config, "text_config", None) or hf_config
+    text_cfg._experts_implementation = "grouped_mm"
+    return hf_config
+
+
+def prepare_ep(hf_config, **_):
+    """Select all-to-all only when the load places the fused experts expert-parallel."""
+    from modelopt.torch.utils.moe import register_torch_a2a
+
+    text_cfg = getattr(hf_config, "text_config", None) or hf_config
     if not getattr(text_cfg, "base_model_ep_plan", None):
         text_cfg.base_model_ep_plan = dict(BASE_MODEL_EP_PLAN)
-    # transformers builds a model only with a registered experts implementation.
     register_torch_a2a()
     text_cfg._experts_implementation = "torch_a2a"
-
-    # The decompressor rewrites these converters at the load. Without quantization_config, transformers
-    # builds no quantizer of its own.
-    _register_kimi_k3_conversions()
-    for cfg in config_levels(hf_config):
-        if getattr(cfg, "quantization_config", None) is not None:
-            cfg.quantization_config = None
     return hf_config

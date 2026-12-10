@@ -108,6 +108,7 @@ from modelopt.torch.utils.moe import (
     apply_distributed_support,
     check_distributed_support,
     config_levels,
+    prepare_sharded_model,
     register_torch_a2a,
 )
 from modelopt.torch.utils.plugins.hf_checkpoint_utils import (
@@ -2199,15 +2200,17 @@ def parallel_load_and_prepare_fsdp2(
             )
         if not supports_fsdp2_checkpoint(hf_config):
             raise NotImplementedError("The FSDP2 load cannot decompress this checkpoint.")
-        hf_config = copy.deepcopy(hf_config)
+        hf_config = prepare_sharded_model(
+            hf_config.model_type,
+            copy.deepcopy(hf_config),
+            ckpt_path=resolved_path,
+            trust_remote_code=trust_remote_code,
+        )
         compressed_names: set[str] = set()
-        if _ckpt_quant_method(hf_config) is not None:
-            _onfly_decompress.install_onfly_decompress(hf_config)
         if _decompressed_as_loaded(hf_config):
             tensor_files = _onfly_decompress.check_compressed_keys(hf_config, resolved_path)
             compressed_names = set(_onfly_decompress.stored_names(hf_config)) - {"weight"}
             _onfly_decompress.check_compressed_sidecars(resolved_path, compressed_names)
-            _onfly_decompress.clear_quantization_config(hf_config)
         else:
             tensor_files = checkpoint_tensor_files(resolved_path)
         model = build_meta_causal_lm(

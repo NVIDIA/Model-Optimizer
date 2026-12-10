@@ -88,6 +88,7 @@ Changelog
 - The helper modules of ``examples/hf_ptq`` (``vlm_utils.py``, ``cast_mxfp4_to_nvfp4.py`` and most of ``example_utils.py``) moved into the library, so other scripts can import them: model and tokenizer loading into ``modelopt.torch.utils.plugins.model_load_utils``, VLM calibration into ``modelopt.torch.utils.vlm_dataset_utils``, generation previews into ``modelopt.torch.utils.plugins.hf_generate``, the layerwise-config helpers into ``modelopt.torch.quantization.utils.layerwise_calib`` and the MXFP4 cast into ``modelopt.torch.quantization.utils.cast_mxfp4_to_nvfp4``. Scripts that imported them from the example directory import them from these modules; ``example_utils.py`` keeps the run checks and the MLflow tool, which read ``hf_ptq.py``'s parsed arguments, and ``autoquant_utils.py`` keeps recipe-driven AutoQuantize.
 
 - Multi-rank Hugging Face PTQ can automatically select whole-model FSDP2 for a model too large to replicate on one GPU. Set ``MODELOPT_EP_DEGREE=1 MODELOPT_FSDP_SIZE=world`` to select it explicitly.
+- Whole-model FSDP2 can load supported Kimi checkpoints with packed experts directly and uses the same fused expert model as expert parallelism.
 
 **Backward Breaking Changes**
 

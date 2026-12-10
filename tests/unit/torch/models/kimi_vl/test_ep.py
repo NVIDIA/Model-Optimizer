@@ -60,7 +60,7 @@ from modelopt.torch.models import _onfly_decompress, _remote_code, get_spec
 from modelopt.torch.models.kimi_k25 import ep as kimi_k25
 from modelopt.torch.models.kimi_vl import ep as kimi_vl
 from modelopt.torch.utils import distributed as dist
-from modelopt.torch.utils.moe import _routed_expert_keys
+from modelopt.torch.utils.moe import _routed_expert_keys, apply_distributed_support
 from modelopt.torch.utils.plugins import model_load_utils
 
 # Symbols the remote modeling imports that newer transformers dropped.
@@ -162,7 +162,10 @@ def test_prepare_rebuilds_the_language_model_config_without_a_decompressor(monke
     staging = dmu.get_cached_module_file
     config = _vlm_config()
 
-    assert kimi_vl.prepare(config, ckpt_path="/ckpt", trust_remote_code=True) is config
+    assert (
+        apply_distributed_support("kimi_vl", config, ckpt_path="/ckpt", trust_remote_code=True)
+        is config
+    )
 
     text = config.text_config
     assert type(text) is DeepseekV3Config
@@ -171,7 +174,7 @@ def test_prepare_rebuilds_the_language_model_config_without_a_decompressor(monke
     assert text.base_model_ep_plan["layers.*.mlp.experts.gate_up_proj"] == "grouped_gemm"
     assert text.base_model_ep_plan["layers.*.mlp.experts.down_proj"] == "grouped_gemm"
     assert _routed_expert_keys(text.base_model_ep_plan) == _routed_expert_keys(
-        get_spec("kimi_vl").ep_spec.prepared_ep_plan
+        get_spec("kimi_vl").ep_spec.base_model_ep_plan
     )
     assert import_utils.is_torch_fx_available() is False
     assert dmu.get_cached_module_file is not staging
@@ -200,9 +203,9 @@ def test_prepare_with_a_checkpoint_swaps_in_native_deepseek_v3_and_shims_tie_wei
     ``tie_weights`` twice."""
     monkeypatch.delattr(import_utils, "is_torch_fx_available", raising=False)
     monkeypatch.setattr(_onfly_decompress, "install_onfly_decompress", lambda cfg: None)
-    adapter.prepare(_vlm_config(), ckpt_path="/ckpt", trust_remote_code=True)
+    adapter.prepare_sharded(_vlm_config(), ckpt_path="/ckpt", trust_remote_code=True)
     shim = remote.vlm.tie_weights
-    adapter.prepare(_vlm_config(), ckpt_path="/ckpt", trust_remote_code=True)
+    adapter.prepare_sharded(_vlm_config(), ckpt_path="/ckpt", trust_remote_code=True)
 
     vlm_class = f"{remote.__name__.rsplit('.', 1)[-1]}.{remote.vlm.__name__}"
     assert remote.loads == [(vlm_class, "/ckpt", {"trust_remote_code": True})] * 2
@@ -214,16 +217,15 @@ def test_prepare_with_a_checkpoint_swaps_in_native_deepseek_v3_and_shims_tie_wei
 
 
 @_BOTH_ADAPTERS
-def test_a_load_off_expert_parallelism_builds_the_checkpoint_s_own_language_model(
+def test_a_load_without_sharded_preparation_builds_the_checkpoint_s_own_language_model(
     monkeypatch, adapter, remote
 ):
-    """The patch outlives the load it was made for. A later load in the process that its plan keeps
-    off expert parallelism (replicated, or FSDP2) builds from the config as read, so its VLM gets
-    the checkpoint's own language model, as with no patch; only the native config ``prepare`` makes
-    builds transformers' native one."""
+    """A later replicated load can still build the original language model from the raw config."""
     monkeypatch.setattr(_onfly_decompress, "install_onfly_decompress", lambda cfg: None)
     as_read = _vlm_config()
-    prepared = adapter.prepare(copy.deepcopy(as_read), ckpt_path="/ckpt", trust_remote_code=True)
+    prepared = adapter.prepare_sharded(
+        copy.deepcopy(as_read), ckpt_path="/ckpt", trust_remote_code=True
+    )
 
     with torch.device("meta"):
         assert type(remote.vlm(prepared).language_model) is DeepseekV3ForCausalLM
@@ -539,7 +541,7 @@ def test_the_swap_fails_loudly_when_the_remote_modeling_has_nothing_to_swap(
         del remote.DeepseekV3ForCausalLM
 
     with pytest.raises(RuntimeError, match=match):
-        adapter.prepare(_vlm_config(), ckpt_path="/ckpt", trust_remote_code=True)
+        adapter.prepare_sharded(_vlm_config(), ckpt_path="/ckpt", trust_remote_code=True)
 
 
 @pytest.mark.parametrize("adapter", [kimi_vl, kimi_k25], ids=["vl", "k25"])
@@ -588,7 +590,7 @@ def test_prepare_refuses_before_patching_anything(monkeypatch, adapter, config, 
 
     assert re.search(match, adapter.prepare_refusal(config(), **kwargs))
     with pytest.raises(ValueError, match=match):
-        adapter.prepare(config(), **kwargs)
+        adapter.prepare_sharded(config(), **kwargs)
 
     assert dmu.get_cached_module_file is unstaged_loader
 
@@ -602,7 +604,5 @@ def test_prepare_refusal_finds_nothing_in_a_checkpoint_prepare_takes(adapter):
 @pytest.mark.parametrize(
     ("model_type", "adapter"), [("kimi_vl", kimi_vl), ("kimi_k25", kimi_k25)], ids=["vl", "k25"]
 )
-def test_the_spec_routes_expert_parallelism_through_its_own_adapter(model_type, adapter):
-    """The checkpoint's code builds no EP-capable experts, so its whole EP setup is this adapter's
-    ``prepare``: another Kimi adapter's would load it without its own swap or decompression."""
-    assert get_spec(model_type).ep_spec.prepare is adapter.prepare
+def test_the_spec_routes_sharded_loading_through_its_own_adapter(model_type, adapter):
+    assert get_spec(model_type).prepare_sharded is adapter.prepare_sharded
