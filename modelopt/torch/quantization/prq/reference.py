@@ -78,6 +78,16 @@ def _two_level(dmax: float, global_amax: float) -> float:
     return _f32(_E4M3_MAX * _f32(dmax / global_amax))
 
 
+def _grid_scale(dmax: float, global_amax: float) -> float:
+    """``grid_scale`` in the kernels: the float32 scale that an E4M3 code is multiplied by."""
+    return _f32(1.0 / _two_level(dmax, global_amax))
+
+
+def _mul(t: torch.Tensor, v: float) -> torch.Tensor:
+    # Multiply by a float32 one-element tensor, which rounds the product once as the kernels do.
+    return t * torch.full((), v, dtype=t.dtype, device=t.device)
+
+
 def _div(t: torch.Tensor, v: float) -> torch.Tensor:
     # On CUDA, dividing by a Python scalar multiplies by its rounded reciprocal; divide by a
     # one-element tensor instead, which rounds the quotient once as the kernels do.
@@ -102,8 +112,9 @@ def _e4m3_block_scales(amax: torch.Tensor, dmax: float, global_amax: float) -> t
         return torch.where(amax == 0, 0.0, 1.0)
     two_level = _two_level(dmax, global_amax)
     scale = _div(amax, dmax).double() * two_level
-    scale = _div(scale.float().clamp(max=_E4M3_MAX).to(torch.float8_e4m3fn).double(), two_level)
-    return torch.where(amax == 0, 0.0, torch.where(amax.isfinite(), scale.float(), 1.0))
+    scale = scale.float().clamp(max=_E4M3_MAX).to(torch.float8_e4m3fn).float()
+    scale = _mul(scale, _grid_scale(dmax, global_amax))
+    return torch.where(amax == 0, 0.0, torch.where(amax.isfinite(), scale, 1.0))
 
 
 def _refit_amax(
@@ -119,7 +130,7 @@ def _refit_amax(
     keep |= ~((fitted > 0) & fitted.isfinite())
     if not (_valid(global_amax) and global_amax > 0):
         return scale
-    candidates = _div(_e4m3_positive_grid().double(), _two_level(dmax, global_amax)).float()
+    candidates = _mul(_e4m3_positive_grid(), _grid_scale(dmax, global_amax))
     candidates = candidates.to(fitted.device)
     # Index of the largest candidate <= fitted, clamped to the smallest one.
     idx = (torch.searchsorted(candidates, fitted.contiguous(), right=True) - 1).clamp(min=0)

@@ -78,6 +78,12 @@ __device__ __forceinline__ float block_sse(const float x, const float y, const i
   return sum;
 }
 
+// The float32 per-tensor scale of the two-level grid: an E4M3 code e decodes to e * it, as the
+// exported checkpoint's weight_scale * weight_scale_2 does.
+__device__ __forceinline__ float grid_scale(const double two_level) {
+  return static_cast<float>(1.0 / two_level);
+}
+
 // Decode scale amax / dmax, rounded to E4M3 on the two-level grid anchored at global_amax.
 __device__ __forceinline__ float e4m3_scale(const float global_amax, const float amax,
                                             const float dmax) {
@@ -92,8 +98,7 @@ __device__ __forceinline__ float e4m3_scale(const float global_amax, const float
   const double two_level = static_cast<double>(kE4M3Max * (dmax / global_amax));
   scale = static_cast<float>(scale * two_level);
   scale = static_cast<float>(static_cast<__nv_fp8_e4m3>(scale));
-  scale /= two_level;
-  return scale;
+  return scale * grid_scale(two_level);
 }
 
 __device__ __forceinline__ float e4m3_grid(const int encoding) {
@@ -121,16 +126,17 @@ __device__ __forceinline__ float refit_amax_scale(const float x_amax, const floa
   const double two_level = static_cast<double>(kE4M3Max * (dmax / global_amax));
   if (!(two_level > 0.0) || !isfinite(two_level))
     return previous_scale;
+  const float grid = grid_scale(two_level);
   int lower = 1, upper = 126;
   while (lower < upper) {
     const int encoding = (lower + upper + 1) / 2;
-    const float candidate = static_cast<float>(e4m3_grid(encoding) / two_level);
+    const float candidate = e4m3_grid(encoding) * grid;
     if (candidate <= fitted)
       lower = encoding;
     else
       upper = encoding - 1;
   }
-  return copysignf(static_cast<float>(e4m3_grid(lower) / two_level), previous_scale);
+  return copysignf(e4m3_grid(lower) * grid, previous_scale);
 }
 
 // Exponent of a positive finite amax, clamped so that 2^-shift stays a normal float; 0 otherwise.

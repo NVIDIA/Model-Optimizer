@@ -879,8 +879,7 @@ class TestExportFusedExperts:
                     )
                     for p in (gate, up)
                 ]
-                # float32 decodes within an ulp; any other codeword or scale is far off.
-                torch.testing.assert_close(torch.cat(decoded), expected[idx], rtol=1e-6, atol=0)
+                assert torch.equal(torch.cat(decoded).to(expected[idx].dtype), expected[idx])
         self._cleanup_registry(expert_type)
 
     def test_prq_export_refuses_experts_with_different_recipes(self):

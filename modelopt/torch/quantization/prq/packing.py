@@ -44,7 +44,7 @@ from ..utils.core_utils import _weight_quantizer_container
 from .backend import is_prq_quantizer
 from .codebook import PRQFormat, codebook, get_format
 from .quantize import prq_encode
-from .reference import _pow2_shift, _two_level, codebook_dmax
+from .reference import _grid_scale, _pow2_shift, codebook_dmax
 
 __all__ = [
     "check_packable",
@@ -131,8 +131,8 @@ def encode_weight(
     if gmax > 0:
         # The kernels pick E4M3 scales on the grid of gmax normalized to [1, 2); store them there.
         shift = _pow2_shift(gmax)
-        two_level = _two_level(codebook_dmax(fmt.name), gmax * 2.0**-shift)
-        scale_2 = 2.0**shift / two_level
+        # Block scales are E4M3 codes times this float32 grid scale, so they decode exactly.
+        scale_2 = math.ldexp(_grid_scale(codebook_dmax(fmt.name), gmax * 2.0**-shift), shift)
         if not torch.finfo(torch.float32).tiny <= scale_2 <= torch.finfo(torch.float32).max:
             raise ValueError(f"{fmt.name}: weight_scale_2 {scale_2} is out of float32 range")
     values, seeds, scales = prq_encode(
@@ -140,9 +140,9 @@ def encode_weight(
     )
     rows = padded.shape[:-1]
     if gmax > 0:
-        e4m3 = (scales.double() * (two_level * 2.0**-shift)).float().to(torch.float8_e4m3fn)
-        # Max scales are E4M3 grid points by construction; a mismatch means a broken encoder.
-        if not torch.equal((e4m3.double() * scale_2).float(), scales):
+        e4m3 = (scales.double() / scale_2).float().to(torch.float8_e4m3fn)
+        # What a consumer computes from the stored tensors must be the scale the search used.
+        if not torch.equal(e4m3.float() * torch.tensor(scale_2, device=scales.device), scales):
             raise RuntimeError(f"{fmt.name}: block scales are off the E4M3 grid")
     else:
         e4m3 = torch.zeros_like(scales).to(torch.float8_e4m3fn)
