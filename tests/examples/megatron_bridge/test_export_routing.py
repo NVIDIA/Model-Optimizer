@@ -29,7 +29,7 @@ import pytest
 import torch
 from _test_utils.examples.megatron_example_runner import _load_example_module
 from _test_utils.torch.distributed.utils import spawn_multiprocess_job
-from _test_utils.torch.transformers_models import create_tiny_qwen3_5_moe_vl_dir
+from _test_utils.torch.transformers_models import create_tiny_qwen3_5_moe_vl_dir, get_tiny_tokenizer
 from transformers import PretrainedConfig
 
 import modelopt.torch.quantization as mtq
@@ -492,6 +492,38 @@ def test_fake_export_rejects_unsupported_encoded_reference_before_loading(tmp_pa
     fold.assert_not_called()
 
 
+@pytest.mark.parametrize("alias", ["same-path", "symlink"])
+def test_fake_export_rejects_destination_alias_before_loading(tmp_path, alias):
+    export = _export_script()
+    args = _export_args(
+        tmp_path,
+        source_config={
+            "model_type": "deepseek_v4",
+            "architectures": ["DeepseekV4ForCausalLM"],
+            "dtype": "bfloat16",
+            "expert_dtype": "fp4",
+            "quantization_config": {"quant_method": "fp8"},
+        },
+        vllm_fakequant_export=True,
+    )
+    source = Path(args.local_checkpoint_path)
+    destination = source
+    if alias == "symlink":
+        destination = tmp_path / "source-alias"
+        destination.symlink_to(source, target_is_directory=True)
+    args.export_unified_hf_path = str(destination)
+    before = {p.name: p.read_bytes() for p in source.iterdir()}
+    with (
+        patch.object(export, "load_mbridge_model_from_hf") as load,
+        patch.object(export.mtq, "fold_weight") as fold,
+        pytest.raises(ValueError),
+    ):
+        export.main(args)
+    load.assert_not_called()
+    fold.assert_not_called()
+    assert {p.name: p.read_bytes() for p in source.iterdir()} == before
+
+
 @pytest.mark.parametrize("native_option", ["modelopt_megatron_exporter", "export_extra_modules"])
 def test_fake_export_rejects_explicit_native_writer_before_loading(tmp_path, native_option):
     export = _export_script()
@@ -841,14 +873,15 @@ def test_stock_bridge_fake_export_streams_trained_values_with_float_reference(
     from megatron.bridge.models.conversion.param_mapping import DirectMapping
     from megatron.bridge.models.deepseek import deepseek_v4_bridge
     from megatron.bridge.models.deepseek.deepseek_v4_bridge import DeepSeekV4Bridge
-    from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource, StateDict
+    from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource
     from safetensors.torch import save_file
-    from transformers import AutoConfig
+    from transformers import AutoConfig, AutoTokenizer
 
     export = _export_script()
     torch.manual_seed(42)
     model = torch.nn.Module()
     model.linear = torch.nn.Linear(256, 2, bias=False, dtype=torch.bfloat16)
+    model.dense = torch.nn.Linear(256, 2, bias=False, dtype=torch.bfloat16)
     model.hc = torch.nn.Parameter(torch.tensor([0.123456789, 1.000000119]))
     model.register_buffer("routing", torch.tensor([2**40 + 1, 17], dtype=torch.int64))
     model.config = SimpleNamespace(
@@ -872,10 +905,16 @@ def test_stock_bridge_fake_export_streams_trained_values_with_float_reference(
     )
     names = {
         "linear.weight": "layers.0.ffn.experts.0.w2.weight",
+        "dense.weight": "layers.0.attn.wq_a.weight",
         "hc": "layers.0.hc_ffn_scale",
         "routing": "layers.0.ffn.gate.tid2eid",
     }
-    values = {"linear.weight": model.linear.weight, "hc": model.hc, "routing": model.routing}
+    values = {
+        "linear.weight": model.linear.weight,
+        "dense.weight": model.dense.weight,
+        "hc": model.hc,
+        "routing": model.routing,
+    }
     expected = {names[name]: tensor.detach().clone() for name, tensor in values.items()}
     expected[names["linear.weight"]] = (
         model.linear.weight_quantizer(model.linear.weight).detach().clone()
@@ -894,6 +933,8 @@ def test_stock_bridge_fake_export_streams_trained_values_with_float_reference(
         config.expert_dtype = "fp4"
         reference[names["linear.weight"]] = torch.zeros((2, 128), dtype=torch.uint8)
         reference["layers.0.ffn.experts.0.w2.scale"] = torch.ones((2, 8))
+        reference[names["dense.weight"]] = torch.full((2, 256), 0.5, dtype=torch.float8_e4m3fn)
+        reference["layers.0.attn.wq_a.scale"] = torch.ones((1, 2))
     assert (
         export.validate_export_request(
             SimpleNamespace(ep_size=1, vllm_fakequant_export=True), config.to_dict()
@@ -908,13 +949,13 @@ def test_stock_bridge_fake_export_streams_trained_values_with_float_reference(
     (source_dir / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": dict.fromkeys(reference, "model.safetensors")})
     )
-    source = SafeTensorsStateSource(source_dir)
-    hf_pretrained = SimpleNamespace(
-        config=config,
-        state=StateDict(source),
-        model_name_or_path=str(source_dir),
-        trust_remote_code=False,
-    )
+    tokenizer = get_tiny_tokenizer()
+    tokenizer.save_pretrained(source_dir)
+    source_files = {p.name: p.read_bytes() for p in source_dir.iterdir()}
+    auto = AutoBridge.from_hf_pretrained(source_dir, local_files_only=True)
+    hf_pretrained = auto.hf_pretrained
+    source = hf_pretrained.state.source
+    config = hf_pretrained.config
     original_config = config.to_dict()
 
     class TinyNativeDiscovery(DeepSeekV4Bridge):
@@ -946,16 +987,6 @@ def test_stock_bridge_fake_export_streams_trained_values_with_float_reference(
 
     native_bridge = TinyNativeDiscovery()
     native_bridge._cached_param_objects_adapter = []
-    auto = object.__new__(AutoBridge)
-    auto.hf_pretrained = hf_pretrained
-
-    def save_artifacts(self, path, source_path):
-        # Tokenizer/config copying is unrelated to the conversion and streaming writer under test.
-        Path(path).mkdir()
-        (Path(path) / "config.json").write_text(json.dumps(self.hf_pretrained.config.to_dict()))
-        return native_bridge
-
-    monkeypatch.setattr(AutoBridge, "_save_hf_artifacts", save_artifacts)
     monkeypatch.setattr(conversion, "unwrap_model", lambda models: models)
     monkeypatch.setattr(export, "unwrap_model", lambda chunk: chunk)
     utils = deepseek_v4_bridge.quantization_utils
@@ -986,6 +1017,7 @@ def test_stock_bridge_fake_export_streams_trained_values_with_float_reference(
     assert auto.hf_pretrained.state.source is source
     assert config.to_dict() == original_config
     assert not list(tmp_path.glob(".modelopt-float-reference-*"))
+    assert {p.name: p.read_bytes() for p in source_dir.iterdir()} == source_files
     if omit_hc:
         return
     actual_source = SafeTensorsStateSource(output)
@@ -994,7 +1026,11 @@ def test_stock_bridge_fake_export_streams_trained_values_with_float_reference(
     for name, tensor in expected.items():
         assert actual[name].dtype == tensor.dtype
         assert torch.equal(actual[name].view(torch.uint8), tensor.view(torch.uint8))
-        assert not torch.equal(actual[name], reference[name])
+        assert (
+            actual[name].dtype != reference[name].dtype
+            or actual[name].shape != reference[name].shape
+            or not torch.equal(actual[name].view(torch.uint8), reference[name].view(torch.uint8))
+        )
     assert not model.linear.weight_quantizer.is_enabled
     assert not (output / "quantizer_state.pth").exists()
     assert not (output / "quant_recipe.yaml").exists()
@@ -1005,6 +1041,11 @@ def test_stock_bridge_fake_export_streams_trained_values_with_float_reference(
     for field in ("layer_types", "compress_ratios"):
         if field in original_config:
             assert saved_config[field] == original_config[field]
+    reloaded_config = AutoConfig.from_pretrained(output, local_files_only=True)
+    reloaded_tokenizer = AutoTokenizer.from_pretrained(output, local_files_only=True)
+    assert reloaded_config.num_nextn_predict_layers == 0
+    assert reloaded_tokenizer.get_vocab() == tokenizer.get_vocab()
+    assert reloaded_tokenizer.encode("hello world") == tokenizer.encode("hello world")
     unchanged = source.load_tensors(source.get_all_keys())
     assert all(
         torch.equal(unchanged[name].view(torch.uint8), tensor.view(torch.uint8))

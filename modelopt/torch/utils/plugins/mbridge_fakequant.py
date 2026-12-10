@@ -88,12 +88,22 @@ def _floating_config(config: dict) -> dict | None:
     return config
 
 
-def validate_fakequant_reference(config: dict) -> None:
+def _check_destination(source: str | Path, export_dir: str | Path) -> None:
+    if Path(source).resolve() == Path(export_dir).resolve():
+        raise ValueError("Fake-quantized export destination must differ from its HF reference.")
+
+
+def validate_fakequant_reference(
+    config: dict, *, source: str | Path | None = None, export_dir: str | Path | None = None
+) -> None:
     """Reject encoded references whose source codec cannot safely be bypassed."""
     _floating_config(config)
+    if source is not None and export_dir is not None:
+        _check_destination(source, export_dir)
 
 
 def _prepare_reference(source: Path, config: dict, export_dir: str | Path) -> str:
+    _check_destination(source, export_dir)
     if not source.is_dir():
         raise ValueError("Fake-quantized export needs a local HF checkpoint directory.")
     index = json.loads(resolve_checkpoint_file(source, "model.safetensors.index.json").read_text())

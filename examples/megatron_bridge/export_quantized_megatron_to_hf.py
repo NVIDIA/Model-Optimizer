@@ -273,7 +273,11 @@ def validate_export_request(
         raise ValueError("--ep_size must be positive.")
     text_config = source_config.get("text_config") or source_config
     if args.vllm_fakequant_export:
-        validate_fakequant_reference(source_config)
+        validate_fakequant_reference(
+            source_config,
+            source=getattr(args, "local_checkpoint_path", None),
+            export_dir=getattr(args, "export_unified_hf_path", None),
+        )
     num_experts = next(
         (
             text_config[key]
@@ -375,9 +379,8 @@ def export_vllm_fakequant(bridge, model: list, export_dir: str) -> None:
             "(quantizer_state.pth and quant_recipe.yaml); see the Pre-Requisites in "
             "examples/megatron_bridge/README.md."
         )
-    with dist.fail_together("Fake-quantized export quantizers"):
-        for chunk in model:
-            check_mcore_vllm_fakequant_quantizers(unwrap_model(chunk))
+    for chunk in model:
+        check_mcore_vllm_fakequant_quantizers(unwrap_model(chunk))
     with floating_hf_reference(bridge, export_dir) as export_bridge:
         with dist.fail_together("Fold fake-quantized export weights"):
             for chunk in model:
