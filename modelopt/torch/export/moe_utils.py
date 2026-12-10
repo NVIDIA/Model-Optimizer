@@ -23,7 +23,7 @@ import torch
 import torch.nn as nn
 from torch.distributed.tensor import DTensor, Replicate, Shard
 
-from modelopt.torch.export.quant_format import GGML_FORMATS, PRQ_FORMATS
+from modelopt.torch.export.quant_format import GGML_FORMATS
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
 from modelopt.torch.quantization.prq import is_prq_quantizer
 
@@ -258,16 +258,16 @@ def _export_fused_experts_keep_fused(module: nn.Module, dtype: torch.dtype) -> N
                 )
                 enabled = [e for _, shard in sorted(gathered) for e in shard]
         if any(enabled) and any(
-            getattr(q, "num_bits", None) in GGML_FORMATS | PRQ_FORMATS for q in weight_quantizers
+            getattr(q, "num_bits", None) in GGML_FORMATS for q in weight_quantizers
         ):
             # A GGML format packs each expert's weight into its blocks and registers no weight_scale
             # for the fold to stack. Decided on the gathered states and on the format, which a recipe
             # sets by module name and so is the same for every expert on every rank: every rank
             # refuses alike.
             raise NotImplementedError(
-                f"{type(module).__name__}.{proj}: GGML formats and PRQ formats pack each expert's "
-                "weight themselves, which the keep-fused fold cannot stack; only the per-expert "
-                "export writes them."
+                f"{type(module).__name__}.{proj}: GGML formats pack each expert's weight with no "
+                "weight_scale, which the keep-fused fold cannot stack; only the per-expert export "
+                "writes them."
             )
         if all(enabled):
             if not is_dt and not len(weight_quantizers) == wdata.shape[0] == n:

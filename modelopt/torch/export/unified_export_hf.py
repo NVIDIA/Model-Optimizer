@@ -1269,14 +1269,14 @@ def _check_export_offload(model, *, whole_state=False):
         )
 
 
-def _prepare_model_for_export(model, dtype, is_modelopt_qlora):
+def _prepare_model_for_export(model, dtype, is_modelopt_qlora, keep_fused_experts=False):
     """Run the shared export setup. Packing the weights is a separate step.
 
     Both export paths call this so they cannot drift. Returns the dtype, the tied-weight map and
     the quant config.
     """
     _check_export_offload(model, whole_state=True)
-    assert_prq_exportable(model)
+    assert_prq_exportable(model, keep_fused_experts)
 
     _convert_custom_backends(model)
     dtype = _resolve_export_dtype(model, dtype)
@@ -1357,7 +1357,9 @@ def _process_hf_model_for_export(
     there the fused MoE experts stay fused, since each rank folds only its local shard, and the
     writer then splits each rank's experts into per-expert tensors.
     """
-    dtype, _, quant_config = _prepare_model_for_export(model, dtype, is_modelopt_qlora)
+    dtype, _, quant_config = _prepare_model_for_export(
+        model, dtype, is_modelopt_qlora, keep_fused_experts=True
+    )
     # Only the no-gather writer calls this, and only for a sharded model, so the experts stay fused
     # without reading the plan a second time.
     pack_quantized_weights(model, dtype, is_modelopt_qlora, keep_fused_experts=True)

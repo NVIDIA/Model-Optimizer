@@ -528,11 +528,13 @@ def uses_prq_quantization(module: nn.Module) -> bool:
     return any(is_prq_quantizer(m) for m in module.modules())
 
 
-def assert_prq_exportable(model: nn.Module) -> None:
+def assert_prq_exportable(model: nn.Module, keep_fused_experts: bool = False) -> None:
     """Refuse, before export changes anything, PRQ layers that the packed export cannot write.
 
     ``prq.pack_weight`` repeats the per-weight checks, but by then earlier layers are packed.
+    ``keep_fused_experts`` is the no-gather export's, whose fused experts PRQ cannot pack.
     """
+    packed: set[int] = set()
     for name, module in model.named_modules():
         where = name or type(module).__name__
         has_prq_experts = False
@@ -542,7 +544,13 @@ def assert_prq_exportable(model: nn.Module) -> None:
                 raise NotImplementedError(
                     f"{where}.{weight_name}: PRQ export packs only linear weights."
                 )
+            if per_expert and keep_fused_experts:
+                raise NotImplementedError(
+                    f"{where}.{weight_name}: PRQ packs each expert's weight, which the no-gather "
+                    "export, keeping experts fused, cannot write."
+                )
             has_prq_experts |= per_expert
+            packed.update(map(id, quantizers))
             # Fused experts are packed from a dequantized copy, so check what the module stores.
             weight = getattr(module, weight_name, None)
             if not (
@@ -564,12 +572,15 @@ def assert_prq_exportable(model: nn.Module) -> None:
                     f"{where}.{weight_name}: PRQ export needs the per-tensor amax that max "
                     "calibration records for block_sizes of type 'dynamic'."
                 )
-            input_quantizer = getattr(
-                module, quantizer_attr_names(weight_name).input_quantizer, None
-            )
+            attrs = quantizer_attr_names(weight_name)
             for q in quantizers:
                 if is_prq_quantizer(q):
-                    check_weight_packable(weight.shape[-1], q, input_quantizer)
+                    check_weight_packable(
+                        weight.shape[-1],
+                        q,
+                        getattr(module, attrs.input_quantizer, None),
+                        getattr(module, attrs.output_quantizer, None),
+                    )
         if has_prq_experts:
             experts = [
                 q
@@ -583,6 +594,9 @@ def assert_prq_exportable(model: nn.Module) -> None:
                     f"{where}: PRQ export needs one format and block size for every expert "
                     "projection, as the quant config lists one recipe per experts module."
                 )
+    for name, quantizer in model.named_modules():
+        if is_prq_quantizer(quantizer) and id(quantizer) not in packed:
+            raise NotImplementedError(f"{name}: PRQ export packs only weight quantizers.")
 
 
 def _get_quantization_from_quantizers(

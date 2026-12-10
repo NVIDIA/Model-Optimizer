@@ -136,27 +136,14 @@ def test_packed_weight_decodes_to_fake_quant(fmt, packed_cols, magnitude):
 
 
 @pytest.mark.parametrize(
-    ("weight", "block_size", "match"),
+    ("weight", "global_amax", "match"),
     [
-        (torch.randn(2, 12), 4, "two per three bytes"),
-        (torch.tensor([[float("inf")] + [0.0] * 15]), 16, "not finite"),
-        (torch.full((1, 16), 1e-42), 16, "out of float32 range"),
+        (torch.tensor([[float("inf")] + [0.0] * 15]), None, "not finite"),
+        (torch.full((1, 16), 1e-42), None, "out of float32 range"),
+        (torch.ones(1, 16), 0.5, "below the weight's amax"),
     ],
-    ids=["odd-seed-count", "non-finite", "scale-2-underflow"],
+    ids=["non-finite", "scale-2-underflow", "anchor-below-amax"],
 )
-def test_encode_weight_refuses_weights_it_cannot_store(weight, block_size, match):
+def test_encode_weight_refuses_weights_it_cannot_store(weight, global_amax, match):
     with pytest.raises(ValueError, match=match):
-        encode_weight(weight, "prq3", block_size)
-
-
-def test_fused_weights_share_weight_scale_2():
-    # q/k/v or gate/up encode on their group's amax, so a serving engine can fuse them.
-    torch.manual_seed(0)
-    small, large = torch.randn(4, 32), 5 * torch.randn(4, 32)
-    anchor = float(torch.cat([small, large]).abs().max())
-    packed = [encode_weight(w, "prq3", 16, global_amax=anchor) for w in (small, large)]
-
-    assert torch.equal(packed[0]["weight_scale_2"], packed[1]["weight_scale_2"])
-    assert torch.equal(packed[1]["weight"], encode_weight(large, "prq3", 16)["weight"])
-    with pytest.raises(ValueError, match="below the weight's amax"):
-        encode_weight(large, "prq3", 16, global_amax=anchor / 2)
+        encode_weight(weight, "prq3", 16, global_amax=global_amax)

@@ -47,7 +47,6 @@ from .quantize import prq_encode
 from .reference import _grid_scale, _pow2_shift, check_block_size, codebook_dmax
 
 __all__ = [
-    "check_packable",
     "check_weight_packable",
     "decode_weight",
     "encode_weight",
@@ -139,23 +138,27 @@ def encode_weight(
     values, seeds, scales = prq_encode(
         padded, fmt, block_size=block_size, sign_scale=sign_scale, global_amax=gmax
     )
-    rows = padded.shape[:-1]
     if gmax > 0:
         e4m3 = (scales.double() / scale_2).float().to(torch.float8_e4m3fn)
-        # What a consumer computes from the stored tensors must be the scale the search used.
-        if not torch.equal(e4m3.float() * torch.tensor(scale_2, device=scales.device), scales):
-            raise RuntimeError(f"{fmt.name}: block scales are off the E4M3 grid")
     else:
-        e4m3 = torch.zeros_like(scales).to(torch.float8_e4m3fn)
-        scale_2 = 0.0
-    seeds = seeds.reshape(-1, padded.shape[-1] // fmt.vector_size)
-    packed_seeds = pack_seeds(seeds, fmt)
-    _check_decode(packed_seeds, scales.reshape(len(seeds), -1), values.reshape(len(seeds), -1), fmt)
-    return {
-        "weight": packed_seeds.reshape(*rows, -1),
-        "weight_scale": e4m3.reshape(*rows, -1),
+        e4m3, scale_2 = torch.zeros_like(scales).to(torch.float8_e4m3fn), 0.0
+    kp = padded.shape[-1]
+    packed = {
+        "weight": pack_seeds(seeds.reshape(-1, kp // fmt.vector_size), fmt),
+        "weight_scale": e4m3.reshape(-1, kp // block_size),
         "weight_scale_2": torch.tensor(scale_2, dtype=torch.float32, device=weight.device),
     }
+    # A consumer must decode the stored tensors to the fake quant; chunked to bound temporaries.
+    values = values.reshape(-1, kp)
+    step = max(1, (1 << 24) // kp)
+    for i in range(0, len(values), step):
+        chunk = {k: v[i : i + step] if v.dim() else v for k, v in packed.items()}
+        if not torch.equal(
+            decode_weight(**chunk, fmt=fmt, in_features=kp).to(values.dtype), values[i : i + step]
+        ):
+            raise RuntimeError(f"{fmt.name}: packed weights do not decode to the fake quant")
+    rows = padded.shape[:-1]
+    return {k: v.reshape(*rows, -1) if v.dim() else v for k, v in packed.items()}
 
 
 def iter_prq_weights(module: nn.Module) -> Iterator[tuple[str, list[TensorQuantizer], bool]]:
@@ -174,14 +177,16 @@ def iter_prq_weights(module: nn.Module) -> Iterator[tuple[str, list[TensorQuanti
             yield name, quantizers, per_expert
 
 
-def check_weight_packable(k: int, quantizer: TensorQuantizer, input_quantizer=None) -> None:
+def check_weight_packable(
+    k: int, quantizer: TensorQuantizer, input_quantizer=None, output_quantizer=None
+) -> None:
     """Raise unless :func:`pack_weight` can write a weight with rows of ``k`` for these quantizers."""
     inputs = (
         list(input_quantizer)
         if isinstance(input_quantizer, SequentialQuantizer)
         else [input_quantizer]
     )
-    if any(isinstance(q, TensorQuantizer) and q.is_enabled for q in inputs):
+    if any(isinstance(q, TensorQuantizer) and q.is_enabled for q in [*inputs, output_quantizer]):
         raise NotImplementedError("PRQ export is weight-only.")
     # Even a disabled quantizer applies these, and the checkpoint does not record them.
     if any(
@@ -214,23 +219,6 @@ def pack_weight(
         sign_scale=(quantizer.backend_extra_args or {}).get("sign_scale", True),
         global_amax=float(amax),
     )
-
-
-def _check_decode(
-    packed: torch.Tensor, scales: torch.Tensor, values: torch.Tensor, fmt: PRQFormat
-) -> None:
-    """Raise unless the packed seeds and the kernel's scales reproduce the quantized ``values``.
-
-    Uses the kernel's float32 scales: ``weight_scale * weight_scale_2`` can differ from them by an
-    ulp. Chunked over rows to bound the decode temporaries.
-    """
-    cb = codebook(fmt, packed.device)
-    step = max(1, (1 << 24) // values.shape[-1])
-    for i in range(0, len(values), step):
-        decoded = cb[unpack_seeds(packed[i : i + step], fmt).long()].flatten(-2)
-        decoded *= scales[i : i + step].repeat_interleave(decoded.shape[-1] // scales.shape[-1], -1)
-        if not torch.equal(decoded.to(values.dtype), values[i : i + step]):
-            raise RuntimeError(f"{fmt.name}: packed weights do not decode to the fake quant")
 
 
 def decode_weight(
