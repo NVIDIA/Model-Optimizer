@@ -28,7 +28,7 @@ from onnxruntime.quantization.calibrate import (
     TensorsData,
 )
 
-from modelopt.onnx.quantization import ort_patches
+from modelopt.onnx.quantization import ort_calibration_per_node, ort_patches
 from modelopt.onnx.quantization.ort_calibration import (
     _collect_value,
     _prepare_histogram_data,
@@ -216,3 +216,147 @@ def test_restore_histogram_calibration_dtypes_clamps_fp16():
     assert tensor_range.std == fp16_limits.max
     assert tensor_range.hist_edges.dtype == np.float32
     assert "missing_tensor" not in tensors_range
+
+
+def _snapshot_ort_patch_targets(monkeypatch):
+    """Save current ORT class/module attributes so monkeypatch restores them on teardown."""
+    patch_targets = (
+        (
+            ort_patches.MinMaxCalibrater,
+            ("augment_graph", "collect_data", "compute_data", "merge_range"),
+        ),
+        (ort_patches.HistogramCalibrater, ("augment_graph", "collect_data")),
+        (
+            ort_patches.HistogramCollector,
+            ("collect", "collect_value", "collect_absolute_value"),
+        ),
+        (ort_patches.calibrate, ("create_calibrator",)),
+        (
+            ort_patches.CalibraterBase,
+            ("__init__", "create_inference_session", "select_tensors_to_calibrate"),
+        ),
+        (ort_patches.QDQQuantizer, ("check_opset_version", "_make_scale_zp_initializers")),
+        (ort_patches.BaseQuantizer, ("adjust_tensor_ranges",)),
+        (ort_patches.qdq_quantizer, ("compute_scale_zp",)),
+    )
+    for owner, attributes in patch_targets:
+        for attribute in attributes:
+            monkeypatch.setattr(owner, attribute, getattr(owner, attribute, None), raising=False)
+
+
+class _TwoBatchReader(CalibrationDataReader):
+    def __init__(self, batches):
+        self._batches = batches
+        self.rewind()
+
+    def get_next(self):
+        batch = next(self._iter, None)
+        return dict(batch) if batch is not None else None
+
+    def rewind(self):
+        self._iter = iter(self._batches)
+
+
+@pytest.mark.parametrize(
+    ("calibrate_method", "calib_extra", "num_batches"),
+    [
+        (CalibrationMethod.MinMax, {"CalibTensorRangeSymmetric": True}, 1),
+        (
+            CalibrationMethod.MinMax,
+            {
+                "CalibTensorRangeSymmetric": False,
+                "CalibMovingAverage": True,
+                "CalibMovingAverageConstant": 0.25,
+            },
+            2,
+        ),
+        (CalibrationMethod.Entropy, {"CalibTensorRangeSymmetric": True}, 2),
+        (CalibrationMethod.Percentile, {"CalibTensorRangeSymmetric": True}, 2),
+        (CalibrationMethod.Percentile, {"CalibTensorRangeSymmetric": False}, 2),
+    ],
+)
+def test_single_node_calibration_end_to_end(
+    tmp_path, monkeypatch, calibrate_method, calib_extra, num_batches
+):
+    # Avoid repeated full-process GC pauses inside per-node calibration loops on tiny test graphs.
+    monkeypatch.setattr(ort_calibration_per_node.gc, "collect", lambda: 0)
+    const_bias = numpy_helper.from_array(np.array([[0.5, -0.5, 0.25, -0.25]], dtype=np.float32))
+    graph = helper.make_graph(
+        [
+            helper.make_node("Constant", [], ["bias"], name="const_bias", value=const_bias),
+            helper.make_node("Add", ["input", "bias"], ["output"], name="add_0"),
+        ],
+        "per_node_calib",
+        [helper.make_tensor_value_info("input", TensorProto.FLOAT, [2, 4])],
+        [helper.make_tensor_value_info("output", TensorProto.FLOAT, [2, 4])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 19)])
+    model.ir_version = 10
+    model_path = tmp_path / "model.onnx"
+    onnx.save(model, model_path)
+
+    all_batches = [
+        {"input": np.array([[1.0, -2.0, 3.0, -4.0], [0.5, 1.5, -1.5, 2.5]], dtype=np.float32)},
+        {"input": np.array([[-3.0, 4.0, -1.0, 2.0], [2.0, -0.5, 0.5, -2.0]], dtype=np.float32)},
+    ]
+    batches = all_batches[:num_batches]
+    extra_options = {
+        "ExecutionProviders": ["CPUExecutionProvider"],
+        "ActivationSymmetric": calib_extra.get("CalibTensorRangeSymmetric", True),
+        **calib_extra,
+    }
+
+    std_scales = None
+    if calibrate_method == CalibrationMethod.MinMax and not calib_extra.get("CalibMovingAverage"):
+        # Capture standard MinMax scales before patch_ort_modules(True) replaces augment_graph.
+        with monkeypatch.context() as mp:
+            _snapshot_ort_patch_targets(mp)
+            std_out = tmp_path / "standard.quant.onnx"
+            patch_ort_modules(False)
+            _quantize_static(
+                model_path,
+                std_out,
+                _TwoBatchReader(batches),
+                nodes_to_quantize=["add_0"],
+                op_types_to_quantize=["Add"],
+                calibrate_method=calibrate_method,
+                extra_options=extra_options,
+            )
+            std_scales = {
+                i.name: numpy_helper.to_array(i)
+                for i in onnx.load(std_out).graph.initializer
+                if i.name.endswith("_scale")
+            }
+
+    with monkeypatch.context() as mp:
+        _snapshot_ort_patch_targets(mp)
+        per_node_out = tmp_path / "per_node.quant.onnx"
+        patch_ort_modules(True)
+        _quantize_static(
+            model_path,
+            per_node_out,
+            _TwoBatchReader(batches),
+            nodes_to_quantize=["add_0"],
+            op_types_to_quantize=["Add"],
+            calibrate_method=calibrate_method,
+            extra_options=extra_options,
+        )
+
+    quantized = onnx.load(per_node_out)
+    assert any(n.op_type == "QuantizeLinear" for n in quantized.graph.node)
+    assert any(n.op_type == "DequantizeLinear" for n in quantized.graph.node)
+    sess = ort.InferenceSession(per_node_out, providers=["CPUExecutionProvider"])
+    out = sess.run(None, batches[0])[0]
+    assert out.shape == (2, 4) and np.isfinite(out).all()
+
+    if std_scales is not None:
+        per_node_scales = {
+            i.name: numpy_helper.to_array(i)
+            for i in quantized.graph.initializer
+            if i.name.endswith("_scale")
+        }
+        assert set(per_node_scales) == set(std_scales)
+        for name in per_node_scales:
+            np.testing.assert_allclose(
+                per_node_scales[name], std_scales[name], rtol=1e-5, atol=1e-6
+            )

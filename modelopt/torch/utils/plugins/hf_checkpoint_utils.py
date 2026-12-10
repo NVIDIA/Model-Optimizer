@@ -29,14 +29,15 @@ import json
 import os
 import re
 import shutil
+import stat
 import warnings
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 import torch
-from huggingface_hub import HfApi, snapshot_download
+from huggingface_hub import HfApi, constants, snapshot_download
 from huggingface_hub.errors import (
     GatedRepoError,
     HFValidationError,
@@ -182,29 +183,55 @@ def _sanitize_llama3_rope_config(config_data: dict[str, Any], model: Any) -> Non
             rope_config["rope_theta"] = rope_theta
 
 
-def sanitize_hf_config_for_deployment(config_data: dict[str, Any], model: Any) -> None:
-    """Sanitize exported Hugging Face config metadata for deployment runtimes.
+def _auto_config_target(auto_map: Any) -> str | None:
+    """The full reference an ``auto_map`` gives for ``AutoConfig``, ``<repo>--`` prefix included.
 
-    Fix conservative deployment-only config incompatibilities:
-
-    * remove legacy config/model auto mappings from native NemotronH exports;
-    * add missing llama3 ``rope_theta`` metadata when available;
-    * trim trailing MTP/next-token-prediction ``layer_types`` entries only when
-      the mismatch is exactly explained by next-token-prediction metadata.
+    The prefix names the repository whose code implements the class, so references that differ only
+    in it are different classes. ModelOpt's loaders load a Hub model from its local snapshot, which
+    saves no prefix, so an export restores names only when its reference matches the source's.
     """
-    model_config = getattr(model, "config", None)
-    auto_map = config_data.get("auto_map")
-    if isinstance(auto_map, dict) and type(model_config).__module__.startswith(
-        "transformers.models.nemotron_h."
+    target = auto_map.get("AutoConfig") if isinstance(auto_map, dict) else None
+    return target if isinstance(target, str) else None
+
+
+def _restore_source_field_names(
+    config_data: dict[str, Any], model_config: Any, source_config: Any
+) -> None:
+    """Write renamed top-level fields back under the names the source ``config.json`` used.
+
+    Only when the export keeps the source's own ``AutoConfig``: a trusted reload then builds the
+    source's config class, which reads the source's field names. The class the export loaded with
+    can rename them: transformers' built-in ``nemotron_h_omni`` stores the source's ``llm_config``
+    as ``text_config``, which the checkpoint's own class exposes only as a read-only property, so
+    the reload fails -- and renamed fields it does accept would silently fall back to their
+    defaults. An export that names a different ``AutoConfig`` reads its own names, so it is left
+    alone.
+    """
+    target = _auto_config_target(config_data.get("auto_map"))
+    if (
+        not isinstance(source_config, dict)
+        or target is None
+        or target != _auto_config_target(source_config.get("auto_map"))
     ):
-        # The native schema cannot reload through the source's legacy read-only config.
-        for auto_class in ("AutoConfig", "AutoModel", "AutoModelForCausalLM"):
-            auto_map.pop(auto_class, None)
-        if not auto_map:
-            config_data.pop("auto_map")
+        return
+    renames: dict[str, Any] = {}
+    # A config may set either table to ``None`` to mean "no renames".
+    for table_name in ("attribute_map", "_legacy_field_names"):
+        table = getattr(model_config, table_name, None)
+        if isinstance(table, Mapping):
+            renames.update(table)
+    for source_name, name in renames.items():
+        if (
+            source_name in source_config
+            and name not in source_config
+            and name in config_data
+            and source_name not in config_data
+        ):
+            config_data[source_name] = config_data.pop(name)
 
-    _sanitize_llama3_rope_config(config_data, model)
 
+def _trim_nextn_layer_types(config_data: dict[str, Any], model: Any) -> None:
+    """Trim trailing ``layer_types`` entries exactly explained by next-token-prediction layers."""
     num_hidden_layers = _as_nonnegative_int(config_data.get("num_hidden_layers"))
     layer_types = config_data.get("layer_types")
     if num_hidden_layers is None or not isinstance(layer_types, list):
@@ -227,6 +254,37 @@ def sanitize_hf_config_for_deployment(config_data: dict[str, Any], model: Any) -
             stacklevel=2,
         )
         config_data["layer_types"] = layer_types[:num_hidden_layers]
+
+
+def sanitize_hf_config_for_deployment(
+    config_data: dict[str, Any], model: Any, source_config: dict[str, Any] | None = None
+) -> None:
+    """Sanitize exported Hugging Face config metadata for deployment runtimes.
+
+    Fix conservative deployment-only config incompatibilities:
+
+    * remove legacy config/model auto mappings from native NemotronH exports;
+    * add missing llama3 ``rope_theta`` metadata when available;
+    * trim trailing MTP/next-token-prediction ``layer_types`` entries only when
+      the mismatch is exactly explained by next-token-prediction metadata;
+    * write fields the loaded config class renamed back under the names ``source_config`` (the
+      source checkpoint's ``config.json``) used, when the export keeps the source's remote
+      ``AutoConfig``.
+    """
+    model_config = getattr(model, "config", None)
+    auto_map = config_data.get("auto_map")
+    if isinstance(auto_map, dict) and type(model_config).__module__.startswith(
+        "transformers.models.nemotron_h."
+    ):
+        # The native schema cannot reload through the source's legacy read-only config.
+        for auto_class in ("AutoConfig", "AutoModel", "AutoModelForCausalLM"):
+            auto_map.pop(auto_class, None)
+        if not auto_map:
+            config_data.pop("auto_map")
+    _sanitize_llama3_rope_config(config_data, model)
+    _trim_nextn_layer_types(config_data, model)
+    # Last, so the fixes above read the names the loaded class uses.
+    _restore_source_field_names(config_data, model_config, source_config)
 
 
 def _is_hf_hub_offline() -> bool:
@@ -351,8 +409,13 @@ def load_multimodal_components(
 
     multimodal_state_dict = {}
 
+    # The checkpoint's publisher controls its index and links, so read only files that resolve
+    # inside it: a shard name like "../x" or a link out of it would read any file on the host.
     if safetensors_file.is_file():
         print(f"Loading multimodal components from single file: {safetensors_file}")
+        safetensors_file = resolve_checkpoint_file(
+            hf_checkpoint_path, "model.safetensors", max_bytes=None
+        )
         with safe_open(safetensors_file, framework="pt") as f:
             multimodal_keys = [
                 key
@@ -364,8 +427,8 @@ def load_multimodal_components(
 
     elif safetensors_index_file.is_file():
         print(f"Loading multimodal components from sharded model: {hf_checkpoint_path}")
-        with open(safetensors_index_file) as f:
-            safetensors_index = json.load(f)
+        index_path = resolve_checkpoint_file(hf_checkpoint_path, "model.safetensors.index.json")
+        safetensors_index = json.loads(index_path.read_text())
 
         all_shard_files = sorted(
             {
@@ -375,7 +438,9 @@ def load_multimodal_components(
             }
         )
         for shard_file in all_shard_files:
-            safetensors_filepath = Path(hf_checkpoint_path) / shard_file
+            safetensors_filepath = resolve_checkpoint_file(
+                hf_checkpoint_path, shard_file, max_bytes=None
+            )
             with safe_open(safetensors_filepath, framework="pt") as f:
                 for key in f.keys():  # noqa: SIM118
                     if key.startswith(prefixes):
@@ -427,7 +492,9 @@ def _matches_any_pattern(file_name: str, patterns: tuple[str, ...]) -> bool:
 # A hub snapshot stores every entry as a symlink into a sibling ``blobs/`` directory, so
 # "inside the checkpoint" has to mean the snapshot dir OR that blob root. Getting this wrong
 # in either direction is costly: reject links and no hub checkpoint works, follow them blindly
-# and a checkpoint can name any file on the host.
+# and a checkpoint can name any file on the host. Since huggingface_hub 1.32, a repo blob may link
+# on into a store the whole cache shares, so a checkpoint inside the configured Hugging Face cache
+# (HF_HUB_CACHE) may use any file in that cache; so may any other folder placed there.
 
 
 def _is_relative_to(path: Path, root: Path) -> bool:
@@ -438,7 +505,11 @@ def _snapshot_blob_root(source_root: Path) -> Path | None:
     if source_root.parent.name != "snapshots":
         return None
     blob_root = source_root.parent.parent / "blobs"
-    return blob_root.resolve(strict=True) if blob_root.is_dir() else None
+    if not blob_root.is_dir():
+        return None
+    # A ``blobs`` that links out of its repository would make wherever it points a checkpoint root.
+    resolved = blob_root.resolve(strict=True)
+    return resolved if _is_relative_to(resolved, source_root.parent.parent) else None
 
 
 def _allowed_source_roots(src_dir: Path) -> list[Path]:
@@ -447,6 +518,15 @@ def _allowed_source_roots(src_dir: Path) -> list[Path]:
     if blob_root := _snapshot_blob_root(source_root):
         allowed_roots.append(blob_root)
     return allowed_roots
+
+
+def _hub_cache_root(src_dir: Path) -> Path | None:
+    """``HF_HUB_CACHE`` if ``src_dir`` is inside it, else ``None``, as when it is unresolvable."""
+    try:
+        hub_cache = Path(constants.HF_HUB_CACHE).resolve()
+    except (OSError, RuntimeError):  # RuntimeError: a symlink loop on Python < 3.13
+        return None
+    return hub_cache if _is_relative_to(src_dir.resolve(strict=True), hub_cache) else None
 
 
 def resolve_checkpoint_file(
@@ -459,15 +539,30 @@ def resolve_checkpoint_file(
     src = src_dir / relative_path
     try:
         resolved_src = src.resolve(strict=True)
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:  # RuntimeError: a symlink loop on Python < 3.13
         raise ValueError(f"checkpoint source is not a readable regular file: {src}") from exc
     if not resolved_src.is_file():
         raise ValueError(f"checkpoint source must resolve to a regular file: {src}")
     if not any(_is_relative_to(resolved_src, root) for root in _allowed_source_roots(src_dir)):
-        raise ValueError(f"checkpoint source is outside the checkpoint directory: {src}")
+        hub_cache = _hub_cache_root(src_dir)
+        if hub_cache is None or not _is_relative_to(resolved_src, hub_cache):
+            raise ValueError(f"checkpoint source is outside the checkpoint directory: {src}")
     if max_bytes is not None and resolved_src.stat().st_size > max_bytes:
         raise ValueError(f"checkpoint source exceeds the {max_bytes}-byte size limit: {src}")
     return resolved_src
+
+
+def _copy_into_export(src: Path, dst: Path) -> None:
+    """Copy ``src`` to a new ``dst`` with the export's own mode, keeping ``src``'s execute bits.
+
+    The export reads the source and saves a file of its own, as with every file it writes, so the
+    source's mode is not carried over: not the hub's read-only shared store, not an owner-only file.
+    """
+    shutil.copyfile(src, dst)
+    mode = stat.S_IMODE(dst.stat().st_mode)
+    # Execute where the copy is readable, so a shipped helper script still runs from the export.
+    if execute := src.stat().st_mode & 0o111 & (mode & 0o444) >> 2:
+        dst.chmod(mode | execute)
 
 
 def off_index_safetensors_files(src: "str | os.PathLike | None") -> list[str]:
@@ -712,9 +807,10 @@ def copy_off_index_safetensors(
     copied = []
     for name in names:
         target = Path(dst) / name
-        if target.exists():
+        # A dangling link fails exists(); copying through it would write outside the export.
+        if target.exists() or target.is_symlink():
             continue
-        # copy2 follows symlinks, so a checkpoint shipping ``x.safetensors -> /etc/passwd`` would
+        # Copying follows symlinks, so a checkpoint shipping ``x.safetensors -> /etc/passwd`` would
         # copy whatever that names into the export under an approved-looking name. The question
         # is where the link LANDS, not whether it is a link: a Hugging Face snapshot stores every
         # file as a symlink into ``../../blobs/<sha>``, so refusing links outright drops the
@@ -723,14 +819,14 @@ def copy_off_index_safetensors(
         #
         # resolve_checkpoint_file already draws that line and is tested against both shapes: it
         # resolves strictly, demands a regular file, and demands the target sit under the
-        # checkpoint dir or its sibling ``blobs/``. max_bytes=None because its default bounds
-        # metadata, and these are weight files.
+        # checkpoint dir, its sibling ``blobs/`` or, for one inside the Hugging Face cache, that
+        # cache. max_bytes=None because its default bounds metadata, and these are weight files.
         try:
             source = resolve_checkpoint_file(Path(src), name, max_bytes=None)
         except ValueError as exc:
             warnings.warn(f"Skipping {name}: {exc}")
             continue
-        shutil.copy2(source, target)
+        _copy_into_export(source, target)
         copied.append(name)
     if copied:
         print(f"Copied off-index safetensors into {dst}: {copied}")
@@ -778,12 +874,23 @@ def copy_non_safetensor_files_from_ckpt(
         if entry in exclude_files or _matches_any_pattern(entry, exclude_patterns):
             continue
         sp = os.path.join(src, entry)
-        if not os.path.isfile(sp):
+        if os.path.isdir(sp):
             continue
         if entry.endswith(".safetensors") or entry == "model.safetensors.index.json":
             continue
+        # Copying follows links, so follow one only to where a checkpoint file may live, or a
+        # link such as ``README.md -> /etc/passwd`` would copy that host file into the export.
         try:
-            shutil.copy2(sp, dst)
+            source = resolve_checkpoint_file(Path(src), entry, max_bytes=None)
+        except ValueError as error:
+            warnings.warn(f"Skipping checkpoint sidecar {entry}: {error}")
+            continue
+        target = os.path.join(dst, entry)
+        if os.path.isdir(target):  # copy2 would write into it under the source's name
+            warnings.warn(f"Failed to copy checkpoint sidecar {entry}: {target} is a directory")
+            continue
+        try:
+            shutil.copy2(str(source), target)
         except OSError as error:
             warnings.warn(f"Failed to copy checkpoint sidecar {entry}: {error}")
             continue
@@ -963,8 +1070,8 @@ def copy_non_model_files(source: str | os.PathLike, export_dir: str | os.PathLik
     * files under ``export_dir`` when it lies inside ``source``, e.g. an earlier export;
     * files under hidden directories (``.git``, ``.cache``), which are version-control or download
       state rather than part of the checkpoint;
-    * links that resolve outside the checkpoint (or, for a Hub snapshot, its ``blobs/``), and
-      dangling links, each with a warning.
+    * links that resolve outside the checkpoint (or, for a Hub snapshot, its ``blobs/``; for a
+      checkpoint in the Hugging Face cache, that cache), and dangling links, each with a warning.
 
     Args:
         source: Local checkpoint directory. Download a Hub model first with
@@ -998,7 +1105,8 @@ def copy_non_model_files(source: str | os.PathLike, export_dir: str | os.PathLik
         if dst.exists() or dst.is_symlink():
             continue
         # A link is followed only to where a checkpoint file may live -- the checkpoint itself or,
-        # for a Hub snapshot, its blobs/ directory -- or the export could copy any file on the host.
+        # for a Hub snapshot, its blobs/ directory or the Hugging Face cache -- or the export could
+        # copy any file on the host.
         try:
             resolved = resolve_checkpoint_file(source_dir, rel, max_bytes=None)
         except ValueError as error:
@@ -1006,7 +1114,7 @@ def copy_non_model_files(source: str | os.PathLike, export_dir: str | os.PathLik
             continue
         try:
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(resolved, dst)
+            _copy_into_export(resolved, dst)
         except OSError as error:
             dst.unlink(missing_ok=True)  # or a rerun would keep the partial file
             warnings.warn(f"Failed to copy checkpoint file {rel}: {error}")

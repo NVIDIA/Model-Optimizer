@@ -15,7 +15,9 @@
 
 import json
 
+import pytest
 import torch
+from safetensors import safe_open
 
 from modelopt.torch.export.plugins import mcore_custom
 
@@ -52,3 +54,51 @@ def test_save_safetensors_by_layer_index_uses_single_snapshot(monkeypatch, tmp_p
     assert json_keys == written_keys_by_shard[shard_name]
     assert late_key not in json_keys
     assert late_key not in index_meta["weight_map"]
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_save_safetensors_by_layer_index_merges_expert_shards(monkeypatch, tmp_path, duplicate):
+    """Merge real EP shards without silently replacing a tensor's index entry."""
+    rank = 1
+    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: rank)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    key = "model.layers.0.mlp.experts.0.down_proj.weight"
+    expert_key = key if duplicate else "model.layers.0.mlp.experts.1.down_proj.weight"
+    weight = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    expert_weight = torch.full((2, 3), 9.0, dtype=torch.float32)
+    mcore_custom.save_safetensors_by_layer_index(
+        {1: {expert_key: expert_weight}},
+        total_layers=1,
+        save_directory=str(tmp_path),
+        name_template="model-{:05d}-of-{:05d}-ep00001",
+    )
+
+    rank = 0
+    index_path = tmp_path / "model.safetensors.index.json"
+    if duplicate:
+        with pytest.raises(RuntimeError):
+            mcore_custom.save_safetensors_by_layer_index(
+                {1: {key: weight}}, total_layers=1, save_directory=str(tmp_path)
+            )
+        assert not index_path.exists()
+    else:
+        mcore_custom.save_safetensors_by_layer_index(
+            {1: {key: weight}}, total_layers=1, save_directory=str(tmp_path)
+        )
+        index = json.loads(index_path.read_text())
+        assert index["weight_map"] == {
+            key: "model-00001-of-00001.safetensors",
+            expert_key: "model-00001-of-00001-ep00001.safetensors",
+        }
+        assert index["metadata"]["total_size"] == sum(
+            tensor.numel() * tensor.element_size() for tensor in (weight, expert_weight)
+        )
+
+    for filename, tensor_key, expected in (
+        ("model-00001-of-00001.safetensors", key, weight),
+        ("model-00001-of-00001-ep00001.safetensors", expert_key, expert_weight),
+    ):
+        with safe_open(str(tmp_path / filename), framework="pt", device="cpu") as shard:
+            assert set(shard.keys()) == {tensor_key}
+            torch.testing.assert_close(shard.get_tensor(tensor_key), expected, rtol=0, atol=0)

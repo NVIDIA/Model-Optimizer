@@ -51,6 +51,7 @@ from modelopt.torch.export.quant_utils import (
     seed_carried_over_exclusions,
     uses_iq_quantization,
 )
+from modelopt.torch.export.quantized_weight_export import capture_quantized_weight_export_state
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.nn import (
     GroupedQuantizer,
@@ -58,6 +59,7 @@ from modelopt.torch.quantization.nn import (
     SequentialQuantizer,
     TensorQuantizer,
 )
+from modelopt.torch.quantization.qtensor.nvfp4_tensor import NVFP4QTensor
 
 
 class _FakeAttention(torch.nn.Module):
@@ -294,6 +296,43 @@ def test_get_kv_cache_scaling_factor_can_disable_fp8_clamping():
     assert all(torch.equal(scale, torch.tensor([0.5])) for scale in unclamped_scales)
 
 
+def test_fp8_upcast_exports_only_kv_cache_scales():
+    """fp8_upcast simulates the KV-cache scale amax / 448; NVFP4 weight/activation scales differ."""
+    cfg = QuantizerAttributeConfig(
+        num_bits=(2, 1),
+        block_sizes={-1: 16, "type": "dynamic", "scale_bits": (4, 3), "fp8_upcast": True},
+    )
+    attention = torch.nn.Module()
+    attention.k_bmm_quantizer = TensorQuantizer(cfg, amax=torch.tensor(224.0))
+    attention.v_bmm_quantizer = TensorQuantizer(cfg, amax=torch.tensor(224.0))
+
+    assert all(torch.equal(s, torch.tensor(0.5)) for s in get_kv_cache_scaling_factor(attention))
+    with pytest.raises(NotImplementedError, match="fp8_upcast"):
+        NVFP4QTensor.get_weights_scaling_factor_2_from_quantizer(attention.k_bmm_quantizer)
+    with pytest.raises(NotImplementedError, match="fp8_upcast"):
+        NVFP4QTensor.get_activation_scaling_factor(attention.k_bmm_quantizer)
+
+    # Weight exports resolve their format first, which refuses either quantizer. W4A8 (FP8
+    # activations) computes the NVFP4 weight scale itself, bypassing the helpers above.
+    plain_nvfp4 = cfg.model_copy(update={"block_sizes": {**cfg.block_sizes, "fp8_upcast": False}})
+    fp8 = QuantizerAttributeConfig(num_bits=(4, 3))
+
+    def sequential_with_upcast():
+        return SequentialQuantizer(TensorQuantizer(cfg, amax=torch.tensor(1.0)), TensorQuantizer())
+
+    for weight_cfg, input_quantizer in (
+        (cfg, TensorQuantizer(fp8, amax=torch.tensor(1.0))),
+        (plain_nvfp4, TensorQuantizer(cfg, amax=torch.tensor(1.0))),
+        (plain_nvfp4, sequential_with_upcast()),
+    ):
+        linear = torch.nn.Linear(16, 16)
+        linear.weight_quantizer = TensorQuantizer(weight_cfg, amax=torch.tensor(1.0))
+        linear.input_quantizer = input_quantizer
+        for export in (get_quantization_format, capture_quantized_weight_export_state):
+            with pytest.raises(NotImplementedError, match="fp8_upcast"):
+                export(linear)
+
+
 def test_large_fp8_scale_check_is_device_agnostic():
     class CudaLikeScale:
         device = torch.device("cuda")
@@ -321,12 +360,13 @@ def test_export_mcore_gpt_to_hf_passes_kv_cache_clamping_option(
 
     monkeypatch.setattr(unified_export_megatron, "GPTModelExporter", FakeExporter)
 
-    unified_export_megatron.export_mcore_gpt_to_hf(
-        object(),
-        tmp_path,
-        export_dir=tmp_path,
-        clamp_kv_cache_scales=clamp_kv_cache_scales,
-    )
+    with pytest.warns(DeprecationWarning, match="export_mcore_gpt_to_hf is deprecated"):
+        unified_export_megatron.export_mcore_gpt_to_hf(
+            object(),
+            tmp_path,
+            export_dir=tmp_path,
+            clamp_kv_cache_scales=clamp_kv_cache_scales,
+        )
 
     assert exporter_args["clamp_kv_cache_scales"] is clamp_kv_cache_scales
 

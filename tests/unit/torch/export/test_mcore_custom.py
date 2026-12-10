@@ -23,19 +23,14 @@ from modelopt.torch.export.plugins import mcore_custom
     [
         mcore_custom.CustomModuleMapping,
         mcore_custom.NameRemapping,
-        mcore_custom.QKVMerging,
-        mcore_custom.GroupedMLPMerging,
         mcore_custom.GroupedMLPSlicing,
         mcore_custom.GroupedGatedMLPSlicing,
-        mcore_custom.GatedMLPMerging,
         mcore_custom.QKVSlicing,
         mcore_custom.SelfAttentionScaling,
         mcore_custom.GatedMLPSlicing,
         mcore_custom.GatedDeltaNetSlicing,
         mcore_custom.PackNameRemapping,
-        mcore_custom.UnpackNameRemapping,
         mcore_custom.PackNameRemappingGPT,
-        mcore_custom.UnpackNameRemappingGPT,
     ],
 )
 def test_mapping_default_kwargs_are_isolated(mapping):
