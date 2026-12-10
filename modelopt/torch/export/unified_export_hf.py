@@ -2764,12 +2764,10 @@ def _agree_on_fused_expert_quantization(model: nn.Module) -> None:
         for name, module in model.named_modules():
             if not _hf_export_handlers._has_fused_experts_quantizers(module):
                 continue
-            if any(
-                getattr(q, "backend", None) in _QUANT_BACKEND_EXPORT_CONVERTERS
-                for q in module.modules()
-            ):
+            if _backends_to_convert(module):
                 # A custom backend has no export format before its converter, after which
-                # _convert_custom_backends agrees again.
+                # _convert_custom_backends agrees again. A converter may disable a quantizer and
+                # leave its backend set, so only enabled quantizers count.
                 formats = {
                     proj: ["quantized" if q.is_enabled else None for q in quantizers]
                     for proj in weight_attr_names(module)

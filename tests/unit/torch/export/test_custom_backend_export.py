@@ -724,6 +724,8 @@ def _disagree_after_converting_job(change, rank, size):
         if change == "disable":
             assert "gate_up_proj (rank 0: quantized as int8" in str(raised), raised
             assert "rank 1: mixed)" in str(raised), raised
+            # The disabled quantizer keeps its backend; down_proj is INT8 on both ranks.
+            assert "down_proj" not in str(raised), raised
         else:
             assert "down_proj (rank 0: quantized as int8" in str(raised), raised
             assert "rank 1: quantized as fp8" in str(raised), raised
