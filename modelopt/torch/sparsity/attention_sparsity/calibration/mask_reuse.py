@@ -20,7 +20,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -267,7 +267,7 @@ class _Choice:
 class _Selection:
     target_sparsity: float | None
     choices: Mapping[ConsumerHead, _Choice]
-    frontier: tuple[Mapping[str, object], ...]
+    frontier: tuple[Mapping[str, Any], ...]
     exact_reason: str | None = None
     bmm1_eligible_tiles: int = 0
     bmm1_skipped_tiles: int = 0
