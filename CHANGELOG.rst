@@ -85,6 +85,7 @@ Changelog
 - Accelerate weight-access windows now materialize offloaded descendants of composite modules, skip writeback after a body failure, and restore pre-window registrations and backing maps; callers restore in-place or already-published values from their own backups. Writable windows require supported resident backing maps; use a plain ``dict`` or Accelerate's CPU-backed loader instead of custom mappings (read-only windows still accept them).
 - A KV-cache AutoQuantize checkpoint written before this release, after a stage whose quantizers set per-token or per-channel scales by block sizes, such as ``FP8_PER_CHANNEL_PER_TOKEN_CFG``, no longer resumes; rerun that search with a new checkpoint path.
 - Removed ``modelopt.torch.export.import_mcore_gpt_from_hf``, deprecated in 0.49.0. Load Hugging Face checkpoints into Megatron with Megatron-Bridge instead: ``modelopt.torch.utils.plugins.mbridge.load_mbridge_model_from_hf`` builds a model with the checkpoint's weights, and ``AutoBridge.from_hf_pretrained(path).load_hf_weights(model_chunks)`` loads them into a model Megatron-Bridge already built.
+- Remove ``examples/deepseek/deepseek_v3``: quantize DeepSeek V3, R1, V3.1 and V3.2 with ``examples/hf_ptq/hf_ptq.py``, which loads their FP8 checkpoints through transformers and exports the quantized checkpoint directly (see the DeepSeek section of its README). Its ``--mla_quant`` schemes are the new ``model_type/deepseek_v3/ptq/`` recipes.
 
 **Deprecations**
 
