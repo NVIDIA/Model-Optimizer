@@ -15,8 +15,6 @@
 
 """Validate the intentionally small input contract before constructing the IR."""
 
-from collections.abc import Iterable
-
 import onnx
 
 __all__ = []
@@ -31,28 +29,12 @@ def validate(model: onnx.ModelProto) -> None:
     if not 17 <= opset <= 21:
         raise ValueError(f"Unsupported ONNX opset {opset}; supported versions are 17 through 21")
     if model.functions or model.training_info or model.graph.sparse_initializer:
-        raise ValueError("TODO: support local functions, training graphs and sparse initializers")
+        raise ValueError(
+            "DLA transforms do not support local functions, training graphs, or sparse initializers"
+        )
     if any(
         attr.type in (onnx.AttributeProto.GRAPH, onnx.AttributeProto.GRAPHS)
         for node in model.graph.node
         for attr in node.attribute
     ):
-        raise ValueError("TODO: support nested graphs in an additional DLA transform")
-
-
-def quantized_types(values: Iterable[int | str] | None) -> set[int] | None:
-    """Resolve explicit storage type names once at the API boundary."""
-    if values is None:
-        return None
-    if isinstance(values, (str, bytes)):
-        raise TypeError("qdq_quantized_dtypes must be an iterable of dtype IDs or names")
-    result = set()
-    for value in values:
-        if isinstance(value, str):
-            value = (
-                int(value) if value.isdecimal() else onnx.TensorProto.DataType.Value(value.upper())
-            )
-        if not isinstance(value, int) or value not in onnx.TensorProto.DataType.values():
-            raise ValueError(f"Invalid ONNX storage dtype: {value}")
-        result.add(value)
-    return result
+        raise ValueError("DLA transforms do not support nested graphs")

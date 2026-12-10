@@ -24,16 +24,12 @@ __all__ = ["DlaGraph"]
 
 
 class DlaGraph:
-    """Keep one live IR model and capture native layouts at layout-phase entry."""
+    """Keep one live IR model and share graph access across DLA rewrites."""
 
-    def __init__(self, model: ir.Model, *, force_fp16_activations: bool = False):
+    def __init__(self, model: ir.Model):
         """Bind live graph access and initializer naming to this conversion only."""
         self.model = model
-        self.force_fp16_activations = force_fp16_activations
         self.add_initializer = initializer_factory(model.graph)
-        self.native_shapes = {}
-        self.planned_shapes = {}
-        self.public_outputs = []
 
     @property
     def initializers(self):
@@ -44,10 +40,6 @@ class DlaGraph:
     def inputs(self):
         """Return current public input values."""
         return self.model.graph.inputs
-
-    def apply_pattern(self, rule: pattern.RewriteRule) -> int:
-        """Apply a single-rule batch with its own snapshot of existing nodes."""
-        return self.apply_patterns([rule])
 
     def apply_patterns(self, rules: list[pattern.RewriteRule]) -> int:
         """Apply one ordered SDK rewrite batch."""
