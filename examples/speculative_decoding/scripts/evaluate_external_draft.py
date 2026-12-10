@@ -162,6 +162,16 @@ def draft_logprobs(logits, tokens, temperature, top_k, top_p):
     return logits.log_softmax(-1).gather(-1, tokens.unsqueeze(-1)).squeeze(-1)
 
 
+def parse_draft_length(d):
+    """Parse one ``--draft_lengths`` entry; a negative length would make the AL meaningless."""
+    d = d.strip()
+    if d == UNBOUNDED:
+        return None
+    if not d.isdigit():
+        raise SystemExit(f"draft lengths must be integers >= 0 or {UNBOUNDED!r}, got {d!r}")
+    return int(d)
+
+
 @torch.no_grad()
 def score(args):
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -173,8 +183,12 @@ def score(args):
     temperature = meta["temperature"] if args.temperature is None else args.temperature
     top_k = meta["top_k"] if args.top_k is None else args.top_k
     top_p = meta["top_p"] if args.top_p is None else args.top_p
-    if min(temperature, meta["temperature"]) <= 0:
-        raise SystemExit("greedy decoding (temperature 0) is not supported; use temperature > 0")
+    if meta["temperature"] <= 0:
+        raise SystemExit("the trace's target temperature must be > 0; retrace with temperature > 0")
+    if args.draft_sampling == "greedy":
+        temperature = top_k = top_p = None  # unused: the draft proposes its argmax
+    elif temperature <= 0:
+        raise SystemExit("probabilistic drafting needs --temperature > 0; or use greedy")
     if AutoTokenizer.from_pretrained(args.draft).get_vocab() != (
         AutoTokenizer.from_pretrained(meta["target"]).get_vocab()
     ):
@@ -183,9 +197,7 @@ def score(args):
     model = model.to(args.device).eval()
 
     # Deduplicated: a repeated length would add its rounds twice and halve its AL.
-    lengths = list(
-        dict.fromkeys(None if d == UNBOUNDED else int(d) for d in args.draft_lengths.split(","))
-    )
+    lengths = list(dict.fromkeys(parse_draft_length(d) for d in args.draft_lengths.split(",")))
     tokens, rounds = {}, {}
     for i, rec in enumerate(records):
         prompt, out = rec["prompt_ids"], rec["output_ids"]

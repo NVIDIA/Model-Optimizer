@@ -70,3 +70,11 @@ def test_hand_computed():
     assert expected_rounds(zeros, None) == 10.0  # every proposal rejected
     assert expected_rounds(zeros, 3) == 10.0
     assert expected_rounds(np.array([0.5, 0.5]), None) == pytest.approx(1.5)
+
+
+def test_draft_lengths_reject_negative():
+    parse = _module.parse_draft_length
+    assert parse(" inf") is None
+    assert parse(" 7") == 7
+    with pytest.raises(SystemExit):  # expected_rounds would read past the window
+        parse("-3")
