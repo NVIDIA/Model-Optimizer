@@ -13,8 +13,8 @@ quantization-aware distillation (QAD) results for
 Applying IQ2_XXS to the main routed experts reduces reference checkpoint tensor
 storage by **45.4%, from 166.88 GB to 91.13 GB**, while all other tensors retain their source
 formats. This tensor footprint is below the 128 GB memory capacity of a single
-`NVIDIA DGX Spark <https://www.nvidia.com/en-us/products/workstations/dgx-spark/>`__;
-serving also needs memory for the KV cache and runtime buffers.
+`NVIDIA DGX Spark <https://www.nvidia.com/en-us/products/workstations/dgx-spark/>`__,
+leaving memory for the KV cache and runtime buffers.
 
 .. image:: assets/deepseek-v4-flash-iq2-checkpoint-storage.png
    :alt: Reference checkpoint tensor storage on the same scale with a dashed line at 128 GB: official MXFP4 totals 166.88 GB with 147.17 GB of routed experts; packed IQ2_XXS totals 91.13 GB with 71.42 GB of routed experts
@@ -285,7 +285,7 @@ Apply the optimizer configuration above, then run on 32 nodes with four GPUs eac
 This recipe trains only the IQ2_XXS routed-expert projection weights. Retain the
 saved tensor-parallel layout for GGML state. On resume, restore the trained weights,
 FP32 optimizer masters, optimizer state, RNG, and counters from the native QAD
-checkpoint; do not recreate the student from its PTQ export.
+checkpoint.
 
 4. Export for deployment
 ========================
