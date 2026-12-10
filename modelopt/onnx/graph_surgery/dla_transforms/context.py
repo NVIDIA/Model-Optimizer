@@ -27,9 +27,10 @@ __all__ = ["DlaGraph"]
 class DlaGraph:
     """Keep one live IR model and capture native layouts at layout-phase entry."""
 
-    def __init__(self, model: ir.Model):
+    def __init__(self, model: ir.Model, *, force_fp16_activations: bool = False):
         """Bind live graph access and initializer naming to this conversion only."""
         self.model = model
+        self.force_fp16_activations = force_fp16_activations
         self.add_initializer = initializer_factory(model.graph)
         self.batch_nodes = frozenset(model.graph)
         self.native_shapes = {}

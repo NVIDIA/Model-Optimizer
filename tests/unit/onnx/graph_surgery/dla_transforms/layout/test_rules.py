@@ -34,8 +34,8 @@ from modelopt.onnx.graph_surgery.dla_transforms.layout.rules import (
 )
 
 
-def _apply_rules(model, *, native_shapes, planned_shapes, group):
-    graph = DlaGraph(model)
+def _apply_rules(model, *, native_shapes, planned_shapes, group, force_fp16_activations=False):
+    graph = DlaGraph(model, force_fp16_activations=force_fp16_activations)
     graph.native_shapes = native_shapes
     graph.planned_shapes = planned_shapes
     if group is SHAPE_RULES:
