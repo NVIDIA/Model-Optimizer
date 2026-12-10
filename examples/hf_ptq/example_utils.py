@@ -302,6 +302,13 @@ def build_quant_cfg(
         if awq_block_size:
             weight_quantizer["block_sizes"][-1] = awq_block_size
 
+    return set_moe_calib_experts_ratio(quant_cfg, moe_calib_experts_ratio)
+
+
+def set_moe_calib_experts_ratio(
+    quant_cfg: dict[str, Any], moe_calib_experts_ratio: float | None
+) -> dict[str, Any]:
+    """Give each calibration algorithm of ``quant_cfg`` the ratio, in place; a no-op without one."""
     if moe_calib_experts_ratio:
         assert 0 < moe_calib_experts_ratio <= 1, "moe_calib_experts_ratio must be between 0 and 1"
         if isinstance(quant_cfg["algorithm"], str):
