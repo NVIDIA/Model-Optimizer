@@ -934,7 +934,7 @@ def _build_reverse_rules(
     rename_rules = leaf_renamings + list(reversed(weight_renamings))
     source_keys = _source_checkpoint_keys(model)
     # Loading adds the base-model prefix after the renames, so its reverse comes first.
-    if (prefix_rule := _base_prefix_rule(model, source_keys)) is not None:
+    if (prefix_rule := _base_prefix_rule(model, conversions, source_keys)) is not None:
         rename_rules.insert(0, prefix_rule)
     return (
         split_rules,
@@ -945,14 +945,15 @@ def _build_reverse_rules(
     )
 
 
-def _base_prefix_rule(model, source_keys: set[str] | None) -> RenameRule | None:
+def _base_prefix_rule(model, conversions, source_keys: set[str] | None) -> RenameRule | None:
     """Strip the base-model prefix a checkpoint stored without it gained on load, else ``None``.
 
     transformers loads a checkpoint whose keys lack the model's ``base_model_prefix`` -- DeepSeek-V4's
     release stores ``layers.0.attn.wq_a.weight`` and ``embed.weight`` -- by adding the prefix to the
     base model's keys, so the in-memory names carry it and the reverse renames anchored at the start
-    of a key (the one restoring ``embed.weight``) never match. Only a source with no key under the
-    prefix strips it.
+    of a key (the one restoring ``embed.weight``) never match. Loading renames each key first and adds
+    the prefix only where the renamed key lacks it, so a prefix the renames produce (MiniMax-M3's
+    ``language_model.model.*`` -> ``model.language_model.*``) was never added and stays.
     """
     prefix = getattr(model, "base_model_prefix", "")
     if (
@@ -961,7 +962,14 @@ def _base_prefix_rule(model, source_keys: set[str] | None) -> RenameRule | None:
         or not isinstance(getattr(model, prefix, None), torch.nn.Module)
     ):
         return None
-    if any(key.startswith(f"{prefix}.") for key in source_keys):
+    from transformers.core_model_loading import WeightConverter, WeightRenaming, rename_source_key
+
+    renamings = [c for c in conversions if isinstance(c, WeightRenaming)]
+    converters = [c for c in conversions if isinstance(c, WeightConverter)]
+    if any(
+        rename_source_key(key, renamings, converters)[0].startswith(f"{prefix}.")
+        for key in source_keys
+    ):
         return None
     return RenameRule(pattern=rf"^{re.escape(prefix)}\.", repl="")
 

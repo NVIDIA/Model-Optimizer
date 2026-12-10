@@ -448,6 +448,8 @@ def test_source_aware_guard_applies_through_the_export_paths(tmp_path):
     rename that genuinely restores source names, plus a backwards-compatibility
     ``embedding.weight`` -> ``embeddings.weight`` load rename whose reverse invents a
     name the published checkpoint never carried. Only the second must be suppressed.
+    The ``model.`` base-model prefix comes from the first rename, not from loading, so
+    it is not stripped either.
     """
     pytest.importorskip("transformers.core_model_loading")
     # Local import: transformers is an optional dependency for ModelOpt.
@@ -460,6 +462,8 @@ def test_source_aware_guard_applies_through_the_export_paths(tmp_path):
     model = types.SimpleNamespace(
         name_or_path=str(tmp_path),
         config=None,
+        base_model_prefix="model",
+        model=torch.nn.Module(),
         _weight_conversions=[
             WeightRenaming("backbone.", "model."),
             WeightRenaming("embedding.weight", "embeddings.weight"),
@@ -490,7 +494,6 @@ def test_export_restores_a_checkpoint_stored_without_the_base_prefix(tmp_path):
     the base model's ``model.`` prefix, which loading adds after the renames: the export strips it,
     so the anchored renames reverse too and every name is the release's again."""
     pytest.importorskip("transformers.models.deepseek_v4")
-    import re
     import shutil
 
     from _test_utils.torch.transformers_models import get_tiny_deepseek_v4
@@ -499,14 +502,14 @@ def test_export_restores_a_checkpoint_stored_without_the_base_prefix(tmp_path):
     from modelopt.recipe import load_recipe
 
     saved, release, export = tmp_path / "saved", tmp_path / "release", tmp_path / "export"
-    get_tiny_deepseek_v4(dtype=torch.float32).save_pretrained(saved)
+    tiny = get_tiny_deepseek_v4(dtype=torch.float32)
+    # The base model's keys carry no prefix to hide them from the anchored renames, so its save
+    # writes the release names; the release adds the head.
+    tiny.model.save_pretrained(saved)
     release.mkdir()
 
-    def release_name(key):
-        key = re.sub(r"^embed_tokens\.", "embed.", key.removeprefix("model."))
-        return re.sub(r"^hc_head\.hc_", "hc_head_", key)
-
-    source = {release_name(k): v for k, v in load_file(str(saved / "model.safetensors")).items()}
+    source = load_file(str(saved / "model.safetensors"))
+    source["head.weight"] = tiny.lm_head.weight.detach().clone()
     assert {"embed.weight", "hc_head_fn", "layers.0.attn.wq_a.weight"} <= set(source)
     save_file(source, str(release / "model.safetensors"))
     shutil.copy(saved / "config.json", release / "config.json")
@@ -702,7 +705,7 @@ def test_build_reverse_rules_from_mixtral_conversion_mapping_cpu():
     assert not any(".mlp.experts." in k for k in out)
 
 
-def test_build_reverse_rules_orders_prefix_reorder_after_container():
+def test_build_reverse_rules_orders_prefix_reorder_after_container(tmp_path):
     """WeightRenamings must reverse in reverse list order (M3 prefix-reorder bug).
 
     transformers *loads* by chaining renamings in list order: a component-reordering
@@ -714,6 +717,10 @@ def test_build_reverse_rules_orders_prefix_reorder_after_container():
     rename silently no-ops -- exporting MiniMax-M3 experts as ``mlp.experts.*`` instead
     of the hub ``block_sparse_moe.experts.*``. Mixtral does not exercise this (no
     prefix reorder), so this reproduces it with a minimal two-renaming mapping.
+
+    The model is laid out as MiniMax-M3's: its ``base_model_prefix`` ``model`` names a
+    submodule, and no source key starts with it. The reorder, not loading, produces that
+    prefix, so the export must not strip it either.
     """
     pytest.importorskip("transformers.core_model_loading")
     from transformers.core_model_loading import WeightRenaming
@@ -728,13 +735,20 @@ def test_build_reverse_rules_orders_prefix_reorder_after_container():
             ".language_model.layers.\\1.mlp.experts.",
         ),
     ]
-    model = types.SimpleNamespace(_weight_conversions=conversions)
+    base = "language_model.model.layers.10.block_sparse_moe.experts.0.w1"
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {f"{base}.weight": "model-00001-of-00001.safetensors"}})
+    )
+    model = torch.nn.Module()
+    model.model = torch.nn.Module()
+    model.base_model_prefix = "model"
+    model.name_or_path = str(tmp_path)
+    model._weight_conversions = conversions
 
     # In-memory expert key (leaf already at ``w1``; isolates the container/prefix order).
     sd = _nvfp4_linear("model.language_model.layers.10.mlp.experts.0.w1", 8, 16)
     out = revert_weight_conversion_quant_aware(model, sd)
 
-    base = "language_model.model.layers.10.block_sparse_moe.experts.0.w1"
     assert set(out) == {
         f"{base}.weight",
         f"{base}.weight_scale",
