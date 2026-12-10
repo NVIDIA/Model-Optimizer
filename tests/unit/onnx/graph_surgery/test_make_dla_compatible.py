@@ -237,6 +237,7 @@ def test_conflicting_standard_domain_versions_refuse_without_mutation(first, sec
         (18, {"qdq_quantized_dtypes": b"INT16"}, TypeError),
         (18, {"qdq_quantized_dtypes": ["unknown"]}, ValueError),
         (18, {"qdq_quantized_dtypes": ["999"]}, ValueError),
+        (18, {"qdq_quantized_dtypes": [999]}, ValueError),
         (18, {"qdq_quantized_dtypes": [1.5]}, ValueError),
         (18, {"qdq_quantized_dtypes": [], "remove_all_qdq": True}, ValueError),
     ],
@@ -452,7 +453,7 @@ def test_shared_multi_branch_pipeline(fp16):
     actual = _transform_make_dla_compatible(
         original,
         force_fp16_activations=fp16,
-        qdq_quantized_dtypes=["UINT16", "5", T.INT16],
+        qdq_quantized_dtypes=["u16", "5", T.INT16],
         verbose=False,
     )
     assert original.SerializeToString() == saved
