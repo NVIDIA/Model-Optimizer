@@ -1,5 +1,5 @@
-# PyTorch with CUDA 12.x support (compatible with CUDA 12.1-12.9)
---extra-index-url https://download.pytorch.org/whl/cu129
+# PyTorch with CUDA 13.2 support
+--extra-index-url https://download.pytorch.org/whl/cu132
 accelerate
 datasets
 numpy
@@ -7,5 +7,5 @@ onnxruntime-genai
 pandas
 sentencepiece>=0.2.1
 tokenizers>=0.14.1
-torch>=2.6.0
-transformers<5.0
+torch>=2.10
+transformers>=5.5,<5.19
