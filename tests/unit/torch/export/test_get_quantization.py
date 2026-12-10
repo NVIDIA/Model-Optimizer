@@ -115,7 +115,7 @@ def test_iq_quantization_config(
 @pytest.mark.parametrize(
     ("block_size_1", "quant_algo", "groups"),
     [
-        (128, "PRQ3", [("PRQ3", 128, ["Linear"])]),
+        (128, "PRQ3", []),
         (16, "MIXED_PRECISION", [("PRQ3", 16, ["1"]), ("PRQ3", 128, ["0"])]),
     ],
     ids=["uniform", "mixed"],
@@ -138,7 +138,8 @@ def test_prq_quantization_config_is_uniform_only_when_every_layer_matches(
     hf_config = convert_hf_quant_config_format(quant_config)
 
     assert quant_config["quantization"]["quant_algo"] == hf_config["quant_algo"] == quant_algo
-    converted = sorted(hf_config["config_groups"].values(), key=lambda g: g["group_size"])
+    # A uniform PRQ model keeps its descriptor at the top level, as GGML does.
+    converted = sorted(hf_config.get("config_groups", {}).values(), key=lambda g: g["group_size"])
     assert [(g["quant_algo"], g["group_size"], g["targets"]) for g in converted] == groups
     assert all(set(g) == {"quant_algo", "group_size", "targets"} for g in converted)
 

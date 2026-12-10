@@ -193,7 +193,7 @@ def test_packed_prq_export_refuses_before_changing_the_model(block_type, algorit
     ],
     ids=["sequential-input-quantizer", "odd-12-bit-seed-count"],
 )
-def test_packed_prq_export_refuses_weights_it_cannot_pack(
+def test_packed_prq_export_refuses_unpackable_weights_before_changing_the_model(
     in_features, block_size, input_entry, error, match
 ):
     model = torch.nn.Sequential(torch.nn.Linear(in_features, 16))
@@ -210,6 +210,10 @@ def test_packed_prq_export_refuses_weights_it_cannot_pack(
         },
         forward_loop=lambda m: m(torch.randn(2, in_features)),
     )
+    weight = model[0].weight.detach().clone()
 
+    with pytest.raises(error, match=match):
+        _prepare_model_for_export(model, None, False)
+    assert torch.equal(model[0].weight, weight)
     with pytest.raises(error, match=match):
         pack_weight(model[0].weight, model[0].weight_quantizer, model[0].input_quantizer)

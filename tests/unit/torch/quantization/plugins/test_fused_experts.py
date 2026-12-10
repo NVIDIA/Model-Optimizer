@@ -80,6 +80,7 @@ from modelopt.torch.quantization.plugins.huggingface import (
     register_fused_experts_on_the_fly,
     register_sparse_moe_on_the_fly,
 )
+from modelopt.torch.quantization.prq import decode_weight
 from modelopt.torch.quantization.utils.calib_utils import GPTQHelper
 from modelopt.torch.quantization.utils.core_utils import module_name_maps, weight_attr_names
 from modelopt.torch.utils.moe import torch_a2a_experts_forward
@@ -850,8 +851,6 @@ class TestExportFusedExperts:
 
     def test_prq_export_anchors_gate_and_up_on_the_fused_weight(self):
         """PRQ scales are anchored on the whole gate_up, so gate and up decode to its fake quant."""
-        from modelopt.torch.quantization.prq import decode_weight
-
         model, quant_cfg = self._prq_experts()
         expert_type = type(model.moe.experts)
         self._cleanup_registry(expert_type)

@@ -48,6 +48,7 @@ from .reference import _grid_scale, _pow2_shift, codebook_dmax
 
 __all__ = [
     "check_packable",
+    "check_weight_packable",
     "decode_weight",
     "encode_weight",
     "iter_prq_weights",
@@ -173,14 +174,8 @@ def iter_prq_weights(module: nn.Module) -> Iterator[tuple[str, list[TensorQuanti
             yield name, quantizers, per_expert
 
 
-def pack_weight(
-    weight: torch.Tensor, quantizer: TensorQuantizer, input_quantizer=None
-) -> dict[str, torch.Tensor]:
-    """Encode ``weight`` as ``quantizer`` quantizes it, anchored at the quantizer's scalar amax.
-
-    Returns the tensors of :func:`encode_weight`. The amax is the one max calibration records,
-    which export shares across the weights a serving engine fuses (q/k/v, gate/up).
-    """
+def check_weight_packable(k: int, quantizer: TensorQuantizer, input_quantizer=None) -> None:
+    """Raise unless :func:`pack_weight` can write a weight with rows of ``k`` for these quantizers."""
     inputs = (
         list(input_quantizer)
         if isinstance(input_quantizer, SequentialQuantizer)
@@ -194,6 +189,18 @@ def pack_weight(
         for q in [quantizer, *inputs]
     ):
         raise NotImplementedError("PRQ export does not support pre-scaled or rotated tensors.")
+    check_packable(quantizer.num_bits, k, quantizer.block_sizes[-1])
+
+
+def pack_weight(
+    weight: torch.Tensor, quantizer: TensorQuantizer, input_quantizer=None
+) -> dict[str, torch.Tensor]:
+    """Encode ``weight`` as ``quantizer`` quantizes it, anchored at the quantizer's scalar amax.
+
+    Returns the tensors of :func:`encode_weight`. The amax is the one max calibration records,
+    which export shares across the weights a serving engine fuses (q/k/v, gate/up).
+    """
+    check_weight_packable(weight.shape[-1], quantizer, input_quantizer)
     amax = quantizer.amax
     if amax is None or amax.numel() != 1:
         raise RuntimeError(

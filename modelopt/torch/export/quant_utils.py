@@ -35,7 +35,11 @@ from modelopt.torch.quantization.model_calib import (
     svd,
 )
 from modelopt.torch.quantization.nn.modules.quant_linear import RealQuantLinear
-from modelopt.torch.quantization.prq import is_prq_quantizer, iter_prq_weights
+from modelopt.torch.quantization.prq import (
+    check_weight_packable,
+    is_prq_quantizer,
+    iter_prq_weights,
+)
 from modelopt.torch.quantization.qtensor import (
     FP8QTensor,
     MXFP4QTensor,
@@ -52,6 +56,7 @@ from modelopt.torch.quantization.utils import (
 from modelopt.torch.utils import clear_cuda_cache
 
 from ..quantization.nn import NVFP4StaticQuantizer, SequentialQuantizer, TensorQuantizer
+from .layer_utils import is_quantlinear
 from .model_utils import TiedWeightMap, get_language_model_from_vl
 from .quant_format import (
     GGML_FORMATS,
@@ -526,11 +531,8 @@ def uses_prq_quantization(module: nn.Module) -> bool:
 def assert_prq_exportable(model: nn.Module) -> None:
     """Refuse, before export changes anything, PRQ layers that the packed export cannot write.
 
-    These checks span a module or need its stored weight. ``prq.pack_weight`` refuses the rest
-    as it packs each weight.
+    ``prq.pack_weight`` repeats the per-weight checks, but by then earlier layers are packed.
     """
-    from .layer_utils import is_quantlinear
-
     for name, module in model.named_modules():
         where = name or type(module).__name__
         has_prq_experts = False
@@ -562,6 +564,12 @@ def assert_prq_exportable(model: nn.Module) -> None:
                     f"{where}.{weight_name}: PRQ export needs the per-tensor amax that max "
                     "calibration records for block_sizes of type 'dynamic'."
                 )
+            input_quantizer = getattr(
+                module, quantizer_attr_names(weight_name).input_quantizer, None
+            )
+            for q in quantizers:
+                if is_prq_quantizer(q):
+                    check_weight_packable(weight.shape[-1], q, input_quantizer)
         if has_prq_experts:
             experts = [
                 q
@@ -569,7 +577,8 @@ def assert_prq_exportable(model: nn.Module) -> None:
                 if attr.endswith("weight_quantizers")
                 for q in child
             ]
-            if len({(q.is_enabled, q.num_bits, str(q.block_sizes)) for q in experts}) > 1:
+            recipes = [(q.is_enabled, q.num_bits, q.block_sizes) for q in experts]
+            if any(recipe != recipes[0] for recipe in recipes):
                 raise NotImplementedError(
                     f"{where}: PRQ export needs one format and block size for every expert "
                     "projection, as the quant config lists one recipe per experts module."

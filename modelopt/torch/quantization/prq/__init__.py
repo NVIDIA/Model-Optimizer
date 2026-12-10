@@ -20,13 +20,21 @@
 from . import backend as _backend
 from .backend import is_prq_quantizer
 from .codebook import PRQ_FORMATS, PRQFormat, codebook
-from .packing import check_packable, decode_weight, encode_weight, iter_prq_weights, pack_weight
+from .packing import (
+    check_packable,
+    check_weight_packable,
+    decode_weight,
+    encode_weight,
+    iter_prq_weights,
+    pack_weight,
+)
 from .quantize import prq_encode, prq_fake_quant
 
 __all__ = [
     "PRQ_FORMATS",
     "PRQFormat",
     "check_packable",
+    "check_weight_packable",
     "codebook",
     "decode_weight",
     "encode_weight",

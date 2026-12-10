@@ -25,12 +25,14 @@ import modelopt.torch.quantization as mtq
 from modelopt.torch.export.quant_utils import postprocess_state_dict
 from modelopt.torch.export.unified_export_hf import (
     _export_quantized_weight,
+    _export_transformers_checkpoint,
     _process_quantized_modules,
 )
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
 from modelopt.torch.quantization.ggml.common import pin_packed_weight
 from modelopt.torch.quantization.nn import TensorQuantizer
+from modelopt.torch.quantization.prq import decode_weight, prq_encode
 from modelopt.torch.quantization.utils import quantizer_attr_names
 
 
@@ -149,9 +151,6 @@ def test_prq_export_shares_weight_scale_2_across_fused_weights():
     """q/k/v and gate/up encode on their group's amax, as serving engines fuse them."""
     pytest.importorskip("transformers")
     from _test_utils.torch.transformers_models import get_tiny_llama
-
-    from modelopt.torch.export.unified_export_hf import _export_transformers_checkpoint
-    from modelopt.torch.quantization.prq import decode_weight, prq_encode
 
     model = get_tiny_llama(num_hidden_layers=1)
     prq = {"num_bits": "prq3", "block_sizes": {-1: 16, "type": "dynamic"}, "backend": "prq"}
