@@ -26,7 +26,7 @@ pytest.importorskip("transformers.models.deepseek_v4.modeling_deepseek_v4")
 
 from _test_utils.torch.speculative.mtp import write_dsv4_mtp_checkpoint
 
-from modelopt.torch.models.deepseek_v4.modeling_specdec import DeepSeekV4MTPAdapter
+from modelopt.torch.models.deepseek_v4.modeling_mtp import DeepSeekV4MTPAdapter
 from modelopt.torch.speculative.mtp import NativeMTPCheckpointError, create_native_mtp_boost_model
 
 

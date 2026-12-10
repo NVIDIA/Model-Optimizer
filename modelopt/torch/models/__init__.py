@@ -28,8 +28,8 @@ The per-model file is named for what it holds, not for who reads it: a model's s
 general model data, and export is only its first consumer.
 
 A package may also hold ``modeling_ptq.py`` and ``modeling_ptq_vllm.py``, the model-specific PTQ
-wrappers for transformers and vLLM, and ``modeling_specdec.py``, its speculative-decoding modeling
-(e.g. a native MTP drafter). They are not imported here; the HF and vLLM quantization plugins and
+wrappers for transformers and vLLM, and ``modeling_mtp.py``, its MTP native drafter.
+They are not imported here; the HF and vLLM quantization plugins and
 the speculative plugins import them with ``import_model_modules`` (see ``README.md``).
 """
 

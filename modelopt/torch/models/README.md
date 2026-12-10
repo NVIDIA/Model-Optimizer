@@ -84,11 +84,11 @@ on top of the generic ones in the vLLM plugin modules
 
 ## Speculative decoding modeling
 
-Model-specific speculative-decoding code lives in `<model_type>/modeling_specdec.py`. A checkpoint
-that ships native MTP layers trains them as a drafter there: a subclass of the generic `MTPModule`
+Model-specific speculative-decoding code lives in `<model_type>/modeling_<speculator type>.py`. A checkpoint
+that ships native MTP layers trains them as a drafter there (`<model type>/modeling_mtp.py`): a subclass of the generic `MTPModule`
 (`modelopt/torch/speculative/plugins/modeling_mtp.py`), which trains through the shared EAGLE
 forward, plus a `NativeMTPAdapter` registered on import for `create_native_mtp_boost_model` to
-find. The speculative plugins import every package's `modeling_specdec` with
+find. The speculative plugins import every package's `modeling_<speculator type>` with
 `import_model_modules`, as the quantization plugins do for `modeling_ptq`.
 
 ## Sections

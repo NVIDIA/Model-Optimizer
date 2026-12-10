@@ -42,4 +42,4 @@ with import_plugin("transformers"):
 
     # Model-specific speculative-decoding modeling, e.g. native MTP drafters that train
     # through the EAGLE plugin above.
-    import_model_modules("modeling_specdec")
+    import_model_modules("modeling_mtp")
