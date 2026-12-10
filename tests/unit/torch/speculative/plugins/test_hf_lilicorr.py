@@ -756,6 +756,63 @@ class TestLiLiCorrExporter:
         rank_embedding = state_dict["lilicorr.rank_embedding"]
         assert rank_embedding.shape[-2] == dflash_config["lilicorr_candidate_topk"]
 
+    def test_export_round_trips_under_the_serving_names(self, tmp_path):
+        """The export names the reranker MLPs as vLLM/SGLang do and reloads tensor for tensor."""
+        source = _converted()
+        torch.manual_seed(0)
+        with torch.no_grad():
+            for param in source.dflash_module.lilicorr.parameters():
+                param.copy_(torch.randn_like(param))  # distinct values, so a swap is caught
+        export_dir = tmp_path / "drafter"
+        source.get_exporter().export(export_dir)
+
+        state_dict = load_file(str(export_dir / "model.safetensors"))
+        mlp_keys = {
+            k for k in state_dict if k.startswith("lilicorr.") and ("feature_" in k or ".mlp." in k)
+        }
+        assert mlp_keys == {
+            "lilicorr.feature_norm.weight",
+            "lilicorr.feature_norm.bias",
+            *(
+                f"lilicorr.{mlp}.{proj}.{leaf}"
+                for mlp in ["feature_mlp"] + [f"layers.{i}.mlp" for i in range(HEAD_LAYERS)]
+                for proj in ("up_proj", "down_proj")
+                for leaf in ("weight", "bias")
+            ),
+        }
+
+        warm = _converted(dflash_init_checkpoint=str(export_dir))
+        expected = dict(source.dflash_module.lilicorr.named_parameters())
+        for name, param in warm.dflash_module.lilicorr.named_parameters():
+            assert torch.equal(param, expected[name]), name
+
+    def test_positional_names_from_older_releases_still_load(self):
+        """Heads saved by ModelOpt 0.47/0.48 used positional ``nn.Sequential`` names."""
+        module = _converted().dflash_module
+        current = {
+            k: torch.randn_like(v) if v.is_floating_point() else v.clone()
+            for k, v in module.state_dict().items()
+        }
+        positional = {}
+        for key, value in current.items():
+            for new, old in (
+                ("lilicorr.feature_norm.", "lilicorr.feature_mlp.0."),
+                ("lilicorr.feature_mlp.up_proj.", "lilicorr.feature_mlp.1."),
+                ("lilicorr.feature_mlp.down_proj.", "lilicorr.feature_mlp.3."),
+                (".mlp.up_proj.", ".mlp.0."),
+                (".mlp.down_proj.", ".mlp.2."),
+            ):
+                if key.startswith("lilicorr.") and new in key:
+                    key = key.replace(new, old, 1)
+                    break
+            positional[key] = value
+        assert positional.keys() != current.keys()
+
+        result = module.load_state_dict(positional, strict=True)
+        assert not result.missing_keys and not result.unexpected_keys
+        for key, value in module.state_dict().items():
+            assert torch.equal(value, current[key]), key
+
 
 class TestLiLiCorrRoundTrip:
     """The head survives a modelopt save/restore and an exported warm start.

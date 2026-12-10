@@ -152,6 +152,53 @@ def _check_nvfp4_static_tp_supported(model: torch.nn.Module) -> None:
         )
 
 
+def _saves_quantizer_state(module: torch.nn.Module) -> bool:
+    """Whether a state_dict of ``module`` carries its quantizers' state as ``_extra_state``.
+
+    PyTorch saves ``_extra_state`` only for a class that overrides ``get_extra_state``, so a
+    callback registered on the instance alone (e.g. on a plain ``nn.Conv1d``) never runs.
+    """
+    return quant_module_get_extra_state in getattr(
+        module, "modelopt_get_extra_state_callbacks", ()
+    ) and any("get_extra_state" in vars(cls) for cls in type(module).__mro__[:-2])
+
+
+def _check_quantizer_state_checkpointed(model: torch.nn.Module) -> None:
+    """Raise if a Megatron distributed checkpoint would drop some calibrated quantizer state.
+
+    A quantized module inside a Megatron module needs its own or a parent's ``_extra_state`` to
+    carry its quantizers' state; without it, a restore rebuilds them without buffers such as
+    ``_amax``, and a strict load of the checkpoint fails on them. Disabled quantizers count too:
+    disabling one keeps its buffers.
+    """
+    # Whether a module, or a parent, saves its quantizers' state / is in a Megatron module (see
+    # megatron_replace_quant_module_hook), by name; named_modules visits parents first.
+    saved: dict[str, bool] = {}
+    registered: dict[str, bool] = {}
+    offending = []
+    for name, module in model.named_modules():
+        parent = name.rpartition(".")[0]  # The root ("") has none yet.
+        saved[name] = saved.get(parent, False) or _saves_quantizer_state(module)
+        registered[name] = registered.get(parent, False) or hasattr(
+            module, "modelopt_get_extra_state_callbacks"
+        )
+        if (
+            isinstance(module, TensorQuantizer)
+            and registered[name]
+            and not saved[name]
+            and next(module.buffers(), None) is not None
+        ):
+            offending.append(name)
+    if offending:
+        raise NotImplementedError(
+            "A Megatron distributed checkpoint can't save the state of these quantizers: no module "
+            "holding them saves ModelOpt's extra state, so a restore would leave out their buffers "
+            "(e.g. _amax). Disable them in the quantization config and quantize the unquantized "
+            f"model again. Offending quantizers (first 5 of {len(offending)}): "
+            f"{offending[:5]}"
+        )
+
+
 def _initialize_grouped_weight_quantizer_state(module: torch.nn.Module) -> None:
     """Create per-expert buffers as destinations for the subsequent checkpoint load."""
     grouped_leaves = [
@@ -1927,6 +1974,7 @@ class _QuantCoreAttention(QuantModule):
 
     def forward(self, query, key, value, *args, **kwargs):
         """Apply post-RoPE quantization to KV cache."""
+        inputs = (query, key, value)
         # Quantize Q, K, V
         query = self.q_bmm_quantizer(query)
         if value is None:
@@ -1937,6 +1985,13 @@ class _QuantCoreAttention(QuantModule):
         else:
             value = self.v_bmm_quantizer(value)
         key = self.k_bmm_quantizer(key)
+        if any(new is not old for new, old in zip((query, key, value), inputs)):
+            # Megatron hands Q, K and V in as strided views of one fused QKV buffer, and a
+            # quantizer returns a new contiguous tensor. Quantizing only some of them (e.g. K
+            # and V for the KV cache) leaves a mix of the two layouts, which Transformer Engine's
+            # attention silently misreads (wrong outputs, no error; seen with TE 2.18 in both
+            # THD and SBHD formats). Give it one consistent layout.
+            query, key, value = (t if t is None else t.contiguous() for t in (query, key, value))
         return super().forward(query, key, value, *args, **kwargs)
 
     def modelopt_post_restore(self, name=""):

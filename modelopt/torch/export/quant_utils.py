@@ -17,6 +17,7 @@
 
 import fnmatch
 import logging
+import re
 from collections import defaultdict
 from collections.abc import Generator
 from itertools import chain
@@ -48,7 +49,8 @@ from modelopt.torch.quantization.utils import (
     representative_weight_quantizer,
     weight_attr_names,
 )
-from modelopt.torch.utils import clear_cuda_cache
+from modelopt.torch.quantization.utils.core_utils import _weight_quantizer_container
+from modelopt.torch.utils import clear_cuda_cache, warn_rank_0
 
 from ..quantization.nn import NVFP4StaticQuantizer, SequentialQuantizer, TensorQuantizer
 from .model_utils import TiedWeightMap, get_language_model_from_vl
@@ -464,8 +466,10 @@ def _compute_kv_cache_dtype(
 
 def get_weight_block_size(module: nn.Module, weight_name: str = "weight") -> int:
     """Returns the weight block size."""
-    weight_quantizer = representative_weight_quantizer(module, weight_name)
+    return _quantizer_block_size(representative_weight_quantizer(module, weight_name))
 
+
+def _quantizer_block_size(weight_quantizer) -> int:
     if weight_quantizer is None:
         return 0
 
@@ -505,6 +509,24 @@ def uses_iq_quantization(module) -> bool:
     return any(uses_iq_quantization(child) for _, child in module.named_children())
 
 
+PRQ_EXPORT_UNSUPPORTED = (
+    "Packed PRQ checkpoint export is not supported yet; export a fake-quant checkpoint instead "
+    "(hf_ptq.py --vllm_fakequant_export)."
+)
+
+
+def uses_prq_quantization(module: nn.Module) -> bool:
+    """Whether any enabled quantizer in ``module`` uses the PRQ backend.
+
+    ``get_quantization_format`` maps PRQ layers to ``QUANTIZATION_NONE``, so the packed exporters
+    check this to refuse a PRQ model instead of exporting its layers unquantized.
+    """
+    return any(
+        isinstance(m, TensorQuantizer) and m.is_enabled and getattr(m, "backend", None) == "prq"
+        for m in module.modules()
+    )
+
+
 def _get_quantization_from_quantizers(
     layer: nn.Module,
     weight_quantizer: TensorQuantizer | SequentialQuantizer | None,
@@ -536,6 +558,10 @@ def _get_quantization_from_quantizers(
             and weight_quantizer[0].block_sizes[-1] > 0
         ), "Invalid block_sizes for SequentialQuantizer"
         return QUANTIZATION_W4A8_AWQ
+
+    if getattr(weight_quantizer, "backend", None) == "prq":
+        # No packed PRQ format yet: the packed exporters refuse PRQ via uses_prq_quantization.
+        return QUANTIZATION_NONE
 
     if weight_quantizer.num_bits in GGML_FORMATS:
         if weight_quantizer.backend != "ggml":
@@ -715,8 +741,49 @@ def _prefix_wildcard_summarize_exclude_modules(unquantized_layers, quantized_lay
     return res_summary
 
 
-def process_layer_quant_config(layer_config_dict):
-    """Processes per layer quantization information for TRTLLM export to quant_cfg.json."""
+def _warn_routed_experts_in_mixed_formats(layer_formats: dict[str, tuple[str, int] | None]):
+    """Warn once about every MoE layer whose routed experts aren't all quantized in one format.
+
+    ``layer_formats`` maps layer names to their ``(format, group size)``, None if unquantized.
+    vLLM, TensorRT-LLM and SGLang apply one format to a layer's whole experts module (the first
+    entry they find), so experts quantized otherwise load in the wrong format. Experts with a GGML
+    format are deployed through llama.cpp-style conversion instead, which takes each projection's
+    own (e.g. IQ2_S gate/up with NVFP4 down).
+    """
+    formats: dict[str, set[tuple[str, int] | None]] = defaultdict(set)
+    for name, fmt in layer_formats.items():
+        if match := re.fullmatch(r"(.*\.experts)(?:\.\d+)?\.[^.]+", name):
+            formats[match[1]].add(fmt)
+    mixed = [
+        f"{experts} as "
+        + ", ".join(
+            sorted(
+                "unquantized" if f is None else f"{f[0]} (group size {f[1]})" if f[1] else f[0]
+                for f in found
+            )
+        )
+        for experts, found in formats.items()
+        if len(found) > 1 and not any(f and f[0].lower() in GGML_FORMATS for f in found)
+    ]
+    if mixed:
+        more = f" and {len(mixed) - 3} more MoE layers" if len(mixed) > 3 else ""
+        warn_rank_0(
+            "This checkpoint will not load correctly in vLLM, TensorRT-LLM or SGLang (load errors "
+            "or wrong outputs): they apply one quantization format to a MoE layer's whole experts "
+            "module, but these routed experts are quantized in more than one format: "
+            f"{'; '.join(mixed[:3])}{more}. Quantize each layer's routed experts alike to deploy "
+            "it there."
+        )
+
+
+def process_layer_quant_config(
+    layer_config_dict, expert_formats=None, *, force_mixed_precision: bool = False
+):
+    """Build deployment metadata, retaining a per-layer map when explicitly requested.
+
+    ``expert_formats`` adds the per-expert formats of fused-experts containers, which
+    ``layer_config_dict`` records as one entry, to the mixed-format experts warning.
+    """
     per_layer_config: dict[str, Any] = {
         "quant_algo": None,
         "kv_cache_quant_algo": None,
@@ -839,8 +906,17 @@ def process_layer_quant_config(layer_config_dict):
         else:
             exclude_modules.append(prefix)
 
-    # If we have more than one quantization format, infer MIXED_PRECISION
-    if len(quantization_formats) > 1:
+    _warn_routed_experts_in_mixed_formats(
+        {
+            name: (config["quant_algo"], config.get("group_size"))
+            for name, config in per_layer_config["quantized_layers"].items()
+        }
+        | dict.fromkeys(exclude_modules)
+        | (expert_formats or {})
+    )
+
+    # Keep the canonical layer descriptors for mixed formats or an explicit opt-in.
+    if len(quantization_formats) > 1 or (force_mixed_precision and quantization_formats):
         per_layer_config["quant_algo"] = "MIXED_PRECISION"
         per_layer_config["exclude_modules"] = sorted(
             _prefix_wildcard_summarize_exclude_modules(
@@ -1861,6 +1937,19 @@ def _has_pre_quant_scale(module: nn.Module, weight_names: list[str]) -> bool:
     )
 
 
+def _fused_experts_formats(module: nn.Module) -> dict[str, list[tuple[str, int] | None]]:
+    """Each fused-experts projection's per-expert ``(format, block size)``, None if unquantized."""
+    formats: dict[str, list[tuple[str, int] | None]] = {}
+    for weight_name in weight_attr_names(module):
+        quantizers = _weight_quantizer_container(module, weight_name)
+        input_quantizer = getattr(module, quantizer_attr_names(weight_name).input_quantizer, None)
+        formats[weight_name] = []
+        for quantizer in quantizers if isinstance(quantizers, nn.ModuleList) else [quantizers]:
+            fmt = _get_quantization_from_quantizers(module, quantizer, input_quantizer)
+            formats[weight_name].append((fmt and (fmt, _quantizer_block_size(quantizer))) or None)
+    return formats
+
+
 def get_quant_config(
     model: nn.Module,
     is_modelopt_qlora: bool = False,
@@ -1903,6 +1992,7 @@ def get_quant_config(
     # Layer config dict holds quantization format of each layer.
     # It also holds awq_block_size information for applicable layers.
     layer_config_dict = {}
+    fused_expert_formats: dict[str, tuple[str, int] | None] = {}
 
     kv_cache_formats: set[str] = set()
     kv_cache_quantized_layers: dict[str, dict[str, str]] = {}
@@ -1928,6 +2018,15 @@ def get_quant_config(
         )
 
         if has_quantizers and not skip_layer:
+            if name.endswith(".experts"):
+                # A fused-experts container gets one entry below, so pass each expert's own.
+                fused_expert_formats.update(
+                    {
+                        f"{name}.{i}.{proj}": fmt
+                        for proj, fmts in _fused_experts_formats(module).items()
+                        for i, fmt in enumerate(fmts)
+                    }
+                )
             quantization_format = get_quantization_format(module)
 
             # For MoE expert modules, we need to extract block size from the correct weight quantizer
@@ -2021,7 +2120,9 @@ def get_quant_config(
         layer_config_dict.setdefault(router_name + ".quantization", QUANTIZATION_NONE)
 
     # Process per layer quantization config dict
-    quant_config["quantization"].update(process_layer_quant_config(layer_config_dict))
+    quant_config["quantization"].update(
+        process_layer_quant_config(layer_config_dict, fused_expert_formats)
+    )
 
     # Carried weights are seeded AFTER the per-layer pass, through the same helper the layerwise
     # exporter calls. Seeding them into layer_config_dict instead would route them through

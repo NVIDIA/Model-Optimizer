@@ -1,6 +1,6 @@
---extra-index-url https://download.pytorch.org/whl/cu129
+--extra-index-url https://download.pytorch.org/whl/cu132
 numpy
 opencv-python-headless
 scipy
-torch>=2.8
+torch>=2.10
 tqdm

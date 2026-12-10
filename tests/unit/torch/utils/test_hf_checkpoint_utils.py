@@ -110,6 +110,47 @@ def test_copy_non_safetensor_files_from_ckpt_continues_after_copy_failure(tmp_pa
     assert copied_files == ["good.py"]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX symlink support")
+def test_copy_non_safetensor_files_from_ckpt_follows_links_only_within_the_checkpoint(tmp_path):
+    src_dir, dst = tmp_path / "src", tmp_path / "dst"
+    src_dir.mkdir()
+    (dst / "LICENSE").mkdir(parents=True)  # a directory where a sidecar would go
+    (tmp_path / "secret.txt").write_text("host file")
+    (src_dir / "README.md").write_text("readme")
+    (src_dir / "LICENSE").symlink_to(src_dir / "README.md")
+    (src_dir / "notes.txt").symlink_to(tmp_path / "secret.txt")
+    (src_dir / "loop.txt").symlink_to(src_dir / "loop.txt")
+
+    with pytest.deprecated_call(), pytest.warns(UserWarning) as record:
+        copied = copy_non_safetensor_files_from_ckpt(src_dir, dst)
+
+    assert copied == ["README.md"]
+    assert not (dst / "notes.txt").exists()
+    assert not any((dst / "LICENSE").iterdir())
+    warned = " ".join(str(w.message) for w in record)
+    assert all(name in warned for name in ("LICENSE", "loop.txt", "notes.txt"))
+
+
+@pytest.mark.parametrize("escape", ["relative", "absolute"])
+def test_load_multimodal_components_refuses_shards_outside_the_checkpoint(tmp_path, escape):
+    ckpt, outside = tmp_path / "ckpt", tmp_path / "outside"
+    ckpt.mkdir()
+    outside.mkdir()
+    save_file({"vision_model.w": torch.ones(2)}, str(ckpt / "model-00001.safetensors"))
+    save_file({"vision_model.w": torch.zeros(2)}, str(outside / "host.safetensors"))
+    index = {"weight_map": {"vision_model.w": "model-00001.safetensors"}}
+    (ckpt / "model.safetensors.index.json").write_text(json.dumps(index))
+    assert hf_checkpoint_utils.load_multimodal_components(ckpt)["vision_model.w"].sum() == 2
+
+    shard = (
+        "../outside/host.safetensors" if escape == "relative" else str(outside / "host.safetensors")
+    )
+    index["weight_map"]["vision_model.w"] = shard
+    (ckpt / "model.safetensors.index.json").write_text(json.dumps(index))
+    with pytest.raises(ValueError):
+        hf_checkpoint_utils.load_multimodal_components(ckpt)
+
+
 def test_copy_non_model_files_continues_after_copy_failure(tmp_path, monkeypatch):
     src_dir = tmp_path / "src"
     src_dir.mkdir()

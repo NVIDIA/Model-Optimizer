@@ -30,33 +30,37 @@ from transformers.models.qwen3.modeling_qwen3 import repeat_kv
 
 __all__ = ["build_draft_block_mask", "flex_attention_forward", "is_block_mask"]
 
-# head_dim > 256 cannot use FlexAttention's default tiles (SMEM overflow); 32x32 with
-# two pipeline stages is the only combination measured to both fit and run.
-_LARGE_HEAD_DIM_KERNEL_OPTIONS = {
-    "BLOCK_M": 32,
-    "BLOCK_N": 32,
-    "BLOCK_M1": 32,
-    "BLOCK_N1": 32,
-    "BLOCK_M2": 32,
-    "BLOCK_N2": 32,
-    "num_stages": 2,
-    "num_warps": 4,
-}
 _MAX_DEFAULT_TILE_HEAD_DIM = 256
 
 _PINNED_TILE_MASK_BLOCK_SIZE = 64
 _DEFAULT_TILE_MASK_BLOCK_SIZE = 128
 
 
-def _tiles(head_dim):
+def _tiles(head_dim, device=None):
     """``(BlockMask block size, kernel_options)`` for attention at ``head_dim``.
 
-    The block size must be divisible by the kernel's BLOCK_M/BLOCK_N: the pinned 32x32 tiles
+    The block size must be divisible by the kernel's BLOCK_M/BLOCK_N: the pinned tiles
     allow the finer 64, while the autotuner may pick default tiles up to 128.
     """
-    if head_dim > _MAX_DEFAULT_TILE_HEAD_DIM:
-        return _PINNED_TILE_MASK_BLOCK_SIZE, _LARGE_HEAD_DIM_KERNEL_OPTIONS
-    return _DEFAULT_TILE_MASK_BLOCK_SIZE, None
+    if head_dim <= _MAX_DEFAULT_TILE_HEAD_DIM:
+        return _DEFAULT_TILE_MASK_BLOCK_SIZE, None
+    tile = 32
+    if device is not None and device.type == "cuda":
+        props = torch.cuda.get_device_properties(device)
+        shared = getattr(props, "shared_memory_per_block_optin", props.shared_memory_per_block)
+        # At head_dim=512 the FP32 backward kernel uses up to 197 KiB with 32x32 tiles.
+        if shared < 200 * 1024:
+            tile = 16
+    return _PINNED_TILE_MASK_BLOCK_SIZE, {
+        "BLOCK_M": tile,
+        "BLOCK_N": tile,
+        "BLOCK_M1": tile,
+        "BLOCK_N1": tile,
+        "BLOCK_M2": tile,
+        "BLOCK_N2": tile,
+        "num_stages": 2,
+        "num_warps": 4,
+    }
 
 
 _flex_attention_compiled = None
@@ -104,7 +108,7 @@ def flex_attention_forward(query, key, value, block_mask, scaling):
     """
     compiled_flex_attention, _ = _flex_ops()
     n_rep = query.shape[1] // key.shape[1]
-    _, kernel_options = _tiles(query.shape[-1])
+    _, kernel_options = _tiles(query.shape[-1], query.device)
     attn_output = compiled_flex_attention(
         query,
         repeat_kv(key, n_rep),

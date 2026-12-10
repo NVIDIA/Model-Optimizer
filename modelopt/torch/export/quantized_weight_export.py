@@ -381,6 +381,17 @@ def _resolve_quantized_weight_export_inputs(
         )
     if not weight_quantizer.is_enabled:
         return None
+    # Before format resolution: a custom backend's format may not resolve (PRQ maps to none).
+    # GGML is checked against its resolved format below; a SequentialQuantizer has no backend.
+    if any(
+        quantizer is not None
+        and quantizer.is_enabled
+        and getattr(quantizer, "backend", None) not in (None, "ggml")
+        for quantizer in (weight_quantizer, input_quantizer)
+    ):
+        raise _UnsupportedQuantizedWeightExportFormatError(
+            f"Functional export does not support custom quantization backends for {weight_name!r}"
+        )
     quantization_format = _get_quantization_from_quantizers(
         module, weight_quantizer, input_quantizer
     )
@@ -1105,7 +1116,13 @@ def build_hf_quantization_config(
         layer_config[f"{layer_name}.awq_block_size"] = 0 if value is None else value[1]
     config = {
         "producer": {"name": "modelopt", "version": __version__},
-        "quantization": process_layer_quant_config(layer_config),
+        # Packed GGML loaders resolve codecs from layer descriptors, even for uniform exports.
+        "quantization": process_layer_quant_config(
+            layer_config,
+            force_mixed_precision=any(
+                value is not None and value[0] in GGML_FORMATS for value in layers.values()
+            ),
+        ),
     }
     if kv_cache_format_set:
         config["quantization"]["kv_cache_quant_algo"] = kv_cache_format_set.pop()
