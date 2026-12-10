@@ -29,7 +29,7 @@ import random
 import sys
 import types
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -130,15 +130,24 @@ class _WhitespaceTokenizer:
 
 
 def _bare_vlm_collator():
-    """Create a collator for helper-method tests without loading a processor."""
+    """Build a collator through ``__init__`` with a stub processor and no VLM env settings."""
 
-    collator = object.__new__(transformers_dataset.VisionLanguageDataCollator)
+    processor = types.SimpleNamespace(tokenizer=get_tiny_tokenizer())
+    env = {k: v for k, v in os.environ.items() if not k.startswith("VLM_")}
+    env["VLM_MEDIA_RETRY_SLEEP"] = "0"
+    with (
+        patch.dict(os.environ, env, clear=True),
+        patch.object(
+            transformers_dataset.transformers.AutoProcessor,
+            "from_pretrained",
+            return_value=processor,
+        ),
+    ):
+        collator = transformers_dataset.VisionLanguageDataCollator(
+            processor="dummy-vlm-processor", chat_template="{{ messages }}"
+        )
+    # Helper-method tests count tokens by whitespace.
     collator.tokenizer = _WhitespaceTokenizer()
-    collator.max_prompt_tokens = None
-    collator.max_assistant_tokens = None
-    collator._prompt_content_truncation_warned = False
-    collator._assistant_content_truncation_warned = False
-    collator._conversations_warned = False
     return collator
 
 
@@ -194,13 +203,7 @@ def test_vlm_collator_applies_image_limits_to_video_processor():
 
 
 def test_vlm_collator_applies_pixel_limits_to_image_processor():
-    """VLM_MIN_PIXELS/VLM_MAX_PIXELS must bind for images, not only for video.
-
-    The Qwen3-VL image processor reads its bounds from ``size``, not from the
-    ``min_pixels``/``max_pixels`` from_pretrained kwargs, so passing the kwargs alone
-    left images uncapped -- measured token counts per image were identical at
-    max_pixels 3145728, 1048576 and 524288.
-    """
+    """VLM_MIN_PIXELS/VLM_MAX_PIXELS bind for images, not only for video."""
     image_processor = types.SimpleNamespace(size={"shortest_edge": 32, "longest_edge": 16777216})
     processor = types.SimpleNamespace(image_processor=image_processor)
 
@@ -248,6 +251,9 @@ def test_vlm_collator_rejects_inverted_image_pixel_bounds():
             "not-an-integer",
             "VLM_MAX_ASSISTANT_TOKENS must be a positive integer",
         ),
+        ("VLM_MEDIA_LOAD_RETRIES", "-1", "VLM_MEDIA_LOAD_RETRIES must be non-negative"),
+        ("VLM_MEDIA_LOAD_RETRIES", "many", "VLM_MEDIA_LOAD_RETRIES must be a non-negative"),
+        ("VLM_MEDIA_RETRY_SLEEP", "-0.5", "VLM_MEDIA_RETRY_SLEEP must be non-negative"),
     ],
 )
 def test_vlm_collator_rejects_invalid_environment_limits(monkeypatch, env_name, value, message):
@@ -986,3 +992,43 @@ def test_offline_dump_failure_identifies_file_without_substitution(tmp_path, fai
     with pytest.raises(error) as exc:
         dataset[0]
     assert str(bad_path) in "\n".join(exc.value.__notes__)
+
+
+def _retrying_collator(side_effect):
+    collator = _bare_vlm_collator()
+    collator._media_retries = 2
+    collator.processor = types.SimpleNamespace(
+        apply_chat_template=MagicMock(side_effect=side_effect)
+    )
+    return collator
+
+
+def test_vlm_collator_retries_transient_media_error():
+    """A transient media error is retried, and the next successful call is returned."""
+    result = {"input_ids": torch.tensor([[1]])}
+    collator = _retrying_collator(
+        [ValueError("Incorrect image source. Must be a valid URL. Got /x.png"), result]
+    )
+
+    assert collator._processor_apply([{}], False) is result
+    assert collator.processor.apply_chat_template.call_count == 2
+
+
+def test_vlm_collator_does_not_retry_other_media_errors():
+    """Errors outside the transient list raise unchanged on the first call."""
+    collator = _retrying_collator(ValueError("Unsupported image file"))
+
+    with pytest.raises(ValueError, match="Unsupported image file"):
+        collator._processor_apply([{}], False)
+    assert collator.processor.apply_chat_template.call_count == 1
+
+
+def test_vlm_collator_gives_up_after_media_retries():
+    """A transient error that persists raises after retries + 1 calls, keeping the cause."""
+    error = TypeError("Incorrect format used for video")
+    collator = _retrying_collator(error)
+
+    with pytest.raises(RuntimeError, match="media load failed 3 times") as excinfo:
+        collator._processor_apply([{}], False)
+    assert excinfo.value.__cause__ is error
+    assert collator.processor.apply_chat_template.call_count == 3
