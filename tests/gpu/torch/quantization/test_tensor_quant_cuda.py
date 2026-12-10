@@ -282,6 +282,25 @@ class Testfp4:
 
         assert torch.equal(output, torch.zeros_like(output))
 
+    @pytest.mark.skipif(
+        not hasattr(triton_kernel, "fp4_fake_quant_block"),
+        reason="fp4_fake_quant_block requires compute >= 8.9",
+    )
+    def test_fp4_kernel_block_scale_rounds_to_nearest_e4m3(self):
+        """Block scales just above an E4M3 rounding midpoint round up, as the export packer's do.
+
+        Triton before 3.9 truncates FP32 to fp16 precision first on sm_89 and rounds these down.
+        """
+        e4m3 = torch.arange(8, 0x7F, dtype=torch.uint8).view(torch.float8_e4m3fn).float()
+        scales = ((e4m3[1:] + e4m3[:-1]) / 2 * (1 + 2**-12)).cuda()
+        x = torch.zeros(scales.numel(), 16, device="cuda")
+        x[:, 0] = 6 * scales
+
+        output = triton_kernel.fp4_fake_quant_block(x, torch.tensor(6 * 448.0, device="cuda"))
+
+        expected = 6 * scales.to(torch.float8_e4m3fn).float()
+        assert torch.equal(output[:, 0], expected)
+
     @pytest.mark.skipif(not triton_kernel.IS_AVAILABLE, reason="triton kernel is not available")
     def test_zero_block_scale_zeroes_block(self):
         x = torch.ones((1, 16), device="cuda")
