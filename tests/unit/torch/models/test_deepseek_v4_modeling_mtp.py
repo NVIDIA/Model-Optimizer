@@ -85,7 +85,9 @@ def test_native_load_maps_weights_and_freezes_target(tmp_path, layout, scale_dty
 @pytest.mark.parametrize("mix", [True, False])
 def test_native_decoder_trains_through_shared_eagle(tmp_path, mix):
     write_dsv4_mtp_checkpoint(tmp_path)
-    model = create_native_mtp_boost_model(tmp_path, mtp_ttt_steps=3, mtp_mix_hidden_states=mix)
+    model = create_native_mtp_boost_model(
+        tmp_path, mtp_ttt_steps=3, mtp_mix_hidden_states=mix, mtp_use_torch_compile=False
+    )
     inputs = {
         "input_ids": torch.arange(7).unsqueeze(0),
         "attention_mask": torch.tensor([[1, 1, 1, 1, 1, 1, 0]]),
