@@ -102,7 +102,7 @@ Changelog
 - Applying a config that names many quantizers exactly, such as a finalized AutoQuantize config or the one a quantized checkpoint restores, no longer walks the whole model for each name, which took hours on large MoE models.
 - A KV-cache AutoQuantize search after a weight search no longer fails when a selected weight format pads its blocks, i.e. its block size does not divide a weight's width.
 - A distributed KV-cache AutoQuantize search no longer refuses a valid run in which a quantizer of the stage before it, with per-token or per-channel scales set by block sizes such as ``FP8_PER_CHANNEL_PER_TOKEN_CFG``'s inputs, saw no tokens on one rank, e.g. on experts that routing sent none.
-- ``moe_calib_experts_ratio`` (``--moe_calib_experts_ratio`` in ``examples/hf_ptq``) was ignored on Hugging Face MoE models whose experts transformers fuses, such as Mixtral, Qwen3-MoE and DeepSeek-V3; it now routes their calibration tokens to that share of the experts. It warns when the model has no MoE block it applies to.
+- ``moe_calib_experts_ratio`` (``--moe_calib_experts_ratio`` in ``examples/hf_ptq``) was ignored on Hugging Face MoE models whose experts transformers fuses, such as Mixtral, Qwen3-MoE and DeepSeek-V3, and by ``hf_ptq.py`` with ``--recipe``; it now routes their calibration tokens to that share of the experts. It warns when the model has no MoE block it applies to.
 
 *ONNX*
 
