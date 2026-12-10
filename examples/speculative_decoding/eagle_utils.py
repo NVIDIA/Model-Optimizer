@@ -187,7 +187,7 @@ def make_speculative_data_module(
         files = discover_shards(data_args.sparse_data_path)
         if not files:
             raise ValueError(f"No .jsonl.gz or .jsonl files found in {data_args.sparse_data_path}")
-        eval_fraction = getattr(data_args, "sparse_eval_fraction", 0.0)
+        eval_fraction = data_args.sparse_eval_fraction
         train_dataset = SparsePolicyDataset(
             files,
             max_length=train_len,
