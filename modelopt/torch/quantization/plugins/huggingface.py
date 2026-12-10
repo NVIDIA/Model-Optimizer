@@ -660,13 +660,8 @@ class _TransposedExpertsCalibMixin:
             yield weight.transpose(-1, -2), getattr(self, f"{weight_name}_weight_quantizer")
 
 
-class _QuantSparseSequentialMoe(QuantModule):
-    """Quantization wrapper for HuggingFace sparse MoE blocks.
-
-    This base class is for Sequential MoEs (i.e each experts are implemented as standalone modules),
-    e.g. remote-code models; native transformers MoEs use fused experts instead.
-
-    Supports ``layer_sync_moe_local_experts_amax`` to sync input quantizer amax across experts.
+class _QuantSparseMoe(QuantModule):
+    """Quantization wrapper for HuggingFace sparse MoE blocks, sequential or fused experts alike.
 
     Optionally supports config-driven features (disabled by default):
     - ``_moe_calib_experts_ratio``: force-forward tokens to more experts during calibration.
@@ -704,8 +699,23 @@ class _QuantSparseSequentialMoe(QuantModule):
             persistent=False,
         )
         self._count_expert_tokens = False
-        if hasattr(self, "gate"):
+        if not hasattr(self.experts, "__iter__"):
+            # Fused experts take the routing as an argument, after whatever the block does to the
+            # gate's output (DeepSeek-V3's correction bias and group limit): count what they get.
+            self.experts.register_forward_pre_hook(self._experts_forward_pre_hook, with_kwargs=True)
+        elif hasattr(self, "gate"):
             self.gate.register_forward_hook(self._gate_forward_hook)
+
+    def _count_tokens(self, indices: torch.Tensor):
+        with torch.no_grad():
+            num_experts = self.expert_token_count.shape[0]
+            # minlength only pads: an index past the last expert (a masked slot) is dropped.
+            counts = torch.bincount(indices.reshape(-1), minlength=num_experts)[:num_experts]
+            self.expert_token_count += counts.to(self.expert_token_count.device)
+
+    def _experts_forward_pre_hook(self, module, args, kwargs):
+        if self._count_expert_tokens:
+            self._count_tokens(args[1] if len(args) > 1 else kwargs["top_k_index"])
 
     def _gate_forward_hook(self, module, input, output):
         if not self._count_expert_tokens:
@@ -719,12 +729,11 @@ class _QuantSparseSequentialMoe(QuantModule):
                 logits = output if not isinstance(output, tuple) else output[0]
                 top_k = self.gate.top_k if hasattr(self.gate, "top_k") else self.top_k
                 _, indices = torch.topk(logits.float(), top_k, dim=-1)
-            counts = torch.bincount(indices.reshape(-1), minlength=self.expert_token_count.shape[0])
-            self.expert_token_count += counts.to(self.expert_token_count.device)
+            self._count_tokens(indices)
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(self, *args, **kwargs):
         if self._moe_calib_experts_ratio is None:
-            return super().forward(hidden_states)
+            return super().forward(*args, **kwargs)
 
         is_calib = any(getattr(m, "_if_calib", False) for m in self.experts.modules())
 
@@ -744,20 +753,27 @@ class _QuantSparseSequentialMoe(QuantModule):
                 original_top_k, round(self._num_experts() * self._moe_calib_experts_ratio)
             )
             try:
-                super().forward(hidden_states)
+                super().forward(*args, **kwargs)
             finally:
                 top_k_owner.top_k = original_top_k
             self._count_expert_tokens = False
 
-        output = super().forward(hidden_states)
+        output = super().forward(*args, **kwargs)
         self._count_expert_tokens = False
         return output
+
+
+class _QuantSparseSequentialMoe(_QuantSparseMoe):
+    """:class:`_QuantSparseMoe` for blocks whose experts are standalone modules, e.g. remote code.
+
+    Adds ``layer_sync_moe_local_experts_amax``, which syncs input quantizer amax across experts.
+    Fused experts need no sync: each of their projections has one input quantizer for all experts.
+    """
 
     def layer_sync_moe_local_experts_amax(self, sync_weight_amax=False):
         """Sync input_quantizer amax across experts so all share the same amax per quantizer.
 
         Skipped when _moe_calib_experts_ratio is set, as each expert is calibrated independently.
-        Also skipped when experts is a fused module (e.g. Llama4TextExperts) with shared quantizers.
 
         Args:
             sync_weight_amax: If True, also sync weight quantizer amax across experts.
@@ -1639,22 +1655,18 @@ def _has_num_experts(obj):
     return hasattr(obj, "num_experts") or hasattr(obj, "n_routed_experts")
 
 
-def _is_sparse_sequaential_moe_block(module):
-    """Check if a module is structurally a sparse sequential MoE block compatible with _QuantSparseSequentialMoe.
+def _is_sparse_moe_block(module):
+    """Check if a module is structurally a sparse MoE block compatible with _QuantSparseMoe.
 
     All HuggingFace MoE blocks (Mixtral, Qwen3Moe, Qwen2Moe, Qwen3Next, Llama4, MiniMax,
-    NemotronH, etc.) share a common structural pattern: a ``gate`` (TopKRouter) sub-module with
-    routing attributes (``top_k`` and ``num_experts`` or ``n_routed_experts``), and an ``experts``
-    sub-module.
+    NemotronH, DeepseekV3, etc.) share a common structural pattern: a ``gate`` (TopKRouter)
+    sub-module with routing attributes (``top_k`` and ``num_experts`` or ``n_routed_experts``), and
+    an ``experts`` sub-module, sequential or fused.
 
     This function detects that pattern instead of relying on class names, making it forward-compatible
     with new MoE architectures.
     """
     if not hasattr(module, "experts"):
-        return False
-
-    if not hasattr(module.experts, "__iter__"):
-        # Fused (batched) experts, no per-expert quantizers
         return False
 
     # Primary: gate sub-module has topk/top_k + num_experts (standard TopKRouter pattern)
@@ -1672,11 +1684,34 @@ def _is_sparse_sequaential_moe_block(module):
     return False
 
 
+def _is_sparse_sequaential_moe_block(module):
+    """Check if a module is a sparse MoE block whose experts are standalone modules."""
+    return (
+        hasattr(module, "experts")
+        and hasattr(module.experts, "__iter__")
+        and _is_sparse_moe_block(module)
+    )
+
+
+def _fused_experts_take_routing(experts) -> bool:
+    """Whether fused experts take the routing as an argument, which _QuantSparseMoe counts.
+
+    Llama4's do not: its block scales each token by its router score and passes every expert
+    every token, routed by a ``top_k`` of the router's own.
+    """
+    try:
+        return "top_k_index" in inspect.signature(experts.forward).parameters
+    except (TypeError, ValueError):  # no signature to read
+        return False
+
+
 def register_sparse_moe_on_the_fly(model):
-    """Auto-detect and register MOE modules as _QuantSparseSequentialMoe.
+    """Auto-detect and register MOE modules as _QuantSparseMoe.
 
     Walks the model tree, identifies MoE blocks by their structural attributes
-    (``gate`` + ``experts``), and registers unregistered ones with ``_QuantSparseSequentialMoe``.
+    (``gate`` + ``experts``), and registers unregistered ones: with ``_QuantSparseSequentialMoe``
+    when their experts are standalone modules, with ``_QuantSparseMoe`` when they are fused and
+    take the routing.
     """
     visited_types = set()
     for name, module in model.named_modules():
@@ -1689,14 +1724,18 @@ def register_sparse_moe_on_the_fly(model):
 
         visited_types.add(mod_type)
 
-        if _is_sparse_sequaential_moe_block(module):
+        if _is_sparse_moe_block(module):
+            if _is_sparse_sequaential_moe_block(module):
+                wrapper = _QuantSparseSequentialMoe
+            elif _fused_experts_take_routing(module.experts):
+                wrapper = _QuantSparseMoe
+            else:
+                continue
             print(
                 f"\033[1mDetected MOE module '{name}' of type {mod_type.__name__}, "
-                f"registering with _QuantSparseSequentialMoe.\033[0m"
+                f"registering with {wrapper.__name__}.\033[0m"
             )
-            QuantModuleRegistry.register({mod_type: f"hf.{mod_type.__name__}"})(
-                _QuantSparseSequentialMoe
-            )
+            QuantModuleRegistry.register({mod_type: f"hf.{mod_type.__name__}"})(wrapper)
 
 
 def _fused_experts_wrapper(module):

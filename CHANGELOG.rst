@@ -118,6 +118,7 @@ Changelog
 - A KV-cache AutoQuantize search after a weight search no longer fails when a selected weight format pads its blocks, i.e. its block size does not divide a weight's width.
 - A distributed KV-cache AutoQuantize search no longer refuses a valid run in which a quantizer of the stage before it, with per-token or per-channel scales set by block sizes such as ``FP8_PER_CHANNEL_PER_TOKEN_CFG``'s inputs, saw no tokens on one rank, e.g. on experts that routing sent none.
 - Fix ``examples/vllm_serve/vllm_serve_fakequant.py`` calibration failing with a CUDA illegal memory access on vLLM 0.34.0 and later by committing extensible KV-cache blocks before executing calibration steps.
+- ``moe_calib_experts_ratio`` (``--moe_calib_experts_ratio`` in ``examples/hf_ptq``) was ignored on Hugging Face MoE models whose experts transformers fuses, such as Mixtral, Qwen3-MoE and DeepSeek-V3, and by ``hf_ptq.py`` with ``--recipe``; it now routes their calibration tokens to that share of the experts. It warns when the model has no MoE block it applies to.
 
 
 *ONNX*

@@ -44,6 +44,7 @@ from example_utils import (
     refuse_offloaded_export_converters,
     resolve_distribution,
     save_source_config,
+    set_moe_calib_experts_ratio,
 )
 from torch.utils.data import DataLoader
 from transformers import (
@@ -1199,7 +1200,9 @@ def quantize_main(
         # mono quantization
 
         if recipe is not None:
-            quant_cfg = recipe.quantize.model_dump()
+            quant_cfg = set_moe_calib_experts_ratio(
+                recipe.quantize.model_dump(), args.moe_calib_experts_ratio
+            )
 
         else:
             assert len(args.qformat.split(",")) == 1, (
