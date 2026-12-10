@@ -760,6 +760,8 @@ KIMI_K3_DIMS = {
 }
 KIMI_K3_EXPERTS = KIMI_K3_DIMS["num_experts"]
 KIMI_K3_MOE = "language_model.model.layers.1.block_sparse_moe.experts."
+# The router bias, which Kimi-K3's checkpoint stores in fp32 and its own code builds in bf16.
+KIMI_K3_FP32 = "block_sparse_moe.gate.e_score_correction_bias"
 # Kimi-K3's own compression: MXFP4 routed experts, everything else bf16.
 KIMI_K3_MXFP4 = {
     "quant_method": "compressed-tensors",
@@ -845,6 +847,9 @@ def _save_tiny_kimi_k3(ckpt_dir):
         if name.startswith(KIMI_K3_MOE):
             continue
         dense = torch.randn(meta.shape, generator=gen) * 0.1
+        if name.endswith(KIMI_K3_FP32):
+            tensors[name] = dense  # in fp32, as Kimi-K3 stores it, with values bf16 cannot hold
+            continue
         tensors[name] = (1 + dense if name.endswith("norm.weight") else dense).to(torch.bfloat16)
     for e in range(KIMI_K3_EXPERTS):
         for leaf, weight in _kimi_k3_expert(e).items():
@@ -914,6 +919,12 @@ def _kimi_k3_expert_parallel_job(rank, size, ckpt_dir):
                 local = _local(getattr(experts, name)).float().cpu()
                 if not torch.equal(local, expected):
                     problems.append(f"{name}: rank {rank}'s experts {list(owned)} differ")
+            # The fp32 router bias loads as stored, not rounded to bf16.
+            stored = load_file(str(Path(ckpt_dir) / "model.safetensors"))
+            bias_name = f"language_model.model.layers.1.{KIMI_K3_FP32}"
+            bias = _local(model.get_parameter(bias_name)).cpu()
+            if bias.dtype != torch.float32 or not torch.equal(bias, stored[bias_name]):
+                problems.append(f"{bias_name} does not load as stored in fp32 (got {bias.dtype})")
 
             # Each rank its own batch through the experts, against the whole model on that batch.
             with torch.no_grad():

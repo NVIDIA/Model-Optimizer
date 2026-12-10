@@ -15,9 +15,8 @@
 
 # Checkpoint-mirror recipe for nvidia/Kimi-K3.1-Pro-NVFP4. The source
 # moonshotai/Kimi-K3.1-Pro routed experts are already packed as MXFP4, and the
-# mxfp4_cast algorithm keeps their values exactly. examples/kimi/kimi_k3/quantize_to_nvfp4.py
-# applies this layout as a streaming checkpoint conversion (no calibration data,
-# no GPU) rather than loading the complete model through examples/hf_ptq/hf_ptq.py.
+# mxfp4_cast algorithm keeps their values exactly. Apply it with
+# examples/hf_ptq/hf_ptq.py, as the Kimi-K3 recipe.
 #
 # Layer map (0-indexed module names; config.json linear_attn_config is 1-indexed):
 #   MLA layers: 3, 7, 11, ..., 91 and 92 (24 layers)  -> attention stays BF16

@@ -136,17 +136,20 @@ class KimiBlockSparseMLP(nn.Module):
 
 
 class KimiMoEGate(nn.Module):
-    """Sigmoid scores over the replicated router weight, normalized over each token's top k."""
+    """Sigmoid scores over the replicated router weight, normalized over each token's top k, which a
+    per-expert bias picks as Kimi-K3's own gate does."""
 
     def __init__(self, config):
         super().__init__()
         self.top_k = config.num_experts_per_token
         self.weight = nn.Parameter(torch.empty(config.num_experts, config.hidden_size))
+        self.e_score_correction_bias = nn.Parameter(torch.empty(config.num_experts))
 
     def forward(self, hidden_states):
         flat = hidden_states.reshape(-1, hidden_states.shape[-1])
         scores = torch.sigmoid(F.linear(flat.float(), self.weight.float()))
-        weights, idx = torch.topk(scores, self.top_k, dim=-1)
+        idx = torch.topk(scores + self.e_score_correction_bias, self.top_k, dim=-1).indices
+        weights = scores.gather(-1, idx)
         return idx, (weights / weights.sum(dim=-1, keepdim=True)).to(hidden_states.dtype)
 
 
