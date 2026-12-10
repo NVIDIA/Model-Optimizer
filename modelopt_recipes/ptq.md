@@ -233,8 +233,9 @@ How the quantization scales are searched. The default (no suffix) is `max`.
   calibrated blocks sit low in the FP8 block-scale range, leaving the rest for
   unseen outliers. Costs one calibration pass and exports a standard NVFP4
   checkpoint; coverage matches `nvfp4_default-kv_fp8_cast`, and the nested
-  `weight_scale_algorithm` still accepts `mse` / `local_hessian`. Affects NVFP4
-  **input** quantizers only — a no-op for FP8 and weight-only recipes.
+  `weight_scale_algorithm` still accepts `mse` / `local_hessian` /
+  `mxfp4_cast`. Affects NVFP4 **input** quantizers only — a no-op for FP8 and
+  weight-only recipes.
 
   Reach for it when a W4A4 recipe regresses and the **activations**, not the
   weights, are to blame: an A16 ablation of the same scope clears it while `mse`
@@ -254,6 +255,12 @@ How the quantization scales are searched. The default (no suffix) is `max`.
   Hessian approximation, with an FP8-scale sweep. It can recover accuracy when
   plain max calibration regresses, but currently supports only single-rank
   calibration.
+- **`mxfp4_cast`** (the Kimi-K3 checkpoint mirrors) — for weights that hold MXFP4
+  values, e.g. a model loaded from an MXFP4 checkpoint. Max calibration, then
+  every **static** NVFP4 weight gets the power-of-two scale MXFP4 gives each
+  32-element block, so the NVFP4 weights keep the MXFP4 values exactly (other
+  weights are quantized as MXFP4 would quantize them). Needs no data; dynamic
+  NVFP4 weights and all other quantizers keep plain `max`.
 - **`input_scale1`** (`nvfp4_experts_only_input_scale1-kv_fp8_cast`) — pins the
   expert **activation** per-tensor amax to a constant `2688.0`
   (= E2M1_MAX × E4M3_MAX = 6 × 448) via `constant_amax`, so the exported NVFP4
@@ -478,20 +485,21 @@ The `models/` tier reproduces a **single published (or planned)
 checkpoint's** quant config verbatim:
 
 - **`models/moonshotai/Kimi-K3/ptq/nvfp4_experts-fp8_pb_attention`** mirrors
-  `nvidia/Kimi-K3-NVFP4`: the source MXFP4 routed experts are cast to NVFP4,
-  with activation `input_scale=1.0`, while KDA and MLA projection weights use
-  128x128 block FP8. Attention activations are dynamic; shared and latent
-  experts, routers, convolutions, norms, the vision tower, `lm_head`, and KV
-  cache remain BF16. Because the 2.8T source uses packed MXFP4 expert tensors,
-  the calibration-free streaming converter in `examples/kimi/` applies this
-  recipe shard by shard, casting the experts without loading the model. For
-  calibrated PTQ instead, `hf_ptq.py` loads Kimi-K3 expert-parallel under
-  `torchrun`, each rank decompressing its own experts to bf16; its prerequisites
-  are in the Kimi K3 section of `examples/hf_ptq/README.md`.
+  `nvidia/Kimi-K3-NVFP4`: the source MXFP4 routed experts are cast to NVFP4
+  exactly (`mxfp4_cast`), with activation `input_scale=1.0`, while KDA and MLA
+  projection weights use 128x128 block FP8. Attention activations are dynamic;
+  shared and latent experts, routers, convolutions, norms, the vision tower,
+  `lm_head`, and KV cache remain BF16. Because the 2.8T source uses packed MXFP4
+  expert tensors, the calibration-free streaming converter in `examples/kimi/`
+  applies this recipe shard by shard, casting the experts without loading the
+  model. For calibrated PTQ instead, `hf_ptq.py` loads Kimi-K3 expert-parallel
+  under `torchrun`, each rank decompressing its own experts to bf16; its
+  prerequisites are in the Kimi K3 section of `examples/hf_ptq/README.md`.
 - **`models/moonshotai/Kimi-K3.1-Pro/ptq/nvfp4_experts-mxfp8_shared-mxfp8_kda`**
   mirrors `nvidia/Kimi-K3.1-Pro-NVFP4`: the source MXFP4 routed experts are cast
-  to NVFP4 with activation `input_scale=1.0`, and the KDA attention projections
-  and shared experts use MXFP8 (W8A8, dynamic activations). The MLA attention
+  to NVFP4 exactly (`mxfp4_cast`) with activation `input_scale=1.0`, and the KDA
+  attention projections and shared experts use MXFP8 (W8A8, dynamic
+  activations). The MLA attention
   layers, latent experts, routers, the DSA indexer, the vision tower, `lm_head`,
   and KV cache remain BF16. Like Kimi-K3, it is applied with the
   calibration-free streaming converter in `examples/kimi/`.

@@ -93,6 +93,7 @@ from .utils.calib_utils import (
     update_expert_weights,
 )
 from .utils.moe_router import _router_weighting
+from .utils.numeric_utils import mxfp4_cast_amax
 
 __all__ = [
     "CalibratorFactory",
@@ -102,6 +103,7 @@ __all__ = [
     "lsq",
     "max_calibrate",
     "mse_calibrate",
+    "mxfp4_cast_calibrate",
     "nvfp4_act_headroom_calibrate",
     "smoothquant",
     "svdquant",
@@ -718,6 +720,61 @@ def max_calibrate(
     _finalize_with_shared_state(model, weight_patterns)
 
 
+@torch.no_grad()
+def mxfp4_cast_calibrate(model: nn.Module, forward_loop: ForwardLoop | None = None, **kwargs):
+    """Max calibration, then MXFP4's scales for every static NVFP4 weight.
+
+    Each 32-element block of a static NVFP4 weight gets the power-of-two scale MXFP4 would give it
+    (:func:`mxfp4_cast_amax <modelopt.torch.quantization.utils.numeric_utils.mxfp4_cast_amax>`),
+    so weights that hold MXFP4 values, such as a model loaded from an MXFP4 checkpoint, quantize to
+    the same values. All other quantizers keep their max calibration.
+
+    Args:
+        model: Model to be calibrated.
+        forward_loop: A callable which forwards calibration data through the model.
+        kwargs: The options of :func:`max_calibrate`.
+    """
+    max_calibrate(model, forward_loop, **kwargs)
+    cast = _apply_mxfp4_cast(model)
+    if cast:
+        print_rank_0(f"mxfp4_cast: gave {cast} static NVFP4 weight quantizer(s) MXFP4's scales.")
+    else:
+        warn_rank_0(
+            "mxfp4_cast: no static NVFP4 weight quantizer was calibrated, so this is plain max "
+            "calibration. Give the weights to cast a static NVFP4 format (nvfp4_static)."
+        )
+
+
+def _apply_mxfp4_cast(model: nn.Module) -> int:
+    """Give every calibrated static NVFP4 weight MXFP4's scales; return how many.
+
+    Runs once each ``global_amax`` is final, so fused siblings keep one scale. Every global amax is
+    read before any is written: siblings can hold one tied ``_global_amax`` buffer.
+    """
+    quantizers = []
+    for name, module in model.named_modules():
+        if not isinstance(module, QuantModule):
+            continue
+        for quantizer in module.iter_weight_quantizers_for_calibration():
+            if not _is_calibrated_nvfp4_static(quantizer) or quantizer._amax.is_meta:
+                continue
+            if quantizer.block_sizes.get("four_over_six"):
+                raise ValueError(
+                    f"{name}: mxfp4_cast cannot cast a Four-Over-Six NVFP4 weight, whose scales "
+                    "are normalized to 256 instead of 448."
+                )
+            shape = getattr(quantizer, "_original_shape", None)
+            if shape is None or hasattr(quantizer, "_padding") or shape[-1] % 32:
+                raise ValueError(
+                    f"{name}: mxfp4_cast needs a weight whose quantized axis splits into whole "
+                    f"32-element MXFP4 blocks; got shape {shape}."
+                )
+            quantizers.append((quantizer, quantizer.global_amax.clone()))
+    for quantizer, global_amax in quantizers:
+        quantizer.amax, quantizer.global_amax = mxfp4_cast_amax(quantizer._amax, global_amax)
+    return len(quantizers)
+
+
 def _is_nvfp4_dynamic_activation_quantizer(module: nn.Module) -> bool:
     """True for an enabled NVFP4 (E2M1 + E4M3 scale) dynamic-block quantizer leaf.
 
@@ -814,8 +871,9 @@ def nvfp4_act_headroom_calibrate(
             range; ``100`` uses the literal observed max.
         rho: headroom factor; ``amax = rho * anchor``. Must be in ``(0, 28672)``.
         weight_scale_algorithm: config for the algorithm that calibrates the *weight* scales --
-            ``{"method": "max"}`` (the default), ``"mse"`` or ``"local_hessian"``, plus that
-            algorithm's own options such as ``distributed_sync`` and ``shared_states``.
+            ``{"method": "max"}`` (the default), ``"mse"``, ``"local_hessian"`` or
+            ``"mxfp4_cast"``, plus that algorithm's own options such as ``distributed_sync`` and
+            ``shared_states``.
             ``None`` is treated as ``{"method": "max"}``.
 
     Raises:
@@ -3193,6 +3251,7 @@ def _run_weight_scale_calibration(model, forward_loop, scale_algorithm):
         "mse": mse_calibrate,
         "local_hessian": local_hessian_calibrate,
         "max": max_calibrate,
+        "mxfp4_cast": mxfp4_cast_calibrate,
     }
     calib_funcs[method](model, forward_loop=forward_loop, **algo_kwargs)
 
