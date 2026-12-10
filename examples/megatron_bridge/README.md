@@ -452,7 +452,7 @@ The distilled checkpoint retains the ModelOpt quantization state, so it can be c
 
 #### Evaluating a QAD checkpoint in vLLM with fake quantization
 
-For **fake-quantized evaluation** of a format vLLM has no kernels for (e.g. NVFP4 on Hopper, GGML IQ2, or a custom research format), export with `--vllm_fakequant_export`. Weight quantizers are folded into floating-point weights and saved with stock Megatron-Bridge. Use a matching HF reference for `--hf_model_name_or_path`: either floating-point weights or a supported paired-scale encoding, as described below. Trained weights and ModelOpt state still come from `--megatron_path`; the reference is not a GPTQ parent checkpoint. This supports TP / EP / PP and VLMs. Enabled activation and KV-cache quantizers go to `quantizer_state.pth` (ranges) and `quant_recipe.yaml` (settings), both under HF names:
+For **fake-quantized evaluation** of a format vLLM has no kernels for (e.g. NVFP4 on Hopper, GGML IQ2, or a custom research format), export with `--vllm_fakequant_export`. ModelOpt folds weight quantizers into floating-point weights, then saves them with Megatron-Bridge. Use a matching HF reference for `--hf_model_name_or_path`; encoded references need the dtype-preserving Bridge API described below. Trained weights and ModelOpt state come from `--megatron_path`; the reference is not a GPTQ parent checkpoint. This supports TP / EP / PP and VLMs. Enabled activation and KV-cache quantizers go to `quantizer_state.pth` (ranges) and `quant_recipe.yaml` (settings), both under HF names:
 
 ```bash
 torchrun --nproc_per_node 8 export_quantized_megatron_to_hf.py \
@@ -473,19 +473,20 @@ Weight-only formats leave no quantizer enabled after folding, so no sidecars are
 written and stock `vllm serve` loads the floating-point HF checkpoint. A matching
 reference keeps BF16, FP32 and integer tensors in their respective formats.
 
-Evaluation export uses the existing `AutoBridge.save_hf_pretrained()` API and
-requires quantizer-sidecar support; see [Pre-Requisites](#pre-requisites). Encoded
-references support FP8 declarations with paired `.scale` or `.weight_scale_inv`
-tensors, including legacy FP4/MXFP4 expert metadata in that layout. ModelOpt checks
-tensor-header dtypes and creates temporary configuration/index metadata on the
-shared export filesystem. It removes encoding-only scales while retaining learned
-floating-point scales, source key aliases and shard layout. Reference preparation
-neither loads nor copies source weight payloads; native BF16, FP32 and integer
-dtypes are preserved.
-The input checkpoint is unchanged; temporary metadata is removed after a successful
-save. Other packed layouts, including GPTQ/AWQ, NVFP4 and block-based MXFP4, require
-a matching floating-point reference. The installed Bridge must still support the
-model's conversion rules.
+When available, ModelOpt calls
+`AutoBridge.save_hf_pretrained(..., preserve_parameter_dtype=True)` to preserve
+the folded weights and each tensor's BF16, FP32 or integer dtype without
+re-encoding them into the HF reference's original format. Bridge writes matching
+floating-point metadata directly; no temporary reference directory is created.
+
+Encoded references require a compatible Bridge version exposing the API proposed
+in [Megatron-LM #10249](https://github.com/NVIDIA/Megatron-LM/pull/10249), plus
+conversion support for the model and source format. The standalone Bridge pin in
+[Pre-Requisites](#pre-requisites) predates this API and needs its compatible
+standalone port; installing consolidated Megatron-LM alone does not migrate this
+example's model builder and checkpoint loader. Older Bridge versions with
+quantizer-sidecar support continue to accept matching floating-point references;
+encoded inputs are rejected before model loading.
 This evaluation path does not call the deprecated native writer, which remains
 available only as a packed-export fallback.
 `--modelopt_megatron_exporter` selects the packed compatibility writer and cannot

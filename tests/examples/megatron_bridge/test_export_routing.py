@@ -21,6 +21,7 @@ import subprocess
 import sys
 import textwrap
 from functools import partial
+from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -465,6 +466,34 @@ def test_fake_export_requires_quantizer_sidecar_support_before_folding(tmp_path)
     torch.testing.assert_close(linear.weight, original, rtol=0, atol=0)
 
 
+def _fake_export_capability_mismatch(output, rank, size):
+    export = _export_script()
+    model = torch.nn.Linear(4, 4)
+    original = model.weight.detach().clone()
+    bridge = _Bridge()
+
+    def save(chunks, destination, *, preserve_parameter_dtype=False):
+        pytest.fail("A disagreeing capability must fail before saving")
+
+    bridge.save_hf_pretrained = (
+        save if rank == 0 else lambda chunks, destination: pytest.fail("Saver must not run")
+    )
+    with (
+        patch.object(export.mtq, "fold_weight") as fold,
+        pytest.raises(RuntimeError),
+    ):
+        export.export_vllm_fakequant(bridge, [model], output)
+    fold.assert_not_called()
+    torch.testing.assert_close(model.weight, original, rtol=0, atol=0)
+
+
+@pytest.mark.timeout(120)
+def test_fake_export_requires_matching_bridge_capabilities_before_folding(tmp_path):
+    output = tmp_path / "export"
+    spawn_multiprocess_job(2, partial(_fake_export_capability_mismatch, str(output)))
+    assert not output.exists()
+
+
 @pytest.mark.parametrize(
     "declaration",
     [
@@ -477,7 +506,7 @@ def test_fake_export_requires_quantizer_sidecar_support_before_folding(tmp_path)
         {"dtype": "bfloat16", "quantization_config": {"quant_method": "awq"}},
     ],
 )
-def test_fake_export_rejects_unsupported_encoded_reference_before_loading(tmp_path, declaration):
+def test_encoded_fake_export_requires_dtype_preserving_bridge_before_loading(tmp_path, declaration):
     export = _export_script()
     args = _export_args(
         tmp_path,
@@ -487,7 +516,8 @@ def test_fake_export_rejects_unsupported_encoded_reference_before_loading(tmp_pa
     with (
         patch.object(export, "load_mbridge_model_from_hf") as load,
         patch.object(export.mtq, "fold_weight") as fold,
-        pytest.raises(ValueError),
+        patch.object(export, "_bridge_preserves_parameter_dtype", return_value=False),
+        pytest.raises(RuntimeError),
     ):
         export.main(args)
     load.assert_not_called()
@@ -558,7 +588,10 @@ def test_native_exporter_preserves_dependency_import_errors(error):
 
 
 @pytest.mark.parametrize("case", ["weight-only", "activation", "main-only", "mapped-main-only"])
-def test_main_routes_fake_export_through_dtype_preserving_bridge(tmp_path, case):
+@pytest.mark.parametrize(
+    "preserve_dtype", [False, True], ids=["legacy-float-reference", "dtype-api"]
+)
+def test_main_routes_fake_export_through_dtype_preserving_bridge(tmp_path, case, preserve_dtype):
     export = _export_script()
     linear = _int8_w8a8_linear() if case == "activation" else _int8_weight_only_linear()
     model = torch.nn.Sequential(linear)
@@ -586,7 +619,8 @@ def test_main_routes_fake_export_through_dtype_preserving_bridge(tmp_path, case)
     expected = linear.weight_quantizer(linear.weight).detach().clone()
     saved = []
 
-    def save(chunks, destination):
+    def save(chunks, destination, **kwargs):
+        assert kwargs == ({"preserve_parameter_dtype": True} if preserve_dtype else {})
         assert chunks == [model]
         assert destination == args.export_unified_hf_path
         torch.testing.assert_close(linear.weight, expected, rtol=0, atol=0)
@@ -618,6 +652,7 @@ def test_main_routes_fake_export_through_dtype_preserving_bridge(tmp_path, case)
         ) as build,
         patch.object(export, "unwrap_model", side_effect=lambda chunk: chunk),
         patch.object(export, "load_quantized_checkpoint"),
+        patch.object(export, "_bridge_preserves_parameter_dtype", return_value=preserve_dtype),
         patch.object(export, "_native_exporter") as native,
     ):
         export.main(args)
@@ -724,7 +759,8 @@ def test_weight_only_fake_export_folds_current_trained_iq_codes(tmp_path):
 
     bridge = _Bridge()
 
-    def save(chunks, destination):
+    def save(chunks, destination, *, preserve_parameter_dtype=False):
+        assert preserve_parameter_dtype
         assert chunks == [model]
         torch.testing.assert_close(linear.weight, expected, rtol=0, atol=0)
         assert not linear.weight_quantizer.is_enabled
@@ -803,7 +839,8 @@ def test_fake_export_works_without_native_export_modules(tmp_path):
             hf_pretrained = SimpleNamespace(config=config)
             _model_bridge = SimpleNamespace(build_modelopt_quantizer_recipe=lambda *args: {})
 
-            def save_hf_pretrained(self, chunks, path):
+            def save_hf_pretrained(self, chunks, path, *, preserve_parameter_dtype=False):
+                assert preserve_parameter_dtype
                 assert chunks == [model]
                 assert self.hf_pretrained.config.num_hidden_layers == 43
                 assert self.hf_pretrained.config.num_nextn_predict_layers == 0
@@ -862,30 +899,47 @@ def test_fake_export_works_without_native_export_modules(tmp_path):
 
 @pytest.mark.parametrize("source_format", ["floating", "mxfp4", "deepseek-v3-fp8"])
 @pytest.mark.parametrize("omit_hc", [False, True], ids=["exact-live-tensors", "strict-missing-hc"])
-def test_stock_bridge_fake_export_streams_trained_values_with_float_reference(
+def test_bridge_dtype_api_streams_trained_values_from_encoded_reference(
     tmp_path, monkeypatch, omit_hc, source_format
 ):
-    """Use stock Bridge's real conversion stream and shard writer with distinct reference values."""
+    """Exercise Bridge's real dtype-preserving conversion stream, strict keys, and shard writer."""
     from unittest.mock import PropertyMock
 
-    from megatron.bridge.models.conversion import model_bridge as conversion
-    from megatron.bridge.models.conversion.auto_bridge import AutoBridge
-    from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-    from megatron.bridge.models.conversion.model_bridge import WeightConversionTask
-    from megatron.bridge.models.conversion.param_mapping import DirectMapping
-    from megatron.bridge.models.deepseek import deepseek_v4_bridge
-    from megatron.bridge.models.deepseek.deepseek_v3_bridge import DeepSeekV3Bridge
-    from megatron.bridge.models.deepseek.deepseek_v4_bridge import DeepSeekV4Bridge
-    from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource
+    # Bridge consolidated these modules into Megatron-LM; retain the standalone test route.
+    try:
+        conversion = import_module("megatron.bridge.conversion.model_bridge")
+        bridge_root, deepseek_root = "megatron.bridge", "megatron.bridge.models.deepseek"
+        deepseek_v4_bridge = import_module(deepseek_root + ".deepseek_v4.deepseek_v4_bridge")
+        v3_module = deepseek_root + ".deepseek_v3.deepseek_v3_bridge"
+    except ModuleNotFoundError as error:
+        if error.name not in {
+            "megatron.bridge.conversion",
+            "megatron.bridge.conversion.model_bridge",
+        }:
+            raise
+        conversion = import_module("megatron.bridge.models.conversion.model_bridge")
+        bridge_root, deepseek_root = "megatron.bridge.models", "megatron.bridge.models.deepseek"
+        deepseek_v4_bridge = import_module(deepseek_root + ".deepseek_v4_bridge")
+        v3_module = deepseek_root + ".deepseek_v3_bridge"
+    auto_bridge = import_module(conversion.__package__ + ".auto_bridge")
+    mapping_registry = import_module(conversion.__package__ + ".mapping_registry")
+    param_mapping = import_module(conversion.__package__ + ".param_mapping")
+    deepseek_v3_bridge = import_module(v3_module)
+    hf_state = import_module(bridge_root + ".hf_pretrained.state")
     from safetensors.torch import save_file
     from transformers import AutoConfig, AutoTokenizer
 
     export = _export_script()
+    preserves_dtype = export._bridge_preserves_parameter_dtype(auto_bridge.AutoBridge)
+    if source_format != "floating" and not preserves_dtype:
+        pytest.skip("Megatron-Bridge dtype-preserving export API is unavailable")
     torch.manual_seed(42)
     model = torch.nn.Module()
     model.linear = torch.nn.Linear(256, 2, bias=False, dtype=torch.bfloat16)
     model.dense = torch.nn.Linear(256, 2, bias=False, dtype=torch.bfloat16)
     model.hc = torch.nn.Parameter(torch.tensor([0.123456789, 1.000000119]))
+    model.learned_weight = torch.nn.Parameter(torch.tensor([0.123456789], dtype=torch.float32))
+    model.learned_scale = torch.nn.Parameter(torch.tensor([0.987654321], dtype=torch.float32))
     model.register_buffer("routing", torch.tensor([2**40 + 1, 17], dtype=torch.int64))
     model.config = SimpleNamespace(
         mtp_num_layers=0, num_moe_experts=0, share_embeddings_and_output_weights=False
@@ -911,19 +965,28 @@ def test_stock_bridge_fake_export_streams_trained_values_with_float_reference(
         "dense.weight": "layers.0.attn.wq_a.weight",
         "hc": "layers.0.hc_ffn_scale",
         "routing": "layers.0.ffn.gate.tid2eid",
+        "learned_weight": "layers.0.learned.weight",
+        "learned_scale": "layers.0.learned.scale",
     }
+    if not preserves_dtype:
+        # Legacy V4 reserves `.scale` for encoded weights; retain its existing float layout.
+        names["learned_scale"] = "layers.0.learned_scale"
     v3 = source_format == "deepseek-v3-fp8"
     if v3:
         names = {
             "linear.weight": "model.layers.0.mlp.experts.0.down_proj.weight",
             "dense.weight": "model.layers.0.self_attn.q_a_proj.weight",
             "hc": "model.layers.0.post_attention_layernorm.weight",
+            "learned_weight": "model.layers.0.learned.weight",
+            "learned_scale": "model.layers.0.learned.scale",
         }
     values = {
         "linear.weight": model.linear.weight,
         "dense.weight": model.dense.weight,
         "hc": model.hc,
         "routing": model.routing,
+        "learned_weight": model.learned_weight,
+        "learned_scale": model.learned_scale,
     }
     values = {name: tensor for name, tensor in values.items() if name in names}
     expected = {names[name]: tensor.detach().clone() for name, tensor in values.items()}
@@ -959,7 +1022,7 @@ def test_stock_bridge_fake_export_streams_trained_values_with_float_reference(
     )
     if not v3:
         reference["mtp.0.e_proj.weight"] = torch.ones((2, 256), dtype=torch.bfloat16)
-    source_dir, output = tmp_path / "floating-reference", tmp_path / "new-export"
+    source_dir, output = tmp_path / "official-reference", tmp_path / "new-export"
     source_dir.mkdir()
     (source_dir / "config.json").write_text(json.dumps(config.to_dict()))
     save_file(reference, source_dir / "model.safetensors")
@@ -969,16 +1032,18 @@ def test_stock_bridge_fake_export_streams_trained_values_with_float_reference(
     tokenizer = get_tiny_tokenizer()
     tokenizer.save_pretrained(source_dir)
     source_files = {p.name: p.read_bytes() for p in source_dir.iterdir()}
-    auto = AutoBridge.from_hf_pretrained(source_dir, local_files_only=True)
+    auto = auto_bridge.AutoBridge.from_hf_pretrained(source_dir, local_files_only=True)
     hf_pretrained = auto.hf_pretrained
     source = hf_pretrained.state.source
     config = hf_pretrained.config
     original_config = config.to_dict()
 
-    class TinyNativeDiscovery(DeepSeekV3Bridge if v3 else DeepSeekV4Bridge):
+    class TinyNativeDiscovery(
+        deepseek_v3_bridge.DeepSeekV3Bridge if v3 else deepseek_v4_bridge.DeepSeekV4Bridge
+    ):
         # Native GPU module discovery is the only conversion boundary replaced on CPU.
         def mapping_registry(self):
-            return MegatronMappingRegistry()
+            return mapping_registry.MegatronMappingRegistry()
 
         def build_conversion_tasks(self, hf_pretrained, models, weight_dtype=None):
             self.hf_pretrained = hf_pretrained
@@ -988,10 +1053,10 @@ def test_stock_bridge_fake_export_streams_trained_values_with_float_reference(
             for name, tensor in values.items():
                 if omit_hc and name == "hc":
                     continue
-                mapping = DirectMapping(name, names[name])
+                mapping = param_mapping.DirectMapping(name, names[name])
                 mapping.set_process_groups_from_pg_collection(SimpleNamespace(pp=group))
                 tasks.append(
-                    WeightConversionTask(
+                    conversion.WeightConversionTask(
                         param_name=name,
                         global_param_name=name,
                         mapping=mapping,
@@ -1009,7 +1074,10 @@ def test_stock_bridge_fake_export_streams_trained_values_with_float_reference(
     utils = deepseek_v4_bridge.quantization_utils
     with (
         patch.object(
-            AutoBridge, "_model_bridge", new_callable=PropertyMock, return_value=native_bridge
+            auto_bridge.AutoBridge,
+            "_model_bridge",
+            new_callable=PropertyMock,
+            return_value=native_bridge,
         ),
         patch.object(
             utils, "quantize_fp8_e4m3fn_like_scale", wraps=utils.quantize_fp8_e4m3fn_like_scale
@@ -1018,7 +1086,12 @@ def test_stock_bridge_fake_export_streams_trained_values_with_float_reference(
             utils, "quantize_mxfp4_e2m1_like_scale", wraps=utils.quantize_mxfp4_e2m1_like_scale
         ) as fp4,
         patch.object(
-            source, "load_tensors", side_effect=AssertionError("Source payload must not be read")
+            source,
+            "load_tensors",
+            wraps=source.load_tensors,
+            side_effect=(
+                AssertionError("Source payload must not be read") if preserves_dtype else None
+            ),
         ),
     ):
         if omit_hc:
@@ -1033,11 +1106,11 @@ def test_stock_bridge_fake_export_streams_trained_values_with_float_reference(
     assert auto.hf_pretrained is hf_pretrained
     assert auto.hf_pretrained.state.source is source
     assert config.to_dict() == original_config
-    assert not list(tmp_path.glob(".modelopt-float-reference-*"))
+    assert {path.name for path in tmp_path.iterdir()} == {source_dir.name, output.name}
     assert {p.name: p.read_bytes() for p in source_dir.iterdir()} == source_files
     if omit_hc:
         return
-    actual_source = SafeTensorsStateSource(output)
+    actual_source = hf_state.SafeTensorsStateSource(output)
     actual = actual_source.load_tensors(actual_source.get_all_keys())
     assert set(actual) == set(expected)
     for name, tensor in expected.items():
