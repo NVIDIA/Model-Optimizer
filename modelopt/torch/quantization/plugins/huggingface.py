@@ -1693,12 +1693,25 @@ def _is_sparse_sequaential_moe_block(module):
     )
 
 
+def _fused_experts_take_routing(experts) -> bool:
+    """Whether fused experts take the routing as an argument, which _QuantSparseMoe counts.
+
+    Llama4's do not: its block scales each token by its router score and passes every expert
+    every token, routed by a ``top_k`` of the router's own.
+    """
+    try:
+        return "top_k_index" in inspect.signature(experts.forward).parameters
+    except (TypeError, ValueError):  # no signature to read
+        return False
+
+
 def register_sparse_moe_on_the_fly(model):
     """Auto-detect and register MOE modules as _QuantSparseMoe.
 
     Walks the model tree, identifies MoE blocks by their structural attributes
     (``gate`` + ``experts``), and registers unregistered ones: with ``_QuantSparseSequentialMoe``
-    when their experts are standalone modules, else with ``_QuantSparseMoe``.
+    when their experts are standalone modules, with ``_QuantSparseMoe`` when they are fused and
+    take the routing.
     """
     visited_types = set()
     for name, module in model.named_modules():
@@ -1712,11 +1725,12 @@ def register_sparse_moe_on_the_fly(model):
         visited_types.add(mod_type)
 
         if _is_sparse_moe_block(module):
-            wrapper = (
-                _QuantSparseSequentialMoe
-                if _is_sparse_sequaential_moe_block(module)
-                else _QuantSparseMoe
-            )
+            if _is_sparse_sequaential_moe_block(module):
+                wrapper = _QuantSparseSequentialMoe
+            elif _fused_experts_take_routing(module.experts):
+                wrapper = _QuantSparseMoe
+            else:
+                continue
             print(
                 f"\033[1mDetected MOE module '{name}' of type {mod_type.__name__}, "
                 f"registering with {wrapper.__name__}.\033[0m"
