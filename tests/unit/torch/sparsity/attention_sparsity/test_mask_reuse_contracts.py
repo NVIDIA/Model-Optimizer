@@ -26,7 +26,7 @@ from modelopt.torch.sparsity.attention_sparsity.calibration.mask_reuse_contracts
 
 
 @pytest.mark.parametrize("explicit_count", [True, False])
-@pytest.mark.parametrize("nested", [True, False])
+@pytest.mark.parametrize("nested", [None, "text_config", "llm_config"])
 def test_full_attention_geometry_from_hybrid_block_list(tmp_path, explicit_count, nested):
     config = {
         "model_type": "nemotron_h",
@@ -37,13 +37,13 @@ def test_full_attention_geometry_from_hybrid_block_list(tmp_path, explicit_count
     if explicit_count:
         config["num_hidden_layers"] = 4
     path = tmp_path / "config.json"
-    path.write_text(json.dumps({"text_config": config} if nested else config))
+    path.write_text(json.dumps({nested: config} if nested else config))
     checkpoint = SimpleNamespace(checkpoint_root=tmp_path)
     validate_model_geometry(checkpoint, [1, 3], 64)
     for layers, heads in (([1], 64), ([0, 1, 3], 64), ([1, 3], 32)):
         with pytest.raises(ValueError):
             validate_model_geometry(checkpoint, layers, heads)
     config["num_hidden_layers"] = 5
-    path.write_text(json.dumps({"text_config": config} if nested else config))
+    path.write_text(json.dumps({nested: config} if nested else config))
     with pytest.raises(ValueError):
         validate_model_geometry(checkpoint, [1, 3], 64)
