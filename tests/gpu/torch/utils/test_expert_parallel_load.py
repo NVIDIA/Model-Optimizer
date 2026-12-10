@@ -66,7 +66,10 @@ from modelopt.torch.utils.distributed import (
     set_distribution_plan,
 )
 from modelopt.torch.utils.moe import apply_distributed_support, expert_parallel_mesh
-from modelopt.torch.utils.plugins.model_load_utils import load_and_prepare_ep
+from modelopt.torch.utils.plugins.model_load_utils import (
+    load_and_prepare_ep,
+    parallel_load_and_prepare_fsdp2,
+)
 
 NUM_EXPERTS = 8
 
@@ -921,6 +924,19 @@ def _kimi_k3_expert_parallel_job(rank, size, ckpt_dir):
                 reference = whole(batches[rank].to(device)).logits.float()
             if not torch.allclose(sharded, reference, atol=2e-2, rtol=2e-2):
                 problems.append(f"logits differ by {(sharded - reference).abs().max().item():.3g}")
+
+            fsdp2 = parallel_load_and_prepare_fsdp2(
+                ckpt_dir, device, rank, size, trust_remote_code=True, hf_config=config
+            )
+            if dict(fsdp2.named_parameters()).keys() != dict(model.named_parameters()).keys():
+                problems.append("EP and FSDP2 built different parameter trees")
+            with torch.no_grad():
+                fsdp_logits = fsdp2(batches[rank].to(device)).logits.float()
+            if not torch.allclose(fsdp_logits, reference, atol=2e-2, rtol=2e-2):
+                problems.append(
+                    f"FSDP2 logits differ by {(fsdp_logits - reference).abs().max().item():.3g}"
+                )
+            del fsdp2
 
             # Calibrated over every rank's batch: each rank on its own, the whole model on all.
             forward_loop = distributed_forward_loop(

@@ -2047,15 +2047,15 @@ def get_homogeneous_hf_decoder_layers(model: nn.Module) -> nn.ModuleList | None:
     if not _is_supported_hf_model(model):
         return None
 
-    decoder = model
-    if hasattr(decoder, "model"):
-        decoder = decoder.model
+    decoder = getattr(model, "model", model)
     if hasattr(decoder, "language_model"):
         decoder = decoder.language_model
-    if hasattr(decoder, "layers"):
-        return decoder.layers
-
-    return None
+    elif hasattr(model, "language_model"):
+        decoder = model.language_model
+    # Some VLMs wrap the decoder in the language model's causal LM head.
+    if not hasattr(decoder, "layers"):
+        decoder = getattr(decoder, "model", decoder)
+    return getattr(decoder, "layers", None)
 
 
 @contextmanager
