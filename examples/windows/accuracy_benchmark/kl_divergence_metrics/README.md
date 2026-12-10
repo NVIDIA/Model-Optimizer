@@ -34,8 +34,8 @@ The toolkit measures output similarity between models using KL (Kullback-Leibler
    pip install -r requirements.txt
    ```
 
-   Note: Install torch with CUDA for faster inference:
-   "pip install torch torchvision torchaudio --index-url <https://download.pytorch.org/whl/cu129>"
+   Note: Install torch with CUDA for faster inference on Windows x64 (not applicable to Windows ARM64; requires CUDA 13.2 driver):
+   `pip install --force-reinstall "torch>=2.10" torchvision --index-url https://download.pytorch.org/whl/cu132`
 
 ### 2. Install ONNX Runtime GenAI Package
 

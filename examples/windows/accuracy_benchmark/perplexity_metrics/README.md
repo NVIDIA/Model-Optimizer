@@ -20,12 +20,12 @@ This script is originally based on [perplexity_metrics.py](https://github.com/mi
 
 ## Requirements
 
-- Python 3.8+
-- CUDA 12.x (if using GPU acceleration)
+- Python 3.10+
+- CUDA 13.2-capable driver (if using GPU acceleration)
 
 - Install dependencies:
 
-  **For CUDA 12.x (recommended for CUDA 12.1-12.9):**
+  **For CUDA 13.2 (Windows x64 only, not applicable to Windows ARM64):**
   
   ```bash
   pip install -r requirements.txt
@@ -40,7 +40,7 @@ This script is originally based on [perplexity_metrics.py](https://github.com/mi
 - [HuggingFace CLI](https://huggingface.co/docs/huggingface_hub/main/en/guides/cli) login is required to access the WikiText-2 dataset:
 
   ```bash
-  huggingface-cli login
+  hf auth login
   ```
 
 ## Supported Models
