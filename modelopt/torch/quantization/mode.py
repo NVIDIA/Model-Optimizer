@@ -288,6 +288,14 @@ def wrapped_calib_func(
             # Direct calibration (existing behavior)
             func(model, forward_loop=forward_loop, **kwargs)
 
+    # On the whole model: a submodule's quantizer state may ride in a parent's extra state.
+    try:
+        from .plugins.megatron import _check_quantizer_state_checkpointed
+    except ImportError:
+        pass
+    else:
+        _check_quantizer_state_checkpointed(model)
+
     # Lets get the latest metadata for the quantizer states
     metadata = {}
     update_quantize_metadata(model, config, metadata)

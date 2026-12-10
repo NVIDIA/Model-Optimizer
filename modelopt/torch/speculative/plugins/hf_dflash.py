@@ -236,13 +236,47 @@ class HFDFlashModel(DFlashModel):
         """Whether the loss reads the target's logits; offline training then reconstructs them."""
         return any(term.needs_teacher for _, _, term in self._objective)
 
+    @staticmethod
+    def _base_llm_config_of(model):
+        return (
+            getattr(model.config, "text_config", None)
+            or getattr(model.config, "llm_config", None)
+            or model.config
+        )
+
     @property
     def _base_llm_config(self):
-        return (
-            getattr(self.config, "text_config", None)
-            or getattr(self.config, "llm_config", None)
-            or self.config
-        )
+        return self._base_llm_config_of(self)
+
+    @classmethod
+    def check_config(cls, model, config):
+        """Reject a draft width ``model`` can't take, before conversion modifies it in place."""
+        base_hidden_size = cls._base_llm_config_of(model).hidden_size
+        arch_config = config.dflash_architecture_config
+        # Read the raw dict, since Qwen3Config has a default hidden_size.
+        draft_hidden_size = arch_config.get("hidden_size")
+        if not draft_hidden_size or draft_hidden_size == base_hidden_size:
+            return
+        projector_type = arch_config.get("projector_type")
+        if projector_type not in (None, "dflash"):
+            raise ValueError(
+                f"projector_type={projector_type!r} requires the draft's hidden_size "
+                f"to match the base model's ({base_hidden_size}), got "
+                f"dflash_architecture_config.hidden_size={draft_hidden_size}. "
+                "Only the plain DFlash draft supports another width."
+            )
+        # Unset sizes would take Qwen3Config's class defaults, not values sized for this
+        # width, so a draft of another width must set them.
+        unset = [
+            k
+            for k in ("num_attention_heads", "num_key_value_heads", "head_dim", "intermediate_size")
+            if k not in arch_config
+        ]
+        if unset:
+            raise ValueError(
+                f"dflash_architecture_config.hidden_size={draft_hidden_size} differs from the "
+                f"base model's ({base_hidden_size}), so {unset} must be set too."
+            )
 
     def _find_base_model_parts(self):
         """Locate base model submodules (backbone, embeddings, lm_head) by probing known paths.
@@ -282,6 +316,13 @@ class HFDFlashModel(DFlashModel):
 
         # hidden_size and vocab_size MUST match the base model.
         self.dflash_config.hidden_size = base_config.hidden_size
+        # Except that a plain DFlash draft may set its own hidden_size (check_config has
+        # validated it): the base embedding, lm_head and hidden states stay at the base width,
+        # and DFlashModule maps between the two with width adapters.
+        self.dflash_config.target_hidden_size = base_config.hidden_size
+        draft_hidden_size = config.dflash_architecture_config.get("hidden_size")
+        if draft_hidden_size:
+            self.dflash_config.hidden_size = draft_hidden_size
         self.dflash_config.vocab_size = base_config.vocab_size
 
         # Inherit architecture settings from base model when not specified by user

@@ -27,6 +27,7 @@ Changelog
 
 - Add a `QAKTO tutorial <https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/megatron_bridge/tutorials/Qwen3.6-35B-A3B/kto/>`_
   for reducing doomed reasoning loops in NVFP4 Qwen3.6-35B-A3B, with benchmark results and NeMo RL training examples.
+- NVFP4 KV-cache fake quant now matches vLLM and TRT-LLM, which write the cache with the global scale ``1 / k_scale`` (``k_scale = amax / 448``, the exported KV-cache scale) and read it as FP8. The new NVFP4 ``block_sizes`` key ``fp8_upcast`` (preset ``configs/numerics/nvfp4_fp8_upcast``) simulates this, and the ``kv_nvfp4``, ``kv_nvfp4_cast`` and ``kv_nvfp4_rotate`` units (so ``NVFP4_KV_CFG`` and ``NVFP4_KV_ROTATE_CFG``) now use it, as do the NVFP4-cast candidates of the KV-cache AutoQuantize recipes; affine and MLA NVFP4 KV caches keep the previous numerics. Exported KV-cache scales are unchanged. Uncalibrated NVFP4 K/V quantizers set up by the vLLM sparse-attention runtime now default to amax 448, as FP8 KV does, instead of 2688.
 
 *Quantization - Export & Deployment*
 
@@ -34,16 +35,21 @@ Changelog
 - ``register_quant_backend`` takes an optional ``export_converter``: a function that converts, in place, the quantizers of a custom quantization backend into ones that the export writes, such as static NVFP4 weight quantizers holding the backend's scales. The Hugging Face checkpoint exports of a transformers model (``export_hf_checkpoint``, ``examples/llm_qat/export.py`` and ``export_speculative_decoding``) run it before they build the quantization config and pack the weights, so such a model exports without a conversion step of its own. Under FSDP2 it converts each module with a weight that FSDP2 shards, its weights gathered on every rank and written back to the shards; under expert parallelism each rank converts its own experts. An export of a model that accelerate offloads to the CPU or disk, or a layerwise export, refuses such a model; ``examples/hf_ptq/hf_ptq.py`` refuses an offloaded one before it calibrates, other than in an AutoQuantize search, unless it uses ``--vllm_fakequant_export`` or the TensorRT-LLM checkpoint export, which run no converter.
 - Add ``examples/hf_ptq/kld_eval_vllm.py``: it prints the conditional top-k KL divergence between a checkpoint that ``hf_ptq.py`` exported and the checkpoint it was quantized from, with both run in vLLM 0.32 or later.
 - Add ``--kld_eval`` to ``examples/hf_ptq/hf_ptq.py``: before export, it prints the conditional top-k KL divergence between the original and the quantized model on greedy continuations of chat prompts, and writes no evaluation artifact (Hugging Face may cache the dataset).
+- Added shared checkpoint utilities for converting native DeepSeek-V4 FP8 weights with UE8M0 block scales to BF16 and back. The DeepSeek-V4 PTQ example now uses the shared decoder.
+- ``examples/hf_ptq/hf_ptq.py`` now quantizes Kimi-K3 expert-parallel: each rank decompresses only its own share of the packed MXFP4 routed experts to bf16 as they load, and the model is calibrated with the chosen recipe. It needs ``--trust_remote_code``, transformers 5.13 or newer and compressed-tensors 0.16 or newer; the calibration-free streaming converter in ``examples/kimi`` remains the way to reproduce ``nvidia/Kimi-K3-NVFP4``.
 
 *Quantization - Recipes*
 
 - Add a sub-4-bit AutoQuantize recipe for Qwen3.6-35B-A3B at 2.75 bits, which searches the routed experts over GGML IQ2 formats with GPTQ and imatrix, weight-only NVFP4 and FP8, and BF16. Select it under ``models/Qwen/Qwen3.6-35B-A3B/auto_quantize/``.
 - The streaming Kimi-K3 converter (``examples/kimi/kimi_k3/quantize_to_nvfp4.py``) now resolves each module's format from the recipe's ``quant_cfg`` and rejects layouts it cannot write. Add the checkpoint-mirror recipe for ``nvidia/Kimi-K3.1-Pro-NVFP4`` under ``models/moonshotai/Kimi-K3.1-Pro/ptq/``.
 - Add a sub-4-bit AutoQuantize recipe for NVIDIA Nemotron 3.5 Bolt 74B-A9B at 2.0625 expert bits, under ``models/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16/auto_quantize/``. ``examples/hf_ptq/hf_ptq.py`` now loads, searches and finalizes this checkpoint, with ``--trust_remote_code``.
+- Add PRQ weight fake quantization (``backend: prq`` with ``num_bits`` ``prq1``, ``prq2`` or ``prq3``, about 1, 2 or 3 bits per weight). Use ``general/ptq/prq{1,2,3}_experts_only`` for PTQ of routed MoE experts. The vLLM fake-quant export (``--vllm_fakequant_export``) supports PRQ; packed Hugging Face checkpoint export does not yet.
 
 *Speculative Decoding*
 
+- The plain DFlash draft may now set ``dflash_architecture_config.hidden_size`` to a width other than the base model's (previously ignored); it then trains bias-free ``input_adapter``/``output_adapter`` layers, and the export adds ``target_hidden_size`` for SGLang (`sgl-project/sglang#54229 <https://github.com/sgl-project/sglang/pull/54229>`_). See ``examples/speculative_decoding/doc/dflash.md``.
 - Offline training of the plain DFlash draft now supports context parallelism (``training.cp_size > 1``); other DFlash-family setups with ``cp_size > 1`` now raise an error.
+- Add the ``modelopt-measure-acceptance-length`` agent skill, which measures a drafter's acceptance length against a running vLLM server with AIPerf, as the mean over conversations and pooled over verification steps.
 
 *Megatron Framework (M-LM / M-Bridge)*
 
@@ -52,6 +58,9 @@ Changelog
 - Minitron pruning supports Qwen3.5-VL's hybrid language model (Megatron-Bridge 0.8+), dropping whole decoder layers when pruning depth.
 - Megatron-Bridge's quantized export (``AutoBridge.save_hf_pretrained_modelopt``, which ``examples/megatron_bridge/export_quantized_megatron_to_hf.py`` uses) now writes INT8 weight-only (``INT8_WEIGHT_ONLY_CFG``) checkpoints, with the same weights, scales and ``W8A16`` quantization config as the Hugging Face PTQ export.
 - Megatron MoE PTQ and AutoQuantize now calibrate unweighted expert FC2 activations by default where compatible; models using input-probability weighting or the TE operation fuser retain native placement. QAD restores the saved placement, including the original behavior of legacy checkpoints.
+- ``export_mcore_gpt_to_hf(..., export_mtp=False)`` now omits auxiliary MTP layers and clears their Hugging Face configuration metadata. The default continues to include MTP.
+- New ``modelopt.torch.opt.plugins.megatron_hooks``: a small, stable API (``restore_sharded``, ``forget_checkpoint_layout``, ``strip_per_module_state``) for Megatron-LM to restore and save ModelOpt state in its distributed checkpoints with ModelOpt's own logic, e.g. restoring quantizer state at another tensor-parallel size.
+- Add ``--exclude_mtp`` for main-model HF export while preferring Megatron-Bridge's packed deployment writer. Fake-quantized evaluation uses stock Megatron-Bridge with a matching floating-point HF reference; explicitly encoded reference formats are rejected before loading weights. The native writer remains a packed-export fallback only.
 
 *Misc*
 
@@ -72,11 +81,13 @@ Changelog
 - The Qwen3-8B DFlash2 streaming launcher example (``tools/launcher/examples/Qwen/Qwen3-8B/hf_streaming_dflash2.yaml``) now exports the drafter to ``/scratchspace/dflash2/export`` (was ``/scratchspace/export``) and pins its vLLM image by digest, which Slurm can pull only with enroot 4.0 or later. On older enroot, point both vLLM tasks' ``slurm_config.container`` at a ``.sqsh`` built from that digest, as the example's header shows.
 - Accelerate weight-access windows now materialize offloaded descendants of composite modules, skip writeback after a body failure, and restore pre-window registrations and backing maps; callers restore in-place or already-published values from their own backups. Writable windows require supported resident backing maps; use a plain ``dict`` or Accelerate's CPU-backed loader instead of custom mappings (read-only windows still accept them).
 - A KV-cache AutoQuantize checkpoint written before this release, after a stage whose quantizers set per-token or per-channel scales by block sizes, such as ``FP8_PER_CHANNEL_PER_TOKEN_CFG``, no longer resumes; rerun that search with a new checkpoint path.
+- Removed ``modelopt.torch.export.import_mcore_gpt_from_hf``, deprecated in 0.49.0. Load Hugging Face checkpoints into Megatron with Megatron-Bridge instead: ``modelopt.torch.utils.plugins.mbridge.load_mbridge_model_from_hf`` builds a model with the checkpoint's weights, and ``AutoBridge.from_hf_pretrained(path).load_hf_weights(model_chunks)`` loads them into a model Megatron-Bridge already built.
 
 **Deprecations**
 
 - ``modelopt.torch.export.export_mcore_gpt_to_hf`` is deprecated and planned for removal in 0.51.0; it now emits a ``DeprecationWarning``. Where it supports the checkpoint, export with Megatron-Bridge's ``AutoBridge.save_hf_pretrained_modelopt`` instead, as ``examples/megatron_bridge/export_quantized_megatron_to_hf.py`` does (set up as in `examples/megatron_bridge/README.md <https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/megatron_bridge#pre-requisites>`_); the function's docstring lists what Megatron-Bridge doesn't export yet.
 - ``export_mcore_gpt_to_hf`` doesn't support Megatron-Bridge 0.8's hybrid Qwen3.5 models and now refuses them; export them with Megatron-Bridge's ``AutoBridge.save_hf_pretrained_modelopt``, which doesn't cover EAGLE modules.
+- ``examples/megatron_bridge/export_quantized_megatron_to_hf.py`` now warns when it falls back to the deprecated ``export_mcore_gpt_to_hf`` (e.g. for EAGLE modules or formats Megatron-Bridge can't pack), and its ``--modelopt_megatron_exporter`` flag is deprecated; both are planned for removal in 0.51.0.
 - ``modelopt.torch.opt.plugins.mcore_dist_checkpointing`` is deprecated and planned for removal in a future release; its public functions (``save_sharded_modelopt_state``, ``restore_sharded_modelopt_state``, ``save_modelopt_state``, ``restore_modelopt_state`` and ``remove_per_module_state``) now emit a ``FutureWarning``. Use Megatron-LM's ``megatron.core.post_training.modelopt.checkpointing`` instead, and ``modelopt.torch.opt.restore_from_modelopt_state`` on each model chunk in place of ``restore_modelopt_state``. Megatron-LM's ``restore_sharded_modelopt_state`` doesn't have ModelOpt's restore fixes yet (e.g. restoring at another tensor-parallel size): keep using ModelOpt's for checkpoints that need them until a Megatron-LM release does.
 
 **Bug Fixes**
@@ -102,7 +113,9 @@ Changelog
 - Applying a config that names many quantizers exactly, such as a finalized AutoQuantize config or the one a quantized checkpoint restores, no longer walks the whole model for each name, which took hours on large MoE models.
 - A KV-cache AutoQuantize search after a weight search no longer fails when a selected weight format pads its blocks, i.e. its block size does not divide a weight's width.
 - A distributed KV-cache AutoQuantize search no longer refuses a valid run in which a quantizer of the stage before it, with per-token or per-channel scales set by block sizes such as ``FP8_PER_CHANNEL_PER_TOKEN_CFG``'s inputs, saw no tokens on one rank, e.g. on experts that routing sent none.
+- Fix ``examples/vllm_serve/vllm_serve_fakequant.py`` calibration failing with a CUDA illegal memory access on vLLM 0.34.0 and later by committing extensible KV-cache blocks before executing calibration steps.
 - ``moe_calib_experts_ratio`` (``--moe_calib_experts_ratio`` in ``examples/hf_ptq``) was ignored on Hugging Face MoE models whose experts transformers fuses, such as Mixtral, Qwen3-MoE and DeepSeek-V3, and by ``hf_ptq.py`` with ``--recipe``; it now routes their calibration tokens to that share of the experts. It warns when the model has no MoE block it applies to.
+
 
 *ONNX*
 
@@ -119,6 +132,8 @@ Changelog
 - Fix ONNX AutoTune benchmarking every candidate with one uniform Q/DQ scale, which enabled TensorRT fusions that the final quantized model (with real scales) cannot use, so it could run slower than measured. Candidates now get different activation scales, set so that their measured latency matches the final quantized model as closely as possible (``use_varied_activation_scales=False`` in the AutoTune ``Config`` restores the previous behavior); AutoTune CLI runs (``python -m modelopt.onnx.quantization.autotune``) resumed from an older state file keep the previous behavior.
 
 *Speculative Decoding*
+
+- Fix Hugging Face EAGLE hidden-state mixing allowing early positions to attend to future states when predictions wrap around the sequence boundary. Predictions now shift with zero padding instead of circular rolling.
 
 *Megatron Framework (M-LM / M-Bridge)*
 
@@ -137,10 +152,14 @@ Changelog
 - Fix saving a Megatron checkpoint of a quantized MoE model with sequential experts (``moe_grouped_gemm=False``) whose expert tensor-parallel size differs from the tensor-parallel size, e.g. ``--no_moe_grouped_gemm`` in ``examples/megatron_bridge`` at TP > 1, which failed with ``Invalid access pattern``. Such checkpoints now also load at another (expert) tensor-parallel size; earlier versions load them only into a model whose expert and dense tensor-parallel groups coincide (e.g. both of size 1).
 - Fix QAT / QAD gradients of Transformer Engine ``LayerNormLinear`` layers (e.g. Megatron-Core's fused-norm ``linear_qkv`` / ``linear_fc1`` and Gated DeltaNet's ``in_proj``) whose quantizers scale or rotate their inputs (AWQ / SmoothQuant ``pre_quant_scale``, ``rotate``): the backward ignored these transforms, so the input and weight gradients did not match the quantized forward. Such quantized layers now turn off Transformer Engine's ``ub_overlap_rs_dgrad`` userbuffer overlap, with a warning.
 - Fix a gated (SwiGLU) ``linear_fc1``'s 2D-block weight quantizer state (e.g. ``FP8_2D_BLOCKWISE_WEIGHT_ONLY_CFG``) silently loading on the wrong rows when a Megatron checkpoint is restored at another (expert) tensor-parallel size. Restore such checkpoints with ``restore_sharded_modelopt_state``.
+- Megatron calibration now refuses a quantizer whose calibrated state a Megatron distributed checkpoint wouldn't save, instead of saving a checkpoint whose restore (e.g. to resume QAD) fails on missing ``_amax`` keys; disable such quantizers in the quantization config. Checkpoints from ModelOpt 0.47 and earlier with a quantized Gated DeltaNet ``conv1d`` (quantized by default in 0.46) have this problem: re-run PTQ with ModelOpt 0.48 or later.
 
 *Misc*
 
-0.49.0 (2026-12-xx)
+- Restoring PEFT LoRA layers from a ModelOpt state now refuses a ``lora_a_init`` / ``lora_b_init`` initializer name outside ``torch.nn.init`` before importing it, so a crafted checkpoint can no longer make ModelOpt import arbitrary modules.
+- ``load_multimodal_components`` (used by Megatron export of vision-language models) now refuses a shard name in ``model.safetensors.index.json``, or a link, that resolves outside the checkpoint, and the deprecated ``copy_non_safetensor_files_from_ckpt`` skips such links with a warning, so a crafted checkpoint can no longer read host files into an export.
+
+0.49.0 (2026-12-09)
 ^^^^^^^^^^^^^^^^^^^
 
 **New Features**
