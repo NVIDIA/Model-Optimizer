@@ -53,24 +53,27 @@ def _find_mtp_decoder(model: nn.Module) -> nn.Module | None:
 
 
 def _mtp_is_calibrating(mtp: nn.Module) -> bool:
-    """Whether ``mtp``'s model is being calibrated and a quantizer of ``mtp`` collects or a weight search caches inputs.
+    """Whether a running calibration has a quantizer of ``mtp`` collecting or a weight search caching its inputs.
 
-    Evaluation and AutoQuantize scoring forwards skip the head, and so does every forward once the calibration of
-    its model has ended, even one that failed and left a quantizer collecting, also while another model calibrates.
+    Evaluation and AutoQuantize scoring forwards skip the head, and so does every forward once the calibration
+    has ended, even one that failed and left a quantizer collecting, also while another model calibrates. The
+    calibration is asked for the collecting module itself: it may be of the head's model, of a part of the head,
+    or of a stand-in that holds only quantizers.
     """
-    if not _calibration_running(mtp):
+    if not _calibration_running():
         return False
     for module in mtp.modules():
-        if isinstance(module, TensorQuantizer) and module.is_enabled and module._if_calib:
-            return True
-        # AWQ, GPTQ, local Hessian and imatrix collect inputs with the activation quantizers disabled; for
-        # fused experts their collectors hook the (possibly disabled) input quantizers
-        hooks = [*module._forward_pre_hooks.values(), *module._forward_hooks.values()]
-        if (
-            hasattr(module, "_forward_no_awq")
-            or hasattr(module, GPTQHelper.CACHE_NAME)
-            or any(isinstance(hook, _WeightInputHook) for hook in hooks)
-        ):
+        collecting = isinstance(module, TensorQuantizer) and module.is_enabled and module._if_calib
+        if not collecting:
+            # AWQ, GPTQ, local Hessian and imatrix collect inputs with the activation quantizers disabled; for
+            # fused experts their collectors hook the (possibly disabled) input quantizers
+            hooks = [*module._forward_pre_hooks.values(), *module._forward_hooks.values()]
+            collecting = (
+                hasattr(module, "_forward_no_awq")
+                or hasattr(module, GPTQHelper.CACHE_NAME)
+                or any(isinstance(hook, _WeightInputHook) for hook in hooks)
+            )
+        if collecting and _calibration_running(module):
             return True
     return False
 
@@ -149,9 +152,15 @@ def install_mtp_calibration_forward(model: nn.Module) -> bool:
 
     model.register_forward_pre_hook(enter, with_kwargs=True, prepend=True)
     decoder.register_forward_hook(record_hidden_states)
-    # a call that runs the head itself, e.g. on request, does not get a second run
+    # a call that runs the head itself, e.g. on request, does not get a second run. A child that the head shares
+    # with the rest of the model, such as tied embeddings, runs in every call and says nothing about the head.
+    head = set(decoder.mtp.modules())
+    shared = {
+        child for module in model.modules() if module not in head for child in module.children()
+    }
     for module in (decoder.mtp, *decoder.mtp.children()):
-        module.register_forward_pre_hook(mark_mtp_ran)
+        if module is decoder.mtp or module not in shared:
+            module.register_forward_pre_hook(mark_mtp_ran)
     model.register_forward_hook(run_mtp)  # when the call returns
     model.register_forward_hook(leave, always_call=True)  # when it returns or raises
     setattr(model, _INSTALLED, True)

@@ -485,8 +485,10 @@ def _calibrating(model: nn.Module) -> Generator[None, None, None]:
         del _CALIBRATING[key]
 
 
-def _calibration_running(module: nn.Module) -> bool:
-    """Whether a calibration (:func:`_calibrating`) of a model that holds ``module`` is running."""
+def _calibration_running(module: nn.Module | None = None) -> bool:
+    """Whether a calibration (:func:`_calibrating`) is running: of any model, or of one that holds ``module``."""
+    if module is None:
+        return bool(_CALIBRATING)
     return any(module in modules for modules in tuple(_CALIBRATING.values()))
 
 

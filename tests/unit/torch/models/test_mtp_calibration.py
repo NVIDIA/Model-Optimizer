@@ -153,11 +153,37 @@ def test_mtp_head_gets_the_token_ids_and_mask_of_the_model_call(as_kwargs):
     assert torch.equal(seen_mask, mask)
 
 
-def test_a_call_that_runs_the_head_itself_runs_it_once():
+@pytest.mark.parametrize("through_the_head", [True, False])
+def test_a_call_that_runs_the_head_itself_runs_it_once(through_the_head):
+    def run_a_child_of_the_head(model):
+        decoder = model.model
+
+        def get_mtp_hidden_states(input_ids, hidden_states, attention_mask=None):
+            decoder.mtp_calls += 1
+            next_ids = F.pad(input_ids[:, 1:], (0, 1))
+            inputs = torch.cat([decoder.embed_tokens(next_ids), hidden_states], dim=-1)
+            return decoder.mtp.eh_proj(inputs)  # the head's own forward never runs
+
+        decoder.get_mtp_hidden_states = get_mtp_hidden_states
+
     data = [torch.randint(0, VOCAB, (2, 8)) for _ in range(2)]
-    model = _calibrate(forward_loop=lambda m: [m(ids, run_mtp=True) for ids in data])
+    model = _calibrate(
+        forward_loop=lambda m: [m(ids, run_mtp=True) for ids in data],
+        on_model=None if through_the_head else run_a_child_of_the_head,
+    )
     assert model.model.mtp.eh_proj.input_quantizer.amax is not None
     assert model.model.mtp_calls == 2  # one per calibration batch, the call's own
+
+
+def test_a_child_that_the_head_shares_with_the_decoder_does_not_count_as_a_head_run():
+    def tie_embeddings(model):
+        # the head registers the decoder's embedding, which runs in every model call, as a child of its own
+        model.model.mtp.embed_tokens = model.model.embed_tokens
+        hf.prepare_model_for_calibration(model)
+
+    model = _calibrate(prepare=False, on_model=tie_embeddings)
+    assert model.model.mtp.eh_proj.input_quantizer.amax is not None
+    assert model.model.mtp_calls == 2  # one per calibration batch
 
 
 def test_nested_model_calls_keep_their_own_inputs():
@@ -221,6 +247,21 @@ def test_another_models_calibration_leaves_the_head_skipped():
     assert failed.model.mtp_calls == 1
 
 
+def test_a_calibration_of_the_heads_quantizers_alone_runs_the_head():
+    """As KV-cache AutoQuantize calibrates a candidate: through a stand-in that holds only its quantizers."""
+    ids = torch.randint(0, VOCAB, (2, 8))
+    model = _calibrate(forward_loop=lambda m: None)  # quantized, with no calibration data
+    quantizer = model.model.mtp.eh_proj.input_quantizer
+    assert quantizer.amax is None
+    assert model.model.mtp_calls == 0
+
+    stand_in = nn.Module()
+    stand_in.quantizers = nn.ModuleList([quantizer])
+    mtq.calibrate(stand_in, algorithm="max", forward_loop=lambda _: model(ids))
+    assert quantizer.amax is not None
+    assert model.model.mtp_calls == 1
+
+
 @pytest.mark.parametrize("model_cls", [_Model, _TokenModel])
 @pytest.mark.parametrize("decoder_first", [True, False])
 def test_a_decoder_installed_on_twice_runs_the_head_once_per_model_call(model_cls, decoder_first):
@@ -270,8 +311,9 @@ def _weight_search(method, quantizer_name, monkeypatch, experts=None):
         collected = [n for name, n in gptq_batches.items() if ".mtp." in name]
     elif method == "local_hessian":
         collected = [acc.num_samples for acc in model._local_hessian_accumulators.values()]
-    else:
-        collected = [model.model.mtp.eh_proj.awq_lite.num_cache_steps]
+    else:  # the search pass has only AWQ's patched forward to ask for the head
+        awq_lite = model.model.mtp.eh_proj.awq_lite
+        collected = [awq_lite.num_cache_steps, awq_lite.num_search_steps]
     return model, collected
 
 
