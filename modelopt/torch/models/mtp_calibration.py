@@ -53,12 +53,12 @@ def _find_mtp_decoder(model: nn.Module) -> nn.Module | None:
 
 
 def _mtp_is_calibrating(mtp: nn.Module) -> bool:
-    """Whether a calibration runs and a quantizer of ``mtp`` collects statistics or a weight search caches its inputs.
+    """Whether ``mtp``'s model is being calibrated and a quantizer of ``mtp`` collects or a weight search caches inputs.
 
-    Evaluation and AutoQuantize scoring forwards skip the head, and so does every forward once a calibration has
-    ended, even one that failed and left a quantizer collecting.
+    Evaluation and AutoQuantize scoring forwards skip the head, and so does every forward once the calibration of
+    its model has ended, even one that failed and left a quantizer collecting, also while another model calibrates.
     """
-    if not _calibration_running():
+    if not _calibration_running(mtp):
         return False
     for module in mtp.modules():
         if isinstance(module, TensorQuantizer) and module.is_enabled and module._if_calib:
@@ -85,18 +85,20 @@ class _ModelCalls(threading.local):
 def install_mtp_calibration_forward(model: nn.Module) -> bool:
     """Run the MTP head of ``model`` after each model call that calibrates it; return whether it has one.
 
-    Idempotent. The token ids and attention mask come from the call to ``model`` itself, passed positionally or
-    by keyword, because a multimodal wrapper may pass its language model ``inputs_embeds`` only; the hidden states
-    are the decoder output of that call (``last_hidden_state`` or the first element of a tuple). The head runs when
-    the call returns, unless the call ran it already. Nested calls, and calls on other threads, keep their own
-    inputs.
+    Idempotent for a given ``model``. The token ids and attention mask come from the call to ``model`` itself, passed
+    positionally or by keyword, because a multimodal wrapper may pass its language model ``inputs_embeds`` only; the
+    hidden states are the decoder output of that call (``last_hidden_state`` or the first element of a tuple). The
+    head runs when the call returns, unless the call ran it already. Nested calls, and calls on other threads, keep
+    their own inputs. Installing on the decoder and on a wrapper of it serves calls to either: a call to the wrapper
+    still runs the head once.
     """
     if not isinstance(model, nn.Module):
         return False
     decoder = _find_mtp_decoder(model)
     if decoder is None:
         return False
-    if getattr(decoder, _INSTALLED, False):
+    # marked on the model that gets the hooks: a decoder may be installed on through several roots
+    if getattr(model, _INSTALLED, False):
         return True
     calls = _ModelCalls()
 
@@ -152,5 +154,5 @@ def install_mtp_calibration_forward(model: nn.Module) -> bool:
         module.register_forward_pre_hook(mark_mtp_ran)
     model.register_forward_hook(run_mtp)  # when the call returns
     model.register_forward_hook(leave, always_call=True)  # when it returns or raises
-    setattr(decoder, _INSTALLED, True)
+    setattr(model, _INSTALLED, True)
     return True

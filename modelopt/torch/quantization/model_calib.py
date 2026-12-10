@@ -21,6 +21,7 @@ import math
 import sys
 import time
 import warnings
+import weakref
 from collections import Counter, defaultdict
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
@@ -464,28 +465,29 @@ def _every_rank_calibrating() -> Generator[None, None, None]:
         _EVERY_RANK_CALIBRATES = every_rank_calibrates
 
 
-# How many calibrations are running: _calibrating counts each until it returns or raises.
-_RUNNING_CALIBRATIONS = 0
+# The modules of each model being calibrated, as they were when its calibration began: _calibrating holds them
+# until the calibration returns or raises.
+_CALIBRATING: dict[object, weakref.WeakSet] = {}
 
 
 @contextmanager
-def _calibrating() -> Generator[None, None, None]:
-    """Mark a calibration as running for the block, which ends with it even when it raises.
+def _calibrating(model: nn.Module) -> Generator[None, None, None]:
+    """Mark ``model`` as being calibrated for the block, which ends with it even when it raises.
 
     A forward that only calibration should trigger, such as the MTP head that a model's forward skips, checks
     :func:`_calibration_running` instead of quantizer state that a failed calibration may leave set.
     """
-    global _RUNNING_CALIBRATIONS
-    _RUNNING_CALIBRATIONS += 1
+    key = object()
+    _CALIBRATING[key] = weakref.WeakSet(model.modules())
     try:
         yield
     finally:
-        _RUNNING_CALIBRATIONS -= 1
+        del _CALIBRATING[key]
 
 
-def _calibration_running() -> bool:
-    """Whether a calibration (:func:`_calibrating`) is running."""
-    return _RUNNING_CALIBRATIONS > 0
+def _calibration_running(module: nn.Module) -> bool:
+    """Whether a calibration (:func:`_calibrating`) of a model that holds ``module`` is running."""
+    return any(module in modules for modules in tuple(_CALIBRATING.values()))
 
 
 @torch.no_grad()

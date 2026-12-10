@@ -455,7 +455,7 @@ def calibrate(
     }
     model.eval()
     try:
-        with forward_with_reshard(model), model_calib._calibrating():
+        with forward_with_reshard(model), model_calib._calibrating(model):
             apply_mode(
                 model,
                 mode=get_modelike_from_algo_cfg(algorithm),

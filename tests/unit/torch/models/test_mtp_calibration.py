@@ -81,6 +81,22 @@ class _Model(nn.Module):
         return self.lm_head(out.last_hidden_state)
 
 
+class _TokenDecoder(_Decoder):
+    def forward(self, input_ids, attention_mask=None):
+        return super().forward(self.embed_tokens(input_ids), attention_mask)
+
+
+class _TokenModel(_Model):
+    """A text-only wrapper: the decoder gets the token ids."""
+
+    def __init__(self):
+        super().__init__()
+        self.model = _TokenDecoder()
+
+    def forward(self, input_ids, attention_mask=None):
+        return self.lm_head(self.model(input_ids, attention_mask).last_hidden_state)
+
+
 def _mtp_int8_cfg():
     cfg = copy.deepcopy(mtq.INT8_DEFAULT_CFG)
     # the default exclusions disable every '*mtp.*' quantizer; a recipe that quantizes the head re-enables it
@@ -88,9 +104,9 @@ def _mtp_int8_cfg():
     return cfg
 
 
-def _calibrate(prepare=True, forward_loop=None, on_model=None):
+def _calibrate(prepare=True, forward_loop=None, on_model=None, model_cls=_Model):
     torch.manual_seed(0)
-    model = _Model()
+    model = model_cls()
     if prepare:
         hf.prepare_model_for_calibration(model)
         hf.prepare_model_for_calibration(model)  # idempotent: still one MTP forward per batch
@@ -179,6 +195,44 @@ def test_a_failed_calibration_leaves_the_head_skipped():
     # the failure may leave the head's quantizers collecting; an ordinary forward still skips the head
     model(ids)
     assert model.model.mtp_calls == 1
+
+
+def test_another_models_calibration_leaves_the_head_skipped():
+    ids = torch.randint(0, VOCAB, (2, 8))
+
+    def failing_forward_loop(model):
+        model(ids)
+        raise RuntimeError("calibration data ran out")
+
+    torch.manual_seed(0)
+    failed = _Model()
+    hf.prepare_model_for_calibration(failed)
+    with pytest.raises(RuntimeError, match="calibration data ran out"):
+        mtq.quantize(failed, _mtp_int8_cfg(), failing_forward_loop)
+    failed.model.mtp.eh_proj.input_quantizer.enable_calib()  # collecting, whether or not the failure left it so
+    assert failed.model.mtp_calls == 1
+
+    def forward_loop(model):
+        model(ids)
+        failed(ids)  # an ordinary forward of another model while this one calibrates
+
+    model = _calibrate(forward_loop=forward_loop)
+    assert model.model.mtp_calls == 1
+    assert failed.model.mtp_calls == 1
+
+
+@pytest.mark.parametrize("model_cls", [_Model, _TokenModel])
+@pytest.mark.parametrize("decoder_first", [True, False])
+def test_a_decoder_installed_on_twice_runs_the_head_once_per_model_call(model_cls, decoder_first):
+    """Installing on the decoder does not keep its wrapper from getting hooks, nor the reverse."""
+
+    def install_on_both(model):
+        for root in (model.model, model) if decoder_first else (model, model.model):
+            assert install_mtp_calibration_forward(root)
+
+    model = _calibrate(prepare=False, on_model=install_on_both, model_cls=model_cls)
+    assert model.model.mtp.eh_proj.input_quantizer.amax is not None
+    assert model.model.mtp_calls == 2  # one per calibration batch
 
 
 def test_models_without_mtp_head_are_left_alone():
