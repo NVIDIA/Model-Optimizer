@@ -337,6 +337,12 @@ def convert_hf_quant_config_format(
             quant_algo_value, original_quantization_details.get("group_size")
         )
         new_config.update(ggml_metadata)
+    elif str(quant_algo_value).lower() in PRQ_FORMATS:
+        config_group_details = _quant_algo_to_group_config(
+            quant_algo_value, original_quantization_details.get("group_size")
+        )
+        config_group_details["targets"] = ["Linear"]
+        new_config["config_groups"] = {"group_0": config_group_details}
     elif quant_algo_value == "NVFP4_SVD":
         # NVFP4 + SVDQuant: NVFP4 weights/activations plus an AWQ-style
         # pre_quant_scale and a low-rank residual (svdquant_lora_a/b) stored as

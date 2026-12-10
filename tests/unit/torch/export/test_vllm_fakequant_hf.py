@@ -26,13 +26,13 @@ from safetensors.torch import save_file
 import modelopt.torch.quantization as mtq
 from modelopt.torch.export.layerwise_export import assert_layerwise_export_supported
 from modelopt.torch.export.plugins import vllm_fakequant_hf as vfq
-from modelopt.torch.export.prq_utils import assert_prq_exportable
 from modelopt.torch.export.quant_utils import get_quantization_format, uses_prq_quantization
 from modelopt.torch.export.unified_export_hf import (
     HAS_DIFFUSERS,
     _export_diffusers_checkpoint,
     _prepare_model_for_export,
 )
+from modelopt.torch.quantization.prq import pack_weight
 
 
 def test_carry_over_unplaced_weights_writes_extra_shard_and_reindexes(tmp_path, monkeypatch):
@@ -150,23 +150,54 @@ def test_prq_is_fakequant_exportable_and_unpacking_exporters_refuse_it(tmp_path)
         with pytest.raises(NotImplementedError, match="does not pack PRQ weights"):
             packed_export()
     with pytest.raises(NotImplementedError, match="pre-scaled or rotated"):
-        assert_prq_exportable(model)
+        pack_weight(model[0].weight, model[0].weight_quantizer, model[0].input_quantizer)
     assert not any(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize(
-    ("in_features", "block_size", "input_entry", "match"),
+    ("block_type", "algorithm"),
+    [("dynamic", None), ("static", "max")],
+    ids=["uncalibrated", "per-block-amax"],
+)
+def test_packed_prq_export_refuses_before_changing_the_model(block_type, algorithm):
+    model = torch.nn.Sequential(torch.nn.Linear(16, 16))
+    prq = {"num_bits": "prq3", "block_sizes": {-1: 16, "type": block_type}, "backend": "prq"}
+    mtq.quantize(
+        model,
+        {
+            "quant_cfg": [
+                {"quantizer_name": "*", "enable": False},
+                {"quantizer_name": "*weight_quantizer", "cfg": prq},
+            ],
+            "algorithm": algorithm,
+        },
+    )
+    weight = model[0].weight.detach().clone()
+
+    with pytest.raises(NotImplementedError, match="per-tensor amax"):
+        _prepare_model_for_export(model, None, False)
+    assert torch.equal(model[0].weight, weight)
+
+
+@pytest.mark.parametrize(
+    ("in_features", "block_size", "input_entry", "error", "match"),
     [
-        (16, 16, {"cfg": [{"num_bits": 8, "axis": None}] * 2}, "weight-only"),
-        (12, 4, {"enable": False}, "two per three bytes"),
+        (
+            16,
+            16,
+            {"cfg": [{"num_bits": 8, "axis": None}] * 2},
+            NotImplementedError,
+            "weight-only",
+        ),
+        (12, 4, {"enable": False}, ValueError, "two per three bytes"),
     ],
     ids=["sequential-input-quantizer", "odd-12-bit-seed-count"],
 )
-def test_packed_prq_export_refuses_before_changing_the_model(
-    in_features, block_size, input_entry, match
+def test_packed_prq_export_refuses_weights_it_cannot_pack(
+    in_features, block_size, input_entry, error, match
 ):
     model = torch.nn.Sequential(torch.nn.Linear(in_features, 16))
-    prq = {"num_bits": "prq3", "block_sizes": {-1: block_size}, "backend": "prq"}
+    prq = {"num_bits": "prq3", "block_sizes": {-1: block_size, "type": "dynamic"}, "backend": "prq"}
     mtq.quantize(
         model,
         {
@@ -175,12 +206,10 @@ def test_packed_prq_export_refuses_before_changing_the_model(
                 {"quantizer_name": "*weight_quantizer", "cfg": prq},
                 {"quantizer_name": "*input_quantizer", **input_entry},
             ],
-            "algorithm": None,
+            "algorithm": "max",
         },
+        forward_loop=lambda m: m(torch.randn(2, in_features)),
     )
-    weight = model[0].weight.detach().clone()
 
-    with pytest.raises(NotImplementedError, match=match):
-        _prepare_model_for_export(model, None, False)
-    assert torch.equal(model[0].weight, weight)
-    assert model[0].weight_quantizer.amax is None
+    with pytest.raises(error, match=match):
+        pack_weight(model[0].weight, model[0].weight_quantizer, model[0].input_quantizer)

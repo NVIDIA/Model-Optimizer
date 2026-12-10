@@ -32,15 +32,28 @@ rows back to ``K``.
 """
 
 import math
+from collections.abc import Iterator
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
+from ..nn import GroupedQuantizer, SequentialQuantizer, TensorQuantizer
+from ..utils import weight_attr_names
+from ..utils.core_utils import _weight_quantizer_container
+from .backend import is_prq_quantizer
 from .codebook import PRQFormat, codebook, get_format
 from .quantize import prq_encode
 from .reference import _pow2_shift, _two_level, codebook_dmax
 
-__all__ = ["check_packable", "checkpoint_metadata", "decode_weight", "encode_weight"]
+__all__ = [
+    "check_packable",
+    "checkpoint_metadata",
+    "decode_weight",
+    "encode_weight",
+    "iter_prq_weights",
+    "pack_weight",
+]
 
 
 def _check_seed_bits(fmt: PRQFormat) -> None:
@@ -159,6 +172,57 @@ def encode_weight(
         "weight_scale": e4m3.reshape(*rows, -1),
         "weight_scale_2": torch.tensor(scale_2, dtype=torch.float32, device=weight.device),
     }
+
+
+def iter_prq_weights(module: nn.Module) -> Iterator[tuple[str, list[TensorQuantizer], bool]]:
+    """Yield ``(weight name, quantizers, per expert)`` for each PRQ-quantized weight of ``module``.
+
+    Not recursive. A fused-experts weight has one quantizer per expert (``per expert``); any other
+    weight has one quantizer, or a ``GroupedQuantizer``'s.
+    """
+    for name in weight_attr_names(module):
+        container = _weight_quantizer_container(module, name)
+        per_expert = isinstance(container, nn.ModuleList) and not isinstance(
+            container, GroupedQuantizer
+        )
+        quantizers = list(container) if isinstance(container, nn.ModuleList) else [container]
+        if any(is_prq_quantizer(q) for q in quantizers):
+            yield name, quantizers, per_expert
+
+
+def pack_weight(
+    weight: torch.Tensor, quantizer: TensorQuantizer, input_quantizer=None
+) -> dict[str, torch.Tensor]:
+    """Encode ``weight`` as ``quantizer`` quantizes it, anchored at the quantizer's scalar amax.
+
+    Returns the tensors of :func:`encode_weight`. The amax is the one max calibration records,
+    which export shares across the weights a serving engine fuses (q/k/v, gate/up).
+    """
+    inputs = (
+        list(input_quantizer)
+        if isinstance(input_quantizer, SequentialQuantizer)
+        else [input_quantizer]
+    )
+    if any(isinstance(q, TensorQuantizer) and q.is_enabled for q in inputs):
+        raise NotImplementedError("PRQ export is weight-only.")
+    # Even a disabled quantizer applies these, and the checkpoint does not record them.
+    if any(
+        getattr(q, "pre_quant_scale", None) is not None or getattr(q, "rotate_is_enabled", False)
+        for q in [quantizer, *inputs]
+    ):
+        raise NotImplementedError("PRQ export does not support pre-scaled or rotated tensors.")
+    amax = quantizer.amax
+    if amax is None or amax.numel() != 1:
+        raise RuntimeError(
+            "The PRQ weight quantizer has no per-tensor amax; calibrate it with max."
+        )
+    return encode_weight(
+        weight,
+        quantizer.num_bits,
+        quantizer.block_sizes[-1],
+        sign_scale=(quantizer.backend_extra_args or {}).get("sign_scale", True),
+        global_amax=float(amax),
+    )
 
 
 def _check_decode(

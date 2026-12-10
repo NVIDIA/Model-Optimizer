@@ -50,12 +50,12 @@ def test_prq1_codebook_matches_the_dual32_kernel_codebook():
     assert torch.equal(codebook("prq1")[1].view(torch.int32), torch.tensor(row).view(torch.int32))
 
 
-def _quantizer(fmt, block_size, extra):
+def _quantizer(fmt, block_size, extra, block_type="static"):
     quantizer = TensorQuantizer()
     quantizer.set_from_attribute_config(
         {
             "num_bits": fmt,
-            "block_sizes": {-1: block_size},
+            "block_sizes": {-1: block_size, "type": block_type},
             "backend": "prq",
             "backend_extra_args": extra,
         }
@@ -63,11 +63,14 @@ def _quantizer(fmt, block_size, extra):
     return quantizer
 
 
+@pytest.mark.parametrize("block_type", ["static", "dynamic"])
 @pytest.mark.parametrize(("fmt", "extra"), [("prq3", {}), ("prq2", {"sign_scale": False})])
-def test_backend_fake_quantizes_padded_blocks_with_straight_through_gradient(fmt, extra):
+def test_backend_fake_quantizes_padded_blocks_with_straight_through_gradient(
+    fmt, extra, block_type
+):
     torch.manual_seed(0)
     weight = torch.randn(3, 40, requires_grad=True)  # pads to 3 blocks of 16 per row
-    out = _quantizer(fmt, 16, extra)(weight)
+    out = _quantizer(fmt, 16, extra, block_type)(weight)
     out.sum().backward()
 
     padded = torch.nn.functional.pad(weight.detach(), (0, 8))

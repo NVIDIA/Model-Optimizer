@@ -48,9 +48,9 @@ import modelopt.torch.quantization as mtq
 import modelopt.torch.quantization.nn.modules.tensor_quantizer as tensor_quantizer_module
 from modelopt.torch.export.model_utils import _release_exported_tensors
 from modelopt.torch.export.moe_utils import _export_fused_experts, _fallback_amax
-from modelopt.torch.export.prq_utils import assert_prq_exportable, set_prq_weight_amax
 from modelopt.torch.export.quant_utils import (
     _has_pre_quant_scale,
+    assert_prq_exportable,
     get_quant_config,
     process_layer_quant_config,
 )
@@ -836,15 +836,15 @@ class TestExportFusedExperts:
     @staticmethod
     def _prq_experts(down_block_size=16):
         model = _TinyMoEModel()
-        prq = {"num_bits": "prq3", "block_sizes": {-1: 16}, "backend": "prq"}
-        down = {**prq, "block_sizes": {-1: down_block_size}}
+        prq = {"num_bits": "prq3", "block_sizes": {-1: 16, "type": "dynamic"}, "backend": "prq"}
+        down = {**prq, "block_sizes": {-1: down_block_size, "type": "dynamic"}}
         quant_cfg = {
             "quant_cfg": [
                 {"quantizer_name": "*", "enable": False},
                 {"quantizer_name": "*gate_up_proj_weight_quantizer", "cfg": prq},
                 {"quantizer_name": "*down_proj_weight_quantizer", "cfg": down},
             ],
-            "algorithm": None,
+            "algorithm": "max",
         }
         return model, quant_cfg
 
@@ -861,7 +861,6 @@ class TestExportFusedExperts:
             q(w) for q, w in zip(converted.gate_up_proj_weight_quantizers, converted.gate_up_proj)
         ]
 
-        set_prq_weight_amax(model)
         with _release_exported_tensors(converted):
             _export_fused_experts(converted, torch.float32)
             for idx in range(NUM_EXPERTS):

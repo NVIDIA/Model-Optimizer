@@ -112,23 +112,35 @@ def test_iq_quantization_config(
     assert hf_config["block_payload_bytes"] == payload_bytes
 
 
-def test_prq_quantization_config_keeps_each_layers_block_size():
+@pytest.mark.parametrize(
+    ("block_size_1", "quant_algo", "groups"),
+    [
+        (128, "PRQ3", [("PRQ3", 128, ["Linear"])]),
+        (16, "MIXED_PRECISION", [("PRQ3", 16, ["1"]), ("PRQ3", 128, ["0"])]),
+    ],
+    ids=["uniform", "mixed"],
+)
+def test_prq_quantization_config_is_uniform_only_when_every_layer_matches(
+    block_size_1, quant_algo, groups
+):
     prq = {"num_bits": "prq3", "backend": "prq"}
     model = _quantize_sequential(
         [
             {"quantizer_name": "0.weight_quantizer", "cfg": {**prq, "block_sizes": {-1: 128}}},
-            {"quantizer_name": "1.weight_quantizer", "cfg": {**prq, "block_sizes": {-1: 16}}},
+            {
+                "quantizer_name": "1.weight_quantizer",
+                "cfg": {**prq, "block_sizes": {-1: block_size_1}},
+            },
         ]
     )
 
-    hf_config = convert_hf_quant_config_format(get_quant_config(model))
-    groups = sorted(hf_config["config_groups"].values(), key=lambda g: g["group_size"])
-    assert [(g["quant_algo"], g["group_size"], g["targets"]) for g in groups] == [
-        ("PRQ3", 16, ["1"]),
-        ("PRQ3", 128, ["0"]),
-    ]
-    assert groups[0]["packing"] == "prq"
-    assert groups[0]["k_padding"] == "zero_to_block"
+    quant_config = get_quant_config(model)
+    hf_config = convert_hf_quant_config_format(quant_config)
+
+    assert quant_config["quantization"]["quant_algo"] == hf_config["quant_algo"] == quant_algo
+    converted = sorted(hf_config["config_groups"].values(), key=lambda g: g["group_size"])
+    assert [(g["quant_algo"], g["group_size"], g["targets"]) for g in converted] == groups
+    assert all(g["packing"] == "prq" and g["k_padding"] == "zero_to_block" for g in converted)
 
 
 def _quantize_sequential(layer_cfgs):

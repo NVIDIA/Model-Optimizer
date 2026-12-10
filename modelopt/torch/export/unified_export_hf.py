@@ -85,7 +85,7 @@ except ImportError:  # transformers without the layer type renames has nothing t
 
 from modelopt.torch.opt.conversion import ModeloptStateManager, modelopt_state
 from modelopt.torch.opt.plugins.huggingface import _MODELOPT_STATE_SAVE_NAME
-from modelopt.torch.quantization import set_quantizer_by_cfg_context
+from modelopt.torch.quantization import prq, set_quantizer_by_cfg_context
 from modelopt.torch.quantization.algorithms import (
     _linear_attn_ba_group_key,
     _linear_attn_qkvz_group_key,
@@ -135,7 +135,6 @@ from .convert_hf_config import convert_hf_quant_config_format
 from .layer_utils import get_experts_list, is_layernorm, is_quantlinear, sync_moe_gate_up_amax
 from .model_utils import TiedWeightMap, get_language_model_from_vl, is_multimodal_model
 from .plugins import SpeculativeDecodingExporter, has_spec_opt
-from .prq_utils import assert_prq_exportable, export_prq_weight, set_prq_weight_amax
 from .quant_aware_conversion import (
     build_reverse_name_mapper,
     revert_quant_config_names,
@@ -161,6 +160,7 @@ from .quant_utils import (
     PRQ_EXPORT_UNSUPPORTED,
     _get_kv_cache_postprocess_config,
     _get_uncalibrated_static_input_module_names,
+    assert_prq_exportable,
     fuse_prequant_layernorm,
     fuse_prequant_to_linear,
     get_activation_scaling_factor,
@@ -711,7 +711,15 @@ def _export_quantized_weight(
         return
 
     if quantization_format in PRQ_FORMATS:
-        export_prq_weight(sub_module, weight_name, quantization_format, block_size)
+        # Encode the module's own weight on its fusion group's amax.
+        packed = prq.pack_weight(
+            weight,
+            getattr(sub_module, quantizer_attrs.weight_quantizer),
+            getattr(sub_module, quantizer_attrs.input_quantizer, None),
+        )
+        setattr(sub_module, weight_name, nn.Parameter(packed["weight"], requires_grad=False))
+        sub_module.register_buffer(quantizer_attrs.weight_scale, packed["weight_scale"])
+        sub_module.register_buffer(quantizer_attrs.weight_scale_2, packed["weight_scale_2"])
         maybe_clear_cuda_cache()
         return
 
@@ -1277,8 +1285,6 @@ def _prepare_model_for_export(model, dtype, is_modelopt_qlora):
     tied_map = TiedWeightMap(model)
     _prepare_moe_inputs(model, dtype, is_modelopt_qlora)
 
-    # Before the fusion below unifies them across q/k/v and gate/up.
-    set_prq_weight_amax(model)
     # Resmooth and requantize fused layers
     # TODO: Handle mixed precision
     requantize_resmooth_fused_llm_layers(model)
@@ -1351,9 +1357,6 @@ def _process_hf_model_for_export(
     there the fused MoE experts stay fused, since each rank folds only its local shard, and the
     writer then splits each rank's experts into per-expert tensors.
     """
-    # Each rank folds only its shard here, and PRQ encodes and anchors whole weights.
-    if uses_prq_quantization(model):
-        raise NotImplementedError(PRQ_EXPORT_UNSUPPORTED)
     dtype, _, quant_config = _prepare_model_for_export(model, dtype, is_modelopt_qlora)
     # Only the no-gather writer calls this, and only for a sharded model, so the experts stay fused
     # without reading the plan a second time.

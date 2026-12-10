@@ -36,6 +36,7 @@ from modelopt.torch.quantization.model_calib import (
 )
 from modelopt.torch.quantization.nn.modules.quant_linear import RealQuantLinear
 from modelopt.torch.quantization.prq import checkpoint_metadata as prq_checkpoint_metadata
+from modelopt.torch.quantization.prq import is_prq_quantizer, iter_prq_weights
 from modelopt.torch.quantization.qtensor import (
     FP8QTensor,
     MXFP4QTensor,
@@ -509,7 +510,7 @@ def uses_iq_quantization(module) -> bool:
 
 PRQ_EXPORT_UNSUPPORTED = (
     "This exporter does not pack PRQ weights; only export_hf_checkpoint of a transformers model "
-    "that is neither offloaded nor sharded does. Export a fake-quant checkpoint instead "
+    "that is not offloaded does. Export a fake-quant checkpoint instead "
     "(hf_ptq.py --vllm_fakequant_export)."
 )
 
@@ -520,10 +521,60 @@ def uses_prq_quantization(module: nn.Module) -> bool:
     Only the in-memory Hugging Face export packs PRQ weights; the other exporters check this to
     refuse a PRQ model.
     """
-    return any(
-        isinstance(m, TensorQuantizer) and m.is_enabled and getattr(m, "backend", None) == "prq"
-        for m in module.modules()
-    )
+    return any(is_prq_quantizer(m) for m in module.modules())
+
+
+def assert_prq_exportable(model: nn.Module) -> None:
+    """Refuse, before export changes anything, PRQ layers that the packed export cannot write.
+
+    These checks span a module or need its stored weight. ``prq.pack_weight`` refuses the rest
+    as it packs each weight.
+    """
+    from .layer_utils import is_quantlinear
+
+    for name, module in model.named_modules():
+        where = name or type(module).__name__
+        has_prq_experts = False
+        for weight_name, quantizers, per_expert in iter_prq_weights(module):
+            if not (per_expert or (weight_name == "weight" and is_quantlinear(module))):
+                # e.g. convolutions, or Llama4 and GPT-OSS 3-D experts that store K first.
+                raise NotImplementedError(
+                    f"{where}.{weight_name}: PRQ export packs only linear weights."
+                )
+            has_prq_experts |= per_expert
+            # Fused experts are packed from a dequantized copy, so check what the module stores.
+            weight = getattr(module, weight_name, None)
+            if not (
+                isinstance(weight, torch.Tensor)
+                and weight.dtype in (torch.float32, torch.float16, torch.bfloat16)
+            ):
+                raise NotImplementedError(
+                    f"{where}.{weight_name}: PRQ export needs a float weight, not a packed or FP8 "
+                    "one."
+                )
+            # Fusion shares only a per-tensor amax; an uncalibrated expert gets its weight's.
+            if any(
+                is_prq_quantizer(q)
+                and not (per_expert and q.amax is None)
+                and (q.amax is None or q.amax.numel() != 1)
+                for q in quantizers
+            ):
+                raise NotImplementedError(
+                    f"{where}.{weight_name}: PRQ export needs the per-tensor amax that max "
+                    "calibration records for block_sizes of type 'dynamic'."
+                )
+        if has_prq_experts:
+            experts = [
+                q
+                for attr, child in module.named_children()
+                if attr.endswith("weight_quantizers")
+                for q in child
+            ]
+            if len({(q.is_enabled, q.num_bits, str(q.block_sizes)) for q in experts}) > 1:
+                raise NotImplementedError(
+                    f"{where}: PRQ export needs one format and block size for every expert "
+                    "projection, as the quant config lists one recipe per experts module."
+                )
 
 
 def _get_quantization_from_quantizers(
@@ -2050,15 +2101,7 @@ def get_quant_config(
         layer_config_dict.setdefault(router_name + ".quantization", QUANTIZATION_NONE)
 
     # Process per layer quantization config dict
-    quant_config["quantization"].update(
-        process_layer_quant_config(
-            layer_config_dict,
-            # Serving engines read PRQ recipes from layer descriptors, even for uniform exports.
-            force_mixed_precision=any(
-                isinstance(v, str) and v in PRQ_FORMATS for v in layer_config_dict.values()
-            ),
-        )
-    )
+    quant_config["quantization"].update(process_layer_quant_config(layer_config_dict))
 
     # Carried weights are seeded AFTER the per-layer pass, through the same helper the layerwise
     # exporter calls. Seeding them into layer_config_dict instead would route them through

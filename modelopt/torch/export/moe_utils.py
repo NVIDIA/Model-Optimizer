@@ -25,8 +25,7 @@ from torch.distributed.tensor import DTensor, Replicate, Shard
 
 from modelopt.torch.export.quant_format import GGML_FORMATS, PRQ_FORMATS
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
-
-from .prq_utils import is_prq_quantizer
+from modelopt.torch.quantization.prq import is_prq_quantizer
 
 
 def _delete_fused_moe_source_attrs(module: nn.Module) -> None:

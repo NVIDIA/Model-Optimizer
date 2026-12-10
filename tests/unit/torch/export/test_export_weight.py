@@ -154,7 +154,7 @@ def test_prq_export_shares_weight_scale_2_across_fused_weights():
     from modelopt.torch.quantization.prq import decode_weight, prq_encode
 
     model = get_tiny_llama(num_hidden_layers=1)
-    prq = {"num_bits": "prq3", "block_sizes": {-1: 16}, "backend": "prq"}
+    prq = {"num_bits": "prq3", "block_sizes": {-1: 16, "type": "dynamic"}, "backend": "prq"}
     mtq.quantize(
         model,
         {
@@ -162,7 +162,7 @@ def test_prq_export_shares_weight_scale_2_across_fused_weights():
                 {"quantizer_name": "*", "enable": False},
                 {"quantizer_name": "*layers*weight_quantizer", "cfg": prq},
             ],
-            "algorithm": None,
+            "algorithm": "max",
         },
     )
     layer = model.model.layers[0]
@@ -180,7 +180,7 @@ def test_prq_export_shares_weight_scale_2_across_fused_weights():
 
     state_dict, quant_config = _export_transformers_checkpoint(model)
 
-    assert quant_config["quantization"]["quant_algo"] == "MIXED_PRECISION"
+    assert quant_config["quantization"]["quant_algo"] == "PRQ3"
     for block, names in groups.items():
         prefixes = [f"model.layers.0.{block}.{name}" for name in names]
         anchor = max(float(weights[p].abs().max()) for p in prefixes)
