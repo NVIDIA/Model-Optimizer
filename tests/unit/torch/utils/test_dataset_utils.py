@@ -949,6 +949,33 @@ class TestGetDatasetDataloaderBlending:
             assert real[0] == bos
             assert real.count(bos) == 1
 
+    def test_chat_template_bos_rstrip_tokenization_kept(self, tmp_path, tiny_tokenizer):
+        """With an ``rstrip`` BOS, the rendered text after the BOS tokenizes as the template did."""
+        pytest.importorskip("datasets")
+        from tokenizers import AddedToken
+
+        bos = tiny_tokenizer.bos_token
+        tiny_tokenizer.add_special_tokens(
+            {"bos_token": AddedToken(bos, rstrip=True, special=True, normalized=False)}
+        )
+        tiny_tokenizer.chat_template = (
+            "{{ bos_token }} {% for m in messages %}{{ m['content'] }}{% endfor %}"
+        )
+        messages = [{"role": "user", "content": "hello"}]
+        chat = _write_jsonl(tmp_path / "chat.jsonl", [{"messages": messages}])
+
+        loader = get_dataset_dataloader(
+            dataset_name=chat,
+            tokenizer=tiny_tokenizer,
+            batch_size=1,
+            num_samples=1,
+            max_sample_length=32,
+        )
+        batch = next(iter(loader))
+        real = batch["input_ids"][0][batch["attention_mask"][0].bool()].tolist()
+        rendered = tiny_tokenizer.apply_chat_template(messages, tokenize=False)
+        assert real == tiny_tokenizer(rendered, add_special_tokens=False)["input_ids"]
+
     def test_plain_text_leading_bos_unchanged(self, tmp_path, tiny_tokenizer):
         """Only chat-rendered samples lose a leading BOS string; plain text is tokenized as is."""
         pytest.importorskip("datasets")

@@ -35,7 +35,7 @@ from .logging import print_rank_0, warn_rank_0
 from .perf import clear_cuda_cache
 
 if TYPE_CHECKING:
-    from transformers import PreTrainedTokenizerBase
+    from transformers import BatchEncoding, PreTrainedTokenizerBase
 
 ReasoningContentMode = Literal["strip", "inline", "native"]
 REASONING_CONTENT_MODES: frozenset[ReasoningContentMode] = frozenset(("strip", "inline", "native"))
@@ -731,22 +731,35 @@ def _pack_documents_into_rows(
     )
 
 
-def _strip_leading_bos_added_by_tokenizer(
-    samples: list[str], tokenizer: "PreTrainedTokenizerBase"
-) -> list[str]:
-    """Drop a leading BOS string from chat-rendered samples that the tokenizer will prepend BOS to.
+def _tokenize_samples(
+    samples: list[str],
+    tokenizer: "PreTrainedTokenizerBase",
+    max_length: int,
+    padding_side: str | None,
+) -> "BatchEncoding":
+    """Tokenize and pad samples, keeping one BOS on chat-rendered samples rather than two.
 
     Chat templates such as Llama 3's and Gemma's render ``bos_token`` into the text, and these
     tokenizers prepend BOS again when encoding with special tokens, so calibration would see two
-    BOS tokens that a served model never does. Plain-text samples are left as they are.
+    BOS tokens that a served model never does. The duplicate is dropped from the token ids, not
+    the text, so the rest of the template tokenizes exactly as rendered (removing the string
+    would leave behind whitespace that an ``rstrip`` BOS token consumes). Plain-text samples
+    are left as they are.
     """
-    bos = tokenizer.bos_token
-    if not isinstance(bos, str) or not bos or tokenizer.bos_token_id is None:
-        return samples
-    probe = tokenizer("a", add_special_tokens=True)["input_ids"]
-    if not probe or probe[0] != tokenizer.bos_token_id:
-        return samples
-    return [s.removeprefix(bos) if isinstance(s, _ChatRenderedText) else s for s in samples]
+    encoded = tokenizer(samples, truncation=True, max_length=max_length)
+    bos_id = tokenizer.bos_token_id
+    if bos_id is not None and tokenizer("a")["input_ids"][:1] == [bos_id]:
+        for i, sample in enumerate(samples):
+            if not isinstance(sample, _ChatRenderedText):
+                continue
+            # One extra token of room, so the row still holds ``max_length`` tokens once the
+            # duplicate is dropped.
+            longer = tokenizer(sample, truncation=True, max_length=max_length + 1)
+            ids = longer["input_ids"]
+            if ids[:2] == [bos_id, bos_id] and len(ids) - 1 <= max_length:
+                for key in encoded:
+                    encoded[key][i] = longer[key][1:]
+    return tokenizer.pad(encoded, padding=True, return_tensors="pt", padding_side=padding_side)
 
 
 def get_dataloader_from_dataset(
@@ -907,14 +920,12 @@ def get_dataset_dataloader(
             sampler_kwargs=sampler_kwargs,
         )
 
-    batch_encoded = tokenizer(
-        _strip_leading_bos_added_by_tokenizer(all_samples, tokenizer),
-        return_tensors="pt",
-        padding=True,
+    batch_encoded = _tokenize_samples(
+        all_samples,
+        tokenizer,
+        max_sample_length,
         # Left padding creates fully masked causal rows, which can yield NaNs in cuDNN backward.
         padding_side="right" if include_labels else None,
-        truncation=True,
-        max_length=max_sample_length,
     )
     if device:
         batch_encoded = batch_encoded.to(device)
