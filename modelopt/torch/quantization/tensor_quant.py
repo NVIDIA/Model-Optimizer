@@ -605,6 +605,90 @@ class DynamicBlockQuantizationFunction(Function):
         return _fake_quant_backward_function(ctx, grad_outputs, num_args=9)
 
 
+class _NVFP4ReplayFakeQuantFunction(Function):
+    @staticmethod
+    def forward(
+        ctx,
+        inputs,
+        global_amax,
+        block_scales,
+        rounding_bits,
+        valid_rows,
+        row_scale_multiplier,
+        pass_through_bwd,
+    ):
+        outputs = triton_kernel.fp4_fake_quant_block(
+            inputs,
+            global_amax,
+            block_scales=block_scales,
+            rounding_bits=rounding_bits,
+            valid_rows=valid_rows,
+            row_scale_multiplier=row_scale_multiplier,
+        )
+        _save_for_backward_if_needed(ctx, pass_through_bwd, inputs, global_amax.reshape(()))
+        return outputs
+
+    @staticmethod
+    def backward(ctx, grad_outputs):
+        return _fake_quant_backward_function(ctx, grad_outputs, num_args=7)
+
+
+def nvfp4_fake_quant_with_replay(
+    inputs: torch.Tensor,
+    global_amax: torch.Tensor,
+    block_scales: torch.Tensor,
+    rounding_bits: torch.Tensor,
+    valid_rows: torch.Tensor,
+    *,
+    row_scale_multiplier: torch.Tensor | None = None,
+    pass_through_bwd: bool = True,
+) -> torch.Tensor:
+    """Fake-quantize NVFP4 activations using recorded scales and rounding decisions.
+
+    Guided rows use the recorded block scales and select the bracketing E2M1
+    value whose low bit matches the recorded bit. Exact E2M1 values stay on-grid,
+    and values beyond the E2M1 range saturate. Other rows compute their own block
+    scales and round to nearest-even using the same global scale.
+
+    Args:
+        inputs: FP32, FP16, or BF16 CUDA tensor of shape ``(..., K)``, with ``K``
+            a positive multiple of 16. Requires Triton and compute capability >= 8.9.
+        global_amax: Positive, finite scalar calibrated amax. The decode scale is
+            ``global_amax / (6 * 448)`` and must match the scale used for recording.
+        block_scales: Finite, nonnegative E4M3FN scales, stored as raw uint8 bytes with shape
+            ``(..., K // 16)`` in input row and block order.
+        rounding_bits: Recorded E2M1 code low bits as uint8 with shape
+            ``(..., K // 8)``. Bit ``i % 8`` of byte ``i // 8`` is for column ``i``.
+        valid_rows: Boolean mask of shape ``(...,)``. Metadata for false rows is ignored.
+        row_scale_multiplier: Optional nonnegative, finite float multiplier of shape ``(...,)``
+            for guided rows that were scaled before fake quantization. For example,
+            use a router probability if training applies it before an expert GEMM
+            and rollout applies it afterward.
+        pass_through_bwd: Pass gradients through the input. When false, clip the
+            straight-through gradient outside the calibrated range.
+
+    Returns:
+        Fake-quantized activations in the input shape and dtype. Scales and replay
+        metadata are constants for autograd. All tensors must be on the same device.
+    """
+    if (
+        not inputs.is_cuda
+        or not _nvfp4_triton_kernel_enabled()
+        or torch.cuda.get_device_capability(inputs.device) < (8, 9)
+    ):
+        raise RuntimeError("NVFP4 replay requires Triton and a CUDA device with compute >= 8.9.")
+
+    return _NVFP4ReplayFakeQuantFunction.apply(
+        inputs,
+        global_amax,
+        block_scales,
+        rounding_bits,
+        valid_rows,
+        row_scale_multiplier,
+        pass_through_bwd,
+    )
+
+
 class StaticBlockwiseFP4FakeQuantFunction(Function):
     """Static blockwise FP4 fake quantization functional."""
 

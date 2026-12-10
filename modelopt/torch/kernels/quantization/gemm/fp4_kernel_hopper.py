@@ -41,12 +41,18 @@ def fp4_fake_quant_kernel(
     stride_xn,
     stride_ym,
     stride_yn,
+    block_scales_ptr,
+    rounding_bits_ptr,
+    valid_rows_ptr,
+    row_scale_multiplier_ptr,
     BLOCK_SIZE: tl.constexpr,
     TILE_M: tl.constexpr,
     TILE_N: tl.constexpr,
     NUM_FP4_BLOCKS: tl.constexpr,
     OUT_DTYPE: tl.constexpr,
     FP8_UPCAST: tl.constexpr,
+    HAS_REPLAY: tl.constexpr,
+    HAS_ROW_SCALE_MULTIPLIER: tl.constexpr,
 ):
     """Applies FP4 fake quantization to one ``(TILE_M, TILE_N)`` tile.
 
@@ -81,8 +87,39 @@ def fp4_fake_quant_kernel(
         # Like the CUDA extension, a zero, inf or NaN global amax uses a unit block scale.
         block_max_quant = tl.where(global_scale_valid, block_max_quant, 1.0)
 
-        # Only a zero block scale zeroes the block; small nonzero scales quantize normally.
-        x_quant = nvfp4_scalar_quant(tile_reshaped, block_max_quant, BLOCK_SIZE)
+        if HAS_REPLAY:
+            valid = tl.load(valid_rows_ptr + offs_m, offs_m < M, other=False).to(tl.int1)
+            blocks = pid_n * NUM_FP4_BLOCKS + tl.arange(0, NUM_FP4_BLOCKS)
+            block_offsets = offs_m[:, None].to(tl.int64) * (N // BLOCK_SIZE) + blocks[None, :]
+            recorded = tl.load(
+                block_scales_ptr + block_offsets,
+                valid[:, None] & (blocks[None, :] < N // BLOCK_SIZE),
+                other=0,
+            )
+            replay_scale = global_scale_safe
+            if HAS_ROW_SCALE_MULTIPLIER:
+                multiplier = tl.load(row_scale_multiplier_ptr + offs_m, valid, other=1.0).to(
+                    tl.float32
+                )
+                replay_scale = replay_scale * multiplier[:, None, None]
+            scales = recorded.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+            block_max_quant = tl.where(
+                valid[:, None, None], scales[:, :, None] * replay_scale, block_max_quant
+            )
+
+            bit_offsets = offs_m[:, None].to(tl.int64) * (N // 8) + offs_n[None, :] // 8
+            packed = tl.load(
+                rounding_bits_ptr + bit_offsets, valid[:, None] & (offs_n[None, :] < N), other=0
+            ).to(tl.int32)
+            bits = tl.reshape(
+                (packed >> (offs_n[None, :] % 8)) & 1, (TILE_M, NUM_FP4_BLOCKS, BLOCK_SIZE)
+            )
+            x_quant = nvfp4_scalar_quant(
+                tile_reshaped, block_max_quant, BLOCK_SIZE, bits, valid[:, None, None]
+            )
+        else:
+            # Only a zero block scale zeroes the block; small nonzero scales quantize normally.
+            x_quant = nvfp4_scalar_quant(tile_reshaped, block_max_quant, BLOCK_SIZE)
     tile_quant = tl.reshape(x_quant, (TILE_M, TILE_N))
 
     tl.store(y_ptrs, tile_quant.to(OUT_DTYPE), mask=mask)
@@ -97,6 +134,11 @@ def fp4_fake_quant_block(
     num_warps: int | None = None,
     num_stages: int | None = None,
     fp8_upcast: bool = False,
+    *,
+    block_scales: torch.Tensor | None = None,
+    rounding_bits: torch.Tensor | None = None,
+    valid_rows: torch.Tensor | None = None,
+    row_scale_multiplier: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """FP4 fake quantization implementation using 2D tiling.
 
@@ -113,15 +155,52 @@ def fp4_fake_quant_block(
         num_stages (int | None, optional): Override for pipeline stages. Autotuned when ``None``.
         fp8_upcast (bool, optional): Use the FP8 tensor scale ``global_amax / 448`` as the global
             scale and round the dequantized values to E4M3, as engines that upcast NVFP4 to FP8 do.
+        block_scales: Recorded E4M3 bytes, one per 16-value block.
+        rounding_bits: Packed E2M1 low bits in input column order.
+        valid_rows: Boolean mask identifying rows with replay metadata.
+        row_scale_multiplier: Optional decode-scale multiplier per guided row.
 
     Returns:
         torch.Tensor: Fake-quantized tensor matching the input shape and dtype.
     """
     x_shape = x.shape
     x_dtype = x.dtype
+    has_replay = any(
+        t is not None for t in (block_scales, rounding_bits, valid_rows, row_scale_multiplier)
+    )
+    if has_replay:
+        if fp8_upcast:
+            raise ValueError("Activation replay is incompatible with fp8_upcast.")
+        if block_scales is None or rounding_bits is None or valid_rows is None:
+            raise ValueError("Replay requires block_scales, rounding_bits, and valid_rows.")
+        if block_size != 16 or x.ndim == 0 or x_shape[-1] == 0 or x_shape[-1] % 16:
+            raise ValueError("NVFP4 replay requires a positive width divisible by 16.")
+        if global_amax.numel() != 1 or not global_amax.is_floating_point():
+            raise ValueError("NVFP4 replay requires a single floating-point global_amax.")
+
+        rows_shape = x_shape[:-1]
+        width = x_shape[-1]
+        if block_scales.dtype != torch.uint8 or block_scales.shape != (*rows_shape, width // 16):
+            raise ValueError("block_scales must contain one uint8 E4M3 byte per 16 input values.")
+        if rounding_bits.dtype != torch.uint8 or rounding_bits.shape != (*rows_shape, width // 8):
+            raise ValueError("rounding_bits must contain one uint8 byte per 8 input values.")
+        if valid_rows.dtype != torch.bool or valid_rows.shape != rows_shape:
+            raise ValueError("valid_rows must contain one boolean per input row.")
+        if row_scale_multiplier is not None and (
+            not row_scale_multiplier.is_floating_point() or row_scale_multiplier.shape != rows_shape
+        ):
+            raise ValueError("row_scale_multiplier must contain one float per input row.")
+        if any(
+            t is not None and t.device != x.device
+            for t in (global_amax, block_scales, rounding_bits, valid_rows, row_scale_multiplier)
+        ):
+            raise ValueError("NVFP4 replay inputs must be on the same device.")
+
     x = x.reshape(-1, x_shape[-1]).contiguous()
 
     M, N = x.shape
+    if M == 0:
+        return torch.empty_like(x).view(x_shape)
     y = torch.empty_like(x)
 
     stride_xm, stride_xn = x.stride()
@@ -152,6 +231,8 @@ def fp4_fake_quant_block(
         "NUM_FP4_BLOCKS": num_fp4_blocks,
         "OUT_DTYPE": _torch_dtype_to_tl(x_dtype),
         "FP8_UPCAST": fp8_upcast,
+        "HAS_REPLAY": has_replay,
+        "HAS_ROW_SCALE_MULTIPLIER": row_scale_multiplier is not None,
     }
     if num_warps is not None:
         launch_kwargs["num_warps"] = num_warps
@@ -169,6 +250,10 @@ def fp4_fake_quant_block(
             stride_xn,
             stride_ym,
             stride_yn,
+            block_scales.contiguous() if block_scales is not None else None,
+            rounding_bits.contiguous() if rounding_bits is not None else None,
+            valid_rows.contiguous() if valid_rows is not None else None,
+            row_scale_multiplier.contiguous() if row_scale_multiplier is not None else None,
             **launch_kwargs,
         )
 

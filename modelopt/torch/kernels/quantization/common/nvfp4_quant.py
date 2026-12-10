@@ -77,10 +77,25 @@ def fp4_round_magnitude(abs_scaled):
 
 
 @triton.jit
+def _fp4_replay_magnitude(abs_scaled, nearest, rounding_bit):
+    # The E2M1 codes bracketing a value have opposite low bits.
+    even = tl.where(
+        abs_scaled < 0.5, 0.0, tl.where(abs_scaled < 1.5, 1.0, tl.where(abs_scaled < 3.0, 2.0, 4.0))
+    )
+    odd = tl.where(
+        abs_scaled < 1.0, 0.5, tl.where(abs_scaled < 2.0, 1.5, tl.where(abs_scaled < 4.0, 3.0, 6.0))
+    )
+    guided = tl.where(rounding_bit != 0, odd, even)
+    return tl.where((abs_scaled != nearest) & (abs_scaled < 6.0), guided, nearest)
+
+
+@triton.jit
 def nvfp4_scalar_quant(
     x,  # [N] float32, already loaded
     scale,  # float32 scalar: pre-computed block scale (amax / 6.0)
     N: tl.constexpr,
+    rounding_bits=None,
+    replay_mask=None,
 ):
     """NVFP4 scalar fake quantization for a group of elements sharing one scale.
 
@@ -97,6 +112,8 @@ def nvfp4_scalar_quant(
         x:     [N] float32 tensor of values to quantize (already in registers).
         scale: float32 scalar block scale (or broadcastable tensor of scales).
         N:     Compile-time number of elements.
+        rounding_bits: Optional recorded E2M1 low bits.
+        replay_mask: Selects the elements whose rounding bits should be used.
 
     Returns:
         x_quant: [N] float32, fake-quantized values.
@@ -110,6 +127,10 @@ def nvfp4_scalar_quant(
     )
     abs_scaled = fp4_normalize_magnitude(x_abs, scale_safe)
     q_val = fp4_round_magnitude(abs_scaled)
+    if rounding_bits is not None:
+        q_val = tl.where(
+            replay_mask, _fp4_replay_magnitude(abs_scaled, q_val, rounding_bits), q_val
+        )
     x_rescaled = q_val * scale_safe
     x_quant = tl.where(x >= 0, x_rescaled, -x_rescaled)
     return tl.where(zero_scale, 0.0, x_quant)

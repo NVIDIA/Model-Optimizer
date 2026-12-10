@@ -26,6 +26,7 @@ import modelopt.torch.kernels.quantization.gemm as triton_kernel
 import modelopt.torch.quantization.utils as quant_utils
 from modelopt.torch.quantization import tensor_quant
 from modelopt.torch.quantization.extensions import get_cuda_ext, get_cuda_ext_fp8, get_cuda_ext_mx
+from modelopt.torch.quantization.qtensor import NVFP4QTensor
 from modelopt.torch.quantization.tensor_quant import mx_format_map
 
 if triton_kernel.IS_AVAILABLE:
@@ -271,6 +272,85 @@ def test_extension_runs_on_the_inputs_gpu(need_2_gpus, launch, amax_gpu):
 
 
 class Testfp4:
+    @pytest.mark.skipif(
+        not hasattr(triton_kernel, "fp4_fake_quant_block"),
+        reason="NVFP4 replay requires compute >= 8.9",
+    )
+    @pytest.mark.parametrize("pass_through_bwd", [True, False])
+    def test_nvfp4_replay_mixed_rows_and_gradient(self, pass_through_bwd):
+        sample = torch.tensor(
+            [0.875, -0.875, 1, -1.5, 8, -8, 0, 0.25], device="cuda", dtype=torch.bfloat16
+        ).repeat(10)
+        inputs = torch.stack((2 * sample, sample, sample)).unsqueeze(0)
+        inputs[0, 0, -1] = 8192
+        inputs.requires_grad_()
+        global_amax = torch.tensor(5376.0, device="cuda", requires_grad=True)
+        block_scales = (
+            torch.tensor([[[1, 1, 1, 1, 1], [2, 2, 2, 2, 0], [0, 0, 0, 0, 0]]], device="cuda")
+            .to(torch.float8_e4m3fn)
+            .view(torch.uint8)
+        )
+        rounding_bits = torch.full((1, 3, 10), 0x55, dtype=torch.uint8, device="cuda")
+        valid_rows = torch.tensor([[True, True, False]], device="cuda")
+        multiplier = torch.tensor([[1.0, 0.25, 0.0]], device="cuda", requires_grad=True)
+
+        outputs = tensor_quant.nvfp4_fake_quant_with_replay(
+            inputs,
+            global_amax,
+            block_scales,
+            rounding_bits,
+            valid_rows,
+            row_scale_multiplier=multiplier,
+            pass_through_bwd=pass_through_bwd,
+        )
+        rounded = sample.new_tensor([0.5, -1, 1, -1.5, 6, -6, 0, 0]).repeat(10)
+        expected_first = 2 * rounded
+        expected_first[-1] = 12
+        expected_second = rounded.clone()
+        expected_second[-16:] = 0
+        expected_unguided = tensor_quant.dynamic_block_quant(
+            inputs.detach()[:, 2:], 16, global_amax.detach(), None, (2, 1), (4, 3)
+        )
+        torch.testing.assert_close(outputs[0, 0], expected_first, rtol=0, atol=0)
+        torch.testing.assert_close(outputs[0, 1], expected_second, rtol=0, atol=0)
+        torch.testing.assert_close(outputs[:, 2:], expected_unguided, rtol=0, atol=0)
+
+        outputs.sum().backward()
+        expected_grad = torch.ones_like(inputs)
+        if not pass_through_bwd:
+            expected_grad[0, 0, -1] = 0
+        torch.testing.assert_close(inputs.grad, expected_grad, rtol=0, atol=0)
+        assert global_amax.grad is None
+        assert multiplier.grad is None
+
+    @pytest.mark.skipif(
+        not hasattr(triton_kernel, "fp4_fake_quant_block"),
+        reason="NVFP4 replay requires compute >= 8.9",
+    )
+    def test_nvfp4_replay_matches_packed_quantization_for_same_input(self):
+        generator = torch.Generator(device="cuda").manual_seed(123)
+        inputs = torch.randn((80, 17), device="cuda", dtype=torch.bfloat16, generator=generator).T
+        global_amax = inputs.abs().amax()
+        packed, block_scales, global_scale = NVFP4QTensor.quantize(
+            inputs.contiguous(), 16, weights_scaling_factor_2=global_amax.float() / 2688.0
+        )
+        packed_values = packed._quantized_data
+        low_bits = torch.stack((packed_values & 1, (packed_values >> 4) & 1), dim=-1)
+        shifts = torch.arange(8, device=inputs.device)
+        rounding_bits = (low_bits.reshape(17, 10, 8) << shifts).sum(dim=-1).to(torch.uint8)
+
+        outputs = tensor_quant.nvfp4_fake_quant_with_replay(
+            inputs,
+            global_amax,
+            block_scales.view(torch.uint8),
+            rounding_bits,
+            torch.ones(17, dtype=torch.bool, device=inputs.device),
+        )
+        expected = packed.dequantize(
+            scale=block_scales, double_scale=global_scale, block_sizes={-1: 16}
+        )
+        torch.testing.assert_close(outputs, expected, rtol=0, atol=0)
+
     @pytest.mark.skipif(not NATIVE_E4M3_AVAILABLE, reason="Native E4M3 requires compute >= 8.9")
     def test_native_block_scale_underflows_to_zero(self):
         raw_scale = 2**-11  # Below half the smallest E4M3 subnormal (2**-9).
