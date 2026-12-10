@@ -22,7 +22,7 @@ import torch
 pytest.importorskip("onnxruntime")
 pytest.importorskip("onnxscript")
 
-from _test_utils.onnx.lib_test_models import build_se_residual_model
+from _test_utils.onnx.lib_test_models import UNet, build_se_residual_model
 
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
@@ -57,6 +57,25 @@ def test_quantize_graph_shares_quantizers():
     assert {"3.conv1.input_quantizer", "3.conv1.weight_quantizer"} <= {
         node.target for node in quantizer_nodes
     }
+    torch.testing.assert_close(graph_module(example), model(example), rtol=0.1, atol=0.1)
+
+
+def test_quantize_graph_shares_concat_scales():
+    torch.manual_seed(0)
+    model = UNet().eval()
+    example = torch.randn(2, 1, 32, 32)
+
+    graph_module = mtq.quantize_graph(
+        model, mtq.INT8_DEFAULT_CFG, (example,), lambda m: m(example), log_level="WARNING"
+    )
+
+    # As the ONNX path groups them, a quantized Concat input and the Concat output share a scale.
+    concats = [node for node in graph_module.graph.nodes if node.target == aten.cat.default]
+    assert len(concats) == 3
+    for concat in concats:
+        (output_quantizer,) = (user.target for user in concat.users if user.op == "call_module")
+        input_quantizers = {arg.target for arg in concat.args[0] if arg.op == "call_module"}
+        assert input_quantizers == {output_quantizer}
     torch.testing.assert_close(graph_module(example), model(example), rtol=0.1, atol=0.1)
 
 
@@ -118,7 +137,7 @@ def test_quantize_graph_attention(build):
 
 
 class _TrainOnlyCodeBlock(torch.nn.Module):
-    """A residual block with train-only code: an auxiliary head and in-place dropout."""
+    """A residual block with train-only code: noise, an auxiliary head and in-place dropout."""
 
     def __init__(self, momentum=0.1):
         super().__init__()
@@ -129,9 +148,21 @@ class _TrainOnlyCodeBlock(torch.nn.Module):
         self.aux = torch.nn.Conv2d(16, 4, 1)
 
     def forward(self, x):
-        y = torch.relu(self.bn(self.conv1(x)) + x)
+        z = self.bn(self.conv1(x))
+        if self.training:  # an add of the same module ahead of the residual add
+            z = z + 0.01 * torch.randn_like(z)
+        y = torch.relu(z + x)
         out = self.drop(self.conv2(y))
         return (out, self.aux(y)) if self.training else out
+
+
+def _quantized_readers(graph):
+    return {
+        (node.target, user.target, user.meta["stack_trace"])
+        for node in graph.nodes
+        if "quantizer" in str(node.target)
+        for user in node.users
+    }
 
 
 def test_quantize_graph_trains_train_only_code():
@@ -145,12 +176,13 @@ def test_quantize_graph_trains_train_only_code():
         dynamic_shapes=({0: torch.export.Dim.DYNAMIC},),
         log_level="WARNING",
     )
-    eval_quantizers = {n.target for n in graph_module.graph.nodes if "quantizer" in str(n.target)}
-    assert "conv2.input_quantizer" in eval_quantizers
+    assert graph_module.training  # as the model
+    eval_readers = _quantized_readers(graph_module.eval().graph)
+    assert "conv2.input_quantizer" in {quantizer for quantizer, *_ in eval_readers}
 
+    # Each quantizer feeds the same ops in train mode, not the train-only ops ahead of them.
     graph_module.train()
-    train_quantizers = {n.target for n in graph_module.graph.nodes if "quantizer" in str(n.target)}
-    assert train_quantizers == eval_quantizers
+    assert _quantized_readers(graph_module.graph) == eval_readers
     out, aux = graph_module(example)
     assert (out == 0).float().mean() == pytest.approx(0.5, abs=0.1)  # in-place dropout
     aux.sum().backward()
@@ -162,11 +194,13 @@ def test_quantize_graph_trains_train_only_code():
 
 def test_quantize_graph_refuses_train_mode_it_cannot_export():
     # A cumulative moving average divides by its counter, which export cannot trace in train mode.
-    model = _TrainOnlyCodeBlock(momentum=None).eval()
+    model = _TrainOnlyCodeBlock(momentum=None)  # in train mode
     example = torch.randn(4, 16, 8, 8)
-    graph_module = mtq.quantize_graph(
-        model, mtq.INT8_DEFAULT_CFG, (example,), lambda m: m(example), log_level="WARNING"
-    )
+    with pytest.warns(UserWarning, match="returned in eval mode"):
+        graph_module = mtq.quantize_graph(
+            model, mtq.INT8_DEFAULT_CFG, (example,), lambda m: m(example), log_level="WARNING"
+        )
+    assert not graph_module.training
     with pytest.raises(NotImplementedError, match="could not be exported in train mode"):
         graph_module.train()
     assert not graph_module.training

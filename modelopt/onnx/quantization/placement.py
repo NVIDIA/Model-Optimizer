@@ -24,13 +24,11 @@ import tempfile
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-import numpy as np
 import onnx
 import onnx_graphsurgeon as gs
 
 from modelopt.onnx.quantization.qdq_graph import get_concat_eliminated_tensors
 from modelopt.onnx.quantization.quantize import quantize
-from modelopt.onnx.utils import save_onnx
 
 __all__ = ["QdqPlacement", "QuantizedTensor", "find_qdq_placement", "read_qdq_placement"]
 
@@ -89,7 +87,7 @@ def read_qdq_placement(qdq_model: onnx.ModelProto, precision: str) -> QdqPlaceme
     tensors = {}
     for name, quantize_node in quantize_nodes.items():
         source, scale = quantize_node.inputs[0], quantize_node.inputs[1]
-        per_channel = np.prod(scale.shape or ()) > 1
+        per_channel = len(scale.shape) > 0
         tensors[name] = QuantizedTensor(
             name=name,
             consumers=tuple(consumers[name]),
@@ -119,7 +117,7 @@ def find_qdq_placement(
     with tempfile.TemporaryDirectory() as tmp_dir:
         onnx_path = os.path.join(tmp_dir, "model.onnx")
         output_path = os.path.join(tmp_dir, "model.quant.onnx")
-        save_onnx(onnx_model, onnx_path)
+        onnx.save_model(onnx_model, onnx_path)
         quantize(
             onnx_path,
             quantize_mode=quantize_mode,

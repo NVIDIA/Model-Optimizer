@@ -333,11 +333,16 @@ def _iter_leaf_quantizers(quantizer):
 
 
 def _unowned_quantizers(module: nn.Module, prefix: str = ""):
-    """Yield ``(name, quantizer)`` for the quantizers below ``module`` that no QuantModule owns."""
+    """Yield ``(name, quantizer)`` for the quantizers below ``module`` that no QuantModule owns.
+
+    A child that declares its own ``parallel_state`` owns the quantizers below it.
+    """
     for name, child in module.named_children():
         if isinstance(child, AnyQuantizer):
             yield prefix + name, child
-        elif not isinstance(child, QuantModule):
+        elif not isinstance(child, QuantModule) and not isinstance(
+            getattr(child, "parallel_state", None), ParallelState
+        ):
             yield from _unowned_quantizers(child, f"{prefix}{name}.")
 
 
