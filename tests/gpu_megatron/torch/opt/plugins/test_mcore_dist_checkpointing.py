@@ -24,7 +24,10 @@ from modelopt.torch.opt.plugins import mcore_dist_checkpointing as checkpoint
 
 
 @pytest.mark.parametrize("read_saved_layout", [False, True], ids=["deferred", "checked"])
-def test_extra_state_restore_applies_agreed_layout(monkeypatch, read_saved_layout):
+@pytest.mark.parametrize(
+    "metadata", [None, {"singleton_local_shards": False}], ids=["default", "legacy"]
+)
+def test_extra_state_restore_applies_agreed_layout(monkeypatch, read_saved_layout, metadata):
     """Saved tensor metadata can refine a deferred layout before agreement and application."""
     deferred_layout = (False, None)
     checked_layout = (True, {"rows": (2, 4)})
@@ -69,11 +72,14 @@ def test_extra_state_restore_applies_agreed_layout(monkeypatch, read_saved_layou
     torch.save({"layout": "saved"}, extra_state)
     saved_state = torch.tensor(list(extra_state.getvalue()), dtype=torch.uint8)
     shard = SimpleNamespace(key="layer._extra_state", global_offset=())
-    monkeypatch.setattr(
-        checkpoint,
-        "_load_extra_state",
-        lambda *args: ({"layer._extra_state": shard}, {"layer._extra_state": saved_state}),
-    )
+    expected_metadata = metadata
+
+    def load_extra_state(loaded_model, checkpoint_name, prefix, metadata=None):
+        assert loaded_model is model and checkpoint_name == "checkpoint" and prefix == ""
+        assert metadata is expected_metadata
+        return {"layer._extra_state": shard}, {"layer._extra_state": saved_state}
+
+    monkeypatch.setattr(checkpoint, "_load_extra_state", load_extra_state)
     monkeypatch.setattr(
         checkpoint.dist_checkpointing,
         "load_tensors_metadata",
@@ -89,7 +95,7 @@ def test_extra_state_restore_applies_agreed_layout(monkeypatch, read_saved_layou
         agreed = True
 
     monkeypatch.setattr(checkpoint, "_agree_layouts", agree)
-    checkpoint._load_extra_state_from_sharded_checkpoint(model, "checkpoint", "")
+    checkpoint._load_extra_state_from_sharded_checkpoint(model, "checkpoint", "", metadata=metadata)
 
     assert agreed and model.layer.applied == expected
     assert not model.layer._modelopt_sharded_extra_state_restore
