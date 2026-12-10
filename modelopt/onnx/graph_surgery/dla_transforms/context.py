@@ -64,6 +64,10 @@ class DlaGraph:
         self.planned_shapes.clear()
         self.public_outputs.clear()
 
+    def apply_pattern(self, rule: pattern.RewriteRule) -> int:
+        """Apply a single-rule batch with its own snapshot of existing nodes."""
+        return self.apply_patterns([rule])
+
     def apply_patterns(self, rules: list[pattern.RewriteRule]) -> int:
         """Apply one ordered SDK batch; generated nodes remain available to its rules."""
         self.batch_nodes = frozenset(self.model.graph)
