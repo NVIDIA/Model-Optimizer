@@ -479,6 +479,15 @@ def get_safetensor(
             )
             if weight_scale_inv is None:
                 raise ValueError(f"Fail to dequantize [{key}]! weight_scale_inv not found!")
+            # Aligned weights previously required an exact grid for the reshape.
+            rows, cols = tensor.shape
+            if rows % 128 == 0 and cols % 128 == 0:
+                expected_shape = (rows // 128, cols // 128)
+                if weight_scale_inv.shape != expected_shape:
+                    raise ValueError(
+                        f"Invalid scale grid for [{key}]: expected {expected_shape}, "
+                        f"got {tuple(weight_scale_inv.shape)}"
+                    )
             # Preserve the legacy BF16 multiplication, including scale rounding.
             tensor = apply_block_scales(
                 tensor.to(torch.bfloat16), weight_scale_inv.to(torch.bfloat16), (128, 128)

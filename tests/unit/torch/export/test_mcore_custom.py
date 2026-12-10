@@ -57,3 +57,14 @@ def test_get_safetensor_preserves_bf16_scale_rounding(monkeypatch, tmp_path, sha
     assert actual.is_contiguous()
     # Casting after multiplication is not equivalent for arbitrary float scales.
     assert not torch.equal(actual, (weight.float() * dense).to(torch.bfloat16))
+
+
+@pytest.mark.parametrize("grid", [(2, 2), (1, 3), (1, 1)])
+def test_get_safetensor_rejects_mismatched_aligned_scale_grid(monkeypatch, tmp_path, grid):
+    weight = torch.ones((128, 256)).to(torch.float8_e4m3fn)
+    scales = torch.ones(grid)
+    monkeypatch.setattr(mcore_custom, "_get_safetensor_slices", lambda *_: weight)
+    monkeypatch.setattr(mcore_custom, "_get_dsfp8_weight_scale_inv", lambda *_: scales)
+
+    with pytest.raises(ValueError, match="Invalid scale grid"):
+        mcore_custom.get_safetensor(tmp_path, "weight", dequantize=True)
