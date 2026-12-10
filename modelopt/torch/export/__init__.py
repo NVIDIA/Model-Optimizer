@@ -53,4 +53,20 @@ from .trtllm.model_config_export import (
     torch_to_tensorrt_llm_checkpoint,
 )
 from .unified_export_hf import *
-from .unified_export_megatron import *
+
+# Preserve existing imports without introducing new API deprecations.
+_LEGACY_MEGATRON_EXPORTS = {
+    # Deprecated since 0.50.0; removal planned for 0.51.0.
+    "export_mcore_gpt_to_hf": ".unified_export_megatron",
+    # No explicit deprecation notice; uses the older native writer.
+    "export_mcore_gpt_to_hf_vllm_fq": ".plugins.vllm_fakequant_megatron",
+}
+
+
+def __getattr__(name):
+    # Bridge exports must remain importable after the deprecated Megatron writer is removed.
+    if name in _LEGACY_MEGATRON_EXPORTS:
+        from importlib import import_module
+
+        return getattr(import_module(_LEGACY_MEGATRON_EXPORTS[name], __name__), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
