@@ -18,6 +18,7 @@
 import copy
 import itertools
 import json
+import math
 import os
 import time
 
@@ -402,8 +403,8 @@ class VisionLanguageDataCollator(LanguageDataCollator):
             parsed = cast(value)
         except ValueError as exc:
             raise ValueError(f"{name} must be a non-negative number, got {value!r}") from exc
-        if parsed < 0:
-            raise ValueError(f"{name} must be non-negative, got {value!r}")
+        if not math.isfinite(parsed) or parsed < 0:
+            raise ValueError(f"{name} must be a finite non-negative number, got {value!r}")
         return parsed
 
     @staticmethod

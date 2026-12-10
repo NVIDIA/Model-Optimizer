@@ -251,9 +251,11 @@ def test_vlm_collator_rejects_inverted_image_pixel_bounds():
             "not-an-integer",
             "VLM_MAX_ASSISTANT_TOKENS must be a positive integer",
         ),
-        ("VLM_MEDIA_LOAD_RETRIES", "-1", "VLM_MEDIA_LOAD_RETRIES must be non-negative"),
+        ("VLM_MEDIA_LOAD_RETRIES", "-1", "VLM_MEDIA_LOAD_RETRIES must be a finite non-negative"),
         ("VLM_MEDIA_LOAD_RETRIES", "many", "VLM_MEDIA_LOAD_RETRIES must be a non-negative"),
-        ("VLM_MEDIA_RETRY_SLEEP", "-0.5", "VLM_MEDIA_RETRY_SLEEP must be non-negative"),
+        ("VLM_MEDIA_RETRY_SLEEP", "-0.5", "VLM_MEDIA_RETRY_SLEEP must be a finite non-negative"),
+        ("VLM_MEDIA_RETRY_SLEEP", "nan", "VLM_MEDIA_RETRY_SLEEP must be a finite non-negative"),
+        ("VLM_MEDIA_RETRY_SLEEP", "inf", "VLM_MEDIA_RETRY_SLEEP must be a finite non-negative"),
     ],
 )
 def test_vlm_collator_rejects_invalid_environment_limits(monkeypatch, env_name, value, message):
