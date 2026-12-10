@@ -120,6 +120,10 @@ def prepare_messages_for_chat_template(
     return processed
 
 
+class _ChatRenderedText(str):
+    """A sample rendered by a chat template, so any leading BOS string came from the template."""
+
+
 def _apply_chat_template_to_messages(
     tokenizer: "PreTrainedTokenizerBase",
     messages: list[dict],
@@ -132,7 +136,7 @@ def _apply_chat_template_to_messages(
     prepared = prepare_messages_for_chat_template(
         messages, reasoning_content="native", normalize_tool_calls=True
     )
-    return tokenizer.apply_chat_template(prepared, tokenize=False, **kwargs)
+    return _ChatRenderedText(tokenizer.apply_chat_template(prepared, tokenize=False, **kwargs))
 
 
 # Use dict to store the config for each dataset.
@@ -730,11 +734,11 @@ def _pack_documents_into_rows(
 def _strip_leading_bos_added_by_tokenizer(
     samples: list[str], tokenizer: "PreTrainedTokenizerBase"
 ) -> list[str]:
-    """Drop a leading BOS string from samples that the tokenizer will prepend BOS to anyway.
+    """Drop a leading BOS string from chat-rendered samples that the tokenizer will prepend BOS to.
 
     Chat templates such as Llama 3's and Gemma's render ``bos_token`` into the text, and these
     tokenizers prepend BOS again when encoding with special tokens, so calibration would see two
-    BOS tokens that a served model never does.
+    BOS tokens that a served model never does. Plain-text samples are left as they are.
     """
     bos = tokenizer.bos_token
     if not isinstance(bos, str) or not bos or tokenizer.bos_token_id is None:
@@ -742,7 +746,7 @@ def _strip_leading_bos_added_by_tokenizer(
     probe = tokenizer("a", add_special_tokens=True)["input_ids"]
     if not probe or probe[0] != tokenizer.bos_token_id:
         return samples
-    return [s.removeprefix(bos) for s in samples]
+    return [s.removeprefix(bos) if isinstance(s, _ChatRenderedText) else s for s in samples]
 
 
 def get_dataloader_from_dataset(

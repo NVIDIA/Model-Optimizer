@@ -949,6 +949,23 @@ class TestGetDatasetDataloaderBlending:
             assert real[0] == bos
             assert real.count(bos) == 1
 
+    def test_plain_text_leading_bos_unchanged(self, tmp_path, tiny_tokenizer):
+        """Only chat-rendered samples lose a leading BOS string; plain text is tokenized as is."""
+        pytest.importorskip("datasets")
+        text = f"{tiny_tokenizer.bos_token}hello"
+        plain = _write_jsonl(tmp_path / "plain.jsonl", [{"text": text}])
+
+        loader = get_dataset_dataloader(
+            dataset_name=plain,
+            tokenizer=tiny_tokenizer,
+            batch_size=1,
+            num_samples=1,
+            max_sample_length=32,
+        )
+        batch = next(iter(loader))
+        real = batch["input_ids"][0][batch["attention_mask"][0].bool()].tolist()
+        assert real == tiny_tokenizer(text)["input_ids"]
+
     def test_length_mismatch_raises(self, tmp_path, tiny_tokenizer):
         """``dataset_name`` and ``num_samples`` lists must align."""
         pytest.importorskip("datasets")
