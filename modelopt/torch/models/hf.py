@@ -107,12 +107,20 @@ def prefers_bundled_code(model_type, hf_config, checkpoint_path: str, config_kwa
 
 
 def prepare_model_for_calibration(model) -> None:
-    """Run the optional model-specific hook that augments the default calibration forward."""
+    """Run the optional model-specific hook that augments the default calibration forward.
+
+    Without one, a decoder exposing ``get_mtp_hidden_states`` gets its skipped MTP head calibrated
+    (:mod:`modelopt.torch.models.mtp_calibration`).
+    """
     hook = _get_hook(
         getattr(getattr(model, "config", None), "model_type", None), "prepare_for_calibration"
     )
     if hook is not None:
         hook(model)
+    else:
+        from .mtp_calibration import install_mtp_calibration_forward
+
+        install_mtp_calibration_forward(model)
 
 
 def forward_calibration_batch(model, batch: dict) -> bool:
