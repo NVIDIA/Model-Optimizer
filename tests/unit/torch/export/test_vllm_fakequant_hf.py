@@ -190,8 +190,9 @@ def test_packed_prq_export_refuses_before_changing_the_model(block_type, algorit
             "weight-only",
         ),
         (12, 4, {"enable": False}, ValueError, "two per three bytes"),
+        (24, 12, {"enable": False}, ValueError, "divides 256"),
     ],
-    ids=["sequential-input-quantizer", "odd-12-bit-seed-count"],
+    ids=["sequential-input-quantizer", "odd-12-bit-seed-count", "block-size-not-dividing-256"],
 )
 def test_packed_prq_export_refuses_unpackable_weights_before_changing_the_model(
     in_features, block_size, input_entry, error, match

@@ -44,7 +44,7 @@ from ..utils.core_utils import _weight_quantizer_container
 from .backend import is_prq_quantizer
 from .codebook import PRQFormat, codebook, get_format
 from .quantize import prq_encode
-from .reference import _grid_scale, _pow2_shift, codebook_dmax
+from .reference import _grid_scale, _pow2_shift, check_block_size, codebook_dmax
 
 __all__ = [
     "check_packable",
@@ -189,6 +189,7 @@ def check_weight_packable(k: int, quantizer: TensorQuantizer, input_quantizer=No
         for q in [quantizer, *inputs]
     ):
         raise NotImplementedError("PRQ export does not support pre-scaled or rotated tensors.")
+    check_block_size(quantizer.num_bits, quantizer.block_sizes[-1])
     check_packable(quantizer.num_bits, k, quantizer.block_sizes[-1])
 
 

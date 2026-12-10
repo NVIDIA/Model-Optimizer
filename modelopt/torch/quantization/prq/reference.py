@@ -30,6 +30,7 @@ import torch
 from .codebook import PRQFormat, codebook, get_format
 
 __all__ = [
+    "check_block_size",
     "codebook_dmax",
     "prq_encode_reference",
     "prq_fake_quant_reference",
@@ -43,14 +44,21 @@ _CTA_SIZE = 256
 _SEARCH_CHUNK_ELEMENTS = 1 << 24
 
 
+def check_block_size(fmt: str | PRQFormat, block_size: int) -> PRQFormat:
+    """Raise unless ``block_size`` is a multiple of the vector size that divides the CTA size."""
+    fmt = get_format(fmt)
+    vs = fmt.vector_size
+    if block_size < vs or block_size % vs or _CTA_SIZE % block_size:
+        raise ValueError(f"block_size must be a multiple of {vs} that divides {_CTA_SIZE}")
+    return fmt
+
+
 def validate_args(x: torch.Tensor, fmt: str | PRQFormat, block_size: int) -> PRQFormat:
     """Check PRQ fake-quant arguments and return the format."""
     fmt = get_format(fmt)
     if x.dtype not in _DTYPES:
         raise ValueError(f"x must be float32, float16 or bfloat16, got {x.dtype}")
-    vs = fmt.vector_size
-    if block_size < vs or block_size % vs or _CTA_SIZE % block_size:
-        raise ValueError(f"block_size must be a multiple of {vs} that divides {_CTA_SIZE}")
+    check_block_size(fmt, block_size)
     if x.numel() % block_size:
         raise ValueError(f"x has {x.numel()} elements, not a multiple of block_size {block_size}")
     return fmt
