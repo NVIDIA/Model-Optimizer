@@ -25,6 +25,7 @@ import modelopt.torch.export.quantized_weight_export as weight_export
 import modelopt.torch.quantization as mtq
 from modelopt.torch.export.convert_hf_config import convert_hf_quant_config_format
 from modelopt.torch.export.quant_format import GGML_FORMATS
+from modelopt.torch.export.quant_utils import get_quant_config
 from modelopt.torch.export.quantized_weight_export import (
     build_hf_quantization_config,
     capture_kv_cache_export_state,
@@ -731,6 +732,7 @@ def test_functional_ggml_export_matches_hf_export(num_bits, pinned):
         packed, _ = ggml_format.quantize(module.weight.detach() * 0.5)
         pin_packed_weight(module.weight_quantizer, num_bits, packed, torch.rand(512) + 0.5)
     spec = get_quantized_weight_export_spec(module)
+    hf_config = convert_hf_quant_config_format(get_quant_config(nn.ModuleDict({"proj": module})))
 
     exported = export_quantized_weight_tensors(
         module.weight, capture_quantized_weight_export_state(module), torch.bfloat16
@@ -740,11 +742,32 @@ def test_functional_ggml_export_matches_hf_export(num_bits, pinned):
     assert list(exported) == ["weight"]
     assert torch.equal(exported["weight"], module.weight)
     assert spec == weight_export._QuantizedWeightExportSpec(num_bits, ggml_format.block_size, False)
-    config = build_hf_quantization_config({"model.layers.0.mlp.down_proj.weight": spec})
-    assert config["quant_algo"] == num_bits.upper()
-    assert config["packing"] == "ggml"
-    assert config["group_size"] == ggml_format.block_size
-    assert config["block_payload_bytes"] == ggml_format.block_bytes
+    config = build_hf_quantization_config({"proj.weight": spec})
+    assert config["quant_algo"] == "MIXED_PRECISION"
+    assert config["quantized_layers"]["proj"] == {
+        key: hf_config[key]
+        for key in ("quant_algo", "packing", "group_size", "block_payload_bytes", "effective_bits")
+    }
+    config = build_hf_quantization_config(
+        {
+            "model.layers.0.mlp.experts.0.down_proj.weight": spec,
+            "model.layers.0.mlp.experts.1.down_proj.weight": spec,
+            "lm_head.weight": None,
+        }
+    )
+    assert config["quant_algo"] == "MIXED_PRECISION"
+    layer_name = "model.layers.0.mlp.experts.down_proj"
+    assert config["quantized_layers"] == {
+        layer_name: {
+            "quant_algo": num_bits.upper(),
+            "packing": "ggml",
+            "group_size": ggml_format.block_size,
+            "block_payload_bytes": ggml_format.block_bytes,
+            "effective_bits": ggml_format.effective_bits,
+        }
+    }
+    assert config["config_groups"]["group_0"]["targets"] == [layer_name]
+    assert "lm_head" in config["ignore"]
 
 
 @pytest.mark.parametrize("num_bits", ["iq2_s", "q8_0"])

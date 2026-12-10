@@ -163,6 +163,12 @@ class _QuantAttention(QuantModule):
         :func:`validate_triton_attention_envelope
         <modelopt.torch.kernels.common.attention.hf_triton_attention.validate_triton_attention_envelope>`.
         """
+        if (
+            self.p_bmm_quantizer.is_nvfp4_fp8_upcast
+        ):  # a KV-cache format; the kernel's is plain NVFP4
+            raise NotImplementedError(
+                "p_bmm_quantizer with fp8_upcast is not supported in the kernel"
+            )
         if not TRITON_FA_AVAILABLE:
             raise RuntimeError(
                 f"p_bmm_quantizer ({p_qdq}) requires the Triton attention kernel. "
