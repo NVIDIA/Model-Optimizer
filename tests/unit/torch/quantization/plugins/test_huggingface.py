@@ -45,6 +45,7 @@ from modelopt.torch.quantization.ggml.common import (
 )
 from modelopt.torch.quantization.nn import QuantLinear, QuantModuleRegistry, TensorQuantizer
 from modelopt.torch.quantization.plugins.huggingface import (
+    _QuantFP8Experts,
     _QuantHFParallelLinear,
     _transposed_quantize,
     _TransposedExpertsCalibMixin,
@@ -872,3 +873,25 @@ def test_transposed_native_fields_keep_master_gradients_and_ordinary_ste():
     torch.testing.assert_close(
         torch.autograd.grad(ordinary.sum(), source)[0], torch.ones_like(source)
     )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_native_fp8_expert_partial_rectangular_blocks_preserve_fp32_multiply(dtype):
+    rows, cols = 5, 7
+    weights = torch.full((2, rows, cols), 1.125).to(torch.float8_e4m3fn)
+    scales = torch.tensor([[[0.5, 0.75], [0.125, 0.25]], [[1.003, 1.12], [1.42, 1.77]]])
+
+    class Experts:
+        weight = weights
+        weight_scale_inv = scales
+        block_size = (3, 4)
+
+        @staticmethod
+        def _local_experts(tensor):
+            return tensor
+
+    actual = _QuantFP8Experts.get_expert_weight(Experts(), "weight", 1, dtype)
+    dense = scales[1].repeat_interleave(3, 0).repeat_interleave(4, 1)[:rows, :cols]
+    expected = (weights[1].float() * dense).to(dtype)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert actual.is_contiguous()

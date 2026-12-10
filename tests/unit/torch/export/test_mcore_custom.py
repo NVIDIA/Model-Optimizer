@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import pytest
+import torch
 
 from modelopt.torch.export.plugins import mcore_custom
 
@@ -38,3 +39,21 @@ def test_mapping_default_kwargs_are_isolated(mapping):
     original = dict(first.func_kwargs)
     first.func_kwargs["custom_option"] = True
     assert mapping().func_kwargs == original
+
+
+@pytest.mark.parametrize("shape", [(128, 256), (129, 263)])
+def test_get_safetensor_preserves_bf16_scale_rounding(monkeypatch, tmp_path, shape):
+    rows, cols = shape
+    weight = torch.full(shape, 1.125).to(torch.float8_e4m3fn)
+    grid = ((rows + 127) // 128, (cols + 127) // 128)
+    scales = (1.588 + 0.117 * torch.arange(grid[0] * grid[1])).reshape(grid)
+    monkeypatch.setattr(mcore_custom, "_get_safetensor_slices", lambda *_: weight)
+    monkeypatch.setattr(mcore_custom, "_get_dsfp8_weight_scale_inv", lambda *_: scales)
+
+    actual = mcore_custom.get_safetensor(tmp_path, "weight", dequantize=True)
+    dense = scales.repeat_interleave(128, 0).repeat_interleave(128, 1)[:rows, :cols]
+    expected = weight.to(torch.bfloat16) * dense.to(torch.bfloat16)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert actual.is_contiguous()
+    # Casting after multiplication is not equivalent for arbitrary float scales.
+    assert not torch.equal(actual, (weight.float() * dense).to(torch.bfloat16))
