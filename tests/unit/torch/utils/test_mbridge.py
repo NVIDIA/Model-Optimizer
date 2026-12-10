@@ -256,6 +256,7 @@ def test_consolidated_export_uses_real_builder_config_before_native_construction
 @pytest.fixture(params=["standalone", "standalone-both", "consolidated"])
 def bridge_api(request, monkeypatch, tmp_path):
     """Exercise the real adapter while isolating the two external Bridge APIs."""
+    pytest.importorskip("transformers")
     import modelopt.torch.utils.distributed as distributed
 
     consolidated = request.param == "consolidated"
