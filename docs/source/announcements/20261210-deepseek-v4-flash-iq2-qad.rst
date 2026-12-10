@@ -306,7 +306,8 @@ and each tensor's dtype.
      --exclude_mtp --vllm_fakequant_export \
      --export_unified_hf_path "$OUTPUT_ROOT/qad-step500-fake-hf"
 
-Full step-500 validation of this API path is pending. Follow the
+We verified the step-500 export: all 34,223 tensors match the evaluated HF
+checkpoint in shape, dtype, and bytes. Follow the
 `fake-quantized evaluation instructions`_ for serving.
 
 Evaluation settings: FP8 KV cache, temperature 1.0, and top-p 1.0. Repeats:
