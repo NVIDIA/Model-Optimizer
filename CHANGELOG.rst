@@ -118,6 +118,7 @@ Changelog
 - A KV-cache AutoQuantize search after a weight search no longer fails when a selected weight format pads its blocks, i.e. its block size does not divide a weight's width.
 - A distributed KV-cache AutoQuantize search no longer refuses a valid run in which a quantizer of the stage before it, with per-token or per-channel scales set by block sizes such as ``FP8_PER_CHANNEL_PER_TOKEN_CFG``'s inputs, saw no tokens on one rank, e.g. on experts that routing sent none.
 - Fix ``examples/vllm_serve/vllm_serve_fakequant.py`` calibration failing with a CUDA illegal memory access on vLLM 0.34.0 and later by committing extensible KV-cache blocks before executing calibration steps.
+- Unified HF export now dequantizes, to the export dtype, the block-FP8 weights it carries over from the source checkpoint and lists as unquantized, such as the MTP layer of DeepSeek-V3 and R1. It copied them in FP8 with their ``weight_scale_inv``, which runtimes load into unquantized layers as wrong values. Re-export affected checkpoints.
 
 
 *ONNX*

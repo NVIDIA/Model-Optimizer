@@ -2224,7 +2224,59 @@ def unplaced_keys_for(model: nn.Module, ckpt: "str | Path") -> list[str]:
 _NO_TENSOR: Any = None
 
 
-def read_unplaced_weights(model: nn.Module, *, keys_only: bool = False) -> dict[str, torch.Tensor]:
+_FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
+# The same dtypes as safetensors headers name them.
+_SAFETENSORS_FP8_DTYPES = ("F8_E4M3", "F8_E5M2")
+
+
+def _dequantize_block_fp8(
+    weight: torch.Tensor, scale_inv: torch.Tensor, block: "list[int] | None", dtype: torch.dtype
+) -> torch.Tensor:
+    """``weight * scale_inv`` for an FP8 weight with one inverse scale per tensor or per block.
+
+    ``block`` is the checkpoint's ``weight_block_size``. Block scales need it: their shape alone does
+    not tell whole blocks from partial ones (2x2 scales fit a 192x160 weight in 96x80 blocks, and
+    in 128x128 ones whose last row and column are partial).
+    """
+    scale = scale_inv.float()
+    if scale.numel() == 1:
+        return (weight.float() * scale.reshape(())).to(dtype)
+    if weight.ndim != 2 or scale.ndim != 2 or block is None:
+        raise ValueError(
+            f"Cannot dequantize an FP8 weight of shape {tuple(weight.shape)} with scales of shape "
+            f"{tuple(scale.shape)}: block scales are read for 2-D weights, by the source config's "
+            f"weight_block_size ({block})."
+        )
+    rows, cols = weight.shape
+    block_rows, block_cols = block
+    if tuple(scale.shape) != (-(-rows // block_rows), -(-cols // block_cols)):
+        raise ValueError(
+            f"A {rows}x{cols} FP8 weight has {tuple(scale.shape)} scales, not one per "
+            f"{block_rows}x{block_cols} block."
+        )
+    scale = scale.repeat_interleave(block_rows, 0).repeat_interleave(block_cols, 1)
+    return (weight.float() * scale[:rows, :cols]).to(dtype)
+
+
+def _dequantize_fp8_weights(
+    tensors: dict[str, torch.Tensor], model: nn.Module, dtype: torch.dtype
+) -> dict[str, torch.Tensor]:
+    """Replace each FP8 ``weight`` beside a ``weight_scale_inv`` with its ``dtype`` values."""
+    quantization_config = _source_config_json(model).get("quantization_config") or {}
+    block = quantization_config.get("weight_block_size")
+    for scale_key in [k for k in tensors if k.endswith(".weight_scale_inv")]:
+        weight_key = scale_key.removesuffix("_scale_inv")
+        weight = tensors.get(weight_key)
+        if weight is not None and weight.dtype in _FP8_DTYPES:
+            tensors[weight_key] = _dequantize_block_fp8(
+                weight, tensors.pop(scale_key), block, dtype
+            )
+    return tensors
+
+
+def read_unplaced_weights(
+    model: nn.Module, *, keys_only: bool = False, dtype: torch.dtype | None = None
+) -> dict[str, torch.Tensor]:
     """Read back checkpoint weights the model never loaded, so the export stays complete.
 
     A checkpoint can hold parameters the built model has no home for -- an MTP head, an auxiliary
@@ -2244,6 +2296,12 @@ def read_unplaced_weights(model: nn.Module, *, keys_only: bool = False) -> dict[
     carry -- but no tensor is loaded and the values are ``None``. Ranks that do not write the extra
     state use this: the FSDP2 writer only emits ``extra_state_dict`` from rank 0, so having every
     rank materialize an MTP head (10 GB+ in bf16 on a large MoE) is host memory read and dropped.
+
+    With ``dtype`` each FP8 ``weight`` carried beside its ``weight_scale_inv`` comes back
+    dequantized to ``dtype``, without the scale. An export that lists the carried modules as
+    unquantized needs that: a runtime builds them with plain weights, and would read the FP8
+    bytes of e.g. DeepSeek-V3's MTP layer into them as values. A weight it cannot dequantize
+    raises: best-effort covers reading the checkpoint, not converting it.
     """
     # These are pure filesystem checks and deliberately sit ABOVE the try below: deciding that
     # there is nothing to carry must not depend on an optional import succeeding.
@@ -2283,9 +2341,26 @@ def read_unplaced_weights(model: nn.Module, *, keys_only: bool = False) -> dict[
         if keys_only:
             # The caller wants the names, not the bytes: every rank needs an identical key list
             # to build an identical quant config, but only the writing rank should pay the memory.
-            return dict.fromkeys(
-                (k for shard_keys in by_file.values() for k in shard_keys), _NO_TENSOR
-            )
+            names = [k for shard_keys in by_file.values() for k in shard_keys]
+            if dtype is not None:
+                # As a full read, which drops the scales of the FP8 weights it dequantizes. The
+                # headers give each weight's dtype without loading it.
+                scale_of = {
+                    k.removesuffix("_scale_inv"): k
+                    for k in names
+                    if k.endswith(".weight_scale_inv")
+                }
+                dropped = set()
+                for shard, shard_keys in by_file.items():
+                    with safe_open(str(Path(ckpt) / shard), framework="pt") as f:
+                        dropped.update(
+                            scale_of[k]
+                            for k in shard_keys
+                            if k in scale_of
+                            and f.get_slice(k).get_dtype() in _SAFETENSORS_FP8_DTYPES
+                        )
+                names = [k for k in names if k not in dropped]
+            return dict.fromkeys(names, _NO_TENSOR)
 
         out: dict[str, torch.Tensor] = {}
         for shard, shard_keys in by_file.items():
@@ -2302,6 +2377,10 @@ def read_unplaced_weights(model: nn.Module, *, keys_only: bool = False) -> dict[
             "the checkpoint will be missing them."
         )
         return {}
+    if dtype is not None:
+        # Outside the best-effort read: a weight that cannot be dequantized fails the export, rather
+        # than drop every carried tensor with it.
+        out = _dequantize_fp8_weights(out, model, dtype)
     if out and not keys_only:
         print_rank_0(
             f"Carrying {len(out)} source weight(s) the model never loaded into the export "
@@ -2474,6 +2553,10 @@ def export_hf_checkpoint(
     # below records alike on every rank for the quant config.
     _writes_extra = not _sharded_export or torch.distributed.get_rank() == 0
     _carried: dict = {}
+    # The export lists the carried modules as unquantized, so FP8 ones are written in its dtype.
+    carried_dtype = dtype
+    if carried_dtype is None and isinstance(model, nn.Module) and hasattr(model, "config"):
+        carried_dtype = _resolve_export_dtype(model, None)
 
     def carried_over_names() -> list[str]:
         # Everything the export writes in original precision straight from the source, by either
@@ -2481,7 +2564,9 @@ def export_hf_checkpoint(
         # get_quant_config reads this to seed exclude_modules; recorded here because it runs before
         # that, and because only this point knows what was actually written rather than what was
         # merely unplaced.
-        _carried.update(read_unplaced_weights(model, keys_only=not _writes_extra))
+        _carried.update(
+            read_unplaced_weights(model, keys_only=not _writes_extra, dtype=carried_dtype)
+        )
         return sorted({*_carried, *off_index_tensor_names(model)})
 
     if _sharded_export:
