@@ -568,7 +568,7 @@ def load_modelopt_megatron_checkpoint(
                 saved = None
                 for index, chunk in enumerate(chunks):
                     state = chunk.sharded_state_dict(metadata=metadata)
-                    for name, module in chunk.named_modules():
+                    for name, module in chunk.named_modules(remove_duplicate=False):
                         optional = getattr(module, "modelopt_extra_state_is_optional", None)
                         key = f"{name}._extra_state" if name else "_extra_state"
                         shard = state.get(key)

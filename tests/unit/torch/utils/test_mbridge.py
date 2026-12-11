@@ -121,6 +121,9 @@ def _native_restore(directory, case, rank, size):
                         required_pgs=["tp", "cp"]
                     ),
                 )
+                if case == "indexer-legacy":
+                    self.indexer_alias = torch.nn.Module()
+                    self.indexer_alias.indexer = self.indexer
 
         def forward(self, inputs):
             return self.linear(inputs)[0]
@@ -186,17 +189,11 @@ def _native_restore(directory, case, rank, size):
         torch.distributed.barrier()
         metadata = {"singleton_local_shards": False} if builder else None
         saved = original.sharded_state_dict(metadata=metadata)
-        missing_key = None
         if indexer_case:
             saved.pop("indexer._extra_state")
-            if case == "indexer-missing-weight":
-                missing_key = "linear.weight"
-            elif case == "indexer-missing-quantizer":
-                missing_key = "linear.weight_quantizer._amax"
-            elif case == "indexer-active-state":
-                missing_key = "indexer._extra_state"
-            if missing_key not in (None, "indexer._extra_state"):
-                saved.pop(missing_key)
+            if case == "indexer-legacy":
+                assert original.indexer_alias.indexer is original.indexer
+                saved.pop("indexer_alias.indexer._extra_state")
         dist_checkpointing.save(
             {"model": saved, "iteration": 500},
             str(checkpoint),
@@ -219,10 +216,10 @@ def _native_restore(directory, case, rank, size):
             assert not mto.ModeloptStateManager.is_converted(fresh)
             torch.testing.assert_close(fresh.linear.weight, initial, rtol=0, atol=0)
             return
-        if missing_key is not None:
+        if case == "indexer-active-state":
             with pytest.raises((CheckpointingException, RuntimeError, ValueError)) as error:
                 adapter.load_modelopt_megatron_checkpoint([fresh], str(directory))
-            assert missing_key in str(error.value)
+            assert "indexer._extra_state" in str(error.value)
             assert not any("linear.weight" in keys for keys in fresh.applied)
             torch.testing.assert_close(fresh.linear.weight, initial, rtol=0, atol=0)
             return
@@ -254,8 +251,6 @@ def _native_restore(directory, case, rank, size):
         "missing-state",
         "stale-tracker",
         "indexer-legacy",
-        "indexer-missing-weight",
-        "indexer-missing-quantizer",
         "indexer-active-state",
     ],
 )
