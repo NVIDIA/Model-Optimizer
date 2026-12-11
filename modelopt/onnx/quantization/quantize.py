@@ -1022,13 +1022,16 @@ def quantize(
     if not keep_intermediate_files:
         logger.info("Cleaning up intermediate files")
         for file in intermediate_generated_files:
-            # The quantized model can be saved under the name of an intermediate copy.
-            if os.path.abspath(file) == os.path.abspath(output_path):
+            paths = [file, file + "_data"] if use_external_data_format else [file]
+            # The quantized model, with its weights, can be saved under an intermediate's name,
+            # also through another spelling of its directory.
+            if os.path.exists(output_path) and any(
+                os.path.exists(p) and os.path.samefile(p, output_path) for p in paths
+            ):
                 continue
-            if os.path.exists(file):
-                os.remove(file)
-            if use_external_data_format and os.path.exists(file + "_data"):
-                os.remove(file + "_data")
+            for path in paths:
+                if os.path.exists(path):
+                    os.remove(path)
 
     # Check if the quantized model is valid
     try:
