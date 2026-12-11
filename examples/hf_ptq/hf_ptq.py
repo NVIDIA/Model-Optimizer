@@ -58,6 +58,7 @@ from transformers import (
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
 import modelopt.torch.sparsity as mts
+from modelopt.evaluate import kld
 from modelopt.recipe import ModelOptAutoQuantizeRecipe, ModelOptPTQRecipe, load_recipe
 from modelopt.recipe.presets import (
     KV_CACHE_NONE,
@@ -1161,12 +1162,12 @@ def quantize_main(
     kld_reference = None
     if args.kld_eval:
         assert tokenizer is not None  # refused above; narrows the type
-        prompts = kld_eval.load_prompts(
+        prompts = kld.load_prompts(
             tokenizer,
             args.kld_dataset,
             args.kld_num_examples,
             args.kld_max_new_tokens,
-            kld_eval.max_context(full_model.config),
+            kld.max_context(full_model.config),
         )
         kld_reference = kld_eval.collect_reference(
             full_model,
@@ -1591,7 +1592,7 @@ def parse_args() -> argparse.Namespace:
         ),
     )
 
-    kld = parser.add_argument_group(
+    kld_group = parser.add_argument_group(
         "KLD evaluation",
         "Before export, score the quantized model against the original one: conditional top-k "
         "KL(original || quantized) in nats, with both distributions renormalized over the "
@@ -1599,8 +1600,8 @@ def parse_args() -> argparse.Namespace:
         "outside the top-k set does not count. Prints one number and writes no evaluation "
         "artifact, though Hugging Face may cache the dataset.",
     )
-    kld.add_argument("--kld_eval", action="store_true", help="Run the KLD evaluation.")
-    kld_eval.add_options(kld)
+    kld_group.add_argument("--kld_eval", action="store_true", help="Run the KLD evaluation.")
+    kld.add_options(kld_group)
 
     add_mlflow_args(parser, HF_PTQ)
 
@@ -1682,7 +1683,7 @@ def _check_kld_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -
         if changed:
             parser.error(f"{', '.join(changed)} only apply with --kld_eval.")
         return
-    kld_eval.check_options(args, parser)
+    kld.check_options(args, parser)
     # The reference stays in this process's memory and is scored by the same process.
     refusals = {
         # As distributed_run decides: Slurm sets RANK=0 and WORLD_SIZE=1 for one process too.
