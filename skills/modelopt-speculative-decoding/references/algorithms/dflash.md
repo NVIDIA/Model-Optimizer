@@ -138,7 +138,9 @@ samples, 1 epoch ≈ 12,500 steps) is in the YAML header — compare against it 
 judging whether a run under-trained.
 
 Judge the run by `<output_dir>/regression_check.json`: it passed only if `pass` is true
-and `thresholds` is non-empty; no file means the check never ran (training failed).
+and `thresholds` is non-empty. Only `dflash_online_training.sh` (online and offline) runs
+the check, and for those runs a missing file means training failed. Streaming runs have
+no regression gate and no file.
 `failure_class` is `TRAIN_REGRESSION` (a metric missed its threshold or is NaN/inf) or
 `METRICS_MISSING` (no readable metrics, or an invalid threshold). Only
 `REGRESSION_STRICT=1` (DFlash2 online) fails the task on either; elsewhere a green Slurm
