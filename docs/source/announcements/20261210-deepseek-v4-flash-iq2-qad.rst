@@ -295,6 +295,8 @@ tensors for evaluation. Direct export from the official HF reference requires
 `Bridge conversion environment`_ without the standalone ``megatron-bridge`` package.
 Bridge's ``weight_dtype="megatron"`` mode preserves folded weight values
 and each tensor's dtype.
+We validated this workflow on the step-500 checkpoint: all 34,223 tensors matched
+the accepted export in shape, dtype, and bytes.
 
 .. code-block:: bash
 
