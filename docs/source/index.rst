@@ -33,6 +33,12 @@ Release notes, technical updates, examples, and deployment stories from the Mode
      </div>
 
    <div class="announcement-grid" id="announcement-grid">
+     <article class="announcement-card" data-date="2026-12-03" data-title="Sub-4-Bit AutoQuantize with GGML Formats: Matching a QAD Release Without Training" data-summary="AutoQuantize recipes with GGML IQ formats: on Nemotron 3.5 Bolt, PTQ at 2.0625 bits per expert weight matches the QAD-trained 24GB release without training." data-tags="autoquantize quantization ggml mixed-precision gptq">
+       <div class="announcement-card-meta">December 3, 2026 &middot; Model Optimizer Team</div>
+       <h2><a href="announcements/20261203-ggml-autoquantize.html">Sub-4-Bit AutoQuantize with GGML Formats: Matching a QAD Release Without Training</a></h2>
+       <p>Scoring each layer in a low-bit context and finalizing with GPTQ lets AutoQuantize beat uniform IQ2 below 4 bits. On Nemotron 3.5 Bolt, PTQ matches the QAD-trained 24GB release at the same size.</p>
+       <div class="announcement-card-tags"><span>autoquantize</span><span>quantization</span><span>ggml</span><span>mixed-precision</span><span>gptq</span></div>
+     </article>
      <article class="announcement-card" data-date="2026-11-18" data-title="Evaluating Models Efficiently During Optimization Experiments" data-summary="Compare checkpoints during optimization experiments: choose metrics, check regressions and reliability, and balance question coverage with repeated runs." data-tags="evaluation docs quantization qad fast-experimentation">
        <div class="announcement-card-meta">November 18, 2026 &middot;
          <a href="https://github.com/danielkorzekwa">Daniel Korzekwa</a>,
