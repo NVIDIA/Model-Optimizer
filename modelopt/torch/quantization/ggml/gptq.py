@@ -15,7 +15,9 @@
 
 """GPTQ for GGML block formats, which encode each block of consecutive weights jointly."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import torch
 
@@ -31,10 +33,41 @@ from .common import (
 )
 from .registry import GGML_FORMAT_REGISTRY
 
-__all__ = ["GGMLGPTQHelper", "compensated_block_hessian", "gptq_group_update", "row_gains"]
+__all__ = [
+    "GGMLGPTQHelper",
+    "compensated_block_hessian",
+    "gptq_group_update",
+    "post_update_hook",
+    "raise_row_scales",
+    "row_gains",
+]
+
+_POST_UPDATE_HOOK: ContextVar[Callable[..., None] | None] = ContextVar(
+    "ggml_gptq_post_update_hook", default=None
+)
 
 # Rows the row gain solves at a time.
 _GAIN_ROWS = 4096
+
+
+@contextmanager
+def post_update_hook(hook: Callable[..., None]) -> Iterator[None]:
+    """Call ``hook`` after each GGML GPTQ update in this context.
+
+    It receives ``(helper, weight, hessian, payload, perc_damp, compensated, search_scales)``: the
+    weight before the update, the Hessian it used, the payload just pinned, the weight GPTQ encoded
+    after its error compensation and before rounding, and the FP16 super-block scales the payload's
+    codes were chosen at, before the row gain raised them. The last two are ``None`` for formats
+    without payload scales. Updates run on the calling thread while a hook is set, since worker
+    threads do not see it. Hooks do not nest.
+    """
+    if _POST_UPDATE_HOOK.get() is not None:
+        raise ValueError("GGML GPTQ post-update hooks cannot be nested.")
+    token = _POST_UPDATE_HOOK.set(hook)
+    try:
+        yield
+    finally:
+        _POST_UPDATE_HOOK.reset(token)
 
 
 def gptq_group_update(
@@ -115,6 +148,23 @@ def row_gains(h_inv: torch.Tensor, original: torch.Tensor, quantized: torch.Tens
     return torch.cat(factors)
 
 
+def raise_row_scales(ggml_format, packed: torch.Tensor, gains: torch.Tensor):
+    """Multiply each row's stored super-block scales by its gain.
+
+    Returns:
+        The payload at the raised FP16 scales, and the FP16 scales it held before.
+    """
+    rows = packed.reshape(-1, ggml_format.block_bytes)
+    payload_scales = ggml_format.payload_scales
+    replace_payload_scales = ggml_format.replace_payload_scales
+    # Every format with a scale fit keeps its scales in the payload, so has both.
+    assert payload_scales is not None and replace_payload_scales is not None
+    searched = payload_scales(rows)
+    stored = searched.float().reshape(len(gains), -1) * gains[:, None]
+    stored = stored.clamp(max=65504.0).to(torch.float16).reshape(-1)
+    return replace_payload_scales(rows, stored).reshape(packed.shape), searched
+
+
 class GGMLGPTQHelper(GPTQHelper):
     """GPTQ for ``ggml``-backend weight quantizers, one GGML block of columns at a time.
 
@@ -146,7 +196,7 @@ class GGMLGPTQHelper(GPTQHelper):
         The update reads only the weight, its Hessian and the format's codec, but the PyTorch
         fallback's scratch grows with ``block_chunk_size``, past the room the update is checked for.
         """
-        return get_cuda_ext_ggml() is not None
+        return _POST_UPDATE_HOOK.get() is None and get_cuda_ext_ggml() is not None
 
     def update_scratch(self, weight):
         """The scratch of the row gain, and of the local-Hessian search when it picks the local scales."""
@@ -182,6 +232,9 @@ class GGMLGPTQHelper(GPTQHelper):
         """
         weight = self.module.weight if weight is None else weight
         self._weight_dtype = weight.dtype
+        hook = _POST_UPDATE_HOOK.get()
+        original = weight.detach().clone() if hook is not None else None
+        hessian = self.hessian.detach() if hook is not None else None
         super()._update_weights(block_size, perc_damp, weight, device)
         if self._unrounded is not None:
             weight.data.copy_(self._unrounded.reshape(weight.shape))
@@ -200,6 +253,18 @@ class GGMLGPTQHelper(GPTQHelper):
             source=weight if self._searched else None,
             search_scales=search_scales,
         )
+        if hook is not None:
+            hook(
+                self,
+                original,
+                hessian,
+                self._packed.to(weight.device),
+                perc_damp,
+                None
+                if self._unrounded is None
+                else self._unrounded.reshape(weight.shape).to(weight.device),
+                search_scales,
+            )
         target = weight.device if device is None else torch.device(device)
         if target.type == "cuda" and target != weight.device:
             # The weight's GPU's allocator does not see the copies into it running on this
@@ -274,16 +339,7 @@ class GGMLGPTQHelper(GPTQHelper):
         if derive:
             gains = row_gains(self.h_inv, original, self.weight)
             del original
-            rows = self._packed.reshape(-1, ggml_format.block_bytes)
-            payload_scales = ggml_format.payload_scales
-            replace_payload_scales = ggml_format.replace_payload_scales
-            # Every format with a scale fit keeps its scales in the payload, so has both.
-            assert payload_scales is not None and replace_payload_scales is not None
-            searched = payload_scales(rows)
-            stored = searched.float().reshape(len(gains), -1) * gains[:, None]
-            stored = stored.clamp(max=65504.0).to(torch.float16).reshape(-1)
-            self._packed = replace_payload_scales(rows, stored).reshape(self._packed.shape)
-            self._search_scales = searched
+            self._packed, self._search_scales = raise_row_scales(ggml_format, self._packed, gains)
             # The decoding at the raised scales, up to rounding them to FP16; only logged.
             self.weight.mul_(gains[:, None])
 

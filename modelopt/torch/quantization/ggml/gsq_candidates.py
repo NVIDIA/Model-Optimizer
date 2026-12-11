@@ -39,7 +39,7 @@ class IQCandidates:
     _local: torch.Tensor
 
     def pack(self, choice: torch.Tensor, native_d: torch.Tensor) -> torch.Tensor:
-        """Pack selected complete bundles and round their common scale to FP16."""
+        """Pack bundles with FP16 scales, canonicalizing zero-scale blocks to all-zero bytes."""
         if choice.shape != self.coefficients.shape[:3] or native_d.shape != self.base_scale.shape:
             raise ValueError("IQ candidate choices or shared scales have an invalid shape")
         index = choice.long().unsqueeze(-1).unsqueeze(-1)
@@ -63,20 +63,26 @@ def build_candidates(
     packed: torch.Tensor,
     importance: torch.Tensor | None = None,
     max_candidates: int = 5,
+    scales: torch.Tensor | None = None,
 ) -> IQCandidates:
-    """Build at most five complete native bundles at the incumbent scale.
+    """Build the incumbent and up to ``max_candidates - 1`` alternative bundles.
 
+    The alternatives encode ``weight`` at ``scales``, one super-block scale per 256 weights, which
+    default to the payload's own. GPTQ raises its payload's scales by a row gain after choosing
+    the codes, so its alternatives pass the scales the codes were chosen at.
     ``coefficients`` has shape ``[rows, blocks, bundles, candidates, bundle_width]``
     and assumes ``d=1``. Candidate zero retains the supplied codes; ``valid_mask`` marks
-    unique alternatives. ``pack(choice, d)`` rounds the common scale and preserves those codes.
+    unique alternatives. ``pack(choice, d)`` rounds the common scale and preserves those codes,
+    except that zero-scale blocks are canonicalized to all-zero bytes.
     """
     if format_name not in IQ_FORMAT_REGISTRY:
         raise ValueError(f"Unsupported IQ format: {format_name}")
     if isinstance(max_candidates, bool) or not isinstance(max_candidates, int):
         raise TypeError("max_candidates must be an integer")
-    if not 1 <= max_candidates <= 5:
-        raise ValueError("max_candidates must be between one and five")
     fmt = IQ_FORMAT_REGISTRY[format_name]
+    # The alternatives are the format's other local-scale choices.
+    if not 1 <= max_candidates <= fmt.num_choices + 1:
+        raise ValueError(f"{format_name} takes 1 to {fmt.num_choices + 1} candidates")
     if fmt.pack_fields is None or fmt.unpack_fields is None:
         raise ValueError(f"Unsupported IQ candidate format: {format_name}")
     if weight.ndim != 2 or not weight.numel() or weight.shape[-1] % 256:
@@ -88,8 +94,15 @@ def build_candidates(
         raise ValueError("IQ candidate payload does not match the weight")
     if packed.device != weight.device:
         raise ValueError("IQ candidate payload and weight must be on the same device")
+    if scales is not None and (
+        not scales.is_floating_point()
+        or scales.numel() != rows * (columns // 256)
+        or scales.device != weight.device
+    ):
+        raise ValueError("IQ candidate scales need one float per 256 weights, on their device")
     block_importance = importance_blocks(importance, weight, format_name)
     entries, auxiliary, local, d = fmt.unpack_fields(packed.reshape(-1, fmt.block_bytes))
+    search_d = d if scales is None else scales.reshape(-1)
     groups = local.shape[-1]
     vectors = 32 // groups
     entries = entries.reshape(-1, groups, 1, vectors).to(torch.int16)
@@ -106,7 +119,7 @@ def build_candidates(
             alt_entries, alt_auxiliary, alt_local, error = _alternatives(
                 format_name,
                 flat_weight[start:stop],
-                d[start:stop],
+                search_d[start:stop],
                 chunk_importance(block_importance, start, stop),
             )
             incumbent = slice(start, stop)
